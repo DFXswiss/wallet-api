@@ -1,7 +1,7 @@
 /**
  * The wallet's own Lightning address as the device reads it, step L1 of docs/lightning-address.md (section 7). The sync
  * service decides and registers the address at a device session and keeps its row in `spark_lightning_address`
- * (migration 1799210000000-SparkLightningAddress); this module only reads that row and the account's stored Spark
+ * (migration 1799230000000-SparkLightningAddress); this module only reads that row and the account's stored Spark
  * address. Nothing here reaches Spark, Breez or the LNURL server (docs/architecture-rule.md).
  */
 import { decodeSparkAddress } from '../addresses/spark-address';

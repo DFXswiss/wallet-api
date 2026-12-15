@@ -6,7 +6,7 @@ import {
   SPARK_LIGHTNING_ADDRESS_NAME_INDEX,
   SPARK_LIGHTNING_ADDRESS_TABLE,
   SPARK_SIGN_JOBS,
-} from '../../src/migrations/1799210000000-SparkLightningAddress';
+} from '../../src/migrations/1799230000000-SparkLightningAddress';
 import { SparkLightningAddressService, SparkLightningAddressStore } from '../../src/spark/spark-lightning-address';
 import { SparkStore } from '../../src/spark/spark.store';
 import { VALID_SPARK_ADDRESS } from '../spark-address.fixtures';
@@ -18,6 +18,8 @@ const IDENTITY = (decodeSparkAddress(VALID_SPARK_ADDRESS) as { identityPublicKey
 const OTHER_IDENTITY = `03${'11'.repeat(32)}`;
 const DOMAIN = 'example.com';
 const NAME = '0123456789abcdef';
+/** Three labels of 63 characters joined by dots: 191 characters, the start of a domain at the length limit. */
+const LONG_LABELS = Array(3).fill('a'.repeat(63)).join('.');
 
 /** A connection that acts as `role` for every statement: what the endpoints or the sync service may do. */
 async function asRoleSource(role: string): Promise<DataSource> {
@@ -157,6 +159,11 @@ describe('the Lightning-address table, its grants and the read of the endpoint (
       ['an upper-case domain', { domain: `'Example.com'` }],
       ['a domain with a scheme', { domain: `'https://example.com'` }],
       ['an empty domain', { domain: `''` }],
+      ['a domain with an empty label', { domain: `'a..b'` }],
+      ['a label that ends with a hyphen', { domain: `'foo-.example'` }],
+      ['a label that starts with a hyphen', { domain: `'foo.-example'` }],
+      ['a label of 64 characters', { domain: `'${'a'.repeat(64)}.example'` }],
+      ['a domain of 254 characters', { domain: `'${LONG_LABELS}.${'a'.repeat(62)}'` }],
       ['a name of 15 characters', { name: `'${NAME.slice(1)}'` }],
       ['a name of 17 characters', { name: `'${NAME}0'` }],
       ['an upper-case name', { name: `'${NAME.toUpperCase()}'` }],
@@ -175,6 +182,8 @@ describe('the Lightning-address table, its grants and the read of the endpoint (
       ['a failed row with a code', { status: `'failed'`, error_code: `'name-taken'`, attempts: '1' }],
       ['a requested row that keeps its last code', { error_code: `'sign-timeout'`, next_attempt_at: 'now()' }],
       ['a single-label domain', { domain: `'localhost'` }],
+      ['a label of 63 characters with inner hyphens', { domain: `'a-${'b'.repeat(59)}-c.example'` }],
+      ['a domain of 253 characters', { domain: `'${LONG_LABELS}.${'a'.repeat(61)}'` }],
     ])('accepts %s', async (_label, columns) => {
       expect(await tryAs(owner, undefined, insertRow(columns))).toBe('ok');
     });
