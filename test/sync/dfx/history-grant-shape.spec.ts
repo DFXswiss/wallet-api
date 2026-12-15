@@ -5,8 +5,9 @@ import { OTHER_ADDRESS, OWN_ADDRESS, TXID, chainTx, matchOwn } from './fixtures'
 /**
  * The answer of `GET /v1/historyGrant/transactions` in the shape the DFX API sends it (DFXswiss/intern#747):
  * `TransactionDetailDto` without `sourceAccount`, `chargebackTarget` and `depositAddress` (`HistoryGrantOmittedFields`
- * of the backend), and with `targetAccount` only when `outputBlockchain` is set (a buy, a swap, a referral reward, an
- * open transaction request with a blockchain output). A sale pays out to a bank account, so it has no `targetAccount`.
+ * of the backend), and with `targetAccount` only when `outputBlockchain` is set and the address is not null
+ * (`HistoryGrantDtoMapper.toTransactionDto`: a buy, a swap, a referral reward, an open transaction request with a
+ * blockchain output, whose `targetAccount` is its route's). A sale pays out to a bank account, so it has none.
  * The unassigned bank deposits have no `chargebackTarget` and no `depositAddress`.
  */
 const BITCOIN_BUY = {
@@ -104,7 +105,7 @@ const BUY_FAILED = {
   orderUid: 'Q0000000000000103',
   type: 'Buy',
   state: 'Failed',
-  reason: 'NameMismatch',
+  reason: 'AccountHolderMismatch',
   inputAmount: 300,
   outputAmount: null,
   outputTxId: null,
@@ -126,7 +127,7 @@ const BUY_RETURNED = {
   uid: 'T0000000000000104',
   orderUid: 'Q0000000000000104',
   state: 'Returned',
-  reason: 'AmountTooHigh',
+  reason: 'MonthlyLimitExceeded',
   inputAmount: 20000,
   chargebackAmount: 19995,
   chargebackTxId: 'DFX-RETURN-104',
@@ -172,7 +173,8 @@ const SELL = {
   outputBlockchain: null,
   outputEvmChainId: null,
   outputPaymentMethod: 'Bank',
-  outputTxId: null,
+  // the remittance information of the bank payout, not a chain transaction
+  outputTxId: 'DFX-T0000000000000106',
   outputTxUrl: null,
   outputDate: '2026-12-06T12:00:00.000Z',
   priceSteps: [],
@@ -186,7 +188,6 @@ const SELL = {
   chargebackTxUrl: null,
   chargebackDate: null,
   externalTransactionId: null,
-  networkStartTx: null,
   date: '2026-12-06T08:00:00.000Z',
 };
 
@@ -201,11 +202,12 @@ const BUY_OTHER_WALLET = {
   outputAssetId: 300,
   outputBlockchain: 'Monero',
   outputTxId: 'a'.repeat(64),
-  outputTxUrl: null,
+  outputTxUrl: `https://xmrscan.org/tx/${'a'.repeat(64)}`,
   date: '2026-12-07T08:00:00.000Z',
   targetAccount: OTHER_ADDRESS,
 };
 
+// an unassigned bank deposit without a return (mapUnassignedTransaction): its chargeback fields are undefined
 const UNASSIGNED_DEPOSIT = {
   id: 108,
   uid: 'T0000000000000108',
@@ -214,20 +216,73 @@ const UNASSIGNED_DEPOSIT = {
   inputAmount: 250,
   inputAsset: 'EUR',
   inputAssetId: 2,
+  inputBlockchain: null,
+  inputPaymentMethod: 'Bank',
+  inputTxId: null,
+  inputTxUrl: null,
+  date: '2026-12-08T08:00:00.000Z',
+};
+
+// an open buy request (mapTxRequestTransactionDetail): targetAccount is the buy route's address, the user's own
+const REQUEST_BUY_OPEN = {
+  id: null,
+  uid: 'Q0000000000000109',
+  type: 'Buy',
+  state: 'WaitingForPayment',
+  reason: null,
+  inputAmount: 400,
+  inputAsset: 'CHF',
+  inputAssetId: 1,
   inputChainId: null,
   inputBlockchain: null,
   inputEvmChainId: null,
   inputPaymentMethod: 'Bank',
+  outputAmount: null,
+  outputAsset: 'BTC',
+  outputAssetId: 113,
+  outputChainId: null,
+  outputBlockchain: 'Bitcoin',
+  outputEvmChainId: null,
+  outputPaymentMethod: 'Crypto',
+  priceSteps: null,
+  feeAsset: null,
+  fees: null,
   inputTxId: null,
   inputTxUrl: null,
+  outputTxId: null,
+  outputTxUrl: null,
+  outputDate: null,
   chargebackAmount: null,
-  chargebackAsset: null,
-  chargebackAssetId: null,
   chargebackTxId: null,
   chargebackTxUrl: null,
   chargebackDate: null,
-  date: '2026-12-08T08:00:00.000Z',
+  date: '2026-12-09T08:00:00.000Z',
+  externalTransactionId: null,
+  networkStartTx: null,
+  targetAccount: OWN_ADDRESS,
 };
+
+/** The entry without its `targetAccount`, as the DFX API sends an entry without `outputBlockchain`. */
+const withoutTargetAccount = (entry: object): Record<string, unknown> =>
+  Object.fromEntries(Object.entries(entry).filter(([key]) => key !== 'targetAccount'));
+
+// an open sell request: its route pays out to a bank account, so there is no targetAccount
+const REQUEST_SELL_OPEN_UID = 'Q0000000000000110';
+const REQUEST_SELL_OPEN = withoutTargetAccount({
+  ...REQUEST_BUY_OPEN,
+  uid: REQUEST_SELL_OPEN_UID,
+  type: 'Sell',
+  inputAmount: 0.05,
+  inputAsset: 'BTC',
+  inputAssetId: 113,
+  inputBlockchain: 'Bitcoin',
+  inputPaymentMethod: 'Crypto',
+  outputAsset: 'CHF',
+  outputAssetId: 1,
+  outputBlockchain: null,
+  outputPaymentMethod: 'Bank',
+  date: '2026-12-10T08:00:00.000Z',
+});
 
 const TRANSACTIONS = [
   BUY_COMPLETED_NAMED,
@@ -237,6 +292,8 @@ const TRANSACTIONS = [
   BUY_PAYOUT_UNNAMED,
   SELL,
   BUY_OTHER_WALLET,
+  REQUEST_BUY_OPEN,
+  REQUEST_SELL_OPEN,
 ];
 
 const ANSWER = { transactions: TRANSACTIONS, unassigned: [UNASSIGNED_DEPOSIT] };
@@ -294,6 +351,8 @@ describe('DFX history in the shape of the history grant answer (DFXswiss/intern#
       { uid: BUY_PAYOUT_UNNAMED.uid, kind: 'buy', inputAddress: null, outputAddress: OWN_ADDRESS },
       { uid: SELL.uid, kind: 'sell', inputAddress: null, outputAddress: null },
       { uid: BUY_OTHER_WALLET.uid, kind: 'buy', inputAddress: null, outputAddress: OTHER_ADDRESS },
+      { uid: REQUEST_BUY_OPEN.uid, kind: 'buy', inputAddress: null, outputAddress: OWN_ADDRESS },
+      { uid: REQUEST_SELL_OPEN_UID, kind: 'sell', inputAddress: null, outputAddress: null },
     ]);
   });
 
@@ -302,6 +361,7 @@ describe('DFX history in the shape of the history grant answer (DFXswiss/intern#
     const shown = byId(entries);
 
     expect(entries.map(({ id, kind, state }) => ({ id, kind, state }))).toEqual([
+      { id: `d-${REQUEST_BUY_OPEN.uid}`, kind: 'buy', state: 'pending' },
       { id: `d-${SELL.uid}`, kind: 'sell', state: 'completed' },
       { id: `d-${BUY_PAYOUT_UNNAMED.uid}`, kind: 'buy', state: 'processing' },
       { id: `d-${BUY_RETURNED.uid}`, kind: 'buy', state: 'returned' },
@@ -320,7 +380,7 @@ describe('DFX history in the shape of the history grant answer (DFXswiss/intern#
     const failed = shown.get(`d-${BUY_FAILED.uid}`) as MatchedEntry;
     expect(failed.entry.legs).toEqual([]);
     expect(failed.entry.fiatLegs).toEqual([{ currency: 'CHF', amount: '300', direction: 'out' }]);
-    expect(failed.detail.dfx).toEqual({ uid: BUY_FAILED.uid, state: 'Failed', reason: 'NameMismatch' });
+    expect(failed.detail.dfx).toEqual({ uid: BUY_FAILED.uid, state: 'Failed', reason: 'AccountHolderMismatch' });
     const returned = shown.get(`d-${BUY_RETURNED.uid}`) as MatchedEntry;
     expect(returned.entry.legs).toEqual([]);
     expect(returned.entry.fiatLegs).toEqual([
@@ -351,14 +411,19 @@ describe('DFX history in the shape of the history grant answer (DFXswiss/intern#
     // (5) the buy for another wallet of the same DFX account, and the bank deposit no movement names, stay hidden
     expect(shown.has(`d-${BUY_OTHER_WALLET.uid}`)).toBe(false);
     expect(shown.has(`d-${UNASSIGNED_DEPOSIT.uid}`)).toBe(false);
+
+    // the open buy request to the wallet's address is shown as pending; the open sell request, with no address and no
+    // chain transaction yet, is not
+    const request = shown.get(`d-${REQUEST_BUY_OPEN.uid}`) as MatchedEntry;
+    expect(request.entry.chainTxIds).toEqual([]);
+    expect(request.entry.legs).toEqual([]);
+    expect(shown.has(`d-${REQUEST_SELL_OPEN_UID}`)).toBe(false);
   });
 
   it('documents the answer before the fix: without targetAccount the buys of the wallet are lost', () => {
     const withoutTarget = {
       ...ANSWER,
-      transactions: TRANSACTIONS.map((entry) =>
-        Object.fromEntries(Object.entries(entry).filter(([key]) => key !== 'targetAccount')),
-      ),
+      transactions: TRANSACTIONS.map(withoutTargetAccount),
     };
     const entries = matchOwn(CHAIN, parseDfxHistory(withoutTarget).rows);
     expect(entries.map(({ id, kind }) => ({ id, kind }))).toEqual([
