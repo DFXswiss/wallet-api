@@ -21,8 +21,33 @@ import {
   decodeWalletAddresses,
 } from './bitcoin-network';
 import { AMOUNT_PATTERN, BitcoinPrepareRequestDto, BitcoinPrepareResponseDto } from './bitcoin-prepare.dto';
-import { BitcoinSendStore, OutgoingRow, PreparedRow, SpendTransaction, WatchedStatus } from './bitcoin-send.store';
+import {
+  BitcoinSendStore,
+  CancelCandidate,
+  OutgoingRow,
+  OutgoingStatus,
+  ParentTransaction,
+  PreparedRow,
+  SpendTransaction,
+  WatchedStatus,
+} from './bitcoin-send.store';
 import { cancellationState, cancelRefusal, replacementFee, vsizeOf } from './bitcoin-cancel';
+import type { HistoryView, UtxoView } from './account-view';
+import {
+  historyWithSpeedUp,
+  parentStateRefusal,
+  planChildPaysForParent,
+  planSpeedUp,
+  signalsReplaceability,
+  speedUpRefusal,
+  speedUpView,
+} from './bitcoin-speed-up';
+import {
+  BitcoinChildPaysForParentRequestDto,
+  BitcoinChildPaysForParentResponseDto,
+  BitcoinSpeedUpPrepareResponseDto,
+  BitcoinSpeedUpRequestDto,
+} from './bitcoin-speed-up.dto';
 import {
   BitcoinCancelPrepareResponseDto,
   BitcoinCancelRequestDto,
@@ -47,6 +72,7 @@ import {
   FeeRates,
   customFeeRateLimits,
   feeForVsize,
+  feeRateOf,
   feeRatesFromEstimates,
   isValidFeeRate,
 } from './fee-estimates';
@@ -346,20 +372,66 @@ export async function selectWithPackageFee(
   throw walletError(422, 'InsufficientFunds');
 }
 
+/**
+ * Locks the prepared row of the payment (`FOR UPDATE`) in the spend transaction: a cancellation or speed-up of one
+ * payment is decided with it locked, so two of them cannot both be prepared or queued against a stale state. A payment
+ * whose prepared row was deleted before submitted prepares were kept has none; the spend lock still serializes it.
+ */
+async function lockPaymentRow(tx: SpendTransaction, payment: CancelCandidate, walletAccountId: string): Promise<void> {
+  if (payment.prepareId) {
+    await tx.lockPrepared(payment.prepareId, walletAccountId);
+  }
+}
+
 function iso(value: Date | null): string | null {
   return value === null ? null : value.toISOString();
 }
 
+/** Whether the signed transaction (hex) signals BIP 125; a transaction that cannot be read counts as not signalling. */
+export function signalsFromHex(hex: string | null | undefined): boolean {
+  if (typeof hex !== 'string') {
+    return false;
+  }
+  try {
+    return signalsReplaceability(parseRawTransaction(Buffer.from(hex, 'hex')));
+  } catch {
+    return false;
+  }
+}
+
+/** The fields of the feature `bitcoinSpeedUp` on an outgoing row (only while it is on). */
+function speedUpFields(
+  row: OutgoingRow,
+): Required<Pick<BitcoinOutgoingDto, 'speedUp' | 'currentTxid'>> &
+  Pick<BitcoinOutgoingDto, 'replacementKind' | 'parentTxid'> {
+  const refusal = speedUpRefusal({
+    status: row.status,
+    replacesTxid: row.replacesTxid ?? null,
+    cancelStatus: row.cancelStatus ?? null,
+    currentStatus: row.currentStatus ?? row.status,
+    hasDescendant: row.hasDescendant === true,
+    signals: signalsFromHex(row.signalHex),
+  });
+  return {
+    speedUp: speedUpView(refusal),
+    replacementKind: row.replacementKind ?? null,
+    currentTxid: row.currentTxid ?? row.txid,
+    parentTxid: row.parentTxid ?? null,
+  };
+}
+
 /**
  * The account view of one outgoing transaction. `cancelEnabled` is the switch `bitcoinCancel`: while it is off no row
- * is `cancellable`; a replacement made while it was on is still shown with its state.
+ * is `cancellable`; a replacement made while it was on is still shown with its state. `speedUpEnabled` is the switch
+ * `bitcoinSpeedUp`: only while it is on the row carries `speedUp`, `replacementKind`, `currentTxid` and `parentTxid`.
  */
-export function outgoingView(row: OutgoingRow, cancelEnabled = false): BitcoinOutgoingDto {
+export function outgoingView(row: OutgoingRow, cancelEnabled = false, speedUpEnabled = false): BitcoinOutgoingDto {
   const facts = {
     status: row.status,
     replacesTxid: row.replacesTxid ?? null,
     cancelStatus: row.cancelStatus ?? null,
     hasDescendant: row.hasDescendant === true,
+    currentStatus: row.currentStatus,
   };
   const state = cancellationState(facts);
   return {
@@ -387,6 +459,7 @@ export function outgoingView(row: OutgoingRow, cancelEnabled = false): BitcoinOu
             refund: Number(row.cancelAmount),
             reason: state === 'failed' ? (row.cancelError ?? null) : null,
           },
+    ...(speedUpEnabled ? speedUpFields(row) : {}),
   };
 }
 
@@ -601,7 +674,7 @@ export class BitcoinSendService {
    * when reading it fails, the answer is left without `fiat`: a payment never fails because of prices. While the
    * feature is off no price is read and the answer is as before the feature.
    */
-  private async withFiat(prepared: BitcoinPrepareResponseDto): Promise<BitcoinPrepareResponseDto> {
+  private async withFiat<T extends { amount: number; fee: number; blockchain: string }>(prepared: T): Promise<T> {
     if (this.features?.isEnabled('fiatValues') !== true || !this.prices) {
       return prepared;
     }
@@ -732,22 +805,48 @@ export class BitcoinSendService {
       // not after it confirmed, was replaced, got a descendant, or while another replacement of it is prepared or out.
       // A replacement prepared while the feature was on is not queued after it was switched off (403
       // `WalletFeatureDisabled`); one that is queued already keeps its outcome, answered above.
+      // A speed-up (feature `bitcoinSpeedUp`) likewise: only while its payment can still be sped up, with the
+      // payment's prepared row locked, so a cancellation and a speed-up of one payment are never both queued.
       if (locked.replacesTxid) {
-        if (!this.cancelEnabled) {
+        const speedUp = locked.replacementKind === 'speedUp';
+        if (!(speedUp ? this.speedUpEnabled : this.cancelEnabled)) {
           throw WalletErrors.walletFeatureDisabled();
         }
         const payment = await spend.lockOutgoing(locked.replacesTxid, walletAccountId, locked.id);
-        const refusal = payment
-          ? cancelRefusal({
-              status: payment.status,
-              replacesTxid: payment.replacesTxid,
-              cancelStatus: payment.cancelStatus,
-              hasDescendant: payment.hasDescendant,
-              cancelPrepared: payment.cancelPrepared,
-            })
-          : walletError(404, 'PaymentNotFound');
+        if (payment) {
+          await lockPaymentRow(spend, payment, walletAccountId);
+        }
+        const refusal = !payment
+          ? walletError(404, 'PaymentNotFound')
+          : speedUp
+            ? speedUpRefusal({
+                status: payment.status,
+                replacesTxid: payment.replacesTxid,
+                cancelStatus: payment.cancelStatus,
+                currentStatus: payment.currentStatus as OutgoingStatus,
+                hasDescendant: payment.hasDescendant,
+                signals: signalsFromHex(payment.paymentRawHex),
+              })
+            : cancelRefusal({
+                status: payment.status,
+                replacesTxid: payment.replacesTxid,
+                cancelStatus: payment.cancelStatus,
+                hasDescendant: payment.hasDescendant,
+                cancelPrepared: payment.cancelPrepared,
+                currentStatus: payment.currentStatus,
+              });
         if (refusal) {
           throw refusal;
+        }
+      }
+      // A child that pays for an incoming transaction (feature `bitcoinSpeedUp`) only while the parent still waits.
+      if (locked.parentTxid) {
+        if (!this.speedUpEnabled) {
+          throw WalletErrors.walletFeatureDisabled();
+        }
+        const parentRefusal = parentStateRefusal(await spend.parentTransaction(locked.parentTxid));
+        if (parentRefusal) {
+          throw parentRefusal;
         }
       }
       // The signatures of the inputs were verified above: the account presented a transaction validly signed by the key
@@ -827,7 +926,18 @@ export class BitcoinSendService {
   /** The account's unresolved payment of the blockchain (its oldest `queued` outbox row), on `db` when given. */
   async unresolved(walletAccountId: string, blockchain: string, db?: Queryable): Promise<BitcoinOutgoingDto | null> {
     const row = await this.store.unresolvedOfAccount(walletAccountId, blockchain, db);
-    return row ? outgoingView(row, this.cancelEnabled) : null;
+    return row ? outgoingView(row, this.cancelEnabled, this.speedUpEnabled) : null;
+  }
+
+  /**
+   * Feature `bitcoinSpeedUp`: the history rows of an account answer with `speedUp` and `replacementKind`
+   * ({@link historyWithSpeedUp}) while it is on; while it is off they are answered as they are.
+   */
+  historyWithSpeedUp<T extends { history: HistoryView[]; utxos: UtxoView[] }>(
+    view: T,
+    outgoing: readonly BitcoinOutgoingDto[],
+  ): T {
+    return this.speedUpEnabled ? { ...view, history: historyWithSpeedUp(view.history, outgoing, view.utxos) } : view;
   }
 
   /**
@@ -849,11 +959,15 @@ export class BitcoinSendService {
       importId,
       db,
     );
-    return rows.map((row) => outgoingView(row, this.cancelEnabled));
+    return rows.map((row) => outgoingView(row, this.cancelEnabled, this.speedUpEnabled));
   }
 
   private get cancelEnabled(): boolean {
     return this.features?.isEnabled('bitcoinCancel') === true;
+  }
+
+  private get speedUpEnabled(): boolean {
+    return this.features?.isEnabled('bitcoinSpeedUp') === true;
   }
 
   /**
@@ -893,11 +1007,13 @@ export class BitcoinSendService {
       if (!payment) {
         throw walletError(404, 'PaymentNotFound');
       }
+      await lockPaymentRow(tx, payment, walletAccountId);
       const refusal = cancelRefusal({
         status: payment.status,
         replacesTxid: payment.replacesTxid,
         cancelStatus: payment.cancelStatus,
         hasDescendant: payment.hasDescendant,
+        currentStatus: payment.currentStatus,
       });
       if (refusal) {
         throw refusal;
@@ -992,6 +1108,360 @@ export class BitcoinSendService {
   }
 
   /**
+   * The rate of a speed-up (feature `bitcoinSpeedUp`): `feeRateSatPerVb` as for prepare (400 `FeeRateChoiceInvalid`),
+   * within the bounds of a custom fee rate, {@link customFeeRateLimits} of the stored estimates, whatever the switch
+   * `customFeeRate` says (422 `FeeRateOutOfRange` with `min` and `max`; 503 `FeeEstimatesStale` or
+   * `FeeEstimatesUnavailable` without estimates).
+   */
+  private async speedUpRate(
+    network: BitcoinNetwork,
+    rate: unknown,
+  ): Promise<{ feeRate: number; feeRateLimits: FeeRateLimits }> {
+    if (!isValidFeeRate(rate)) {
+      throw walletError(400, 'FeeRateChoiceInvalid');
+    }
+    const limits = customFeeRateLimits(await this.feeRates(network));
+    if (rate < limits.min || rate > limits.max) {
+      throw walletError(422, 'FeeRateOutOfRange', { min: limits.min, max: limits.max });
+    }
+    return { feeRate: rate, feeRateLimits: limits };
+  }
+
+  /**
+   * Prepares the speed-up of the account's unconfirmed payment `txid` (feature `bitcoinSpeedUp`, README.md "Speed up a
+   * transaction"): a replacement of its live version (the payment, or its newest speed-up that is out) that spends
+   * every input of that version, pays the payment's amount to its destination, and pays the higher fee from the change
+   * and, when that does not cover it, from further confirmed coins of `addresses` ({@link planSpeedUp}). It is stored
+   * as a prepared payment with `replaces_txid` (the payment) and `replacement_kind` `speedUp`; the device signs it and
+   * `submit` queues it like a cancellation. Under the locks of prepare and submit, with the payment's prepared row
+   * locked; a new speed-up ends a replacement of the payment that was prepared and not submitted. 404
+   * `PaymentNotFound`; the refusals of {@link speedUpRefusal}; 409 `PaymentUnresolved`; the rate refusals of
+   * {@link speedUpRate} and {@link planSpeedUp}; and the sync answers of prepare.
+   */
+  async prepareSpeedUp(
+    walletAccountId: string,
+    blockchain: string,
+    txid: string,
+    dto: BitcoinSpeedUpRequestDto,
+  ): Promise<BitcoinSpeedUpPrepareResponseDto> {
+    const withDerivation = dto.bip32Derivation === true;
+    if (withDerivation && this.features?.isEnabled('hardwareWallets') !== true) {
+      throw WalletErrors.walletFeatureDisabled();
+    }
+    const network = chainNetwork(this.environment, blockchain);
+    if (typeof txid !== 'string' || !TXID_PATTERN.test(txid)) {
+      throw walletError(404, 'PaymentNotFound');
+    }
+    const addresses =
+      dto.addresses === undefined || dto.addresses === null
+        ? []
+        : decodeWalletAddresses(network, dto.addresses).map((decoded) => decoded.address);
+    if ((await this.store.countLive(walletAccountId)) >= MAX_LIVE_PREPARES) {
+      throw walletError(429, 'PrepareRateLimited');
+    }
+    const { feeRate, feeRateLimits } = await this.speedUpRate(network, dto.feeRateSatPerVb);
+    await this.assertChainSynced(blockchain);
+    if (addresses.length > 0) {
+      await this.assertAddressesSynced(blockchain, walletAccountId, addresses, addresses[0]);
+    }
+
+    const prepared = await this.store.underSpendLock(blockchain, walletAccountId, async (tx) => {
+      const payment = await tx.lockOutgoing(txid, walletAccountId);
+      if (!payment) {
+        throw walletError(404, 'PaymentNotFound');
+      }
+      await lockPaymentRow(tx, payment, walletAccountId);
+      const refusal = speedUpRefusal({
+        status: payment.status,
+        replacesTxid: payment.replacesTxid,
+        cancelStatus: payment.cancelStatus,
+        currentStatus: payment.currentStatus as OutgoingStatus,
+        hasDescendant: payment.hasDescendant,
+        signals: signalsFromHex(payment.paymentRawHex),
+      });
+      if (refusal) {
+        throw refusal;
+      }
+      const unresolved = await tx.unresolved(walletAccountId);
+      if (unresolved) {
+        throw paymentUnresolved(unresolved);
+      }
+      // One replacement at a time: a cancellation or speed-up prepared before and not submitted is superseded.
+      await tx.endPreparedReplacements(payment.txid, walletAccountId);
+      const current = parseRawTransaction(Buffer.from(payment.rawHex, 'hex'));
+      const currentFee = Number(payment.fee);
+      const currentVsize = vsizeOf(payment.rawHex.length / 2, current.withoutWitness.length);
+      const amount = Number(payment.amount);
+      const destination = decodeDestination(network, payment.destination as string);
+      // The change address of the live version, or the address of its first input: both are the wallet's.
+      const change = decodeWalletAddress(network, payment.changeAddress ?? payment.inputs[0].address);
+      // Only confirmed coins: a replacement may not add an unconfirmed input (BIP 125 rule 2).
+      const candidates =
+        addresses.length === 0 ? [] : await tx.spendableOutputs(addresses, false, MAX_SPENDABLE_OUTPUTS_READ);
+      const ancestors = await tx.mempoolAncestors(
+        [...new Set(payment.inputs.map((input) => input.txid))],
+        MAX_ANCESTOR_COUNT,
+      );
+      const plan = planSpeedUp({
+        inputValues: payment.inputs.map((input) => input.value),
+        amount,
+        destinationScriptLength: destination.script.length,
+        currentFee,
+        currentVsize,
+        feeRate,
+        hasChange: payment.changeAddress !== null,
+        candidates,
+        ancestors,
+      });
+      const inputs: BitcoinPreparedInput[] = [...payment.inputs, ...plan.added].map(
+        ({ txid: inputTxid, vout, value, address }) => ({ txid: inputTxid, vout, value, address }),
+      );
+      const derivations = withDerivation
+        ? await this.paymentDerivations(
+            tx,
+            network,
+            walletAccountId,
+            inputs.map((input) => input.address),
+            plan.change > 0 ? change.address : undefined,
+          )
+        : undefined;
+      const spent: SpentInput[] = inputs.map(({ txid: inputTxid, vout, value, address }) => ({
+        txid: inputTxid,
+        vout,
+        value,
+        script: decodeWalletAddress(network, address).script,
+        derivation: derivations?.get(address),
+      }));
+      const previous = await this.readPreviousTransactions(tx, spent);
+      const outputs: Array<BitcoinPreparedOutput & { script: Uint8Array }> = [
+        { address: destination.address, value: amount, kind: 'destination', script: destination.script },
+      ];
+      if (plan.change > 0) {
+        const changeOutput = {
+          address: change.address,
+          value: plan.change,
+          kind: 'change' as const,
+          script: change.script,
+        };
+        // The outputs keep the order of the version it replaces; a new change output gets a random position.
+        const destinationFirst =
+          payment.changeAddress === null
+            ? randomInt(2) === 0
+            : current.outputs[0].script.equals(Buffer.from(destination.script));
+        if (destinationFirst) {
+          outputs.push(changeOutput);
+        } else {
+          outputs.unshift(changeOutput);
+        }
+      }
+      const unsigned = buildUnsignedPayment(
+        spent.map((input) => ({
+          ...input,
+          previousTransaction: (previous.get(input.txid) as ParsedTransaction).withoutWitness,
+        })),
+        outputs.map((output) => ({
+          value: output.value,
+          script: output.script,
+          derivation: output.kind === 'change' ? derivations?.get(output.address) : undefined,
+        })),
+        RBF_SEQUENCE,
+      );
+      const storedOutputs: BitcoinPreparedOutput[] = outputs.map(({ address, value, kind }) => ({
+        address,
+        value,
+        kind,
+      }));
+      await tx.sweepExpired();
+      if ((await tx.countLive(walletAccountId)) >= MAX_LIVE_PREPARES) {
+        throw walletError(429, 'PrepareRateLimited');
+      }
+      const replacementRate = feeRateOf(plan.fee, plan.vsize);
+      const record = await tx.insertPrepared({
+        walletAccountId,
+        blockchain,
+        txid: unsigned.txid,
+        psbt: unsigned.storedPsbt,
+        inputs,
+        outputs: storedOutputs,
+        amount,
+        fee: plan.fee,
+        feeRate: replacementRate,
+        ttlMs: PREPARE_TTL_MS,
+        replacesTxid: payment.txid,
+        replacementKind: 'speedUp',
+      });
+      return {
+        prepareId: record.id,
+        expiresAt: record.expiresAt.toISOString(),
+        blockchain,
+        kind: 'speedUp' as const,
+        replacesTxid: payment.txid,
+        currentTxid: payment.currentTxid as string,
+        psbt: unsigned.psbt,
+        txid: unsigned.txid,
+        destination: destination.address,
+        amount,
+        change: plan.change,
+        changeAddress: plan.change > 0 ? change.address : null,
+        changeAddedToFee: plan.changeAddedToFee,
+        currentFee,
+        currentFeeRate: feeRateOf(currentFee, currentVsize),
+        fee: plan.fee,
+        feeRate: replacementRate,
+        additionalFee: plan.fee - currentFee,
+        remaining: plan.change,
+        vsize: plan.vsize,
+        totalInput: plan.totalInput,
+        addedInputs: plan.added.length,
+        inputs,
+        outputs: storedOutputs,
+        feeRateLimits,
+        originalTransactionHex: payment.rawHex,
+        ...(plan.packageFee ? { packageFee: plan.packageFee } : {}),
+      };
+    });
+    return this.withFiat(prepared);
+  }
+
+  /**
+   * Prepares a child that pays for the unconfirmed incoming transaction `txid` (feature `bitcoinSpeedUp`, README.md
+   * "Speed up a transaction"): it spends every unspent output of the transaction at `addresses` (checked like the
+   * addresses of prepare) that no payment spends or reserves, to the address of the first of them, with the fee of
+   * {@link planChildPaysForParent}. Stored as a prepared payment with `parent_txid`; the device signs it and `submit`
+   * queues it. 404 `ParentNotFound`; 409 `ParentConfirmed`, `ParentReplaced`, `ParentIsOutgoingPayment`,
+   * `OutputNotSpendable`, `OutputAlreadySpent`, `PaymentUnresolved`; 422 `AncestryUnknown` and the refusals of the plan;
+   * the rate refusals of {@link speedUpRate}; and the sync answers of prepare.
+   */
+  async prepareChildPaysForParent(
+    walletAccountId: string,
+    blockchain: string,
+    txid: string,
+    dto: BitcoinChildPaysForParentRequestDto,
+  ): Promise<BitcoinChildPaysForParentResponseDto> {
+    const withDerivation = dto.bip32Derivation === true;
+    if (withDerivation && this.features?.isEnabled('hardwareWallets') !== true) {
+      throw WalletErrors.walletFeatureDisabled();
+    }
+    const network = chainNetwork(this.environment, blockchain);
+    if (typeof txid !== 'string' || !TXID_PATTERN.test(txid)) {
+      throw walletError(404, 'ParentNotFound');
+    }
+    const addresses = decodeWalletAddresses(network, dto.addresses).map((decoded) => decoded.address);
+    if ((await this.store.countLive(walletAccountId)) >= MAX_LIVE_PREPARES) {
+      throw walletError(429, 'PrepareRateLimited');
+    }
+    const { feeRate, feeRateLimits } = await this.speedUpRate(network, dto.feeRateSatPerVb);
+    await this.assertChainSynced(blockchain);
+    await this.assertAddressesSynced(blockchain, walletAccountId, addresses, addresses[0]);
+
+    const prepared = await this.store.underSpendLock(blockchain, walletAccountId, async (tx) => {
+      const parent = await tx.parentTransaction(txid);
+      const parentRefusal = parentStateRefusal(parent);
+      if (parentRefusal) {
+        throw parentRefusal;
+      }
+      if (await tx.isOutgoingOf(txid, walletAccountId)) {
+        throw walletError(409, 'ParentIsOutgoingPayment');
+      }
+      const unresolved = await tx.unresolved(walletAccountId);
+      if (unresolved) {
+        throw paymentUnresolved(unresolved);
+      }
+      const parentOutputs = await tx.parentOutputs(txid, addresses);
+      if (parentOutputs.length === 0) {
+        throw walletError(409, 'OutputNotSpendable');
+      }
+      const free = parentOutputs.filter((output) => !output.taken);
+      if (free.length === 0) {
+        throw walletError(409, 'OutputAlreadySpent');
+      }
+      const ancestors = await tx.mempoolAncestors([txid], MAX_ANCESTOR_COUNT);
+      if ([...ancestors.values()].some((ancestor) => ancestor.unknownParents === true)) {
+        throw walletError(422, 'AncestryUnknown');
+      }
+      const plan = planChildPaysForParent({ inputValues: free.map((output) => output.value), feeRate, ancestors });
+      const destination = decodeWalletAddress(network, free[0].address);
+      const inputs: BitcoinPreparedInput[] = free.map(({ txid: inputTxid, vout, value, address }) => ({
+        txid: inputTxid,
+        vout,
+        value,
+        address,
+      }));
+      const derivations = withDerivation
+        ? await this.paymentDerivations(
+            tx,
+            network,
+            walletAccountId,
+            inputs.map((input) => input.address),
+            destination.address,
+          )
+        : undefined;
+      const spent: SpentInput[] = inputs.map(({ txid: inputTxid, vout, value, address }) => ({
+        txid: inputTxid,
+        vout,
+        value,
+        script: decodeWalletAddress(network, address).script,
+        derivation: derivations?.get(address),
+      }));
+      const previous = await this.readPreviousTransactions(tx, spent);
+      const unsigned = buildUnsignedPayment(
+        spent.map((input) => ({
+          ...input,
+          previousTransaction: (previous.get(input.txid) as ParsedTransaction).withoutWitness,
+        })),
+        [{ value: plan.value, script: destination.script, derivation: derivations?.get(destination.address) }],
+        RBF_SEQUENCE,
+      );
+      // The output to the wallet is the child's destination: `submit` queues it with it, and the account shows it so.
+      const outputs: BitcoinPreparedOutput[] = [
+        { address: destination.address, value: plan.value, kind: 'destination' },
+      ];
+      await tx.sweepExpired();
+      if ((await tx.countLive(walletAccountId)) >= MAX_LIVE_PREPARES) {
+        throw walletError(429, 'PrepareRateLimited');
+      }
+      const record = await tx.insertPrepared({
+        walletAccountId,
+        blockchain,
+        txid: unsigned.txid,
+        psbt: unsigned.storedPsbt,
+        inputs,
+        outputs,
+        amount: plan.value,
+        fee: plan.fee,
+        feeRate,
+        ttlMs: PREPARE_TTL_MS,
+        parentTxid: txid,
+      });
+      return {
+        prepareId: record.id,
+        expiresAt: record.expiresAt.toISOString(),
+        blockchain,
+        kind: 'childPaysForParent' as const,
+        parentTxid: txid,
+        psbt: unsigned.psbt,
+        txid: unsigned.txid,
+        destination: destination.address,
+        amount: plan.value,
+        currentFee: plan.currentFee,
+        currentFeeRate: feeRateOf(plan.currentFee, plan.currentVsize),
+        fee: plan.fee,
+        feeRate: feeRateOf(plan.currentFee + plan.fee, plan.currentVsize + plan.vsize),
+        additionalFee: plan.fee,
+        remaining: plan.value,
+        vsize: plan.vsize,
+        totalInput: plan.totalInput,
+        inputs,
+        outputs,
+        feeRateLimits,
+        originalTransactionHex: (parent as ParentTransaction).rawHex,
+        packageFee: plan.packageFee,
+      };
+    });
+    return this.withFiat(prepared);
+  }
+
+  /**
    * Waits for the broadcaster's first result, then maps the row to the answer of submit; the DFX Ultra submit
    * (`src/bitcoin/ultra/`) answers the same way. Called only for a submitted payment: one without a row was sent before
    * the outbox existed and is answered as broadcast.
@@ -1010,6 +1480,10 @@ export class BitcoinSendService {
     }
     if (status === 'failed') {
       throw walletError(502, 'BroadcastFailed');
+    }
+    if (status === 'replaced' && row.replacedByKind === 'speedUp') {
+      // A speed-up of it is in a block (feature `bitcoinSpeedUp`): the payment reached its destination as that one.
+      throw walletError(409, 'PaymentSpedUp', { replacedBy: row.replacedByTxid as string });
     }
     if (status === 'replaced') {
       // Its cancelling replacement is in a block (feature `bitcoinCancel`): it never reached its destination.

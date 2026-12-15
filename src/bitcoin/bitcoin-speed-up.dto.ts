@@ -1,0 +1,206 @@
+import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import { IsArray, IsBoolean, IsNumber, IsString } from 'class-validator';
+import { IsAbsentOr } from '../common/is-absent-or.decorator';
+import { FeeRateLimitsDto } from './bitcoin-fees.dto';
+import { MAX_WALLET_ADDRESSES } from './bitcoin-limits';
+import {
+  BitcoinPackageFeeDto,
+  BitcoinPrepareFiatDto,
+  BitcoinPreparedInputDto,
+  BitcoinPreparedOutputDto,
+} from './bitcoin-prepare.dto';
+import { FEE_RATE_STEP_SAT_PER_VB, MAX_FEE_RATE_SAT_PER_VB, MIN_RELAY_FEE_RATE_SAT_PER_VB } from './fee-estimates';
+
+// Feature `bitcoinSpeedUp` (README.md, "Speed up a transaction"). The decorators check only JSON type and presence
+// (400 `BadRequest`); format and range are checked by BitcoinSendService, which answers the documented codes.
+
+const FEE_RATE_PROPERTY = {
+  minimum: MIN_RELAY_FEE_RATE_SAT_PER_VB,
+  maximum: MAX_FEE_RATE_SAT_PER_VB,
+  multipleOf: FEE_RATE_STEP_SAT_PER_VB,
+  type: 'number',
+  description:
+    'sat/vB in steps of 0.1, within `custom` of `GET fees` (422 `FeeRateOutOfRange` with `min` and `max` otherwise). ' +
+    'A replacement needs at least the rate of the version it replaces plus 0.1 (422 `FeeRateTooLow` with `min`).',
+} as const;
+
+const BIP32_PROPERTY = {
+  default: false,
+  description:
+    'Hardware wallet (feature `hardwareWallets`, 403 `WalletFeatureDisabled` while it is off): every input and the ' +
+    'output to the wallet carry the BIP-32 derivation of the registered descriptor (422 `DerivationUnknown` otherwise).',
+};
+
+/** The body of `POST /v1/wallet/bitcoin/:blockchain/outgoing/:txid/speed-up`. */
+export class BitcoinSpeedUpRequestDto {
+  @ApiProperty(FEE_RATE_PROPERTY)
+  @IsNumber()
+  feeRateSatPerVb: number;
+
+  @ApiPropertyOptional({
+    description:
+      'Wallet addresses (P2WPKH, of the wallet that sent the payment) whose confirmed coins may be added when the ' +
+      'change does not cover the higher fee. Without them only the change pays.',
+    type: [String],
+    minItems: 1,
+    maxItems: MAX_WALLET_ADDRESSES,
+  })
+  @IsAbsentOr()
+  @IsArray()
+  @IsString({ each: true })
+  addresses?: string[];
+
+  @ApiPropertyOptional(BIP32_PROPERTY)
+  @IsAbsentOr()
+  @IsBoolean()
+  bip32Derivation?: boolean;
+}
+
+/** The body of `POST /v1/wallet/bitcoin/:blockchain/incoming/:txid/speed-up`. */
+export class BitcoinChildPaysForParentRequestDto {
+  @ApiProperty({
+    description:
+      'The wallet addresses (P2WPKH) whose outputs of the transaction the child spends; as `addresses` of prepare.',
+    type: [String],
+    minItems: 1,
+    maxItems: MAX_WALLET_ADDRESSES,
+  })
+  @IsArray()
+  @IsString({ each: true })
+  addresses: string[];
+
+  @ApiProperty(FEE_RATE_PROPERTY)
+  @IsNumber()
+  feeRateSatPerVb: number;
+
+  @ApiPropertyOptional(BIP32_PROPERTY)
+  @IsAbsentOr()
+  @IsBoolean()
+  bip32Derivation?: boolean;
+}
+
+/** What both speed-up routes answer. */
+export class BitcoinSpeedUpPrepareBaseDto {
+  @ApiProperty({ description: 'Pass to `submit` with the signed transaction.' })
+  prepareId: string;
+
+  @ApiProperty()
+  expiresAt: string;
+
+  @ApiProperty()
+  blockchain: string;
+
+  @ApiProperty({ enum: ['speedUp', 'childPaysForParent'] })
+  kind: 'speedUp' | 'childPaysForParent';
+
+  @ApiProperty({ description: 'Unsigned BIP-174 PSBT, base64, every input with witnessUtxo and nonWitnessUtxo.' })
+  psbt: string;
+
+  @ApiProperty({ description: 'Txid the signed transaction will have.' })
+  txid: string;
+
+  @ApiProperty({ description: 'The address of the output to the destination (outgoing) or to the wallet (incoming).' })
+  destination: string;
+
+  @ApiProperty({
+    description:
+      'Sats; what is paid now: the fee of the version that is replaced (outgoing), or the fees of the parent and its ' +
+      'unconfirmed ancestors (incoming, an unknown fee counted as 0).',
+  })
+  currentFee: number;
+
+  @ApiProperty({ description: 'sat/vB of `currentFee`, rounded up to 0.1.' })
+  currentFeeRate: number;
+
+  @ApiProperty({ description: 'Sats; the fee of the new transaction.' })
+  fee: number;
+
+  @ApiProperty({
+    description:
+      'sat/vB: the rate of the replacement (outgoing), or of child, parent and its ancestors together (incoming), ' +
+      'rounded up to 0.1; at least the chosen rate.',
+  })
+  feeRate: number;
+
+  @ApiProperty({ description: 'Sats the speed-up costs on top of what is paid now.' })
+  additionalFee: number;
+
+  @ApiProperty({ description: 'Sats that stay in the wallet: the change (outgoing) or the child’s output (incoming).' })
+  remaining: number;
+
+  @ApiProperty({ description: 'Upper bound of the virtual size of the signed transaction.' })
+  vsize: number;
+
+  @ApiProperty({ description: 'Sats; the sum of the inputs.' })
+  totalInput: number;
+
+  @ApiProperty({ type: [BitcoinPreparedInputDto] })
+  inputs: BitcoinPreparedInputDto[];
+
+  @ApiProperty({ type: [BitcoinPreparedOutputDto] })
+  outputs: BitcoinPreparedOutputDto[];
+
+  @ApiProperty({ type: FeeRateLimitsDto, description: 'The bounds the rate was checked against.' })
+  feeRateLimits: FeeRateLimitsDto;
+
+  @ApiProperty({
+    description:
+      'Hex: the signed transaction that is replaced (outgoing), or the parent as stored, without witness (incoming), ' +
+      'so the device can check recipient, amount and the current fee itself.',
+  })
+  originalTransactionHex: string;
+
+  @ApiPropertyOptional({
+    type: BitcoinPackageFeeDto,
+    description: 'Sats of `fee` for unconfirmed ancestors, as on prepare; always present for incoming.',
+  })
+  packageFee?: BitcoinPackageFeeDto;
+
+  @ApiPropertyOptional({
+    type: BitcoinPrepareFiatDto,
+    description: 'Feature `fiatValues`: `amount` and `fee` at the stored BTC prices, as on prepare.',
+  })
+  fiat?: BitcoinPrepareFiatDto;
+}
+
+/** `POST .../outgoing/:txid/speed-up`: the prepared replacement. */
+export class BitcoinSpeedUpPrepareResponseDto extends BitcoinSpeedUpPrepareBaseDto {
+  @ApiProperty({ description: 'The payment it speeds up (the outgoing row with `replacesTxid: null`).' })
+  replacesTxid: string;
+
+  @ApiProperty({ description: 'The version it replaces: the payment or its live speed-up.' })
+  currentTxid: string;
+
+  @ApiProperty({ description: 'Sats to the destination; the payment’s amount, never changed.' })
+  amount: number;
+
+  @ApiProperty({ description: 'Sats; the new change, 0 without change output.' })
+  change: number;
+
+  @ApiProperty({ type: String, nullable: true })
+  changeAddress: string | null;
+
+  @ApiProperty({ description: 'Sats of a remainder below 294 that went to the fee.' })
+  changeAddedToFee: number;
+
+  @ApiProperty({ description: 'Confirmed coins of `addresses` added to the inputs.' })
+  addedInputs: number;
+}
+
+/** `POST .../incoming/:txid/speed-up`: the prepared child. */
+export class BitcoinChildPaysForParentResponseDto extends BitcoinSpeedUpPrepareBaseDto {
+  @ApiProperty({ description: 'The incoming transaction the child pays for.' })
+  parentTxid: string;
+
+  @ApiProperty({ description: 'Sats of the child’s output, equal to `remaining`.' })
+  amount: number;
+}
+
+/** `speedUp` of an outgoing or history row (feature `bitcoinSpeedUp`). */
+export class BitcoinSpeedUpStateDto {
+  @ApiProperty({ description: 'True when the route would prepare a speed-up now (the rate and funds aside).' })
+  possible: boolean;
+
+  @ApiPropertyOptional({ description: 'The code the route answers instead, while `possible` is false.' })
+  reason?: string;
+}

@@ -59,7 +59,9 @@ export class BitcoinController {
         unresolvedPayment: await this.send.unresolved(walletAccountId, blockchain, db),
       }),
     );
-    const answer = { ...view, ...(alongside as NonNullable<typeof alongside>) };
+    const extra = alongside as NonNullable<typeof alongside>;
+    // Feature `bitcoinSpeedUp`: the history rows say whether each can be sped up (only while it is on).
+    const answer = { ...this.send.historyWithSpeedUp(view, extra.outgoing), ...extra };
     if (!receive) {
       return answer;
     }

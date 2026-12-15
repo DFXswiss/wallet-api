@@ -34,15 +34,26 @@ export type ChainFollow = {
   unconfirmed: string[];
   /** Broadcast, then dropped from the mempool: sent again. */
   dropped: string[];
-  /** Payments whose cancelling replacement (`replaces_txid`) is in a block: `replaced`, never sent again. */
+  /**
+   * Versions of a payment of which a newer version (a cancelling replacement or a speed-up, `replaces_txid`) is in a
+   * block: `replaced`, never sent again.
+   */
   replaced: string[];
   /** `replaced` before, but a reorg took the replacement's block away: `broadcast` again. */
   unreplaced: string[];
 };
 
-/** SQL: a replacement of the outbox row `o` (a row whose `replaces_txid` is its txid) with one of `statuses`. */
+/**
+ * SQL: a newer version of the payment of the outbox row `o` with one of `statuses`. The versions of a payment are the
+ * payment itself and every row whose `replaces_txid` is the payment: its cancellations (feature `bitcoinCancel`) and
+ * its speed-ups (feature `bitcoinSpeedUp`), which all spend an input of every version. A version is newer when it was
+ * queued later; every replacement is newer than the payment. For a payment this is the rule before speed-ups (a row
+ * whose `replaces_txid` is its txid); for a replacement it is a later replacement of the same payment.
+ */
 const replacementIn = (statuses: string) => `EXISTS (SELECT 1 FROM "btc_outgoing_transaction" r
-  WHERE r."blockchain" = o."blockchain" AND r."replaces_txid" = o."txid" AND r."status" IN (${statuses}))`;
+  WHERE r."blockchain" = o."blockchain" AND r."replaces_txid" = COALESCE(o."replaces_txid", o."txid")
+    AND r."txid" <> o."txid" AND r."status" IN (${statuses})
+    AND (o."replaces_txid" IS NULL OR (r."created_at", r."id") > (o."created_at", o."id")))`;
 
 export type OutgoingCounts = { queued: number; broadcast: number; oldestQueuedSeconds: number };
 

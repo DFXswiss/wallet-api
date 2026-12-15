@@ -3,6 +3,7 @@ import { IsBoolean, IsString } from 'class-validator';
 import { IsAbsentOr } from '../common/is-absent-or.decorator';
 import type { CancellationState } from './bitcoin-cancel';
 import { BitcoinPreparedInputDto, BitcoinPreparedOutputDto } from './bitcoin-prepare.dto';
+import { BitcoinSpeedUpStateDto } from './bitcoin-speed-up.dto';
 
 // The decorators check only JSON type and presence (400 `BadRequest`). Format and size are checked by BitcoinService,
 // which answers the documented codes (`PrepareNotFound`, `SubmitPayloadInvalid`, `TransactionInvalid`, ...).
@@ -151,6 +152,39 @@ export class BitcoinOutgoingDto {
 
   @ApiProperty({ type: BitcoinCancellationDto, nullable: true, description: 'Its newest cancelling replacement.' })
   cancellation: BitcoinCancellationDto | null;
+
+  @ApiPropertyOptional({
+    type: BitcoinSpeedUpStateDto,
+    description:
+      'Feature `bitcoinSpeedUp` (only while it is on): whether `POST outgoing/:txid/speed-up` would prepare a ' +
+      'speed-up of this row now, else the code it answers (`reason`). Always false on a replacement.',
+  })
+  speedUp?: BitcoinSpeedUpStateDto;
+
+  @ApiPropertyOptional({
+    enum: ['cancel', 'speedUp'],
+    nullable: true,
+    description:
+      'Feature `bitcoinSpeedUp` (only while it is on): with `replacesTxid`, whether this row cancels its payment or ' +
+      'speeds it up; null on a payment.',
+  })
+  replacementKind?: 'cancel' | 'speedUp' | null;
+
+  @ApiPropertyOptional({
+    description:
+      'Feature `bitcoinSpeedUp` (only while it is on): the live version of this payment, its newest speed-up that is ' +
+      'queued, broadcast or confirmed, else its own txid.',
+  })
+  currentTxid?: string;
+
+  @ApiPropertyOptional({
+    type: String,
+    nullable: true,
+    description:
+      'Feature `bitcoinSpeedUp` (only while it is on): the incoming transaction this row pays for (child pays for ' +
+      'parent), else null.',
+  })
+  parentTxid?: string | null;
 }
 
 /** The optional body of `POST /v1/wallet/bitcoin/:blockchain/outgoing/:txid/cancel`. */

@@ -34,6 +34,7 @@ import { BitcoinCancel1799161000000 } from '../migrations/1799161000000-BitcoinC
 import { FractionalFeeRate1799170000000 } from '../migrations/1799170000000-FractionalFeeRate';
 import { DfxTransactionAddress1799180000000 } from '../migrations/1799180000000-DfxTransactionAddress';
 import { TransactionUnconfirmedParents1799190000000 } from '../migrations/1799190000000-TransactionUnconfirmedParents';
+import { BitcoinSpeedUp1799200000000 } from '../migrations/1799200000000-BitcoinSpeedUp';
 
 /** Every migration, in order. The data source of the migration CLI and the tests use this list. */
 export const WALLET_MIGRATIONS = [
@@ -73,4 +74,5 @@ export const WALLET_MIGRATIONS = [
   FractionalFeeRate1799170000000,
   DfxTransactionAddress1799180000000,
   TransactionUnconfirmedParents1799190000000,
+  BitcoinSpeedUp1799200000000,
 ];
