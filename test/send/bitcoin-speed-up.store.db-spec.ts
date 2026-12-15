@@ -181,7 +181,12 @@ describe('BitcoinSendStore and the speed-up (Postgres, role wallet_api)', () => 
 
   it('reads the payment of a version for the early count of a cancellation', async () => {
     await row('a', { status: 'broadcast', created_at: ago(300) });
-    await row('1', { status: 'broadcast', replaces_txid: txid('a'), replacement_kind: 'speedUp', created_at: ago(200) });
+    await row('1', {
+      status: 'broadcast',
+      replaces_txid: txid('a'),
+      replacement_kind: 'speedUp',
+      created_at: ago(200),
+    });
     await row('c', { status: 'rejected', replaces_txid: txid('a'), created_at: ago(100) });
     const of = (byte: string, account = ACCOUNT, blockchain = REGTEST) =>
       store.paymentOfVersion(blockchain, txid(byte), account);
