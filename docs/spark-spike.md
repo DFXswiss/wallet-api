@@ -218,7 +218,7 @@ one pull request; Spark stays off until the owner switches it on.
 | S3   | packages          | The device signer of `@dfx.swiss/wallet`: `defaultExternalSigners`, the checks of section 6, the wallet-api client; the on-device `SparkWallet` of #275 is replaced. A test proves that the device opens no connection other than wallet-api                           |
 | S4   | packages, app     | `useSparkWallet` and the Spark screens of the app                                                                                                                                                                                                                      |
 | S5   | DFXServer/server  | Breez API key and Spark settings for the sync container only                                                                                                                                                                                                           |
-| S6   | wallet-api        | Live STG test, then switching on, both only after the owner's decision                                                                                                                                                                                                 |
+| S6   | wallet-api        | Switching on in `stg.ts` and `prd.ts` together, then the live STG test before the owner's merge into `main`, both only after the owner's decision                                                                                                                      |
 
 The measurement of section 4 that is still open is part of S2's acceptance: a transfer and its claim over the database
 path with the device delay of the target.

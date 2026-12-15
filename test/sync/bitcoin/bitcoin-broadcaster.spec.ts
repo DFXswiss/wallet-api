@@ -106,6 +106,8 @@ describe('classifyBroadcastError', () => {
     'replacement-adds-unconfirmed',
     'TX decode failed',
     'unexpected-witness',
+    // A payment over the mempool's ancestor limits never gets in while its parents wait; it must not block the account.
+    'too-long-mempool-chain, too many unconfirmed ancestors [limit: 25]',
   ])('rejects "%s" when the server answered it', (message) => {
     expect(classifyBroadcastError(new ElectrumError(`sendrawtransaction RPC error: ${message}`, 2))).toEqual({
       kind: 'rejected',
@@ -120,7 +122,6 @@ describe('classifyBroadcastError', () => {
     new ElectrumError('Electrum blockchain.transaction.broadcast timed out'),
     new ElectrumError('daemon not available', 2),
     new ElectrumError('txn-mempool-full', 2),
-    new ElectrumError('too-long-mempool-chain', 2),
     new Error('bad-txns'),
     'a string',
   ])('tries %p again', (error) => {

@@ -1,5 +1,5 @@
 /**
- * Reads the answer of the DFX history route (`GET /v1/history-grant/transactions`): `{ transactions, unassigned }`, the
+ * Reads the answer of the DFX history route (`GET /v1/historyGrant/transactions`): `{ transactions, unassigned }`, the
  * account's business transactions and its unassigned bank deposits, in the shape of the DFX transaction detail. Every
  * field is checked; a malformed answer is an error and stores nothing. An entry of a transaction type this service does
  * not know yet is left out (counted in `skipped`).
@@ -19,11 +19,21 @@ export type DfxRow = {
   inputNetwork: string | null;
   inputPaymentMethod: string | null;
   inputTxId: string | null;
+  /**
+   * The address the crypto input came from (`sourceAccount` of the DFX API), only when the input is on a blockchain
+   * (`inputNetwork`); null for a bank, card or other fiat input, so no bank account is ever stored.
+   */
+  inputAddress: string | null;
   outputAmount: string | null;
   outputAsset: string | null;
   outputNetwork: string | null;
   outputPaymentMethod: string | null;
   outputTxId: string | null;
+  /**
+   * The address the crypto output went to (`targetAccount` of the DFX API: the payout address), only when the output is
+   * on a blockchain (`outputNetwork`); null for a bank payout, so no bank account is ever stored.
+   */
+  outputAddress: string | null;
   outputDate: Date | null;
   exchangeRate: string | null;
   rate: string | null;
@@ -36,6 +46,12 @@ export type DfxRow = {
 };
 
 export type DfxHistory = { rows: DfxRow[]; skipped: number };
+
+/**
+ * The longest `sourceAccount` or `targetAccount` read (and stored, migration DfxTransactionAddress1799180000000): room for
+ * the sender addresses of a pay-in with many inputs, which DFX may list in one field, separated by commas.
+ */
+export const MAX_ADDRESS_LENGTH = 2048;
 
 /** At most this many entries per answer; more is refused as malformed (the route answers one account). */
 export const MAX_DFX_ENTRIES = 10_000;
@@ -70,6 +86,16 @@ function text(entry: Record<string, unknown>, key: string, max: number, where: s
     throw new Malformed(`${where}.${key}`);
   }
   return value === '' ? null : value;
+}
+
+/**
+ * An address field (`sourceAccount`, `targetAccount`): a non-empty text of at most {@link MAX_ADDRESS_LENGTH}
+ * characters, else null. Never malformed: an address that cannot be read leaves only that side without an address (the
+ * row then belongs to the wallet only by a chain transaction), and the rest of the answer is still stored.
+ */
+function address(entry: Record<string, unknown>, key: string): string | null {
+  const value = entry[key];
+  return typeof value === 'string' && value !== '' && value.length <= MAX_ADDRESS_LENGTH ? value : null;
 }
 
 function amount(entry: Record<string, unknown>, key: string, where: string): string | null {
@@ -138,6 +164,11 @@ function row(entry: unknown, unassigned: boolean, where: string): DfxRow | undef
   if (kind === undefined) {
     return undefined;
   }
+  const inputNetwork = text(entry, 'inputBlockchain', 40, where);
+  const outputNetwork = text(entry, 'outputBlockchain', 40, where);
+  // Only the side on a blockchain is read: on a fiat side DFX names the bank account, which is never looked at.
+  const sourceAccount = inputNetwork === null ? null : address(entry, 'sourceAccount');
+  const targetAccount = outputNetwork === null ? null : address(entry, 'targetAccount');
   return {
     uid,
     kind,
@@ -145,14 +176,16 @@ function row(entry: unknown, unassigned: boolean, where: string): DfxRow | undef
     reason: text(entry, 'reason', 60, where),
     inputAmount: amount(entry, 'inputAmount', where),
     inputAsset: text(entry, 'inputAsset', 40, where),
-    inputNetwork: text(entry, 'inputBlockchain', 40, where),
+    inputNetwork,
     inputPaymentMethod: text(entry, 'inputPaymentMethod', 20, where),
     inputTxId: text(entry, 'inputTxId', 256, where),
+    inputAddress: sourceAccount,
     outputAmount: amount(entry, 'outputAmount', where),
     outputAsset,
-    outputNetwork: text(entry, 'outputBlockchain', 40, where),
+    outputNetwork,
     outputPaymentMethod: text(entry, 'outputPaymentMethod', 20, where),
     outputTxId: text(entry, 'outputTxId', 256, where),
+    outputAddress: targetAccount,
     outputDate: date(entry, 'outputDate', where),
     exchangeRate: amount(entry, 'exchangeRate', where),
     rate: amount(entry, 'rate', where),

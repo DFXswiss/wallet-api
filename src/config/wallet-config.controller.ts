@@ -70,6 +70,20 @@ class WalletFeaturesDto {
   lastPasskeyConfirmation: boolean;
 
   @ApiProperty({
+    description: 'Live account events as Server-Sent Events (GET /v1/wallet/events)',
+    example: false,
+  })
+  liveUpdates: boolean;
+
+  @ApiProperty({
+    description:
+      'Next-block fee rate (nextBlock of GET /v1/wallet/bitcoin/:blockchain/fees) and, with customFeeRate, the ' +
+      'custom fee bound up to 1000 sat/vB',
+    example: false,
+  })
+  nextBlockFee: boolean;
+
+  @ApiProperty({
     description:
       'Random history entry ids that do not reveal the txid (GET /v1/wallet/history[/:id]) and historyId of the Bitcoin rows',
     example: false,

@@ -15,8 +15,8 @@ type ExceptionBody = {
 /**
  * The answer of an error with a code: `message` is always the code, whatever text the exception carries (released
  * clients compare it). A code of the catalog (`walletError` set both) adds its `userMessage` and `retryable`;
- * `prepareId`, and the integer bounds `min` and `max` of `FeeRateOutOfRange`, are passed on when `walletError` set
- * them.
+ * `prepareId`, and the bounds `min` and `max` of `FeeRateOutOfRange` (sat/vB in steps of 0.1, such as 0.1), are passed
+ * on when `walletError` set them.
  */
 function codedBody(status: number, body: ExceptionBody & { code: string }): Record<string, unknown> {
   const catalogued = typeof body.retryable === 'boolean' && typeof body.userMessage === 'string';
@@ -26,8 +26,8 @@ function codedBody(status: number, body: ExceptionBody & { code: string }): Reco
     message: body.code,
     ...(catalogued ? { userMessage: body.userMessage, retryable: body.retryable } : {}),
     ...(typeof body.prepareId === 'string' ? { prepareId: body.prepareId } : {}),
-    ...(Number.isSafeInteger(body.min) ? { min: body.min } : {}),
-    ...(Number.isSafeInteger(body.max) ? { max: body.max } : {}),
+    ...(typeof body.min === 'number' && Number.isFinite(body.min) ? { min: body.min } : {}),
+    ...(typeof body.max === 'number' && Number.isFinite(body.max) ? { max: body.max } : {}),
   };
 }
 

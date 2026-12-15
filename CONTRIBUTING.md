@@ -105,9 +105,17 @@ branch, so the exclusion of `staging` needs the default branch `develop` (switch
 gates below).
 
 The standard is pinned at
-<https://github.com/DFXswiss/agent/blob/3528240c62d72e8f50f8ec5ddda0c4d213f0f04a/docs/a38.md>.
+<https://github.com/DFXswiss/agent/blob/4893350b5f6317a3f04a7a2607b44e03187acc10/docs/a38.md>.
 The guard guide is pinned at
-<https://github.com/DFXswiss/agent/blob/3528240c62d72e8f50f8ec5ddda0c4d213f0f04a/docs/a38-guard.md>.
+<https://github.com/DFXswiss/agent/blob/4893350b5f6317a3f04a7a2607b44e03187acc10/docs/a38-guard.md>.
+The guard takes its AI attribution patterns from the Actions variable `A38_ATTRIBUTION_PATTERNS` (input
+`attribution_patterns` of `a38-guard.yml`); without it every assessed pull request fails (section "Attribution
+patterns" of the guard guide).
+
+This is a public repository. The trusted `.github/pr-guard.json` sets `"public_ci_on_github": true`, so a pull request
+needs no author local CI report: the guard records the reason `public repository`, and the required light checks of
+`lifecycle.required_checks` are the Ready gate. The reviews, the required light checks and a pull request without
+conflict stay required.
 
 Required before every merge: these npm scripts, the light checks, pass on the head of the pull request. They run in
 GitHub Actions on GitHub-hosted runners, one job each of `.github/workflows/wallet-api-ci.yml` (the check name in
@@ -131,12 +139,15 @@ The heavy suites need a Postgres database. They are no required check and start 
   change and the migration `1798810000000-PasswordWallet`), of the asset registry with the feature switches
   (`test/wallet-features.spec.ts`), of the receipts of chain transactions, of the pre-computed portfolio (its sync job,
   its routes, and the migrations `1798800000000-PortfolioHistory` and `1799120000000-PortfolioFiatHolding`), of the
-  DFX history (its sync jobs, its routes, and the migrations `1798950000000-DfxHistory` and
-  `1799130000000-HistoryPayoutKind`) with its business receipts and CoinTracking export, of the wallets of an account
+  DFX history (its sync jobs, its routes, and the migrations `1798950000000-DfxHistory`,
+  `1799130000000-HistoryPayoutKind` and `1799180000000-DfxTransactionAddress`) with its business receipts and
+  CoinTracking export, of the wallets of an account
   (routes, the shared plaintext detector, and the migration `1799010000000-WalletManagement`), and of the fiat balances
   (their sync jobs, the route, and the migration `1799100000000-FiatBalance`), of the reload secret of a session (the
-  route and the migration `1799140000000-SessionReloadSecret`), of the opaque ids of the history (the migration
-  `1799172400000-OpaqueHistoryId`), among them the grants of the two
+  route and the migration `1799140000000-SessionReloadSecret`), of the fee rates (the migrations
+  `1799170000000-FractionalFeeRate` and `1799200000000-FeeHistogram`), of the opaque ids of the history (the migration
+  `1799172400000-OpaqueHistoryId`), of the live account events (the stream, its listener, and the triggers of the
+  migration `1799210000000-LiveAccountEvents`), among them the grants of the two
   database roles, and 100 % coverage of their modules; it also runs the passkey database tests (`test/passkey/`), which
   are not counted in its coverage.
 - `npm run test:spark` (Spark tests; needs `SYNC_TEST_DATABASE_URL` as well): the Spark endpoints, their tables and
@@ -678,8 +689,8 @@ The binding development and release workflow of the DFX team rule set applies to
 
 - Development, deployment, and switching a feature on are separate steps.
 - A new feature is defined explicitly in the versioned configuration files named below: on for Develop, off for Staging
-  and Production. A missing configuration is not allowed. Staging and Production have the same feature configuration;
-  they differ only for a while during a release a person ordered explicitly, to test the coming change on Staging.
+  and Production. A missing configuration is not allowed. Staging and Production always have the same feature
+  configuration; a difference is a bug, with no exception (section "Staging equals Production").
 - A feature can be merged and deployed safely while it is off, in the frontend, the backend, the API, and background
   processes; existing behaviour does not change by accident.
 - An AI agent, on its own and within its existing permissions, develops and tests locally, merges its feature pull
@@ -695,7 +706,7 @@ The binding development and release workflow of the DFX team rule set applies to
   merges into Develop (no new functional
   test there), merges from Develop into Staging, tests the feature and runs regression tests there, and reports to a
   person that it is ready for Production; after a failure it recommends no release. Switching a feature off also needs
-  such a pull request and an explicit order of a person.
+  such a pull request and an explicit order of a person, and it too changes the line in `stg.ts` and `prd.ts` together.
 - Only the owner merges into `main`, the branch of Production. Production is rolled out only after two valid approvals
   from whitelisted keys (section "Production rollout").
 
@@ -899,7 +910,10 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    `feeRateSatPerVb` in `POST prepare` (422 `FeeRateOutOfRange`, `feeRateLimits`), and while it is off both answer
    exactly as before the feature (README.md, "Features"; `test/custom-fee-rate.spec.ts` tests both positions).
    Recommendation: keep it so; refusing `feeRateSatPerVb` while the feature is off would break the clients that send
-   it today. Deviation: `opaqueHistoryIds` refuses no route and no field: it changes the ids of
+   it today. Deviation: `nextBlockFee` refuses no route either: it adds `nextBlock` to `GET fees` and widens the bound
+   of `customFeeRate`, and while it is off both routes answer exactly as before (`test/next-block-fee.spec.ts` tests
+   both positions); the fee job of the sync service stores the mempool fee histogram whatever it says.
+   Recommendation: keep it so; the histogram is one more read of the same job. Deviation: `opaqueHistoryIds` refuses no route and no field: it changes the ids of
    `GET /v1/wallet/history`, `GET /v1/wallet/history/:id` and its receipt and adds `historyId` to the answers of the
    Bitcoin and Ultra `account` and `submit` routes, which stay on; while it is off, all answer exactly as before the
    feature and `wallet_history_id` is neither read nor written (README.md, "History ids";
@@ -930,14 +944,13 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    No route serves the wallet list while it is off, so a device without its own copy cannot read a private-key
    wallet's ciphertext and slots then, and a password change that must name such a wallet's passphrase slot answers 409
    `PassphraseSlotsMismatch` until the feature is on again. Recommendation: keep it so; switching a feature off must not
-   hide or strand coins that a user holds in such a wallet on the server, and a feature that was on only on Staging
-   leaves no such wallet on Production; switch `walletManagement` off on an environment only together with
-   `passwordWallet`, or after its private-key wallets are gone.
+   hide or strand coins that a user holds in such a wallet on the server; switch `walletManagement` off only together
+   with `passwordWallet`, or after its private-key wallets are gone.
 6. Runtime overrides may only switch further off, never on. Met for the switches of the files: there is no runtime
    override; they are read once at boot and do not change while the process runs. The Bitcoin sync of point 5 is the
    exception: a deployment variable starts it whatever the `bitcoin` switch says.
-7. A new feature is on in `dev` and off in `stg` and `prd`; `stg` equals `prd` (without `loc`), and a test checks it.
-   The test is in `test/environment-configs.spec.ts`. Deviation: the families `spark` and `evm` may stay off in `dev`
+7. A new feature is on in `dev` and off in `stg` and `prd`; `stg` equals `prd` in every switch (without `loc`), always,
+   and a test checks it (section "Staging equals Production"). Deviation: the families `spark` and `evm` may stay off in `dev`
    against this point, by the owner decision of 2026-11-27, and for Spark by the architecture rule
    ([docs/architecture-rule.md](docs/architecture-rule.md), the section "Where the logic lives" above, and REVIEW.md),
    which comes first; the lookups cannot be on before their sync exists. Where they are on is stated only in
@@ -955,8 +968,112 @@ A missing configuration does not pass:
 - a missing, unknown, or non-boolean switch of `walletFamilies` or `walletFeatures`, and a missing or unknown switch of
   `walletLookups` or one that is not `false`, stops boot;
 - `test/environment-configs.spec.ts` (part of `npm test`) fails for an optional key of `EnvironmentConfig` or of one of
-  its sections, for a section that a file does not set, for a value that is not a boolean, and for a key or type that
-  differs from `prd.ts`.
+  its sections, for a section that a file does not set, for a value that is not a boolean, for a key or type that
+  differs from `prd.ts`, and for a value of `stg.ts` that differs from `prd.ts`.
+
+### Staging equals Production
+
+The owner's decision of 2026-12-14, verbatim: "die Feature Schalter müssen zwischen PRD und STG immer identsich sein,
+wenn es nicht identisch ist, ist es ein bug! bitte sicherstellen dass das als Regel definiert und korrekt umgesetzt
+ist" (the feature switches of PRD and STG must always be identical; a difference is a bug).
+
+- Every switch of `stg.ts` has the value it has in `prd.ts`, in every section, `walletFamilies`, `walletLookups` and
+  `walletFeatures`, and in every section or switch added later. A difference between the two files is a bug. There is
+  no exception: no allowlist, no skip of the test, no second file, no override that switches a feature on, and no
+  environment variable that switches a feature on Staging outside these files. The Bitcoin sync that
+  `SYNC_BITCOIN_BLOCKCHAINS` starts whatever the `bitcoin` switch says is an existing deviation named in points 5 and 6
+  of "Feature configuration", not an exception to this rule. The emergency switch-off stays as section "Emergency
+  switch-off" says; its follow-up configuration pull request changes `stg.ts` and `prd.ts` together.
+- Interpretation (by the session that wrote this rule, for the owner to correct): the rule applies to the versioned
+  files at every commit of every branch. An activation or deactivation pull request therefore changes the line of the
+  switch in `stg.ts` and `prd.ts` together (section "Switch changes"), and the only difference left is one in time:
+  for the versioned files between the deployment of `staging` and the owner's merge into `main`, for the running
+  Production until its rollout (section "Production rollout"), and for an emergency switch-off until its follow-up
+  configuration pull request (section "Emergency switch-off"). That is how a change is tested on Staging before
+  Production. A difference between `stg.ts` and `prd.ts` themselves is a bug and is fixed in a pull request of its own:
+  because Production is live, the fix normally sets the Staging value to the Production value; where that would switch
+  a feature on or off that no person ordered, or where the Production value is the mistaken one, a person decides which
+  value is right (an agent never decides on its own to switch a feature on or off).
+- Properties of an environment that are no feature switches, such as its URLs, networks, database and the test
+  networks named above, stay outside these files and may differ.
+- `test/environment-configs.spec.ts`, test "sets every switch of stg to the value it has in prd" (part of `npm test`,
+  so of the light check Test of `.github/workflows/wallet-api-ci.yml`), compares the whole exported objects
+  `StgEnvironment` and `PrdEnvironment`: the union of the keys at every level and every value. It fails for every
+  switch that differs or that only one file has, and names each one with both values, for example
+  `walletFeatures.ultra: stg=true, prd=false`. It needs no change when a switch or a section is added.
+
+### External providers: mocks on Develop and Staging
+
+The owner's decision of 2026-12-14, verbatim, in two statements: "[...] Externe Anbieter wie Banken und Mails müssen
+mittels Mocks abgedeckt werden, so dass man alles vollständig simulieren kann." and "[...] Das sollte klar als Regel
+definiert sein, dass es auf Staging und Develop mit Mocks abgedeckt wird. Alles, was wir mit Tests abdecken können, wird
+mit Tests abgedeckt. Externe Anbieter wie Banken, die werden mit Mocks abgedeckt." (first statement: external providers
+such as banks and mail must be covered by mocks, so that everything can be simulated completely; second statement: it
+should be defined clearly as a rule that it is covered with mocks on Staging and Develop; whatever can be covered by
+tests is covered by tests; external providers such as banks are covered with mocks). The test-suite part of this rule
+stands in the public app repository (DFXswiss/app, CONTRIBUTING.md, "What 100 % means").
+
+- On Staging and Develop, external providers are covered by mocks, so that everything can be simulated completely.
+- Whatever can be covered by tests is covered by tests.
+
+Interpretation (by the session that wrote this rule, for the owner to correct):
+
+- The external providers of this service are the services outside this repository that it talks to, other than the DFX
+  API: the Bitcoin indexes and nodes (Electrum), the price source and the price proxy (DFXswiss/pricing-proxy, a company
+  service that fronts the real price source, which is why it counts as an external provider here), the Spark SDK and
+  its operators, the lookup servers (LNURL, ENS), and every outbound integration added later.
+- The DFX API of the same environment (the DFX history and the fiat balances, `SYNC_DFX_API_URL`) is an internal service
+  of the environment, not an external provider: on Develop and Staging this service talks to that environment's
+  instance, never to a mock of it and never to the production instance. The providers behind it are covered by the API
+  under the same rule. The test suites of this repository keep stubbing it.
+- In the test suites, too, every external provider is mocked (the test-suite rule named above). A simulator counts as
+  a mock. "The provider is switched off in the test environment" is not a mock; a disabled
+  provider leaves the function untested.
+- On Develop and Staging no feature, process, sync job or route may be off because an external provider is absent, so
+  that every flow can be simulated: balances and history, a payment with its broadcast, confirmations and reorgs, fees,
+  prices and fiat values, and Spark, Lightning and the lookups where they are on; the DFX history with its fiat balances
+  runs against the DFX API of the environment.
+- A non-production host (Develop, Staging, a local run or a test) must never reach a real provider with real effect,
+  and never a mainnet. Production must never reach a mock or a simulator.
+- Whether a public test network or a provider's sandbox counts as a simulator or as a real provider is not decided
+  here; the owner decides that. The test networks this service knows are named in section "Feature configuration"
+  above.
+- A feature switch never differs between `stg.ts` and `prd.ts` for want of a provider (section "Staging equals
+  Production"): a provider that is absent on Develop or Staging is covered by its mock or simulator, never by a switch
+  that differs; Staging must reach the mock where Production reaches the real provider.
+
+Where this repository still differs from this rule (each deviation is fixed in a pull request of its own; the pull
+request that added this section changed no behaviour):
+
+- Deviation: mainnet Bitcoin is allowed outside Production by design. `ALLOWED` in `src/sync/bitcoin/bitcoin-config.ts`
+  lets `stg`, `dev` and `loc` sync `Bitcoin` beside `BitcoinTestnet4` and `BitcoinRegtest`, and where the family
+  `bitcoin` is on, wallet-api serves the `Bitcoin` routes. Which blockchains Develop and Staging sync is set outside
+  this repository (`SYNC_BITCOIN_BLOCKCHAINS`, `SYNC_<BLOCKCHAIN>_ELECTRUM_URL`), and no check stops a non-production
+  host from naming a mainnet Electrum server. Recommendation: allow outside `prd` only the networks that count as
+  simulators, once the owner has decided on the test networks (above).
+- Deviation: while `SYNC_BITCOIN_BLOCKCHAINS` is empty the sync service syncs no blockchain, so where the family
+  `bitcoin` is on, the Bitcoin routes have no chain data for want of a configured index. Recommendation: Develop and
+  Staging each sync a chain that a simulator covers, for example the regtest chain of Staging
+  (docs/sync-migration-plan.md).
+- Deviation: the sync service reads prices from the real price source through the price proxy (DFXswiss/pricing-proxy,
+  docs/sync-service.md), and there is no price mock for a deployed environment. While neither `WALLET_PRICE_URL` nor
+  `WALLET_PRICE_HISTORY_URL` is set, the sync service writes no prices, and while no price is stored the price routes,
+  `fiatValues` and the portfolio answer 503 `PricesNotSynced`. Recommendation: a price simulator for Develop and
+  Staging.
+- Deviation: Spark runs on mainnet in every environment by design (README.md, "Spark addresses"; docs/sync-service.md,
+  "Spark"): while `walletFamilies.spark` is on in an environment outside `prd`, that environment reaches mainnet Spark.
+  No Spark simulator exists. Recommendation: a simulator, or the owner's decision on a test network, before
+  `walletFamilies.spark` is switched on outside `prd`.
+- Deviation: the lookups (`walletLookups.lnurl`, `ens`) accept only `false` until their sync exists
+  (docs/sync-migration-plan.md, step 7b), and no LNURL or ENS mock exists yet. Recommendation: their mocks come with
+  their sync.
+- Deviation: while `dfxHistory` is on, the DFX link job runs only while `SYNC_DFX_API_URL` and `SYNC_DFX_CREDENTIAL_KEY`
+  are both set (with neither, the sync service only warns; with one of them, it does not start), and any `https` origin
+  is accepted in every environment (`src/sync/dfx/dfx-config.ts`), so nothing refuses the production origin on Develop
+  or Staging. Recommendation: refuse the production origin outside `prd`.
+- Partly met: the Bitcoin tests of `test:sync` run against an Electrum mock (`test/sync/support/electrum-mock.ts`), and
+  the tests of the DFX clients stub the DFX API. Whether every outbound client is mocked in every suite has not been
+  checked.
 
 ### Switch changes
 
@@ -969,8 +1086,8 @@ per-environment switch added later. `walletLookups` is no switch yet: it accepts
   that environment in its versioned configuration file (`src/config/environments/<env>.ts`).
 - Nothing else changes with it: no test, fixture, contract, snapshot or document.
 - Switching the same feature in several environments together is one such line per environment and nothing more.
-  Because `stg.ts` and `prd.ts` stay equal (point 7 of "Feature configuration"), switching a feature in Staging or
-  Production is the line in both files.
+  Because `stg.ts` and `prd.ts` are always equal (section "Staging equals Production"), switching a feature in Staging
+  and Production is always the line in both files, in the same pull request.
 - Tests check the mechanism of the switches (structure of the file, behaviour with a switch they set themselves),
   never the shipped value of a real switch. Structural rules that hold whatever the values are stay tested: every key
   in every file, boolean values, an unknown environment refused, and `stg.ts` equal to `prd.ts`. A test that needs a

@@ -48,6 +48,8 @@ describe('wallet feature configuration', () => {
       'fiatValues',
       'hardwareWallets',
       'lastPasskeyConfirmation',
+      'liveUpdates',
+      'nextBlockFee',
       'opaqueHistoryIds',
       'passwordWallet',
       'portfolioHistory',
@@ -65,6 +67,8 @@ describe('wallet feature configuration', () => {
     expect(isWalletFeature('fiatValues')).toBe(true);
     expect(isWalletFeature('hardwareWallets')).toBe(true);
     expect(isWalletFeature('lastPasskeyConfirmation')).toBe(true);
+    expect(isWalletFeature('liveUpdates')).toBe(true);
+    expect(isWalletFeature('nextBlockFee')).toBe(true);
     expect(isWalletFeature('opaqueHistoryIds')).toBe(true);
     expect(isWalletFeature('passwordWallet')).toBe(true);
     expect(isWalletFeature('portfolioHistory')).toBe(true);
