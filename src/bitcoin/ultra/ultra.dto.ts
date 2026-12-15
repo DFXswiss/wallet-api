@@ -134,8 +134,11 @@ export class UltraPrepareRequestDto {
   sendAll?: boolean;
 
   @ApiPropertyOptional({
-    description: `\`${FEE_RATE_CHOICES.join('`, `')}\` (from the synced estimates), or integer sat/vB from 1 to ${MAX_FEE_RATE_SAT_PER_VB}. Default \`normal\`.`,
-    oneOf: [{ type: 'string', enum: [...FEE_RATE_CHOICES] }, { type: 'integer' }],
+    description: `\`${FEE_RATE_CHOICES.join('`, `')}\` (from the synced estimates), or sat/vB in steps of 0.1 from 0.1 to ${MAX_FEE_RATE_SAT_PER_VB}. Default \`normal\`.`,
+    oneOf: [
+      { type: 'string', enum: [...FEE_RATE_CHOICES] },
+      { type: 'number', multipleOf: 0.1 },
+    ],
   })
   @IsAbsentOr()
   feeRate?: string | number;
