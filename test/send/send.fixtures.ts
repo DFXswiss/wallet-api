@@ -259,8 +259,13 @@ export class MemorySendStore {
     // The newest queued, broadcast or confirmed cancellation, else the newest one.
     const cancels = replacements.filter((entry) => kindOf(entry) === 'cancel');
     const cancel = cancels.filter(active).pop() ?? cancels.pop();
-    // Feature bitcoinSpeedUp: the live speed-up, and the newer version of the same payment that is in a block.
-    const speedUp: LiveSpeedUp = replacements.filter((entry) => kindOf(entry) === 'speedUp' && active(entry)).pop();
+    // Feature bitcoinSpeedUp: the live speed-up (a version in a block decides: its confirmed speed-up, else, while
+    // neither the row nor a replacement of it is confirmed, its newest queued or broadcast one), and the newer version
+    // of the same payment that is in a block.
+    const inBlock = row.status === 'confirmed' || replacements.some((entry) => entry.status === 'confirmed');
+    const speedUp: LiveSpeedUp = replacements
+      .filter((entry) => kindOf(entry) === 'speedUp' && active(entry) && (entry.status === 'confirmed' || !inBlock))
+      .pop();
     const payment = row.replacesTxid ?? row.txid;
     const versions = rows.filter(
       (entry) =>
@@ -341,8 +346,9 @@ export class MemorySendStore {
   }
 
   /**
-   * Like `staleVersionSql`: the transaction is a version of a payment that was replaced, or older than a version of the
-   * same payment that is queued, broadcast or confirmed; never one in a block (a confirmed row, or a parent in a block).
+   * Like `staleVersionSql`: the transaction is a version of a payment that was replaced, older than a version of the
+   * same payment that is queued, broadcast or confirmed, or another version of its payment is confirmed; never one in a
+   * block (a confirmed row, or a parent in a block).
    */
   stale(blockchain: string, txid: string): boolean {
     const all = [...this.outbox.values()];
@@ -362,8 +368,18 @@ export class MemorySendStore {
           entry.replacesTxid === payment,
       );
       const newer = version.replacesTxid ? versions.slice(versions.indexOf(version) + 1) : versions;
-      return newer.some(
-        (entry) => entry.txid !== version.txid && ['queued', 'broadcast', 'confirmed'].includes(entry.status),
+      const confirmedVersion = all.some(
+        (entry) =>
+          entry.blockchain === version.blockchain &&
+          entry.walletAccountId === version.walletAccountId &&
+          entry.status === 'confirmed' &&
+          (entry.replacesTxid === payment || entry.txid === version.replacesTxid),
+      );
+      return (
+        confirmedVersion ||
+        newer.some(
+          (entry) => entry.txid !== version.txid && ['queued', 'broadcast', 'confirmed'].includes(entry.status),
+        )
       );
     });
   }

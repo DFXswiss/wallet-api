@@ -416,10 +416,60 @@ describe('speeding up a transaction against regtest (wallet-api, sync service, e
     running = await startSyncService();
     await waitFor('the payment confirmed', async () => (await outgoing(payment.txid))?.status === 'confirmed');
     await waitFor('the speed-up refused', async () => (await outgoing(faster.txid))?.status === 'rejected');
-    expect((await outgoing(faster.txid)).last_error).toMatch(/missingorspent|missing-inputs|bad-txns/);
+    // By the node, or by the sync service once it saw the payment in the block first (Review 2, F1).
+    expect((await outgoing(faster.txid)).last_error).toMatch(/missingorspent|missing-inputs|bad-txns|superseded/);
     expect(await code(() => speedUp(payment.txid, 6))).toEqual({ status: 409, code: 'PaymentAlreadyConfirmed' });
     expect(await viewOf(payment.txid)).toMatchObject({ status: 'confirmed', currentTxid: payment.txid });
     expect(mempool()).not.toContain(faster.txid);
+  });
+
+  it('answers the older speed-up a miner took while a newer one was out, everywhere (Review 2, F1)', async () => {
+    mine(1, minerAddress);
+    await fund(addressOf(0, 15), '0.5');
+    const payment = await pay([addressOf(0, 15)], 15);
+    const first = await speedUp(payment.txid, 4);
+    expect(await submit(first)).toMatchObject({ httpStatus: 200, body: { status: 'broadcast' } });
+    const second = await speedUp(payment.txid, 8);
+    expect(await submit(second)).toMatchObject({ httpStatus: 200, body: { status: 'broadcast' } });
+    expect(mempool()).toContain(second.txid);
+    expect(mempool()).not.toContain(first.txid);
+    // A payment prepared on the change of the newer speed-up before the block.
+    await synced(second.txid, false, addressOf(1, 15));
+    const onChange = await patiently(() =>
+      service.prepare(ACCOUNT, REGTEST, {
+        addresses: [addressOf(1, 15)],
+        changeAddress: addressOf(1, 16),
+        destination: minerAddress,
+        amount: '1000000',
+        feeRateSatPerVb: 5,
+        includeUnconfirmed: true,
+      }),
+    );
+    expect(onChange.inputs.map((input) => input.txid)).toEqual([second.txid]);
+
+    // A miner that still had the older speed-up takes it: a block with exactly that transaction, the newer one left out.
+    const { hash } = cliJson<{ hash: string }>('generateblock', minerAddress, JSON.stringify([sign(first)]));
+    const mined = cliJson<{ tx: string[] }>('getblock', hash, '1').tx;
+    expect(mined).toContain(first.txid);
+    expect(mined).not.toContain(second.txid);
+    expect(mempool()).not.toContain(second.txid);
+    await waitFor('the older speed-up confirmed', async () => (await outgoing(first.txid))?.status === 'confirmed');
+    await waitFor('the newer speed-up ended', async () => (await outgoing(second.txid))?.status === 'rejected');
+    expect(await outgoing(payment.txid)).toMatchObject({ status: 'replaced' });
+    // The route, the account view and a submit on the newer speed-up's change all follow the version in the block.
+    expect(await code(() => speedUp(payment.txid, 20))).toEqual({ status: 409, code: 'PaymentAlreadyConfirmed' });
+    expect(await viewOf(payment.txid)).toMatchObject({
+      status: 'replaced',
+      currentTxid: first.txid,
+      speedUp: { possible: false, reason: 'PaymentAlreadyConfirmed' },
+      cancellable: false,
+    });
+    expect(await viewOf(second.txid)).toMatchObject({ status: 'rejected', replacementKind: 'speedUp' });
+    expect(await code(() => submit(onChange))).toEqual({ status: 410, code: 'PrepareExpired' });
+    expect(mempool()).not.toContain(onChange.txid);
+    // The chain tables hold the payment once, as the version in the block.
+    expect(await chainStatus(first.txid)).toBe('confirmed');
+    await waitFor('the newer speed-up dropped', async () => (await chainStatus(second.txid)) === 'dropped');
   });
 
   it('keeps the payment out when the network refuses its speed-up, and the state says so', async () => {

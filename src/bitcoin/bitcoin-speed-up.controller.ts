@@ -46,7 +46,7 @@ export class BitcoinSpeedUpController {
       'The prepared replacement (replace-by-fee): the same amount to the same destination with a higher fee. 404 ' +
       '`PaymentNotFound`; 409 `SpeedUpNotPossible`, `PaymentNotBroadcast`, `PaymentAlreadyConfirmed`, ' +
       '`PaymentCancelled`, `CancelPending`, `PaymentSpentOnward`, `PaymentNotReplaceable`; 422 `FeeRateTooLow`, ' +
-      '`SpeedUpSendsEverything`, `InsufficientFunds`; ' +
+      '`SpeedUpSendsEverything`, `InsufficientFunds`, `PsbtTooLarge`; ' +
       COMMON_ERRORS,
   })
   async speedUpOutgoing(
@@ -76,7 +76,7 @@ export class BitcoinSpeedUpController {
       'A child of the same transaction prepared before and not submitted is ended. 404 `ParentNotFound` (also for ' +
       'a stored transaction that pays none of `addresses`); 409 `ParentConfirmed`, `ParentReplaced`, `ParentIsOutgoingPayment`, ' +
       '`OutputNotSpendable`, `OutputAlreadySpent`; 422 `OutputBelowCost`, `AncestryUnknown`, ' +
-      '`ParentFeeSufficient`; ' +
+      '`ParentFeeSufficient`, `PsbtTooLarge`; ' +
       COMMON_ERRORS,
   })
   async speedUpIncoming(

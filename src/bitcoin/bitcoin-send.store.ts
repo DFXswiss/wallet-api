@@ -142,7 +142,10 @@ export type OutgoingRow = {
   replacementKind?: ReplacementKind | null;
   /** A child that pays for this unconfirmed incoming transaction (feature `bitcoinSpeedUp`), or null. */
   parentTxid?: string | null;
-  /** The live version: its newest speed-up that is queued, broadcast or confirmed, else this row itself. */
+  /**
+   * The live version ({@link LIVE_SPEED_UP_JOIN}): its speed-up in a block; else, while no version is in a block, its
+   * newest speed-up that is queued or broadcast; else this row itself.
+   */
   currentTxid?: string;
   currentStatus?: OutgoingStatus;
   /** A newer version of the same payment that is in a block (what made this row `replaced`), with its kind. */
@@ -158,9 +161,9 @@ export type OutgoingRow = {
 };
 
 /**
- * A payment of the account read for its cancellation or speed-up, with its live version (its newest speed-up that is
- * queued, broadcast or confirmed, else the payment): `rawHex`, `inputs`, `fee` and `changeAddress` are the live
- * version's, the other fields the payment's.
+ * A payment of the account read for its cancellation or speed-up, with its live version ({@link LIVE_SPEED_UP_JOIN}:
+ * its speed-up in a block, else its newest speed-up that is queued or broadcast, else the payment): `rawHex`, `inputs`,
+ * `fee` and `changeAddress` are the live version's, the other fields the payment's.
  */
 export type CancelCandidate = {
   txid: string;
@@ -256,12 +259,14 @@ const preparedDescendantSql = (alias: string) => `EXISTS (
 
 /**
  * SQL: whether the transaction `txid` of the blockchain `blockchain` (SQL expressions) is an out-of-date version of a
- * payment of the outbox: `replaced`, or older than a version of the same payment that is queued, broadcast or confirmed
- * (a cancellation or speed-up of the payment, or a newer speed-up; the order of REPLACED_BY_JOIN). Its outputs are gone
- * once that version is in the mempool or a block, so a payment that spends one would be refused by the node. A version
- * in a block (its outbox row `confirmed`, or its stored transaction in a block), the live version, and a transaction
- * that is no version of a payment are never out of date. This guards every payment, also while the switches
- * `bitcoinCancel` and `bitcoinSpeedUp` are off: a replacement queued while one was on has the same effect.
+ * payment of the outbox: `replaced`; older than a version of the same payment that is queued, broadcast or confirmed
+ * (a cancellation or speed-up of the payment, or a newer speed-up; the order of REPLACED_BY_JOIN); or any other version
+ * of the same payment is confirmed (the payment itself or an older speed-up in a block: a newer version conflicts with
+ * it and can never be in a block). Its outputs are gone once that version is in the mempool or a block, so a payment
+ * that spends one would be refused by the node. A version in a block (its outbox row `confirmed`, or its stored
+ * transaction in a block), the live version, and a transaction that is no version of a payment are never out of date.
+ * This guards every payment, also while the switches `bitcoinCancel` and `bitcoinSpeedUp` are off: a replacement queued
+ * while one was on has the same effect.
  */
 const staleVersionSql = (blockchain: string, txid: string) => `(EXISTS (
     SELECT 1 FROM "btc_outgoing_transaction" sv
@@ -271,7 +276,11 @@ const staleVersionSql = (blockchain: string, txid: string) => `(EXISTS (
         WHERE sn."blockchain" = sv."blockchain" AND sn."wallet_account_id" = sv."wallet_account_id"
           AND sn."replaces_txid" = COALESCE(sv."replaces_txid", sv."txid") AND sn."txid" <> sv."txid"
           AND sn."status" IN ('queued', 'broadcast', 'confirmed')
-          AND (sv."replaces_txid" IS NULL OR (sn."created_at", sn."id") > (sv."created_at", sv."id")))))
+          AND (sv."replaces_txid" IS NULL OR (sn."created_at", sn."id") > (sv."created_at", sv."id"))) OR EXISTS (
+        SELECT 1 FROM "btc_outgoing_transaction" sk
+        WHERE sk."blockchain" = sv."blockchain" AND sk."wallet_account_id" = sv."wallet_account_id"
+          AND sk."status" = 'confirmed'
+          AND (sk."replaces_txid" = COALESCE(sv."replaces_txid", sv."txid") OR sk."txid" = sv."replaces_txid"))))
   AND NOT EXISTS (
     SELECT 1 FROM "btc_outgoing_transaction" sc
     WHERE sc."blockchain" = ${blockchain} AND sc."txid" = ${txid} AND sc."status" = 'confirmed')
@@ -319,13 +328,21 @@ const NEWEST_CANCEL_JOIN = `LEFT JOIN LATERAL (
   ORDER BY (r."status" IN ('queued', 'broadcast', 'confirmed')) DESC, r."created_at" DESC, r."id" DESC LIMIT 1) c ON true`;
 
 /**
- * SQL: the live speed-up (`s`) of the outbox row `o` (feature `bitcoinSpeedUp`): its newest speed-up of the same
- * account that is queued, broadcast or confirmed. Without one, the row itself is the live version of the payment.
+ * SQL: the live speed-up (`s`) of the outbox row `o` (feature `bitcoinSpeedUp`): a version of the payment in a block
+ * decides. Its speed-up of the same account that is confirmed, else, while no version of the payment is in a block
+ * (the row itself `confirmed`, or a cancellation or speed-up of it `confirmed`), its newest speed-up that is queued or
+ * broadcast. Without one, the row itself is the live version of the payment. A newer speed-up than the one in a block,
+ * or any speed-up of a payment that is itself in a block or was cancelled, can never be in a block: it conflicts with
+ * the version that is, and stays `broadcast` only until the sync service ends it (`rejected`).
  */
 const LIVE_SPEED_UP_JOIN = `LEFT JOIN LATERAL (
   SELECT r."txid", r."status", r."prepare_id", r."raw_hex", r."inputs", r."fee" FROM "btc_outgoing_transaction" r
   WHERE r."blockchain" = o."blockchain" AND r."replaces_txid" = o."txid" AND r."wallet_account_id" = o."wallet_account_id"
     AND r."replacement_kind" = 'speedUp' AND r."status" IN ('queued', 'broadcast', 'confirmed')
+    AND (r."status" = 'confirmed' OR (o."status" <> 'confirmed' AND NOT EXISTS (
+      SELECT 1 FROM "btc_outgoing_transaction" rk
+      WHERE rk."blockchain" = o."blockchain" AND rk."replaces_txid" = o."txid"
+        AND rk."wallet_account_id" = o."wallet_account_id" AND rk."status" = 'confirmed')))
   ORDER BY r."created_at" DESC, r."id" DESC LIMIT 1) s ON true`;
 
 /**
@@ -748,8 +765,8 @@ export class SpendTransaction {
 
   /**
    * The account's payment of a single-key wallet with this txid, read for its cancellation or speed-up under the spend
-   * lock, with the signed transaction, inputs, fee and change address of its live version (its newest speed-up that
-   * is queued, broadcast or confirmed, else the payment), its newest cancelling replacement, and whether another
+   * lock, with the signed transaction, inputs, fee and change address of its live version ({@link LIVE_SPEED_UP_JOIN}:
+   * a version in a block decides), its newest cancelling replacement, and whether another
    * payment spends its outputs. Undefined when the account has no such payment. The outbox row is not locked
    * (wallet-api may not update the outbox): every queue of the blockchain holds the spend lock, so no replacement or
    * payment is queued meanwhile, and the caller locks the payment's prepared row ({@link lockPrepared}); the sync

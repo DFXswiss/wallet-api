@@ -41,8 +41,11 @@ broadcast ──its cancelling replacement in a block──> replaced ──reor
   transaction") a payment has versions: the payment and every row whose `replaces_txid` is the payment (its speed-ups
   and cancellations, all spending an input common to every version). A version becomes `replaced` once a newer version
   (queued later) is in a block, and is not sent again while a newer one is `broadcast` or `confirmed`; a version newer
-  than the one in a block ends `rejected`. The unconfirmed outputs of a version older than one that is queued,
-  broadcast or confirmed, or of a `replaced` one, are gone with it: prepare does not offer them and submit queues no
+  than the one in a block (a miner may take the payment or an older speed-up) ends `rejected` at once by the sync
+  service (`superseded: …`), and until then wallet-api reads the version in a block as the live one (`currentTxid`,
+  409 `PaymentAlreadyConfirmed`). The unconfirmed outputs of a version older than one that is queued, broadcast or
+  confirmed, of any version while another version of the payment is confirmed, or of a `replaced` one, are gone with
+  it: prepare does not offer them and submit queues no
   payment that spends one (410 `PrepareExpired`), whatever the switches say; a speed-up is refused while a payment of
   the account prepared on an output of the payment waits for its submit (409 `PaymentSpentOnward`). A new speed-up or
   cancellation ends every replacement of the payment prepared before and not submitted (its submit answers 410

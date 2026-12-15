@@ -1589,14 +1589,19 @@ with `replacesTxid` (the payment), here with `replacementKind: speedUp`.
 account (its outbox row with `replacesTxid: null`), body `{ feeRateSatPerVb, addresses?, bip32Derivation? }`:
 
 - **What is built.** The replacement of the payment's live version (the payment, or its newest speed-up that is
-  queued, broadcast or confirmed) spends every input of that version, pays the same amount to the same destination,
+  queued or broadcast; a version in a block always decides, see "Outcome") spends every input of that version, pays
+  the same amount to the same destination,
   and keeps the change address. Recipient and amount never change. The higher fee comes from the change first; when
   the change does not cover it, further confirmed coins of `addresses` (P2WPKH addresses of the wallet that sent the
   payment) are added, largest first. No unconfirmed coin is added: a replacement may not add an unconfirmed input
   (BIP 125 rule 2). A remainder below 294 sat goes to the fee. A payment without change and without a further coin is
   refused (422 `SpeedUpSendsEverything`): the amount is never reduced. When a payment that sent everything (no change)
   gets a further coin, the new change goes to the address of the payment's first input, which is the wallet's.
-  Change and coins that cannot pay the fee answer 422 `InsufficientFunds`.
+  Change and coins that cannot pay the fee answer 422 `InsufficientFunds`. The PSBT carries the previous transaction
+  of every input, so the added coins are bounded as `POST prepare` bounds a payment (600,000 bytes of previous
+  transactions, `MAX_PREVIOUS_TRANSACTIONS_BYTES`, less what the live version's inputs carry): a coin whose previous
+  transaction does not fit the rest is skipped, and when the coins that fit do not pay the fee the answer is 422
+  `PsbtTooLarge` instead of `InsufficientFunds`.
 - **Fee.** `feeRateSatPerVb` within the bounds of a custom fee rate (`custom` of `GET fees`, from the stored estimates,
   whatever `customFeeRate` says; 422 `FeeRateOutOfRange` with `min` and `max`), and at least the live version's rate
   (its fee over the vsize of its signed transaction, rounded up to 0.1) plus 0.1 sat/vB (422 `FeeRateTooLow` with
@@ -1613,8 +1618,8 @@ account (its outbox row with `replacesTxid: null`), body `{ feeRateSatPerVb, add
   expired; `POST submit` of the speed-up checks it again. A replacement itself, or a rejected or failed payment,
   answers 409 `SpeedUpNotPossible`.
 - **Payments on the outputs of a replaced version.** A transaction is out of date once a newer version of its payment
-  (a speed-up or cancellation, or a newer speed-up) is queued, broadcast or confirmed, or once it is `replaced`; its
-  outputs vanish with it. `POST prepare` does not offer an unconfirmed output of such a transaction, and `POST submit`
+  (a speed-up or cancellation, or a newer speed-up) is queued, broadcast or confirmed, once any other version of its
+  payment is confirmed (also an older one), or once it is `replaced`; its outputs vanish with it. `POST prepare` does not offer an unconfirmed output of such a transaction, and `POST submit`
   never queues a payment that spends one (410 `PrepareExpired`, nothing was sent: start a new payment). The outputs of
   the live version and every output in a block stay spendable. This holds whether `bitcoinSpeedUp` and `bitcoinCancel`
   are on or off.
@@ -1625,12 +1630,21 @@ account (its outbox row with `replacesTxid: null`), body `{ feeRateSatPerVb, add
   (409 `PaymentUnresolved`); `POST submit` checks the same again under the locks, with the payment's prepared row
   locked. After a speed-up the payment can be cancelled (the cancellation spends every input of the live version and
   is priced against it) and sped up again; after a cancellation a speed-up is refused.
-- **Outcome.** The sync service sets every older version of a payment to `replaced` once a newer version is in a block,
-  and sends no version again while a newer one is in the mempool or a block. A newer version than the one that
-  reached a block is refused by the node and ends `rejected`, as does a speed-up the node refuses; the version before
-  it stays out and followed. History, balance, portfolio, receipts and the CoinTracking export read the chain tables,
-  so the payment counts once, with the fee of the version in the block. A submit of a payment that was replaced by its
-  speed-up answers 409 `PaymentSpedUp` with `replacedBy`.
+- **Outcome.** A version of the payment in a block decides, whichever version is newer: a miner may take the payment
+  itself or an older speed-up while a newer speed-up is out. The sync service sets every older version of a payment to
+  `replaced` once a newer version is in a block, ends every newer version than the one in a block `rejected` at once
+  (`last_error` `superseded: an older version of the payment is in a block`; it can never be in a block, and the
+  node would refuse it), and sends no version again while a newer one is in the mempool or a block. A speed-up the node
+  refuses ends `rejected` as well; the version before it stays out and followed. Until the sync service has ended a
+  newer version, wallet-api reads the same: the live version (`currentTxid` of the outgoing row, and what the route
+  replaces) is the version in a block, the route and the row answer `PaymentAlreadyConfirmed` (also while the payment
+  is `replaced` by its older speed-up), and the outputs of every other version are out of date (`POST prepare` does
+  not offer them, `POST submit` does not queue a payment on them). History, balance, portfolio, receipts and the
+  CoinTracking export read the chain tables, so the payment counts once, with the fee of the version in the block. A
+  submit of a payment that was replaced by its speed-up answers 409 `PaymentSpedUp` with `replacedBy`. A new speed-up
+  or cancellation submitted once a version is in a block is refused (409 `PaymentAlreadyConfirmed`, `PaymentConfirmed`);
+  the submit of one that was queued and lost against an older version in a block answers 422 `BroadcastRejected`, as
+  when the node refuses it.
 
 `POST /v1/wallet/bitcoin/:blockchain/incoming/:txid/speed-up` (child pays for parent), `:txid` an unconfirmed
 transaction that pays the wallet, body `{ addresses, feeRateSatPerVb, bip32Derivation? }`. A transfer between own
@@ -1638,7 +1652,10 @@ addresses (history `direction: self`) that was not sent through this service (fo
 seed) counts as such a transaction, as long as its output is an unspent unconfirmed output of this wallet; one this
 service sent is sped up on the outgoing route (409 `ParentIsOutgoingPayment` here). The child spends every
 unspent output of the parent at `addresses` (checked like the addresses of `POST prepare`) that no payment spends or
-reserves, to the address of the first of them. Its fee is the rate for its own size plus what the parent and its
+reserves, to the address of the first of them. The PSBT carries the parent once per input, so the child spends at most
+as many of them as copies of the parent fit 600,000 bytes (`MAX_PREVIOUS_TRANSACTIONS_BYTES`, the bound of
+`POST prepare`) and at most 200, the largest first (a standard parent has at most 100,000 bytes without witness, so
+at least six); a parent larger than the bound answers 422 `PsbtTooLarge`. Its fee is the rate for its own size plus what the parent and its
 unconfirmed ancestors lack for the rate (`packageFee`), so child, parent and ancestors together pay the chosen rate.
 A new child of the same parent ends the account's child that was prepared before and not submitted (its submit
 answers 410 `PrepareExpired`), so a child can be prepared again at another rate; for the history such a child reserves
@@ -1665,7 +1682,9 @@ always equals `originalTransactionHex`. The versions are the payment and its spe
 broadcast, confirmed or `replaced` (never one the node refused or that failed, never a cancellation), read from the
 outbox of this service. At most 25 (`MAX_PAYMENT_VERSIONS`); a payment with more versions, or whose versions cannot be
 read as such a chain (a stored transaction whose txid is not its own, a last version that is not `currentTxid`),
-answers 409 `SpeedUpNotPossible` instead of a gap. Common errors of both: 400 `FeeRateChoiceInvalid`, `AddressInvalid`,
+answers 409 `SpeedUpNotPossible` instead of a gap. Each version has at most 200 inputs (a speed-up adds coins only up
+to that), so a signed version has at most about 30,000 bytes and the array at most about 1.5 MB of hex: an answer,
+bounded by these limits, not a request body. Common errors of both: 400 `FeeRateChoiceInvalid`, `AddressInvalid`,
 `AddressesOfSeveralWallets`; 403 `WalletFeatureDisabled` (`bip32Derivation` while `hardwareWallets` is off); 409
 `AccountSyncPending`, `TooManyAddresses`, `PaymentUnresolved`; 422 `DerivationUnknown`; 503
 `ChainSyncStale`, `FeeEstimatesStale`, `FeeEstimatesUnavailable`, `SpendLockBusy` (with `Retry-After: 5`).

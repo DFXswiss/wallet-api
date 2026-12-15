@@ -35,6 +35,7 @@ import {
 import { cancellationState, cancelRefusal, replacementFee, vsizeOf } from './bitcoin-cancel';
 import type { HistoryView, UtxoView } from './account-view';
 import {
+  childInputs,
   historyWithSpeedUp,
   parentStateRefusal,
   paysOneOf,
@@ -1168,7 +1169,8 @@ export class BitcoinSendService {
    * Prepares the speed-up of the account's unconfirmed payment `txid` (feature `bitcoinSpeedUp`, README.md "Speed up a
    * transaction"): a replacement of its live version (the payment, or its newest speed-up that is out) that spends
    * every input of that version, pays the payment's amount to its destination, and pays the higher fee from the change
-   * and, when that does not cover it, from further confirmed coins of `addresses` ({@link planSpeedUp}). It is stored
+   * and, when that does not cover it, from further confirmed coins of `addresses` ({@link planSpeedUp}) whose previous
+   * transactions fit the bound of prepare after the live version's inputs. It is stored
    * as a prepared payment with `replaces_txid` (the payment) and `replacement_kind` `speedUp`; the device signs it and
    * `submit` queues it like a cancellation. Under the locks of prepare and submit, with the payment's prepared row
    * locked; a new speed-up ends a replacement of the payment that was prepared and not submitted. 404
@@ -1252,6 +1254,10 @@ export class BitcoinSendService {
         [...new Set(payment.inputs.map((input) => input.txid))],
         MAX_ANCESTOR_COUNT,
       );
+      // The PSBT carries the previous transaction of every input (Review 2, F2): what the live version's inputs carry
+      // counts against the bound of prepare first, the added coins get the rest.
+      const livePrevious = await tx.previousTransactions([...new Set(payment.inputs.map((input) => input.txid))]);
+      const liveBytes = payment.inputs.reduce((sum, input) => sum + (livePrevious.get(input.txid)?.length ?? 0) / 2, 0);
       const plan = planSpeedUp({
         inputValues: payment.inputs.map((input) => input.value),
         amount,
@@ -1261,6 +1267,7 @@ export class BitcoinSendService {
         feeRate,
         hasChange: payment.changeAddress !== null,
         candidates,
+        previousBytesBudget: MAX_PREVIOUS_TRANSACTIONS_BYTES - liveBytes,
         ancestors,
       });
       const inputs: BitcoinPreparedInput[] = [...payment.inputs, ...plan.added].map(
@@ -1377,12 +1384,14 @@ export class BitcoinSendService {
   /**
    * Prepares a child that pays for the unconfirmed incoming transaction `txid` (feature `bitcoinSpeedUp`, README.md
    * "Speed up a transaction"): it spends every unspent output of the transaction at `addresses` (checked like the
-   * addresses of prepare) that no payment spends or reserves, to the address of the first of them, with the fee of
+   * addresses of prepare) that no payment spends or reserves, as many as fit the bound of prepare ({@link childInputs}),
+   * to the address of the first of them, with the fee of
    * {@link planChildPaysForParent}. Stored as a prepared payment with `parent_txid`; the device signs it and `submit`
    * queues it; a child of the account prepared before for the same parent and not submitted is superseded. 404
    * `ParentNotFound` unless a stored transaction with this txid pays one of `addresses` or is a payment of the account;
    * 409 `ParentConfirmed`, `ParentReplaced`, `ParentIsOutgoingPayment`,
-   * `OutputNotSpendable`, `OutputAlreadySpent`, `PaymentUnresolved`; 422 `AncestryUnknown` and the refusals of the plan;
+   * `OutputNotSpendable`, `OutputAlreadySpent`, `PaymentUnresolved`; 422 `AncestryUnknown`, `PsbtTooLarge` and the
+   * refusals of the plan;
    * the rate refusals of {@link speedUpRate}; and the sync answers of prepare.
    */
   async prepareChildPaysForParent(
@@ -1440,10 +1449,16 @@ export class BitcoinSendService {
       if (parentOutputs.length === 0) {
         throw walletError(409, 'OutputNotSpendable');
       }
-      const free = parentOutputs.filter((output) => !output.taken);
-      if (free.length === 0) {
+      const unspent = parentOutputs.filter((output) => !output.taken);
+      if (unspent.length === 0) {
         throw walletError(409, 'OutputAlreadySpent');
       }
+      // The PSBT carries the parent once per input: as many of its outputs as fit the bound of prepare (Review 2, F2).
+      const free = childInputs(
+        unspent,
+        (parent as ParentTransaction).rawHex.length / 2,
+        MAX_PREVIOUS_TRANSACTIONS_BYTES,
+      );
       const ancestors = await tx.mempoolAncestors([txid], MAX_ANCESTOR_COUNT);
       if ([...ancestors.values()].some((ancestor) => ancestor.unknownParents === true)) {
         throw walletError(422, 'AncestryUnknown');

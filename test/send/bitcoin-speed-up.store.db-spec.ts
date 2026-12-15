@@ -1,6 +1,15 @@
 import { DataSource } from 'typeorm';
 import { MAX_PAYMENT_VERSIONS } from '../../src/bitcoin/bitcoin-limits';
-import { BitcoinSendStore, NewOutgoing, SpendTransaction } from '../../src/bitcoin/bitcoin-send.store';
+import { outgoingView } from '../../src/bitcoin/bitcoin-send.service';
+import {
+  BitcoinSendStore,
+  CancelCandidate,
+  NewOutgoing,
+  OutgoingRow,
+  OutgoingStatus,
+  SpendTransaction,
+} from '../../src/bitcoin/bitcoin-send.store';
+import { errorCode, speedUpRefusal } from '../../src/bitcoin/bitcoin-speed-up';
 import { API_ROLE } from '../../src/database/database-roles';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 
@@ -350,7 +359,8 @@ describe('BitcoinSendStore and the speed-up (Postgres, role wallet_api)', () => 
     expect((await read()).stale).toEqual(['1', '2', 'a', 'e']);
 
     // A version in a block is never out of date: its outbox row confirmed, or its stored transaction in a block; an
-    // output in a block stays spendable whatever its transaction.
+    // output in a block stays spendable whatever its transaction. The newer speed-up 3 conflicts with the older one in
+    // the block (Review 2, F1): out of date although it is still `broadcast`.
     await owner.query(`UPDATE "btc_outgoing_transaction" SET "status" = 'confirmed' WHERE "txid" = $1`, [txid('1')]);
     await owner.query(
       `INSERT INTO "btc_transaction" ("blockchain", "txid", "raw_hex", "vsize", "status", "synced_at", "block_height")
@@ -358,7 +368,144 @@ describe('BitcoinSendStore and the speed-up (Postgres, role wallet_api)', () => 
       [REGTEST, txid('e')],
     );
     await owner.query(`UPDATE "btc_utxo" SET "block_height" = 100 WHERE "txid" = $1`, [txid('a')]);
-    expect(await read()).toEqual({ spendable: ['1', '3', '7', 'a', 'b', 'c', 'e'], stale: ['2', 'a'] });
+    expect(await read()).toEqual({ spendable: ['1', '7', 'a', 'b', 'c', 'e'], stale: ['2', '3', 'a'] });
+  });
+
+  // Review 2, F1: a version of a payment in a block decides, whichever version is newer and still out.
+  describe('a version of the payment in a block', () => {
+    const speedUp = (status: string, seconds: number) => ({
+      status,
+      replaces_txid: txid('a'),
+      replacement_kind: 'speedUp',
+      created_at: ago(seconds),
+    });
+    /** The payment `a` as `lockOutgoing`, the account view's row, the route's refusal, and the out-of-date versions. */
+    const state = async () => {
+      const locked = (await lock('a')) as CancelCandidate;
+      const rows = await rowsOf();
+      const viewRow = rows.get(txid('a')) as OutgoingRow;
+      const view = outgoingView(viewRow, true, true);
+      const refusal = speedUpRefusal({
+        status: locked.status,
+        replacesTxid: locked.replacesTxid,
+        cancelStatus: locked.cancelStatus,
+        currentStatus: locked.currentStatus as OutgoingStatus,
+        hasDescendant: locked.hasDescendant,
+        signals: true,
+      });
+      const stale = await store.underSpendLock(REGTEST, ACCOUNT, (tx) =>
+        tx.staleInputs(['a', '1', '2', '3', 'c'].map(txid)),
+      );
+      return {
+        locked: [locked.currentTxid?.[0], locked.currentStatus, locked.rawHex, locked.fee],
+        view: [viewRow.currentTxid?.[0], viewRow.currentStatus, viewRow.replacedByTxid?.[0] ?? null],
+        speedUp: view.speedUp,
+        cancellation: view.cancellation?.state ?? null,
+        cancellable: view.cancellable,
+        route: refusal === null ? null : errorCode(refusal),
+        stale: stale.map((each) => each[0]),
+      };
+    };
+
+    it('reads the older speed-up in a block as the live version while a newer one is still out', async () => {
+      // P replaced, S1 in a block, S2 broadcast until the sync service ends it (the reviewer's state).
+      await row('a', { status: 'replaced', created_at: ago(300) });
+      await row('1', { ...speedUp('confirmed', 200), fee: 900 });
+      await row('2', { ...speedUp('broadcast', 100), fee: 1_500 });
+      expect(await state()).toEqual({
+        locked: ['1', 'confirmed', '11', '900'],
+        view: ['1', 'confirmed', '1'],
+        speedUp: { possible: false, reason: 'PaymentAlreadyConfirmed' },
+        cancellation: null,
+        cancellable: false,
+        route: 'PaymentAlreadyConfirmed',
+        stale: ['2', 'a'],
+      });
+      // The same once the sync service ended S2 (`rejected`).
+      await owner.query(`UPDATE "btc_outgoing_transaction" SET "status" = 'rejected' WHERE "txid" = $1`, [txid('2')]);
+      expect(await state()).toMatchObject({ locked: ['1', 'confirmed', '11', '900'], stale: ['2', 'a'] });
+    });
+
+    it('reads the middle one of three speed-ups in a block as the live version', async () => {
+      await row('a', { status: 'replaced', created_at: ago(400) });
+      await row('1', speedUp('replaced', 300));
+      await row('2', { ...speedUp('confirmed', 200), fee: 700 });
+      await row('3', speedUp('queued', 100));
+      expect(await state()).toMatchObject({
+        locked: ['2', 'confirmed', '22', '700'],
+        view: ['2', 'confirmed', '2'],
+        speedUp: { possible: false, reason: 'PaymentAlreadyConfirmed' },
+        route: 'PaymentAlreadyConfirmed',
+        stale: ['1', '3', 'a'],
+      });
+    });
+
+    it('reads the payment itself in a block as the live version while its speed-ups are out', async () => {
+      await row('a', { status: 'confirmed', created_at: ago(300) });
+      await row('1', speedUp('broadcast', 200));
+      await row('2', speedUp('queued', 100));
+      expect(await state()).toEqual({
+        locked: ['a', 'confirmed', 'aa', '282'],
+        view: ['a', 'confirmed', null],
+        speedUp: { possible: false, reason: 'PaymentAlreadyConfirmed' },
+        cancellation: null,
+        cancellable: false,
+        route: 'PaymentAlreadyConfirmed',
+        stale: ['1', '2'],
+      });
+    });
+
+    it('reads an older speed-up in a block over a newer cancellation that is still out', async () => {
+      await row('a', { status: 'replaced', created_at: ago(300) });
+      await row('1', speedUp('confirmed', 200));
+      await row('c', { status: 'broadcast', replaces_txid: txid('a'), created_at: ago(100) });
+      expect(await state()).toEqual({
+        locked: ['1', 'confirmed', '11', '282'],
+        view: ['1', 'confirmed', '1'],
+        speedUp: { possible: false, reason: 'PaymentAlreadyConfirmed' },
+        // The payment reached its destination before the cancellation.
+        cancellation: 'confirmedFirst',
+        cancellable: false,
+        route: 'PaymentAlreadyConfirmed',
+        stale: ['a', 'c'],
+      });
+    });
+
+    it('reads a cancellation in a block as cancelled, whatever speed-up of the payment is still out', async () => {
+      // Not reachable through the routes (no speed-up after a pending cancellation), but read consistently.
+      await row('a', { status: 'replaced', created_at: ago(300) });
+      await row('c', { status: 'confirmed', replaces_txid: txid('a'), created_at: ago(200) });
+      await row('1', speedUp('broadcast', 100));
+      expect(await state()).toEqual({
+        locked: ['a', 'replaced', 'aa', '282'],
+        view: ['a', 'replaced', 'c'],
+        speedUp: { possible: false, reason: 'PaymentCancelled' },
+        cancellation: 'cancelled',
+        cancellable: false,
+        route: 'PaymentCancelled',
+        stale: ['1', 'a'],
+      });
+    });
+
+    it('keeps the newest speed-up out as the live version while no version is in a block', async () => {
+      await row('a', { status: 'broadcast', created_at: ago(300) });
+      await row('1', speedUp('replaced', 200));
+      await row('2', speedUp('broadcast', 100));
+      // Another account's confirmed speed-up of the same txid decides nothing for this account.
+      await owner.query(
+        `INSERT INTO "btc_outgoing_transaction" ("blockchain", "txid", "wallet_account_id", "raw_hex", "inputs", "amount",
+           "fee", "destination", "status", "replaces_txid", "replacement_kind", "created_at")
+         VALUES ($1, $2, $3, '33', '[]', 1, 1, 'bcrt1qdestination', 'confirmed', $4, 'speedUp', $5)`,
+        [REGTEST, txid('3'), OTHER, txid('a'), ago(50)],
+      );
+      expect(await state()).toMatchObject({
+        locked: ['2', 'broadcast', '22', '282'],
+        view: ['2', 'broadcast', null],
+        // The stored `aa` is no transaction the view can read as signalling; the route's facts here say it signals.
+        speedUp: { possible: false, reason: 'PaymentNotReplaceable' },
+        route: null,
+      });
+    });
   });
 
   it('reads the unconfirmed outputs that live prepared payments reserve', async () => {

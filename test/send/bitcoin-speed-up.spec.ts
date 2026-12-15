@@ -1,12 +1,17 @@
 import * as btc from '@scure/btc-signer';
 import { HttpException } from '@nestjs/common';
 import type { HistoryView, UtxoView } from '../../src/bitcoin/account-view';
-import { MAX_LIVE_PREPARES, MAX_PAYMENT_VERSIONS } from '../../src/bitcoin/bitcoin-limits';
+import {
+  MAX_LIVE_PREPARES,
+  MAX_PAYMENT_VERSIONS,
+  MAX_PREVIOUS_TRANSACTIONS_BYTES,
+} from '../../src/bitcoin/bitcoin-limits';
 import { txidFromSerialization } from '../../src/bitcoin/psbt-builder';
 import { outgoingView, signalsFromHex } from '../../src/bitcoin/bitcoin-send.service';
 import { OutgoingRow } from '../../src/bitcoin/bitcoin-send.store';
 import {
   SpeedUpFacts,
+  childInputs,
   errorCode,
   historyWithSpeedUp,
   minimumSpeedUpRate,
@@ -19,6 +24,7 @@ import {
   speedUpView,
   versionChain,
 } from '../../src/bitcoin/bitcoin-speed-up';
+import * as speedUpRules from '../../src/bitcoin/bitcoin-speed-up';
 import { REGTEST_PARAMS } from '../../src/bitcoin/bitcoin-network';
 import { MAX_INPUTS } from '../../src/bitcoin/coin-selection';
 import { feeRateOf } from '../../src/bitcoin/fee-estimates';
@@ -78,6 +84,10 @@ describe('the rules of a speed-up', () => {
     [{ replacesTxid: TXID }, 'SpeedUpNotPossible'],
     [{ status: 'confirmed' }, 'PaymentAlreadyConfirmed'],
     [{ currentStatus: 'confirmed' }, 'PaymentAlreadyConfirmed'],
+    // Replaced by its speed-up in a block (also an older one while a newer one is out; Review 2, F1): the store reads
+    // that speed-up as the live version, so the payment reached its destination.
+    [{ status: 'replaced', currentStatus: 'confirmed' }, 'PaymentAlreadyConfirmed'],
+    [{ status: 'replaced', currentStatus: 'confirmed', cancelStatus: 'broadcast' }, 'PaymentAlreadyConfirmed'],
     [{ status: 'replaced' }, 'PaymentCancelled'],
     [{ cancelStatus: 'confirmed' }, 'PaymentCancelled'],
     [{ status: 'queued' }, 'PaymentNotBroadcast'],
@@ -196,6 +206,7 @@ describe('the rules of a speed-up', () => {
       'CancelPending',
       'PaymentNotBroadcast',
       'InsufficientFunds',
+      'PsbtTooLarge',
     ]) {
       expect(WALLET_ERROR_CATALOG[code]?.userMessage).toEqual(expect.any(String));
     }
@@ -205,7 +216,7 @@ describe('the rules of a speed-up', () => {
 });
 
 describe('the plan of a replace-by-fee speed-up', () => {
-  const coin = (value: number, id = String(value)) => ({ value, id });
+  const coin = (value: number, id = String(value), previousBytes = 200) => ({ value, id, previousBytes });
   const base = {
     inputValues: [100_000],
     amount: 40_000,
@@ -214,9 +225,56 @@ describe('the plan of a replace-by-fee speed-up', () => {
     currentVsize: 141,
     feeRate: 10,
     hasChange: true,
-    candidates: [] as Array<{ value: number; id: string }>,
+    candidates: [] as Array<{ value: number; id: string; previousBytes: number }>,
+    previousBytesBudget: MAX_PREVIOUS_TRANSACTIONS_BYTES,
     ancestors: new Map<string, MempoolAncestor>(),
   };
+
+  // Review 2, F2: the coins a speed-up adds stay within the bound of prepare on the previous transactions of the PSBT.
+  it('skips a coin whose previous transaction does not fit the rest of the budget', () => {
+    const tight = { ...base, inputValues: [41_000], feeRate: 15 };
+    // 5,000 carries 600 bytes of the 1,000 left: it fits and pays.
+    const fits = planSpeedUp({
+      ...tight,
+      candidates: [coin(5_000, 'a', 600), coin(3_000, 'b', 500)],
+      previousBytesBudget: 1_000,
+    });
+    expect(fits.added).toEqual([coin(5_000, 'a', 600)]);
+    // A large coin from a large transaction is skipped, the next one that fits is added.
+    const skipped = planSpeedUp({
+      ...tight,
+      candidates: [coin(9_000, 'big', 1_001), coin(5_000, 'a', 1_000)],
+      previousBytesBudget: 1_000,
+    });
+    expect(skipped.added).toEqual([coin(5_000, 'a', 1_000)]);
+    // Two coins that together exceed the budget: the second is skipped, so the fee is not covered.
+    expect(
+      walletCode(() =>
+        planSpeedUp({
+          ...tight,
+          amount: 44_000,
+          candidates: [coin(5_000, 'a', 600), coin(5_000, 'b', 600)],
+          previousBytesBudget: 1_000,
+        }),
+      ),
+    ).toEqual({ status: 422, code: 'PsbtTooLarge' });
+    // The same without the bound pays: InsufficientFunds is kept for coins that do not pay at all.
+    expect(
+      planSpeedUp({
+        ...tight,
+        amount: 44_000,
+        candidates: [coin(5_000, 'a', 600), coin(5_000, 'b', 600)],
+        previousBytesBudget: 1_200,
+      }).added,
+    ).toHaveLength(2);
+    // The live version's inputs used the whole budget: no coin fits.
+    expect(
+      walletCode(() => planSpeedUp({ ...tight, candidates: [coin(5_000, 'a', 1)], previousBytesBudget: 0 })),
+    ).toEqual({ status: 422, code: 'PsbtTooLarge' });
+    // A coin without stored previous transaction (0 bytes) fits an exhausted budget; readPreviousTransactions refuses
+    // it later (AccountSyncPending).
+    expect(planSpeedUp({ ...tight, candidates: [coin(5_000, 'a', 0)], previousBytesBudget: 0 }).added).toHaveLength(1);
+  });
 
   it('pays the higher fee from the change and keeps destination and amount', () => {
     expect(planSpeedUp(base)).toEqual({
@@ -315,6 +373,27 @@ describe('the plan of a replace-by-fee speed-up', () => {
     const plan = planSpeedUp({ ...base, ancestors });
     expect(plan.packageFee).toEqual({ fee: 1_900, ancestorCount: 1, ancestorVsize: 200 });
     expect(plan.fee).toBe(1_410 + 1_900);
+  });
+});
+
+describe('the outputs of a parent a child spends (Review 2, F2)', () => {
+  const output = (vout: number, value: number) => ({ vout, value });
+  const outputs = [output(0, 1_000), output(1, 5_000), output(2, 3_000), output(3, 5_000)];
+
+  it('spends every output while the copies of the parent fit the budget', () => {
+    expect(childInputs(outputs, 100, 400)).toEqual(outputs);
+  });
+
+  it('spends the largest that fit, in output order, of equal values the earlier', () => {
+    expect(childInputs(outputs, 100, 399)).toEqual([output(1, 5_000), output(2, 3_000), output(3, 5_000)]);
+    expect(childInputs(outputs, 100, 200)).toEqual([output(1, 5_000), output(3, 5_000)]);
+    expect(childInputs(outputs, 100, 100)).toEqual([output(1, 5_000)]);
+  });
+
+  it('spends at most MAX_INPUTS outputs, and refuses a parent larger than the budget', () => {
+    const many = Array.from({ length: MAX_INPUTS + 1 }, (_, vout) => output(vout, 1_000 + vout));
+    expect(childInputs(many, 1, MAX_PREVIOUS_TRANSACTIONS_BYTES)).toEqual(many.slice(1));
+    expect(walletCode(() => childInputs(outputs, 101, 100))).toEqual({ status: 422, code: 'PsbtTooLarge' });
   });
 });
 
@@ -907,6 +986,29 @@ describe('prepareSpeedUp', () => {
     await expect(submit(service, speedUp)).resolves.toMatchObject({ body: { txid: speedUp.txid } });
   });
 
+  it('adds only coins whose previous transactions fit the bound of prepare after the live inputs (Review 2, F2)', async () => {
+    const { service, store, payment } = await sent({ fund: 41_000 });
+    const liveBytes = (store.transactions.get(payment.inputs[0].txid) as string).length / 2;
+    const speed = () =>
+      service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb: 15, addresses: [RECEIVE] });
+    // A confirmed coin from a transaction (as stored) that fills exactly the rest of the budget is added.
+    const coin = store.fund(10_000, 'b');
+    const coinHex = store.transactions.get(coin.txid) as string;
+    const padded = (bytes: number) => coinHex + '00'.repeat(bytes - coinHex.length / 2);
+    store.transactions.set(coin.txid, padded(MAX_PREVIOUS_TRANSACTIONS_BYTES - liveBytes + 1));
+    // One byte more: skipped, and nothing else pays.
+    expect(await walletCodeAsync(speed)).toEqual({ status: 422, code: 'PsbtTooLarge' });
+    // Exactly the rest: it fits (the speed-up then fails reading the padded transaction, which is no real one).
+    store.transactions.set(coin.txid, padded(MAX_PREVIOUS_TRANSACTIONS_BYTES - liveBytes));
+    expect(await walletCodeAsync(speed)).toEqual({ status: 409, code: 'AccountSyncPending' });
+    store.transactions.set(coin.txid, coinHex);
+    await expect(speed()).resolves.toMatchObject({ addedInputs: 1 });
+    // The live version's previous transaction not stored (the sync service in the middle of an update): it counts
+    // nothing for the budget, and the read of the previous transactions refuses the speed-up.
+    store.transactions.delete(payment.inputs[0].txid);
+    expect(await walletCodeAsync(speed)).toEqual({ status: 409, code: 'AccountSyncPending' });
+  });
+
   it('gives a remainder below the dust limit to the fee and then has no change output', async () => {
     const { service, payment } = await sent({ fund: 41_000 });
     const speedUp = await service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb: 5.5 });
@@ -1298,6 +1400,24 @@ describe('prepareChildPaysForParent', () => {
     });
     // Its output is reserved now.
     expect(await walletCodeAsync(() => child(context))).toEqual({ status: 409, code: 'OutputAlreadySpent' });
+  });
+
+  it('spends the outputs of the parent that fit the bound of prepare (Review 2, F2)', async () => {
+    const context = incoming();
+    const bound = jest.spyOn(speedUpRules, 'childInputs');
+    await child(context);
+    expect(bound).toHaveBeenCalledWith(
+      [expect.objectContaining({ txid: context.parent, vout: 0, taken: false })],
+      context.rawHex.length / 2,
+      MAX_PREVIOUS_TRANSACTIONS_BYTES,
+    );
+    // What the bound answers is what the child spends: none here, so nothing pays for the child.
+    bound.mockReturnValueOnce([]);
+    expect(await walletCodeAsync(() => child(context, { feeRateSatPerVb: 12 }))).toEqual({
+      status: 422,
+      code: 'OutputBelowCost',
+    });
+    bound.mockRestore();
   });
 
   it('refuses a parent that is not known, confirmed, replaced, or a payment of the account', async () => {

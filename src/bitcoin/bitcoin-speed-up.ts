@@ -46,7 +46,10 @@ export type SpeedUpFacts = {
   replacesTxid: string | null;
   /** The status of its newest cancellation, or null. */
   cancelStatus: CancelOutgoingStatus | null;
-  /** The status of its live version: its newest speed-up that is queued, broadcast or confirmed, else its own. */
+  /**
+   * The status of its live version: its speed-up in a block (`confirmed`, also while a newer speed-up is still out),
+   * else, while no version is in a block, its newest speed-up that is queued or broadcast, else its own.
+   */
   currentStatus: CancelOutgoingStatus;
   /**
    * Another queued or broadcast payment spends an output of the payment or of its live version, or a live prepared
@@ -71,7 +74,8 @@ export function speedUpRefusal(facts: SpeedUpFacts): HttpException | null {
     return walletError(409, 'PaymentAlreadyConfirmed');
   }
   if (facts.status === 'replaced' || facts.cancelStatus === 'confirmed') {
-    // A version of the payment in a block is answered above, so what replaced it is its cancellation.
+    // A speed-up of the payment in a block is its live version whatever newer speed-up is still out (the store reads a
+    // confirmed speed-up first), so it is answered above; what replaced it here is its cancellation.
     return walletError(409, 'PaymentCancelled');
   }
   if (facts.status === 'queued' || facts.currentStatus === 'queued') {
@@ -188,8 +192,11 @@ export function minimumSpeedUpRate(fee: number, vsize: number): number {
   );
 }
 
+/** A further coin a speed-up may add: its value and the bytes of its previous transaction the PSBT carries. */
+export type SpeedUpCandidate = { value: number; previousBytes: number };
+
 /** What a replace-by-fee speed-up is computed from. */
-export type SpeedUpPlanInput<T extends { value: number }> = {
+export type SpeedUpPlanInput<T extends SpeedUpCandidate> = {
   /** The values of the live version's inputs, all P2WPKH; the replacement spends all of them. */
   inputValues: readonly number[];
   /** Sats to the destination; never changed. */
@@ -204,6 +211,11 @@ export type SpeedUpPlanInput<T extends { value: number }> = {
   hasChange: boolean;
   /** Further confirmed coins of the wallet that may be added, in the order to add them (largest first). */
   candidates: readonly T[];
+  /**
+   * Bytes of previous transactions the added coins may still put into the PSBT (`nonWitnessUtxo`, one copy per input):
+   * `MAX_PREVIOUS_TRANSACTIONS_BYTES` less what the live version's inputs carry, as `POST prepare` bounds a payment.
+   */
+  previousBytesBudget: number;
   /** The unconfirmed ancestors of the inputs (every input's unconfirmed ancestry); empty when all are confirmed. */
   ancestors: ReadonlyMap<string, MempoolAncestor>;
 };
@@ -225,21 +237,25 @@ export type SpeedUpPlan<T> = {
  * The replacement of a payment's live version: the same amount to the same destination, a change output, and the fee
  * `max(ceil(rate × vsize), currentFee + ceil(0.1 × vsize))` plus what unconfirmed ancestors of the inputs lack for the
  * rate ({@link packageFeeDeficit}). The fee comes from the change first; when it does not cover it, the next candidate
- * coin is added (only confirmed coins: rule 2), as long as a coin is worth more than the cost of spending it. The
- * amount is never reduced.
+ * coin is added (only confirmed coins: rule 2), as long as a coin is worth more than the cost of spending it. A coin
+ * whose previous transaction does not fit the rest of `previousBytesBudget` is skipped, so the signed PSBT stays within
+ * the `psbt` limit of submit as a prepared payment does. The amount is never reduced.
  *
  * Throws 422 `FeeRateTooLow` (with `min`) below {@link minimumSpeedUpRate}, 422 `SpeedUpSendsEverything` when the live
  * version has no change and there is no candidate coin, 422 `InsufficientFunds` when change and candidates do not
- * cover the fee (or more than {@link MAX_INPUTS} inputs would be needed), and 422 `TooManyUnconfirmedAncestors` of
- * {@link packageFeeDeficit}.
+ * cover the fee (or more than {@link MAX_INPUTS} inputs would be needed), 422 `PsbtTooLarge` instead when a coin was
+ * skipped for the budget, and 422 `TooManyUnconfirmedAncestors` of {@link packageFeeDeficit}.
  */
-export function planSpeedUp<T extends { value: number }>(input: SpeedUpPlanInput<T>): SpeedUpPlan<T> {
+export function planSpeedUp<T extends SpeedUpCandidate>(input: SpeedUpPlanInput<T>): SpeedUpPlan<T> {
   const min = minimumSpeedUpRate(input.currentFee, input.currentVsize);
   if (input.feeRate < min) {
     throw walletError(422, 'FeeRateTooLow', { min });
   }
   const candidates = input.candidates.filter((coin) => coin.value > feeForVsize(P2WPKH_INPUT_VBYTES, input.feeRate));
   const added: T[] = [];
+  let next = 0;
+  let budget = input.previousBytesBudget;
+  let skipped = false;
   for (;;) {
     const inputCount = input.inputValues.length + added.length;
     const vsize = estimateVsize(inputCount, [input.destinationScriptLength, P2WPKH_SCRIPT_LENGTH]);
@@ -256,15 +272,46 @@ export function planSpeedUp<T extends { value: number }>(input: SpeedUpPlanInput
     if (rest >= 0) {
       return { added, vsize, fee: fee + rest, change: 0, changeAddedToFee: rest, totalInput, packageFee };
     }
-    if (added.length === candidates.length || inputCount === MAX_INPUTS) {
+    // The next coin whose previous transaction fits the rest of the budget.
+    while (next < candidates.length && candidates[next].previousBytes > budget) {
+      next++;
+      skipped = true;
+    }
+    if (next === candidates.length || inputCount === MAX_INPUTS) {
       if (!input.hasChange && candidates.length === 0) {
         // Only a smaller amount could pay the higher fee, which a speed-up never does.
         throw walletError(422, 'SpeedUpSendsEverything');
       }
-      throw walletError(422, 'InsufficientFunds');
+      // As `POST prepare`: a selection that fails after a coin was left out for the budget answers `PsbtTooLarge`.
+      throw walletError(422, skipped ? 'PsbtTooLarge' : 'InsufficientFunds');
     }
-    added.push(candidates[added.length]);
+    budget -= candidates[next].previousBytes;
+    added.push(candidates[next]);
+    next++;
   }
+}
+
+/**
+ * The free outputs of a parent its child spends: the PSBT carries the parent (`parentBytes`, without witness) once per
+ * input (`nonWitnessUtxo`), so at most as many as copies of it fit `budget` (`MAX_PREVIOUS_TRANSACTIONS_BYTES`, the
+ * bound of `POST prepare`) and at most {@link MAX_INPUTS}; the largest first when not all fit, answered in output order.
+ * 422 `PsbtTooLarge` when not even one copy fits. A standard transaction has at most 100,000 bytes without witness,
+ * so a child of one spends at least six of its outputs.
+ */
+export function childInputs<T extends { vout: number; value: number }>(
+  free: readonly T[],
+  parentBytes: number,
+  budget: number,
+): T[] {
+  const fitting = Math.min(MAX_INPUTS, Math.floor(budget / parentBytes));
+  if (fitting === 0) {
+    throw walletError(422, 'PsbtTooLarge');
+  }
+  // Array sort is stable: of equal values the earlier output stays first.
+  return [...free]
+    .sort((a, b) => b.value - a.value)
+    .slice(0, fitting)
+    .sort((a, b) => a.vout - b.vout);
 }
 
 /** What a child that pays for its parent is computed from. */

@@ -1,5 +1,10 @@
 import { DataSource } from 'typeorm';
-import { BroadcastOutcome, OUTGOING_CHANNEL, OutgoingStore } from '../../../src/sync/bitcoin/outgoing-store';
+import {
+  BroadcastOutcome,
+  OUTGOING_CHANNEL,
+  OutgoingStore,
+  SUPERSEDED_ERROR,
+} from '../../../src/sync/bitcoin/outgoing-store';
 import { OUTGOING_CHANNEL as API_OUTGOING_CHANNEL } from '../../../src/bitcoin/bitcoin-send.store';
 import { SyncDatabase } from '../../../src/sync/database';
 import { freshSchema, testDatabaseUrl } from '../support/database';
@@ -94,6 +99,7 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
       dropped: [txid('a'), txid('b')],
       replaced: [txid('a')],
       unreplaced: [txid('c')],
+      superseded: [],
     });
     expect(await row('a')).toMatchObject({ status: 'replaced', last_error: null });
     expect(await row('b')).toMatchObject({ status: 'broadcast' });
@@ -163,26 +169,73 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
     await expect(store.followChain(600_000)).resolves.toMatchObject({
       confirmed: [txid('2'), txid('b')],
       replaced: [txid('1'), txid('a')],
+      // The newer versions conflict with the version in a block: rejected at once, without asking the node.
+      superseded: [txid('3'), txid('4')],
     });
     expect(await row('a')).toMatchObject({ status: 'replaced' });
     expect(await row('1')).toMatchObject({ status: 'replaced' });
-    expect(await row('3')).toMatchObject({ status: 'broadcast' });
-    expect(await row('4')).toMatchObject({ status: 'broadcast' });
+    expect(await row('2')).toMatchObject({ status: 'confirmed' });
+    expect(await row('3')).toMatchObject({ status: 'rejected', last_error: SUPERSEDED_ERROR, attempts: 0 });
+    expect(await row('4')).toMatchObject({ status: 'rejected', last_error: SUPERSEDED_ERROR });
+    expect(await row('b')).toMatchObject({ status: 'confirmed' });
 
-    // The newer versions are sent again once dropped and end rejected by the node (their inputs are spent); nothing
-    // older than a version in the mempool or a block is sent.
+    // Nothing is sent again: no version older than one in a block, and no newer one.
     const sent: string[] = [];
     while (
       await store.sendNext(async (due) => {
         sent.push(due.txid);
-        return { kind: 'rejected', error: 'bad-txns-inputs-missingorspent' };
+        return { kind: 'broadcast', nextAttemptMs: 600_000 };
       })
     ) {
       // all due rows
     }
-    expect(sent.sort()).toEqual([txid('3'), txid('4')]);
-    expect(await row('3')).toMatchObject({ status: 'rejected' });
-    expect(await row('4')).toMatchObject({ status: 'rejected' });
+    expect(sent).toEqual([]);
+    await expect(store.followChain(600_000)).resolves.toMatchObject({ replaced: [], superseded: [] });
+  });
+
+  // Review 2 (F1): a miner may take an older speed-up while a newer one is out; the newer one can never be in a block.
+  it('ends every newer version rejected once an older speed-up is in a block, and only on its own blockchain', async () => {
+    const at = (seconds: number) => new Date(Date.now() - seconds * 1_000);
+    const speedUp = (payment: string, seconds: number, status = 'broadcast') => ({
+      status,
+      replaces_txid: txid(payment),
+      replacement_kind: 'speedUp',
+      created_at: at(seconds),
+    });
+    // Payment 'a' with speed-ups '1', '2' (in a block), '3' (queued after it, not sent yet) and '4' out.
+    await outgoing('a', { status: 'broadcast', created_at: at(500) });
+    await outgoing('1', speedUp('a', 400));
+    await outgoing('2', speedUp('a', 300));
+    await outgoing('3', speedUp('a', 200, 'queued'));
+    await outgoing('4', speedUp('a', 100));
+    // Payment 'b' with speed-ups '5' (in a block) and '6' (the node refused it already): '6' keeps its reason.
+    await outgoing('b', { status: 'broadcast', created_at: at(500) });
+    await outgoing('5', speedUp('b', 400));
+    await outgoing('6', { ...speedUp('b', 300, 'rejected'), last_error: 'insufficient fee' });
+    // Payment 'c' whose speed-up '7' is out while its older speed-up of another blockchain is in a block there.
+    await outgoing('c', { status: 'broadcast', created_at: at(500) });
+    await outgoing('7', speedUp('c', 300));
+    await outgoing('8', speedUp('c', 400), 'BitcoinTestnet4');
+    await chain('a', 'dropped', null);
+    await chain('1', 'dropped', null);
+    await chain('2', 'confirmed', 102);
+    await chain('4', 'dropped', null);
+    await chain('b', 'dropped', null);
+    await chain('5', 'confirmed', 102);
+    await source.query(
+      `UPDATE "btc_outgoing_transaction" SET "status" = 'confirmed', "block_height" = 102 WHERE "txid" = $1`,
+      [txid('8')],
+    );
+
+    await expect(store.followChain(600_000)).resolves.toMatchObject({
+      confirmed: [txid('2'), txid('5')],
+      replaced: [txid('1'), txid('a'), txid('b')],
+      superseded: [txid('3'), txid('4')],
+    });
+    expect(await row('3')).toMatchObject({ status: 'rejected', last_error: SUPERSEDED_ERROR });
+    expect(await row('4')).toMatchObject({ status: 'rejected', last_error: SUPERSEDED_ERROR });
+    expect(await row('6')).toMatchObject({ status: 'rejected', last_error: 'insufficient fee' });
+    expect(await row('7')).toMatchObject({ status: 'broadcast' });
   });
 
   it('does not send an older version while a newer one is out, and sends it again once the newer one failed', async () => {
@@ -256,6 +309,7 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
       dropped: [txid('1')],
       replaced: [],
       unreplaced: [],
+      superseded: [],
     });
     expect(await row('a')).toMatchObject({ status: 'confirmed', block_height: 102, last_error: null });
     expect((await row('a')).confirmed_at).toEqual(new Date('2026-12-01T12:00:00Z'));
@@ -279,6 +333,7 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
       dropped: [],
       replaced: [],
       unreplaced: [],
+      superseded: [],
     });
   });
 

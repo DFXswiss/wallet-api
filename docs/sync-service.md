@@ -266,6 +266,9 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
      becomes `replaced` (with `bitcoinSpeedUp`: every version of a payment of which a newer version, a speed-up or a
      cancellation queued later, is in a block; docs/payment-lifecycle.md), and a `replaced` one whose replacement left every block again goes back to `broadcast` and is
      sent again once that replacement is no longer `broadcast` (step 2; a stale mempool view of the payment does not take `replaced` away);
+     a queued or broadcast replacement queued after a version of its payment that is in a block (the payment itself,
+     or an older speed-up) conflicts with it and ends `rejected` at once (`last_error` `superseded: an older version of
+the payment is in a block`, change `superseded`), instead of when the node refuses it after the rebroadcast pause;
   2. takes the due rows one by one (`FOR UPDATE SKIP LOCKED`, the attempt and its result in one database transaction,
      so a crash leaves the row due) and sends each with `blockchain.transaction.broadcast`: the txid back, or "already
      in the mempool / in the chain", is `broadcast`; a reason of the node for a transaction it will not take (spent

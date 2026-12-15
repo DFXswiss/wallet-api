@@ -20,7 +20,7 @@ import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
 import { DfxHistoryService } from '../../src/dfx-history/dfx-history.service';
 import { DfxHistoryStore } from '../../src/dfx-history/dfx-history.store';
 import { BitcoinStore, TransactionRow } from '../../src/sync/bitcoin/bitcoin-store';
-import { OutgoingStore } from '../../src/sync/bitcoin/outgoing-store';
+import { OutgoingStore, SUPERSEDED_ERROR } from '../../src/sync/bitcoin/outgoing-store';
 import { SyncDatabase } from '../../src/sync/database';
 import { matchJob } from '../../src/sync/dfx/dfx-module';
 import { HistoryStore } from '../../src/sync/dfx/history-store';
@@ -582,14 +582,16 @@ describe('history, balance, portfolio, receipts and export after a speed-up (dat
     const { funding, payment } = await paymentSent();
     const faster = speedUpOf(funding, 58_590n);
     await queue(faster, 40_000n, DESTINATION, { replaces_txid: payment.txid, replacement_kind: 'speedUp' });
-    // A miner takes the payment before the broadcaster sends the speed-up; the node then refuses it.
+    // A miner takes the payment before the broadcaster sends the speed-up: the sync service ends the speed-up at once
+    // (Review 2, F1), without sending it to the node.
     mine(payment);
     await syncPass();
-    await source.query(
-      `UPDATE "btc_outgoing_transaction" SET "status" = 'rejected', "last_error" = 'bad-txns-inputs-missingorspent'
-       WHERE "txid" = $1`,
-      [faster.txid],
-    );
+    expect(
+      await source.query(
+        `SELECT "status", "last_error", "attempts" FROM "btc_outgoing_transaction" WHERE "txid" = $1`,
+        [faster.txid],
+      ),
+    ).toEqual([{ status: 'rejected', last_error: SUPERSEDED_ERROR, attempts: 0 }]);
     const now = await views();
     expect(now.history).toEqual([
       [payment.txid, -40_282, 282, 'outgoing', true],
@@ -616,6 +618,98 @@ describe('history, balance, portfolio, receipts and export after a speed-up (dat
       status: 'rejected',
       replacementKind: 'speedUp',
     });
+  });
+
+  // Review 2, F1: a miner takes the older of two speed-ups while the newer one is out.
+  it('counts the older speed-up once when a miner takes it while a newer one is out, and says so everywhere', async () => {
+    const { funding, payment } = await paymentSent();
+    const first = speedUpOf(funding, 58_590n);
+    await queue(first, 40_000n, DESTINATION, { replaces_txid: payment.txid, replacement_kind: 'speedUp' });
+    broadcast(first);
+    await syncPass();
+    const second = speedUpOf(funding, 57_180n);
+    await queue(second, 40_000n, DESTINATION, { replaces_txid: payment.txid, replacement_kind: 'speedUp' });
+    broadcast(second);
+    await syncPass();
+    await fees();
+    const send = sendService();
+    // A payment of 20,000 sat prepared on the change of the newer speed-up (an unconfirmed output of the wallet).
+    const onChange = await send.prepare(ACCOUNT, REGTEST, {
+      addresses: [C0],
+      changeAddress: C0,
+      destination: DESTINATION,
+      amount: '20000',
+      feeRateSatPerVb: 2,
+      includeUnconfirmed: true,
+    });
+    expect(onChange.inputs.map((input) => input.txid)).toEqual([second.txid]);
+
+    // A miner that still had the first speed-up takes it; the second can never be in a block. The state of the
+    // reviewer: the first `confirmed`, the payment `replaced`, the second still `broadcast` (as a sync service before
+    // this change leaves it until the node refuses it, up to the rebroadcast pause later).
+    mine(first);
+    await syncPass();
+    await source.query(
+      `UPDATE "btc_outgoing_transaction" SET "status" = 'broadcast', "last_error" = NULL WHERE "txid" = $1`,
+      [second.txid],
+    );
+    const expectations = async () => {
+      const now = await views();
+      expect(now.history).toEqual([
+        [first.txid, -41_410, 1_410, 'outgoing', true],
+        [funding.txid, 100_000, 0, 'incoming', true],
+      ]);
+      expect(now.balance).toBe(58_590);
+      expect(now.merged).toEqual(
+        [
+          [entryId(first), 'send', 'completed'],
+          [entryId(funding), 'receive', 'completed'],
+        ].sort(),
+      );
+      expect(now.portfolio).toEqual({ balance: 58_590n, ledger: [-41_410n, 100_000n], ledgerTotal: 58_590n });
+      expect(await receipt(first.txid)).toEqual({
+        status: 'status.confirmed',
+        type: 'type.outgoing',
+        fee: 1_410,
+        txid: first.txid,
+      });
+      for (const old of [payment, second]) {
+        expect([null, 'dropped']).toContain(await receipt(old.txid));
+      }
+      expect(now.csv.filter((row) => row.startsWith('Withdrawal'))).toEqual([
+        expect.stringMatching(new RegExp(`^Withdrawal,,,0\\.0004141,BTC,0\\.0000141,BTC,.*${first.txid}`)),
+      ]);
+      // The payment reached its destination as the first speed-up: its row names it, and nothing can be sped up.
+      expect(now.account.outgoing.find((row) => row.txid === payment.txid)).toMatchObject({
+        status: 'replaced',
+        currentTxid: first.txid,
+        speedUp: { possible: false, reason: 'PaymentAlreadyConfirmed' },
+        cancellable: false,
+        cancellation: null,
+      });
+      expect(
+        await walletCodeAsync(() => send.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb: 30 })),
+      ).toEqual({ status: 409, code: 'PaymentAlreadyConfirmed' });
+      // The payment on the change of the second speed-up is never queued: its input is gone.
+      expect(
+        await walletCodeAsync(() =>
+          send.submit(ACCOUNT, REGTEST, { prepareId: onChange.prepareId, transactionHex: signedHex(onChange) }),
+        ),
+      ).toEqual({ status: 410, code: 'PrepareExpired' });
+    };
+    await expectations();
+
+    // The broadcaster follows the chain: the second speed-up ends rejected at once, and every answer stays the same.
+    await syncPass();
+    await expectations();
+    const statuses = await source.query(
+      `SELECT "txid", "status", "last_error" FROM "btc_outgoing_transaction" ORDER BY "created_at"`,
+    );
+    expect(statuses).toEqual([
+      { txid: payment.txid, status: 'replaced', last_error: null },
+      { txid: first.txid, status: 'confirmed', last_error: null },
+      { txid: second.txid, status: 'rejected', last_error: SUPERSEDED_ERROR },
+    ]);
   });
 
   it('counts a speed-up followed by a cancellation as one self-transfer that cost its fee', async () => {
