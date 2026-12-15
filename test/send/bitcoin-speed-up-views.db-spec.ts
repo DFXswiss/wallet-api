@@ -9,6 +9,8 @@ import { MAX_LIVE_PREPARES } from '../../src/bitcoin/bitcoin-limits';
 import { REGTEST_PARAMS } from '../../src/bitcoin/bitcoin-network';
 import { BitcoinSendService } from '../../src/bitcoin/bitcoin-send.service';
 import { BitcoinSendStore } from '../../src/bitcoin/bitcoin-send.store';
+import { txidFromSerialization } from '../../src/bitcoin/psbt-builder';
+import { parseRawTransaction } from '../../src/bitcoin/raw-transaction';
 import { BitcoinController } from '../../src/bitcoin/bitcoin.controller';
 import { ChainService } from '../../src/bitcoin/chain/chain.service';
 import { ChainStore } from '../../src/bitcoin/chain/chain.store';
@@ -993,8 +995,22 @@ describe('history, balance, portfolio, receipts and export after a speed-up (dat
     expect(refusal).toMatchObject({ code: 'PaymentSpedUp', replacedBy: faster.txid });
     const cancel = await send.prepareCancel(ACCOUNT, REGTEST, faster.txid);
     // The device's proof: the live version hashes to `replacesTxid` (the requested txid) and paid `originalFee`.
-    expect(cancel).toMatchObject({ replacesTxid: faster.txid, originalFee: 1_410, totalInput: 100_000 });
-    expect(btc.Transaction.fromRaw(Buffer.from(faster.hex, 'hex')).id).toBe(cancel.replacesTxid);
+    expect(cancel).toMatchObject({
+      replacesTxid: faster.txid,
+      originalTransaction: faster.hex,
+      originalFee: 1_410,
+      totalInput: 100_000,
+    });
+    const raw = Buffer.from(cancel.originalTransaction, 'hex');
+    const replaced = parseRawTransaction(raw);
+    expect(txidFromSerialization(replaced.withoutWitness)).toBe(cancel.replacesTxid);
+    // Signed: it carries its witnesses.
+    expect(replaced.withoutWitness.length).toBeLessThan(raw.length);
+    // Its fee, proven from it: the input it spends (the funding's 100,000 sat) minus its outputs.
+    expect(replaced.inputs.map((input) => [input.txid, input.vout])).toEqual([[funding.txid, 0]]);
+    expect(100_000n - replaced.outputs.reduce((sum, output) => sum + output.value, 0n)).toBe(
+      BigInt(cancel.originalFee),
+    );
     expect(cancel.inputs.map((input) => [input.txid, input.vout])).toEqual([[funding.txid, 0]]);
     await expect(
       send.submit(ACCOUNT, REGTEST, { prepareId: cancel.prepareId, transactionHex: signedHex(cancel) }),

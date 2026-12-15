@@ -1154,6 +1154,10 @@ export class BitcoinSendService {
         vsize: fee.vsize,
         originalFee: Number(payment.fee),
         originalAmount: Number(payment.amount),
+        // The signed payment as the node has it: the device hashes it to `replacesTxid` and proves the payment's fee
+        // and size from it and the input amounts of the PSBT, instead of trusting `originalFee`. After a speed-up it is
+        // the signed live version (`lockOutgoing` reads the live version's transaction), whose txid is `replacesTxid`.
+        originalTransaction: payment.rawHex,
         totalInput,
         inputs,
         outputs,
