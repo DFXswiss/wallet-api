@@ -7,7 +7,8 @@
 // of an account (routes, migration `1799010000000-WalletManagement`), of the fiat balances (endpoint side in
 // test/fiat/, sync side in test/sync/dfx/, migration `1799100000000-FiatBalance`), of the reload secret of a session
 // (route, migration `1799140000000-SessionReloadSecret`), of the live account events (stream, listener, migration
-// `1799210000000-LiveAccountEvents`), and of the feature switches and
+// `1799210000000-LiveAccountEvents`), of the speed-up of an unconfirmed transaction (routes, migration
+// `1799220000000-BitcoinSpeedUp`), and of the feature switches and
 // their guard (`test/wallet-features.spec.ts`), with 100 % coverage of these modules: `npm run test:sync`. It also runs
 // the passkey database tests (`test/passkey/`), which are not counted in its coverage. The `*.db-spec.ts` tests need a
 // Postgres database that they wipe, named by SYNC_TEST_DATABASE_URL (docs/sync-service.md). `npm test` runs the
@@ -111,6 +112,10 @@ module.exports = {
     'src/bitcoin/bitcoin-cancel.ts',
     'src/bitcoin/bitcoin-cancel.controller.ts',
     'src/migrations/1799161000000-BitcoinCancel.ts',
+    // Speeding up an unconfirmed transaction, replace-by-fee and child pays for parent (feature bitcoinSpeedUp).
+    'src/bitcoin/bitcoin-speed-up.ts',
+    'src/bitcoin/bitcoin-speed-up.controller.ts',
+    'src/migrations/1799220000000-BitcoinSpeedUp.ts',
     // Fee rates in 0.1 sat/vB steps in the prepared payments.
     'src/migrations/1799170000000-FractionalFeeRate.ts',
     // The mempool fee histogram of the next-block rate (feature nextBlockFee).

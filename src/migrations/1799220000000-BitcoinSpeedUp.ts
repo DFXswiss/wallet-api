@@ -26,15 +26,18 @@ export class BitcoinSpeedUp1799220000000 implements MigrationInterface {
 
   async up(queryRunner: QueryRunner): Promise<void> {
     await queryRunner.query(requireRoleSql(API_ROLE));
+    // Each check allows null explicitly: a check that evaluates to false refuses the row, and `NULL IN (...) AND false`
+    // is false, so without `IS NULL OR` every ordinary payment (or every cancellation) would be refused.
     for (const table of TABLES) {
       await queryRunner.query(
         `ALTER TABLE "${table}" ADD COLUMN "replacement_kind" text NULL ` +
-          `CONSTRAINT "CHK_${table}_replacement_kind" CHECK ("replacement_kind" IN ` +
-          `(${REPLACEMENT_KINDS.map((kind) => `'${kind}'`).join(', ')}) AND "replaces_txid" IS NOT NULL)`,
+          `CONSTRAINT "CHK_${table}_replacement_kind" CHECK ("replacement_kind" IS NULL OR ("replacement_kind" IN ` +
+          `(${REPLACEMENT_KINDS.map((kind) => `'${kind}'`).join(', ')}) AND "replaces_txid" IS NOT NULL))`,
       );
       await queryRunner.query(
         `ALTER TABLE "${table}" ADD COLUMN "parent_txid" text NULL ` +
-          `CONSTRAINT "CHK_${table}_parent_txid" CHECK ("parent_txid" ~ '^[0-9a-f]{64}$' AND "replaces_txid" IS NULL)`,
+          `CONSTRAINT "CHK_${table}_parent_txid" CHECK ("parent_txid" IS NULL OR ` +
+          `("parent_txid" ~ '^[0-9a-f]{64}$' AND "replaces_txid" IS NULL))`,
       );
     }
     await queryRunner.query(

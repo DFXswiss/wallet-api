@@ -37,7 +37,11 @@ broadcast ──its cancelling replacement in a block──> replaced ──reor
   row with `replaces_txid`) is in a block. Final: the payment never reached its destination, the replacement spent its
   inputs and paid them back to the wallet. A reorg that takes the replacement's block away sets it back to
   `broadcast`. While the replacement is `broadcast` or `confirmed`, the payment is never sent again. Its own
-  replacement is a payment of its own with these states.
+  replacement is a payment of its own with these states. With the feature `bitcoinSpeedUp` (README.md "Speed up a
+  transaction") a payment has versions: the payment and every row whose `replaces_txid` is the payment (its speed-ups
+  and cancellations, all spending an input common to every version). A version becomes `replaced` once a newer version
+  (queued later) is in a block, and is not sent again while a newer one is `broadcast` or `confirmed`; a version newer
+  than the one in a block ends `rejected`.
 
 `prepared` and `expired` come from the prepare row; every later status is the outbox row's `status`, moved only by
 the sync service from what the node and the chain show. A submitted prepare is never deleted, so its outbox row keeps
