@@ -2,11 +2,13 @@ import { HttpException } from '@nestjs/common';
 import { walletError } from '../common/wallet-error';
 import type { HistoryView, UtxoView } from './account-view';
 import { CancelOutgoingStatus, INCREMENTAL_RELAY_SAT_PER_VB } from './bitcoin-cancel';
+import { MAX_PAYMENT_VERSIONS } from './bitcoin-limits';
 import { DUST_THRESHOLD } from './bitcoin-network';
 import type { ParentTransaction } from './bitcoin-send.store';
 import { MAX_INPUTS, P2WPKH_INPUT_VBYTES, P2WPKH_SCRIPT_LENGTH, estimateVsize } from './coin-selection';
 import { feeForVsize, feeRateOf, feeRateSteps, rateOfSteps } from './fee-estimates';
 import { MempoolAncestor, PackageFee, packageFeeDeficit } from './package-fee';
+import { txidFromSerialization } from './psbt-builder';
 import { MAX_PREVIOUS_TRANSACTION_BYTES, ParsedTransaction, parseRawTransaction } from './raw-transaction';
 
 /**
@@ -107,6 +109,48 @@ export function parentStateRefusal(parent: ParentTransaction | undefined): HttpE
     return walletError(409, 'ParentReplaced');
   }
   return null;
+}
+
+/** A version of a payment: its txid and signed transaction (hex) as the outbox stores them. */
+export type PaymentVersion = { txid: string; rawHex: string };
+
+/**
+ * `versionTransactionsHex` of an outgoing speed-up: the signed transactions of the payment and of its `speedUps` (the
+ * versions the store reads, oldest first), in that order, ending with the live version `currentTxid`. Null, so the
+ * route answers 409 `SpeedUpNotPossible` instead of a gap, when they are no such chain: more than
+ * {@link MAX_PAYMENT_VERSIONS} versions, a signed transaction that cannot be read or whose txid is not the stored one,
+ * or a last version that is not `currentTxid`. A txid stored twice (the same transaction queued again) is one version.
+ */
+export function versionChain(
+  payment: PaymentVersion,
+  speedUps: readonly PaymentVersion[],
+  currentTxid: string,
+): string[] | null {
+  const versions: PaymentVersion[] = [];
+  for (const version of [payment, ...speedUps]) {
+    // Stored twice: one version, at its first place, with the newest row's transaction (the one the outbox follows).
+    const index = versions.findIndex((known) => known.txid === version.txid);
+    if (index < 0) {
+      versions.push(version);
+    } else {
+      versions[index] = version;
+    }
+  }
+  if (versions.length > MAX_PAYMENT_VERSIONS || versions[versions.length - 1].txid !== currentTxid) {
+    return null;
+  }
+  for (const version of versions) {
+    let txid: string;
+    try {
+      txid = txidFromSerialization(parseRawTransaction(Buffer.from(version.rawHex, 'hex')).withoutWitness);
+    } catch {
+      return null;
+    }
+    if (txid !== version.txid) {
+      return null;
+    }
+  }
+  return versions.map((version) => version.rawHex);
 }
 
 /**

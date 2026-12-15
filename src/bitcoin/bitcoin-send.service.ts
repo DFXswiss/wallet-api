@@ -8,6 +8,7 @@ import { PaymentFiat, PriceValueService } from '../prices/price-value.service';
 import { BitcoinPreparedInput, BitcoinPreparedOutput } from '../entities/bitcoin-prepared-payment.entity';
 import {
   MAX_LIVE_PREPARES,
+  MAX_PAYMENT_VERSIONS,
   MAX_PREVIOUS_TRANSACTIONS_BYTES,
   MAX_REQUESTED_ADDRESSES_PER_ACCOUNT,
   MAX_SPENDABLE_OUTPUTS_READ,
@@ -42,6 +43,7 @@ import {
   signalsReplaceability,
   speedUpRefusal,
   speedUpView,
+  versionChain,
 } from './bitcoin-speed-up';
 import {
   BitcoinChildPaysForParentRequestDto,
@@ -1222,6 +1224,16 @@ export class BitcoinSendService {
       if (unresolved) {
         throw paymentUnresolved(unresolved);
       }
+      // Every version of the payment from the payment to the live one, so the device can follow the chain from the
+      // payment the customer named to the version it replaces (`versionTransactionsHex`); no answer with a gap.
+      const versionTransactionsHex = versionChain(
+        { txid: payment.txid, rawHex: payment.paymentRawHex as string },
+        await tx.paymentSpeedUps(payment.txid, walletAccountId, MAX_PAYMENT_VERSIONS),
+        payment.currentTxid as string,
+      );
+      if (versionTransactionsHex === null) {
+        throw walletError(409, 'SpeedUpNotPossible');
+      }
       // One replacement at a time: a cancellation or speed-up prepared before and not submitted is superseded.
       await tx.endPreparedReplacements(payment.txid, walletAccountId);
       const current = parseRawTransaction(Buffer.from(payment.rawHex, 'hex'));
@@ -1333,6 +1345,7 @@ export class BitcoinSendService {
         kind: 'speedUp' as const,
         replacesTxid: payment.txid,
         currentTxid: payment.currentTxid as string,
+        versionTransactionsHex,
         psbt: unsigned.psbt,
         txid: unsigned.txid,
         destination: destination.address,

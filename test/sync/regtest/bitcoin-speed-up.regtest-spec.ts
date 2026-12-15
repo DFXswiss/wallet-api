@@ -282,6 +282,7 @@ describe('speeding up a transaction against regtest (wallet-api, sync service, e
       addedInputs: 0,
     });
     expect(faster.originalTransactionHex).toBe(sign(payment));
+    expect(faster.versionTransactionsHex).toEqual([sign(payment)]);
     expect(faster.additionalFee).toBe(faster.fee - payment.fee);
     expect(faster.change).toBe(payment.change - faster.additionalFee);
     const result = await submit(faster);
@@ -357,15 +358,27 @@ describe('speeding up a transaction against regtest (wallet-api, sync service, e
     await fund(addressOf(0, 3), '0.5');
     const payment = await pay([addressOf(0, 3)], 3);
     const first = await speedUp(payment.txid, 4);
-    await submit(first);
+    expect(first.versionTransactionsHex).toEqual([sign(payment)]);
+    expect(await submit(first)).toMatchObject({ httpStatus: 200, body: { status: 'broadcast' } });
+    expect(mempool()).toContain(first.txid);
     // Not above the live rate: refused before anything is built.
     expect(await code(() => speedUp(payment.txid, 4))).toEqual({ status: 422, code: 'FeeRateTooLow' });
     const second = await speedUp(payment.txid, 8);
     expect(second).toMatchObject({ currentTxid: first.txid, currentFee: first.fee });
-    await submit(second);
+    expect(second.versionTransactionsHex).toEqual([sign(payment), sign(first)]);
+    expect(await submit(second)).toMatchObject({ httpStatus: 200, body: { status: 'broadcast' } });
     expect(mempool()).toContain(second.txid);
     expect(mempool()).not.toContain(first.txid);
     expect(packageRate(second.txid)).toBeGreaterThanOrEqual(8);
+    // A third speed-up (not sent) names the whole chain: as the node decodes them, the versions that were really
+    // broadcast, in order, the last one the version it replaces.
+    const third = await speedUp(payment.txid, 12);
+    expect(third.currentTxid).toBe(second.txid);
+    expect(
+      third.versionTransactionsHex.map((hex) => cliJson<{ txid: string }>('decoderawtransaction', hex).txid),
+    ).toEqual([payment.txid, first.txid, second.txid]);
+    expect(third.versionTransactionsHex).toEqual([sign(payment), sign(first), sign(second)]);
+    expect(third.versionTransactionsHex[2]).toBe(third.originalTransactionHex);
 
     const cancel = await patiently(() => service.prepareCancel(ACCOUNT, REGTEST, payment.txid));
     expect(cancel.inputs).toEqual(second.inputs);

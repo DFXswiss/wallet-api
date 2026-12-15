@@ -39,7 +39,7 @@ describe.each<[string, WalletFamilies, boolean, string | null]>([
     }),
   };
   const service = {
-    prepareSpeedUp: jest.fn(async () => ({ prepareId: 'p', kind: 'speedUp' })),
+    prepareSpeedUp: jest.fn(async () => ({ prepareId: 'p', kind: 'speedUp', versionTransactionsHex: ['00'] })),
     prepareChildPaysForParent: jest.fn(async () => ({ prepareId: 'c', kind: 'childPaysForParent' })),
   };
   const prepares = { take: jest.fn() };
@@ -108,6 +108,12 @@ describe.each<[string, WalletFamilies, boolean, string | null]>([
       }
       expect(response.status).toBe(201);
       expect(json).toMatchObject({ prepareId: answer });
+      // Only the outgoing route answers the versions of the payment (`versionTransactionsHex`), as the service gives them.
+      if (answer === 'p') {
+        expect(json.versionTransactionsHex).toEqual(['00']);
+      } else {
+        expect(json).not.toHaveProperty('versionTransactionsHex');
+      }
       expect(prepares.take).toHaveBeenCalledWith('account');
       expect(call()).toHaveBeenCalledWith(
         'account',

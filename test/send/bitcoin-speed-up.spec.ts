@@ -1,7 +1,8 @@
 import * as btc from '@scure/btc-signer';
 import { HttpException } from '@nestjs/common';
 import type { HistoryView, UtxoView } from '../../src/bitcoin/account-view';
-import { MAX_LIVE_PREPARES } from '../../src/bitcoin/bitcoin-limits';
+import { MAX_LIVE_PREPARES, MAX_PAYMENT_VERSIONS } from '../../src/bitcoin/bitcoin-limits';
+import { txidFromSerialization } from '../../src/bitcoin/psbt-builder';
 import { outgoingView, signalsFromHex } from '../../src/bitcoin/bitcoin-send.service';
 import { OutgoingRow } from '../../src/bitcoin/bitcoin-send.store';
 import {
@@ -16,6 +17,7 @@ import {
   signalsReplaceability,
   speedUpRefusal,
   speedUpView,
+  versionChain,
 } from '../../src/bitcoin/bitcoin-speed-up';
 import { REGTEST_PARAMS } from '../../src/bitcoin/bitcoin-network';
 import { MAX_INPUTS } from '../../src/bitcoin/coin-selection';
@@ -101,6 +103,34 @@ describe('the rules of a speed-up', () => {
     expect(code({ status: 'mempool', blockHeight: 100, rawHex: '' })).toEqual([409, 'ParentConfirmed']);
     expect(code({ status: 'dropped', blockHeight: null, rawHex: '' })).toEqual([409, 'ParentReplaced']);
     expect(code({ status: 'mempool', blockHeight: null, rawHex: '' })).toBeNull();
+  });
+
+  it('answers the versions of a payment as a chain, or null instead of a gap', () => {
+    const { store } = sendSetup();
+    // Distinct transactions by their value.
+    const version = (value: number) => {
+      const output = store.fund(value, '9', RECEIVE, false);
+      return { txid: output.txid, rawHex: store.transactions.get(output.txid) as string };
+    };
+    const [payment, one, two] = [version(30_000), version(30_001), version(30_002)];
+    expect(versionChain(payment, [], payment.txid)).toEqual([payment.rawHex]);
+    expect(versionChain(payment, [one, two], two.txid)).toEqual([payment.rawHex, one.rawHex, two.rawHex]);
+    // A txid stored twice is one version, at its first place.
+    expect(versionChain(payment, [one, one, two], two.txid)).toEqual([payment.rawHex, one.rawHex, two.rawHex]);
+    expect(versionChain(payment, [one, two, one], one.txid)).toBeNull();
+    // The last version must be the one that is replaced.
+    expect(versionChain(payment, [one, two], one.txid)).toBeNull();
+    expect(versionChain(payment, [], one.txid)).toBeNull();
+    // A transaction that cannot be read, or that is not the one of its txid.
+    expect(versionChain(payment, [{ txid: one.txid, rawHex: 'zz' }], one.txid)).toBeNull();
+    expect(versionChain(payment, [{ txid: one.txid, rawHex: two.rawHex }], one.txid)).toBeNull();
+    expect(versionChain({ txid: payment.txid, rawHex: one.rawHex }, [], payment.txid)).toBeNull();
+    // At most MAX_PAYMENT_VERSIONS versions.
+    const many = Array.from({ length: MAX_PAYMENT_VERSIONS }, (_, index) => version(40_000 + index));
+    expect(versionChain(payment, many.slice(1), many[MAX_PAYMENT_VERSIONS - 1].txid)).toHaveLength(
+      MAX_PAYMENT_VERSIONS,
+    );
+    expect(versionChain(payment, many, many[MAX_PAYMENT_VERSIONS - 1].txid)).toBeNull();
   });
 
   it('reads whether a stored transaction pays one of the scripts (F4)', () => {
@@ -628,7 +658,10 @@ describe('prepareSpeedUp', () => {
       addedInputs: 0,
       inputs: payment.inputs,
       originalTransactionHex: signed,
+      // A first speed-up: the payment is the only version, equal to `originalTransactionHex`.
+      versionTransactionsHex: [signed],
     });
+    expect(store.versionReads).toEqual([[payment.txid, MAX_PAYMENT_VERSIONS]]);
     expect(speedUp.currentFeeRate).toBeGreaterThanOrEqual(2);
     expect(speedUp.feeRateLimits).toEqual({ min: 0.1, max: 1_000 });
     expect(speedUp).not.toHaveProperty('packageFee');
@@ -697,6 +730,57 @@ describe('prepareSpeedUp', () => {
     expect(
       await walletCodeAsync(() => service.prepareSpeedUp(ACCOUNT, REGTEST, first.txid, { feeRateSatPerVb: 20 })),
     ).toEqual({ status: 409, code: 'SpeedUpNotPossible' });
+  });
+
+  it('answers every version of the payment in order, from the payment to the one it replaces', async () => {
+    const { service, store, payment } = await sent();
+    const speed = (feeRateSatPerVb: number) =>
+      service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb });
+    const first = await speed(10);
+    expect(first.versionTransactionsHex).toEqual([signedHex(payment)]);
+    await submit(service, first);
+    const second = await speed(12);
+    expect(second).toMatchObject({
+      currentTxid: first.txid,
+      versionTransactionsHex: [signedHex(payment), signedHex(first)],
+      originalTransactionHex: signedHex(first),
+    });
+    await submit(service, second);
+    // A speed-up the node refused and a cancellation are no versions the chain went through.
+    const secondRow = store.rowOf(second.prepareId)!;
+    store.outbox.set('refused', { ...secondRow, txid: 'e'.repeat(64), prepareId: null, status: 'rejected' });
+    store.outbox.set('cancel', {
+      ...secondRow,
+      txid: 'c'.repeat(64),
+      prepareId: null,
+      replacementKind: null,
+      status: 'failed',
+    });
+    const third = await speed(14);
+    expect(third.currentTxid).toBe(second.txid);
+    expect(third.versionTransactionsHex).toEqual([signedHex(payment), signedHex(first), signedHex(second)]);
+    expect(third.versionTransactionsHex[third.versionTransactionsHex.length - 1]).toBe(third.originalTransactionHex);
+    // The chain's txids are the versions' txids, in order.
+    const txidOf = (hex: string) => txidFromSerialization(parseRawTransaction(Buffer.from(hex, 'hex')).withoutWitness);
+    expect(third.versionTransactionsHex.map(txidOf)).toEqual([payment.txid, first.txid, second.txid]);
+    // Another account's rows are no versions of this payment.
+    expect(store.versionReads.every(([txid]) => txid === payment.txid)).toBe(true);
+  });
+
+  it('refuses a speed-up whose versions are no readable chain', async () => {
+    const { service, store, payment } = await sent();
+    const speed = () => service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb: 30 });
+    const first = await service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb: 10 });
+    await submit(service, first);
+    const firstRow = store.rowOf(first.prepareId)!;
+    const firstHex = firstRow.rawHex;
+    // A stored version whose transaction is not the one of its txid: no answer with a gap, and nothing prepared.
+    firstRow.rawHex = signedHex(payment);
+    const before = store.prepared.size;
+    expect(await walletCodeAsync(speed)).toEqual({ status: 409, code: 'SpeedUpNotPossible' });
+    expect(store.prepared.size).toBe(before);
+    firstRow.rawHex = firstHex;
+    await expect(speed()).resolves.toMatchObject({ versionTransactionsHex: [signedHex(payment), firstHex] });
   });
 
   it('can be cancelled after a speed-up, and is not sped up after a cancellation', async () => {

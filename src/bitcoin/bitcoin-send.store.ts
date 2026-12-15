@@ -752,6 +752,27 @@ export class SpendTransaction {
   }
 
   /**
+   * The speed-ups of the account's payment `txid` (feature `bitcoinSpeedUp`) that are or were a version of it in the
+   * mempool or a block: queued, broadcast, confirmed or `replaced`, never one the node refused or that failed, with
+   * their signed transactions, oldest first (the order of the versions, as {@link REPLACED_BY_JOIN} reads it), at most
+   * `limit`. A cancellation is none. Read under the spend lock, so no speed-up of the payment is queued meanwhile.
+   */
+  async paymentSpeedUps(
+    txid: string,
+    walletAccountId: string,
+    limit: number,
+  ): Promise<Array<{ txid: string; rawHex: string }>> {
+    return this.runner.query(
+      `SELECT o."txid", o."raw_hex" AS "rawHex" FROM "btc_outgoing_transaction" o
+       WHERE o."blockchain" = $1 AND o."wallet_account_id" = $2 AND o."replaces_txid" = $3
+         AND o."replacement_kind" = 'speedUp' AND o."multisig_descriptor_id" IS NULL
+         AND o."status" IN ('queued', 'broadcast', 'confirmed', 'replaced')
+       ORDER BY o."created_at", o."id" LIMIT $4`,
+      [this.blockchain, walletAccountId, txid, limit],
+    );
+  }
+
+  /**
    * Ends every live, unsubmitted prepared replacement of the account's payment `txid` (a cancellation or a speed-up):
    * a new cancellation or speed-up supersedes one the client prepared and lost or left (a reload, another device, another
    * fee rate), and a late submit of the older one answers 410 `PrepareExpired`. Its `expires_at` becomes the start of

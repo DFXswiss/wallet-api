@@ -2,7 +2,7 @@ import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { IsArray, IsBoolean, IsNumber, IsString } from 'class-validator';
 import { IsAbsentOr } from '../common/is-absent-or.decorator';
 import { FeeRateLimitsDto } from './bitcoin-fees.dto';
-import { MAX_WALLET_ADDRESSES } from './bitcoin-limits';
+import { MAX_PAYMENT_VERSIONS, MAX_WALLET_ADDRESSES } from './bitcoin-limits';
 import {
   BitcoinPackageFeeDto,
   BitcoinPrepareFiatDto,
@@ -170,6 +170,21 @@ export class BitcoinSpeedUpPrepareResponseDto extends BitcoinSpeedUpPrepareBaseD
 
   @ApiProperty({ description: 'The version it replaces: the payment or its live speed-up.' })
   currentTxid: string;
+
+  @ApiProperty({
+    type: [String],
+    minItems: 1,
+    maxItems: MAX_PAYMENT_VERSIONS,
+    description:
+      'Hex: the signed transactions of every version of the payment, in order, from the payment itself (txid ' +
+      '`replacesTxid`) to the version that is replaced (txid `currentTxid`), both included: one element for a first ' +
+      'speed-up, and the last element always equals `originalTransactionHex`. Read from the outbox of this service ' +
+      '(the payment and its speed-ups of this account that are queued, broadcast, confirmed or replaced, never a ' +
+      'refused one), so the device can follow the chain from the payment the customer named to the version it ' +
+      `replaces. At most ${MAX_PAYMENT_VERSIONS}; a payment with more versions, or whose versions cannot be read ` +
+      'as such a chain, answers 409 `SpeedUpNotPossible`.',
+  })
+  versionTransactionsHex: string[];
 
   @ApiProperty({ description: 'Sats to the destination; the payment’s amount, never changed.' })
   amount: number;

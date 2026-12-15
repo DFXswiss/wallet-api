@@ -1652,8 +1652,16 @@ transaction; for a child the rate of the whole package), `additionalFee`, `remai
 `vsize`, `totalInput`, `inputs`, `outputs`, `feeRateLimits`, `originalTransactionHex` (the signed transaction that is
 replaced, or the parent, so the device can check recipient, amount and the current fee itself), `packageFee` when
 ancestors are paid for (always for a child), and `fiat` as on `POST prepare` (only while `fiatValues` is on). The
-outgoing route adds `replacesTxid`, `currentTxid`, `change`, `changeAddress`, `changeAddedToFee` and `addedInputs`; the
-incoming route adds `parentTxid`. Common errors of both: 400 `FeeRateChoiceInvalid`, `AddressInvalid`,
+outgoing route adds `replacesTxid`, `currentTxid`, `versionTransactionsHex`, `change`, `changeAddress`,
+`changeAddedToFee` and `addedInputs`; the incoming route adds `parentTxid`. `versionTransactionsHex` (array of hex
+strings) holds the signed transactions of every version of the payment, in order, from the payment itself (txid
+`replacesTxid`) to the version that is replaced (txid `currentTxid`), both included, so the device can prove that the
+version it replaces belongs to the payment the customer named: one element for a first speed-up, and the last element
+always equals `originalTransactionHex`. The versions are the payment and its speed-ups of this account that are queued,
+broadcast, confirmed or `replaced` (never one the node refused or that failed, never a cancellation), read from the
+outbox of this service. At most 25 (`MAX_PAYMENT_VERSIONS`); a payment with more versions, or whose versions cannot be
+read as such a chain (a stored transaction whose txid is not its own, a last version that is not `currentTxid`),
+answers 409 `SpeedUpNotPossible` instead of a gap. Common errors of both: 400 `FeeRateChoiceInvalid`, `AddressInvalid`,
 `AddressesOfSeveralWallets`; 403 `WalletFeatureDisabled` (`bip32Derivation` while `hardwareWallets` is off); 409
 `AccountSyncPending`, `TooManyAddresses`, `PaymentUnresolved`; 422 `DerivationUnknown`; 503
 `ChainSyncStale`, `FeeEstimatesStale`, `FeeEstimatesUnavailable`, `SpendLockBusy` (with `Retry-After: 5`).

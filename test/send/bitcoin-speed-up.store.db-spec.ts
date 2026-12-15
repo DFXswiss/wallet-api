@@ -169,6 +169,44 @@ describe('BitcoinSendStore and the speed-up (Postgres, role wallet_api)', () => 
     expect((await rowsOf()).get(txid('a'))).toMatchObject({ currentTxid: txid('a') });
   });
 
+  it('reads the speed-ups of a payment that were versions of it, oldest first', async () => {
+    await row('a', { status: 'broadcast', created_at: ago(300) });
+    await row('1', { status: 'replaced', replaces_txid: txid('a'), replacement_kind: 'speedUp', created_at: ago(250) });
+    await row('2', { status: 'rejected', replaces_txid: txid('a'), replacement_kind: 'speedUp', created_at: ago(200) });
+    await row('3', { status: 'failed', replaces_txid: txid('a'), replacement_kind: 'speedUp', created_at: ago(150) });
+    await row('4', {
+      status: 'broadcast',
+      replaces_txid: txid('a'),
+      replacement_kind: 'speedUp',
+      created_at: ago(100),
+    });
+    await row('c', { status: 'broadcast', replaces_txid: txid('a'), created_at: ago(90) });
+    await row('5', { status: 'confirmed', replaces_txid: txid('a'), replacement_kind: 'speedUp', created_at: ago(80) });
+    await row('6', { status: 'queued', replaces_txid: txid('a'), replacement_kind: 'speedUp', created_at: ago(70) });
+    // Another account's speed-up of the same txid, and a speed-up of another payment.
+    await owner.query(
+      `INSERT INTO "btc_outgoing_transaction" ("blockchain", "txid", "wallet_account_id", "raw_hex", "inputs", "amount",
+         "fee", "destination", "status", "replaces_txid", "replacement_kind", "created_at")
+       VALUES ($1, $2, $3, '77', '[]', 1, 1, 'bcrt1qdestination', 'broadcast', $4, 'speedUp', $5),
+         ($1, $6, $7, '88', '[]', 1, 1, 'bcrt1qdestination', 'broadcast', $8, 'speedUp', $5)`,
+      [REGTEST, txid('7'), OTHER, txid('a'), ago(60), txid('8'), ACCOUNT, txid('b')],
+    );
+    const read = (account: string, limit = 25, blockchain = REGTEST) =>
+      store.underSpendLock(blockchain, account, (tx) => tx.paymentSpeedUps(txid('a'), account, limit));
+    expect(await read(ACCOUNT)).toEqual([
+      { txid: txid('1'), rawHex: '11' },
+      { txid: txid('4'), rawHex: '44' },
+      { txid: txid('5'), rawHex: '55' },
+      { txid: txid('6'), rawHex: '66' },
+    ]);
+    expect(await read(ACCOUNT, 2)).toEqual([
+      { txid: txid('1'), rawHex: '11' },
+      { txid: txid('4'), rawHex: '44' },
+    ]);
+    expect(await read(OTHER)).toEqual([{ txid: txid('7'), rawHex: '77' }]);
+    expect(await read(ACCOUNT, 25, 'BitcoinTestnet4')).toEqual([]);
+  });
+
   /** A prepared payment of `account` (as the owner) that spends `inputs`; live unless `expires` says otherwise. */
   async function prepareOn(
     inputs: { txid: string; vout: number }[],

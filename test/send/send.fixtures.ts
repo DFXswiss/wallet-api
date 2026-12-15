@@ -73,6 +73,8 @@ export class MemorySendStore {
   readonly mempool = new Map<string, MempoolAncestor>();
   /** The txids of every `mempoolAncestors` read. */
   readonly ancestorReads: string[][] = [];
+  /** The payment and the limit of every `paymentSpeedUps` read. */
+  readonly versionReads: Array<[string, number]> = [];
   readonly prepared = new Map<string, MemoryPrepared>();
   /** `btc_transaction` rows a child may pay for (feature bitcoinSpeedUp), by txid. */
   readonly parents = new Map<string, ParentTransaction>();
@@ -552,6 +554,29 @@ class MemorySpendTransaction {
       }
     }
     return ended;
+  }
+
+  /**
+   * Like the SQL: the account's speed-ups of the payment that are queued, broadcast, confirmed or replaced, oldest first
+   * (the insertion order), at most `limit`. Records each read in `versionReads`.
+   */
+  async paymentSpeedUps(
+    txid: string,
+    walletAccountId: string,
+    limit: number,
+  ): Promise<Array<{ txid: string; rawHex: string }>> {
+    this.store.versionReads.push([txid, limit]);
+    return [...this.store.outbox.values()]
+      .filter(
+        (row) =>
+          row.blockchain === this.blockchain &&
+          row.walletAccountId === walletAccountId &&
+          row.replacesTxid === txid &&
+          row.replacementKind === 'speedUp' &&
+          ['queued', 'broadcast', 'confirmed', 'replaced'].includes(row.status),
+      )
+      .slice(0, limit)
+      .map((row) => ({ txid: row.txid, rawHex: row.rawHex }));
   }
 
   /** Like the SQL: ends the account's live, unsubmitted prepared children of the parent now. */
