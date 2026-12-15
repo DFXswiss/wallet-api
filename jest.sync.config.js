@@ -104,6 +104,8 @@ module.exports = {
     'src/bitcoin/bitcoin-cancel.ts',
     'src/bitcoin/bitcoin-cancel.controller.ts',
     'src/migrations/1799161000000-BitcoinCancel.ts',
+    // Fee rates in 0.1 sat/vB steps in the prepared payments.
+    'src/migrations/1799170000000-FractionalFeeRate.ts',
     // The mempool fee histogram of the next-block rate (feature nextBlockFee).
     'src/migrations/1799180000000-FeeHistogram.ts',
     // The derivation of a hardware wallet's keys in a prepared payment.

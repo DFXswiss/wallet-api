@@ -56,16 +56,20 @@ async function errorOf(promise: Promise<unknown>): Promise<unknown> {
 
 describe('the bounds of a custom fee rate', () => {
   it.each<[number, number]>([
+    [0.1, 10],
+    [0.2, 10],
     [1, 10],
     [2, 10],
+    [2.5, 12.5],
     [3, 15],
+    [12.4, 62],
     [12, 60],
     [199, 995],
     [200, 1000],
     [201, 1000],
     [5000, 1000],
-  ])('takes fast %i to the bounds 1 to %i', (fast, max) => {
-    expect(customFeeRateLimits({ fast, normal: 1, slow: 1 })).toEqual({ min: 1, max });
+  ])('takes fast %s to the bounds 0.1 (the relay minimum) to %s', (fast, max) => {
+    expect(customFeeRateLimits({ fast, normal: 0.1, slow: 0.1 })).toEqual({ min: 0.1, max });
   });
 
   it('has a fixed user sentence without the bounds, and is final', () => {
@@ -94,13 +98,13 @@ describe('GET fees with the feature customFeeRate', () => {
     blockchain: REGTEST,
     source: 'sync',
     unit: 'sat/vB',
-    rates: { fast: 13, normal: 6, slow: 2 },
+    rates: { fast: 12.4, normal: 6, slow: 2 },
     syncedAt: row.syncedAt.toISOString(),
     stale: false,
   };
 
   it('adds the bounds from the stored rates while it is on', async () => {
-    await expect(chain(row, ON()).fees(REGTEST, now)).resolves.toEqual({ ...before, custom: { min: 1, max: 65 } });
+    await expect(chain(row, ON()).fees(REGTEST, now)).resolves.toEqual({ ...before, custom: { min: 0.1, max: 62 } });
   });
 
   it('adds the bounds from the fallback rates while it is on', async () => {
@@ -111,7 +115,7 @@ describe('GET fees with the feature customFeeRate', () => {
       rates: { fast: 3, normal: 2, slow: 1 },
       syncedAt: null,
       stale: false,
-      custom: { min: 1, max: 15 },
+      custom: { min: 0.1, max: 15 },
     });
   });
 
@@ -139,10 +143,17 @@ describe('POST prepare with a custom fee rate', () => {
     return context;
   }
 
-  // The memory store holds the estimates { 1: 3, 6: 2, 144: 1 }: fast 3, so the bounds are 1 to 15.
+  // The memory store holds the estimates { 1: 3, 6: 2, 144: 1 }: fast 3, so the bounds are 0.1 to 15.
   it('accepts a rate within the bounds and answers the bounds with the fee while it is on', async () => {
     const { service } = funded(ON());
-    for (const rate of [1, 15]) {
+    // 141 vB: the fee is ceil(rate × 141) sats, so 0.1 sat/vB pays 15 sats and never less than the rate.
+    for (const [rate, fee] of [
+      [0.1, 15],
+      [0.2, 29],
+      [1, 141],
+      [1.3, 184],
+      [15, 2115],
+    ]) {
       const prepared = await funded(ON()).service.prepare(ACCOUNT, REGTEST, {
         addresses: [RECEIVE, CHANGE],
         changeAddress: CHANGE,
@@ -150,7 +161,8 @@ describe('POST prepare with a custom fee rate', () => {
         amount: '40000',
         feeRateSatPerVb: rate,
       });
-      expect(prepared).toMatchObject({ feeRate: rate, fee: 141 * rate, feeRateLimits: { min: 1, max: 15 } });
+      expect(prepared).toMatchObject({ feeRate: rate, fee, vsize: 141, feeRateLimits: { min: 0.1, max: 15 } });
+      expect(prepared.fee / prepared.vsize).toBeGreaterThanOrEqual(rate);
     }
     // A choice gets no bounds.
     const choice = await service.prepare(ACCOUNT, REGTEST, {
@@ -173,20 +185,20 @@ describe('POST prepare with a custom fee rate', () => {
       amount: '40000',
       feeRateSatPerVb: 16,
     };
-    expect(await errorOf(service.prepare(ACCOUNT, REGTEST, dto))).toEqual(outOfRange(1, 15));
+    expect(await errorOf(service.prepare(ACCOUNT, REGTEST, dto))).toEqual(outOfRange(0.1, 15));
     expect(store.prepared.size).toBe(0);
     expect(store.locks).toEqual([]);
     // Higher estimates raise the bound.
     store.fees = { estimates: { '1': 4 }, ageMs: 0 };
     await expect(service.prepare(ACCOUNT, REGTEST, dto)).resolves.toMatchObject({
       feeRate: 16,
-      feeRateLimits: { min: 1, max: 20 },
+      feeRateLimits: { min: 0.1, max: 20 },
     });
   });
 
-  it('keeps 400 FeeRateChoiceInvalid for rates that are no integer from 1 to 1000 while it is on', async () => {
+  it('keeps 400 FeeRateChoiceInvalid for rates that are no multiple of 0.1 from 0.1 to 1000 while it is on', async () => {
     const { service } = funded(ON());
-    for (const feeRateSatPerVb of [0, 1.5, 1001]) {
+    for (const feeRateSatPerVb of [0, 0.05, 0.15, 1001]) {
       expect(
         await walletCodeAsync(() =>
           service.prepare(ACCOUNT, REGTEST, {
@@ -223,7 +235,7 @@ describe('POST prepare with a custom fee rate', () => {
     // Empty estimates on regtest outside prd: the fallback rates (fast 3) give the bounds.
     store.fees = { estimates: {}, ageMs: 0 };
     await expect(service.prepare(ACCOUNT, REGTEST, dto)).resolves.toMatchObject({
-      feeRateLimits: { min: 1, max: 15 },
+      feeRateLimits: { min: 0.1, max: 15 },
     });
   });
 
@@ -309,14 +321,18 @@ describe('the custom fee rate over HTTP', () => {
     try {
       const fees = await call(baseUrl, 'GET', `${REGTEST}/fees`);
       expect(fees.status).toBe(200);
-      expect(fees.body.custom).toEqual({ min: 1, max: 15 });
+      expect(fees.body.custom).toEqual({ min: 0.1, max: 15 });
+      // The 422 carries the fractional lower bound 0.1 over HTTP, too.
       await expect(call(baseUrl, 'POST', `${REGTEST}/prepare`, prepareBody(16))).resolves.toEqual({
         status: 422,
-        body: outOfRange(1, 15),
+        body: outOfRange(0.1, 15),
       });
       const prepared = await call(baseUrl, 'POST', `${REGTEST}/prepare`, prepareBody(15));
       expect(prepared.status).toBe(201);
-      expect(prepared.body).toMatchObject({ feeRate: 15, fee: 141 * 15, feeRateLimits: { min: 1, max: 15 } });
+      expect(prepared.body).toMatchObject({ feeRate: 15, fee: 141 * 15, feeRateLimits: { min: 0.1, max: 15 } });
+      const lowest = await call(baseUrl, 'POST', `${REGTEST}/prepare`, prepareBody(0.1));
+      expect(lowest.status).toBe(201);
+      expect(lowest.body).toMatchObject({ feeRate: 0.1, fee: 15, vsize: 141 });
     } finally {
       await app.close();
     }

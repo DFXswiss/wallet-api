@@ -326,7 +326,8 @@ describe('prepare from the database', () => {
       prepareDto({ feeRate: 'normal' }),
       prepareDto({ feeRateSatPerVb: undefined }),
       prepareDto({ feeRateSatPerVb: 0 }),
-      prepareDto({ feeRateSatPerVb: 1.5 }),
+      prepareDto({ feeRateSatPerVb: 0.05 }),
+      prepareDto({ feeRateSatPerVb: 1.55 }),
       prepareDto({ feeRateSatPerVb: 1001 }),
       prepareDto({ feeRateSatPerVb: undefined, feeRate: 'instant' as any }),
       prepareDto({ feeRateSatPerVb: undefined, feeRate: '__proto__' as any }),
@@ -336,6 +337,24 @@ describe('prepare from the database', () => {
         code: 'FeeRateChoiceInvalid',
       });
     }
+  });
+
+  it('takes a fee rate below 1 sat/vB and pays at least that rate for the vsize', async () => {
+    for (const [feeRateSatPerVb, fee] of [
+      [0.1, 15],
+      [0.2, 29],
+      [0.5, 71],
+    ]) {
+      const prepared = await funded().service.prepare(ACCOUNT, REGTEST, prepareDto({ feeRateSatPerVb }));
+      expect(prepared).toMatchObject({ feeRate: feeRateSatPerVb, fee, vsize: 141 });
+    }
+  });
+
+  it('takes fractional presets from fractional stored estimates', async () => {
+    const { service, store } = funded();
+    store.fees = { estimates: { '1': 2.484, '6': 0.621, '144': 0.2 }, ageMs: 0 };
+    const slow = await service.prepare(ACCOUNT, REGTEST, prepareDto({ feeRateSatPerVb: undefined, feeRate: 'slow' }));
+    expect(slow).toMatchObject({ feeRate: 0.2, fee: 29, vsize: 141 });
   });
 
   it('takes the fee rate presets from the stored estimates', async () => {

@@ -208,13 +208,16 @@ describe('the next-block fee rate', () => {
 });
 
 describe('the wide bound of a custom fee rate', () => {
-  it.each([1, 2, 12, 5000])('is 1 to 1000 whatever fast (%i) is', (fast) => {
-    expect(customFeeRateLimits({ fast, normal: 1, slow: 1 }, true)).toEqual({ min: 1, max: MAX_FEE_RATE_SAT_PER_VB });
+  it.each([0.1, 1, 2, 12, 5000])('is the relay minimum to 1000 whatever fast (%p) is', (fast) => {
+    expect(customFeeRateLimits({ fast, normal: 1, slow: 1 }, true)).toEqual({
+      min: MIN_CUSTOM_FEE_RATE,
+      max: MAX_FEE_RATE_SAT_PER_VB,
+    });
   });
 
   it('keeps the narrow bound without it', () => {
-    expect(customFeeRateLimits({ fast: 1, normal: 1, slow: 1 }, false)).toEqual({ min: 1, max: 10 });
-    expect(customFeeRateLimits({ fast: 1, normal: 1, slow: 1 })).toEqual({ min: 1, max: 10 });
+    expect(customFeeRateLimits({ fast: 1, normal: 1, slow: 1 }, false)).toEqual({ min: MIN_CUSTOM_FEE_RATE, max: 10 });
+    expect(customFeeRateLimits({ fast: 1, normal: 1, slow: 1 })).toEqual({ min: MIN_CUSTOM_FEE_RATE, max: 10 });
   });
 });
 
@@ -246,7 +249,7 @@ describe('GET fees with the feature nextBlockFee', () => {
   it('adds nextBlock and the wide custom bound while it is on', async () => {
     await expect(chain(row, ON()).fees(REGTEST, now)).resolves.toEqual({
       ...before,
-      custom: { min: 1, max: 1000 },
+      custom: { min: MIN_CUSTOM_FEE_RATE, max: 1000 },
       nextBlock: 8,
     });
   });
@@ -266,7 +269,7 @@ describe('GET fees with the feature nextBlockFee', () => {
       ],
     ]) {
       const answer = await chain({ ...row, mempoolHistogram }, ON()).fees(REGTEST, now);
-      expect(answer).toEqual({ ...before, custom: { min: 1, max: 1000 } });
+      expect(answer).toEqual({ ...before, custom: { min: MIN_CUSTOM_FEE_RATE, max: 1000 } });
       expect(Object.keys(answer)).not.toContain('nextBlock');
     }
   });
@@ -280,12 +283,15 @@ describe('GET fees with the feature nextBlockFee', () => {
     });
     // Without any row the fallback has no histogram.
     const answer = await chain(undefined, ON()).fees(REGTEST, now);
-    expect(answer).toMatchObject({ source: 'fallback', custom: { min: 1, max: 1000 } });
+    expect(answer).toMatchObject({ source: 'fallback', custom: { min: MIN_CUSTOM_FEE_RATE, max: 1000 } });
     expect(Object.keys(answer)).not.toContain('nextBlock');
   });
 
   it('answers as before the feature while it is off, or without features', async () => {
-    await expect(chain(row, OFF()).fees(REGTEST, now)).resolves.toEqual({ ...before, custom: { min: 1, max: 10 } });
+    await expect(chain(row, OFF()).fees(REGTEST, now)).resolves.toEqual({
+      ...before,
+      custom: { min: MIN_CUSTOM_FEE_RATE, max: 10 },
+    });
     const without = await chain(row, undefined).fees(REGTEST, now);
     expect(without).toEqual(before);
   });
@@ -314,13 +320,27 @@ describe('POST prepare with the wide custom bound', () => {
     feeRateSatPerVb,
   });
 
-  // The memory store holds the estimates { 1: 3, 6: 2, 144: 1 }: the narrow bound would be 1 to 15.
+  // The memory store holds the estimates { 1: 3, 6: 2, 144: 1 }: the narrow bound would be the relay minimum to 15.
   it('accepts a rate up to 1000 while it is on and answers the wide bound', async () => {
     for (const rate of [16, 100, 1000]) {
       await expect(funded(ON()).service.prepare(ACCOUNT, REGTEST, dto(rate))).resolves.toMatchObject({
         feeRate: rate,
         fee: 141 * rate,
-        feeRateLimits: { min: 1, max: 1000 },
+        feeRateLimits: { min: MIN_CUSTOM_FEE_RATE, max: 1000 },
+      });
+    }
+  });
+
+  it('accepts the relay minimum and fractional rates within the wide bound while it is on', async () => {
+    // 0.1 sat/vB of 141 vB is 14.1 sats, paid as 15; 250.5 sat/vB is 35,320.5 sats, paid as 35,321.
+    for (const [rate, fee] of [
+      [MIN_CUSTOM_FEE_RATE, 15],
+      [250.5, 35_321],
+    ]) {
+      await expect(funded(ON()).service.prepare(ACCOUNT, REGTEST, dto(rate))).resolves.toMatchObject({
+        feeRate: rate,
+        fee,
+        feeRateLimits: { min: MIN_CUSTOM_FEE_RATE, max: 1000 },
       });
     }
   });

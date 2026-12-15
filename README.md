@@ -1088,27 +1088,28 @@ with `renderReceiptPdf`; see [docs/receipts.md](docs/receipts.md).
 
 Response 200: `{ blockchain, source, unit: "sat/vB", rates: { fast, normal, slow }, syncedAt, stale }` (with
 `custom` and `nextBlock` of the features below). Rates are
-integers taken from the node's estimates that the sync service stores (`btc_fee_estimate`) for the targets 1, 6, and
-144 blocks (the next target above, or the largest present), rounded up after subtracting 0.05 sat/vB
-(`ceil(rate - 0.05)`, no further rounding: 1.05 gives 1, 1.0501 gives 2), at least 1, and with
-`fast >= normal >= slow`. `source` is `sync`; `syncedAt` is when they were stored, and `stale` is true when that is
+multiples of 0.1 sat/vB taken from the node's estimates that the sync service stores (`btc_fee_estimate`) for the
+targets 1, 6, and 144 blocks (the next target above, or the largest present), rounded up to the next 0.1 after
+subtracting 0.005 sat/vB (no further rounding: 0.2 and 0.2049 give 0.2, 0.2051 gives 0.3, 1.326 gives 1.4), at least
+0.1 (the minimum relay fee rate of Bitcoin Core since 29.1), and with `fast >= normal >= slow`. `source` is `sync`; `syncedAt` is when they were stored, and `stale` is true when that is
 more than 2 minutes ago.
 
 When there is no estimate (regtest usually has none), `BitcoinTestnet4` and `BitcoinRegtest` use the fallback
 `{ fast: 3, normal: 2, slow: 1 }` with `source: "fallback"`, outside `prd` only. `Bitcoin` has no fallback in any
 environment and nothing has one on `prd`: those answer 503 `FeeEstimatesUnavailable`.
 
-While the feature `customFeeRate` is on (section "Features"), the answer adds `custom: { min, max }`, the integer
-bounds in sat/vB of a custom rate (`feeRateSatPerVb` of `POST prepare`), both included, from the same `rates` (the
-fallback rates included):
+While the feature `customFeeRate` is on (section "Features"), the answer adds `custom: { min, max }`, the bounds
+in sat/vB (multiples of 0.1) of a custom rate (`feeRateSatPerVb` of `POST prepare`), both included, from the same
+`rates` (the fallback rates included):
 
-- `min` is 1, the default minimum relay fee rate of a node: a payment below it is not relayed.
+- `min` is 0.1, the default minimum relay fee rate of Bitcoin Core since 29.1 (`-minrelaytxfee` of 100 sat/kvB), which
+  the DFX node uses: a payment below it is not relayed.
 - `max` is `min(1000, max(10, 5 × fast))`: five times the rate for the next block, so a payment can still outbid a
   rising network, at least 10, so a quiet network (`fast` of 1 or 2) still leaves room, and at most 1000, the bound of
   `feeRateSatPerVb`. A rate above it pays far more than the network asks for the next block, which is a typing error
   rather than a choice (100 instead of 10).
 
-For example `rates: { fast: 12, normal: 6, slow: 2 }` gives `custom: { min: 1, max: 60 }`, and `fast: 1` gives
+For example `rates: { fast: 12, normal: 6, slow: 2 }` gives `custom: { min: 0.1, max: 60 }`, and `fast: 1` gives
 `max: 10`. Prepare checks the same bounds against the stored estimates when it runs; with `stale: true` the bounds may
 differ from those prepare finds. While the feature is off there is no `custom`.
 
@@ -1152,7 +1153,8 @@ Request:
 - `changeAddress`: a P2WPKH address on the network.
 - `destination`: a P2PKH, P2SH, P2WPKH, P2WSH, or P2TR address on the network.
 - `amount`: integer sats as a decimal string, or `"max"`.
-- Exactly one of `feeRate` (`fast`, `normal`, `slow`) and `feeRateSatPerVb` (integer 1 to 1000). While the feature
+- Exactly one of `feeRate` (`fast`, `normal`, `slow`) and `feeRateSatPerVb` (sat/vB in steps of 0.1, 0.1 to 1000;
+  the fee is `ceil(rate × vsize)` sats, so it never pays less than the rate). While the feature
   `customFeeRate` is on, `feeRateSatPerVb` must also lie within `custom` of `GET fees`, which prepare computes from
   the stored estimates as `feeRate` does (see the errors below).
 - `rbf` (default `true`): BIP-125 sequence `0xfffffffd`; `false` uses `0xffffffff`.
@@ -1223,7 +1225,7 @@ once: an unclaimed address of its own descriptor is visible without a pass, whil
 So anyone who knows a wallet's public descriptor can register it and learn which of its addresses an account has spent
 from through this service. A valid signature in a submit also does not always come from the submitting account:
 everything in a prepared transaction is fixed by the caller's choices (version 2 and lock time 0, and the caller picks
-the addresses, the change address, the amount, an integer fee rate, and RBF) except the position of the change
+the addresses, the change address, the amount, a fee rate in 0.1 sat/vB steps, and RBF) except the position of the change
 output, which is random (one of two). So another account can reach the txid of a transaction the key holder signed
 outside this service (the same seed in another wallet) after a few prepares (about two on average), while that
 transaction is publicly visible and its inputs still count as unspent here, and then submit the holder's signed
@@ -1329,8 +1331,8 @@ Errors:
 - 400 `AmountInvalid`: `amount` is neither `"max"` nor an integer from 1 to 21 million BTC in sats without leading
   zeros (for example `"0"`, `"01"`, `"1.5"`).
 - 400 `FeeRateChoiceInvalid`: none or both of `feeRate` and `feeRateSatPerVb`, a `feeRate` other than `fast`,
-  `normal`, `slow` (for example `"instant"`), or a `feeRateSatPerVb` that is not an integer from 1 to 1000 (for
-  example `0`, `1001`, `1.5`).
+  `normal`, `slow` (for example `"instant"`), or a `feeRateSatPerVb` that is not a multiple of 0.1 from 0.1 to 1000
+  (for example `0`, `0.05`, `0.15`, `1001`).
 - 400 `AddressesOfSeveralWallets`: `addresses` belong to more than one wallet of the account (the passkey wallet and
   an imported seed, or two imported seeds; an address derived from a descriptor of an imported seed of this account
   belongs to that import, a fixed address of a private-key wallet of the account to that wallet, any other to the
@@ -1346,7 +1348,7 @@ Errors:
 - 422 `DestinationIsOwnAddress`, `InsufficientFunds`, `AmountBelowDust` (below the destination's dust threshold: 546
   P2PKH, 540 P2SH, 294 P2WPKH, 330 P2WSH and P2TR), `FeeExceedsAmount`, `TooManyInputs`, `PsbtTooLarge` (the
   UTXOs that can be used within the bound on previous transactions cannot pay the amount).
-- 422 `FeeRateOutOfRange` (feature `customFeeRate` on): `feeRateSatPerVb` is an integer from 1 to 1000 but outside
+- 422 `FeeRateOutOfRange` (feature `customFeeRate` on): `feeRateSatPerVb` is a multiple of 0.1 from 0.1 to 1000 but outside
   the bounds of section "`GET fees`" that the stored estimates give now. The answer carries `min` and `max`, the
   bounds in sat/vB, besides `userMessage` and `retryable: false` (the same rate fails again; another rate may pass).
   Checked after the 400 checks of the request and the cap of live prepares, before the chain tip and the addresses;
@@ -1489,9 +1491,9 @@ that the replacement pays only back to the wallet, shows the fee and the refund,
   and the node (Bitcoin Core 31 on dfxnode) takes a replacement of any unconfirmed transaction (full RBF, the default
   since Bitcoin Core 28). A payment prepared with `rbf: false` is cancelled the same way. The replacement signals BIP 125
   too, so it could be replaced again.
-- **Fee.** The highest of: the current `fast` rate for the replacement's size; the payment's fee plus 1 sat/vB
-  (`INCREMENTAL_RELAY_SAT_PER_VB`, the incremental relay fee of the Bitcoin Core versions before 29; version 31 asks for
-  0.1 sat/vB) for the replacement's size; and one sat above the payment's fee rate (from the vsize of its signed
+- **Fee.** The highest of: the current `fast` rate for the replacement's size; the payment's fee plus 0.1 sat/vB
+  (`INCREMENTAL_RELAY_SAT_PER_VB`, the incremental relay fee of Bitcoin Core since 29.1, which version 31 on dfxnode
+  uses) for the replacement's size, rounded up to whole sats; and one sat above the payment's fee rate (from the vsize of its signed
   transaction) for the replacement's size. The size is the upper bound of one P2WPKH output and the payment's P2WPKH
   inputs, so the real fee rate is at least the reported one. 422 `CancelNotAffordable` when the refund would be below
   294 sat.
@@ -1554,7 +1556,7 @@ the session check and the body. Each one answers from the database only.
   Bitcoin routes: the wallet account's oldest `queued` payment of this blockchain (of any of its wallets), or null.
   404 `DescriptorNotRegistered`.
 - `prepare` `{ id, destination, amount | sendAll: true, feeRate? }`: `amount` is integer sats as a string; `feeRate` is
-  `fast`, `normal` (the default), `slow`, or integer sat/vB. It spends confirmed outputs only. Answer 201 with these
+  `fast`, `normal` (the default), `slow`, or sat/vB in steps of 0.1 from 0.1 to 1000. It spends confirmed outputs only. Answer 201 with these
   fields:
   - `preparedId`, `txid`, `expiresAt`;
   - `psbt`: every input with `witnessUtxo`, `nonWitnessUtxo`, `witnessScript`, and the BIP-32 derivations of all three

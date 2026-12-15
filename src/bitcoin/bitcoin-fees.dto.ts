@@ -1,8 +1,8 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 
-/** The integer bounds of a custom fee rate (feature `customFeeRate`). */
+/** The bounds of a custom fee rate in sat/vB, in steps of 0.1 (feature `customFeeRate`). */
 export class FeeRateLimitsDto {
-  @ApiProperty({ description: 'Lowest custom rate, sat/vB: the relay minimum, 1.' })
+  @ApiProperty({ description: 'Lowest custom rate, sat/vB: the relay minimum, 0.1.' })
   min: number;
 
   @ApiProperty({
@@ -14,13 +14,13 @@ export class FeeRateLimitsDto {
 }
 
 export class BitcoinFeeRatesDto {
-  @ApiProperty({ description: 'sat/vB, target 1 block.' })
+  @ApiProperty({ description: 'sat/vB in steps of 0.1 (at least 0.1), target 1 block.' })
   fast: number;
 
-  @ApiProperty({ description: 'sat/vB, target 6 blocks.' })
+  @ApiProperty({ description: 'sat/vB in steps of 0.1 (at least 0.1), target 6 blocks.' })
   normal: number;
 
-  @ApiProperty({ description: 'sat/vB, target 144 blocks.' })
+  @ApiProperty({ description: 'sat/vB in steps of 0.1 (at least 0.1), target 144 blocks.' })
   slow: number;
 }
 
