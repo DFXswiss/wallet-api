@@ -56,11 +56,35 @@ describe('the codes of the payment routes', () => {
 
   it('writes sentences for the user, never a code', () => {
     for (const [code, entry] of Object.entries(WALLET_ERROR_CATALOG)) {
-      expect({ code, sentence: /^[A-Z].*[.]$/.test(entry.userMessage) && !entry.userMessage.includes(code) }).toEqual({
-        code,
-        sentence: true,
+      for (const sentence of [entry.userMessage, entry.packageFeeMessage ?? entry.userMessage]) {
+        expect({ code, sentence: /^[A-Z].*[.]$/.test(sentence) && !sentence.includes(code) }).toEqual({
+          code,
+          sentence: true,
+        });
+      }
+    }
+  });
+
+  it('tells a fee that also pays for unconfirmed parents (packageFee above 0) with its own sentence', () => {
+    const entry = WALLET_ERROR_CATALOG.FeeExceedsAmount;
+    expect(walletError(422, 'FeeExceedsAmount', { packageFee: 525 }).getResponse()).toEqual({
+      statusCode: 422,
+      code: 'FeeExceedsAmount',
+      message: 'FeeExceedsAmount',
+      userMessage: entry.packageFeeMessage,
+      retryable: false,
+      packageFee: 525,
+    });
+    expect(entry.packageFeeMessage).toMatch(/not confirmed yet\. Choose a lower fee, wait for the confirmation/);
+    for (const packageFee of [0, undefined]) {
+      expect(walletError(422, 'FeeExceedsAmount', { packageFee }).getResponse()).toMatchObject({
+        userMessage: entry.userMessage,
       });
     }
+    // A code without such a sentence keeps its own, whatever packageFee says.
+    expect(walletError(422, 'InsufficientFunds', { packageFee: 5 }).getResponse()).toMatchObject({
+      userMessage: WALLET_ERROR_CATALOG.InsufficientFunds.userMessage,
+    });
   });
 
   it('puts the sentence, the retry hint, and the details into the error', () => {

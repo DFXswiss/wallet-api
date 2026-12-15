@@ -1,8 +1,7 @@
 /**
- * The wallet's own Lightning address as the device reads it, step L1 of docs/lightning-address.md (section 7). The sync
- * service decides and registers the address at a device session and keeps its row in `spark_lightning_address`
- * (migration 1799230000000-SparkLightningAddress); this module only reads that row and the account's stored Spark
- * address. Nothing here reaches Spark, Breez or the LNURL server (docs/architecture-rule.md).
+ * The wallet's own Lightning address as the device reads it, step L1 of docs/lightning-address.md (section 7). It reads the
+ * account's stored Spark address and its row in `spark_lightning_address` (migration
+ * 1799240000000-SparkLightningAddress); no route and no process of this service writes that table. Nothing here reaches Spark, Breez or the LNURL server (docs/architecture-rule.md).
  */
 import { decodeSparkAddress } from '../addresses/spark-address';
 import type { SparkDb, SparkStore } from './spark.store';
@@ -16,9 +15,9 @@ export type LightningAddressRow = {
 };
 
 /**
- * The answer of `GET /v1/wallet/spark/lightning-address`: `pending` before a row exists and, with `id`, for a row in
- * the table state `requested` (the device binds the sign request of the job `address` to that id); `registered` with
- * the address once the LNURL server has registered it; `failed` with the short code of the last attempt.
+ * The answer of `GET /v1/wallet/spark/lightning-address`, by the state of the stored row: `pending` without a row and,
+ * with `id`, for a `requested` row; `registered` with the address of a `registered` row; `failed` with the short code
+ * of a `failed` row.
  */
 export type LightningAddressView =
   | { status: 'pending'; id?: string }
@@ -53,8 +52,8 @@ export class SparkLightningAddressService {
 
   /**
    * The Lightning address of the identity of the account's current Spark address. An account without a Spark address,
-   * or whose identity has no row of its own yet (the sync service moves a row of another account at the next session),
-   * gets `pending` without `id`.
+   * or whose identity has no row of its own (also when another account holds the identity's row), gets `pending`
+   * without `id`.
    */
   async read(accountId: string): Promise<LightningAddressView> {
     const stored = decodeSparkAddress(await this.spark.storedSparkAddress(accountId));

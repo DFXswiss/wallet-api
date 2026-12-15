@@ -102,6 +102,30 @@ describe('wallet exception filter', () => {
     }
   });
 
+  it('passes on the packageFee of FeeExceedsAmount with its sentence, and nothing that is no whole number of sats', () => {
+    expect(respond(walletError(422, 'FeeExceedsAmount', { packageFee: 525 }))).toEqual({
+      status: 422,
+      body: {
+        statusCode: 422,
+        code: 'FeeExceedsAmount',
+        message: 'FeeExceedsAmount',
+        userMessage: WALLET_ERROR_CATALOG.FeeExceedsAmount.packageFeeMessage,
+        retryable: false,
+        packageFee: 525,
+      },
+    });
+    expect(respond(walletError(422, 'FeeExceedsAmount', { packageFee: 0 })).body).toMatchObject({
+      userMessage: WALLET_ERROR_CATALOG.FeeExceedsAmount.userMessage,
+      packageFee: 0,
+    });
+    for (const packageFee of ['5', -1, 1.5, Number.NaN, null]) {
+      expect(respond(new HttpException({ code: 'Odd', message: 'x', packageFee }, 422))).toEqual({
+        status: 422,
+        body: { statusCode: 422, code: 'Odd', message: 'Odd' },
+      });
+    }
+  });
+
   it('maps entity.parse.failed with status 400 to BadRequest', () => {
     const body = { statusCode: 400, code: 'BadRequest', message: 'BadRequest' };
     expect(respond({ type: 'entity.parse.failed', status: 400, message: 'invalid json' })).toEqual({
@@ -187,5 +211,37 @@ describe('wallet exception filter', () => {
     const body = { statusCode: 500, code: 'InternalServerError', message: 'InternalServerError' };
     expect(respond({ type: 'entity.parse.failed', status: 400, statusCode: 413 })).toEqual({ status: 500, body });
     expect(respond({ type: 'entity.too.large', status: 413, statusCode: 400 })).toEqual({ status: 500, body });
+  });
+  it('passes on whole seconds of retryAfter in the body and as the Retry-After header, and nothing else', () => {
+    const answer = (exception: unknown) => {
+      const headers: Record<string, string> = {};
+      let body: unknown;
+      const host = {
+        switchToHttp: () => ({
+          getResponse: () => ({
+            setHeader: (name: string, value: string) => {
+              headers[name.toLowerCase()] = value;
+            },
+            status: () => ({
+              json: (payload: unknown) => {
+                body = payload;
+              },
+            }),
+          }),
+        }),
+      };
+      new WalletExceptionFilter().catch(exception, host as any);
+      return { headers, body };
+    };
+    expect(answer(walletError(429, 'EmailLoginRateLimited', { retryAfter: 840 }))).toEqual({
+      headers: { 'cache-control': 'no-store', 'retry-after': '840' },
+      body: { statusCode: 429, code: 'EmailLoginRateLimited', message: 'EmailLoginRateLimited', retryAfter: 840 },
+    });
+    for (const retryAfter of [0, -1, 1.5, Number.NaN, '60', null]) {
+      expect(answer(new HttpException({ code: 'ChallengeRateLimited', retryAfter }, 429))).toEqual({
+        headers: { 'cache-control': 'no-store' },
+        body: { statusCode: 429, code: 'ChallengeRateLimited', message: 'ChallengeRateLimited' },
+      });
+    }
   });
 });

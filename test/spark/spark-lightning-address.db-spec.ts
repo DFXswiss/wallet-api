@@ -6,7 +6,7 @@ import {
   SPARK_LIGHTNING_ADDRESS_NAME_INDEX,
   SPARK_LIGHTNING_ADDRESS_TABLE,
   SPARK_SIGN_JOBS,
-} from '../../src/migrations/1799230000000-SparkLightningAddress';
+} from '../../src/migrations/1799240000000-SparkLightningAddress';
 import { SparkLightningAddressService, SparkLightningAddressStore } from '../../src/spark/spark-lightning-address';
 import { SparkStore } from '../../src/spark/spark.store';
 import { VALID_SPARK_ADDRESS } from '../spark-address.fixtures';
@@ -239,7 +239,7 @@ describe('the Lightning-address table, its grants and the read of the endpoint (
       await sync.query(insertRow({}));
       expect(await service.read(OTHER)).toEqual({ status: 'pending' });
       await storeSparkAddress(OTHER);
-      // The row of the identity belongs to another account until the sync service moves it at a session.
+      // The row of the identity belongs to another account, so it is not this account's address.
       expect(await service.read(OTHER)).toEqual({ status: 'pending' });
     });
 
@@ -287,6 +287,34 @@ describe('the Lightning-address table, its grants and the read of the endpoint (
       );
       await sync.query(insertRow({ status: `'registered'`, registered_at: 'now()' }));
       expect(await service.read(ACCOUNT)).toEqual({ status: 'registered', address: `${NAME}@${DOMAIN}` });
+    });
+
+    // CONTRIBUTING.md, "Password accounts are equal to PRF accounts", point 5: the route needs no key, so an account
+    // with seedProtection `password` gets exactly the answer of one with `prf`.
+    it('answers a password account exactly as a prf account', async () => {
+      const password = '00000000-0000-4000-8000-0000000000b1';
+      await owner.query(`INSERT INTO wallet_account (id, seed_protection) VALUES ($1, 'password')`, [password]);
+      // ACCOUNT keeps the column default `prf`.
+      const protections = await owner.query(
+        `SELECT seed_protection FROM wallet_account WHERE id = ANY($1) ORDER BY seed_protection DESC`,
+        [[ACCOUNT, password]],
+      );
+      expect(protections).toEqual([{ seed_protection: 'prf' }, { seed_protection: 'password' }]);
+      const views: unknown[] = [];
+      for (const account of [ACCOUNT, password]) {
+        await storeSparkAddress(account);
+        await sync.query(
+          insertRow({ wallet_account_id: `'${account}'`, status: `'registered'`, registered_at: 'now()' }),
+        );
+        views.push(await service.read(account));
+        await owner.query(`DELETE FROM spark_lightning_address`);
+        await owner.query(`DELETE FROM passkey_address`);
+      }
+      expect(views).toEqual([
+        { status: 'registered', address: `${NAME}@${DOMAIN}` },
+        { status: 'registered', address: `${NAME}@${DOMAIN}` },
+      ]);
+      await owner.query('DELETE FROM wallet_account WHERE id = $1', [password]);
     });
   });
 

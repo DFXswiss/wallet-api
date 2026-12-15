@@ -10,13 +10,22 @@ type ExceptionBody = {
   prepareId?: unknown;
   min?: unknown;
   max?: unknown;
+  packageFee?: unknown;
+  retryAfter?: unknown;
 };
+
+/** `retryAfter` of an error body when it is whole seconds (at least 1), else undefined. */
+function retryAfterOf(body: ExceptionBody): number | undefined {
+  const value = body.retryAfter;
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1 ? value : undefined;
+}
 
 /**
  * The answer of an error with a code: `message` is always the code, whatever text the exception carries (released
  * clients compare it). A code of the catalog (`walletError` set both) adds its `userMessage` and `retryable`;
- * `prepareId`, and the bounds `min` and `max` of `FeeRateOutOfRange` (sat/vB in steps of 0.1, such as 0.1), are passed
- * on when `walletError` set them.
+ * `prepareId`, the bounds `min` and `max` of `FeeRateOutOfRange` (sat/vB in steps of 0.1, such as 0.1), the
+ * `packageFee` of `FeeExceedsAmount` (whole sats), and `retryAfter` (whole seconds; the filter also sends it as the
+ * `Retry-After` header) are passed on when `walletError` set them.
  */
 function codedBody(status: number, body: ExceptionBody & { code: string }): Record<string, unknown> {
   const catalogued = typeof body.retryable === 'boolean' && typeof body.userMessage === 'string';
@@ -28,6 +37,10 @@ function codedBody(status: number, body: ExceptionBody & { code: string }): Reco
     ...(typeof body.prepareId === 'string' ? { prepareId: body.prepareId } : {}),
     ...(typeof body.min === 'number' && Number.isFinite(body.min) ? { min: body.min } : {}),
     ...(typeof body.max === 'number' && Number.isFinite(body.max) ? { max: body.max } : {}),
+    ...(typeof body.packageFee === 'number' && Number.isSafeInteger(body.packageFee) && body.packageFee >= 0
+      ? { packageFee: body.packageFee }
+      : {}),
+    ...(retryAfterOf(body) !== undefined ? { retryAfter: retryAfterOf(body) } : {}),
   };
 }
 
@@ -89,6 +102,11 @@ export class WalletExceptionFilter implements ExceptionFilter {
       if (typeof original === 'object' && original !== null) {
         const body = original as ExceptionBody;
         if (body.code) {
+          const retryAfter = retryAfterOf(body);
+          if (retryAfter !== undefined) {
+            // The header and the body field always say the same.
+            response.setHeader('Retry-After', String(retryAfter));
+          }
           response.status(status).json(codedBody(status, { ...body, code: body.code }));
           return;
         }

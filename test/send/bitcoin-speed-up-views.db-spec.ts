@@ -445,6 +445,47 @@ describe('history, balance, portfolio, receipts and export after a speed-up (dat
     );
   }
 
+  // README.md "Sales": a payment the wallet named as a DFX sale is a sale in every view from the first second.
+  it('shows a payment of a sale as a sale in the account answer and the merged history, unconfirmed and confirmed', async () => {
+    const sale = { currency: 'EUR', amount: '10.53', payoutAccount: 'CH…2957' };
+    const funding = receive([{ address: R0, value: 100_000n }]);
+    tip = 99;
+    mine(funding);
+    const payment = spend(
+      [{ txid: funding.txid, vout: 0 }],
+      [
+        { address: DESTINATION, value: 40_000n },
+        { address: C0, value: 59_718n },
+      ],
+    );
+    await queue(payment, 40_000n, DESTINATION, { sale: JSON.stringify(sale) });
+    broadcast(payment);
+    await syncPass();
+    let now = await views();
+    expect(now.account.history.find((entry) => entry.txid === payment.txid)).toMatchObject({ sale });
+    expect(now.account.history.find((entry) => entry.txid === funding.txid)).not.toHaveProperty('sale');
+    expect(now.account.outgoing.find((row) => row.txid === payment.txid)).toMatchObject({ sale });
+    expect(now.merged).toEqual(
+      [
+        [entryId(payment), 'sell', 'pending'],
+        [entryId(funding), 'receive', 'completed'],
+      ].sort(),
+    );
+    // A sale DFX has not processed is not exported yet; the receive is.
+    expect(now.csv).toHaveLength(1);
+
+    mine(payment);
+    await syncPass();
+    now = await views();
+    expect(now.merged).toEqual(
+      [
+        [entryId(payment), 'sell', 'processing'],
+        [entryId(funding), 'receive', 'completed'],
+      ].sort(),
+    );
+    expect(now.account.history.find((entry) => entry.txid === payment.txid)).toMatchObject({ sale });
+  });
+
   it('counts a payment sped up once as one entry, unconfirmed and after the speed-up confirmed', async () => {
     const { funding, payment } = await paymentSent();
     let now = await views();
