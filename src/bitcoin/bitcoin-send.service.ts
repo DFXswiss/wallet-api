@@ -45,13 +45,15 @@ import {
   FEE_RATE_CHOICES,
   FeeRateLimits,
   FeeRates,
-  MAX_FEE_RATE_SAT_PER_VB,
   customFeeRateLimits,
+  feeForVsize,
   feeRatesFromEstimates,
+  isValidFeeRate,
 } from './fee-estimates';
 import { MAX_INDEX_LAG_BLOCKS, MAX_TIP_AGE_MS } from './chain/chain-account';
 import { chainNetwork } from './chain/chain-networks';
 import { paymentDerivations } from './hardware-wallet';
+import { MAX_ANCESTOR_COUNT, MempoolAncestor, PackageFee, packageFeeDeficit } from './package-fee';
 import { Bip32Derivation, FINAL_SEQUENCE, RBF_SEQUENCE, buildUnsignedPayment } from './psbt-builder';
 import {
   MAX_PREVIOUS_TRANSACTION_BYTES,
@@ -180,7 +182,8 @@ function leftOutByLargestPrevious(
     while (
       total <
       request.amount +
-        estimateVsize(selected.length, [request.destinationScriptLength], request.spend) * request.feeRate
+        feeForVsize(estimateVsize(selected.length, [request.destinationScriptLength], request.spend), request.feeRate) +
+        (request.extraFee ?? 0)
     ) {
       if (next === ordered.length || selected.length === MAX_INPUTS) {
         return leftOut;
@@ -240,7 +243,7 @@ export function selectWithinPreviousBytes(
   budget: number = MAX_PREVIOUS_TRANSACTIONS_BYTES,
 ): { selection: CoinSelection; oversized: number } {
   const inputVbytes = (request.spend ?? P2WPKH_SPEND).inputVbytes;
-  const ordered = utxos.filter((utxo) => utxo.value > inputVbytes * request.feeRate).sort(compareUtxos);
+  const ordered = utxos.filter((utxo) => utxo.value > feeForVsize(inputVbytes, request.feeRate)).sort(compareUtxos);
 
   /** One selection without `leftOut`; undefined when it fails (422) after a UTXO was left out. */
   const attempt = (leftOut: Set<SelectableUtxo>) => {
@@ -271,6 +274,76 @@ export function selectWithinPreviousBytes(
   const oversized =
     amount === 'max' ? lightest.size : [...lightest].filter((utxo) => compareUtxos(utxo, last) < 0).length;
   return { selection, oversized };
+}
+
+/**
+ * The UTXOs without those whose unconfirmed ancestry reaches a transaction with unknown unconfirmed parents
+ * (`unknownParents`, typically an incoming payment whose sender's transaction spends unconfirmed outputs the sync
+ * service never stored): their fee, size and chain limits cannot be known, so they are not spent until they confirm.
+ * One ancestor walk per distinct unconfirmed transaction; confirmed UTXOs pass unread.
+ */
+export async function withoutUnknownAncestry(
+  utxos: readonly BudgetedUtxo[],
+  ancestorsOf: (txids: string[]) => Promise<Map<string, MempoolAncestor>>,
+): Promise<BudgetedUtxo[]> {
+  const unknown = new Set<string>();
+  for (const txid of new Set(utxos.filter((utxo) => !utxo.confirmed).map((utxo) => utxo.txid))) {
+    const ancestors = await ancestorsOf([txid]);
+    if ([...ancestors.values()].some((ancestor) => ancestor.unknownParents === true)) {
+      unknown.add(txid);
+    }
+  }
+  return utxos.filter((utxo) => utxo.confirmed || !unknown.has(utxo.txid));
+}
+
+/** Rounds of selection and package fee before prepare gives up; `extraFee` grows every round, so few are needed. */
+export const MAX_PACKAGE_FEE_ROUNDS = 8;
+
+/**
+ * {@link selectWithinPreviousBytes} with child pays for parent: when the selection spends unconfirmed outputs, the fee
+ * their unconfirmed ancestors lack for the fee rate ({@link packageFeeDeficit}) is added to the fee (`extraFee`) and the
+ * selection runs again with it. Confirmed outputs come first in the order of the selection, so unconfirmed ones are
+ * spent only when the confirmed ones do not pay.
+ *
+ * The deficit of a selection can be lower than the one of the round before: an input added for the higher fee may come
+ * from a transaction that pays well for an ancestor the first inputs depend on. `extraFee` therefore never goes down:
+ * when a selection needs less than the fee it was selected for, its own inputs are kept and priced again with exactly
+ * their deficit (`spendAll`), so the fee always matches the inputs and the loop never flips between two selections.
+ * `packageFee` is null when no unconfirmed output is spent, or when no unconfirmed ancestor of the spent ones is found.
+ */
+export async function selectWithPackageFee(
+  utxos: readonly BudgetedUtxo[],
+  request: Omit<CoinSelectionRequest, 'utxos' | 'extraFee' | 'spendAll'>,
+  ancestorsOf: (txids: string[]) => Promise<Map<string, MempoolAncestor>>,
+): Promise<{ selection: CoinSelection; oversized: number; packageFee: PackageFee | null }> {
+  const deficitOf = async (selection: CoinSelection): Promise<PackageFee | null> => {
+    const unconfirmed = [...new Set(selection.inputs.filter((input) => !input.confirmed).map((input) => input.txid))];
+    if (unconfirmed.length === 0) {
+      return null;
+    }
+    // The output may still be unconfirmed while its transaction's row is in a block already (a block between the reads,
+    // or another address's sync was first): no unconfirmed ancestor, nothing to pay for, no `packageFee`.
+    const ancestors = await ancestorsOf(unconfirmed);
+    return ancestors.size === 0 ? null : packageFeeDeficit(ancestors, selection.vsize, request.feeRate);
+  };
+  let extraFee = 0;
+  for (let round = 0; round < MAX_PACKAGE_FEE_ROUNDS; round++) {
+    const { selection, oversized } = selectWithinPreviousBytes(utxos, { ...request, extraFee });
+    const packageFee = await deficitOf(selection);
+    const needed = packageFee?.fee ?? 0;
+    if (needed === extraFee) {
+      return { selection, oversized, packageFee };
+    }
+    if (needed < extraFee) {
+      // These inputs pay with less: the same inputs, priced with their own deficit (less fee, so they still pay).
+      const priced = selectCoins({ ...request, utxos: selection.inputs, extraFee: needed, spendAll: true });
+      return { selection: priced, oversized, packageFee: await deficitOf(priced) };
+    }
+    extraFee = needed;
+  }
+  // Not reached in practice (`extraFee` grows every round and is bounded by the ancestor limits); refused rather than
+  // paying a fee that does not match the inputs.
+  throw walletError(422, 'InsufficientFunds');
 }
 
 function iso(value: Date | null): string | null {
@@ -404,12 +477,17 @@ export class BitcoinSendService {
         previousBytes: output.previousBytes,
       }));
 
-      const { selection, oversized } = selectWithinPreviousBytes(utxos, {
-        amount,
-        feeRate,
-        destinationScriptLength: destination.script.length,
-        destinationDust: DUST_THRESHOLD[destination.type],
-      });
+      const ancestorsOf = (txids: string[]) => tx.mempoolAncestors(txids, MAX_ANCESTOR_COUNT);
+      const { selection, oversized, packageFee } = await selectWithPackageFee(
+        await withoutUnknownAncestry(utxos, ancestorsOf),
+        {
+          amount,
+          feeRate,
+          destinationScriptLength: destination.script.length,
+          destinationDust: DUST_THRESHOLD[destination.type],
+        },
+        ancestorsOf,
+      );
       const derivations = withDerivation
         ? await this.paymentDerivations(
             tx,
@@ -510,6 +588,8 @@ export class BitcoinSendService {
         outputs: storedOutputs,
         // Only for a custom rate while the feature `customFeeRate` is on; otherwise the answer is as before it.
         ...(feeRateLimits ? { feeRateLimits } : {}),
+        // Only when an unconfirmed output is spent; otherwise the answer is as before.
+        ...(packageFee ? { packageFee } : {}),
       };
     });
     return this.withFiat(prepared);
@@ -1062,8 +1142,10 @@ export class BitcoinSendService {
   }
 
   /**
-   * The fee rate of a prepare: a choice from the stored estimates, or an explicit integer rate. While the feature
-   * `customFeeRate` is on, an explicit rate must lie within {@link customFeeRateLimits} of the stored estimates (503
+   * The fee rate of a prepare: a choice from the stored estimates, or an explicit rate, a multiple of 0.1 sat/vB from
+   * the relay minimum of 0.1 to 1000 sat/vB ({@link isValidFeeRate}). While the feature
+   * `customFeeRate` is on, an explicit rate must lie within {@link customFeeRateLimits} of the stored estimates (the
+   * wide bound while `nextBlockFee` is on as well; 503
    * `FeeEstimatesStale` or `FeeEstimatesUnavailable` like a choice when they are missing, 422 `FeeRateOutOfRange` with
    * `min` and `max` outside them), and the limits go into the answer; while it is off, an explicit rate reads no
    * estimate, as before the feature.
@@ -1079,13 +1161,18 @@ export class BitcoinSendService {
     }
     if (hasExplicit) {
       const rate = dto.feeRateSatPerVb;
-      if (!Number.isSafeInteger(rate) || rate < 1 || rate > MAX_FEE_RATE_SAT_PER_VB) {
+      if (!isValidFeeRate(rate)) {
         throw walletError(400, 'FeeRateChoiceInvalid');
       }
       if (this.features?.isEnabled('customFeeRate') !== true) {
         return { feeRate: rate };
       }
-      const limits = customFeeRateLimits(await this.feeRates(network));
+      // Feature nextBlockFee: the wide bound (the relay minimum to MAX_FEE_RATE_SAT_PER_VB), still only with fresh
+      // estimates.
+      const limits = customFeeRateLimits(
+        await this.feeRates(network),
+        this.features?.isEnabled('nextBlockFee') === true,
+      );
       if (rate < limits.min || rate > limits.max) {
         throw walletError(422, 'FeeRateOutOfRange', { min: limits.min, max: limits.max });
       }

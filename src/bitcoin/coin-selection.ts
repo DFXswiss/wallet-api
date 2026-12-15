@@ -1,5 +1,6 @@
 import { walletError } from '../common/wallet-error';
 import { DUST_THRESHOLD } from './bitcoin-network';
+import { feeForVsize, isValidFeeRate } from './fee-estimates';
 
 /** 21 million BTC in sats. */
 export const MAX_MONEY_SATS = 2_100_000_000_000_000;
@@ -58,12 +59,19 @@ export type CoinSelectionRequest = {
   utxos: SelectableUtxo[];
   /** Integer sats, or `max` to send everything spendable minus the fee. */
   amount: number | 'max';
-  /** Integer sat/vB, at least 1. */
+  /** sat/vB, a multiple of 0.1 from 0.1 to 1000 ({@link isValidFeeRate}); a fee is `ceil(rate × vsize)` sats. */
   feeRate: number;
   destinationScriptLength: number;
   destinationDust: number;
   /** The inputs and the change of the wallet; P2WPKH ({@link P2WPKH_SPEND}) when absent. */
   spend?: SpendProfile;
+  /**
+   * Integer sats the fee must carry on top of the fee rate times the vsize: the fee the unconfirmed parents of the
+   * inputs lack for the fee rate (child pays for parent, `packageFeeDeficit`). 0 when absent.
+   */
+  extraFee?: number;
+  /** A fixed amount spends every economical UTXO given, not only as many as it needs (the inputs are already chosen). */
+  spendAll?: boolean;
 };
 
 export type CoinSelection = {
@@ -112,8 +120,14 @@ export function estimateVsize(
   return Math.ceil((base * 4 + witness) / 4);
 }
 
-/** The order of {@link selectCoins}: largest value first, then by txid and vout. */
+/**
+ * The order of {@link selectCoins}: confirmed outputs first, so unconfirmed ones are spent only when the confirmed ones
+ * do not pay; within each, largest value first, then by txid and vout.
+ */
 export function compareUtxos(a: SelectableUtxo, b: SelectableUtxo): number {
+  if (a.confirmed !== b.confirmed) {
+    return a.confirmed ? -1 : 1;
+  }
   if (a.value !== b.value) {
     return b.value - a.value;
   }
@@ -130,8 +144,11 @@ function assertInteger(value: number, minimum: number): void {
 }
 
 /**
- * Deterministic largest-first selection over P2WPKH UTXOs. All amounts are integer sats.
+ * Deterministic largest-first selection over P2WPKH UTXOs, confirmed ones first ({@link compareUtxos}). All amounts
+ * are integer sats.
  *
+ * - The fee is `ceil(fee rate x vsize)` sats ({@link feeForVsize}), so it never pays less than the chosen rate, plus
+ *   `extraFee` (the deficit of unconfirmed parents, 0 by default).
  * - UTXOs whose value does not exceed the cost of spending them (68 vB x fee rate) are left out.
  * - A change output is created only when it is at least the P2WPKH dust threshold (294 sats); a smaller remainder
  *   is added to the fee and reported as `changeAddedToFee`.
@@ -142,12 +159,16 @@ function assertInteger(value: number, minimum: number): void {
 export function selectCoins(request: CoinSelectionRequest): CoinSelection {
   const { feeRate, destinationScriptLength, destinationDust } = request;
   const spend = request.spend ?? P2WPKH_SPEND;
-  assertInteger(feeRate, 1);
+  const extraFee = request.extraFee ?? 0;
+  if (!isValidFeeRate(feeRate)) {
+    throw new Error('Coin selection received an invalid fee rate');
+  }
+  assertInteger(extraFee, 0);
   // Zero-value outputs are valid on chain and anyone can send one to a wallet address; they are counted as
   // uneconomical below and never spent.
   request.utxos.forEach((utxo) => assertInteger(utxo.value, 0));
   const ordered = [...request.utxos].sort(compareUtxos);
-  const spendable = ordered.filter((utxo) => utxo.value > spend.inputVbytes * feeRate);
+  const spendable = ordered.filter((utxo) => utxo.value > feeForVsize(spend.inputVbytes, feeRate));
   const uneconomicalUtxos = ordered.length - spendable.length;
   const destinationOnly = [destinationScriptLength];
   const withChange = [destinationScriptLength, spend.changeScriptLength];
@@ -161,7 +182,7 @@ export function selectCoins(request: CoinSelectionRequest): CoinSelection {
     }
     const totalInput = spendable.reduce((sum, utxo) => sum + utxo.value, 0);
     const vsize = estimateVsize(spendable.length, destinationOnly, spend);
-    const fee = vsize * feeRate;
+    const fee = feeForVsize(vsize, feeRate) + extraFee;
     const amount = totalInput - fee;
     if (amount <= 0) {
       throw walletError(422, 'InsufficientFunds');
@@ -197,13 +218,16 @@ export function selectCoins(request: CoinSelectionRequest): CoinSelection {
     }
     inputs.push(utxo);
     totalInput += utxo.value;
+    if (request.spendAll === true && inputs.length < spendable.length) {
+      continue;
+    }
     const vsizeWithoutChange = estimateVsize(inputs.length, destinationOnly, spend);
-    const feeWithoutChange = vsizeWithoutChange * feeRate;
+    const feeWithoutChange = feeForVsize(vsizeWithoutChange, feeRate) + extraFee;
     if (totalInput < amount + feeWithoutChange) {
       continue;
     }
     const vsizeWithChange = estimateVsize(inputs.length, withChange, spend);
-    const feeWithChange = vsizeWithChange * feeRate;
+    const feeWithChange = feeForVsize(vsizeWithChange, feeRate) + extraFee;
     const change = totalInput - amount - feeWithChange;
     const selection: CoinSelection =
       change >= spend.changeDust
