@@ -1610,7 +1610,11 @@ Errors:
 - 400 `TransactionConfirmationInvalid` (feature `transactionPasskeyConfirmation` on): `confirmation` is not a valid
   passkey confirmation of exactly this payment, account and session (another payment, used, expired, without user
   verification, with PRF results, a revoked passkey, a malformed value), or its passkey was revoked before the payment
-  was queued. Nothing is queued (section "Transaction confirmation").
+  was queued; for an e-mail account, not a valid signature of its key over its own challenge of this payment and
+  session. Nothing is queued (section "Transaction confirmation").
+- 429 `EmailLoginRateLimited` (with `retryAfter`; feature `transactionPasskeyConfirmation` on, an e-mail account): its
+  session holds the limit of wrong signatures of the e-mail login (10 in 15 minutes per account and session, section
+  "E-mail login"). Nothing is queued.
 - 404 `EsploraNotConfigured`: unknown `:blockchain`, or `BitcoinRegtest` on `prd`.
 - 404 `PrepareNotFound`: `prepareId` is not a UUID, unknown, deleted, or another wallet's or another blockchain's id,
   or the id of a DFX Ultra prepared payment (submitted or not; section "DFX Ultra").
@@ -1688,7 +1692,8 @@ prepared by their own routes and queued by `POST submit`, each with a confirmati
    account) under its own purpose `confirm`. Errors: 403 `WalletFamilyDisabled`, 403 `WalletFeatureDisabled` while the
    feature is off (before the session check and any database access), 401 without a valid session, 404
    `EsploraNotConfigured`, 404 `PrepareNotFound`, 404 `PasskeyCredentialNotFound` (no active passkey), 409
-   `PrepareAlreadySubmitted`, 410 `PrepareExpired` (also when it was released), 429 `PrepareRateLimited` (10 begins
+   `PrepareAlreadySubmitted`, 409 `ConfirmationKeyMissing` (an e-mail account without a stored confirmation key: it
+   signs in again with its password, section "E-mail login"), 410 `PrepareExpired` (also when it was released), 429 `PrepareRateLimited` (10 begins
    per account and minute in each running instance, a budget of its own apart from that of `POST prepare`, taken after
    the session check and before any database read, also by a begin that then fails), 429 `ChallengeRateLimited`, 503
    `ChallengeLockBusy` (with `Retry-After`).
@@ -1707,7 +1712,8 @@ prepared by their own routes and queued by `POST submit`, each with a confirmati
    refused there (for example 410 `PrepareExpired` or 409 `PaymentUnresolved`) keeps its confirmation, which then
    expires. Errors, in the catalog: 403 `TransactionConfirmationRequired` (no `confirmation`), 400
    `TransactionConfirmationInvalid` (any other refusal: another payment, account or session, used, expired, without user
-   verification, with PRF results, a revoked passkey, a malformed value). Nothing is queued after either.
+   verification, with PRF results, a revoked passkey, a malformed value), and for an e-mail account 429
+   `EmailLoginRateLimited` while its session holds the limit of wrong signatures. Nothing is queued after any of them.
 
 A repeat of a payment that is queued already, and a submit without a signed transaction (the outcome), answer as
 before without a confirmation: a retry of a signed payment whose outcome the client does not know needs no second
@@ -1723,7 +1729,7 @@ evaluates no PRF.
 
 **E-mail accounts** (feature `emailPasswordLogin`, owner's decisions of 2026-12-15). An e-mail account has no passkey;
 it confirms every payment with its wallet password, in a form that is bound to the one transaction and single use
-like the passkey form. The provider of the e-mail login (the pull request that adds it is wallet-api#183) owns
+like the passkey form. The provider, `EmailConfirmations` of the e-mail login (section "E-mail login"), owns
 everything specific to that form: the key the device derives from the password and how its public key is stored, the
 algorithm, the signed message, its challenge store and the throttle of wrong signatures. This service prescribes none
 of it. It owns the rest through one interface, frozen as it is, in `src/bitcoin/transaction-confirmations.ts`; the
@@ -1795,8 +1801,10 @@ The answers of this form, as this service passes them through:
   unchanged, whatever their form.
 
 A retry of a payment that is queued already is answered before step 3, and a retry whose earlier attempt queued it
-meanwhile is answered with that payment, as for a passkey. Refusals as above: 403 `TransactionConfirmationRequired`
-without `confirmation`, 400 `TransactionConfirmationInvalid` for every other failure, nothing queued after either.
+meanwhile is answered with that payment, as for a passkey. Refusals: 403 `TransactionConfirmationRequired` without
+`confirmation`, 429 `EmailLoginRateLimited` (with `retryAfter`) while the session holds the limit of wrong signatures
+of the e-mail login, 400 `TransactionConfirmationInvalid` for every other failure, nothing queued after any of them;
+`confirm/begin` answers 409 `ConfirmationKeyMissing` for an e-mail account without a stored key.
 What it covers for an e-mail account: the same as for a passkey account (a stolen or replayed session token, a click
 without intent, a confirmation of another payment, session or account; a captured confirmation confirms exactly one
 payment once), and a copy of the database gives nothing that confirms a payment (only a public key). What it does not
@@ -1811,9 +1819,13 @@ them itself. `EmailLoginModule` provides `{ provide: PASSWORD_CONFIRMATIONS, use
 exports `PASSWORD_CONFIRMATIONS`, and `BitcoinModule` imports that module, so the `@Optional()` injection of
 `TransactionConfirmations` finds the provider (`test/send/confirmation-wiring.db-spec.ts`).
 `test/send/email-confirmation.http.db-spec.ts` tests it on Postgres over the whole service: an e-mail account's payment
-is queued with its device's answer to its challenge (the challenge used up with it) and refused with a wrong key
-(counted in the throttle), an answer to another payment's challenge, a used or expired challenge, another session, and
-a passkey-shaped answer; a passkey account is refused with the e-mail form.
+is queued with its device's answer to its challenge (the challenge used up with it) and refused with a wrong key, an
+answer to another payment's challenge, a used or expired challenge, another session, and a passkey-shaped answer; after
+10 wrong signatures in a session the next answer, also a right one, is 429 `EmailLoginRateLimited`, while a right one
+before that still queues; a payment refused in the queue transaction after the challenge was used there keeps the
+challenge (the use rolls back with it); begin answers 409 `ConfirmationKeyMissing` without a key; a passkey account is
+refused with the e-mail form. The counting of each wrong signature is tested in
+`test/email-login/email-confirmation.db-spec.ts` of the e-mail login.
 
 Without a registered provider every account would be checked as a passkey account: an e-mail account would get 404
 `PasskeyCredentialNotFound` at begin, and a signed submit 403 `TransactionConfirmationRequired` without `confirmation`
@@ -2102,7 +2114,8 @@ the session check and the body. Each one answers from the database only.
   finalizes a PSBT with two valid signatures on every input (400 `TransactionNotSigned` otherwise) and queues the
   transaction for the broadcaster of the sync service. It answers like `POST submit` of the Bitcoin routes (with
   `historyId` while `opaqueHistoryIds` is on), also 409 `PaymentUnresolved` while another payment of the wallet
-  account is `queued`, and 403 `TransactionConfirmationRequired` and 400 `TransactionConfirmationInvalid` as there.
+  account is `queued`, and 403 `TransactionConfirmationRequired`, 400 `TransactionConfirmationInvalid` and 429
+  `EmailLoginRateLimited` as there.
 - `combine` and `submit` share a budget of 20 requests per wallet account and minute in each instance (429
   `SignatureRateLimited`), taken before the PSBTs are decoded.
 - An Ultra prepared payment is released like a single-key one with

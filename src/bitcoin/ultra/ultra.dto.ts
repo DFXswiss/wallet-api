@@ -226,7 +226,9 @@ export class UltraSubmitRequestDto {
     description:
       'Feature `transactionPasskeyConfirmation`: the passkey assertion of ' +
       '`POST /v1/wallet/bitcoin/:blockchain/prepare/:prepareId/confirm/begin` for this prepared payment, as on ' +
-      '`POST /v1/wallet/bitcoin/:blockchain/submit`. Ignored while the feature is off.',
+      '`POST /v1/wallet/bitcoin/:blockchain/submit`, with its refusals (403 `TransactionConfirmationRequired`, 400 ' +
+      '`TransactionConfirmationInvalid`, 429 `EmailLoginRateLimited` for an e-mail account). Ignored while the feature ' +
+      'is off.',
   })
   @Allow()
   confirmation?: TransactionConfirmationDto;

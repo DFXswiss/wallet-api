@@ -121,7 +121,9 @@ export class BitcoinSubmitRequestDto {
       'Feature `transactionPasskeyConfirmation`: the passkey assertion of `POST prepare/:prepareId/confirm/begin` for ' +
       'this prepared payment. While the feature is on, a signed submit that queues the payment needs it (403 ' +
       '`TransactionConfirmationRequired` without it, 400 `TransactionConfirmationInvalid` for one that is not valid ' +
-      'for exactly this payment, account and session, or is used or expired); a repeat of an already queued payment and ' +
+      'for exactly this payment, account and session, or is used or expired; an e-mail account answers ' +
+      '`{ challengeId, signature }` and gets 429 `EmailLoginRateLimited` while its session holds the limit of wrong ' +
+      'signatures); a repeat of an already queued payment and ' +
       'a submit without a signed transaction answer without it. While the feature is off it is ignored.',
   })
   // Kept by the whitelist but not validated here: while the feature is off the field is ignored whatever it holds, as
