@@ -1,8 +1,13 @@
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
 import { DataSource } from 'typeorm';
-import { SessionAccountService } from '../../src/auth/session-account.service';
-import { END_ACCOUNT_SESSIONS_SQL, SessionService } from '../../src/auth/session.service';
+import { LIVE_SESSION_SQL, SessionAccountService } from '../../src/auth/session-account.service';
+import {
+  END_ACCOUNT_SESSIONS_SQL,
+  SessionService,
+  WALLET_SESSION_IDLE_SECONDS,
+  WALLET_SESSION_TOUCH_SECONDS,
+} from '../../src/auth/session.service';
 import { BitcoinPreparedPayment } from '../../src/entities/bitcoin-prepared-payment.entity';
 import { PasskeyAddress } from '../../src/entities/passkey-address.entity';
 import { PasskeyChallenge } from '../../src/entities/passkey-challenge.entity';
@@ -10,6 +15,7 @@ import { PasskeyCredential } from '../../src/entities/passkey-credential.entity'
 import { PasskeyDiagnostic } from '../../src/entities/passkey-diagnostic.entity';
 import { WalletAccount } from '../../src/entities/wallet-account.entity';
 import { SessionReloadSecret1799140000000 } from '../../src/migrations/1799140000000-SessionReloadSecret';
+import { SessionLastUse1799226000000 } from '../../src/migrations/1799226000000-SessionLastUse';
 import { RELOAD_SECRET_BYTES, SessionReloadService } from '../../src/session-reload/session-reload.service';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 
@@ -166,6 +172,164 @@ describe('reload secrets on Postgres', () => {
     await expect(
       source.query('UPDATE "wallet_session" SET "reload_secret" = $2 WHERE "id" = $1', [jti, Buffer.alloc(31)]),
     ).rejects.toThrow(/CHK_wallet_session_reload_secret/);
+  });
+
+  describe('idle limit (SEC-260)', () => {
+    const IDLE = WALLET_SESSION_IDLE_SECONDS;
+    const idOf = async (token: string) => (await sessions.verify(token)).jti;
+    // Sets the last use of the token's session to `seconds` before the database's now; the sign-in moves back with it
+    // when it was later, as a session is never used before its sign-in.
+    const usedAgo = async (token: string, seconds: number) =>
+      source.query(
+        `UPDATE "wallet_session" SET "last_used_at" = now() - make_interval(secs => $2),
+           "issued_at" = LEAST("issued_at", now() - make_interval(secs => $2)) WHERE "id" = $1`,
+        [await idOf(token), seconds],
+      );
+    // How many seconds ago the token's session was last used, by the database's clock.
+    const lastUseAgo = async (token: string) => {
+      const [row] = (await source.query(
+        `SELECT extract(epoch FROM now() - "last_used_at")::float AS "ago" FROM "wallet_session" WHERE "id" = $1`,
+        [await idOf(token)],
+      )) as { ago: number }[];
+      return row.ago;
+    };
+
+    it('starts the last use at the sign-in', async () => {
+      const token = await open();
+      expect(await lastUseAgo(token)).toBeLessThan(5);
+    });
+
+    it('hands out the same secret while the session was used within the limit', async () => {
+      const token = await open();
+      const first = await reload.secret(token);
+      await usedAgo(token, IDLE - WALLET_SESSION_TOUCH_SECONDS);
+      await expect(accounts.requireAccountId(token)).resolves.toBe(ACCOUNT);
+      expect(await reload.secret(token)).toEqual(first);
+    });
+
+    it('erases the secret at the first request after the limit and refuses it from then on; the session stays', async () => {
+      const token = await open();
+      await reload.secret(token);
+      await usedAgo(token, IDLE + 1);
+      // The restore checks the token first (GET credentials): that request erases the secret and records the use.
+      await expect(accounts.requireAccountId(token)).resolves.toBe(ACCOUNT);
+      expect(await stored(token)).toBeNull();
+      expect(await lastUseAgo(token)).toBeLessThan(5);
+      // The secret never comes back for this session, although it was just used.
+      expect(await status(reload.secret(token))).toBe('401 SessionInvalid');
+      expect(await stored(token)).toBeNull();
+      expect(await status(reload.secret(token))).toBe('401 SessionInvalid');
+    });
+
+    it('refuses and erases an idle secret also when the reload route is the first call after the limit', async () => {
+      const token = await open();
+      await reload.secret(token);
+      await usedAgo(token, IDLE + 1);
+      expect(await status(reload.secret(token))).toBe('401 SessionInvalid');
+      expect(await stored(token)).toBeNull();
+    });
+
+    it('extends the limit with every use, writing at most once per step', async () => {
+      const token = await open();
+      const first = await reload.secret(token);
+      // A use within the step writes nothing.
+      await usedAgo(token, WALLET_SESSION_TOUCH_SECONDS / 2);
+      await accounts.requireAccountId(token);
+      expect(await lastUseAgo(token)).toBeGreaterThanOrEqual(WALLET_SESSION_TOUCH_SECONDS / 2);
+      // A use after the step, still within the limit, starts the limit again.
+      await usedAgo(token, IDLE - 1);
+      await accounts.requireAccountId(token);
+      expect(await lastUseAgo(token)).toBeLessThan(5);
+      // So the secret stays past the limit counted from the sign-in.
+      const { jti } = await sessions.verify(token);
+      await source.query(
+        `UPDATE "wallet_session" SET "issued_at" = now() - make_interval(secs => $2) WHERE "id" = $1`,
+        [jti, 2 * IDLE],
+      );
+      expect(await reload.secret(token)).toEqual(first);
+    });
+
+    it('keeps the absolute lifetime: an expired session is refused however recently it was used', async () => {
+      const token = await open();
+      await reload.secret(token);
+      const { jti } = await sessions.verify(token);
+      await source.query(`UPDATE "wallet_session" SET "expires_at" = now() - interval '1 second' WHERE "id" = $1`, [
+        jti,
+      ]);
+      expect(await lastUseAgo(token)).toBeLessThan(5);
+      expect(await status(accounts.requireAccountId(token))).toBe('401 SessionInvalid');
+      expect(await status(reload.secret(token))).toBe('401 SessionInvalid');
+      expect(await stored(token)).toBeNull();
+    });
+
+    it('counts a use exactly the limit ago as idle, and one just inside it as used (one database clock)', async () => {
+      const edge = async (secondsAgo: number) => {
+        const token = await open();
+        await reload.secret(token);
+        const { jti } = await sessions.verify(token);
+        // One transaction: now() is the same in both statements, so the edge is exact.
+        await source.transaction(async (manager) => {
+          await manager.query(
+            `UPDATE "wallet_session" SET "last_used_at" = now() - make_interval(secs => $2) WHERE "id" = $1`,
+            [jti, secondsAgo],
+          );
+          await manager.query(LIVE_SESSION_SQL, [jti, ACCOUNT, IDLE, WALLET_SESSION_TOUCH_SECONDS]);
+        });
+        return stored(token);
+      };
+      expect(await edge(IDLE)).toBeNull();
+      expect(await edge(IDLE - 0.001)).not.toBeNull();
+    });
+
+    it('creates a secret only within the limit after the sign-in', async () => {
+      const late = await open();
+      const { jti } = await sessions.verify(late);
+      await source.query(
+        `UPDATE "wallet_session" SET "issued_at" = now() - make_interval(secs => $2) WHERE "id" = $1`,
+        [jti, IDLE],
+      );
+      expect(await status(reload.secret(late))).toBe('401 SessionInvalid');
+      expect(await stored(late)).toBeNull();
+      await expect(accounts.requireAccountId(late)).resolves.toBe(ACCOUNT);
+    });
+
+    it("erases the idle secrets of the account's other sessions at its next reload call and sign-in", async () => {
+      const idle = await open();
+      const live = await open();
+      const foreign = await open(OTHER_ACCOUNT);
+      await reload.secret(idle);
+      await reload.secret(live);
+      await reload.secret(foreign);
+      await usedAgo(idle, IDLE + 1);
+      await usedAgo(foreign, IDLE + 1);
+      await reload.secret(live);
+      expect(await stored(idle)).toBeNull();
+      expect(await stored(live)).not.toBeNull();
+      expect(await stored(foreign)).not.toBeNull();
+
+      const again = await open();
+      await reload.secret(again);
+      await usedAgo(again, IDLE + 1);
+      await open();
+      expect(await stored(again)).toBeNull();
+      expect(await stored(live)).not.toBeNull();
+      expect(await stored(foreign)).not.toBeNull();
+    });
+
+    it('migrates the last use down and up again, starting the rows that exist at the migration', async () => {
+      const token = await open();
+      const runner = source.createQueryRunner();
+      try {
+        const migration = new SessionLastUse1799226000000();
+        await migration.down(runner);
+        expect(await runner.hasColumn('wallet_session', 'last_used_at')).toBe(false);
+        await migration.up(runner);
+        expect(await runner.hasColumn('wallet_session', 'last_used_at')).toBe(true);
+        expect(await lastUseAgo(token)).toBeLessThan(5);
+      } finally {
+        await runner.release();
+      }
+    });
   });
 
   it('migrates down and up again', async () => {

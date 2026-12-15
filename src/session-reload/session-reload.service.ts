@@ -1,7 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { randomBytes } from 'node:crypto';
 import { DataSource } from 'typeorm';
-import { SessionService } from '../auth/session.service';
+import { SessionService, WALLET_SESSION_IDLE_SECONDS } from '../auth/session.service';
 import { walletError } from '../common/wallet-error';
 
 /** The length of a reload secret in bytes (the column's check, migration `1799140000000-SessionReloadSecret`). */
@@ -9,18 +9,25 @@ export const RELOAD_SECRET_BYTES = 32;
 
 /**
  * The reload secret of one live session, created on the first call and the same on every later one (`$3` is a fresh
- * candidate that only an empty row takes). The same statement erases the reload secrets of the account's expired
- * sessions, so a secret does not outlive its session by more than the account's next call; sign-out and a passkey
- * revocation erase it themselves. No row comes back for a session that is ended, expired, missing or of another
- * account.
+ * candidate that only an empty row takes). The same statement erases the reload secrets of the account's sessions that
+ * expired or were idle for `$4` seconds ({@link WALLET_SESSION_IDLE_SECONDS}), this one included (the rows it erases and
+ * the row it answers are disjoint, so no row is changed twice), so a secret does not
+ * outlive its session or its idle limit by more than the account's next call; sign-out and a passkey revocation erase
+ * it themselves, and the session check erases it on the first request after an idle time (`LIVE_SESSION_SQL`). No row
+ * comes back for a session that is ended, expired, missing or of another account, for one idle for `$4` seconds, and for
+ * one without a secret whose sign-in is `$4` seconds or more ago: the app asks for the secret right after the sign-in,
+ * so a secret that the idle limit erased is never created again.
  */
 export const RELOAD_SECRET_SQL = `
 WITH "erased" AS (
   UPDATE "wallet_session" SET "reload_secret" = NULL
-  WHERE "wallet_account_id" = $2 AND "reload_secret" IS NOT NULL AND "expires_at" <= now()
+  WHERE "wallet_account_id" = $2 AND "reload_secret" IS NOT NULL
+    AND ("expires_at" <= now() OR "last_used_at" <= now() - make_interval(secs => $4))
 )
 UPDATE "wallet_session" SET "reload_secret" = COALESCE("reload_secret", $3)
 WHERE "id" = $1 AND "wallet_account_id" = $2 AND "revoked_at" IS NULL AND "expires_at" > now()
+  AND "last_used_at" > now() - make_interval(secs => $4)
+  AND ("reload_secret" IS NOT NULL OR "issued_at" > now() - make_interval(secs => $4))
 RETURNING "reload_secret"`;
 
 export type ReloadSecretAnswer = { secret: string };
@@ -35,7 +42,7 @@ export class SessionReloadService {
   /**
    * The reload secret of the session of `token`, base64url without padding. The session comes from the token itself,
    * never from the request, so no caller can read the secret of a session it does not hold. 401 `SessionInvalid` when
-   * the session is no longer live.
+   * the session is no longer live or its secret ended with the idle limit.
    */
   async secret(token: string): Promise<ReloadSecretAnswer> {
     const claims = await this.sessions.verify(token);
@@ -44,6 +51,7 @@ export class SessionReloadService {
       claims.jti,
       claims.sub,
       randomBytes(RELOAD_SECRET_BYTES),
+      WALLET_SESSION_IDLE_SECONDS,
     ])) as [{ reload_secret: Buffer }[], number];
     const row = rows[0];
     if (!row) {

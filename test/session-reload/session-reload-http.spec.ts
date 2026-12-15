@@ -5,7 +5,7 @@ import { Test } from '@nestjs/testing';
 import { DataSource } from 'typeorm';
 import { SessionAccountService } from '../../src/auth/session-account.service';
 import { SessionGuard } from '../../src/auth/session.guard';
-import { SessionService } from '../../src/auth/session.service';
+import { SessionService, WALLET_SESSION_IDLE_SECONDS } from '../../src/auth/session.service';
 import { WalletExceptionFilter } from '../../src/common/wallet-exception.filter';
 import { WalletFeatureGuard } from '../../src/config/wallet-feature.guard';
 import { WalletFeatures } from '../../src/config/wallet-features';
@@ -103,12 +103,15 @@ describe('POST /v1/wallet/session/reload-secret', () => {
       expect(parameters.slice(0, 2)).toEqual([SESSION_ID, ACCOUNT]);
       expect(Buffer.isBuffer(parameters[2])).toBe(true);
       expect((parameters[2] as Buffer).length).toBe(RELOAD_SECRET_BYTES);
+      // The fourth is the idle limit of the secret (SEC-260).
+      expect(parameters[3]).toBe(WALLET_SESSION_IDLE_SECONDS);
+      expect(parameters).toHaveLength(4);
     } finally {
       await app.close();
     }
   });
 
-  it('answers 401 SessionInvalid when the session row is no longer live', async () => {
+  it('answers 401 SessionInvalid when the session row is no longer live or idle past the limit', async () => {
     const { app, baseUrl } = await start(true, []);
     try {
       const response = await post(baseUrl, `Bearer ${token}`);

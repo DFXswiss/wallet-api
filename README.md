@@ -635,6 +635,16 @@ answers the same one, and every session has its own. Once the session is ended o
 `SessionInvalid` and never the secret again. While the feature is off it answers 403 `WalletFeatureDisabled` before
 the session check.
 
+Idle limit (SEC-260): the secret is handed out only while the session was used within the last 15 minutes
+(`WALLET_SESSION_IDLE_SECONDS` in `src/auth/session.service.ts`, the idle lock of the passkey wallet). A use is every
+request that passes the session check (`wallet_session.last_used_at`, migration `1799226000000-SessionLastUse`); the
+check writes it at most once a minute (`WALLET_SESSION_TOUCH_SECONDS`), so the limit is measured to within that step and
+a session costs at most one write per minute. The first request after an idle time erases the secret before it records
+the use, so the token check of a page reload (`GET /v1/wallet/credentials`) cannot revive it; from then on this route
+answers 401 `SessionInvalid` for the session, which stays open for the other routes until it ends. A session without a
+secret gets one only within the idle limit after its sign-in (the app asks for it right after the sign-in), so an erased
+secret is never created again. The absolute limit stays the session's lifetime of 12 hours.
+
 What it is for: the passkey wallet of DFXswiss/app keeps the open wallet over a page reload. For a wallet whose seed
 comes from the passkey it keeps the recovery words encrypted on the device, under a non-extractable key of the browser
 and under this secret, which the device holds only in memory. A copy of the browser profile therefore holds no key that
@@ -645,11 +655,12 @@ decrypt anything (CONTRIBUTING.md, "Seeds: device-encrypted ciphertext only").
 When the secret is erased:
 
 - sign-out (`POST /v1/wallet/logout`) and a passkey revocation erase it together with `revoked_at`;
-- the account's next call of this route erases the secrets of its expired sessions, in the same statement;
-- a sign-in deletes the expired session rows of its account.
+- the first request of the session after the idle limit erases it (the session check);
+- the account's next call of this route erases the secrets of its expired and idle sessions, in the same statement;
+- a sign-in deletes the expired session rows of its account and erases the secrets of its idle ones.
 
-What remains: the secret of an expired session of an account that never calls this route again stays in its row until
-the account signs in again. Whoever holds both a copy of the database (a backup) and a copy of the browser profile of
+What remains: the secret of an expired or idle session of an account that never calls this route again stays in its
+row until the account signs in again. Whoever holds both a copy of the database (a backup) and a copy of the browser profile of
 such a session can open the words; neither copy alone can. A secret is random and stored, never derived from a key of
 this service, so no key of this service can rebuild the secret of a session whose row is gone.
 
