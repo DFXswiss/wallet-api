@@ -3,6 +3,8 @@ import type { DfxRow } from '../../../src/sync/dfx/dfx-parser';
 import type { ChainTx } from '../../../src/sync/dfx/history-matcher';
 import { TXID, chainTx, dfxRow, matchOwn } from './fixtures';
 
+// The matcher reads no account and no key: it is the same for an account with `seedProtection` `prf` and one with
+// `password` (CONTRIBUTING.md "Password accounts are equal to PRF accounts"); the store tests run for both.
 // README.md "Sales": a payment the wallet made for a DFX sale is a sale from the first second, in every state, never a
 // `send`. The production case of 15 December 2026: 0.00026 BTC sold for about 10.53 EUR, paid out to an IBAN; the
 // wallet spent 100,000 sats, got 73,957 back as change, paid 26,000 to DFX's deposit address and 43 as network fee.

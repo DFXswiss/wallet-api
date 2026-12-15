@@ -414,8 +414,8 @@ function dfxEntry(
       continue;
     }
     if (tx) {
-      if (row.kind === 'sell' && reference.out && tx.sale) {
-        sale ??= tx.sale;
+      if (row.kind === 'sell' && reference.out && tx.sale && sale === undefined) {
+        sale = tx.sale;
       }
       used.add(key);
       chainTransactions.push(chainView(tx));

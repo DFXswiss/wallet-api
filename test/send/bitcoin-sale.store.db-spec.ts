@@ -40,8 +40,18 @@ describe('BitcoinSendStore and the sale of a payment (Postgres, role wallet_api)
     for (const table of ['btc_outgoing_transaction', 'bitcoin_prepared_payment', 'wallet_account']) {
       await owner.query(`DELETE FROM "${table}"`);
     }
-    await owner.query('INSERT INTO "wallet_account" ("id") VALUES ($1), ($2)', [ACCOUNT, OTHER]);
+    // CONTRIBUTING.md "Password accounts are equal to PRF accounts": the sale needs no key, so a PRF account and a
+    // password account get it alike; ACCOUNT is the one, OTHER the other, and the tests below run for both.
+    await owner.query(`INSERT INTO "wallet_account" ("id", "seed_protection") VALUES ($1, 'prf'), ($2, 'password')`, [
+      ACCOUNT,
+      OTHER,
+    ]);
   });
+
+  const ACCOUNTS = [
+    ['prf', ACCOUNT],
+    ['password', OTHER],
+  ] as const;
 
   /** Prepares and queues a payment of `account` under the spend lock, as prepare and submit do; answers its prepare. */
   async function pay(byte: string, extra: Partial<NewPrepared> = {}, account = ACCOUNT): Promise<string> {
@@ -80,22 +90,30 @@ describe('BitcoinSendStore and the sale of a payment (Postgres, role wallet_api)
        JOIN "btc_outgoing_transaction" o ON o."prepare_id" = p."id" ORDER BY p."created_at", p."txid"`,
     );
 
-  it('stores the sale with the prepared payment and copies it to the outbox row; an ordinary payment has none', async () => {
-    await pay('a', { sale: SALE });
-    await pay('b');
-    expect(await storedSales()).toEqual([
-      { txid: txid('a'), prepared: SALE, outgoing: SALE },
-      { txid: txid('b'), prepared: null, outgoing: null },
-    ]);
-  });
+  it.each(ACCOUNTS)(
+    'keeps the sale with the payment and answers it (%s account); an ordinary payment has none',
+    async (_, account) => {
+      await pay('a', { sale: SALE }, account);
+      await pay('b', {}, account);
+      expect(await storedSales()).toEqual([
+        { txid: txid('a'), prepared: SALE, outgoing: SALE },
+        { txid: txid('b'), prepared: null, outgoing: null },
+      ]);
+      const rows = await store.outgoingOfAccount(account, REGTEST, 7 * 24 * 3_600_000, 50, null);
+      const views = new Map(rows.map((row) => [row.txid, outgoingView(row)]));
+      expect(views.get(txid('a'))?.sale).toEqual(SALE);
+      expect(views.get(txid('b'))?.sale).toBeNull();
+      expect(await store.salesOfAccount(account, REGTEST, 10)).toEqual(new Map([[txid('a'), SALE]]));
+    },
+  );
 
-  it('gives a speed-up of a sale the same sale, and a cancellation of it none', async () => {
-    await pay('a', { sale: SALE });
-    await pay('1', { replacesTxid: txid('a'), replacementKind: 'speedUp' });
-    await pay('2', { replacesTxid: txid('a') });
+  it.each(ACCOUNTS)('gives a speed-up of a sale its sale, a cancellation none (%s account)', async (_, account) => {
+    await pay('a', { sale: SALE }, account);
+    await pay('1', { replacesTxid: txid('a'), replacementKind: 'speedUp' }, account);
+    await pay('2', { replacesTxid: txid('a') }, account);
     // A speed-up of an ordinary payment stays ordinary.
-    await pay('b');
-    await pay('3', { replacesTxid: txid('b'), replacementKind: 'speedUp' });
+    await pay('b', {}, account);
+    await pay('3', { replacesTxid: txid('b'), replacementKind: 'speedUp' }, account);
     const sales = new Map(
       (await storedSales()).map((row: { txid: string; outgoing: unknown }) => [row.txid, row.outgoing]),
     );
