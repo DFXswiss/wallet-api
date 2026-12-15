@@ -1615,7 +1615,10 @@ account (its outbox row with `replacesTxid: null`), body `{ feeRateSatPerVb, add
   speed-up answers 409 `PaymentSpedUp` with `replacedBy`.
 
 `POST /v1/wallet/bitcoin/:blockchain/incoming/:txid/speed-up` (child pays for parent), `:txid` an unconfirmed
-transaction that pays the wallet, body `{ addresses, feeRateSatPerVb, bip32Derivation? }`: the child spends every
+transaction that pays the wallet, body `{ addresses, feeRateSatPerVb, bip32Derivation? }`. A transfer between own
+addresses (history `direction: self`) that was not sent through this service (for example by another app of the same
+seed) counts as such a transaction, as long as its output is an unspent unconfirmed output of this wallet; one this
+service sent is sped up on the outgoing route (409 `ParentIsOutgoingPayment` here). The child spends every
 unspent output of the parent at `addresses` (checked like the addresses of `POST prepare`) that no payment spends or
 reserves, to the address of the first of them. Its fee is the rate for its own size plus what the parent and its
 unconfirmed ancestors lack for the rate (`packageFee`), so child, parent and ancestors together pay the chosen rate.
