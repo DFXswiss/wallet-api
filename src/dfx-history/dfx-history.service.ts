@@ -1,10 +1,11 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import type { KeyObject } from 'node:crypto';
 import { walletError } from '../common/wallet-error';
 import { DFX_CREDENTIAL_PATTERN, credentialKeyId, parseX25519PublicKey, sealCredential } from './credential-seal';
 import { DfxHistoryStore, HistoryCursor, LinkView } from './dfx-history.store';
 import type { HistoryEntry, HistoryEntryDetail } from './history-entry';
+import { HistoryIds } from './history-ids';
 
 export const HISTORY_PAGE_DEFAULT = 50;
 export const HISTORY_PAGE_MAX = 100;
@@ -56,6 +57,8 @@ export class DfxHistoryService {
   constructor(
     private readonly store: DfxHistoryStore,
     config: ConfigService,
+    // Provided by the module (HistoryIdModule); a service built without it answers the ids of the sync service.
+    @Optional() private readonly historyIds?: HistoryIds,
   ) {
     const encoded = config.get<string>('WALLET_DFX_CREDENTIAL_PUBLIC_KEY')?.trim();
     this.recipient = encoded ? parseX25519PublicKey(encoded, 'WALLET_DFX_CREDENTIAL_PUBLIC_KEY') : undefined;
@@ -90,21 +93,39 @@ export class DfxHistoryService {
     await this.store.unlink(walletAccountId);
   }
 
+  /** The opaque ids, while the feature `opaqueHistoryIds` is on; undefined while it is off. */
+  private get opaque(): HistoryIds | undefined {
+    return this.historyIds?.enabled ? this.historyIds : undefined;
+  }
+
+  /**
+   * One page of the history. While `opaqueHistoryIds` is on, every entry carries its opaque id, and the cursor names
+   * the last entry by it as well, so no part of the answer carries the id of the sync service.
+   */
   async page(walletAccountId: string, rawLimit: unknown, rawCursor: unknown): Promise<HistoryPage> {
     const limit = parseLimit(rawLimit);
     if (limit === undefined) {
       throw walletError(400, 'HistoryLimitInvalid');
     }
+    const opaque = this.opaque;
     let cursor: HistoryCursor | null = null;
     if (rawCursor !== undefined) {
       const decoded = typeof rawCursor === 'string' ? decodeCursor(rawCursor) : undefined;
-      if (!decoded) {
+      const id = decoded && opaque ? await opaque.key(walletAccountId, decoded.id) : decoded?.id;
+      if (!decoded || id === undefined) {
         throw walletError(400, 'HistoryCursorInvalid');
       }
-      cursor = decoded;
+      cursor = { time: decoded.time, id };
     }
     const { entries, matchedAt } = await this.store.page(walletAccountId, cursor, limit + 1);
-    const page = entries.slice(0, limit);
+    let page = entries.slice(0, limit);
+    if (opaque) {
+      const ids = await opaque.ids(
+        walletAccountId,
+        page.map((entry) => entry.id),
+      );
+      page = page.map((entry) => ({ ...entry, id: ids.get(entry.id) as string }));
+    }
     return {
       entries: page,
       nextCursor: entries.length > limit ? encodeCursor(page[page.length - 1]) : null,
@@ -112,11 +133,21 @@ export class DfxHistoryService {
     };
   }
 
+  /**
+   * The entry and its detail. While `opaqueHistoryIds` is on, only an opaque id of the account names an entry (the
+   * id of the sync service answers 404 like an unknown one), and the entry carries its opaque id.
+   */
   async entry(walletAccountId: string, id: string): Promise<HistoryEntryDetail> {
-    const entry = ENTRY_ID.test(id) ? await this.store.entry(walletAccountId, id) : undefined;
+    const opaque = this.opaque;
+    const entryId = opaque ? await opaque.entryId(walletAccountId, id) : ENTRY_ID.test(id) ? id : undefined;
+    const entry = entryId === undefined ? undefined : await this.store.entry(walletAccountId, entryId);
     if (!entry) {
       throw walletError(404, 'HistoryEntryNotFound');
     }
-    return entry;
+    if (!opaque) {
+      return entry;
+    }
+    const ids = await opaque.ids(walletAccountId, [entry.id]);
+    return { ...entry, id: ids.get(entry.id) as string };
   }
 }

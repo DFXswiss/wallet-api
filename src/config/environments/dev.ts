@@ -19,6 +19,7 @@ export const DevEnvironment: EnvironmentConfig = {
   walletFeatures: {
     assetList: true, // GET /v1/wallet/assets: the central registry of networks and assets
     bitcoinCancel: true, // cancel an unconfirmed outgoing Bitcoin payment with a replacement (.../outgoing/:txid/cancel)
+    bitcoinSpeedUp: true, // speed up an unconfirmed Bitcoin transaction, RBF or CPFP (.../outgoing/:txid/speed-up)
     businessReceipts: true, // PDF receipt of a history entry and the CoinTracking export (/v1/wallet/history/...)
     chainReceipts: true, // PDF receipt of a chain transaction (GET .../transactions/:txid/receipt)
     customFeeRate: true, // bounds of a custom fee rate in GET .../fees and their check in POST .../prepare
@@ -28,11 +29,15 @@ export const DevEnvironment: EnvironmentConfig = {
     hardwareWallets: true, // BIP-32 derivation in prepared payments for Ledger, Trezor, and BitBox (403 while off)
     lastPasskeyConfirmation: true, // revoke/finish refuses the last passkey without confirmLast (M-05)
     lightningAddress: false, // GET /v1/wallet/spark/lightning-address; needs spark (403 while off)
+    liveUpdates: true, // GET /v1/wallet/events: live account events (Server-Sent Events) from database notifications
     nextBlockFee: true, // nextBlock rate in GET .../fees and the custom fee bound up to 1000 sat/vB
+    opaqueHistoryIds: true, // random history entry ids that do not reveal the txid, historyId of the Bitcoin rows
     passwordWallet: true, // wallet seed of a passkey without PRF under a personal password (/v1/wallet/seed)
     portfolioHistory: true, // GET /v1/wallet/portfolio and /portfolio/history, and the portfolio sync job
     sessionReloadSecret: true, // POST /v1/wallet/session/reload-secret: per-session secret for a page reload
     ultra: true, // DFX Ultra 2-of-3 multisig account, /v1/wallet/ultra/* (403 while off)
     walletManagement: true, // /v1/wallet/wallets: wallet list, watch-only and private-key wallets
+    walletNames: true, // names of watch-only wallets stored here (POST /v1/wallet/wallets/:id/name, name of the list)
+    walletSettings: true, // GET and POST /v1/wallet/settings: the display currency of the account
   },
 };

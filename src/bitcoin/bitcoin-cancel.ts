@@ -84,6 +84,11 @@ export type CancelFacts = {
    * not in the account view).
    */
   cancelPrepared?: boolean;
+  /**
+   * The status of its live version (feature `bitcoinSpeedUp`): its speed-up in a block, else, while no version is in a
+   * block, its newest speed-up that is queued or broadcast. Absent, or `status`, for a payment without one.
+   */
+  currentStatus?: CancelOutgoingStatus;
 };
 
 /** The state of the newest replacement of a payment, or null when it has none. */
@@ -91,11 +96,15 @@ export function cancellationState(facts: CancelFacts): CancellationState | null 
   if (facts.cancelStatus === null) {
     return null;
   }
-  if (facts.status === 'replaced' || facts.cancelStatus === 'confirmed') {
+  if (facts.cancelStatus === 'confirmed') {
     return 'cancelled';
   }
-  if (facts.status === 'confirmed') {
+  // The payment, or a speed-up of it (feature `bitcoinSpeedUp`), reached a block before the cancellation.
+  if (facts.status === 'confirmed' || facts.currentStatus === 'confirmed') {
     return 'confirmedFirst';
+  }
+  if (facts.status === 'replaced') {
+    return 'cancelled';
   }
   if (facts.cancelStatus === 'queued' || facts.cancelStatus === 'broadcast') {
     return 'pending';
@@ -114,10 +123,11 @@ export function cancelRefusal(facts: CancelFacts) {
   if (facts.replacesTxid !== null) {
     return walletError(409, 'PaymentNotCancellable');
   }
-  if (facts.status === 'confirmed') {
+  // A speed-up of the payment in a block confirmed the payment; one that is queued is not out yet.
+  if (facts.status === 'confirmed' || facts.currentStatus === 'confirmed') {
     return walletError(409, 'PaymentConfirmed');
   }
-  if (facts.status === 'queued') {
+  if (facts.status === 'queued' || facts.currentStatus === 'queued') {
     return walletError(409, 'PaymentNotBroadcast');
   }
   if (facts.status !== 'broadcast') {

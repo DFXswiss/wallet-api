@@ -81,6 +81,14 @@ backs, also a signature-verified claim of the new code whose payment is still qu
 `failed`); such an address is claimed again by its holder's next submit, and meanwhile a descriptor of another account
 can take it.
 
+The writes of both sides that change what a wallet shows send `NOTIFY wallet_account_changed` from triggers in the
+same transaction (migration `1799210000000-LiveAccountEvents`, README.md "Live events"): the address sync through the
+update of its `btc_watched_address` row, the broadcaster through the status of `btc_outgoing_transaction`, and the
+history, fiat, and portfolio jobs through their rows. The trigger functions run with the rights of the writing role
+and need no grant of their own; nobody may call them directly. The sync service sends no notification itself. The
+Spark sync (feature `spark`, `src/sync/spark/spark-store.ts`) sends none yet: `spark_wallet_state`, `spark_payment`,
+`spark_send_request`, and `spark_receive_request` have no trigger.
+
 The grants make a write of the wrong side fail (`test/sync/schema.db-spec.ts`, `test/sync/prices.db-spec.ts`); a
 migrating user without CREATEROLE is tested in `test/sync/roles.db-spec.ts`. The wallet-api container runs the
 migrations with `MIGRATION_DATABASE_URL` (the schema owner) when it is set, so the API itself can run as `wallet_api`.
@@ -255,14 +263,19 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
      time, whatever the status was), in the mempool is `broadcast`; a confirmed transaction that a reorg took out of
      every block goes back to `broadcast` and is sent again, and so is a broadcast one the chain sync saw dropped; a
      queued or broadcast payment whose cancelling replacement (`replaces_txid`, feature `bitcoinCancel`) is in a block
-     becomes `replaced`, and a `replaced` one whose replacement left every block again goes back to `broadcast` and is
+     becomes `replaced` (with `bitcoinSpeedUp`: every version of a payment of which a newer version, a speed-up or a
+     cancellation queued later, is in a block; docs/payment-lifecycle.md), and a `replaced` one whose replacement left every block again goes back to `broadcast` and is
      sent again once that replacement is no longer `broadcast` (step 2; a stale mempool view of the payment does not take `replaced` away);
+     a queued or broadcast replacement queued after a version of its payment that is in a block (the payment itself,
+     or an older speed-up) conflicts with it and ends `rejected` at once (`last_error` `superseded: an older version of
+the payment is in a block`, change `superseded`), instead of when the node refuses it after the rebroadcast pause;
   2. takes the due rows one by one (`FOR UPDATE SKIP LOCKED`, the attempt and its result in one database transaction,
      so a crash leaves the row due) and sends each with `blockchain.transaction.broadcast`: the txid back, or "already
      in the mempool / in the chain", is `broadcast`; a reason of the node for a transaction it will not take (spent
      inputs, conflict, fee too low, non-standard) is `rejected` with the reason in `last_error`; anything else (no
      connection, timeout, a passing state of the node) stays `queued` with `attempts` and `next_attempt_at` (backoff 5 s
-     doubling up to 5 min); a row never accepted within 24 h is `failed`. A broadcast row that the chain sync does not
+     doubling up to 5 min); a row never accepted within 24 h is `failed` (`last_error`
+     `not accepted by the node within 24 hours`). A broadcast row that the chain sync does not
      see is sent again every 10 min, except while a cancelling replacement of it is `broadcast` or `confirmed`: then it
      is not sent again at all.
      The sync service writes only the status columns of the outbox; wallet-api only inserts (`test/send/` checks the

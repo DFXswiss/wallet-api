@@ -17,10 +17,12 @@ export const LocEnvironment: EnvironmentConfig = {
   // Features deployed switched off until they are released: 403 WalletFeatureDisabled while off. A test that needs a
   // feature switches it on itself (test/wallet-features.fixtures.ts). lastPasskeyConfirmation has no route; while off,
   // revoke/finish revokes the last passkey. The app's full-stack E2E runs against this configuration and needs it on
-  // to test the 409 LastCredential path (README.md, "Features").
+  // to test the 409 LastCredential path, and bitcoinSpeedUp on to test the speed-up of a transaction (README.md,
+  // "Features").
   walletFeatures: {
     assetList: true, // GET /v1/wallet/assets: the central registry of networks and assets
     bitcoinCancel: false, // cancel an unconfirmed outgoing Bitcoin payment with a replacement (.../outgoing/:txid/cancel)
+    bitcoinSpeedUp: true, // speed up an unconfirmed Bitcoin transaction, RBF or CPFP (.../outgoing/:txid/speed-up)
     businessReceipts: false, // PDF receipt of a history entry and the CoinTracking export (/v1/wallet/history/...)
     chainReceipts: false, // PDF receipt of a chain transaction (GET .../transactions/:txid/receipt)
     customFeeRate: false, // bounds of a custom fee rate in GET .../fees and their check in POST .../prepare
@@ -30,11 +32,15 @@ export const LocEnvironment: EnvironmentConfig = {
     hardwareWallets: false, // BIP-32 derivation in prepared payments for Ledger, Trezor, and BitBox (403 while off)
     lastPasskeyConfirmation: true, // revoke/finish refuses the last passkey without confirmLast (M-05)
     lightningAddress: false, // GET /v1/wallet/spark/lightning-address; needs spark (403 while off)
+    liveUpdates: true, // GET /v1/wallet/events: live account events (Server-Sent Events) from database notifications
     nextBlockFee: false, // nextBlock rate in GET .../fees and the custom fee bound up to 1000 sat/vB
+    opaqueHistoryIds: false, // random history entry ids that do not reveal the txid, historyId of the Bitcoin rows
     passwordWallet: false, // wallet seed of a passkey without PRF under a personal password (/v1/wallet/seed)
     portfolioHistory: true, // GET /v1/wallet/portfolio and /portfolio/history, and the portfolio sync job
     sessionReloadSecret: false, // POST /v1/wallet/session/reload-secret: per-session secret for a page reload
     ultra: false, // DFX Ultra 2-of-3 multisig account, /v1/wallet/ultra/* (403 while off)
     walletManagement: false, // /v1/wallet/wallets: wallet list, watch-only and private-key wallets
+    walletNames: false, // names of watch-only wallets stored here (POST /v1/wallet/wallets/:id/name, name of the list)
+    walletSettings: false, // GET and POST /v1/wallet/settings: the display currency of the account
   },
 };

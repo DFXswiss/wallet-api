@@ -21,6 +21,9 @@ import { PortfolioController } from '../src/portfolio/portfolio.controller';
 import { PortfolioService } from '../src/portfolio/portfolio.service';
 import { SessionReloadController } from '../src/session-reload/session-reload.controller';
 import { SessionReloadService } from '../src/session-reload/session-reload.service';
+import { WalletSettingsController } from '../src/wallet-settings/wallet-settings.controller';
+import { WalletSettingsLimiter } from '../src/wallet-settings/wallet-settings.limiter';
+import { WalletSettingsService } from '../src/wallet-settings/wallet-settings.service';
 import { allFamiliesOff, allFamiliesOn } from './wallet-families.fixtures';
 import { featuresWith } from './wallet-features.fixtures';
 
@@ -67,7 +70,11 @@ const ROUTES: { name: string; method: 'GET' | 'POST'; path: string; off: string 
     path: '/v1/wallet/session/reload-secret',
     off: 'WalletFeatureDisabled',
   },
+  { name: 'GET settings', method: 'GET', path: '/v1/wallet/settings', off: 'WalletFeatureDisabled' },
+  { name: 'POST settings', method: 'POST', path: '/v1/wallet/settings', off: 'WalletFeatureDisabled' },
 ];
+// The activity signal belongs to no switch (SEC-260): its refusals are the session's only.
+const ACTIVITY = { method: 'POST', path: '/v1/wallet/session/activity' };
 
 type Setup = {
   families: WalletFamilies;
@@ -84,6 +91,7 @@ async function start(setup: Setup): Promise<{ app: INestApplication; baseUrl: st
       BitcoinReceiptController,
       BusinessReceiptController,
       SessionReloadController,
+      WalletSettingsController,
     ],
     providers: [
       { provide: WalletFamilies, useValue: setup.families },
@@ -97,6 +105,8 @@ async function start(setup: Setup): Promise<{ app: INestApplication; baseUrl: st
       { provide: ReceiptLimiter, useValue: {} },
       { provide: BusinessReceiptService, useValue: {} },
       { provide: SessionReloadService, useValue: {} },
+      { provide: WalletSettingsService, useValue: {} },
+      { provide: WalletSettingsLimiter, useValue: {} },
       WalletFeatureGuard,
       SessionGuard,
       BitcoinFamilyGuard,
@@ -130,13 +140,14 @@ async function send(
 
 describe('refusals of the no-store routes carry Cache-Control: no-store', () => {
   it.each(ROUTES)('$name: 403 while its family or feature is off', async (route) => {
-    // The bitcoin family off decides for the two Bitcoin routes (it comes first); the four feature switches for the
+    // The bitcoin family off decides for the two Bitcoin routes (it comes first); the five feature switches for the
     // others.
     const features = featuresWith({
       portfolioHistory: false,
       chainReceipts: false,
       businessReceipts: false,
       sessionReloadSecret: false,
+      walletSettings: false,
     });
     await withApp({ families: allFamiliesOff(), features }, async (baseUrl) => {
       expect(await send(baseUrl, route)).toEqual({ status: 403, code: route.off, cacheControl: 'no-store' });
@@ -152,6 +163,23 @@ describe('refusals of the no-store routes carry Cache-Control: no-store', () => 
     await withApp({ families: allFamiliesOn(), features: featuresWith({}), accounts }, async (baseUrl) => {
       expect(await send(baseUrl, route)).toEqual({ status: 401, code: 'SessionRequired', cacheControl: 'no-store' });
       expect(await send(baseUrl, route, { headers: { authorization: 'Bearer not-live' } })).toEqual({
+        status: 401,
+        code: 'SessionInvalid',
+        cacheControl: 'no-store',
+      });
+    });
+  });
+
+  it('POST session/activity: no switch, 401 without a session and with one that is not live, also with all off', async () => {
+    const accounts = {
+      requireAccountId: jest.fn(async () => {
+        throw walletError(401, 'SessionInvalid');
+      }),
+    };
+    const features = featuresWith({ sessionReloadSecret: false });
+    await withApp({ families: allFamiliesOff(), features, accounts }, async (baseUrl) => {
+      expect(await send(baseUrl, ACTIVITY)).toEqual({ status: 401, code: 'SessionRequired', cacheControl: 'no-store' });
+      expect(await send(baseUrl, ACTIVITY, { headers: { authorization: 'Bearer not-live' } })).toEqual({
         status: 401,
         code: 'SessionInvalid',
         cacheControl: 'no-store',
