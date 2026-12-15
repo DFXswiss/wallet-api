@@ -69,7 +69,7 @@
 #
 # Environment: REPO (owner/name), GH_TOKEN (for gh), RUN_URL (the target URL of the statuses), RUN_ID (this run),
 # RELEASE_RECORDERS, APP_REPO (default DFXswiss/app), CANCEL_WAIT (seconds the verdict run waits for its cancel,
-# default 60). Tested by test/release-gate-main.spec.ts with a stand-in gh.
+# default 300, at most 300). Tested by test/release-gate-main.spec.ts with a stand-in gh.
 
 set -euo pipefail
 
@@ -619,8 +619,11 @@ if [ "${EVENT_NAME:-}" = "pull_request" ]; then
         echo "::error::The run could not cancel itself; pending is no success."
         exit 1
       fi
-      wait_seconds="${CANCEL_WAIT:-60}"
-      [[ "${wait_seconds}" =~ ^[0-9]{1,3}$ ]] || wait_seconds=60
+      # up to 300 s for the cancel to land; the job's 6 minutes leave room for the judgement before it
+      wait_seconds="${CANCEL_WAIT:-300}"
+      if ! [[ "${wait_seconds}" =~ ^[0-9]{1,3}$ ]] || [ "${wait_seconds}" -gt 300 ]; then
+        wait_seconds=300
+      fi
       sleep "${wait_seconds}"
       echo "::error::The run was not cancelled in time; pending is no success."
       exit 1

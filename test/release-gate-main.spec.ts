@@ -128,7 +128,10 @@ describe('release gate of main: the workflow', () => {
     expect(judgeJob.if).toBe(RELEASE_GATE_JUDGE_IF);
     expect(verdictJob.if).toBe(RELEASE_GATE_PR_IF);
     expect(RELEASE_GATE_JOB_IF).toBe(`${RELEASE_GATE_PR_IF} || ${RELEASE_GATE_JUDGE_IF}`);
-    for (const job of [judgeJob, verdictJob]) expect(job['timeout-minutes']).toBe(3);
+    // the shared judgement: 3 minutes, and at most 3 more waiting in its group (6 of the 10 allowed); the verdict run
+    // never waits (a group per run) and lasts at most 6 minutes, the 300 s for its own cancel included
+    expect(judgeJob['timeout-minutes']).toBe(3);
+    expect(verdictJob['timeout-minutes']).toBe(6);
     expect(judgeJob.name).toBe('Judge pull requests into main');
     expect(verdictJob.name).toBe('Verdict of the release pull request');
   });
@@ -307,7 +310,7 @@ describe('release gate of main: when its job runs', () => {
     return context;
   };
 
-  it('runs the verdict run for the release pull request into main, in a group of that pull request', () => {
+  it('runs the verdict run for the release pull request into main, in a group of that run, so it never waits', () => {
     // any author: a person's pull request from staging gets a real verdict as well
     for (const author of ['github-actions[bot]', 'someone']) {
       const context = prEvent({ number: 125, head: 'staging', base: 'main', author });
@@ -320,7 +323,7 @@ describe('release gate of main: when its job runs', () => {
       }).toEqual({
         author,
         run: true,
-        group: 'release-gate-main-pr-125',
+        group: 'release-gate-main-pr-125-95',
         judges: false,
         verdicts: true,
       });
@@ -1365,6 +1368,11 @@ describeScript('release gate of main: the script', () => {
     expect(pending.posted).toEqual([CANCEL]);
     expect(pending.output).toContain('The release gate is pending on');
     expect(pending.output).toContain('The run was not cancelled in time; pending is no success.');
+    // it waits up to 300 s for its cancel (never longer, whatever CANCEL_WAIT says), inside the job's 6 minutes
+    expect(script).toContain('wait_seconds="${CANCEL_WAIT:-300}"');
+    expect(script).toContain(
+      'if ! [[ "${wait_seconds}" =~ ^[0-9]{1,3}$ ]] || [ "${wait_seconds}" -gt 300 ]; then\n        wait_seconds=300',
+    );
     // a failure fails the job and cancels nothing
     const failed = verdictRun(NEGATIVE['a record says fail']);
     expect(failed.posted).toEqual([]);

@@ -159,9 +159,11 @@ The time limits keep every run of a pull request or a push, waiting included, un
 - `release-pr-status.yml`: 3 minutes. Its runs share one concurrency group, so a run waits at most 3 minutes for the one
   before it and ends within 6 minutes; signal and status end within 7 minutes after GitHub starts the signal run. Its
   sweep every 10 minutes is no pull request or push run and has the same 3-minute limit.
-- `release-gate-main.yml`: 3 minutes per job, with one shared concurrency group like `release-pr-status.yml`, so a run
-  ends within 6 minutes; a start with nothing to do gets a group of its own and skipped jobs. Its sweep every 10
-  minutes is no pull request or push run.
+- `release-gate-main.yml`: the job `judge` 3 minutes, with one shared concurrency group like `release-pr-status.yml`,
+  so a run (also one of a record comment) ends within 6 minutes; the job `verdict` of the release pull request 6
+  minutes (seconds of judging and up to 300 s for its own cancel), in a group of its own per run, so it never waits; a
+  start with nothing to do gets a group of its own and skipped jobs. Its sweep every 10 minutes is no pull request or
+  push run.
 - `a38-guard.yml`: 4 minutes for a Review or local CI report comment, a finished dispatched light run, or an event of
   a release pull request (every other comment or completion skips its job, section "CI start rule"); the runs of one
   pull request share one concurrency group, so a run that waits for the run of the same pull request before it still
@@ -430,10 +432,11 @@ success after a failed or cancelled run, an edited or deleted record or a new he
 no event reports (for example a heavy run started on another branch at the same commit). The verdict run judges as
 well but posts no status: its job succeeds only when `release gate` holds for its head, fails on a `failure`, and
 while the gate is `pending` cancels its own run (the only Actions write of the gate, `actions: write` in that job
-only), so the required check shows `cancelled`, never success; if the cancel fails or does not take effect, the job
-fails. All judging runs but the verdict run share one concurrency group (each run judges
+only), so the required check shows `cancelled`, never success; if the cancel fails or has not landed within 300 s,
+the job fails. All judging runs but the verdict run share one concurrency group (each run judges
 every pull request into `main`, so they post in order); a run in progress is never cancelled and the newest waiting run
-decides. The verdict run has a group per pull request, so a sweep never replaces it while it waits. A status
+decides. The verdict run has a group of its own per run (pull request and run id), so it never waits and a sweep never
+replaces it; a run for an older head of the same pull request fails on the head check. A status
 description is at most 140 printable ASCII characters and is compared with the status already posted exactly as it was
 posted, so a sweep never posts an unchanged status again (GitHub keeps at most 1000 statuses per SHA and context). The pull requests into `main` come
 from the API, never from the event (`workflow_run.pull_requests` is empty for a run of a branch). Like the two release
@@ -489,7 +492,7 @@ Limits:
     heavy suite, or a deleted record changes only the status `release gate` (which can be forged), not the green
     required run. The person who merges checks the status `release gate` at the moment of the merge, or closes
     and reopens the pull request after any later record or run, so the required run judges again.
-  - The verdict run posts no status: it runs in its own concurrency group per pull request and could otherwise finish
+  - The verdict run posts no status: it runs in its own concurrency group per run and could otherwise finish
     after a run of the shared group and post an older `success` over a newer `failure`. Only the runs of the shared
     group post the status.
   - The required workflow is the default branch's file: a change of it on `develop` changes the verdict, so a change of

@@ -232,7 +232,8 @@ export const RELEASE_GATE_JUDGE_IF =
 export const RELEASE_GATE_JOB_IF = `${RELEASE_GATE_PR_IF} || ${RELEASE_GATE_JUDGE_IF}`;
 export const RELEASE_GATE_GROUP =
   `\${{ !(${RELEASE_GATE_JOB_IF}) && format('release-gate-main-idle-{0}', github.run_id) || ` +
-  "github.event_name == 'pull_request' && format('release-gate-main-pr-{0}', github.event.pull_request.number) || " +
+  "github.event_name == 'pull_request' && " +
+  "format('release-gate-main-pr-{0}-{1}', github.event.pull_request.number, github.run_id) || " +
   "'release-gate-main' }}";
 
 /** The concurrency groups of the light and heavy workflows and of their cancellers. */

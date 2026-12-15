@@ -9,7 +9,7 @@
 # The verdict run (job `verdict`): on the release pull request's own pull_request events into main (opened,
 # synchronize, reopened; head `staging` of this repository) the job succeeds only when the release gate holds for its
 # head, fails on a real failure, and cancels its own run while the gate is pending, so the required check shows
-# "cancelled", never success; it posts no status (its own group could finish late and post an old state). Only this
+# "cancelled", never success (if the cancel has not landed within 300 s, the job fails); it posts no status (its own group could finish late and post an old state). Only this
 # job may write Actions (to cancel its own run); it starts nothing. Release pull requests keep their light checks
 # without a Review 1 comment (CI start rule, point 5), and so does this run. With the ruleset "Require workflows to
 # pass" pinned to this file on the default branch, that required workflow carries the verdict of the release pull
@@ -60,11 +60,13 @@ permissions: {}
 # The judging runs of every trigger but the verdict run share the one group `release-gate-main` (a run judges all pull
 # requests into main at once, so they post in order). One run at a time; a newer start replaces a waiting one, and each
 # run reads the state when it starts; a run lasts at most 3 minutes, so a start ends within 6. The verdict run of a
-# release pull request has a group of its own per pull request, so a sweep never replaces it while it waits (a cancelled
-# required workflow would hold the merge); a newer event of the same pull request replaces its waiting run. A start with
-# nothing to do gets a group of its own, so it never replaces a waiting judgement, and its jobs are skipped (no runner).
+# release pull request has a group of its own per run (pull request and run id), so it never waits and a sweep never
+# replaces it (a cancelled required workflow would hold the merge); it lasts at most 6 minutes, the 300 s it waits for
+# its own cancel included. A run for an older head of the same pull request fails on the head check, never passes. A
+# start with nothing to do gets a group of its own, so it never replaces a waiting judgement, and its jobs are skipped
+# (no runner).
 concurrency:
-  group: ${{ !((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'staging' && github.event.pull_request.base.ref == 'main') || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) || (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion != 'skipped' && github.event.workflow_run.head_branch == 'staging') || (github.event_name == 'issue_comment' && github.event.issue.pull_request && github.event.comment.user.type == 'User' && (contains(github.event.comment.body, 'A38-RELEASE-RECORD:v1') || contains(github.event.changes.body.from, 'A38-RELEASE-RECORD:v1')))) && format('release-gate-main-idle-{0}', github.run_id) || github.event_name == 'pull_request' && format('release-gate-main-pr-{0}', github.event.pull_request.number) || 'release-gate-main' }}
+  group: ${{ !((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'staging' && github.event.pull_request.base.ref == 'main') || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) || (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion != 'skipped' && github.event.workflow_run.head_branch == 'staging') || (github.event_name == 'issue_comment' && github.event.issue.pull_request && github.event.comment.user.type == 'User' && (contains(github.event.comment.body, 'A38-RELEASE-RECORD:v1') || contains(github.event.changes.body.from, 'A38-RELEASE-RECORD:v1')))) && format('release-gate-main-idle-{0}', github.run_id) || github.event_name == 'pull_request' && format('release-gate-main-pr-{0}-{1}', github.event.pull_request.number, github.run_id) || 'release-gate-main' }}
   cancel-in-progress: false
 
 jobs:
@@ -101,7 +103,8 @@ jobs:
     name: Verdict of the release pull request
     if: (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'staging' && github.event.pull_request.base.ref == 'main')
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    # the judgement (seconds) and up to 300 s for its own cancel to land (scripts/release-gate-main.sh, CANCEL_WAIT)
+    timeout-minutes: 6
     # actions: write only to cancel this run while the gate is pending; no statuses
     permissions:
       actions: write
