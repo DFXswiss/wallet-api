@@ -15,7 +15,7 @@ import {
   emailConfirmationMessage,
   verifyEmailConfirmationSignature,
 } from '../../src/email-login/email-confirmation';
-import type { VerifiedPasswordConfirmation } from '../../src/email-login/password-confirmations.mirror';
+import type { VerifiedPasswordConfirmation } from '../../src/bitcoin/transaction-confirmations';
 
 /** What `verifyConfirmation` answers here beyond #176's type: the challenge and the key, for the use. */
 type VerifiedEmailConfirmation = VerifiedPasswordConfirmation & { challenge: string; confirmPublicKey: Buffer };

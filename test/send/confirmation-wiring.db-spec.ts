@@ -3,6 +3,7 @@ import { BitcoinSendService } from '../../src/bitcoin/bitcoin-send.service';
 import { PASSWORD_CONFIRMATIONS, TransactionConfirmations } from '../../src/bitcoin/transaction-confirmations';
 import { UltraService } from '../../src/bitcoin/ultra/ultra.service';
 import { WalletFeatures } from '../../src/config/wallet-features';
+import { EmailConfirmations } from '../../src/email-login/email-confirmation';
 import { PasskeyService } from '../../src/passkey/passkey.service';
 import { SparkService } from '../../src/spark/spark.service';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
@@ -12,8 +13,9 @@ import { freshSchema, testDatabaseUrl } from '../sync/support/database';
  * injects the module's one TransactionConfirmations into BitcoinSendService (which the Ultra submit uses too), the
  * check reads the module's passkeys and switches, and the Spark send reads the same switches for its refusal. A
  * BitcoinSendService without the check has every signed submit refused while the switch is on, so a lost injection
- * would refuse every payment; the HTTP tests build the send service themselves and would not notice it. No provider of
- * PASSWORD_CONFIRMATIONS exists on this branch: the e-mail login (#183) adds it. Needs SYNC_TEST_DATABASE_URL.
+ * would refuse every payment; the HTTP tests build the send service themselves and would not notice it. The e-mail
+ * login's EmailConfirmations is the check's PASSWORD_CONFIRMATIONS provider (README.md, "Transaction confirmation",
+ * "E-mail accounts"). Needs SYNC_TEST_DATABASE_URL.
  */
 describe('the wiring of the transaction confirmation in AppModule (Postgres)', () => {
   let moduleRef: TestingModule;
@@ -52,8 +54,10 @@ describe('the wiring of the transaction confirmation in AppModule (Postgres)', (
     expect(field(moduleRef.get(SparkService, { strict: false }), 'features')).toBe(features);
   });
 
-  it('has no provider of PASSWORD_CONFIRMATIONS on this branch', () => {
-    expect(() => moduleRef.get(PASSWORD_CONFIRMATIONS, { strict: false })).toThrow();
-    expect(field(moduleRef.get(TransactionConfirmations, { strict: false }), 'passwords')).toBeUndefined();
+  it('hands the e-mail login provider to the check under PASSWORD_CONFIRMATIONS', () => {
+    const emails = moduleRef.get(EmailConfirmations, { strict: false });
+    expect(emails).toBeInstanceOf(EmailConfirmations);
+    expect(moduleRef.get(PASSWORD_CONFIRMATIONS, { strict: false })).toBe(emails);
+    expect(field(moduleRef.get(TransactionConfirmations, { strict: false }), 'passwords')).toBe(emails);
   });
 });

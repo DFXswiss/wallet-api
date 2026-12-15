@@ -1801,26 +1801,23 @@ What it covers for an e-mail account: the same as for a passkey account (a stole
 without intent, a confirmation of another payment, session or account; a captured confirmation confirms exactly one
 payment once), and a copy of the database gives nothing that confirms a payment (only a public key). What it does not
 cover: the same as for a passkey account, and the password is the only factor, so whoever learns it (phishing, a
-keylogger) can confirm payments where a passkey would also need the device. Without a registered provider every
-account is checked as a passkey account, and an e-mail account cannot begin (404 `PasskeyCredentialNotFound`) or
-confirm. The pull request that merges second (this one or the one with the e-mail login) adds:
+keylogger) can confirm payments where a passkey would also need the device.
 
-- the provider: a class that implements `PasswordConfirmations` with the guarantees above, wrapping the e-mail login's
-  own key, challenge store and throttle, and that imports `PASSWORD_CONFIRMATIONS`, `PasswordConfirmations`,
-  `VerifiedPasswordConfirmation` and `QueryRunnerLike` from `src/bitcoin/transaction-confirmations.ts` and defines
-  none of them itself;
-- its registration: the e-mail login's module provides `{ provide: PASSWORD_CONFIRMATIONS, useExisting: <provider> }`
-  and exports `PASSWORD_CONFIRMATIONS`, and `BitcoinModule` imports that module (the `@Optional()` injection of
-  `TransactionConfirmations` then finds the provider);
-- a test on Postgres over the whole service: an e-mail account's payment is queued with its device's answer to its
-  challenge (the challenge used up with it) and refused with a wrong key (counted in the throttle), an answer to
-  another payment's challenge, a used or expired challenge, another session, and a passkey-shaped answer; a passkey
-  account is refused with the e-mail form.
+The provider is `EmailConfirmations` of the e-mail login (`src/email-login/email-confirmation.ts`, README section
+"E-mail login", "Transaction confirmation"): it implements `PasswordConfirmations` with the guarantees above, wrapping
+the e-mail login's own key, challenge store and throttle, and imports `PasswordConfirmations`,
+`VerifiedPasswordConfirmation` and `QueryRunnerLike` from `src/bitcoin/transaction-confirmations.ts`, defining none of
+them itself. `EmailLoginModule` provides `{ provide: PASSWORD_CONFIRMATIONS, useExisting: EmailConfirmations }` and
+exports `PASSWORD_CONFIRMATIONS`, and `BitcoinModule` imports that module, so the `@Optional()` injection of
+`TransactionConfirmations` finds the provider (`test/send/confirmation-wiring.db-spec.ts`).
+`test/send/email-confirmation.http.db-spec.ts` tests it on Postgres over the whole service: an e-mail account's payment
+is queued with its device's answer to its challenge (the challenge used up with it) and refused with a wrong key
+(counted in the throttle), an answer to another payment's challenge, a used or expired challenge, another session, and
+a passkey-shaped answer; a passkey account is refused with the e-mail form.
 
-Without the provider, while both features are on, an e-mail account gets 404 `PasskeyCredentialNotFound` at begin,
-and a signed submit gets 403 `TransactionConfirmationRequired` without `confirmation` and 400
-`TransactionConfirmationInvalid` with any `confirmation`, so it can never queue a payment; the pull request that merges
-second does not merge without these lines.
+Without a registered provider every account would be checked as a passkey account: an e-mail account would get 404
+`PasskeyCredentialNotFound` at begin, and a signed submit 403 `TransactionConfirmationRequired` without `confirmation`
+and 400 `TransactionConfirmationInvalid` with any `confirmation`, so it could never queue a payment.
 
 A later route that queues a signed payment itself (not through `POST submit`) calls the same check in two places, as `POST
 submit` does: `const checked = await this.sendService.confirmationOrQueued(walletAccountId, sessionKey, { blockchain,
@@ -3378,16 +3375,14 @@ the digest, so the signature covers the challenge and the digest. This service v
   `FOR SHARE`; a password change in progress makes it wait and then refuse), so a payment refused later rolls the use
   back and a parallel submit cannot use it twice; 400 `TransactionConfirmationInvalid` when it is gone.
 
-#176 is not on `develop`, so `EmailConfirmations` implements a type-only mirror of #176's frozen interface (at
-1e594fe8): `src/email-login/password-confirmations.mirror.ts` (`PasswordConfirmations`, `VerifiedPasswordConfirmation`,
-`QueryRunnerLike`, identical in every signature, marked for replacement), and this pull request has no token of its own.
-Whichever of #176 and #183 merges second deletes the mirror, imports `PASSWORD_CONFIRMATIONS`, `PasswordConfirmations`,
-`VerifiedPasswordConfirmation` and `QueryRunnerLike` from `src/bitcoin/transaction-confirmations.ts` instead, provides
-`{ provide: PASSWORD_CONFIRMATIONS, useExisting: EmailConfirmations }` from `EmailLoginModule` (exporting the token),
-imports `EmailLoginModule` in `BitcoinModule`, and adds the test on Postgres over the whole service (an e-mail
-account's payment queued with the signature of its key over its challenge, refused with a wrong key, a signature of
-another payment's challenge, a used or expired challenge, another session and a passkey-shaped answer; a passkey
-account refused with a signature). Until then nothing calls `EmailConfirmations`, and nothing changes.
+`EmailConfirmations` imports `PasswordConfirmations`, `VerifiedPasswordConfirmation` and `QueryRunnerLike` from
+`src/bitcoin/transaction-confirmations.ts`; `EmailLoginModule` provides
+`{ provide: PASSWORD_CONFIRMATIONS, useExisting: EmailConfirmations }` with the token of that file and exports it, and
+`BitcoinModule` imports `EmailLoginModule`, so `TransactionConfirmations` checks an e-mail account with it
+(`test/send/confirmation-wiring.db-spec.ts`). `test/send/email-confirmation.http.db-spec.ts` covers it on Postgres over
+the whole service: an e-mail account's payment queued with the signature of its key over its challenge, refused with a
+wrong key, a signature of another payment's challenge, a used or expired challenge, another session and a
+passkey-shaped answer; a passkey account refused with a signature.
 
 An account registered before its key existed (`confirm_public_key` null, a development row) sends `confirmPublicKey`
 with its next `POST /v1/wallet/email/login`; it is stored only after the proof matched and only while the column is

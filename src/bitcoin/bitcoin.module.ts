@@ -3,6 +3,7 @@ import { AuthModule } from '../auth/auth.module';
 import { WalletConfigModule } from '../config/config.module';
 import { WalletFeatureGuard } from '../config/wallet-feature.guard';
 import { HistoryIdModule } from '../dfx-history/history-id.module';
+import { EmailLoginModule } from '../email-login/email-login.module';
 import { PricesModule } from '../prices/prices.module';
 import { AccountLimiter } from './account-limiter';
 import { BalanceHistoryLimiter } from './balance-history-limiter';
@@ -27,8 +28,17 @@ import { ConfirmationBeginLimiter } from './confirmation-begin-limiter';
 import { TransactionConfirmationController } from './transaction-confirmation.controller';
 import { TransactionConfirmations } from './transaction-confirmations';
 
+// EmailLoginModule: the provider of PASSWORD_CONFIRMATIONS, the transaction confirmation of an e-mail account.
 @Module({
-  imports: [AuthModule, WalletConfigModule, ChainModule, PricesModule, HistoryIdModule, PasskeyModule],
+  imports: [
+    AuthModule,
+    WalletConfigModule,
+    ChainModule,
+    PricesModule,
+    HistoryIdModule,
+    PasskeyModule,
+    EmailLoginModule,
+  ],
   controllers: [
     BitcoinController,
     BitcoinSendController,
