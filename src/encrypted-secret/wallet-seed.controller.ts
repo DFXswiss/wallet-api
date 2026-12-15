@@ -1,7 +1,8 @@
 import { Body, Controller, Get, HttpCode, Post, Req, Res, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiCreatedResponse, ApiOkResponse, ApiTags } from '@nestjs/swagger';
 import { Response } from 'express';
-import { AuthenticatedRequest, SessionGuard } from '../auth/session.guard';
+import { SessionAccountService } from '../auth/session-account.service';
+import { AuthenticatedRequest, SessionGuard, readBearerToken } from '../auth/session.guard';
 import { ClientKeyService } from '../common/client-key.service';
 import { walletError } from '../common/wallet-error';
 import { RequireWalletFeature, WalletFeatureGuard } from '../config/wallet-feature.guard';
@@ -33,6 +34,7 @@ export class WalletSeedController {
     private readonly seeds: WalletSeedService,
     private readonly limiter: WalletSeedLimiter,
     private readonly clients: ClientKeyService,
+    private readonly accounts: SessionAccountService,
   ) {}
 
   private budget(kind: 'read' | 'write', request: AuthenticatedRequest, response: Response): string {
@@ -45,9 +47,17 @@ export class WalletSeedController {
     return walletAccountId;
   }
 
+  /**
+   * The seed state with the ciphertext. Only while the session's reload is live (SEC-260, README.md "Reload secret"): a
+   * session that signals activity and that a request found idle for 15 minutes answers 401 `SessionInvalid` here for
+   * good (a session of a client without the signal keeps the seed as before), so the data key a
+   * device kept ("Keep the wallet unlocked") opens nothing over a page reload after the idle limit; a new passkey
+   * sign-in opens a new session. Asked before the budget, so a refusal spends none.
+   */
   @Get()
   @ApiOkResponse({ type: WalletSeedStateDto })
-  get(@Req() request: AuthenticatedRequest, @Res({ passthrough: true }) response: Response) {
+  async get(@Req() request: AuthenticatedRequest, @Res({ passthrough: true }) response: Response) {
+    await this.accounts.requireReloadLive(readBearerToken(request) as string);
     return this.seeds.get(this.budget('read', request, response));
   }
 

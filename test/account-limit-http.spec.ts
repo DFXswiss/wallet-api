@@ -20,7 +20,14 @@ import { errorBody } from './wallet-error.fixtures';
 // and before the service, so a refused request reads and writes nothing in the database.
 describe('POST /v1/wallet/bitcoin/:blockchain/account per-account limit', () => {
   let app: INestApplication;
-  const chain = { account: jest.fn(async () => ({ alongside: { outgoing: [], unresolvedPayment: null } })) };
+  // The shape ChainService.account answers: the history rows and what the route read alongside on the same snapshot
+  // (README.md "Sales": the account's sales as well).
+  const chain = {
+    account: jest.fn(async () => ({
+      history: [],
+      alongside: { outgoing: [], unresolvedPayment: null, sales: new Map() },
+    })),
+  };
 
   beforeAll(async () => {
     const moduleRef = await Test.createTestingModule({
@@ -35,6 +42,7 @@ describe('POST /v1/wallet/bitcoin/:blockchain/account per-account limit', () => 
           useValue: {
             historyWithSpeedUp: (view: unknown) => view,
             speedUpReservations: async (): Promise<ReadonlySet<string> | undefined> => undefined,
+            sales: async () => new Map(),
           },
         },
         AccountLimiter,

@@ -39,7 +39,9 @@ import { TransactionUnconfirmedParents1799190000000 } from '../migrations/179919
 import { FeeHistogram1799200000000 } from '../migrations/1799200000000-FeeHistogram';
 import { LiveAccountEvents1799210000000 } from '../migrations/1799210000000-LiveAccountEvents';
 import { BitcoinSpeedUp1799220000000 } from '../migrations/1799220000000-BitcoinSpeedUp';
-import { EmailLogin1799225000000 } from '../migrations/1799225000000-EmailLogin';
+import { SessionLastUse1799226000000 } from '../migrations/1799226000000-SessionLastUse';
+import { BitcoinSale1799230000000 } from '../migrations/1799230000000-BitcoinSale';
+import { EmailLogin1799231000000 } from '../migrations/1799231000000-EmailLogin';
 
 /** Every migration, in order. The data source of the migration CLI and the tests use this list. */
 export const WALLET_MIGRATIONS = [
@@ -84,5 +86,7 @@ export const WALLET_MIGRATIONS = [
   FeeHistogram1799200000000,
   LiveAccountEvents1799210000000,
   BitcoinSpeedUp1799220000000,
-  EmailLogin1799225000000,
+  SessionLastUse1799226000000,
+  BitcoinSale1799230000000,
+  EmailLogin1799231000000,
 ];

@@ -22,7 +22,7 @@ import { PasskeyChallenge } from '../../src/entities/passkey-challenge.entity';
 import { PasskeyCredential } from '../../src/entities/passkey-credential.entity';
 import { PasskeyDiagnostic } from '../../src/entities/passkey-diagnostic.entity';
 import { WalletAccount } from '../../src/entities/wallet-account.entity';
-import { EmailLogin1799225000000 } from '../../src/migrations/1799225000000-EmailLogin';
+import { EmailLogin1799231000000 } from '../../src/migrations/1799231000000-EmailLogin';
 import { MAX_LIVE_CHALLENGES_PER_CLIENT, PasskeyService } from '../../src/passkey/passkey.service';
 import { SessionReloadService } from '../../src/session-reload/session-reload.service';
 import { b64, failure, kdf, passphraseSlot, payload, uuid } from '../encrypted-secret/fixtures';
@@ -248,11 +248,11 @@ describe('the e-mail login in the database', () => {
       await register();
       const runner = owner.createQueryRunner();
       try {
-        await expect(new EmailLogin1799225000000().down(runner)).rejects.toThrow('the rollback is refused');
+        await expect(new EmailLogin1799231000000().down(runner)).rejects.toThrow('the rollback is refused');
         await owner.query(`TRUNCATE "wallet_account" CASCADE`);
-        await new EmailLogin1799225000000().down(runner);
+        await new EmailLogin1799231000000().down(runner);
         expect(await owner.query(`SELECT to_regclass('email_login') AS "table"`)).toEqual([{ table: null }]);
-        await new EmailLogin1799225000000().up(runner);
+        await new EmailLogin1799231000000().up(runner);
         expect(await owner.query(`SELECT to_regclass('email_login')::text AS "table"`)).toEqual([
           { table: 'email_login' },
         ]);

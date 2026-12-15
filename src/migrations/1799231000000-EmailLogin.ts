@@ -20,8 +20,8 @@ import { API_ROLE, requireRoleSql } from '../database/database-roles';
  *
  * Only the endpoints use the table; the sync service gets no grant.
  */
-export class EmailLogin1799225000000 implements MigrationInterface {
-  name = 'EmailLogin1799225000000';
+export class EmailLogin1799231000000 implements MigrationInterface {
+  name = 'EmailLogin1799231000000';
 
   async up(queryRunner: QueryRunner): Promise<void> {
     await queryRunner.query(requireRoleSql(API_ROLE));
