@@ -428,6 +428,68 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       expect(row.mempool_histogram).toBeNull();
       delete mock.handlers['mempool.get_fee_histogram'];
     });
+
+    it('stores payments in the mempool although the histogram call fails or times out on the shared connection', async () => {
+      // One connection for the tip, the fees and the addresses: the case where the fee job shares the most with the
+      // address sync.
+      const mempoolRows = () =>
+        source.query(`SELECT "txid", "status", "block_height" FROM "btc_transaction" ORDER BY "txid"`) as Promise<
+          { txid: string; status: string; block_height: number | null }[]
+        >;
+      await addDescriptor();
+      await connect();
+      await sync.syncAddresses();
+
+      // An error answer of the histogram: the fee run ends normally, the next address run stores the payment.
+      mock.handlers['mempool.get_fee_histogram'] = () => {
+        throw new Error('internal error');
+      };
+      await sync.syncFees();
+      const first = fundingTx([[account.address(0, 0), 50_000n]]);
+      addTx(first);
+      await setAddress(
+        hashOf(0, 0),
+        [{ tx_hash: first.txid, height: 0, fee: 150 }],
+        [{ tx_hash: first.txid, tx_pos: 0, height: 0, value: 50_000 }],
+      );
+      await until(() => triggers.includes('addresses'));
+      await sync.syncAddresses();
+      expect(await mempoolRows()).toEqual([{ txid: first.txid, status: 'mempool', block_height: null }]);
+
+      // A timeout of the histogram closes the shared connection; the fee run still stores the estimates, and after
+      // the reconnect the next address run stores the next payment in the mempool.
+      delete mock.handlers['mempool.get_fee_histogram'];
+      mock.silent.add('mempool.get_fee_histogram');
+      triggers = [];
+      await sync.syncFees();
+      expect(
+        (await one<{ estimates: Record<string, number> }>(`SELECT "estimates" FROM "btc_fee_estimate"`)).estimates,
+      ).toEqual({ '1': 12.345, '2': 12.345, '3': 12.345, '6': 12.345 });
+      expect(
+        log.entries
+          .filter((entry) => entry.message === 'mempool fee histogram not read')
+          .map((entry) => entry.fields.error),
+      ).toEqual(['ElectrumError', 'ElectrumTimeoutError']);
+      await reconnected();
+      const second = fundingTx([[account.address(0, 1), 20_000n]]);
+      addTx(second);
+      triggers = [];
+      await setAddress(
+        hashOf(0, 1),
+        [{ tx_hash: second.txid, height: 0, fee: 120 }],
+        [{ tx_hash: second.txid, tx_pos: 0, height: 0, value: 20_000 }],
+      );
+      await until(() => triggers.includes('addresses'));
+      await sync.syncAddresses();
+      expect(await mempoolRows()).toEqual(
+        [
+          { txid: first.txid, status: 'mempool', block_height: null },
+          { txid: second.txid, status: 'mempool', block_height: null },
+        ].sort((a, b) => a.txid.localeCompare(b.txid)),
+      );
+      expect(await watched(account.address(0, 1))).toMatchObject({ status: 'synced', unconfirmed_balance: '20000' });
+      mock.silent.delete('mempool.get_fee_histogram');
+    });
   });
 
   describe('addresses and the gap limit', () => {
