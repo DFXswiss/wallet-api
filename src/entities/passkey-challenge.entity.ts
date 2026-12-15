@@ -5,7 +5,7 @@ import { WalletAccount } from './wallet-account.entity';
  * `revoke` and `step-up` belong to one session of one account: `revoke` before a passkey is revoked, `step-up` before a
  * change that could cost the user the wallet seed (the password change, README "Password wallet").
  */
-export type PasskeyChallengePurpose = 'register' | 'authenticate' | 'revoke' | 'step-up' | 'password-confirm';
+export type PasskeyChallengePurpose = 'register' | 'authenticate' | 'revoke' | 'step-up';
 
 @Entity('passkey_challenge')
 @Index('IDX_passkey_challenge_client_key', ['clientKey', 'expiresAt'])

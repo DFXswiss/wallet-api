@@ -1,4 +1,3 @@
-import { schnorr } from '@noble/curves/secp256k1';
 import { walletError } from '../common/wallet-error';
 import {
   ARGON2_VERSION,
@@ -75,23 +74,18 @@ export function parseLoginProof(raw: unknown): Buffer {
   return bytes;
 }
 
-/** The confirmation key: a BIP340 x-only public key, 32 bytes, base64url without padding. */
-export const CONFIRM_KEY_BYTES = 32;
+/** The public key of the confirmation key: Ed25519, 32 bytes, base64url without padding. */
+export const CONFIRM_PUBLIC_KEY_BYTES = 32;
 
 /**
- * The confirmation key of a registration or a password change (README.md, "E-mail login", "Transaction confirmation"):
- * exactly 32 bytes in canonical base64url that are the x coordinate of a point of secp256k1 (BIP340 `lift_x`); 400
- * `ConfirmKeyInvalid` for anything else. Only a public key: this service derives no key.
+ * The public key of the confirmation key of a registration, a password change or a sign-in (README.md, "E-mail login",
+ * "Transaction confirmation"): exactly 32 bytes in canonical base64url; 400 `ConfirmPublicKeyInvalid` for anything
+ * else. Only a public key: this service derives no key.
  */
-export function parseConfirmKey(raw: unknown): Buffer {
+export function parseConfirmPublicKey(raw: unknown): Buffer {
   const bytes = decodeBase64Url(raw);
-  if (!bytes || bytes.length !== CONFIRM_KEY_BYTES) {
-    throw walletError(400, 'ConfirmKeyInvalid');
-  }
-  try {
-    schnorr.utils.lift_x(BigInt(`0x${bytes.toString('hex')}`));
-  } catch {
-    throw walletError(400, 'ConfirmKeyInvalid');
+  if (!bytes || bytes.length !== CONFIRM_PUBLIC_KEY_BYTES) {
+    throw walletError(400, 'ConfirmPublicKeyInvalid');
   }
   return bytes;
 }

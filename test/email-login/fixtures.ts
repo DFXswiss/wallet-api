@@ -1,5 +1,5 @@
 import { ConfigService } from '@nestjs/config';
-import { schnorr } from '@noble/curves/secp256k1';
+import { createPrivateKey, createPublicKey, sign } from 'node:crypto';
 import { EmailLoginKeys } from '../../src/email-login/email-login.keys';
 
 export const SESSION_SECRET = 'email-login-test-session-secret-32-chars';
@@ -26,9 +26,18 @@ export function emailLoginKeys(configured = true): EmailLoginKeys {
 /** A login proof: 32 bytes of `fill`, base64url (43 characters). */
 export const proof = (fill = 1) => Buffer.alloc(32, fill).toString('base64url');
 
-/** A confirmation private key (32 bytes of `fill`, a valid secp256k1 scalar for 1 to 255) as the device derives one. */
-export const confirmPrivateKey = (fill = 1) => Buffer.alloc(32, fill);
+/** The Ed25519 confirmation key a device derives from a password, here from the 32-byte seed of `fill`. */
+export const confirmPrivateKey = (fill = 1) =>
+  createPrivateKey({
+    key: Buffer.concat([Buffer.from('302e020100300506032b657004220420', 'hex'), Buffer.alloc(32, fill)]),
+    format: 'der',
+    type: 'pkcs8',
+  });
 
-/** Its BIP340 x-only public key, base64url: the `confirmKey` of a registration or a password change. */
-export const confirmKey = (fill = 1) =>
-  Buffer.from(schnorr.getPublicKey(confirmPrivateKey(fill))).toString('base64url');
+/** Its public key (32 raw bytes, base64url): the `confirmPublicKey` of a registration or a sign-in. */
+export const confirmPublicKey = (fill = 1) =>
+  createPublicKey(confirmPrivateKey(fill)).export({ format: 'jwk' }).x as string;
+
+/** The signature (base64url) of `message` with the confirmation key of `fill`. */
+export const confirmSignature = (message: Buffer, fill = 1) =>
+  sign(null, message, confirmPrivateKey(fill)).toString('base64url');

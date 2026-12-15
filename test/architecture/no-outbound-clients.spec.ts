@@ -69,10 +69,6 @@ const ALLOWED_PACKAGES = new Set([
   '@nestjs/jwt',
   '@nestjs/swagger',
   '@nestjs/typeorm',
-  // secp256k1 (pure computation, depends only on @noble/hashes; the curve library @scure/bip32 and @scure/btc-signer
-  // already run on): the BIP340 verification of the transaction confirmation of an e-mail account
-  // (src/email-login/email-confirmation.ts) and the check of its confirmation key (src/email-login/email-login.format.ts).
-  '@noble/curves',
   // BIP-32 key derivation (pure computation, depends only on @noble/curves, @noble/hashes, @scure/base): the
   // descriptor check of `POST descriptor` (src/bitcoin/chain/wallet-descriptor.ts, step 3).
   '@scure/bip32',

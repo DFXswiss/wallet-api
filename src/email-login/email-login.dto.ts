@@ -65,12 +65,12 @@ export class EmailRegisterRequestDto {
 
   @ApiProperty({
     description:
-      'The confirmation key: the BIP340 x-only public key (32 bytes, base64url) of the key the device derives from the ' +
-      'password for the confirmation of a payment (README.md, "E-mail login", "Transaction confirmation").',
+      'The public key (Ed25519, 32 bytes, base64url) of the confirmation key the device derives from the password ' +
+      '(README.md, "E-mail login", "Transaction confirmation").',
   })
   @IsAbsentOr()
   @IsString()
-  confirmKey?: string;
+  confirmPublicKey?: string;
 
   @ApiPropertyOptional({
     maxLength: 64,
@@ -89,12 +89,12 @@ export class EmailLoginRequestDto {
 
   @ApiPropertyOptional({
     description:
-      'Optional: the confirmation key (BIP340 x-only, 32 bytes, base64url) of the password. Stored only while the ' +
+      'Optional: the public key (Ed25519, 32 bytes, base64url) of the confirmation key. Stored only while the ' +
       'account has none (an account registered before the key existed); never replaces a key.',
   })
   @IsAbsentOr()
   @IsString()
-  confirmKey?: string;
+  confirmPublicKey?: string;
 
   @ApiProperty({ description: 'The login proof, 32 bytes, base64url (43 characters).' })
   @IsAbsentOr()
@@ -128,12 +128,12 @@ export class EmailPasswordRequestDto {
 
   @ApiProperty({
     description:
-      'The confirmation key: the BIP340 x-only public key (32 bytes, base64url) of the key the device derives from the new ' +
-      'password for the confirmation of a payment (README.md, "E-mail login", "Transaction confirmation").',
+      'The public key (Ed25519, 32 bytes, base64url) of the confirmation key the device derives from the new ' +
+      'password (README.md, "E-mail login", "Transaction confirmation").',
   })
   @IsAbsentOr()
   @IsString()
-  confirmKey?: string;
+  newConfirmPublicKey?: string;
 
   @ApiProperty({
     type: [PasswordChangeSlotDto],

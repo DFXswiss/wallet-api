@@ -11,7 +11,6 @@ type ExceptionBody = {
   min?: unknown;
   max?: unknown;
   retryAfter?: unknown;
-  reason?: unknown;
 };
 
 /** `retryAfter` of an error body when it is whole seconds (at least 1), else undefined. */
@@ -24,8 +23,7 @@ function retryAfterOf(body: ExceptionBody): number | undefined {
  * The answer of an error with a code: `message` is always the code, whatever text the exception carries (released
  * clients compare it). A code of the catalog (`walletError` set both) adds its `userMessage` and `retryable`;
  * `prepareId`, the bounds `min` and `max` of `FeeRateOutOfRange` (sat/vB in steps of 0.1, such as 0.1), and
- * `retryAfter` (whole seconds; the filter also sends it as the `Retry-After` header), and `reason` (a finer reason of a
- * known code) are passed on when `walletError`
+ * `retryAfter` (whole seconds; the filter also sends it as the `Retry-After` header) are passed on when `walletError`
  * set them.
  */
 function codedBody(status: number, body: ExceptionBody & { code: string }): Record<string, unknown> {
@@ -39,7 +37,6 @@ function codedBody(status: number, body: ExceptionBody & { code: string }): Reco
     ...(typeof body.min === 'number' && Number.isFinite(body.min) ? { min: body.min } : {}),
     ...(typeof body.max === 'number' && Number.isFinite(body.max) ? { max: body.max } : {}),
     ...(retryAfterOf(body) !== undefined ? { retryAfter: retryAfterOf(body) } : {}),
-    ...(typeof body.reason === 'string' ? { reason: body.reason } : {}),
   };
 }
 

@@ -5,12 +5,12 @@ import {
   kdfView,
   normalizeEmail,
   parseEmail,
-  parseConfirmKey,
+  parseConfirmPublicKey,
   parseLoginProof,
   parseWalletName,
 } from '../../src/email-login/email-login.format';
 import { codeOf } from '../encrypted-secret/fixtures';
-import { confirmKey, proof } from './fixtures';
+import { confirmPublicKey, proof } from './fixtures';
 
 describe('the request values of the e-mail login', () => {
   it('normalises an address: trimmed, NFC, lower case', () => {
@@ -115,18 +115,16 @@ describe('the request values of the e-mail login', () => {
     });
   });
 
-  it('reads a confirmation key: 32 bytes that are the x coordinate of a curve point', () => {
-    expect(parseConfirmKey(confirmKey(3))).toEqual(Buffer.from(confirmKey(3), 'base64url'));
+  it('reads the public key of a confirmation key: 32 bytes of canonical base64url', () => {
+    expect(parseConfirmPublicKey(confirmPublicKey(3))).toEqual(Buffer.from(confirmPublicKey(3), 'base64url'));
     for (const raw of [
       undefined,
       7,
       Buffer.alloc(31, 1).toString('base64url'),
       Buffer.alloc(33, 1).toString('base64url'),
-      `${confirmKey(3)}=`,
-      // No point of secp256k1 has this x coordinate (it is not below the field prime).
-      Buffer.alloc(32, 0xff).toString('base64url'),
+      `${confirmPublicKey(3)}=`,
     ]) {
-      expect(codeOf(() => parseConfirmKey(raw))).toBe('ConfirmKeyInvalid');
+      expect(codeOf(() => parseConfirmPublicKey(raw))).toBe('ConfirmPublicKeyInvalid');
     }
   });
 });

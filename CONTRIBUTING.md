@@ -110,7 +110,7 @@ passphrase slot and cannot open a seed or a wrapped key; this service keeps only
 (`verifier`) and only compares HMACs, so it still derives no key from a password and can decrypt nothing. A pull
 request is incomplete when it lets the proof, or the key the device derives it from, open or wrap anything, stores or
 logs the proof, or derives the proof or anything else from a password in this service. The confirmation key of an e-mail account (README.md, "E-mail
-login", "Transaction confirmation") is no such value: only its public key reaches this service, which verifies BIP340
+login", "Transaction confirmation") is no such value: only its public key reaches this service, which verifies Ed25519
 signatures with it and derives nothing; a pull request is incomplete when it lets the private key or the seed it comes
 from reach this service.
 

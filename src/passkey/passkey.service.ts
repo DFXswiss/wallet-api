@@ -171,17 +171,6 @@ SELECT ceil(extract(epoch FROM GREATEST(
   CASE WHEN "network"."n" >= $5 THEN "network"."oldest" END
 ) - $3::timestamptz))::int AS "seconds"
 FROM "client", "network"`;
-/**
- * The purposes of a challenge of one session of an account: counted like a revoke challenge (per session, per account
- * and client, per account and network), each purpose apart. `password-confirm` is the transaction confirmation of an
- * e-mail account (README.md, "E-mail login", "Transaction confirmation"), which stores no WebAuthn challenge but the
- * nonce and digest of the payment it confirms.
- */
-const ACCOUNT_CEREMONIES: ReadonlySet<PasskeyChallengePurpose> = new Set<PasskeyChallengePurpose>([
-  'revoke',
-  'step-up',
-  'password-confirm',
-]);
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 function uniqueViolation(error: unknown): boolean {
@@ -559,30 +548,6 @@ export class PasskeyService {
     await this.consumeChallenge(challenge.id);
   }
 
-  /**
-   * Stores the challenge of a transaction confirmation of an e-mail account (`challenge`, base64url: a nonce and the
-   * digest of the payment, `EmailConfirmations`) under the purpose `password-confirm`, bound to the account and the
-   * session,
-   * for 5 minutes, with the limits of a revoke challenge under its own purpose (429 `ChallengeRateLimited`, 503
-   * `ChallengeLockBusy`). Answers its id. No passkey is involved: the account has none.
-   */
-  async storePasswordConfirmation(
-    walletAccountId: string,
-    sessionKey: string,
-    client: ClientKeys | null,
-    challenge: string,
-  ): Promise<string> {
-    const stored = await this.storeChallenge(
-      challenge,
-      'password-confirm',
-      walletAccountId,
-      client,
-      randomUUID(),
-      sessionKey,
-    );
-    return stored.id;
-  }
-
   /** The begin of a ceremony of one session of an account (`revoke` or `step-up`). */
   private async beginAccountCeremony(
     purpose: 'revoke' | 'step-up',
@@ -765,7 +730,7 @@ export class PasskeyService {
     sessionKey: string | null = null,
   ): Promise<PasskeyChallenge> {
     // A step-up challenge is counted like a revoke challenge, under its own purpose.
-    const revoke = ACCOUNT_CEREMONIES.has(purpose);
+    const revoke = purpose === 'revoke' || purpose === 'step-up';
     // A revocation is owned by its account and session; an unowned one would escape the per-session limit.
     if (revoke && (!walletAccountId || !sessionKey)) {
       throw new Error('A revoke challenge needs its wallet account and session');
@@ -801,7 +766,7 @@ export class PasskeyService {
     id: string,
     sessionKey: string | null,
   ): Promise<PasskeyChallenge> {
-    const revoke = ACCOUNT_CEREMONIES.has(purpose);
+    const revoke = purpose === 'revoke' || purpose === 'step-up';
     return this.dataSource.transaction(async (manager) => {
       await manager.query(`SELECT set_config('lock_timeout', $1, true)`, [`${CHALLENGE_LOCK_TIMEOUT_MS}ms`]);
       await manager.query('SELECT pg_advisory_xact_lock($1::bigint)', [CHALLENGE_ADVISORY_LOCK]);

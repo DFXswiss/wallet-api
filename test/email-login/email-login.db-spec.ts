@@ -32,7 +32,7 @@ import {
   SESSION_SECRET,
   VERIFIER_SECRET,
   configOf,
-  confirmKey,
+  confirmPublicKey,
   emailLoginKeys,
   proof,
 } from './fixtures';
@@ -146,20 +146,21 @@ describe('the e-mail login in the database', () => {
     email: 'alice@example.com',
     kdf: kdf({ salt: b64(16, 21) }),
     loginProof: proof(1),
-    confirmKey: confirmKey(1),
+    confirmPublicKey: confirmPublicKey(1),
     ...overrides,
   });
   const register = (overrides: Record<string, unknown> = {}) => logins.register(registration(overrides));
   const emailRows = () =>
     owner.query(
-      `SELECT "wallet_account_id", "email_key", "auth_kdf", "verifier", "confirm_key" FROM "email_login"`,
+      `SELECT "wallet_account_id", "email_key", "auth_kdf", "verifier", "confirm_public_key", "confirm_key_version" FROM "email_login"`,
     ) as Promise<
       {
         wallet_account_id: string;
         email_key: Buffer;
         auth_kdf: Record<string, unknown>;
         verifier: Buffer;
-        confirm_key: Buffer;
+        confirm_public_key: Buffer | null;
+        confirm_key_version: number | null;
       }[]
     >;
   const loginWith = (email: string, loginProof: string, from: ClientKeys | null = client('a')) =>
@@ -179,7 +180,7 @@ describe('the e-mail login in the database', () => {
           loginProof: proof(1),
           kdf: newKdf,
           newLoginProof: proof(2),
-          confirmKey: confirmKey(2),
+          newConfirmPublicKey: confirmPublicKey(2),
           slots: [{ secretId: uuid('d', 1), slot: passphraseSlot({ id: uuid('f', 1), wrappedKey: b64(48, 9) }) }],
           ...overrides,
         },
@@ -268,7 +269,8 @@ describe('the e-mail login in the database', () => {
       expect(row.email_key).toEqual(createHmac('sha256', LOOKUP_SECRET).update('alice@example.com').digest());
       expect(row.verifier).toEqual(createHmac('sha256', VERIFIER_SECRET).update(Buffer.alloc(32, 1)).digest());
       expect(row.auth_kdf).toEqual(kdf({ salt: b64(16, 21) }));
-      expect(row.confirm_key).toEqual(Buffer.from(confirmKey(1), 'base64url'));
+      expect(row.confirm_public_key).toEqual(Buffer.from(confirmPublicKey(1), 'base64url'));
+      expect(row.confirm_key_version).toBe(1);
       // No address, proof or name in clear anywhere in the database.
       const [dump] = await owner.query(
         `SELECT (SELECT json_agg(e)::text FROM "email_login" e) || (SELECT json_agg(a)::text FROM "wallet_account" a)
@@ -312,8 +314,8 @@ describe('the e-mail login in the database', () => {
       ['no proof', { loginProof: undefined }, '400 LoginProofInvalid'],
       ['a short proof', { loginProof: b64(16) }, '400 LoginProofInvalid'],
       ['an empty wallet name', { walletName: ' ' }, '400 WalletNameInvalid'],
-      ['no confirmation key', { confirmKey: undefined }, '400 ConfirmKeyInvalid'],
-      ['a confirmation key that is no curve point', { confirmKey: b64(32, 0xff) }, '400 ConfirmKeyInvalid'],
+      ['no confirmation public key', { confirmPublicKey: undefined }, '400 ConfirmPublicKeyInvalid'],
+      ['a confirmation public key of 31 bytes', { confirmPublicKey: b64(31) }, '400 ConfirmPublicKeyInvalid'],
     ])('refuses %s and stores nothing', async (_case, overrides, answer) => {
       expect(await failure(register(overrides))).toBe(answer);
       expect(await emailRows()).toEqual([]);
@@ -377,31 +379,34 @@ describe('the e-mail login in the database', () => {
 
   describe('POST /v1/wallet/email/login', () => {
     const keyOf = async () =>
-      ((await owner.query(`SELECT "confirm_key" FROM "email_login"`)) as { confirm_key: Buffer | null }[])[0]
-        .confirm_key;
+      (
+        (await owner.query(`SELECT "confirm_public_key" FROM "email_login"`)) as {
+          confirm_public_key: Buffer | null;
+        }[]
+      )[0].confirm_public_key;
     const signIn = (key: unknown, loginProof = proof(1)) =>
-      recorded(logins.login({ email: 'alice@example.com', loginProof, confirmKey: key }, client('a')));
+      recorded(logins.login({ email: 'alice@example.com', loginProof, confirmPublicKey: key }, client('a')));
 
     it('stores a confirmation key only while the account has none, with the successful sign-in', async () => {
       await register();
-      await owner.query(`UPDATE "email_login" SET "confirm_key" = NULL`);
+      await owner.query(`UPDATE "email_login" SET "confirm_public_key" = NULL, "confirm_key_version" = NULL`);
       // A failed sign-in stores nothing.
-      expect(await failure(signIn(confirmKey(4), proof(9)))).toBe('401 EmailLoginFailed');
+      expect(await failure(signIn(confirmPublicKey(4), proof(9)))).toBe('401 EmailLoginFailed');
       expect(await keyOf()).toBeNull();
-      await signIn(confirmKey(4));
-      expect(await keyOf()).toEqual(Buffer.from(confirmKey(4), 'base64url'));
+      await signIn(confirmPublicKey(4));
+      expect(await keyOf()).toEqual(Buffer.from(confirmPublicKey(4), 'base64url'));
       // Never replaced by a sign-in, only by a password change.
-      await signIn(confirmKey(5));
-      expect(await keyOf()).toEqual(Buffer.from(confirmKey(4), 'base64url'));
+      await signIn(confirmPublicKey(5));
+      expect(await keyOf()).toEqual(Buffer.from(confirmPublicKey(4), 'base64url'));
       // Without the field nothing changes.
       await signIn(undefined);
-      expect(await keyOf()).toEqual(Buffer.from(confirmKey(4), 'base64url'));
+      expect(await keyOf()).toEqual(Buffer.from(confirmPublicKey(4), 'base64url'));
     });
 
     it('refuses an invalid confirmation key before the proof is checked, without counting a failure', async () => {
       await register();
-      expect(await failure(signIn(b64(32, 0xff)))).toBe('400 ConfirmKeyInvalid');
-      expect(await failure(signIn('x'))).toBe('400 ConfirmKeyInvalid');
+      expect(await failure(signIn(b64(31)))).toBe('400 ConfirmPublicKeyInvalid');
+      expect(await failure(signIn('x'))).toBe('400 ConfirmPublicKeyInvalid');
       expect(limiter.accounts.size).toBe(0);
     });
 
@@ -495,7 +500,7 @@ describe('the e-mail login in the database', () => {
       expect(await accounts.requireAccountId(current)).toBe(accountId);
       expect(await failure(accounts.requireAccountId(other))).toBe('401 SessionInvalid');
       // The confirmation key of the new password replaces the old one in the same change.
-      expect((await emailRows())[0].confirm_key).toEqual(Buffer.from(confirmKey(2), 'base64url'));
+      expect((await emailRows())[0].confirm_public_key).toEqual(Buffer.from(confirmPublicKey(2), 'base64url'));
     });
 
     it('answers 401 EmailLoginFailed for a wrong current proof, changes nothing, and counts the failure', async () => {
@@ -554,7 +559,7 @@ describe('the e-mail login in the database', () => {
       ['no slots', { slots: [] }, '400 EncryptedSecretInvalid'],
       ['weak parameters', { kdf: kdf({ iterations: 2 }) }, '400 KdfParametersTooWeak'],
       ['no current proof', { loginProof: undefined }, '400 LoginProofInvalid'],
-      ['no new confirmation key', { confirmKey: undefined }, '400 ConfirmKeyInvalid'],
+      ['no new confirmation public key', { newConfirmPublicKey: undefined }, '400 ConfirmPublicKeyInvalid'],
       ['an invalid new proof', { newLoginProof: 'x' }, '400 LoginProofInvalid'],
     ])('refuses %s before the proof is checked', async (_case, overrides, answer) => {
       const { accountId, current } = await account();
