@@ -653,7 +653,8 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
   account (the open cap of the endpoints) and in turns: every account's oldest request first, then every account's
   second, and so on. The endpoints check that cap under a lock per account, so requests that arrive at the same time
   cannot pass it together.
-- **What the SDK reaches.** The Spark operators, the SSP and Breez (with the API key), nothing else. Its chain service
+- **What the SDK reaches.** The Spark operators, the SSP and Breez (with the API key), and, while `lightningAddress` is
+  on, the environment's LNURL server for the register of the job `spark.address` (below); nothing else. Its chain service
   is the sync service's own (`src/sync/spark/spark-chain-service.ts`): tip and fee rates from `btc_chain_tip` and
   `btc_fee_estimate` of `Bitcoin`, every other chain lookup refused, so Spark's on-chain deposits and withdrawals stay
   off. The fiat service and the LNURL client refuse every call, and the SDK's external input parsers are off: wallet-api
