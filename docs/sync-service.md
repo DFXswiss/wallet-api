@@ -644,7 +644,10 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
   is the sync service's own (`src/sync/spark/spark-chain-service.ts`): tip and fee rates from `btc_chain_tip` and
   `btc_fee_estimate` of `Bitcoin`, every other chain lookup refused, so Spark's on-chain deposits and withdrawals stay
   off. The fiat service and the LNURL client refuse every call, and the SDK's external input parsers are off: wallet-api
-  accepts only Spark addresses and BOLT11 invoices as send destinations. Before Spark is switched on, fiat rates for
+  accepts only Spark addresses and BOLT11 invoices as send destinations. The SDK's LNURL domain is cleared
+  (`lnurlDomain`, `breez.tips` by default on mainnet), so it builds no LNURL server client: a sync neither reads payment
+  metadata from an LNURL server nor asks the device to sign for it (Lightning address off, step L0 of the design of
+  the Lightning address; `test/sync/spark/spark-sdk-lnurl.spec.ts`). Before Spark is switched on, fiat rates for
   Spark (from the sync service's own price rows) are still open.
 - **Storage.** `SPARK_STORAGE` holds the SDK's state, among it the preimages of Lightning payments and its session
   tokens. It must be a database of its own: the sync service refuses to start when it names the database of
@@ -656,7 +659,10 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
 - **Signers.** The SDK gets proxy signers. Every call becomes a row of `spark_sign_request` with the job that caused it
   (`session`, `claim`, `receive`, `send`); the device answers through wallet-api. Each wallet runs one piece of work at
   a time, and the label is the job that runs; the operator login is always `session`. The identity public key comes
-  from the session, leaf public keys are cached; nothing else is signed here. `supportsAdaptorV2` answers `false`, so
+  from the session, leaf public keys are cached; nothing else is signed here. The proxy forwards no `signMessage` (no
+  job may have free text or an LNURL server message signed; refused as `lnurl-message` or `sign-message`), and refuses
+  an operator challenge or a `userStatement` whose bytes are an LNURL server message (`breez-lnurl:` or a form from
+  before `v2`, `lnurl-message`); neither writes a sign request. `supportsAdaptorV2` answers `false`, so
   FROST jobs keep the form the device signer of SDK `0.27.2` knows. The operator login waits at most
   `SPARK_LOGIN_SIGN_TIMEOUT_SECONDS` (operators refuse after one minute), every other call `SPARK_SIGN_TIMEOUT_SECONDS`.
   A waiting call learns of the answer from the notification `spark_sign_answer` (and polls once a second as a

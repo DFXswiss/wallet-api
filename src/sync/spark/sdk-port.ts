@@ -11,6 +11,8 @@ export type SdkConfig = {
   network: string;
   useDefaultExternalInputParsers?: boolean;
   externalInputParsers?: unknown[];
+  /** The domain of the SDK's LNURL server client; without one the SDK builds none (`breez.tips` on mainnet by default). */
+  lnurlDomain?: string;
   [key: string]: unknown;
 };
 

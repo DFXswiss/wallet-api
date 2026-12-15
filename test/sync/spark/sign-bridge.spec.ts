@@ -8,6 +8,7 @@ import {
   NOT_BYTES_REFUSAL,
   NOT_PATH_REFUSAL,
   NOT_PLAIN_REFUSAL,
+  SIGN_MESSAGE_REFUSAL,
   plainSignerArgs,
   digestPathRefusal,
   isChildKeyPath,
@@ -191,18 +192,16 @@ describe('proxy signers', () => {
 
   it('forwards every other Spark and Breez method to the device, labelled with the current job', async () => {
     const { bridge, signers, current } = setup();
-    // The methods that sign bytes with the identity key get bytes; the others take any arguments.
+    // The methods that sign bytes with the identity key get bytes; the others take any arguments. signMessage is never
+    // forwarded (see "signMessage" below).
     const argsOf = (method: string): unknown[] => {
-      if (method === 'signMessage') {
-        return [new Uint8Array([1, 2])];
-      }
       if (['prepareStaticDepositClaim', 'startStaticDepositRefund', 'startWatchtowerExitRecovery'].includes(method)) {
         return [{ index: 0, userStatement: [1, 2] }];
       }
       return ['a', 1];
     };
     for (const method of SPARK_SIGNER_METHODS.filter(
-      (name) => name !== 'getPublicKeyForLeaf' && name !== LOGIN_METHOD,
+      (name) => name !== 'getPublicKeyForLeaf' && name !== LOGIN_METHOD && name !== 'signMessage',
     )) {
       await (signers.spark[method] as (...args: unknown[]) => Promise<unknown>)(...argsOf(method));
       expect(bridge.call).toHaveBeenLastCalledWith(ACCOUNT, current.job, 'spark', method, argsOf(method));
@@ -289,12 +288,10 @@ describe('proxy signers', () => {
     }
     expect(bridge.call).not.toHaveBeenCalled();
 
-    // Any other message still goes to the device as before.
+    // Any other message is refused as well, with its own code (docs/lightning-address.md, section 4).
     const other = new TextEncoder().encode('lightning address transfer');
-    await expect(signMessage(other)).resolves.toEqual({ bytes: [9] });
-    expect(bridge.call).toHaveBeenLastCalledWith(ACCOUNT, { job: 'receive', jobRef: 'r7' }, 'spark', 'signMessage', [
-      other,
-    ]);
+    expect(((await refusalOf(signMessage(other))) as SignRefusedError).code).toBe(SIGN_MESSAGE_REFUSAL);
+    expect(bridge.call).not.toHaveBeenCalled();
     expect(isIdentityProofMessage('DFX wallet: prove Spark identity')).toBe(false);
   });
 
@@ -365,8 +362,8 @@ describe('proxy signers', () => {
     const sparse: number[] = [1];
     sparse[2] = 3;
     const forwarded: [string, unknown[]][] = [
-      ['signMessage', [new Uint8Array([1, 2])]],
-      ['signMessage', [[1, 2]]],
+      [LOGIN_METHOD, [new Uint8Array([1, 2])]],
+      [LOGIN_METHOD, [[1, 2]]],
       [LOGIN_METHOD, [Buffer.from([7])]],
       ['prepareStaticDepositClaim', [{ index: 0, userStatement: [1, 2] }]],
       ['signFrost', [[{ message: new Uint8Array([1]), keyPackage: { ids: [1, 2] } }]]],
@@ -489,6 +486,10 @@ describe('proxy signers', () => {
       const refusal = await refusalOf((signers.spark[method] as (value: unknown) => Promise<unknown>)(arg));
       if (refused) {
         expect((refusal as SignRefusedError).code).toBe(NOT_PLAIN_REFUSAL);
+        expect(stored).toHaveLength(before);
+      } else if (method === 'signMessage') {
+        // Plain bytes pass the copy, and signMessage is then refused whatever they say.
+        expect((refusal as SignRefusedError).code).toBe(SIGN_MESSAGE_REFUSAL);
         expect(stored).toHaveLength(before);
       } else {
         expect(refusal).toBeUndefined();
