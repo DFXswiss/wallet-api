@@ -110,6 +110,11 @@ describe('the state of a cancellation', () => {
     [{ status: 'confirmed', cancelStatus: 'broadcast' }, 'confirmedFirst'],
     [{ cancelStatus: 'rejected' }, 'failed'],
     [{ cancelStatus: 'failed' }, 'failed'],
+    // Feature bitcoinSpeedUp: a speed-up of the payment in a block reached its destination before the cancellation,
+    // and a payment replaced while its cancellation is not in a block was replaced by the cancellation.
+    [{ currentStatus: 'confirmed', cancelStatus: 'rejected' }, 'confirmedFirst'],
+    [{ status: 'replaced', currentStatus: 'confirmed', cancelStatus: 'broadcast' }, 'confirmedFirst'],
+    [{ status: 'replaced', cancelStatus: 'broadcast' }, 'cancelled'],
   ])('%j is %s', (change, state) => {
     expect(cancellationState(facts(change))).toBe(state);
   });
@@ -133,6 +138,10 @@ describe('the state of a cancellation', () => {
     [{ cancelStatus: 'broadcast' }, 'CancelPending'],
     [{ cancelStatus: 'confirmed' }, 'CancelPending'],
     [{ hasDescendant: true }, 'PaymentHasDescendants'],
+    // Feature bitcoinSpeedUp: the live speed-up decides whether the payment is out or in a block.
+    [{ currentStatus: 'confirmed' }, 'PaymentConfirmed'],
+    [{ currentStatus: 'queued' }, 'PaymentNotBroadcast'],
+    [{ currentStatus: 'broadcast' }, null],
   ])('%j is refused with %s', (change, code) => {
     expect(codeOf(change)).toBe(code);
   });
@@ -231,10 +240,13 @@ describe('prepareCancel', () => {
       refund: 99_670,
       originalFee: 282,
       originalAmount: 40_000,
+      // The signed payment as it was submitted (SEC-276): the device proves the payment's fee from it.
+      originalTransaction: signedHex(payment),
       totalInput: 100_000,
       inputs: payment.inputs,
       outputs: [{ address: CHANGE, value: 99_670, kind: 'destination' }],
     });
+    expect(parseRawTransaction(Buffer.from(cancel.originalTransaction, 'hex')).txid).toBe(payment.txid);
     expect(signed.inputs).toHaveLength(1);
     const psbt = btc.Transaction.fromPSBT(new Uint8Array(Buffer.from(cancel.psbt, 'base64')));
     expect(psbt.inputsLength).toBe(1);
@@ -281,6 +293,41 @@ describe('prepareCancel', () => {
     const cancel = await service.prepareCancel(ACCOUNT, REGTEST, payment.txid);
     expect(cancel.refundAddress).toBe(RECEIVE);
     expect(cancel.fee).toBeGreaterThan(payment.fee);
+  });
+
+  /**
+   * What the device proves from the answer (SEC-276, DFXswiss/packages#348): `originalTransaction` hashes to
+   * `replacesTxid`, spends exactly the inputs of the PSBT, and its fee is the PSBT's proven input amounts (each from its
+   * previous transaction) minus its outputs.
+   */
+  function provenOriginalFee(cancel: { psbt: string; originalTransaction: string; replacesTxid: string }): number {
+    const original = parseRawTransaction(Buffer.from(cancel.originalTransaction, 'hex'));
+    expect(original.txid).toBe(cancel.replacesTxid);
+    const psbt = btc.Transaction.fromPSBT(new Uint8Array(Buffer.from(cancel.psbt, 'base64')));
+    const amounts = new Map<string, bigint>();
+    for (let i = 0; i < psbt.inputsLength; i++) {
+      const input = psbt.getInput(i);
+      // The previous transaction of the input, as the device reads it from the PSBT.
+      const previous = input.nonWitnessUtxo as { outputs: { amount: bigint }[] };
+      amounts.set(
+        `${Buffer.from(input.txid as Uint8Array).toString('hex')}:${input.index}`,
+        previous.outputs[input.index as number].amount,
+      );
+    }
+    expect(original.inputs.map((input) => `${input.txid}:${input.vout}`).sort()).toEqual([...amounts.keys()].sort());
+    const inputs = [...amounts.values()].reduce((sum, amount) => sum + amount, 0n);
+    const outputs = original.outputs.reduce((sum, output) => sum + output.value, 0n);
+    return Number(inputs - outputs);
+  }
+
+  it('returns the signed payment whose proven fee is the reported originalFee, with and without change', async () => {
+    for (const dto of [prepareDto(), prepareDto({ amount: 'max' })]) {
+      const { service, payment } = await sent(dto);
+      const cancel = await service.prepareCancel(ACCOUNT, REGTEST, payment.txid);
+      expect(cancel.originalTransaction).toBe(signedHex(payment));
+      expect(provenOriginalFee(cancel)).toBe(cancel.originalFee);
+      expect(cancel.originalFee).toBe(payment.fee);
+    }
   });
 
   it('may be tried again after a failed replacement', async () => {

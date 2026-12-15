@@ -37,7 +37,20 @@ broadcast ──its cancelling replacement in a block──> replaced ──reor
   row with `replaces_txid`) is in a block. Final: the payment never reached its destination, the replacement spent its
   inputs and paid them back to the wallet. A reorg that takes the replacement's block away sets it back to
   `broadcast`. While the replacement is `broadcast` or `confirmed`, the payment is never sent again. Its own
-  replacement is a payment of its own with these states.
+  replacement is a payment of its own with these states. With the feature `bitcoinSpeedUp` (README.md "Speed up a
+  transaction") a payment has versions: the payment and every row whose `replaces_txid` is the payment (its speed-ups
+  and cancellations, all spending an input common to every version). A version becomes `replaced` once a newer version
+  (queued later) is in a block, and is not sent again while a newer one is `broadcast` or `confirmed`; a version newer
+  than the one in a block (a miner may take the payment or an older speed-up) ends `rejected` at once by the sync
+  service (`superseded: …`), and until then wallet-api reads the version in a block as the live one (`currentTxid`,
+  409 `PaymentAlreadyConfirmed`). The unconfirmed outputs of a version older than one that is queued, broadcast or
+  confirmed, of any version while another version of the payment is confirmed, or of a `replaced` one, are gone with
+  it: prepare does not offer them and submit queues no
+  payment that spends one (410 `PrepareExpired`), whatever the switches say; a speed-up is refused while a payment of
+  the account prepared on an output of the payment waits for its submit (409 `PaymentSpentOnward`). A new speed-up or
+  cancellation ends every replacement of the payment prepared before and not submitted (its submit answers 410
+  `PrepareExpired`), and the ended one no longer counts toward the cap of live prepares; this holds for a cancellation
+  prepared again whatever `bitcoinSpeedUp` says.
 
 `prepared` and `expired` come from the prepare row; every later status is the outbox row's `status`, moved only by
 the sync service from what the node and the chain show. A submitted prepare is never deleted, so its outbox row keeps

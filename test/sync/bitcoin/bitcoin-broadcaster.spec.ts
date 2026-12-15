@@ -25,7 +25,15 @@ const due = (change: Partial<DueTransaction> = {}): DueTransaction => ({
 class FakeStore {
   rows: DueTransaction[] = [];
   outcomes: BroadcastOutcome[] = [];
-  follow: ChainFollow = { confirmed: [], seen: [], unconfirmed: [], dropped: [], replaced: [], unreplaced: [] };
+  follow: ChainFollow = {
+    confirmed: [],
+    seen: [],
+    unconfirmed: [],
+    dropped: [],
+    replaced: [],
+    unreplaced: [],
+    superseded: [],
+  };
   rebroadcastMs: number[] = [];
 
   async followChain(rebroadcastMs: number): Promise<ChainFollow> {
@@ -215,6 +223,7 @@ describe('BitcoinBroadcaster', () => {
       dropped: ['d'],
       replaced: ['e'],
       unreplaced: [],
+      superseded: ['f'],
     };
     await expect(broadcaster.run()).rejects.toThrow('BitcoinRegtest Electrum not connected');
     expect(electrum.request).not.toHaveBeenCalled();
@@ -222,11 +231,13 @@ describe('BitcoinBroadcaster', () => {
     const changes = (change: string) =>
       metrics.get('wallet_sync_bitcoin_outgoing_changes_total', { blockchain: 'BitcoinRegtest', change });
     expect(
-      ['confirmed', 'seen', 'unconfirmed', 'dropped', 'replaced', 'unreplaced'].map((change) => changes(change)),
-    ).toEqual([2, 1, undefined, 1, 1, undefined]);
+      ['confirmed', 'seen', 'unconfirmed', 'dropped', 'replaced', 'unreplaced', 'superseded'].map((change) =>
+        changes(change),
+      ),
+    ).toEqual([2, 1, undefined, 1, 1, undefined, 1]);
     expect(
       log.messages('info').filter((message) => message === 'outgoing transactions followed the chain'),
-    ).toHaveLength(4);
+    ).toHaveLength(5);
     expect(metrics.get('wallet_sync_bitcoin_outgoing', { blockchain: 'BitcoinRegtest', status: 'queued' })).toBe(2);
   });
 

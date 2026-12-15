@@ -2,6 +2,7 @@ import { Module } from '@nestjs/common';
 import { AuthModule } from '../auth/auth.module';
 import { WalletConfigModule } from '../config/config.module';
 import { WalletFeatureGuard } from '../config/wallet-feature.guard';
+import { HistoryIdModule } from '../dfx-history/history-id.module';
 import { PricesModule } from '../prices/prices.module';
 import { AccountLimiter } from './account-limiter';
 import { BalanceHistoryLimiter } from './balance-history-limiter';
@@ -11,6 +12,7 @@ import { BitcoinFamilyGuard } from './bitcoin-family.guard';
 import { BitcoinSendController } from './bitcoin-send.controller';
 import { BitcoinSendService } from './bitcoin-send.service';
 import { BitcoinSendStore } from './bitcoin-send.store';
+import { BitcoinSpeedUpController } from './bitcoin-speed-up.controller';
 import { BitcoinController } from './bitcoin.controller';
 import { ChainModule } from './chain/chain.module';
 import { PrepareLimiter } from './prepare-limiter';
@@ -26,11 +28,12 @@ import { TransactionConfirmationController } from './transaction-confirmation.co
 import { TransactionConfirmations } from './transaction-confirmations';
 
 @Module({
-  imports: [AuthModule, WalletConfigModule, ChainModule, PricesModule, PasskeyModule],
+  imports: [AuthModule, WalletConfigModule, ChainModule, PricesModule, HistoryIdModule, PasskeyModule],
   controllers: [
     BitcoinController,
     BitcoinSendController,
     BitcoinCancelController,
+    BitcoinSpeedUpController,
     BitcoinBalanceHistoryController,
     UltraController,
     TransactionConfirmationController,

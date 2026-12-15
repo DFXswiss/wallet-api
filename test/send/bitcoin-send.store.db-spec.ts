@@ -1192,9 +1192,18 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
       replacesTxid: null,
       cancelStatus: 'broadcast',
       hasDescendant: false,
+      preparedDescendant: false,
       cancelPrepared: false,
       changeAddress: 'bcrt1qchange',
+      // Feature bitcoinSpeedUp: the payment itself is its live version while it has no speed-up.
+      replacementKind: null,
+      prepareId: payment.id,
+      destination: 'x',
+      paymentRawHex: 'ab',
+      currentTxid: txid('a'),
+      currentStatus: 'broadcast',
     });
+    expect(await read('2')).toMatchObject({ replacementKind: 'cancel' });
     expect(await read('b')).toMatchObject({ hasDescendant: true, cancelStatus: null, changeAddress: null });
     expect(await read('2')).toMatchObject({ replacesTxid: txid('a') });
     expect(await read('a', OTHER)).toBeUndefined();

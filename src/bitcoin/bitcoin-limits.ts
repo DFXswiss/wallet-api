@@ -34,6 +34,14 @@ export const PREPARE_SWEEP_INTERVAL_MS = 60 * 60 * 1000;
 export const MAX_LIVE_PREPARES = 20;
 
 /**
+ * Versions of one payment a speed-up may build on (feature `bitcoinSpeedUp`): the payment and its speed-ups that are
+ * queued, broadcast, confirmed or `replaced`, which the outgoing speed-up answers as `versionTransactionsHex`. Nothing
+ * else bounds them (each speed-up needs only 0.1 sat/vB more, up to 1,000 sat/vB), so the bound is the one of an
+ * unconfirmed chain (`MAX_ANCESTOR_COUNT`, 25): a payment with more versions answers 409 `SpeedUpNotPossible`.
+ */
+export const MAX_PAYMENT_VERSIONS = 25;
+
+/**
  * `balance-history` requests per wallet account and minute, in each running instance. One request reads the whole
  * history of up to 50 addresses and a price series from the database in one snapshot. The chart loads once per period
  * switch, so 10 per minute serves a person and bounds the database work one account can cause.

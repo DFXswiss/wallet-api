@@ -1,0 +1,1711 @@
+import * as btc from '@scure/btc-signer';
+import { HttpException } from '@nestjs/common';
+import type { HistoryView, UtxoView } from '../../src/bitcoin/account-view';
+import {
+  MAX_LIVE_PREPARES,
+  MAX_PAYMENT_VERSIONS,
+  MAX_PREVIOUS_TRANSACTIONS_BYTES,
+} from '../../src/bitcoin/bitcoin-limits';
+import { txidFromSerialization } from '../../src/bitcoin/psbt-builder';
+import { outgoingView, signalsFromHex } from '../../src/bitcoin/bitcoin-send.service';
+import { OutgoingRow } from '../../src/bitcoin/bitcoin-send.store';
+import {
+  SpeedUpFacts,
+  childInputs,
+  errorCode,
+  historyWithSpeedUp,
+  minimumSpeedUpRate,
+  parentStateRefusal,
+  paysOneOf,
+  planChildPaysForParent,
+  planSpeedUp,
+  signalsReplaceability,
+  speedUpRefusal,
+  speedUpView,
+  versionChain,
+} from '../../src/bitcoin/bitcoin-speed-up';
+import * as speedUpRules from '../../src/bitcoin/bitcoin-speed-up';
+import { REGTEST_PARAMS } from '../../src/bitcoin/bitcoin-network';
+import { MAX_INPUTS } from '../../src/bitcoin/coin-selection';
+import { feeRateOf } from '../../src/bitcoin/fee-estimates';
+import { MAX_ANCESTOR_COUNT, MempoolAncestor } from '../../src/bitcoin/package-fee';
+import { PriceValueService } from '../../src/prices/price-value.service';
+import { RBF_SEQUENCE } from '../../src/bitcoin/psbt-builder';
+import { parseRawTransaction } from '../../src/bitcoin/raw-transaction';
+import { WALLET_ERROR_CATALOG } from '../../src/common/wallet-error-catalog';
+import { walletCode, walletCodeAsync } from '../bitcoin-fixtures';
+import { featuresWith } from '../wallet-features.fixtures';
+import {
+  ACCOUNT,
+  CHANGE,
+  DESTINATION,
+  FOREIGN,
+  OTHER_ACCOUNT,
+  RECEIVE,
+  prepareDto,
+  sendSetup,
+  signedHex,
+} from './send.fixtures';
+
+// Speeding up an unconfirmed transaction (feature bitcoinSpeedUp, README.md "Speed up a transaction"): the rules of
+// src/bitcoin/bitcoin-speed-up.ts and the two prepares, the submit and the account fields of BitcoinSendService.
+
+const REGTEST = 'BitcoinRegtest';
+const TXID = 'a'.repeat(64);
+// The services of these tests have no confirmation check: with transactionPasskeyConfirmation on they would refuse every
+// signed submit (fail closed), so it is off here; the confirmation of a speed-up and a child is tested below.
+const NO_CONFIRMATION = { transactionPasskeyConfirmation: false };
+
+const details = async (run: () => Promise<unknown>) => {
+  try {
+    await run();
+  } catch (error) {
+    return (error as HttpException).getResponse() as Record<string, unknown>;
+  }
+  throw new Error('Expected a wallet error');
+};
+
+describe('the rules of a speed-up', () => {
+  const facts = (change: Partial<SpeedUpFacts> = {}): SpeedUpFacts => ({
+    status: 'broadcast',
+    replacesTxid: null,
+    cancelStatus: null,
+    currentStatus: 'broadcast',
+    hasDescendant: false,
+    signals: true,
+    ...change,
+  });
+  const codeOf = (change: Partial<SpeedUpFacts>) => {
+    const refusal = speedUpRefusal(facts(change));
+    return refusal === null ? null : errorCode(refusal);
+  };
+
+  it.each<[Partial<SpeedUpFacts>, string | null]>([
+    [{}, null],
+    [{ cancelStatus: 'rejected' }, null],
+    [{ cancelStatus: 'failed' }, null],
+    [{ replacesTxid: TXID }, 'SpeedUpNotPossible'],
+    [{ status: 'confirmed' }, 'PaymentAlreadyConfirmed'],
+    [{ currentStatus: 'confirmed' }, 'PaymentAlreadyConfirmed'],
+    // Replaced by its speed-up in a block (also an older one while a newer one is out; Review 2, F1): the store reads
+    // that speed-up as the live version, so the payment reached its destination.
+    [{ status: 'replaced', currentStatus: 'confirmed' }, 'PaymentAlreadyConfirmed'],
+    [{ status: 'replaced', currentStatus: 'confirmed', cancelStatus: 'broadcast' }, 'PaymentAlreadyConfirmed'],
+    [{ status: 'replaced' }, 'PaymentCancelled'],
+    [{ cancelStatus: 'confirmed' }, 'PaymentCancelled'],
+    [{ status: 'queued' }, 'PaymentNotBroadcast'],
+    [{ currentStatus: 'queued' }, 'PaymentNotBroadcast'],
+    [{ status: 'rejected' }, 'SpeedUpNotPossible'],
+    [{ status: 'failed' }, 'SpeedUpNotPossible'],
+    [{ cancelStatus: 'queued' }, 'CancelPending'],
+    [{ cancelStatus: 'broadcast' }, 'CancelPending'],
+    [{ hasDescendant: true }, 'PaymentSpentOnward'],
+    [{ signals: false }, 'PaymentNotReplaceable'],
+  ])('%j is refused with %s', (change, code) => {
+    expect(codeOf(change)).toBe(code);
+  });
+
+  it('reads the state of a parent', () => {
+    const code = (parent: Parameters<typeof parentStateRefusal>[0]) => {
+      const refusal = parentStateRefusal(parent);
+      return refusal === null ? null : [refusal.getStatus(), errorCode(refusal)];
+    };
+    expect(code(undefined)).toEqual([404, 'ParentNotFound']);
+    expect(code({ status: 'confirmed', blockHeight: 100, rawHex: '' })).toEqual([409, 'ParentConfirmed']);
+    // A block height counts even while the status still says mempool.
+    expect(code({ status: 'mempool', blockHeight: 100, rawHex: '' })).toEqual([409, 'ParentConfirmed']);
+    expect(code({ status: 'dropped', blockHeight: null, rawHex: '' })).toEqual([409, 'ParentReplaced']);
+    expect(code({ status: 'mempool', blockHeight: null, rawHex: '' })).toBeNull();
+  });
+
+  it('answers the versions of a payment as a chain, or null instead of a gap', () => {
+    const { store } = sendSetup();
+    // Distinct transactions by their value.
+    const version = (value: number) => {
+      const output = store.fund(value, '9', RECEIVE, false);
+      return { txid: output.txid, rawHex: store.transactions.get(output.txid) as string };
+    };
+    const [payment, one, two] = [version(30_000), version(30_001), version(30_002)];
+    expect(versionChain(payment, [], payment.txid)).toEqual([payment.rawHex]);
+    expect(versionChain(payment, [one, two], two.txid)).toEqual([payment.rawHex, one.rawHex, two.rawHex]);
+    // A txid stored twice is one version, at its first place.
+    expect(versionChain(payment, [one, one, two], two.txid)).toEqual([payment.rawHex, one.rawHex, two.rawHex]);
+    expect(versionChain(payment, [one, two, one], one.txid)).toBeNull();
+    // The last version must be the one that is replaced.
+    expect(versionChain(payment, [one, two], one.txid)).toBeNull();
+    expect(versionChain(payment, [], one.txid)).toBeNull();
+    // A transaction that cannot be read, or that is not the one of its txid.
+    expect(versionChain(payment, [{ txid: one.txid, rawHex: 'zz' }], one.txid)).toBeNull();
+    expect(versionChain(payment, [{ txid: one.txid, rawHex: two.rawHex }], one.txid)).toBeNull();
+    expect(versionChain({ txid: payment.txid, rawHex: one.rawHex }, [], payment.txid)).toBeNull();
+    // At most MAX_PAYMENT_VERSIONS versions.
+    const many = Array.from({ length: MAX_PAYMENT_VERSIONS }, (_, index) => version(40_000 + index));
+    expect(versionChain(payment, many.slice(1), many[MAX_PAYMENT_VERSIONS - 1].txid)).toHaveLength(
+      MAX_PAYMENT_VERSIONS,
+    );
+    expect(versionChain(payment, many, many[MAX_PAYMENT_VERSIONS - 1].txid)).toBeNull();
+  });
+
+  it('reads whether a stored transaction pays one of the scripts (F4)', () => {
+    const { store } = sendSetup();
+    const output = store.fund(30_000, '7', RECEIVE, false);
+    const rawHex = store.transactions.get(output.txid) as string;
+    const script = (address: string) => btc.OutScript.encode(btc.Address(REGTEST_PARAMS).decode(address));
+    expect(paysOneOf(rawHex, [script(RECEIVE)])).toBe(true);
+    expect(paysOneOf(rawHex, [script(CHANGE), script(RECEIVE)])).toBe(true);
+    expect(paysOneOf(rawHex, [script(CHANGE)])).toBe(false);
+    expect(paysOneOf(rawHex, [])).toBe(false);
+    // A stored transaction that cannot be read pays nobody.
+    expect(paysOneOf('', [script(RECEIVE)])).toBe(false);
+    expect(paysOneOf('zz', [script(RECEIVE)])).toBe(false);
+  });
+
+  it('answers speedUp of a row as possible or with the code', () => {
+    expect(speedUpView(null)).toEqual({ possible: true });
+    expect(speedUpView(speedUpRefusal(facts({ signals: false })))).toEqual({
+      possible: false,
+      reason: 'PaymentNotReplaceable',
+    });
+  });
+
+  it('reads BIP 125 signalling from the sequences', () => {
+    const tx = (sequences: number[]) =>
+      ({ inputs: sequences.map((sequence) => ({ sequence })) }) as Parameters<typeof signalsReplaceability>[0];
+    expect(signalsReplaceability(tx([0xfffffffd]))).toBe(true);
+    expect(signalsReplaceability(tx([0xffffffff, 0xfffffffd]))).toBe(true);
+    expect(signalsReplaceability(tx([0xfffffffe]))).toBe(false);
+    expect(signalsReplaceability(tx([0xffffffff]))).toBe(false);
+    expect(signalsFromHex(undefined)).toBe(false);
+    expect(signalsFromHex(null)).toBe(false);
+    expect(signalsFromHex('zz')).toBe(false);
+  });
+
+  it('asks for the live rate plus the incremental relay fee', () => {
+    // 282 sat for 141 vB is 2.0 sat/vB; 283 sat is 2.1 after rounding up.
+    expect(minimumSpeedUpRate(282, 141)).toBe(2.1);
+    expect(minimumSpeedUpRate(283, 141)).toBe(2.2);
+    expect(minimumSpeedUpRate(15, 141)).toBe(0.3);
+  });
+
+  it('has a user message for every code of the two routes', () => {
+    for (const code of [
+      'SpeedUpNotPossible',
+      'PaymentAlreadyConfirmed',
+      'PaymentSpentOnward',
+      'PaymentNotReplaceable',
+      'FeeRateTooLow',
+      'SpeedUpSendsEverything',
+      'PaymentSpedUp',
+      'ParentNotFound',
+      'ParentConfirmed',
+      'ParentReplaced',
+      'ParentIsOutgoingPayment',
+      'OutputNotSpendable',
+      'OutputAlreadySpent',
+      'OutputBelowCost',
+      'AncestryUnknown',
+      'ParentFeeSufficient',
+      'PaymentCancelled',
+      'CancelPending',
+      'PaymentNotBroadcast',
+      'InsufficientFunds',
+      'PsbtTooLarge',
+    ]) {
+      expect(WALLET_ERROR_CATALOG[code]?.userMessage).toEqual(expect.any(String));
+    }
+    expect(WALLET_ERROR_CATALOG.AncestryUnknown.retryable).toBe(true);
+    expect(WALLET_ERROR_CATALOG.FeeRateTooLow.retryable).toBe(false);
+  });
+});
+
+describe('the plan of a replace-by-fee speed-up', () => {
+  const coin = (value: number, id = String(value), previousBytes = 200) => ({ value, id, previousBytes });
+  const base = {
+    inputValues: [100_000],
+    amount: 40_000,
+    destinationScriptLength: 22,
+    currentFee: 282,
+    currentVsize: 141,
+    feeRate: 10,
+    hasChange: true,
+    candidates: [] as Array<{ value: number; id: string; previousBytes: number }>,
+    previousBytesBudget: MAX_PREVIOUS_TRANSACTIONS_BYTES,
+    ancestors: new Map<string, MempoolAncestor>(),
+  };
+
+  // Review 2, F2: the coins a speed-up adds stay within the bound of prepare on the previous transactions of the PSBT.
+  it('skips a coin whose previous transaction does not fit the rest of the budget', () => {
+    const tight = { ...base, inputValues: [41_000], feeRate: 15 };
+    // 5,000 carries 600 bytes of the 1,000 left: it fits and pays.
+    const fits = planSpeedUp({
+      ...tight,
+      candidates: [coin(5_000, 'a', 600), coin(3_000, 'b', 500)],
+      previousBytesBudget: 1_000,
+    });
+    expect(fits.added).toEqual([coin(5_000, 'a', 600)]);
+    // A large coin from a large transaction is skipped, the next one that fits is added.
+    const skipped = planSpeedUp({
+      ...tight,
+      candidates: [coin(9_000, 'big', 1_001), coin(5_000, 'a', 1_000)],
+      previousBytesBudget: 1_000,
+    });
+    expect(skipped.added).toEqual([coin(5_000, 'a', 1_000)]);
+    // Two coins that together exceed the budget: the second is skipped, so the fee is not covered.
+    expect(
+      walletCode(() =>
+        planSpeedUp({
+          ...tight,
+          amount: 44_000,
+          candidates: [coin(5_000, 'a', 600), coin(5_000, 'b', 600)],
+          previousBytesBudget: 1_000,
+        }),
+      ),
+    ).toEqual({ status: 422, code: 'PsbtTooLarge' });
+    // The same without the bound pays: InsufficientFunds is kept for coins that do not pay at all.
+    expect(
+      planSpeedUp({
+        ...tight,
+        amount: 44_000,
+        candidates: [coin(5_000, 'a', 600), coin(5_000, 'b', 600)],
+        previousBytesBudget: 1_200,
+      }).added,
+    ).toHaveLength(2);
+    // The live version's inputs used the whole budget: no coin fits.
+    expect(
+      walletCode(() => planSpeedUp({ ...tight, candidates: [coin(5_000, 'a', 1)], previousBytesBudget: 0 })),
+    ).toEqual({ status: 422, code: 'PsbtTooLarge' });
+    // A coin without stored previous transaction (0 bytes) fits an exhausted budget; readPreviousTransactions refuses
+    // it later (AccountSyncPending).
+    expect(planSpeedUp({ ...tight, candidates: [coin(5_000, 'a', 0)], previousBytesBudget: 0 }).added).toHaveLength(1);
+  });
+
+  it('pays the higher fee from the change and keeps destination and amount', () => {
+    expect(planSpeedUp(base)).toEqual({
+      added: [],
+      vsize: 141,
+      fee: 1_410,
+      change: 100_000 - 40_000 - 1_410,
+      changeAddedToFee: 0,
+      totalInput: 100_000,
+      packageFee: null,
+    });
+  });
+
+  it('pays at least the live fee plus 0.1 sat/vB for its own size (BIP 125 rules 3 and 4)', () => {
+    // A live version of 50 vB that paid 1,000 sat (20 sat/vB) at a chosen rate of 20.1: 141 vB × 20.1 = 2,835 sat,
+    // more than 1,000 + 15; a live version of 141 vB that paid 282 at 2.1: 297 (rule 4) against 297 (the rate).
+    expect(planSpeedUp({ ...base, currentFee: 1_000, currentVsize: 50, feeRate: 20.1 }).fee).toBe(2_835);
+    expect(planSpeedUp({ ...base, feeRate: 2.1 }).fee).toBe(297);
+    // 15 sat for 141 vB at 0.3 sat/vB: the rate asks for 43, rule 4 for 15 + 15 = 30.
+    expect(planSpeedUp({ ...base, currentFee: 15, feeRate: 0.3 }).fee).toBe(43);
+    expect(planSpeedUp({ ...base, currentFee: 40, currentVsize: 141, feeRate: 0.4 }).fee).toBe(57);
+    // A live version larger than the replacement (300 vB at 2 sat/vB): the rate alone would pay 2.1 × 141 = 297 sat,
+    // less than the live fee; rules 3 and 4 ask for 600 + 15.
+    expect(planSpeedUp({ ...base, currentFee: 600, currentVsize: 300, feeRate: 2.1 }).fee).toBe(615);
+  });
+
+  it('refuses a rate not above the live rate by the incremental relay fee', () => {
+    expect(walletCode(() => planSpeedUp({ ...base, feeRate: 2 }))).toEqual({ status: 422, code: 'FeeRateTooLow' });
+    try {
+      planSpeedUp({ ...base, feeRate: 2 });
+    } catch (error) {
+      expect((error as HttpException).getResponse()).toMatchObject({ min: 2.1 });
+    }
+  });
+
+  it('gives a remainder below the dust limit to the fee', () => {
+    // 41,000 in, 40,000 out: at 5.5 sat/vB the fee is 776 and 224 sat would remain.
+    expect(planSpeedUp({ ...base, inputValues: [41_000], feeRate: 5.5 })).toMatchObject({
+      fee: 1_000,
+      change: 0,
+      changeAddedToFee: 224,
+    });
+    // Exactly the dust limit stays change.
+    expect(planSpeedUp({ ...base, inputValues: [40_000 + 1_410 + 294] })).toMatchObject({
+      change: 294,
+      changeAddedToFee: 0,
+    });
+  });
+
+  it('adds further coins in their order while the change does not cover the fee, never one that costs more than it adds', () => {
+    const plan = planSpeedUp({
+      ...base,
+      inputValues: [41_000],
+      feeRate: 15,
+      // 68 vB at 15 sat/vB cost 1,020 sat: the coin of 1,020 is worth nothing and is left out.
+      candidates: [coin(1_020), coin(5_000), coin(3_000)],
+    });
+    expect(plan.added).toEqual([coin(5_000)]);
+    expect(plan.totalInput).toBe(46_000);
+    expect(plan.vsize).toBe(209);
+    expect(plan.fee).toBe(3_135);
+    expect(plan.change).toBe(46_000 - 40_000 - 3_135);
+  });
+
+  it('refuses a payment that sent everything, and one whose change and coins do not cover the fee', () => {
+    expect(walletCode(() => planSpeedUp({ ...base, inputValues: [41_000], feeRate: 15, hasChange: false }))).toEqual({
+      status: 422,
+      code: 'SpeedUpSendsEverything',
+    });
+    // Only coins worth less than their cost: the same as none.
+    expect(
+      walletCode(() =>
+        planSpeedUp({ ...base, inputValues: [41_000], feeRate: 15, hasChange: false, candidates: [coin(1_000)] }),
+      ),
+    ).toEqual({ status: 422, code: 'SpeedUpSendsEverything' });
+    expect(walletCode(() => planSpeedUp({ ...base, inputValues: [41_000], feeRate: 15 }))).toEqual({
+      status: 422,
+      code: 'InsufficientFunds',
+    });
+    expect(
+      walletCode(() =>
+        planSpeedUp({ ...base, inputValues: [41_000], feeRate: 15, hasChange: false, candidates: [coin(1_500)] }),
+      ),
+    ).toEqual({ status: 422, code: 'InsufficientFunds' });
+  });
+
+  it('stops at the most inputs a payment may have', () => {
+    const inputValues = Array.from({ length: MAX_INPUTS }, () => 300);
+    expect(
+      walletCode(() => planSpeedUp({ ...base, inputValues, amount: 59_000, candidates: [coin(1_000_000)] })),
+    ).toEqual({ status: 422, code: 'InsufficientFunds' });
+  });
+
+  it('pays what unconfirmed ancestors of its inputs lack for the rate', () => {
+    const ancestors = new Map<string, MempoolAncestor>([['p', { txid: 'p', fee: 100, vsize: 200, parents: [] }]]);
+    const plan = planSpeedUp({ ...base, ancestors });
+    expect(plan.packageFee).toEqual({ fee: 1_900, ancestorCount: 1, ancestorVsize: 200 });
+    expect(plan.fee).toBe(1_410 + 1_900);
+  });
+});
+
+describe('the outputs of a parent a child spends (Review 2, F2)', () => {
+  const output = (vout: number, value: number) => ({ vout, value });
+  const outputs = [output(0, 1_000), output(1, 5_000), output(2, 3_000), output(3, 5_000)];
+
+  it('spends every output while the copies of the parent fit the budget', () => {
+    expect(childInputs(outputs, 100, 400)).toEqual(outputs);
+  });
+
+  it('spends the largest that fit, in output order, of equal values the earlier', () => {
+    expect(childInputs(outputs, 100, 399)).toEqual([output(1, 5_000), output(2, 3_000), output(3, 5_000)]);
+    expect(childInputs(outputs, 100, 200)).toEqual([output(1, 5_000), output(3, 5_000)]);
+    expect(childInputs(outputs, 100, 100)).toEqual([output(1, 5_000)]);
+  });
+
+  it('spends at most MAX_INPUTS outputs, and refuses a parent larger than the budget', () => {
+    const many = Array.from({ length: MAX_INPUTS + 1 }, (_, vout) => output(vout, 1_000 + vout));
+    expect(childInputs(many, 1, MAX_PREVIOUS_TRANSACTIONS_BYTES)).toEqual(many.slice(1));
+    expect(walletCode(() => childInputs(outputs, 101, 100))).toEqual({ status: 422, code: 'PsbtTooLarge' });
+  });
+});
+
+describe('the plan of a child that pays for its parent', () => {
+  const ancestors = (fee: number | null, vsize = 200) =>
+    new Map<string, MempoolAncestor>([['p', { txid: 'p', fee, vsize, parents: [] }]]);
+
+  it('lets child and parent together pay the rate', () => {
+    expect(planChildPaysForParent({ inputValues: [30_000], feeRate: 10, ancestors: ancestors(100) })).toEqual({
+      vsize: 110,
+      fee: 1_100 + 1_900,
+      value: 27_000,
+      totalInput: 30_000,
+      packageFee: { fee: 1_900, ancestorCount: 1, ancestorVsize: 200 },
+      currentFee: 100,
+      currentVsize: 200,
+    });
+    // An unknown fee counts as 0.
+    expect(planChildPaysForParent({ inputValues: [30_000], feeRate: 10, ancestors: ancestors(null) })).toMatchObject({
+      fee: 1_100 + 2_000,
+      currentFee: 0,
+    });
+  });
+
+  it('refuses a parent that pays the rate itself, and outputs below the cost', () => {
+    expect(
+      walletCode(() => planChildPaysForParent({ inputValues: [30_000], feeRate: 10, ancestors: ancestors(2_000) })),
+    ).toEqual({ status: 422, code: 'ParentFeeSufficient' });
+    expect(
+      walletCode(() => planChildPaysForParent({ inputValues: [3_000 + 293], feeRate: 10, ancestors: ancestors(100) })),
+    ).toEqual({ status: 422, code: 'OutputBelowCost' });
+    expect(planChildPaysForParent({ inputValues: [3_000 + 294], feeRate: 10, ancestors: ancestors(100) }).value).toBe(
+      294,
+    );
+  });
+});
+
+describe('speedUp of the history rows', () => {
+  const entry = (txid: string, direction: HistoryView['direction'], confirmed = false): HistoryView => ({
+    txid,
+    confirmed,
+    height: confirmed ? 100 : null,
+    time: null,
+    confirmations: confirmed ? 1 : 0,
+    netAmount: 1,
+    fee: 1,
+    direction,
+  });
+  const utxo = (txid: string, confirmed: boolean): UtxoView => ({
+    txid,
+    vout: 0,
+    value: 1,
+    address: RECEIVE,
+    confirmed,
+    height: null,
+    confirmations: 0,
+  });
+
+  it('answers what the outgoing row answers, and what is known of other transactions', () => {
+    const rows = historyWithSpeedUp(
+      [
+        entry('1', 'outgoing', true),
+        entry('2', 'incoming', true),
+        entry('3', 'outgoing'),
+        entry('4', 'outgoing'),
+        entry('5', 'outgoing'),
+        entry('6', 'incoming'),
+        entry('7', 'self'),
+        entry('8', 'incoming'),
+        entry('9', 'incoming', true),
+        entry('10', 'outgoing', true),
+        entry('11', 'self', true),
+      ],
+      [
+        { txid: '3', speedUp: { possible: true }, replacementKind: null },
+        { txid: '4', replacementKind: 'speedUp' },
+        { txid: '9', speedUp: { possible: false, reason: 'PaymentAlreadyConfirmed' } },
+        { txid: '10', speedUp: { possible: false, reason: 'SpeedUpNotPossible' }, replacementKind: 'cancel' },
+      ],
+      [utxo('6', false), utxo('7', false), utxo('8', true)],
+    );
+    expect(rows.map((row) => [row.txid, row.speedUp, row.replacementKind])).toEqual([
+      // Confirmed and outgoing without an outgoing row: the one exception to the route (404 PaymentNotFound), as the
+      // answer cannot tell an outgoing row older than the recent ones from a payment not sent through this service.
+      ['1', { possible: false, reason: 'PaymentAlreadyConfirmed' }, null],
+      ['2', { possible: false, reason: 'ParentConfirmed' }, null],
+      ['3', { possible: true }, null],
+      ['4', { possible: false, reason: 'SpeedUpNotPossible' }, 'speedUp'],
+      ['5', { possible: false, reason: 'PaymentNotFound' }, null],
+      ['6', { possible: true }, null],
+      ['7', { possible: true }, null],
+      // Its output is confirmed already: nothing unconfirmed of it is left to spend.
+      ['8', { possible: false, reason: 'OutputAlreadySpent' }, null],
+      // An incoming row the account also sent (a transfer between own wallets) answers what its outgoing row answers.
+      ['9', { possible: false, reason: 'PaymentAlreadyConfirmed' }, null],
+      // A confirmed replacement the account sent: its outgoing row (and the route) answer SpeedUpNotPossible first.
+      ['10', { possible: false, reason: 'SpeedUpNotPossible' }, 'cancel'],
+      // A confirmed transfer between own addresses not sent through this service: the incoming route's ParentConfirmed.
+      ['11', { possible: false, reason: 'ParentConfirmed' }, null],
+    ]);
+    expect(rows[0]).toMatchObject({ netAmount: 1, fee: 1, direction: 'outgoing' });
+  });
+
+  it('counts an output a live prepared payment reserves as taken, as the route does', () => {
+    const second = { ...utxo('6', false), vout: 1 };
+    const speedUpOf = (reserved: string[]) =>
+      historyWithSpeedUp([entry('6', 'incoming')], [], [utxo('6', false), second], new Set(reserved)).map(
+        (row) => row.speedUp,
+      );
+    // One of two outputs reserved: the other is still free.
+    expect(speedUpOf(['6:0'])).toEqual([{ possible: true }]);
+    expect(speedUpOf(['6:1'])).toEqual([{ possible: true }]);
+    // Both reserved: the route answers 409 OutputAlreadySpent, and so does the row.
+    expect(speedUpOf(['6:0', '6:1'])).toEqual([{ possible: false, reason: 'OutputAlreadySpent' }]);
+    // A reservation of another transaction's output changes nothing.
+    expect(speedUpOf(['7:0', '7:1'])).toEqual([{ possible: true }]);
+  });
+});
+
+describe('the fields of the feature on an outgoing row', () => {
+  const row = (change: Partial<OutgoingRow> = {}): OutgoingRow => ({
+    txid: TXID,
+    prepareId: null,
+    status: 'broadcast',
+    attempts: 1,
+    lastError: null,
+    amount: '40000',
+    fee: '282',
+    destination: DESTINATION,
+    createdAt: new Date('2026-12-01T10:00:00Z'),
+    broadcastAt: null,
+    confirmedAt: null,
+    blockHeight: null,
+    ...change,
+  });
+
+  it('adds them only while the feature is on', () => {
+    const off = outgoingView(row(), true, false);
+    for (const field of ['speedUp', 'replacementKind', 'currentTxid', 'parentTxid']) {
+      expect(off).not.toHaveProperty(field);
+    }
+    expect(outgoingView(row(), true)).not.toHaveProperty('speedUp');
+    // Without the facts of the SQL a row is read as a payment without a speed-up whose transaction is not known.
+    expect(outgoingView(row(), false, true)).toMatchObject({
+      speedUp: { possible: false, reason: 'PaymentNotReplaceable' },
+      replacementKind: null,
+      currentTxid: TXID,
+      parentTxid: null,
+      cancellable: false,
+    });
+    expect(
+      outgoingView(
+        row({
+          replacesTxid: 'b'.repeat(64),
+          replacementKind: 'speedUp',
+          currentTxid: 'c'.repeat(64),
+          currentStatus: 'broadcast',
+          cancelStatus: null,
+          hasDescendant: false,
+          parentTxid: 'd'.repeat(64),
+        }),
+        true,
+        true,
+      ),
+    ).toMatchObject({
+      speedUp: { possible: false, reason: 'SpeedUpNotPossible' },
+      replacementKind: 'speedUp',
+      currentTxid: 'c'.repeat(64),
+      parentTxid: 'd'.repeat(64),
+    });
+  });
+});
+
+/** A service with every feature on but those named, and a broadcast payment of 40,000 sat. */
+async function sent(
+  options: { dto?: ReturnType<typeof prepareDto>; switches?: Parameters<typeof featuresWith>[0]; fund?: number } = {},
+) {
+  const features = featuresWith({ ...NO_CONFIRMATION, ...options.switches });
+  const context = sendSetup({ features });
+  context.store.fund(options.fund ?? 100_000, 'a');
+  context.store.synced(CHANGE);
+  const payment = await context.service.prepare(ACCOUNT, REGTEST, options.dto ?? prepareDto());
+  await context.service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, transactionHex: signedHex(payment) });
+  return { ...context, features, payment };
+}
+
+const submit = (
+  service: ReturnType<typeof sendSetup>['service'],
+  prepared: { prepareId: string; psbt: string; inputs: { address: string }[] },
+) => service.submit(ACCOUNT, REGTEST, { prepareId: prepared.prepareId, transactionHex: signedHex(prepared) });
+
+type Prepared = Parameters<typeof signedHex>[0] & {
+  txid: string;
+  prepareId: string;
+  fee: number;
+  outputs: { address: string; value: number; kind: string }[];
+};
+
+/**
+ * The change of a payment (or a version of it) the node accepted, as the sync service stores it: an unconfirmed output
+ * at CHANGE, its transaction stored and in the mempool. Answers its vout.
+ */
+function storeChange(store: ReturnType<typeof sendSetup>['store'], version: Prepared): number {
+  const vout = version.outputs.findIndex((output) => output.kind === 'change');
+  const raw = signedHex(version);
+  store.outputs.push({
+    txid: version.txid,
+    vout,
+    value: version.outputs[vout].value,
+    address: CHANGE,
+    blockHeight: null,
+  });
+  store.transactions.set(version.txid, raw);
+  store.mempool.set(version.txid, { txid: version.txid, fee: version.fee, vsize: 141, parents: [] });
+  return vout;
+}
+
+/** A payment of 10,000 sat prepared from CHANGE, unconfirmed outputs included (the payment's change, #169). */
+const prepareOnChange = (service: ReturnType<typeof sendSetup>['service']) =>
+  service.prepare(ACCOUNT, REGTEST, prepareDto({ addresses: [CHANGE], amount: '10000', includeUnconfirmed: true }));
+
+describe('a payment of the account on an output of a payment that is sped up (Review 1, F1)', () => {
+  it('refuses the speed-up while a payment prepared on the change waits, and checks it again at submit', async () => {
+    const { service, store, payment } = await sent();
+    storeChange(store, payment);
+    const speed = (feeRateSatPerVb = 10) => service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb });
+    const onChange = await prepareOnChange(service);
+    expect(onChange.inputs.map((input) => input.txid)).toEqual([payment.txid]);
+    expect(await walletCodeAsync(() => speed())).toEqual({ status: 409, code: 'PaymentSpentOnward' });
+    // The account view says so; a cancellation is not affected (its guard is the submit's, below).
+    expect((await service.outgoing(ACCOUNT, REGTEST, null)).find((view) => view.txid === payment.txid)).toMatchObject({
+      speedUp: { possible: false, reason: 'PaymentSpentOnward' },
+      cancellable: true,
+    });
+    // Released: the speed-up is possible again.
+    await service.cancel(ACCOUNT, REGTEST, onChange.prepareId);
+    const speedUp = await speed();
+    // Prepared on the change after the speed-up was prepared: the submit of the speed-up checks again and refuses it.
+    const late = await prepareOnChange(service);
+    expect(await walletCodeAsync(() => submit(service, speedUp))).toEqual({ status: 409, code: 'PaymentSpentOnward' });
+    expect(store.rowOf(speedUp.prepareId)).toBeUndefined();
+    await service.cancel(ACCOUNT, REGTEST, late.prepareId);
+    await expect(submit(service, speedUp)).resolves.toMatchObject({
+      body: { txid: speedUp.txid, status: 'broadcast' },
+    });
+
+    // The speed-up is out: the payment's change is gone with the payment and is no longer offered.
+    expect(await walletCodeAsync(() => prepareOnChange(service))).toEqual({ status: 422, code: 'InsufficientFunds' });
+    // The change of the live version is: a healthy payment on it is prepared and queued.
+    storeChange(store, speedUp);
+    const healthy = await prepareOnChange(service);
+    expect(healthy.inputs.map((input) => input.txid)).toEqual([speedUp.txid]);
+    await expect(submit(service, healthy)).resolves.toMatchObject({ body: { txid: healthy.txid } });
+  });
+
+  it('never queues a payment prepared on the change once a cancellation of the payment is out', async () => {
+    const { service, store, payment } = await sent();
+    storeChange(store, payment);
+    const onChange = await prepareOnChange(service);
+    // A cancellation is not refused for a prepared payment on the change (only a speed-up is) ...
+    const cancel = await service.prepareCancel(ACCOUNT, REGTEST, payment.txid);
+    await submit(service, cancel);
+    // ... but that payment is never queued: its input is gone with the payment.
+    expect(await walletCodeAsync(() => submit(service, onChange))).toEqual({ status: 410, code: 'PrepareExpired' });
+    expect(store.rowOf(onChange.prepareId)).toBeUndefined();
+  });
+
+  it('guards every submit and prepare while the switches are off, and never refuses a healthy input', async () => {
+    const context = sendSetup({ features: featuresWith({ ...NO_CONFIRMATION, bitcoinCancel: false, bitcoinSpeedUp: false }) });
+    const { service, store } = context;
+    store.fund(100_000, 'a');
+    store.synced(CHANGE);
+    const payment = await service.prepare(ACCOUNT, REGTEST, prepareDto());
+    await submit(service, payment);
+    storeChange(store, payment);
+    const paymentRow = store.rowOf(payment.prepareId)!;
+    // A newer version of the payment, sent while a switch was on (a queued one is the account's unresolved payment,
+    // which refuses prepare and submit first; the database test covers it).
+    const newer = { ...paymentRow, txid: 'e'.repeat(64), prepareId: null, replacesTxid: payment.txid };
+    /** Prepares a payment on the change, then lets `change` happen, then submits it. */
+    const attempt = async (change: () => void) => {
+      store.outbox.delete('newer');
+      const onChange = await prepareOnChange(service);
+      change();
+      const outcome = await submit(service, onChange).then(
+        (result) => ({ queued: result.body.txid === onChange.txid, refused: null }),
+        async (error: unknown) => ({ queued: false, refused: await walletCodeAsync(() => Promise.reject(error)) }),
+      );
+      // A queued payment is followed by the broadcaster; its row is not part of the next round.
+      for (const [id, row] of store.outbox) {
+        if (row.inputs.some((input) => input.txid === payment.txid)) {
+          store.outbox.delete(id);
+        }
+      }
+      return outcome;
+    };
+    const expired = { queued: false, refused: { status: 410, code: 'PrepareExpired' } };
+    const queued = { queued: true, refused: null };
+    for (const [kind, status, outcome] of [
+      ['speedUp', 'broadcast', expired],
+      ['cancel', 'broadcast', expired],
+      ['speedUp', 'confirmed', expired],
+      // A version the node refused or never sent leaves the payment live: its change stays spendable.
+      ['speedUp', 'rejected', queued],
+      ['cancel', 'failed', queued],
+    ] as const) {
+      const version = { ...newer, replacementKind: kind === 'cancel' ? null : kind, status };
+      expect([kind, status, await attempt(() => store.outbox.set('newer', version))]).toEqual([kind, status, outcome]);
+      // While it is there, a new prepare no longer offers the change.
+      store.outbox.set('newer', version);
+      expect(await walletCodeAsync(() => prepareOnChange(service)).catch(() => 'prepared')).toEqual(
+        outcome === expired ? { status: 422, code: 'InsufficientFunds' } : 'prepared',
+      );
+    }
+    // The payment itself replaced: its change is gone.
+    expect(await attempt(() => (paymentRow.status = 'replaced'))).toEqual(expired);
+    // In a block, its change stays spendable whatever another row says.
+    paymentRow.status = 'confirmed';
+    expect(
+      await attempt(() => store.outbox.set('newer', { ...newer, replacementKind: 'speedUp', status: 'broadcast' })),
+    ).toEqual(queued);
+  });
+});
+
+describe('prepareSpeedUp', () => {
+  it('replaces the payment with the same payment at the higher fee, from its change', async () => {
+    const { service, store, payment } = await sent();
+    const signed = signedHex(payment);
+    const currentVsize = parseRawTransaction(Buffer.from(signed, 'hex'));
+    expect(currentVsize.inputs).toHaveLength(1);
+    const locksBefore = store.preparedLocks.length;
+    const speedUp = await service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb: 10 });
+    expect(speedUp).toMatchObject({
+      blockchain: REGTEST,
+      kind: 'speedUp',
+      replacesTxid: payment.txid,
+      currentTxid: payment.txid,
+      destination: DESTINATION,
+      amount: 40_000,
+      currentFee: 282,
+      fee: 1_410,
+      feeRate: 10,
+      additionalFee: 1_128,
+      change: 100_000 - 40_000 - 1_410,
+      remaining: 100_000 - 40_000 - 1_410,
+      changeAddress: CHANGE,
+      changeAddedToFee: 0,
+      vsize: 141,
+      totalInput: 100_000,
+      addedInputs: 0,
+      inputs: payment.inputs,
+      originalTransactionHex: signed,
+      // A first speed-up: the payment is the only version, equal to `originalTransactionHex`.
+      versionTransactionsHex: [signed],
+    });
+    expect(store.versionReads).toEqual([[payment.txid, MAX_PAYMENT_VERSIONS]]);
+    expect(speedUp.currentFeeRate).toBeGreaterThanOrEqual(2);
+    expect(speedUp.feeRateLimits).toEqual({ min: 0.1, max: 1_000 });
+    expect(speedUp).not.toHaveProperty('packageFee');
+    expect(speedUp).not.toHaveProperty('fiat');
+    // The outputs keep the order of the payment.
+    expect(speedUp.outputs.map((output) => output.kind)).toEqual(payment.outputs.map((output) => output.kind));
+    expect(speedUp.outputs.find((output) => output.kind === 'destination')).toEqual({
+      address: DESTINATION,
+      value: 40_000,
+      kind: 'destination',
+    });
+    const psbt = btc.Transaction.fromPSBT(new Uint8Array(Buffer.from(speedUp.psbt, 'base64')));
+    expect(psbt.getInput(0).sequence).toBe(RBF_SEQUENCE);
+    expect(store.prepared.get(speedUp.prepareId)).toMatchObject({
+      replacesTxid: payment.txid,
+      replacementKind: 'speedUp',
+      fee: '1410',
+    });
+    // Under the locks of prepare, with the payment's prepared row locked.
+    expect(store.locks).toContainEqual([REGTEST, ACCOUNT]);
+    expect(store.preparedLocks.slice(locksBefore)).toEqual([payment.prepareId]);
+
+    // The submit locks its own prepared row and then the payment's, in one transaction under the spend lock.
+    const locksBeforeSubmit = store.preparedLocks.length;
+    await expect(submit(service, speedUp)).resolves.toMatchObject({ body: { txid: speedUp.txid } });
+    expect(store.preparedLocks.slice(locksBeforeSubmit)).toEqual([speedUp.prepareId, payment.prepareId]);
+    const views = await service.outgoing(ACCOUNT, REGTEST, null);
+    expect(views.find((view) => view.txid === payment.txid)).toMatchObject({
+      currentTxid: speedUp.txid,
+      replacementKind: null,
+      speedUp: { possible: true },
+      cancellable: true,
+    });
+    expect(views.find((view) => view.txid === speedUp.txid)).toMatchObject({
+      replacesTxid: payment.txid,
+      replacementKind: 'speedUp',
+      speedUp: { possible: false, reason: 'SpeedUpNotPossible' },
+      destination: DESTINATION,
+      amount: 40_000,
+      fee: 1_410,
+    });
+  });
+
+  it('speeds up twice in a row, each time against the live version', async () => {
+    const { service, payment } = await sent();
+    const first = await service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb: 10 });
+    await submit(service, first);
+    // Not above the rate of the first speed-up.
+    const refused = await details(() =>
+      service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb: 10 }),
+    );
+    expect(refused).toMatchObject({ code: 'FeeRateTooLow' });
+    expect(refused.min).toBeGreaterThan(10);
+    const second = await service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb: 12 });
+    expect(second).toMatchObject({
+      replacesTxid: payment.txid,
+      currentTxid: first.txid,
+      currentFee: 1_410,
+      originalTransactionHex: signedHex(first),
+      fee: 1_692,
+      additionalFee: 282,
+      inputs: payment.inputs,
+    });
+    await expect(submit(service, second)).resolves.toMatchObject({ body: { txid: second.txid } });
+    // A speed-up of a speed-up is refused: speed up its payment.
+    expect(
+      await walletCodeAsync(() => service.prepareSpeedUp(ACCOUNT, REGTEST, first.txid, { feeRateSatPerVb: 20 })),
+    ).toEqual({ status: 409, code: 'SpeedUpNotPossible' });
+  });
+
+  it('answers every version of the payment in order, from the payment to the one it replaces', async () => {
+    const { service, store, payment } = await sent();
+    const speed = (feeRateSatPerVb: number) =>
+      service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb });
+    const first = await speed(10);
+    expect(first.versionTransactionsHex).toEqual([signedHex(payment)]);
+    await submit(service, first);
+    const second = await speed(12);
+    expect(second).toMatchObject({
+      currentTxid: first.txid,
+      versionTransactionsHex: [signedHex(payment), signedHex(first)],
+      originalTransactionHex: signedHex(first),
+    });
+    await submit(service, second);
+    // A speed-up the node refused and a cancellation are no versions the chain went through.
+    const secondRow = store.rowOf(second.prepareId)!;
+    store.outbox.set('refused', { ...secondRow, txid: 'e'.repeat(64), prepareId: null, status: 'rejected' });
+    store.outbox.set('cancel', {
+      ...secondRow,
+      txid: 'c'.repeat(64),
+      prepareId: null,
+      replacementKind: null,
+      status: 'failed',
+    });
+    const third = await speed(14);
+    expect(third.currentTxid).toBe(second.txid);
+    expect(third.versionTransactionsHex).toEqual([signedHex(payment), signedHex(first), signedHex(second)]);
+    expect(third.versionTransactionsHex[third.versionTransactionsHex.length - 1]).toBe(third.originalTransactionHex);
+    // The chain's txids are the versions' txids, in order.
+    const txidOf = (hex: string) => txidFromSerialization(parseRawTransaction(Buffer.from(hex, 'hex')).withoutWitness);
+    expect(third.versionTransactionsHex.map(txidOf)).toEqual([payment.txid, first.txid, second.txid]);
+    // Another account's rows are no versions of this payment.
+    expect(store.versionReads.every(([txid]) => txid === payment.txid)).toBe(true);
+  });
+
+  it('says SpeedUpNotPossible on the outgoing row once the payment has more versions than the limit', async () => {
+    const { service, store, payment, features } = await sent();
+    const view = async () =>
+      (await service.outgoing(ACCOUNT, REGTEST, null)).find((row) => row.txid === payment.txid)?.speedUp;
+    const paymentRow = store.rowOf(payment.prepareId)!;
+    /** `count` earlier speed-ups of the payment (versions, `replaced`), each with its own txid. */
+    const versions = (count: number, from = 0) => {
+      for (let index = from; index < from + count; index++) {
+        const txid = index.toString(16).padStart(64, 'e');
+        store.outbox.set(`v${index}`, {
+          ...paymentRow,
+          txid,
+          prepareId: null,
+          replacesTxid: payment.txid,
+          replacementKind: 'speedUp',
+          status: 'replaced',
+        });
+      }
+    };
+    // The payment and MAX_PAYMENT_VERSIONS - 1 speed-ups: the route may still build on them.
+    versions(MAX_PAYMENT_VERSIONS - 1);
+    expect(await view()).toEqual({ possible: true });
+    // A txid stored twice is one version, as for the route.
+    store.outbox.set('again', { ...store.outbox.get('v0')! });
+    expect(await view()).toEqual({ possible: true });
+    // One more: the route refuses the next speed-up, and so does the row.
+    versions(1, MAX_PAYMENT_VERSIONS - 1);
+    expect(await view()).toEqual({ possible: false, reason: 'SpeedUpNotPossible' });
+    expect(
+      await walletCodeAsync(() => service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb: 10 })),
+    ).toEqual({ status: 409, code: 'SpeedUpNotPossible' });
+    // A refusal the route answers first is the row's reason as well.
+    paymentRow.status = 'queued';
+    expect(await view()).toEqual({ possible: false, reason: 'PaymentNotBroadcast' });
+    paymentRow.status = 'broadcast';
+    // Only while the switch is on.
+    jest.spyOn(features, 'isEnabled').mockImplementation((feature) => feature !== 'bitcoinSpeedUp');
+    expect(await view()).toBeUndefined();
+  });
+
+  it('refuses a speed-up whose versions are no readable chain', async () => {
+    const { service, store, payment } = await sent();
+    const speed = () => service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb: 30 });
+    const first = await service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb: 10 });
+    await submit(service, first);
+    const firstRow = store.rowOf(first.prepareId)!;
+    const firstHex = firstRow.rawHex;
+    // A stored version whose transaction is not the one of its txid: no answer with a gap, and nothing prepared.
+    firstRow.rawHex = signedHex(payment);
+    const before = store.prepared.size;
+    expect(await walletCodeAsync(speed)).toEqual({ status: 409, code: 'SpeedUpNotPossible' });
+    expect(store.prepared.size).toBe(before);
+    firstRow.rawHex = firstHex;
+    await expect(speed()).resolves.toMatchObject({ versionTransactionsHex: [signedHex(payment), firstHex] });
+  });
+
+  /**
+   * What the device proves of a cancellation (SEC-276, DFXswiss/packages#348): the signed transaction it replaces
+   * hashes to `replacesTxid`, spends exactly the PSBT's inputs, and its fee (proven input amounts minus its outputs) is
+   * `originalFee`. Answers the proven fee.
+   */
+  function provenFee(cancel: { psbt: string; replacesTxid: string }, replacedHex: string): number {
+    const replaced = parseRawTransaction(Buffer.from(replacedHex, 'hex'));
+    expect(txidFromSerialization(replaced.withoutWitness)).toBe(cancel.replacesTxid);
+    const psbt = btc.Transaction.fromPSBT(new Uint8Array(Buffer.from(cancel.psbt, 'base64')));
+    const amounts = new Map<string, bigint>();
+    for (let index = 0; index < psbt.inputsLength; index++) {
+      const input = psbt.getInput(index);
+      const previous = input.nonWitnessUtxo as { outputs: { amount: bigint }[] };
+      amounts.set(
+        `${Buffer.from(input.txid as Uint8Array).toString('hex')}:${input.index}`,
+        previous.outputs[input.index as number].amount,
+      );
+    }
+    expect(replaced.inputs.map((input) => `${input.txid}:${input.vout}`).sort()).toEqual([...amounts.keys()].sort());
+    const inputs = [...amounts.values()].reduce((sum, amount) => sum + amount, 0n);
+    return Number(inputs - replaced.outputs.reduce((sum, output) => sum + output.value, 0n));
+  }
+
+  it('cancels the live version after one and after two speed-ups, and refuses an out-of-date txid', async () => {
+    const { service, store, payment } = await sent({ fund: 60_000 });
+    const first = await service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb: 10 });
+    await submit(service, first);
+    // After one speed-up: the request names the live version, the answer proves it. The early count leaves out the
+    // replacements of the payment, as the end under the lock does.
+    const count = jest.spyOn(store, 'countLive');
+    const afterOne = await service.prepareCancel(ACCOUNT, REGTEST, first.txid);
+    expect(count).toHaveBeenCalledWith(ACCOUNT, { blockchain: REGTEST, replacesTxid: payment.txid });
+    count.mockRestore();
+    expect(afterOne).toMatchObject({ replacesTxid: first.txid, inputs: first.inputs, originalFee: first.fee });
+    expect(provenFee(afterOne, signedHex(first))).toBe(afterOne.originalFee);
+    // The payment's own txid is out of date: refused with the live version, never answered for another txid.
+    expect(await details(() => service.prepareCancel(ACCOUNT, REGTEST, payment.txid))).toMatchObject({
+      code: 'PaymentSpedUp',
+      replacedBy: first.txid,
+    });
+    const second = await service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb: 14 });
+    await submit(service, second);
+    const afterTwo = await service.prepareCancel(ACCOUNT, REGTEST, second.txid);
+    expect(afterTwo).toMatchObject({ replacesTxid: second.txid, inputs: second.inputs, originalFee: second.fee });
+    expect(provenFee(afterTwo, signedHex(second))).toBe(afterTwo.originalFee);
+    for (const outOfDate of [payment.txid, first.txid]) {
+      expect(await details(() => service.prepareCancel(ACCOUNT, REGTEST, outOfDate))).toMatchObject({
+        code: 'PaymentSpedUp',
+        replacedBy: second.txid,
+      });
+    }
+    // Recorded against the payment as before: the prepared row replaces the payment, its submit is queued, and the
+    // payment's row shows the pending cancellation.
+    expect(store.prepared.get(afterTwo.prepareId)).toMatchObject({ replacesTxid: payment.txid });
+    await expect(submit(service, afterTwo)).resolves.toMatchObject({ body: { txid: afterTwo.txid } });
+    expect((await service.outgoing(ACCOUNT, REGTEST, null)).find((view) => view.txid === payment.txid)).toMatchObject({
+      currentTxid: second.txid,
+      cancellation: { txid: afterTwo.txid, state: 'pending' },
+    });
+    // The first prepared cancellation was superseded by the second speed-up.
+    expect(await walletCodeAsync(() => submit(service, afterOne))).toEqual({ status: 410, code: 'PrepareExpired' });
+  });
+
+  it('answers 404 for a speed-up whose payment row is gone', async () => {
+    const { service, store, payment } = await sent();
+    const speedUp = await service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb: 10 });
+    await submit(service, speedUp);
+    store.rowOf(payment.prepareId)!.walletAccountId = OTHER_ACCOUNT;
+    expect(await walletCodeAsync(() => service.prepareCancel(ACCOUNT, REGTEST, speedUp.txid))).toEqual({
+      status: 404,
+      code: 'PaymentNotFound',
+    });
+  });
+
+  it('can be cancelled after a speed-up, and is not sped up after a cancellation', async () => {
+    const { service, store, payment } = await sent();
+    const speedUp = await service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb: 10 });
+    await submit(service, speedUp);
+    // The cancellation spends the inputs of the live version and is priced against its fee.
+    const cancel = await service.prepareCancel(ACCOUNT, REGTEST, speedUp.txid);
+    expect(cancel).toMatchObject({ replacesTxid: speedUp.txid, inputs: speedUp.inputs, originalFee: 1_410 });
+    expect(cancel.fee).toBeGreaterThan(1_410);
+    await submit(service, cancel);
+    expect(
+      await walletCodeAsync(() => service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb: 20 })),
+    ).toEqual({ status: 409, code: 'CancelPending' });
+    expect((await service.outgoing(ACCOUNT, REGTEST, null)).find((view) => view.txid === payment.txid)).toMatchObject({
+      speedUp: { possible: false, reason: 'CancelPending' },
+      cancellation: { txid: cancel.txid, state: 'pending' },
+    });
+    // The cancellation is in a block.
+    store.rowOf(cancel.prepareId)!.status = 'confirmed';
+    store.rowOf(payment.prepareId)!.status = 'replaced';
+    store.rowOf(speedUp.prepareId)!.status = 'replaced';
+    expect(
+      await walletCodeAsync(() => service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb: 20 })),
+    ).toEqual({ status: 409, code: 'PaymentCancelled' });
+    expect(await walletCodeAsync(() => submit(service, speedUp))).toEqual({ status: 409, code: 'PaymentCancelled' });
+  });
+
+  it('tells a repeat submit of the payment that its speed-up reached a block', async () => {
+    const { service, store, payment } = await sent();
+    const speedUp = await service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb: 10 });
+    await submit(service, speedUp);
+    store.rowOf(speedUp.prepareId)!.status = 'confirmed';
+    store.rowOf(payment.prepareId)!.status = 'replaced';
+    expect(await details(() => submit(service, payment))).toMatchObject({
+      code: 'PaymentSpedUp',
+      replacedBy: speedUp.txid,
+    });
+    // The payment reached its destination: neither a speed-up nor a cancellation any more.
+    expect(
+      await walletCodeAsync(() => service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb: 20 })),
+    ).toEqual({ status: 409, code: 'PaymentAlreadyConfirmed' });
+    expect(await walletCodeAsync(() => service.prepareCancel(ACCOUNT, REGTEST, payment.txid))).toEqual({
+      status: 409,
+      code: 'PaymentConfirmed',
+    });
+    expect((await service.outgoing(ACCOUNT, REGTEST, null)).find((view) => view.txid === payment.txid)).toMatchObject({
+      status: 'replaced',
+      currentTxid: speedUp.txid,
+      speedUp: { possible: false },
+    });
+  });
+
+  it('adds further confirmed coins of the given addresses when the change does not cover the fee', async () => {
+    const { service, store, payment } = await sent({ fund: 41_000 });
+    expect(payment.change).toBe(718);
+    expect(
+      await walletCodeAsync(() => service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb: 15 })),
+    ).toEqual({ status: 422, code: 'InsufficientFunds' });
+    // An unconfirmed coin is never added (BIP 125 rule 2), a confirmed one is.
+    store.fund(20_000, 'c', RECEIVE, false);
+    expect(
+      await walletCodeAsync(() =>
+        service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb: 15, addresses: [RECEIVE] }),
+      ),
+    ).toEqual({ status: 422, code: 'InsufficientFunds' });
+    const coin = store.fund(10_000, 'b');
+    const speedUp = await service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, {
+      feeRateSatPerVb: 15,
+      addresses: [RECEIVE, CHANGE],
+    });
+    expect(speedUp).toMatchObject({ addedInputs: 1, amount: 40_000, fee: 3_135, totalInput: 51_000 });
+    expect(speedUp.inputs).toEqual([...payment.inputs, { txid: coin.txid, vout: 0, value: 10_000, address: RECEIVE }]);
+    expect(speedUp.change).toBe(51_000 - 40_000 - 3_135);
+    await expect(submit(service, speedUp)).resolves.toMatchObject({ body: { txid: speedUp.txid } });
+  });
+
+  it('adds only coins whose previous transactions fit the bound of prepare after the live inputs (Review 2, F2)', async () => {
+    const { service, store, payment } = await sent({ fund: 41_000 });
+    const liveBytes = (store.transactions.get(payment.inputs[0].txid) as string).length / 2;
+    const speed = () =>
+      service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb: 15, addresses: [RECEIVE] });
+    // A confirmed coin from a transaction (as stored) that fills exactly the rest of the budget is added.
+    const coin = store.fund(10_000, 'b');
+    const coinHex = store.transactions.get(coin.txid) as string;
+    const padded = (bytes: number) => coinHex + '00'.repeat(bytes - coinHex.length / 2);
+    store.transactions.set(coin.txid, padded(MAX_PREVIOUS_TRANSACTIONS_BYTES - liveBytes + 1));
+    // One byte more: skipped, and nothing else pays.
+    expect(await walletCodeAsync(speed)).toEqual({ status: 422, code: 'PsbtTooLarge' });
+    // Exactly the rest: it fits (the speed-up then fails reading the padded transaction, which is no real one).
+    store.transactions.set(coin.txid, padded(MAX_PREVIOUS_TRANSACTIONS_BYTES - liveBytes));
+    expect(await walletCodeAsync(speed)).toEqual({ status: 409, code: 'AccountSyncPending' });
+    store.transactions.set(coin.txid, coinHex);
+    await expect(speed()).resolves.toMatchObject({ addedInputs: 1 });
+    // The live version's previous transaction not stored (the sync service in the middle of an update): it counts
+    // nothing for the budget, and the read of the previous transactions refuses the speed-up.
+    store.transactions.delete(payment.inputs[0].txid);
+    expect(await walletCodeAsync(speed)).toEqual({ status: 409, code: 'AccountSyncPending' });
+  });
+
+  it('gives a remainder below the dust limit to the fee and then has no change output', async () => {
+    const { service, payment } = await sent({ fund: 41_000 });
+    const speedUp = await service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb: 5.5 });
+    expect(speedUp).toMatchObject({ change: 0, changeAddress: null, changeAddedToFee: 224, fee: 1_000, remaining: 0 });
+    expect(speedUp.outputs).toEqual([{ address: DESTINATION, value: 40_000, kind: 'destination' }]);
+  });
+
+  it('refuses a payment that sent everything, unless a further coin pays', async () => {
+    const { service, store, payment } = await sent({ dto: prepareDto({ amount: 'max' }) });
+    expect(payment.changeAddress).toBeNull();
+    expect(
+      await walletCodeAsync(() => service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb: 10 })),
+    ).toEqual({ status: 422, code: 'SpeedUpSendsEverything' });
+    store.fund(20_000, 'b');
+    const speedUp = await service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, {
+      feeRateSatPerVb: 10,
+      addresses: [RECEIVE],
+    });
+    // The amount stays; the new change goes to the address of the first input, which is the wallet's.
+    expect(speedUp).toMatchObject({ amount: payment.amount, addedInputs: 1, changeAddress: RECEIVE });
+    expect(speedUp.outputs.map((output) => output.kind).sort()).toEqual(['change', 'destination']);
+  });
+
+  it('refuses a payment that does not signal BIP 125', async () => {
+    const { service, payment } = await sent({ dto: prepareDto({ rbf: false }) });
+    expect(
+      await walletCodeAsync(() => service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb: 10 })),
+    ).toEqual({ status: 409, code: 'PaymentNotReplaceable' });
+    expect((await service.outgoing(ACCOUNT, REGTEST, null))[0]).toMatchObject({
+      speedUp: { possible: false, reason: 'PaymentNotReplaceable' },
+      // It can still be cancelled, as before the feature.
+      cancellable: true,
+    });
+  });
+
+  it('refuses a queued payment, while another payment is queued, and a payment spent onward', async () => {
+    const { service, store, payment } = await sent();
+    const speed = () => service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb: 10 });
+    store.rowOf(payment.prepareId)!.status = 'queued';
+    expect(await walletCodeAsync(speed)).toEqual({ status: 409, code: 'PaymentNotBroadcast' });
+    store.rowOf(payment.prepareId)!.status = 'confirmed';
+    expect(await walletCodeAsync(speed)).toEqual({ status: 409, code: 'PaymentAlreadyConfirmed' });
+    store.rowOf(payment.prepareId)!.status = 'rejected';
+    expect(await walletCodeAsync(speed)).toEqual({ status: 409, code: 'SpeedUpNotPossible' });
+    store.rowOf(payment.prepareId)!.status = 'broadcast';
+    const row = store.rowOf(payment.prepareId)!;
+    store.outbox.set('child', {
+      ...row,
+      txid: 'd'.repeat(64),
+      prepareId: null,
+      inputs: [{ txid: payment.txid, vout: 0, value: 1, address: CHANGE }],
+    });
+    expect(await walletCodeAsync(speed)).toEqual({ status: 409, code: 'PaymentSpentOnward' });
+    store.outbox.delete('child');
+    store.fund(50_000, 'b');
+    store.onQueue = () => undefined;
+    const other = await service.prepare(ACCOUNT, REGTEST, prepareDto());
+    await submit(service, other);
+    expect(await walletCodeAsync(speed)).toEqual({ status: 409, code: 'PaymentUnresolved' });
+  });
+
+  it('answers 404 for a txid that is no payment of the account', async () => {
+    const { service, payment } = await sent();
+    for (const txid of ['nope', 'A'.repeat(64), 'f'.repeat(64)]) {
+      expect(
+        await walletCodeAsync(() => service.prepareSpeedUp(ACCOUNT, REGTEST, txid, { feeRateSatPerVb: 10 })),
+      ).toEqual({ status: 404, code: 'PaymentNotFound' });
+    }
+    expect(
+      await walletCodeAsync(() =>
+        service.prepareSpeedUp(OTHER_ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb: 10 }),
+      ),
+    ).toEqual({ status: 404, code: 'PaymentNotFound' });
+    expect(
+      await walletCodeAsync(() => service.prepareSpeedUp(ACCOUNT, 'Litecoin', payment.txid, { feeRateSatPerVb: 10 })),
+    ).toEqual({ status: 404, code: 'EsploraNotConfigured' });
+  });
+
+  it('checks the rate against the bounds of a custom fee rate', async () => {
+    const { service, payment } = await sent({ switches: { nextBlockFee: false } });
+    const speed = (feeRateSatPerVb: unknown) =>
+      service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb: feeRateSatPerVb as number });
+    for (const rate of [0.15, 0, 1_000.1, '10', undefined]) {
+      expect(await walletCodeAsync(() => speed(rate))).toEqual({ status: 400, code: 'FeeRateChoiceInvalid' });
+    }
+    // fast is 3 sat/vB: the bound is 15 (five times fast, at least 10).
+    expect(await details(() => speed(15.1))).toMatchObject({ code: 'FeeRateOutOfRange', min: 0.1, max: 15 });
+    await expect(speed(15)).resolves.toMatchObject({ feeRate: 15, feeRateLimits: { min: 0.1, max: 15 } });
+    // The wide bound while nextBlockFee is on, as `custom` of GET fees shows it.
+    const wide = await sent();
+    await expect(
+      wide.service.prepareSpeedUp(ACCOUNT, REGTEST, wide.payment.txid, { feeRateSatPerVb: 15.1 }),
+    ).resolves.toMatchObject({ feeRateLimits: { max: 1_000 } });
+  });
+
+  it('refuses addresses that are no wallet addresses or not synced, and waits for the sync service', async () => {
+    const { service, store, payment } = await sent();
+    const speed = (addresses?: string[] | null) =>
+      service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, {
+        feeRateSatPerVb: 10,
+        addresses: addresses as string[],
+      });
+    expect(await walletCodeAsync(() => speed(['nope']))).toEqual({ status: 400, code: 'AddressInvalid' });
+    expect(await walletCodeAsync(() => speed([FOREIGN]))).toEqual({ status: 409, code: 'AccountSyncPending' });
+    // Absent, null and empty addresses: only the change pays.
+    await expect(speed(null)).resolves.toMatchObject({ addedInputs: 0 });
+    await expect(speed(undefined)).resolves.toMatchObject({ addedInputs: 0 });
+    store.fees = undefined;
+    expect(await walletCodeAsync(() => speed())).toEqual({ status: 503, code: 'FeeEstimatesStale' });
+    store.fees = { estimates: { '1': 3 }, ageMs: 1_000 };
+    store.tip = undefined;
+    expect(await walletCodeAsync(() => speed())).toEqual({ status: 503, code: 'ChainSyncStale' });
+  });
+
+  it('keeps to the cap of live prepares before and under the lock', async () => {
+    const { service, store, payment } = await sent();
+    const count = jest.spyOn(store, 'countLive');
+    const speed = () => service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb: 10 });
+    count.mockResolvedValueOnce(MAX_LIVE_PREPARES);
+    expect(await walletCodeAsync(speed)).toEqual({ status: 429, code: 'PrepareRateLimited' });
+    count.mockResolvedValueOnce(0).mockResolvedValueOnce(MAX_LIVE_PREPARES);
+    expect(await walletCodeAsync(speed)).toEqual({ status: 429, code: 'PrepareRateLimited' });
+    // The early count leaves out the replacements of the payment that the prepare ends under the lock (F2): a speed-up
+    // or a cancellation of it prepared before does not use up the cap.
+    count.mockClear();
+    await speed();
+    await service.prepareCancel(ACCOUNT, REGTEST, payment.txid);
+    expect(count.mock.calls.filter((call) => call.length > 1 && call[1] !== undefined)).toEqual([
+      [ACCOUNT, { blockchain: REGTEST, replacesTxid: payment.txid }],
+      [ACCOUNT, { blockchain: REGTEST, replacesTxid: payment.txid }],
+    ]);
+    const replacements = () =>
+      [...store.prepared.values()].filter(
+        (row) => row.replacesTxid === payment.txid && !row.submittedAt && store.live(row),
+      ).length;
+    expect(replacements()).toBe(1);
+    expect(await store.countLive(ACCOUNT, { blockchain: REGTEST, replacesTxid: payment.txid })).toBe(0);
+    expect(await store.countLive(ACCOUNT, { blockchain: 'BitcoinTestnet4', replacesTxid: payment.txid })).toBe(1);
+  });
+
+  it('refuses the derivation of a hardware wallet while hardwareWallets is off, before anything else', async () => {
+    const { service, store, payment } = await sent({ switches: { hardwareWallets: false } });
+    const before = store.locks.length;
+    expect(
+      await walletCodeAsync(() =>
+        service.prepareSpeedUp(ACCOUNT, REGTEST, 'nope', { feeRateSatPerVb: 0, bip32Derivation: true }),
+      ),
+    ).toEqual({ status: 403, code: 'WalletFeatureDisabled' });
+    expect(store.locks.length).toBe(before);
+    await expect(
+      service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb: 10, bip32Derivation: false }),
+    ).resolves.toMatchObject({ kind: 'speedUp' });
+  });
+
+  it('adds fiat only while fiatValues is on', async () => {
+    const fiat = { currency: 'CHF', amount: 1, fee: 1 };
+    const prices = { paymentFiat: jest.fn(async () => fiat) } as unknown as PriceValueService;
+    for (const fiatValues of [true, false]) {
+      const context = sendSetup({ features: featuresWith({ ...NO_CONFIRMATION, fiatValues }), prices });
+      context.store.fund(100_000, 'a');
+      context.store.synced(CHANGE);
+      const payment = await context.service.prepare(ACCOUNT, REGTEST, prepareDto());
+      await submit(context.service, payment);
+      const speedUp = await context.service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb: 10 });
+      if (fiatValues) {
+        expect(speedUp.fiat).toEqual(fiat);
+        expect(prices.paymentFiat).toHaveBeenLastCalledWith(40_000, 1_410, REGTEST);
+      } else {
+        expect(speedUp).not.toHaveProperty('fiat');
+      }
+    }
+  });
+
+  it('prepares a payment whose prepared row is gone (a row older than the kept prepares)', async () => {
+    const { service, store, payment } = await sent();
+    store.rowOf(payment.prepareId)!.prepareId = null;
+    const locks = store.preparedLocks.length;
+    const speedUp = await service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb: 10 });
+    expect(store.preparedLocks.length).toBe(locks);
+    // Without its prepared payment the change is not known: the payment is read without change.
+    expect(speedUp.changeAddress).toBe(RECEIVE);
+  });
+
+  it('pays for the unconfirmed ancestors of the payment’s inputs', async () => {
+    const context = sendSetup({ features: featuresWith(NO_CONFIRMATION) });
+    const parent = context.store.fund(100_000, '7', RECEIVE, false);
+    context.store.mempool.set(parent.txid, { txid: parent.txid, fee: 100, vsize: 200, parents: [] });
+    context.store.synced(CHANGE);
+    const payment = await context.service.prepare(ACCOUNT, REGTEST, prepareDto({ includeUnconfirmed: true }));
+    await submit(context.service, payment);
+    const speedUp = await context.service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb: 10 });
+    expect(speedUp.packageFee).toEqual({ fee: 1_900, ancestorCount: 1, ancestorVsize: 200 });
+    expect(speedUp.fee).toBe(1_410 + 1_900);
+  });
+});
+
+describe('submitting a speed-up', () => {
+  it('ends an older prepared replacement: one step at a time, decided under the locks', async () => {
+    const { service, store, payment } = await sent();
+    // A speed-up, then a cancellation of the same payment (another device): the speed-up is ended.
+    const speedUp = await service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb: 10 });
+    const cancel = await service.prepareCancel(ACCOUNT, REGTEST, payment.txid);
+    expect(await walletCodeAsync(() => submit(service, speedUp))).toEqual({ status: 410, code: 'PrepareExpired' });
+    // A cancellation, then a speed-up: the cancellation is ended.
+    const again = await service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb: 11 });
+    expect(await walletCodeAsync(() => submit(service, cancel))).toEqual({ status: 410, code: 'PrepareExpired' });
+    // While the speed-up is queued, neither a cancellation nor another speed-up is prepared or queued.
+    store.onQueue = () => undefined;
+    await expect(submit(service, again)).resolves.toMatchObject({ httpStatus: 202, body: { status: 'queued' } });
+    expect(await walletCodeAsync(() => service.prepareCancel(ACCOUNT, REGTEST, payment.txid))).toEqual({
+      status: 409,
+      code: 'PaymentNotBroadcast',
+    });
+    expect(
+      await walletCodeAsync(() => service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb: 20 })),
+    ).toEqual({ status: 409, code: 'PaymentNotBroadcast' });
+    expect(store.preparedLocks.filter((id) => id === payment.prepareId).length).toBeGreaterThanOrEqual(4);
+  });
+
+  it('refuses a second live replacement of either kind at submit', async () => {
+    const { service, store, payment } = await sent();
+    const cancel = await service.prepareCancel(ACCOUNT, REGTEST, payment.txid);
+    const speedUp = await service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb: 10 });
+    // A second live one can only come from outside the routes' rule: the cancellation is refused while it is live.
+    store.prepared.get(cancel.prepareId)!.expiresAt = new Date(Date.now() + 60_000);
+    expect(await walletCodeAsync(() => submit(service, cancel))).toEqual({ status: 409, code: 'CancelPending' });
+    // The speed-up is queued; the cancellation then finds the payment's live version out and is refused.
+    await expect(submit(service, speedUp)).resolves.toMatchObject({ body: { txid: speedUp.txid } });
+  });
+
+  it('checks the payment again: confirmed, gone, or cancelled meanwhile', async () => {
+    const { service, store, payment } = await sent();
+    const speedUp = await service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb: 10 });
+    store.rowOf(payment.prepareId)!.status = 'confirmed';
+    expect(await walletCodeAsync(() => submit(service, speedUp))).toEqual({
+      status: 409,
+      code: 'PaymentAlreadyConfirmed',
+    });
+    expect(store.rowOf(speedUp.prepareId)).toBeUndefined();
+    store.rowOf(payment.prepareId)!.walletAccountId = OTHER_ACCOUNT;
+    expect(await walletCodeAsync(() => submit(service, speedUp))).toEqual({ status: 404, code: 'PaymentNotFound' });
+    store.rowOf(payment.prepareId)!.walletAccountId = ACCOUNT;
+    store.rowOf(payment.prepareId)!.status = 'broadcast';
+    await expect(submit(service, speedUp)).resolves.toMatchObject({ body: { txid: speedUp.txid } });
+  });
+
+  it('queues no speed-up prepared before bitcoinSpeedUp was switched off, and cancellations stay as before', async () => {
+    const { service, store, features, payment } = await sent();
+    const speedUp = await service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb: 10 });
+    const switched = jest.spyOn(features, 'isEnabled').mockImplementation((feature) => feature !== 'bitcoinSpeedUp');
+    expect(await walletCodeAsync(() => submit(service, speedUp))).toEqual({
+      status: 403,
+      code: 'WalletFeatureDisabled',
+    });
+    expect(store.rowOf(speedUp.prepareId)).toBeUndefined();
+    // While it is off: no field of the feature on any row, and the history as it is.
+    const views = await service.outgoing(ACCOUNT, REGTEST, null);
+    expect(views[0]).not.toHaveProperty('speedUp');
+    expect(views[0]).not.toHaveProperty('currentTxid');
+    const view = { history: [], utxos: [] };
+    expect(service.historyWithSpeedUp(view, views)).toBe(view);
+    // A cancellation works as before the feature.
+    const cancel = await service.prepareCancel(ACCOUNT, REGTEST, payment.txid);
+    expect(cancel).not.toHaveProperty('kind');
+    switched.mockRestore();
+    const again = await service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb: 10 });
+    await expect(submit(service, again)).resolves.toMatchObject({ body: { txid: again.txid } });
+  });
+
+  it('adds speedUp and replacementKind to the history rows only while the feature is on', async () => {
+    const { service, payment } = await sent();
+    const outgoing = await service.outgoing(ACCOUNT, REGTEST, null);
+    const history: HistoryView[] = [
+      {
+        txid: payment.txid,
+        confirmed: false,
+        height: null,
+        time: null,
+        confirmations: 0,
+        netAmount: -40_282,
+        fee: 282,
+        direction: 'outgoing',
+      },
+    ];
+    expect(service.historyWithSpeedUp({ history, utxos: [] }, outgoing).history).toEqual([
+      { ...history[0], speedUp: { possible: true }, replacementKind: null },
+    ]);
+  });
+
+  it('reads the outputs live prepared payments reserve for the history, only while the feature is on (F3)', async () => {
+    const { service, store, features, payment } = await sent();
+    const vout = storeChange(store, payment);
+    expect(await service.speedUpReservations(ACCOUNT, REGTEST)).toEqual(new Set());
+    const onChange = await prepareOnChange(service);
+    expect(await service.speedUpReservations(ACCOUNT, REGTEST)).toEqual(new Set([`${payment.txid}:${vout}`]));
+    expect(await service.speedUpReservations(ACCOUNT, 'BitcoinTestnet4')).toEqual(new Set());
+    // A self-transfer row of the change: reserved, so the incoming route would answer 409 OutputAlreadySpent.
+    const entry: HistoryView = {
+      txid: payment.txid,
+      confirmed: false,
+      height: null,
+      time: null,
+      confirmations: 0,
+      netAmount: 0,
+      fee: 282,
+      direction: 'self',
+    };
+    const utxos: UtxoView[] = [
+      { txid: payment.txid, vout, value: 1, address: CHANGE, confirmed: false, height: null, confirmations: 0 },
+    ];
+    const reserved = await service.speedUpReservations(ACCOUNT, REGTEST);
+    expect(service.historyWithSpeedUp({ history: [entry], utxos }, [], reserved).history[0]).toMatchObject({
+      speedUp: { possible: false, reason: 'OutputAlreadySpent' },
+    });
+    await service.cancel(ACCOUNT, REGTEST, onChange.prepareId);
+    expect(
+      service.historyWithSpeedUp({ history: [entry], utxos }, [], await service.speedUpReservations(ACCOUNT, REGTEST))
+        .history[0],
+    ).toMatchObject({ speedUp: { possible: true } });
+    // Off: nothing is read.
+    jest.spyOn(features, 'isEnabled').mockImplementation((feature) => feature !== 'bitcoinSpeedUp');
+    const read = jest.spyOn(store, 'reservedUnconfirmedOutpoints');
+    expect(await service.speedUpReservations(ACCOUNT, REGTEST)).toBeUndefined();
+    expect(read).not.toHaveBeenCalled();
+  });
+});
+
+describe('prepareChildPaysForParent', () => {
+  /** An unconfirmed incoming transaction of 30,000 sat to RECEIVE that paid 100 sat for 200 vB. */
+  function incoming(
+    options: { switches?: Parameters<typeof featuresWith>[0]; value?: number; fee?: number | null } = {},
+  ) {
+    const features = featuresWith({ ...NO_CONFIRMATION, ...options.switches });
+    const context = sendSetup({ features });
+    const output = context.store.fund(options.value ?? 30_000, '7', RECEIVE, false);
+    const rawHex = context.store.transactions.get(output.txid) as string;
+    context.store.parents.set(output.txid, { status: 'mempool', blockHeight: null, rawHex });
+    context.store.mempool.set(output.txid, {
+      txid: output.txid,
+      fee: options.fee === undefined ? 100 : options.fee,
+      vsize: 200,
+      parents: [],
+    });
+    return { ...context, features, parent: output.txid, rawHex };
+  }
+  const child = (
+    context: ReturnType<typeof incoming>,
+    change: Partial<{ addresses: string[]; feeRateSatPerVb: number; bip32Derivation: boolean }> = {},
+    txid = context.parent,
+  ) =>
+    context.service.prepareChildPaysForParent(ACCOUNT, REGTEST, txid, {
+      addresses: [RECEIVE],
+      feeRateSatPerVb: 10,
+      ...change,
+    });
+
+  it('spends the wallet’s outputs of the parent to the wallet with a fee for both', async () => {
+    const context = incoming();
+    const prepared = await child(context);
+    expect(prepared).toMatchObject({
+      kind: 'childPaysForParent',
+      parentTxid: context.parent,
+      destination: RECEIVE,
+      amount: 27_000,
+      remaining: 27_000,
+      currentFee: 100,
+      currentFeeRate: 0.5,
+      fee: 3_000,
+      feeRate: feeRateOf(3_100, 310),
+      additionalFee: 3_000,
+      vsize: 110,
+      totalInput: 30_000,
+      packageFee: { fee: 1_900, ancestorCount: 1, ancestorVsize: 200 },
+      originalTransactionHex: context.rawHex,
+      outputs: [{ address: RECEIVE, value: 27_000, kind: 'destination' }],
+      feeRateLimits: { min: 0.1, max: 1_000 },
+    });
+    expect(prepared.feeRate).toBe(10);
+    expect(prepared.inputs).toEqual([{ txid: context.parent, vout: 0, value: 30_000, address: RECEIVE }]);
+    expect(context.store.prepared.get(prepared.prepareId)).toMatchObject({
+      parentTxid: context.parent,
+      replacesTxid: null,
+    });
+    await expect(submit(context.service, prepared)).resolves.toMatchObject({ body: { txid: prepared.txid } });
+    expect((await context.service.outgoing(ACCOUNT, REGTEST, null))[0]).toMatchObject({
+      txid: prepared.txid,
+      parentTxid: context.parent,
+      replacementKind: null,
+    });
+    // Its output is reserved now.
+    expect(await walletCodeAsync(() => child(context))).toEqual({ status: 409, code: 'OutputAlreadySpent' });
+  });
+
+  it('spends the outputs of the parent that fit the bound of prepare (Review 2, F2)', async () => {
+    const context = incoming();
+    const bound = jest.spyOn(speedUpRules, 'childInputs');
+    await child(context);
+    expect(bound).toHaveBeenCalledWith(
+      [expect.objectContaining({ txid: context.parent, vout: 0, taken: false })],
+      context.rawHex.length / 2,
+      MAX_PREVIOUS_TRANSACTIONS_BYTES,
+    );
+    // What the bound answers is what the child spends: none here, so nothing pays for the child.
+    bound.mockReturnValueOnce([]);
+    expect(await walletCodeAsync(() => child(context, { feeRateSatPerVb: 12 }))).toEqual({
+      status: 422,
+      code: 'OutputBelowCost',
+    });
+    bound.mockRestore();
+  });
+
+  it('refuses a parent that is not known, confirmed, replaced, or a payment of the account', async () => {
+    const context = incoming();
+    for (const txid of ['nope', 'f'.repeat(64)]) {
+      expect(await walletCodeAsync(() => child(context, {}, txid))).toEqual({ status: 404, code: 'ParentNotFound' });
+    }
+    context.store.parents.get(context.parent)!.status = 'dropped';
+    expect(await walletCodeAsync(() => child(context))).toEqual({ status: 409, code: 'ParentReplaced' });
+    context.store.parents.get(context.parent)!.status = 'confirmed';
+    context.store.parents.get(context.parent)!.blockHeight = 101;
+    expect(await walletCodeAsync(() => child(context))).toEqual({ status: 409, code: 'ParentConfirmed' });
+    expect(await walletCodeAsync(() => child(context, {}, context.parent))).toEqual({
+      status: 409,
+      code: 'ParentConfirmed',
+    });
+
+    const { service, payment, store } = await sent();
+    store.parents.set(payment.txid, { status: 'mempool', blockHeight: null, rawHex: '00' });
+    expect(
+      await walletCodeAsync(() =>
+        service.prepareChildPaysForParent(ACCOUNT, REGTEST, payment.txid, {
+          addresses: [CHANGE],
+          feeRateSatPerVb: 10,
+        }),
+      ),
+    ).toEqual({ status: 409, code: 'ParentIsOutgoingPayment' });
+  });
+
+  it('answers a stored transaction that pays none of the addresses as an unknown txid (F4)', async () => {
+    const context = incoming();
+    const unknown = await walletCodeAsync(() => child(context, {}, 'f'.repeat(64)));
+    expect(unknown).toEqual({ status: 404, code: 'ParentNotFound' });
+    // Transactions of another account that the service stores: in the mempool, in a block, left the mempool.
+    for (const [byte, state] of [
+      ['8', { status: 'mempool', blockHeight: null }],
+      ['9', { status: 'confirmed', blockHeight: 101 }],
+      ['b', { status: 'dropped', blockHeight: null }],
+    ] as const) {
+      const foreign = context.store.fund(30_000, byte, FOREIGN, false);
+      context.store.parents.set(foreign.txid, {
+        ...state,
+        rawHex: context.store.transactions.get(foreign.txid) as string,
+      });
+      context.store.mempool.set(foreign.txid, { txid: foreign.txid, fee: 100, vsize: 200, parents: [] });
+      expect(await walletCodeAsync(() => child(context, {}, foreign.txid))).toEqual(unknown);
+    }
+    // The same transaction answers its state to an account it pays (CHANGE is no output of it, RECEIVE is).
+    context.store.synced(CHANGE);
+    context.store.parents.get(context.parent)!.status = 'dropped';
+    expect(await walletCodeAsync(() => child(context, { addresses: [CHANGE] }))).toEqual(unknown);
+    expect(await walletCodeAsync(() => child(context, { addresses: [CHANGE, RECEIVE] }))).toEqual({
+      status: 409,
+      code: 'ParentReplaced',
+    });
+  });
+
+  it('supersedes a child of the same parent prepared before and not submitted (F3)', async () => {
+    const context = incoming();
+    const count = jest.spyOn(context.store, 'countLive');
+    const first = await child(context);
+    // The early count leaves out the account's children of this parent, which the prepare ends under the lock.
+    expect(count).toHaveBeenCalledWith(ACCOUNT, { blockchain: REGTEST, parentTxid: context.parent });
+    // The account's own child reserves nothing of its parent for the history: the route would supersede it.
+    expect(await context.service.speedUpReservations(ACCOUNT, REGTEST)).toEqual(new Set());
+    expect(await context.service.speedUpReservations(OTHER_ACCOUNT, REGTEST)).toEqual(new Set([`${context.parent}:0`]));
+    const second = await child(context, { feeRateSatPerVb: 20 });
+    expect(second.inputs).toEqual(first.inputs);
+    expect(second.fee).toBeGreaterThan(first.fee);
+    expect(await context.store.countLive(ACCOUNT)).toBe(1);
+    expect(await walletCodeAsync(() => submit(context.service, first))).toEqual({
+      status: 410,
+      code: 'PrepareExpired',
+    });
+    await expect(submit(context.service, second)).resolves.toMatchObject({ body: { txid: second.txid } });
+    // A refused prepare ends nothing: the child prepared before stays live.
+    const again = incoming();
+    const kept = await child(again);
+    again.store.mempool.get(again.parent)!.fee = 100_000;
+    expect(await walletCodeAsync(() => child(again, { feeRateSatPerVb: 20 }))).toEqual({
+      status: 422,
+      code: 'ParentFeeSufficient',
+    });
+    expect(again.store.live(again.store.prepared.get(kept.prepareId)!)).toBe(true);
+    // A child of another parent is not ended.
+    const other = incoming();
+    const ofOther = await child(other);
+    const secondParent = other.store.fund(40_000, 'c', RECEIVE, false);
+    other.store.parents.set(secondParent.txid, {
+      status: 'mempool',
+      blockHeight: null,
+      rawHex: other.store.transactions.get(secondParent.txid) as string,
+    });
+    other.store.mempool.set(secondParent.txid, { txid: secondParent.txid, fee: 100, vsize: 200, parents: [] });
+    await child(other, {}, secondParent.txid);
+    expect(other.store.live(other.store.prepared.get(ofOther.prepareId)!)).toBe(true);
+  });
+
+  it('refuses outputs that are not the wallet’s, already spent, or too small, and a parent that pays enough', async () => {
+    const context = incoming();
+    context.store.synced(CHANGE);
+    // A parent that pays none of the addresses is not answered (F4); one that pays them without a stored output there
+    // is not spendable.
+    expect(await walletCodeAsync(() => child(context, { addresses: [CHANGE] }))).toEqual({
+      status: 404,
+      code: 'ParentNotFound',
+    });
+    const output = context.store.outputs.find((entry) => entry.txid === context.parent)!;
+    context.store.outputs.splice(context.store.outputs.indexOf(output), 1);
+    expect(await walletCodeAsync(() => child(context))).toEqual({ status: 409, code: 'OutputNotSpendable' });
+    context.store.outputs.push(output);
+    output.spentBy = 'e'.repeat(64);
+    expect(await walletCodeAsync(() => child(context))).toEqual({ status: 409, code: 'OutputAlreadySpent' });
+    delete output.spentBy;
+    context.store.mempool.get(context.parent)!.fee = 2_000;
+    expect(await walletCodeAsync(() => child(context))).toEqual({ status: 422, code: 'ParentFeeSufficient' });
+
+    const small = incoming({ value: 3_000 });
+    expect(await walletCodeAsync(() => child(small))).toEqual({ status: 422, code: 'OutputBelowCost' });
+    // An unknown fee of the parent counts as 0.
+    const unknownFee = incoming({ fee: null });
+    await expect(child(unknownFee)).resolves.toMatchObject({ currentFee: 0, fee: 3_100 });
+  });
+
+  it('refuses a parent whose ancestry is not known or beyond the limits of prepare', async () => {
+    const context = incoming();
+    context.store.mempool.get(context.parent)!.unknownParents = true;
+    expect(await walletCodeAsync(() => child(context))).toEqual({ status: 422, code: 'AncestryUnknown' });
+    // A chain of more unconfirmed ancestors than a payment may have.
+    const deep = incoming();
+    let previous = deep.parent;
+    for (let index = 0; index < MAX_ANCESTOR_COUNT; index++) {
+      const txid = index.toString(16).padStart(64, '0');
+      deep.store.mempool.get(previous)!.parents = [txid];
+      deep.store.mempool.set(txid, { txid, fee: 100, vsize: 200, parents: [] });
+      previous = txid;
+    }
+    expect(await walletCodeAsync(() => child(deep))).toEqual({ status: 422, code: 'TooManyUnconfirmedAncestors' });
+  });
+
+  it('refuses while another payment is queued, checks rate and addresses, and keeps to the cap', async () => {
+    const context = incoming();
+    expect(await walletCodeAsync(() => child(context, { feeRateSatPerVb: 0.15 }))).toEqual({
+      status: 400,
+      code: 'FeeRateChoiceInvalid',
+    });
+    expect(await walletCodeAsync(() => child(context, { addresses: ['nope'] }))).toEqual({
+      status: 400,
+      code: 'AddressInvalid',
+    });
+    expect(await walletCodeAsync(() => child(context, { addresses: [FOREIGN] }))).toEqual({
+      status: 409,
+      code: 'AccountSyncPending',
+    });
+    const count = jest.spyOn(context.store, 'countLive');
+    count.mockResolvedValueOnce(MAX_LIVE_PREPARES);
+    expect(await walletCodeAsync(() => child(context))).toEqual({ status: 429, code: 'PrepareRateLimited' });
+    count.mockResolvedValueOnce(0).mockResolvedValueOnce(MAX_LIVE_PREPARES);
+    expect(await walletCodeAsync(() => child(context))).toEqual({ status: 429, code: 'PrepareRateLimited' });
+    count.mockRestore();
+    context.store.tip = undefined;
+    expect(await walletCodeAsync(() => child(context))).toEqual({ status: 503, code: 'ChainSyncStale' });
+    context.store.tip = { height: 105, nodeHeight: 105, ageMs: 1_000 };
+    context.store.fund(50_000, 'b');
+    context.store.synced(CHANGE);
+    context.store.onQueue = () => undefined;
+    const other = await context.service.prepare(ACCOUNT, REGTEST, prepareDto({ addresses: [RECEIVE] }));
+    await submit(context.service, other);
+    expect(await walletCodeAsync(() => child(context))).toEqual({ status: 409, code: 'PaymentUnresolved' });
+  });
+
+  it('refuses the derivation while hardwareWallets is off, and is queued only while the parent waits', async () => {
+    const off = incoming({ switches: { hardwareWallets: false } });
+    expect(await walletCodeAsync(() => child(off, { bip32Derivation: true }, 'nope'))).toEqual({
+      status: 403,
+      code: 'WalletFeatureDisabled',
+    });
+    const context = incoming();
+    const prepared = await child(context);
+    context.store.parents.get(context.parent)!.status = 'confirmed';
+    expect(await walletCodeAsync(() => submit(context.service, prepared))).toEqual({
+      status: 409,
+      code: 'ParentConfirmed',
+    });
+    context.store.parents.get(context.parent)!.status = 'mempool';
+    const switched = jest
+      .spyOn(context.features, 'isEnabled')
+      .mockImplementation((feature) => feature !== 'bitcoinSpeedUp');
+    expect(await walletCodeAsync(() => submit(context.service, prepared))).toEqual({
+      status: 403,
+      code: 'WalletFeatureDisabled',
+    });
+    switched.mockRestore();
+    await expect(submit(context.service, prepared)).resolves.toMatchObject({ body: { txid: prepared.txid } });
+  });
+
+  it('adds fiat only while fiatValues is on', async () => {
+    const fiat = { currency: 'CHF', amount: 1, fee: 1 };
+    const prices = { paymentFiat: jest.fn(async () => fiat) } as unknown as PriceValueService;
+    const context = incoming();
+    const withPrices = sendSetup({ features: featuresWith(NO_CONFIRMATION), prices });
+    Object.assign(withPrices.store, { outputs: context.store.outputs });
+    for (const [key, value] of context.store.transactions) withPrices.store.transactions.set(key, value);
+    for (const [key, value] of context.store.parents) withPrices.store.parents.set(key, value);
+    for (const [key, value] of context.store.mempool) withPrices.store.mempool.set(key, value);
+    for (const [key, value] of context.store.watched) withPrices.store.watched.set(key, value);
+    const prepared = await withPrices.service.prepareChildPaysForParent(ACCOUNT, REGTEST, context.parent, {
+      addresses: [RECEIVE],
+      feeRateSatPerVb: 10,
+    });
+    expect(prepared.fiat).toEqual(fiat);
+    expect(prices.paymentFiat).toHaveBeenLastCalledWith(27_000, 3_000, REGTEST);
+  });
+});

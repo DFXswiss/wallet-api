@@ -214,6 +214,45 @@ describe('the passkey confirmation of a payment (feature transactionPasskeyConfi
     expect(setup.store.confirmations.size).toBe(1);
   });
 
+  // The speed-up of #172 (feature bitcoinSpeedUp): its prepared replacement is a row of bitcoin_prepared_payment and is
+  // queued by POST submit, so it needs a confirmation of its own, begun for its prepareId and txid. A child that pays
+  // for an incoming transaction is queued by the same submit.
+  it('needs a confirmation of its own for a speed-up, bound to the replacement', async () => {
+    const setup = await confirmationSetup();
+    const passkey = await setup.passkeyOf(ACCOUNT);
+    const { payment, target, transactionHex } = await preparedPayment(setup);
+    await setup.service.submit(
+      ACCOUNT,
+      REGTEST,
+      { prepareId: payment.prepareId, transactionHex, confirmation: await setup.confirm(passkey, target) } as never,
+      SESSION,
+    );
+    const speedUp = await setup.service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb: 10 });
+    const submitSpeedUp = (confirmation: unknown) =>
+      setup.service.submit(
+        ACCOUNT,
+        REGTEST,
+        { prepareId: speedUp.prepareId, transactionHex: signedHex(speedUp), confirmation } as never,
+        SESSION,
+      );
+    expect(await walletCodeAsync(() => submitSpeedUp(undefined))).toEqual({
+      status: 403,
+      code: 'TransactionConfirmationRequired',
+    });
+    // A confirmation bound to the payment does not confirm its replacement.
+    const forPayment = await setup.confirm(passkey, target);
+    expect(await walletCodeAsync(() => submitSpeedUp(forPayment))).toEqual({
+      status: 400,
+      code: 'TransactionConfirmationInvalid',
+    });
+    expect(setup.store.rowOf(speedUp.prepareId)).toBeUndefined();
+    const speedUpTarget = await setup.service.confirmationTarget(ACCOUNT, REGTEST, speedUp.prepareId);
+    expect(speedUpTarget).toEqual({ blockchain: REGTEST, prepareId: speedUp.prepareId, txid: speedUp.txid });
+    await expect(submitSpeedUp(await setup.confirm(passkey, speedUpTarget))).resolves.toMatchObject({
+      body: { txid: speedUp.txid, alreadySubmitted: false },
+    });
+  });
+
   it('refuses a signed submit without a confirmation with 403 and queues nothing (no signature reaches the outbox)', async () => {
     const setup = await confirmationSetup();
     const { payment, transactionHex } = await preparedPayment(setup);
