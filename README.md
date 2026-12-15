@@ -167,8 +167,8 @@ The routes per family:
 
 - `bitcoin`: `GET /v1/wallet/esplora/:blockchain/*`,
   `PUT /v1/wallet/addresses` with chain `bitcoin`, and every `/v1/wallet/bitcoin/:blockchain/*` route (`account`,
-  `balance-history`, `descriptor`, `fees`, `prepare`, `prepare/:prepareId/cancel`, `submit`,
-  `outgoing/:txid/cancel`, `transactions/:txid/receipt`), and every `/v1/wallet/ultra/:blockchain/*` route (`descriptor`, `account`, `prepare`,
+  `balance-history`, `descriptor`, `fees`, `prepare`, `prepare/:prepareId/cancel`, `prepare/:prepareId/confirm/begin`,
+  `submit`, `outgoing/:txid/cancel`, `transactions/:txid/receipt`), and every `/v1/wallet/ultra/:blockchain/*` route (`descriptor`, `account`, `prepare`,
   `combine`, `submit`). The Esplora, Bitcoin and Ultra routes belong to this family for every blockchain id
   (`Bitcoin`, `BitcoinTestnet4`, `BitcoinRegtest`, and any other id); the family check comes before
   the blockchain lookup, so an unknown id answers 403 rather than 404 while the family is off.
