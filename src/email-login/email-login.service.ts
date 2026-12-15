@@ -208,37 +208,41 @@ export class EmailLoginService {
     }
     this.assertSessionNotThrottled(walletAccountId, session.key);
     let retryAfter: number | undefined;
-    const stored = await this.secrets.replacePassphraseSlots<'login-failed' | 'rate-limited'>(walletAccountId, entries, {
-      before: async (manager) => {
-        // Locked until the commit, so two changes with the same current proof run one after the other and the second
-        // one finds the new verifier. Gone (the account was deleted meanwhile): no verifier, so the proof fails.
-        const rows: { verifier: Buffer }[] = await manager.query(
-          `SELECT "verifier" FROM "email_login" WHERE "wallet_account_id" = $1 FOR UPDATE`,
-          [walletAccountId],
-        );
-        // No await between the throttle, the comparison and the count, so parallel wrong proofs see each other's
-        // failures.
-        retryAfter = this.limiter.sessionRetryAfter(walletAccountId, session.key);
-        if (retryAfter !== undefined) {
-          return 'rate-limited';
-        }
-        const [verifier] = rows.map((row) => row.verifier);
-        if (this.keys.verifies(proof, verifier)) {
-          return undefined;
-        }
-        this.limiter.failSession(walletAccountId, session.key);
-        return 'login-failed';
-      },
-      after: async (manager) => {
-        await manager.query(
-          `UPDATE "email_login" SET "verifier" = $2, "auth_kdf" = $3::jsonb, "confirm_public_key" = $4, "confirm_key_version" = $5,
+    const stored = await this.secrets.replacePassphraseSlots<'login-failed' | 'rate-limited'>(
+      walletAccountId,
+      entries,
+      {
+        before: async (manager) => {
+          // Locked until the commit, so two changes with the same current proof run one after the other and the second
+          // one finds the new verifier. Gone (the account was deleted meanwhile): no verifier, so the proof fails.
+          const rows: { verifier: Buffer }[] = await manager.query(
+            `SELECT "verifier" FROM "email_login" WHERE "wallet_account_id" = $1 FOR UPDATE`,
+            [walletAccountId],
+          );
+          // No await between the throttle, the comparison and the count, so parallel wrong proofs see each other's
+          // failures.
+          retryAfter = this.limiter.sessionRetryAfter(walletAccountId, session.key);
+          if (retryAfter !== undefined) {
+            return 'rate-limited';
+          }
+          const [verifier] = rows.map((row) => row.verifier);
+          if (this.keys.verifies(proof, verifier)) {
+            return undefined;
+          }
+          this.limiter.failSession(walletAccountId, session.key);
+          return 'login-failed';
+        },
+        after: async (manager) => {
+          await manager.query(
+            `UPDATE "email_login" SET "verifier" = $2, "auth_kdf" = $3::jsonb, "confirm_public_key" = $4, "confirm_key_version" = $5,
              "updated_at" = now()
            WHERE "wallet_account_id" = $1`,
-          [walletAccountId, nextVerifier, JSON.stringify(kdf), nextConfirmPublicKey, EMAIL_CONFIRMATION_KEY_VERSION],
-        );
-        await manager.query(END_OTHER_SESSIONS_SQL, [walletAccountId, session.id]);
+            [walletAccountId, nextVerifier, JSON.stringify(kdf), nextConfirmPublicKey, EMAIL_CONFIRMATION_KEY_VERSION],
+          );
+          await manager.query(END_OTHER_SESSIONS_SQL, [walletAccountId, session.id]);
+        },
       },
-    });
+    );
     if (stored === 'rate-limited') {
       throw walletError(429, 'EmailLoginRateLimited', { retryAfter });
     }

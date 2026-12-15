@@ -522,15 +522,17 @@ describe('the e-mail login in the database', () => {
       // The change goes on only once the sign-in has had time to send its read, which then waits for the commit.
       const query = EntityManager.prototype.query;
       let paused = false;
-      jest
-        .spyOn(EntityManager.prototype, 'query')
-        .mockImplementation(async function (this: EntityManager, sql: string, params?: unknown[]) {
-          if (signIn && !paused && !/FOR SHARE/.test(sql)) {
-            paused = true;
-            await new Promise((resolve) => setTimeout(resolve, 300));
-          }
-          return query.call(this, sql, params);
-        });
+      jest.spyOn(EntityManager.prototype, 'query').mockImplementation(async function (
+        this: EntityManager,
+        sql: string,
+        params?: unknown[],
+      ) {
+        if (signIn && !paused && !/FOR SHARE/.test(sql)) {
+          paused = true;
+          await new Promise((resolve) => setTimeout(resolve, 300));
+        }
+        return query.call(this, sql, params);
+      });
       await change(accountId, await sessionIdOf(token));
       const refused = (await signIn) as { getResponse(): { code: string } };
       expect(refused.getResponse().code).toBe('EmailLoginFailed');

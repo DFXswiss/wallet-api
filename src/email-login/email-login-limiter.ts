@@ -60,7 +60,9 @@ export class EmailLoginLimiter {
 
   /** Seconds until a sign-in for the address from the client may go on, or undefined when it may go on now. */
   retryAfter(accountKey: string, client: ClientKeys | null): number | undefined {
-    return seconds(Math.max(this.accounts.retryAfterMs(accountKey), client ? this.clients.retryAfterMs(client.key) : 0));
+    return seconds(
+      Math.max(this.accounts.retryAfterMs(accountKey), client ? this.clients.retryAfterMs(client.key) : 0),
+    );
   }
 
   /** Counts a failed sign-in for the address and the client. */
