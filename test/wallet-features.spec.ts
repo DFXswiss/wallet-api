@@ -36,10 +36,11 @@ function allFeatures(flag: boolean): Record<WalletFeature, boolean> {
 }
 
 describe('wallet feature configuration', () => {
-  it('knows exactly the nineteen wallet features, in alphabetical order', () => {
+  it('knows exactly the twenty-one wallet features, in alphabetical order', () => {
     expect([...WALLET_FEATURES]).toEqual([
       'assetList',
       'bitcoinCancel',
+      'bitcoinSpeedUp',
       'businessReceipts',
       'chainReceipts',
       'customFeeRate',
@@ -50,6 +51,7 @@ describe('wallet feature configuration', () => {
       'lastPasskeyConfirmation',
       'liveUpdates',
       'nextBlockFee',
+      'opaqueHistoryIds',
       'passwordWallet',
       'portfolioHistory',
       'sessionReloadSecret',
@@ -60,6 +62,7 @@ describe('wallet feature configuration', () => {
     ]);
     expect(isWalletFeature('assetList')).toBe(true);
     expect(isWalletFeature('bitcoinCancel')).toBe(true);
+    expect(isWalletFeature('bitcoinSpeedUp')).toBe(true);
     expect(isWalletFeature('businessReceipts')).toBe(true);
     expect(isWalletFeature('chainReceipts')).toBe(true);
     expect(isWalletFeature('customFeeRate')).toBe(true);
@@ -70,6 +73,7 @@ describe('wallet feature configuration', () => {
     expect(isWalletFeature('lastPasskeyConfirmation')).toBe(true);
     expect(isWalletFeature('liveUpdates')).toBe(true);
     expect(isWalletFeature('nextBlockFee')).toBe(true);
+    expect(isWalletFeature('opaqueHistoryIds')).toBe(true);
     expect(isWalletFeature('passwordWallet')).toBe(true);
     expect(isWalletFeature('portfolioHistory')).toBe(true);
     expect(isWalletFeature('sessionReloadSecret')).toBe(true);

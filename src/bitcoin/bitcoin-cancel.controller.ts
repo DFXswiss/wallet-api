@@ -26,12 +26,17 @@ export class BitcoinCancelController {
   @Post(':txid/cancel')
   @HttpCode(201)
   @BlockchainParam()
-  @ApiParam({ name: 'txid', description: 'The txid of an unconfirmed payment of this account (`outgoing`).' })
+  @ApiParam({
+    name: 'txid',
+    description:
+      'The txid of an unconfirmed payment of this account (`outgoing`); after a speed-up the txid of its live version ' +
+      '(`currentTxid` of the outgoing row).',
+  })
   @ApiCreatedResponse({
     type: BitcoinCancelPrepareResponseDto,
     description:
       'The prepared replacement; sign it and pass it to `submit` with its `prepareId`. 400 `AddressesOfSeveralWallets`; ' +
-      '404 `PaymentNotFound`; 409 ' +
+      '404 `PaymentNotFound`; 409 `PaymentSpedUp` (with `replacedBy`, the txid of the live version to cancel instead), ' +
       '`PaymentConfirmed`, `PaymentNotBroadcast`, `PaymentNotCancellable`, `CancelPending`, `PaymentHasDescendants`, ' +
       '`PaymentUnresolved`; 422 `CancelNotAffordable`; 429 `PrepareRateLimited`; 503 `ChainSyncStale`, ' +
       '`FeeEstimatesStale`, `FeeEstimatesUnavailable`, `SpendLockBusy`.',

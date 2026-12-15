@@ -3,6 +3,7 @@ import { AuthModule } from '../auth/auth.module';
 import { BitcoinReceiptModule } from '../bitcoin/receipt/bitcoin-receipt.module';
 import { WalletConfigModule } from '../config/config.module';
 import { WalletFeatureGuard } from '../config/wallet-feature.guard';
+import { HistoryIdModule } from '../dfx-history/history-id.module';
 import { BusinessReceiptController, HistoryFeatureGuard } from './business-receipt.controller';
 import { BusinessReceiptService } from './business-receipt.service';
 import { BusinessReceiptStore } from './business-receipt.store';
@@ -13,7 +14,7 @@ import { BusinessReceiptStore } from './business-receipt.store';
  * three receipt routes share one budget per account.
  */
 @Module({
-  imports: [AuthModule, WalletConfigModule, BitcoinReceiptModule],
+  imports: [AuthModule, WalletConfigModule, BitcoinReceiptModule, HistoryIdModule],
   controllers: [BusinessReceiptController],
   providers: [BusinessReceiptService, BusinessReceiptStore, WalletFeatureGuard, HistoryFeatureGuard],
 })

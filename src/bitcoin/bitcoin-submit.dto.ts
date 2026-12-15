@@ -3,6 +3,7 @@ import { IsBoolean, IsString } from 'class-validator';
 import { IsAbsentOr } from '../common/is-absent-or.decorator';
 import type { CancellationState } from './bitcoin-cancel';
 import { BitcoinPreparedInputDto, BitcoinPreparedOutputDto } from './bitcoin-prepare.dto';
+import { BitcoinSpeedUpStateDto } from './bitcoin-speed-up.dto';
 
 // The decorators check only JSON type and presence (400 `BadRequest`). Format and size are checked by BitcoinService,
 // which answers the documented codes (`PrepareNotFound`, `SubmitPayloadInvalid`, `TransactionInvalid`, ...).
@@ -64,6 +65,11 @@ export class BitcoinCancellationDto {
   reason: string | null;
 }
 
+/** `historyId` of the rows that name a chain transaction (README.md, "History ids"). */
+export const HISTORY_ID_DESCRIPTION =
+  'Feature `opaqueHistoryIds`: the opaque id of the entry of `GET /v1/wallet/history` of this transaction, as ' +
+  '`GET /v1/wallet/history/:id` takes it; random, it does not reveal the txid. Absent while the feature is off.';
+
 export class BitcoinSubmitResponseDto {
   @ApiProperty()
   txid: string;
@@ -82,6 +88,9 @@ export class BitcoinSubmitResponseDto {
 
   @ApiProperty({ description: 'True when this payment had been submitted before.' })
   alreadySubmitted: boolean;
+
+  @ApiPropertyOptional({ description: HISTORY_ID_DESCRIPTION })
+  historyId?: string;
 }
 
 /** A signed transaction of the account in the outbox (`btc_outgoing_transaction`). */
@@ -151,6 +160,42 @@ export class BitcoinOutgoingDto {
 
   @ApiProperty({ type: BitcoinCancellationDto, nullable: true, description: 'Its newest cancelling replacement.' })
   cancellation: BitcoinCancellationDto | null;
+
+  @ApiPropertyOptional({ description: HISTORY_ID_DESCRIPTION })
+  historyId?: string;
+
+  @ApiPropertyOptional({
+    type: BitcoinSpeedUpStateDto,
+    description:
+      'Feature `bitcoinSpeedUp` (only while it is on): whether `POST outgoing/:txid/speed-up` would prepare a ' +
+      'speed-up of this row now, else the code it answers (`reason`). Always false on a replacement.',
+  })
+  speedUp?: BitcoinSpeedUpStateDto;
+
+  @ApiPropertyOptional({
+    enum: ['cancel', 'speedUp'],
+    nullable: true,
+    description:
+      'Feature `bitcoinSpeedUp` (only while it is on): with `replacesTxid`, whether this row cancels its payment or ' +
+      'speeds it up; null on a payment.',
+  })
+  replacementKind?: 'cancel' | 'speedUp' | null;
+
+  @ApiPropertyOptional({
+    description:
+      'Feature `bitcoinSpeedUp` (only while it is on): the live version of this payment, its newest speed-up that is ' +
+      'queued, broadcast or confirmed, else its own txid.',
+  })
+  currentTxid?: string;
+
+  @ApiPropertyOptional({
+    type: String,
+    nullable: true,
+    description:
+      'Feature `bitcoinSpeedUp` (only while it is on): the incoming transaction this row pays for (child pays for ' +
+      'parent), else null.',
+  })
+  parentTxid?: string | null;
 }
 
 /** The optional body of `POST /v1/wallet/bitcoin/:blockchain/outgoing/:txid/cancel`. */
@@ -178,7 +223,11 @@ export class BitcoinCancelPrepareResponseDto {
   @ApiProperty()
   blockchain: string;
 
-  @ApiProperty({ description: 'The payment it cancels.' })
+  @ApiProperty({
+    description:
+      'The transaction it replaces, the txid of the request: the payment, or after a speed-up its live version ' +
+      '(feature `bitcoinSpeedUp`).',
+  })
   replacesTxid: string;
 
   @ApiProperty({
@@ -205,11 +254,18 @@ export class BitcoinCancelPrepareResponseDto {
   @ApiProperty({ description: 'Upper bound of the virtual size of the signed replacement.' })
   vsize: number;
 
-  @ApiProperty({ description: 'Sats; the fee of the payment it cancels.' })
+  @ApiProperty({ description: 'Sats; the fee of the transaction it replaces (`replacesTxid`).' })
   originalFee: number;
 
   @ApiProperty({ description: 'Sats; what the payment it cancels pays to its destination.' })
   originalAmount: number;
+
+  @ApiProperty({
+    description:
+      'The signed transaction of the payment it cancels, hex, as it was submitted: its txid is `replacesTxid`, so ' +
+      'the device can prove `originalFee` and the payment’s size from it and the input amounts of the PSBT.',
+  })
+  originalTransaction: string;
 
   @ApiProperty({ description: 'Sats; the sum of the inputs.' })
   totalInput: number;
