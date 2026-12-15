@@ -1614,7 +1614,8 @@ Errors:
   session. Nothing is queued (section "Transaction confirmation").
 - 429 `EmailLoginRateLimited` (with `retryAfter`; feature `transactionPasskeyConfirmation` on, an e-mail account): its
   session holds the limit of wrong signatures of the e-mail login (10 in 15 minutes per account and session, section
-  "E-mail login"). Nothing is queued.
+  "E-mail login"). In the catalog: "Too many attempts. Please try again in a few minutes.", `retryable: true` (the
+  same request succeeds after `retryAfter`). Nothing is queued.
 - 404 `EsploraNotConfigured`: unknown `:blockchain`, or `BitcoinRegtest` on `prd`.
 - 404 `PrepareNotFound`: `prepareId` is not a UUID, unknown, deleted, or another wallet's or another blockchain's id,
   or the id of a DFX Ultra prepared payment (submitted or not; section "DFX Ultra").
@@ -3249,8 +3250,10 @@ base64url without padding.
   as `retryAfter` (whole seconds, at least 1) in the JSON error body, for a client that cannot read response headers:
   429 `ChallengeRateLimited` and 503 `ChallengeLockBusy` (`retryAfter` 2) of `prelogin`, 429
   `RegistrationRateLimited` of `register`, 429 `EmailLoginRateLimited` of `login` and `password`, and 429
-  `WalletSeedRateLimited` of `password`. For example
-  `{ "statusCode": 429, "code": "EmailLoginRateLimited", "message": "EmailLoginRateLimited", "retryAfter": 840 }`.
+  `WalletSeedRateLimited` of `password`. `EmailLoginRateLimited` is a code of the error catalog
+  (`src/common/wallet-error-catalog.ts`), so it also carries its `userMessage` and `retryable: true` on every route that
+  answers it (also a payment's `submit`, section "Transaction confirmation"). For example
+  `{ "statusCode": 429, "code": "EmailLoginRateLimited", "message": "EmailLoginRateLimited", "userMessage": "Too many attempts. Please try again in a few minutes.", "retryable": true, "retryAfter": 840 }`.
 - Every route answers success with 200, `register` included (as `register/finish` and `authenticate/finish` do).
 
 ### Routes

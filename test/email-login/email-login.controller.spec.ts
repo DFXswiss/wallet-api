@@ -7,6 +7,7 @@ import { SessionGuard } from '../../src/auth/session.guard';
 import { SessionService } from '../../src/auth/session.service';
 import { ClientKeyService } from '../../src/common/client-key.service';
 import { walletError } from '../../src/common/wallet-error';
+import { WALLET_ERROR_CATALOG } from '../../src/common/wallet-error-catalog';
 import { WalletExceptionFilter, walletParserErrorMiddleware } from '../../src/common/wallet-exception.filter';
 import { WalletFeatureGuard } from '../../src/config/wallet-feature.guard';
 import { WalletFeature, WalletFeatures } from '../../src/config/wallet-features';
@@ -335,12 +336,19 @@ describe('e-mail login routes over HTTP', () => {
       const answered = await call(path, body, token);
       const seconds = (error.getResponse() as { retryAfter: number }).retryAfter;
       expect(answered).toMatchObject({ status: error.getStatus(), retryAfter: String(seconds) });
+      const code = (error.getResponse() as { code: string }).code;
+      // A code of the catalog (EmailLoginRateLimited) also carries its sentence and retry hint.
+      const entry = WALLET_ERROR_CATALOG[code];
       expect(answered.body).toEqual({
         statusCode: error.getStatus(),
-        code: (error.getResponse() as { code: string }).code,
-        message: (error.getResponse() as { code: string }).code,
+        code,
+        message: code,
+        ...(entry ? { userMessage: entry.userMessage, retryable: entry.retryable } : {}),
         retryAfter: seconds,
       });
+      if (code === 'EmailLoginRateLimited') {
+        expect(answered.body).toMatchObject({ retryable: true });
+      }
     }
     fail = { error: walletError(401, 'EmailLoginFailed') };
     expect(await call('login', login())).toMatchObject({ status: 401, code: 'EmailLoginFailed', retryAfter: null });

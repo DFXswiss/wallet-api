@@ -302,6 +302,12 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     userMessage: 'Too many requests were sent for your payments. Please try again in a minute.',
     retryable: true,
   },
+  // The failure throttle of the e-mail login (README.md, "E-mail login"): its sign-in and password change, and the
+  // payment confirmation of an e-mail account at `submit`, so the text names none of them. `retryAfter` travels with it.
+  EmailLoginRateLimited: {
+    userMessage: 'Too many attempts. Please try again in a few minutes.',
+    retryable: true,
+  },
   // The transaction confirmation of an e-mail account (README.md, "E-mail login", "Transaction confirmation"): an
   // account registered before its confirmation key existed signs in again with `confirmPublicKey`.
   ConfirmationKeyMissing: {

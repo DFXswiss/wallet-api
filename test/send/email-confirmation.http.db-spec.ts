@@ -242,7 +242,14 @@ describe('the payment confirmation of an e-mail account (Postgres)', () => {
       challengeId: next.challengeId,
       signature: signChallenge(next.challenge),
     });
-    expect(held).toMatchObject({ status: 429, body: { code: 'EmailLoginRateLimited' } });
+    expect(held).toMatchObject({
+      status: 429,
+      body: {
+        code: 'EmailLoginRateLimited',
+        userMessage: 'Too many attempts. Please try again in a few minutes.',
+        retryable: true,
+      },
+    });
     expect(held.body.retryAfter).toBeGreaterThan(0);
     expect(await queued()).toBe(1);
   });
