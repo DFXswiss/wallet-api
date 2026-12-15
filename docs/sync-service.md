@@ -241,8 +241,8 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   When this cannot be measured, `node_height` is null.
 - **Fees.** `blockchain.estimatefee` per target (1, 2, 3, 6, 12, 24, 144, 504, 1008 blocks), stored in sat/vB in
   `btc_fee_estimate`; targets the node cannot estimate yet (answer -1) are left out. With them the mempool fee
-  histogram of `mempool.get_fee_histogram` (`[feeRate, vsize]` pairs, highest rate first): its top 4,000,000 vB (one
-  block) is stored in `btc_fee_estimate.mempool_histogram`, the source of the next-block rate (feature `nextBlockFee`).
+  histogram of `mempool.get_fee_histogram` (`[feeRate, vsize]` pairs, highest rate first): its top 4,000,000 vB (four
+  blocks) is stored in `btc_fee_estimate.mempool_histogram`, the source of the next-block rate (feature `nextBlockFee`).
   It is stored whatever that switch says, and null when the server refuses the method or answers something malformed,
   so the estimates are never held up. A server that does not know the method logs nothing; any other failure of the
   request logs the warning `mempool fee histogram not read` with the method and the error's name.
