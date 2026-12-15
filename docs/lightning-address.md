@@ -190,11 +190,13 @@ sign bytes the caller chooses with the identity key, ECDSA over SHA-256, the sch
 `startWatchtowerExitRecovery` (`src/sync/spark/sign-bridge.ts:322-333`; [spark-spike.md](spark-spike.md), section 6.2).
 Today the device allows `signAuthenticationChallenge` only for the job `session` and never signs the static-deposit
 claim and refund or the watchtower recovery ([spark-spike.md](spark-spike.md), section 6.2); on all four it refuses
-bytes that contain the proof title or are no byte form (section 9 there). Neither refuses an LNURL
-message on them today. As a new rule, added by L0 for the proxy and by L3 for the device, both refuse, on each of these four calls, bytes that are an LNURL server message: bytes that start with
+bytes that contain the proof title or are no byte form (section 9 there). Today the proxy refuses an
+LNURL message on none of them, and the device refuses none on `signAuthenticationChallenge`. As a new rule, added by L0 for the proxy and by L3 for the device, both refuse, on each of these four calls, bytes that are an LNURL server message: bytes that start with
 `breez-lnurl:`, and bytes that are valid UTF-8 in one of the forms from before `v2` above (`<name>-<timestamp>`,
 `unregister:<name>-<timestamp>`, `<identity>-<timestamp>`, `transfer:<name>-<to identity>`). The proxy refuses them
-with its own code and writes no sign request; the device refuses them whatever the job. That the operator challenges
+with its own code and writes no sign request; like its other byte checks, it runs this one on the plain-data copy of
+the arguments (`plainSignerArgs`, after `not-plain`) and writes the sign request only from that copy
+(`src/sync/spark/sign-bridge.ts:412-416`, 425-426); the device refuses them whatever the job. That the operator challenges
 and the deposit and exit statements of the allowed jobs never take one of these forms is not verified from source; the
 tests of L0 and L3 show that they still pass. Without this, a compromised sync service could pass a `transfer-from` or a `transfer:`
 from before `v2` as a session challenge and get a valid signature for it.
