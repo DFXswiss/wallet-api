@@ -719,7 +719,8 @@ set by its first activity signal): the first request that finds such a session i
 (`wallet_session.reload_ended_at`), and from then on `GET /v1/wallet/seed` answers 401 `SessionInvalid` for the
 session, also after a later activity signal. A password wallet that a device keeps unlocked ("Keep the wallet
 unlocked") keeps only a data key; the ciphertext it opens comes from that route, so after the idle limit a page reload
-of such a wallet needs a new passkey sign-in, which opens a new session. The app sends its first signal when a sign-in
+of such a wallet needs a new sign-in (passkey, or e-mail and password for an e-mail account), which opens a new
+session. The app sends its first signal when a sign-in
 opens the wallet, before the session can go idle, and never on a restore (a reload is no activity), so a session of
 the app with the signal is always tracked. The cost for honest users: after a real idle time of 15 minutes, also with
 the page open in the background, the session no longer reads the seed (a password change, an export of the words or an
@@ -3095,7 +3096,8 @@ slot }] }` -> 200 `{ slots: [{ secretId, slot }] }`, the password change of an e
 
 Sessions are the `wallet_session` rows of every sign-in (described with the passkey sessions above): logout, expiry, the reload
 secret, every account route (seed, imported seeds, wallets, Bitcoin, portfolio, history) and the DFX sign-in by wallet
-signature work unchanged, since none of them reads a passkey. `GET /v1/wallet/credentials` answers `[]` for an e-mail
+signature work unchanged, since none of them reads a passkey. An e-mail session follows the idle limit of section
+"Reload secret" like a passkey session: after it, a page reload needs a new `POST /v1/wallet/email/login`. `GET /v1/wallet/credentials` answers `[]` for an e-mail
 account. The passkey routes of an account do not apply to it: `revoke/begin` and `seed/password/begin` answer 404
 `PasskeyCredentialNotFound` (the account has no active passkey), `revoke/finish` and `seed/password` 404
 `PasskeyCredentialNotFound` for any assertion.
