@@ -922,7 +922,9 @@ cancellation }`. `status` is `queued` (the
   sent within 24 hours), or `replaced` (a newer version of the payment is in a block: a cancellation, feature
   `bitcoinCancel`, so the payment did not reach its destination; or a speed-up, feature `bitcoinSpeedUp`, so it
   reached its destination as that speed-up; on the payment's own row `cancellation` or `currentTxid` names that
-  version, a replaced speed-up row names neither); `reason` is the node's reason for `rejected` and `failed`.
+  version, a replaced speed-up row names neither); `reason` is set for `rejected` and `failed` only: for `rejected` the
+  node's reason, or, for a replacement the sync service ended, `superseded: an older version of the payment is in a
+  block`; for `failed` `not accepted by the node within 24 hours`.
   `replacesTxid` (on a replacement the payment it replaces, a cancellation or a speed-up, else null), `cancellable`
   (always `false` on a replacement and while `bitcoinCancel` is off) and
   `cancellation` (`{ txid, state, fee, refund, reason }` of the payment's newest cancellation, else null) are explained

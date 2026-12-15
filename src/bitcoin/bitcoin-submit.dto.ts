@@ -137,7 +137,14 @@ export class BitcoinOutgoingDto {
   @ApiProperty({ description: 'Broadcast attempts so far.' })
   attempts: number;
 
-  @ApiProperty({ type: String, nullable: true, description: 'The node’s reason, for `rejected` and `failed` only.' })
+  @ApiProperty({
+    type: String,
+    nullable: true,
+    description:
+      'For `rejected` and `failed` only, else null. `rejected`: the node’s reason, or, for a replacement the sync ' +
+      'service ended, `superseded: an older version of the payment is in a block`. `failed`: `not accepted by the ' +
+      'node within 24 hours`.',
+  })
   reason: string | null;
 
   @ApiProperty({
