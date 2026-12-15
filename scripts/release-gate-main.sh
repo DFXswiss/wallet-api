@@ -27,7 +27,8 @@
 #    wallet-api <head>, front-api <sha>)" with the commits of that log line, succeeded; pending while it runs; failure
 #    otherwise (also when that summary job is missing or has another name). A run that still runs and has not logged its
 #    stack yet keeps the item pending (it may be this release's); a completed run whose jobs or log cannot be read, or
-#    of another stack, does not count. None -> pending "not started";
+#    of another stack, does not count. None -> pending "not started: gh workflow run full-stack-e2e.yml -R <app repo>
+#    -f branch=staging -f wallet_api=<head>" (the app's input branch defaults to develop);
 # 4. "release review" and 5. "Cloudflare security review": the release records (below). The kind passes -> success; a
 #    fail or a blocked entry -> failure with its fixed reason; no record -> pending.
 #
@@ -328,7 +329,10 @@ e2e_item() {
       return 0
     fi
   done <<< "${runs}"
-  item "${E2E_ITEM}" pending "not started - start by hand: gh workflow run ${E2E_WORKFLOW} --repo ${APP_REPO} --ref staging"
+  # The app's input `branch` defaults to develop, and a run counts only with branch staging, no override of app, API and
+  # front-api, and wallet-api empty or exactly this head: the hint names branch staging and pins wallet-api to the head.
+  # It fits the 140 characters of a description, so the SHA is never cut.
+  item "${E2E_ITEM}" pending "not started: gh workflow run ${E2E_WORKFLOW} -R ${APP_REPO} -f branch=staging -f wallet_api=${sha}"
 }
 
 # records <number> <sha>: the two record items.

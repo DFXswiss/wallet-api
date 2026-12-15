@@ -343,7 +343,9 @@ workflow name of the gate contains the protocol's name. The items and their cont
 | `release gate / release review`             | 4: the release-review record             |
 | `release gate / Cloudflare security review` | 5: the cloudflare-security-review record |
 
-Each item is `pending` while it is not started ("not started - start by hand: gh workflow run <file> --ref staging"),
+Each item is `pending` while it is not started ("not started - start by hand: gh workflow run <file> --ref staging";
+for the E2E "not started: gh workflow run full-stack-e2e.yml -R DFXswiss/app -f branch=staging -f wallet_api=<head
+SHA>", since the app's input `branch` defaults to `develop` and a run of another branch never counts),
 still runs ("running (attempt N)") or has no record yet; `success` when its run and job succeeded or its record passes;
 `failure` when its newest run ended `failure`, `cancelled`, `timed_out`, `skipped` or with a job that did not succeed
 ("failed: <conclusion>; start a new run by hand"), when a record fails or is blocked, or when a read fails. The target

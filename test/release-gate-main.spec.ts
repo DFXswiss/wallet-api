@@ -1214,10 +1214,11 @@ describeScript('release gate of main: the script', () => {
       'pending',
       'not started - start by hand: gh workflow run wallet-api-ci.yml --ref staging',
     ]);
-    expect(item(NEGATIVE['no app run after the head commit'], 'Full-stack E2E')).toEqual([
-      'pending',
-      'not started - start by hand: gh workflow run full-stack-e2e.yml --repo DFXswiss/app --ref staging',
-    ]);
+    // the app's input branch defaults to develop: the hint names branch staging and pins wallet-api to the head, so a
+    // run started from it counts; whole, within the 140 characters of a description
+    const e2eHint = `not started: gh workflow run full-stack-e2e.yml -R DFXswiss/app -f branch=staging -f wallet_api=${HEAD}`;
+    expect(e2eHint.length).toBeLessThanOrEqual(140);
+    expect(item(NEGATIVE['no app run after the head commit'], 'Full-stack E2E')).toEqual(['pending', e2eHint]);
     // running: pending with the attempt, linked to the run
     expect(item(NEGATIVE['a re-run of a failed newer heavy run is queued'], 'Architecture')).toEqual([
       'pending',
