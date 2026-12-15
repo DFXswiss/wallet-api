@@ -17,6 +17,10 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 //   the feature (BitcoinSendService.prepare, ChainService.fees).
 // - `dfxHistory`: the DFX account link and the merged history of chain and DFX business transactions
 //   (`/v1/wallet/dfx-link`, `/v1/wallet/history`; README.md, "DFX history"), and its sync jobs.
+// - `emailPasswordLogin`: `POST /v1/wallet/email/prelogin`, `register`, `login` and `password`, a wallet account that
+//   signs in with an e-mail address and a login proof the device derives from the password, instead of a passkey
+//   (README.md, "E-mail login"). Its routes also need `passwordWallet`; while either is off they answer 403
+//   `WalletFeatureDisabled` before any other work.
 // - `fiatBalances`: `GET /v1/wallet/fiat`, the EUR and CHF balances of the linked DFX account, and the sync job that
 //   reads them from the DFX API (`dfx.fiat-balances`; README.md, "Fiat balances"); with `dfxHistory` also whether the
 //   merged history, its receipts, and its export contain their movements (README.md, "DFX history").
@@ -63,6 +67,7 @@ export const WALLET_FEATURES = [
   'chainReceipts',
   'customFeeRate',
   'dfxHistory',
+  'emailPasswordLogin',
   'fiatBalances',
   'fiatValues',
   'hardwareWallets',

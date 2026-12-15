@@ -1,0 +1,220 @@
+import { Injectable } from '@nestjs/common';
+import { DataSource, EntityManager } from 'typeorm';
+import { SessionService } from '../auth/session.service';
+import { ClientKeys } from '../common/client-key.service';
+import { walletError } from '../common/wallet-error';
+import { KdfParams, parseKdf } from '../encrypted-secret/encrypted-secret.format';
+import { EncryptedSecretStore, StoredSlot } from '../encrypted-secret/encrypted-secret.store';
+import { parsePasswordChange, refused } from '../encrypted-secret/wallet-seed.service';
+import { PasskeyService } from '../passkey/passkey.service';
+import { EmailLoginLimiter } from './email-login-limiter';
+import { EmailLoginKeys } from './email-login.keys';
+import { defaultKdf, kdfView, parseEmail, parseLoginProof, parseWalletName } from './email-login.format';
+
+/**
+ * Ends every live session of an account ($1) but one ($2, the session that changed the password), in database time,
+ * and erases their reload secrets.
+ */
+export const END_OTHER_SESSIONS_SQL = `
+UPDATE "wallet_session" SET "revoked_at" = now(), "reload_secret" = NULL
+WHERE "wallet_account_id" = $1 AND "id" <> $2 AND "revoked_at" IS NULL`;
+
+/** The row of an e-mail account. */
+type EmailLoginRow = {
+  wallet_account_id: string;
+  email_key: Buffer;
+  auth_kdf: Record<string, unknown>;
+  verifier: Buffer;
+};
+
+/** The answer of a sign-in: the same as `register/finish` and `authenticate/finish`. */
+export type SignIn = { token: string; accountId: string };
+
+/** Called with the seconds of `Retry-After` before a 429 `EmailLoginRateLimited`. */
+export type RetryAfter = (seconds: number) => void;
+
+/** A unique violation of Postgres (TypeORM's `QueryFailedError` carries the driver's `code`). */
+function uniqueViolation(error: object): boolean {
+  return (error as { code?: unknown }).code === '23505';
+}
+
+/**
+ * The e-mail login (README.md, "E-mail login"; feature `emailPasswordLogin` with `passwordWallet`): a wallet account
+ * with seed protection `password` and no passkey, which signs in with an e-mail address and a login proof the device
+ * derives from the password (Argon2id with its own salt, then HKDF; both on the device). This service stores per such
+ * account one row of `email_login`: `email_key` (an HMAC of the address), `auth_kdf` (the public Argon2id parameters of
+ * the proof) and `verifier` (an HMAC of the proof). It stores no address in clear, never receives the password or a key
+ * derived from it but the proof, which cannot open the seed, and only compares HMACs in constant time
+ * (`EmailLoginKeys`). The seed itself is the password wallet's (`/v1/wallet/seed`), unchanged.
+ *
+ * Every route reads and writes only the database of this service (docs/architecture-rule.md).
+ */
+@Injectable()
+export class EmailLoginService {
+  constructor(
+    private readonly dataSource: DataSource,
+    private readonly keys: EmailLoginKeys,
+    private readonly sessions: SessionService,
+    private readonly passkeys: PasskeyService,
+    private readonly secrets: EncryptedSecretStore,
+    private readonly limiter: EmailLoginLimiter,
+  ) {}
+
+  /** 503 `EmailLoginNotConfigured` while the two secrets are not set (`EmailLoginKeys`). */
+  assertConfigured(): void {
+    this.keys.assertConfigured();
+  }
+
+  /**
+   * `{ email }` -> `{ kdf }`: the parameters of the account's login proof, or for an address no account has the
+   * default parameters with a salt derived from the address, so the answer does not tell whether an account exists.
+   * Counts as a sign-in begin of the client (`PasskeyService.takeSignInBegin`).
+   */
+  async prelogin(body: { email?: unknown }, client: ClientKeys | null): Promise<{ kdf: KdfParams }> {
+    this.keys.assertConfigured();
+    const email = parseEmail(body.email);
+    await this.passkeys.takeSignInBegin(client);
+    const emailKey = this.keys.emailKey(email);
+    const row = await this.find(this.dataSource.manager, emailKey);
+    return { kdf: row ? kdfView(row.auth_kdf) : defaultKdf(this.keys.fakeSalt(emailKey)) };
+  }
+
+  /**
+   * `{ email, kdf, loginProof, walletName? }` -> a session: creates the account (seed protection `password`) and its
+   * e-mail row in one transaction and opens a session in it. 409 `EmailTaken` when an account has the address.
+   * `beforeCreate` runs in that transaction once both rows are written (the network budget of the registrations); an
+   * error it throws rolls everything back.
+   */
+  async register(
+    body: { email?: unknown; kdf?: unknown; loginProof?: unknown; walletName?: unknown },
+    beforeCreate: () => void = () => undefined,
+  ): Promise<SignIn> {
+    this.keys.assertConfigured();
+    const email = parseEmail(body.email);
+    const kdf = parseKdf(body.kdf);
+    const proof = parseLoginProof(body.loginProof);
+    parseWalletName(body.walletName);
+    const emailKey = this.keys.emailKey(email);
+    const verifier = this.keys.verifierOf(proof);
+    try {
+      return await this.dataSource.transaction(async (manager) => {
+        const [account]: { id: string }[] = await manager.query(
+          `INSERT INTO "wallet_account" ("seed_protection") VALUES ('password') RETURNING "id"`,
+        );
+        await manager.query(
+          `INSERT INTO "email_login" ("wallet_account_id", "email_key", "auth_kdf", "verifier")
+           VALUES ($1, $2, $3::jsonb, $4)`,
+          [account.id, emailKey, JSON.stringify(kdf), verifier],
+        );
+        beforeCreate();
+        return { token: await this.sessions.issue(account.id, manager), accountId: account.id };
+      });
+    } catch (error) {
+      if (uniqueViolation(error as object)) {
+        throw walletError(409, 'EmailTaken');
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * `{ email, loginProof }` -> a session. A wrong proof and an address no account has answer the same 401
+   * `EmailLoginFailed` after the same work (one indexed read, one HMAC, one constant-time comparison) and count as a
+   * failure of the address and the client; at the limit of either, 429 `EmailLoginRateLimited` before the proof is
+   * checked.
+   */
+  async login(
+    body: { email?: unknown; loginProof?: unknown },
+    client: ClientKeys | null,
+    retryAfter: RetryAfter,
+  ): Promise<SignIn> {
+    this.keys.assertConfigured();
+    const email = parseEmail(body.email);
+    const proof = parseLoginProof(body.loginProof);
+    const emailKey = this.keys.emailKey(email);
+    const throttleKey = emailKey.toString('hex');
+    this.assertNotThrottled(throttleKey, client, retryAfter);
+    const row = await this.find(this.dataSource.manager, emailKey);
+    if (!this.keys.verifies(proof, row?.verifier) || !row) {
+      this.limiter.fail(throttleKey, client);
+      throw walletError(401, 'EmailLoginFailed');
+    }
+    const walletAccountId = row.wallet_account_id;
+    return this.dataSource.transaction(async (manager) => ({
+      token: await this.sessions.issue(walletAccountId, manager),
+      accountId: walletAccountId,
+    }));
+  }
+
+  /**
+   * `{ loginProof, kdf, newLoginProof, slots }` of a session of an e-mail account: the password change. Its step-up is
+   * the current login proof (instead of a passkey assertion). In one transaction under the account's lock: the current
+   * proof is checked (401 `EmailLoginFailed`, counted like a failed sign-in), every passphrase slot of the account is
+   * replaced by the rules of `POST /v1/wallet/seed/password` (409 `PassphraseSlotsMismatch`, 409
+   * `EncryptedSecretIdTaken`), the verifier and `auth_kdf` are replaced, and every other session of the account ends.
+   * 409 `EmailAccountRequired` for an account without e-mail login.
+   */
+  async changePassword(
+    walletAccountId: string,
+    sessionId: string,
+    body: { loginProof?: unknown; kdf?: unknown; newLoginProof?: unknown; slots?: unknown },
+    client: ClientKeys | null,
+    retryAfter: RetryAfter,
+  ): Promise<{ slots: { secretId: string; slot: StoredSlot }[] }> {
+    this.keys.assertConfigured();
+    const entries = parsePasswordChange(body.slots);
+    const kdf = parseKdf(body.kdf);
+    const proof = parseLoginProof(body.loginProof);
+    const nextVerifier = this.keys.verifierOf(parseLoginProof(body.newLoginProof));
+    const [login]: { email_key: Buffer }[] = await this.dataSource.query(
+      `SELECT "email_key" FROM "email_login" WHERE "wallet_account_id" = $1`,
+      [walletAccountId],
+    );
+    if (!login) {
+      throw walletError(409, 'EmailAccountRequired');
+    }
+    const throttleKey = login.email_key.toString('hex');
+    this.assertNotThrottled(throttleKey, client, retryAfter);
+    const stored = await this.secrets.replacePassphraseSlots<'login-failed'>(walletAccountId, entries, {
+      before: async (manager) => {
+        // Locked until the commit, so two changes with the same current proof run one after the other and the second
+        // one finds the new verifier. Gone (the account was deleted meanwhile): no verifier, so the proof fails.
+        const rows: { verifier: Buffer }[] = await manager.query(
+          `SELECT "verifier" FROM "email_login" WHERE "wallet_account_id" = $1 FOR UPDATE`,
+          [walletAccountId],
+        );
+        const [verifier] = rows.map((row) => row.verifier);
+        return this.keys.verifies(proof, verifier) ? undefined : 'login-failed';
+      },
+      after: async (manager) => {
+        await manager.query(
+          `UPDATE "email_login" SET "verifier" = $2, "auth_kdf" = $3::jsonb, "updated_at" = now()
+           WHERE "wallet_account_id" = $1`,
+          [walletAccountId, nextVerifier, JSON.stringify(kdf)],
+        );
+        await manager.query(END_OTHER_SESSIONS_SQL, [walletAccountId, sessionId]);
+      },
+    });
+    if (stored === 'login-failed') {
+      this.limiter.fail(throttleKey, client);
+      throw walletError(401, 'EmailLoginFailed');
+    }
+    return typeof stored === 'string' ? refused(stored) : { slots: stored };
+  }
+
+  private assertNotThrottled(throttleKey: string, client: ClientKeys | null, retryAfter: RetryAfter): void {
+    const seconds = this.limiter.retryAfter(throttleKey, client);
+    if (seconds !== undefined) {
+      retryAfter(seconds);
+      throw walletError(429, 'EmailLoginRateLimited');
+    }
+  }
+
+  private async find(manager: EntityManager, emailKey: Buffer): Promise<EmailLoginRow | undefined> {
+    const [row]: EmailLoginRow[] = await manager.query(
+      `SELECT "wallet_account_id", "email_key", "auth_kdf", "verifier" FROM "email_login" WHERE "email_key" = $1`,
+      [emailKey],
+    );
+    return row;
+  }
+}

@@ -51,6 +51,13 @@ class WalletFeaturesDto {
   })
   dfxHistory: boolean;
 
+  @ApiProperty({
+    description:
+      'E-mail and password login of a password wallet account (/v1/wallet/email/*; also needs passwordWallet)',
+    example: false,
+  })
+  emailPasswordLogin: boolean;
+
   @ApiProperty({ description: 'EUR and CHF balances of the linked DFX account (GET /v1/wallet/fiat)', example: false })
   fiatBalances: boolean;
 

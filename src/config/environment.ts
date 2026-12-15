@@ -1,3 +1,4 @@
+import { readEmailLoginSecrets } from './email-login-secrets';
 import { WalletFamilySwitches, readWalletFamilies } from './wallet-families';
 import { readWalletFeatures } from './wallet-features';
 import { readWalletLookups } from './wallet-lookups';
@@ -56,5 +57,7 @@ export function validateEnvironment(config: Record<string, unknown>): Record<str
   if (typeof config.WALLET_SESSION_SECRET !== 'string' || config.WALLET_SESSION_SECRET.length < 32) {
     throw new Error('WALLET_SESSION_SECRET must contain at least 32 characters');
   }
+  // The secrets of the e-mail login: optional, but a malformed pair stops boot.
+  readEmailLoginSecrets(config);
   return config;
 }

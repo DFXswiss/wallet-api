@@ -347,6 +347,38 @@ export class PasskeyService {
     return { options, challengeId: stored.id };
   }
 
+  /**
+   * Counts a sign-in begin that stores no challenge (`POST /v1/wallet/email/prelogin`, README "E-mail login") against
+   * the client and network budget of the register and authenticate begins: checked before the challenge lock, then
+   * again under it, where it is recorded, exactly as {@link beginAuthentication} does; 429 `ChallengeRateLimited` once
+   * the client or its network is at its limit, 503 `ChallengeLockBusy` when the lock is not free in time. Without a
+   * public client address (null) nothing is counted, as for an authenticate begin, which then counts only in its pool.
+   */
+  async takeSignInBegin(client: ClientKeys | null): Promise<void> {
+    if (client === null) {
+      return;
+    }
+    if (!client.key) {
+      throw new Error('A sign-in begin needs a non-empty client key');
+    }
+    await this.checkCeremonyLimits(this.challenges, new Date(), client.key, client.networkKey);
+    try {
+      await this.dataSource.transaction(async (manager) => {
+        await manager.query(`SELECT set_config('lock_timeout', $1, true)`, [`${CHALLENGE_LOCK_TIMEOUT_MS}ms`]);
+        await manager.query('SELECT pg_advisory_xact_lock($1::bigint)', [CHALLENGE_ADVISORY_LOCK]);
+        const now = new Date();
+        const challenges = manager.withRepository(this.challenges);
+        await this.checkCeremonyLimits(challenges, now, client.key, client.networkKey);
+        await this.recordBegin(challenges, now, client.key, client.networkKey);
+      });
+    } catch (error) {
+      if (lockNotAvailable(error)) {
+        throw walletError(503, 'ChallengeLockBusy');
+      }
+      throw error;
+    }
+  }
+
   async finishAuthentication(body: unknown): Promise<{ token: string; accountId: string }> {
     const payload = (body ?? {}) as Record<string, unknown>;
     const response = payload.response as (AuthenticationResponseJSON & PasskeyResponseLike) | undefined;

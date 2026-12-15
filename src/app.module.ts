@@ -11,6 +11,7 @@ import { WalletConfigModule } from './config/config.module';
 import { validateEnvironment } from './config/environment';
 import { DfxHistoryModule } from './dfx-history/dfx-history.module';
 import { DiagnosticsModule } from './diagnostics/diagnostics.module';
+import { EmailLoginModule } from './email-login/email-login.module';
 import { EncryptedSecretModule } from './encrypted-secret/encrypted-secret.module';
 import { EnsModule } from './ens/ens.module';
 import { BitcoinPreparedPayment } from './entities/bitcoin-prepared-payment.entity';
@@ -72,6 +73,7 @@ import { WalletsModule } from './wallets/wallets.module';
     EnsModule,
     SparkModule,
     EncryptedSecretModule,
+    EmailLoginModule,
     AssetsModule,
     FiatModule,
     DfxHistoryModule,
