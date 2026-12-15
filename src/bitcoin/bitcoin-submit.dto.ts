@@ -65,6 +65,11 @@ export class BitcoinCancellationDto {
   reason: string | null;
 }
 
+/** `historyId` of the rows that name a chain transaction (README.md, "History ids"). */
+export const HISTORY_ID_DESCRIPTION =
+  'Feature `opaqueHistoryIds`: the opaque id of the entry of `GET /v1/wallet/history` of this transaction, as ' +
+  '`GET /v1/wallet/history/:id` takes it; random, it does not reveal the txid. Absent while the feature is off.';
+
 export class BitcoinSubmitResponseDto {
   @ApiProperty()
   txid: string;
@@ -83,6 +88,9 @@ export class BitcoinSubmitResponseDto {
 
   @ApiProperty({ description: 'True when this payment had been submitted before.' })
   alreadySubmitted: boolean;
+
+  @ApiPropertyOptional({ description: HISTORY_ID_DESCRIPTION })
+  historyId?: string;
 }
 
 /** A signed transaction of the account in the outbox (`btc_outgoing_transaction`). */
@@ -152,6 +160,9 @@ export class BitcoinOutgoingDto {
 
   @ApiProperty({ type: BitcoinCancellationDto, nullable: true, description: 'Its newest cancelling replacement.' })
   cancellation: BitcoinCancellationDto | null;
+
+  @ApiPropertyOptional({ description: HISTORY_ID_DESCRIPTION })
+  historyId?: string;
 
   @ApiPropertyOptional({
     type: BitcoinSpeedUpStateDto,

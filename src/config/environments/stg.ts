@@ -30,6 +30,7 @@ export const StgEnvironment: EnvironmentConfig = {
     lastPasskeyConfirmation: true, // revoke/finish refuses the last passkey without confirmLast (M-05)
     liveUpdates: true, // GET /v1/wallet/events: live account events (Server-Sent Events) from database notifications
     nextBlockFee: true, // nextBlock rate in GET .../fees and the custom fee bound up to 1000 sat/vB
+    opaqueHistoryIds: false, // random history entry ids that do not reveal the txid, historyId of the Bitcoin rows
     passwordWallet: true, // wallet seed of a passkey without PRF under a personal password (/v1/wallet/seed)
     portfolioHistory: true, // GET /v1/wallet/portfolio and /portfolio/history, and the portfolio sync job
     sessionReloadSecret: true, // POST /v1/wallet/session/reload-secret: per-session secret for a page reload

@@ -163,6 +163,8 @@ module.exports = {
     // The settings of a wallet account and the names of its watch-only wallets.
     'src/wallet-settings/**/*.ts',
     'src/migrations/1799170000000-WalletSettingsNames.ts',
+    // The opaque ids of the merged history (feature opaqueHistoryIds; the module is under src/dfx-history/).
+    'src/migrations/1799172400000-OpaqueHistoryId.ts',
     // The live account events: the stream, its listener, and the triggers that notify.
     'src/live-events/**/*.ts',
     'src/migrations/1799210000000-LiveAccountEvents.ts',
