@@ -131,9 +131,10 @@ export class EmailLoginService {
    * replaces it). A wrong proof and an address no account has answer the same 401
    * `EmailLoginFailed` after the same work (one transaction with one indexed read, one HMAC, one constant-time
    * comparison) and count as a failure of the address and the client; at the limit of either, 429
-   * `EmailLoginRateLimited` before the proof is checked. The proof is compared with the row read `FOR SHARE` in the
-   * transaction that opens the session, so a sign-in with the old proof never outlives a concurrent password change
-   * (401 `EmailLoginFailed` when the change committed first).
+   * `EmailLoginRateLimited` before the proof is checked. The proof is compared with the row read `FOR SHARE`
+   * (`FOR NO KEY UPDATE` when the request carries `confirmPublicKey`, which may write the row) in the transaction that
+   * opens the session, so a sign-in with the old proof never outlives a concurrent password change (401
+   * `EmailLoginFailed` when the change committed first).
    */
   async login(
     body: { email?: unknown; loginProof?: unknown; confirmPublicKey?: unknown },
