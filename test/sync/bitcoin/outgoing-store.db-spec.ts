@@ -126,6 +126,99 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
     expect(sent).toEqual([txid('c')]);
   });
 
+  // Feature bitcoinSpeedUp: the versions of a payment are the payment and every row whose replaces_txid is the payment;
+  // a newer version (queued later) in a block replaces every older one, never a newer one.
+  it('marks every older version of a payment replaced once a newer one is in a block, never a newer one', async () => {
+    const at = (seconds: number) => new Date(Date.now() - seconds * 1_000);
+    // Payment 'a', speed-up '1', speed-up '2' (in a block), cancellation '3' queued after it (refused by the node).
+    await outgoing('a', { status: 'broadcast', created_at: at(400) });
+    await outgoing('1', {
+      status: 'broadcast',
+      replaces_txid: txid('a'),
+      replacement_kind: 'speedUp',
+      created_at: at(300),
+    });
+    await outgoing('2', {
+      status: 'broadcast',
+      replaces_txid: txid('a'),
+      replacement_kind: 'speedUp',
+      created_at: at(200),
+    });
+    await outgoing('3', { status: 'broadcast', replaces_txid: txid('a'), created_at: at(100) });
+    // Payment 'b' itself is in a block; its speed-up '4' is newer and is not replaced by it.
+    await outgoing('b', { status: 'broadcast', created_at: at(400) });
+    await outgoing('4', {
+      status: 'broadcast',
+      replaces_txid: txid('b'),
+      replacement_kind: 'speedUp',
+      created_at: at(300),
+    });
+    await chain('a', 'dropped', null);
+    await chain('1', 'dropped', null);
+    await chain('2', 'confirmed', 102);
+    await chain('3', 'dropped', null);
+    await chain('b', 'confirmed', 102);
+    await chain('4', 'dropped', null);
+
+    await expect(store.followChain(600_000)).resolves.toMatchObject({
+      confirmed: [txid('2'), txid('b')],
+      replaced: [txid('1'), txid('a')],
+    });
+    expect(await row('a')).toMatchObject({ status: 'replaced' });
+    expect(await row('1')).toMatchObject({ status: 'replaced' });
+    expect(await row('3')).toMatchObject({ status: 'broadcast' });
+    expect(await row('4')).toMatchObject({ status: 'broadcast' });
+
+    // The newer versions are sent again once dropped and end rejected by the node (their inputs are spent); nothing
+    // older than a version in the mempool or a block is sent.
+    const sent: string[] = [];
+    while (
+      await store.sendNext(async (due) => {
+        sent.push(due.txid);
+        return { kind: 'rejected', error: 'bad-txns-inputs-missingorspent' };
+      })
+    ) {
+      // all due rows
+    }
+    expect(sent.sort()).toEqual([txid('3'), txid('4')]);
+    expect(await row('3')).toMatchObject({ status: 'rejected' });
+    expect(await row('4')).toMatchObject({ status: 'rejected' });
+  });
+
+  it('does not send an older version while a newer one is out, and sends it again once the newer one failed', async () => {
+    const at = (seconds: number) => new Date(Date.now() - seconds * 1_000);
+    const sent: string[] = [];
+    const send = async (due: { txid: string }): Promise<BroadcastOutcome> => {
+      sent.push(due.txid);
+      return { kind: 'broadcast', nextAttemptMs: 600_000 };
+    };
+    // 'a' with its live speed-up '1' (out) and a newer speed-up '2' the node refused.
+    await outgoing('a', { status: 'broadcast', created_at: at(300) });
+    await outgoing('1', {
+      status: 'broadcast',
+      replaces_txid: txid('a'),
+      replacement_kind: 'speedUp',
+      next_attempt_at: new Date(Date.now() + 3_600_000),
+      created_at: at(200),
+    });
+    await outgoing('2', {
+      status: 'rejected',
+      replaces_txid: txid('a'),
+      replacement_kind: 'speedUp',
+      created_at: at(100),
+    });
+    while (await store.sendNext(send)) {
+      // all due rows
+    }
+    expect(sent).toEqual([]);
+    // The live speed-up failed: the payment is sent again.
+    await source.query(`UPDATE "btc_outgoing_transaction" SET "status" = 'failed' WHERE "txid" = $1`, [txid('1')]);
+    while (await store.sendNext(send)) {
+      // all due rows
+    }
+    expect(sent).toEqual([txid('a')]);
+  });
+
   it('uses the channel wallet-api notifies', () => {
     expect(OUTGOING_CHANNEL).toBe(API_OUTGOING_CHANNEL);
   });
