@@ -86,7 +86,7 @@ export class SparkAddressStore {
   async claim(id: string): Promise<boolean> {
     const rows = await this.db.query(
       `UPDATE "spark_lightning_address" SET "status" = 'requested', "error_code" = NULL, "attempts" = "attempts" + 1,
-         "next_attempt_at" = now() + make_interval(secs => LEAST($2::double precision * power(2, "attempts"), $3)),
+         "next_attempt_at" = now() + make_interval(secs => LEAST($2::double precision * power(2, LEAST("attempts", 30)), $3)),
          "updated_at" = now()
        WHERE "id" = $1
          AND ("status" = 'requested' OR ("status" = 'failed' AND "error_code" <> 'name-taken'))

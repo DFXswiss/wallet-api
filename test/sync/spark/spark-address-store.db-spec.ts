@@ -104,6 +104,11 @@ describe('SparkAddressStore as wallet_sync', () => {
     }
     expect(delays).toEqual([120, 240, 480, 960, 1800, 1800]);
     expect(await columns(id)).toMatchObject({ attempts: 7, status: 'requested' });
+    // A row that has failed for weeks: 2 to the power of its attempts would leave the double precision range.
+    await owner.query(`UPDATE spark_lightning_address SET attempts = 2000 WHERE id = $1`, [id]);
+    await makeDue(id);
+    expect(await store.claim(id)).toBe(true);
+    expect(await nextAttemptIn(id)).toBe(1800);
   });
 
   it('registers a claimed row and never claims it again', async () => {
