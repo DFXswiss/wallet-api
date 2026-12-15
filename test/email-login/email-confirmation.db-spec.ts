@@ -10,11 +10,13 @@ import {
   EMAIL_CONFIRMATION_KEY_INFO,
   EMAIL_CONFIRMATION_SIGNATURE_DOMAIN,
   EmailConfirmations,
-  VerifiedEmailConfirmation,
-  VerifiedPasswordConfirmation,
   emailConfirmationMessage,
   verifyEmailConfirmationSignature,
 } from '../../src/email-login/email-confirmation';
+import type { VerifiedPasswordConfirmation } from '../../src/email-login/password-confirmations.mirror';
+
+/** What `verifyConfirmation` answers here beyond #176's type: the challenge and the key, for the use. */
+type VerifiedEmailConfirmation = VerifiedPasswordConfirmation & { challenge: string; confirmPublicKey: Buffer };
 import { EMAIL_LOGIN_FAILURES_PER_ACCOUNT, EmailLoginLimiter } from '../../src/email-login/email-login-limiter';
 import { EmailLoginService } from '../../src/email-login/email-login.service';
 import { EncryptedSecretStore } from '../../src/encrypted-secret/encrypted-secret.store';
@@ -204,7 +206,7 @@ describe('the transaction confirmation of an e-mail account', () => {
         keyInfo: 'dfx-wallet-email-confirm-v1',
       });
       expect(EMAIL_CONFIRMATION_KEY_INFO).toBe('dfx-wallet-email-confirm-v1');
-      expect(Object.keys(begun.keyParameters.kdf as object)).toEqual([
+      expect(Object.keys((begun.keyParameters as Record<string, unknown>).kdf as object)).toEqual([
         'name',
         'version',
         'memoryKiB',

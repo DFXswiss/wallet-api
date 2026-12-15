@@ -3038,9 +3038,10 @@ the digest, so the signature covers the challenge and the digest. This service v
   `FOR SHARE`; a password change in progress makes it wait and then refuse), so a payment refused later rolls the use
   back and a parallel submit cannot use it twice; 400 `TransactionConfirmationInvalid` when it is gone.
 
-#176 is not on `develop`, so this pull request declares the interface types (`PasswordConfirmations`,
-`VerifiedPasswordConfirmation`, `QueryRunnerLike`) as local, structurally identical copies and no token of its own.
-Whichever of #176 and #183 merges second imports `PASSWORD_CONFIRMATIONS`, `PasswordConfirmations`,
+#176 is not on `develop`, so `EmailConfirmations` implements a type-only mirror of #176's frozen interface (at
+1e594fe8): `src/email-login/password-confirmations.mirror.ts` (`PasswordConfirmations`, `VerifiedPasswordConfirmation`,
+`QueryRunnerLike`, identical in every signature, marked for replacement), and this pull request has no token of its own.
+Whichever of #176 and #183 merges second deletes the mirror, imports `PASSWORD_CONFIRMATIONS`, `PasswordConfirmations`,
 `VerifiedPasswordConfirmation` and `QueryRunnerLike` from `src/bitcoin/transaction-confirmations.ts` instead, provides
 `{ provide: PASSWORD_CONFIRMATIONS, useExisting: EmailConfirmations }` from `EmailLoginModule` (exporting the token),
 imports `EmailLoginModule` in `BitcoinModule`, and adds the test on Postgres over the whole service (an e-mail

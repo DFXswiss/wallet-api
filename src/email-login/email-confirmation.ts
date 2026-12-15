@@ -8,6 +8,11 @@ import { decodeBase64Url } from '../encrypted-secret/encrypted-secret.format';
 import { PasskeyService } from '../passkey/passkey.service';
 import { EmailLoginLimiter } from './email-login-limiter';
 import { kdfView } from './email-login.format';
+import type {
+  PasswordConfirmations,
+  QueryRunnerLike,
+  VerifiedPasswordConfirmation,
+} from './password-confirmations.mirror';
 
 /**
  * The transaction confirmation of an e-mail account (README.md, "E-mail login", "Transaction confirmation"): the
@@ -24,8 +29,8 @@ import { kdfView } from './email-login.format';
  * provider: 32 random bytes followed by the digest, so the signature covers the challenge and the digest. This service
  * verifies with Node's own crypto; it derives no key and adds no library.
  *
- * Until #176 is on `develop` the interface types below are local copies, structurally identical to #176's, and there is
- * no token here: whichever of #176 and #183 merges second imports `PASSWORD_CONFIRMATIONS`, `PasswordConfirmations`,
+ * Until #176 is on `develop` the interface types come from the type-only mirror `./password-confirmations.mirror`,
+ * identical to #176's, and there is no token here: whichever of #176 and #183 merges second imports `PASSWORD_CONFIRMATIONS`, `PasswordConfirmations`,
  * `VerifiedPasswordConfirmation` and `QueryRunnerLike` from `src/bitcoin/transaction-confirmations.ts` instead, provides
  * `{ provide: PASSWORD_CONFIRMATIONS, useExisting: EmailConfirmations }` in EmailLoginModule (and exports the token), and
  * imports EmailLoginModule in BitcoinModule.
@@ -48,39 +53,8 @@ const PUBLIC_KEY_BYTES = 32;
 const SIGNATURE_BYTES = 64;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-/** Anything that runs a query in the caller's transaction (#176's `QueryRunnerLike`). */
-export type QueryRunnerLike = { query(sql: string, parameters?: unknown[]): Promise<unknown> };
-
-/** #176's `VerifiedPasswordConfirmation`: a checked, not yet used confirmation of an e-mail account. */
-export type VerifiedPasswordConfirmation = {
-  kind: 'password';
-  challengeId: string;
-  walletAccountId: string;
-  sessionKey: string;
-};
-
 /** What this provider carries from the check to the use: the challenge, and the key it verified under. */
-export type VerifiedEmailConfirmation = VerifiedPasswordConfirmation & { challenge: string; confirmPublicKey: Buffer };
-
-/** #176's `PasswordConfirmations`, structurally identical (README.md, "E-mail login", "Transaction confirmation"). */
-export interface PasswordConfirmations {
-  isPasswordAccount(walletAccountId: string): Promise<boolean>;
-  beginConfirmation(input: {
-    accountId: string;
-    sessionKey: string;
-    client: ClientKeys | null;
-    digest: Uint8Array;
-  }): Promise<{ challengeId: string; challenge: string; keyParameters?: Record<string, unknown> }>;
-  verifyConfirmation(input: {
-    accountId: string;
-    sessionKey: string;
-    challengeId: unknown;
-    digest: Uint8Array;
-    signature: unknown;
-    client?: ClientKeys | null;
-  }): Promise<VerifiedPasswordConfirmation>;
-  useConfirmation(runner: QueryRunnerLike, confirmed: VerifiedPasswordConfirmation): Promise<void>;
-}
+type CheckedConfirmation = VerifiedPasswordConfirmation & { challenge: string; confirmPublicKey: Buffer };
 
 /** The message an e-mail account signs: the UTF-8 domain, a line feed, then the 64 challenge bytes. */
 export function emailConfirmationMessage(challenge: Buffer): Buffer {
@@ -169,7 +143,7 @@ export class EmailConfirmations implements PasswordConfirmations {
     sessionKey: string;
     client: ClientKeys | null;
     digest: Uint8Array;
-  }): Promise<{ challengeId: string; challenge: string; keyParameters: Record<string, unknown> }> {
+  }): Promise<{ challengeId: string; challenge: string; keyParameters?: Record<string, unknown> }> {
     this.features.assertEnabled('emailPasswordLogin');
     this.features.assertEnabled('passwordWallet');
     const account = await this.passwordAccount(input.accountId);
@@ -219,7 +193,7 @@ export class EmailConfirmations implements PasswordConfirmations {
     digest: Uint8Array;
     signature: unknown;
     client?: ClientKeys | null;
-  }): Promise<VerifiedEmailConfirmation> {
+  }): Promise<VerifiedPasswordConfirmation> {
     const invalid = () => walletError(400, 'TransactionConfirmationInvalid');
     const client = input.client ?? null;
     if (!this.features.isEnabled('emailPasswordLogin') || !this.features.isEnabled('passwordWallet')) {
@@ -256,7 +230,7 @@ export class EmailConfirmations implements PasswordConfirmations {
       this.limiter.fail(throttleKey, client);
       throw invalid();
     }
-    return {
+    const checked: CheckedConfirmation = {
       kind: 'password',
       challengeId: input.challengeId,
       walletAccountId: input.accountId,
@@ -264,6 +238,7 @@ export class EmailConfirmations implements PasswordConfirmations {
       challenge: row.challenge,
       confirmPublicKey: account.confirm_public_key,
     };
+    return checked;
   }
 
   /**
@@ -273,7 +248,7 @@ export class EmailConfirmations implements PasswordConfirmations {
    * `confirmed` is no confirmation this provider checked.
    */
   async useConfirmation(runner: QueryRunnerLike, confirmed: VerifiedPasswordConfirmation): Promise<void> {
-    const { challenge, confirmPublicKey } = confirmed as Partial<VerifiedEmailConfirmation>;
+    const { challenge, confirmPublicKey } = confirmed as Partial<CheckedConfirmation>;
     if (typeof challenge !== 'string' || !Buffer.isBuffer(confirmPublicKey)) {
       throw walletError(400, 'TransactionConfirmationInvalid');
     }
