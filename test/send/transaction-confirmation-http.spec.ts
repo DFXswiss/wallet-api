@@ -15,7 +15,8 @@ import { UltraSignatureLimiter } from '../../src/bitcoin/ultra/ultra-signature-l
 import { WalletExceptionFilter } from '../../src/common/wallet-exception.filter';
 import { WalletFamilies } from '../../src/config/wallet-families';
 import { WalletFeatureGuard } from '../../src/config/wallet-feature.guard';
-import { WalletFeatures } from '../../src/config/wallet-features';
+import { WalletConfigController } from '../../src/config/wallet-config.controller';
+import { WALLET_FEATURES, WalletFeatures } from '../../src/config/wallet-features';
 import { allFamiliesOn } from '../wallet-families.fixtures';
 import { featuresWith } from '../wallet-features.fixtures';
 
@@ -35,6 +36,43 @@ const CONFIRMATION = {
     authenticatorAttachment: 'platform',
   },
 };
+
+// The feature's only switch is wallet-api's: the app follows `features` of GET /v1/wallet/config (public), where it
+// appears like every other wallet feature, in both positions.
+describe.each([true, false])('GET /v1/wallet/config with transactionPasskeyConfirmation %s', (on) => {
+  let app: INestApplication;
+  let baseUrl: string;
+
+  beforeAll(async () => {
+    const moduleRef = await Test.createTestingModule({
+      controllers: [WalletConfigController],
+      providers: [
+        { provide: WalletFamilies, useValue: allFamiliesOn() },
+        { provide: WalletFeatures, useValue: featuresWith({ transactionPasskeyConfirmation: on }) },
+      ],
+    }).compile();
+    app = moduleRef.createNestApplication({ logger: false });
+    app.setGlobalPrefix('v1');
+    await app.listen(0, '127.0.0.1');
+    baseUrl = (await app.getUrl()).replace('[::1]', '127.0.0.1');
+  });
+
+  afterAll(async () => {
+    await app?.close();
+  });
+
+  it('answers the switch under features, without a session, beside every other feature', async () => {
+    const response = await fetch(`${baseUrl}/v1/wallet/config`);
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as { features: Record<string, boolean> };
+    expect(body.features.transactionPasskeyConfirmation).toBe(on);
+    expect(Object.keys(body.features).sort()).toEqual([...WALLET_FEATURES].sort());
+    // Every other feature is on here: only this switch decides.
+    expect(Object.entries(body.features).filter(([, value]) => !value)).toEqual(
+      on ? [] : [['transactionPasskeyConfirmation', false]],
+    );
+  });
+});
 
 // Feature transactionPasskeyConfirmation over HTTP: the field `confirmation` of the Bitcoin and the Ultra submit passes
 // the global ValidationPipe of src/app-setup.ts (whitelist, transform) unchanged, also when it is malformed (the

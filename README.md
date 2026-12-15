@@ -282,9 +282,12 @@ field or value of a route that stays on refuses it while off as named below, wit
   payment (section "Transaction confirmation"). While it is on, the Spark send (`POST /v1/wallet/spark/send` and its
   `signature`) answers 403 `TransactionConfirmationRequired`, because it takes no confirmation yet. While it is off,
   the route answers 403 `WalletFeatureDisabled`, submit ignores `confirmation` and the Spark send works, exactly as
-  before the feature. The app's full-stack E2E tests it against a local run of
-  this service (`loc.ts`). Switching it on in an environment needs the app that confirms (DFXswiss/app) released there
-  first: a client that sends no confirmation can no longer send a payment while it is on.
+  before the feature, and the app makes no extra request. This switch is the feature's only one: the app has no
+  switch of its own and follows `features.transactionPasskeyConfirmation` of `GET /v1/wallet/config`, so while it is
+  on the app confirms each payment with the passkey and this service checks it. An app version that does not know the
+  feature yet sends no confirmation and gets 403 `TransactionConfirmationRequired` at submit while it is on, so the
+  switch is on only where an app that knows the feature (DFXswiss/app) is deployed. The app's full-stack E2E tests it
+  against a local run of this service (`loc.ts`).
 - `ultra`: the five `/v1/wallet/ultra/:blockchain/*` routes (section "DFX Ultra").
 - `walletManagement`: every route of `/v1/wallet/wallets` (section "Wallets"): the wallet list of the account,
   watch-only wallets from addresses, extended public keys, or output descriptors, the script-type candidates of an
@@ -1595,10 +1598,11 @@ confirms with its passkey alone like a PRF account (no password, no PRF output r
 evaluates no PRF.
 
 A later route that queues a signed payment (for example a speed-up) calls the same check in two places, as `POST
-submit` does: `const confirmed = await this.sendService.confirmationOf(walletAccountId, sessionKey, { blockchain,
-prepareId, txid }, dto.confirmation)` after its answer of an already queued payment, and
-`await spend.useConfirmation(confirmed)` under the spend lock right before `spend.queue(...)`; its prepared payment
-is then confirmable through `confirm/begin` as long as it is a row of `bitcoin_prepared_payment`.
+submit` does: `const checked = await this.sendService.confirmationOrQueued(walletAccountId, sessionKey, { blockchain,
+prepareId, txid }, dto.confirmation)` after its answer of an already queued payment (when `checked.queued`, it answers
+the queued payment like a repeat: an earlier attempt queued it and used the confirmation up meanwhile), and
+`await spend.useConfirmation(checked.confirmed)` under the spend lock right before `spend.queue(...)`; its prepared
+payment is then confirmable through `confirm/begin` as long as it is a row of `bitcoin_prepared_payment`.
 
 The Spark send (family `spark`, section "Spark") takes no confirmation yet: a prepared Spark send is no row of
 `bitcoin_prepared_payment`, so `confirm/begin` cannot bind a challenge to it. So while this feature is on, the Spark
