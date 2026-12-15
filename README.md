@@ -271,8 +271,10 @@ field or value of a route that stays on refuses it while off as named below, wit
   stored while it was on.
 - `transactionPasskeyConfirmation`: `POST /v1/wallet/bitcoin/:blockchain/prepare/:prepareId/confirm/begin` and the
   field `confirmation` that `POST submit` of the Bitcoin and Ultra routes then require before they queue a signed
-  payment (section "Transaction confirmation"). While it is off, the route answers 403 `WalletFeatureDisabled` and
-  submit ignores `confirmation`, exactly as before the feature. The app's full-stack E2E tests it against a local run of
+  payment (section "Transaction confirmation"). While it is on, the Spark send (`POST /v1/wallet/spark/send` and its
+  `signature`) answers 403 `TransactionConfirmationRequired`, because it takes no confirmation yet. While it is off,
+  the route answers 403 `WalletFeatureDisabled`, submit ignores `confirmation` and the Spark send works, exactly as
+  before the feature. The app's full-stack E2E tests it against a local run of
   this service (`loc.ts`). Switching it on in an environment needs the app that confirms (DFXswiss/app) released there
   first: a client that sends no confirmation can no longer send a payment while it is on.
 - `ultra`: the five `/v1/wallet/ultra/:blockchain/*` routes (section "DFX Ultra").
@@ -396,6 +398,10 @@ Error codes of these routes, besides `WalletFamilyDisabled`, `SessionRequired`, 
 | `SparkDestinationUnsupported` | 400    | the destination is neither a mainnet Spark address nor a mainnet BOLT11 invoice         |
 | `SparkAmountRequired`         | 400    | a send to a Spark address has no amount                                                 |
 | `SparkInvoiceSendOpen`        | 409    | the account has a send to this invoice that is open or not settled yet                  |
+
+While the feature `transactionPasskeyConfirmation` is on, `POST /v1/wallet/spark/send` and
+`POST /v1/wallet/spark/send/:id/signature` answer 403 `TransactionConfirmationRequired` after the validation of the
+body and store nothing: a Spark send takes no passkey confirmation yet (section "Transaction confirmation").
 
 ## Esplora proxy
 
@@ -1314,6 +1320,8 @@ Each wallet account may send 10 prepares per minute (a sliding window, in each r
 the session check and the JSON type check uses this budget, also one that then fails. An account that already has 20
 unexpired, unsubmitted prepared payments, not counting those this prepare replaces (above), is refused with 429
 `PrepareRateLimited` after the request checks, and again under the lock, after the release, when the payment is stored.
+The passkey confirmation of a prepared payment (`POST prepare/:prepareId/confirm/begin`, section "Transaction
+confirmation") does not use this budget: it has one of its own, 10 per minute.
 
 `inputs[]` are `{ txid, vout, value, address }` in transaction order; the device signs input `i` with the key of
 `inputs[i].address`. `outputs[]` are `{ address, value, kind }` in transaction order, `kind` being `destination` or
@@ -1400,7 +1408,9 @@ Errors:
 ### `POST submit`
 
 Request: `{ "prepareId": uuid }` and at most one of `transactionHex` (the signed transaction) and `psbt` (the signed
-PSBT in base64, finalized or not; this service finalizes it, which needs no key).
+PSBT in base64, finalized or not; this service finalizes it, which needs no key), and, while the feature
+`transactionPasskeyConfirmation` is on, `confirmation: { challengeId, response }`, the passkey confirmation of exactly
+this prepared payment (section "Transaction confirmation"; ignored while the feature is off).
 
 Without either, submit answers the stored outcome of the prepared payment, for a client that lost the answer or the
 signed transaction (a reload, a new login): the answers of a repeated submit below, or 409 `PaymentNotSubmitted` when
@@ -1459,6 +1469,12 @@ Errors:
 - 400 `TransactionNotSigned`: an input is no complete P2WPKH spend of the prepared input (no witness, a witness not of
   two items, an empty or longer than 73-byte signature, a public key that is not compressed or not the key of the
   prepared input's address), also on a repeat after a successful submit; or the PSBT cannot be finalized.
+- 403 `TransactionConfirmationRequired` (feature `transactionPasskeyConfirmation` on): a signed submit that would queue
+  the payment without `confirmation`. Nothing is queued (section "Transaction confirmation").
+- 400 `TransactionConfirmationInvalid` (feature `transactionPasskeyConfirmation` on): `confirmation` is not a valid
+  passkey confirmation of exactly this payment, account and session (another payment, used, expired, without user
+  verification, with PRF results, a revoked passkey, a malformed value), or its passkey was revoked before the payment
+  was queued. Nothing is queued (section "Transaction confirmation").
 - 404 `EsploraNotConfigured`: unknown `:blockchain`, or `BitcoinRegtest` on `prd`.
 - 404 `PrepareNotFound`: `prepareId` is not a UUID, unknown, deleted, or another wallet's or another blockchain's id,
   or the id of a DFX Ultra prepared payment (submitted or not; section "DFX Ultra").
@@ -1529,8 +1545,10 @@ payment"), and `POST /v1/wallet/ultra/:blockchain/submit` ("DFX Ultra").
    account) under its own purpose `confirm`. Errors: 403 `WalletFamilyDisabled`, 403 `WalletFeatureDisabled` while the
    feature is off (before the session check and any database access), 401 without a valid session, 404
    `EsploraNotConfigured`, 404 `PrepareNotFound`, 404 `PasskeyCredentialNotFound` (no active passkey), 409
-   `PrepareAlreadySubmitted`, 410 `PrepareExpired` (also when it was released), 429 `PrepareRateLimited` (the prepare
-   budget), 429 `ChallengeRateLimited`, 503 `ChallengeLockBusy` (with `Retry-After`).
+   `PrepareAlreadySubmitted`, 410 `PrepareExpired` (also when it was released), 429 `PrepareRateLimited` (10 begins
+   per account and minute in each running instance, a budget of its own apart from that of `POST prepare`, taken after
+   the session check and before any database read, also by a begin that then fails), 429 `ChallengeRateLimited`, 503
+   `ChallengeLockBusy` (with `Retry-After`).
 2. The device runs the ceremony only for a challenge bound to the transaction it signs: the answer names its
    `prepareId` and the txid the device computed from the PSBT it checked, and the last 32 bytes of the challenge are
    the digest above of exactly these (`WalletApiAuth.transactionConfirmation` of `@dfx.swiss/wallet`); otherwise it
@@ -1540,7 +1558,9 @@ payment"), and `POST /v1/wallet/ultra/:blockchain/submit` ("DFX Ultra").
    Submit checks it after the answers of an already submitted payment and before the spend lock: a `confirm` challenge
    of this account and session that carries the digest of exactly this payment, unused and unexpired, answered with user
    verification by an active passkey of the account, verified with the same WebAuthn verifier as a login. It uses the
-   challenge up in the database transaction that queues the payment, right before the payment is queued; a payment
+   challenge up in the database transaction that queues the payment, right before the payment is queued, and only
+   while that passkey is still an active passkey of the account: the statement holds the passkey's row against a
+   revocation, so a passkey revoked after the check queues nothing (400 `TransactionConfirmationInvalid`); a payment
    refused there (for example 410 `PrepareExpired` or 409 `PaymentUnresolved`) keeps its confirmation, which then
    expires. Errors, in the catalog: 403 `TransactionConfirmationRequired` (no `confirmation`), 400
    `TransactionConfirmationInvalid` (any other refusal: another payment, account or session, used, expired, without user
@@ -1564,14 +1584,17 @@ prepareId, txid }, dto.confirmation)` after its answer of an already queued paym
 `await spend.useConfirmation(confirmed)` under the spend lock right before `spend.queue(...)`; its prepared payment
 is then confirmable through `confirm/begin` as long as it is a row of `bitcoin_prepared_payment`.
 
-The Spark send (`POST /v1/wallet/spark/send/:id/signature`, family `spark`) is the one route that accepts a signed
-transfer without this check: a prepared Spark send is no row of `bitcoin_prepared_payment`, so `confirm/begin` cannot
-bind a challenge to it. The app (DFXswiss/app) has no Spark send. The family `spark` is therefore not switched on
-in an environment where `transactionPasskeyConfirmation` is on until that route takes the confirmation: `confirm/begin`
-for a prepared Spark send with the target `{ blockchain: 'Spark', prepareId: <send id>, txid: <SHA-256 hex of the
-prepared package> }`, and in the signature route
+The Spark send (family `spark`, section "Spark") takes no confirmation yet: a prepared Spark send is no row of
+`bitcoin_prepared_payment`, so `confirm/begin` cannot bind a challenge to it. So while this feature is on, the Spark
+send refuses: `POST /v1/wallet/spark/send` and `POST /v1/wallet/spark/send/:id/signature` answer 403
+`TransactionConfirmationRequired` after the family check, the session check and the validation of the body, and store
+nothing; no send is prepared and none is set to `signed`, so the sync service publishes nothing. A send prepared
+before the feature was switched on stays prepared until it expires or the device refuses it. This holds until the
+Spark send takes the confirmation: `confirm/begin` for a prepared Spark send with the target `{ blockchain: 'Spark',
+prepareId: <send id>, txid: <SHA-256 hex of the prepared package> }`, and in the signature route
 `const confirmed = await this.confirmations.check(walletAccountId, request.walletSessionKey, target, dto.confirmation)`
-before the signature is stored, with the challenge used up in the transaction that stores it.
+before the signature is stored, with the challenge used up in the transaction that stores it. Every other route that
+reaches the Spark SDK through the sync service (session, sign requests, receive) moves no value out of the wallet.
 
 ### Cancel a payment
 
@@ -1676,9 +1699,12 @@ the session check and the body. Each one answers from the database only.
   A device PSBT carries the previous transactions of `prepare` and can come close to that limit alone, so a client
   combines the devices one at a time: it sends the first device's PSBT, then the `psbt` of that answer, which carries
   no previous transactions, together with the second device's PSBT.
-- `submit` `{ preparedId, psbt }`: finalizes a PSBT with two valid signatures on every input (400 `TransactionNotSigned`
-  otherwise) and queues the transaction for the broadcaster of the sync service. It answers like `POST submit` of the
-  Bitcoin routes, also 409 `PaymentUnresolved` while another payment of the wallet account is `queued`.
+- `submit` `{ preparedId, psbt }`, and `confirmation: { challengeId, response }` while the feature
+  `transactionPasskeyConfirmation` is on (section "Transaction confirmation": `confirm/begin` with the `preparedId`):
+  finalizes a PSBT with two valid signatures on every input (400 `TransactionNotSigned` otherwise) and queues the
+  transaction for the broadcaster of the sync service. It answers like `POST submit` of the Bitcoin routes, also 409
+  `PaymentUnresolved` while another payment of the wallet account is `queued`, and 403
+  `TransactionConfirmationRequired` and 400 `TransactionConfirmationInvalid` as there.
 - `combine` and `submit` share a budget of 20 requests per wallet account and minute in each instance (429
   `SignatureRateLimited`), taken before the PSBTs are decoded.
 - An Ultra prepared payment is released like a single-key one with
