@@ -19,6 +19,12 @@ export type MempoolAncestor = {
   vsize: number;
   /** The txids of its own unconfirmed parents (each one a key of the same map). */
   parents: string[];
+  /**
+   * True when it may have unconfirmed parents the sync service never stored (Electrum named it with unconfirmed
+   * parents, or did not say, and an input's transaction is not stored): its fee, size and chain limits are unknown, so
+   * a payment never spends an output that depends on it.
+   */
+  unknownParents?: boolean;
 };
 
 /** What the payment adds for its unconfirmed ancestors. */
@@ -52,10 +58,11 @@ const feeOf = (ancestor: MempoolAncestor): number => ancestor.fee ?? 0;
  * The fee a payment of `childVsize` vB at `feeRate` sat/vB must add for its unconfirmed ancestors (`ancestors`: every
  * unconfirmed transaction it depends on, directly or not).
  *
- * An ancestor whose own ancestor set (itself included) already pays the fee rate is mined without the payment, together
- * with that set, so it and its ancestors are left out. The payment pays for the rest: the fee rate times their vsize
- * minus the fee they already pay, rounded up, and never below 0. A parent that pays the fee rate itself therefore adds
- * nothing. An ancestor with an unknown fee counts with 0.
+ * Miners take ancestors without the payment as long as one of them, with those of its own ancestors not taken yet,
+ * pays the fee rate: the one of the highest such rate first, then the rest is scored again. What is left the payment
+ * pays for: the fee rate times its vsize minus the fee it already pays, rounded up, and never below 0. A parent that
+ * pays the fee rate itself therefore adds nothing, and the surplus of a high-fee ancestor mined alone never lowers the
+ * fee for a low-fee one that stays behind. An ancestor with an unknown fee counts with 0.
  *
  * Throws 422 `TooManyUnconfirmedAncestors` when the payment would have more than {@link MAX_ANCESTOR_COUNT} transactions
  * in its ancestor set or more than {@link MAX_ANCESTOR_VSIZE} vB with them.
@@ -70,17 +77,30 @@ export function packageFeeDeficit(
   if (all.length + 1 > MAX_ANCESTOR_COUNT || totalVsize + childVsize > MAX_ANCESTOR_VSIZE) {
     throw walletError(422, 'TooManyUnconfirmedAncestors');
   }
+  // The miner's selection by ancestor score: take the ancestor whose set (counting only what is not taken yet) has the
+  // highest fee rate; while that rate meets the target, the set is mined without the payment and leaves, and the rest
+  // is scored again. The surplus of a set mined alone never pays for what stays behind.
   const minedAlone = new Set<string>();
-  for (const ancestor of all) {
-    if (minedAlone.has(ancestor.txid)) {
-      continue;
+  for (;;) {
+    let best: { set: MempoolAncestor[]; fee: number; vsize: number } | undefined;
+    for (const ancestor of all) {
+      if (minedAlone.has(ancestor.txid)) {
+        continue;
+      }
+      const set = [...ancestorSet(ancestor.txid, ancestors)]
+        .filter((txid) => !minedAlone.has(txid))
+        .map((txid) => ancestors.get(txid) as MempoolAncestor);
+      const vsize = set.reduce((sum, each) => sum + each.vsize, 0);
+      const fee = set.reduce((sum, each) => sum + feeOf(each), 0);
+      // fee / vsize > best.fee / best.vsize without the rounding of a division.
+      if (!best || fee * best.vsize > best.fee * vsize) {
+        best = { set, fee, vsize };
+      }
     }
-    const set = [...ancestorSet(ancestor.txid, ancestors)].map((txid) => ancestors.get(txid) as MempoolAncestor);
-    const vsize = set.reduce((sum, each) => sum + each.vsize, 0);
-    const fee = set.reduce((sum, each) => sum + feeOf(each), 0);
-    if (fee >= feeRate * vsize) {
-      set.forEach((each) => minedAlone.add(each.txid));
+    if (!best || best.fee < feeRate * best.vsize) {
+      break;
     }
+    best.set.forEach((each) => minedAlone.add(each.txid));
   }
   const unpaid = all.filter((ancestor) => !minedAlone.has(ancestor.txid));
   const vsize = unpaid.reduce((sum, ancestor) => sum + ancestor.vsize, 0);

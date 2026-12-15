@@ -275,36 +275,69 @@ export function selectWithinPreviousBytes(
   return { selection, oversized };
 }
 
-/** Rounds of selection and package fee before prepare gives up; a round only ever adds inputs, so few are needed. */
+/**
+ * The UTXOs without those whose unconfirmed ancestry reaches a transaction with unknown unconfirmed parents
+ * (`unknownParents`, typically an incoming payment whose sender's transaction spends unconfirmed outputs the sync
+ * service never stored): their fee, size and chain limits cannot be known, so they are not spent until they confirm.
+ * One ancestor walk per distinct unconfirmed transaction; confirmed UTXOs pass unread.
+ */
+export async function withoutUnknownAncestry(
+  utxos: readonly BudgetedUtxo[],
+  ancestorsOf: (txids: string[]) => Promise<Map<string, MempoolAncestor>>,
+): Promise<BudgetedUtxo[]> {
+  const unknown = new Set<string>();
+  for (const txid of new Set(utxos.filter((utxo) => !utxo.confirmed).map((utxo) => utxo.txid))) {
+    const ancestors = await ancestorsOf([txid]);
+    if ([...ancestors.values()].some((ancestor) => ancestor.unknownParents === true)) {
+      unknown.add(txid);
+    }
+  }
+  return utxos.filter((utxo) => utxo.confirmed || !unknown.has(utxo.txid));
+}
+
+/** Rounds of selection and package fee before prepare gives up; `extraFee` grows every round, so few are needed. */
 export const MAX_PACKAGE_FEE_ROUNDS = 8;
 
 /**
  * {@link selectWithinPreviousBytes} with child pays for parent: when the selection spends unconfirmed outputs, the fee
  * their unconfirmed ancestors lack for the fee rate ({@link packageFeeDeficit}) is added to the fee (`extraFee`) and the
- * selection runs again with it, until the inputs need no other deficit. Confirmed outputs come first in the order of
- * the selection, so unconfirmed ones are spent only when the confirmed ones do not pay; a higher fee only extends the
- * selection, so the deficit only grows from round to round. `packageFee` is null when no unconfirmed output is spent.
+ * selection runs again with it. Confirmed outputs come first in the order of the selection, so unconfirmed ones are
+ * spent only when the confirmed ones do not pay.
+ *
+ * The deficit of a selection can be lower than the one of the round before: an input added for the higher fee may come
+ * from a transaction that pays well for an ancestor the first inputs depend on. `extraFee` therefore never goes down:
+ * when a selection needs less than the fee it was selected for, its own inputs are kept and priced again with exactly
+ * their deficit (`spendAll`), so the fee always matches the inputs and the loop never flips between two selections.
+ * `packageFee` is null when no unconfirmed output is spent.
  */
 export async function selectWithPackageFee(
   utxos: readonly BudgetedUtxo[],
-  request: Omit<CoinSelectionRequest, 'utxos' | 'extraFee'>,
+  request: Omit<CoinSelectionRequest, 'utxos' | 'extraFee' | 'spendAll'>,
   ancestorsOf: (txids: string[]) => Promise<Map<string, MempoolAncestor>>,
 ): Promise<{ selection: CoinSelection; oversized: number; packageFee: PackageFee | null }> {
+  const deficitOf = async (selection: CoinSelection): Promise<PackageFee | null> => {
+    const unconfirmed = [...new Set(selection.inputs.filter((input) => !input.confirmed).map((input) => input.txid))];
+    return unconfirmed.length === 0
+      ? null
+      : packageFeeDeficit(await ancestorsOf(unconfirmed), selection.vsize, request.feeRate);
+  };
   let extraFee = 0;
   for (let round = 0; round < MAX_PACKAGE_FEE_ROUNDS; round++) {
     const { selection, oversized } = selectWithinPreviousBytes(utxos, { ...request, extraFee });
-    const unconfirmed = [...new Set(selection.inputs.filter((input) => !input.confirmed).map((input) => input.txid))];
-    const packageFee =
-      unconfirmed.length === 0
-        ? null
-        : packageFeeDeficit(await ancestorsOf(unconfirmed), selection.vsize, request.feeRate);
-    if ((packageFee?.fee ?? 0) === extraFee) {
+    const packageFee = await deficitOf(selection);
+    const needed = packageFee?.fee ?? 0;
+    if (needed === extraFee) {
       return { selection, oversized, packageFee };
     }
-    extraFee = packageFee?.fee ?? 0;
+    if (needed < extraFee) {
+      // These inputs pay with less: the same inputs, priced with their own deficit (less fee, so they still pay).
+      const priced = selectCoins({ ...request, utxos: selection.inputs, extraFee: needed, spendAll: true });
+      return { selection: priced, oversized, packageFee: await deficitOf(priced) };
+    }
+    extraFee = needed;
   }
-  // Not reached in practice (the deficit only grows and is bounded by the ancestor limits); refused rather than paying a
-  // fee that does not match the inputs.
+  // Not reached in practice (`extraFee` grows every round and is bounded by the ancestor limits); refused rather than
+  // paying a fee that does not match the inputs.
   throw walletError(422, 'InsufficientFunds');
 }
 
@@ -439,15 +472,16 @@ export class BitcoinSendService {
         previousBytes: output.previousBytes,
       }));
 
+      const ancestorsOf = (txids: string[]) => tx.mempoolAncestors(txids, MAX_ANCESTOR_COUNT);
       const { selection, oversized, packageFee } = await selectWithPackageFee(
-        utxos,
+        await withoutUnknownAncestry(utxos, ancestorsOf),
         {
           amount,
           feeRate,
           destinationScriptLength: destination.script.length,
           destinationDust: DUST_THRESHOLD[destination.type],
         },
-        (txids) => tx.mempoolAncestors(txids, MAX_ANCESTOR_COUNT),
+        ancestorsOf,
       );
       const derivations = withDerivation
         ? await this.paymentDerivations(

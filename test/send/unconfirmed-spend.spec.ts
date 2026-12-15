@@ -1,5 +1,5 @@
 import { HttpException } from '@nestjs/common';
-import { BudgetedUtxo, selectWithPackageFee } from '../../src/bitcoin/bitcoin-send.service';
+import { BudgetedUtxo, selectWithPackageFee, withoutUnknownAncestry } from '../../src/bitcoin/bitcoin-send.service';
 import { compareUtxos, selectCoins } from '../../src/bitcoin/coin-selection';
 import {
   MAX_ANCESTOR_COUNT,
@@ -55,6 +55,16 @@ describe('the fee a payment adds for its unconfirmed ancestors (child pays for p
     // g (1 sat/vB) <- p (9 sat/vB): together 5 sat/vB, so they are mined without the payment. q pays 1 sat/vB alone.
     const entries = mempool(ancestor('g', 100, 100), ancestor('p', 900, 100, ['g']), ancestor('q', 100, 100));
     expect(packageFeeDeficit(entries, 141, 5)).toEqual({ fee: 400, ancestorCount: 3, ancestorVsize: 100 });
+  });
+
+  it('never lets the surplus of a high-fee ancestor that miners take alone pay for a low-fee one behind it', () => {
+    // Review 1, defect 1: Y 100 vB at 100 sat/vB; X spends Y, 100 vB at 1 sat/vB; the payment at 10 sat/vB. Miners
+    // take Y alone; X stays and lacks 9 sat/vB × 100 vB.
+    const entries = mempool(ancestor('y', 10_000, 100), ancestor('x', 100, 100, ['y']));
+    expect(packageFeeDeficit(entries, 110, 10)).toEqual({ fee: 900, ancestorCount: 2, ancestorVsize: 100 });
+    // Scored again after each set taken: z (20 sat/vB) behind y is taken next, x still stays.
+    const more = mempool(ancestor('y', 10_000, 100), ancestor('z', 2_000, 100, ['y']), ancestor('x', 100, 100, ['y']));
+    expect(packageFeeDeficit(more, 110, 10)).toEqual({ fee: 900, ancestorCount: 3, ancestorVsize: 100 });
   });
 
   it('pays for the whole chain when the ancestors together are below the rate', () => {
@@ -152,6 +162,29 @@ describe('coin selection with unconfirmed outputs', () => {
     expect(result.selection.amount).toBe(38_181 - 110 * 2 - 141);
   });
 
+  it('pays with inputs whose deficit drops when one more is added, instead of flipping to InsufficientFunds', async () => {
+    // Review 1, defect 2: X (1000 vB, fee 0) holds 41,000 sat of the wallet; Z spends X (100 vB, fee 100,000) and
+    // holds 10,000 sat. X alone needs 2,000 sat for X; with Z, miners take X and Z without the payment, so nothing.
+    const x = 'a'.repeat(64);
+    const z = 'b'.repeat(64);
+    const all = mempool(ancestor(x, 0, 1_000), ancestor(z, 100_000, 100, [x]));
+    const closure = async (txids: string[]) => {
+      const found = new Map<string, MempoolAncestor>();
+      const queue = [...txids];
+      while (queue.length > 0) {
+        const next = all.get(queue.pop() as string) as MempoolAncestor;
+        found.set(next.txid, next);
+        queue.push(...next.parents);
+      }
+      return found;
+    };
+    const result = await selectWithPackageFee([utxo(41_000, 'a', false), utxo(10_000, 'b', false)], request, closure);
+    expect(result.selection.inputs.map((input) => input.value)).toEqual([41_000, 10_000]);
+    expect(result.packageFee).toEqual({ fee: 0, ancestorCount: 2, ancestorVsize: 0 });
+    // The fee matches the inputs: the rate for 2 inputs with change, nothing more.
+    expect(result.selection).toMatchObject({ vsize: 209, fee: 418, change: 51_000 - 40_000 - 418 });
+  });
+
   it('answers InsufficientFunds when the deficit is more than the balance can pay', async () => {
     expect(
       await walletCodeAsync(() =>
@@ -186,7 +219,8 @@ describe('prepare from unconfirmed outputs (the refund of a cancelled payment)',
     expect(prepared.inputs).toEqual([{ txid: refund.txid, vout: 0, value: 38_181, address: RECEIVE }]);
     expect(prepared).toMatchObject({ fee: 282, vsize: 141, feeRate: 2 });
     expect(prepared.packageFee).toEqual({ fee: 0, ancestorCount: 1, ancestorVsize: 0 });
-    expect(store.ancestorReads).toEqual([[refund.txid]]);
+    // Once to check that its chain is known, once for the fee of the selection.
+    expect(store.ancestorReads).toEqual([[refund.txid], [refund.txid]]);
     // It can be signed and queued like any payment.
     await expect(
       service.submit(ACCOUNT, REGTEST, { prepareId: prepared.prepareId, transactionHex: signedHex(prepared) }),
@@ -234,5 +268,50 @@ describe('prepare from unconfirmed outputs (the refund of a cancelled payment)',
         service.prepare(ACCOUNT, REGTEST, prepareDto({ amount: '30000', includeUnconfirmed: true })),
       ),
     ).toEqual({ status: 422, code: 'TooManyUnconfirmedAncestors' });
+  });
+
+  it('never spends an output whose unconfirmed ancestry has parents the sync service never stored', async () => {
+    // Review 1, defect 3: an incoming payment whose sender's transaction spends unconfirmed outputs that touch no
+    // wallet address. Neither their fee nor the chain limits can be known, so it waits for its confirmation.
+    const { service, store, refund } = unconfirmedOnly(10_000);
+    store.mempool.set(refund.txid, { ...ancestor(refund.txid, 10_000, 141), unknownParents: true });
+    expect(
+      await walletCodeAsync(() =>
+        service.prepare(ACCOUNT, REGTEST, prepareDto({ amount: '30000', includeUnconfirmed: true })),
+      ),
+    ).toEqual({ status: 422, code: 'InsufficientFunds' });
+    // Also when it is only an ancestor of the output; an unconfirmed output with a known chain is still spent.
+    const known = store.fund(60_000, 'c', RECEIVE, false);
+    store.mempool.set(known.txid, ancestor(known.txid, 10_000, 141));
+    const behind = store.fund(70_000, 'd', RECEIVE, false);
+    store.mempool.set(behind.txid, ancestor(behind.txid, 10_000, 141, [refund.txid]));
+    const prepared = await service.prepare(ACCOUNT, REGTEST, prepareDto({ amount: '30000', includeUnconfirmed: true }));
+    expect(prepared.inputs.map((input) => input.txid)).toEqual([known.txid]);
+  });
+});
+
+describe('leaving out outputs of an unknown unconfirmed ancestry', () => {
+  const utxo = (id: string, confirmed: boolean): BudgetedUtxo => ({
+    txid: id.repeat(64),
+    vout: 0,
+    value: 50_000,
+    address: RECEIVE,
+    confirmed,
+    previousBytes: 200,
+  });
+
+  it('keeps confirmed outputs unread and unconfirmed ones whose chain is known', async () => {
+    const reads: string[][] = [];
+    const unknown = 'b'.repeat(64);
+    const kept = await withoutUnknownAncestry(
+      [utxo('a', true), utxo('b', false), utxo('c', false), utxo('c', false)],
+      async (txids) => {
+        reads.push(txids);
+        return mempool({ ...ancestor(txids[0], 100, 100), unknownParents: txids[0] === unknown });
+      },
+    );
+    expect(kept.map((each) => each.txid[0])).toEqual(['a', 'c', 'c']);
+    // One walk per distinct unconfirmed transaction.
+    expect(reads).toEqual([['b'.repeat(64)], ['c'.repeat(64)]]);
   });
 });

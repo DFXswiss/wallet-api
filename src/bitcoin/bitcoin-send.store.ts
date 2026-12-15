@@ -324,23 +324,39 @@ export class SpendTransaction {
    * The unconfirmed transactions the transactions `txids` depend on, themselves included when they are unconfirmed:
    * every stored transaction without a block reached from them through the inputs, with its fee (the one the sync
    * service stored, else the outbox's for a payment of this wallet; null when neither knows it) and vsize. An input
-   * whose transaction is not stored, or is in a block, ends the walk there. Stops once more than `limit` are found
-   * (the caller refuses such a payment anyway).
+   * whose transaction is in a block ends the walk there. An input whose transaction is not stored ends it too; then
+   * the transaction is `unknownParents` unless the sync service stored that Electrum named it without unconfirmed
+   * parents (`unconfirmed_parents` false): its chain may go on beyond what is stored. Stops once more than `limit` are
+   * found (the caller refuses such a payment anyway).
    */
   async mempoolAncestors(txids: readonly string[], limit: number): Promise<Map<string, MempoolAncestor>> {
     const found = new Map<string, MempoolAncestor>();
+    const inputsOf = new Map<string, { inputs: string[]; noUnconfirmedParents: boolean }>();
+    const seen = new Set<string>();
+    const missing = new Set<string>();
     let next = [...new Set(txids)];
     while (next.length > 0 && found.size <= limit) {
-      const rows: { txid: string; rawHex: string; fee: string | null; vsize: number }[] = await this.runner.query(
-        `SELECT t."txid", t."raw_hex" AS "rawHex", t."vsize",
+      next.forEach((txid) => seen.add(txid));
+      const rows: {
+        txid: string;
+        rawHex: string;
+        fee: string | null;
+        vsize: number;
+        blockHeight: number | null;
+        unconfirmedParents: boolean | null;
+      }[] = await this.runner.query(
+        `SELECT t."txid", t."raw_hex" AS "rawHex", t."vsize", t."block_height" AS "blockHeight",
+           t."unconfirmed_parents" AS "unconfirmedParents",
            COALESCE(t."fee", (SELECT o."fee" FROM "btc_outgoing_transaction" o
              WHERE o."blockchain" = t."blockchain" AND o."txid" = t."txid" ORDER BY o."created_at" DESC LIMIT 1)) AS "fee"
          FROM "btc_transaction" t
-         WHERE t."blockchain" = $1 AND t."txid" = ANY($2::text[]) AND t."block_height" IS NULL`,
+         WHERE t."blockchain" = $1 AND t."txid" = ANY($2::text[])`,
         [this.blockchain, next],
       );
+      const stored = new Set(rows.map((row) => row.txid));
+      next.filter((txid) => !stored.has(txid)).forEach((txid) => missing.add(txid));
       const parents = new Set<string>();
-      for (const row of rows) {
+      for (const row of rows.filter((each) => each.blockHeight === null)) {
         const tx = parseRawTransaction(Buffer.from(row.rawHex, 'hex'), MAX_PREVIOUS_TRANSACTION_BYTES);
         const inputs = [...new Set(tx.inputs.map((input) => input.txid))];
         found.set(row.txid, {
@@ -349,13 +365,19 @@ export class SpendTransaction {
           vsize: Number(row.vsize),
           parents: inputs,
         });
-        inputs.filter((txid) => !found.has(txid)).forEach((txid) => parents.add(txid));
+        inputsOf.set(row.txid, { inputs, noUnconfirmedParents: row.unconfirmedParents === false });
+        inputs.filter((txid) => !seen.has(txid)).forEach((txid) => parents.add(txid));
       }
       next = [...parents];
     }
-    // Only unconfirmed transactions that were found are parents: a confirmed or unknown input ends the walk.
     for (const ancestor of found.values()) {
-      ancestor.parents = ancestor.parents.filter((txid) => found.has(txid));
+      const { inputs, noUnconfirmedParents } = inputsOf.get(ancestor.txid) as {
+        inputs: string[];
+        noUnconfirmedParents: boolean;
+      };
+      // Only unconfirmed transactions that were found are parents: a confirmed or unknown input ends the walk.
+      ancestor.parents = inputs.filter((txid) => found.has(txid));
+      ancestor.unknownParents = !noUnconfirmedParents && inputs.some((txid) => missing.has(txid));
     }
     return found;
   }

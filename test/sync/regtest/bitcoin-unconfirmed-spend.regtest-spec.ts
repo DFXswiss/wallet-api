@@ -363,4 +363,58 @@ describe('spending unconfirmed outputs against regtest (wallet-api, sync service
     // The dropped payment never comes back.
     expect(() => cli('getmempoolentry', child.txid)).toThrow();
   });
+
+  it('waits for the confirmation of an incoming payment whose sender spends unconfirmed outputs', async () => {
+    // The sender's chain: A pays the sender itself and stays unconfirmed; B spends A's output and pays the wallet.
+    // A touches no wallet address, so the sync service never stores it; Electrum names B with height -1.
+    const address = addressOf(0, 3);
+    const senderAddress = cli('-rpcwallet=t', 'getnewaddress');
+    const a = fundAddress(senderAddress, '1');
+    const vout = cliJson<{ vout: Array<{ n: number; scriptPubKey: { address: string } }> }>(
+      'getrawtransaction',
+      a,
+      'true',
+    ).vout.find((output) => output.scriptPubKey.address === senderAddress)?.n as number;
+    const unsigned = cli(
+      'createrawtransaction',
+      JSON.stringify([{ txid: a, vout }]),
+      JSON.stringify([{ [address]: 0.3 }, { [senderAddress]: 0.699 }]),
+    );
+    const signed = cliJson<{ hex: string; complete: boolean }>(
+      '-rpcwallet=t',
+      'signrawtransactionwithwallet',
+      unsigned,
+    );
+    expect(signed.complete).toBe(true);
+    const b = cli('sendrawtransaction', signed.hex);
+    await synced(b, false);
+    expect(
+      await one<{ unconfirmed_parents: boolean | null }>(
+        `SELECT "unconfirmed_parents" FROM "btc_transaction" WHERE "txid" = $1`,
+        [b],
+      ),
+    ).toEqual({ unconfirmed_parents: true });
+    expect(await one(`SELECT 1 FROM "btc_transaction" WHERE "txid" = $1`, [a])).toBeUndefined();
+
+    // Its output is shown, but not spent while A's fee and chain are unknown.
+    const request = {
+      addresses: [address],
+      changeAddress: addressOf(1, 7),
+      destination: minerAddress,
+      amount: '10000000',
+      feeRateSatPerVb: 2,
+      includeUnconfirmed: true,
+    };
+    expect(await code(() => patiently(() => service.prepare(ACCOUNT, REGTEST, request)))).toEqual({
+      status: 422,
+      code: 'InsufficientFunds',
+    });
+
+    // Once A and B are in a block, it is spent like any confirmed output.
+    mine(1, minerAddress);
+    await synced(b, true);
+    const after = await sendFrom([address], 7, '10000000', 2);
+    expect(after.inputs.map((input) => input.txid)).toEqual([b]);
+    expect(after.packageFee).toBeUndefined();
+  });
 });

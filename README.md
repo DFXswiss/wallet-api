@@ -1125,8 +1125,11 @@ Request:
 - `includeUnconfirmed` (default `false`): also spend unconfirmed UTXOs. Confirmed UTXOs come first in the selection, so
   unconfirmed ones are spent only when the confirmed ones do not pay. When the payment spends one, the fee also pays
   what its unconfirmed ancestors (the stored transactions without a block reached through the inputs) lack for the fee
-  rate, so the payment and those ancestors together pay it (child pays for parent): an ancestor whose own ancestor set
-  pays the rate is left out, the rest pays `ceil(rate × vsize) − fee`, an unknown ancestor fee counts as 0. The answer
+  rate, so the payment and those ancestors together pay it (child pays for parent): ancestors that miners take without
+  the payment (repeatedly the one whose not yet taken ancestor set has the highest rate, while that rate meets the
+  target) are left out, the rest pays `ceil(rate × vsize) − fee`, an unknown ancestor fee counts as 0. An unconfirmed
+  output whose ancestry reaches a transaction with unconfirmed parents the sync service never stored (Electrum's height
+  -1, stored as `btc_transaction.unconfirmed_parents`; NULL counts as unknown) is not spent until it confirms. The answer
   then carries `packageFee` (`fee`, the sats of `fee` added for them; `ancestorCount`; `ancestorVsize`, the vB they
   pay for), and `fee` is `feeRate × vsize + changeAddedToFee + packageFee.fee`. More than 25 transactions or 101 kvB in
   the ancestor set (Bitcoin Core's default policy) answers 422 `TooManyUnconfirmedAncestors`.

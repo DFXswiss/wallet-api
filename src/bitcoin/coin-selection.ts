@@ -69,6 +69,8 @@ export type CoinSelectionRequest = {
    * inputs lack for the fee rate (child pays for parent, `packageFeeDeficit`). 0 when absent.
    */
   extraFee?: number;
+  /** A fixed amount spends every economical UTXO given, not only as many as it needs (the inputs are already chosen). */
+  spendAll?: boolean;
 };
 
 export type CoinSelection = {
@@ -212,6 +214,9 @@ export function selectCoins(request: CoinSelectionRequest): CoinSelection {
     }
     inputs.push(utxo);
     totalInput += utxo.value;
+    if (request.spendAll === true && inputs.length < spendable.length) {
+      continue;
+    }
     const vsizeWithoutChange = estimateVsize(inputs.length, destinationOnly, spend);
     const feeWithoutChange = vsizeWithoutChange * feeRate + extraFee;
     if (totalInput < amount + feeWithoutChange) {
