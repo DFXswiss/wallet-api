@@ -50,6 +50,14 @@ export type SecretRefusal =
   /** A password change that does not name exactly the account's secrets with a passphrase slot. */
   | 'passphrase-mismatch';
 
+/** What a password change does besides its slots, in its transaction ({@link EncryptedSecretStore.replacePassphraseSlots}). */
+export type PasswordChangeHooks<R extends string> = {
+  /** Runs first under the account's lock; a refusal it answers ends the change before anything is written. */
+  before?: (manager: EntityManager) => Promise<R | undefined>;
+  /** Runs once the slots are replaced. */
+  after?: (manager: EntityManager) => Promise<void>;
+};
+
 const UNIQUE_VIOLATION = '23505';
 
 /** First key of the advisory lock that serialises the stores of one wallet account (the 20-import limit). */
@@ -523,17 +531,26 @@ export class EncryptedSecretStore {
    * `entries` must name exactly those secrets, else `passphrase-mismatch` and nothing changes, so no secret is left
    * under the old password. Under the account's advisory lock and a row lock of each of its secrets, so no secret
    * gets or loses a passphrase slot meanwhile. `id-taken` when a new slot id exists anywhere.
+   *
+   * `hooks` run in the same transaction (the password change of an e-mail account, README "E-mail login"): `before`
+   * right after the account's lock, before anything is read or written, may refuse the change (its refusal is
+   * answered and nothing changes); `after` once the slots are replaced, for the writes that belong to the same change.
    */
-  async replacePassphraseSlots(
+  async replacePassphraseSlots<R extends string = never>(
     walletAccountId: string,
     entries: { secretId: string; slot: ParsedSlot }[],
-  ): Promise<{ secretId: string; slot: StoredSlot }[] | SecretRefusal> {
+    hooks: PasswordChangeHooks<R> = {},
+  ): Promise<{ secretId: string; slot: StoredSlot }[] | SecretRefusal | R> {
     try {
       return await this.dataSource.transaction(async (manager) => {
         await manager.query(`SELECT pg_advisory_xact_lock($1::integer, hashtext($2::text))`, [
           ENCRYPTED_SECRET_ADVISORY_LOCK,
           walletAccountId,
         ]);
+        const refusal = hooks.before ? await hooks.before(manager) : undefined;
+        if (refusal !== undefined) {
+          return refusal;
+        }
         await manager.query(`SELECT "id" FROM "encrypted_secret" WHERE "wallet_account_id" = $1 FOR UPDATE`, [
           walletAccountId,
         ]);
@@ -565,6 +582,9 @@ export class EncryptedSecretStore {
           await this.insertSlot(manager, entry.secretId, entry.slot, new Map());
         }
         await manager.query(`UPDATE "encrypted_secret" SET "updated_at" = now() WHERE "id" = ANY($1::uuid[])`, [ids]);
+        if (hooks.after) {
+          await hooks.after(manager);
+        }
         const rows: SlotRow[] = await manager.query(
           `SELECT ${SLOT_COLUMNS} FROM "encrypted_secret_slot" s
            LEFT JOIN "passkey_credential" c ON c."id" = s."credential_id" WHERE s."id" = ANY($1::uuid[])`,

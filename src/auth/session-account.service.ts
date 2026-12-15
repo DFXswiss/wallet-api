@@ -40,8 +40,8 @@ SELECT 1 FROM "live"`;
  * Whether the reload of a live session is still live (SEC-260): no request found it idle yet (`reload_ended_at`). The
  * password seed route asks it after `SessionGuard`, whose session check marks an idle session first, so a session that
  * was idle for {@link WALLET_SESSION_IDLE_SECONDS} never reads the seed again, also after a later activity signal: a
- * page reload of a password wallet kept with "Keep the wallet unlocked" then needs a new passkey sign-in, as a PRF
- * wallet's reload needs it once its reload secret is gone.
+ * page reload of a password wallet kept with "Keep the wallet unlocked" then needs a new sign-in (passkey, or e-mail
+ * and password for an e-mail account), as a PRF wallet's reload needs it once its reload secret is gone.
  */
 export const RELOAD_LIVE_SQL = `
 SELECT 1 FROM "wallet_session"
