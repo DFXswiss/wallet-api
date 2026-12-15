@@ -67,6 +67,27 @@ describe('the fee a payment adds for its unconfirmed ancestors (child pays for p
     expect(packageFeeDeficit(more, 110, 10)).toEqual({ fee: 900, ancestorCount: 3, ancestorVsize: 100 });
   });
 
+  it('rounds the deficit at a fractional rate up in whole 0.1 sat/vB steps, as feeForVsize and the device do', () => {
+    // 0.5 sat/vB over a 141 vB parent paying nothing: ceil(70.5) = 71.
+    expect(packageFeeDeficit(mempool(ancestor('p', 0, 141)), 110, 0.5)).toEqual({
+      fee: 71,
+      ancestorCount: 1,
+      ancestorVsize: 141,
+    });
+    // 2.3 sat/vB over 100 vB paying 100 sat: 230 − 100 = 130 (2.3 × 100 is 229.99999999999997 in floating point).
+    expect(packageFeeDeficit(mempool(ancestor('p', 100, 100)), 110, 2.3).fee).toBe(130);
+    // 1.1 × 100 is 110.00000000000001 in floating point: a plain Math.ceil would ask 111 sat, the steps ask 110.
+    expect(1.1 * 100).toBeGreaterThan(110);
+    expect(packageFeeDeficit(mempool(ancestor('p', 0, 100)), 110, 1.1).fee).toBe(110);
+    // A parent at exactly the fractional rate (0.3 × 141 = 42.3 → 43 sat paid) needs nothing; one sat less needs one.
+    expect(packageFeeDeficit(mempool(ancestor('p', 43, 141)), 110, 0.3)).toEqual({
+      fee: 0,
+      ancestorCount: 1,
+      ancestorVsize: 0,
+    });
+    expect(packageFeeDeficit(mempool(ancestor('p', 42, 141)), 110, 0.3).fee).toBe(1);
+  });
+
   it('pays for the whole chain when the ancestors together are below the rate', () => {
     const entries = mempool(ancestor('g', 100, 100), ancestor('p', 200, 100, ['g']));
     expect(packageFeeDeficit(entries, 141, 5)).toEqual({ fee: 700, ancestorCount: 2, ancestorVsize: 200 });

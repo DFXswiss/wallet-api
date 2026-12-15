@@ -230,16 +230,16 @@ describe('selection within the bound', () => {
       selection: { uneconomicalUtxos: 1, inputs: [{ txid: txid('a') }] },
       oversized: 1,
     });
-    expect(() => selectWithinPreviousBytes([utxo('a', 10_000, 500)], { ...request(1_000), feeRate: 1.5 })).toThrow(
-      'Coin selection received a non-integer amount',
+    expect(() => selectWithinPreviousBytes([utxo('a', 10_000, 500)], { ...request(1_000), feeRate: 1.55 })).toThrow(
+      'Coin selection received an invalid fee rate',
     );
     expect(() =>
       selectWithinPreviousBytes(
         [utxo('a', 10_000, 500), utxo('c', 9_000, 600)],
-        { ...request(1_000), feeRate: 1.5 },
+        { ...request(1_000), feeRate: 1.55 },
         1_000,
       ),
-    ).toThrow('Coin selection received a non-integer amount');
+    ).toThrow('Coin selection received an invalid fee rate');
   });
 
   it('pays a fixed amount when heavy outputs above the wallet’s own and light dust from a third party both fill the bound', () => {

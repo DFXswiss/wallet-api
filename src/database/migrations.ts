@@ -31,7 +31,8 @@ import { PortfolioFiatHolding1799120000000 } from '../migrations/1799120000000-P
 import { HistoryPayoutKind1799130000000 } from '../migrations/1799130000000-HistoryPayoutKind';
 import { SessionReloadSecret1799140000000 } from '../migrations/1799140000000-SessionReloadSecret';
 import { BitcoinCancel1799161000000 } from '../migrations/1799161000000-BitcoinCancel';
-import { TransactionUnconfirmedParents1799170000000 } from '../migrations/1799170000000-TransactionUnconfirmedParents';
+import { FractionalFeeRate1799170000000 } from '../migrations/1799170000000-FractionalFeeRate';
+import { TransactionUnconfirmedParents1799180000000 } from '../migrations/1799180000000-TransactionUnconfirmedParents';
 
 /** Every migration, in order. The data source of the migration CLI and the tests use this list. */
 export const WALLET_MIGRATIONS = [
@@ -68,5 +69,6 @@ export const WALLET_MIGRATIONS = [
   HistoryPayoutKind1799130000000,
   SessionReloadSecret1799140000000,
   BitcoinCancel1799161000000,
-  TransactionUnconfirmedParents1799170000000,
+  FractionalFeeRate1799170000000,
+  TransactionUnconfirmedParents1799180000000,
 ];

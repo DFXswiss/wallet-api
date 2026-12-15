@@ -266,13 +266,14 @@ describe('the Bitcoin read routes from the database (step 3)', () => {
       );
 
     it('answers the stored estimates, fresh or stale', async () => {
-      await fees({ '1': 20.5, '6': 10, '144': 2 });
+      // Rates below 1 sat/vB stay, rounded up to 0.1 sat/vB.
+      await fees({ '1': 20.5, '6': 0.621, '144': 0.2 });
       const fresh = await service.fees('BitcoinRegtest');
       expect(fresh).toMatchObject({
         blockchain: 'BitcoinRegtest',
         source: 'sync',
         unit: 'sat/vB',
-        rates: { fast: 21, normal: 10, slow: 2 },
+        rates: { fast: 20.5, normal: 0.7, slow: 0.2 },
         stale: false,
       });
       const later = new Date(Date.now() + FEE_STALE_AFTER_MS + 1000);

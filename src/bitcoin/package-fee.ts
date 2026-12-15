@@ -1,4 +1,5 @@
 import { walletError } from '../common/wallet-error';
+import { feeForVsize } from './fee-estimates';
 
 /**
  * Child pays for parent: a payment that spends unconfirmed outputs is mined only together with its unconfirmed
@@ -97,7 +98,7 @@ export function packageFeeDeficit(
         best = { set, fee, vsize };
       }
     }
-    if (!best || best.fee < feeRate * best.vsize) {
+    if (!best || best.fee < feeForVsize(best.vsize, feeRate)) {
       break;
     }
     best.set.forEach((each) => minedAlone.add(each.txid));
@@ -105,6 +106,7 @@ export function packageFeeDeficit(
   const unpaid = all.filter((ancestor) => !minedAlone.has(ancestor.txid));
   const vsize = unpaid.reduce((sum, ancestor) => sum + ancestor.vsize, 0);
   const paid = unpaid.reduce((sum, ancestor) => sum + feeOf(ancestor), 0);
-  const fee = Math.max(0, Math.ceil(feeRate * vsize) - paid);
+  // feeForVsize: ceil(rate × vsize) in integer steps of 0.1 sat/vB (the rate may be fractional).
+  const fee = Math.max(0, feeForVsize(vsize, feeRate) - paid);
   return { fee, ancestorCount: all.length, ancestorVsize: fee > 0 ? vsize : 0 };
 }
