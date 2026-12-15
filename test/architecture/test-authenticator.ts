@@ -67,10 +67,15 @@ export class TestAuthenticator {
     };
   }
 
-  /** The answer to `authenticate/begin` or `revoke/begin` options (`challenge` as the service sent it). */
-  authenticate(challenge: string): Record<string, unknown> {
+  /**
+   * The answer to `authenticate/begin` or `revoke/begin` options (`challenge` as the service sent it). With
+   * `userVerified: false` the authenticator signs flags that say user present only (0x01), as one without user
+   * verification would; by default user present and user verified (0x05).
+   */
+  authenticate(challenge: string, options: { userVerified?: boolean } = {}): Record<string, unknown> {
     const clientDataJSON = this.clientData('webauthn.get', challenge);
-    const authenticatorData = this.authenticatorData(0x05); // user present, user verified
+    // user present, user verified; or user present only
+    const authenticatorData = this.authenticatorData(options.userVerified === false ? 0x01 : 0x05);
     const signature = sign(
       'sha256',
       Buffer.concat([authenticatorData, createHash('sha256').update(clientDataJSON).digest()]),

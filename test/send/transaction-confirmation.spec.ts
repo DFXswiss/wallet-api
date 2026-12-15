@@ -448,6 +448,50 @@ describe('the passkey confirmation of a payment (feature transactionPasskeyConfi
     });
   });
 
+  it('checks purpose, account and revocation in the assertion check itself, before the queue transaction', async () => {
+    const setup = await confirmationSetup();
+    const passkey = await setup.passkeyOf(ACCOUNT);
+    await setup.passkeyOf(OTHER_ACCOUNT);
+    const { target } = await preparedPayment(setup);
+    const invalid = { status: 400, code: 'TransactionConfirmationInvalid' };
+    const verify = (confirmation: unknown) =>
+      walletCodeAsync(() => setup.passkeys.verifyConfirmation(ACCOUNT, SESSION, target, confirmation));
+
+    // Purpose: a step-up challenge of this account and session that carries the digest of exactly this payment.
+    const stepUp = Buffer.from(confirmationChallenge(target)).toString('base64url');
+    const stepUpId = randomUUID();
+    setup.otherChallenges.push({
+      id: stepUpId,
+      challenge: stepUp,
+      purpose: 'step-up',
+      walletAccountId: ACCOUNT,
+      sessionKey: SESSION,
+      expiresAt: new Date(Date.now() + 60_000),
+      usedAt: null,
+    });
+    expect(await verify({ challengeId: stepUpId, response: passkey.authenticate(stepUp) })).toEqual(invalid);
+
+    // Account: a confirm challenge of this session and payment begun by another account, signed by this account's
+    // passkey.
+    const begunByOther = await setup.passkeys.beginConfirmation(OTHER_ACCOUNT, SESSION, null, target);
+    expect(
+      await verify({
+        challengeId: begunByOther.challengeId,
+        response: passkey.authenticate(begunByOther.options.challenge),
+      }),
+    ).toEqual(invalid);
+
+    // Revocation: a valid confirmation whose passkey is revoked before the check.
+    const confirmation = await setup.confirm(passkey, target);
+    expect(await setup.passkeys.verifyConfirmation(ACCOUNT, SESSION, target, confirmation)).toMatchObject({
+      challengeId: confirmation.challengeId,
+    });
+    for (const credential of setup.credentials.filter((row) => row.walletAccountId === ACCOUNT)) {
+      credential.revokedAt = new Date();
+    }
+    expect(await verify(confirmation)).toEqual(invalid);
+  });
+
   it('refuses an assertion without user verification, with PRF results, of a revoked passkey, or of a login challenge', async () => {
     const setup = await confirmationSetup();
     const passkey = await setup.passkeyOf(ACCOUNT);
@@ -463,12 +507,16 @@ describe('the passkey confirmation of a payment (feature transactionPasskeyConfi
       );
     const invalid = { status: 400, code: 'TransactionConfirmationInvalid' };
 
-    // Without user verification: the flags byte of the authenticator data says user present only.
-    const noUv = await setup.confirm(passkey, target);
-    const response = noUv.response as { response: { authenticatorData: string } };
-    const data = Buffer.from(response.response.authenticatorData, 'base64url');
-    data[32] = 0x01;
-    response.response.authenticatorData = data.toString('base64url');
+    // Without user verification: the passkey signs authenticator data whose flags say user present only (0x01), so the
+    // signature is valid and only the verifier's user-verification check refuses it.
+    const begunNoUv = await setup.passkeys.beginConfirmation(ACCOUNT, SESSION, null, target);
+    const noUv = {
+      challengeId: begunNoUv.challengeId,
+      response: passkey.authenticate(begunNoUv.options.challenge, { userVerified: false }),
+    };
+    expect(await walletCodeAsync(() => setup.passkeys.verifyConfirmation(ACCOUNT, SESSION, target, noUv))).toEqual(
+      invalid,
+    );
     expect(await submitWith(noUv)).toEqual(invalid);
 
     const withPrf = await setup.confirm(passkey, target);
