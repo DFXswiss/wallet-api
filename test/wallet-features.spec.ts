@@ -36,7 +36,7 @@ function allFeatures(flag: boolean): Record<WalletFeature, boolean> {
 }
 
 describe('wallet feature configuration', () => {
-  it('knows exactly the sixteen wallet features, in alphabetical order', () => {
+  it('knows exactly the eighteen wallet features, in alphabetical order', () => {
     expect([...WALLET_FEATURES]).toEqual([
       'assetList',
       'bitcoinCancel',
@@ -44,6 +44,7 @@ describe('wallet feature configuration', () => {
       'chainReceipts',
       'customFeeRate',
       'dfxHistory',
+      'emailPasswordLogin',
       'fiatBalances',
       'fiatValues',
       'hardwareWallets',
@@ -62,6 +63,7 @@ describe('wallet feature configuration', () => {
     expect(isWalletFeature('chainReceipts')).toBe(true);
     expect(isWalletFeature('customFeeRate')).toBe(true);
     expect(isWalletFeature('dfxHistory')).toBe(true);
+    expect(isWalletFeature('emailPasswordLogin')).toBe(true);
     expect(isWalletFeature('fiatBalances')).toBe(true);
     expect(isWalletFeature('fiatValues')).toBe(true);
     expect(isWalletFeature('hardwareWallets')).toBe(true);
@@ -215,6 +217,17 @@ describe('WalletFeatureGuard over HTTP', () => {
     }
   }
 
+  // A route that needs two features, as the e-mail login needs `emailPasswordLogin` and `passwordWallet`.
+  @Controller('wallet/pair-probe')
+  @RequireWalletFeature('ultra', 'walletManagement')
+  @UseGuards(WalletFeatureGuard)
+  class PairController {
+    @Get()
+    get() {
+      return work();
+    }
+  }
+
   @Controller('wallet/unmarked-probe')
   @UseGuards(WalletFeatureGuard)
   class UnmarkedController {
@@ -227,12 +240,13 @@ describe('WalletFeatureGuard over HTTP', () => {
   let app: INestApplication;
   let baseUrl: string;
 
-  // The probe needs `ultra`; every other feature is set to the opposite, so only the probe's own switch decides.
-  async function start(ultra: boolean) {
+  // The probe needs `ultra`; every other feature is set to the opposite, so only the probe's own switch decides (unless
+  // `switches` sets more).
+  async function start(ultra: boolean, switches: Partial<Record<WalletFeature, boolean>> = {}) {
     await app?.close();
-    const features = new WalletFeatures({ ...allFeatures(!ultra), ultra });
+    const features = new WalletFeatures({ ...allFeatures(!ultra), ultra, ...switches });
     const moduleRef = await Test.createTestingModule({
-      controllers: [ProbeController, UnmarkedController],
+      controllers: [ProbeController, PairController, UnmarkedController],
       providers: [WalletFeatureGuard, { provide: WalletFeatures, useValue: features }],
     }).compile();
     app = moduleRef.createNestApplication({ logger: false });
@@ -265,6 +279,24 @@ describe('WalletFeatureGuard over HTTP', () => {
     expect(await response.json()).toEqual({ ok: true });
     expect(work).toHaveBeenCalledTimes(1);
   });
+
+  it.each([
+    [true, true, 200],
+    [true, false, 403],
+    [false, true, 403],
+    [false, false, 403],
+  ])(
+    'runs a route that needs two features only while both are on (%s, %s)',
+    async (ultra, walletManagement, status) => {
+      await start(ultra, { walletManagement });
+      const response = await fetch(`${baseUrl}/v1/wallet/pair-probe`);
+      expect(response.status).toBe(status);
+      expect(work).toHaveBeenCalledTimes(status === 200 ? 1 : 0);
+      if (status === 403) {
+        expect(await response.json()).toMatchObject({ code: 'WalletFeatureDisabled' });
+      }
+    },
+  );
 
   it('fails closed on a route without RequireWalletFeature', async () => {
     await start(true);

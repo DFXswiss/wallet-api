@@ -70,8 +70,17 @@ out a per-session secret only while the session is valid, and the stored words a
 request is incomplete when it lets the reload secret outlive the end of its session (sign-out, revocation) in the
 database, hands it out for a session that is not live, or lets that ciphertext reach this service.
 
+One value derived from the personal password reaches this service on purpose: the login proof of the e-mail login
+(feature `emailPasswordLogin`, README.md, "E-mail login"), by the owner's order of 15.12.2026 that the wallet must be
+usable with an e-mail address and a password only, with the security of the password wallet. The device derives it
+with Argon2id under a salt of its own and then HKDF-SHA-256 with its own info, so it is independent of the key of a
+passphrase slot and cannot open a seed or a wrapped key; this service keeps only an HMAC of it under a server secret
+(`verifier`) and only compares HMACs, so it still derives no key from a password and can decrypt nothing. A pull
+request is incomplete when it lets the proof, or the key the device derives it from, open or wrap anything, stores or
+logs the proof, or derives the proof or anything else from a password in this service.
+
 A pull request is incomplete when it lets a seed, a BIP-39 passphrase, a private key, a PRF output, a personal
-password, a key derived from one, a data key, or a key that wraps one reach this service in plaintext (in a request, a
+password, a key derived from one (but the login proof above), a data key, or a key that wraps one reach this service in plaintext (in a request, a
 response, a log, the database, or a backup); when it adds code that could decrypt a stored ciphertext or wrapped key, or
 derive a key from a password (`test/encrypted-secret/imported-seed.controller.spec.ts` checks `src/` for both); when it
 weakens the minimum Argon2id parameters of README.md, section "Password wallet"; or when it logs a stored ciphertext or
@@ -146,7 +155,8 @@ The heavy suites need a Postgres database. They are no required check and start 
   (their sync jobs, the route, and the migration `1799100000000-FiatBalance`), of the reload secret of a session (the
   route and the migration `1799140000000-SessionReloadSecret`), of the fee rates (the migrations
   `1799170000000-FractionalFeeRate` and `1799200000000-FeeHistogram`), of the live account events (the stream, its
-  listener, and the triggers of the migration `1799210000000-LiveAccountEvents`), among them the grants of the two
+  listener, and the triggers of the migration `1799210000000-LiveAccountEvents`), of the e-mail login (its routes, keys,
+  throttle and secrets, and the migration `1799225000000-EmailLogin`), among them the grants of the two
   database roles, and 100 % coverage of their modules; it also runs the passkey database tests (`test/passkey/`), which
   are not counted in its coverage.
 - `npm run test:spark` (Spark tests; needs `SYNC_TEST_DATABASE_URL` as well): the Spark endpoints, their tables and
@@ -882,7 +892,12 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    (`test/dfx-history/dfx-history-http.spec.ts`, `test/sync/dfx/dfx-config.spec.ts`, `test/sync/dfx/dfx-module.spec.ts`
    for `dfxHistory`, `test/ultra-feature-guard.spec.ts` for `ultra`, `test/business-receipts/business-receipt-http.spec.ts`
    for `businessReceipts`, `test/send/bitcoin-cancel.controller.spec.ts` and `test/send/bitcoin-cancel.spec.ts` for
-   `bitcoinCancel`, `test/price-value.spec.ts` and `test/send/bitcoin-send-fiat.spec.ts` for `fiatValues`).
+   `bitcoinCancel`, `test/price-value.spec.ts` and `test/send/bitcoin-send-fiat.spec.ts` for `fiatValues`,
+   `test/email-login/email-login.controller.spec.ts` for `emailPasswordLogin` with `passwordWallet`, which its routes
+   need as well). Deviation: an e-mail account (`emailPasswordLogin`) created while the feature was on keeps its
+   sessions, its seed and every account route while it is off; only its sign-in (`login`) and its password change are
+   refused. Recommendation: keep it so; switching the feature off must not strand the coins of such an account, whose
+   recovery words still open them in any case.
    `fiatValues` is also the response field `fiat` of `POST prepare`, a route that stays on: while it is off, prepare
    reads no price and answers without it (README.md, "Features"). Deviation: the broadcaster of the sync service follows a cancelling replacement (status
    `replaced`, no new broadcast of the payment while its replacement is out) whatever `bitcoinCancel` says; while it is

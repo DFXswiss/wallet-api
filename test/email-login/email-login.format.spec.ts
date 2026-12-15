@@ -1,0 +1,108 @@
+import {
+  DEFAULT_LOGIN_KDF,
+  MAX_EMAIL_LENGTH,
+  defaultKdf,
+  kdfView,
+  normalizeEmail,
+  parseEmail,
+  parseLoginProof,
+  parseWalletName,
+} from '../../src/email-login/email-login.format';
+import { codeOf } from '../encrypted-secret/fixtures';
+import { proof } from './fixtures';
+
+describe('the request values of the e-mail login', () => {
+  it('normalises an address: trimmed, NFC, lower case', () => {
+    expect(normalizeEmail('  Alice@Example.COM \n')).toBe('alice@example.com');
+    // "é" as e + combining acute (NFD) and as one code point (NFC) are one address.
+    expect(normalizeEmail('Rene\u0301@example.ch')).toBe(normalizeEmail('REN\u00c9@EXAMPLE.ch'));
+    expect(normalizeEmail('Rene\u0301@example.ch')).toBe('ren\u00e9@example.ch');
+  });
+
+  it.each([
+    ['a plain address', 'alice@example.com', 'alice@example.com'],
+    ['upper case and spaces', ' Bob.Smith+wallet@Mail.Example.org ', 'bob.smith+wallet@mail.example.org'],
+    ['an internationalised address', 'Jörg@bücher.ch', 'jörg@bücher.ch'],
+    ['a local part of 64 characters', `${'a'.repeat(64)}@example.com`, `${'a'.repeat(64)}@example.com`],
+    [
+      'the longest address',
+      `${'a'.repeat(64)}@${'b'.repeat(63)}.${'c'.repeat(63)}.${'d'.repeat(61)}`,
+      `${'a'.repeat(64)}@${'b'.repeat(63)}.${'c'.repeat(63)}.${'d'.repeat(61)}`,
+    ],
+  ])('accepts %s', (_case, raw, normalised) => {
+    expect(parseEmail(raw)).toBe(normalised);
+  });
+
+  it.each([
+    ['no text', 42],
+    ['null', null],
+    ['absent', undefined],
+    ['an empty text', ''],
+    ['white space only', '   '],
+    ['no @', 'alice.example.com'],
+    ['two @', 'alice@bob@example.com'],
+    ['an empty local part', '@example.com'],
+    ['a domain without a dot', 'alice@localhost'],
+    ['an empty label', 'alice@example..com'],
+    ['a trailing dot', 'alice@example.com.'],
+    ['a leading dot of the domain', 'alice@.example.com'],
+    ['white space inside', 'ali ce@example.com'],
+    ['a control character', 'alice\u0000@example.com'],
+    ['a format character', 'alice\u200b@example.com'],
+    ['a local part of 65 characters', `${'a'.repeat(65)}@example.com`],
+    ['a label of 64 characters', `alice@${'b'.repeat(64)}.com`],
+    ['an address longer than 254', `${'a'.repeat(64)}@${'b'.repeat(63)}.${'c'.repeat(63)}.${'d'.repeat(62)}`],
+  ])('refuses %s with 400 EmailInvalid', (_case, raw) => {
+    expect(codeOf(() => parseEmail(raw))).toBe('EmailInvalid');
+  });
+
+  it('caps the address at 254 characters', () => {
+    expect(MAX_EMAIL_LENGTH).toBe(254);
+  });
+
+  it('reads a login proof of 32 bytes', () => {
+    expect(parseLoginProof(proof(7))).toEqual(Buffer.alloc(32, 7));
+    expect(proof(7)).toHaveLength(43);
+  });
+
+  it.each([
+    ['no text', 7],
+    ['absent', undefined],
+    ['31 bytes', Buffer.alloc(31, 1).toString('base64url')],
+    ['33 bytes', Buffer.alloc(33, 1).toString('base64url')],
+    ['padding', `${proof()}=`],
+    ['standard base64', Buffer.alloc(32, 0xfb).toString('base64').replace(/=+$/, '')],
+    ['hex', '11'.repeat(32)],
+    ['non-canonical unused bits', `${proof().slice(0, 42)}B`],
+  ])('refuses %s as a login proof with 400 LoginProofInvalid', (_case, raw) => {
+    expect(codeOf(() => parseLoginProof(raw))).toBe('LoginProofInvalid');
+  });
+
+  it('checks the optional wallet name', () => {
+    expect(codeOf(() => parseWalletName(undefined))).toBe('ok');
+    expect(codeOf(() => parseWalletName('My wallet'))).toBe('ok');
+    expect(codeOf(() => parseWalletName('é'.repeat(64)))).toBe('ok');
+    expect(codeOf(() => parseWalletName('\u{1f4b0}'.repeat(64)))).toBe('ok');
+    for (const raw of [null, 3, '', '   ', 'x'.repeat(65), 'tab\there', 'line\nbreak']) {
+      expect(codeOf(() => parseWalletName(raw))).toBe('WalletNameInvalid');
+    }
+  });
+
+  it('answers a key derivation in canonical field order', () => {
+    const view = kdfView({ salt: 's', parallelism: 1, iterations: 3, memoryKiB: 65536, version: 19, name: 'argon2id' });
+    expect(Object.keys(view)).toEqual(['name', 'version', 'memoryKiB', 'iterations', 'parallelism', 'salt']);
+    expect(JSON.stringify(defaultKdf('s'))).toBe(JSON.stringify(view));
+  });
+
+  it('defaults to the floor of a passphrase slot with a 16-byte salt', () => {
+    expect(DEFAULT_LOGIN_KDF).toEqual({ memoryKiB: 65536, iterations: 3, saltBytes: 16 });
+    expect(defaultKdf('salt')).toEqual({
+      name: 'argon2id',
+      version: 19,
+      memoryKiB: 65536,
+      iterations: 3,
+      parallelism: 1,
+      salt: 'salt',
+    });
+  });
+});

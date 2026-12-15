@@ -97,6 +97,12 @@ Optional variables:
 - `WALLET_DFX_CREDENTIAL_PUBLIC_KEY`: the public X25519 key (32 bytes, base64url) of the sync service that the DFX
   history credentials are sealed to (section "DFX history"); its private key is `SYNC_DFX_CREDENTIAL_KEY` of the sync
   service. Without it `PUT /v1/wallet/dfx-link` answers 503 `DfxLinkNotConfigured`; a malformed value stops boot.
+- `WALLET_EMAIL_LOOKUP_SECRET` and `WALLET_EMAIL_VERIFIER_SECRET`: the two keys of the e-mail login (section "E-mail
+  login"), each at least 32 characters, set together, different from each other and from `WALLET_SESSION_SECRET`;
+  anything else stops boot. Without them the e-mail routes answer 503 `EmailLoginNotConfigured`. The lookup secret
+  keys the HMAC of the address (`email_key`) and the stand-in salt of `prelogin`, the verifier secret the HMAC of the
+  login proof (`verifier`). Changing either one makes every existing e-mail account unreachable (only its recovery
+  words still open its funds): set them once per environment and keep them; there is no rotation.
 - `ESPLORA_BASE_URLS` and `ESPLORA_REGTEST_URL` are no longer read: no route forwards to Esplora (steps 3, 5, and 6
   of docs/sync-migration-plan.md). `BitcoinRegtest` is answered on `stg`, `dev`, and `loc` and answers 404
   `EsploraNotConfigured` on `prd`; the sync service reads the chain over Electrum (docs/sync-service.md).
@@ -124,6 +130,7 @@ Wallet API decides which chain families the passkey wallet offers. The app shows
     "chainReceipts": false,
     "customFeeRate": false,
     "dfxHistory": false,
+    "emailPasswordLogin": false,
     "fiatBalances": false,
     "fiatValues": false,
     "hardwareWallets": false,
@@ -229,6 +236,11 @@ field or value of a route that stays on refuses it while off as named below, wit
   estimate. DFX Ultra (`feeRate` of its prepare) is not affected in either position.
 - `dfxHistory`: the DFX account link and the merged history (`/v1/wallet/dfx-link`, `/v1/wallet/history`) and their
   sync jobs (section "DFX history").
+- `emailPasswordLogin`: `POST /v1/wallet/email/prelogin`, `POST /v1/wallet/email/register`,
+  `POST /v1/wallet/email/login` and `POST /v1/wallet/email/password`, a password wallet account that signs in with an
+  e-mail address and a password instead of a passkey (section "E-mail login"). The routes also need `passwordWallet`:
+  while either is off they answer 403 `WalletFeatureDisabled` before any other work. An e-mail account created while it
+  was on keeps its session routes and its seed while it is off, but cannot sign in again until it is on.
 - `fiatBalances`: `GET /v1/wallet/fiat` and the fiat balance job `dfx.fiat-balances` (section "Fiat balances"; it runs
   only while `dfxHistory` is on as well), and, with `dfxHistory` and `portfolioHistory`, the fiat balances as assets of
   the portfolio with the fiat rate job `dfx.fiat-rates` (section "Portfolio"). Switching it on in Staging and Production
@@ -2599,6 +2611,120 @@ both 503 `PasskeyNotConfigured` on an instance without a relying party, as on th
   "stay unlocked on this device" keeps a device-bound wrapping of the data key, opened only after a passkey sign-in with
   user verification, for at most 7 days, off by default. The password itself is never stored, and nothing is stored in
   plaintext.
+
+## E-mail login
+
+A wallet account that signs in with an e-mail address and a password instead of a passkey (feature
+`emailPasswordLogin`, which also needs `passwordWallet`; section "Features": while either is off, every route of this
+section answers 403 `WalletFeatureDisabled` before any other work). It is the password wallet (section "Password
+wallet") with the passkey replaced by the address and a login proof: an account with seed protection `password` and no
+passkey, whose seed is stored with `GET` and `POST /v1/wallet/seed` in exactly the password wallet's envelope. Nothing
+of the seed format changes. Every route reads and writes only the database of this service. Binary fields are
+base64url without padding.
+
+### Keys
+
+- The device derives a login proof from the password, independent of the key of its passphrase slot:
+  `loginKey = Argon2id(password, kdf.salt, kdf)` (32 bytes) and `loginProof` = HKDF-SHA-256 of `loginKey` with an empty
+  salt and the info `dfx-wallet-email-login-v1`, 32 bytes. `kdf` has the form and the floor and ceilings of the `kdf`
+  of a passphrase slot (section "Password wallet"); a new proof uses `memoryKiB` 65536, `iterations` 3, `parallelism`
+  1 and a random 16-byte salt of its own, never the slot's salt. The password, `loginKey` and every key that wraps or
+  opens the seed stay on the device; the proof cannot open the seed.
+- This service stores one row per e-mail account (`email_login`, migration `1799225000000-EmailLogin`): the account,
+  `email_key` = HMAC-SHA-256 under `WALLET_EMAIL_LOOKUP_SECRET` of the address trimmed, in Unicode NFC and in lower
+  case (unique), `auth_kdf` (the public parameters of the proof) and `verifier` = HMAC-SHA-256 under
+  `WALLET_EMAIL_VERIFIER_SECRET` of the proof. No address in clear, no password, no key derived from one. It derives no
+  key from a password and only compares HMACs in constant time (`src/email-login/email-login.keys.ts`); nothing logs an
+  address, a proof or a verifier.
+- An address is 1 to 64 characters, `@`, and a domain of at least two labels of 1 to 63 characters, at most 254
+  characters in all, without white space, control or format characters (after the normalisation above); anything else
+  answers 400 `EmailInvalid`. A proof that is not exactly 32 bytes in canonical base64url answers 400
+  `LoginProofInvalid`.
+
+### Routes
+
+- `POST /v1/wallet/email/prelogin`: `{ email }` -> 200 `{ kdf }`, no session. For an account, its stored parameters,
+  in the field order `name, version, memoryKiB, iterations, parallelism, salt`. For an address no account has, stand-in
+  parameters of the same form: the default parameters above with a salt of 16 bytes that is an HMAC of the address key
+  under a key derived from the lookup secret, so the same address always gets the same answer and the answer does not
+  tell whether an account exists. Each request with a valid address counts as a sign-in begin of its client in the
+  client and network budget of `register/begin` and `authenticate/begin` (20 per client and 500 per network in 5
+  minutes, section "Client address"; 429 `ChallengeRateLimited`, and 503 `ChallengeLockBusy` with `Retry-After: 2` when
+  the challenge lock is busy); without a public client address it is not counted.
+- `POST /v1/wallet/email/register`: `{ email, kdf, loginProof, walletName? }` -> 200 `{ token, accountId }`, the answer
+  of `register/finish`. Creates the account (seed protection `password`) and its row in one transaction and opens a
+  session there; the device then stores its seed with `POST /v1/wallet/seed`, as a password wallet does. 409
+  `EmailTaken` when an account has the address (however it is written), and nothing is created. `walletName` is
+  optional, 1 to 64 characters without control characters (400 `WalletNameInvalid`); this service stores no wallet name,
+  so it is only checked (the device keeps the name). The plaintext guard of section "Password wallet" runs on the raw
+  body first (400 `PlaintextSecretRefused`). It has the budget of `register/finish` and shares it (10 per client and
+  hour, charged before the body is checked; 100 accounts per network and hour, charged only by a registration that
+  creates its account; 429 `RegistrationRateLimited`).
+- `POST /v1/wallet/email/login`: `{ email, loginProof }` -> 200 `{ token, accountId }`, the answer of
+  `authenticate/finish`. A wrong proof and an address no account has answer the same 401 `EmailLoginFailed` after the
+  same work: one indexed read, one HMAC and one constant-time comparison (with a random stand-in when there is no row).
+  Each failure counts against the address (under its `email_key`, whether an account has it or not) and against the
+  client: while the address holds 10 failures, or the client 20, within the last 15 minutes, every further attempt,
+  also with the right proof, answers 429 `EmailLoginRateLimited` with `Retry-After` (seconds until the oldest counted
+  failure leaves the window) before the proof is checked. Without a public client address only the address counts. The
+  windows are kept in the memory of each instance (at most 100,000 addresses and clients each, the least recently used
+  dropped beyond). A malformed address or proof (400) counts nothing.
+- `POST /v1/wallet/email/password` (session): `{ loginProof, kdf, newLoginProof, slots: [{ secretId, slot }] }` -> 200
+  `{ slots: [{ secretId, slot }] }`, the password change of an e-mail account. Its step-up is the current login proof
+  instead of a passkey assertion. `slots` follows the rules of `POST /v1/wallet/seed/password`: one new passphrase slot
+  for every secret of the account that has one, 1 to 41 entries. `kdf` and `newLoginProof` are the parameters and the
+  proof of the new password. In one transaction under the account's lock: the current proof is checked against the
+  stored verifier (401 `EmailLoginFailed`, counted and held like a failed sign-in of the address: 429
+  `EmailLoginRateLimited` with `Retry-After`), every passphrase slot is replaced (409 `PassphraseSlotsMismatch` when the
+  request does not name exactly the secrets with a passphrase slot, 409 `EncryptedSecretIdTaken`), `verifier` and
+  `auth_kdf` are replaced, and every other session of the account ends (its reload secret erased); the session of the
+  request stays. Anything refused changes nothing. 409 `EmailAccountRequired` for an account without e-mail login
+  (it changes its password with `POST /v1/wallet/seed/password`). It is one of the writes of the wallet seed's budget
+  (429 `WalletSeedRateLimited` with `Retry-After`, section "Password wallet"), and the plaintext guard runs on its raw
+  body.
+
+Sessions are the `wallet_session` rows of every sign-in (described with the passkey sessions above): logout, expiry, the reload
+secret, every account route (seed, imported seeds, wallets, Bitcoin, portfolio, history) and the DFX sign-in by wallet
+signature work unchanged, since none of them reads a passkey. `GET /v1/wallet/credentials` answers `[]` for an e-mail
+account. The passkey routes of an account do not apply to it: `revoke/begin` and `seed/password/begin` answer 404
+`PasskeyCredentialNotFound` (the account has no active passkey), `revoke/finish` and `seed/password` 404
+`PasskeyCredentialNotFound` for any assertion.
+
+Errors, in the order they are checked: 403 `WalletFeatureDisabled`; on `password` 401 `SessionRequired` or
+`SessionInvalid`; 400 `BadRequest` (a field of the wrong JSON type); on `register` 503 `EmailLoginNotConfigured`; on
+`password` 429 `WalletSeedRateLimited`; on `register` and `password` 400 `PlaintextSecretRefused`; on the other routes
+503 `EmailLoginNotConfigured` (without the two secrets); on `register` 429 `RegistrationRateLimited`; the values (400
+`EmailInvalid`, `EncryptedSecretInvalid`, `KdfParametersTooWeak`, `LoginProofInvalid`, `WalletNameInvalid`); on
+`prelogin` 429 `ChallengeRateLimited` and 503 `ChallengeLockBusy`; on `password` 409 `EmailAccountRequired`; on `login`
+and `password` 429 `EmailLoginRateLimited`, then 401 `EmailLoginFailed`; on `register` 409 `EmailTaken`; on `password`
+409 `PassphraseSlotsMismatch` and `EncryptedSecretIdTaken`.
+
+### Threat model
+
+- A copy of the server or the database holds no password, no key and no address in clear. With the database alone an
+  attacker cannot test guesses against `verifier` (an HMAC under a server secret) but can against the passphrase slot
+  of the seed, at the cost of Argon2id, exactly as for the password wallet today.
+- A stolen login proof or session gives the ciphertext, not the seed: guessing the password stays offline at the cost
+  of Argon2id, as for a stolen password-wallet session.
+- Online guessing: one uniform 401 and the failure throttle per address and per client; the Argon2id cost of each
+  guess lies on the guesser's device. Residual: the throttle is per instance, so N instances allow N times the
+  failures, and whoever knows an address can hold its sign-in for 15 minutes at a time with 10 wrong proofs (from any
+  clients); the owner's open sessions are not touched by that.
+- Enumeration: `prelogin` answers stand-in parameters for an unknown address, the failures of unknown addresses count
+  like those of accounts, and `login` answers both alike. Residual: `register` answers 409 `EmailTaken` for a known
+  address (limited like `register/finish`); an account registered with other parameters than the defaults, and the
+  salt of an account that changed its password, differ from what an unknown address gets over time.
+- A password can be phished, a passkey not: the seed protection equals the password wallet's, the assurance of the
+  sign-in is lower (the owner's order of 15.12.2026).
+- An e-mail account has no passkey; where the work on a passkey per opening or per payment asks for a passkey, an
+  e-mail account will use its password instead, whichever of the changes is merged later.
+
+### Out of scope
+
+Verifying the address and any mail (this service sends no mail), a password reset (a lost password is recovered only
+with the recovery words), changing the address, adding a passkey to an e-mail account or an address to a passkey
+account, OPAQUE, and any link to an account of the DFX API with the same address: the wallet's e-mail account is an
+account of this service only.
 
 ## Live events
 
