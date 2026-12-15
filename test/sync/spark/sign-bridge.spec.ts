@@ -809,6 +809,11 @@ describe('proxy signers: the register check of the job address', () => {
       (field, index) => overrides[index] ?? field,
     );
   const bytesOf = (text: string) => new TextEncoder().encode(text);
+  const refusalOf = (call: Promise<unknown>) =>
+    call.then(
+      () => undefined,
+      (error: unknown) => error,
+    );
 
   function setup(job: SignJob) {
     const bridge = { call: jest.fn(async (..._args: unknown[]) => ({ bytes: [9] })) };
@@ -883,6 +888,28 @@ describe('proxy signers: the register check of the job address', () => {
       expect(bridge.call).toHaveBeenCalledTimes(1);
     }
     expect(lnurlSignRefusal(Buffer.from('x'), SEND, NOW)).toBeUndefined();
+  });
+
+  it('refuses an LNURL message through every other method that signs bytes with the identity key, in every job', async () => {
+    const statements = ['prepareStaticDepositClaim', 'startStaticDepositRefund', 'startWatchtowerExitRecovery'];
+    for (const job of [ADDRESS, SESSION_JOB, SEND] as SignJob[]) {
+      const bridge = { call: jest.fn(async (..._args: unknown[]) => ({ bytes: [9] })) };
+      const signers = proxySigners(bridge as unknown as SignBridge, ACCOUNT, IDENTITY, () => job, () => NOW);
+      // The register of the row itself, another register, and another LNURL message, as bytes and as integers.
+      for (const text of [fields().join('\n'), fields({ 3: '0123456789abcdef' }).join('\n'), 'breez-lnurl:v2\nunregister']) {
+        for (const value of [bytesOf(text), [...bytesOf(text)]]) {
+          const login = signers.spark[LOGIN_METHOD] as (arg: unknown) => Promise<unknown>;
+          expect((await refusalOf(login(value))) as SignRefusedError).toMatchObject({ code: LNURL_REGISTER_REFUSAL });
+          for (const method of statements) {
+            const call = signers.spark[method] as (arg: unknown) => Promise<unknown>;
+            expect((await refusalOf(call({ index: 0, userStatement: value }))) as SignRefusedError).toMatchObject({
+              code: LNURL_REGISTER_REFUSAL,
+            });
+          }
+        }
+      }
+      expect(bridge.call).not.toHaveBeenCalled();
+    }
   });
 
   it('keeps the check of the operator login and the deposit statements as they are', async () => {

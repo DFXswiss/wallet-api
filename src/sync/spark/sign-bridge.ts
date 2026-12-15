@@ -224,8 +224,8 @@ export const NOT_PLAIN_REFUSAL = 'not-plain';
 
 /**
  * The refusal code of a `signMessage` of the job `address` that is not exactly the register message of the job's row
- * (docs/lightning-address.md, section 4), and of a `signMessage` with an LNURL message (`breez-lnurl:`) in any other
- * job.
+ * (docs/lightning-address.md, section 4), and of an LNURL message (`breez-lnurl:`) in any other job or through any
+ * other method that signs caller-chosen bytes with the identity key.
  */
 export const LNURL_REGISTER_REFUSAL = 'lnurl-register';
 
@@ -452,9 +452,10 @@ export function proxySigners(
   // applies the same refusals itself (docs/spark-spike.md, section 9).
   // Every call is checked and forwarded as one plain-data copy of its arguments (`plainSignerArgs`), never as the
   // caller's objects, which could answer the encoding of the sign request differently than the check.
-  // `signMessage` is also how the SDK signs the LNURL server's messages with the identity key
-  // (docs/lightning-address.md, section 4): it is forwarded with an LNURL message only in the job `address`, and there
-  // only as the register message of the job's row (`lnurlSignRefusal`); in that job nothing else is forwarded.
+  // The LNURL server verifies its messages in the same scheme (docs/lightning-address.md, section 4): an LNURL message
+  // (`breez-lnurl:`) is forwarded only by `signMessage` in the job `address`, and there only as the register message of
+  // the job's row; a `signMessage` of that job with any other bytes, and an LNURL message through any of the other
+  // methods above or in any other job, are refused (`lnurlSignRefusal`).
   for (const method of SPARK_SIGNER_METHODS) {
     const proofBytes = IDENTITY_ECDSA_BYTES[method];
     spark[method] = async (...callerArgs: unknown[]) => {
@@ -468,7 +469,12 @@ export function proxySigners(
         if (isIdentityProofMessage(bytes)) {
           throw new SignRefusedError(IDENTITY_PROOF_REFUSAL);
         }
-        const lnurlRefusal = method === 'signMessage' ? lnurlSignRefusal(bytes, current, now()) : undefined;
+        const lnurlRefusal =
+          method === 'signMessage'
+            ? lnurlSignRefusal(bytes, current, now())
+            : isLnurlMessage(bytes)
+              ? LNURL_REGISTER_REFUSAL
+              : undefined;
         if (lnurlRefusal) {
           throw new SignRefusedError(lnurlRefusal);
         }
