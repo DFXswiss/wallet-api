@@ -510,6 +510,40 @@ describe('the passkey confirmation of a payment (feature transactionPasskeyConfi
     expect(await verify(confirmation)).toEqual(invalid);
   });
 
+  it('refuses an assertion of the account passkey made for another origin or another relying party', async () => {
+    const setup = await confirmationSetup();
+    const passkey = await setup.passkeyOf(ACCOUNT);
+    const { payment, target, transactionHex } = await preparedPayment(setup);
+    const invalid = { status: 400, code: 'TransactionConfirmationInvalid' };
+    for (const options of [{ origin: 'https://wallet.example' }, { rpId: 'other.localhost' }]) {
+      const begun = await setup.passkeys.beginConfirmation(ACCOUNT, SESSION, null, target);
+      const confirmation = {
+        challengeId: begun.challengeId,
+        response: passkey.authenticate(begun.options.challenge, options),
+      };
+      expect(
+        await walletCodeAsync(() => setup.passkeys.verifyConfirmation(ACCOUNT, SESSION, target, confirmation)),
+      ).toEqual(invalid);
+      expect(
+        await walletCodeAsync(() =>
+          setup.service.submit(
+            ACCOUNT,
+            REGTEST,
+            { prepareId: payment.prepareId, transactionHex, confirmation } as never,
+            SESSION,
+          ),
+        ),
+      ).toEqual(invalid);
+    }
+    expect(setup.store.outbox.size).toBe(0);
+    // The same passkey for the configured origin and relying party is accepted.
+    const begun = await setup.passkeys.beginConfirmation(ACCOUNT, SESSION, null, target);
+    const own = { challengeId: begun.challengeId, response: passkey.authenticate(begun.options.challenge) };
+    await expect(setup.passkeys.verifyConfirmation(ACCOUNT, SESSION, target, own)).resolves.toMatchObject({
+      challengeId: begun.challengeId,
+    });
+  });
+
   it('refuses an assertion without user verification, with PRF results, of a revoked passkey, or of a login challenge', async () => {
     const setup = await confirmationSetup();
     const passkey = await setup.passkeyOf(ACCOUNT);
