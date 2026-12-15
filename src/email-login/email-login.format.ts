@@ -15,14 +15,17 @@ import {
  * but memory, and nothing here derives a key from a password (the device does that).
  */
 
-/** The longest e-mail address (RFC 5321: a path of 256 octets, without its angle brackets). */
+/** The longest e-mail address in characters (Unicode code points), after {@link normalizeEmail}. */
 export const MAX_EMAIL_LENGTH = 254;
 /**
- * An address after {@link normalizeEmail}: a local part of 1 to 64 characters, `@`, and a domain of at least two
- * labels of 1 to 63 characters; no white space, no control or format character, and no second `@`. Other characters
- * (an internationalised address) are allowed: the address is only ever the input of an HMAC.
+ * An address after {@link normalizeEmail}, exactly as the client library checks it (`normalizeEmail` of
+ * `@dfx.swiss/wallet`), so both refuse the same addresses: one `@` with at least one character before it, and after it
+ * at least two dot-separated, non-empty labels (`local@domain.tld`). Other characters (an internationalised address)
+ * are allowed: the address is only ever the input of an HMAC.
  */
-const EMAIL_PATTERN = /^[^\s@\p{C}]{1,64}@(?:[^\s@.\p{C}]{1,63}\.)+[^\s@.\p{C}]{1,63}$/u;
+const EMAIL_PATTERN = /^[^@]+@[^@.]+(\.[^@.]+)+$/u;
+/** White space or a control character anywhere in the address. */
+const EMAIL_FORBIDDEN = /[\s\p{Cc}]/u;
 
 /** The login proof the device derives from the password: 32 bytes, base64url without padding. */
 export const LOGIN_PROOF_BYTES = 32;
@@ -42,18 +45,21 @@ export const DEFAULT_LOGIN_KDF = {
   saltBytes: MIN_KDF_SALT_BYTES,
 } as const;
 
-/** Trimmed, in Unicode NFC, in lower case: one account per address, however the user typed it. */
+/** In Unicode NFC, trimmed, in lower case (the client's order): one account per address, however the user typed it. */
 export function normalizeEmail(raw: string): string {
-  return raw.trim().normalize('NFC').toLowerCase();
+  return raw.normalize('NFC').trim().toLowerCase();
 }
 
-/** The normalised address of a request; 400 `EmailInvalid` for anything that is no address. */
+/**
+ * The normalised address of a request; 400 `EmailInvalid` for anything that is no address: no text, more than
+ * {@link MAX_EMAIL_LENGTH} code points, white space or a control character inside, or not `local@domain.tld`.
+ */
 export function parseEmail(raw: unknown): string {
   if (typeof raw !== 'string') {
     throw walletError(400, 'EmailInvalid');
   }
   const email = normalizeEmail(raw);
-  if (email.length > MAX_EMAIL_LENGTH || !EMAIL_PATTERN.test(email)) {
+  if ([...email].length > MAX_EMAIL_LENGTH || EMAIL_FORBIDDEN.test(email) || !EMAIL_PATTERN.test(email)) {
     throw walletError(400, 'EmailInvalid');
   }
   return email;

@@ -23,11 +23,20 @@ describe('the request values of the e-mail login', () => {
     ['a plain address', 'alice@example.com', 'alice@example.com'],
     ['upper case and spaces', ' Bob.Smith+wallet@Mail.Example.org ', 'bob.smith+wallet@mail.example.org'],
     ['an internationalised address', 'Jörg@bücher.ch', 'jörg@bücher.ch'],
-    ['a local part of 64 characters', `${'a'.repeat(64)}@example.com`, `${'a'.repeat(64)}@example.com`],
+    // As the client library checks it: no limit of the local part or a label, only of the whole address.
+    ['a local part of 65 characters', `${'a'.repeat(65)}@example.com`, `${'a'.repeat(65)}@example.com`],
+    ['a label of 64 characters', `alice@${'b'.repeat(64)}.com`, `alice@${'b'.repeat(64)}.com`],
+    ['a one-letter top-level label', 'a@b.c', 'a@b.c'],
+    ['a format character (no control character)', 'alice\u200b@example.com', 'alice\u200b@example.com'],
     [
-      'the longest address',
-      `${'a'.repeat(64)}@${'b'.repeat(63)}.${'c'.repeat(63)}.${'d'.repeat(61)}`,
-      `${'a'.repeat(64)}@${'b'.repeat(63)}.${'c'.repeat(63)}.${'d'.repeat(61)}`,
+      'the longest address, 254 code points',
+      `${'\u00e9'.repeat(64)}@${'b'.repeat(63)}.${'c'.repeat(63)}.${'d'.repeat(61)}`,
+      `${'\u00e9'.repeat(64)}@${'b'.repeat(63)}.${'c'.repeat(63)}.${'d'.repeat(61)}`,
+    ],
+    [
+      'characters outside the basic plane, counted as one each (252 code points)',
+      `${'\u{1d400}'.repeat(240)}@example.com`,
+      `${'\u{1d400}'.repeat(240)}@example.com`,
     ],
   ])('accepts %s', (_case, raw, normalised) => {
     expect(parseEmail(raw)).toBe(normalised);
@@ -48,9 +57,8 @@ describe('the request values of the e-mail login', () => {
     ['a leading dot of the domain', 'alice@.example.com'],
     ['white space inside', 'ali ce@example.com'],
     ['a control character', 'alice\u0000@example.com'],
-    ['a format character', 'alice\u200b@example.com'],
-    ['a local part of 65 characters', `${'a'.repeat(65)}@example.com`],
-    ['a label of 64 characters', `alice@${'b'.repeat(64)}.com`],
+    ['a tab inside', 'alice\t@example.com'],
+    ['a no-break space inside', 'alice\u00a0x@example.com'],
     ['an address longer than 254', `${'a'.repeat(64)}@${'b'.repeat(63)}.${'c'.repeat(63)}.${'d'.repeat(62)}`],
   ])('refuses %s with 400 EmailInvalid', (_case, raw) => {
     expect(codeOf(() => parseEmail(raw))).toBe('EmailInvalid');

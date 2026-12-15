@@ -1,4 +1,4 @@
-import { Inject, Injectable } from '@nestjs/common';
+import { HttpException, Inject, Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { randomUUID } from 'node:crypto';
 import { DataSource, EntityManager, IsNull, Not, QueryFailedError, Repository } from 'typeorm';
@@ -153,6 +153,24 @@ export const RECORD_BEGIN_SQL = `WITH "expired" AS (
   DELETE FROM "passkey_ceremony_begin" WHERE "expires_at" <= $1
 )
 INSERT INTO "passkey_ceremony_begin" ("client_key", "client_network_key", "expires_at") VALUES ($2, $3, $4)`;
+/**
+ * Seconds until a client ($1) and its network ($2), as of $3, are both below their limits of begins ($4, $5) again: the
+ * time until the oldest unexpired begin record of each key that holds its limit expires (null when neither does, for
+ * example after a race with the expiry).
+ */
+export const SIGN_IN_RETRY_SQL = `
+WITH "client" AS (
+  SELECT count(*) AS "n", min("expires_at") AS "oldest" FROM "passkey_ceremony_begin"
+  WHERE "client_key" = $1 AND "expires_at" > $3
+), "network" AS (
+  SELECT count(*) AS "n", min("expires_at") AS "oldest" FROM "passkey_ceremony_begin"
+  WHERE "client_network_key" = $2 AND "expires_at" > $3
+)
+SELECT ceil(extract(epoch FROM GREATEST(
+  CASE WHEN "client"."n" >= $4 THEN "client"."oldest" END,
+  CASE WHEN "network"."n" >= $5 THEN "network"."oldest" END
+) - $3::timestamptz))::int AS "seconds"
+FROM "client", "network"`;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 function uniqueViolation(error: unknown): boolean {
@@ -353,6 +371,8 @@ export class PasskeyService {
    * again under it, where it is recorded, exactly as {@link beginAuthentication} does; 429 `ChallengeRateLimited` once
    * the client or its network is at its limit, 503 `ChallengeLockBusy` when the lock is not free in time. Without a
    * public client address (null) nothing is counted, as for an authenticate begin, which then counts only in its pool.
+   * Both refusals carry `retryAfter` in whole seconds (the e-mail routes send it in the body and as `Retry-After`): for
+   * 429 the time until the oldest counted begin of the client or network at its limit leaves the window, for 503 2.
    */
   async takeSignInBegin(client: ClientKeys | null): Promise<void> {
     if (client === null) {
@@ -361,8 +381,8 @@ export class PasskeyService {
     if (!client.key) {
       throw new Error('A sign-in begin needs a non-empty client key');
     }
-    await this.checkCeremonyLimits(this.challenges, new Date(), client.key, client.networkKey);
     try {
+      await this.checkCeremonyLimits(this.challenges, new Date(), client.key, client.networkKey);
       await this.dataSource.transaction(async (manager) => {
         await manager.query(`SELECT set_config('lock_timeout', $1, true)`, [`${CHALLENGE_LOCK_TIMEOUT_MS}ms`]);
         await manager.query('SELECT pg_advisory_xact_lock($1::bigint)', [CHALLENGE_ADVISORY_LOCK]);
@@ -373,10 +393,31 @@ export class PasskeyService {
       });
     } catch (error) {
       if (lockNotAvailable(error)) {
-        throw walletError(503, 'ChallengeLockBusy');
+        throw walletError(503, 'ChallengeLockBusy', { retryAfter: CHALLENGE_RETRY_AFTER_SECONDS });
+      }
+      if (
+        error instanceof HttpException &&
+        (error.getResponse() as { code?: unknown }).code === 'ChallengeRateLimited'
+      ) {
+        throw walletError(429, 'ChallengeRateLimited', { retryAfter: await this.signInRetryAfter(client) });
       }
       throw error;
     }
+  }
+
+  /**
+   * Whole seconds (at least 1) until the client, or its network, is below its limit of begins again: until the oldest
+   * counted begin of each one at its limit expires.
+   */
+  private async signInRetryAfter(client: ClientKeys): Promise<number> {
+    const [row] = (await this.challenges.query(SIGN_IN_RETRY_SQL, [
+      client.key,
+      client.networkKey,
+      new Date(),
+      MAX_LIVE_CHALLENGES_PER_CLIENT,
+      MAX_LIVE_CHALLENGES_PER_NETWORK,
+    ])) as { seconds: number | null }[];
+    return Math.max(1, row.seconds ?? 1);
   }
 
   async finishAuthentication(body: unknown): Promise<{ token: string; accountId: string }> {

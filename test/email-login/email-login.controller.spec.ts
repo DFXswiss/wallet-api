@@ -28,7 +28,7 @@ const SESSION_ID = '00000000-0000-4000-8000-0000000000aa';
 describe('e-mail login routes over HTTP', () => {
   const calls: unknown[][] = [];
   /** What the next service call throws, once. */
-  let fail: { error: unknown; retryAfter?: number } | undefined;
+  let fail: { error: unknown } | undefined;
   /** A request without a public client address. */
   let noClient = false;
   let configured = true;
@@ -37,9 +37,6 @@ describe('e-mail login routes over HTTP', () => {
     const failing = fail;
     fail = undefined;
     if (failing) {
-      if (failing.retryAfter !== undefined) {
-        (args[args.length - 1] as (seconds: number) => void)(failing.retryAfter);
-      }
       throw failing.error;
     }
     return name === 'prelogin'
@@ -63,6 +60,8 @@ describe('e-mail login routes over HTTP', () => {
     changePassword: (...args: unknown[]) => answer('changePassword', args),
   };
   const CLIENT = { key: 'client', networkKey: 'network' };
+  /** The client keys of the next request (a value that is no IP address has no network). */
+  let clientKeys: { key: string; networkKey: string | null } = CLIENT;
   let app: INestApplication | undefined;
   let baseUrl: string;
   let registrations: RegistrationLimiter;
@@ -73,7 +72,7 @@ describe('e-mail login routes over HTTP', () => {
       controllers: [EmailLoginController],
       providers: [
         { provide: EmailLoginService, useValue: service },
-        { provide: ClientKeyService, useValue: { keysOf: () => (noClient ? null : CLIENT) } },
+        { provide: ClientKeyService, useValue: { keysOf: () => (noClient ? null : clientKeys) } },
         RegistrationLimiter,
         WalletSeedLimiter,
         WalletFeatureGuard,
@@ -151,6 +150,7 @@ describe('e-mail login routes over HTTP', () => {
     fail = undefined;
     noClient = false;
     configured = true;
+    clientKeys = CLIENT;
   });
 
   afterAll(async () => {
@@ -255,7 +255,11 @@ describe('e-mail login routes over HTTP', () => {
     for (let n = 0; n < REGISTRATIONS_PER_WINDOW; n++) {
       expect(await call('register', register())).toMatchObject({ status: 200 });
     }
-    expect(await call('register', register())).toMatchObject({ status: 429, code: 'RegistrationRateLimited' });
+    const limited = await call('register', register());
+    expect(limited).toMatchObject({ status: 429, code: 'RegistrationRateLimited' });
+    // The wait in whole seconds, in the body and as the header.
+    expect(limited.body.retryAfter).toBeGreaterThan(3500);
+    expect(limited.retryAfter).toBe(String(limited.body.retryAfter));
     expect(registrations.networks.size).toBe(1);
     // A request without a public client address is not limited and charges no network.
     noClient = true;
@@ -264,36 +268,48 @@ describe('e-mail login routes over HTTP', () => {
     expect(calls[calls.length - 1][2]).toBeUndefined();
   });
 
-  it('answers 429 EmailLoginRateLimited with Retry-After from the service', async () => {
+  it('refuses the registration that would pass the budget of its network, with retryAfter', async () => {
     await start();
-    fail = { error: walletError(429, 'EmailLoginRateLimited'), retryAfter: 840 };
-    expect(await call('login', login())).toMatchObject({
-      status: 429,
-      code: 'EmailLoginRateLimited',
-      retryAfter: '840',
-    });
-    fail = { error: walletError(429, 'EmailLoginRateLimited'), retryAfter: 12 };
-    expect(await call('password', change(), 'good')).toMatchObject({
-      status: 429,
-      code: 'EmailLoginRateLimited',
-      retryAfter: '12',
-    });
+    // Ten clients of one network at their limit: 100 accounts.
+    for (let n = 0; n < 100; n++) {
+      clientKeys = { key: `client-${Math.floor(n / REGISTRATIONS_PER_WINDOW)}`, networkKey: 'shared' };
+      expect(await call('register', register())).toMatchObject({ status: 200 });
+    }
+    clientKeys = { key: 'eleventh', networkKey: 'shared' };
+    const limited = await call('register', register());
+    expect(limited).toMatchObject({ status: 429, code: 'RegistrationRateLimited' });
+    expect(limited.body.retryAfter).toBeGreaterThan(3500);
+    expect(limited.retryAfter).toBe(String(limited.body.retryAfter));
+    // A client whose address is no IP address has no network and is counted per client only.
+    clientKeys = { key: 'no-network', networkKey: null };
+    expect(await call('register', register())).toMatchObject({ status: 200 });
+  });
+
+  it('passes the retryAfter of the service on, in the body and as the header', async () => {
+    await start();
+    for (const [path, body, token, error] of [
+      ['login', login(), null, walletError(429, 'EmailLoginRateLimited', { retryAfter: 840 })],
+      ['password', change(), 'good', walletError(429, 'EmailLoginRateLimited', { retryAfter: 12 })],
+      ['prelogin', { email: 'alice@example.com' }, null, walletError(429, 'ChallengeRateLimited', { retryAfter: 77 })],
+      ['prelogin', { email: 'alice@example.com' }, null, walletError(503, 'ChallengeLockBusy', { retryAfter: 2 })],
+    ] as const) {
+      fail = { error };
+      const answered = await call(path, body, token);
+      const seconds = (error.getResponse() as { retryAfter: number }).retryAfter;
+      expect(answered).toMatchObject({ status: error.getStatus(), retryAfter: String(seconds) });
+      expect(answered.body).toEqual({
+        statusCode: error.getStatus(),
+        code: (error.getResponse() as { code: string }).code,
+        message: (error.getResponse() as { code: string }).code,
+        retryAfter: seconds,
+      });
+    }
     fail = { error: walletError(401, 'EmailLoginFailed') };
     expect(await call('login', login())).toMatchObject({ status: 401, code: 'EmailLoginFailed', retryAfter: null });
     // Without a public client address the service gets null.
     noClient = true;
     await call('login', login());
     expect(calls[calls.length - 1][2]).toBeNull();
-  });
-
-  it('answers a busy challenge lock of prelogin with 503 and Retry-After, as every begin', async () => {
-    await start();
-    fail = { error: walletError(503, 'ChallengeLockBusy') };
-    expect(await call('prelogin', { email: 'alice@example.com' })).toMatchObject({
-      status: 503,
-      code: 'ChallengeLockBusy',
-      retryAfter: '2',
-    });
   });
 
   it('counts the password change in the writes of the wallet seed', async () => {
@@ -303,7 +319,8 @@ describe('e-mail login routes over HTTP', () => {
     }
     const limited = await call('password', change(), 'good');
     expect(limited).toMatchObject({ status: 429, code: 'WalletSeedRateLimited' });
-    expect(Number(limited.retryAfter)).toBeGreaterThan(3500);
+    expect(limited.body.retryAfter).toBeGreaterThan(3500);
+    expect(limited.retryAfter).toBe(String(limited.body.retryAfter));
     expect(calls).toHaveLength(WALLET_SEED_WRITES_PER_HOUR);
   });
 });

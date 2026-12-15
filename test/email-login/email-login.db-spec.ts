@@ -73,7 +73,15 @@ describe('the e-mail login in the database', () => {
   let limiter: EmailLoginLimiter;
   let logins: EmailLoginService;
   const waits: number[] = [];
-  const retryAfter = (seconds: number) => void waits.push(seconds);
+  /** Records the `retryAfter` of a refusal (the body field the client reads) and passes the refusal on. */
+  const recorded = <T>(promise: Promise<T>): Promise<T> =>
+    promise.catch((error) => {
+      const after = (error.getResponse() as { retryAfter?: number }).retryAfter;
+      if (after !== undefined) {
+        waits.push(after);
+      }
+      throw error;
+    });
 
   beforeAll(async () => {
     owner = await freshSchema();
@@ -138,7 +146,7 @@ describe('the e-mail login in the database', () => {
       { wallet_account_id: string; email_key: Buffer; auth_kdf: Record<string, unknown>; verifier: Buffer }[]
     >;
   const loginWith = (email: string, loginProof: string, from: ClientKeys | null = client('a')) =>
-    logins.login({ email, loginProof }, from, retryAfter);
+    recorded(logins.login({ email, loginProof }, from));
   const seedBody = (n: number) => ({
     id: uuid('d', n),
     payload: payload({ ciphertext: b64(48, n) }),
@@ -146,18 +154,19 @@ describe('the e-mail login in the database', () => {
   });
   const newKdf = kdf({ memoryKiB: 131072, iterations: 4, salt: b64(16, 33) });
   const change = (account: string, sessionId: string, overrides: Record<string, unknown> = {}, from = client('a')) =>
-    logins.changePassword(
-      account,
-      sessionId,
-      {
-        loginProof: proof(1),
-        kdf: newKdf,
-        newLoginProof: proof(2),
-        slots: [{ secretId: uuid('d', 1), slot: passphraseSlot({ id: uuid('f', 1), wrappedKey: b64(48, 9) }) }],
-        ...overrides,
-      },
-      from,
-      retryAfter,
+    recorded(
+      logins.changePassword(
+        account,
+        sessionId,
+        {
+          loginProof: proof(1),
+          kdf: newKdf,
+          newLoginProof: proof(2),
+          slots: [{ secretId: uuid('d', 1), slot: passphraseSlot({ id: uuid('f', 1), wrappedKey: b64(48, 9) }) }],
+          ...overrides,
+        },
+        from,
+      ),
     );
   const sessionIdOf = async (token: string) => (await sessions.verify(token)).jti;
 
@@ -297,6 +306,11 @@ describe('the e-mail login in the database', () => {
       expect(await failure(logins.prelogin({ email: 'one@example.com' }, client('busy')))).toBe(
         '429 ChallengeRateLimited',
       );
+      // The wait until the oldest counted begin of the client leaves the 5-minute window, in whole seconds.
+      const refusal = await logins.prelogin({ email: 'one@example.com' }, client('busy')).catch((error) => error);
+      const { retryAfter } = refusal.getResponse() as { retryAfter: number };
+      expect(retryAfter).toBeGreaterThanOrEqual(299);
+      expect(retryAfter).toBeLessThanOrEqual(300);
       expect(await owner.query(`SELECT count(*)::int AS "n" FROM "passkey_ceremony_begin"`)).toEqual([
         { n: MAX_LIVE_CHALLENGES_PER_CLIENT },
       ]);
@@ -525,10 +539,10 @@ describe('the e-mail login in the database', () => {
         '503 EmailLoginNotConfigured',
       );
       expect(await failure(off.register(registration()))).toBe('503 EmailLoginNotConfigured');
-      expect(await failure(off.login({ email: 'alice@example.com', loginProof: proof(1) }, null, retryAfter))).toBe(
+      expect(await failure(off.login({ email: 'alice@example.com', loginProof: proof(1) }, null))).toBe(
         '503 EmailLoginNotConfigured',
       );
-      expect(await failure(off.changePassword(PASSKEY_ACCOUNT, uuid('a', 1), {}, null, retryAfter))).toBe(
+      expect(await failure(off.changePassword(PASSKEY_ACCOUNT, uuid('a', 1), {}, null))).toBe(
         '503 EmailLoginNotConfigured',
       );
       expect(await owner.query(`SELECT count(*)::int AS "n" FROM "passkey_ceremony_begin"`)).toEqual([{ n: 0 }]);
@@ -536,6 +550,22 @@ describe('the e-mail login in the database', () => {
   });
 
   describe('the sign-in begin of prelogin', () => {
+    it('answers the wait of a network at its limit, and 1 second when no key holds its limit any more', async () => {
+      // 500 begins of other clients of one network, the oldest expiring in about 100 seconds.
+      await owner.query(
+        `INSERT INTO "passkey_ceremony_begin" ("client_key", "client_network_key", "expires_at")
+         SELECT 'other-' || n, 'shared-network', now() + make_interval(secs => 100 + n) FROM generate_series(1, 500) n`,
+      );
+      const refusal = await passkeys
+        .takeSignInBegin({ key: 'newcomer', networkKey: 'shared-network' })
+        .catch((error) => error);
+      expect(refusal.getResponse()).toMatchObject({ code: 'ChallengeRateLimited' });
+      const { retryAfter } = refusal.getResponse() as { retryAfter: number };
+      expect(retryAfter).toBeGreaterThanOrEqual(100);
+      expect(retryAfter).toBeLessThanOrEqual(102);
+      expect(await (passkeys as any).signInRetryAfter({ key: 'nobody', networkKey: 'no-network' })).toBe(1);
+    });
+
     it('refuses an empty client key as a programming error', async () => {
       await expect(passkeys.takeSignInBegin({ key: '', networkKey: null })).rejects.toThrow('non-empty client key');
     });
@@ -546,7 +576,13 @@ describe('the e-mail login in the database', () => {
       try {
         await holder.query('BEGIN');
         await holder.query('SELECT pg_advisory_xact_lock(481201001::bigint)');
-        expect(await failure(passkeys.takeSignInBegin(client('a')))).toBe('503 ChallengeLockBusy');
+        const refusal = await passkeys.takeSignInBegin(client('a')).catch((error) => error);
+        expect(refusal.getResponse()).toEqual({
+          statusCode: 503,
+          code: 'ChallengeLockBusy',
+          message: 'ChallengeLockBusy',
+          retryAfter: 2,
+        });
       } finally {
         await holder.query('ROLLBACK');
         await holder.end();

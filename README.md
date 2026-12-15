@@ -2636,10 +2636,19 @@ base64url without padding.
   `WALLET_EMAIL_VERIFIER_SECRET` of the proof. No address in clear, no password, no key derived from one. It derives no
   key from a password and only compares HMACs in constant time (`src/email-login/email-login.keys.ts`); nothing logs an
   address, a proof or a verifier.
-- An address is 1 to 64 characters, `@`, and a domain of at least two labels of 1 to 63 characters, at most 254
-  characters in all, without white space, control or format characters (after the normalisation above); anything else
-  answers 400 `EmailInvalid`. A proof that is not exactly 32 bytes in canonical base64url answers 400
+- An address is checked exactly as the client library (`normalizeEmail` of `@dfx.swiss/wallet`) checks it, after
+  the normalisation above (Unicode NFC, trimmed, lower case): at most 254 characters (Unicode code points), no white
+  space and no control character, and `local@domain.tld`, that is `^[^@]+@[^@.]+(\.[^@.]+)+$`: one `@` with at least
+  one character before it and at least two non-empty dot-separated labels after it. Anything else, also a value that
+  is no text, answers 400 `EmailInvalid`. A proof that is not exactly 32 bytes in canonical base64url answers 400
   `LoginProofInvalid`.
+- Every refusal of these routes that asks the client to wait carries the wait twice: as the `Retry-After` header and
+  as `retryAfter` (whole seconds, at least 1) in the JSON error body, for a client that cannot read response headers:
+  429 `ChallengeRateLimited` and 503 `ChallengeLockBusy` (`retryAfter` 2) of `prelogin`, 429
+  `RegistrationRateLimited` of `register`, 429 `EmailLoginRateLimited` of `login` and `password`, and 429
+  `WalletSeedRateLimited` of `password`. For example
+  `{ "statusCode": 429, "code": "EmailLoginRateLimited", "message": "EmailLoginRateLimited", "retryAfter": 840 }`.
+- Every route answers success with 200, `register` included (as `register/finish` and `authenticate/finish` do).
 
 ### Routes
 
@@ -2649,8 +2658,9 @@ base64url without padding.
   under a key derived from the lookup secret, so the same address always gets the same answer and the answer does not
   tell whether an account exists. Each request with a valid address counts as a sign-in begin of its client in the
   client and network budget of `register/begin` and `authenticate/begin` (20 per client and 500 per network in 5
-  minutes, section "Client address"; 429 `ChallengeRateLimited`, and 503 `ChallengeLockBusy` with `Retry-After: 2` when
-  the challenge lock is busy); without a public client address it is not counted.
+  minutes, section "Client address"; 429 `ChallengeRateLimited` with `retryAfter` until the oldest counted begin of the
+  client or network at its limit leaves the window, and 503 `ChallengeLockBusy` with `retryAfter` 2 when the challenge
+  lock is busy); without a public client address it is not counted. The answer is exactly `{ "kdf": { ... } }`.
 - `POST /v1/wallet/email/register`: `{ email, kdf, loginProof, walletName? }` -> 200 `{ token, accountId }`, the answer
   of `register/finish`. Creates the account (seed protection `password`) and its row in one transaction and opens a
   session there; the device then stores its seed with `POST /v1/wallet/seed`, as a password wallet does. 409
@@ -2659,7 +2669,8 @@ base64url without padding.
   so it is only checked (the device keeps the name). The plaintext guard of section "Password wallet" runs on the raw
   body first (400 `PlaintextSecretRefused`). It has the budget of `register/finish` and shares it (10 per client and
   hour, charged before the body is checked; 100 accounts per network and hour, charged only by a registration that
-  creates its account; 429 `RegistrationRateLimited`).
+  creates its account; 429 `RegistrationRateLimited` with `retryAfter` until the oldest counted registration leaves
+  the hour). The status is 200, as for `register/finish`.
 - `POST /v1/wallet/email/login`: `{ email, loginProof }` -> 200 `{ token, accountId }`, the answer of
   `authenticate/finish`. A wrong proof and an address no account has answer the same 401 `EmailLoginFailed` after the
   same work: one indexed read, one HMAC and one constant-time comparison (with a random stand-in when there is no row).

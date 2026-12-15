@@ -30,9 +30,6 @@ type EmailLoginRow = {
 /** The answer of a sign-in: the same as `register/finish` and `authenticate/finish`. */
 export type SignIn = { token: string; accountId: string };
 
-/** Called with the seconds of `Retry-After` before a 429 `EmailLoginRateLimited`. */
-export type RetryAfter = (seconds: number) => void;
-
 /** A unique violation of Postgres (TypeORM's `QueryFailedError` carries the driver's `code`). */
 function uniqueViolation(error: object): boolean {
   return (error as { code?: unknown }).code === '23505';
@@ -123,17 +120,13 @@ export class EmailLoginService {
    * failure of the address and the client; at the limit of either, 429 `EmailLoginRateLimited` before the proof is
    * checked.
    */
-  async login(
-    body: { email?: unknown; loginProof?: unknown },
-    client: ClientKeys | null,
-    retryAfter: RetryAfter,
-  ): Promise<SignIn> {
+  async login(body: { email?: unknown; loginProof?: unknown }, client: ClientKeys | null): Promise<SignIn> {
     this.keys.assertConfigured();
     const email = parseEmail(body.email);
     const proof = parseLoginProof(body.loginProof);
     const emailKey = this.keys.emailKey(email);
     const throttleKey = emailKey.toString('hex');
-    this.assertNotThrottled(throttleKey, client, retryAfter);
+    this.assertNotThrottled(throttleKey, client);
     const row = await this.find(this.dataSource.manager, emailKey);
     if (!this.keys.verifies(proof, row?.verifier) || !row) {
       this.limiter.fail(throttleKey, client);
@@ -159,7 +152,6 @@ export class EmailLoginService {
     sessionId: string,
     body: { loginProof?: unknown; kdf?: unknown; newLoginProof?: unknown; slots?: unknown },
     client: ClientKeys | null,
-    retryAfter: RetryAfter,
   ): Promise<{ slots: { secretId: string; slot: StoredSlot }[] }> {
     this.keys.assertConfigured();
     const entries = parsePasswordChange(body.slots);
@@ -174,7 +166,7 @@ export class EmailLoginService {
       throw walletError(409, 'EmailAccountRequired');
     }
     const throttleKey = login.email_key.toString('hex');
-    this.assertNotThrottled(throttleKey, client, retryAfter);
+    this.assertNotThrottled(throttleKey, client);
     const stored = await this.secrets.replacePassphraseSlots<'login-failed'>(walletAccountId, entries, {
       before: async (manager) => {
         // Locked until the commit, so two changes with the same current proof run one after the other and the second
@@ -202,11 +194,11 @@ export class EmailLoginService {
     return typeof stored === 'string' ? refused(stored) : { slots: stored };
   }
 
-  private assertNotThrottled(throttleKey: string, client: ClientKeys | null, retryAfter: RetryAfter): void {
-    const seconds = this.limiter.retryAfter(throttleKey, client);
-    if (seconds !== undefined) {
-      retryAfter(seconds);
-      throw walletError(429, 'EmailLoginRateLimited');
+  /** 429 `EmailLoginRateLimited` with `retryAfter` (body and `Retry-After` header) while the address or client is held. */
+  private assertNotThrottled(throttleKey: string, client: ClientKeys | null): void {
+    const retryAfter = this.limiter.retryAfter(throttleKey, client);
+    if (retryAfter !== undefined) {
+      throw walletError(429, 'EmailLoginRateLimited', { retryAfter });
     }
   }
 
