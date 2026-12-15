@@ -94,8 +94,13 @@ describe('a retry of a confirmed payment while its earlier attempt queues it (Po
     return { status: response.status, body: text ? JSON.parse(text) : undefined };
   }
 
-  /** A registered account with one synced 100,000-sat output, its session and its passkey. */
-  async function wallet(): Promise<{ token: string; passkey: TestAuthenticator }> {
+  /**
+   * A registered account (seed protection `prf`, or `password` for a passkey without PRF) with one synced 100,000-sat
+   * output, its session and its passkey.
+   */
+  async function wallet(
+    seedProtection: 'prf' | 'password' = 'prf',
+  ): Promise<{ token: string; passkey: TestAuthenticator }> {
     for (const table of [
       'btc_outgoing_transaction',
       'bitcoin_prepared_payment',
@@ -116,9 +121,15 @@ describe('a retry of a confirmed payment while its earlier attempt queues it (Po
     const finish = await call('POST', '/v1/wallet/register/finish', {
       challengeId: begin.body.challengeId,
       response: passkey.register(begin.body.challenge),
+      ...(seedProtection === 'password' ? { seedProtection } : {}),
     });
     expect(finish.status).toBe(200);
     const account = finish.body.accountId;
+    const [{ protection }] = await owner.query(
+      `SELECT "seed_protection" AS "protection" FROM "wallet_account" WHERE "id" = $1`,
+      [account],
+    );
+    expect(protection).toBe(seedProtection);
     const network = bitcoinNetwork(REGTEST) as NonNullable<ReturnType<typeof bitcoinNetwork>>;
     await owner.query(
       `INSERT INTO btc_chain_tip (blockchain, height, hash, node_height, synced_at) VALUES ($1, 200, $2, 200, now())`,
@@ -157,15 +168,45 @@ describe('a retry of a confirmed payment while its earlier attempt queues it (Po
     return { token: finish.body.token, passkey };
   }
 
-  it('answers the payment the earlier attempt queued instead of refusing the used confirmation', async () => {
-    const { token, passkey } = await wallet();
+  /** A payment of 40,000 sat prepared by the session `token`. */
+  async function prepare(token: string): Promise<Answer> {
     const prepared = await call(
       'POST',
       `${BITCOIN}/prepare`,
-      { addresses: [RECEIVE, CHANGE], changeAddress: CHANGE, destination: DESTINATION, amount: '40000', feeRateSatPerVb: 2 },
+      {
+        addresses: [RECEIVE, CHANGE],
+        changeAddress: CHANGE,
+        destination: DESTINATION,
+        amount: '40000',
+        feeRateSatPerVb: 2,
+      },
       token,
     );
     expect(prepared.status).toBe(201);
+    return prepared;
+  }
+
+  // CONTRIBUTING.md, "Password accounts are equal to PRF accounts": a password account (`seedProtection: password`,
+  // a passkey without PRF) confirms a payment with its passkey alone, as a PRF account does; no password, no PRF output.
+  it.each(['prf', 'password'] as const)('confirms a payment of a %s account with the passkey alone', async (kind) => {
+    const { token, passkey } = await wallet(kind);
+    const prepared = await prepare(token);
+    const begin = await call('POST', `${BITCOIN}/prepare/${prepared.body.prepareId}/confirm/begin`, undefined, token);
+    expect(begin.status).toBe(200);
+    const confirmation = { challengeId: begin.body.challengeId, response: passkey.authenticate(begin.body.challenge) };
+    // The assertion carries no PRF results: the ceremony evaluates no PRF for either kind.
+    const extensions = (confirmation.response as { clientExtensionResults?: object }).clientExtensionResults ?? {};
+    expect(extensions).not.toHaveProperty('prf');
+    const body = { prepareId: prepared.body.prepareId, transactionHex: signedHex(prepared.body), confirmation };
+    expect(await call('POST', `${BITCOIN}/submit`, body, token)).toMatchObject({
+      status: 202,
+      body: { txid: prepared.body.txid, alreadySubmitted: false },
+    });
+  });
+
+  it('answers the payment the earlier attempt queued instead of refusing the used confirmation', async () => {
+    const { token, passkey } = await wallet();
+    const prepared = await prepare(token);
     const begin = await call('POST', `${BITCOIN}/prepare/${prepared.body.prepareId}/confirm/begin`, undefined, token);
     expect(begin.status).toBe(200);
     const body = {
@@ -187,7 +228,12 @@ describe('a retry of a confirmed payment while its earlier attempt queues it (Po
       expect(earlier).toMatchObject({ status: 202, body: { status: 'queued', alreadySubmitted: false } });
       expect(retry).toMatchObject({
         status: 202,
-        body: { txid: prepared.body.txid, prepareId: prepared.body.prepareId, status: 'queued', alreadySubmitted: true },
+        body: {
+          txid: prepared.body.txid,
+          prepareId: prepared.body.prepareId,
+          status: 'queued',
+          alreadySubmitted: true,
+        },
       });
     } finally {
       spy.mockRestore();
@@ -195,18 +241,15 @@ describe('a retry of a confirmed payment while its earlier attempt queues it (Po
     const [{ count }] = await owner.query(`SELECT count(*)::int AS "count" FROM btc_outgoing_transaction`);
     expect(count).toBe(1);
     // The confirmation was used once, by the attempt that queued the payment.
-    const [{ left }] = await owner.query(`SELECT count(*)::int AS "left" FROM passkey_challenge WHERE purpose = 'confirm'`);
+    const [{ left }] = await owner.query(
+      `SELECT count(*)::int AS "left" FROM passkey_challenge WHERE purpose = 'confirm'`,
+    );
     expect(left).toBe(0);
   });
 
   it('still refuses a used confirmation when no attempt queued the payment', async () => {
     const { token, passkey } = await wallet();
-    const prepared = await call(
-      'POST',
-      `${BITCOIN}/prepare`,
-      { addresses: [RECEIVE, CHANGE], changeAddress: CHANGE, destination: DESTINATION, amount: '40000', feeRateSatPerVb: 2 },
-      token,
-    );
+    const prepared = await prepare(token);
     const begin = await call('POST', `${BITCOIN}/prepare/${prepared.body.prepareId}/confirm/begin`, undefined, token);
     await owner.query(`DELETE FROM passkey_challenge WHERE purpose = 'confirm'`);
     const body = {
@@ -218,9 +261,10 @@ describe('a retry of a confirmed payment while its earlier attempt queues it (Po
       status: 400,
       body: { code: 'TransactionConfirmationInvalid' },
     });
-    expect(
-      await call('POST', `${BITCOIN}/submit`, { ...body, confirmation: undefined }, token),
-    ).toMatchObject({ status: 403, body: { code: 'TransactionConfirmationRequired' } });
+    expect(await call('POST', `${BITCOIN}/submit`, { ...body, confirmation: undefined }, token)).toMatchObject({
+      status: 403,
+      body: { code: 'TransactionConfirmationRequired' },
+    });
     const [{ count }] = await owner.query(`SELECT count(*)::int AS "count" FROM btc_outgoing_transaction`);
     expect(count).toBe(0);
   });
