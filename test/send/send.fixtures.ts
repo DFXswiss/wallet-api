@@ -530,9 +530,19 @@ class MemorySpendTransaction {
     return released;
   }
 
-  /** Like the SQL: deletes the unused, unexpired `confirm` challenge of the same account and session, or refuses. */
+  /**
+   * Like the SQL: deletes the unused, unexpired `confirm` challenge of the same account and session, or refuses. The
+   * active state of the passkey that answered it is not modelled here; `bitcoin-send.store.db-spec.ts` tests it on
+   * Postgres.
+   */
   async useConfirmation(
-    confirmation: { challengeId: string; challenge: string; walletAccountId: string; sessionKey: string } | null,
+    confirmation: {
+      challengeId: string;
+      challenge: string;
+      walletAccountId: string;
+      sessionKey: string;
+      credentialId: string;
+    } | null,
   ): Promise<void> {
     if (confirmation === null) {
       return;

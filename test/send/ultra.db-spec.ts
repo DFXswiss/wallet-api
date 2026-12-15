@@ -546,7 +546,14 @@ describe('DFX Ultra (Postgres, role wallet_api)', () => {
         challenge: 'ultra-confirm-challenge',
         walletAccountId: ACCOUNT,
         sessionKey: 'session-ultra',
+        credentialId: 'ultra-passkey',
       };
+      // The active passkey that answered it: the queue transaction checks it again.
+      await owner.query(
+        `INSERT INTO "passkey_credential" ("wallet_account_id", "credential_id", "public_key", "user_handle")
+         VALUES ($1, $2, 'pk', 'handle') ON CONFLICT DO NOTHING`,
+        [ACCOUNT, confirmed.credentialId],
+      );
       const check = jest.fn(async () => confirmed);
       const timing = { waitMs: 50, pollMs: 10 };
       const withFeature = (confirmations?: TransactionConfirmations) =>

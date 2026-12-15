@@ -641,25 +641,45 @@ export class SpendTransaction {
   /**
    * Uses up a checked transaction confirmation (feature `transactionPasskeyConfirmation`, `TransactionConfirmations`)
    * in this transaction, right before {@link queue}: deletes its `confirm` challenge of the same account and session
-   * while it is unused and unexpired by the database clock. 400 `TransactionConfirmationInvalid` when no such row is
-   * left (a parallel submit used it, or it expired meanwhile); the error rolls the transaction back, so nothing is
-   * queued. Null (the feature is off) changes nothing.
+   * while it is unused and unexpired by the database clock and the passkey that answered it is still an active passkey
+   * of the account (not revoked), as `verifyConfirmation` demanded before the spend lock. The passkey's row is read
+   * `FOR SHARE`: a revocation holds it `FOR UPDATE`, so a passkey revoked between the check and this statement queues
+   * nothing, and one revoked later is revoked after the payment was queued. 400 `TransactionConfirmationInvalid` when
+   * no such row is left (a parallel submit used it, it expired meanwhile, or its passkey was revoked); the error rolls
+   * the transaction back, so nothing is queued. Null (the feature is off) changes nothing.
    */
   async useConfirmation(
-    confirmation: { challengeId: string; challenge: string; walletAccountId: string; sessionKey: string } | null,
+    confirmation: {
+      challengeId: string;
+      challenge: string;
+      walletAccountId: string;
+      sessionKey: string;
+      credentialId: string;
+    } | null,
   ): Promise<void> {
     if (confirmation === null) {
       return;
     }
     const [row] = await this.runner.query(
-      `WITH "used" AS (
+      `WITH "active" AS (
+         SELECT 1 FROM "passkey_credential"
+         WHERE "credential_id" = $5 AND "wallet_account_id" = $3 AND "revoked_at" IS NULL
+         FOR SHARE
+       ), "used" AS (
          DELETE FROM "passkey_challenge"
          WHERE "id" = $1 AND "purpose" = 'confirm' AND "challenge" = $2 AND "wallet_account_id" = $3
            AND "session_key" = $4 AND "used_at" IS NULL AND "expires_at" > clock_timestamp()
+           AND EXISTS (SELECT 1 FROM "active")
          RETURNING "id"
        )
        SELECT count(*)::int AS "count" FROM "used"`,
-      [confirmation.challengeId, confirmation.challenge, confirmation.walletAccountId, confirmation.sessionKey],
+      [
+        confirmation.challengeId,
+        confirmation.challenge,
+        confirmation.walletAccountId,
+        confirmation.sessionKey,
+        confirmation.credentialId,
+      ],
     );
     if (!row || row.count !== 1) {
       throw walletError(400, 'TransactionConfirmationInvalid');

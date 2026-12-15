@@ -712,34 +712,51 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     }
   });
 
-  // Feature transactionPasskeyConfirmation: the confirm challenge a checked confirmation names is used up in the
-  // transaction that queues the payment, as wallet-api's role, once, and only while it is its own and unused.
+  // Feature transactionPasskeyConfirmation: a confirm challenge as `beginConfirmation` stores it, and the checked
+  // confirmation `verifyConfirmation` answers for it (answered by the passkey `cred-1` of ACCOUNT).
+  const confirmChallenge = async (id: string, change: Record<string, string | null> = {}) => {
+    const row = {
+      account: ACCOUNT,
+      challenge: `challenge-${id.slice(-2)}`,
+      purpose: 'confirm',
+      session: 'session-1',
+      expires: '5 minutes',
+      used: null,
+      ...change,
+    };
+    await owner.query(
+      `INSERT INTO "passkey_challenge" ("id", "wallet_account_id", "challenge", "purpose", "session_key", "expires_at",
+         "used_at")
+       VALUES ($1, $2, $3, $4, $5, now() + $6::interval, $7)`,
+      [id, row.account, row.challenge, row.purpose, row.session, row.expires, row.used],
+    );
+    return {
+      challengeId: id,
+      challenge: row.challenge,
+      walletAccountId: ACCOUNT,
+      sessionKey: 'session-1',
+      credentialId: 'cred-1',
+    };
+  };
+  const passkey = (account: string, credentialId: string, revoked = false) =>
+    owner.query(
+      `INSERT INTO "passkey_credential" ("wallet_account_id", "credential_id", "public_key", "user_handle", "revoked_at")
+       VALUES ($1, $2, 'pk', 'handle', $3)`,
+      [account, credentialId, revoked ? new Date() : null],
+    );
+  const id = (n: number) => `00000000-0000-4000-8000-0000000000${String(n).padStart(2, '0')}`;
+  const use = (confirmation: Parameters<SpendTransaction['useConfirmation']>[0]) =>
+    walletCodeAsync(() => store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.useConfirmation(confirmation)));
+  const refused = { status: 400, code: 'TransactionConfirmationInvalid' };
+  const left = async () =>
+    (await owner.query(`SELECT "id" FROM "passkey_challenge" ORDER BY "id"`)).map((row: { id: string }) => row.id);
+
+  // The confirm challenge a checked confirmation names is used up in the transaction that queues the payment, as
+  // wallet-api's role, once, and only while it is its own and unused.
   it('uses a transaction confirmation once, and only its own unused, unexpired confirm challenge', async () => {
     await owner.query(`DELETE FROM "passkey_challenge"`);
-    const challenge = async (id: string, change: Record<string, string | null> = {}) => {
-      const row = {
-        account: ACCOUNT,
-        challenge: `challenge-${id.slice(-2)}`,
-        purpose: 'confirm',
-        session: 'session-1',
-        expires: '5 minutes',
-        used: null,
-        ...change,
-      };
-      await owner.query(
-        `INSERT INTO "passkey_challenge" ("id", "wallet_account_id", "challenge", "purpose", "session_key", "expires_at",
-           "used_at")
-         VALUES ($1, $2, $3, $4, $5, now() + $6::interval, $7)`,
-        [id, row.account, row.challenge, row.purpose, row.session, row.expires, row.used],
-      );
-      return { challengeId: id, challenge: row.challenge, walletAccountId: ACCOUNT, sessionKey: 'session-1' };
-    };
-    const id = (n: number) => `00000000-0000-4000-8000-0000000000${String(n).padStart(2, '0')}`;
-    const use = (confirmation: Parameters<SpendTransaction['useConfirmation']>[0]) =>
-      walletCodeAsync(() => store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.useConfirmation(confirmation)));
-    const refused = { status: 400, code: 'TransactionConfirmationInvalid' };
-    const left = async () =>
-      (await owner.query(`SELECT "id" FROM "passkey_challenge" ORDER BY "id"`)).map((row: { id: string }) => row.id);
+    await passkey(ACCOUNT, 'cred-1');
+    const challenge = confirmChallenge;
 
     // Null (the feature is off) reads and changes nothing.
     await expect(store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.useConfirmation(null))).resolves.toBeUndefined();
@@ -775,6 +792,54 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
       ),
     ).resolves.toEqual({ status: 410, code: 'PrepareExpired' });
     expect(await left()).toContain(id(7));
+  });
+
+  // The passkey that answered the confirmation must still be an active passkey of the account when it is used up:
+  // `verifyConfirmation` checks it before the spend lock, and the DELETE checks it again.
+  it('uses a confirmation only while the passkey that answered it is an active passkey of the account', async () => {
+    await owner.query(`DELETE FROM "passkey_challenge"`);
+    await passkey(ACCOUNT, 'cred-1');
+    await passkey(ACCOUNT, 'cred-revoked', true);
+    await passkey(OTHER, 'cred-other');
+    const own = await confirmChallenge(id(1));
+    for (const credentialId of ['cred-revoked', 'cred-other', 'cred-unknown']) {
+      await expect(use({ ...own, credentialId })).resolves.toEqual(refused);
+    }
+    // Revoked after the check (as `finishRevocation` stamps it): nothing is used, so nothing can be queued.
+    await owner.query(`UPDATE "passkey_credential" SET "revoked_at" = now() WHERE "credential_id" = 'cred-1'`);
+    await expect(use(own)).resolves.toEqual(refused);
+    expect(await left()).toEqual([id(1)]);
+    await owner.query(`UPDATE "passkey_credential" SET "revoked_at" = NULL WHERE "credential_id" = 'cred-1'`);
+    await expect(use(own)).resolves.toBeUndefined();
+    expect(await left()).toEqual([]);
+  });
+
+  // The race of the review: a revocation that holds the passkey's row (`finishRevocation` locks it FOR UPDATE) while
+  // the payment is being queued. The use waits for it and then sees the passkey revoked.
+  it('waits for a revocation in progress and then queues nothing', async () => {
+    await owner.query(`DELETE FROM "passkey_challenge"`);
+    await passkey(ACCOUNT, 'cred-1');
+    const own = await confirmChallenge(id(1));
+    const revocation = owner.createQueryRunner();
+    await revocation.connect();
+    try {
+      await revocation.startTransaction();
+      await revocation.query(`SELECT "id" FROM "passkey_credential" WHERE "credential_id" = 'cred-1' FOR UPDATE`);
+      await revocation.query(`UPDATE "passkey_credential" SET "revoked_at" = now() WHERE "credential_id" = 'cred-1'`);
+      let settled = false;
+      const pending = use(own).finally(() => (settled = true));
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      // Still waiting for the revocation's lock.
+      expect(settled).toBe(false);
+      await revocation.commitTransaction();
+      await expect(pending).resolves.toEqual(refused);
+    } finally {
+      if (revocation.isTransactionActive) {
+        await revocation.rollbackTransaction();
+      }
+      await revocation.release();
+    }
+    expect(await left()).toEqual([id(1)]);
   });
 
   it('reads a prepared payment of the account for its confirmation: txid, submitted and live', async () => {

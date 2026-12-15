@@ -161,12 +161,16 @@ function isSessionCeremony(purpose: PasskeyChallengePurpose): boolean {
   return purpose === 'revoke' || purpose === 'step-up' || purpose === 'confirm';
 }
 
-/** A checked transaction confirmation that is not used up yet (`PasskeyService.verifyConfirmation`). */
+/**
+ * A checked transaction confirmation that is not used up yet (`PasskeyService.verifyConfirmation`). `credentialId` is
+ * the passkey that answered it: it must still be an active passkey of the account when the confirmation is used up.
+ */
 export type VerifiedConfirmation = {
   challengeId: string;
   challenge: string;
   walletAccountId: string;
   sessionKey: string;
+  credentialId: string;
 };
 
 function uniqueViolation(error: unknown): boolean {
@@ -575,7 +579,13 @@ export class PasskeyService {
     } catch {
       throw invalid();
     }
-    return { challengeId: challenge.id, challenge: challenge.challenge, walletAccountId, sessionKey };
+    return {
+      challengeId: challenge.id,
+      challenge: challenge.challenge,
+      walletAccountId,
+      sessionKey,
+      credentialId: credential.credentialId,
+    };
   }
 
   /** The begin of a ceremony of one session of an account (`revoke`, `step-up` or `confirm`). */
