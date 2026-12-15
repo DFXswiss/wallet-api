@@ -40,6 +40,7 @@ describe('wallet feature configuration', () => {
     expect([...WALLET_FEATURES]).toEqual([
       'assetList',
       'bitcoinCancel',
+      'bitcoinSpeedUp',
       'businessReceipts',
       'chainReceipts',
       'customFeeRate',
@@ -61,6 +62,7 @@ describe('wallet feature configuration', () => {
     ]);
     expect(isWalletFeature('assetList')).toBe(true);
     expect(isWalletFeature('bitcoinCancel')).toBe(true);
+    expect(isWalletFeature('bitcoinSpeedUp')).toBe(true);
     expect(isWalletFeature('businessReceipts')).toBe(true);
     expect(isWalletFeature('chainReceipts')).toBe(true);
     expect(isWalletFeature('customFeeRate')).toBe(true);

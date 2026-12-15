@@ -16,6 +16,8 @@ export type WalletErrorBody = {
   min?: number;
   /** For `FeeRateOutOfRange`: the highest fee rate in sat/vB that a custom rate may have. */
   max?: number;
+  /** For `PaymentSpedUp`: the txid of the speed-up of the payment that is in a block. */
+  replacedBy?: string;
   /**
    * On the refusals of the e-mail routes that ask to wait (429, and 503 `ChallengeLockBusy`): the whole seconds of the
    * `Retry-After` header, for a client that cannot read response headers.
@@ -24,9 +26,16 @@ export type WalletErrorBody = {
 };
 
 /**
- * Fields an error may carry besides its code: `prepareId`, `min` and `max` of `FeeRateOutOfRange`, and `retryAfter`.
+ * Fields an error may carry besides its code: `prepareId`, `min` and `max` of `FeeRateOutOfRange` (`min` also of
+ * `FeeRateTooLow`), `replacedBy` of `PaymentSpedUp`, and `retryAfter`.
  */
-export type WalletErrorDetails = { prepareId?: string; min?: number; max?: number; retryAfter?: number };
+export type WalletErrorDetails = {
+  prepareId?: string;
+  min?: number;
+  max?: number;
+  replacedBy?: string;
+  retryAfter?: number;
+};
 
 export function walletError(status: number, code: string, details: WalletErrorDetails = {}): HttpException {
   const entry = WALLET_ERROR_CATALOG[code];

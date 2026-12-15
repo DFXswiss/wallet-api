@@ -1,6 +1,6 @@
 /**
- * The codes of the payment routes (`POST account`, `prepare`, `prepare/:prepareId/cancel`, `submit`, `outgoing/:txid/cancel` of
- * `/v1/wallet/bitcoin/:blockchain/`) with the
+ * The codes of the payment routes (`POST account`, `prepare`, `prepare/:prepareId/cancel`, `submit`, `outgoing/:txid/cancel`,
+ * `outgoing/:txid/speed-up`, `incoming/:txid/speed-up` of `/v1/wallet/bitcoin/:blockchain/`) with the
  * sentence the user sees (`userMessage`) and whether the same request can succeed when it is sent again (`retryable`).
  * The client shows `userMessage` (the passkey app uses the English sentence as its translation key) and offers a retry
  * only when `retryable` is true; it never has to show a code or guess. `message` stays the code, as released clients
@@ -71,6 +71,73 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
   },
   CancelNotAffordable: {
     userMessage: 'This payment is too small to cancel: the fee of the cancellation would take all of it.',
+    retryable: false,
+  },
+  // Speeding up a transaction (`outgoing/:txid/speed-up`, `incoming/:txid/speed-up`, feature `bitcoinSpeedUp`).
+  SpeedUpNotPossible: {
+    userMessage: 'This transaction cannot be sped up.',
+    retryable: false,
+  },
+  PaymentAlreadyConfirmed: {
+    userMessage: 'This payment is already confirmed. It needs no speed-up.',
+    retryable: false,
+  },
+  PaymentSpentOnward: {
+    userMessage:
+      'Another payment already spends an output of this payment, so it cannot be sped up now. Please wait until it is confirmed.',
+    retryable: false,
+  },
+  PaymentNotReplaceable: {
+    userMessage: 'This payment was sent without the option to replace it, so it cannot be sped up.',
+    retryable: false,
+  },
+  FeeRateTooLow: {
+    userMessage: 'This fee rate is not higher than the current one. Please choose a higher fee rate.',
+    retryable: false,
+  },
+  SpeedUpSendsEverything: {
+    userMessage:
+      'This payment sent everything and your wallet has no further confirmed coins, so its fee cannot be raised without lowering the amount.',
+    retryable: false,
+  },
+  PaymentSpedUp: {
+    userMessage: 'This payment was sped up. Its faster version takes its place.',
+    retryable: false,
+  },
+  ParentNotFound: {
+    userMessage: 'This transaction is not known.',
+    retryable: false,
+  },
+  ParentConfirmed: {
+    userMessage: 'This transaction is already confirmed. It needs no speed-up.',
+    retryable: false,
+  },
+  ParentReplaced: {
+    userMessage: 'This transaction is no longer waiting for a block: it was replaced or dropped.',
+    retryable: false,
+  },
+  ParentIsOutgoingPayment: {
+    userMessage: 'This is a payment of your wallet. Please speed it up as a sent payment.',
+    retryable: false,
+  },
+  OutputNotSpendable: {
+    userMessage: 'This transaction pays nothing to this wallet that it could spend.',
+    retryable: false,
+  },
+  OutputAlreadySpent: {
+    userMessage: 'What this transaction pays to your wallet is already being spent.',
+    retryable: false,
+  },
+  OutputBelowCost: {
+    userMessage: 'What this transaction pays to your wallet is too small to pay for the speed-up.',
+    retryable: false,
+  },
+  AncestryUnknown: {
+    userMessage: 'This transaction depends on transactions that are not known yet. Please try again in a few minutes.',
+    retryable: true,
+  },
+  ParentFeeSufficient: {
+    userMessage: 'This transaction already pays this fee rate. Please choose a higher fee rate.',
     retryable: false,
   },
   // The signed payment does not fit the prepared one.

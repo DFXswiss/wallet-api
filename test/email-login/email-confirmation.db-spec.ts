@@ -124,7 +124,7 @@ describe('the transaction confirmation of an e-mail account', () => {
     confirmations.verify(account, session, target, { challengeId, loginProof }, client('a'));
   const inTransaction = (confirmed: VerifiedEmailConfirmation) =>
     api.transaction((manager) => useEmailConfirmation(manager, confirmed));
-  const rows = () => owner.query(`SELECT "id" FROM "passkey_challenge" WHERE "purpose" = 'email-confirm'`);
+  const rows = () => owner.query(`SELECT "id" FROM "passkey_challenge" WHERE "purpose" = 'password-confirm'`);
 
   describe('the binding', () => {
     it('is a 32-byte nonce and the SHA-256 of the domain and the payment', () => {
@@ -164,7 +164,7 @@ describe('the transaction confirmation of an e-mail account', () => {
         [challengeId],
       );
       expect(row).toMatchObject({
-        purpose: 'email-confirm',
+        purpose: 'password-confirm',
         wallet_account_id: account,
         session_key: SESSION,
         client_key: 'a-key',

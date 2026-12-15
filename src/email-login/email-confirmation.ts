@@ -16,7 +16,7 @@ import { parseLoginProof } from './email-login.format';
  * passkey, confirms with its wallet password: a fresh login proof together with a challenge of this service that is
  * bound to the account, the session and exactly that payment. The three steps are those of the passkey confirmation:
  *
- * 1. `begin`: stores the challenge (`passkey_challenge`, purpose `email-confirm`): 32 random bytes, then the digest of
+ * 1. `begin`: stores the challenge (`passkey_challenge`, purpose `password-confirm`): 32 random bytes, then the digest of
  *    the payment; single use, 5 minutes, the limits of a revoke challenge.
  * 2. `verify`, before the spend lock: the challenge of this account and session carries the digest of exactly this
  *    payment, is unused and unexpired, and the proof matches the stored verifier (constant time, the failure throttle of
@@ -83,14 +83,14 @@ export function emailChallengeConfirms(storedChallenge: string, target: EmailCon
 
 /**
  * Uses up a confirmation ($1 challenge id, $2 challenge, $3 account, $4 session key, $5 verifier): deletes its unused,
- * unexpired `email-confirm` row of that account and session, only while the account's e-mail row still holds that
+ * unexpired `password-confirm` row of that account and session, only while the account's e-mail row still holds that
  * verifier, read `FOR SHARE`: a password change, which holds it `FOR UPDATE`, makes the use wait and then refuse.
  */
 export const USE_EMAIL_CONFIRMATION_SQL = `WITH "current" AS (
   SELECT 1 FROM "email_login" WHERE "wallet_account_id" = $3 AND "verifier" = $5 FOR SHARE
 ), "used" AS (
   DELETE FROM "passkey_challenge"
-  WHERE "id" = $1 AND "purpose" = 'email-confirm' AND "challenge" = $2 AND "wallet_account_id" = $3
+  WHERE "id" = $1 AND "purpose" = 'password-confirm' AND "challenge" = $2 AND "wallet_account_id" = $3
     AND "session_key" = $4 AND "used_at" IS NULL AND "expires_at" > clock_timestamp()
     AND EXISTS (SELECT 1 FROM "current")
   RETURNING "id"
@@ -201,7 +201,7 @@ export class EmailConfirmations {
     }
     const [challenge]: { challenge: string }[] = await this.dataSource.query(
       `SELECT "challenge" FROM "passkey_challenge"
-       WHERE "id" = $1 AND "purpose" = 'email-confirm' AND "wallet_account_id" = $2 AND "session_key" = $3
+       WHERE "id" = $1 AND "purpose" = 'password-confirm' AND "wallet_account_id" = $2 AND "session_key" = $3
          AND "used_at" IS NULL AND "expires_at" > clock_timestamp()`,
       [challengeId, walletAccountId, sessionKey],
     );

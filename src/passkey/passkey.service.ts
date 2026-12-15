@@ -173,14 +173,14 @@ SELECT ceil(extract(epoch FROM GREATEST(
 FROM "client", "network"`;
 /**
  * The purposes of a challenge of one session of an account: counted like a revoke challenge (per session, per account
- * and client, per account and network), each purpose apart. `email-confirm` is the transaction confirmation of an
+ * and client, per account and network), each purpose apart. `password-confirm` is the transaction confirmation of an
  * e-mail account (README.md, "E-mail login", "Transaction confirmation"), which stores no WebAuthn challenge but the
  * nonce and digest of the payment it confirms.
  */
 const ACCOUNT_CEREMONIES: ReadonlySet<PasskeyChallengePurpose> = new Set<PasskeyChallengePurpose>([
   'revoke',
   'step-up',
-  'email-confirm',
+  'password-confirm',
 ]);
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -561,7 +561,7 @@ export class PasskeyService {
 
   /**
    * Stores the challenge of a transaction confirmation of an e-mail account (`challenge`, base64url: a nonce and the
-   * digest of the payment, `EmailConfirmations`) under the purpose `email-confirm`, bound to the account and the session,
+   * digest of the payment, `EmailConfirmations`) under the purpose `password-confirm`, bound to the account and the session,
    * for 5 minutes, with the limits of a revoke challenge under its own purpose (429 `ChallengeRateLimited`, 503
    * `ChallengeLockBusy`). Answers its id. No passkey is involved: the account has none.
    */
@@ -573,7 +573,7 @@ export class PasskeyService {
   ): Promise<string> {
     const stored = await this.storeChallenge(
       challenge,
-      'email-confirm',
+      'password-confirm',
       walletAccountId,
       client,
       randomUUID(),
