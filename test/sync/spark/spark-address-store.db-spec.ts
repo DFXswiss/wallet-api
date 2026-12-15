@@ -13,7 +13,7 @@ const NAME_G = 'f37ee27f7d3264c7';
 const NAME_2G = 'd5df6289b690fa02';
 
 /**
- * The statements of the job spark.address on `spark_lightning_address` (migration 1799230000000-SparkLightningAddress),
+ * The statements of the job spark.address on `spark_lightning_address` (migration 1799240000000-SparkLightningAddress),
  * run as `wallet_sync`: its grants (read, insert, update) are enough, and the states and next attempts are the ones of
  * docs/lightning-address.md, sections 6 and 7.
  */

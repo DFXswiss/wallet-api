@@ -1,7 +1,7 @@
 import type { Queryable } from '../database';
 
 /**
- * `spark_lightning_address` as the sync service writes it (migration 1799230000000-SparkLightningAddress,
+ * `spark_lightning_address` as the sync service writes it (migration 1799240000000-SparkLightningAddress,
  * docs/lightning-address.md, section 7): one row per identity and address domain, `requested` -> `registered`, or
  * `failed` with a short code and a next attempt. Only `wallet_sync` writes it; it may read, insert and update it.
  */
