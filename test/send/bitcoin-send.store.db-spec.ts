@@ -814,19 +814,38 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     expect(await left()).toEqual([]);
   });
 
-  // The signature of an e-mail account (no credential) is used only while the account has no passkey credential at
+  // The confirmation of an e-mail account is used up by its provider in the queue transaction (the runner it gets runs
+  // in that transaction, so a refusal later rolls it back), and only while the account has no passkey credential at
   // all, so it can never stand in for the assertion of a passkey account.
-  it('uses the confirmation of an e-mail account only while the account has no passkey', async () => {
+  it('lets the provider use an e-mail confirmation in the queue transaction, only while the account has no passkey', async () => {
     await owner.query(`DELETE FROM "passkey_challenge"`);
-    const email = { ...(await confirmChallenge(id(1))), credentialId: null };
+    await confirmChallenge(id(1));
+    // The provider's use as a statement of the transaction it is handed: it deletes the challenge row.
+    const email = {
+      kind: 'password' as const,
+      walletAccountId: ACCOUNT,
+      use: jest.fn(async (runner: { query(sql: string, parameters?: unknown[]): Promise<unknown> }) => {
+        await runner.query(`DELETE FROM "passkey_challenge" WHERE "id" = $1`, [id(1)]);
+      }),
+    };
     await passkey(ACCOUNT, 'cred-revoked', true);
     await expect(use(email)).resolves.toEqual(refused);
-    await owner.query(`DELETE FROM "passkey_credential"`);
+    expect(email.use).not.toHaveBeenCalled();
+    await owner.query(`DELETE FROM "passkey_credential" WHERE "wallet_account_id" = $1`, [ACCOUNT]);
     // Another account's passkey does not count.
     await passkey(OTHER, 'cred-other');
+    // A refusal after the use in the same transaction rolls the use back.
+    await expect(
+      walletCodeAsync(() =>
+        store.underSpendLock(REGTEST, ACCOUNT, async (tx) => {
+          await tx.useConfirmation(email);
+          throw walletError(410, 'PrepareExpired');
+        }),
+      ),
+    ).resolves.toEqual({ status: 410, code: 'PrepareExpired' });
+    expect(await left()).toEqual([id(1)]);
     await expect(store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.useConfirmation(email))).resolves.toBeUndefined();
     expect(await left()).toEqual([]);
-    await expect(use(email)).resolves.toEqual(refused);
   });
 
   // The race of the review: a revocation that holds the passkey's row (`finishRevocation` locks it FOR UPDATE) while

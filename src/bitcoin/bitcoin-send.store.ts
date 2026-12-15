@@ -984,34 +984,45 @@ export class SpendTransaction {
    * nothing, and one revoked later is revoked after the payment was queued. 400 `TransactionConfirmationInvalid` when
    * no such row is left (a parallel submit used it, it expired meanwhile, or its passkey was revoked); the error rolls
    * the transaction back, so nothing is queued. Null (the feature is off) changes nothing.
+   *
+   * The confirmation of an e-mail account (`use`) is used up by its provider in this same transaction (this runner),
+   * and only while the account still has no passkey credential at all, so it never stands in for a passkey.
    */
   async useConfirmation(
-    confirmation: {
-      challengeId: string;
-      challenge: string;
-      walletAccountId: string;
-      sessionKey: string;
-      credentialId: string | null;
-    } | null,
+    confirmation:
+      | {
+          challengeId: string;
+          challenge: string;
+          walletAccountId: string;
+          sessionKey: string;
+          credentialId: string;
+        }
+      | { kind: 'password'; walletAccountId: string; use(runner: Runner): Promise<void> }
+      | null,
   ): Promise<void> {
     if (confirmation === null) {
       return;
     }
-    // A passkey confirmation ($5 its credential) needs that passkey still active; the signature of an e-mail account
-    // ($5 null) needs the account still without any passkey credential, so it never stands in for a passkey.
+    if ('use' in confirmation) {
+      const [passkey] = await this.runner.query(`SELECT 1 FROM "passkey_credential" WHERE "wallet_account_id" = $1`, [
+        confirmation.walletAccountId,
+      ]);
+      if (passkey) {
+        throw walletError(400, 'TransactionConfirmationInvalid');
+      }
+      await confirmation.use(this.runner);
+      return;
+    }
     const [row] = await this.runner.query(
       `WITH "active" AS (
          SELECT 1 FROM "passkey_credential"
          WHERE "credential_id" = $5 AND "wallet_account_id" = $3 AND "revoked_at" IS NULL
          FOR SHARE
-       ), "any_passkey" AS (
-         SELECT 1 FROM "passkey_credential" WHERE "wallet_account_id" = $3 AND $5::text IS NULL
        ), "used" AS (
          DELETE FROM "passkey_challenge"
          WHERE "id" = $1 AND "purpose" = 'confirm' AND "challenge" = $2 AND "wallet_account_id" = $3
            AND "session_key" = $4 AND "used_at" IS NULL AND "expires_at" > clock_timestamp()
-           AND CASE WHEN $5::text IS NULL THEN NOT EXISTS (SELECT 1 FROM "any_passkey")
-                    ELSE EXISTS (SELECT 1 FROM "active") END
+           AND EXISTS (SELECT 1 FROM "active")
          RETURNING "id"
        )
        SELECT count(*)::int AS "count" FROM "used"`,

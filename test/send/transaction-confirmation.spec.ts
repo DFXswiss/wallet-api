@@ -1,4 +1,4 @@
-import { KeyObject, generateKeyPairSync, randomBytes, randomUUID, sign as sign_ } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { PasswordConfirmations, TransactionConfirmations } from '../../src/bitcoin/transaction-confirmations';
 import { BitcoinSendService } from '../../src/bitcoin/bitcoin-send.service';
 import { BitcoinSendStore } from '../../src/bitcoin/bitcoin-send.store';
@@ -7,18 +7,24 @@ import { PasskeyService } from '../../src/passkey/passkey.service';
 import {
   CONFIRMATION_DOMAIN,
   ConfirmationTarget,
-  EMAIL_CONFIRMATION_SIGNATURE_DOMAIN,
   challengeConfirms,
   confirmationChallenge,
   confirmationDigest,
-  emailConfirmationMessage,
-  verifyEmailConfirmationSignature,
 } from '../../src/passkey/transaction-confirmation';
 import { SimpleWebAuthnVerifier } from '../../src/passkey/webauthn.verifier';
 import { TestAuthenticator } from '../architecture/test-authenticator';
 import { isolatedConfig, walletCodeAsync } from '../bitcoin-fixtures';
 import { featuresWith } from '../wallet-features.fixtures';
-import { ACCOUNT, CHANGE, MemorySendStore, OTHER_ACCOUNT, prepareDto, sendSetup, signedHex } from './send.fixtures';
+import {
+  ACCOUNT,
+  CHANGE,
+  MemorySendStore,
+  OTHER_ACCOUNT,
+  RECEIVE,
+  prepareDto,
+  sendSetup,
+  signedHex,
+} from './send.fixtures';
 
 const REGTEST = 'BitcoinRegtest';
 const RP_ID = 'localhost';
@@ -250,6 +256,45 @@ describe('the passkey confirmation of a payment (feature transactionPasskeyConfi
     expect(speedUpTarget).toEqual({ blockchain: REGTEST, prepareId: speedUp.prepareId, txid: speedUp.txid });
     await expect(submitSpeedUp(await setup.confirm(passkey, speedUpTarget))).resolves.toMatchObject({
       body: { txid: speedUp.txid, alreadySubmitted: false },
+    });
+  });
+
+  it('needs a confirmation of its own for a child that pays for an incoming transaction', async () => {
+    const setup = await confirmationSetup();
+    const passkey = await setup.passkeyOf(ACCOUNT);
+    // A confirmation of another prepared payment, begun first (a later prepare would release the child).
+    const { target } = await preparedPayment(setup);
+    const forPayment = await setup.confirm(passkey, target);
+    // An unconfirmed incoming transaction of 30,000 sat to RECEIVE that paid 100 sat for 200 vB.
+    const output = setup.store.fund(30_000, '7', RECEIVE, false);
+    const rawHex = setup.store.transactions.get(output.txid) as string;
+    setup.store.parents.set(output.txid, { status: 'mempool', blockHeight: null, rawHex });
+    setup.store.mempool.set(output.txid, { txid: output.txid, fee: 100, vsize: 200, parents: [] });
+    const child = await setup.service.prepareChildPaysForParent(ACCOUNT, REGTEST, output.txid, {
+      addresses: [RECEIVE],
+      feeRateSatPerVb: 10,
+    });
+    const submitChild = (confirmation: unknown) =>
+      setup.service.submit(
+        ACCOUNT,
+        REGTEST,
+        { prepareId: child.prepareId, transactionHex: signedHex(child), confirmation } as never,
+        SESSION,
+      );
+    expect(await walletCodeAsync(() => submitChild(undefined))).toEqual({
+      status: 403,
+      code: 'TransactionConfirmationRequired',
+    });
+    // A confirmation bound to another prepared payment does not confirm the child.
+    expect(await walletCodeAsync(() => submitChild(forPayment))).toEqual({
+      status: 400,
+      code: 'TransactionConfirmationInvalid',
+    });
+    expect(setup.store.rowOf(child.prepareId)).toBeUndefined();
+    const childTarget = await setup.service.confirmationTarget(ACCOUNT, REGTEST, child.prepareId);
+    expect(childTarget).toEqual({ blockchain: REGTEST, prepareId: child.prepareId, txid: child.txid });
+    await expect(submitChild(await setup.confirm(passkey, childTarget))).resolves.toMatchObject({
+      body: { txid: child.txid, alreadySubmitted: false },
     });
   });
 
@@ -632,43 +677,74 @@ describe('a send service without the check', () => {
   });
 });
 
-// An e-mail account (wallet-api#183) has no passkey: it answers the same bound, single-use challenge with an Ed25519
-// signature of the key its device derives from the wallet password; the provider #183 registers holds the public key
-// and the throttle. The kind of the account comes from the database (the provider and the passkey table), never from
-// the request; a passkey account is checked with its bound assertion whatever the provider says.
+// An e-mail account (wallet-api#183) has no passkey: the provider #183 registers under PASSWORD_CONFIRMATIONS issues
+// the challenge for the digest of the payment, verifies the device's signature with the account's stored public key
+// and its throttle, and uses the confirmation up in the queue transaction. The fake below implements exactly that
+// interface; its "signature" is a stand-in the fake checks against the challenge (the algorithm is the provider's). The
+// kind of the account comes from the database (the provider and the passkey table), never from the request; a passkey
+// account is checked with its bound assertion whatever the provider says.
 describe('the confirmation of an e-mail account (PasswordConfirmations)', () => {
-  const KEY_PARAMETERS = { kdf: { salt: 'c2FsdA' }, algorithm: 'Ed25519', version: 1 };
   type EmailBegin = { challenge: string; challengeId: string };
   const invalid = { status: 400, code: 'TransactionConfirmationInvalid' };
 
-  /** The provider as #183 implements it, over keys in memory, with a throttle that only counts. */
-  function emailProvider(accounts: string[]) {
-    const keys = new Map(accounts.map((account) => [account, generateKeyPairSync('ed25519')]));
+  /** A provider with exactly the interface of #176, over challenges in memory, with a throttle that only counts. */
+  function emailProvider(accounts: string[], keyParameters?: Record<string, unknown>) {
+    const challenges = new Map<
+      string,
+      { challenge: string; accountId: string; sessionKey: string; expiresAt: number; used: boolean }
+    >();
     const failures: string[] = [];
-    const rawPublicKey = (account: string) =>
-      Buffer.from((keys.get(account)?.publicKey.export({ format: 'jwk' }) as { x: string }).x, 'base64url');
-    const provider = {
-      isPasswordAccount: jest.fn(async (account: string) => keys.has(account)),
-      keyParameters: jest.fn(async () => KEY_PARAMETERS),
-      verifyConfirmationSignature: jest.fn(async (account: string, challenge: Buffer, signature: string) => {
-        const ok =
-          keys.has(account) &&
-          verifyEmailConfirmationSignature(rawPublicKey(account), challenge, Buffer.from(signature, 'base64url'));
-        if (!ok) failures.push(account);
-        return ok;
+    const runners: unknown[] = [];
+    type BeginInput = Parameters<PasswordConfirmations['beginConfirmation']>[0];
+    type VerifyInput = Parameters<PasswordConfirmations['verifyConfirmation']>[0];
+    const provider: { [K in keyof PasswordConfirmations]: jest.Mock } = {
+      isPasswordAccount: jest.fn(async (account: string) => accounts.includes(account)),
+      beginConfirmation: jest.fn(async (input: BeginInput) => {
+        const challengeId = randomUUID();
+        const challenge = Buffer.concat([randomBytes(32), Buffer.from(input.digest)]).toString('base64url');
+        challenges.set(challengeId, { challenge, ...input, expiresAt: Date.now() + 300_000, used: false });
+        return { challengeId, challenge, ...(keyParameters ? { keyParameters } : {}) };
+      }),
+      verifyConfirmation: jest.fn(async (input: VerifyInput) => {
+        const row = challenges.get(input.challengeId as string);
+        if (
+          !row ||
+          row.used ||
+          row.expiresAt <= Date.now() ||
+          row.accountId !== input.accountId ||
+          row.sessionKey !== input.sessionKey ||
+          !Buffer.from(row.challenge, 'base64url').subarray(32).equals(Buffer.from(input.digest))
+        ) {
+          throw walletError(400, 'TransactionConfirmationInvalid');
+        }
+        if (input.signature !== sign(input.accountId, row.challenge)) {
+          failures.push(input.accountId);
+          throw walletError(400, 'TransactionConfirmationInvalid');
+        }
+        return {
+          kind: 'password',
+          challengeId: input.challengeId as string,
+          walletAccountId: input.accountId,
+          sessionKey: input.sessionKey,
+        };
+      }),
+      useConfirmation: jest.fn(async (runner: unknown, confirmed: { challengeId: string }) => {
+        const row = challenges.get(confirmed.challengeId);
+        if (!row || row.used) {
+          throw walletError(400, 'TransactionConfirmationInvalid');
+        }
+        runners.push(runner);
+        row.used = true;
       }),
     };
-    /** The device: it signs the 64 challenge bytes with the domain prefix, with the account's private key. */
-    const sign = (account: string, challenge: string, key = keys.get(account)?.privateKey) =>
-      sign_(null, emailConfirmationMessage(Buffer.from(challenge, 'base64url')), key as KeyObject).toString(
-        'base64url',
-      );
-    return { provider, failures, sign, keys };
+    /** The device's answer: here a stand-in bound to the account and the challenge. */
+    const sign = (account: string, challenge: string) => `signed:${account}:${challenge}`;
+    return { provider, failures, runners, challenges, sign };
   }
 
-  async function emailSetup(accounts = [ACCOUNT]) {
-    const email = emailProvider(accounts);
-    const setup = await confirmationSetup({ passwords: email.provider });
+  async function emailSetup(accounts = [ACCOUNT], keyParameters?: Record<string, unknown>) {
+    const email = emailProvider(accounts, keyParameters);
+    const setup = await confirmationSetup({ passwords: email.provider as unknown as PasswordConfirmations });
     const { payment, target, transactionHex } = await preparedPayment(setup);
     const submit = (confirmation: unknown, session = SESSION) =>
       setup.service.submit(
@@ -682,45 +758,30 @@ describe('the confirmation of an e-mail account (PasswordConfirmations)', () => 
 
   const code = (run: () => Promise<unknown>) => walletCodeAsync(run);
 
-  it('verifies an Ed25519 signature over the domain and the 64 challenge bytes, and nothing else', () => {
-    const { privateKey, publicKey } = generateKeyPairSync('ed25519');
-    const raw = Buffer.from((publicKey.export({ format: 'jwk' }) as { x: string }).x, 'base64url');
-    const challenge = randomBytes(64);
-    const signature = sign_(null, emailConfirmationMessage(challenge), privateKey);
-    expect(EMAIL_CONFIRMATION_SIGNATURE_DOMAIN).toBe('dfx-wallet-email-transaction-confirmation:v1');
-    expect(emailConfirmationMessage(challenge)).toEqual(
-      Buffer.concat([Buffer.from('dfx-wallet-email-transaction-confirmation:v1\n'), challenge]),
-    );
-    expect(verifyEmailConfirmationSignature(raw, challenge, signature)).toBe(true);
-    // The challenge alone, without the domain, is not what the key signs.
-    expect(verifyEmailConfirmationSignature(raw, challenge, sign_(null, challenge, privateKey))).toBe(false);
-    expect(verifyEmailConfirmationSignature(raw, randomBytes(64), signature)).toBe(false);
-    const other = generateKeyPairSync('ed25519').publicKey.export({ format: 'jwk' }) as { x: string };
-    expect(verifyEmailConfirmationSignature(Buffer.from(other.x, 'base64url'), challenge, signature)).toBe(false);
-    expect(verifyEmailConfirmationSignature(raw.subarray(1), challenge, signature)).toBe(false);
-    expect(verifyEmailConfirmationSignature(raw, challenge.subarray(1), signature)).toBe(false);
-    expect(verifyEmailConfirmationSignature(raw, challenge, signature.subarray(1))).toBe(false);
-    // A key that is no point of the curve is refused, not thrown.
-    expect(verifyEmailConfirmationSignature(Buffer.alloc(32, 0xff), challenge, signature)).toBe(false);
-  });
-
-  it('confirms an e-mail payment with a signature over its bound challenge, once', async () => {
+  it('confirms an e-mail payment with a signature over the challenge of its digest, used in the queue transaction', async () => {
     const setup = await emailSetup();
     const begun = await setup.confirmations.begin(ACCOUNT, SESSION, null, setup.target);
-    expect(begun).toEqual({
-      kind: 'password',
-      challenge: expect.any(String),
-      challengeId: expect.any(String),
-      keyParameters: KEY_PARAMETERS,
+    expect(begun).toEqual({ kind: 'password', challenge: expect.any(String), challengeId: expect.any(String) });
+    // The provider got the digest of exactly this payment, the account and the session.
+    expect(setup.provider.beginConfirmation).toHaveBeenCalledWith({
+      accountId: ACCOUNT,
+      sessionKey: SESSION,
+      client: null,
+      digest: confirmationDigest(setup.target),
     });
-    // The same challenge as for a passkey: 32 random bytes, then the digest of this payment.
-    const challenge = Buffer.from((begun as { challenge: string }).challenge, 'base64url');
-    expect(challenge.subarray(32)).toEqual(confirmationDigest(setup.target));
-    const signature = setup.sign(ACCOUNT, (begun as { challenge: string }).challenge);
+    const signature = setup.sign(ACCOUNT, (begun as EmailBegin).challenge);
     const confirmation = { challengeId: begun.challengeId, signature };
     const result = await setup.submit(confirmation);
     expect(result.body).toMatchObject({ txid: setup.payment.txid, alreadySubmitted: false });
-    expect(setup.store.confirmations.size).toBe(0);
+    // Checked with the same digest, then used up by the provider with the runner of the transaction that queued it.
+    expect(setup.provider.verifyConfirmation).toHaveBeenCalledWith({
+      accountId: ACCOUNT,
+      sessionKey: SESSION,
+      challengeId: begun.challengeId,
+      digest: confirmationDigest(setup.target),
+      signature,
+    });
+    expect(setup.runners).toEqual([setup.store.spendRunner]);
     expect(setup.failures).toEqual([]);
 
     // Replayed for another payment: the challenge is used and bound to the first one.
@@ -741,14 +802,14 @@ describe('the confirmation of an e-mail account (PasswordConfirmations)', () => 
   it('refuses a wrong signature and counts it in the throttle; the throttle refusal passes on', async () => {
     const setup = await emailSetup();
     const begun = (await setup.confirmations.begin(ACCOUNT, SESSION, null, setup.target)) as EmailBegin;
-    const otherKey = generateKeyPairSync('ed25519').privateKey;
-    for (const signature of [setup.sign(ACCOUNT, begun.challenge, otherKey), 'AAAA', 'x'.repeat(86)]) {
+    for (const signature of [setup.sign(OTHER_ACCOUNT, begun.challenge), 'AAAA', 7]) {
       expect(await code(() => setup.submit({ challengeId: begun.challengeId, signature }))).toEqual(invalid);
     }
     expect(setup.failures).toEqual([ACCOUNT, ACCOUNT, ACCOUNT]);
     expect(setup.store.outbox.size).toBe(0);
+    expect(setup.provider.useConfirmation).not.toHaveBeenCalled();
     // The challenge stays usable until it expires: the right signature still confirms.
-    setup.provider.verifyConfirmationSignature.mockRejectedValueOnce(walletError(429, 'EmailLoginRateLimited'));
+    setup.provider.verifyConfirmation.mockRejectedValueOnce(walletError(429, 'EmailLoginRateLimited'));
     const right = { challengeId: begun.challengeId, signature: setup.sign(ACCOUNT, begun.challenge) };
     expect(await code(() => setup.submit(right))).toEqual({ status: 429, code: 'EmailLoginRateLimited' });
     await expect(setup.submit(right)).resolves.toMatchObject({ body: { alreadySubmitted: false } });
@@ -770,10 +831,11 @@ describe('the confirmation of an e-mail account (PasswordConfirmations)', () => 
     expect(await code(async () => setup.submit(await signed(ACCOUNT, setup.target, OTHER_SESSION)))).toEqual(invalid);
     expect(await code(async () => setup.submit(await signed(OTHER_ACCOUNT, setup.target)))).toEqual(invalid);
     const expired = await signed(ACCOUNT, setup.target);
-    (setup.store.confirmations.get(expired.challengeId) as { expiresAt: number }).expiresAt = Date.now() - 1;
+    (setup.challenges.get(expired.challengeId) as { expiresAt: number }).expiresAt = Date.now() - 1;
     expect(await code(() => setup.submit(expired))).toEqual(invalid);
-    // None of these reached the key: the binding is checked first.
-    expect(setup.provider.verifyConfirmationSignature).not.toHaveBeenCalled();
+    // None of these was a wrong signature: the throttle counted nothing, and nothing was used or queued.
+    expect(setup.failures).toEqual([]);
+    expect(setup.provider.useConfirmation).not.toHaveBeenCalled();
     expect(setup.store.outbox.size).toBe(0);
   });
 
@@ -784,17 +846,15 @@ describe('the confirmation of an e-mail account (PasswordConfirmations)', () => 
     for (const confirmation of [
       { challengeId: begun.challengeId, response: { id: 'x', response: {} } },
       { challengeId: begun.challengeId, signature, response: { id: 'x' } },
-      { challengeId: begun.challengeId, signature: '' },
-      { challengeId: begun.challengeId, signature: 'x'.repeat(257) },
-      { challengeId: begun.challengeId, signature: 7 },
+      [signature],
       'x',
     ]) {
       expect(await code(() => setup.submit(confirmation))).toEqual(invalid);
     }
     expect(await code(() => setup.submit(undefined))).toEqual({ status: 403, code: 'TransactionConfirmationRequired' });
     expect(setup.store.outbox.size).toBe(0);
-    // Refused by their shape: none reached the key or the throttle.
-    expect(setup.provider.verifyConfirmationSignature).not.toHaveBeenCalled();
+    // Refused by their shape: none reached the provider's check or its throttle.
+    expect(setup.provider.verifyConfirmation).not.toHaveBeenCalled();
   });
 
   it('checks a passkey account with its assertion whatever the provider says, and refuses a signature from it', async () => {
@@ -803,13 +863,13 @@ describe('the confirmation of an e-mail account (PasswordConfirmations)', () => 
     const passkey = await setup.passkeyOf(ACCOUNT);
     const begun = await setup.confirmations.begin(ACCOUNT, SESSION, null, setup.target);
     expect(begun.kind).toBe('passkey');
-    expect(setup.provider.keyParameters).not.toHaveBeenCalled();
+    expect(setup.provider.beginConfirmation).not.toHaveBeenCalled();
     const raw = Buffer.from(confirmationChallenge(setup.target)).toString('base64url');
-    // A signature-shaped answer from a passkey account: refused, the key of the provider is never asked.
+    // A signature-shaped answer from a passkey account: refused, the provider is never asked.
     expect(
       await code(() => setup.submit({ challengeId: begun.challengeId, signature: setup.sign(ACCOUNT, raw) })),
     ).toEqual(invalid);
-    expect(setup.provider.verifyConfirmationSignature).not.toHaveBeenCalled();
+    expect(setup.provider.verifyConfirmation).not.toHaveBeenCalled();
     // Revoked, it stays a passkey account.
     setup.credentials[0].revokedAt = new Date();
     expect(await code(() => setup.confirmations.begin(ACCOUNT, SESSION, null, setup.target))).toEqual({
@@ -829,12 +889,40 @@ describe('the confirmation of an e-mail account (PasswordConfirmations)', () => 
     const check = setup.confirmations.check.bind(setup.confirmations);
     jest.spyOn(setup.confirmations, 'check').mockImplementationOnce(async (...args) => {
       const confirmed = await check(...args);
-      expect(confirmed?.credentialId).toBeNull();
+      expect(confirmed).toMatchObject({ kind: 'password', walletAccountId: ACCOUNT });
       await setup.passkeyOf(ACCOUNT);
       return confirmed;
     });
     expect(await code(() => setup.submit(confirmation))).toEqual(invalid);
+    expect(setup.provider.useConfirmation).not.toHaveBeenCalled();
     expect(setup.store.outbox.size).toBe(0);
+  });
+
+  it('hands the device what the provider answers with the challenge, if anything', async () => {
+    const setup = await emailSetup([ACCOUNT], { kdf: { salt: 'c2FsdA' } });
+    await expect(setup.confirmations.begin(ACCOUNT, SESSION, null, setup.target)).resolves.toEqual({
+      kind: 'password',
+      challenge: expect.any(String),
+      challengeId: expect.any(String),
+      keyParameters: { kdf: { salt: 'c2FsdA' } },
+    });
+  });
+
+  it('refuses a confirmation the provider answers for another account or session', async () => {
+    const setup = await emailSetup();
+    const begun = (await setup.confirmations.begin(ACCOUNT, SESSION, null, setup.target)) as EmailBegin;
+    for (const other of [{ walletAccountId: OTHER_ACCOUNT }, { sessionKey: OTHER_SESSION }]) {
+      setup.provider.verifyConfirmation.mockResolvedValueOnce({
+        kind: 'password',
+        challengeId: begun.challengeId,
+        walletAccountId: ACCOUNT,
+        sessionKey: SESSION,
+        ...other,
+      });
+      const signature = setup.sign(ACCOUNT, begun.challenge);
+      expect(await code(() => setup.submit({ challengeId: begun.challengeId, signature }))).toEqual(invalid);
+    }
+    expect(setup.provider.useConfirmation).not.toHaveBeenCalled();
   });
 
   it('checks every account as a passkey account without a provider', async () => {
@@ -854,7 +942,7 @@ describe('the confirmation of an e-mail account (PasswordConfirmations)', () => 
     const check = new TransactionConfirmations(
       featuresWith({ transactionPasskeyConfirmation: false }),
       { verifyConfirmation: jest.fn(), hasAnyCredential: jest.fn() } as never,
-      email.provider,
+      email.provider as unknown as PasswordConfirmations,
     );
     const target = { blockchain: REGTEST, prepareId: randomUUID(), txid: 'c'.repeat(64) };
     await expect(check.check(ACCOUNT, SESSION, target, { challengeId: 'c', signature: 's' })).resolves.toBeNull();
@@ -870,7 +958,6 @@ describe('the confirmation of an e-mail account (PasswordConfirmations)', () => 
     await expect(setup.passkeys.hasAnyCredential(ACCOUNT)).resolves.toBe(true);
     await expect(setup.passkeys.hasAnyCredential(OTHER_ACCOUNT)).resolves.toBe(false);
   });
-
 });
 
 // A retry whose earlier attempt queued the payment between its read of the outgoing row and its check is answered

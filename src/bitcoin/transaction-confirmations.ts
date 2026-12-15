@@ -3,40 +3,89 @@ import { ClientKeys } from '../common/client-key.service';
 import { walletError } from '../common/wallet-error';
 import { WalletFeatures } from '../config/wallet-features';
 import { AuthenticateBeginResult, PasskeyService, VerifiedConfirmation } from '../passkey/passkey.service';
-import { ConfirmationTarget } from '../passkey/transaction-confirmation';
+import { ConfirmationTarget, confirmationDigest } from '../passkey/transaction-confirmation';
 
 export type { ConfirmationTarget, VerifiedConfirmation };
 
-/** The provider token of {@link PasswordConfirmations} (README.md, "Transaction confirmation", "E-mail accounts"). */
+/**
+ * The one injection token of the {@link PasswordConfirmations} provider (README.md, "Transaction confirmation",
+ * "E-mail accounts"). Nest matches tokens by identity: the provider registers under exactly this constant, imported
+ * from here, never under a symbol of its own.
+ */
 export const PASSWORD_CONFIRMATIONS = Symbol('PASSWORD_CONFIRMATIONS');
 
+/** Anything that runs a query in the caller's transaction (the spend transaction that queues the payment). */
+export type QueryRunnerLike = { query(sql: string, parameters?: unknown[]): Promise<unknown> };
+
 /**
- * The confirmation key of an e-mail account, which has no passkey (feature `emailPasswordLogin`, wallet-api#183). The
- * provider owns the key: its storage, its algorithm and the throttle of wrong signatures. It reads the database: the
- * request never says which kind its account is. Until a provider is registered every account is checked as a passkey
- * account.
+ * A checked, not yet used, confirmation of an e-mail account. The provider may carry more (its key, its challenge); it
+ * gets the object back in {@link PasswordConfirmations.useConfirmation}.
+ */
+export type VerifiedPasswordConfirmation = {
+  kind: 'password';
+  challengeId: string;
+  walletAccountId: string;
+  sessionKey: string;
+};
+
+/**
+ * The confirmation of an e-mail account, which has no passkey (feature `emailPasswordLogin`, wallet-api#183). The
+ * provider owns everything that is specific to that form: the key and its storage, the algorithm, the signed message,
+ * its challenge and purpose, and the throttle of wrong signatures. This service owns the rest: which prepared payment
+ * is confirmed (`digest`, the digest of its blockchain, prepareId and txid), the account and session, when it is
+ * checked, and that the confirmation is used up in the database transaction that queues the payment.
  */
 export interface PasswordConfirmations {
-  /** True when the account signs in with e-mail and password (it has the e-mail login row of #183). */
+  /**
+   * True only for an account with e-mail login that has never had a passkey credential, decided from the database
+   * (this service checks the second part again: {@link TransactionConfirmations}).
+   */
   isPasswordAccount(walletAccountId: string): Promise<boolean>;
   /**
-   * What the device needs to derive the account's confirmation key from the entered password (for example the public
-   * Argon2id parameters with their salt, the algorithm and its version); answered by `confirm/begin`.
+   * Issues the challenge of this payment (`digest`, 32 bytes) for this account and session: short-lived, single use.
+   * `keyParameters`, when the provider answers them, go to the device with the challenge.
    */
-  keyParameters(walletAccountId: string): Promise<Record<string, unknown>>;
+  beginConfirmation(input: {
+    accountId: string;
+    sessionKey: string;
+    client: ClientKeys | null;
+    digest: Uint8Array;
+  }): Promise<{ challengeId: string; challenge: string; keyParameters?: Record<string, unknown> }>;
   /**
-   * Verifies `signature` (as the device sent it) over the 64 challenge bytes with the account's stored public key
-   * (`verifyEmailConfirmationSignature` of `src/passkey/transaction-confirmation.ts` for Ed25519), counting a wrong one
-   * in the failure throttle of the e-mail login and refusing while it holds (its 429 passes on). False for an account
-   * without a key.
+   * Checks the device's answer without using it up: an unused, unexpired challenge of this account and session that
+   * carries exactly `digest`, and a signature over that challenge and `digest` under the account's stored public key;
+   * a wrong signature counts in the failure throttle of the e-mail login. 400 `TransactionConfirmationInvalid` for
+   * every refusal (429 `EmailLoginRateLimited` while the throttle holds).
    */
-  verifyConfirmationSignature(walletAccountId: string, challenge: Buffer, signature: string): Promise<boolean>;
+  verifyConfirmation(input: {
+    accountId: string;
+    sessionKey: string;
+    challengeId: unknown;
+    digest: Uint8Array;
+    signature: unknown;
+    client?: ClientKeys | null;
+  }): Promise<VerifiedPasswordConfirmation>;
+  /**
+   * Uses the checked confirmation up in `runner`, the database transaction that queues the payment, so a payment
+   * refused afterwards rolls the use back; 400 `TransactionConfirmationInvalid` when it is gone meanwhile.
+   */
+  useConfirmation(runner: QueryRunnerLike, confirmed: VerifiedPasswordConfirmation): Promise<void>;
 }
 
-/** `POST prepare/:prepareId/confirm/begin`: WebAuthn options for a passkey account, key parameters for an e-mail one. */
+/** A checked confirmation of an e-mail account, as the queue transaction uses it up (`SpendTransaction.useConfirmation`). */
+export type PasswordConfirmationUse = {
+  kind: 'password';
+  walletAccountId: string;
+  use(runner: QueryRunnerLike): Promise<void>;
+};
+
+/** What `check` answers: a passkey confirmation, the use of an e-mail confirmation, or null while the feature is off. */
+export type CheckedConfirmation = VerifiedConfirmation | PasswordConfirmationUse;
+
+/** `POST prepare/:prepareId/confirm/begin`: WebAuthn options for a passkey account, the provider's challenge else. */
 export type ConfirmationBegin =
   | (AuthenticateBeginResult & { kind: 'passkey' })
-  | { kind: 'password'; challenge: string; challengeId: string; keyParameters: Record<string, unknown> };
+  | { kind: 'password'; challenge: string; challengeId: string; keyParameters?: Record<string, unknown> };
 
 /**
  * The server check of a transaction confirmation (feature `transactionPasskeyConfirmation`, README.md, "Transaction
@@ -52,9 +101,9 @@ export type ConfirmationBegin =
  *    first). A payment refused afterwards rolls that back, so its confirmation stays usable until it expires.
  *
  * A passkey account answers its challenge with a user-verified passkey assertion. An e-mail account (a
- * {@link PasswordConfirmations} provider says so, and the account has never had a passkey) answers the same bound,
- * single-use challenge with a signature of the key its device derives from the wallet password. A passkey account is
- * always checked with its assertion, whatever the provider says.
+ * {@link PasswordConfirmations} provider says so, and the account has never had a passkey) answers the provider's
+ * challenge for the same digest with the provider's signature. A passkey account is always checked with its assertion,
+ * whatever the provider says.
  *
  * A submit that only repeats an already queued payment, or asks for its outcome, answers before step 1: a retry of a
  * signed payment whose outcome the client does not know needs no second ceremony.
@@ -80,10 +129,13 @@ export class TransactionConfirmations {
     origin?: string,
   ): Promise<ConfirmationBegin> {
     if (await this.isPasswordAccount(walletAccountId)) {
-      const passwords = this.passwords as PasswordConfirmations;
-      const keyParameters = await passwords.keyParameters(walletAccountId);
-      const begun = await this.passkeys.beginPasswordConfirmation(walletAccountId, sessionKey, client, target);
-      return { kind: 'password', ...begun, keyParameters };
+      const begun = await (this.passwords as PasswordConfirmations).beginConfirmation({
+        accountId: walletAccountId,
+        sessionKey,
+        client,
+        digest: confirmationDigest(target),
+      });
+      return { kind: 'password', ...begun };
     }
     const begun = await this.passkeys.beginConfirmation(walletAccountId, sessionKey, client, target, origin);
     return { kind: 'passkey', ...begun };
@@ -94,7 +146,7 @@ export class TransactionConfirmations {
     sessionKey: string | undefined,
     target: ConfirmationTarget,
     confirmation: unknown,
-  ): Promise<VerifiedConfirmation | null> {
+  ): Promise<CheckedConfirmation | null> {
     if (!this.required) {
       return null;
     }
@@ -105,12 +157,41 @@ export class TransactionConfirmations {
       throw walletError(400, 'TransactionConfirmationInvalid');
     }
     if (await this.isPasswordAccount(walletAccountId)) {
-      const passwords = this.passwords as PasswordConfirmations;
-      return this.passkeys.verifyPasswordConfirmation(walletAccountId, sessionKey, target, confirmation, (bytes, sig) =>
-        passwords.verifyConfirmationSignature(walletAccountId, bytes, sig),
-      );
+      return this.checkPassword(walletAccountId, sessionKey, target, confirmation);
     }
     return this.passkeys.verifyConfirmation(walletAccountId, sessionKey, target, confirmation);
+  }
+
+  /** The `{ challengeId, signature }` of an e-mail account; a passkey-shaped answer (`response`) is refused. */
+  private async checkPassword(
+    walletAccountId: string,
+    sessionKey: string,
+    target: ConfirmationTarget,
+    confirmation: unknown,
+  ): Promise<PasswordConfirmationUse> {
+    const passwords = this.passwords as PasswordConfirmations;
+    if (typeof confirmation !== 'object' || Array.isArray(confirmation)) {
+      throw walletError(400, 'TransactionConfirmationInvalid');
+    }
+    const payload = confirmation as { challengeId?: unknown; signature?: unknown; response?: unknown };
+    if (payload.response !== undefined) {
+      throw walletError(400, 'TransactionConfirmationInvalid');
+    }
+    const confirmed = await passwords.verifyConfirmation({
+      accountId: walletAccountId,
+      sessionKey,
+      challengeId: payload.challengeId,
+      digest: confirmationDigest(target),
+      signature: payload.signature,
+    });
+    if (confirmed.walletAccountId !== walletAccountId || confirmed.sessionKey !== sessionKey) {
+      throw walletError(400, 'TransactionConfirmationInvalid');
+    }
+    return {
+      kind: 'password',
+      walletAccountId,
+      use: (runner: QueryRunnerLike) => passwords.useConfirmation(runner, confirmed),
+    };
   }
 
   /** An e-mail account: the provider says so and the account has never had a passkey. Never from the request. */

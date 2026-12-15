@@ -96,7 +96,7 @@ import {
   parseRawTransaction,
   parseTransactionHex,
 } from './raw-transaction';
-import { ConfirmationTarget, TransactionConfirmations, VerifiedConfirmation } from './transaction-confirmations';
+import { CheckedConfirmation, ConfirmationTarget, TransactionConfirmations } from './transaction-confirmations';
 
 // The tip row must be at most MAX_TIP_AGE_MS old and the index at most MAX_INDEX_LAG_BLOCKS behind its node; more,
 // and its outputs may already be spent. The read routes use the same limits for `complete`.
@@ -950,7 +950,7 @@ export class BitcoinSendService {
     sessionKey: string | undefined,
     target: ConfirmationTarget,
     confirmation: unknown,
-  ): Promise<VerifiedConfirmation | null> {
+  ): Promise<CheckedConfirmation | null> {
     if (this.confirmationCheck) {
       return this.confirmationCheck.check(walletAccountId, sessionKey, target, confirmation);
     }
@@ -977,7 +977,7 @@ export class BitcoinSendService {
     sessionKey: string | undefined,
     target: ConfirmationTarget,
     confirmation: unknown,
-  ): Promise<{ queued: true } | { queued: false; confirmed: VerifiedConfirmation | null }> {
+  ): Promise<{ queued: true } | { queued: false; confirmed: CheckedConfirmation | null }> {
     try {
       return { queued: false, confirmed: await this.confirmationOf(walletAccountId, sessionKey, target, confirmation) };
     } catch (error) {

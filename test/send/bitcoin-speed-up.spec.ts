@@ -53,8 +53,11 @@ import {
 const REGTEST = 'BitcoinRegtest';
 const TXID = 'a'.repeat(64);
 // The services of these tests have no confirmation check: with transactionPasskeyConfirmation on they would refuse every
-// signed submit (fail closed), so it is off here; the confirmation of a speed-up and a child is tested below.
+// signed submit (fail closed), so it is off here. The confirmation of a speed-up and of a child is tested in
+// transaction-confirmation.spec.ts.
 const NO_CONFIRMATION = { transactionPasskeyConfirmation: false };
+/** `isEnabled` with bitcoinSpeedUp switched off at runtime; the confirmation stays off as above. */
+const speedUpOff = (feature: string) => feature !== 'bitcoinSpeedUp' && feature !== 'transactionPasskeyConfirmation';
 
 const details = async (run: () => Promise<unknown>) => {
   try {
@@ -665,7 +668,8 @@ describe('a payment of the account on an output of a payment that is sped up (Re
   });
 
   it('guards every submit and prepare while the switches are off, and never refuses a healthy input', async () => {
-    const context = sendSetup({ features: featuresWith({ ...NO_CONFIRMATION, bitcoinCancel: false, bitcoinSpeedUp: false }) });
+    const features = featuresWith({ ...NO_CONFIRMATION, bitcoinCancel: false, bitcoinSpeedUp: false });
+    const context = sendSetup({ features });
     const { service, store } = context;
     store.fund(100_000, 'a');
     store.synced(CHANGE);
@@ -894,7 +898,7 @@ describe('prepareSpeedUp', () => {
     expect(await view()).toEqual({ possible: false, reason: 'PaymentNotBroadcast' });
     paymentRow.status = 'broadcast';
     // Only while the switch is on.
-    jest.spyOn(features, 'isEnabled').mockImplementation((feature) => feature !== 'bitcoinSpeedUp');
+    jest.spyOn(features, 'isEnabled').mockImplementation(speedUpOff);
     expect(await view()).toBeUndefined();
   });
 
@@ -1335,7 +1339,7 @@ describe('submitting a speed-up', () => {
   it('queues no speed-up prepared before bitcoinSpeedUp was switched off, and cancellations stay as before', async () => {
     const { service, store, features, payment } = await sent();
     const speedUp = await service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb: 10 });
-    const switched = jest.spyOn(features, 'isEnabled').mockImplementation((feature) => feature !== 'bitcoinSpeedUp');
+    const switched = jest.spyOn(features, 'isEnabled').mockImplementation(speedUpOff);
     expect(await walletCodeAsync(() => submit(service, speedUp))).toEqual({
       status: 403,
       code: 'WalletFeatureDisabled',
@@ -1406,7 +1410,7 @@ describe('submitting a speed-up', () => {
         .history[0],
     ).toMatchObject({ speedUp: { possible: true } });
     // Off: nothing is read.
-    jest.spyOn(features, 'isEnabled').mockImplementation((feature) => feature !== 'bitcoinSpeedUp');
+    jest.spyOn(features, 'isEnabled').mockImplementation(speedUpOff);
     const read = jest.spyOn(store, 'reservedUnconfirmedOutpoints');
     expect(await service.speedUpReservations(ACCOUNT, REGTEST)).toBeUndefined();
     expect(read).not.toHaveBeenCalled();
@@ -1680,9 +1684,7 @@ describe('prepareChildPaysForParent', () => {
       code: 'ParentConfirmed',
     });
     context.store.parents.get(context.parent)!.status = 'mempool';
-    const switched = jest
-      .spyOn(context.features, 'isEnabled')
-      .mockImplementation((feature) => feature !== 'bitcoinSpeedUp');
+    const switched = jest.spyOn(context.features, 'isEnabled').mockImplementation(speedUpOff);
     expect(await walletCodeAsync(() => submit(context.service, prepared))).toEqual({
       status: 403,
       code: 'WalletFeatureDisabled',

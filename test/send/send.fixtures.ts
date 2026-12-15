@@ -63,6 +63,9 @@ type MemoryOutgoing = OutgoingRow & {
  * BitcoinSendStore in memory, with the rules of the SQL: live prepares and queued or broadcast outgoing transactions
  * reserve their inputs, an output spent in the mempool is not spendable, the clock is `now`.
  */
+/** A runner as the spend transaction hands it to the provider of an e-mail confirmation. */
+export type MemorySpendRunner = { query(sql: string, parameters?: unknown[]): Promise<unknown> };
+
 export class MemorySendStore {
   now = () => Date.now();
   tip: ChainTip | undefined = { height: 105, nodeHeight: 105, ageMs: 1_000 };
@@ -203,9 +206,12 @@ export class MemorySendStore {
     { challenge: string; walletAccountId: string; sessionKey: string; expiresAt: number }
   >();
 
+  /** The runner of the spend transaction, as the provider of an e-mail confirmation gets it to use it up. */
+  readonly spendRunner: MemorySpendRunner = { query: async () => [] };
+
   /**
    * Whether `credentialId` is an active passkey of the account, as `passkey_credential` answers the use of a
-   * confirmation; every passkey is active unless a test names the passkeys.
+   * confirmation (null: whether the account has no passkey at all); every passkey is active unless a test names them.
    */
   passkeyActive: (walletAccountId: string, credentialId: string | null) => boolean = () => true;
 
@@ -801,18 +807,29 @@ class MemorySpendTransaction {
   /**
    * Like the SQL: deletes the unused, unexpired `confirm` challenge of the same account and session while the passkey
    * that answered it is an active passkey of the account (`passkeyActive`), or refuses. The lock against a revocation
-   * in progress is tested on Postgres (`bitcoin-send.store.db-spec.ts`).
+   * in progress is tested on Postgres (`bitcoin-send.store.db-spec.ts`). The confirmation of an e-mail account is used up
+   * by its provider with the runner of this transaction (`store.spendRunner`), only while the account has no passkey.
    */
   async useConfirmation(
-    confirmation: {
-      challengeId: string;
-      challenge: string;
-      walletAccountId: string;
-      sessionKey: string;
-      credentialId: string | null;
-    } | null,
+    confirmation:
+      | {
+          challengeId: string;
+          challenge: string;
+          walletAccountId: string;
+          sessionKey: string;
+          credentialId: string;
+        }
+      | { kind: 'password'; walletAccountId: string; use(runner: MemorySpendRunner): Promise<void> }
+      | null,
   ): Promise<void> {
     if (confirmation === null) {
+      return;
+    }
+    if ('use' in confirmation) {
+      if (!this.store.passkeyActive(confirmation.walletAccountId, null)) {
+        throw walletError(400, 'TransactionConfirmationInvalid');
+      }
+      await confirmation.use(this.store.spendRunner);
       return;
     }
     const row = this.store.confirmations.get(confirmation.challengeId);
