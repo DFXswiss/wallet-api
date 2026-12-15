@@ -215,10 +215,11 @@ A feature that is deployed before it is released has a switch of its own in each
 `walletFeatures` (src/config/wallet-features.ts). Every file must set every feature to `true` or `false`; a missing
 switch, another value, or an unknown feature stops boot. While a feature is off, its routes answer 403
 `WalletFeatureDisabled` before any other work (no session check, no validation, no database access), and everything
-else behaves as without the feature. `GET /v1/wallet/config` lists every feature under `features` with its effective
-state: its switch, except for a feature that needs more than its own switch, which is `true` only while its routes work
-(today `emailPasswordLogin`, below). Wallet features have their switches only in this service; the app reads them from
-there (an absent key counts as off).
+else behaves as without the feature. `GET /v1/wallet/config` lists every feature under `features` with its switch,
+except `emailPasswordLogin`, which is reported as its effective state: `true` only while its routes work (below). Other
+features that need a further switch (`walletNames` needs `walletManagement`, `businessReceipts` needs `dfxHistory`) are
+reported as their own switch. Wallet features have their switches only in this service; the app reads them from there
+(an absent key counts as off).
 Which feature is on in which environment is stated only in `src/config/environments/<env>.ts` (CONTRIBUTING.md, "Feature
 configuration" and "Switch changes"); the tests of a feature set its switch themselves. A feature that is a request
 field or value of a route that stays on refuses it while off as named below, with the same answer or, for a

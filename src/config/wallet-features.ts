@@ -142,9 +142,10 @@ export function readWalletFeatures(environment: WalletEnvironment): WalletFeatur
 }
 
 /**
- * `features` of GET /v1/wallet/config: the switches, with each feature that needs more than its own switch reported as
- * its effective state, so a client that reads only this answer (the app; a wallet feature has no switch of its own
- * there, absent counts as off) never offers what the routes refuse. `emailPasswordLogin` is true only while its routes
+ * `features` of GET /v1/wallet/config: every switch as it is, except `emailPasswordLogin`, which is reported as its
+ * effective state, so a client that reads only this answer (the app; a wallet feature has no switch of its own there,
+ * absent counts as off) never offers an e-mail login the routes refuse. Other features that need a further switch
+ * (`walletNames`, `businessReceipts`) are reported as their own switch. `emailPasswordLogin` is true only while its routes
  * work: its switch and `passwordWallet` are on and the two secrets of the e-mail login are set
  * (`emailLoginConfigured`); otherwise they answer 403 `WalletFeatureDisabled` or 503 `EmailLoginNotConfigured`.
  */
