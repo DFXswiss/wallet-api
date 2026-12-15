@@ -1590,7 +1590,9 @@ account (its outbox row with `replacesTxid: null`), body `{ feeRateSatPerVb, add
   the change does not cover it, further confirmed coins of `addresses` (P2WPKH addresses of the wallet that sent the
   payment) are added, largest first. No unconfirmed coin is added: a replacement may not add an unconfirmed input
   (BIP 125 rule 2). A remainder below 294 sat goes to the fee. A payment without change and without a further coin is
-  refused (422 `SpeedUpSendsEverything`): the amount is never reduced.
+  refused (422 `SpeedUpSendsEverything`): the amount is never reduced. When a payment that sent everything (no change)
+  gets a further coin, the new change goes to the address of the payment's first input, which is the wallet's.
+  Change and coins that cannot pay the fee answer 422 `InsufficientFunds`.
 - **Fee.** `feeRateSatPerVb` within the bounds of a custom fee rate (`custom` of `GET fees`, from the stored estimates,
   whatever `customFeeRate` says; 422 `FeeRateOutOfRange` with `min` and `max`), and at least the live version's rate
   (its fee over the vsize of its signed transaction, rounded up to 0.1) plus 0.1 sat/vB (422 `FeeRateTooLow` with
@@ -1613,7 +1615,9 @@ account (its outbox row with `replacesTxid: null`), body `{ feeRateSatPerVb, add
   the live version and every output in a block stay spendable. This holds whether `bitcoinSpeedUp` and `bitcoinCancel`
   are on or off.
 - **One step at a time.** A new speed-up or cancellation ends every replacement of the payment that was prepared and
-  not submitted (its submit answers 410 `PrepareExpired`), and a queued payment of the account refuses the next one
+  not submitted (its submit answers 410 `PrepareExpired`). What the ended one held is free for the new one at once:
+  a coin it added can be added again, and it no longer counts toward the cap of live prepares, so the speed-up can be
+  prepared again at another rate. A queued payment of the account refuses the next one
   (409 `PaymentUnresolved`); `POST submit` checks the same again under the locks, with the payment's prepared row
   locked. After a speed-up the payment can be cancelled (the cancellation spends every input of the live version and
   is priced against it) and sped up again; after a cancellation a speed-up is refused.
@@ -1632,7 +1636,11 @@ service sent is sped up on the outgoing route (409 `ParentIsOutgoingPayment` her
 unspent output of the parent at `addresses` (checked like the addresses of `POST prepare`) that no payment spends or
 reserves, to the address of the first of them. Its fee is the rate for its own size plus what the parent and its
 unconfirmed ancestors lack for the rate (`packageFee`), so child, parent and ancestors together pay the chosen rate.
-404 `ParentNotFound`; 409 `ParentConfirmed`, `ParentReplaced` (it left the mempool), `ParentIsOutgoingPayment` (a payment
+A new child of the same parent ends the account's child that was prepared before and not submitted (its submit
+answers 410 `PrepareExpired`), so a child can be prepared again at another rate; for the history such a child reserves
+nothing of its parent. 404 `ParentNotFound` when no stored transaction with this txid pays one of `addresses` (or is a
+payment of the account): a transaction of another account answers exactly as an unknown txid, whatever its state;
+409 `ParentConfirmed`, `ParentReplaced` (it left the mempool), `ParentIsOutgoingPayment` (a payment
 of the account: use the outgoing route), `OutputNotSpendable` (no output at `addresses`), `OutputAlreadySpent`; 422
 `OutputBelowCost` (less than 294 sat would remain), `TooManyUnconfirmedAncestors` (the limits of `POST prepare`),
 `AncestryUnknown` (an unconfirmed ancestor is not stored yet; retryable), `ParentFeeSufficient` (the package already
@@ -1647,7 +1655,7 @@ ancestors are paid for (always for a child), and `fiat` as on `POST prepare` (on
 outgoing route adds `replacesTxid`, `currentTxid`, `change`, `changeAddress`, `changeAddedToFee` and `addedInputs`; the
 incoming route adds `parentTxid`. Common errors of both: 400 `FeeRateChoiceInvalid`, `AddressInvalid`,
 `AddressesOfSeveralWallets`; 403 `WalletFeatureDisabled` (`bip32Derivation` while `hardwareWallets` is off); 409
-`AccountSyncPending`, `TooManyAddresses`, `PaymentUnresolved`; 422 `InsufficientFunds`, `DerivationUnknown`; 503
+`AccountSyncPending`, `TooManyAddresses`, `PaymentUnresolved`; 422 `DerivationUnknown`; 503
 `ChainSyncStale`, `FeeEstimatesStale`, `FeeEstimatesUnavailable`, `SpendLockBusy` (with `Retry-After: 5`).
 
 While the feature is on, every outgoing row of `POST account` adds `speedUp: { possible, reason? }` (`reason` the code

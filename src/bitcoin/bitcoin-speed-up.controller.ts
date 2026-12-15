@@ -73,7 +73,8 @@ export class BitcoinSpeedUpController {
     type: BitcoinChildPaysForParentResponseDto,
     description:
       'The prepared child (child pays for parent) that spends the wallet’s outputs of the transaction to the wallet. ' +
-      '404 `ParentNotFound`; 409 `ParentConfirmed`, `ParentReplaced`, `ParentIsOutgoingPayment`, ' +
+      'A child of the same transaction prepared before and not submitted is ended. 404 `ParentNotFound` (also for ' +
+      'a stored transaction that pays none of `addresses`); 409 `ParentConfirmed`, `ParentReplaced`, `ParentIsOutgoingPayment`, ' +
       '`OutputNotSpendable`, `OutputAlreadySpent`; 422 `OutputBelowCost`, `AncestryUnknown`, ' +
       '`ParentFeeSufficient`; ' +
       COMMON_ERRORS,

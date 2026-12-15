@@ -4,6 +4,7 @@ import * as btc from '@scure/btc-signer';
 import { DataSource } from 'typeorm';
 import type { AuthenticatedRequest } from '../../src/auth/session.guard';
 import { AccountLimiter } from '../../src/bitcoin/account-limiter';
+import { MAX_LIVE_PREPARES } from '../../src/bitcoin/bitcoin-limits';
 import { REGTEST_PARAMS } from '../../src/bitcoin/bitcoin-network';
 import { BitcoinSendService } from '../../src/bitcoin/bitcoin-send.service';
 import { BitcoinSendStore } from '../../src/bitcoin/bitcoin-send.store';
@@ -787,6 +788,127 @@ describe('history, balance, portfolio, receipts and export after a speed-up (dat
       inputs: [{ txid: transfer.txid, vout: 0, value: 99_900, address: R1 }],
     });
     expect(child.packageFee.fee).toBe(10 * transfer.vsize - 100);
+  });
+
+  // --- preparing again at another rate (Review 2, F2 to F4) --------------------------------------------------------
+
+  /** What the device does: signs every input of a prepared payment with the key of its address. */
+  function signedHex(prepared: { psbt: string; inputs: Array<{ address: string }> }): string {
+    const tx = btc.Transaction.fromPSBT(new Uint8Array(Buffer.from(prepared.psbt, 'base64')));
+    prepared.inputs.forEach((input, index) => tx.signIdx(KEYS.get(input.address)?.privateKey as Uint8Array, index));
+    tx.finalize();
+    return tx.hex;
+  }
+
+  /** `count` further live prepared payments of the account (as the owner) that spend nothing. */
+  async function livePrepares(count: number): Promise<void> {
+    for (let index = 0; index < count; index++) {
+      await source.query(
+        `INSERT INTO "bitcoin_prepared_payment" ("wallet_account_id", "blockchain", "txid", "psbt", "inputs", "outputs",
+           "amount", "fee", "fee_rate", "expires_at")
+         VALUES ($1, $2, $3, 'p', '[]', '[]', 1, 1, 1, now() + interval '10 minutes')`,
+        [ACCOUNT, REGTEST, index.toString(16).padStart(64, 'e')],
+      );
+    }
+  }
+
+  const fees = () =>
+    source.query(`INSERT INTO "btc_fee_estimate" VALUES ($1, '{"1": 3, "6": 2, "144": 1}', now())`, [REGTEST]);
+  /** The service of the routes; a submit answers at once (no broadcaster runs here). */
+  const sendService = () =>
+    new BitcoinSendService(config, new BitcoinSendStore(api), { waitMs: 0, pollMs: 1 }, featuresWith({}));
+
+  it('prepares a speed-up again at another rate with the coin the one it supersedes added, at the cap (F2)', async () => {
+    const funding = receive([{ address: R0, value: 100_000n }]);
+    const coin = receive([{ address: R1, value: 50_000n }]);
+    tip = 99;
+    mine(funding, coin);
+    // Everything to DESTINATION: without change, a speed-up needs the further coin.
+    const payment = spend([{ txid: funding.txid, vout: 0 }], [{ address: DESTINATION, value: 99_718n }]);
+    await queue(payment, 99_718n, DESTINATION);
+    broadcast(payment);
+    await syncPass();
+    await fees();
+    const send = sendService();
+    const speedUp = (feeRateSatPerVb: number) =>
+      send.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb, addresses: [R1] });
+    const first = await speedUp(10);
+    // The new change of a payment that sent everything goes to the address of its first input.
+    expect(first).toMatchObject({ addedInputs: 1, changeAddress: R0, amount: 99_718, destination: DESTINATION });
+    expect(first.inputs.map((input) => [input.txid, input.vout])).toEqual([
+      [funding.txid, 0],
+      [coin.txid, 0],
+    ]);
+    // With the first speed-up the account is at its cap of live prepares.
+    await livePrepares(MAX_LIVE_PREPARES - 1);
+    const second = await speedUp(14);
+    expect(second.inputs).toEqual(first.inputs);
+    expect(second.fee).toBeGreaterThan(first.fee);
+    expect(await new BitcoinSendStore(api).countLive(ACCOUNT)).toBe(MAX_LIVE_PREPARES);
+    expect(
+      await walletCodeAsync(() =>
+        send.submit(ACCOUNT, REGTEST, { prepareId: first.prepareId, transactionHex: signedHex(first) }),
+      ),
+    ).toEqual({ status: 410, code: 'PrepareExpired' });
+    await expect(
+      send.submit(ACCOUNT, REGTEST, { prepareId: second.prepareId, transactionHex: signedHex(second) }),
+    ).resolves.toMatchObject({ body: { txid: second.txid } });
+  });
+
+  it('prepares a child again at another rate, at the cap, and its parent shows it can be sped up (F3)', async () => {
+    const incoming = receive([{ address: R1, value: 50_000n }]);
+    broadcast(incoming);
+    await syncPass();
+    await fees();
+    const send = sendService();
+    const child = (feeRateSatPerVb: number) =>
+      send.prepareChildPaysForParent(ACCOUNT, REGTEST, incoming.txid, { addresses: [R1], feeRateSatPerVb });
+    const first = await child(10);
+    // The account's own child does not take the parent's output from the history: the route would supersede it.
+    expect((await accountAnswer()).history.find((row) => row.txid === incoming.txid)).toMatchObject({
+      speedUp: { possible: true },
+    });
+    await livePrepares(MAX_LIVE_PREPARES - 1);
+    const second = await child(14);
+    expect(second.inputs).toEqual(first.inputs);
+    expect(second.fee).toBeGreaterThan(first.fee);
+    expect(await new BitcoinSendStore(api).countLive(ACCOUNT)).toBe(MAX_LIVE_PREPARES);
+    expect(
+      await walletCodeAsync(() =>
+        send.submit(ACCOUNT, REGTEST, { prepareId: first.prepareId, transactionHex: signedHex(first) }),
+      ),
+    ).toEqual({ status: 410, code: 'PrepareExpired' });
+    await expect(
+      send.submit(ACCOUNT, REGTEST, { prepareId: second.prepareId, transactionHex: signedHex(second) }),
+    ).resolves.toMatchObject({ body: { txid: second.txid } });
+  });
+
+  it('answers a stored transaction of another account exactly as an unknown txid (F4)', async () => {
+    await syncPass();
+    await fees();
+    const send = sendService();
+    const child = (txid: string) =>
+      walletCodeAsync(() =>
+        send.prepareChildPaysForParent(ACCOUNT, REGTEST, txid, { addresses: [R1], feeRateSatPerVb: 10 }),
+      );
+    const unknown = await child('ab'.repeat(32));
+    expect(unknown).toEqual({ status: 404, code: 'ParentNotFound' });
+    // Stored by the sync service for another account's address: in the mempool, in a block, left the mempool.
+    const foreign = [DESTINATION, DESTINATION, DESTINATION].map((address, index) =>
+      receive([{ address, value: BigInt(10_000 + index) }]),
+    );
+    for (const [tx, status, height] of [
+      [foreign[0], 'mempool', null],
+      [foreign[1], 'confirmed', 100],
+      [foreign[2], 'dropped', null],
+    ] as const) {
+      await source.query(
+        `INSERT INTO "btc_transaction" ("blockchain", "txid", "raw_hex", "vsize", "status", "synced_at", "block_height")
+         VALUES ($1, $2, $3, $4, $5, now(), $6)`,
+        [REGTEST, tx.txid, tx.hex, tx.vsize, status, height],
+      );
+      expect(await child(tx.txid)).toEqual(unknown);
+    }
   });
 
   it('answers the account exactly as before the feature while bitcoinSpeedUp is off', async () => {

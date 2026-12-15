@@ -36,6 +36,7 @@ import type { HistoryView, UtxoView } from './account-view';
 import {
   historyWithSpeedUp,
   parentStateRefusal,
+  paysOneOf,
   planChildPaysForParent,
   planSpeedUp,
   signalsReplaceability,
@@ -940,11 +941,18 @@ export class BitcoinSendService {
 
   /**
    * Feature `bitcoinSpeedUp`: the unconfirmed outputs of the blockchain that live prepared payments reserve
-   * (`txid:vout`), read on `db` when given (the read snapshot of `account`), for {@link historyWithSpeedUp}; undefined,
+   * (`txid:vout`), read on `db` when given (the read snapshot of `account`), for {@link historyWithSpeedUp}; a prepared
+   * child of the account does not reserve the outputs of its parent, since a new child of that parent ends it. Undefined,
    * and nothing read, while it is off.
    */
-  async speedUpReservations(blockchain: string, db?: Queryable): Promise<ReadonlySet<string> | undefined> {
-    return this.speedUpEnabled ? new Set(await this.store.reservedUnconfirmedOutpoints(blockchain, db)) : undefined;
+  async speedUpReservations(
+    walletAccountId: string,
+    blockchain: string,
+    db?: Queryable,
+  ): Promise<ReadonlySet<string> | undefined> {
+    return this.speedUpEnabled
+      ? new Set(await this.store.reservedUnconfirmedOutpoints(blockchain, walletAccountId, db))
+      : undefined;
   }
 
   /**
@@ -1018,7 +1026,8 @@ export class BitcoinSendService {
     if (typeof txid !== 'string' || !TXID_PATTERN.test(txid)) {
       throw walletError(404, 'PaymentNotFound');
     }
-    if ((await this.store.countLive(walletAccountId)) >= MAX_LIVE_PREPARES) {
+    // Without the replacements of the payment this cancellation ends under the lock, as the count there reads it.
+    if ((await this.store.countLive(walletAccountId, { blockchain, replacesTxid: txid })) >= MAX_LIVE_PREPARES) {
       throw walletError(429, 'PrepareRateLimited');
     }
     const marketRate = (await this.feeRates(network)).fast;
@@ -1180,7 +1189,8 @@ export class BitcoinSendService {
       dto.addresses === undefined || dto.addresses === null
         ? []
         : decodeWalletAddresses(network, dto.addresses).map((decoded) => decoded.address);
-    if ((await this.store.countLive(walletAccountId)) >= MAX_LIVE_PREPARES) {
+    // Without the replacements of the payment this speed-up ends under the lock, as the count there reads it.
+    if ((await this.store.countLive(walletAccountId, { blockchain, replacesTxid: txid })) >= MAX_LIVE_PREPARES) {
       throw walletError(429, 'PrepareRateLimited');
     }
     const { feeRate, feeRateLimits } = await this.speedUpRate(network, dto.feeRateSatPerVb);
@@ -1354,7 +1364,9 @@ export class BitcoinSendService {
    * "Speed up a transaction"): it spends every unspent output of the transaction at `addresses` (checked like the
    * addresses of prepare) that no payment spends or reserves, to the address of the first of them, with the fee of
    * {@link planChildPaysForParent}. Stored as a prepared payment with `parent_txid`; the device signs it and `submit`
-   * queues it. 404 `ParentNotFound`; 409 `ParentConfirmed`, `ParentReplaced`, `ParentIsOutgoingPayment`,
+   * queues it; a child of the account prepared before for the same parent and not submitted is superseded. 404
+   * `ParentNotFound` unless a stored transaction with this txid pays one of `addresses` or is a payment of the account;
+   * 409 `ParentConfirmed`, `ParentReplaced`, `ParentIsOutgoingPayment`,
    * `OutputNotSpendable`, `OutputAlreadySpent`, `PaymentUnresolved`; 422 `AncestryUnknown` and the refusals of the plan;
    * the rate refusals of {@link speedUpRate}; and the sync answers of prepare.
    */
@@ -1372,8 +1384,10 @@ export class BitcoinSendService {
     if (typeof txid !== 'string' || !TXID_PATTERN.test(txid)) {
       throw walletError(404, 'ParentNotFound');
     }
-    const addresses = decodeWalletAddresses(network, dto.addresses).map((decoded) => decoded.address);
-    if ((await this.store.countLive(walletAccountId)) >= MAX_LIVE_PREPARES) {
+    const decoded = decodeWalletAddresses(network, dto.addresses);
+    const addresses = decoded.map((entry) => entry.address);
+    // Without the account's children of this parent the prepare ends under the lock, as the count there reads it.
+    if ((await this.store.countLive(walletAccountId, { blockchain, parentTxid: txid })) >= MAX_LIVE_PREPARES) {
       throw walletError(429, 'PrepareRateLimited');
     }
     const { feeRate, feeRateLimits } = await this.speedUpRate(network, dto.feeRateSatPerVb);
@@ -1382,17 +1396,31 @@ export class BitcoinSendService {
 
     const prepared = await this.store.underSpendLock(blockchain, walletAccountId, async (tx) => {
       const parent = await tx.parentTransaction(txid);
-      const parentRefusal = parentStateRefusal(parent);
+      // Only a transaction that pays one of the account's `addresses`, or a payment the account sent, is answered by
+      // its state: any other stored transaction answers as an unknown txid does, so the route tells no account what
+      // the service stores of other accounts.
+      const sent = parent !== undefined && (await tx.isOutgoingOf(txid, walletAccountId));
+      const known =
+        sent ||
+        (parent !== undefined &&
+          paysOneOf(
+            parent.rawHex,
+            decoded.map((entry) => entry.script),
+          ));
+      const parentRefusal = parentStateRefusal(known ? parent : undefined);
       if (parentRefusal) {
         throw parentRefusal;
       }
-      if (await tx.isOutgoingOf(txid, walletAccountId)) {
+      if (sent) {
         throw walletError(409, 'ParentIsOutgoingPayment');
       }
       const unresolved = await tx.unresolved(walletAccountId);
       if (unresolved) {
         throw paymentUnresolved(unresolved);
       }
+      // One child of a parent at a time: a child of the account prepared before and not submitted (another fee rate, a
+      // reload) is superseded, its outputs of the parent are free again below, and its submit answers 410.
+      await tx.endPreparedChildren(txid, walletAccountId);
       const parentOutputs = await tx.parentOutputs(txid, addresses);
       if (parentOutputs.length === 0) {
         throw walletError(409, 'OutputNotSpendable');

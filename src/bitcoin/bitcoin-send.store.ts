@@ -369,20 +369,37 @@ async function oldestQueued(
 }
 
 /**
- * The prepared payments a new prepare of `addresses` on `blockchain` replaces
- * ({@link SpendTransaction.releaseReplacedPrepares}).
+ * The prepared payments a new prepare on `blockchain` ends before it counts: those of `addresses`
+ * ({@link SpendTransaction.releaseReplacedPrepares}), the prepared replacements of the payment `replacesTxid`
+ * ({@link SpendTransaction.endPreparedReplacements}), and the prepared children of the parent `parentTxid`
+ * ({@link SpendTransaction.endPreparedChildren}).
  */
-export type ReplacedBy = { blockchain: string; addresses: readonly string[] };
+export type ReplacedBy = {
+  blockchain: string;
+  addresses?: readonly string[];
+  replacesTxid?: string;
+  parentTxid?: string;
+};
 
 async function countLivePrepares(runner: Runner, walletAccountId: string, except?: ReplacedBy): Promise<number> {
-  // Without `except` the replacement filter is off ($2 NULL); with it, the live single-key prepares of the blockchain
-  // with an input at one of the addresses are left out, as releaseReplacedPrepares ends them.
+  // Without `except` the filter is off ($2 NULL); with it, the live prepares of the blockchain the new prepare ends are
+  // left out: the single-key ones with an input at one of the addresses, as releaseReplacedPrepares ends them, the
+  // replacements of `replacesTxid` and the children of `parentTxid`.
   const [row] = await runner.query(
     `SELECT count(*) AS "count" FROM "bitcoin_prepared_payment" p
      WHERE p."wallet_account_id" = $1 AND p."submitted_at" IS NULL AND p."expires_at" > now()
-       AND NOT ($2::text IS NOT NULL AND p."blockchain" = $2 AND p."multisig_descriptor_id" IS NULL
-         AND EXISTS (SELECT 1 FROM jsonb_array_elements(p."inputs") AS i WHERE i->>'address' = ANY($3::text[])))`,
-    [walletAccountId, except?.blockchain ?? null, except ? [...new Set(except.addresses)] : []],
+       AND NOT ($2::text IS NOT NULL AND p."blockchain" = $2 AND (
+         (p."multisig_descriptor_id" IS NULL
+          AND EXISTS (SELECT 1 FROM jsonb_array_elements(p."inputs") AS i WHERE i->>'address' = ANY($3::text[])))
+         OR p."replaces_txid" IS NOT DISTINCT FROM $4::text AND $4::text IS NOT NULL
+         OR p."parent_txid" IS NOT DISTINCT FROM $5::text AND $5::text IS NOT NULL))`,
+    [
+      walletAccountId,
+      except?.blockchain ?? null,
+      [...new Set(except?.addresses ?? [])],
+      except?.replacesTxid ?? null,
+      except?.parentTxid ?? null,
+    ],
   );
   return Number(row.count);
 }
@@ -735,20 +752,45 @@ export class SpendTransaction {
   }
 
   /**
-   * Ends every live, unsubmitted prepared replacement of the account's payment `txid` now (`expires_at` =
-   * `clock_timestamp()`): a new cancellation supersedes one the client prepared and lost or left (a reload, another
-   * device), and a late submit of the older one answers 410 `PrepareExpired`. Answers how many it ended.
+   * Ends every live, unsubmitted prepared replacement of the account's payment `txid` (a cancellation or a speed-up):
+   * a new cancellation or speed-up supersedes one the client prepared and lost or left (a reload, another device, another
+   * fee rate), and a late submit of the older one answers 410 `PrepareExpired`. Its `expires_at` becomes the start of
+   * this transaction, as {@link releasePrepared} does, so the reads of the same transaction agree: its inputs are free
+   * for {@link spendableOutputs} (a coin the older speed-up added can be added again) and it no longer counts as live
+   * ({@link countLive}); `live` of {@link lockPrepared} reads `clock_timestamp()`, which is never earlier. Call it under
+   * the account's lock, in the transaction that stores the new replacement: when that is refused, the older one stays
+   * as it was. Answers how many it ended.
    */
   async endPreparedReplacements(txid: string, walletAccountId: string): Promise<number> {
     const [row] = await this.runner.query(
       `WITH "ended" AS (
-         UPDATE "bitcoin_prepared_payment" SET "expires_at" = clock_timestamp()
+         UPDATE "bitcoin_prepared_payment" SET "expires_at" = now()
          WHERE "blockchain" = $1 AND "wallet_account_id" = $2 AND "replaces_txid" = $3 AND "submitted_at" IS NULL
-           AND "expires_at" > clock_timestamp()
+           AND "expires_at" > now()
          RETURNING "id"
        )
        SELECT count(*)::int AS "count" FROM "ended"`,
       [this.blockchain, walletAccountId, txid],
+    );
+    return row.count;
+  }
+
+  /**
+   * Ends every live, unsubmitted prepared child of the account that pays for the parent `parentTxid` (feature
+   * `bitcoinSpeedUp`), as {@link endPreparedReplacements} ends replacements: a new child of the same parent (another fee
+   * rate, a reload) supersedes it, its outputs of the parent are free for {@link parentOutputs} in the same transaction,
+   * and a late submit of it answers 410 `PrepareExpired`. Answers how many it ended.
+   */
+  async endPreparedChildren(parentTxid: string, walletAccountId: string): Promise<number> {
+    const [row] = await this.runner.query(
+      `WITH "ended" AS (
+         UPDATE "bitcoin_prepared_payment" SET "expires_at" = now()
+         WHERE "blockchain" = $1 AND "wallet_account_id" = $2 AND "parent_txid" = $3 AND "submitted_at" IS NULL
+           AND "expires_at" > now()
+         RETURNING "id"
+       )
+       SELECT count(*)::int AS "count" FROM "ended"`,
+      [this.blockchain, walletAccountId, parentTxid],
     );
     return row.count;
   }
@@ -1056,17 +1098,24 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
   /**
    * The outpoints (`txid:vout`) of unconfirmed outputs of the blockchain that a live, unsubmitted prepared payment (of
    * any account) spends, in outpoint order: the reservations `parentOutputs` counts as taken, for `speedUp` of the
-   * history (feature `bitcoinSpeedUp`). Read on `runner` when given (the read snapshot of `account`).
+   * history (feature `bitcoinSpeedUp`). A prepared child of `walletAccountId` reserves nothing of the parent it pays
+   * for: the route ends it before it reads the parent's outputs (`endPreparedChildren`). Read on `runner` when given
+   * (the read snapshot of `account`).
    */
-  async reservedUnconfirmedOutpoints(blockchain: string, runner: Runner = this.dataSource): Promise<string[]> {
+  async reservedUnconfirmedOutpoints(
+    blockchain: string,
+    walletAccountId: string,
+    runner: Runner = this.dataSource,
+  ): Promise<string[]> {
     const rows: { txid: string; vout: number }[] = await runner.query(
       `SELECT DISTINCT u."txid", u."vout"
        FROM "bitcoin_prepared_payment" p, jsonb_array_elements(p."inputs") i, "btc_utxo" u
        WHERE p."blockchain" = $1 AND p."submitted_at" IS NULL AND p."expires_at" > now()
          AND u."blockchain" = p."blockchain" AND u."txid" = i->>'txid' AND u."vout" = (i->>'vout')::int
          AND u."block_height" IS NULL
+         AND NOT (p."wallet_account_id" = $2::uuid AND p."parent_txid" IS NOT DISTINCT FROM u."txid")
        ORDER BY u."txid", u."vout"`,
-      [blockchain],
+      [blockchain, walletAccountId],
     );
     return rows.map((row) => `${row.txid}:${row.vout}`);
   }

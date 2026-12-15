@@ -10,12 +10,14 @@ import {
   historyWithSpeedUp,
   minimumSpeedUpRate,
   parentStateRefusal,
+  paysOneOf,
   planChildPaysForParent,
   planSpeedUp,
   signalsReplaceability,
   speedUpRefusal,
   speedUpView,
 } from '../../src/bitcoin/bitcoin-speed-up';
+import { REGTEST_PARAMS } from '../../src/bitcoin/bitcoin-network';
 import { MAX_INPUTS } from '../../src/bitcoin/coin-selection';
 import { feeRateOf } from '../../src/bitcoin/fee-estimates';
 import { MAX_ANCESTOR_COUNT, MempoolAncestor } from '../../src/bitcoin/package-fee';
@@ -99,6 +101,20 @@ describe('the rules of a speed-up', () => {
     expect(code({ status: 'mempool', blockHeight: 100, rawHex: '' })).toEqual([409, 'ParentConfirmed']);
     expect(code({ status: 'dropped', blockHeight: null, rawHex: '' })).toEqual([409, 'ParentReplaced']);
     expect(code({ status: 'mempool', blockHeight: null, rawHex: '' })).toBeNull();
+  });
+
+  it('reads whether a stored transaction pays one of the scripts (F4)', () => {
+    const { store } = sendSetup();
+    const output = store.fund(30_000, '7', RECEIVE, false);
+    const rawHex = store.transactions.get(output.txid) as string;
+    const script = (address: string) => btc.OutScript.encode(btc.Address(REGTEST_PARAMS).decode(address));
+    expect(paysOneOf(rawHex, [script(RECEIVE)])).toBe(true);
+    expect(paysOneOf(rawHex, [script(CHANGE), script(RECEIVE)])).toBe(true);
+    expect(paysOneOf(rawHex, [script(CHANGE)])).toBe(false);
+    expect(paysOneOf(rawHex, [])).toBe(false);
+    // A stored transaction that cannot be read pays nobody.
+    expect(paysOneOf('', [script(RECEIVE)])).toBe(false);
+    expect(paysOneOf('zz', [script(RECEIVE)])).toBe(false);
   });
 
   it('answers speedUp of a row as possible or with the code', () => {
@@ -880,6 +896,22 @@ describe('prepareSpeedUp', () => {
     expect(await walletCodeAsync(speed)).toEqual({ status: 429, code: 'PrepareRateLimited' });
     count.mockResolvedValueOnce(0).mockResolvedValueOnce(MAX_LIVE_PREPARES);
     expect(await walletCodeAsync(speed)).toEqual({ status: 429, code: 'PrepareRateLimited' });
+    // The early count leaves out the replacements of the payment that the prepare ends under the lock (F2): a speed-up
+    // or a cancellation of it prepared before does not use up the cap.
+    count.mockClear();
+    await speed();
+    await service.prepareCancel(ACCOUNT, REGTEST, payment.txid);
+    expect(count.mock.calls.filter((call) => call.length > 1 && call[1] !== undefined)).toEqual([
+      [ACCOUNT, { blockchain: REGTEST, replacesTxid: payment.txid }],
+      [ACCOUNT, { blockchain: REGTEST, replacesTxid: payment.txid }],
+    ]);
+    const replacements = () =>
+      [...store.prepared.values()].filter(
+        (row) => row.replacesTxid === payment.txid && !row.submittedAt && store.live(row),
+      ).length;
+    expect(replacements()).toBe(1);
+    expect(await store.countLive(ACCOUNT, { blockchain: REGTEST, replacesTxid: payment.txid })).toBe(0);
+    expect(await store.countLive(ACCOUNT, { blockchain: 'BitcoinTestnet4', replacesTxid: payment.txid })).toBe(1);
   });
 
   it('refuses the derivation of a hardware wallet while hardwareWallets is off, before anything else', async () => {
@@ -1034,10 +1066,10 @@ describe('submitting a speed-up', () => {
   it('reads the outputs live prepared payments reserve for the history, only while the feature is on (F3)', async () => {
     const { service, store, features, payment } = await sent();
     const vout = storeChange(store, payment);
-    expect(await service.speedUpReservations(REGTEST)).toEqual(new Set());
+    expect(await service.speedUpReservations(ACCOUNT, REGTEST)).toEqual(new Set());
     const onChange = await prepareOnChange(service);
-    expect(await service.speedUpReservations(REGTEST)).toEqual(new Set([`${payment.txid}:${vout}`]));
-    expect(await service.speedUpReservations('BitcoinTestnet4')).toEqual(new Set());
+    expect(await service.speedUpReservations(ACCOUNT, REGTEST)).toEqual(new Set([`${payment.txid}:${vout}`]));
+    expect(await service.speedUpReservations(ACCOUNT, 'BitcoinTestnet4')).toEqual(new Set());
     // A self-transfer row of the change: reserved, so the incoming route would answer 409 OutputAlreadySpent.
     const entry: HistoryView = {
       txid: payment.txid,
@@ -1052,19 +1084,19 @@ describe('submitting a speed-up', () => {
     const utxos: UtxoView[] = [
       { txid: payment.txid, vout, value: 1, address: CHANGE, confirmed: false, height: null, confirmations: 0 },
     ];
-    const reserved = await service.speedUpReservations(REGTEST);
+    const reserved = await service.speedUpReservations(ACCOUNT, REGTEST);
     expect(service.historyWithSpeedUp({ history: [entry], utxos }, [], reserved).history[0]).toMatchObject({
       speedUp: { possible: false, reason: 'OutputAlreadySpent' },
     });
     await service.cancel(ACCOUNT, REGTEST, onChange.prepareId);
     expect(
-      service.historyWithSpeedUp({ history: [entry], utxos }, [], await service.speedUpReservations(REGTEST))
+      service.historyWithSpeedUp({ history: [entry], utxos }, [], await service.speedUpReservations(ACCOUNT, REGTEST))
         .history[0],
     ).toMatchObject({ speedUp: { possible: true } });
     // Off: nothing is read.
     jest.spyOn(features, 'isEnabled').mockImplementation((feature) => feature !== 'bitcoinSpeedUp');
     const read = jest.spyOn(store, 'reservedUnconfirmedOutpoints');
-    expect(await service.speedUpReservations(REGTEST)).toBeUndefined();
+    expect(await service.speedUpReservations(ACCOUNT, REGTEST)).toBeUndefined();
     expect(read).not.toHaveBeenCalled();
   });
 });
@@ -1162,14 +1194,88 @@ describe('prepareChildPaysForParent', () => {
     ).toEqual({ status: 409, code: 'ParentIsOutgoingPayment' });
   });
 
+  it('answers a stored transaction that pays none of the addresses as an unknown txid (F4)', async () => {
+    const context = incoming();
+    const unknown = await walletCodeAsync(() => child(context, {}, 'f'.repeat(64)));
+    expect(unknown).toEqual({ status: 404, code: 'ParentNotFound' });
+    // Transactions of another account that the service stores: in the mempool, in a block, left the mempool.
+    for (const [byte, state] of [
+      ['8', { status: 'mempool', blockHeight: null }],
+      ['9', { status: 'confirmed', blockHeight: 101 }],
+      ['b', { status: 'dropped', blockHeight: null }],
+    ] as const) {
+      const foreign = context.store.fund(30_000, byte, FOREIGN, false);
+      context.store.parents.set(foreign.txid, {
+        ...state,
+        rawHex: context.store.transactions.get(foreign.txid) as string,
+      });
+      context.store.mempool.set(foreign.txid, { txid: foreign.txid, fee: 100, vsize: 200, parents: [] });
+      expect(await walletCodeAsync(() => child(context, {}, foreign.txid))).toEqual(unknown);
+    }
+    // The same transaction answers its state to an account it pays (CHANGE is no output of it, RECEIVE is).
+    context.store.synced(CHANGE);
+    context.store.parents.get(context.parent)!.status = 'dropped';
+    expect(await walletCodeAsync(() => child(context, { addresses: [CHANGE] }))).toEqual(unknown);
+    expect(await walletCodeAsync(() => child(context, { addresses: [CHANGE, RECEIVE] }))).toEqual({
+      status: 409,
+      code: 'ParentReplaced',
+    });
+  });
+
+  it('supersedes a child of the same parent prepared before and not submitted (F3)', async () => {
+    const context = incoming();
+    const count = jest.spyOn(context.store, 'countLive');
+    const first = await child(context);
+    // The early count leaves out the account's children of this parent, which the prepare ends under the lock.
+    expect(count).toHaveBeenCalledWith(ACCOUNT, { blockchain: REGTEST, parentTxid: context.parent });
+    // The account's own child reserves nothing of its parent for the history: the route would supersede it.
+    expect(await context.service.speedUpReservations(ACCOUNT, REGTEST)).toEqual(new Set());
+    expect(await context.service.speedUpReservations(OTHER_ACCOUNT, REGTEST)).toEqual(new Set([`${context.parent}:0`]));
+    const second = await child(context, { feeRateSatPerVb: 20 });
+    expect(second.inputs).toEqual(first.inputs);
+    expect(second.fee).toBeGreaterThan(first.fee);
+    expect(await context.store.countLive(ACCOUNT)).toBe(1);
+    expect(await walletCodeAsync(() => submit(context.service, first))).toEqual({
+      status: 410,
+      code: 'PrepareExpired',
+    });
+    await expect(submit(context.service, second)).resolves.toMatchObject({ body: { txid: second.txid } });
+    // A refused prepare ends nothing: the child prepared before stays live.
+    const again = incoming();
+    const kept = await child(again);
+    again.store.mempool.get(again.parent)!.fee = 100_000;
+    expect(await walletCodeAsync(() => child(again, { feeRateSatPerVb: 20 }))).toEqual({
+      status: 422,
+      code: 'ParentFeeSufficient',
+    });
+    expect(again.store.live(again.store.prepared.get(kept.prepareId)!)).toBe(true);
+    // A child of another parent is not ended.
+    const other = incoming();
+    const ofOther = await child(other);
+    const secondParent = other.store.fund(40_000, 'c', RECEIVE, false);
+    other.store.parents.set(secondParent.txid, {
+      status: 'mempool',
+      blockHeight: null,
+      rawHex: other.store.transactions.get(secondParent.txid) as string,
+    });
+    other.store.mempool.set(secondParent.txid, { txid: secondParent.txid, fee: 100, vsize: 200, parents: [] });
+    await child(other, {}, secondParent.txid);
+    expect(other.store.live(other.store.prepared.get(ofOther.prepareId)!)).toBe(true);
+  });
+
   it('refuses outputs that are not the wallet’s, already spent, or too small, and a parent that pays enough', async () => {
     const context = incoming();
     context.store.synced(CHANGE);
+    // A parent that pays none of the addresses is not answered (F4); one that pays them without a stored output there
+    // is not spendable.
     expect(await walletCodeAsync(() => child(context, { addresses: [CHANGE] }))).toEqual({
-      status: 409,
-      code: 'OutputNotSpendable',
+      status: 404,
+      code: 'ParentNotFound',
     });
     const output = context.store.outputs.find((entry) => entry.txid === context.parent)!;
+    context.store.outputs.splice(context.store.outputs.indexOf(output), 1);
+    expect(await walletCodeAsync(() => child(context))).toEqual({ status: 409, code: 'OutputNotSpendable' });
+    context.store.outputs.push(output);
     output.spentBy = 'e'.repeat(64);
     expect(await walletCodeAsync(() => child(context))).toEqual({ status: 409, code: 'OutputAlreadySpent' });
     delete output.spentBy;

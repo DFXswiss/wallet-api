@@ -57,7 +57,7 @@ describe('POST account answer', () => {
     send.speedUpReservations.mockResolvedValueOnce(reserved);
     const answer = await controller.account(request, 'BitcoinRegtest', { addresses: ['a'] });
     expect(answer).not.toHaveProperty('reserved');
-    expect(send.speedUpReservations).toHaveBeenCalledWith('BitcoinRegtest', db);
+    expect(send.speedUpReservations).toHaveBeenCalledWith('acc', 'BitcoinRegtest', db);
     expect(send.historyWithSpeedUp).toHaveBeenCalledWith(expect.anything(), [QUEUED], reserved);
   });
 

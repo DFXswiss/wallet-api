@@ -310,8 +310,130 @@ describe('BitcoinSendStore and the speed-up (Postgres, role wallet_api)', () => 
     await prepareOn([{ txid: txid('b'), vout: 0 }], { byte: '2' });
     await prepareOn([{ txid: txid('b'), vout: 2 }], { byte: '3', expires: `now() - interval '1 second'` });
     await prepareOn([{ txid: txid('b'), vout: 2 }], { byte: '4', submitted: 'now()' });
-    expect(await store.reservedUnconfirmedOutpoints(REGTEST)).toEqual([`${txid('b')}:0`, `${txid('b')}:1`]);
-    expect(await store.reservedUnconfirmedOutpoints('BitcoinTestnet4')).toEqual([]);
+    expect(await store.reservedUnconfirmedOutpoints(REGTEST, ACCOUNT)).toEqual([`${txid('b')}:0`, `${txid('b')}:1`]);
+    expect(await store.reservedUnconfirmedOutpoints('BitcoinTestnet4', ACCOUNT)).toEqual([]);
+    // A child of the account reserves nothing of its parent for the account (a new child would end it); for any
+    // other account it does, and so does a child whose parent is another transaction.
+    await utxo('c', 0, null);
+    await utxo('c', 1, null);
+    await owner.query(
+      `INSERT INTO "bitcoin_prepared_payment" ("wallet_account_id", "blockchain", "txid", "psbt", "inputs", "outputs",
+         "amount", "fee", "fee_rate", "expires_at", "parent_txid")
+       VALUES ($1, $2, $3, 'p', $4, '[]', 1, 1, 1, now() + interval '1 minute', $5),
+         ($1, $2, $6, 'p', $7, '[]', 1, 1, 1, now() + interval '1 minute', $8)`,
+      [
+        ACCOUNT,
+        REGTEST,
+        txid('5'),
+        JSON.stringify([{ txid: txid('c'), vout: 0, value: 1_000, address: ADDRESS }]),
+        txid('c'),
+        txid('6'),
+        JSON.stringify([{ txid: txid('c'), vout: 1, value: 1_000, address: ADDRESS }]),
+        txid('9'),
+      ],
+    );
+    expect(await store.reservedUnconfirmedOutpoints(REGTEST, ACCOUNT)).toEqual([
+      `${txid('b')}:0`,
+      `${txid('b')}:1`,
+      `${txid('c')}:1`,
+    ]);
+    expect(await store.reservedUnconfirmedOutpoints(REGTEST, OTHER)).toEqual([
+      `${txid('b')}:0`,
+      `${txid('b')}:1`,
+      `${txid('c')}:0`,
+      `${txid('c')}:1`,
+    ]);
+  });
+
+  /** A prepared replacement or child of `account` (as wallet-api stores it) spending `inputs`; answers its id. */
+  async function prepared(
+    byte: string,
+    inputs: { txid: string; vout: number }[],
+    extra: { replacesTxid?: string; replacementKind?: 'speedUp'; parentTxid?: string },
+    account = ACCOUNT,
+  ): Promise<string> {
+    const record = await store.underSpendLock(REGTEST, account, (tx) =>
+      tx.insertPrepared({
+        walletAccountId: account,
+        blockchain: REGTEST,
+        txid: txid(byte),
+        psbt: 'p',
+        inputs: inputs.map((each) => ({ ...each, value: 5_000, address: ADDRESS })),
+        outputs: [{ address: ADDRESS, value: 600, kind: 'destination' }],
+        amount: 600,
+        fee: 400,
+        feeRate: 4,
+        ttlMs: 60_000,
+        ...extra,
+      }),
+    );
+    return record.id;
+  }
+
+  it('frees what an ended replacement or child reserved within the same transaction (F2, F3)', async () => {
+    await owner.query(
+      `INSERT INTO "btc_watched_address" ("blockchain", "address", "status") VALUES ($1, $2, 'synced')`,
+      [REGTEST, ADDRESS],
+    );
+    // A confirmed coin X the first speed-up added, and the unconfirmed output of a parent a child spends.
+    await owner.query(
+      `INSERT INTO "btc_utxo" ("blockchain", "txid", "vout", "address", "value", "script", "block_height", "synced_at")
+       VALUES ($1, $2, 0, $4, 5000, '0014', 100, now()), ($1, $3, 0, $4, 5000, '0014', NULL, now())`,
+      [REGTEST, txid('7'), txid('c'), ADDRESS],
+    );
+    const speedUp = await prepared('1', [input('0'), { txid: txid('7'), vout: 0 }], {
+      replacesTxid: txid('a'),
+      replacementKind: 'speedUp',
+    });
+    const child = await prepared('2', [{ txid: txid('c'), vout: 0 }], { parentTxid: txid('c') });
+    // Another account's child of the same parent, and a child of the account of another parent, stay.
+    const otherChild = await prepared('3', [{ txid: txid('c'), vout: 1 }], { parentTxid: txid('c') }, OTHER);
+    const otherParent = await prepared('4', [{ txid: txid('d'), vout: 0 }], { parentTxid: txid('d') });
+    expect(await store.countLive(ACCOUNT)).toBe(3);
+    // The early count leaves out exactly what the prepare ends.
+    expect(await store.countLive(ACCOUNT, { blockchain: REGTEST, replacesTxid: txid('a') })).toBe(2);
+    expect(await store.countLive(ACCOUNT, { blockchain: REGTEST, parentTxid: txid('c') })).toBe(2);
+    expect(await store.countLive(ACCOUNT, { blockchain: 'BitcoinTestnet4', parentTxid: txid('c') })).toBe(3);
+    expect(await store.countLive(ACCOUNT, { blockchain: REGTEST, replacesTxid: txid('e') })).toBe(3);
+
+    const read = await store.underSpendLock(REGTEST, ACCOUNT, async (tx) => {
+      const before = {
+        spendable: (await tx.spendableOutputs([ADDRESS], false, 50)).map((output) => output.txid),
+        parent: (await tx.parentOutputs(txid('c'), [ADDRESS])).map((output) => output.taken),
+        live: await tx.countLive(ACCOUNT),
+      };
+      const ended = [
+        await tx.endPreparedReplacements(txid('a'), ACCOUNT),
+        await tx.endPreparedChildren(txid('c'), ACCOUNT),
+        await tx.endPreparedReplacements(txid('a'), ACCOUNT),
+        await tx.endPreparedChildren(txid('c'), ACCOUNT),
+      ];
+      // The reads of the same transaction agree with the end: X can be added again, the parent's output is free, and
+      // neither counts as live.
+      const after = {
+        spendable: (await tx.spendableOutputs([ADDRESS], false, 50)).map((output) => output.txid),
+        parent: (await tx.parentOutputs(txid('c'), [ADDRESS])).map((output) => output.taken),
+        live: await tx.countLive(ACCOUNT),
+        locked: [(await tx.lockPrepared(speedUp, ACCOUNT))?.live, (await tx.lockPrepared(child, ACCOUNT))?.live],
+      };
+      return { before, ended, after };
+    });
+    expect(read).toEqual({
+      before: { spendable: [], parent: [true], live: 3 },
+      ended: [1, 1, 0, 0],
+      after: { spendable: [txid('7')], parent: [false], live: 1, locked: [false, false] },
+    });
+    // Committed: a submit of either answers 410 (`live` false under the locks); the others stay live.
+    const live = (id: string, account = ACCOUNT) =>
+      store.underSpendLock(REGTEST, account, async (tx) => (await tx.lockPrepared(id, account))?.live);
+    expect([await live(speedUp), await live(child), await live(otherChild, OTHER), await live(otherParent)]).toEqual([
+      false,
+      false,
+      true,
+      true,
+    ]);
+    expect(await store.countLive(ACCOUNT)).toBe(1);
+    expect(await store.countLive(OTHER)).toBe(1);
   });
 
   it('keeps the kind and the parent of a prepared payment and copies them into the outbox', async () => {

@@ -451,9 +451,15 @@ describe('speeding up a transaction against regtest (wallet-api, sync service, e
     const address = addressOf(0, 7);
     const parent = cli('-rpcwallet=t', '-named', 'sendtoaddress', `address=${address}`, 'amount=0.3', 'fee_rate=1');
     await synced(parent, false, address);
+    // A child prepared at another rate first: the second prepare supersedes it (Review 2, F3).
+    const superseded = await patiently(() =>
+      service.prepareChildPaysForParent(ACCOUNT, REGTEST, parent, { addresses: [address], feeRateSatPerVb: 8 }),
+    );
     const child = await patiently(() =>
       service.prepareChildPaysForParent(ACCOUNT, REGTEST, parent, { addresses: [address], feeRateSatPerVb: 10 }),
     );
+    expect(child.inputs).toEqual(superseded.inputs);
+    expect(await code(() => submit(superseded))).toEqual({ status: 410, code: 'PrepareExpired' });
     expect(child).toMatchObject({ kind: 'childPaysForParent', parentTxid: parent, destination: address });
     expect(child.packageFee.ancestorCount).toBe(1);
     expect(child.currentFee).toBe(Math.round(entry(parent).fees.base * 1e8));
@@ -493,7 +499,7 @@ describe('speeding up a transaction against regtest (wallet-api, sync service, e
       status: 409,
       code: 'ParentIsOutgoingPayment',
     });
-    // No output at the addresses.
+    // No output at the addresses: answered as an unknown txid, so no account learns what the service stores.
     const incoming = cli(
       '-rpcwallet=t',
       '-named',
@@ -503,7 +509,7 @@ describe('speeding up a transaction against regtest (wallet-api, sync service, e
       'fee_rate=1',
     );
     await synced(incoming, false, addressOf(0, 9));
-    expect(await code(() => childOf(incoming, [funding.address]))).toEqual({ status: 409, code: 'OutputNotSpendable' });
+    expect(await code(() => childOf(incoming, [funding.address]))).toEqual({ status: 404, code: 'ParentNotFound' });
     // The parent already pays the rate.
     expect(await code(() => childOf(incoming, [addressOf(0, 9)], 1))).toEqual({
       status: 422,

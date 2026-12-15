@@ -58,7 +58,7 @@ export class BitcoinController {
         outgoing: await this.send.outgoing(walletAccountId, blockchain, wallet.importId, db),
         unresolvedPayment: await this.send.unresolved(walletAccountId, blockchain, db),
         // Feature `bitcoinSpeedUp`: the outputs live prepared payments reserve, on the same snapshot (not answered).
-        reserved: await this.send.speedUpReservations(blockchain, db),
+        reserved: await this.send.speedUpReservations(walletAccountId, blockchain, db),
       }),
     );
     const { reserved, ...extra } = alongside as NonNullable<typeof alongside>;

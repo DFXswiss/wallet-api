@@ -7,7 +7,7 @@ import type { ParentTransaction } from './bitcoin-send.store';
 import { MAX_INPUTS, P2WPKH_INPUT_VBYTES, P2WPKH_SCRIPT_LENGTH, estimateVsize } from './coin-selection';
 import { feeForVsize, feeRateOf, feeRateSteps, rateOfSteps } from './fee-estimates';
 import { MempoolAncestor, PackageFee, packageFeeDeficit } from './package-fee';
-import { ParsedTransaction } from './raw-transaction';
+import { MAX_PREVIOUS_TRANSACTION_BYTES, ParsedTransaction, parseRawTransaction } from './raw-transaction';
 
 /**
  * Speeding up an unconfirmed transaction (feature `bitcoinSpeedUp`, README.md "Speed up a transaction"):
@@ -92,7 +92,8 @@ export function speedUpRefusal(facts: SpeedUpFacts): HttpException | null {
 
 /**
  * Why a child cannot pay for the stored transaction `parent` (as `parentTransaction` reads it), or null while it waits
- * in the mempool: 404 `ParentNotFound` when it is not stored, 409 `ParentConfirmed` once a block holds it, 409
+ * in the mempool: 404 `ParentNotFound` when it is not stored (the route passes undefined as well for a stored
+ * transaction that pays none of the caller's addresses), 409 `ParentConfirmed` once a block holds it, 409
  * `ParentReplaced` once it left the mempool (replaced or evicted).
  */
 export function parentStateRefusal(parent: ParentTransaction | undefined): HttpException | null {
@@ -106,6 +107,21 @@ export function parentStateRefusal(parent: ParentTransaction | undefined): HttpE
     return walletError(409, 'ParentReplaced');
   }
   return null;
+}
+
+/**
+ * Whether the stored transaction `rawHex` (without witness, as `parentTransaction` reads it) has an output to one of
+ * the output scripts `scripts`; false when it cannot be read. The incoming route answers the state of a stored
+ * transaction only to an account it pays, so any other account learns nothing of what the service stores.
+ */
+export function paysOneOf(rawHex: string, scripts: readonly Uint8Array[]): boolean {
+  let outputs: ParsedTransaction['outputs'];
+  try {
+    outputs = parseRawTransaction(Buffer.from(rawHex, 'hex'), MAX_PREVIOUS_TRANSACTION_BYTES).outputs;
+  } catch {
+    return false;
+  }
+  return outputs.some((output) => scripts.some((script) => output.script.equals(Buffer.from(script))));
 }
 
 /** The code of a wallet error. */

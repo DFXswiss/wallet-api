@@ -388,7 +388,11 @@ describe('speeding up a transaction of a hardware wallet (bitcoinSpeedUp)', () =
     // A derivation of an address no registered descriptor derives is refused.
     setup.store.derived.set(ACCOUNT, [row(RECEIVE_1, 0, 1)]);
     const other = setup.store.fund(30_000, '8', RECEIVE_0, false);
-    setup.store.parents.set(other.txid, { status: 'mempool', blockHeight: null, rawHex: '' });
+    setup.store.parents.set(other.txid, {
+      status: 'mempool',
+      blockHeight: null,
+      rawHex: setup.store.transactions.get(other.txid) as string,
+    });
     setup.store.mempool.set(other.txid, { txid: other.txid, fee: 100, vsize: 200, parents: [] });
     expect(
       await refusal(

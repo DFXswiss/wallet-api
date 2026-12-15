@@ -147,14 +147,19 @@ export class MemorySendStore {
     return row.expiresAt.getTime() > this.now();
   }
 
-  /** Like the SQL: with `except`, the prepares a new prepare of those addresses replaces are not counted. */
+  /**
+   * Like the SQL: with `except`, the prepares a new prepare ends are not counted (those of its addresses, the
+   * replacements of `replacesTxid`, the children of `parentTxid`).
+   */
   async countLive(walletAccountId: string, except?: ReplacedBy): Promise<number> {
+    const ended = (row: MemoryPrepared) =>
+      except !== undefined &&
+      row.blockchain === except.blockchain &&
+      (this.replaces(row, except.blockchain, except.addresses ?? []) ||
+        (except.replacesTxid !== undefined && row.replacesTxid === except.replacesTxid) ||
+        (except.parentTxid !== undefined && row.parentTxid === except.parentTxid));
     return [...this.prepared.values()].filter(
-      (row) =>
-        row.walletAccountId === walletAccountId &&
-        !row.submittedAt &&
-        this.live(row) &&
-        !(except && this.replaces(row, except.blockchain, except.addresses)),
+      (row) => row.walletAccountId === walletAccountId && !row.submittedAt && this.live(row) && !ended(row),
     ).length;
   }
 
@@ -344,14 +349,20 @@ export class MemorySendStore {
     });
   }
 
-  /** Like the SQL: the unconfirmed outputs a live, unsubmitted prepared payment of the blockchain spends. */
-  async reservedUnconfirmedOutpoints(blockchain: string): Promise<string[]> {
+  /**
+   * Like the SQL: the unconfirmed outputs a live, unsubmitted prepared payment of the blockchain spends, except those of
+   * the parent a prepared child of the account pays for.
+   */
+  async reservedUnconfirmedOutpoints(blockchain: string, walletAccountId: string): Promise<string[]> {
     const keys = new Set<string>();
     for (const row of this.prepared.values()) {
       if (row.blockchain !== blockchain || row.submittedAt || !this.live(row)) {
         continue;
       }
       for (const input of row.inputs) {
+        if (row.walletAccountId === walletAccountId && row.parentTxid === input.txid) {
+          continue;
+        }
         if (this.outputs.some((o) => o.txid === input.txid && o.vout === input.vout && o.blockHeight === null)) {
           keys.add(`${input.txid}:${input.vout}`);
         }
@@ -531,6 +542,24 @@ class MemorySpendTransaction {
     for (const prepared of this.store.prepared.values()) {
       if (
         prepared.replacesTxid === txid &&
+        prepared.walletAccountId === walletAccountId &&
+        prepared.blockchain === this.blockchain &&
+        !prepared.submittedAt &&
+        this.store.live(prepared)
+      ) {
+        prepared.expiresAt = new Date(this.store.now());
+        ended++;
+      }
+    }
+    return ended;
+  }
+
+  /** Like the SQL: ends the account's live, unsubmitted prepared children of the parent now. */
+  async endPreparedChildren(parentTxid: string, walletAccountId: string): Promise<number> {
+    let ended = 0;
+    for (const prepared of this.store.prepared.values()) {
+      if (
+        prepared.parentTxid === parentTxid &&
         prepared.walletAccountId === walletAccountId &&
         prepared.blockchain === this.blockchain &&
         !prepared.submittedAt &&
