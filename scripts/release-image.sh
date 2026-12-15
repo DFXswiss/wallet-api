@@ -70,10 +70,13 @@ wait_http() { # wait_http <url> <seconds> -> last answer; status 200 or the last
 }
 
 check_image() { # check_image <image> <sha>
-  local image=$1 sha=$2 pw_owner pw_api pw_sync answer platform migrations expected
+  local image=$1 sha=$2 pw_owner pw_api pw_sync answer platform migrations expected label
   platform=$(docker image inspect "$image" --format '{{.Os}}/{{.Architecture}}')
   [ "$platform" = "$PLATFORM" ] || die "platform of $image is $platform, not $PLATFORM"
   log "platform: $platform"
+  label=$(docker image inspect "$image" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')
+  [ "$label" = "$sha" ] || die "the label org.opencontainers.image.revision of $image is '$label', not $sha"
+  log "revision label: $label"
 
   cleanup_check
   trap cleanup_check EXIT
@@ -153,9 +156,10 @@ case "$cmd" in
     test -z "$(git -C "$ctx" status --porcelain)" || die "the checkout of $sha is not clean"
     docker buildx inspect "$BUILDER" >/dev/null 2>&1 || docker buildx create --name "$BUILDER" --driver docker-container >/dev/null
     log "building $IMAGE:$sha for $PLATFORM"
-    # mode=max: docker/build-push-action records the full provenance for a public repository such as this one
+    # mode=max: docker/build-push-action records the full provenance for a public repository such as this one;
+    # the label org.opencontainers.image.revision is the one the workflows set (the deploy gate compares it)
     docker buildx build --builder "$BUILDER" --platform "$PLATFORM" --provenance=mode=max \
-      --tag "$IMAGE:$sha" --load "$ctx"
+      --label "org.opencontainers.image.revision=$sha" --tag "$IMAGE:$sha" --load "$ctx"
     git worktree remove --force "$ctx"
     rm -rf "$tmp"
     trap - EXIT

@@ -27,6 +27,14 @@ class WalletFeaturesDto {
 
   @ApiProperty({
     description:
+      'Speed up an unconfirmed Bitcoin transaction (POST /v1/wallet/bitcoin/:blockchain/outgoing/:txid/speed-up and ' +
+      '.../incoming/:txid/speed-up)',
+    example: false,
+  })
+  bitcoinSpeedUp: boolean;
+
+  @ApiProperty({
+    description:
       'PDF receipt of a history entry and the CoinTracking export (/v1/wallet/history/:id/receipt, /v1/wallet/history/export/cointracking)',
     example: false,
   })
@@ -83,6 +91,13 @@ class WalletFeaturesDto {
   })
   nextBlockFee: boolean;
 
+  @ApiProperty({
+    description:
+      'Random history entry ids that do not reveal the txid (GET /v1/wallet/history[/:id]) and historyId of the Bitcoin rows',
+    example: false,
+  })
+  opaqueHistoryIds: boolean;
+
   @ApiProperty({ description: 'Wallet seed of a passkey without PRF under a personal password', example: false })
   passwordWallet: boolean;
 
@@ -107,6 +122,19 @@ class WalletFeaturesDto {
     example: false,
   })
   walletManagement: boolean;
+
+  @ApiProperty({
+    description:
+      'Names of watch-only wallets stored by this service (POST /v1/wallet/wallets/:id/name, name of the wallet list)',
+    example: false,
+  })
+  walletNames: boolean;
+
+  @ApiProperty({
+    description: 'Settings of the account, its display currency (GET and POST /v1/wallet/settings)',
+    example: false,
+  })
+  walletSettings: boolean;
 }
 
 export type WalletConfigAnswer = WalletConfigResponse & { features: Record<WalletFeature, boolean> };

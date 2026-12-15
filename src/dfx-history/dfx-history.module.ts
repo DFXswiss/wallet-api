@@ -6,13 +6,14 @@ import { DfxHistoryController, DfxLinkController } from './dfx-history.controlle
 import { DfxHistoryLimiter } from './dfx-history-limiter';
 import { DfxHistoryService } from './dfx-history.service';
 import { DfxHistoryStore } from './dfx-history.store';
+import { HistoryIdModule } from './history-id.module';
 
 /**
  * The DFX account link and the merged history (feature `dfxHistory`, README.md "DFX history"). Its routes read and
  * write only the database of this service (docs/architecture-rule.md); the sync service reads the DFX API.
  */
 @Module({
-  imports: [WalletConfigModule, AuthModule],
+  imports: [WalletConfigModule, AuthModule, HistoryIdModule],
   controllers: [DfxLinkController, DfxHistoryController],
   providers: [WalletFeatureGuard, DfxHistoryStore, DfxHistoryService, DfxHistoryLimiter],
 })
