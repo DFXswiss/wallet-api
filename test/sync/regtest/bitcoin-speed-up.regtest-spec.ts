@@ -549,6 +549,60 @@ describe('speeding up a transaction against regtest (wallet-api, sync service, e
     mine(1, minerAddress);
   });
 
+  it('never lets a speed-up or a cancellation break a payment prepared on the change, and never queues one', async () => {
+    mine(1, minerAddress);
+    await fund(addressOf(0, 13), '0.5');
+    const payment = await pay([addressOf(0, 13)], 13);
+    const changeAddress = addressOf(1, 13);
+    await synced(payment.txid, false, changeAddress);
+    /** A payment of 0.01 BTC from the change address, unconfirmed outputs included (#169). */
+    const onChange = () =>
+      patiently(() =>
+        service.prepare(ACCOUNT, REGTEST, {
+          addresses: [changeAddress],
+          changeAddress: addressOf(1, 14),
+          destination: minerAddress,
+          amount: '1000000',
+          feeRateSatPerVb: 5,
+          includeUnconfirmed: true,
+        }),
+      );
+    const queuedRow = async (prepareId: string) =>
+      one<unknown>(`SELECT 1 FROM "btc_outgoing_transaction" WHERE "prepare_id" = $1`, [prepareId]);
+
+    // A payment prepared on the change refuses the speed-up while it waits for its submit.
+    const first = await onChange();
+    expect(first.inputs.map((input) => input.txid)).toEqual([payment.txid]);
+    expect(await code(() => speedUp(payment.txid, 5))).toEqual({ status: 409, code: 'PaymentSpentOnward' });
+    expect(await viewOf(payment.txid)).toMatchObject({ speedUp: { possible: false, reason: 'PaymentSpentOnward' } });
+    // Released, the speed-up is prepared; one prepared on the change after it is caught at the speed-up's submit.
+    await service.cancel(ACCOUNT, REGTEST, first.prepareId);
+    const faster = await speedUp(payment.txid, 5);
+    const late = await onChange();
+    expect(await code(() => submit(faster))).toEqual({ status: 409, code: 'PaymentSpentOnward' });
+    expect(mempool()).not.toContain(faster.txid);
+    expect(mempool()).toContain(payment.txid);
+    await service.cancel(ACCOUNT, REGTEST, late.prepareId);
+    expect(await submit(faster)).toMatchObject({ httpStatus: 200, body: { status: 'broadcast' } });
+    expect(mempool()).not.toContain(payment.txid);
+    // The payment's change is gone with it: no new prepare selects it, whether or not the sync service has seen it.
+    expect(await code(() => onChange())).toEqual({ status: 422, code: 'InsufficientFunds' });
+
+    // The change of the live version is spendable; a cancellation (not refused for a prepared payment) that is then
+    // sent takes it away, and the prepared payment on it is refused at its submit, never queued.
+    await synced(faster.txid, false, changeAddress);
+    const healthy = await onChange();
+    expect(healthy.inputs.map((input) => input.txid)).toEqual([faster.txid]);
+    const cancel = await patiently(() => service.prepareCancel(ACCOUNT, REGTEST, payment.txid));
+    expect(await submit(cancel)).toMatchObject({ httpStatus: 200, body: { status: 'broadcast' } });
+    expect(mempool()).not.toContain(faster.txid);
+    expect(await code(() => submit(healthy))).toEqual({ status: 410, code: 'PrepareExpired' });
+    expect(await queuedRow(healthy.prepareId)).toBeUndefined();
+    expect(mempool()).not.toContain(healthy.txid);
+    mine(1, minerAddress);
+    await waitFor('the cancellation confirmed', async () => (await outgoing(cancel.txid))?.status === 'confirmed');
+  });
+
   it('sends an unconfirmed incoming output on without a speed-up, paying for its parent', async () => {
     mine(1, minerAddress);
     const address = addressOf(0, 12);

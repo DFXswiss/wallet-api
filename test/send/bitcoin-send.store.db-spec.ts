@@ -1025,6 +1025,7 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
       replacesTxid: null,
       cancelStatus: 'broadcast',
       hasDescendant: false,
+      preparedDescendant: false,
       cancelPrepared: false,
       changeAddress: 'bcrt1qchange',
       // Feature bitcoinSpeedUp: the payment itself is its live version while it has no speed-up.

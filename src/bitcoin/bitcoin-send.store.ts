@@ -128,6 +128,11 @@ export type OutgoingRow = {
    * `currentTxid`).
    */
   hasDescendant?: boolean;
+  /**
+   * A broadcast payment (not a replacement) only: a live prepared payment of the account, not submitted yet, spends an
+   * output of a version of it ({@link preparedDescendantSql}; feature `bitcoinSpeedUp`).
+   */
+  preparedDescendant?: boolean;
   /** With `replacesTxid`: `cancel` or `speedUp`; null for a payment (feature `bitcoinSpeedUp`). */
   replacementKind?: ReplacementKind | null;
   /** A child that pays for this unconfirmed incoming transaction (feature `bitcoinSpeedUp`), or null. */
@@ -135,8 +140,6 @@ export type OutgoingRow = {
   /** The live version: its newest speed-up that is queued, broadcast or confirmed, else this row itself. */
   currentTxid?: string;
   currentStatus?: OutgoingStatus;
-  /** Whether the live version has a change output. */
-  currentHasChange?: boolean;
   /** A newer version of the same payment that is in a block (what made this row `replaced`), with its kind. */
   replacedByTxid?: string | null;
   replacedByKind?: ReplacementKind | null;
@@ -159,6 +162,11 @@ export type CancelCandidate = {
   replacesTxid: string | null;
   cancelStatus: OutgoingStatus | null;
   hasDescendant: boolean;
+  /**
+   * A live prepared payment of the account, not submitted yet, spends an output of a version of it
+   * ({@link preparedDescendantSql}): a speed-up would leave that payment without its inputs.
+   */
+  preparedDescendant: boolean;
   /** A live, unsubmitted prepared replacement of it exists (other than the one named to `lockOutgoing`). */
   cancelPrepared: boolean;
   /** The change address of its prepared payment, when it had change. */
@@ -219,6 +227,48 @@ const hasDescendantSql = (alias: string) => `EXISTS (
   WHERE d."blockchain" = ${alias}."blockchain" AND d."status" IN ('queued', 'broadcast')
     AND di->>'txid' IN (${alias}."txid", s."txid"))`;
 
+/**
+ * SQL: whether a live prepared payment of the account of the outbox row `alias`, not submitted yet, spends an output of
+ * a version of that payment: the row itself or any replacement of it (feature `bitcoinSpeedUp`). Since prepare may spend
+ * unconfirmed outputs (`includeUnconfirmed`), such a payment can be built on the change of a payment; a speed-up would
+ * take that change away, and the payment the user signs could never be sent. A replacement spends the payment's inputs,
+ * not its outputs, so a prepared replacement is no such payment. Read by `clock_timestamp()`, as `lockPrepared` reads
+ * `live`.
+ */
+const preparedDescendantSql = (alias: string) => `EXISTS (
+  SELECT 1 FROM "bitcoin_prepared_payment" dp, jsonb_array_elements(dp."inputs") dpi
+  WHERE dp."blockchain" = ${alias}."blockchain" AND dp."wallet_account_id" = ${alias}."wallet_account_id"
+    AND dp."submitted_at" IS NULL AND dp."expires_at" > clock_timestamp()
+    AND (dpi->>'txid' = ${alias}."txid" OR dpi->>'txid' IN (
+      SELECT dv."txid" FROM "btc_outgoing_transaction" dv
+      WHERE dv."blockchain" = ${alias}."blockchain" AND dv."wallet_account_id" = ${alias}."wallet_account_id"
+        AND dv."replaces_txid" = ${alias}."txid")))`;
+
+/**
+ * SQL: whether the transaction `txid` of the blockchain `blockchain` (SQL expressions) is an out-of-date version of a
+ * payment of the outbox: `replaced`, or older than a version of the same payment that is queued, broadcast or confirmed
+ * (a cancellation or speed-up of the payment, or a newer speed-up; the order of REPLACED_BY_JOIN). Its outputs are gone
+ * once that version is in the mempool or a block, so a payment that spends one would be refused by the node. A version
+ * in a block (its outbox row `confirmed`, or its stored transaction in a block), the live version, and a transaction
+ * that is no version of a payment are never out of date. This guards every payment, also while the switches
+ * `bitcoinCancel` and `bitcoinSpeedUp` are off: a replacement queued while one was on has the same effect.
+ */
+const staleVersionSql = (blockchain: string, txid: string) => `(EXISTS (
+    SELECT 1 FROM "btc_outgoing_transaction" sv
+    WHERE sv."blockchain" = ${blockchain} AND sv."txid" = ${txid}
+      AND (sv."status" = 'replaced' OR EXISTS (
+        SELECT 1 FROM "btc_outgoing_transaction" sn
+        WHERE sn."blockchain" = sv."blockchain" AND sn."wallet_account_id" = sv."wallet_account_id"
+          AND sn."replaces_txid" = COALESCE(sv."replaces_txid", sv."txid") AND sn."txid" <> sv."txid"
+          AND sn."status" IN ('queued', 'broadcast', 'confirmed')
+          AND (sv."replaces_txid" IS NULL OR (sn."created_at", sn."id") > (sv."created_at", sv."id")))))
+  AND NOT EXISTS (
+    SELECT 1 FROM "btc_outgoing_transaction" sc
+    WHERE sc."blockchain" = ${blockchain} AND sc."txid" = ${txid} AND sc."status" = 'confirmed')
+  AND NOT EXISTS (
+    SELECT 1 FROM "btc_transaction" st
+    WHERE st."blockchain" = ${blockchain} AND st."txid" = ${txid} AND st."block_height" IS NOT NULL))`;
+
 /** SQL: the kind of the replacement `alias`; a replacement without a stored kind is a cancellation. */
 const replacementKindSql = (alias: string) =>
   `CASE WHEN ${alias}."replaces_txid" IS NOT NULL THEN COALESCE(${alias}."replacement_kind", 'cancel') END`;
@@ -269,8 +319,8 @@ const OUTGOING_COLUMNS = `o."txid", o."prepare_id" AS "prepareId", o."status", o
   c."last_error" AS "cancelError", ${hasDescendantSql('o')} AS "hasDescendant",
   ${replacementKindSql('o')} AS "replacementKind", o."parent_txid" AS "parentTxid",
   COALESCE(s."txid", o."txid") AS "currentTxid", COALESCE(s."status", o."status") AS "currentStatus",
-  EXISTS (SELECT 1 FROM "bitcoin_prepared_payment" cp, jsonb_array_elements(cp."outputs") co
-          WHERE cp."id" = COALESCE(s."prepare_id", o."prepare_id") AND co->>'kind' = 'change') AS "currentHasChange",
+  CASE WHEN o."replaces_txid" IS NULL AND o."status" = 'broadcast' THEN ${preparedDescendantSql('o')} ELSE false END
+    AS "preparedDescendant",
   b."txid" AS "replacedByTxid", b."kind" AS "replacedByKind",
   CASE WHEN o."replaces_txid" IS NULL AND o."status" = 'broadcast' THEN o."raw_hex" END AS "signalHex"`;
 
@@ -382,9 +432,10 @@ export class SpendTransaction {
   /**
    * Unspent outputs of the addresses, at most `limit`, confirmed ones first and within them largest value first (the
    * order of `compareUtxos`): outputs a mempool transaction spends (`spent_by_txid`), inputs of a live prepare or of a
-   * queued or broadcast outgoing transaction, and, unless `includeUnconfirmed`, unconfirmed outputs are left out. Each
-   * carries the size of its stored previous transaction (0 when none is stored), read from the column's length without
-   * reading the transaction.
+   * queued or broadcast outgoing transaction, unconfirmed outputs of an out-of-date version of a payment
+   * ({@link staleVersionSql}: they vanish with it, until the chain sync removes them), and, unless `includeUnconfirmed`,
+   * unconfirmed outputs are left out. Each carries the size of its stored previous transaction (0 when none is stored),
+   * read from the column's length without reading the transaction.
    */
   async spendableOutputs(
     addresses: readonly string[],
@@ -408,6 +459,7 @@ export class SpendTransaction {
        WHERE u."blockchain" = $1 AND u."address" = ANY($2::text[]) AND u."spent_by_txid" IS NULL
          AND ($3::boolean OR u."block_height" IS NOT NULL)
          AND NOT EXISTS (SELECT 1 FROM "reserved" r WHERE r."txid" = u."txid" AND r."vout" = u."vout")
+         AND (u."block_height" IS NOT NULL OR NOT ${staleVersionSql('u."blockchain"', 'u."txid"')})
        ORDER BY (u."block_height" IS NULL), u."value" DESC, u."txid", u."vout"
        LIMIT $4`,
       [this.blockchain, addresses, includeUnconfirmed, limit],
@@ -417,6 +469,20 @@ export class SpendTransaction {
       value: Number(row.value),
       previousBytes: Number(row.previousBytes),
     }));
+  }
+
+  /**
+   * The txids of `txids` that are out-of-date versions of a payment ({@link staleVersionSql}), in txid order: a payment
+   * with an input of one of them would be refused by the node, so submit never queues it.
+   */
+  async staleInputs(txids: readonly string[]): Promise<string[]> {
+    const rows: { txid: string }[] = await this.runner.query(
+      `SELECT t."txid" FROM unnest($2::text[]) AS t("txid")
+       WHERE ${staleVersionSql('$1', 't."txid"')}
+       ORDER BY t."txid"`,
+      [this.blockchain, [...new Set(txids)]],
+    );
+    return rows.map((row) => row.txid);
   }
 
   /**
@@ -650,6 +716,7 @@ export class SpendTransaction {
          o."prepare_id" AS "prepareId", o."destination", o."raw_hex" AS "paymentRawHex",
          COALESCE(s."txid", o."txid") AS "currentTxid", COALESCE(s."status", o."status") AS "currentStatus",
          c."status" AS "cancelStatus", ${hasDescendantSql('o')} AS "hasDescendant",
+         ${preparedDescendantSql('o')} AS "preparedDescendant",
          EXISTS (SELECT 1 FROM "bitcoin_prepared_payment" lp
                  WHERE lp."blockchain" = o."blockchain" AND lp."wallet_account_id" = o."wallet_account_id"
                    AND lp."replaces_txid" = o."txid" AND lp."submitted_at" IS NULL
@@ -984,6 +1051,24 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
       [blockchain, prepareId, walletAccountId],
     );
     return row;
+  }
+
+  /**
+   * The outpoints (`txid:vout`) of unconfirmed outputs of the blockchain that a live, unsubmitted prepared payment (of
+   * any account) spends, in outpoint order: the reservations `parentOutputs` counts as taken, for `speedUp` of the
+   * history (feature `bitcoinSpeedUp`). Read on `runner` when given (the read snapshot of `account`).
+   */
+  async reservedUnconfirmedOutpoints(blockchain: string, runner: Runner = this.dataSource): Promise<string[]> {
+    const rows: { txid: string; vout: number }[] = await runner.query(
+      `SELECT DISTINCT u."txid", u."vout"
+       FROM "bitcoin_prepared_payment" p, jsonb_array_elements(p."inputs") i, "btc_utxo" u
+       WHERE p."blockchain" = $1 AND p."submitted_at" IS NULL AND p."expires_at" > now()
+         AND u."blockchain" = p."blockchain" AND u."txid" = i->>'txid' AND u."vout" = (i->>'vout')::int
+         AND u."block_height" IS NULL
+       ORDER BY u."txid", u."vout"`,
+      [blockchain],
+    );
+    return rows.map((row) => `${row.txid}:${row.vout}`);
   }
 
   /** The account's unresolved payment of the blockchain (its oldest `queued` outbox row), read on `runner` when given. */

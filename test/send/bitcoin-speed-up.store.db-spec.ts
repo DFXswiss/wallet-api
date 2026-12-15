@@ -129,7 +129,7 @@ describe('BitcoinSendStore and the speed-up (Postgres, role wallet_api)', () => 
       replacementKind: null,
       currentTxid: txid('1'),
       currentStatus: 'broadcast',
-      currentHasChange: true,
+      preparedDescendant: false,
       replacedByTxid: null,
       replacedByKind: null,
       // Only a broadcast payment carries its signed transaction, to read whether it signals BIP 125.
@@ -164,9 +164,154 @@ describe('BitcoinSendStore and the speed-up (Postgres, role wallet_api)', () => 
     // A replacement written without a kind (an earlier image) reads as a cancellation.
     expect(rows.get(txid('c'))).toMatchObject({ replacementKind: 'cancel' });
     expect(rows.get(txid('a'))).toMatchObject({ cancelTxid: txid('c'), cancelStatus: 'confirmed' });
-    // Without change in the live version.
+    // The speed-up refused: the payment is its own live version again.
     await owner.query(`UPDATE "btc_outgoing_transaction" SET "status" = 'rejected' WHERE "txid" = $1`, [txid('1')]);
-    expect((await rowsOf()).get(txid('a'))).toMatchObject({ currentTxid: txid('a'), currentHasChange: false });
+    expect((await rowsOf()).get(txid('a'))).toMatchObject({ currentTxid: txid('a') });
+  });
+
+  /** A prepared payment of `account` (as the owner) that spends `inputs`; live unless `expires` says otherwise. */
+  async function prepareOn(
+    inputs: { txid: string; vout: number }[],
+    { account = ACCOUNT, expires = `now() + interval '1 minute'`, submitted = 'NULL', byte = 'f' } = {},
+  ) {
+    await owner.query(
+      `INSERT INTO "bitcoin_prepared_payment" ("wallet_account_id", "blockchain", "txid", "psbt", "inputs", "outputs",
+         "amount", "fee", "fee_rate", "expires_at", "submitted_at")
+       VALUES ($1, $2, $3, 'p', $4, '[]', 1, 1, 1, ${expires}, ${submitted})`,
+      [
+        account,
+        REGTEST,
+        txid(byte),
+        JSON.stringify(inputs.map((each) => ({ ...each, value: 1_000, address: ADDRESS }))),
+      ],
+    );
+  }
+
+  it('counts a live prepared payment of the account on an output of a version of the payment as its descendant', async () => {
+    await row('a', { status: 'broadcast', created_at: ago(300) });
+    await row('1', {
+      status: 'broadcast',
+      replaces_txid: txid('a'),
+      replacement_kind: 'speedUp',
+      created_at: ago(200),
+    });
+    await row('2', { status: 'rejected', replaces_txid: txid('a'), replacement_kind: 'speedUp', created_at: ago(100) });
+    const descendant = async () => ({
+      locked: (await lock('a'))?.preparedDescendant,
+      view: (await rowsOf()).get(txid('a'))?.preparedDescendant,
+    });
+    expect(await descendant()).toEqual({ locked: false, view: false });
+
+    // Expired, submitted, of another account, or on the payment's input (as a replacement spends it): no descendant.
+    await prepareOn([{ txid: txid('a'), vout: 1 }], { expires: `now() - interval '1 second'` });
+    await prepareOn([{ txid: txid('a'), vout: 1 }], { submitted: 'now()', byte: 'e' });
+    await prepareOn([{ txid: txid('a'), vout: 1 }], { account: OTHER, byte: 'd' });
+    await prepareOn([input('0')], { byte: 'c' });
+    expect(await descendant()).toEqual({ locked: false, view: false });
+
+    // On the change of the payment, of its live speed-up, or of a version the node refused: a descendant.
+    for (const version of ['a', '1', '2']) {
+      await owner.query(`DELETE FROM "bitcoin_prepared_payment" WHERE "txid" = $1`, [txid('b')]);
+      await prepareOn([{ txid: txid(version), vout: 1 }], { byte: 'b' });
+      expect(await descendant()).toEqual({ locked: true, view: true });
+    }
+    // The view reads it for a broadcast payment only; the route reads it for every row.
+    await owner.query(`UPDATE "btc_outgoing_transaction" SET "status" = 'queued' WHERE "txid" = $1`, [txid('a')]);
+    expect(await descendant()).toEqual({ locked: true, view: false });
+    await owner.query(`UPDATE "btc_outgoing_transaction" SET "status" = 'broadcast' WHERE "txid" = $1`, [txid('a')]);
+    expect((await rowsOf()).get(txid('1'))?.preparedDescendant).toBe(false);
+  });
+
+  it('leaves out the outputs of an out-of-date version of a payment, and never those of the live version', async () => {
+    await owner.query(
+      `INSERT INTO "btc_watched_address" ("blockchain", "address", "status") VALUES ($1, $2, 'synced')`,
+      [REGTEST, ADDRESS],
+    );
+    const utxo = (byte: string, blockHeight: number | null = null) =>
+      owner.query(
+        `INSERT INTO "btc_utxo" ("blockchain", "txid", "vout", "address", "value", "script", "block_height", "synced_at")
+         VALUES ($1, $2, 1, $3, 5000, '0014', $4, now())`,
+        [REGTEST, txid(byte), ADDRESS, blockHeight],
+      );
+    const read = async () => {
+      const spendable = await store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.spendableOutputs([ADDRESS], true, 50));
+      const stale = await store.underSpendLock(REGTEST, ACCOUNT, (tx) =>
+        tx.staleInputs(['a', 'b', '1', '2', '3', 'c', 'e', '7'].map(txid)),
+      );
+      return {
+        spendable: spendable.map((output) => output.txid[0]).sort(),
+        stale: stale.map((each) => each[0]),
+      };
+    };
+    // The payment a, its speed-ups 1 (out) and 2 (newer, refused); the payment b with a queued cancellation c; e
+    // replaced; 7 an incoming transaction.
+    await row('a', { status: 'broadcast', created_at: ago(300) });
+    await row('1', {
+      status: 'broadcast',
+      replaces_txid: txid('a'),
+      replacement_kind: 'speedUp',
+      created_at: ago(200),
+    });
+    await row('2', { status: 'rejected', replaces_txid: txid('a'), replacement_kind: 'speedUp', created_at: ago(100) });
+    await row('b', { status: 'broadcast', created_at: ago(300) });
+    await row('c', { status: 'queued', replaces_txid: txid('b'), created_at: ago(50) });
+    await row('e', { status: 'replaced', created_at: ago(300) });
+    for (const byte of ['a', '1', '2', 'b', 'c', 'e', '7']) {
+      await utxo(byte);
+    }
+    expect(await read()).toEqual({ spendable: ['1', '2', '7', 'c'], stale: ['a', 'b', 'e'] });
+
+    // A newer speed-up 3 is out: 1 and the refused 2 are out of date as well; the older a stays so.
+    await row('3', { status: 'broadcast', replaces_txid: txid('a'), replacement_kind: 'speedUp', created_at: ago(20) });
+    await utxo('3');
+    expect(await read()).toEqual({ spendable: ['3', '7', 'c'], stale: ['1', '2', 'a', 'b', 'e'] });
+
+    // A row of another account is no version of the account's payment.
+    await owner.query(`UPDATE "btc_outgoing_transaction" SET "wallet_account_id" = $1 WHERE "txid" = $2`, [
+      OTHER,
+      txid('c'),
+    ]);
+    expect((await read()).stale).toEqual(['1', '2', 'a', 'e']);
+
+    // A version in a block is never out of date: its outbox row confirmed, or its stored transaction in a block; an
+    // output in a block stays spendable whatever its transaction.
+    await owner.query(`UPDATE "btc_outgoing_transaction" SET "status" = 'confirmed' WHERE "txid" = $1`, [txid('1')]);
+    await owner.query(
+      `INSERT INTO "btc_transaction" ("blockchain", "txid", "raw_hex", "vsize", "status", "synced_at", "block_height")
+       VALUES ($1, $2, '00', 141, 'confirmed', now(), 100)`,
+      [REGTEST, txid('e')],
+    );
+    await owner.query(`UPDATE "btc_utxo" SET "block_height" = 100 WHERE "txid" = $1`, [txid('a')]);
+    expect(await read()).toEqual({ spendable: ['1', '3', '7', 'a', 'b', 'c', 'e'], stale: ['2', 'a'] });
+  });
+
+  it('reads the unconfirmed outputs that live prepared payments reserve', async () => {
+    await owner.query(
+      `INSERT INTO "btc_watched_address" ("blockchain", "address", "status") VALUES ($1, $2, 'synced')`,
+      [REGTEST, ADDRESS],
+    );
+    const utxo = (byte: string, vout: number, blockHeight: number | null) =>
+      owner.query(
+        `INSERT INTO "btc_utxo" ("blockchain", "txid", "vout", "address", "value", "script", "block_height", "synced_at")
+         VALUES ($1, $2, $3, $4, 5000, '0014', $5, now())`,
+        [REGTEST, txid(byte), vout, ADDRESS, blockHeight],
+      );
+    await utxo('b', 0, null);
+    await utxo('b', 1, null);
+    await utxo('b', 2, null);
+    await utxo('a', 0, 100);
+    await prepareOn(
+      [
+        { txid: txid('b'), vout: 1 },
+        { txid: txid('a'), vout: 0 },
+      ],
+      { account: OTHER, byte: '1' },
+    );
+    await prepareOn([{ txid: txid('b'), vout: 0 }], { byte: '2' });
+    await prepareOn([{ txid: txid('b'), vout: 2 }], { byte: '3', expires: `now() - interval '1 second'` });
+    await prepareOn([{ txid: txid('b'), vout: 2 }], { byte: '4', submitted: 'now()' });
+    expect(await store.reservedUnconfirmedOutpoints(REGTEST)).toEqual([`${txid('b')}:0`, `${txid('b')}:1`]);
+    expect(await store.reservedUnconfirmedOutpoints('BitcoinTestnet4')).toEqual([]);
   });
 
   it('keeps the kind and the parent of a prepared payment and copies them into the outbox', async () => {

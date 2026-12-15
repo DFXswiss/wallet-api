@@ -362,6 +362,21 @@ describe('speedUp of the history rows', () => {
     ]);
     expect(rows[0]).toMatchObject({ netAmount: 1, fee: 1, direction: 'outgoing' });
   });
+
+  it('counts an output a live prepared payment reserves as taken, as the route does', () => {
+    const second = { ...utxo('6', false), vout: 1 };
+    const speedUpOf = (reserved: string[]) =>
+      historyWithSpeedUp([entry('6', 'incoming')], [], [utxo('6', false), second], new Set(reserved)).map(
+        (row) => row.speedUp,
+      );
+    // One of two outputs reserved: the other is still free.
+    expect(speedUpOf(['6:0'])).toEqual([{ possible: true }]);
+    expect(speedUpOf(['6:1'])).toEqual([{ possible: true }]);
+    // Both reserved: the route answers 409 OutputAlreadySpent, and so does the row.
+    expect(speedUpOf(['6:0', '6:1'])).toEqual([{ possible: false, reason: 'OutputAlreadySpent' }]);
+    // A reservation of another transaction's output changes nothing.
+    expect(speedUpOf(['7:0', '7:1'])).toEqual([{ possible: true }]);
+  });
 });
 
 describe('the fields of the feature on an outgoing row', () => {
@@ -435,6 +450,139 @@ const submit = (
   service: ReturnType<typeof sendSetup>['service'],
   prepared: { prepareId: string; psbt: string; inputs: { address: string }[] },
 ) => service.submit(ACCOUNT, REGTEST, { prepareId: prepared.prepareId, transactionHex: signedHex(prepared) });
+
+type Prepared = Parameters<typeof signedHex>[0] & {
+  txid: string;
+  prepareId: string;
+  fee: number;
+  outputs: { address: string; value: number; kind: string }[];
+};
+
+/**
+ * The change of a payment (or a version of it) the node accepted, as the sync service stores it: an unconfirmed output
+ * at CHANGE, its transaction stored and in the mempool. Answers its vout.
+ */
+function storeChange(store: ReturnType<typeof sendSetup>['store'], version: Prepared): number {
+  const vout = version.outputs.findIndex((output) => output.kind === 'change');
+  const raw = signedHex(version);
+  store.outputs.push({
+    txid: version.txid,
+    vout,
+    value: version.outputs[vout].value,
+    address: CHANGE,
+    blockHeight: null,
+  });
+  store.transactions.set(version.txid, raw);
+  store.mempool.set(version.txid, { txid: version.txid, fee: version.fee, vsize: 141, parents: [] });
+  return vout;
+}
+
+/** A payment of 10,000 sat prepared from CHANGE, unconfirmed outputs included (the payment's change, #169). */
+const prepareOnChange = (service: ReturnType<typeof sendSetup>['service']) =>
+  service.prepare(ACCOUNT, REGTEST, prepareDto({ addresses: [CHANGE], amount: '10000', includeUnconfirmed: true }));
+
+describe('a payment of the account on an output of a payment that is sped up (Review 1, F1)', () => {
+  it('refuses the speed-up while a payment prepared on the change waits, and checks it again at submit', async () => {
+    const { service, store, payment } = await sent();
+    storeChange(store, payment);
+    const speed = (feeRateSatPerVb = 10) => service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb });
+    const onChange = await prepareOnChange(service);
+    expect(onChange.inputs.map((input) => input.txid)).toEqual([payment.txid]);
+    expect(await walletCodeAsync(() => speed())).toEqual({ status: 409, code: 'PaymentSpentOnward' });
+    // The account view says so; a cancellation is not affected (its guard is the submit's, below).
+    expect((await service.outgoing(ACCOUNT, REGTEST, null)).find((view) => view.txid === payment.txid)).toMatchObject({
+      speedUp: { possible: false, reason: 'PaymentSpentOnward' },
+      cancellable: true,
+    });
+    // Released: the speed-up is possible again.
+    await service.cancel(ACCOUNT, REGTEST, onChange.prepareId);
+    const speedUp = await speed();
+    // Prepared on the change after the speed-up was prepared: the submit of the speed-up checks again and refuses it.
+    const late = await prepareOnChange(service);
+    expect(await walletCodeAsync(() => submit(service, speedUp))).toEqual({ status: 409, code: 'PaymentSpentOnward' });
+    expect(store.rowOf(speedUp.prepareId)).toBeUndefined();
+    await service.cancel(ACCOUNT, REGTEST, late.prepareId);
+    await expect(submit(service, speedUp)).resolves.toMatchObject({
+      body: { txid: speedUp.txid, status: 'broadcast' },
+    });
+
+    // The speed-up is out: the payment's change is gone with the payment and is no longer offered.
+    expect(await walletCodeAsync(() => prepareOnChange(service))).toEqual({ status: 422, code: 'InsufficientFunds' });
+    // The change of the live version is: a healthy payment on it is prepared and queued.
+    storeChange(store, speedUp);
+    const healthy = await prepareOnChange(service);
+    expect(healthy.inputs.map((input) => input.txid)).toEqual([speedUp.txid]);
+    await expect(submit(service, healthy)).resolves.toMatchObject({ body: { txid: healthy.txid } });
+  });
+
+  it('never queues a payment prepared on the change once a cancellation of the payment is out', async () => {
+    const { service, store, payment } = await sent();
+    storeChange(store, payment);
+    const onChange = await prepareOnChange(service);
+    // A cancellation is not refused for a prepared payment on the change (only a speed-up is) ...
+    const cancel = await service.prepareCancel(ACCOUNT, REGTEST, payment.txid);
+    await submit(service, cancel);
+    // ... but that payment is never queued: its input is gone with the payment.
+    expect(await walletCodeAsync(() => submit(service, onChange))).toEqual({ status: 410, code: 'PrepareExpired' });
+    expect(store.rowOf(onChange.prepareId)).toBeUndefined();
+  });
+
+  it('guards every submit and prepare while the switches are off, and never refuses a healthy input', async () => {
+    const context = sendSetup({ features: featuresWith({ bitcoinCancel: false, bitcoinSpeedUp: false }) });
+    const { service, store } = context;
+    store.fund(100_000, 'a');
+    store.synced(CHANGE);
+    const payment = await service.prepare(ACCOUNT, REGTEST, prepareDto());
+    await submit(service, payment);
+    storeChange(store, payment);
+    const paymentRow = store.rowOf(payment.prepareId)!;
+    // A newer version of the payment, sent while a switch was on (a queued one is the account's unresolved payment,
+    // which refuses prepare and submit first; the database test covers it).
+    const newer = { ...paymentRow, txid: 'e'.repeat(64), prepareId: null, replacesTxid: payment.txid };
+    /** Prepares a payment on the change, then lets `change` happen, then submits it. */
+    const attempt = async (change: () => void) => {
+      store.outbox.delete('newer');
+      const onChange = await prepareOnChange(service);
+      change();
+      const outcome = await submit(service, onChange).then(
+        (result) => ({ queued: result.body.txid === onChange.txid, refused: null }),
+        async (error: unknown) => ({ queued: false, refused: await walletCodeAsync(() => Promise.reject(error)) }),
+      );
+      // A queued payment is followed by the broadcaster; its row is not part of the next round.
+      for (const [id, row] of store.outbox) {
+        if (row.inputs.some((input) => input.txid === payment.txid)) {
+          store.outbox.delete(id);
+        }
+      }
+      return outcome;
+    };
+    const expired = { queued: false, refused: { status: 410, code: 'PrepareExpired' } };
+    const queued = { queued: true, refused: null };
+    for (const [kind, status, outcome] of [
+      ['speedUp', 'broadcast', expired],
+      ['cancel', 'broadcast', expired],
+      ['speedUp', 'confirmed', expired],
+      // A version the node refused or never sent leaves the payment live: its change stays spendable.
+      ['speedUp', 'rejected', queued],
+      ['cancel', 'failed', queued],
+    ] as const) {
+      const version = { ...newer, replacementKind: kind === 'cancel' ? null : kind, status };
+      expect([kind, status, await attempt(() => store.outbox.set('newer', version))]).toEqual([kind, status, outcome]);
+      // While it is there, a new prepare no longer offers the change.
+      store.outbox.set('newer', version);
+      expect(await walletCodeAsync(() => prepareOnChange(service)).catch(() => 'prepared')).toEqual(
+        outcome === expired ? { status: 422, code: 'InsufficientFunds' } : 'prepared',
+      );
+    }
+    // The payment itself replaced: its change is gone.
+    expect(await attempt(() => (paymentRow.status = 'replaced'))).toEqual(expired);
+    // In a block, its change stays spendable whatever another row says.
+    paymentRow.status = 'confirmed';
+    expect(
+      await attempt(() => store.outbox.set('newer', { ...newer, replacementKind: 'speedUp', status: 'broadcast' })),
+    ).toEqual(queued);
+  });
+});
 
 describe('prepareSpeedUp', () => {
   it('replaces the payment with the same payment at the higher fee, from its change', async () => {
@@ -881,6 +1029,43 @@ describe('submitting a speed-up', () => {
     expect(service.historyWithSpeedUp({ history, utxos: [] }, outgoing).history).toEqual([
       { ...history[0], speedUp: { possible: true }, replacementKind: null },
     ]);
+  });
+
+  it('reads the outputs live prepared payments reserve for the history, only while the feature is on (F3)', async () => {
+    const { service, store, features, payment } = await sent();
+    const vout = storeChange(store, payment);
+    expect(await service.speedUpReservations(REGTEST)).toEqual(new Set());
+    const onChange = await prepareOnChange(service);
+    expect(await service.speedUpReservations(REGTEST)).toEqual(new Set([`${payment.txid}:${vout}`]));
+    expect(await service.speedUpReservations('BitcoinTestnet4')).toEqual(new Set());
+    // A self-transfer row of the change: reserved, so the incoming route would answer 409 OutputAlreadySpent.
+    const entry: HistoryView = {
+      txid: payment.txid,
+      confirmed: false,
+      height: null,
+      time: null,
+      confirmations: 0,
+      netAmount: 0,
+      fee: 282,
+      direction: 'self',
+    };
+    const utxos: UtxoView[] = [
+      { txid: payment.txid, vout, value: 1, address: CHANGE, confirmed: false, height: null, confirmations: 0 },
+    ];
+    const reserved = await service.speedUpReservations(REGTEST);
+    expect(service.historyWithSpeedUp({ history: [entry], utxos }, [], reserved).history[0]).toMatchObject({
+      speedUp: { possible: false, reason: 'OutputAlreadySpent' },
+    });
+    await service.cancel(ACCOUNT, REGTEST, onChange.prepareId);
+    expect(
+      service.historyWithSpeedUp({ history: [entry], utxos }, [], await service.speedUpReservations(REGTEST))
+        .history[0],
+    ).toMatchObject({ speedUp: { possible: true } });
+    // Off: nothing is read.
+    jest.spyOn(features, 'isEnabled').mockImplementation((feature) => feature !== 'bitcoinSpeedUp');
+    const read = jest.spyOn(store, 'reservedUnconfirmedOutpoints');
+    expect(await service.speedUpReservations(REGTEST)).toBeUndefined();
+    expect(read).not.toHaveBeenCalled();
   });
 });
 

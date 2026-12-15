@@ -41,7 +41,10 @@ broadcast ──its cancelling replacement in a block──> replaced ──reor
   transaction") a payment has versions: the payment and every row whose `replaces_txid` is the payment (its speed-ups
   and cancellations, all spending an input common to every version). A version becomes `replaced` once a newer version
   (queued later) is in a block, and is not sent again while a newer one is `broadcast` or `confirmed`; a version newer
-  than the one in a block ends `rejected`.
+  than the one in a block ends `rejected`. The unconfirmed outputs of a version older than one that is queued,
+  broadcast or confirmed, or of a `replaced` one, are gone with it: prepare does not offer them and submit queues no
+  payment that spends one (410 `PrepareExpired`), whatever the switches say; a speed-up is refused while a payment of
+  the account prepared on an output of the payment waits for its submit (409 `PaymentSpentOnward`).
 
 `prepared` and `expired` come from the prepare row; every later status is the outbox row's `status`, moved only by
 the sync service from what the node and the chain show. A submitted prepare is never deleted, so its outbox row keeps

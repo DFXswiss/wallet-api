@@ -46,7 +46,10 @@ export type SpeedUpFacts = {
   cancelStatus: CancelOutgoingStatus | null;
   /** The status of its live version: its newest speed-up that is queued, broadcast or confirmed, else its own. */
   currentStatus: CancelOutgoingStatus;
-  /** Another queued or broadcast payment spends an output of the payment or of its live version. */
+  /**
+   * Another queued or broadcast payment spends an output of the payment or of its live version, or a live prepared
+   * payment of the account, not submitted yet, spends an output of a version of it.
+   */
   hasDescendant: boolean;
   /** The signed payment signals BIP 125 ({@link signalsReplaceability}). */
   signals: boolean;
@@ -268,16 +271,21 @@ export type HistorySpeedUpView = HistoryView & { speedUp: SpeedUpView; replaceme
  * account answer holds: a confirmed transaction needs none; a transaction the account sent (an outgoing row) answers
  * what its outgoing row answers; another outgoing one was not sent through this service (404 `PaymentNotFound` on the
  * route); an incoming one (or a transfer between own addresses not sent through this service) can be sped up by its
- * child while the wallet has an unspent output of it that no payment spends. What needs the fee rate, the ancestors or
+ * child while the wallet has an unspent output of it that no payment spends or reserves: `utxos` leave out what a
+ * mempool transaction or a queued or broadcast payment spends, `reserved` names the outputs (`txid:vout`) live prepared
+ * payments reserve, which the route counts as taken as well (`parentOutputs`). What needs the fee rate, the ancestors or
  * the stored fees is decided by the route.
  */
 export function historyWithSpeedUp(
   history: readonly HistoryView[],
   outgoing: readonly SpeedUpOutgoing[],
   utxos: readonly UtxoView[],
+  reserved: ReadonlySet<string> = new Set(),
 ): HistorySpeedUpView[] {
   const byTxid = new Map(outgoing.map((row) => [row.txid, row]));
-  const unspent = new Set(utxos.filter((utxo) => !utxo.confirmed).map((utxo) => utxo.txid));
+  const unspent = new Set(
+    utxos.filter((utxo) => !utxo.confirmed && !reserved.has(`${utxo.txid}:${utxo.vout}`)).map((utxo) => utxo.txid),
+  );
   return history.map((entry) => {
     const row = byTxid.get(entry.txid);
     const replacementKind = row?.replacementKind ?? null;

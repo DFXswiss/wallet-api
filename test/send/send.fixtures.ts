@@ -282,11 +282,82 @@ export class MemorySendStore {
       parentTxid: row.parentTxid ?? null,
       currentTxid: speedUp?.txid ?? row.txid,
       currentStatus: speedUp?.status ?? row.status,
-      currentHasChange: this.changeOf(speedUp?.prepareId ?? row.prepareId) !== null,
+      // Like the SQL: read for a broadcast payment only.
+      preparedDescendant: !row.replacesTxid && row.status === 'broadcast' && this.preparedDescendant(row),
       replacedByTxid: replacedBy?.txid ?? null,
       replacedByKind: replacedBy ? kindOf(replacedBy) : null,
       signalHex: !row.replacesTxid && row.status === 'broadcast' ? row.rawHex : null,
     };
+  }
+
+  /**
+   * Like `preparedDescendantSql`: a live, unsubmitted prepared payment of the row's account spends an output of the row
+   * or of a replacement of it.
+   */
+  preparedDescendant(row: MemoryOutgoing): boolean {
+    const versions = new Set([
+      row.txid,
+      ...[...this.outbox.values()]
+        .filter(
+          (entry) =>
+            entry.blockchain === row.blockchain &&
+            entry.walletAccountId === row.walletAccountId &&
+            entry.replacesTxid === row.txid,
+        )
+        .map((entry) => entry.txid),
+    ]);
+    return [...this.prepared.values()].some(
+      (prepared) =>
+        prepared.blockchain === row.blockchain &&
+        prepared.walletAccountId === row.walletAccountId &&
+        !prepared.submittedAt &&
+        this.live(prepared) &&
+        prepared.inputs.some((input) => versions.has(input.txid)),
+    );
+  }
+
+  /**
+   * Like `staleVersionSql`: the transaction is a version of a payment that was replaced, or older than a version of the
+   * same payment that is queued, broadcast or confirmed; never one in a block (a confirmed row, or a parent in a block).
+   */
+  stale(blockchain: string, txid: string): boolean {
+    const all = [...this.outbox.values()];
+    const rows = all.filter((entry) => entry.blockchain === blockchain && entry.txid === txid);
+    if (rows.some((entry) => entry.status === 'confirmed') || (this.parents.get(txid)?.blockHeight ?? null) !== null) {
+      return false;
+    }
+    return rows.some((version) => {
+      if (version.status === 'replaced') {
+        return true;
+      }
+      const payment = version.replacesTxid ?? version.txid;
+      const versions = all.filter(
+        (entry) =>
+          entry.blockchain === version.blockchain &&
+          entry.walletAccountId === version.walletAccountId &&
+          entry.replacesTxid === payment,
+      );
+      const newer = version.replacesTxid ? versions.slice(versions.indexOf(version) + 1) : versions;
+      return newer.some(
+        (entry) => entry.txid !== version.txid && ['queued', 'broadcast', 'confirmed'].includes(entry.status),
+      );
+    });
+  }
+
+  /** Like the SQL: the unconfirmed outputs a live, unsubmitted prepared payment of the blockchain spends. */
+  async reservedUnconfirmedOutpoints(blockchain: string): Promise<string[]> {
+    const keys = new Set<string>();
+    for (const row of this.prepared.values()) {
+      if (row.blockchain !== blockchain || row.submittedAt || !this.live(row)) {
+        continue;
+      }
+      for (const input of row.inputs) {
+        if (this.outputs.some((o) => o.txid === input.txid && o.vout === input.vout && o.blockHeight === null)) {
+          keys.add(`${input.txid}:${input.vout}`);
+        }
+      }
+    }
+    return [...keys].sort();
   }
 
   /** Like the SQL of `lockOutgoing`: the live speed-up of the row. */
@@ -345,6 +416,8 @@ class MemorySpendTransaction {
         .filter((output) => addresses.includes(output.address) && !output.spentBy)
         .filter((output) => includeUnconfirmed || output.blockHeight !== null)
         .filter((output) => !reserved.has(`${output.txid}:${output.vout}`))
+        // Like the SQL: an unconfirmed output of an out-of-date version of a payment is gone with it.
+        .filter((output) => output.blockHeight !== null || !this.store.stale(this.blockchain, output.txid))
         .map((output) => ({
           txid: output.txid,
           vout: output.vout,
@@ -360,6 +433,11 @@ class MemorySpendTransaction {
         )
         .slice(0, limit)
     );
+  }
+
+  /** Like the SQL: the txids that are out-of-date versions of a payment, in txid order. */
+  async staleInputs(txids: readonly string[]): Promise<string[]> {
+    return [...new Set(txids)].filter((txid) => this.store.stale(this.blockchain, txid)).sort();
   }
 
   /** Like the SQL: the unconfirmed transactions reached from `txids` through the inputs, themselves included. */
@@ -499,6 +577,8 @@ class MemorySpendTransaction {
       replacesTxid: facts.replacesTxid as string | null,
       cancelStatus: facts.cancelStatus as CancelCandidate['cancelStatus'],
       hasDescendant: facts.hasDescendant as boolean,
+      // Like the SQL of `lockOutgoing`: whatever the row's status.
+      preparedDescendant: this.store.preparedDescendant(row),
       cancelPrepared: [...this.store.prepared.values()].some(
         (prepared) =>
           prepared.replacesTxid === txid &&

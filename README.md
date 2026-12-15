@@ -1476,7 +1476,8 @@ Errors:
   `PaymentNotFound`, 409 `PaymentConfirmed`, `PaymentNotBroadcast`, `PaymentNotCancellable`, `CancelPending`,
   `PaymentHasDescendants`. Nothing is queued.
 - 410 `PrepareExpired`: the prepared payment expired before it was submitted, was cancelled, or a later prepare of its
-  addresses replaced it (section `POST prepare`).
+  addresses replaced it (section `POST prepare`), or an input of it is an unconfirmed output of a payment that a newer
+  version of it (a speed-up or cancellation) replaces or is replacing ("Speed up a transaction"). Nothing is queued.
 - 413 `PayloadTooLarge`: JSON request body larger than 1 MB.
 - 422 `TransactionMismatch`: the transaction's txid differs from the prepared one.
 - 422 `SignatureInvalid`: a signature is not a valid BIP-143 signature of the input's public key over the prepared
@@ -1600,8 +1601,17 @@ account (its outbox row with `replacesTxid: null`), body `{ feeRateSatPerVb, add
   (409 `PaymentNotReplaceable` for one prepared with `rbf: false`), none of whose versions is queued (409
   `PaymentNotBroadcast`, retryable) or in a block (409 `PaymentAlreadyConfirmed`), without a cancellation that is
   pending (409 `CancelPending`) or in a block (409 `PaymentCancelled`), and whose live version's outputs no other
-  payment spends (409 `PaymentSpentOnward`). A replacement itself, or a rejected or failed payment, answers 409
-  `SpeedUpNotPossible`.
+  payment spends (409 `PaymentSpentOnward`). A payment of the account that is prepared and not submitted yet and
+  spends an output of any version of the payment (its change, prepared with `includeUnconfirmed`) counts as such a
+  payment: the speed-up would take its input away, so it is refused until that payment is submitted, released or
+  expired; `POST submit` of the speed-up checks it again. A replacement itself, or a rejected or failed payment,
+  answers 409 `SpeedUpNotPossible`.
+- **Payments on the outputs of a replaced version.** A transaction is out of date once a newer version of its payment
+  (a speed-up or cancellation, or a newer speed-up) is queued, broadcast or confirmed, or once it is `replaced`; its
+  outputs vanish with it. `POST prepare` does not offer an unconfirmed output of such a transaction, and `POST submit`
+  never queues a payment that spends one (410 `PrepareExpired`, nothing was sent: start a new payment). The outputs of
+  the live version and every output in a block stay spendable. This holds whether `bitcoinSpeedUp` and `bitcoinCancel`
+  are on or off.
 - **One step at a time.** A new speed-up or cancellation ends every replacement of the payment that was prepared and
   not submitted (its submit answers 410 `PrepareExpired`), and a queued payment of the account refuses the next one
   (409 `PaymentUnresolved`); `POST submit` checks the same again under the locks, with the payment's prepared row
@@ -1643,7 +1653,9 @@ incoming route adds `parentTxid`. Common errors of both: 400 `FeeRateChoiceInval
 While the feature is on, every outgoing row of `POST account` adds `speedUp: { possible, reason? }` (`reason` the code
 the route would answer), `replacementKind` (`cancel`, `speedUp` or null), `currentTxid` (the live version) and
 `parentTxid` (the parent a child pays for, else null), and every history row adds `speedUp` and `replacementKind`.
-`possible` covers what is known without a fee rate; the route may still refuse for the rate or the funds.
+`possible` covers what is known without a fee rate; the route may still refuse for the rate or the funds. Both read
+what the route reads: a prepared payment on an output of the payment makes the outgoing row `PaymentSpentOnward`, and an
+incoming row whose unconfirmed outputs are all spent or reserved by a live prepared payment says `OutputAlreadySpent`.
 `test/sync/regtest/bitcoin-speed-up.regtest-spec.ts` proves both routes against Bitcoin Core and electrs.
 
 ## DFX Ultra

@@ -409,7 +409,8 @@ function speedUpFields(
     replacesTxid: row.replacesTxid ?? null,
     cancelStatus: row.cancelStatus ?? null,
     currentStatus: row.currentStatus ?? row.status,
-    hasDescendant: row.hasDescendant === true,
+    // A live prepared payment of the account on an output of it counts as well, as for the route.
+    hasDescendant: row.hasDescendant === true || row.preparedDescendant === true,
     signals: signalsFromHex(row.signalHex),
   });
   return {
@@ -719,7 +720,8 @@ export class BitcoinSendService {
    * broadcaster's first result: 200 `broadcast` (or `confirmed`), 202 `queued`, 422 `BroadcastRejected`, 502
    * `BroadcastFailed`. A repeated submit of the same payment answers the status of the queued row. Without a signed
    * transaction ({@link outcome}) it answers the stored outcome of the prepared payment. Another queued payment of the
-   * account answers 409 `PaymentUnresolved`.
+   * account answers 409 `PaymentUnresolved`; an input from an out-of-date version of a payment (a replacement of it is
+   * out) 410 `PrepareExpired`.
    */
   async submit(walletAccountId: string, blockchain: string, dto: BitcoinSubmitRequestDto): Promise<SubmitResult> {
     const network = chainNetwork(this.environment, blockchain);
@@ -801,6 +803,13 @@ export class BitcoinSendService {
       if (unresolved && unresolved.prepareId !== locked.id) {
         throw paymentUnresolved(unresolved);
       }
+      // An input from an out-of-date version of a payment (a speed-up or cancellation of it is queued, out or in a
+      // block, or it was replaced) is gone with that version: the node would refuse the payment, and the user would see
+      // a signed payment fail. It is never queued; the user starts a new payment, whose prepare no longer offers such an
+      // input (`spendableOutputs`). Also while `bitcoinCancel` and `bitcoinSpeedUp` are off.
+      if ((await spend.staleInputs(locked.inputs.map((input) => input.txid))).length > 0) {
+        throw walletError(410, 'PrepareExpired');
+      }
       // A cancelling replacement (feature `bitcoinCancel`) is queued only while its payment can still be cancelled:
       // not after it confirmed, was replaced, got a descendant, or while another replacement of it is prepared or out.
       // A replacement prepared while the feature was on is not queued after it was switched off (403
@@ -824,7 +833,7 @@ export class BitcoinSendService {
                 replacesTxid: payment.replacesTxid,
                 cancelStatus: payment.cancelStatus,
                 currentStatus: payment.currentStatus as OutgoingStatus,
-                hasDescendant: payment.hasDescendant,
+                hasDescendant: payment.hasDescendant || payment.preparedDescendant,
                 signals: signalsFromHex(payment.paymentRawHex),
               })
             : cancelRefusal({
@@ -930,14 +939,27 @@ export class BitcoinSendService {
   }
 
   /**
+   * Feature `bitcoinSpeedUp`: the unconfirmed outputs of the blockchain that live prepared payments reserve
+   * (`txid:vout`), read on `db` when given (the read snapshot of `account`), for {@link historyWithSpeedUp}; undefined,
+   * and nothing read, while it is off.
+   */
+  async speedUpReservations(blockchain: string, db?: Queryable): Promise<ReadonlySet<string> | undefined> {
+    return this.speedUpEnabled ? new Set(await this.store.reservedUnconfirmedOutpoints(blockchain, db)) : undefined;
+  }
+
+  /**
    * Feature `bitcoinSpeedUp`: the history rows of an account answer with `speedUp` and `replacementKind`
-   * ({@link historyWithSpeedUp}) while it is on; while it is off they are answered as they are.
+   * ({@link historyWithSpeedUp}) while it is on, an output in `reserved` ({@link speedUpReservations}) counting as taken
+   * as for the route; while it is off they are answered as they are.
    */
   historyWithSpeedUp<T extends { history: HistoryView[]; utxos: UtxoView[] }>(
     view: T,
     outgoing: readonly BitcoinOutgoingDto[],
+    reserved: ReadonlySet<string> = new Set(),
   ): T {
-    return this.speedUpEnabled ? { ...view, history: historyWithSpeedUp(view.history, outgoing, view.utxos) } : view;
+    return this.speedUpEnabled
+      ? { ...view, history: historyWithSpeedUp(view.history, outgoing, view.utxos, reserved) }
+      : view;
   }
 
   /**
@@ -1173,12 +1195,14 @@ export class BitcoinSendService {
         throw walletError(404, 'PaymentNotFound');
       }
       await lockPaymentRow(tx, payment, walletAccountId);
+      // A payment of the account prepared on an output of the payment (its change, `includeUnconfirmed`) and not
+      // submitted yet counts as a descendant: the speed-up would leave it without its input. Checked again at submit.
       const refusal = speedUpRefusal({
         status: payment.status,
         replacesTxid: payment.replacesTxid,
         cancelStatus: payment.cancelStatus,
         currentStatus: payment.currentStatus as OutgoingStatus,
-        hasDescendant: payment.hasDescendant,
+        hasDescendant: payment.hasDescendant || payment.preparedDescendant,
         signals: signalsFromHex(payment.paymentRawHex),
       });
       if (refusal) {
