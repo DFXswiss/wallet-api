@@ -27,12 +27,14 @@ export const StgEnvironment: EnvironmentConfig = {
     fiatValues: true, // GET /v1/wallet/prices/btc/value and fiat of prepare: values in CHF, EUR, USD
     hardwareWallets: false, // BIP-32 derivation in prepared payments for Ledger, Trezor, and BitBox (403 while off)
     lastPasskeyConfirmation: true, // revoke/finish refuses the last passkey without confirmLast (M-05)
-    liveUpdates: false, // GET /v1/wallet/events: live account events (Server-Sent Events) from database notifications
+    liveUpdates: true, // GET /v1/wallet/events: live account events (Server-Sent Events) from database notifications
     nextBlockFee: true, // nextBlock rate in GET .../fees and the custom fee bound up to 1000 sat/vB
     passwordWallet: true, // wallet seed of a passkey without PRF under a personal password (/v1/wallet/seed)
     portfolioHistory: true, // GET /v1/wallet/portfolio and /portfolio/history, and the portfolio sync job
     sessionReloadSecret: true, // POST /v1/wallet/session/reload-secret: per-session secret for a page reload
     ultra: false, // DFX Ultra 2-of-3 multisig account, /v1/wallet/ultra/* (403 while off)
     walletManagement: false, // /v1/wallet/wallets: wallet list, watch-only and private-key wallets
+    walletNames: false, // names of watch-only wallets stored here (POST /v1/wallet/wallets/:id/name, name of the list)
+    walletSettings: false, // GET and POST /v1/wallet/settings: the display currency of the account
   },
 };

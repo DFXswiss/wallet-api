@@ -36,7 +36,7 @@ function allFeatures(flag: boolean): Record<WalletFeature, boolean> {
 }
 
 describe('wallet feature configuration', () => {
-  it('knows exactly the eighteen wallet features, in alphabetical order', () => {
+  it('knows exactly the twenty wallet features, in alphabetical order', () => {
     expect([...WALLET_FEATURES]).toEqual([
       'assetList',
       'bitcoinCancel',
@@ -56,6 +56,8 @@ describe('wallet feature configuration', () => {
       'sessionReloadSecret',
       'ultra',
       'walletManagement',
+      'walletNames',
+      'walletSettings',
     ]);
     expect(isWalletFeature('assetList')).toBe(true);
     expect(isWalletFeature('bitcoinCancel')).toBe(true);
@@ -75,6 +77,8 @@ describe('wallet feature configuration', () => {
     expect(isWalletFeature('sessionReloadSecret')).toBe(true);
     expect(isWalletFeature('ultra')).toBe(true);
     expect(isWalletFeature('walletManagement')).toBe(true);
+    expect(isWalletFeature('walletNames')).toBe(true);
+    expect(isWalletFeature('walletSettings')).toBe(true);
     expect(isWalletFeature('__proto__')).toBe(false);
     expect(isWalletFeature(1)).toBe(false);
   });
@@ -217,11 +221,11 @@ describe('WalletFeatureGuard over HTTP', () => {
     }
   }
 
-  // A route that needs two features, as the e-mail login needs `emailPasswordLogin` and `passwordWallet`.
-  @Controller('wallet/pair-probe')
+  // A controller that names two features, as the e-mail login needs `emailPasswordLogin` and `passwordWallet`.
+  @Controller('wallet/list-probe')
   @RequireWalletFeature('ultra', 'walletManagement')
   @UseGuards(WalletFeatureGuard)
-  class PairController {
+  class ListController {
     @Get()
     get() {
       return work();
@@ -237,16 +241,32 @@ describe('WalletFeatureGuard over HTTP', () => {
     }
   }
 
+  // A route that names a feature of its own under a controller that names another: it needs both.
+  @Controller('wallet/pair-probe')
+  @RequireWalletFeature('walletManagement')
+  @UseGuards(WalletFeatureGuard)
+  class PairController {
+    @Get()
+    @RequireWalletFeature('walletNames')
+    named() {
+      return work();
+    }
+
+    @Get('plain')
+    plain() {
+      return work();
+    }
+  }
+
   let app: INestApplication;
   let baseUrl: string;
 
-  // The probe needs `ultra`; every other feature is set to the opposite, so only the probe's own switch decides (unless
-  // `switches` sets more).
-  async function start(ultra: boolean, switches: Partial<Record<WalletFeature, boolean>> = {}) {
+  // The probe needs `ultra`; every other feature is set to the opposite, so only the probe's own switch decides.
+  async function start(ultra: boolean, switches: Record<WalletFeature, boolean> = { ...allFeatures(!ultra), ultra }) {
     await app?.close();
-    const features = new WalletFeatures({ ...allFeatures(!ultra), ultra, ...switches });
+    const features = new WalletFeatures(switches);
     const moduleRef = await Test.createTestingModule({
-      controllers: [ProbeController, PairController, UnmarkedController],
+      controllers: [ProbeController, UnmarkedController, PairController, ListController],
       providers: [WalletFeatureGuard, { provide: WalletFeatures, useValue: features }],
     }).compile();
     app = moduleRef.createNestApplication({ logger: false });
@@ -281,15 +301,34 @@ describe('WalletFeatureGuard over HTTP', () => {
   });
 
   it.each([
+    [true, true, 200, 200],
+    [true, false, 403, 200],
+    [false, true, 403, 403],
+    [false, false, 403, 403],
+  ])(
+    'needs the features of the controller and of the route (walletManagement %s, walletNames %s)',
+    async (walletManagement, walletNames, named, plain) => {
+      await start(false, { ...allFeatures(true), walletManagement, walletNames });
+      const namedAnswer = await fetch(`${baseUrl}/v1/wallet/pair-probe`);
+      expect(namedAnswer.status).toBe(named);
+      if (named === 403) {
+        expect(await namedAnswer.json()).toMatchObject({ code: 'WalletFeatureDisabled' });
+      }
+      expect((await fetch(`${baseUrl}/v1/wallet/pair-probe/plain`)).status).toBe(plain);
+      expect(work).toHaveBeenCalledTimes((named === 200 ? 1 : 0) + (plain === 200 ? 1 : 0));
+    },
+  );
+
+  it.each([
     [true, true, 200],
     [true, false, 403],
     [false, true, 403],
     [false, false, 403],
   ])(
-    'runs a route that needs two features only while both are on (%s, %s)',
+    'runs a controller that names two features only while both are on (ultra %s, walletManagement %s)',
     async (ultra, walletManagement, status) => {
-      await start(ultra, { walletManagement });
-      const response = await fetch(`${baseUrl}/v1/wallet/pair-probe`);
+      await start(ultra, { ...allFeatures(!ultra), ultra, walletManagement });
+      const response = await fetch(`${baseUrl}/v1/wallet/list-probe`);
       expect(response.status).toBe(status);
       expect(work).toHaveBeenCalledTimes(status === 200 ? 1 : 0);
       if (status === 403) {
