@@ -455,8 +455,10 @@ function cases(context: Context): Case[] {
     {
       route: `POST ${ultraRoute}/submit`,
       label: 'submit an Ultra payment',
-      // Queued in the outbox; the broadcaster of the sync service does not run here.
+      // Queued in the outbox; the broadcaster of the sync service does not run here. The PSBT carries no passkey
+      // confirmation, so its feature is off for this case, as on the submit of the Bitcoin routes.
       status: 202,
+      featureOff: 'transactionPasskeyConfirmation',
       method: 'POST',
       path: `${ultra}/submit`,
       session: true,
@@ -609,6 +611,9 @@ function cases(context: Context): Case[] {
       route: 'POST /v1/wallet/spark/send',
       label: 'Spark send request',
       status: 201,
+      // The Spark send refuses while transactionPasskeyConfirmation is on (it takes no confirmation yet), so its
+      // feature is off for this case: the request must reach the route's logic.
+      featureOff: 'transactionPasskeyConfirmation',
       method: 'POST',
       path: '/v1/wallet/spark/send',
       session: true,
@@ -626,6 +631,8 @@ function cases(context: Context): Case[] {
       route: 'POST /v1/wallet/spark/send/:id/signature',
       label: 'Spark send signature',
       status: 201,
+      // As the send request: refused while transactionPasskeyConfirmation is on.
+      featureOff: 'transactionPasskeyConfirmation',
       method: 'POST',
       path: `/v1/wallet/spark/send/${SPARK_SEND}/signature`,
       session: true,
