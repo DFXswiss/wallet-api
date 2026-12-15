@@ -91,6 +91,13 @@ class WalletFeaturesDto {
   })
   nextBlockFee: boolean;
 
+  @ApiProperty({
+    description:
+      'Random history entry ids that do not reveal the txid (GET /v1/wallet/history[/:id]) and historyId of the Bitcoin rows',
+    example: false,
+  })
+  opaqueHistoryIds: boolean;
+
   @ApiProperty({ description: 'Wallet seed of a passkey without PRF under a personal password', example: false })
   passwordWallet: boolean;
 

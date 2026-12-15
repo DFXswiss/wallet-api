@@ -45,6 +45,10 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 //   triggers of the migration `1799210000000-LiveAccountEvents` through one `LISTEN` connection of the process
 //   (README.md, "Live events"); while off, the route answers 403 `WalletFeatureDisabled` and the process does not
 //   listen. The triggers send their notifications whatever the switch says; nobody receives them then.
+// - `opaqueHistoryIds`: the id of every entry of the merged history is a random opaque id stored per account
+//   (`wallet_history_id`) that does not reveal the txid; `GET /v1/wallet/history/:id` and its receipt take only that
+//   id, and the rows and payments of the Bitcoin and Ultra account routes and the answers of both submit routes carry it
+//   as `historyId` (README.md, "History ids"); while off, the ids are the old ones and no `historyId` is answered.
 // - `passwordWallet`: the wallet seed of a passkey without PRF, stored as device-made ciphertext under a personal
 //   password (`GET` and `POST /v1/wallet/seed`, `POST /v1/wallet/seed/password[/begin]`, `seedProtection` of
 //   `POST /v1/wallet/register/finish`, and `passphrase` key slots of imported seeds and private-key wallets; README.md,
@@ -84,6 +88,7 @@ export const WALLET_FEATURES = [
   'lastPasskeyConfirmation',
   'liveUpdates',
   'nextBlockFee',
+  'opaqueHistoryIds',
   'passwordWallet',
   'portfolioHistory',
   'sessionReloadSecret',

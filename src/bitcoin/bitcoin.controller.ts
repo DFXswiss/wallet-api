@@ -1,6 +1,7 @@
-import { Body, Controller, Get, HttpCode, Param, Post, Req, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, HttpCode, Optional, Param, Post, Req, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiCreatedResponse, ApiOkResponse, ApiParam, ApiTags } from '@nestjs/swagger';
 import { AuthenticatedRequest, SessionGuard } from '../auth/session.guard';
+import { HistoryIds } from '../dfx-history/history-ids';
 import { AccountLimiter } from './account-limiter';
 import { BitcoinAccountRequestDto, BitcoinAccountResponseDto } from './bitcoin-account.dto';
 import { BitcoinDescriptorRequestDto, BitcoinDescriptorResponseDto } from './bitcoin-descriptor.dto';
@@ -30,6 +31,8 @@ export class BitcoinController {
     private readonly chain: ChainService,
     private readonly send: BitcoinSendService,
     private readonly accounts: AccountLimiter,
+    // Provided by HistoryIdModule; without it (a test module) the answers carry no `historyId`.
+    @Optional() private readonly historyIds?: HistoryIds,
   ) {}
 
   /**
@@ -63,7 +66,9 @@ export class BitcoinController {
     );
     const { reserved, ...extra } = alongside as NonNullable<typeof alongside>;
     // Feature `bitcoinSpeedUp`: the history rows say whether each can be sped up (only while it is on).
-    const answer = { ...this.send.historyWithSpeedUp(view, extra.outgoing, reserved), ...extra };
+    const plain = { ...this.send.historyWithSpeedUp(view, extra.outgoing, reserved), ...extra };
+    // Feature `opaqueHistoryIds`: every row and payment names its entry of the history by `historyId`.
+    const answer = this.historyIds ? await this.historyIds.withAccountIds(walletAccountId, blockchain, plain) : plain;
     if (!receive) {
       return answer;
     }

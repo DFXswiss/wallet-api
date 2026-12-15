@@ -179,10 +179,10 @@ The heavy suites need a Postgres database. They are no required check and start 
   route, the migration `1799140000000-SessionReloadSecret`, and its idle limit with the migration
   `1799226000000-SessionLastUse`), of the fee rates (the migrations `1799170000000-FractionalFeeRate` and
   `1799200000000-FeeHistogram`), of the settings of an account and the names of its watch-only wallets (the routes and
-  the migration `1799170000000-WalletSettingsNames`), of the live account events (the stream, its listener, and the
-  triggers of the migration `1799210000000-LiveAccountEvents`), among them the grants of the two database roles, and
-  100 % coverage of their modules; it also runs the passkey database tests (`test/passkey/`), which are not counted in
-  its coverage.
+  the migration `1799170000000-WalletSettingsNames`), of the opaque ids of the history (the migration
+  `1799172400000-OpaqueHistoryId`), of the live account events (the stream, its listener, and the triggers of the
+  migration `1799210000000-LiveAccountEvents`), among them the grants of the two database roles, and 100 % coverage of
+  their modules; it also runs the passkey database tests (`test/passkey/`), which are not counted in its coverage.
 - `npm run test:spark` (Spark tests; needs `SYNC_TEST_DATABASE_URL` as well): the Spark endpoints, their tables and
   grants, and 100 % coverage of `src/spark/` and the Spark migration.
 
@@ -491,7 +491,9 @@ workflow name of the gate contains the protocol's name. The items and their cont
 | `release gate / release review`             | 4: the release-review record             |
 | `release gate / Cloudflare security review` | 5: the cloudflare-security-review record |
 
-Each item is `pending` while it is not started ("not started - start by hand: gh workflow run <file> --ref staging"),
+Each item is `pending` while it is not started ("not started - start by hand: gh workflow run <file> --ref staging";
+for the E2E "not started: gh workflow run full-stack-e2e.yml -R DFXswiss/app -f branch=staging -f wallet_api=<head
+SHA>", since the app's input `branch` defaults to `develop` and a run of another branch never counts),
 still runs ("running (attempt N)") or has no record yet; `success` when its run and job succeeded or its record passes;
 `failure` when its newest run ended `failure`, `cancelled`, `timed_out`, `skipped` or with a job that did not succeed
 ("failed: <conclusion>; start a new run by hand"), when a record fails or is blocked, or when a read fails. The target
@@ -520,8 +522,11 @@ failure. The judgement is `scripts/release-gate-main.sh`:
   or other status does not count), newest first. A run is of this release when its job "Resolve heads" logged
   `Branch staging: app <sha>, API <sha>, wallet-api <head SHA>, front-api <sha>`, and the step's inputs in that log are
   `BRANCH: staging`, no override of app, API (`BACKEND`) and front-api (each ran the head of its `staging`), and
-  `WALLET_API` empty or exactly the head SHA. The newest run of this release decides: `success` when it and its job
-  "Resolve heads" succeeded, `pending` while it runs, `failure` otherwise. A run that still runs and has not logged its
+  `WALLET_API` empty or exactly the head SHA. The newest run of this release decides: `success` when it, its job
+  "Resolve heads" and its summary job succeeded, `pending` while it runs, `failure` otherwise. The summary job (job
+  `result` of the app's workflow) carries the stack in its name, and the gate takes it only by exactly that name:
+  `Full-stack E2E (branch staging, app <sha>, api <sha>, wallet-api <head SHA>, front-api <sha>)` with the commits of
+  the log line; a missing summary job, or one of another name, is a `failure`. A run that still runs and has not logged its
   stack yet keeps the item `pending` (it may be this release's); a completed run of another stack, or whose jobs or log
   the gate cannot read, does not count. No record is needed for it.
 - 4 and 5: a release record in a comment on the pull request. One line per record:
@@ -595,7 +600,8 @@ Limits:
 - The app's run: the gate reads the log of "Resolve heads" of DFXswiss/app with the token of this repository's GitHub
   Actions. If GitHub refuses that token the log of another repository, no run counts and the item stays `pending`
   (never success); a token that may read the app's Actions logs is then the fix. The log line is written by the app's
-  workflow, so a change of that line in the app (its text or order) also leaves the item `pending` until the gate
+  workflow, so a change of that line in the app (its text or order) also leaves the item `pending`, and a change of the
+  summary job's name makes it a `failure`, until the gate
   follows it.
 - Forged statuses and the verdict run: any account that can push a branch of this repository can add a workflow that
   posts a status `release gate` with the source GitHub Actions, the same source as the gate's; requiring the
@@ -873,9 +879,12 @@ hold the colon, so the two never collide) with
 Before Review 1 no CI runs on a pull request; only the review-process runs on the A38 comments above. What still
 runs then is no pull request run: the pushes to `develop`,
 `staging` and `main` (light checks, deploys, release automation; light checks about 1 minute, a deploy within 9
-minutes, the release automation within 8), the guard's sweep at minutes 17 and 47 (up to 45 minutes) and the status
-sweep every 10 minutes (up to 3 minutes). A push to a branch, and the close of a pull request, starts the cancellers,
-whose jobs are skipped and take no runner.
+minutes, the release automation within 8), the guard's sweep at minutes 17 and 47 (up to 45 minutes), the status
+sweep every 10 minutes (up to 3 minutes), and the release gate of `main` (job `judge`, up to 3 minutes) on its sweep
+every 10 minutes, on the completion of a run on `staging` that was not skipped (`workflow_run`) and on a release record
+comment of a person (above). A push to a branch, and the close of a pull request, starts the cancellers,
+whose jobs are skipped and take no runner; so does every other comment, `workflow_run` or `pull_request` event of the
+release gate (both its jobs skipped).
 
 Cancellers: `cancel-light-wallet-api-ci.yml` runs on every push to a branch other than `develop`, `staging` and `main`
 (their push runs share the group of their branch and cancel each other), `cancel-heavy-wallet-api-heavy.yml` on every
@@ -973,7 +982,7 @@ runs of `wallet-api-ci.yml` run the light jobs, draft or not (no label needed); 
 | `a38-guard.yml`                                                           | job skipped but for a Review or local CI report comment of a listed author  | comments, dispatched light runs, release runs, sweep, by hand                                                          |
 | `release-source-branch.yml`, `release-pr-author.yml`                      | nothing (release pull requests only)                                        | pull request into `staging`/`main`                                                                                     |
 | `release-pr-status.yml`                                                   | job skipped for a signal that did not run                                   | signal completion, every 10 minutes, by hand                                                                           |
-| `release-gate-main.yml`                                                   | release pull request `staging` -> `main` and record comments of a user only | release pull request into `main`, completion of a run on `staging`, release record comments, every 10 minutes, by hand |
+| `release-gate-main.yml`                                                   | jobs skipped but for the release pull request and record comments of a user | release pull request into `main`, completion of a run on `staging`, release record comments, every 10 minutes, by hand |
 | `auto-release-pr.yaml`, `ensure-branches.yml`                             | nothing                                                                     | push to `develop`/`staging`, `main`                                                                                    |
 | `wallet-api-dev.yml`, `wallet-api-stg.yml`, `wallet-api-prd.yml` (deploy) | nothing                                                                     | push to their branch, by hand                                                                                          |
 
@@ -1260,7 +1269,11 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    for `dfxHistory`, `test/ultra-feature-guard.spec.ts` for `ultra`, `test/business-receipts/business-receipt-http.spec.ts`
    for `businessReceipts`, `test/send/bitcoin-cancel.controller.spec.ts` and `test/send/bitcoin-cancel.spec.ts` for
    `bitcoinCancel`, `test/send/bitcoin-speed-up.controller.spec.ts` and `test/send/bitcoin-speed-up.spec.ts` for
-   `bitcoinSpeedUp`, `test/price-value.spec.ts` and `test/send/bitcoin-send-fiat.spec.ts` for `fiatValues`).
+   `bitcoinSpeedUp`, `test/price-value.spec.ts` and `test/send/bitcoin-send-fiat.spec.ts` for `fiatValues`,
+   `test/dfx-history/history-ids.spec.ts`, `test/dfx-history/dfx-history.spec.ts`,
+   `test/bitcoin-account-answer.spec.ts`, `test/send/bitcoin-send.controller.spec.ts`,
+   `test/send/ultra.controller.spec.ts` and `test/business-receipts/business-receipt-http.spec.ts` for
+   `opaqueHistoryIds`).
    `fiatValues` is also the response field `fiat` of `POST prepare`, a route that stays on: while it is off, prepare
    reads no price and answers without it (README.md, "Features"). Deviation: the broadcaster of the sync service follows a cancelling replacement (status
    `replaced`, no new broadcast of the payment while its replacement is out) whatever `bitcoinCancel` says; while it is
@@ -1296,7 +1309,15 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    it today. Deviation: `nextBlockFee` refuses no route either: it adds `nextBlock` to `GET fees` and widens the bound
    of `customFeeRate`, and while it is off both routes answer exactly as before (`test/next-block-fee.spec.ts` tests
    both positions); the fee job of the sync service stores the mempool fee histogram whatever it says.
-   Recommendation: keep it so; the histogram is one more read of the same job. Deviation: `passwordWallet` is also a request value of
+   Recommendation: keep it so; the histogram is one more read of the same job. Deviation: `opaqueHistoryIds` refuses no route and no field: it changes the ids of
+   `GET /v1/wallet/history`, `GET /v1/wallet/history/:id` and its receipt and adds `historyId` to the answers of the
+   Bitcoin and Ultra `account` and `submit` routes, which stay on; while it is off, all answer exactly as before the
+   feature and `wallet_history_id` is neither read nor written (README.md, "History ids";
+   `test/dfx-history/history-ids.spec.ts`, `test/dfx-history/dfx-history.spec.ts`,
+   `test/bitcoin-account-answer.spec.ts`, `test/send/bitcoin-send.controller.spec.ts`,
+   `test/send/ultra.controller.spec.ts` and `test/business-receipts/business-receipt-http.spec.ts` test both
+   positions). Recommendation: keep it so; the routes must keep working without the feature. Deviation:
+   `passwordWallet` is also a request value of
    the imported-seed writes, which stay on, and of the key slots of the wallet routes (`walletManagement`): while it is
    off, a `passphrase` slot answers 400 `SlotKindNotSupported`
    (not 403) after the session check, the JSON type check, and the write budget of the route (429

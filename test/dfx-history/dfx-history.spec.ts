@@ -18,10 +18,12 @@ import {
 } from '../../src/dfx-history/dfx-history.service';
 import { DfxHistoryStore, HistoryCursor } from '../../src/dfx-history/dfx-history.store';
 import type { HistoryEntry } from '../../src/dfx-history/history-entry';
+import { HistoryIds } from '../../src/dfx-history/history-ids';
 import { failure } from '../encrypted-secret/fixtures';
 import { CREDENTIAL, testKeys } from '../sync/dfx/fixtures';
 
 const ACCOUNT = '00000000-0000-4000-8000-0000000000f1';
+const OTHER_ACCOUNT = '00000000-0000-4000-8000-0000000000f2';
 
 const entry = (n: number): HistoryEntry => ({
   id: `c-Bitcoin-${n}`,
@@ -133,6 +135,87 @@ describe('DFX history service', () => {
     expect(await failure(service.entry(ACCOUNT, '../x'))).toBe('404 HistoryEntryNotFound');
     // a malformed id never reaches the database
     expect(store.entry).toHaveBeenCalledTimes(2);
+  });
+});
+
+/** HistoryIds over a map: `h-<key>` padded, the way the real ones never look, so a test sees which key it names. */
+function fakeIds(enabled: boolean) {
+  const opaque = (key: string) => `h-${key.replace(/[^A-Za-z0-9]/g, '').padEnd(22, '0')}`;
+  const ids = {
+    enabled,
+    ids: jest.fn(async (_account: string, keys: string[]) => new Map(keys.map((key) => [key, opaque(key)]))),
+    key: jest.fn(async (account: string, id: string) =>
+      account === ACCOUNT
+        ? ['c-Bitcoin-1', 'c-Bitcoin-2', 'c-Bitcoin-3', 'd-B1'].find((key) => opaque(key) === id)
+        : undefined,
+    ),
+    entryId: jest.fn(async (account: string, id: string) =>
+      id === opaque('c-Bitcoin-9') ? 'd-B1' : ids.key(account, id),
+    ),
+  };
+  return { ids: ids as unknown as HistoryIds & typeof ids, opaque };
+}
+
+describe('DFX history service with opaque ids', () => {
+  it('answers every entry and the cursor by the opaque id, and reads the next page by its key', async () => {
+    const { store } = fakeStore();
+    const { ids, opaque } = fakeIds(true);
+    const service = new DfxHistoryService(store, config(undefined), ids);
+    const page = await service.page(ACCOUNT, '2', undefined);
+    expect(page.entries.map((item) => item.id)).toEqual([opaque('c-Bitcoin-3'), opaque('c-Bitcoin-2')]);
+    expect(ids.ids).toHaveBeenCalledWith(ACCOUNT, ['c-Bitcoin-3', 'c-Bitcoin-2']);
+    expect(decodeCursor(page.nextCursor as string)).toEqual({
+      time: '2026-12-02T10:00:00.000Z',
+      id: opaque('c-Bitcoin-2'),
+    });
+    await service.page(ACCOUNT, undefined, page.nextCursor);
+    expect(store.page).toHaveBeenLastCalledWith(
+      ACCOUNT,
+      { time: '2026-12-02T10:00:00.000Z', id: 'c-Bitcoin-2' },
+      HISTORY_PAGE_DEFAULT + 1,
+    );
+  });
+
+  it('refuses a cursor that does not name an entry by an opaque id of the account', async () => {
+    const { store } = fakeStore();
+    const { ids } = fakeIds(true);
+    const service = new DfxHistoryService(store, config(undefined), ids);
+    for (const id of ['c-Bitcoin-2', 'h-unknown0000000000000000']) {
+      const cursor = encodeCursor({ time: '2026-12-02T10:00:00.000Z', id });
+      expect(await failure(service.page(ACCOUNT, undefined, cursor))).toBe('400 HistoryCursorInvalid');
+    }
+    expect(store.page).not.toHaveBeenCalled();
+  });
+
+  it('answers an entry only by its opaque id, and with it', async () => {
+    const { store } = fakeStore();
+    const { ids, opaque } = fakeIds(true);
+    const service = new DfxHistoryService(store, config(undefined), ids);
+    expect((await service.entry(ACCOUNT, opaque('d-B1'))).id).toBe(opaque('d-B1'));
+    // The id of a chain transaction that became part of the DFX entry answers that entry, with the entry's own id.
+    expect((await service.entry(ACCOUNT, opaque('c-Bitcoin-9'))).id).toBe(opaque('d-B1'));
+    expect(store.entry).toHaveBeenLastCalledWith(ACCOUNT, 'd-B1');
+    // The old id form, another account's id, and an unknown id answer like an unknown entry.
+    store.entry.mockClear();
+    expect(await failure(service.entry(ACCOUNT, 'd-B1'))).toBe('404 HistoryEntryNotFound');
+    expect(await failure(service.entry(OTHER_ACCOUNT, opaque('d-B1')))).toBe('404 HistoryEntryNotFound');
+    expect(store.entry).not.toHaveBeenCalled();
+    // A known id whose entry is gone.
+    expect(await failure(service.entry(ACCOUNT, opaque('c-Bitcoin-1')))).toBe('404 HistoryEntryNotFound');
+  });
+
+  it('answers the old ids while the feature is off, and never touches the ids', async () => {
+    const { store } = fakeStore();
+    const { ids } = fakeIds(false);
+    const service = new DfxHistoryService(store, config(undefined), ids);
+    expect((await service.page(ACCOUNT, '2', undefined)).entries.map((item) => item.id)).toEqual([
+      'c-Bitcoin-3',
+      'c-Bitcoin-2',
+    ]);
+    expect((await service.entry(ACCOUNT, 'd-B1')).id).toBe('d-B1');
+    expect(ids.ids).not.toHaveBeenCalled();
+    expect(ids.key).not.toHaveBeenCalled();
+    expect(ids.entryId).not.toHaveBeenCalled();
   });
 });
 
