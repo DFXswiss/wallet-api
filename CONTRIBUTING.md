@@ -131,8 +131,9 @@ The heavy suites need a Postgres database. They are no required check and start 
   change and the migration `1798810000000-PasswordWallet`), of the asset registry with the feature switches
   (`test/wallet-features.spec.ts`), of the receipts of chain transactions, of the pre-computed portfolio (its sync job,
   its routes, and the migrations `1798800000000-PortfolioHistory` and `1799120000000-PortfolioFiatHolding`), of the
-  DFX history (its sync jobs, its routes, and the migrations `1798950000000-DfxHistory` and
-  `1799130000000-HistoryPayoutKind`) with its business receipts and CoinTracking export, of the wallets of an account
+  DFX history (its sync jobs, its routes, and the migrations `1798950000000-DfxHistory`,
+  `1799130000000-HistoryPayoutKind` and `1799180000000-DfxTransactionAddress`) with its business receipts and
+  CoinTracking export, of the wallets of an account
   (routes, the shared plaintext detector, and the migration `1799010000000-WalletManagement`), and of the fiat balances
   (their sync jobs, the route, and the migration `1799100000000-FiatBalance`), of the reload secret of a session (the
   route and the migration `1799140000000-SessionReloadSecret`), among them the grants of the two

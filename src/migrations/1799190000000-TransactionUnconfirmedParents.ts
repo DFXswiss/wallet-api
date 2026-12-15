@@ -7,8 +7,8 @@ import { MigrationInterface, QueryRunner } from 'typeorm';
  * `true`: unconfirmed parents; `false`: none (or in a block); NULL: stored before this column or not read again since.
  * The column keeps the table's grants (the sync service writes it, wallet-api reads it).
  */
-export class TransactionUnconfirmedParents1799180000000 implements MigrationInterface {
-  name = 'TransactionUnconfirmedParents1799180000000';
+export class TransactionUnconfirmedParents1799190000000 implements MigrationInterface {
+  name = 'TransactionUnconfirmedParents1799190000000';
 
   async up(queryRunner: QueryRunner): Promise<void> {
     await queryRunner.query(`ALTER TABLE "btc_transaction" ADD COLUMN "unconfirmed_parents" boolean NULL`);

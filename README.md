@@ -2222,8 +2222,9 @@ How it works, under the architecture rule:
    cannot open them again; only the sync service holds the private key (`src/sync/dfx/credential-box.ts`, the one file
    of the repository that decrypts, and only this format).
 2. **Sync.** The sync service reads the account's business transactions from the DFX API with the credential
-   (`dfx.links`, every 30 s while a business transaction of the last day is open, else every 5 minutes) and replaces
-   the account's rows of `dfx_transaction`. A credential the DFX API refuses (401, 403) or that does not open with the
+   (`dfx.links`, every 30 s while a business transaction of the last day is open, else every 5 minutes, and at most 50
+   requests per route of the DFX API and minute for all links together; docs/sync-service.md, "Request budget") and
+   replaces the account's rows of `dfx_transaction`. A credential the DFX API refuses (401, 403) or that does not open with the
    sync service's key is deleted, and the link becomes `refused`. With the same credential the sync service also reads
    the EUR and CHF balances of the account (section "Fiat balances"), so the user links once.
 3. **Matching.** The sync service joins them with the wallet's chain transactions (`history.match`,
@@ -2232,6 +2233,23 @@ How it works, under the architecture rule:
    its link changes after its last match (once more a minute later for a write that committed during the match), and
    at least every 10 minutes.
 4. **Answers.** The routes answer the stored entries; they never ask the DFX API or a chain.
+
+Which DFX transactions are the wallet's: a DFX account may serve several wallets and addresses (another wallet, an
+asset such as XMR, an address outside the DFX Wallet), so the history of a wallet account and both CoinTracking exports
+take only the business transactions of the wallet (`ownDfxRows`, `src/sync/dfx/history-matcher.ts`): one whose crypto
+input came from an address of the account (`sourceAccount` of the DFX API, stored as `input_address`; DFX may list
+several senders, separated by commas) or whose crypto output went to one (`targetAccount`, the payout address, stored as
+`output_address`), or one that names a chain transaction of the account (below), or a row on no blockchain at all (a
+bank deposit to the fiat balance, for example) that a movement of the account's fiat balance names (section "Fiat
+balances": the balance belongs to the account's own link). An address DFX answers that cannot be read (no text, longer
+than 2048 characters) is stored as none, and the rest of the answer is stored; the bank side is never read. The
+addresses are the account's
+address set of the chain transactions (below). They are compared by the rules of their chain: an EVM hex address without
+letter case, a bech32 address in its all lower or all upper case form, every other address (base58, Monero) exactly.
+Every other DFX row is left out, with the movements of the fiat balances that belong to it: a row without an address of
+the account, such as an unassigned bank deposit no movement of the balance names, or a row stored before the addresses were (migration
+`1799180000000-DfxTransactionAddress`), until the next sync of its link stores them (every sync writes every row again,
+at the latest after 5 minutes). This is a bug fix and has no feature switch.
 
 Matching rules: a DFX business transaction names its chain transactions by network and transaction id: its pay-in
 (the wallet's outgoing transaction of a sell or swap), its payout (the incoming transaction of a buy, a swap, or a
@@ -2315,7 +2333,8 @@ user's DFX account gains) or `out`. Asset ids are `<network id>:<symbol>` (for e
   `nextCursor` is passed as `cursor` for the next page and is null on the last one; `matchedAt` is the last match of
   the account, null before the first. Each entry: `{ id, kind, state, time, legs: [{ assetId, amount, direction }],
 fiatLegs: [{ currency, amount, direction }], chainTxIds: [{ networkId, txId }], dfxReference }`. `kind` is `buy`,
-  `sell`, `swap`, `deposit` (an unassigned bank deposit, or a deposit to the fiat balance), `send`, `receive`, `self`,
+  `sell`, `swap`, `deposit` (a deposit to the fiat balance; an unassigned bank deposit names no address of the wallet
+  and is left out, see "Which DFX transactions are the wallet's"), `send`, `receive`, `self`,
   `referral`, or `payout` (a bank payout from the fiat balance); `id` is `d-<DFX uid>`, `c-<network id>-<txid>`, or
   `f-<hash>` for an entry of the fiat balance; `dfxReference` is the DFX uid, for an entry of the fiat balance its DFX
   order id or transaction uid, or null. 400 `HistoryLimitInvalid`, 400 `HistoryCursorInvalid`.
@@ -2339,7 +2358,8 @@ Tables (other parts of the wallet, the fiat balance and the accounting, read the
   and the sync times and last failure. wallet-api writes the link, the sync service its sync columns.
 - `dfx_transaction`: per wallet account and DFX uid one business transaction as the DFX API reported it: `kind`
   (`buy`, `sell`, `swap`, `referral`, `deposit`), the DFX `state` and `reason`, `input_*` and `output_*` (amount as
-  numeric, asset, network as the DFX blockchain name or null for fiat, payment method, transaction id), `output_date`,
+  numeric, asset, network as the DFX blockchain name or null for fiat, payment method, transaction id, and the address
+  `input_address` / `output_address`, only for a side on a blockchain, never a bank account), `output_date`,
   `exchange_rate`, `rate`, `fees` (jsonb, decimal strings of `dfx`, `network`, `bank`, `platform`, `total` in the unit
   of the input), `chargeback_*`, `created_at` (the DFX date), and `synced_at`. Only the sync service writes it. Its
   rows stay while the link is `active` or `revoking` and are deleted when the link ends (`revoked`, `refused`); a
