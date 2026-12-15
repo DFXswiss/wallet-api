@@ -892,7 +892,13 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    let the sync service send a cancelled payment again. The same holds for a speed-up (`bitcoinSpeedUp`): the sync
    service follows every version of a payment (older versions `replaced` once a newer one is in a block) whatever the
    switch says, and while it is off `POST submit` queues no speed-up and no child (403 `WalletFeatureDisabled`).
-   Recommendation: keep it so, for the same reason. Deviation: `GET /v1/wallet/history/:id/receipt` (on while `businessReceipts` and
+   Recommendation: keep it so, for the same reason. Deviation: two changes of `bitcoinSpeedUp` hold whatever the switch
+   says, so prepare, submit and cancel do not answer exactly as before it while it is off: `POST prepare` does not offer
+   an unconfirmed output of an out-of-date version of a payment and `POST submit` refuses a payment that spends one
+   (410 `PrepareExpired`), and a cancellation prepared again ends the one prepared before and not submitted, which no
+   longer counts toward the cap of live prepares (README.md, "Features" and "Speed up a transaction";
+   docs/payment-lifecycle.md). Recommendation: keep it so; the outputs of an out-of-date version are gone whatever the
+   switch says, and a payment cancelled while the feature was on can still be replaced by its versions. Deviation: `GET /v1/wallet/history/:id/receipt` (on while `businessReceipts` and
    `dfxHistory` are on) answers a chain entry with the chain receipt, and refuses it while `chainReceipts` is off (403
    `WalletFeatureDisabled`) or the `bitcoin` family is off (403 `WalletFamilyDisabled`) only after the session check,
    the receipt budget, the check of the query, and the read of the entry, because only the entry says whether it is a

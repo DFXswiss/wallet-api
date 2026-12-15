@@ -219,8 +219,12 @@ field or value of a route that stays on refuses it while off as named below, wit
   `POST /v1/wallet/bitcoin/:blockchain/incoming/:txid/speed-up` (section "Speed up a transaction"). While it is off,
   the outgoing and history rows of `POST account` carry none of its fields (`speedUp`, `replacementKind`,
   `currentTxid`, `parentTxid`), `POST submit` queues no speed-up and no child (403 `WalletFeatureDisabled`), and
-  cancel, prepare, submit and the history answer exactly as before the feature. The sync service follows a speed-up
-  queued while it was on whatever the switch says.
+  cancel, prepare, submit and the history answer as before the feature, with two exceptions that hold whatever the
+  switch says: `POST prepare` does not offer an unconfirmed output of an out-of-date version of a payment and
+  `POST submit` refuses a payment that spends one (410 `PrepareExpired`); and a cancellation prepared again ends the
+  one prepared before and not submitted, which no longer counts toward the cap of live prepares (section "Speed up a
+  transaction", [docs/payment-lifecycle.md](docs/payment-lifecycle.md)). The sync service follows a speed-up queued
+  while it was on whatever the switch says.
 - `businessReceipts`: `GET /v1/wallet/history/:id/receipt` and `GET /v1/wallet/history/export/cointracking`, the PDF
   receipt of a history entry and the CoinTracking export (section "Business receipts"). Both also need `dfxHistory`.
 - `chainReceipts`: `GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt`, the PDF receipt of a chain
@@ -1674,6 +1678,11 @@ what the route reads: a payment with more than 25 versions (`MAX_PAYMENT_VERSION
 `versionTransactionsHex`) makes the outgoing row `SpeedUpNotPossible`, a prepared payment on an output of the payment
 makes it `PaymentSpentOnward`, and an
 incoming row whose unconfirmed outputs are all spent or reserved by a live prepared payment says `OutputAlreadySpent`.
+A history row of a transaction the account sent answers what its outgoing row answers, confirmed or not (a confirmed
+replacement: `SpeedUpNotPossible`); a confirmed incoming or `self` row without an outgoing row says `ParentConfirmed`.
+One exception: a confirmed outgoing history row without an outgoing row says `PaymentAlreadyConfirmed`, where the
+route answers 404 `PaymentNotFound`, because the answer cannot tell a payment older than the recent outgoing rows from
+one not sent through this service.
 `test/sync/regtest/bitcoin-speed-up.regtest-spec.ts` proves both routes against Bitcoin Core and electrs.
 
 ## DFX Ultra

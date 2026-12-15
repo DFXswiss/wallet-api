@@ -385,15 +385,20 @@ describe('speedUp of the history rows', () => {
         entry('7', 'self'),
         entry('8', 'incoming'),
         entry('9', 'incoming', true),
+        entry('10', 'outgoing', true),
+        entry('11', 'self', true),
       ],
       [
         { txid: '3', speedUp: { possible: true }, replacementKind: null },
         { txid: '4', replacementKind: 'speedUp' },
-        { txid: '9', speedUp: { possible: true } },
+        { txid: '9', speedUp: { possible: false, reason: 'PaymentAlreadyConfirmed' } },
+        { txid: '10', speedUp: { possible: false, reason: 'SpeedUpNotPossible' }, replacementKind: 'cancel' },
       ],
       [utxo('6', false), utxo('7', false), utxo('8', true)],
     );
     expect(rows.map((row) => [row.txid, row.speedUp, row.replacementKind])).toEqual([
+      // Confirmed and outgoing without an outgoing row: the one exception to the route (404 PaymentNotFound), as the
+      // answer cannot tell an outgoing row older than the recent ones from a payment not sent through this service.
       ['1', { possible: false, reason: 'PaymentAlreadyConfirmed' }, null],
       ['2', { possible: false, reason: 'ParentConfirmed' }, null],
       ['3', { possible: true }, null],
@@ -403,8 +408,12 @@ describe('speedUp of the history rows', () => {
       ['7', { possible: true }, null],
       // Its output is confirmed already: nothing unconfirmed of it is left to spend.
       ['8', { possible: false, reason: 'OutputAlreadySpent' }, null],
-      // An incoming row the account also sent (a transfer between own wallets) answers like a payment.
+      // An incoming row the account also sent (a transfer between own wallets) answers what its outgoing row answers.
       ['9', { possible: false, reason: 'PaymentAlreadyConfirmed' }, null],
+      // A confirmed replacement the account sent: its outgoing row (and the route) answer SpeedUpNotPossible first.
+      ['10', { possible: false, reason: 'SpeedUpNotPossible' }, 'cancel'],
+      // A confirmed transfer between own addresses not sent through this service: the incoming route's ParentConfirmed.
+      ['11', { possible: false, reason: 'ParentConfirmed' }, null],
     ]);
     expect(rows[0]).toMatchObject({ netAmount: 1, fee: 1, direction: 'outgoing' });
   });

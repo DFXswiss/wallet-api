@@ -328,9 +328,12 @@ export type HistorySpeedUpView = HistoryView & { speedUp: SpeedUpView; replaceme
 
 /**
  * `speedUp` and `replacementKind` of the history rows of `POST account` (feature `bitcoinSpeedUp`), from what the
- * account answer holds: a confirmed transaction needs none; a transaction the account sent (an outgoing row) answers
- * what its outgoing row answers; another outgoing one was not sent through this service (404 `PaymentNotFound` on the
- * route); an incoming one (or a transfer between own addresses not sent through this service) can be sped up by its
+ * account answer holds: a transaction the account sent (an outgoing row), confirmed or not, answers what its outgoing
+ * row answers; a confirmed incoming or `self` one without such a row answers `ParentConfirmed`, as the incoming route;
+ * a confirmed outgoing one without such a row answers `PaymentAlreadyConfirmed` (the one exception to the route, which
+ * answers 404 `PaymentNotFound`: the answer cannot tell an outgoing row older than the recent ones from a payment not
+ * sent through this service); another unconfirmed outgoing one was not sent through this service (404
+ * `PaymentNotFound` on the route); an incoming one (or a transfer between own addresses not sent through this service) can be sped up by its
  * child while the wallet has an unspent output of it that no payment spends or reserves: `utxos` leave out what a
  * mempool transaction or a queued or broadcast payment spends, `reserved` names the outputs (`txid:vout`) live prepared
  * payments reserve, which the route counts as taken as well (`parentOutputs`). What needs the fee rate, the ancestors or
@@ -349,12 +352,15 @@ export function historyWithSpeedUp(
   return history.map((entry) => {
     const row = byTxid.get(entry.txid);
     const replacementKind = row?.replacementKind ?? null;
-    if (entry.confirmed) {
-      const reason = entry.direction === 'incoming' && !row ? 'ParentConfirmed' : 'PaymentAlreadyConfirmed';
-      return { ...entry, speedUp: { possible: false, reason }, replacementKind };
-    }
     if (row) {
       return { ...entry, speedUp: row.speedUp ?? { possible: false, reason: 'SpeedUpNotPossible' }, replacementKind };
+    }
+    if (entry.confirmed) {
+      // Without an outgoing row, a confirmed outgoing transaction keeps `PaymentAlreadyConfirmed` although the route
+      // answers 404 `PaymentNotFound`: the answer cannot tell a payment older than its recent outgoing rows from one
+      // not sent through this service. Another one is a parent the incoming route refuses as `ParentConfirmed`.
+      const reason = entry.direction === 'outgoing' ? 'PaymentAlreadyConfirmed' : 'ParentConfirmed';
+      return { ...entry, speedUp: { possible: false, reason }, replacementKind };
     }
     if (entry.direction === 'outgoing') {
       return { ...entry, speedUp: { possible: false, reason: 'PaymentNotFound' }, replacementKind };

@@ -44,7 +44,10 @@ broadcast ──its cancelling replacement in a block──> replaced ──reor
   than the one in a block ends `rejected`. The unconfirmed outputs of a version older than one that is queued,
   broadcast or confirmed, or of a `replaced` one, are gone with it: prepare does not offer them and submit queues no
   payment that spends one (410 `PrepareExpired`), whatever the switches say; a speed-up is refused while a payment of
-  the account prepared on an output of the payment waits for its submit (409 `PaymentSpentOnward`).
+  the account prepared on an output of the payment waits for its submit (409 `PaymentSpentOnward`). A new speed-up or
+  cancellation ends every replacement of the payment prepared before and not submitted (its submit answers 410
+  `PrepareExpired`), and the ended one no longer counts toward the cap of live prepares; this holds for a cancellation
+  prepared again whatever `bitcoinSpeedUp` says.
 
 `prepared` and `expired` come from the prepare row; every later status is the outbox row's `status`, moved only by
 the sync service from what the node and the chain show. A submitted prepare is never deleted, so its outbox row keeps
