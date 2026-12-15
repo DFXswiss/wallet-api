@@ -152,7 +152,8 @@ describe('/v1/wallet/bitcoin/:blockchain error codes over HTTP', () => {
       ['feeRate "instant"', { feeRateSatPerVb: undefined, feeRate: 'instant' }],
       ['feeRateSatPerVb 0', { feeRateSatPerVb: 0 }],
       ['feeRateSatPerVb 1001', { feeRateSatPerVb: 1001 }],
-      ['feeRateSatPerVb 1.5', { feeRateSatPerVb: 1.5 }],
+      ['feeRateSatPerVb 1.55', { feeRateSatPerVb: 1.55 }],
+      ['feeRateSatPerVb 0.05', { feeRateSatPerVb: 0.05 }],
       ['both fee fields', { feeRate: 'fast' }],
       ['no fee field', { feeRateSatPerVb: undefined }],
     ])('answers 400 FeeRateChoiceInvalid for %s', async (_case, overrides) => {
