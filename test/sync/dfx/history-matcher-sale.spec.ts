@@ -177,16 +177,17 @@ describe('history matcher: a sale the wallet paid (README.md "Sales")', () => {
     expect(byId.get(`c-Bitcoin-${TXID(0x63)}`)?.kind).toBe('send');
   });
 
-  it('pairs sale payments seen at the same time and open sells created at the same time in a fixed order', () => {
-    // the same second on both sides: the transaction key orders the payments, the uid orders the sells, so the pairing
-    // does not depend on the order the sync lists them in
+  // the same second on both sides: the transaction key orders the payments, the uid orders the sells, so the pairing
+  // does not depend on the order the sync lists them in; each case lists only one side out of order, so it fails
+  // without that side's tie-break (the sort is stable and would keep the listed order)
+  it.each<[string, number[], string[]]>([
+    ['payments listed out of order', [0x82, 0x81], ['S8', 'S9']],
+    ['sells listed out of order', [0x81, 0x82], ['S9', 'S8']],
+  ])('pairs sale payments and open sells of the same second in a fixed order: %s', (_, txIds, uids) => {
     const createdAt = new Date('2026-12-15T16:00:00.000Z');
     const entries = matchOwn(
-      [salePayment({ txId: TXID(0x82) }), salePayment({ txId: TXID(0x81) })],
-      [
-        dfxSale({ uid: 'S9', state: 'Processing', inputTxId: null, createdAt }),
-        dfxSale({ uid: 'S8', state: 'Processing', inputTxId: null, createdAt }),
-      ],
+      txIds.map((txId) => salePayment({ txId: TXID(txId) })),
+      uids.map((uid) => dfxSale({ uid, state: 'Processing', inputTxId: null, createdAt })),
     );
     const byId = new Map(entries.map((entry) => [entry.id, entry]));
     expect(entries).toHaveLength(2);
