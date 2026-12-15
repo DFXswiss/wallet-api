@@ -22,8 +22,10 @@
 #    was made, newest first. A run is of this release when its job "Resolve heads" logged
 #    "Branch staging: app <sha>, API <sha>, wallet-api <head>, front-api <sha>" and the step's inputs in that log are
 #    BRANCH staging, no override of app, API (BACKEND) and front-api (so each ran the head of its staging), and
-#    WALLET_API empty or exactly this head. The newest run of this release decides: success when it and its job
-#    "Resolve heads" succeeded, pending while it runs, failure otherwise. A run that still runs and has not logged its
+#    WALLET_API empty or exactly this head. The newest run of this release decides: success when it, its job
+#    "Resolve heads" and its summary job, named exactly "Full-stack E2E (branch staging, app <sha>, api <sha>,
+#    wallet-api <head>, front-api <sha>)" with the commits of that log line, succeeded; pending while it runs; failure
+#    otherwise (also when that summary job is missing or has another name). A run that still runs and has not logged its
 #    stack yet keeps the item pending (it may be this release's); a completed run whose jobs or log cannot be read, or
 #    of another stack, does not count. None -> pending "not started";
 # 4. "release review" and 5. "Cloudflare security review": the release records (below). The kind passes -> success; a
@@ -246,7 +248,8 @@ release_inputs() {
 # long-lived branch of the app repository, created after the head commit was made, newest first; the newest that
 # logged this release stack decides.
 e2e_item() {
-  local sha="$1" made runs run run_sha run_branch rstatus rconclusion rattempt on_branch job jstatus jconclusion log url
+  local sha="$1" made runs run run_sha run_branch rstatus rconclusion rattempt on_branch jobs job jstatus jconclusion log url
+  local stack summary sconclusion
   if ! made=$(gh api "repos/${REPO}/commits/${sha}" | jq -er '.commit.committer.date | select(test("^[0-9T:Z-]+$"))'); then
     item "${E2E_ITEM}" failure "the date of the head commit could not be read"
     return 0
@@ -277,11 +280,12 @@ e2e_item() {
     on_branch=$(gh api "repos/${APP_REPO}/compare/${run_sha}...refs/heads/${run_branch}" < /dev/null 2> /dev/null |
       jq -r '.status // ""' 2> /dev/null) || continue
     case "${on_branch}" in identical | ahead) ;; *) continue ;; esac
-    # the job "Resolve heads": id, status and conclusion
-    job=$(gh api --paginate "repos/${APP_REPO}/actions/runs/${run}/jobs?filter=latest&per_page=100" < /dev/null |
-      jq -rs --arg sep "${sep}" '[.[].jobs[]? | select(.name == "Resolve heads")] | first
+    # the jobs of the run (latest attempt); the job "Resolve heads": id, status and conclusion
+    jobs=$(gh api --paginate "repos/${APP_REPO}/actions/runs/${run}/jobs?filter=latest&per_page=100" < /dev/null |
+      jq -cs '[.[].jobs[]? | {name: (.name // "" | tostring), id, status, conclusion}]') || jobs="[]"
+    job=$(jq -r --arg sep "${sep}" '[.[] | select(.name == "Resolve heads")] | first
         | if . == null then "" else [(.id | tostring), (.status // "" | tostring), (.conclusion // "" | tostring)]
-          | join($sep) end') || job=""
+          | join($sep) end' <<< "${jobs}") || job=""
     IFS="${sep}" read -r job jstatus jconclusion <<< "${job}"
     log=""
     # its log once it completed (a job has a conclusion only then)
@@ -289,13 +293,30 @@ e2e_item() {
       log=$(gh api "repos/${APP_REPO}/actions/jobs/${job}/logs" < /dev/null | tr -d '\r') || log=""
     fi
     # the release stack: branch staging, wallet-api at exactly this head, the other three at the head of their staging
-    if [ -n "${log}" ] &&
-      grep -Eq "Branch staging: app [0-9a-f]{40}, API [0-9a-f]{40}, wallet-api ${sha}, front-api [0-9a-f]{40}\$" <<< "${log}" &&
-      release_inputs "${log}" "${sha}"; then
+    stack=""
+    if [ -n "${log}" ]; then
+      stack=$(grep -Eo "Branch staging: app [0-9a-f]{40}, API [0-9a-f]{40}, wallet-api ${sha}, front-api [0-9a-f]{40}\$" <<< "${log}" |
+        tail -n 1) || stack=""
+    fi
+    if [ -n "${stack}" ] && release_inputs "${log}" "${sha}"; then
+      # The app's summary job carries the branch and every commit that ran in its name:
+      # "Full-stack E2E (branch staging, app <sha>, api <sha>, wallet-api <head>, front-api <sha>)", the commits of
+      # the stack line above. Only that job, by exactly that name, proves the suite passed for this stack.
+      # (the grep above holds the branch and the head; here only the three commits are read)
+      if ! [[ "${stack}" =~ ^Branch\ [a-z]+:\ app\ ([0-9a-f]{40}),\ API\ ([0-9a-f]{40}),\ wallet-api\ [0-9a-f]{40},\ front-api\ ([0-9a-f]{40})$ ]]; then
+        continue
+      fi
+      summary=$(printf '%s (branch staging, app %s, api %s, wallet-api %s, front-api %s)' \
+        "${E2E_ITEM}" "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${sha}" "${BASH_REMATCH[3]}")
+      sconclusion=$(jq -r --arg name "${summary}" '[.[] | select(.name == $name)] | first
+          | if . == null then "missing" else (.conclusion // "none" | tostring) end' <<< "${jobs}") || sconclusion="unreadable"
+      [[ "${sconclusion}" =~ ^[a-z_]{1,20}$ ]] || sconclusion="unknown"
       if [ "${rstatus}" != "completed" ]; then
         item "${E2E_ITEM}" pending "running (attempt ${rattempt})" "${url}"
-      elif [ "${rconclusion}" = "success" ] && [ "${jconclusion:-}" = "success" ]; then
+      elif [ "${rconclusion}" = "success" ] && [ "${jconclusion:-}" = "success" ] && [ "${sconclusion}" = "success" ]; then
         item "${E2E_ITEM}" success "run ${run} of ${APP_REPO} ran wallet-api at ${sha:0:12}" "${url}"
+      elif [ "${rconclusion}" = "success" ] && [ "${jconclusion:-}" = "success" ]; then
+        item "${E2E_ITEM}" failure "its summary job for this stack is ${sconclusion}; start a new run by hand" "${url}"
       else
         item "${E2E_ITEM}" failure "failed: ${rconclusion:-none}; start a new run by hand" "${url}"
       fi
@@ -563,7 +584,7 @@ while IFS="${sep}" read -r number sha; do
   done
 done <<< "${prs}"
 
-# The verdict run (its own concurrency group per pull request) posts no status: it could finish after a shared-group
+# The verdict run (its own concurrency group per run) posts no status: it could finish after a shared-group
 # run and post an older success over a newer failure. Only the runs of the shared group post the statuses.
 if [ "${EVENT_NAME:-}" != "pull_request" ]; then
   for sha in "${shas[@]}"; do

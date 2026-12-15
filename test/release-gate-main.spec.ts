@@ -465,6 +465,16 @@ const okJobs = (names: string[]) => names.map((name) => ({ name, conclusion: 'su
 const SHA_APP = 'c'.repeat(40);
 const SHA_API = 'd'.repeat(40);
 const SHA_FRONT = 'e'.repeat(40);
+/**
+ * The name of the app's summary job (job `result` of DFXswiss/app full-stack-e2e.yml, develop and staging): the branch
+ * and every commit that ran, from the outputs of "Resolve heads".
+ */
+function e2eSummary(
+  walletApi = HEAD,
+  { branch = 'staging', app = SHA_APP, api = SHA_API, front = SHA_FRONT } = {},
+): string {
+  return `Full-stack E2E (branch ${branch}, app ${app}, api ${api}, wallet-api ${walletApi}, front-api ${front})`;
+}
 // the commit of the app's E2E run, and a commit off the app's branches (a tag's)
 const APP_RUN_SHA = '1'.repeat(40);
 const FOREIGN_SHA = '2'.repeat(40);
@@ -533,7 +543,7 @@ function base(): Fixture {
       21: okJobs(HEAVY),
       31: [
         { id: 77, name: 'Resolve heads', conclusion: 'success' },
-        { id: 78, name: 'Full-stack E2E', conclusion: 'success' },
+        { id: 78, name: e2eSummary(), conclusion: 'success' },
       ],
     },
     comments: [
@@ -1083,6 +1093,21 @@ const NEGATIVE: Record<string, Fixture> = {
   ),
   'the app jobs are unreadable': edit((f) => (f.jobs[31] = null)),
   'Resolve heads failed': edit((f) => (f.jobs[31]![0] = { id: 77, name: 'Resolve heads', conclusion: 'failure' })),
+  // the app's summary job, by its exact name with the branch and the commits of the stack line
+  'the E2E summary job failed': edit((f) => (f.jobs[31]![1] = { id: 78, name: e2eSummary(), conclusion: 'failure' })),
+  'the E2E summary job is missing': edit((f) => (f.jobs[31] = [f.jobs[31]![0]])),
+  'the E2E summary job has only the bare name': edit(
+    (f) => (f.jobs[31]![1] = { id: 78, name: 'Full-stack E2E', conclusion: 'success' }),
+  ),
+  'the E2E summary job names another wallet-api commit': edit(
+    (f) => (f.jobs[31]![1] = { id: 78, name: e2eSummary(OTHER), conclusion: 'success' }),
+  ),
+  'the E2E summary job names branch develop': edit(
+    (f) => (f.jobs[31]![1] = { id: 78, name: e2eSummary(HEAD, { branch: 'develop' }), conclusion: 'success' }),
+  ),
+  'the E2E summary job names another app commit': edit(
+    (f) => (f.jobs[31]![1] = { id: 78, name: e2eSummary(HEAD, { app: OTHER }), conclusion: 'success' }),
+  ),
   'the app run failed': edit((f) => (f.appRuns![0].conclusion = 'failure')),
   'the app run was not started by hand': edit((f) => (f.appRuns![0].event = 'push')),
   'the app run is another workflow': edit((f) => (f.appRuns![0].path = '.github/workflows/visual.yml')),
@@ -1161,6 +1186,12 @@ describeScript('release gate of main: the script', () => {
       'the record comment was edited',
       'the app run failed',
       'Resolve heads failed',
+      'the E2E summary job failed',
+      'the E2E summary job is missing',
+      'the E2E summary job has only the bare name',
+      'the E2E summary job names another wallet-api commit',
+      'the E2E summary job names branch develop',
+      'the E2E summary job names another app commit',
       'light runs unreadable',
       'comments unreadable',
       'the recorder variable is unset',
@@ -2053,6 +2084,13 @@ describeScript('release gate of main: the script', () => {
       'the app run is another workflow',
     ],
     ['Resolve heads succeeded', [[' && [ "${jconclusion:-}" = "success" ]', '']], 'Resolve heads failed'],
+    ['the summary job succeeded', [[' && [ "${sconclusion}" = "success" ]', '']], 'the E2E summary job failed'],
+    [
+      // a prefix match would take the summary job of any stack
+      'the exact name of the summary job',
+      [['select(.name == $name)', 'select(.name | startswith("Full-stack E2E"))']],
+      'the E2E summary job names another wallet-api commit',
+    ],
   ];
 
   it('mutation proof: each removed check lets its negative case pass', () => {
