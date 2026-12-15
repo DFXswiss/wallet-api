@@ -187,7 +187,7 @@ export type SparkWalletsDependencies = {
 
 /**
  * One SDK instance per wallet whose device holds a live session (server mode: no background work; the jobs below start
- * sync, claims, receives and sends). The jobs only queue work per wallet and return: a slow wallet (a device that takes
+ * sync, claims, receives, sends and, while the Lightning address is on, its register). The jobs only queue work per wallet and return: a slow wallet (a device that takes
  * its time to sign) holds up only its own queue. A wallet is closed when its session ends, once its current work is
  * done; nothing is written for it after that.
  *
