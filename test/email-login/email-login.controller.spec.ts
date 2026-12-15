@@ -1,6 +1,7 @@
 import { INestApplication, ValidationPipe } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { json } from 'express';
+import { createHash } from 'node:crypto';
 import { SessionAccountService } from '../../src/auth/session-account.service';
 import { SessionGuard } from '../../src/auth/session.guard';
 import { SessionService } from '../../src/auth/session.service';
@@ -195,7 +196,12 @@ describe('e-mail login routes over HTTP', () => {
     expect(calls[0].slice(1, 3)).toEqual([{ email: 'alice@example.com' }, CLIENT]);
     expect(calls[2][1]).toEqual(register());
     expect(calls[3].slice(1, 3)).toEqual([login(), CLIENT]);
-    expect(calls[4].slice(1, 5)).toEqual([ACCOUNT, SESSION_ID, change(), CLIENT]);
+    // The session that stays open (the token's jti) and its throttle bucket (SessionGuard's key of the token).
+    expect(calls[4].slice(1)).toEqual([
+      ACCOUNT,
+      { id: SESSION_ID, key: createHash('sha256').update('good').digest('hex') },
+      change(),
+    ]);
   });
 
   it('answers 503 EmailLoginNotConfigured on register before the budget', async () => {

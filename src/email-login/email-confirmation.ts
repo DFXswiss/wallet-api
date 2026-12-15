@@ -104,11 +104,11 @@ export const USE_PASSWORD_CONFIRMATION_SQL = `WITH "current" AS (
 SELECT count(*)::int AS "count" FROM "used"`;
 
 /** The e-mail row of an account that has never had a passkey credential, not even a revoked one. */
-const PASSWORD_ACCOUNT_SQL = `SELECT "e"."email_key", "e"."auth_kdf", "e"."confirm_public_key" FROM "email_login" "e"
+const PASSWORD_ACCOUNT_SQL = `SELECT "e"."auth_kdf", "e"."confirm_public_key" FROM "email_login" "e"
 WHERE "e"."wallet_account_id" = $1
   AND NOT EXISTS (SELECT 1 FROM "passkey_credential" "c" WHERE "c"."wallet_account_id" = $1)`;
 
-type PasswordAccountRow = { email_key: Buffer; auth_kdf: Record<string, unknown>; confirm_public_key: Buffer | null };
+type PasswordAccountRow = { auth_kdf: Record<string, unknown>; confirm_public_key: Buffer | null };
 
 @Injectable()
 export class EmailConfirmations implements PasswordConfirmations {
@@ -180,9 +180,11 @@ export class EmailConfirmations implements PasswordConfirmations {
    * 400 `TransactionConfirmationInvalid`: a `challengeId` that is no UUID, an account that is no
    * e-mail account or has no public key, no unused and unexpired `password-confirm` challenge of this account and
    * session that ends with exactly `digest` (none of these counted), and a signature that is not 64 bytes of canonical
-   * base64url or does not verify under the stored public key (counted in the failure throttle of the e-mail login).
-   * While that throttle holds the address or the client: 429 `EmailLoginRateLimited` with `retryAfter`. Nothing is
-   * used up. It reads no switch, as `beginConfirmation`.
+   * base64url or does not verify under the stored public key (counted in the session bucket of `EmailLoginLimiter`,
+   * per account and session, shared with the step-up of the password change and never filled by failed sign-ins).
+   * While that bucket holds the session: 429 `EmailLoginRateLimited` with `retryAfter`, checked once before the
+   * challenge is read and again right before the signature is verified. Nothing is used up. It reads no switch, as
+   * `beginConfirmation`; `client` is not used.
    */
   async verifyConfirmation(input: {
     accountId: string;
@@ -193,7 +195,6 @@ export class EmailConfirmations implements PasswordConfirmations {
     client?: ClientKeys | null;
   }): Promise<VerifiedPasswordConfirmation> {
     const invalid = () => walletError(400, 'TransactionConfirmationInvalid');
-    const client = input.client ?? null;
     if (typeof input.challengeId !== 'string' || !UUID_PATTERN.test(input.challengeId)) {
       throw invalid();
     }
@@ -201,11 +202,7 @@ export class EmailConfirmations implements PasswordConfirmations {
     if (!account?.confirm_public_key) {
       throw invalid();
     }
-    const throttleKey = account.email_key.toString('hex');
-    const retryAfter = this.limiter.retryAfter(throttleKey, client);
-    if (retryAfter !== undefined) {
-      throw walletError(429, 'EmailLoginRateLimited', { retryAfter });
-    }
+    this.assertSessionNotThrottled(input.accountId, input.sessionKey);
     const [row]: { challenge: string }[] = await this.dataSource.query(
       `SELECT "challenge" FROM "passkey_challenge"
        WHERE "id" = $1 AND "purpose" = 'password-confirm' AND "wallet_account_id" = $2 AND "session_key" = $3
@@ -221,8 +218,11 @@ export class EmailConfirmations implements PasswordConfirmations {
       throw invalid();
     }
     const signature = decodeBase64Url(input.signature);
+    // No await between the throttle, the verification and the count, so parallel wrong signatures see each other's
+    // failures.
+    this.assertSessionNotThrottled(input.accountId, input.sessionKey);
     if (!signature || !verifyEmailConfirmationSignature(account.confirm_public_key, challenge, signature)) {
-      this.limiter.fail(throttleKey, client);
+      this.limiter.failSession(input.accountId, input.sessionKey);
       throw invalid();
     }
     const checked: CheckedConfirmation = {
@@ -256,6 +256,14 @@ export class EmailConfirmations implements PasswordConfirmations {
     ])) as { count: number }[];
     if (row.count !== 1) {
       throw walletError(400, 'TransactionConfirmationInvalid');
+    }
+  }
+
+  /** 429 `EmailLoginRateLimited` with `retryAfter` while the session holds its limit of failed password checks. */
+  private assertSessionNotThrottled(accountId: string, sessionKey: string): void {
+    const retryAfter = this.limiter.sessionRetryAfter(accountId, sessionKey);
+    if (retryAfter !== undefined) {
+      throw walletError(429, 'EmailLoginRateLimited', { retryAfter });
     }
   }
 

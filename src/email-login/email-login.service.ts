@@ -129,9 +129,11 @@ export class EmailLoginService {
    * anything else is read) is stored, in the transaction that opens the session, only while the account has none (an
    * account registered before the key existed); an existing key is never replaced here (only `POST email/password`
    * replaces it). A wrong proof and an address no account has answer the same 401
-   * `EmailLoginFailed` after the same work (one indexed read, one HMAC, one constant-time comparison) and count as a
-   * failure of the address and the client; at the limit of either, 429 `EmailLoginRateLimited` before the proof is
-   * checked.
+   * `EmailLoginFailed` after the same work (one transaction with one indexed read, one HMAC, one constant-time
+   * comparison) and count as a failure of the address and the client; at the limit of either, 429
+   * `EmailLoginRateLimited` before the proof is checked. The proof is compared with the row read `FOR SHARE` in the
+   * transaction that opens the session, so a sign-in with the old proof never outlives a concurrent password change
+   * (401 `EmailLoginFailed` when the change committed first).
    */
   async login(
     body: { email?: unknown; loginProof?: unknown; confirmPublicKey?: unknown },
@@ -145,13 +147,17 @@ export class EmailLoginService {
     const emailKey = this.keys.emailKey(email);
     const throttleKey = emailKey.toString('hex');
     this.assertNotThrottled(throttleKey, client);
-    const row = await this.find(this.dataSource.manager, emailKey);
-    if (!this.keys.verifies(proof, row?.verifier) || !row) {
-      this.limiter.fail(throttleKey, client);
-      throw walletError(401, 'EmailLoginFailed');
-    }
-    const walletAccountId = row.wallet_account_id;
     return this.dataSource.transaction(async (manager) => {
+      // Read FOR SHARE until the commit: a password change (which holds the row FOR UPDATE) either commits first, so
+      // the old proof meets the new verifier and fails, or waits until this session exists and then ends it.
+      const row = await this.find(manager, emailKey, 'FOR SHARE');
+      // No await between the throttle, the comparison and the count, so parallel wrong proofs see each other's failures.
+      this.assertNotThrottled(throttleKey, client);
+      if (!this.keys.verifies(proof, row?.verifier) || !row) {
+        this.limiter.fail(throttleKey, client);
+        throw walletError(401, 'EmailLoginFailed');
+      }
+      const walletAccountId = row.wallet_account_id;
       if (confirmPublicKey) {
         await manager.query(
           `UPDATE "email_login" SET "confirm_public_key" = $2, "confirm_key_version" = $3, "updated_at" = now()
@@ -166,15 +172,17 @@ export class EmailLoginService {
   /**
    * `{ loginProof, kdf, newLoginProof, newConfirmPublicKey, slots }` of a session of an e-mail account: the password change. Its step-up is
    * the current login proof (instead of a passkey assertion). In one transaction under the account's lock: the current
-   * proof is checked (401 `EmailLoginFailed`, counted like a failed sign-in), every passphrase slot of the account is
+   * proof is checked (401 `EmailLoginFailed`, counted in the session bucket of `EmailLoginLimiter`, which failed
+   * sign-ins never fill; while it holds, 429 `EmailLoginRateLimited`), every passphrase slot of the account is
    * replaced by the rules of `POST /v1/wallet/seed/password` (409 `PassphraseSlotsMismatch`, 409
    * `EncryptedSecretIdTaken`), the verifier, `auth_kdf` and the public key of the confirmation key (`newConfirmPublicKey`, of the new password)
-   * are replaced, and every other session of the account ends.
+   * are replaced, and every other session of the account ends. `session` names the request's session: `id` (its
+   * token's `jti`) stays open, `key` (`SessionGuard`'s `walletSessionKey`) names its throttle bucket.
    * 409 `EmailAccountRequired` for an account without e-mail login.
    */
   async changePassword(
     walletAccountId: string,
-    sessionId: string,
+    session: { id: string; key: string },
     body: {
       loginProof?: unknown;
       kdf?: unknown;
@@ -182,7 +190,6 @@ export class EmailLoginService {
       newConfirmPublicKey?: unknown;
       slots?: unknown;
     },
-    client: ClientKeys | null,
   ): Promise<{ slots: { secretId: string; slot: StoredSlot }[] }> {
     this.keys.assertConfigured();
     const entries = parsePasswordChange(body.slots);
@@ -190,16 +197,16 @@ export class EmailLoginService {
     const proof = parseLoginProof(body.loginProof);
     const nextVerifier = this.keys.verifierOf(parseLoginProof(body.newLoginProof));
     const nextConfirmPublicKey = parseConfirmPublicKey(body.newConfirmPublicKey);
-    const [login]: { email_key: Buffer }[] = await this.dataSource.query(
-      `SELECT "email_key" FROM "email_login" WHERE "wallet_account_id" = $1`,
+    const [login]: unknown[] = await this.dataSource.query(
+      `SELECT 1 FROM "email_login" WHERE "wallet_account_id" = $1`,
       [walletAccountId],
     );
     if (!login) {
       throw walletError(409, 'EmailAccountRequired');
     }
-    const throttleKey = login.email_key.toString('hex');
-    this.assertNotThrottled(throttleKey, client);
-    const stored = await this.secrets.replacePassphraseSlots<'login-failed'>(walletAccountId, entries, {
+    this.assertSessionNotThrottled(walletAccountId, session.key);
+    let retryAfter: number | undefined;
+    const stored = await this.secrets.replacePassphraseSlots<'login-failed' | 'rate-limited'>(walletAccountId, entries, {
       before: async (manager) => {
         // Locked until the commit, so two changes with the same current proof run one after the other and the second
         // one finds the new verifier. Gone (the account was deleted meanwhile): no verifier, so the proof fails.
@@ -207,8 +214,18 @@ export class EmailLoginService {
           `SELECT "verifier" FROM "email_login" WHERE "wallet_account_id" = $1 FOR UPDATE`,
           [walletAccountId],
         );
+        // No await between the throttle, the comparison and the count, so parallel wrong proofs see each other's
+        // failures.
+        retryAfter = this.limiter.sessionRetryAfter(walletAccountId, session.key);
+        if (retryAfter !== undefined) {
+          return 'rate-limited';
+        }
         const [verifier] = rows.map((row) => row.verifier);
-        return this.keys.verifies(proof, verifier) ? undefined : 'login-failed';
+        if (this.keys.verifies(proof, verifier)) {
+          return undefined;
+        }
+        this.limiter.failSession(walletAccountId, session.key);
+        return 'login-failed';
       },
       after: async (manager) => {
         await manager.query(
@@ -217,11 +234,13 @@ export class EmailLoginService {
            WHERE "wallet_account_id" = $1`,
           [walletAccountId, nextVerifier, JSON.stringify(kdf), nextConfirmPublicKey, EMAIL_CONFIRMATION_KEY_VERSION],
         );
-        await manager.query(END_OTHER_SESSIONS_SQL, [walletAccountId, sessionId]);
+        await manager.query(END_OTHER_SESSIONS_SQL, [walletAccountId, session.id]);
       },
     });
+    if (stored === 'rate-limited') {
+      throw walletError(429, 'EmailLoginRateLimited', { retryAfter });
+    }
     if (stored === 'login-failed') {
-      this.limiter.fail(throttleKey, client);
       throw walletError(401, 'EmailLoginFailed');
     }
     return typeof stored === 'string' ? refused(stored) : { slots: stored };
@@ -235,9 +254,21 @@ export class EmailLoginService {
     }
   }
 
-  private async find(manager: EntityManager, emailKey: Buffer): Promise<EmailLoginRow | undefined> {
+  /** 429 `EmailLoginRateLimited` with `retryAfter` while the session holds its limit of failed password checks. */
+  private assertSessionNotThrottled(walletAccountId: string, sessionKey: string): void {
+    const retryAfter = this.limiter.sessionRetryAfter(walletAccountId, sessionKey);
+    if (retryAfter !== undefined) {
+      throw walletError(429, 'EmailLoginRateLimited', { retryAfter });
+    }
+  }
+
+  private async find(
+    manager: EntityManager,
+    emailKey: Buffer,
+    lock: '' | 'FOR SHARE' = '',
+  ): Promise<EmailLoginRow | undefined> {
     const [row]: EmailLoginRow[] = await manager.query(
-      `SELECT "wallet_account_id", "email_key", "auth_kdf", "verifier" FROM "email_login" WHERE "email_key" = $1`,
+      `SELECT "wallet_account_id", "email_key", "auth_kdf", "verifier" FROM "email_login" WHERE "email_key" = $1 ${lock}`,
       [emailKey],
     );
     return row;

@@ -95,7 +95,11 @@ export class EmailLoginController {
     assertNoPlaintextSecret(request.body);
     // SessionGuard has accepted the token, so it is there and verifies; its `jti` names the session that stays open.
     const claims = await this.sessions.verify(readBearerToken(request) as string);
-    return this.logins.changePassword(walletAccountId, claims.jti, dto, this.clients.keysOf(request));
+    return this.logins.changePassword(
+      walletAccountId,
+      { id: claims.jti, key: request.walletSessionKey as string },
+      dto,
+    );
   }
 }
 

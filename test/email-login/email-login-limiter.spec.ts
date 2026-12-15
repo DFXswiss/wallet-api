@@ -2,6 +2,7 @@ import {
   EMAIL_LOGIN_FAILURES_PER_ACCOUNT,
   EMAIL_LOGIN_FAILURES_PER_CLIENT,
   EMAIL_LOGIN_FAILURE_WINDOW_MS,
+  EMAIL_SESSION_FAILURES_PER_SESSION,
   EmailLoginLimiter,
 } from '../../src/email-login/email-login-limiter';
 
@@ -44,5 +45,26 @@ describe('the failure throttle of the e-mail login', () => {
     limiter.fail('address', null);
     expect(limiter.clients.size).toBe(0);
     expect(limiter.accounts.size).toBe(1);
+  });
+
+  it('holds a session after 10 failed password checks for 15 minutes, apart from the sign-in bucket', () => {
+    jest.useFakeTimers({ now: 1_000_000 });
+    const limiter = new EmailLoginLimiter();
+    for (let n = 0; n < EMAIL_SESSION_FAILURES_PER_SESSION; n++) {
+      expect(limiter.sessionRetryAfter('account', 'session')).toBeUndefined();
+      limiter.failSession('account', 'session');
+    }
+    expect(limiter.sessionRetryAfter('account', 'session')).toBe(900);
+    // Another session of the account, the same session key of another account, and the sign-in are not held.
+    expect(limiter.sessionRetryAfter('account', 'other session')).toBeUndefined();
+    expect(limiter.sessionRetryAfter('other account', 'session')).toBeUndefined();
+    expect(limiter.retryAfter('account', client('c'))).toBeUndefined();
+    // Failed sign-ins never fill a session's bucket.
+    for (let n = 0; n < EMAIL_LOGIN_FAILURES_PER_CLIENT; n++) {
+      limiter.fail('account', client('c'));
+    }
+    expect(limiter.sessionRetryAfter('account', 'other session')).toBeUndefined();
+    jest.setSystemTime(1_000_000 + EMAIL_LOGIN_FAILURE_WINDOW_MS);
+    expect(limiter.sessionRetryAfter('account', 'session')).toBeUndefined();
   });
 });

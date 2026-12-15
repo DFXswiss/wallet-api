@@ -19,7 +19,11 @@ import type { VerifiedPasswordConfirmation } from '../../src/email-login/passwor
 
 /** What `verifyConfirmation` answers here beyond #176's type: the challenge and the key, for the use. */
 type VerifiedEmailConfirmation = VerifiedPasswordConfirmation & { challenge: string; confirmPublicKey: Buffer };
-import { EMAIL_LOGIN_FAILURES_PER_ACCOUNT, EmailLoginLimiter } from '../../src/email-login/email-login-limiter';
+import {
+  EMAIL_LOGIN_FAILURES_PER_ACCOUNT,
+  EMAIL_SESSION_FAILURES_PER_SESSION,
+  EmailLoginLimiter,
+} from '../../src/email-login/email-login-limiter';
 import { EmailLoginService } from '../../src/email-login/email-login.service';
 import { EncryptedSecretStore } from '../../src/encrypted-secret/encrypted-secret.store';
 import { BitcoinPreparedPayment } from '../../src/entities/bitcoin-prepared-payment.entity';
@@ -29,7 +33,7 @@ import { PasskeyCredential } from '../../src/entities/passkey-credential.entity'
 import { PasskeyDiagnostic } from '../../src/entities/passkey-diagnostic.entity';
 import { WalletAccount } from '../../src/entities/wallet-account.entity';
 import { MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION, PasskeyService } from '../../src/passkey/passkey.service';
-import { b64, failure, kdf } from '../encrypted-secret/fixtures';
+import { b64, failure, kdf, passphraseSlot, uuid } from '../encrypted-secret/fixtures';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 import { featuresWith } from '../wallet-features.fixtures';
 import { SESSION_SECRET, configOf, confirmPublicKey, confirmSignature, emailLoginKeys, proof } from './fixtures';
@@ -51,7 +55,7 @@ const sign = (challenge: string, fill = 1) =>
  * DFXswiss/wallet-api#176; README.md, "E-mail login", "Transaction confirmation") on Postgres, as the login of the
  * service with only the grants of `wallet_api`: the one-time challenge bound to the payment's digest, the account and
  * the session; the Ed25519 signature of exactly the challenge under the stored public key with the failure throttle of
- * the login; and its use in the caller's transaction while the key is unchanged. Needs SYNC_TEST_DATABASE_URL.
+ * its session; and its use in the caller's transaction while the key is unchanged. Needs SYNC_TEST_DATABASE_URL.
  */
 describe('the transaction confirmation of an e-mail account', () => {
   let owner: DataSource;
@@ -315,7 +319,7 @@ describe('the transaction confirmation of an e-mail account', () => {
             }),
           ),
         ).toBe('400 TransactionConfirmationInvalid');
-        expect(limiter.accounts.size).toBe(1);
+        expect(limiter.sessions.size).toBe(1);
       },
     );
 
@@ -360,7 +364,7 @@ describe('the transaction confirmation of an e-mail account', () => {
         confirmPublicKey: Buffer.from(confirmPublicKey(1), 'base64url'),
       });
       expect(await rows()).toHaveLength(1);
-      // Without client keys (no public address) only the address counts in the throttle.
+      // Without client keys (no public address) alike: the session bucket reads no client.
       expect(await verify(challengeId, sign(challenge), DIGEST, SESSION, undefined)).toEqual(value);
     });
 
@@ -378,7 +382,10 @@ describe('the transaction confirmation of an e-mail account', () => {
       ]) {
         expect(await failure(verify(challengeId, signature))).toBe('400 TransactionConfirmationInvalid');
       }
-      expect(limiter.accounts.size).toBe(1);
+      // Counted for the session alone, never for the address of the sign-in.
+      expect(limiter.sessions.size).toBe(1);
+      expect(limiter.accounts.size).toBe(0);
+      expect(limiter.clients.size).toBe(0);
     });
 
     it('refuses another transaction, another session, another account, unknown or expired challenges, uncounted', async () => {
@@ -410,29 +417,74 @@ describe('the transaction confirmation of an e-mail account', () => {
       expect(await failure(verify(challengeId, sign(challenge)))).toBe('400 TransactionConfirmationInvalid');
       await withoutKey();
       expect(await failure(verify(bobs.challengeId, sign(bobs.challenge)))).toBe('400 TransactionConfirmationInvalid');
-      expect(limiter.accounts.size).toBe(0);
+      expect(limiter.sessions.size).toBe(0);
     });
 
-    it('holds the address after 10 wrong signatures, also for a right one, and the sign-in with it', async () => {
+    it('holds the session after 10 wrong signatures, also for a right one, but not another session or the sign-in', async () => {
       const { challengeId, challenge } = await begin();
-      for (let n = 0; n < EMAIL_LOGIN_FAILURES_PER_ACCOUNT; n++) {
-        await verify(challengeId, sign(challenge, 2), DIGEST, SESSION, client(`c${n}`)).catch(() => undefined);
+      for (let n = 0; n < EMAIL_SESSION_FAILURES_PER_SESSION; n++) {
+        expect(await failure(verify(challengeId, sign(challenge, 2), DIGEST, SESSION, client(`c${n}`)))).toBe(
+          '400 TransactionConfirmationInvalid',
+        );
       }
       const held = await verify(challengeId, sign(challenge), DIGEST, SESSION, client('fresh')).catch((error) => error);
       expect(held.getResponse()).toMatchObject({ code: 'EmailLoginRateLimited', retryAfter: 900 });
-      expect(await failure(logins.login({ email: 'alice@example.com', loginProof: proof(1) }, client('other')))).toBe(
-        '429 EmailLoginRateLimited',
+      // Another session of the account confirms, and the sign-in of the address is not held.
+      const other = await begin(DIGEST, 'session-key-b');
+      expect((await verify(other.challengeId, sign(other.challenge), DIGEST, 'session-key-b')).challengeId).toBe(
+        other.challengeId,
       );
+      expect(
+        (await logins.login({ email: 'alice@example.com', loginProof: proof(1) }, client('other'))).accountId,
+      ).toBe(account);
     });
 
-    it('is held by failed sign-ins of the address as well', async () => {
+    it('counts parallel wrong signatures exactly: 10 refused, every further one held', async () => {
+      const { challengeId, challenge } = await begin();
+      const answers = await Promise.all(
+        Array.from({ length: EMAIL_SESSION_FAILURES_PER_SESSION + 5 }, () =>
+          failure(verify(challengeId, sign(challenge, 2))),
+        ),
+      );
+      expect(answers.filter((answer) => answer === '400 TransactionConfirmationInvalid')).toHaveLength(
+        EMAIL_SESSION_FAILURES_PER_SESSION,
+      );
+      expect(answers.filter((answer) => answer === '429 EmailLoginRateLimited')).toHaveLength(5);
+      expect(await failure(verify(challengeId, sign(challenge)))).toBe('429 EmailLoginRateLimited');
+    });
+
+    it('is not held by failed sign-ins of the address, which anyone who knows it can cause', async () => {
       const { challengeId, challenge } = await begin();
       for (let n = 0; n < EMAIL_LOGIN_FAILURES_PER_ACCOUNT; n++) {
-        await logins
-          .login({ email: 'alice@example.com', loginProof: proof(9) }, client('guesser'))
-          .catch(() => undefined);
+        expect(
+          await failure(logins.login({ email: 'alice@example.com', loginProof: proof(9) }, client(`guesser${n}`))),
+        ).toBe('401 EmailLoginFailed');
+      }
+      expect(await failure(logins.login({ email: 'alice@example.com', loginProof: proof(1) }, null))).toBe(
+        '429 EmailLoginRateLimited',
+      );
+      expect((await verify(challengeId, sign(challenge))).challengeId).toBe(challengeId);
+    });
+
+    it('shares the bucket of its session with the step-up of the password change', async () => {
+      const { challengeId, challenge } = await begin();
+      const wrongStepUp = () =>
+        logins.changePassword(
+          account,
+          { id: '00000000-0000-4000-8000-0000000000fe', key: SESSION },
+          {
+            loginProof: proof(7),
+            kdf: kdf(),
+            newLoginProof: proof(2),
+            newConfirmPublicKey: confirmPublicKey(2),
+            slots: [{ secretId: uuid('d', 1), slot: passphraseSlot({ id: uuid('f', 1) }) }],
+          },
+        );
+      for (let n = 0; n < EMAIL_SESSION_FAILURES_PER_SESSION; n++) {
+        expect(await failure(wrongStepUp())).toBe('401 EmailLoginFailed');
       }
       expect(await failure(verify(challengeId, sign(challenge)))).toBe('429 EmailLoginRateLimited');
+      expect(await failure(wrongStepUp())).toBe('429 EmailLoginRateLimited');
     });
   });
 

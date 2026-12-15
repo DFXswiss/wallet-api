@@ -1,7 +1,7 @@
 import { JwtService } from '@nestjs/jwt';
 import { createHmac } from 'node:crypto';
 import { Client } from 'pg';
-import { DataSource } from 'typeorm';
+import { DataSource, EntityManager } from 'typeorm';
 import { SessionAccountService } from '../../src/auth/session-account.service';
 import { SessionService } from '../../src/auth/session.service';
 import { ClientKeys } from '../../src/common/client-key.service';
@@ -9,6 +9,7 @@ import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
 import {
   EMAIL_LOGIN_FAILURES_PER_ACCOUNT,
   EMAIL_LOGIN_FAILURES_PER_CLIENT,
+  EMAIL_SESSION_FAILURES_PER_SESSION,
   EmailLoginLimiter,
 } from '../../src/email-login/email-login-limiter';
 import { EmailLoginKeys } from '../../src/email-login/email-login.keys';
@@ -171,11 +172,17 @@ describe('the e-mail login in the database', () => {
     slots: [passphraseSlot({ id: uuid('e', n) })],
   });
   const newKdf = kdf({ memoryKiB: 131072, iterations: 4, salt: b64(16, 33) });
-  const change = (account: string, sessionId: string, overrides: Record<string, unknown> = {}, from = client('a')) =>
+  /** A password change in session `sessionId`; its throttle bucket is `sessionKey` (by default one per session). */
+  const change = (
+    account: string,
+    sessionId: string,
+    overrides: Record<string, unknown> = {},
+    sessionKey = `key-of-${sessionId}`,
+  ) =>
     recorded(
       logins.changePassword(
         account,
-        sessionId,
+        { id: sessionId, key: sessionKey },
         {
           loginProof: proof(1),
           kdf: newKdf,
@@ -184,7 +191,6 @@ describe('the e-mail login in the database', () => {
           slots: [{ secretId: uuid('d', 1), slot: passphraseSlot({ id: uuid('f', 1), wrappedKey: b64(48, 9) }) }],
           ...overrides,
         },
-        from,
       ),
     );
   const sessionIdOf = async (token: string) => (await sessions.verify(token)).jti;
@@ -421,16 +427,20 @@ describe('the e-mail login in the database', () => {
     it('answers a wrong proof and an unknown address alike, after the same work', async () => {
       await register();
       const verifies = jest.spyOn(keys, 'verifies');
-      const query = jest.spyOn(api.manager, 'query');
+      const transaction = jest.spyOn(api, 'transaction');
+      const query = jest.spyOn(EntityManager.prototype, 'query');
       const wrong = await loginWith('alice@example.com', proof(2)).catch((error) => error);
       const unknown = await loginWith('nobody@example.com', proof(1)).catch((error) => error);
       expect(wrong.getStatus()).toBe(401);
       expect(wrong.getResponse()).toEqual({ statusCode: 401, code: 'EmailLoginFailed', message: 'EmailLoginFailed' });
       expect(unknown.getResponse()).toEqual(wrong.getResponse());
-      // One read, one HMAC and one constant-time comparison each.
+      // One transaction with one read (FOR SHARE), one HMAC and one constant-time comparison each.
       expect(verifies).toHaveBeenCalledTimes(2);
+      expect(transaction).toHaveBeenCalledTimes(2);
       expect(query).toHaveBeenCalledTimes(2);
+      expect(query.mock.calls.every(([sql]) => /FOR SHARE/.test(sql))).toBe(true);
       verifies.mockRestore();
+      transaction.mockRestore();
       query.mockRestore();
       expect(await owner.query(`SELECT count(*)::int AS "n" FROM "wallet_session"`)).toEqual([{ n: 1 }]);
     });
@@ -461,6 +471,72 @@ describe('the e-mail login in the database', () => {
         '429 EmailLoginRateLimited',
       );
       expect((await loginWith('alice@example.com', proof(1), client('owner'))).token).toBeDefined();
+    });
+
+    it('counts parallel wrong proofs exactly: 10 refused, every further one held', async () => {
+      await register();
+      const answers = await Promise.all(
+        Array.from({ length: EMAIL_LOGIN_FAILURES_PER_ACCOUNT + 5 }, (_, n) =>
+          failure(loginWith('alice@example.com', proof(9), client(`c${n}`))),
+        ),
+      );
+      expect(answers.filter((answer) => answer === '401 EmailLoginFailed')).toHaveLength(
+        EMAIL_LOGIN_FAILURES_PER_ACCOUNT,
+      );
+      expect(answers.filter((answer) => answer === '429 EmailLoginRateLimited')).toHaveLength(5);
+      expect(await failure(loginWith('alice@example.com', proof(1), client('fresh')))).toBe(
+        '429 EmailLoginRateLimited',
+      );
+    });
+
+    it('refuses the old proof once a concurrent password change committed first', async () => {
+      const { accountId, token } = await register();
+      await seeds.create(accountId, seedBody(1));
+      let signIn: Promise<unknown> | undefined;
+      // The change holds the row FOR UPDATE when it checks the throttle the second time (the first check runs before
+      // its transaction): the sign-in starts there and waits for the change's commit.
+      const check = limiter.sessionRetryAfter.bind(limiter);
+      let checks = 0;
+      jest.spyOn(limiter, 'sessionRetryAfter').mockImplementation((walletAccountId, sessionKey) => {
+        if (++checks === 2) {
+          signIn = loginWith('alice@example.com', proof(1)).catch((error) => error);
+        }
+        return check(walletAccountId, sessionKey);
+      });
+      // The change goes on only once the sign-in has had time to send its read, which then waits for the commit.
+      const query = EntityManager.prototype.query;
+      let paused = false;
+      jest
+        .spyOn(EntityManager.prototype, 'query')
+        .mockImplementation(async function (this: EntityManager, sql: string, params?: unknown[]) {
+          if (signIn && !paused && !/FOR SHARE/.test(sql)) {
+            paused = true;
+            await new Promise((resolve) => setTimeout(resolve, 300));
+          }
+          return query.call(this, sql, params);
+        });
+      await change(accountId, await sessionIdOf(token));
+      const refused = (await signIn) as { getResponse(): { code: string } };
+      expect(refused.getResponse().code).toBe('EmailLoginFailed');
+      expect(await owner.query(`SELECT count(*)::int AS "n" FROM "wallet_session"`)).toEqual([{ n: 1 }]);
+    });
+
+    it('ends the session of a sign-in that committed first, when a concurrent password change follows', async () => {
+      const { accountId, token } = await register();
+      await seeds.create(accountId, seedBody(1));
+      const sessionId = await sessionIdOf(token);
+      let changed: Promise<unknown> | undefined;
+      // The sign-in holds the row FOR SHARE when it opens its session: the change starts there and waits for it.
+      const issue = sessions.issue.bind(sessions);
+      jest.spyOn(sessions, 'issue').mockImplementationOnce(async (walletAccountId, manager) => {
+        changed = change(accountId, sessionId);
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        return issue(walletAccountId, manager);
+      });
+      const signedIn = await loginWith('alice@example.com', proof(1));
+      await changed;
+      expect(await failure(accounts.requireAccountId(signedIn.token))).toBe('401 SessionInvalid');
+      expect(await accounts.requireAccountId(token)).toBe(accountId);
     });
 
     it.each([
@@ -503,10 +579,10 @@ describe('the e-mail login in the database', () => {
       expect((await emailRows())[0].confirm_public_key).toEqual(Buffer.from(confirmPublicKey(2), 'base64url'));
     });
 
-    it('answers 401 EmailLoginFailed for a wrong current proof, changes nothing, and counts the failure', async () => {
+    it('answers 401 EmailLoginFailed for a wrong current proof, changes nothing, and counts it for the session', async () => {
       const { accountId, current, other } = await account();
       const before = await emailRows();
-      for (let n = 0; n < EMAIL_LOGIN_FAILURES_PER_ACCOUNT; n++) {
+      for (let n = 0; n < EMAIL_SESSION_FAILURES_PER_SESSION; n++) {
         expect(await failure(change(accountId, await sessionIdOf(current), { loginProof: proof(7) }))).toBe(
           '401 EmailLoginFailed',
         );
@@ -514,10 +590,37 @@ describe('the e-mail login in the database', () => {
       expect(await emailRows()).toEqual(before);
       expect((await seeds.get(accountId)).walletSeed?.slots.map((slot) => slot.id)).toEqual([uuid('e', 1)]);
       expect(await accounts.requireAccountId(other)).toBe(accountId);
-      // Held like a sign-in of the address: also the right proof, and the sign-in itself.
+      // Held for this session, also the right proof; the sign-in of the address and another session are not held.
       expect(await failure(change(accountId, await sessionIdOf(current)))).toBe('429 EmailLoginRateLimited');
+      expect(waits).toEqual([900]);
+      expect(limiter.accounts.size).toBe(0);
+      expect((await loginWith('alice@example.com', proof(1))).accountId).toBe(accountId);
+      expect((await change(accountId, await sessionIdOf(other))).slots).toHaveLength(1);
+    });
+
+    it('counts parallel wrong current proofs exactly: 10 refused, every further one held', async () => {
+      const { accountId, current } = await account();
+      const sessionId = await sessionIdOf(current);
+      const answers = await Promise.all(
+        Array.from({ length: EMAIL_SESSION_FAILURES_PER_SESSION + 5 }, () =>
+          failure(change(accountId, sessionId, { loginProof: proof(7) })),
+        ),
+      );
+      expect(answers.filter((answer) => answer === '401 EmailLoginFailed')).toHaveLength(
+        EMAIL_SESSION_FAILURES_PER_SESSION,
+      );
+      expect(answers.filter((answer) => answer === '429 EmailLoginRateLimited')).toHaveLength(5);
+    });
+
+    it('is not held by failed sign-ins of the address, which anyone who knows it can cause', async () => {
+      const { accountId, current } = await account();
+      for (let n = 0; n < EMAIL_LOGIN_FAILURES_PER_ACCOUNT; n++) {
+        expect(await failure(loginWith('alice@example.com', proof(9), client(`guesser${n}`)))).toBe(
+          '401 EmailLoginFailed',
+        );
+      }
       expect(await failure(loginWith('alice@example.com', proof(1)))).toBe('429 EmailLoginRateLimited');
-      expect(waits).toEqual([900, 900]);
+      expect((await change(accountId, await sessionIdOf(current))).slots).toHaveLength(1);
     });
 
     it.each([
@@ -626,7 +729,7 @@ describe('the e-mail login in the database', () => {
       expect(await failure(off.login({ email: 'alice@example.com', loginProof: proof(1) }, null))).toBe(
         '503 EmailLoginNotConfigured',
       );
-      expect(await failure(off.changePassword(PASSKEY_ACCOUNT, uuid('a', 1), {}, null))).toBe(
+      expect(await failure(off.changePassword(PASSKEY_ACCOUNT, { id: uuid('a', 1), key: 'key' }, {}))).toBe(
         '503 EmailLoginNotConfigured',
       );
       expect(await owner.query(`SELECT count(*)::int AS "n" FROM "passkey_ceremony_begin"`)).toEqual([{ n: 0 }]);

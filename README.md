@@ -2954,27 +2954,38 @@ base64url without padding.
   and not counted as a failure) is stored only while the account has no confirmation key (one registered before the
   key existed), in the transaction that opens the session after the proof matched; an existing key is never replaced
   here, only by `POST /v1/wallet/email/password`. A wrong proof and an address no account has answer the same 401 `EmailLoginFailed` after the
-  same work: one indexed read, one HMAC and one constant-time comparison (with a random stand-in when there is no row).
-  Each failure counts against the address (under its `email_key`, whether an account has it or not) and against the
-  client: while the address holds 10 failures, or the client 20, within the last 15 minutes, every further attempt,
-  also with the right proof, answers 429 `EmailLoginRateLimited` with `Retry-After` (seconds until the oldest counted
-  failure leaves the window) before the proof is checked. Without a public client address only the address counts. The
-  windows are kept in the memory of each instance (at most 100,000 addresses and clients each, the least recently used
-  dropped beyond). A malformed address or proof (400) counts nothing.
+  same work: one transaction with one indexed read, one HMAC and one constant-time comparison (with a random stand-in
+  when there is no row). The proof is compared with the row read `FOR SHARE` in the transaction that opens the session,
+  so a sign-in with the old proof never outlives a concurrent password change: when the change commits first the old
+  proof fails (401 `EmailLoginFailed`), and when the sign-in commits first the change ends its session.
+  Each failure counts in the sign-in bucket, against the address (under its `email_key`, whether an account has it or
+  not) and against the client: while the address holds 10 failures, or the client 20, within the last 15 minutes, every
+  further sign-in, also with the right proof, answers 429 `EmailLoginRateLimited` with `Retry-After` (seconds until the
+  oldest counted failure leaves the window) before the proof is checked. Without a public client address only the
+  address counts. The bucket is checked again, compared and counted without a pause in between, so parallel wrong
+  proofs get no more guesses than sequential ones. The sign-in bucket holds sign-ins only: anyone who knows the address
+  can fill it, so it never holds a password change or a transaction confirmation of an open session (they have the
+  session bucket of `password` below). The windows are kept in the memory of each instance (at most 100,000 addresses,
+  clients and sessions each, the least recently used dropped beyond). A malformed address or proof (400) counts nothing.
 - `POST /v1/wallet/email/password` (session): `{ loginProof, kdf, newLoginProof, newConfirmPublicKey, slots: [{ secretId,
 slot }] }` -> 200 `{ slots: [{ secretId, slot }] }`, the password change of an e-mail account. Its step-up is the current
   login proof instead of a passkey assertion. `slots` follows the rules of `POST /v1/wallet/seed/password`: one new
   passphrase slot for every secret of the account that has one, 1 to 41 entries. `kdf`, `newLoginProof` and
   `newConfirmPublicKey` are the parameters, the proof and the confirmation public key of the new password; the key is
   replaced with the verifier in the same transaction. In one transaction under the account's lock: the current proof is checked against the
-  stored verifier (401 `EmailLoginFailed`, counted and held like a failed sign-in of the address: 429
-  `EmailLoginRateLimited` with `Retry-After`), every passphrase slot is replaced (409 `PassphraseSlotsMismatch` when the
+  stored verifier (401 `EmailLoginFailed`), every passphrase slot is replaced (409 `PassphraseSlotsMismatch` when the
   request does not name exactly the secrets with a passphrase slot, 409 `EncryptedSecretIdTaken`), `verifier` and
   `auth_kdf` are replaced, and every other session of the account ends (its reload secret erased); the session of the
   request stays. Anything refused changes nothing. 409 `EmailAccountRequired` for an account without e-mail login
   (it changes its password with `POST /v1/wallet/seed/password`). It is one of the writes of the wallet seed's budget
   (429 `WalletSeedRateLimited` with `Retry-After`, section "Password wallet"), and the plaintext guard runs on its raw
-  body.
+  body. A wrong current proof counts in the session bucket, per account and session (the session of the request), which
+  it shares with the wrong signatures of the transaction confirmation (section "Transaction confirmation"): while the
+  session holds 10 such failures within the last 15 minutes, every further password change and confirmation of that
+  session, also with the right proof or signature, answers 429 `EmailLoginRateLimited` with `Retry-After`. Only a
+  holder of that session fills it: failed sign-ins never do, and it holds neither the sign-in of the address nor another
+  session. It is checked before the transaction and again under the row lock right before the comparison, without a
+  pause between check, comparison and count.
 
 Sessions are the `wallet_session` rows of every sign-in (described with the passkey sessions above): logout, expiry, the reload
 secret, every account route (seed, imported seeds, wallets, Bitcoin, portfolio, history) and the DFX sign-in by wallet
@@ -3031,9 +3042,11 @@ the digest, so the signature covers the challenge and the digest. This service v
   lock with the submit's `confirmation: { challengeId, signature }`: every refusal is 400
   `TransactionConfirmationInvalid` (a `challengeId` that is no UUID; no e-mail account or no key; no
   unused, unexpired `password-confirm` challenge of this account and session that ends with exactly `digest`, none of
-  these counted; a signature that is not 64 bytes of canonical base64url or does not verify, counted in the failure
-  throttle of the e-mail login). While that throttle holds the address or the client: 429 `EmailLoginRateLimited`
-  with `retryAfter`. Nothing is used up; the answer is #176's `VerifiedPasswordConfirmation` with the challenge and the
+  these counted; a signature that is not 64 bytes of canonical base64url or does not verify, counted in the session
+  bucket of the account and session, shared with the current proof of `POST /v1/wallet/email/password`). While that
+  bucket holds the session (10 failures in 15 minutes): 429 `EmailLoginRateLimited` with `retryAfter`, checked before
+  the challenge is read and again right before the signature is verified, without a pause between check, verification
+  and count. Failed sign-ins of the address never hold it. `client` is not used. Nothing is used up; the answer is #176's `VerifiedPasswordConfirmation` with the challenge and the
   key added.
 - `useConfirmation(runner, confirmed)`, under the spend lock right before the payment is queued, with the runner of
   that transaction: deletes the challenge there, only while `confirm_public_key` is still the key that verified (read
@@ -3062,10 +3075,14 @@ empty. A registration always sets the key and a password change replaces it with
   of the seed, at the cost of Argon2id, exactly as for the password wallet today.
 - A stolen login proof or session gives the ciphertext, not the seed: guessing the password stays offline at the cost
   of Argon2id, as for a stolen password-wallet session.
-- Online guessing: one uniform 401 and the failure throttle per address and per client; the Argon2id cost of each
-  guess lies on the guesser's device. Residual: the throttle is per instance, so N instances allow N times the
-  failures, and whoever knows an address can hold its sign-in for 15 minutes at a time with 10 wrong proofs (from any
-  clients); the owner's open sessions are not touched by that.
+- Online guessing: one uniform 401 and the sign-in bucket per address and per client; the Argon2id cost of each
+  guess lies on the guesser's device. Parallel attempts get no more guesses than sequential ones. Residual: the
+  buckets are per instance, so N instances allow N times the failures, and whoever knows an address can hold its
+  sign-in for 15 minutes at a time with 10 wrong proofs (from any clients). The owner's open sessions are not touched
+  by that: their password change and their transaction confirmation count in the session bucket, which only a holder of
+  the session fills.
+- A stolen session guesses the password through the step-up of `password` or a confirmation signature at most 10 times
+  per 15 minutes per instance (the session bucket); it cannot hold the owner's other sessions or the sign-in.
 - Enumeration: `prelogin` answers stand-in parameters for an unknown address, the failures of unknown addresses count
   like those of accounts, and `login` answers both alike. Residual: `register` answers 409 `EmailTaken` for a known
   address (limited like `register/finish`); an account registered with other parameters than the defaults, and the
@@ -3076,7 +3093,7 @@ empty. A registration always sets the key and a password change replaces it with
   passphrase slot it is a target for guessing the password offline at the cost of Argon2id, and it cannot confirm a
   payment, which needs the private key. A stolen session cannot send: a payment needs a signature of the password's
   key. An intercepted signature is useless: it signs one challenge of one session for one payment, used up when that
-  payment is queued. A wrong signature counts against the throttle of the login. Whoever knows the password (and holds
+  payment is queued. A wrong signature counts in the session bucket of its session. Whoever knows the password (and holds
   a session) can confirm, as they can sign in; a password can be phished, a passkey not.
 
 ### Out of scope
