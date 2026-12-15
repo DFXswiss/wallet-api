@@ -142,14 +142,19 @@ describe('POST /v1/wallet/session/activity (SEC-260)', () => {
       headers: authorization ? { authorization } : {},
     });
 
-  it('answers 403 WalletFeatureDisabled while the feature is off, before the session and the database', async () => {
+  it('belongs to no switch: records the use also while sessionReloadSecret is off', async () => {
     const { app, accounts, dataSource, baseUrl } = await startActivity(false, [{ '?column?': 1 }]);
     try {
       const response = await post(baseUrl, `Bearer ${token}`);
-      expect(response.status).toBe(403);
-      expect(await response.json()).toMatchObject({ code: 'WalletFeatureDisabled' });
-      expect(accounts.requireAccountId).not.toHaveBeenCalled();
-      expect(dataSource.query).not.toHaveBeenCalled();
+      expect(response.status).toBe(204);
+      expect(accounts.requireAccountId).toHaveBeenCalledWith(token);
+      expect(dataSource.query).toHaveBeenCalledTimes(1);
+      // The reload secret itself stays behind its switch.
+      const secret = await fetch(`${baseUrl}/v1/wallet/session/reload-secret`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${token}` },
+      });
+      expect(secret.status).toBe(403);
     } finally {
       await app.close();
     }

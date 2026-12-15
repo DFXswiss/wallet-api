@@ -109,7 +109,7 @@ class WalletFeaturesDto {
 
   @ApiProperty({
     description:
-      'Per-session secret for keeping the passkey wallet over a page reload (POST /v1/wallet/session/reload-secret) and its activity signal (POST /v1/wallet/session/activity)',
+      'Per-session secret for keeping the passkey wallet over a page reload (POST /v1/wallet/session/reload-secret)',
     example: false,
   })
   sessionReloadSecret: boolean;

@@ -292,9 +292,9 @@ field or value of a route that stays on refuses it while off as named below, wit
 - `portfolioHistory`: `GET /v1/wallet/portfolio` and `GET /v1/wallet/portfolio/history` (section "Portfolio"), and
   the portfolio job of the sync service, which does not run while the switch is off.
 - `sessionReloadSecret`: `POST /v1/wallet/session/reload-secret`, the per-session secret of a page reload of the
-  passkey wallet, and `POST /v1/wallet/session/activity`, the activity signal that keeps that secret within its idle
-  limit (section "Reload secret"). While it is off, both answer 403, and sign-out and a passkey revocation still erase a
-  secret stored while it was on.
+  passkey wallet (section "Reload secret"). While it is off, sign-out and a passkey revocation still erase a secret
+  stored while it was on. The activity signal `POST /v1/wallet/session/activity` belongs to no switch: the idle limit
+  of the password seed counts it whatever this switch says.
 - `ultra`: the five `/v1/wallet/ultra/:blockchain/*` routes (section "DFX Ultra").
 - `walletManagement`: every route of `/v1/wallet/wallets` (section "Wallets"): the wallet list of the account,
   watch-only wallets from addresses, extended public keys, or output descriptors, the script-type candidates of an
@@ -677,9 +677,10 @@ absolute limit stays the session's lifetime of 12 hours.
 What counts as use: activity of the user, not an open page. A use is recorded only by
 
 - the sign-in (a new session starts used), and
-- `POST /v1/wallet/session/activity` (same feature switch and session refusals as this route; 204, no body), which the
-  app sends only when its user touched, clicked, typed or scrolled on a visible page since its last signal, at most
-  every 30 seconds; this service writes the use at most once a minute per session (below).
+- `POST /v1/wallet/session/activity` (no feature switch; 401 `SessionRequired` or `SessionInvalid` as every session
+  route; 204, no body), which the app sends once when a sign-in opens the wallet and then only when its user touched,
+  clicked, typed or scrolled on a visible page since its last signal, at most every 30 seconds; this service writes the
+  use at most once a minute per session (below).
 
 No other request records a use: not the session check of the other routes, so neither the polling of balances, prices,
 history and sync nor anything else a page sends by itself; not `GET /v1/wallet/events`, neither its reconnects (the
@@ -688,14 +689,22 @@ open but abandoned page therefore loses the secret 15 minutes after its user's l
 at most once a minute per session (`WALLET_SESSION_TOUCH_SECONDS`), so the limit is measured to within that step; a use
 after the limit erases the secret in the same write instead of reviving it.
 
-The password seed follows the same limit (`wallet_session.reload_ended_at`): the first request that finds the session
-idle marks its reload ended for good, and from then on `GET /v1/wallet/seed` answers 401 `SessionInvalid` for the
+The password seed follows the same limit for a session whose client signals activity (`wallet_session.signalled_at`,
+set by its first activity signal): the first request that finds such a session idle marks its reload ended for good
+(`wallet_session.reload_ended_at`), and from then on `GET /v1/wallet/seed` answers 401 `SessionInvalid` for the
 session, also after a later activity signal. A password wallet that a device keeps unlocked ("Keep the wallet
 unlocked") keeps only a data key; the ciphertext it opens comes from that route, so after the idle limit a page reload
-of such a wallet needs a new passkey sign-in, which opens a new session. The cost: a session that was idle for 15
-minutes, also one whose page stayed open in the background, can no longer read the seed (a password change or an import
-with the password then needs a new sign-in), and a password step left open for 15 minutes after the sign-in needs a new
-sign-in too.
+of such a wallet needs a new passkey sign-in, which opens a new session. The app sends its first signal when a sign-in
+opens the wallet, before the session can go idle, and never on a restore (a reload is no activity), so a session of
+the app with the signal is always tracked. The cost for honest users: after a real idle time of 15 minutes, also with
+the page open in the background, the session no longer reads the seed (a password change, an export of the words or an
+import with the password then needs a new sign-in).
+
+A session whose client never signals (the app before DFXswiss/app#2058, at most 12 hours old) keeps the seed as
+before: only its reload secret ends, counted from the sign-in. So both rollout orders are safe: an app without the
+signal never loses the seed of an active user, and the app with the signal works against a wallet-api without the
+route (404). The remainder: until the app with the signal is deployed, password wallets kept unlocked are limited only
+by the browser.
 
 A client that sends the activity signal without its user gains nothing a token alone did not give before: within the
 idle limit the same token reads the secret from this route at once, and the secret alone opens nothing without the
@@ -2807,8 +2816,8 @@ gets a `prf` account; another value answers 400 `SeedProtectionInvalid`. The res
 - `GET /v1/wallet/seed`: `{ seedProtection: "prf" | "password", walletSeed }`. `walletSeed` is the stored seed in the
   form of an imported seed (`{ id, createdAt, updatedAt, payload, slots }`), or null for a `prf` account and for a
   `password` account that has not stored its seed yet (the device then sets it up before it shows an address). Only
-  while the session's reload is live (SEC-260, section "Reload secret"): once a request found the session idle for 15
-  minutes it answers 401 `SessionInvalid` for good, before the read budget.
+  while the session's reload is live (SEC-260, section "Reload secret"): once a request found a session that signals
+  activity idle for 15 minutes it answers 401 `SessionInvalid` for good, before the read budget.
 - `POST /v1/wallet/seed`: `{ id, payload, slots: [PassphraseSlot] }`, exactly one slot. 201 with the stored seed. One
   seed per account, only for a `password` account; it is never replaced or deleted through a route (deleting the account
   deletes it).
