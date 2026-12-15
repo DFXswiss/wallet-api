@@ -585,8 +585,13 @@ describe('speeding up a transaction against regtest (wallet-api, sync service, e
     await service.cancel(ACCOUNT, REGTEST, late.prepareId);
     expect(await submit(faster)).toMatchObject({ httpStatus: 200, body: { status: 'broadcast' } });
     expect(mempool()).not.toContain(payment.txid);
-    // The payment's change is gone with it: no new prepare selects it, whether or not the sync service has seen it.
-    expect(await code(() => onChange())).toEqual({ status: 422, code: 'InsufficientFunds' });
+    // The payment's change is gone with it: no new prepare selects it, whether or not the sync service has seen that
+    // yet (until it stores the speed-up's change at the same address nothing is left; then only that one is offered).
+    const right = await onChange().then(
+      (prepared) => prepared.inputs.map((input) => input.txid),
+      (error: unknown) => (error instanceof HttpException ? (error.getResponse() as { code: string }).code : error),
+    );
+    expect([[faster.txid], 'InsufficientFunds']).toContainEqual(right);
 
     // The change of the live version is spendable; a cancellation (not refused for a prepared payment) that is then
     // sent takes it away, and the prepared payment on it is refused at its submit, never queued.
