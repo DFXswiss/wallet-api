@@ -1,0 +1,78 @@
+import { Controller, HttpCode, Param, Post, Req, Res, UseGuards } from '@nestjs/common';
+import { ApiBearerAuth, ApiOkResponse, ApiParam, ApiTags } from '@nestjs/swagger';
+import { Response } from 'express';
+import { AuthenticatedRequest, SessionGuard } from '../auth/session.guard';
+import { ClientKeyService } from '../common/client-key.service';
+import { RequireWalletFeature, WalletFeatureGuard } from '../config/wallet-feature.guard';
+import { retryWhenBusy } from '../passkey/passkey.controller';
+import { PasskeyService } from '../passkey/passkey.service';
+import { BitcoinFamilyGuard } from './bitcoin-family.guard';
+import { BlockchainParam, retryLater } from './bitcoin-send.controller';
+import { BitcoinSendService } from './bitcoin-send.service';
+import { TransactionConfirmationBeginResponseDto } from './bitcoin-submit.dto';
+import { PrepareLimiter } from './prepare-limiter';
+
+// The begin of a transaction confirmation (feature `transactionPasskeyConfirmation`, README.md "Transaction
+// confirmation"). Guard order: BitcoinFamilyGuard (403 WalletFamilyDisabled), WalletFeatureGuard (403
+// WalletFeatureDisabled while the feature is off, before the session check and any database access), SessionGuard, then
+// the prepare budget and the service.
+@ApiTags('bitcoin')
+@ApiBearerAuth()
+@RequireWalletFeature('transactionPasskeyConfirmation')
+@UseGuards(BitcoinFamilyGuard, WalletFeatureGuard, SessionGuard)
+@Controller('wallet/bitcoin/:blockchain/prepare')
+export class TransactionConfirmationController {
+  constructor(
+    private readonly send: BitcoinSendService,
+    private readonly passkeys: PasskeyService,
+    private readonly clients: ClientKeyService,
+    private readonly prepares: PrepareLimiter,
+  ) {}
+
+  @Post(':prepareId/confirm/begin')
+  @HttpCode(200)
+  @BlockchainParam()
+  @ApiParam({
+    name: 'prepareId',
+    description: 'A live, unsubmitted prepared payment of this account: a payment, a cancellation or a DFX Ultra one.',
+  })
+  @ApiOkResponse({
+    type: TransactionConfirmationBeginResponseDto,
+    description:
+      'WebAuthn request options for the active passkeys of the account; the challenge carries the digest of this ' +
+      'prepared payment and is valid for this session for 5 minutes, once. 404 `PrepareNotFound`, ' +
+      '`PasskeyCredentialNotFound`; 409 `PrepareAlreadySubmitted`; 410 `PrepareExpired`; 429 `PrepareRateLimited`, ' +
+      '`ChallengeRateLimited`; 503 `ChallengeLockBusy`.',
+  })
+  async begin(
+    @Req() request: AuthenticatedRequest,
+    @Param('blockchain') blockchain: string,
+    @Param('prepareId') prepareId: string,
+    @Res({ passthrough: true }) response: Response,
+  ): Promise<TransactionConfirmationBeginResponseDto> {
+    const walletAccountId = request.walletAccountId as string;
+    // A confirmation belongs to a prepare: it uses the same budget, after the guards and before any service check.
+    this.prepares.take(walletAccountId);
+    let target;
+    try {
+      target = await this.send.confirmationTarget(walletAccountId, blockchain, prepareId);
+    } catch (error) {
+      retryLater(response, error);
+    }
+    const result = await retryWhenBusy(response, () =>
+      this.passkeys.beginConfirmation(
+        walletAccountId,
+        request.walletSessionKey as string,
+        this.clients.keysOf(request),
+        target,
+        request.headers.origin,
+      ),
+    );
+    return {
+      ...result.options,
+      challengeId: result.challengeId,
+      prepareId: target.prepareId,
+      txid: target.txid,
+    } as TransactionConfirmationBeginResponseDto;
+  }
+}

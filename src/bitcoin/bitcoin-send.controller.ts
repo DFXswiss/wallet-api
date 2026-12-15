@@ -107,7 +107,7 @@ export class BitcoinSendController {
     this.submits.take(request.walletAccountId as string);
     let result: SubmitResult;
     try {
-      result = await this.send.submit(request.walletAccountId, blockchain, dto);
+      result = await this.send.submit(request.walletAccountId, blockchain, dto, request.walletSessionKey);
     } catch (error) {
       retryLater(response, error);
     }

@@ -136,7 +136,7 @@ export class UltraController {
     this.signatures.take(request.walletAccountId as string);
     let result: SubmitResult;
     try {
-      result = await this.ultra.submit(request.walletAccountId as string, blockchain, dto);
+      result = await this.ultra.submit(request.walletAccountId as string, blockchain, dto, request.walletSessionKey);
     } catch (error) {
       retryLater(response, error);
     }

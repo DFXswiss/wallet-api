@@ -17,6 +17,8 @@ import {
   WatchedStatus,
 } from '../../src/bitcoin/bitcoin-send.store';
 import { compareUtxos } from '../../src/bitcoin/coin-selection';
+import type { TransactionConfirmations } from '../../src/bitcoin/transaction-confirmations';
+import { walletError } from '../../src/common/wallet-error';
 import type { StoredDerivation } from '../../src/bitcoin/hardware-wallet';
 import type { MempoolAncestor } from '../../src/bitcoin/package-fee';
 import { WalletFeatures } from '../../src/config/wallet-features';
@@ -168,14 +170,30 @@ export class MemorySendStore {
     return row && row.walletAccountId === walletAccountId && row.blockchain === blockchain ? this.view(row) : undefined;
   }
 
+  /** Live `confirm` challenges (feature `transactionPasskeyConfirmation`) by id, as `passkey_challenge` holds them. */
+  readonly confirmations = new Map<
+    string,
+    { challenge: string; walletAccountId: string; sessionKey: string; expiresAt: number }
+  >();
+
+  /** Like the SQL: any prepared payment of the account on the blockchain, single-key or Ultra. */
+  async findConfirmable(id: string, walletAccountId: string, blockchain: string) {
+    const row = this.prepared.get(id);
+    return row && row.walletAccountId === walletAccountId && row.blockchain === blockchain
+      ? { id: row.id, txid: row.txid, submittedAt: row.submittedAt, live: this.live(row) }
+      : undefined;
+  }
+
   async underSpendLock<T>(
     blockchain: string,
     walletAccountId: string | null,
     work: (tx: SpendTransaction) => Promise<T>,
   ): Promise<T> {
     this.locks.push([blockchain, walletAccountId]);
-    // Like the database transaction: when the work fails, the expiries it moved (a release) roll back.
+    // Like the database transaction: when the work fails, the expiries it moved (a release) and the confirmations it
+    // used roll back.
     const expiries = new Map([...this.prepared].map(([id, row]) => [id, row.expiresAt]));
+    const confirmations = new Map(this.confirmations);
     try {
       return await work(new MemorySpendTransaction(this, blockchain) as unknown as SpendTransaction);
     } catch (error) {
@@ -185,6 +203,8 @@ export class MemorySendStore {
           row.expiresAt = expiresAt;
         }
       }
+      this.confirmations.clear();
+      confirmations.forEach((value, key) => this.confirmations.set(key, value));
       throw error;
     }
   }
@@ -510,6 +530,26 @@ class MemorySpendTransaction {
     return released;
   }
 
+  /** Like the SQL: deletes the unused, unexpired `confirm` challenge of the same account and session, or refuses. */
+  async useConfirmation(
+    confirmation: { challengeId: string; challenge: string; walletAccountId: string; sessionKey: string } | null,
+  ): Promise<void> {
+    if (confirmation === null) {
+      return;
+    }
+    const row = this.store.confirmations.get(confirmation.challengeId);
+    if (
+      !row ||
+      row.challenge !== confirmation.challenge ||
+      row.walletAccountId !== confirmation.walletAccountId ||
+      row.sessionKey !== confirmation.sessionKey ||
+      row.expiresAt <= this.store.now()
+    ) {
+      throw walletError(400, 'TransactionConfirmationInvalid');
+    }
+    this.store.confirmations.delete(confirmation.challengeId);
+  }
+
   async queue(outgoing: NewOutgoing): Promise<boolean> {
     // Like the SQL: one row per prepared payment; another payment's row with the same txid does not count.
     if (this.store.rowOf(outgoing.prepareId)) {
@@ -548,6 +588,7 @@ export type SendSetup = {
   timing?: SubmitTiming;
   features?: WalletFeatures;
   prices?: PriceValueService;
+  confirmations?: TransactionConfirmations;
 };
 
 /**
@@ -563,6 +604,7 @@ export function sendSetup(options: SendSetup = {}) {
     options.timing ?? { waitMs: 200, pollMs: 10 },
     options.features,
     options.prices,
+    options.confirmations,
   );
   return { service, store };
 }

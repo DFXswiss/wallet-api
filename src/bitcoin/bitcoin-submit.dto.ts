@@ -1,8 +1,52 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { IsBoolean, IsString } from 'class-validator';
+import { Allow, IsBoolean, IsString } from 'class-validator';
 import { IsAbsentOr } from '../common/is-absent-or.decorator';
 import type { CancellationState } from './bitcoin-cancel';
 import { BitcoinPreparedInputDto, BitcoinPreparedOutputDto } from './bitcoin-prepare.dto';
+
+/**
+ * A transaction confirmation (feature `transactionPasskeyConfirmation`, README.md "Transaction confirmation"): the
+ * `challengeId` of `POST prepare/:prepareId/confirm/begin` and the WebAuthn assertion of a passkey of the account for its
+ * challenge, without PRF results. The service checks every field.
+ */
+export class TransactionConfirmationDto {
+  @ApiProperty({ format: 'uuid' })
+  challengeId: string;
+
+  @ApiProperty({
+    type: 'object',
+    additionalProperties: true,
+    description: 'The `PublicKeyCredential` of `navigator.credentials.get` as JSON (WebAuthn level 3), no PRF results.',
+  })
+  response: Record<string, unknown>;
+}
+
+/** `POST /v1/wallet/bitcoin/:blockchain/prepare/:prepareId/confirm/begin`: WebAuthn request options and their id. */
+export class TransactionConfirmationBeginResponseDto {
+  @ApiProperty({ description: 'base64url: 32 random bytes, then the SHA-256 digest of the prepared payment.' })
+  challenge: string;
+
+  @ApiProperty()
+  rpId: string;
+
+  @ApiProperty()
+  timeout: number;
+
+  @ApiProperty({ enum: ['required'] })
+  userVerification: string;
+
+  @ApiProperty({ type: 'array', items: { type: 'object' }, description: 'The active passkeys of the account.' })
+  allowCredentials: Record<string, unknown>[];
+
+  @ApiProperty({ format: 'uuid', description: 'Pass with the assertion as `confirmation.challengeId` to submit.' })
+  challengeId: string;
+
+  @ApiProperty({ format: 'uuid' })
+  prepareId: string;
+
+  @ApiProperty({ description: 'The txid of the prepared payment the challenge is bound to.' })
+  txid: string;
+}
 
 // The decorators check only JSON type and presence (400 `BadRequest`). Format and size are checked by BitcoinService,
 // which answers the documented codes (`PrepareNotFound`, `SubmitPayloadInvalid`, `TransactionInvalid`, ...).
@@ -24,6 +68,21 @@ export class BitcoinSubmitRequestDto {
   @IsAbsentOr()
   @IsString()
   psbt?: string;
+
+  @ApiPropertyOptional({
+    type: () => TransactionConfirmationDto,
+    description:
+      'Feature `transactionPasskeyConfirmation`: the passkey assertion of `POST prepare/:prepareId/confirm/begin` for ' +
+      'this prepared payment. While the feature is on, a signed submit that queues the payment needs it (403 ' +
+      '`TransactionConfirmationRequired` without it, 400 `TransactionConfirmationInvalid` for one that is not valid ' +
+      'for exactly this payment, account and session, or is used or expired); a repeat of an already queued payment and ' +
+      'a submit without a signed transaction answer without it. While the feature is off it is ignored.',
+  })
+  // Kept by the whitelist but not validated here: while the feature is off the field is ignored whatever it holds, as
+  // before the feature, and while it is on the service answers every malformed value with 400
+  // `TransactionConfirmationInvalid`.
+  @Allow()
+  confirmation?: TransactionConfirmationDto;
 }
 
 export type BitcoinOutgoingStatus = 'queued' | 'broadcast' | 'rejected' | 'failed' | 'confirmed' | 'replaced';

@@ -19,18 +19,25 @@ import { UltraController } from './ultra/ultra.controller';
 import { UltraService } from './ultra/ultra.service';
 import { UltraStore } from './ultra/ultra.store';
 import { UltraSignatureLimiter } from './ultra/ultra-signature-limiter';
+import { ClientKeyService } from '../common/client-key.service';
+import { PasskeyModule } from '../passkey/passkey.module';
+import { TransactionConfirmationController } from './transaction-confirmation.controller';
+import { TransactionConfirmations } from './transaction-confirmations';
 
 @Module({
-  imports: [AuthModule, WalletConfigModule, ChainModule, PricesModule],
+  imports: [AuthModule, WalletConfigModule, ChainModule, PricesModule, PasskeyModule],
   controllers: [
     BitcoinController,
     BitcoinSendController,
     BitcoinCancelController,
     BitcoinBalanceHistoryController,
     UltraController,
+    TransactionConfirmationController,
   ],
   providers: [
     BitcoinSendService,
+    TransactionConfirmations,
+    ClientKeyService,
     BitcoinSendStore,
     UltraService,
     UltraStore,

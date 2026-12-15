@@ -26,6 +26,7 @@ import {
   readAuthenticatorAttachment,
   type PasskeyResponseLike,
 } from './webauthn.verifier';
+import { ConfirmationTarget, challengeConfirms, confirmationChallenge } from './transaction-confirmation';
 
 /**
  * Lifetime of a challenge. The WebAuthn timeout of 60 seconds is only a hint to the browser, and a platform passkey
@@ -154,6 +155,19 @@ export const RECORD_BEGIN_SQL = `WITH "expired" AS (
 )
 INSERT INTO "passkey_ceremony_begin" ("client_key", "client_network_key", "expires_at") VALUES ($2, $3, $4)`;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+/** The ceremonies of one session of an account, counted per session and account like a revocation. */
+function isSessionCeremony(purpose: PasskeyChallengePurpose): boolean {
+  return purpose === 'revoke' || purpose === 'step-up' || purpose === 'confirm';
+}
+
+/** A checked transaction confirmation that is not used up yet (`PasskeyService.verifyConfirmation`). */
+export type VerifiedConfirmation = {
+  challengeId: string;
+  challenge: string;
+  walletAccountId: string;
+  sessionKey: string;
+};
 
 function uniqueViolation(error: unknown): boolean {
   if (typeof error !== 'object' || error === null) {
@@ -475,13 +489,103 @@ export class PasskeyService {
     await this.consumeChallenge(challenge.id);
   }
 
-  /** The begin of a ceremony of one session of an account (`revoke` or `step-up`). */
+  /**
+   * The begin of a transaction confirmation (feature `transactionPasskeyConfirmation`): a step-up ceremony of this
+   * session whose challenge carries the digest of exactly one prepared payment (`target`, see
+   * `transaction-confirmation.ts`). It counts like a revoke challenge, under its own purpose `confirm`.
+   */
+  async beginConfirmation(
+    walletAccountId: string,
+    sessionKey: string,
+    client: ClientKeys | null,
+    target: ConfirmationTarget,
+    origin?: string,
+  ): Promise<AuthenticateBeginResult> {
+    return this.beginAccountCeremony(
+      'confirm',
+      walletAccountId,
+      sessionKey,
+      client,
+      origin,
+      confirmationChallenge(target),
+    );
+  }
+
+  /**
+   * Checks a transaction confirmation (`{ challengeId, response }`) without using it up: a `confirm` challenge of
+   * {@link beginConfirmation} of the same account and session that carries the digest of exactly `target`, answered by
+   * an active passkey of the account with user verification, unused and unexpired. Every refusal is 400
+   * `TransactionConfirmationInvalid` (PRF results included: they never reach this service). The caller uses the
+   * challenge up in the transaction that queues the payment (`SpendTransaction.useConfirmation`), so a payment that is
+   * refused afterwards keeps it, and one confirmation queues at most one payment.
+   */
+  async verifyConfirmation(
+    walletAccountId: string,
+    sessionKey: string,
+    target: ConfirmationTarget,
+    body: unknown,
+  ): Promise<VerifiedConfirmation> {
+    const invalid = () => walletError(400, 'TransactionConfirmationInvalid');
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      throw invalid();
+    }
+    const payload = body as Record<string, unknown>;
+    const response = payload.response as (AuthenticationResponseJSON & PasskeyResponseLike) | undefined;
+    if (!response || typeof response !== 'object' || typeof response.id !== 'string' || !response.response) {
+      throw invalid();
+    }
+    if (hasPrfResults(response)) {
+      throw invalid();
+    }
+    let rp: { rpId: string; origin: string };
+    let challenge: PasskeyChallenge;
+    try {
+      rp = this.relyingParty.assertConfigured(clientDataOrigin(response.response?.clientDataJSON));
+      challenge = await this.findUsableChallenge(response.response?.clientDataJSON, payload.challengeId, 'confirm');
+    } catch {
+      throw invalid();
+    }
+    if (
+      challenge.walletAccountId !== walletAccountId ||
+      challenge.sessionKey !== sessionKey ||
+      !challengeConfirms(challenge.challenge, target)
+    ) {
+      throw invalid();
+    }
+    const credential = await this.credentials.findOneBy({ credentialId: response.id, walletAccountId });
+    if (!credential || credential.revokedAt) {
+      throw invalid();
+    }
+    try {
+      const verified = await this.verifier.verifyAuthentication({
+        response,
+        expectedChallenge: challenge.challenge,
+        expectedOrigin: rp.origin,
+        expectedRPID: rp.rpId,
+        credential: {
+          id: credential.credentialId,
+          publicKey: credential.publicKey,
+          counter: 0,
+          transports: this.parseTransports(credential),
+        },
+      });
+      if (!verified.verified) {
+        throw invalid();
+      }
+    } catch {
+      throw invalid();
+    }
+    return { challengeId: challenge.id, challenge: challenge.challenge, walletAccountId, sessionKey };
+  }
+
+  /** The begin of a ceremony of one session of an account (`revoke`, `step-up` or `confirm`). */
   private async beginAccountCeremony(
-    purpose: 'revoke' | 'step-up',
+    purpose: 'revoke' | 'step-up' | 'confirm',
     walletAccountId: string,
     sessionKey: string,
     client: ClientKeys | null,
     origin?: string,
+    challengeBytes?: Uint8Array,
   ): Promise<AuthenticateBeginResult> {
     const rp = this.relyingParty.assertConfigured(origin);
     const credentials = await this.credentials.findBy({ walletAccountId });
@@ -498,6 +602,7 @@ export class PasskeyService {
         type: 'public-key' as const,
         transports: this.parseTransports(credential),
       })),
+      ...(challengeBytes ? { challenge: challengeBytes } : {}),
     });
     const stored = await this.storeChallenge(
       options.challenge,
@@ -656,8 +761,8 @@ export class PasskeyService {
     id = randomUUID(),
     sessionKey: string | null = null,
   ): Promise<PasskeyChallenge> {
-    // A step-up challenge is counted like a revoke challenge, under its own purpose.
-    const revoke = purpose === 'revoke' || purpose === 'step-up';
+    // A step-up or confirm challenge is counted like a revoke challenge, under its own purpose.
+    const revoke = isSessionCeremony(purpose);
     // A revocation is owned by its account and session; an unowned one would escape the per-session limit.
     if (revoke && (!walletAccountId || !sessionKey)) {
       throw new Error('A revoke challenge needs its wallet account and session');
@@ -693,7 +798,7 @@ export class PasskeyService {
     id: string,
     sessionKey: string | null,
   ): Promise<PasskeyChallenge> {
-    const revoke = purpose === 'revoke' || purpose === 'step-up';
+    const revoke = isSessionCeremony(purpose);
     return this.dataSource.transaction(async (manager) => {
       await manager.query(`SELECT set_config('lock_timeout', $1, true)`, [`${CHALLENGE_LOCK_TIMEOUT_MS}ms`]);
       await manager.query('SELECT pg_advisory_xact_lock($1::bigint)', [CHALLENGE_ADVISORY_LOCK]);

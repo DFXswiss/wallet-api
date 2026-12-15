@@ -94,6 +94,15 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     userMessage: 'The signature of the payment is not valid. Nothing was sent.',
     retryable: false,
   },
+  // The passkey confirmation of the payment (feature `transactionPasskeyConfirmation`).
+  TransactionConfirmationRequired: {
+    userMessage: 'Please confirm this payment with your passkey. Nothing was sent.',
+    retryable: false,
+  },
+  TransactionConfirmationInvalid: {
+    userMessage: 'The passkey confirmation of this payment is not valid. Nothing was sent.',
+    retryable: false,
+  },
   // The request cannot succeed as it is.
   AddressesOfSeveralWallets: {
     userMessage: 'A payment can only spend the coins of one wallet. Please send from one wallet at a time.',

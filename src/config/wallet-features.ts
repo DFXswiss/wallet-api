@@ -43,6 +43,11 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 //   of the account and its history, and the sync job that computes them (README.md, "Portfolio").
 // - `sessionReloadSecret`: `POST /v1/wallet/session/reload-secret`, the per-session secret the passkey wallet keeps
 //   its page-reload entry under, handed out only while the session is live (README.md, "Reload secret").
+// - `transactionPasskeyConfirmation`: `POST /v1/wallet/bitcoin/:blockchain/prepare/:prepareId/confirm/begin`, the
+//   passkey ceremony bound to one prepared payment, and the field `confirmation` that `POST submit` of the Bitcoin and
+//   Ultra routes then require before they queue a signed payment (README.md, "Transaction confirmation"); while off,
+//   the begin route answers 403 `WalletFeatureDisabled` and submit ignores `confirmation`, exactly as before the
+//   feature.
 // - `ultra`: the DFX Ultra 2-of-3 multisig account, the routes `/v1/wallet/ultra/:blockchain/*` (README.md, "DFX
 //   Ultra").
 // - `walletManagement`: the `/v1/wallet/wallets` routes, the wallet list of the account, watch-only wallets from
@@ -66,6 +71,7 @@ export const WALLET_FEATURES = [
   'passwordWallet',
   'portfolioHistory',
   'sessionReloadSecret',
+  'transactionPasskeyConfirmation',
   'ultra',
   'walletManagement',
 ] as const;
