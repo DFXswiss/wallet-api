@@ -8,6 +8,7 @@ import {
   requestExpired,
 } from '../../bitcoin/chain/address-request';
 import { ElectrumTimeoutError } from './electrum-client';
+import type { FeeHistogram } from '../../bitcoin/fee-estimates';
 
 export type StoredBlock = { height: number; hash: string; time: Date };
 
@@ -137,11 +138,13 @@ export class BitcoinStore {
     );
   }
 
-  async saveFees(estimates: Record<string, number>): Promise<void> {
+  /** The estimates and the top of the mempool fee histogram (null: the server gave none) of one fee run. */
+  async saveFees(estimates: Record<string, number>, histogram: FeeHistogram | null): Promise<void> {
     await this.db.query(
-      `INSERT INTO "btc_fee_estimate" ("blockchain", "estimates", "synced_at") VALUES ($1, $2, now())
-       ON CONFLICT ("blockchain") DO UPDATE SET "estimates" = $2, "synced_at" = now()`,
-      [this.blockchain, JSON.stringify(estimates)],
+      `INSERT INTO "btc_fee_estimate" ("blockchain", "estimates", "mempool_histogram", "synced_at")
+       VALUES ($1, $2, $3, now())
+       ON CONFLICT ("blockchain") DO UPDATE SET "estimates" = $2, "mempool_histogram" = $3, "synced_at" = now()`,
+      [this.blockchain, JSON.stringify(estimates), histogram === null ? null : JSON.stringify(histogram)],
     );
   }
 

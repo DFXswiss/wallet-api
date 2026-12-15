@@ -128,6 +128,7 @@ Wallet API decides which chain families the passkey wallet offers. The app shows
     "fiatValues": false,
     "hardwareWallets": false,
     "lastPasskeyConfirmation": false,
+    "nextBlockFee": false,
     "passwordWallet": false,
     "portfolioHistory": true,
     "sessionReloadSecret": false,
@@ -247,6 +248,10 @@ field or value of a route that stays on refuses it while off as named below, wit
   passkey is revoked as any other. The app's full-stack E2E (DFXswiss/app,
   `e2e-stack/specs/passkey-wallet-block.spec.ts`) tests the refusal against a local run of this service, so it needs
   the switch on in `loc.ts`. Switching it on in Staging and Production waits for the app that sends `confirmLast`.
+- `nextBlockFee`: `nextBlock` of `GET fees`, and, with `customFeeRate`, the custom bound up to 1000 sat/vB (section
+  "`GET fees`"). It switches no route: while it is off, `GET fees` has no `nextBlock` and `custom` and prepare keep
+  the bound of `customFeeRate`, exactly as before the feature. The sync service stores the mempool fee histogram
+  whatever the switch says.
 - `passwordWallet`: the wallet seed of a passkey without PRF under a personal password (section "Password wallet"):
   `GET` and `POST /v1/wallet/seed`, `POST /v1/wallet/seed/password/begin` and `POST /v1/wallet/seed/password`, the
   field `seedProtection` of `POST /v1/wallet/register/finish` (while off, a request that carries it answers 403
@@ -1081,7 +1086,8 @@ with `renderReceiptPdf`; see [docs/receipts.md](docs/receipts.md).
 
 ### `GET fees`
 
-Response 200: `{ blockchain, source, unit: "sat/vB", rates: { fast, normal, slow }, syncedAt, stale }`. Rates are
+Response 200: `{ blockchain, source, unit: "sat/vB", rates: { fast, normal, slow }, syncedAt, stale }` (with
+`custom` and `nextBlock` of the features below). Rates are
 multiples of 0.1 sat/vB taken from the node's estimates that the sync service stores (`btc_fee_estimate`) for the
 targets 1, 6, and 144 blocks (the next target above, or the largest present), rounded up to the next 0.1 after
 subtracting 0.005 sat/vB (no further rounding: 0.2 and 0.2049 give 0.2, 0.2051 gives 0.3, 1.326 gives 1.4), at least
@@ -1106,6 +1112,45 @@ in sat/vB (multiples of 0.1) of a custom rate (`feeRateSatPerVb` of `POST prepar
 For example `rates: { fast: 12, normal: 6, slow: 2 }` gives `custom: { min: 0.1, max: 60 }`, and `fast: 1` gives
 `max: 10`. Prepare checks the same bounds against the stored estimates when it runs; with `stale: true` the bounds may
 differ from those prepare finds. While the feature is off there is no `custom`.
+
+While the feature `nextBlockFee` is on as well, `max` is 1000 whatever `fast` is: the bound of `feeRateSatPerVb`
+itself. The narrow bound follows `fast`, which lags a rising network (the node's estimate comes from blocks already
+mined), so it refused the rate a payment needs exactly when the mempool fills up, and it could lie below `nextBlock`.
+The guard against a typing error is the app's warning before the payment is confirmed; prepare still refuses a fee
+above the amount (422 `FeeExceedsAmount`).
+
+While the feature `nextBlockFee` is on (section "Features"), the answer adds `nextBlock`, the rate in sat/vB for a
+payment that should be in the next block (the fee option "Ultra" of the app; not the multisig accounts of section "DFX
+Ultra"). The sync service stores the mempool fee histogram of its Electrum server
+with the estimates (`mempool.get_fee_histogram`; `btc_fee_estimate.mempool_histogram`, its top 4,000,000 vB).
+electrs 0.12 answers one pair per power-of-two band of whole sat/vB, labelled with the band's highest whole rate.
+`nextBlock` is one above the label of the band at which the vsize from the top reaches 10,000 vB, so less than
+10,000 vB of the mempool pays as much or more; at least `fast`, at most 1000; `fast` when the mempool is smaller.
+Without a stored histogram (a server that refuses the method, or before the first fee run) there is no `nextBlock`.
+Outside `prd`, an answer with the fallback rates (`source: "fallback"`) still takes `nextBlock` from a stored
+histogram, without checking its age (`stale` is false there).
+
+How the depth was chosen, and what it does not promise (DFXswiss/wallet-api#167): on 5,081 mempool states of
+mempool.space between 2026-11-06 and 2026-12-14 (its statistics of one day, one week and one month), the rate this
+method gives with electrs' bands, without the floor at `fast`, was at least the lowest effective fee rate of the next
+block (coinbase left out) in 5,079 (99.96 %, 95 % interval 99.86 % to 99.995 %), and the 1,931 blocks those states
+precede had a miss in 2 (99.90 %, 99.63 % to 99.99 %). Both misses were states with less than 10,000 vB above
+1 sat/vB, answered 1 sat/vB, before a block with a lowest rate of 1.00 and 1.01 sat/vB some 20 minutes later. 25,000
+vB made 99.88 %, 50,000 vB 99.74 %, and the projected first block alone (1,000,000 vB) 86 %. The point estimate
+reaches 99.9 %, the lower end of its interval does not, and the period had no fee spike (the highest lowest rate of a
+block was 14.4 sat/vB). The price: `nextBlock` was 16 sat/vB in the median, eight times the median rate of the next
+block. No fee rate can promise the next block: the next block can be found before the payment has reached the miners'
+templates, 14 of the 5,340 blocks of the period were empty (0.26 %), and a miner may leave a payment out.
+`nextBlock` is the rate that makes the fee rate no reason to miss the next block.
+
+Limits of that backtest: electrs puts each transaction into a band by its own fee rate (`fees.base` of its mempool
+entry over its vsize), not by the rate of its package, while the backtest used mempool.space's effective (package)
+rates. A child that pays for a parent (CPFP) lifts the parent's effective rate but not its band in electrs, so the
+stored histogram may show less vsize at the top than the miners see, and `nextBlock` may come out lower than the
+backtest suggests; the backtest does not cover that difference. mempool.space's mempool is also not the mempool of
+DFX's node, whose policy and view of unconfirmed transactions can differ. The statistics of one day, one week and one
+month overlap in time; the scripts of the backtest are not kept, so whether overlapping states were counted once can
+no longer be verified, and the figures above may count some states twice.
 
 Errors: 404 `EsploraNotConfigured` (unknown `:blockchain`, or `BitcoinRegtest` on `prd`); 503
 `FeeEstimatesUnavailable`.

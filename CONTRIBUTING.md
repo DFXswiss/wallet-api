@@ -136,7 +136,8 @@ The heavy suites need a Postgres database. They are no required check and start 
   CoinTracking export, of the wallets of an account
   (routes, the shared plaintext detector, and the migration `1799010000000-WalletManagement`), and of the fiat balances
   (their sync jobs, the route, and the migration `1799100000000-FiatBalance`), of the reload secret of a session (the
-  route and the migration `1799140000000-SessionReloadSecret`), among them the grants of the two
+  route and the migration `1799140000000-SessionReloadSecret`), of the fee rates (the migrations
+  `1799170000000-FractionalFeeRate` and `1799200000000-FeeHistogram`), among them the grants of the two
   database roles, and 100 % coverage of their modules; it also runs the passkey database tests (`test/passkey/`), which
   are not counted in its coverage.
 - `npm run test:spark` (Spark tests; needs `SYNC_TEST_DATABASE_URL` as well): the Spark endpoints, their tables and
@@ -895,7 +896,10 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    `feeRateSatPerVb` in `POST prepare` (422 `FeeRateOutOfRange`, `feeRateLimits`), and while it is off both answer
    exactly as before the feature (README.md, "Features"; `test/custom-fee-rate.spec.ts` tests both positions).
    Recommendation: keep it so; refusing `feeRateSatPerVb` while the feature is off would break the clients that send
-   it today. Deviation: `passwordWallet` is also a request value of
+   it today. Deviation: `nextBlockFee` refuses no route either: it adds `nextBlock` to `GET fees` and widens the bound
+   of `customFeeRate`, and while it is off both routes answer exactly as before (`test/next-block-fee.spec.ts` tests
+   both positions); the fee job of the sync service stores the mempool fee histogram whatever it says.
+   Recommendation: keep it so; the histogram is one more read of the same job. Deviation: `passwordWallet` is also a request value of
    the imported-seed writes, which stay on, and of the key slots of the wallet routes (`walletManagement`): while it is
    off, a `passphrase` slot answers 400 `SlotKindNotSupported`
    (not 403) after the session check, the JSON type check, and the write budget of the route (429

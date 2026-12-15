@@ -27,6 +27,11 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 // - `hardwareWallets`: the request field `bip32Derivation` of `POST /v1/wallet/bitcoin/:blockchain/prepare`, BIP-32
 //   derivation for a hardware wallet (README.md, "Hardware wallets"); while off, `true` answers 403
 //   `WalletFeatureDisabled` before the service's other checks (BitcoinSendService.prepare).
+// - `nextBlockFee`: `nextBlock` of `GET /v1/wallet/bitcoin/:blockchain/fees`, the rate that puts a payment near the top
+//   of the projected next block (README.md, "GET fees"), and, while `customFeeRate` is on, the wider bound of a custom
+//   fee rate (`max` 1000 sat/vB instead of 5 times `fast`); while off, both routes answer as before the feature
+//   (ChainService.fees, BitcoinSendService.prepare). The sync service stores the mempool histogram it needs whatever
+//   the switch says.
 // - `lastPasskeyConfirmation`: `POST /v1/wallet/revoke/finish` refuses the last active passkey of an account without
 //   `confirmLast: true` (409 `LastCredential`, measure M-05). It has no route of its own: while it is off, the
 //   revocation behaves as without the feature.
@@ -57,6 +62,7 @@ export const WALLET_FEATURES = [
   'fiatValues',
   'hardwareWallets',
   'lastPasskeyConfirmation',
+  'nextBlockFee',
   'passwordWallet',
   'portfolioHistory',
   'sessionReloadSecret',

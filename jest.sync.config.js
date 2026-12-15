@@ -29,6 +29,8 @@ module.exports = {
     '<rootDir>/test/wallet-lookups.spec.ts',
     // A custom fee rate (feature customFeeRate): its bounds in a prepare and in `fees`.
     '<rootDir>/test/custom-fee-rate.spec.ts',
+    // The next-block fee rate and the wide custom bound (feature nextBlockFee).
+    '<rootDir>/test/next-block-fee.spec.ts',
     // The passkey database tests: full challenge pools and revocation on Postgres (the passkey modules are covered by
     // `npm test`, not here).
     '<rootDir>/test/passkey/**/*.db-spec.ts',
@@ -107,6 +109,8 @@ module.exports = {
     'src/migrations/1799161000000-BitcoinCancel.ts',
     // Fee rates in 0.1 sat/vB steps in the prepared payments.
     'src/migrations/1799170000000-FractionalFeeRate.ts',
+    // The mempool fee histogram of the next-block rate (feature nextBlockFee).
+    'src/migrations/1799200000000-FeeHistogram.ts',
     // The derivation of a hardware wallet's keys in a prepared payment.
     'src/bitcoin/hardware-wallet.ts',
     // Step 4: the price routes (endpoint side).
