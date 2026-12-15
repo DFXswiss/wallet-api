@@ -13,8 +13,10 @@ import { API_ROLE, requireRoleSql } from '../database/database-roles';
  *   derived from one is stored.
  * - `confirm_key`: the BIP340 x-only public key (32 bytes) the device derives from the password, apart from the login
  *   proof, to sign the confirmation of a payment (README.md, "E-mail login", "Transaction confirmation"). A public key
- *   only; replaced together with `verifier` by a password change. Part of the table from its start: this migration has
- *   never run outside its own pull request (no deployment of `develop` has it), so no row needs a backfill.
+ *   only; replaced together with `verifier` by a password change. Null for an account registered before the key
+ *   existed (a development row): its next sign-in with a key stores it (`POST email/login`, only while it is null),
+ *   and until then a transaction confirmation is refused with 403 `TransactionConfirmationRequired`, reason
+ *   `ConfirmKeyMissing`. A registration always sets it.
  *
  * Only the endpoints use the table; the sync service gets no grant.
  */
@@ -28,7 +30,8 @@ export class EmailLogin1799225000000 implements MigrationInterface {
       "email_key" bytea NOT NULL CONSTRAINT "CHK_email_login_email_key" CHECK (octet_length("email_key") = 32),
       "auth_kdf" jsonb NOT NULL CONSTRAINT "CHK_email_login_auth_kdf" CHECK (jsonb_typeof("auth_kdf") = 'object'),
       "verifier" bytea NOT NULL CONSTRAINT "CHK_email_login_verifier" CHECK (octet_length("verifier") = 32),
-      "confirm_key" bytea NOT NULL CONSTRAINT "CHK_email_login_confirm_key" CHECK (octet_length("confirm_key") = 32),
+      "confirm_key" bytea NULL
+        CONSTRAINT "CHK_email_login_confirm_key" CHECK ("confirm_key" IS NULL OR octet_length("confirm_key") = 32),
       "created_at" timestamptz NOT NULL DEFAULT now(),
       "updated_at" timestamptz NOT NULL DEFAULT now(),
       CONSTRAINT "UQ_email_login_email_key" UNIQUE ("email_key")

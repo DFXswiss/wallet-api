@@ -171,6 +171,25 @@ describe('the transaction confirmation of an e-mail account', () => {
     });
   });
 
+  describe('an e-mail account without a confirmation key', () => {
+    it('is refused with 403 TransactionConfirmationRequired, reason ConfirmKeyMissing, until it signs in with one', async () => {
+      await owner.query(`UPDATE "email_login" SET "confirm_key" = NULL WHERE "wallet_account_id" = $1`, [account]);
+      expect(await confirmations.isPasswordAccount(account)).toBe(true);
+      const refusal = await begin().catch((error) => error);
+      expect(refusal.getResponse()).toEqual({
+        statusCode: 403,
+        code: 'TransactionConfirmationRequired',
+        message: 'TransactionConfirmationRequired',
+        reason: 'ConfirmKeyMissing',
+      });
+      expect(await failure(verify(PASSKEY_ACCOUNT, sign(b64(64))))).toBe('403 TransactionConfirmationRequired');
+      expect(await rows()).toEqual([]);
+      await logins.login({ email: 'alice@example.com', loginProof: proof(1), confirmKey: confirmKey(1) }, null);
+      const { challengeId, challenge } = await begin();
+      expect((await verify(challengeId, sign(challenge))).kind).toBe('password');
+    });
+  });
+
   describe('the message', () => {
     it('is SHA-256 of the domain, the challenge and the digest', () => {
       const challenge = Buffer.alloc(64, 3);

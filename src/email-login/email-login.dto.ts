@@ -87,6 +87,15 @@ export class EmailLoginRequestDto {
   @IsString()
   email?: string;
 
+  @ApiPropertyOptional({
+    description:
+      'Optional: the confirmation key (BIP340 x-only, 32 bytes, base64url) of the password. Stored only while the ' +
+      'account has none (an account registered before the key existed); never replaces a key.',
+  })
+  @IsAbsentOr()
+  @IsString()
+  confirmKey?: string;
+
   @ApiProperty({ description: 'The login proof, 32 bytes, base64url (43 characters).' })
   @IsAbsentOr()
   @IsString()

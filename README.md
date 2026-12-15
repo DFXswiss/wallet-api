@@ -2906,7 +2906,8 @@ base64url without padding.
 - This service stores one row per e-mail account (`email_login`, migration `1799225000000-EmailLogin`): the account,
   `email_key` = HMAC-SHA-256 under `WALLET_EMAIL_LOOKUP_SECRET` of the address trimmed, in Unicode NFC and in lower
   case (unique), `auth_kdf` (the public parameters of the proof), `verifier` = HMAC-SHA-256 under
-  `WALLET_EMAIL_VERIFIER_SECRET` of the proof, and `confirm_key`, the confirmation key (a public key). No address in
+  `WALLET_EMAIL_VERIFIER_SECRET` of the proof, and `confirm_key`, the confirmation key (a public key; null only for an
+  account registered before the key existed). No address in
   clear, no password, no private key or other key derived from one. It derives no
   key from a password and only compares HMACs in constant time (`src/email-login/email-login.keys.ts`); nothing logs an
   address, a proof or a verifier.
@@ -2947,8 +2948,11 @@ base64url without padding.
   hour, charged before the body is checked; 100 accounts per network and hour, charged only by a registration that
   creates its account; 429 `RegistrationRateLimited` with `retryAfter` until the oldest counted registration leaves
   the hour). The status is 200, as for `register/finish`.
-- `POST /v1/wallet/email/login`: `{ email, loginProof }` -> 200 `{ token, accountId }`, the answer of
-  `authenticate/finish`. A wrong proof and an address no account has answer the same 401 `EmailLoginFailed` after the
+- `POST /v1/wallet/email/login`: `{ email, loginProof, confirmKey? }` -> 200 `{ token, accountId }`, the answer of
+  `authenticate/finish`. The optional `confirmKey` (400 `ConfirmKeyInvalid` when malformed, checked before the proof
+  and not counted as a failure) is stored only while the account has no confirmation key (one registered before the
+  key existed), in the transaction that opens the session after the proof matched; an existing key is never replaced
+  here, only by `POST /v1/wallet/email/password`. A wrong proof and an address no account has answer the same 401 `EmailLoginFailed` after the
   same work: one indexed read, one HMAC and one constant-time comparison (with a random stand-in when there is no row).
   Each failure counts against the address (under its `email_key`, whether an account has it or not) and against the
   client: while the address holds 10 failures, or the client 20, within the last 15 minutes, every further attempt,
@@ -2997,12 +3001,20 @@ bound to exactly that transaction, like the passkey path of DFXswiss/wallet-api#
 (from `prelogin`) and from it the confirmation private key (section "Keys"), and signs with BIP340 Schnorr a one-time
 challenge of this service that carries the digest of the payment. This service verifies the signature under the
 stored `confirm_key`, using the challenge up in the transaction that queues the payment. It derives no key; it only
-verifies a signature (`@noble/curves`, the curve library `@scure/btc-signer` already runs on). Opening the wallet needs
+verifies a signature: BIP340 Schnorr over secp256k1 with `schnorr.verify` of `@noble/curves/secp256k1`, and a
+registered key is checked with `schnorr.utils.lift_x` of the same module. That is the secp256k1 library wallet-api
+already runs on: `@scure/btc-signer` and `@scure/bip32` use it, and the install holds one copy (1.9.7); `package.json`
+names it directly because this service now imports it, which adds no crypto library. Opening the wallet needs
 no server: the device opens its seed with the password, as a password wallet does.
 
 An account is an e-mail account only when it has a row in `email_login` and has never had a passkey credential, not
 even a revoked one: decided from the database, never from the request. Every other account confirms with its passkey,
 unchanged.
+
+An e-mail account without a confirmation key (`confirm_key` null: registered before the key existed) is refused
+every confirmation, at `confirm/begin` and at submit, with 403 `TransactionConfirmationRequired` and
+`reason: "ConfirmKeyMissing"` in the body; the app signs in again with `confirmKey` (`POST /v1/wallet/email/login`),
+which stores the key, and starts the confirmation anew. A registration always sets the key.
 
 The routes are #176's; this pull request provides `EmailConfirmations` (`src/email-login/email-confirmation.ts`),
 bound by `EmailLoginModule` to the provider token `PASSWORD_CONFIRMATIONS` and exported. No route of this pull request
@@ -3044,7 +3056,8 @@ useConfirmation(runner: { query(sql: string, parameters?: unknown[]): Promise<un
 ```
 
 `beginConfirmation` and `verifyConfirmation` answer 403 `WalletFeatureDisabled` while `emailPasswordLogin` or
-`passwordWallet` is off and 409 `EmailAccountRequired` for an account that is no e-mail account; `isPasswordAccount`
+`passwordWallet` is off, 409 `EmailAccountRequired` for an account that is no e-mail account, and 403
+`TransactionConfirmationRequired` with `reason: "ConfirmKeyMissing"` for one without a confirmation key; `isPasswordAccount`
 is the fact of the database whatever the switches say, so an e-mail account is never checked as a passkey account.
 
 ### Threat model

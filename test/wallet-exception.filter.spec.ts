@@ -213,6 +213,17 @@ describe('wallet exception filter', () => {
       headers: { 'cache-control': 'no-store', 'retry-after': '840' },
       body: { statusCode: 429, code: 'EmailLoginRateLimited', message: 'EmailLoginRateLimited', retryAfter: 840 },
     });
+    expect(answer(walletError(403, 'TransactionConfirmationRequired', { reason: 'ConfirmKeyMissing' })).body).toEqual({
+      statusCode: 403,
+      code: 'TransactionConfirmationRequired',
+      message: 'TransactionConfirmationRequired',
+      reason: 'ConfirmKeyMissing',
+    });
+    expect(answer(new HttpException({ code: 'X', reason: 7 }, 400)).body).toEqual({
+      statusCode: 400,
+      code: 'X',
+      message: 'X',
+    });
     for (const retryAfter of [0, -1, 1.5, Number.NaN, '60', null]) {
       expect(answer(new HttpException({ code: 'ChallengeRateLimited', retryAfter }, 429))).toEqual({
         headers: { 'cache-control': 'no-store' },

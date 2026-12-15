@@ -219,16 +219,19 @@ describe('the e-mail login in the database', () => {
           [PASSKEY_ACCOUNT, Buffer.alloc(32), Buffer.alloc(32), Buffer.alloc(31)],
         ],
         [
-          `INSERT INTO "email_login" VALUES ($1, $2, '{}', $3, NULL)`,
-          [PASSKEY_ACCOUNT, Buffer.alloc(32), Buffer.alloc(32)],
-        ],
-        [
           `INSERT INTO "email_login" VALUES ($1, $2, '[]', $3, $4)`,
           [PASSKEY_ACCOUNT, Buffer.alloc(32), Buffer.alloc(32), Buffer.alloc(32)],
         ],
       ] as const) {
         await expect(api.query(sql, [...params])).rejects.toThrow();
       }
+      // An account registered before the confirmation key existed has none (null); its next sign-in stores one.
+      await api.query(`INSERT INTO "email_login" VALUES ($1, $2, '{}', $3, NULL)`, [
+        PASSKEY_ACCOUNT,
+        Buffer.alloc(32, 9),
+        Buffer.alloc(32),
+      ]);
+      await api.query(`DELETE FROM "email_login" WHERE "wallet_account_id" = $1`, [PASSKEY_ACCOUNT]);
       // The row goes with its account.
       await api.query(`DELETE FROM "wallet_account" WHERE "id" = $1`, [accountId]);
       expect(await emailRows()).toEqual([]);
@@ -373,6 +376,35 @@ describe('the e-mail login in the database', () => {
   });
 
   describe('POST /v1/wallet/email/login', () => {
+    const keyOf = async () =>
+      ((await owner.query(`SELECT "confirm_key" FROM "email_login"`)) as { confirm_key: Buffer | null }[])[0]
+        .confirm_key;
+    const signIn = (key: unknown, loginProof = proof(1)) =>
+      recorded(logins.login({ email: 'alice@example.com', loginProof, confirmKey: key }, client('a')));
+
+    it('stores a confirmation key only while the account has none, with the successful sign-in', async () => {
+      await register();
+      await owner.query(`UPDATE "email_login" SET "confirm_key" = NULL`);
+      // A failed sign-in stores nothing.
+      expect(await failure(signIn(confirmKey(4), proof(9)))).toBe('401 EmailLoginFailed');
+      expect(await keyOf()).toBeNull();
+      await signIn(confirmKey(4));
+      expect(await keyOf()).toEqual(Buffer.from(confirmKey(4), 'base64url'));
+      // Never replaced by a sign-in, only by a password change.
+      await signIn(confirmKey(5));
+      expect(await keyOf()).toEqual(Buffer.from(confirmKey(4), 'base64url'));
+      // Without the field nothing changes.
+      await signIn(undefined);
+      expect(await keyOf()).toEqual(Buffer.from(confirmKey(4), 'base64url'));
+    });
+
+    it('refuses an invalid confirmation key before the proof is checked, without counting a failure', async () => {
+      await register();
+      expect(await failure(signIn(b64(32, 0xff)))).toBe('400 ConfirmKeyInvalid');
+      expect(await failure(signIn('x'))).toBe('400 ConfirmKeyInvalid');
+      expect(limiter.accounts.size).toBe(0);
+    });
+
     it('opens a session of the account for the right proof, however the address is written', async () => {
       const { accountId } = await register();
       const signIn = await loginWith(' ALICE@example.com', proof(1));

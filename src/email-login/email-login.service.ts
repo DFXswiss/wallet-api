@@ -123,15 +123,22 @@ export class EmailLoginService {
   }
 
   /**
-   * `{ email, loginProof }` -> a session. A wrong proof and an address no account has answer the same 401
+   * `{ email, loginProof, confirmKey? }` -> a session. A valid `confirmKey` (400 `ConfirmKeyInvalid` otherwise, before
+   * anything else is read) is stored, in the transaction that opens the session, only while the account has none (an
+   * account registered before the key existed); an existing key is never replaced here (only `POST email/password`
+   * replaces it). A wrong proof and an address no account has answer the same 401
    * `EmailLoginFailed` after the same work (one indexed read, one HMAC, one constant-time comparison) and count as a
    * failure of the address and the client; at the limit of either, 429 `EmailLoginRateLimited` before the proof is
    * checked.
    */
-  async login(body: { email?: unknown; loginProof?: unknown }, client: ClientKeys | null): Promise<SignIn> {
+  async login(
+    body: { email?: unknown; loginProof?: unknown; confirmKey?: unknown },
+    client: ClientKeys | null,
+  ): Promise<SignIn> {
     this.keys.assertConfigured();
     const email = parseEmail(body.email);
     const proof = parseLoginProof(body.loginProof);
+    const confirmKey = body.confirmKey === undefined ? undefined : parseConfirmKey(body.confirmKey);
     const emailKey = this.keys.emailKey(email);
     const throttleKey = emailKey.toString('hex');
     this.assertNotThrottled(throttleKey, client);
@@ -141,10 +148,16 @@ export class EmailLoginService {
       throw walletError(401, 'EmailLoginFailed');
     }
     const walletAccountId = row.wallet_account_id;
-    return this.dataSource.transaction(async (manager) => ({
-      token: await this.sessions.issue(walletAccountId, manager),
-      accountId: walletAccountId,
-    }));
+    return this.dataSource.transaction(async (manager) => {
+      if (confirmKey) {
+        await manager.query(
+          `UPDATE "email_login" SET "confirm_key" = $2, "updated_at" = now()
+           WHERE "wallet_account_id" = $1 AND "confirm_key" IS NULL`,
+          [walletAccountId, confirmKey],
+        );
+      }
+      return { token: await this.sessions.issue(walletAccountId, manager), accountId: walletAccountId };
+    });
   }
 
   /**

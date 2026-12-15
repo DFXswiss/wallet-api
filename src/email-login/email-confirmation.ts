@@ -101,7 +101,10 @@ export const USE_PASSWORD_CONFIRMATION_SQL = `WITH "current" AS (
 )
 SELECT count(*)::int AS "count" FROM "used"`;
 
-/** An account with e-mail login that has never had a passkey credential, not even a revoked one. */
+/**
+ * An account with e-mail login that has never had a passkey credential, not even a revoked one; `confirm_key` is null
+ * for an account registered before the key existed.
+ */
 const PASSWORD_ACCOUNT_SQL = `SELECT "e"."email_key", "e"."confirm_key" FROM "email_login" "e"
 WHERE "e"."wallet_account_id" = $1
   AND NOT EXISTS (SELECT 1 FROM "passkey_credential" "c" WHERE "c"."wallet_account_id" = $1)`;
@@ -109,7 +112,8 @@ WHERE "e"."wallet_account_id" = $1
 /**
  * The {@link PasswordConfirmations} of this service, exported by EmailLoginModule under {@link PASSWORD_CONFIRMATIONS}.
  * `beginConfirmation` and `verifyConfirmation` answer 403 `WalletFeatureDisabled` while `emailPasswordLogin` or
- * `passwordWallet` is off and 409 `EmailAccountRequired` for any other account; `isPasswordAccount` is the fact of the
+ * `passwordWallet` is off, 409 `EmailAccountRequired` for any other account, and 403 `TransactionConfirmationRequired`
+ * with reason `ConfirmKeyMissing` for an e-mail account without a confirmation key; `isPasswordAccount` is the fact of the
  * database, whatever the switches say, so an e-mail account is never taken for a passkey account.
  */
 @Injectable()
@@ -240,7 +244,11 @@ export class EmailConfirmations implements PasswordConfirmations {
     }
   }
 
-  /** The switches, then the account: 409 `EmailAccountRequired` for any account that is no password account. */
+  /**
+   * The switches, then the account: 409 `EmailAccountRequired` for any account that is no password account, 403
+   * `TransactionConfirmationRequired` with reason `ConfirmKeyMissing` for one without a confirmation key (the device
+   * signs in again with `confirmKey`, `POST email/login`, and starts the confirmation anew).
+   */
   private async requirePasswordAccount(walletAccountId: string): Promise<{ email_key: Buffer; confirm_key: Buffer }> {
     this.features.assertEnabled('emailPasswordLogin');
     this.features.assertEnabled('passwordWallet');
@@ -248,15 +256,19 @@ export class EmailConfirmations implements PasswordConfirmations {
     if (!account) {
       throw walletError(409, 'EmailAccountRequired');
     }
-    return account;
+    if (!account.confirm_key) {
+      throw walletError(403, 'TransactionConfirmationRequired', { reason: 'ConfirmKeyMissing' });
+    }
+    return { email_key: account.email_key, confirm_key: account.confirm_key };
   }
 
   private async passwordAccount(
     walletAccountId: string,
-  ): Promise<{ email_key: Buffer; confirm_key: Buffer } | undefined> {
-    const [row]: { email_key: Buffer; confirm_key: Buffer }[] = await this.dataSource.query(PASSWORD_ACCOUNT_SQL, [
-      walletAccountId,
-    ]);
+  ): Promise<{ email_key: Buffer; confirm_key: Buffer | null } | undefined> {
+    const [row]: { email_key: Buffer; confirm_key: Buffer | null }[] = await this.dataSource.query(
+      PASSWORD_ACCOUNT_SQL,
+      [walletAccountId],
+    );
     return row;
   }
 }

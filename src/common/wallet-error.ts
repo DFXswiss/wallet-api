@@ -23,11 +23,16 @@ export type WalletErrorBody = {
    * `Retry-After` header, for a client that cannot read response headers.
    */
   retryAfter?: number;
+  /**
+   * A finer reason of a refusal whose `code` released clients already know, for example `ConfirmKeyMissing` of 403
+   * `TransactionConfirmationRequired` (an e-mail account that has to sign in again to register its confirmation key).
+   */
+  reason?: string;
 };
 
 /**
  * Fields an error may carry besides its code: `prepareId`, `min` and `max` of `FeeRateOutOfRange` (`min` also of
- * `FeeRateTooLow`), `replacedBy` of `PaymentSpedUp`, and `retryAfter`.
+ * `FeeRateTooLow`), `replacedBy` of `PaymentSpedUp`, `retryAfter`, and `reason`.
  */
 export type WalletErrorDetails = {
   prepareId?: string;
@@ -35,6 +40,7 @@ export type WalletErrorDetails = {
   max?: number;
   replacedBy?: string;
   retryAfter?: number;
+  reason?: string;
 };
 
 export function walletError(status: number, code: string, details: WalletErrorDetails = {}): HttpException {
