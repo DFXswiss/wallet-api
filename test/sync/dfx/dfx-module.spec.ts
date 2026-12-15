@@ -27,7 +27,7 @@ import type { ChainTx, MatchedEntry } from '../../../src/sync/dfx/history-matche
 import type { SyncContext } from '../../../src/sync/sync-app';
 import { withSwitchesAsync } from '../../environment-switches.fixtures';
 import { MemoryLogger, RecordingDb } from '../support/fakes';
-import { CREDENTIAL, DFX_ANSWER, TXID, chainTx, testKeys } from './fixtures';
+import { CREDENTIAL, DFX_ANSWER, OTHER_ADDRESS, OWN_ADDRESS, TXID, chainTx, dfxRow, testKeys } from './fixtures';
 
 const NOW = Date.parse('2026-12-08T10:00:00.000Z');
 
@@ -291,9 +291,19 @@ describe('history matching job', () => {
       rematch: jest.fn(
         async (
           _account: string,
-          match: (chain: ChainTx[], dfx: DfxRow[]) => { entries: MatchedEntry[]; fingerprint: string },
+          match: (
+            chain: ChainTx[],
+            dfx: DfxRow[],
+            fiat: StoredFiatMovement[],
+            addresses: string[],
+          ) => { entries: MatchedEntry[]; fingerprint: string },
         ) => {
-          results.push(match([chainTx({ txId: TXID(1), received: 1n })], []));
+          // the account's addresses decide which DFX rows are its own: only the buy paid out to OWN_ADDRESS
+          const rows = [
+            dfxRow({ uid: 'MINE', kind: 'buy', state: 'Completed', inputAddress: null, outputAddress: OWN_ADDRESS }),
+            dfxRow({ uid: 'OTHER', kind: 'buy', state: 'Completed', inputAddress: null, outputAddress: OTHER_ADDRESS }),
+          ];
+          results.push(match([chainTx({ txId: TXID(1), received: 1n })], rows, [], [OWN_ADDRESS]));
           return true;
         },
       ),
@@ -305,7 +315,10 @@ describe('history matching job', () => {
     // one more than a batch is asked for, to see a backlog
     expect(matches.dueAccounts).toHaveBeenCalledWith(MATCH_BATCH + 1);
     expect(matches.rematch.mock.calls.map(([account]) => account)).toEqual(['a', 'b']);
-    expect(results[0].entries.map((entry) => entry.kind)).toEqual(['receive']);
+    expect(results[0].entries.map((entry) => [entry.id, entry.kind])).toEqual([
+      [`c-Bitcoin-${TXID(1)}`, 'receive'],
+      ['d-MINE', 'buy'],
+    ]);
     expect(results[0].fingerprint).toMatch(/^[0-9a-f]{64}$/);
     // no backlog: the job waits for its interval
     expect(trigger).not.toHaveBeenCalled();
@@ -322,6 +335,7 @@ describe('history matching job', () => {
             chain: ChainTx[],
             dfx: DfxRow[],
             fiat: StoredFiatMovement[],
+            addresses: string[],
           ) => { entries: MatchedEntry[]; fingerprint: string },
         ) => {
           const payout: StoredFiatMovement = {
@@ -333,7 +347,7 @@ describe('history matching job', () => {
             transactionUid: null,
             created: new Date(NOW),
           };
-          results.push(match([], [], [payout]).entries);
+          results.push(match([], [], [payout], []).entries);
           return true;
         },
       ),

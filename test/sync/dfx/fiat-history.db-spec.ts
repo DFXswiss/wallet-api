@@ -21,6 +21,12 @@ const C = '00000000-0000-4000-8000-0000000000f3';
 
 const CRED = { [A]: `dfxh_${'a'.repeat(43)}`, [B]: `dfxh_${'b'.repeat(43)}`, [C]: `dfxh_${'c'.repeat(43)}` };
 
+/** The Bitcoin address of A and of B: their DFX buys pay out to it. */
+const ADDRESSES = {
+  [A]: 'bcrt1qfiathistorya000000000000000000000000',
+  [B]: 'bcrt1qfiathistoryb000000000000000000000000',
+};
+
 const keys = testKeys();
 const box = CredentialBox.fromEncoded(keys.privateKey, 'KEY');
 const recipient = parseX25519PublicKey(keys.publicKey, 'KEY');
@@ -67,6 +73,7 @@ const DFX_A = {
       outputAmount: 0.001,
       outputAsset: 'BTC',
       outputBlockchain: 'Bitcoin',
+      targetAccount: ADDRESSES[A],
       date: '2026-12-02T10:00:00.000Z',
     },
   ],
@@ -116,6 +123,19 @@ describe('fiat balance movements in the merged history on the database', () => {
   beforeEach(async () => {
     await source.query(`TRUNCATE "wallet_account" CASCADE`);
     await source.query(`INSERT INTO "wallet_account" ("id") VALUES ($1), ($2), ($3)`, [A, B, C]);
+    // A and B each hold an address (a wallet without a descriptor asked for it, and the sync service synced it after)
+    for (const [id, address] of Object.entries(ADDRESSES)) {
+      await source.query(
+        `INSERT INTO "btc_address_request" ("blockchain", "wallet_account_id", "address") VALUES ('Bitcoin', $1, $2)`,
+        [id, address],
+      );
+      await source.query(
+        `INSERT INTO "btc_watched_address" ("blockchain", "address", "status", "synced_at")
+         VALUES ('Bitcoin', $1, 'synced', clock_timestamp())
+         ON CONFLICT ("blockchain", "address") DO UPDATE SET "synced_at" = clock_timestamp()`,
+        [address],
+      );
+    }
     for (const id of [A, B, C]) {
       await source.query(
         `INSERT INTO "dfx_link" ("wallet_account_id", "state", "credential", "key_id") VALUES ($1, 'active', $2, $3)`,
@@ -197,6 +217,7 @@ describe('fiat balance movements in the merged history on the database', () => {
       outputAmount: 0.0003,
       outputAsset: 'BTC',
       outputBlockchain: 'Bitcoin',
+      targetAccount: ADDRESSES[B],
       date,
     });
     const answer = {
@@ -359,6 +380,11 @@ describe('fiat balance movements in the merged history on the database', () => {
       ),
     ).rejects.toThrow('wallet_history_entry_kind_check');
     await source.runMigrations();
+    await matchJob(new HistoryStore(db, { fiatBalances: true }), new MemoryLogger(), jest.fn()).run();
+    // the DFX row lost its address with the migration DfxTransactionAddress going down and up: it is left out (and its
+    // movements with it) until the next sync of the link stores the address again
+    expect(await ids(A)).toEqual([PAYOUT, DEPOSIT]);
+    await new DfxStore(db).saveHistory(await link(A), parseDfxHistory(DFX_A).rows, new Date(Date.now() + 60_000));
     await matchJob(new HistoryStore(db, { fiatBalances: true }), new MemoryLogger(), jest.fn()).run();
     expect(await ids(A)).toEqual([PAYOUT, 'd-B1', DEPOSIT]);
   });

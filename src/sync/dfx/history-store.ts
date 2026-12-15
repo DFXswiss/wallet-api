@@ -57,6 +57,8 @@ type DfxTransactionRow = {
   chargeback_tx_id: string | null;
   chargeback_date: Date | null;
   created_at: Date;
+  input_address: string | null;
+  output_address: string | null;
 };
 
 type FiatMovementRow = {
@@ -171,6 +173,10 @@ export class HistoryStore {
    * written, and the account stays due. An account without a link row at the snapshot has nothing to lock: a first
    * link and its first sync that commit during the match mark the state row `due` in the same way. So stored entries
    * never stay built from DFX rows or fiat movements that were replaced or deleted.
+   *
+   * `addresses` are the account's addresses ({@link accountAddressesSql}, the same set as its chain transactions): the
+   * matching keeps only the DFX rows of these addresses (`ownDfxRows` of history-matcher.ts), so a DFX business
+   * transaction of another wallet of the same DFX account never enters this account's history.
    */
   rematch(
     walletAccountId: string,
@@ -178,6 +184,7 @@ export class HistoryStore {
       chain: ChainTx[],
       dfx: DfxRow[],
       fiat: StoredFiatMovement[],
+      addresses: string[],
     ) => { entries: MatchedEntry[]; fingerprint: string },
   ): Promise<boolean> {
     return this.db.transaction(async (tx) => {
@@ -186,9 +193,21 @@ export class HistoryStore {
       const chain = await this.chainTransactions(tx, walletAccountId);
       const dfx = await this.dfxRows(tx, walletAccountId);
       const fiat = this.options.fiatBalances ? await this.fiatMovements(tx, walletAccountId) : [];
-      const result = match(chain, dfx, fiat);
+      const addresses = await this.addresses(tx, walletAccountId);
+      const result = match(chain, dfx, fiat, addresses);
       return this.replace(tx, walletAccountId, result.entries, result.fingerprint);
     });
+  }
+
+  /** The account's addresses ({@link accountAddressesSql}), each once. */
+  private async addresses(tx: Queryable, walletAccountId: string): Promise<string[]> {
+    const rows = await tx.query<{ address: string }>(
+      `SELECT DISTINCT w."address"
+       FROM (${accountAddressesSql({ account: '$1', windowDays: '$2', activeWindowDays: '$3' })}) w
+       ORDER BY w."address"`,
+      [walletAccountId, ...REQUEST_WINDOWS],
+    );
+    return rows.map((row) => row.address);
   }
 
   /** The movements of the account's fiat balances while its link is active, oldest first; none otherwise. */
@@ -254,11 +273,13 @@ export class HistoryStore {
       inputNetwork: row.input_network,
       inputPaymentMethod: row.input_payment_method,
       inputTxId: row.input_tx_id,
+      inputAddress: row.input_address,
       outputAmount: plainDecimal(row.output_amount),
       outputAsset: row.output_asset,
       outputNetwork: row.output_network,
       outputPaymentMethod: row.output_payment_method,
       outputTxId: row.output_tx_id,
+      outputAddress: row.output_address,
       outputDate: row.output_date,
       exchangeRate: plainDecimal(row.exchange_rate),
       rate: plainDecimal(row.rate),
