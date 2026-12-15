@@ -178,10 +178,11 @@ The heavy suites need a Postgres database. They are no required check and start 
   (their sync jobs, the route, and the migration `1799100000000-FiatBalance`), of the reload secret of a session (the
   route and the migration `1799140000000-SessionReloadSecret`), of the fee rates (the migrations
   `1799170000000-FractionalFeeRate` and `1799200000000-FeeHistogram`), of the settings of an account and the names of
-  its watch-only wallets (the routes and the migration `1799170000000-WalletSettingsNames`), of the live account events
-  (the stream, its listener, and the triggers of the migration `1799210000000-LiveAccountEvents`), among them the
-  grants of the two database roles, and 100 % coverage of their modules; it also runs the passkey database tests
-  (`test/passkey/`), which are not counted in its coverage.
+  its watch-only wallets (the routes and the migration `1799170000000-WalletSettingsNames`), of the opaque ids of the
+  history (the migration `1799172400000-OpaqueHistoryId`), of the live account events (the stream, its listener, and
+  the triggers of the migration `1799210000000-LiveAccountEvents`), among them the grants of the two database roles,
+  and 100 % coverage of their modules; it also runs the passkey database tests (`test/passkey/`), which are not
+  counted in its coverage.
 - `npm run test:spark` (Spark tests; needs `SYNC_TEST_DATABASE_URL` as well): the Spark endpoints, their tables and
   grants, and 100 % coverage of `src/spark/` and the Spark migration.
 
@@ -1259,7 +1260,11 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    for `dfxHistory`, `test/ultra-feature-guard.spec.ts` for `ultra`, `test/business-receipts/business-receipt-http.spec.ts`
    for `businessReceipts`, `test/send/bitcoin-cancel.controller.spec.ts` and `test/send/bitcoin-cancel.spec.ts` for
    `bitcoinCancel`, `test/send/bitcoin-speed-up.controller.spec.ts` and `test/send/bitcoin-speed-up.spec.ts` for
-   `bitcoinSpeedUp`, `test/price-value.spec.ts` and `test/send/bitcoin-send-fiat.spec.ts` for `fiatValues`).
+   `bitcoinSpeedUp`, `test/price-value.spec.ts` and `test/send/bitcoin-send-fiat.spec.ts` for `fiatValues`,
+   `test/dfx-history/history-ids.spec.ts`, `test/dfx-history/dfx-history.spec.ts`,
+   `test/bitcoin-account-answer.spec.ts`, `test/send/bitcoin-send.controller.spec.ts`,
+   `test/send/ultra.controller.spec.ts` and `test/business-receipts/business-receipt-http.spec.ts` for
+   `opaqueHistoryIds`).
    `fiatValues` is also the response field `fiat` of `POST prepare`, a route that stays on: while it is off, prepare
    reads no price and answers without it (README.md, "Features"). Deviation: the broadcaster of the sync service follows a cancelling replacement (status
    `replaced`, no new broadcast of the payment while its replacement is out) whatever `bitcoinCancel` says; while it is
@@ -1295,7 +1300,15 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    it today. Deviation: `nextBlockFee` refuses no route either: it adds `nextBlock` to `GET fees` and widens the bound
    of `customFeeRate`, and while it is off both routes answer exactly as before (`test/next-block-fee.spec.ts` tests
    both positions); the fee job of the sync service stores the mempool fee histogram whatever it says.
-   Recommendation: keep it so; the histogram is one more read of the same job. Deviation: `passwordWallet` is also a request value of
+   Recommendation: keep it so; the histogram is one more read of the same job. Deviation: `opaqueHistoryIds` refuses no route and no field: it changes the ids of
+   `GET /v1/wallet/history`, `GET /v1/wallet/history/:id` and its receipt and adds `historyId` to the answers of the
+   Bitcoin and Ultra `account` and `submit` routes, which stay on; while it is off, all answer exactly as before the
+   feature and `wallet_history_id` is neither read nor written (README.md, "History ids";
+   `test/dfx-history/history-ids.spec.ts`, `test/dfx-history/dfx-history.spec.ts`,
+   `test/bitcoin-account-answer.spec.ts`, `test/send/bitcoin-send.controller.spec.ts`,
+   `test/send/ultra.controller.spec.ts` and `test/business-receipts/business-receipt-http.spec.ts` test both
+   positions). Recommendation: keep it so; the routes must keep working without the feature. Deviation:
+   `passwordWallet` is also a request value of
    the imported-seed writes, which stay on, and of the key slots of the wallet routes (`walletManagement`): while it is
    off, a `passphrase` slot answers 400 `SlotKindNotSupported`
    (not 403) after the session check, the JSON type check, and the write budget of the route (429
