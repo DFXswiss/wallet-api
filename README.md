@@ -1597,60 +1597,99 @@ and broadcast elsewhere, a compromised device, and a user who confirms a payment
 confirms with its passkey alone like a PRF account (no password, no PRF output reaches this service); the ceremony
 evaluates no PRF.
 
-**E-mail accounts** (feature `emailPasswordLogin`, wallet-api#183, owner's decision of 2026-12-15). An e-mail account
-has no passkey; it confirms every payment with its wallet password instead. The device asks for the password and
-derives the login proof exactly as at the e-mail login (Argon2id with the account's `auth_kdf`, then HKDF-SHA-256
-with info `dfx-wallet-email-login-v1`, 32 bytes, base64url), calls no `confirm/begin`, and sends
-`confirmation: { loginProof }` with the signed submit. While `transactionPasskeyConfirmation` is on, the submit of an
-e-mail account checks that proof against the account's verifier (`HMAC-SHA-256(WALLET_EMAIL_VERIFIER_SECRET,
-loginProof)` in constant time) under the failure throttle of the e-mail login (429 `EmailLoginRateLimited`); a
-missing one is 403 `TransactionConfirmationRequired`, a wrong or malformed one 400 `TransactionConfirmationInvalid`,
-and nothing is queued after either. This service decides the kind from its database, never from the request: an
-account is an e-mail account only when it has a row in `email_login` and has never had a passkey credential (not even
-a revoked one); every other account, also one that sends a `loginProof`, needs the bound passkey assertion above,
-unchanged. The proof is not bound to the payment (this service holds only an HMAC of it, no key that could check a
-proof over the payment's digest): it proves that the password was entered, and a stolen session token alone can no
-longer send through this service for an e-mail account. It is weaker than the passkey confirmation in two ways:
-the proof is the same for every payment, so someone who captured it (it also signs in) can confirm any payment of
-the account; and the submit is one more online check of the password, which the throttle of the e-mail login
-bounds. The check is the `PasswordConfirmations` provider of `src/bitcoin/transaction-confirmations.ts` (token
-`PASSWORD_CONFIRMATIONS`); without a registered provider every account is checked as a passkey account. Whichever of
-#176 and #183 merges second registers it, with these lines (in `EmailLoginService`, whose `keys`, `limiter` and
-`assertNotThrottled` #183 has):
+**E-mail accounts** (feature `emailPasswordLogin`, wallet-api#183, owner's decisions of 2026-12-15). An e-mail account
+has no passkey; it confirms every payment with its wallet password, in a form that is bound to the one transaction
+and single use like the passkey form. The login verifier of #183 (`HMAC-SHA-256(WALLET_EMAIL_VERIFIER_SECRET,
+loginProof)`) cannot carry it: this service holds neither the login proof nor a key derived from the password, so it
+could only check the same proof again, which would be replayable. Instead the device derives a signing key from the
+password: from the same Argon2id output as the login proof (`loginKey`, with the account's `auth_kdf`), the 32-byte
+Ed25519 private key `HKDF-SHA-256(loginKey, salt empty, info "dfx-wallet-email-confirm-v1")`; it sends only the
+public key (32 bytes, base64url) at the registration and at every password change, and this service stores it with
+the account (`email_login.confirm_public_key`). Ed25519 needs no new library: the device signs with `@noble/curves`
+(a dependency of `@dfx.swiss/wallet`), this service verifies with Node's own crypto
+(`verifyEmailConfirmationSignature` of `src/passkey/transaction-confirmation.ts`).
+
+1. The device calls the same `POST /v1/wallet/bitcoin/:blockchain/prepare/:prepareId/confirm/begin`. For an e-mail
+   account the answer has the same `challenge` (32 random bytes, then the digest of this payment, as above),
+   `challengeId`, `prepareId` and `txid`, bound to the account and session, 5 minutes, single use, the same budget and
+   limits; instead of the WebAuthn options it carries `keyParameters` (the account's `auth_kdf`, the algorithm
+   `Ed25519` and the key info), so the device needs no prelogin after a reload or on another device.
+2. The device checks the digest part as for a passkey, asks for the wallet password, derives the key, and signs the
+   UTF-8 text `dfx-wallet-email-transaction-confirmation:v1`, a line feed, then the 64 challenge bytes. The signed submit
+   carries `confirmation: { challengeId, signature }` (signature base64url, 64 bytes).
+3. Submit checks it as the passkey form: a `confirm` challenge of this account and session for exactly this payment,
+   unused and unexpired, then the signature with the account's stored public key, a wrong one counted in the failure
+   throttle of the e-mail login (429 `EmailLoginRateLimited` while it holds). It uses the challenge up in the
+   transaction that queues the payment, only while the account still has no passkey credential. Refusals as above: 403
+   `TransactionConfirmationRequired` without `confirmation`, 400 `TransactionConfirmationInvalid` for every other
+   failure, nothing queued after either.
+
+This service decides the kind from its database, never from the request: an account is an e-mail account only when
+the provider says so (a row in `email_login`) and it has never had a passkey credential, not even a revoked one. Every
+other account needs the passkey assertion, unchanged; a signature from it, or a passkey-shaped answer from an e-mail
+account, is 400. What it covers for an e-mail account: the same as for a passkey account (a stolen or replayed
+session token, a click without intent, a confirmation of another payment, session or account; a captured confirmation
+confirms exactly one payment once); a copy of the database gives nothing that confirms a payment (only a public key,
+against which guesses cost Argon2id as against the passphrase slot). What it does not cover: the same as for a passkey
+account, and the password is the only factor, so whoever learns it (phishing, a keylogger) can confirm payments where
+a passkey would also need the device. The check is the `PasswordConfirmations` provider of
+`src/bitcoin/transaction-confirmations.ts` (token `PASSWORD_CONFIRMATIONS`); without a registered provider every
+account is checked as a passkey account, and an e-mail account cannot begin (404 `PasskeyCredentialNotFound`) or
+confirm. Whichever of #176 and #183 merges second adds, in #183's terms:
+
+- the columns, in #183's migration `1799225000000-EmailLogin` while it is not on `develop`, otherwise in a new one:
+  `"confirm_public_key" bytea NULL CONSTRAINT "CHK_email_login_confirm_public_key" CHECK
+  (octet_length("confirm_public_key") = 32)` and `"confirm_key_version" smallint NULL`;
+- `confirmPublicKey` (base64url, 32 bytes) required in `POST /v1/wallet/email/register` and `newConfirmPublicKey` in
+  `POST /v1/wallet/email/password` (stored with the new verifier in the same transaction), derived by the device as
+  above; an account without a key (created before this) sends `confirmPublicKey` with its next `POST
+  /v1/wallet/email/login`, stored only after the login proof verified and only while the column is empty, and until
+  then its begin answers 409 `ConfirmationKeyMissing` (a catalog code: "Please sign in again to confirm payments.");
+- in `EmailLoginService` (`keys`, `limiter` and `assertNotThrottled` are #183's):
 
 ```ts
 async isPasswordAccount(walletAccountId: string): Promise<boolean> {
-  const rows = await this.dataSource.query(`SELECT 1 FROM "email_login" WHERE "wallet_account_id" = $1`, [walletAccountId]);
+  const rows = await this.dataSource.query(`SELECT 1 FROM "email_login" WHERE "wallet_account_id" = $1`, [
+    walletAccountId,
+  ]);
   return rows.length > 0;
 }
 
-async verifyLoginProof(walletAccountId: string, loginProof: string): Promise<boolean> {
+async keyParameters(walletAccountId: string): Promise<Record<string, unknown>> {
   const [row] = await this.dataSource.query(
-    `SELECT "email_key", "verifier" FROM "email_login" WHERE "wallet_account_id" = $1`,
+    `SELECT "auth_kdf", "confirm_public_key" FROM "email_login" WHERE "wallet_account_id" = $1`,
     [walletAccountId],
   );
-  if (!row) return false;
+  if (!row?.confirm_public_key) throw walletError(409, 'ConfirmationKeyMissing');
+  return { kdf: row.auth_kdf, algorithm: 'Ed25519', keyInfo: 'dfx-wallet-email-confirm-v1' };
+}
+
+async verifyConfirmationSignature(walletAccountId: string, challenge: Buffer, signature: string): Promise<boolean> {
+  const [row] = await this.dataSource.query(
+    `SELECT "email_key", "confirm_public_key" FROM "email_login" WHERE "wallet_account_id" = $1`,
+    [walletAccountId],
+  );
+  if (!row?.confirm_public_key) return false;
   const throttleKey = row.email_key.toString('hex');
   this.assertNotThrottled(throttleKey, null);
-  let proof: Buffer;
-  try {
-    proof = parseLoginProof(loginProof);
-  } catch {
-    this.limiter.fail(throttleKey, null);
-    return false;
+  if (verifyEmailConfirmationSignature(row.confirm_public_key, challenge, Buffer.from(signature, 'base64url'))) {
+    return true;
   }
-  if (this.keys.verifies(proof, row.verifier)) return true;
   this.limiter.fail(throttleKey, null);
   return false;
 }
 ```
 
-and in `BitcoinModule`: `imports: [..., EmailLoginModule]` (which exports `EmailLoginService`) and
-`providers: [..., { provide: PASSWORD_CONFIRMATIONS, useExisting: EmailLoginService }]`, with a test that an e-mail
-account's submit queues with the right proof and is refused with a wrong or missing one, and that a passkey account
-with a `loginProof` is still refused. Without the provider, an e-mail account gets 403
-`TransactionConfirmationRequired` at every signed submit while both features are on, so the pull request that merges
-second does not merge without these lines.
+- in `BitcoinModule`: `imports: [..., EmailLoginModule]` (which exports `EmailLoginService`) and
+  `providers: [..., { provide: PASSWORD_CONFIRMATIONS, useExisting: EmailLoginService }]`;
+- tests on Postgres: an e-mail account's payment queues with a signature of its key over its challenge and is refused
+  with a wrong key, a signature of another payment's challenge, a used or expired challenge, another session, and
+  without a key (409 at begin); a wrong signature counts in the throttle; a passkey account is refused with a
+  signature; the key is stored at registration, replaced at the password change and set once at the login of an
+  account without one.
+
+Without the provider an e-mail account gets 404 at begin and 403 `TransactionConfirmationRequired` at every signed
+submit while both features are on, so the pull request that merges second does not merge without these lines.
 
 A later route that queues a signed payment (for example a speed-up) calls the same check in two places, as `POST
 submit` does: `const checked = await this.sendService.confirmationOrQueued(walletAccountId, sessionKey, { blockchain,
