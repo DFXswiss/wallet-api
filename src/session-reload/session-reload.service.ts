@@ -33,22 +33,30 @@ RETURNING "reload_secret"`;
 
 /**
  * Records a use of one live session (`last_used_at`, README.md "Reload secret"; SEC-260), the statement of
- * `POST /v1/wallet/session/activity`, which the app sends only after activity of the user. It writes only when the last
- * written use is at least `$4` seconds old ({@link WALLET_SESSION_TOUCH_SECONDS}), and when it is at least `$3` seconds
- * old ({@link WALLET_SESSION_IDLE_SECONDS}) it erases the session's reload secret in the same write, so a use after an
- * idle time never revives the secret of before it. The data-modifying part sees the row as it was before the statement;
- * the answer is the `SELECT` of the live row.
+ * `POST /v1/wallet/session/activity`, which the app sends only after activity of the user. The first call marks the
+ * session as signalling (`signalled_at`), at once, also within the write step: from then on the idle limit also ends
+ * the session's password seed (`reload_ended_at`, `RELOAD_LIVE_SQL`); a session whose client never signals (an app
+ * without the signal) keeps its seed. The last use is written only when the last written use is at least `$4` seconds
+ * old ({@link WALLET_SESSION_TOUCH_SECONDS}). When it is at least `$3` seconds old
+ * ({@link WALLET_SESSION_IDLE_SECONDS}) the same write erases the reload secret and, for a session that signalled
+ * before, marks its reload ended, so a use after an idle time never revives what the limit ended. The data-modifying
+ * part sees the row as it was before the statement; the answer is the `SELECT` of the live row.
  */
 export const USE_SESSION_SQL = `
 WITH "live" AS (
-  SELECT "id", "last_used_at" <= now() - make_interval(secs => $3) AS "idle" FROM "wallet_session"
+  SELECT "id", "last_used_at" <= now() - make_interval(secs => $3) AS "idle",
+    "last_used_at" <= now() - make_interval(secs => $4) AS "due", "signalled_at" IS NOT NULL AS "signalled"
+  FROM "wallet_session"
   WHERE "id" = $1 AND "wallet_account_id" = $2 AND "revoked_at" IS NULL AND "expires_at" > now()
 ), "used" AS (
   UPDATE "wallet_session" AS "s"
-  SET "last_used_at" = now(), "reload_secret" = CASE WHEN "live"."idle" THEN NULL ELSE "s"."reload_secret" END,
-    "reload_ended_at" = CASE WHEN "live"."idle" THEN COALESCE("s"."reload_ended_at", now()) ELSE "s"."reload_ended_at" END
+  SET "last_used_at" = CASE WHEN "live"."due" THEN now() ELSE "s"."last_used_at" END,
+    "signalled_at" = COALESCE("s"."signalled_at", now()),
+    "reload_secret" = CASE WHEN "live"."idle" THEN NULL ELSE "s"."reload_secret" END,
+    "reload_ended_at" = CASE WHEN "live"."idle" AND "live"."signalled"
+      THEN COALESCE("s"."reload_ended_at", now()) ELSE "s"."reload_ended_at" END
   FROM "live"
-  WHERE "s"."id" = "live"."id" AND "s"."last_used_at" <= now() - make_interval(secs => $4)
+  WHERE "s"."id" = "live"."id" AND ("live"."due" OR NOT "live"."signalled")
 )
 SELECT 1 FROM "live"`;
 

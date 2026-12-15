@@ -49,7 +49,8 @@ export class WalletSeedController {
 
   /**
    * The seed state with the ciphertext. Only while the session's reload is live (SEC-260, README.md "Reload secret"): a
-   * session that a request found idle for 15 minutes answers 401 `SessionInvalid` here for good, so the data key a
+   * session that signals activity and that a request found idle for 15 minutes answers 401 `SessionInvalid` here for
+   * good (a session of a client without the signal keeps the seed as before), so the data key a
    * device kept ("Keep the wallet unlocked") opens nothing over a page reload after the idle limit; a new passkey
    * sign-in opens a new session. Asked before the budget, so a refusal spends none.
    */

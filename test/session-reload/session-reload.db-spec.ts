@@ -329,9 +329,70 @@ describe('reload secrets on Postgres', () => {
       await expect(accounts.requireReloadLive(await open())).resolves.toBeUndefined();
     });
 
-    it('ends the password seed also when the activity signal is the first call after the limit', async () => {
+    it('ends the password seed of a signalling session also when the activity signal is the first call after the limit', async () => {
       const token = await open();
+      await reload.recordUse(token);
       await usedAgo(token, IDLE + 1);
+      await reload.recordUse(token);
+      expect(await status(accounts.requireReloadLive(token))).toBe('401 SessionInvalid');
+    });
+
+    it('marks a session as signalling with its first signal at once, also within the write step', async () => {
+      const token = await open();
+      const signalled = async () =>
+        (
+          (await source.query(`SELECT "signalled_at" IS NOT NULL AS "s" FROM "wallet_session" WHERE "id" = $1`, [
+            await idOf(token),
+          ])) as { s: boolean }[]
+        )[0].s;
+      expect(await signalled()).toBe(false);
+      await reload.recordUse(token);
+      expect(await signalled()).toBe(true);
+      // Right after the sign-in the last use is not written again (write step), but the session now counts as signalling.
+      await usedAgo(token, IDLE + 1);
+      await accounts.requireAccountId(token);
+      expect(await status(accounts.requireReloadLive(token))).toBe('401 SessionInvalid');
+    });
+
+    it('keeps the seed of a session whose client never signals (an app without the signal), only its secret ends', async () => {
+      const token = await open();
+      await reload.secret(token);
+      // 16 minutes of requests without a signal.
+      for (let tick = 1; tick <= 32; tick += 1) {
+        await passes(token, 30);
+        await expect(accounts.requireAccountId(token)).resolves.toBe(ACCOUNT);
+      }
+      await expect(accounts.requireReloadLive(token)).resolves.toBeUndefined();
+      // The reload secret is limited as before, counted from the sign-in.
+      expect(await stored(token)).toBeNull();
+      expect(await status(reload.secret(token))).toBe('401 SessionInvalid');
+      // A first signal after the limit starts the tracking without ending the seed; the next idle time ends it.
+      await reload.recordUse(token);
+      await accounts.requireAccountId(token);
+      await expect(accounts.requireReloadLive(token)).resolves.toBeUndefined();
+      await usedAgo(token, IDLE + 1);
+      await accounts.requireAccountId(token);
+      expect(await status(accounts.requireReloadLive(token))).toBe('401 SessionInvalid');
+    });
+
+    it('keeps the seed of a signalling session while its user is active for 16 minutes, then ends it for good', async () => {
+      const token = await open();
+      await reload.recordUse(token);
+      // 20 minutes: an activity signal every minute (the route belongs to no switch), heartbeats in between.
+      for (let minute = 1; minute <= 20; minute += 1) {
+        for (let beat = 0; beat < 4; beat += 1) {
+          await passes(token, 15);
+          expect(await heartbeat(token)).toBe(true);
+        }
+        await reload.recordUse(token);
+        await expect(accounts.requireReloadLive(token)).resolves.toBeUndefined();
+      }
+      // The user leaves: 16 minutes of heartbeats alone end the seed, and a later signal does not bring it back.
+      for (let beat = 1; beat <= 64; beat += 1) {
+        await passes(token, 15);
+        expect(await heartbeat(token)).toBe(true);
+      }
+      expect(await status(accounts.requireReloadLive(token))).toBe('401 SessionInvalid');
       await reload.recordUse(token);
       expect(await status(accounts.requireReloadLive(token))).toBe('401 SessionInvalid');
     });
@@ -463,10 +524,19 @@ describe('reload secrets on Postgres', () => {
         await migration.down(runner);
         expect(await runner.hasColumn('wallet_session', 'last_used_at')).toBe(false);
         expect(await runner.hasColumn('wallet_session', 'reload_ended_at')).toBe(false);
+        expect(await runner.hasColumn('wallet_session', 'signalled_at')).toBe(false);
         await migration.up(runner);
         expect(await runner.hasColumn('wallet_session', 'last_used_at')).toBe(true);
-        // Existing rows start with a live reload.
+        expect(await runner.hasColumn('wallet_session', 'reload_ended_at')).toBe(true);
+        expect(await runner.hasColumn('wallet_session', 'signalled_at')).toBe(true);
+        // Existing rows start with a live reload and as sessions that have not signalled, so the idle limit ends no
+        // seed of a session that was open at the deployment.
         await expect(accounts.requireReloadLive(token)).resolves.toBeUndefined();
+        const [row] = (await source.query(
+          `SELECT "signalled_at", "reload_ended_at" FROM "wallet_session" WHERE "id" = $1`,
+          [await idOf(token)],
+        )) as { signalled_at: Date | null; reload_ended_at: Date | null }[];
+        expect(row).toEqual({ signalled_at: null, reload_ended_at: null });
         expect(await lastUseAgo(token)).toBeLessThan(5);
       } finally {
         await runner.release();

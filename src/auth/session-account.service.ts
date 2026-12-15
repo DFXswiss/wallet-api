@@ -15,19 +15,24 @@ import { SessionService, WALLET_SESSION_IDLE_SECONDS } from './session.service';
  * ones a page sends without the user (polling, the reconnect of the live stream, the stream's own timed check every
  * heartbeat), so it cannot tell use from an open page. Only the sign-in and `POST /v1/wallet/session/activity`
  * (`USE_SESSION_SQL`) record a use. When the last use is at least `$3` seconds old
- * ({@link WALLET_SESSION_IDLE_SECONDS}) the check erases the session's reload secret and marks its reload ended
- * (`reload_ended_at`), so the first request after an idle time ends the secret and the password seed of the session for
- * good ({@link RELOAD_LIVE_SQL}). The data-modifying part sees the row as it was before the statement, and the answer
- * is the `SELECT` of the live row.
+ * ({@link WALLET_SESSION_IDLE_SECONDS}) the check erases the session's reload secret and, for a session whose client
+ * has signalled activity at least once (`signalled_at`), marks its reload ended (`reload_ended_at`), so the first request
+ * after an idle time ends the secret and the password seed of the session for good ({@link RELOAD_LIVE_SQL}). A session
+ * of a client that never signals (an app without the signal) is not marked: it keeps its seed as before, and only its
+ * secret ends, counted from the sign-in. The data-modifying part sees the row as it was before the statement, and the
+ * answer is the `SELECT` of the live row.
  */
 export const LIVE_SESSION_SQL = `
 WITH "live" AS (
   SELECT "id", "last_used_at" <= now() - make_interval(secs => $3) AS "idle" FROM "wallet_session"
   WHERE "id" = $1 AND "wallet_account_id" = $2 AND "revoked_at" IS NULL AND "expires_at" > now()
 ), "erased" AS (
-  UPDATE "wallet_session" AS "s" SET "reload_secret" = NULL, "reload_ended_at" = COALESCE("s"."reload_ended_at", now())
+  UPDATE "wallet_session" AS "s" SET "reload_secret" = NULL,
+    "reload_ended_at" = CASE WHEN "s"."signalled_at" IS NOT NULL
+      THEN COALESCE("s"."reload_ended_at", now()) ELSE "s"."reload_ended_at" END
   FROM "live"
-  WHERE "s"."id" = "live"."id" AND "live"."idle" AND ("s"."reload_secret" IS NOT NULL OR "s"."reload_ended_at" IS NULL)
+  WHERE "s"."id" = "live"."id" AND "live"."idle"
+    AND ("s"."reload_secret" IS NOT NULL OR ("s"."reload_ended_at" IS NULL AND "s"."signalled_at" IS NOT NULL))
 )
 SELECT 1 FROM "live"`;
 

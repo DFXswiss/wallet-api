@@ -14,21 +14,25 @@ class ReloadSecretDto implements ReloadSecretAnswer {
 }
 
 /**
- * `POST /v1/wallet/session/reload-secret` (feature `sessionReloadSecret`, README.md "Reload secret"): the secret of the
- * session of the bearer token, only while that session is live. The feature switch comes first (403
- * `WalletFeatureDisabled` while off, WalletFeatureGuard), then the session (401 `SessionRequired` without one, 401
- * `SessionInvalid` for one that is not live). POST, because the first call creates the secret; the answer is never
- * cached. `POST /v1/wallet/session/activity` beside it records a use of the session (below).
+ * The session routes of a page reload (README.md "Reload secret"). `POST /v1/wallet/session/reload-secret` belongs to
+ * the feature `sessionReloadSecret`; `POST /v1/wallet/session/activity` belongs to no switch, because the idle limit of
+ * the password seed counts its signals whatever the switch says (below).
  */
 @ApiTags('session')
 @ApiBearerAuth()
-@RequireWalletFeature('sessionReloadSecret')
-@UseGuards(WalletFeatureGuard, SessionGuard)
 @Controller('wallet/session')
 export class SessionReloadController {
   constructor(private readonly reload: SessionReloadService) {}
 
+  /**
+   * The secret of the session of the bearer token, only while that session is live (feature `sessionReloadSecret`).
+   * The feature switch comes first (403 `WalletFeatureDisabled` while off, WalletFeatureGuard), then the session (401
+   * `SessionRequired` without one, 401 `SessionInvalid` for one that is not live). POST, because the first call creates
+   * the secret; the answer is never cached.
+   */
   @Post('reload-secret')
+  @RequireWalletFeature('sessionReloadSecret')
+  @UseGuards(WalletFeatureGuard, SessionGuard)
   @HttpCode(200)
   @Header('Cache-Control', 'no-store')
   @ApiOkResponse({ type: ReloadSecretDto })
@@ -43,12 +47,14 @@ export class SessionReloadController {
 
   /**
    * `POST /v1/wallet/session/activity` (SEC-260, README.md "What counts as use"): the app's signal that its user was
-   * active (pointer, key, wheel or touch on a visible page) since its last signal; it sends it at most every 30 s, and the service writes the use at most once a minute
-   * (`WALLET_SESSION_TOUCH_SECONDS`).
-   * It records a use of the session, which keeps its reload secret within the idle limit; no other request does,
-   * neither polling nor the live stream. 204 without a body; the same feature switch and session refusals as above.
+   * active (the sign-in that opened the wallet, then pointer, key, wheel or touch on a visible page); the app sends it at
+   * most every 30 s, and the service writes the use at most once a minute (`WALLET_SESSION_TOUCH_SECONDS`). It records a
+   * use of the session, and its first call marks the session as one whose client signals, from which on the idle limit
+   * also ends the password seed. No other request records a use, neither polling nor the live stream. No feature
+   * switch: only the session (401 `SessionRequired`, 401 `SessionInvalid`). 204 without a body.
    */
   @Post('activity')
+  @UseGuards(SessionGuard)
   @HttpCode(204)
   @Header('Cache-Control', 'no-store')
   @ApiNoContentResponse({ description: 'The use of the session is recorded' })
