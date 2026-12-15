@@ -415,7 +415,8 @@ export class UltraService {
       { blockchain, prepareId: record.id, txid: record.txid },
       dto.confirmation,
     );
-    if (checked.queued) {
+    // `=== true`: without strictNullChecks a truthiness test does not narrow the union.
+    if (checked.queued === true) {
       return this.sendService.answer(blockchain, prepared, true);
     }
     const confirmed = checked.confirmed;

@@ -95,7 +95,9 @@ export type ConfirmationBegin =
  *    dto.confirmation)` (null while the feature is off; 403 `TransactionConfirmationRequired` without `confirmation`,
  *    400 `TransactionConfirmationInvalid` for one that is not a fresh confirmation of this account for exactly `target`
  *    in this session; after such a refusal the payment's outgoing row is read again, and a payment an earlier attempt
- *    queued meanwhile is answered like a repeat);
+ *    queued meanwhile is answered like a repeat: `if (checked.queued === true) return <answer of a repeat>;`, with
+ *    `=== true`, because without strictNullChecks a truthiness test does not narrow the union, then
+ *    `const confirmed = checked.confirmed;`);
  * 2. under the spend lock, right before `spend.queue(...)`, `await spend.useConfirmation(confirmed)`, which uses the
  *    challenge up in the same database transaction (400 `TransactionConfirmationInvalid` when a parallel submit used it
  *    first). A payment refused afterwards rolls that back, so its confirmation stays usable until it expires.

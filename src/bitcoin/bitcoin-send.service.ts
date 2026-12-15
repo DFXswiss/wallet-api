@@ -828,7 +828,8 @@ export class BitcoinSendService {
       { blockchain, prepareId: record.id, txid: record.txid },
       dto.confirmation,
     );
-    if (checked.queued) {
+    // `=== true`: without strictNullChecks a truthiness test does not narrow the union.
+    if (checked.queued === true) {
       return this.answer(blockchain, record, true);
     }
     const confirmed = checked.confirmed;
@@ -940,8 +941,10 @@ export class BitcoinSendService {
 
   /**
    * The check of a transaction confirmation (`TransactionConfirmations.check`), for every route that queues a signed
-   * payment (this submit, the Ultra submit, and any later one: call it after the answers of an already queued payment
-   * and pass its result to `spend.useConfirmation` right before `spend.queue`). A service built without the check (a
+   * payment (this submit, the Ultra submit, and any later one: call `confirmationOrQueued` after the answers of an
+   * already queued payment, answer `if (checked.queued === true)` like a repeat - `=== true`, because without
+   * strictNullChecks a truthiness test does not narrow the union -, then pass `checked.confirmed` to
+   * `spend.useConfirmation` right before `spend.queue`). A service built without the check (a
    * test that does not name it) refuses every signed submit while the feature is on, so the check can never be skipped
    * by leaving it out; while the feature is off it answers null, as without the feature.
    */

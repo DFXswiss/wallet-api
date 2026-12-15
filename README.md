@@ -1728,9 +1728,11 @@ submit while both features are on, so the pull request that merges second does n
 
 A later route that queues a signed payment itself (not through `POST submit`) calls the same check in two places, as `POST
 submit` does: `const checked = await this.sendService.confirmationOrQueued(walletAccountId, sessionKey, { blockchain,
-prepareId, txid }, dto.confirmation)` after its answer of an already queued payment (when `checked.queued`, it answers
-the queued payment like a repeat: an earlier attempt queued it and used the confirmation up meanwhile), and
-`await spend.useConfirmation(checked.confirmed)` under the spend lock right before `spend.queue(...)`; its prepared
+prepareId, txid }, dto.confirmation)` after its answer of an already queued payment, then
+`if (checked.queued === true) return <the answer of a repeat>;` (an earlier attempt queued it and used the confirmation
+up meanwhile; `=== true`, because `tsconfig.json` has no `strictNullChecks` and a truthiness test does not narrow the
+union) and `const confirmed = checked.confirmed;`, and `await spend.useConfirmation(confirmed)` under the spend lock
+right before `spend.queue(...)`; its prepared
 payment is then confirmable through `confirm/begin` as long as it is a row of `bitcoin_prepared_payment`.
 
 The Spark send (family `spark`, section "Spark") takes no confirmation yet: a prepared Spark send is no row of
