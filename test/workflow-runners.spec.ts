@@ -35,6 +35,9 @@ const TEMPLATE_WITH = {
   repository: '${{ github.repository }}',
   pr: "${{ github.event_name == 'workflow_dispatch' && github.event.inputs.pr || '' }}",
   all_open: `\${{ ${SWEEP_RUN} }}`,
+  // Required from guard revision 4893350b5f6317a3f04a7a2607b44e03187acc10 on (examples/a38-guard.yml there): without
+  // it every assessed pull request fails.
+  attribution_patterns: '${{ vars.A38_ATTRIBUTION_PATTERNS }}',
 };
 const GUARD_ACTION = /^DFXswiss\/agent\/\.github\/actions\/a38-guard@([0-9a-f]{40})$/;
 

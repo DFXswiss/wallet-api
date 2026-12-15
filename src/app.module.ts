@@ -21,6 +21,7 @@ import { PasskeyDiagnostic } from './entities/passkey-diagnostic.entity';
 import { WalletAccount } from './entities/wallet-account.entity';
 import { FiatModule } from './fiat/fiat.module';
 import { HealthModule } from './health/health.module';
+import { LiveEventsModule } from './live-events/live-events.module';
 import { LnurlModule } from './lnurl/lnurl.module';
 import { OutboundModule } from './outbound/outbound.module';
 import { PasskeyModule } from './passkey/passkey.module';
@@ -30,6 +31,7 @@ import { ProxyModule } from './proxy/proxy.module';
 import { SessionReloadModule } from './session-reload/session-reload.module';
 import { SparkModule } from './spark/spark.module';
 import { WalletModule } from './wallet/wallet.module';
+import { WalletSettingsModule } from './wallet-settings/wallet-settings.module';
 import { WalletsModule } from './wallets/wallets.module';
 
 @Module({
@@ -79,6 +81,8 @@ import { WalletsModule } from './wallets/wallets.module';
     PortfolioModule,
     WalletsModule,
     SessionReloadModule,
+    WalletSettingsModule,
+    LiveEventsModule,
   ],
 })
 export class AppModule {}

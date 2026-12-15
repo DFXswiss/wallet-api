@@ -54,6 +54,8 @@ jobs:
           context: .
           push: true
           platforms: linux/arm64
+          # The commit the image is built from; the deploy gate compares it with the approved commit.
+          labels: org.opencontainers.image.revision=${{ github.sha }}
           cache-from: type=gha,scope=wallet-api-arm64
           cache-to: type=gha,mode=max,scope=wallet-api-arm64
           tags: |
