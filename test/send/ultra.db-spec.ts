@@ -12,6 +12,7 @@ import { UltraService } from '../../src/bitcoin/ultra/ultra.service';
 import { UltraStore } from '../../src/bitcoin/ultra/ultra.store';
 import { psbtTxid } from '../../src/bitcoin/ultra/ultra-psbt';
 import { API_ROLE } from '../../src/database/database-roles';
+import { walletError } from '../../src/common/wallet-error';
 import { MAINNET_PARAMS, REGTEST_PARAMS } from '../../src/bitcoin/bitcoin-network';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 import {
@@ -599,7 +600,18 @@ describe('DFX Ultra (Postgres, role wallet_api)', () => {
          VALUES ($1, $2, $3, 'confirm', $4, now() + interval '5 minutes')`,
         [confirmed.challengeId, ACCOUNT, confirmed.challenge, confirmed.sessionKey],
       );
+      // A retry after an unknown outcome reads no row yet; its check runs only after the earlier attempt queued the
+      // payment and used the confirmation up, and refuses the used confirmation. The retry answers the queued payment.
+      let earlier: unknown;
+      check.mockImplementationOnce(async () => {
+        earlier = await service.submit(ACCOUNT, REGTEST, { ...dto, confirmation }, 'session-ultra');
+        throw walletError(400, 'TransactionConfirmationInvalid');
+      });
       await expect(service.submit(ACCOUNT, REGTEST, { ...dto, confirmation }, 'session-ultra')).resolves.toMatchObject({
+        httpStatus: 202,
+        body: { prepareId: prepared.preparedId, alreadySubmitted: true },
+      });
+      expect(earlier).toMatchObject({
         httpStatus: 202,
         body: { prepareId: prepared.preparedId, alreadySubmitted: false },
       });

@@ -739,13 +739,18 @@ export class BitcoinSendService {
     }
     // Feature `transactionPasskeyConfirmation`: a fresh passkey assertion of this account and session for exactly this
     // prepared payment, checked after the answers of an already submitted payment above (a retry needs no second
-    // ceremony) and used up below in the transaction that queues it. Null while the feature is off.
-    const confirmed = await this.confirmationOf(
+    // ceremony) and used up below in the transaction that queues it. Null while the feature is off. A retry whose
+    // earlier attempt queued the payment (and used its confirmation up) after the read above is answered like a repeat.
+    const checked = await this.confirmationOrQueued(
       walletAccountId,
       sessionKey,
       { blockchain, prepareId: record.id, txid: record.txid },
       dto.confirmation,
     );
+    if (checked.queued) {
+      return this.answer(blockchain, record, true);
+    }
+    const confirmed = checked.confirmed;
     // Expiry is checked under the locks only: a parallel submit of the same payment that is still queuing it must be
     // answered with its row, never with 410. Under the account's lock too, in the order prepare takes them (account,
     // then blockchain): deleting an imported seed and `cancel` hold that lock while they release unsubmitted prepares,
@@ -844,6 +849,33 @@ export class BitcoinSendService {
       );
     }
     return null;
+  }
+
+  /**
+   * {@link confirmationOf} for a submit that read no outgoing row of its payment before: when the check refuses (403
+   * `TransactionConfirmationRequired`, 400 `TransactionConfirmationInvalid`), the row is read again. An earlier attempt
+   * of the same payment that was still running (a retry after an unknown outcome) may have queued it meanwhile and used
+   * its confirmation up in that transaction; then the payment is queued and the submit answers it like a repeat
+   * (`queued: true`) instead of refusing. Without such a row the refusal stands.
+   */
+  async confirmationOrQueued(
+    walletAccountId: string,
+    sessionKey: string | undefined,
+    target: ConfirmationTarget,
+    confirmation: unknown,
+  ): Promise<{ queued: true } | { queued: false; confirmed: VerifiedConfirmation | null }> {
+    try {
+      return { queued: false, confirmed: await this.confirmationOf(walletAccountId, sessionKey, target, confirmation) };
+    } catch (error) {
+      const code = error instanceof HttpException ? (error.getResponse() as { code?: unknown }).code : undefined;
+      if (
+        (code === 'TransactionConfirmationRequired' || code === 'TransactionConfirmationInvalid') &&
+        (await this.store.outgoingOfPrepare(target.blockchain, target.prepareId, walletAccountId))
+      ) {
+        return { queued: true };
+      }
+      throw error;
+    }
   }
 
   /**

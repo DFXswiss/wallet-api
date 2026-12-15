@@ -2,6 +2,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { TransactionConfirmations } from '../../src/bitcoin/transaction-confirmations';
 import { BitcoinSendService } from '../../src/bitcoin/bitcoin-send.service';
 import { BitcoinSendStore } from '../../src/bitcoin/bitcoin-send.store';
+import { walletError } from '../../src/common/wallet-error';
 import { PasskeyService } from '../../src/passkey/passkey.service';
 import {
   CONFIRMATION_DOMAIN,
@@ -583,5 +584,50 @@ describe('a send service without the check', () => {
       code: 'TransactionConfirmationInvalid',
     });
     expect(store.outbox.size).toBe(0);
+  });
+});
+
+// A retry whose earlier attempt queued the payment between its read of the outgoing row and its check is answered
+// like a repeat (the interleaving on Postgres: confirmation-retry.http.db-spec.ts and ultra.db-spec.ts). Any other
+// failure of the check is passed on without a second read.
+describe('the check of a confirmation after a refusal', () => {
+  const TARGET = { blockchain: REGTEST, prepareId: randomUUID(), txid: 'c'.repeat(64) };
+
+  function serviceWith(failure: unknown, queued = true) {
+    const store = { outgoingOfPrepare: jest.fn(async () => (queued ? { status: 'queued' } : undefined)) };
+    const check = { check: jest.fn(async () => Promise.reject(failure)) };
+    const service = new BitcoinSendService(
+      isolatedConfig({ ENVIRONMENT: 'stg' }),
+      store as unknown as BitcoinSendStore,
+      { waitMs: 50, pollMs: 5 },
+      featuresWith({ transactionPasskeyConfirmation: true }),
+      undefined,
+      check as unknown as TransactionConfirmations,
+    );
+    return { service, store };
+  }
+
+  it('answers queued when the payment has a row after a refused confirmation, and refuses without one', async () => {
+    for (const [status, code] of [
+      [400, 'TransactionConfirmationInvalid'],
+      [403, 'TransactionConfirmationRequired'],
+    ] as const) {
+      const { service, store } = serviceWith(walletError(status, code));
+      await expect(service.confirmationOrQueued(ACCOUNT, SESSION, TARGET, {})).resolves.toEqual({ queued: true });
+      expect(store.outgoingOfPrepare).toHaveBeenCalledWith(REGTEST, TARGET.prepareId, ACCOUNT);
+      const none = serviceWith(walletError(status, code), false);
+      expect(await walletCodeAsync(() => none.service.confirmationOrQueued(ACCOUNT, SESSION, TARGET, {}))).toEqual({
+        status,
+        code,
+      });
+    }
+  });
+
+  it('passes every other failure on without reading the row', async () => {
+    for (const failure of [walletError(503, 'ChallengeLockBusy'), new Error('database gone')]) {
+      const { service, store } = serviceWith(failure);
+      await expect(service.confirmationOrQueued(ACCOUNT, SESSION, TARGET, {})).rejects.toBe(failure);
+      expect(store.outgoingOfPrepare).not.toHaveBeenCalled();
+    }
   });
 });

@@ -407,13 +407,18 @@ export class UltraService {
       return this.sendService.answer(blockchain, prepared, true);
     }
     // Feature `transactionPasskeyConfirmation`, as on the submit of the Bitcoin routes: checked after the answer of an
-    // already queued payment, used up below in the transaction that queues it.
-    const confirmed = await this.sendService.confirmationOf(
+    // already queued payment, used up below in the transaction that queues it; a retry whose earlier attempt queued it
+    // meanwhile is answered like a repeat.
+    const checked = await this.sendService.confirmationOrQueued(
       walletAccountId,
       sessionKey,
       { blockchain, prepareId: record.id, txid: record.txid },
       dto.confirmation,
     );
+    if (checked.queued) {
+      return this.sendService.answer(blockchain, prepared, true);
+    }
+    const confirmed = checked.confirmed;
     // Expiry is checked under the locks only, as on the submit of the Bitcoin routes: a parallel submit of the same
     // payment that is still queuing it must be answered with its row, never with 410.
     const queued = await this.send.underSpendLock(blockchain, walletAccountId, async (spend) => {

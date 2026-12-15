@@ -92,8 +92,10 @@ With the feature `transactionPasskeyConfirmation` (README.md, "Transaction confi
 the payment carries the passkey confirmation of exactly this prepared payment. A lost answer needs no second ceremony:
 a repeat of a queued payment and a submit by the prepare id alone answer before the confirmation is checked, and a
 signed submit that never reached wallet-api is sent again with the same confirmation, which is used up only in the
-database transaction that queues the payment. A submit refused for its confirmation (403
-`TransactionConfirmationRequired`, 400 `TransactionConfirmationInvalid`) queued nothing.
+database transaction that queues the payment. A retry that is sent while the earlier attempt is still running and
+finds the confirmation used up by that attempt, which queued the payment meanwhile, is answered like a repeat of the
+queued payment, not refused. A submit refused for its confirmation (403 `TransactionConfirmationRequired`, 400
+`TransactionConfirmationInvalid`) queued nothing.
 
 409 `PaymentNotSubmitted` stays true: a signed submit of the same payment may still be on its way, so the answer is
 given under the spend lock and ends the prepared payment (`expires_at` = now). A signed submit that arrives later
