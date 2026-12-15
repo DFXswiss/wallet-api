@@ -1,4 +1,5 @@
 import { JwtService } from '@nestjs/jwt';
+import { Test } from '@nestjs/testing';
 import { createHash } from 'node:crypto';
 import { Client } from 'pg';
 import { DataSource } from 'typeorm';
@@ -6,6 +7,7 @@ import { SessionService } from '../../src/auth/session.service';
 import { ClientKeys } from '../../src/common/client-key.service';
 import { walletError } from '../../src/common/wallet-error';
 import { API_ROLE } from '../../src/database/database-roles';
+import { WalletFeatures } from '../../src/config/wallet-features';
 import {
   EMAIL_CONFIRMATION_KEY_INFO,
   EMAIL_CONFIRMATION_SIGNATURE_DOMAIN,
@@ -61,7 +63,7 @@ describe('the transaction confirmation of an e-mail account', () => {
   let confirmations: EmailConfirmations;
   let account: string;
 
-  const build = (switches = {}) => new EmailConfirmations(api, limiter, passkeys, featuresWith(switches));
+  const build = () => new EmailConfirmations(api, limiter, passkeys);
 
   beforeAll(async () => {
     owner = await freshSchema();
@@ -181,7 +183,6 @@ describe('the transaction confirmation of an e-mail account', () => {
     it('is true only for an e-mail account that never had a passkey, also a revoked one, whatever the switches', async () => {
       expect(await confirmations.isPasswordAccount(account)).toBe(true);
       expect(await confirmations.isPasswordAccount(PASSKEY_ACCOUNT)).toBe(false);
-      expect(await build({ emailPasswordLogin: false, passwordWallet: false }).isPasswordAccount(account)).toBe(true);
       // Without a key it is still an e-mail account (its begin answers 409 ConfirmationKeyMissing).
       await withoutKey();
       expect(await confirmations.isPasswordAccount(account)).toBe(true);
@@ -262,27 +263,59 @@ describe('the transaction confirmation of an e-mail account', () => {
       expect(await rows()).toEqual([]);
     });
 
-    it.each([[{ emailPasswordLogin: false }], [{ passwordWallet: false }]])(
-      'answers 403 WalletFeatureDisabled with %j, and verify 400',
+    it.each([
+      [{ emailPasswordLogin: false }],
+      [{ passwordWallet: false }],
+      [{ emailPasswordLogin: false, passwordWallet: false }],
+    ])(
+      'confirms a payment of an existing e-mail account while %j, so the switch never strands its coins',
       async (switches) => {
-        const off = build(switches);
-        expect(
-          await failure(
-            off.beginConfirmation({ accountId: account, sessionKey: SESSION, client: null, digest: DIGEST }),
-          ),
-        ).toBe('403 WalletFeatureDisabled');
-        const { challengeId, challenge } = await begin();
+        // The provider as the application builds it, with the switches off in its WalletFeatures: it reads none.
+        const moduleRef = await Test.createTestingModule({
+          providers: [
+            EmailConfirmations,
+            { provide: DataSource, useValue: api },
+            { provide: EmailLoginLimiter, useValue: limiter },
+            { provide: PasskeyService, useValue: passkeys },
+            { provide: WalletFeatures, useValue: featuresWith(switches) },
+          ],
+        }).compile();
+        const off = moduleRef.get(EmailConfirmations);
+        expect(await off.isPasswordAccount(account)).toBe(true);
+        const { challengeId, challenge } = await off.beginConfirmation({
+          accountId: account,
+          sessionKey: SESSION,
+          client: null,
+          digest: DIGEST,
+        });
+        const value = await off.verifyConfirmation({
+          accountId: account,
+          sessionKey: SESSION,
+          challengeId,
+          digest: DIGEST,
+          signature: sign(challenge),
+        });
+        await api.transaction((manager) => off.useConfirmation(manager, value));
+        expect(await rows()).toEqual([]);
+        // The key, challenge and throttle checks stay: a wrong signature is still refused and counted.
+        const again = await off.beginConfirmation({
+          accountId: account,
+          sessionKey: SESSION,
+          client: null,
+          digest: DIGEST,
+        });
         expect(
           await failure(
             off.verifyConfirmation({
               accountId: account,
               sessionKey: SESSION,
-              challengeId,
+              challengeId: again.challengeId,
               digest: DIGEST,
-              signature: sign(challenge),
+              signature: sign(again.challenge, 2),
             }),
           ),
         ).toBe('400 TransactionConfirmationInvalid');
+        expect(limiter.accounts.size).toBe(1);
       },
     );
 

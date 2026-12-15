@@ -3,7 +3,6 @@ import { createPublicKey, randomBytes, timingSafeEqual, verify } from 'node:cryp
 import { DataSource } from 'typeorm';
 import { ClientKeys } from '../common/client-key.service';
 import { walletError } from '../common/wallet-error';
-import { WalletFeatures } from '../config/wallet-features';
 import { decodeBase64Url } from '../encrypted-secret/encrypted-secret.format';
 import { PasskeyService } from '../passkey/passkey.service';
 import { EmailLoginLimiter } from './email-login-limiter';
@@ -117,7 +116,6 @@ export class EmailConfirmations implements PasswordConfirmations {
     private readonly dataSource: DataSource,
     private readonly limiter: EmailLoginLimiter,
     private readonly passkeys: PasskeyService,
-    private readonly features: WalletFeatures,
   ) {}
 
   /**
@@ -133,8 +131,10 @@ export class EmailConfirmations implements PasswordConfirmations {
    * (purpose `password-confirm`, bound to the account and the session, 5 minutes, single use, the limits of a revoke
    * challenge) and answers `{ challengeId, challenge, keyParameters }` with `keyParameters` =
    * `{ kdf, algorithm: 'Ed25519', keyInfo: 'dfx-wallet-email-confirm-v1' }`, `kdf` the account's `auth_kdf` in canonical
-   * order. Refusals: 403 `WalletFeatureDisabled` while `emailPasswordLogin` or `passwordWallet` is off; 409
-   * `EmailAccountRequired` for an account that is no e-mail account; 409 `ConfirmationKeyMissing` for one without a
+   * order. It reads no switch: while `emailPasswordLogin` or `passwordWallet` is off, an e-mail account that still holds
+   * a session keeps confirming its payments, so switching the feature off never strands its coins (README.md,
+   * "Features"; CONTRIBUTING.md, "Feature configuration", point 5). Refusals: 409 `EmailAccountRequired` for an account
+   * that is no e-mail account; 409 `ConfirmationKeyMissing` for one without a
    * public key (it signs in again with `confirmPublicKey`); 400 `TransactionConfirmationInvalid` for a digest that is
    * not 32 bytes; 429 `ChallengeRateLimited`; 503 `ChallengeLockBusy` with `retryAfter` 2.
    */
@@ -144,8 +144,6 @@ export class EmailConfirmations implements PasswordConfirmations {
     client: ClientKeys | null;
     digest: Uint8Array;
   }): Promise<{ challengeId: string; challenge: string; keyParameters?: Record<string, unknown> }> {
-    this.features.assertEnabled('emailPasswordLogin');
-    this.features.assertEnabled('passwordWallet');
     const account = await this.passwordAccount(input.accountId);
     if (!account) {
       throw walletError(409, 'EmailAccountRequired');
@@ -179,12 +177,12 @@ export class EmailConfirmations implements PasswordConfirmations {
 
   /**
    * In submit, before the spend lock, with the submit's `confirmation: { challengeId, signature }`. Every refusal is
-   * 400 `TransactionConfirmationInvalid`: the switches off, a `challengeId` that is no UUID, an account that is no
+   * 400 `TransactionConfirmationInvalid`: a `challengeId` that is no UUID, an account that is no
    * e-mail account or has no public key, no unused and unexpired `password-confirm` challenge of this account and
    * session that ends with exactly `digest` (none of these counted), and a signature that is not 64 bytes of canonical
    * base64url or does not verify under the stored public key (counted in the failure throttle of the e-mail login).
    * While that throttle holds the address or the client: 429 `EmailLoginRateLimited` with `retryAfter`. Nothing is
-   * used up.
+   * used up. It reads no switch, as `beginConfirmation`.
    */
   async verifyConfirmation(input: {
     accountId: string;
@@ -196,9 +194,6 @@ export class EmailConfirmations implements PasswordConfirmations {
   }): Promise<VerifiedPasswordConfirmation> {
     const invalid = () => walletError(400, 'TransactionConfirmationInvalid');
     const client = input.client ?? null;
-    if (!this.features.isEnabled('emailPasswordLogin') || !this.features.isEnabled('passwordWallet')) {
-      throw invalid();
-    }
     if (typeof input.challengeId !== 'string' || !UUID_PATTERN.test(input.challengeId)) {
       throw invalid();
     }

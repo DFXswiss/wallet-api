@@ -260,7 +260,9 @@ field or value of a route that stays on refuses it while off as named below, wit
   `POST /v1/wallet/email/login` and `POST /v1/wallet/email/password`, a password wallet account that signs in with an
   e-mail address and a password instead of a passkey (section "E-mail login"). The routes also need `passwordWallet`:
   while either is off they answer 403 `WalletFeatureDisabled` before any other work. An e-mail account created while it
-  was on keeps its session routes and its seed while it is off, but cannot sign in again until it is on.
+  was on keeps its session routes, its seed and its payment confirmation (section "E-mail login", "Transaction
+  confirmation", which reads neither switch) while either is off, but cannot sign in again or change its password
+  until both are on.
   `features.emailPasswordLogin` of `GET /v1/wallet/config` is its effective state, not the switch alone: `true` only
   while the routes work, that is while `emailPasswordLogin` and `passwordWallet` are both on and the two secrets of the
   e-mail login are set (section "Configuration"); in every other combination `false`. A wallet feature has its switch
@@ -3022,12 +3024,12 @@ the digest, so the signature covers the challenge and the digest. This service v
   `{ kdf, algorithm: "Ed25519", keyInfo: "dfx-wallet-email-confirm-v1" }` (`kdf` the account's `auth_kdf` in canonical
   order), so the device needs no prelogin after a reload or on another device. Refusals: 409 `ConfirmationKeyMissing`
   (catalog: "Please sign in again to confirm payments.") for an account without a public key, 409
-  `EmailAccountRequired` for an account that is no e-mail account, 403 `WalletFeatureDisabled` while
-  `emailPasswordLogin` or `passwordWallet` is off, 429 `ChallengeRateLimited`, 503 `ChallengeLockBusy` with
-  `retryAfter` 2.
+  `EmailAccountRequired` for an account that is no e-mail account, 429 `ChallengeRateLimited`, 503 `ChallengeLockBusy`
+  with `retryAfter` 2. It reads neither `emailPasswordLogin` nor `passwordWallet`: an existing e-mail account keeps
+  confirming its payments while either switch is off, so switching the feature off never strands its coins.
 - `verifyConfirmation({ accountId, sessionKey, challengeId, digest, signature, client? })`, in submit before the spend
   lock with the submit's `confirmation: { challengeId, signature }`: every refusal is 400
-  `TransactionConfirmationInvalid` (the switches off; a `challengeId` that is no UUID; no e-mail account or no key; no
+  `TransactionConfirmationInvalid` (a `challengeId` that is no UUID; no e-mail account or no key; no
   unused, unexpired `password-confirm` challenge of this account and session that ends with exactly `digest`, none of
   these counted; a signature that is not 64 bytes of canonical base64url or does not verify, counted in the failure
   throttle of the e-mail login). While that throttle holds the address or the client: 429 `EmailLoginRateLimited`

@@ -1288,7 +1288,8 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    `test/send/ultra.controller.spec.ts` and `test/business-receipts/business-receipt-http.spec.ts` for
    `opaqueHistoryIds`, `test/email-login/email-login.controller.spec.ts` for `emailPasswordLogin` with `passwordWallet`,
    which its routes need as well). Deviation: an e-mail account (`emailPasswordLogin`) created while the feature was on
-   keeps its sessions, its seed and every account route while it is off; only its sign-in (`login`) and its password
+   keeps its sessions, its seed, every account route and its payment confirmation (`EmailConfirmations`, which reads
+   neither `emailPasswordLogin` nor `passwordWallet`) while either is off; only its sign-in (`login`) and its password
    change are refused. Recommendation: keep it so; switching the feature off must not strand the coins of such an
    account, whose recovery words still open them in any case.
    `fiatValues` is also the response field `fiat` of `POST prepare`, a route that stays on: while it is off, prepare
