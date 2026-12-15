@@ -102,10 +102,12 @@ export class BitcoinOutgoingDto {
     enum: OUTGOING_STATUSES,
     description:
       '`queued`: waiting for the broadcast; `broadcast`: accepted by the node, not in a block yet; `confirmed`: in a ' +
-      'block; `rejected`: refused by the node (for example, its inputs were spent elsewhere); `failed`: could not be ' +
-      'sent for 24 hours; `replaced`: a newer version of it is in a block, so this one never will be: its cancelling ' +
-      'replacement (the payment did not reach its destination; `cancellation`), or a speed-up of it (feature ' +
-      '`bitcoinSpeedUp`: the payment reached its destination as that speed-up, `currentTxid`). Until the chain view ' +
+      'block; `rejected`: refused by the node (for example, its inputs were spent elsewhere), or, for a replacement, ' +
+      'ended because an older version of its payment is in a block; `failed`: could not be sent for 24 hours; ' +
+      '`replaced`: a newer version of the payment is in a block, so this one never will be: a cancellation (the ' +
+      'payment did not reach its destination) or a speed-up (feature `bitcoinSpeedUp`: the payment reached its ' +
+      'destination as that speed-up). On the payment’s own row `cancellation` or `currentTxid` names that version; ' +
+      'a replaced speed-up row names neither, the row of its payment (`replacesTxid`) does. Until the chain view ' +
       'shows a `queued` or `broadcast` transaction, show it as pending: its inputs are reserved and prepare does not ' +
       'spend them again.',
   })
@@ -151,10 +153,12 @@ export class BitcoinOutgoingDto {
   @ApiProperty({
     description:
       'True when `POST outgoing/:txid/cancel` would prepare a cancellation of this payment now (feature ' +
-      '`bitcoinCancel` on, the node accepted it, no block holds a version of it, no replacement is pending, no other ' +
-      'payment spends its change). Always false while the feature is off. After a speed-up (feature ' +
-      '`bitcoinSpeedUp`) it stays true, but the request names the live version: `currentTxid`; the row’s own txid ' +
-      'then answers 409 `PaymentSpedUp` with `replacedBy`.',
+      '`bitcoinCancel` on, the node accepted the payment and its live version, no block holds a version of it, no ' +
+      'cancellation is pending, no other payment spends its outputs or those of its live version). Always false on ' +
+      'a replacement and while the feature is off. After a speed-up (feature `bitcoinSpeedUp`) it is false while the ' +
+      'speed-up is `queued` (the route answers 409 `PaymentNotBroadcast`) and true again once it is broadcast; the ' +
+      'request then names the live version, `currentTxid`, and the payment’s own txid answers 409 `PaymentSpedUp` ' +
+      'with `replacedBy`.',
   })
   cancellable: boolean;
 
@@ -180,9 +184,10 @@ export class BitcoinOutgoingDto {
 
   @ApiPropertyOptional({
     description:
-      'Feature `bitcoinSpeedUp` (only while it is on): the live version of this payment: a version of it in a block ' +
-      '(its speed-up, or the payment itself); else its newest speed-up that is queued or broadcast; else its own ' +
-      'txid. A cancellation names it as the txid of the request.',
+      'Feature `bitcoinSpeedUp` (only while it is on): the live version of this payment: its speed-up or the ' +
+      'payment itself in a block (after a cancellation in a block: the payment’s own txid); else its newest ' +
+      'speed-up that is queued or broadcast; else its own txid. On a replacement row its own txid. A cancellation ' +
+      'names the live version as the txid of the request.',
   })
   currentTxid?: string;
 
@@ -230,7 +235,8 @@ export class BitcoinCancelPrepareResponseDto {
 
   @ApiProperty({
     description:
-      'Unsigned BIP-174 PSBT, base64: every input of the payment (witnessUtxo and nonWitnessUtxo), one output.',
+      'Unsigned BIP-174 PSBT, base64: every input of the transaction it replaces (`replacesTxid`: the payment, or ' +
+      'after a speed-up its live version) with witnessUtxo and nonWitnessUtxo, one output.',
   })
   psbt: string;
 
@@ -260,9 +266,9 @@ export class BitcoinCancelPrepareResponseDto {
 
   @ApiProperty({
     description:
-      'The signed transaction of the payment it cancels, hex, as it was submitted: its txid is `replacesTxid`, so ' +
-      'the device can prove `originalFee` and the payment’s size from it and the input amounts of the PSBT. After a ' +
-      'speed-up (feature `bitcoinSpeedUp`) it is the signed live version, the one the cancellation replaces.',
+      'The signed transaction it replaces, hex, as it was submitted: its txid is `replacesTxid`, so the device can ' +
+      'prove `originalFee` and that transaction’s size from it and the input amounts of the PSBT. It is the payment, ' +
+      'or after a speed-up (feature `bitcoinSpeedUp`) the signed live version.',
   })
   originalTransaction: string;
 
