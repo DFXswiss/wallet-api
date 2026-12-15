@@ -1597,6 +1597,61 @@ and broadcast elsewhere, a compromised device, and a user who confirms a payment
 confirms with its passkey alone like a PRF account (no password, no PRF output reaches this service); the ceremony
 evaluates no PRF.
 
+**E-mail accounts** (feature `emailPasswordLogin`, wallet-api#183, owner's decision of 2026-12-15). An e-mail account
+has no passkey; it confirms every payment with its wallet password instead. The device asks for the password and
+derives the login proof exactly as at the e-mail login (Argon2id with the account's `auth_kdf`, then HKDF-SHA-256
+with info `dfx-wallet-email-login-v1`, 32 bytes, base64url), calls no `confirm/begin`, and sends
+`confirmation: { loginProof }` with the signed submit. While `transactionPasskeyConfirmation` is on, the submit of an
+e-mail account checks that proof against the account's verifier (`HMAC-SHA-256(WALLET_EMAIL_VERIFIER_SECRET,
+loginProof)` in constant time) under the failure throttle of the e-mail login (429 `EmailLoginRateLimited`); a
+missing one is 403 `TransactionConfirmationRequired`, a wrong or malformed one 400 `TransactionConfirmationInvalid`,
+and nothing is queued after either. This service decides the kind from its database, never from the request: an
+account is an e-mail account only when it has a row in `email_login` and has never had a passkey credential (not even
+a revoked one); every other account, also one that sends a `loginProof`, needs the bound passkey assertion above,
+unchanged. The proof is not bound to the payment (this service holds only an HMAC of it, no key that could check a
+proof over the payment's digest): it proves that the password was entered, and a stolen session token alone can no
+longer send through this service for an e-mail account. It is weaker than the passkey confirmation in two ways:
+the proof is the same for every payment, so someone who captured it (it also signs in) can confirm any payment of
+the account; and the submit is one more online check of the password, which the throttle of the e-mail login
+bounds. The check is the `PasswordConfirmations` provider of `src/bitcoin/transaction-confirmations.ts` (token
+`PASSWORD_CONFIRMATIONS`); without a registered provider every account is checked as a passkey account. Whichever of
+#176 and #183 merges second registers it, with these lines (in `EmailLoginService`, whose `keys`, `limiter` and
+`assertNotThrottled` #183 has):
+
+```ts
+async isPasswordAccount(walletAccountId: string): Promise<boolean> {
+  const rows = await this.dataSource.query(`SELECT 1 FROM "email_login" WHERE "wallet_account_id" = $1`, [walletAccountId]);
+  return rows.length > 0;
+}
+
+async verifyLoginProof(walletAccountId: string, loginProof: string): Promise<boolean> {
+  const [row] = await this.dataSource.query(
+    `SELECT "email_key", "verifier" FROM "email_login" WHERE "wallet_account_id" = $1`,
+    [walletAccountId],
+  );
+  if (!row) return false;
+  const throttleKey = row.email_key.toString('hex');
+  this.assertNotThrottled(throttleKey, null);
+  let proof: Buffer;
+  try {
+    proof = parseLoginProof(loginProof);
+  } catch {
+    this.limiter.fail(throttleKey, null);
+    return false;
+  }
+  if (this.keys.verifies(proof, row.verifier)) return true;
+  this.limiter.fail(throttleKey, null);
+  return false;
+}
+```
+
+and in `BitcoinModule`: `imports: [..., EmailLoginModule]` (which exports `EmailLoginService`) and
+`providers: [..., { provide: PASSWORD_CONFIRMATIONS, useExisting: EmailLoginService }]`, with a test that an e-mail
+account's submit queues with the right proof and is refused with a wrong or missing one, and that a passkey account
+with a `loginProof` is still refused. Without the provider, an e-mail account gets 403
+`TransactionConfirmationRequired` at every signed submit while both features are on, so the pull request that merges
+second does not merge without these lines.
+
 A later route that queues a signed payment (for example a speed-up) calls the same check in two places, as `POST
 submit` does: `const checked = await this.sendService.confirmationOrQueued(walletAccountId, sessionKey, { blockchain,
 prepareId, txid }, dto.confirmation)` after its answer of an already queued payment (when `checked.queued`, it answers
