@@ -178,6 +178,18 @@ export class MemorySendStore {
     return { ...row, live: this.live(row) };
   }
 
+  /** Like the SQL: the payment a speed-up of the account replaces, else the txid itself. */
+  async paymentOfVersion(blockchain: string, txid: string, walletAccountId: string): Promise<string> {
+    const speedUp = [...this.outbox.values()].find(
+      (entry) =>
+        entry.blockchain === blockchain &&
+        entry.txid === txid &&
+        entry.walletAccountId === walletAccountId &&
+        entry.replacementKind === 'speedUp',
+    );
+    return speedUp?.replacesTxid ?? txid;
+  }
+
   async findPrepared(id: string, walletAccountId: string, blockchain: string): Promise<PreparedRow | undefined> {
     const row = this.prepared.get(id);
     return row && row.walletAccountId === walletAccountId && row.blockchain === blockchain ? this.view(row) : undefined;

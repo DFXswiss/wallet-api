@@ -1031,15 +1031,26 @@ export class BitcoinSendService {
     if (typeof txid !== 'string' || !TXID_PATTERN.test(txid)) {
       throw walletError(404, 'PaymentNotFound');
     }
-    // Without the replacements of the payment this cancellation ends under the lock, as the count there reads it.
-    if ((await this.store.countLive(walletAccountId, { blockchain, replacesTxid: txid })) >= MAX_LIVE_PREPARES) {
+    // Without the replacements of the payment this cancellation ends under the lock, as the count there reads it (the
+    // payment of a speed-up's txid: its replacements are the payment's).
+    const replaces = await this.store.paymentOfVersion(blockchain, txid, walletAccountId);
+    if ((await this.store.countLive(walletAccountId, { blockchain, replacesTxid: replaces })) >= MAX_LIVE_PREPARES) {
       throw walletError(429, 'PrepareRateLimited');
     }
     const marketRate = (await this.feeRates(network)).fast;
     await this.assertChainSynced(blockchain);
 
     return this.store.underSpendLock(blockchain, walletAccountId, async (tx) => {
-      const payment = await tx.lockOutgoing(txid, walletAccountId);
+      const requested = await tx.lockOutgoing(txid, walletAccountId);
+      if (!requested) {
+        throw walletError(404, 'PaymentNotFound');
+      }
+      // Cancel after a speed-up (README.md "Cancel a payment"): the txid of a speed-up names its payment, which is
+      // cancelled; the answer proves the version it replaces, which must be the requested one.
+      const payment =
+        requested.replacesTxid !== null && requested.replacementKind === 'speedUp'
+          ? await tx.lockOutgoing(requested.replacesTxid, walletAccountId)
+          : requested;
       if (!payment) {
         throw walletError(404, 'PaymentNotFound');
       }
@@ -1053,6 +1064,11 @@ export class BitcoinSendService {
       });
       if (refusal) {
         throw refusal;
+      }
+      // The live version is what the cancellation replaces in the mempool and what the device proves (`replacesTxid`,
+      // the signed transaction and its fee): an out-of-date version of the payment is refused with the live one.
+      if (payment.currentTxid !== txid) {
+        throw walletError(409, 'PaymentSpedUp', { replacedBy: payment.currentTxid as string });
       }
       const unresolved = await tx.unresolved(walletAccountId);
       if (unresolved) {
@@ -1126,7 +1142,9 @@ export class BitcoinSendService {
         prepareId: record.id,
         expiresAt: record.expiresAt.toISOString(),
         blockchain,
-        replacesTxid: payment.txid,
+        // The live version it replaces, the requested txid (the payment itself without a speed-up). The prepared row
+        // and the outbox record the cancellation against the payment, as every version of it.
+        replacesTxid: txid,
         psbt: unsigned.psbt,
         txid: unsigned.txid,
         refundAddress: refund.address,

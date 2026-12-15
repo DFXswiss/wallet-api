@@ -1580,8 +1580,10 @@ prepare` of the wallet's addresses, which replaces an unsubmitted replacement li
 The route uses the prepare budget (429 `PrepareRateLimited`) and the cap of live prepares, and runs under the locks of
 prepare and submit. Errors (in the catalog): 400 `AddressesOfSeveralWallets` (a wallet of the account was added
 for one of the payment's input addresses after the payment), 404 `EsploraNotConfigured`, 404 `PaymentNotFound` (no payment of the
-account with this txid on this blockchain), 409 `PaymentConfirmed`, `PaymentNotBroadcast` (still `queued`; retryable),
-`PaymentNotCancellable` (rejected, failed, replaced, or a replacement itself), `CancelPending`, `PaymentHasDescendants`,
+account with this txid on this blockchain), 409 `PaymentSpedUp` (with `replacedBy`: after a speed-up, the txid of the
+live version to cancel instead; "Speed up a transaction", "Cancel after a speed-up"), `PaymentConfirmed`,
+`PaymentNotBroadcast` (still `queued`; retryable), `PaymentNotCancellable` (rejected, failed, replaced, or a
+cancellation itself), `CancelPending`, `PaymentHasDescendants`,
 `PaymentUnresolved`, 422 `CancelNotAffordable`, 503 `ChainSyncStale`, `FeeEstimatesStale`, `FeeEstimatesUnavailable`
 (the stored estimates hold none; outside `prd` the fallback rates of regtest and testnet4 apply), `SpendLockBusy` (with
 `Retry-After: 5`). `test/sync/regtest/bitcoin-cancel.regtest-spec.ts` proves it against Bitcoin Core and electrs:
@@ -1640,8 +1642,16 @@ account (its outbox row with `replacesTxid: null`), body `{ feeRateSatPerVb, add
   a coin it added can be added again, and it no longer counts toward the cap of live prepares, so the speed-up can be
   prepared again at another rate. A queued payment of the account refuses the next one
   (409 `PaymentUnresolved`); `POST submit` checks the same again under the locks, with the payment's prepared row
-  locked. After a speed-up the payment can be cancelled (the cancellation spends every input of the live version and
-  is priced against it) and sped up again; after a cancellation a speed-up is refused.
+  locked. After a speed-up the payment can be cancelled and sped up again; after a cancellation a speed-up is refused.
+- **Cancel after a speed-up.** `POST outgoing/:txid/cancel` is called with the txid of the live version (`currentTxid`
+  of the outgoing row; the payment's own txid while it has no speed-up). The cancellation spends every input of that
+  version and is priced against its fee; its answer names that version: `replacesTxid` is the requested txid (the
+  live version) and `originalFee` its fee, so the device proves what it replaces from that version. The cancellation is
+  recorded against the payment as before (the prepared row and the outbox row have `replacesTxid` = the payment; the
+  payment's outgoing row shows the `cancellation`; history, receipts and views count one payment). A request with the
+  txid of an out-of-date version (the payment while a speed-up is live, or an older speed-up) answers 409
+  `PaymentSpedUp` with `replacedBy`, the txid of the live version, never an answer for another txid; `cancellable` of
+  the payment's row stays `true`. Whatever the switch says: a speed-up queued while it was on is cancelled the same way.
 - **Outcome.** A version of the payment in a block decides, whichever version is newer: a miner may take the payment
   itself or an older speed-up while a newer speed-up is out. The sync service sets every older version of a payment to
   `replaced` once a newer version is in a block, ends every newer version than the one in a block `rejected` at once

@@ -212,7 +212,11 @@ export class BitcoinCancelPrepareResponseDto {
   @ApiProperty()
   blockchain: string;
 
-  @ApiProperty({ description: 'The payment it cancels.' })
+  @ApiProperty({
+    description:
+      'The transaction it replaces, the txid of the request: the payment, or after a speed-up its live version ' +
+      '(feature `bitcoinSpeedUp`).',
+  })
   replacesTxid: string;
 
   @ApiProperty({
@@ -239,7 +243,7 @@ export class BitcoinCancelPrepareResponseDto {
   @ApiProperty({ description: 'Upper bound of the virtual size of the signed replacement.' })
   vsize: number;
 
-  @ApiProperty({ description: 'Sats; the fee of the payment it cancels.' })
+  @ApiProperty({ description: 'Sats; the fee of the transaction it replaces (`replacesTxid`).' })
   originalFee: number;
 
   @ApiProperty({ description: 'Sats; what the payment it cancels pays to its destination.' })

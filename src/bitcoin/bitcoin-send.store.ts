@@ -1097,6 +1097,23 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
+   * The payment of which `txid` is a version, read without a lock (for the early count of a cancellation): the payment
+   * a speed-up of the account replaces (`replaces_txid`), else `txid` itself (a payment, a cancellation, or no row of
+   * the account). A DFX Ultra row is none.
+   */
+  async paymentOfVersion(blockchain: string, txid: string, walletAccountId: string): Promise<string> {
+    const [row]: { txid: string }[] = await this.dataSource.query(
+      `SELECT COALESCE((
+         SELECT o."replaces_txid" FROM "btc_outgoing_transaction" o
+         WHERE o."blockchain" = $1 AND o."txid" = $2 AND o."wallet_account_id" = $3
+           AND o."replacement_kind" = 'speedUp' AND o."multisig_descriptor_id" IS NULL
+         LIMIT 1), $2) AS "txid"`,
+      [blockchain, txid, walletAccountId],
+    );
+    return row.txid;
+  }
+
+  /**
    * The account's prepared payment of a single-key wallet, for the submit of the Bitcoin routes. A DFX Ultra payment
    * (`multisig_descriptor_id`) is not found: only the Ultra routes submit it (and `cancel` releases it).
    */

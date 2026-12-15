@@ -1,3 +1,4 @@
+import { HttpException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { HDKey } from '@scure/bip32';
 import * as btc from '@scure/btc-signer';
@@ -975,6 +976,39 @@ describe('history, balance, portfolio, receipts and export after a speed-up (dat
     await expect(
       send.submit(ACCOUNT, REGTEST, { prepareId: second.prepareId, transactionHex: signedHex(second) }),
     ).resolves.toMatchObject({ body: { txid: second.txid } });
+  });
+
+  it('cancels the live version of a sped-up payment and refuses the payment’s own txid (cancel after a speed-up)', async () => {
+    const { funding, payment } = await paymentSent();
+    const faster = speedUpOf(funding, 58_590n);
+    await queue(faster, 40_000n, DESTINATION, { replaces_txid: payment.txid, replacement_kind: 'speedUp' });
+    broadcast(faster);
+    await syncPass();
+    await fees();
+    const send = sendService();
+    const refusal = await send.prepareCancel(ACCOUNT, REGTEST, payment.txid).then(
+      () => null,
+      (error: HttpException) => error.getResponse(),
+    );
+    expect(refusal).toMatchObject({ code: 'PaymentSpedUp', replacedBy: faster.txid });
+    const cancel = await send.prepareCancel(ACCOUNT, REGTEST, faster.txid);
+    // The device's proof: the live version hashes to `replacesTxid` (the requested txid) and paid `originalFee`.
+    expect(cancel).toMatchObject({ replacesTxid: faster.txid, originalFee: 1_410, totalInput: 100_000 });
+    expect(btc.Transaction.fromRaw(Buffer.from(faster.hex, 'hex')).id).toBe(cancel.replacesTxid);
+    expect(cancel.inputs.map((input) => [input.txid, input.vout])).toEqual([[funding.txid, 0]]);
+    await expect(
+      send.submit(ACCOUNT, REGTEST, { prepareId: cancel.prepareId, transactionHex: signedHex(cancel) }),
+    ).resolves.toMatchObject({ body: { txid: cancel.txid } });
+    // Recorded against the payment: one payment, its cancellation pending.
+    const account = await accountAnswer();
+    expect(account.outgoing.find((row) => row.txid === payment.txid)).toMatchObject({
+      currentTxid: faster.txid,
+      cancellation: { txid: cancel.txid, state: 'pending' },
+    });
+    expect(account.outgoing.find((row) => row.txid === cancel.txid)).toMatchObject({
+      replacesTxid: payment.txid,
+      replacementKind: 'cancel',
+    });
   });
 
   it('answers a stored transaction of another account exactly as an unknown txid (F4)', async () => {

@@ -179,6 +179,27 @@ describe('BitcoinSendStore and the speed-up (Postgres, role wallet_api)', () => 
     expect((await rowsOf()).get(txid('a'))).toMatchObject({ currentTxid: txid('a') });
   });
 
+  it('reads the payment of a version for the early count of a cancellation', async () => {
+    await row('a', { status: 'broadcast', created_at: ago(300) });
+    await row('1', { status: 'broadcast', replaces_txid: txid('a'), replacement_kind: 'speedUp', created_at: ago(200) });
+    await row('c', { status: 'rejected', replaces_txid: txid('a'), created_at: ago(100) });
+    const of = (byte: string, account = ACCOUNT, blockchain = REGTEST) =>
+      store.paymentOfVersion(blockchain, txid(byte), account);
+    // A speed-up names its payment; the payment, a cancellation and an unknown txid name themselves.
+    expect(await of('1')).toBe(txid('a'));
+    expect(await of('a')).toBe(txid('a'));
+    expect(await of('c')).toBe(txid('c'));
+    expect(await of('9')).toBe(txid('9'));
+    // Only the account's own row of the blockchain, never a DFX Ultra row.
+    expect(await of('1', OTHER)).toBe(txid('1'));
+    expect(await of('1', ACCOUNT, 'BitcoinTestnet4')).toBe(txid('1'));
+    await owner.query(
+      `UPDATE "btc_outgoing_transaction" SET "multisig_descriptor_id" = gen_random_uuid() WHERE "txid" = $1`,
+      [txid('1')],
+    );
+    expect(await of('1')).toBe(txid('1'));
+  });
+
   it('reads the speed-ups of a payment that were versions of it, oldest first', async () => {
     await row('a', { status: 'broadcast', created_at: ago(300) });
     await row('1', { status: 'replaced', replaces_txid: txid('a'), replacement_kind: 'speedUp', created_at: ago(250) });

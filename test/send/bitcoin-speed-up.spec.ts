@@ -911,13 +911,87 @@ describe('prepareSpeedUp', () => {
     await expect(speed()).resolves.toMatchObject({ versionTransactionsHex: [signedHex(payment), firstHex] });
   });
 
+  /**
+   * What the device proves of a cancellation (SEC-276, DFXswiss/packages#348): the signed transaction it replaces
+   * hashes to `replacesTxid`, spends exactly the PSBT's inputs, and its fee (proven input amounts minus its outputs) is
+   * `originalFee`. Answers the proven fee.
+   */
+  function provenFee(cancel: { psbt: string; replacesTxid: string }, replacedHex: string): number {
+    const replaced = parseRawTransaction(Buffer.from(replacedHex, 'hex'));
+    expect(txidFromSerialization(replaced.withoutWitness)).toBe(cancel.replacesTxid);
+    const psbt = btc.Transaction.fromPSBT(new Uint8Array(Buffer.from(cancel.psbt, 'base64')));
+    const amounts = new Map<string, bigint>();
+    for (let index = 0; index < psbt.inputsLength; index++) {
+      const input = psbt.getInput(index);
+      const previous = input.nonWitnessUtxo as { outputs: { amount: bigint }[] };
+      amounts.set(
+        `${Buffer.from(input.txid as Uint8Array).toString('hex')}:${input.index}`,
+        previous.outputs[input.index as number].amount,
+      );
+    }
+    expect(replaced.inputs.map((input) => `${input.txid}:${input.vout}`).sort()).toEqual([...amounts.keys()].sort());
+    const inputs = [...amounts.values()].reduce((sum, amount) => sum + amount, 0n);
+    return Number(inputs - replaced.outputs.reduce((sum, output) => sum + output.value, 0n));
+  }
+
+  it('cancels the live version after one and after two speed-ups, and refuses an out-of-date txid', async () => {
+    const { service, store, payment } = await sent({ fund: 60_000 });
+    const first = await service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb: 10 });
+    await submit(service, first);
+    // After one speed-up: the request names the live version, the answer proves it. The early count leaves out the
+    // replacements of the payment, as the end under the lock does.
+    const count = jest.spyOn(store, 'countLive');
+    const afterOne = await service.prepareCancel(ACCOUNT, REGTEST, first.txid);
+    expect(count).toHaveBeenCalledWith(ACCOUNT, { blockchain: REGTEST, replacesTxid: payment.txid });
+    count.mockRestore();
+    expect(afterOne).toMatchObject({ replacesTxid: first.txid, inputs: first.inputs, originalFee: first.fee });
+    expect(provenFee(afterOne, signedHex(first))).toBe(afterOne.originalFee);
+    // The payment's own txid is out of date: refused with the live version, never answered for another txid.
+    expect(await details(() => service.prepareCancel(ACCOUNT, REGTEST, payment.txid))).toMatchObject({
+      code: 'PaymentSpedUp',
+      replacedBy: first.txid,
+    });
+    const second = await service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb: 14 });
+    await submit(service, second);
+    const afterTwo = await service.prepareCancel(ACCOUNT, REGTEST, second.txid);
+    expect(afterTwo).toMatchObject({ replacesTxid: second.txid, inputs: second.inputs, originalFee: second.fee });
+    expect(provenFee(afterTwo, signedHex(second))).toBe(afterTwo.originalFee);
+    for (const outOfDate of [payment.txid, first.txid]) {
+      expect(await details(() => service.prepareCancel(ACCOUNT, REGTEST, outOfDate))).toMatchObject({
+        code: 'PaymentSpedUp',
+        replacedBy: second.txid,
+      });
+    }
+    // Recorded against the payment as before: the prepared row replaces the payment, its submit is queued, and the
+    // payment's row shows the pending cancellation.
+    expect(store.prepared.get(afterTwo.prepareId)).toMatchObject({ replacesTxid: payment.txid });
+    await expect(submit(service, afterTwo)).resolves.toMatchObject({ body: { txid: afterTwo.txid } });
+    expect((await service.outgoing(ACCOUNT, REGTEST, null)).find((view) => view.txid === payment.txid)).toMatchObject({
+      currentTxid: second.txid,
+      cancellation: { txid: afterTwo.txid, state: 'pending' },
+    });
+    // The first prepared cancellation was superseded by the second speed-up.
+    expect(await walletCodeAsync(() => submit(service, afterOne))).toEqual({ status: 410, code: 'PrepareExpired' });
+  });
+
+  it('answers 404 for a speed-up whose payment row is gone', async () => {
+    const { service, store, payment } = await sent();
+    const speedUp = await service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb: 10 });
+    await submit(service, speedUp);
+    store.rowOf(payment.prepareId)!.walletAccountId = OTHER_ACCOUNT;
+    expect(await walletCodeAsync(() => service.prepareCancel(ACCOUNT, REGTEST, speedUp.txid))).toEqual({
+      status: 404,
+      code: 'PaymentNotFound',
+    });
+  });
+
   it('can be cancelled after a speed-up, and is not sped up after a cancellation', async () => {
     const { service, store, payment } = await sent();
     const speedUp = await service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb: 10 });
     await submit(service, speedUp);
     // The cancellation spends the inputs of the live version and is priced against its fee.
-    const cancel = await service.prepareCancel(ACCOUNT, REGTEST, payment.txid);
-    expect(cancel).toMatchObject({ replacesTxid: payment.txid, inputs: speedUp.inputs, originalFee: 1_410 });
+    const cancel = await service.prepareCancel(ACCOUNT, REGTEST, speedUp.txid);
+    expect(cancel).toMatchObject({ replacesTxid: speedUp.txid, inputs: speedUp.inputs, originalFee: 1_410 });
     expect(cancel.fee).toBeGreaterThan(1_410);
     await submit(service, cancel);
     expect(

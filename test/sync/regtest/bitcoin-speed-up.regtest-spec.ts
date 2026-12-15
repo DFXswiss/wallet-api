@@ -127,6 +127,19 @@ describe('speeding up a transaction against regtest (wallet-api, sync service, e
     throw new Error('expected an error');
   }
 
+  /** The body of the wallet error `run` throws. */
+  async function details(run: () => Promise<unknown>): Promise<Record<string, unknown>> {
+    try {
+      await run();
+    } catch (error) {
+      if (error instanceof HttpException) {
+        return error.getResponse() as Record<string, unknown>;
+      }
+      throw error;
+    }
+    throw new Error('expected an error');
+  }
+
   /** Retries the answers that ask to wait for the sync service, as the client does after `Retry-After`. */
   async function patiently<T>(run: () => Promise<T>): Promise<T> {
     const started = Date.now();
@@ -380,8 +393,19 @@ describe('speeding up a transaction against regtest (wallet-api, sync service, e
     expect(third.versionTransactionsHex).toEqual([sign(payment), sign(first), sign(second)]);
     expect(third.versionTransactionsHex[2]).toBe(third.originalTransactionHex);
 
-    const cancel = await patiently(() => service.prepareCancel(ACCOUNT, REGTEST, payment.txid));
+    // Cancel after a speed-up: the request names the live version, which the answer proves (its txid, its fee as the
+    // node has it); the payment's own txid and the first speed-up's are out of date.
+    for (const outOfDate of [payment.txid, first.txid]) {
+      expect(await details(() => service.prepareCancel(ACCOUNT, REGTEST, outOfDate))).toMatchObject({
+        code: 'PaymentSpedUp',
+        replacedBy: second.txid,
+      });
+    }
+    const cancel = await patiently(() => service.prepareCancel(ACCOUNT, REGTEST, second.txid));
     expect(cancel.inputs).toEqual(second.inputs);
+    expect(cancel.replacesTxid).toBe(second.txid);
+    expect(cliJson<{ txid: string }>('decoderawtransaction', sign(second)).txid).toBe(cancel.replacesTxid);
+    expect(cancel.originalFee).toBe(Math.round(entry(second.txid).fees.base * 1e8));
     expect(await submit(cancel)).toMatchObject({ httpStatus: 200, body: { status: 'broadcast' } });
     expect(mempool()).toContain(cancel.txid);
     expect(mempool()).not.toContain(second.txid);
@@ -667,7 +691,7 @@ describe('speeding up a transaction against regtest (wallet-api, sync service, e
     await synced(faster.txid, false, changeAddress);
     const healthy = await onChange();
     expect(healthy.inputs.map((input) => input.txid)).toEqual([faster.txid]);
-    const cancel = await patiently(() => service.prepareCancel(ACCOUNT, REGTEST, payment.txid));
+    const cancel = await patiently(() => service.prepareCancel(ACCOUNT, REGTEST, faster.txid));
     expect(await submit(cancel)).toMatchObject({ httpStatus: 200, body: { status: 'broadcast' } });
     expect(mempool()).not.toContain(faster.txid);
     expect(await code(() => submit(healthy))).toEqual({ status: 410, code: 'PrepareExpired' });
