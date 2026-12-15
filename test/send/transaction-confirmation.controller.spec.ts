@@ -56,9 +56,9 @@ describe('POST prepare/:prepareId/confirm/begin', () => {
   it('checks the family, then the feature, then the session', () => {
     const guards = Reflect.getMetadata(GUARDS_METADATA, TransactionConfirmationController);
     expect(guards).toEqual([BitcoinFamilyGuard, WalletFeatureGuard, SessionGuard]);
-    expect(Reflect.getMetadata('walletFeature', TransactionConfirmationController)).toBe(
+    expect(Reflect.getMetadata('walletFeature', TransactionConfirmationController)).toEqual([
       'transactionPasskeyConfirmation',
-    );
+    ]);
   });
 
   it('takes the begin budget, then answers the options bound to the prepared payment of this session', async () => {

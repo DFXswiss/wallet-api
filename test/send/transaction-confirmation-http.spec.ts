@@ -1,4 +1,5 @@
 import { INestApplication, ValidationPipe } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { Test } from '@nestjs/testing';
 import { createHash } from 'node:crypto';
 import { SessionAccountService } from '../../src/auth/session-account.service';
@@ -17,6 +18,7 @@ import { WalletFamilies } from '../../src/config/wallet-families';
 import { WalletFeatureGuard } from '../../src/config/wallet-feature.guard';
 import { WalletConfigController } from '../../src/config/wallet-config.controller';
 import { WALLET_FEATURES, WalletFeatures } from '../../src/config/wallet-features';
+import { configOf, emailLoginConfig } from '../email-login/fixtures';
 import { allFamiliesOn } from '../wallet-families.fixtures';
 import { featuresWith } from '../wallet-features.fixtures';
 
@@ -49,6 +51,8 @@ describe.each([true, false])('GET /v1/wallet/config with transactionPasskeyConfi
       providers: [
         { provide: WalletFamilies, useValue: allFamiliesOn() },
         { provide: WalletFeatures, useValue: featuresWith({ transactionPasskeyConfirmation: on }) },
+        // The e-mail login configured, so `emailPasswordLogin` is effectively on as well and only this switch decides.
+        { provide: ConfigService, useValue: configOf(emailLoginConfig()) },
       ],
     }).compile();
     app = moduleRef.createNestApplication({ logger: false });
