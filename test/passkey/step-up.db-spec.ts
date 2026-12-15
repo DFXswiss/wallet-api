@@ -11,6 +11,7 @@ import {
   PasskeyService,
 } from '../../src/passkey/passkey.service';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
+import { allFeaturesOn } from '../wallet-features.fixtures';
 
 const ACCOUNT = '00000000-0000-4000-8000-00000000c0a1';
 const OTHER = '00000000-0000-4000-8000-00000000c0a2';
@@ -49,6 +50,7 @@ describe('the passkey step-up on Postgres', () => {
       { issue: () => 'token' } as any,
       source,
       { verifyAuthentication: async () => ({ verified, backedUp: false }) } as any,
+      allFeaturesOn(),
     );
   }, 60_000);
 

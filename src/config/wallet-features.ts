@@ -4,19 +4,42 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 
 // The features of wallet-api that are deployed switched off until they are released, one boolean switch each:
 // - `assetList`: `GET /v1/wallet/assets`, the central registry of networks and assets (README.md, "Assets").
+// - `bitcoinCancel`: `POST /v1/wallet/bitcoin/:blockchain/outgoing/:txid/cancel`, the replacement that cancels an
+//   unconfirmed outgoing payment of the account (README.md, "Cancel a payment"), and `cancellable` of its outgoing rows.
 // - `businessReceipts`: `GET /v1/wallet/history/:id/receipt` and `GET /v1/wallet/history/export/cointracking`, the PDF
 //   receipt of an entry of the merged history and its CoinTracking export (README.md, "Business receipts"); they also
 //   need `dfxHistory`.
 // - `chainReceipts`: `GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt`, the PDF receipt of a chain
 //   transaction of the wallet (README.md, "GET transactions/:txid/receipt").
+// - `customFeeRate`: the bounds of a custom fee rate, `custom` of `GET /v1/wallet/bitcoin/:blockchain/fees`, and their
+//   check of `feeRateSatPerVb` in `POST /v1/wallet/bitcoin/:blockchain/prepare` (422 `FeeRateOutOfRange`, and
+//   `feeRateLimits` in its answer; README.md, "GET fees" and "POST prepare"); while off, both routes answer as before
+//   the feature (BitcoinSendService.prepare, ChainService.fees).
 // - `dfxHistory`: the DFX account link and the merged history of chain and DFX business transactions
 //   (`/v1/wallet/dfx-link`, `/v1/wallet/history`; README.md, "DFX history"), and its sync jobs.
 // - `fiatBalances`: `GET /v1/wallet/fiat`, the EUR and CHF balances of the linked DFX account, and the sync job that
 //   reads them from the DFX API (`dfx.fiat-balances`; README.md, "Fiat balances"); with `dfxHistory` also whether the
 //   merged history, its receipts, and its export contain their movements (README.md, "DFX history").
+// - `fiatValues`: `GET /v1/wallet/prices/btc/value`, the value of an amount of sats in CHF, EUR, or USD, and `fiat` of
+//   the answer of `POST /v1/wallet/bitcoin/:blockchain/prepare`, the values of its amount and fee, both from the stored
+//   prices (README.md, "BTC value"); while off, the route answers 403 `WalletFeatureDisabled` and prepare reads no
+//   price and answers without `fiat`.
 // - `hardwareWallets`: the request field `bip32Derivation` of `POST /v1/wallet/bitcoin/:blockchain/prepare`, BIP-32
 //   derivation for a hardware wallet (README.md, "Hardware wallets"); while off, `true` answers 403
 //   `WalletFeatureDisabled` before the service's other checks (BitcoinSendService.prepare).
+// - `nextBlockFee`: `nextBlock` of `GET /v1/wallet/bitcoin/:blockchain/fees`, the rate that puts a payment near the top
+//   of the projected next block (README.md, "GET fees"), and, while `customFeeRate` is on, the wider bound of a custom
+//   fee rate (`max` 1000 sat/vB instead of 5 times `fast`); while off, both routes answer as before the feature
+//   (ChainService.fees, BitcoinSendService.prepare). The sync service stores the mempool histogram it needs whatever
+//   the switch says.
+// - `lastPasskeyConfirmation`: `POST /v1/wallet/revoke/finish` refuses the last active passkey of an account without
+//   `confirmLast: true` (409 `LastCredential`, measure M-05). It has no route of its own: while it is off, the
+//   revocation behaves as without the feature.
+// - `liveUpdates`: `GET /v1/wallet/events`, a Server-Sent Events stream of the account's changes (`ready`, then
+//   `changed` with the kinds `chain`, `history`, `fiat`, `portfolio`), fed by the database notifications of the
+//   triggers of the migration `1799210000000-LiveAccountEvents` through one `LISTEN` connection of the process
+//   (README.md, "Live events"); while off, the route answers 403 `WalletFeatureDisabled` and the process does not
+//   listen. The triggers send their notifications whatever the switch says; nobody receives them then.
 // - `passwordWallet`: the wallet seed of a passkey without PRF, stored as device-made ciphertext under a personal
 //   password (`GET` and `POST /v1/wallet/seed`, `POST /v1/wallet/seed/password[/begin]`, `seedProtection` of
 //   `POST /v1/wallet/register/finish`, and `passphrase` key slots of imported seeds and private-key wallets; README.md,
@@ -35,11 +58,17 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 // (WalletFeatureGuard). `GET /v1/wallet/config` answers every switch under `features`.
 export const WALLET_FEATURES = [
   'assetList',
+  'bitcoinCancel',
   'businessReceipts',
   'chainReceipts',
+  'customFeeRate',
   'dfxHistory',
   'fiatBalances',
+  'fiatValues',
   'hardwareWallets',
+  'lastPasskeyConfirmation',
+  'liveUpdates',
+  'nextBlockFee',
   'passwordWallet',
   'portfolioHistory',
   'sessionReloadSecret',

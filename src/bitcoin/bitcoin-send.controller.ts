@@ -18,7 +18,7 @@ import { BitcoinSubmitRequestDto, BitcoinSubmitResponseDto } from './bitcoin-sub
 import { PrepareLimiter } from './prepare-limiter';
 import { SubmitLimiter } from './submit-limiter';
 
-const BlockchainParam = () =>
+export const BlockchainParam = () =>
   ApiParam({
     name: 'blockchain',
     enum: Object.keys(BITCOIN_NETWORKS),
@@ -29,7 +29,7 @@ const BlockchainParam = () =>
  * Adds `Retry-After` to the answers that wait for the sync service or for the spend lock, then lets the exception
  * filter answer.
  */
-function retryLater(response: Response, error: unknown): never {
+export function retryLater(response: Response, error: unknown): never {
   if (error instanceof HttpException) {
     const body = error.getResponse() as { code?: string };
     if (typeof body === 'object' && RETRY_LATER_CODES.has(body.code as string)) {

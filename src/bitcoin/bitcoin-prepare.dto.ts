@@ -1,7 +1,14 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { IsArray, IsBoolean, IsNumber, IsString } from 'class-validator';
 import { IsAbsentOr } from '../common/is-absent-or.decorator';
-import { FEE_RATE_CHOICES, FeeRateChoice, MAX_FEE_RATE_SAT_PER_VB } from './fee-estimates';
+import { FeeRateLimitsDto } from './bitcoin-fees.dto';
+import {
+  FEE_RATE_CHOICES,
+  FEE_RATE_STEP_SAT_PER_VB,
+  FeeRateChoice,
+  MAX_FEE_RATE_SAT_PER_VB,
+  MIN_RELAY_FEE_RATE_SAT_PER_VB,
+} from './fee-estimates';
 import { MAX_WALLET_ADDRESSES } from './bitcoin-limits';
 
 export const AMOUNT_PATTERN = /^(max|[1-9][0-9]{0,15})$/;
@@ -11,7 +18,9 @@ export const AMOUNT_PATTERN = /^(max|[1-9][0-9]{0,15})$/;
 // `FeeRateChoiceInvalid`, ...).
 export class BitcoinPrepareRequestDto {
   @ApiProperty({
-    description: 'The wallet addresses whose UTXOs may be spent (BIP-84 P2WPKH on the route network).',
+    description:
+      'The wallet addresses whose UTXOs may be spent (BIP-84 P2WPKH on the route network). The prepare replaces the ' +
+      "account's earlier unsubmitted prepared payments with an input at one of them; their submit then answers 410.",
     type: [String],
     minItems: 1,
     maxItems: MAX_WALLET_ADDRESSES,
@@ -42,10 +51,14 @@ export class BitcoinPrepareRequestDto {
   feeRate?: FeeRateChoice;
 
   @ApiPropertyOptional({
-    minimum: 1,
+    minimum: MIN_RELAY_FEE_RATE_SAT_PER_VB,
     maximum: MAX_FEE_RATE_SAT_PER_VB,
-    type: 'integer',
-    description: 'Integer sat/vB.',
+    multipleOf: FEE_RATE_STEP_SAT_PER_VB,
+    type: 'number',
+    description:
+      'sat/vB in steps of 0.1 (0.1 is the relay minimum). While the feature `customFeeRate` is on, also within ' +
+      '`custom` of `GET fees` (422 ' +
+      '`FeeRateOutOfRange` with `min` and `max` otherwise).',
   })
   @IsAbsentOr()
   @IsNumber()
@@ -56,7 +69,13 @@ export class BitcoinPrepareRequestDto {
   @IsBoolean()
   rbf?: boolean;
 
-  @ApiPropertyOptional({ default: false, description: 'Also spend unconfirmed UTXOs.' })
+  @ApiPropertyOptional({
+    default: false,
+    description:
+      'Also spend unconfirmed UTXOs: confirmed ones are spent first, unconfirmed ones only when those do not pay. The ' +
+      'fee then also pays what the unconfirmed ancestors lack for the fee rate (`packageFee`); more than 25 transactions ' +
+      'or 101 kvB with them answers 422 `TooManyUnconfirmedAncestors`.',
+  })
   @IsAbsentOr()
   @IsBoolean()
   includeUnconfirmed?: boolean;
@@ -106,6 +125,57 @@ export class BitcoinPreparedOutputDto {
   kind: 'destination' | 'change';
 }
 
+export class BitcoinPrepareFiatValueDto {
+  @ApiProperty({
+    description: 'Value of `amount`, a decimal string with 2 decimals, rounded half-up.',
+    example: '29.01',
+  })
+  amount: string;
+
+  @ApiProperty({ description: 'Value of `fee`, a decimal string with 2 decimals, rounded half-up.', example: '0.20' })
+  fee: string;
+}
+
+export class BitcoinPrepareFiatDto {
+  @ApiPropertyOptional({ type: BitcoinPrepareFiatValueDto, description: 'Absent while CHF has no stored price.' })
+  chf?: BitcoinPrepareFiatValueDto;
+
+  @ApiPropertyOptional({ type: BitcoinPrepareFiatValueDto, description: 'Absent while EUR has no stored price.' })
+  eur?: BitcoinPrepareFiatValueDto;
+
+  @ApiPropertyOptional({ type: BitcoinPrepareFiatValueDto, description: 'Absent while USD has no stored price.' })
+  usd?: BitcoinPrepareFiatValueDto;
+
+  @ApiProperty({ description: 'The oldest source time of these prices, ISO 8601.' })
+  sourceTime: string;
+
+  @ApiProperty({ description: 'True once the oldest of these prices is older than 60 seconds.' })
+  stale: boolean;
+
+  @ApiProperty({
+    description:
+      'True on a test network (`BitcoinTestnet4`, `BitcoinRegtest`): its coins have no market value and are valued at ' +
+      'the BTC mainnet price, as in `balance-history`. False on `Bitcoin`.',
+  })
+  testValue: boolean;
+}
+
+export class BitcoinPackageFeeDto {
+  @ApiProperty({
+    description:
+      'Sats included in `fee` for the unconfirmed transactions the payment depends on, so that the payment and its ' +
+      'unconfirmed ancestors together pay `feeRate` (child pays for parent). 0 when they pay it already. At most ' +
+      '`feeRate` times `ancestorVsize`.',
+  })
+  fee: number;
+
+  @ApiProperty({ description: 'Unconfirmed transactions the payment depends on (itself not counted), at most 24.' })
+  ancestorCount: number;
+
+  @ApiProperty({ description: 'vB of the unconfirmed ancestors `fee` pays for; 0 when `fee` is 0.' })
+  ancestorVsize: number;
+}
+
 export class BitcoinPrepareResponseDto {
   @ApiProperty({ description: 'Pass to submit.' })
   prepareId: string;
@@ -135,7 +205,7 @@ export class BitcoinPrepareResponseDto {
   @ApiProperty({ description: 'Sats.' })
   fee: number;
 
-  @ApiProperty({ description: 'sat/vB used.' })
+  @ApiProperty({ description: 'sat/vB used, in steps of 0.1; `fee` is at least this rate times `vsize`, rounded up.' })
   feeRate: number;
 
   @ApiProperty({ description: 'Sats; 0 when there is no change output.' })
@@ -173,4 +243,29 @@ export class BitcoinPrepareResponseDto {
 
   @ApiProperty({ type: [BitcoinPreparedOutputDto], description: 'In transaction order.' })
   outputs: BitcoinPreparedOutputDto[];
+
+  @ApiPropertyOptional({
+    type: FeeRateLimitsDto,
+    description:
+      'Feature `customFeeRate`: the bounds the custom rate (`feeRateSatPerVb`) was checked against. Only for ' +
+      '`feeRateSatPerVb` while the feature is on.',
+  })
+  feeRateLimits?: FeeRateLimitsDto;
+
+  @ApiPropertyOptional({
+    type: BitcoinPackageFeeDto,
+    description:
+      'Only when the payment spends an unconfirmed output (`includeUnconfirmed`) with at least one unconfirmed ancestor ' +
+      'stored: what `fee` adds for its unconfirmed ancestors. `fee` is then `feeRate` times `vsize`, plus ' +
+      '`changeAddedToFee`, plus `packageFee.fee`.',
+  })
+  packageFee?: BitcoinPackageFeeDto;
+
+  @ApiPropertyOptional({
+    type: BitcoinPrepareFiatDto,
+    description:
+      'Feature `fiatValues`: `amount` and `fee` at the stored BTC prices. Only while the feature is on and a price is ' +
+      'stored; never a reason for a payment to fail.',
+  })
+  fiat?: BitcoinPrepareFiatDto;
 }

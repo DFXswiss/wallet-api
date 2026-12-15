@@ -105,8 +105,8 @@ extensions of 2026-12-08:
   "DFX history" and "Fiat balances"). The app never reads the DFX history or the fiat balances itself for the wallet.
 
 There is **no exception for Spark** (owner decision of 2026-12-01). Spark is merged (DFXswiss/packages#275, the Breez
-SDK on the device) and **switched off by configuration** in every environment (the `spark` wallet family is `false`).
-A task of its own completes it with low priority and makes it rule-conforming: its traffic runs through wallet-api and
+SDK on the device) and **stays switched off by its switch** `walletFamilies.spark` (`src/config/environments/<env>.ts`)
+until it follows this rule. A task of its own completes it with low priority and makes it rule-conforming: its traffic runs through wallet-api and
 the sync service, not from the device to the Spark operators or to Breez. Until then the Breez SDK loader is a known
 violation of rule 1 in the client check of DFXswiss/packages (C7), which that task removes. Spark is switched on only
 when it follows this rule. Any sentence elsewhere that keeps Spark steps on the device is superseded by this one.

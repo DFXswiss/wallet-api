@@ -16,19 +16,28 @@ prepare ──> prepared ──submit──> queued ──node takes it──> b
                │ 24 h              v
                v               rejected
            deleted (404)
+
+broadcast ──its cancelling replacement in a block──> replaced ──reorg takes that block──> broadcast
 ```
 
 - `prepared`: `POST prepare` stored the payment (`bitcoin_prepared_payment`) and reserved its inputs for 10 minutes.
 - `expired`: it was not submitted within 10 minutes, or a submit by its prepare id alone answered 409
   `PaymentNotSubmitted` and ended it (see "Lost answers"), or it was cancelled (`POST prepare/:prepareId/cancel`), or
-  its imported seed was deleted. Its inputs are free again. A submit answers 410
-  `PrepareExpired` for 24 hours, then the row is deleted and a submit answers 404 `PrepareNotFound`. Nothing was sent.
+  a new prepare of the account from one of its input addresses replaced it (a single-key payment only, whichever
+  coins that prepare selects; README, `POST prepare`), or its imported seed was deleted. Its inputs are free again. A
+  submit answers 410 `PrepareExpired` for 24 hours, then the row is deleted and a submit answers 404
+  `PrepareNotFound`. Nothing was sent.
 - `queued`: `POST submit` stored the signed transaction in the outbox (`btc_outgoing_transaction`); the broadcaster of
   the sync service has not had it accepted by the node yet. This is the **unresolved** payment.
 - `broadcast`: the node accepted it. `confirmed`: it is in a block (back to `broadcast` after a reorg).
 - `rejected`: the node refused it (for example because its inputs were spent elsewhere). `failed`: the node did not
   accept it within 24 hours. Both free its inputs; nothing was sent. Should the chain sync still see the transaction,
   the status follows the chain (`broadcast`, `confirmed`).
+- `replaced` (feature `bitcoinCancel`, README.md "Cancel a payment"): a cancelling replacement of the payment (an outbox
+  row with `replaces_txid`) is in a block. Final: the payment never reached its destination, the replacement spent its
+  inputs and paid them back to the wallet. A reorg that takes the replacement's block away sets it back to
+  `broadcast`. While the replacement is `broadcast` or `confirmed`, the payment is never sent again. Its own
+  replacement is a payment of its own with these states.
 
 `prepared` and `expired` come from the prepare row; every later status is the outbox row's `status`, moved only by
 the sync service from what the node and the chain show. A submitted prepare is never deleted, so its outbox row keeps
@@ -69,9 +78,9 @@ reads the payment in `unresolvedPayment`.
 A client that still holds the signed transaction submits it again: the same signed transaction is never sent twice,
 because the outbox holds one row per prepared payment. A client that lost it (a reload, a new login) submits the
 prepare id alone (`{ "prepareId": … }` without `transactionHex` and `psbt`): the answer is the stored outcome
-(200 `broadcast`/`confirmed`, 202 `queued`, 422 `BroadcastRejected`, 502 `BroadcastFailed`), or 409
-`PaymentNotSubmitted` when wallet-api never received the signed transaction, 410 `PrepareExpired`, or 404
-`PrepareNotFound`.
+(200 `broadcast`/`confirmed`, 202 `queued`, 422 `BroadcastRejected`, 502 `BroadcastFailed`, 409 `PaymentCancelled`
+for a `replaced` payment), or 409 `PaymentNotSubmitted` when wallet-api never received the signed transaction, 410
+`PrepareExpired`, or 404 `PrepareNotFound`.
 
 This holds for the passkey wallet and the imported seeds. `POST /v1/wallet/bitcoin/:blockchain/submit` does not find a
 DFX Ultra payment: its prepare id answers 404 `PrepareNotFound` there whether it was sent or not, so a 404 of that

@@ -1,4 +1,5 @@
 import { PasskeyService } from '../src/passkey/passkey.service';
+import { allFeaturesOn } from './wallet-features.fixtures';
 
 const ACCOUNT = '00000000-0000-4000-8000-00000000a001';
 
@@ -10,7 +11,15 @@ function serviceWith(rows: Row[]) {
   const find = jest.fn(async () =>
     rows.map((row) => ({ ...row, backupEligible: true, backedUp: false, walletAccountId: ACCOUNT })),
   );
-  const service = new PasskeyService({ find } as any, {} as any, {} as any, {} as any, {} as any, {} as any);
+  const service = new PasskeyService(
+    { find } as any,
+    {} as any,
+    {} as any,
+    {} as any,
+    {} as any,
+    {} as any,
+    allFeaturesOn(),
+  );
   return { service, find };
 }
 

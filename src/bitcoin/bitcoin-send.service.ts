@@ -4,6 +4,7 @@ import { randomInt } from 'node:crypto';
 import { walletError, WalletErrors } from '../common/wallet-error';
 import { WalletFeatures } from '../config/wallet-features';
 import { Queryable } from '../database/read-snapshot';
+import { PaymentFiat, PriceValueService } from '../prices/price-value.service';
 import { BitcoinPreparedInput, BitcoinPreparedOutput } from '../entities/bitcoin-prepared-payment.entity';
 import {
   MAX_LIVE_PREPARES,
@@ -21,7 +22,14 @@ import {
 } from './bitcoin-network';
 import { AMOUNT_PATTERN, BitcoinPrepareRequestDto, BitcoinPrepareResponseDto } from './bitcoin-prepare.dto';
 import { BitcoinSendStore, OutgoingRow, PreparedRow, SpendTransaction, WatchedStatus } from './bitcoin-send.store';
-import { BitcoinOutgoingDto, BitcoinSubmitRequestDto, BitcoinSubmitResponseDto } from './bitcoin-submit.dto';
+import { cancellationState, cancelRefusal, replacementFee, vsizeOf } from './bitcoin-cancel';
+import {
+  BitcoinCancelPrepareResponseDto,
+  BitcoinCancelRequestDto,
+  BitcoinOutgoingDto,
+  BitcoinSubmitRequestDto,
+  BitcoinSubmitResponseDto,
+} from './bitcoin-submit.dto';
 import {
   CoinSelection,
   CoinSelectionRequest,
@@ -33,10 +41,19 @@ import {
   estimateVsize,
   selectCoins,
 } from './coin-selection';
-import { FEE_RATE_CHOICES, FeeRates, MAX_FEE_RATE_SAT_PER_VB, feeRatesFromEstimates } from './fee-estimates';
+import {
+  FEE_RATE_CHOICES,
+  FeeRateLimits,
+  FeeRates,
+  customFeeRateLimits,
+  feeForVsize,
+  feeRatesFromEstimates,
+  isValidFeeRate,
+} from './fee-estimates';
 import { MAX_INDEX_LAG_BLOCKS, MAX_TIP_AGE_MS } from './chain/chain-account';
 import { chainNetwork } from './chain/chain-networks';
 import { paymentDerivations } from './hardware-wallet';
+import { MAX_ANCESTOR_COUNT, MempoolAncestor, PackageFee, packageFeeDeficit } from './package-fee';
 import { Bip32Derivation, FINAL_SEQUENCE, RBF_SEQUENCE, buildUnsignedPayment } from './psbt-builder';
 import {
   MAX_PREVIOUS_TRANSACTION_BYTES,
@@ -86,6 +103,9 @@ export const SUBMIT_TIMING = Symbol('SUBMIT_TIMING');
 export const DEFAULT_SUBMIT_TIMING: SubmitTiming = { waitMs: 5_000, pollMs: 100 };
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** A txid as the outbox stores it: 64 lowercase hex characters. */
+const TXID_PATTERN = /^[0-9a-f]{64}$/;
 
 /** A selected input with the script of its wallet address (and, for a hardware wallet, the derivation of its key). */
 type SpentInput = { txid: string; vout: number; value: number; script: Uint8Array; derivation?: Bip32Derivation };
@@ -162,7 +182,8 @@ function leftOutByLargestPrevious(
     while (
       total <
       request.amount +
-        estimateVsize(selected.length, [request.destinationScriptLength], request.spend) * request.feeRate
+        feeForVsize(estimateVsize(selected.length, [request.destinationScriptLength], request.spend), request.feeRate) +
+        (request.extraFee ?? 0)
     ) {
       if (next === ordered.length || selected.length === MAX_INPUTS) {
         return leftOut;
@@ -222,7 +243,7 @@ export function selectWithinPreviousBytes(
   budget: number = MAX_PREVIOUS_TRANSACTIONS_BYTES,
 ): { selection: CoinSelection; oversized: number } {
   const inputVbytes = (request.spend ?? P2WPKH_SPEND).inputVbytes;
-  const ordered = utxos.filter((utxo) => utxo.value > inputVbytes * request.feeRate).sort(compareUtxos);
+  const ordered = utxos.filter((utxo) => utxo.value > feeForVsize(inputVbytes, request.feeRate)).sort(compareUtxos);
 
   /** One selection without `leftOut`; undefined when it fails (422) after a UTXO was left out. */
   const attempt = (leftOut: Set<SelectableUtxo>) => {
@@ -255,12 +276,92 @@ export function selectWithinPreviousBytes(
   return { selection, oversized };
 }
 
+/**
+ * The UTXOs without those whose unconfirmed ancestry reaches a transaction with unknown unconfirmed parents
+ * (`unknownParents`, typically an incoming payment whose sender's transaction spends unconfirmed outputs the sync
+ * service never stored): their fee, size and chain limits cannot be known, so they are not spent until they confirm.
+ * One ancestor walk per distinct unconfirmed transaction; confirmed UTXOs pass unread.
+ */
+export async function withoutUnknownAncestry(
+  utxos: readonly BudgetedUtxo[],
+  ancestorsOf: (txids: string[]) => Promise<Map<string, MempoolAncestor>>,
+): Promise<BudgetedUtxo[]> {
+  const unknown = new Set<string>();
+  for (const txid of new Set(utxos.filter((utxo) => !utxo.confirmed).map((utxo) => utxo.txid))) {
+    const ancestors = await ancestorsOf([txid]);
+    if ([...ancestors.values()].some((ancestor) => ancestor.unknownParents === true)) {
+      unknown.add(txid);
+    }
+  }
+  return utxos.filter((utxo) => utxo.confirmed || !unknown.has(utxo.txid));
+}
+
+/** Rounds of selection and package fee before prepare gives up; `extraFee` grows every round, so few are needed. */
+export const MAX_PACKAGE_FEE_ROUNDS = 8;
+
+/**
+ * {@link selectWithinPreviousBytes} with child pays for parent: when the selection spends unconfirmed outputs, the fee
+ * their unconfirmed ancestors lack for the fee rate ({@link packageFeeDeficit}) is added to the fee (`extraFee`) and the
+ * selection runs again with it. Confirmed outputs come first in the order of the selection, so unconfirmed ones are
+ * spent only when the confirmed ones do not pay.
+ *
+ * The deficit of a selection can be lower than the one of the round before: an input added for the higher fee may come
+ * from a transaction that pays well for an ancestor the first inputs depend on. `extraFee` therefore never goes down:
+ * when a selection needs less than the fee it was selected for, its own inputs are kept and priced again with exactly
+ * their deficit (`spendAll`), so the fee always matches the inputs and the loop never flips between two selections.
+ * `packageFee` is null when no unconfirmed output is spent, or when no unconfirmed ancestor of the spent ones is found.
+ */
+export async function selectWithPackageFee(
+  utxos: readonly BudgetedUtxo[],
+  request: Omit<CoinSelectionRequest, 'utxos' | 'extraFee' | 'spendAll'>,
+  ancestorsOf: (txids: string[]) => Promise<Map<string, MempoolAncestor>>,
+): Promise<{ selection: CoinSelection; oversized: number; packageFee: PackageFee | null }> {
+  const deficitOf = async (selection: CoinSelection): Promise<PackageFee | null> => {
+    const unconfirmed = [...new Set(selection.inputs.filter((input) => !input.confirmed).map((input) => input.txid))];
+    if (unconfirmed.length === 0) {
+      return null;
+    }
+    // The output may still be unconfirmed while its transaction's row is in a block already (a block between the reads,
+    // or another address's sync was first): no unconfirmed ancestor, nothing to pay for, no `packageFee`.
+    const ancestors = await ancestorsOf(unconfirmed);
+    return ancestors.size === 0 ? null : packageFeeDeficit(ancestors, selection.vsize, request.feeRate);
+  };
+  let extraFee = 0;
+  for (let round = 0; round < MAX_PACKAGE_FEE_ROUNDS; round++) {
+    const { selection, oversized } = selectWithinPreviousBytes(utxos, { ...request, extraFee });
+    const packageFee = await deficitOf(selection);
+    const needed = packageFee?.fee ?? 0;
+    if (needed === extraFee) {
+      return { selection, oversized, packageFee };
+    }
+    if (needed < extraFee) {
+      // These inputs pay with less: the same inputs, priced with their own deficit (less fee, so they still pay).
+      const priced = selectCoins({ ...request, utxos: selection.inputs, extraFee: needed, spendAll: true });
+      return { selection: priced, oversized, packageFee: await deficitOf(priced) };
+    }
+    extraFee = needed;
+  }
+  // Not reached in practice (`extraFee` grows every round and is bounded by the ancestor limits); refused rather than
+  // paying a fee that does not match the inputs.
+  throw walletError(422, 'InsufficientFunds');
+}
+
 function iso(value: Date | null): string | null {
   return value === null ? null : value.toISOString();
 }
 
-/** The account view of one outgoing transaction. */
-export function outgoingView(row: OutgoingRow): BitcoinOutgoingDto {
+/**
+ * The account view of one outgoing transaction. `cancelEnabled` is the switch `bitcoinCancel`: while it is off no row
+ * is `cancellable`; a replacement made while it was on is still shown with its state.
+ */
+export function outgoingView(row: OutgoingRow, cancelEnabled = false): BitcoinOutgoingDto {
+  const facts = {
+    status: row.status,
+    replacesTxid: row.replacesTxid ?? null,
+    cancelStatus: row.cancelStatus ?? null,
+    hasDescendant: row.hasDescendant === true,
+  };
+  const state = cancellationState(facts);
   return {
     txid: row.txid,
     prepareId: row.prepareId,
@@ -274,6 +375,18 @@ export function outgoingView(row: OutgoingRow): BitcoinOutgoingDto {
     blockHeight: row.blockHeight,
     attempts: row.attempts,
     reason: row.status === 'rejected' || row.status === 'failed' ? row.lastError : null,
+    replacesTxid: facts.replacesTxid,
+    cancellable: cancelEnabled && cancelRefusal(facts) === null,
+    cancellation:
+      state === null
+        ? null
+        : {
+            txid: row.cancelTxid as string,
+            state,
+            fee: Number(row.cancelFee),
+            refund: Number(row.cancelAmount),
+            reason: state === 'failed' ? (row.cancelError ?? null) : null,
+          },
   };
 }
 
@@ -293,6 +406,8 @@ export class BitcoinSendService {
     @Optional() @Inject(SUBMIT_TIMING) timing?: SubmitTiming,
     // Required by the application (WalletConfigModule provides it); a service built without it has every feature off.
     private readonly features?: WalletFeatures,
+    // The stored prices for `fiat` of prepare (feature `fiatValues`, PricesModule provides it); without it no `fiat`.
+    @Optional() private readonly prices?: PriceValueService,
   ) {
     this.timing = timing ?? DEFAULT_SUBMIT_TIMING;
   }
@@ -321,11 +436,13 @@ export class BitcoinSendService {
       throw walletError(422, 'DestinationIsOwnAddress');
     }
     const amount = parseAmount(dto.amount);
-    // A cheap, unlocked look first; the locked count below stays the binding check.
-    if ((await this.store.countLive(walletAccountId)) >= MAX_LIVE_PREPARES) {
+    // A cheap, unlocked look first; the locked count below stays the binding check. It leaves out the prepares this
+    // one replaces, as the locked count runs after their release.
+    const replaced = { blockchain, addresses: wallet.map((decoded) => decoded.address) };
+    if ((await this.store.countLive(walletAccountId, replaced)) >= MAX_LIVE_PREPARES) {
       throw walletError(429, 'PrepareRateLimited');
     }
-    const feeRate = await this.resolveFeeRate(network, dto);
+    const { feeRate, feeRateLimits } = await this.resolveFeeRate(network, dto);
     const rbf = dto.rbf !== false;
     const includeUnconfirmed = dto.includeUnconfirmed === true;
     await this.assertChainSynced(blockchain);
@@ -337,13 +454,18 @@ export class BitcoinSendService {
     );
 
     const scripts = new Map(wallet.map((decoded) => [decoded.address, decoded.script]));
-    return this.store.underSpendLock(blockchain, walletAccountId, async (tx) => {
+    const prepared = await this.store.underSpendLock(blockchain, walletAccountId, async (tx) => {
       // Under the spend lock, which every submit of the blockchain holds while it queues: no payment can be queued
       // between this look and the stored prepare.
       const unresolved = await tx.unresolved(walletAccountId);
       if (unresolved) {
         throw paymentUnresolved(unresolved);
       }
+      // A new prepare replaces the account's earlier unsubmitted prepares of these addresses (the user went back from
+      // the review, changed the amount or the fee, or left the page): their coins count for this selection instead of
+      // staying reserved until they expire, whether or not the client released them. In this transaction, so a refused
+      // prepare leaves them as they were.
+      await tx.releaseReplacedPrepares(walletAccountId, [...scripts.keys()]);
       const utxos = (
         await tx.spendableOutputs([...scripts.keys()], includeUnconfirmed, MAX_SPENDABLE_OUTPUTS_READ)
       ).map((output): BudgetedUtxo => ({
@@ -355,12 +477,17 @@ export class BitcoinSendService {
         previousBytes: output.previousBytes,
       }));
 
-      const { selection, oversized } = selectWithinPreviousBytes(utxos, {
-        amount,
-        feeRate,
-        destinationScriptLength: destination.script.length,
-        destinationDust: DUST_THRESHOLD[destination.type],
-      });
+      const ancestorsOf = (txids: string[]) => tx.mempoolAncestors(txids, MAX_ANCESTOR_COUNT);
+      const { selection, oversized, packageFee } = await selectWithPackageFee(
+        await withoutUnknownAncestry(utxos, ancestorsOf),
+        {
+          amount,
+          feeRate,
+          destinationScriptLength: destination.script.length,
+          destinationDust: DUST_THRESHOLD[destination.type],
+        },
+        ancestorsOf,
+      );
       const derivations = withDerivation
         ? await this.paymentDerivations(
             tx,
@@ -459,17 +586,43 @@ export class BitcoinSendService {
         oversizedUtxos: oversized,
         inputs,
         outputs: storedOutputs,
+        // Only for a custom rate while the feature `customFeeRate` is on; otherwise the answer is as before it.
+        ...(feeRateLimits ? { feeRateLimits } : {}),
+        // Only when an unconfirmed output is spent; otherwise the answer is as before.
+        ...(packageFee ? { packageFee } : {}),
       };
     });
+    return this.withFiat(prepared);
+  }
+
+  /**
+   * Feature `fiatValues`: adds `fiat`, the values of the amount and the fee at the stored prices, read after the spend
+   * lock is released, with `testValue` on a test network (valued at the BTC mainnet price). Without a stored price, or
+   * when reading it fails, the answer is left without `fiat`: a payment never fails because of prices. While the
+   * feature is off no price is read and the answer is as before the feature.
+   */
+  private async withFiat(prepared: BitcoinPrepareResponseDto): Promise<BitcoinPrepareResponseDto> {
+    if (this.features?.isEnabled('fiatValues') !== true || !this.prices) {
+      return prepared;
+    }
+    let fiat: PaymentFiat | undefined;
+    try {
+      fiat = await this.prices.paymentFiat(prepared.amount, prepared.fee, prepared.blockchain);
+    } catch {
+      fiat = undefined;
+    }
+    return fiat ? { ...prepared, fiat } : prepared;
   }
 
   /**
    * Releases a prepared payment the account will not submit (the user cancelled its review): its inputs are free for
    * the next prepare at once instead of after {@link PREPARE_TTL_MS}, it leaves the cap of live prepares, and a submit
-   * of it answers 410 `PrepareExpired`. Repeating it, or releasing an expired one, answers the same. 404
-   * `PrepareNotFound` when the account has no such prepared payment on this blockchain (also another account's), 409
-   * `PrepareAlreadySubmitted` once it was submitted: a submitted payment is never released. Under the locks prepare and
-   * submit take (account, then blockchain), so it cannot release a payment while it is being queued.
+   * of it answers 410 `PrepareExpired`. The next prepare from one of its input addresses releases a single-key one as
+   * well (`releaseReplacedPrepares`); this route frees it without a new prepare, and only this route frees a DFX Ultra
+   * one before it expires. Repeating it, or releasing an expired one, answers the same. 404 `PrepareNotFound` when the
+   * account has no such prepared payment on this blockchain (also another account's), 409 `PrepareAlreadySubmitted`
+   * once it was submitted: a submitted payment is never released. Under the locks prepare and submit take (account,
+   * then blockchain), so it cannot release a payment while it is being queued.
    */
   async cancel(walletAccountId: string, blockchain: string, prepareId: string): Promise<void> {
     chainNetwork(this.environment, blockchain);
@@ -575,6 +728,28 @@ export class BitcoinSendService {
       if (unresolved && unresolved.prepareId !== locked.id) {
         throw paymentUnresolved(unresolved);
       }
+      // A cancelling replacement (feature `bitcoinCancel`) is queued only while its payment can still be cancelled:
+      // not after it confirmed, was replaced, got a descendant, or while another replacement of it is prepared or out.
+      // A replacement prepared while the feature was on is not queued after it was switched off (403
+      // `WalletFeatureDisabled`); one that is queued already keeps its outcome, answered above.
+      if (locked.replacesTxid) {
+        if (!this.cancelEnabled) {
+          throw WalletErrors.walletFeatureDisabled();
+        }
+        const payment = await spend.lockOutgoing(locked.replacesTxid, walletAccountId, locked.id);
+        const refusal = payment
+          ? cancelRefusal({
+              status: payment.status,
+              replacesTxid: payment.replacesTxid,
+              cancelStatus: payment.cancelStatus,
+              hasDescendant: payment.hasDescendant,
+              cancelPrepared: payment.cancelPrepared,
+            })
+          : walletError(404, 'PaymentNotFound');
+        if (refusal) {
+          throw refusal;
+        }
+      }
       // The signatures of the inputs were verified above: the account presented a transaction validly signed by the key
       // of each input address, so the addresses without owner become its own. Nothing else claims an address. This is
       // not a proof that the account holds the key: a copy of a transaction the key holder signed outside this service
@@ -652,7 +827,7 @@ export class BitcoinSendService {
   /** The account's unresolved payment of the blockchain (its oldest `queued` outbox row), on `db` when given. */
   async unresolved(walletAccountId: string, blockchain: string, db?: Queryable): Promise<BitcoinOutgoingDto | null> {
     const row = await this.store.unresolvedOfAccount(walletAccountId, blockchain, db);
-    return row ? outgoingView(row) : null;
+    return row ? outgoingView(row, this.cancelEnabled) : null;
   }
 
   /**
@@ -674,7 +849,146 @@ export class BitcoinSendService {
       importId,
       db,
     );
-    return rows.map(outgoingView);
+    return rows.map((row) => outgoingView(row, this.cancelEnabled));
+  }
+
+  private get cancelEnabled(): boolean {
+    return this.features?.isEnabled('bitcoinCancel') === true;
+  }
+
+  /**
+   * Prepares the replacement that cancels the account's unconfirmed payment `txid` (feature `bitcoinCancel`, README.md
+   * "Cancel a payment"): it spends every input of the payment and pays everything but its fee to an own address of
+   * the wallet: the change address of the payment, or the address of its first input when it had no change (both are
+   * the wallet's: the wallet chose the one and signed for the other). The fee follows {@link replacementFee} with the
+   * current `fast` rate. The replacement is stored as a prepared payment with `replaces_txid`; the device signs it and
+   * `submit` queues it like any payment. 404 `PaymentNotFound` when the account has no such payment of a single-key
+   * wallet on this blockchain; the refusals of {@link cancelRefusal}; 409 `PaymentUnresolved` while another payment of
+   * the account is queued; 422 `CancelNotAffordable`; and the sync answers of prepare.
+   */
+  async prepareCancel(
+    walletAccountId: string,
+    blockchain: string,
+    txid: string,
+    // The body is optional: without one (no content type) the route passes undefined.
+    dto?: BitcoinCancelRequestDto,
+  ): Promise<BitcoinCancelPrepareResponseDto> {
+    // As for prepare: the derivations for a hardware wallet are part of `hardwareWallets`, refused first while it is off.
+    const withDerivation = dto?.bip32Derivation === true;
+    if (withDerivation && this.features?.isEnabled('hardwareWallets') !== true) {
+      throw WalletErrors.walletFeatureDisabled();
+    }
+    const network = chainNetwork(this.environment, blockchain);
+    if (typeof txid !== 'string' || !TXID_PATTERN.test(txid)) {
+      throw walletError(404, 'PaymentNotFound');
+    }
+    if ((await this.store.countLive(walletAccountId)) >= MAX_LIVE_PREPARES) {
+      throw walletError(429, 'PrepareRateLimited');
+    }
+    const marketRate = (await this.feeRates(network)).fast;
+    await this.assertChainSynced(blockchain);
+
+    return this.store.underSpendLock(blockchain, walletAccountId, async (tx) => {
+      const payment = await tx.lockOutgoing(txid, walletAccountId);
+      if (!payment) {
+        throw walletError(404, 'PaymentNotFound');
+      }
+      const refusal = cancelRefusal({
+        status: payment.status,
+        replacesTxid: payment.replacesTxid,
+        cancelStatus: payment.cancelStatus,
+        hasDescendant: payment.hasDescendant,
+      });
+      if (refusal) {
+        throw refusal;
+      }
+      const unresolved = await tx.unresolved(walletAccountId);
+      if (unresolved) {
+        throw paymentUnresolved(unresolved);
+      }
+      // A replacement prepared before and not submitted (lost answer, reload, another device) is superseded: one
+      // replacement at a time, and submit refuses the older one (410 `PrepareExpired`).
+      await tx.endPreparedReplacements(payment.txid, walletAccountId);
+      const signed = parseRawTransaction(Buffer.from(payment.rawHex, 'hex'));
+      const refund = decodeWalletAddress(network, payment.changeAddress ?? payment.inputs[0].address);
+      // A hardware wallet signs only inputs, and recognises the refund as its own, with their BIP-32 derivations.
+      const derivations = withDerivation
+        ? await this.paymentDerivations(
+            tx,
+            network,
+            walletAccountId,
+            payment.inputs.map((input) => input.address),
+            refund.address,
+          )
+        : undefined;
+      const spent: SpentInput[] = payment.inputs.map(({ txid: inputTxid, vout, value, address }) => ({
+        txid: inputTxid,
+        vout,
+        value,
+        script: decodeWalletAddress(network, address).script,
+        derivation: derivations?.get(address),
+      }));
+      const previous = await this.readPreviousTransactions(tx, spent);
+      const totalInput = payment.inputs.reduce((sum, input) => sum + input.value, 0);
+      const fee = replacementFee({
+        inputCount: spent.length,
+        totalInput,
+        originalFee: Number(payment.fee),
+        originalVsize: vsizeOf(payment.rawHex.length / 2, signed.withoutWitness.length),
+        marketRate,
+      });
+      const unsigned = buildUnsignedPayment(
+        spent.map((input) => ({
+          ...input,
+          previousTransaction: (previous.get(input.txid) as ParsedTransaction).withoutWitness,
+        })),
+        [{ value: fee.refund, script: refund.script, derivation: derivations?.get(refund.address) }],
+        RBF_SEQUENCE,
+      );
+      const inputs: BitcoinPreparedInput[] = payment.inputs.map(({ txid: inputTxid, vout, value, address }) => ({
+        txid: inputTxid,
+        vout,
+        value,
+        address,
+      }));
+      // The refund is the replacement's destination: `submit` queues it with it, and the account shows it so.
+      const outputs: BitcoinPreparedOutput[] = [{ address: refund.address, value: fee.refund, kind: 'destination' }];
+      await tx.sweepExpired();
+      if ((await tx.countLive(walletAccountId)) >= MAX_LIVE_PREPARES) {
+        throw walletError(429, 'PrepareRateLimited');
+      }
+      const record = await tx.insertPrepared({
+        walletAccountId,
+        blockchain,
+        txid: unsigned.txid,
+        psbt: unsigned.storedPsbt,
+        inputs,
+        outputs,
+        amount: fee.refund,
+        fee: fee.fee,
+        feeRate: fee.feeRate,
+        ttlMs: PREPARE_TTL_MS,
+        replacesTxid: payment.txid,
+      });
+      return {
+        prepareId: record.id,
+        expiresAt: record.expiresAt.toISOString(),
+        blockchain,
+        replacesTxid: payment.txid,
+        psbt: unsigned.psbt,
+        txid: unsigned.txid,
+        refundAddress: refund.address,
+        refund: fee.refund,
+        fee: fee.fee,
+        feeRate: fee.feeRate,
+        vsize: fee.vsize,
+        originalFee: Number(payment.fee),
+        originalAmount: Number(payment.amount),
+        totalInput,
+        inputs,
+        outputs,
+      };
+    });
   }
 
   /**
@@ -696,6 +1010,10 @@ export class BitcoinSendService {
     }
     if (status === 'failed') {
       throw walletError(502, 'BroadcastFailed');
+    }
+    if (status === 'replaced') {
+      // Its cancelling replacement is in a block (feature `bitcoinCancel`): it never reached its destination.
+      throw walletError(409, 'PaymentCancelled');
     }
     return {
       httpStatus: status === 'queued' ? 202 : 200,
@@ -823,7 +1141,19 @@ export class BitcoinSendService {
     return previous;
   }
 
-  private async resolveFeeRate(network: BitcoinNetwork, dto: BitcoinPrepareRequestDto): Promise<number> {
+  /**
+   * The fee rate of a prepare: a choice from the stored estimates, or an explicit rate, a multiple of 0.1 sat/vB from
+   * the relay minimum of 0.1 to 1000 sat/vB ({@link isValidFeeRate}). While the feature
+   * `customFeeRate` is on, an explicit rate must lie within {@link customFeeRateLimits} of the stored estimates (the
+   * wide bound while `nextBlockFee` is on as well; 503
+   * `FeeEstimatesStale` or `FeeEstimatesUnavailable` like a choice when they are missing, 422 `FeeRateOutOfRange` with
+   * `min` and `max` outside them), and the limits go into the answer; while it is off, an explicit rate reads no
+   * estimate, as before the feature.
+   */
+  private async resolveFeeRate(
+    network: BitcoinNetwork,
+    dto: BitcoinPrepareRequestDto,
+  ): Promise<{ feeRate: number; feeRateLimits?: FeeRateLimits }> {
     const hasChoice = dto.feeRate !== undefined && dto.feeRate !== null;
     const hasExplicit = dto.feeRateSatPerVb !== undefined && dto.feeRateSatPerVb !== null;
     if (hasChoice === hasExplicit) {
@@ -831,15 +1161,27 @@ export class BitcoinSendService {
     }
     if (hasExplicit) {
       const rate = dto.feeRateSatPerVb;
-      if (!Number.isSafeInteger(rate) || rate < 1 || rate > MAX_FEE_RATE_SAT_PER_VB) {
+      if (!isValidFeeRate(rate)) {
         throw walletError(400, 'FeeRateChoiceInvalid');
       }
-      return rate;
+      if (this.features?.isEnabled('customFeeRate') !== true) {
+        return { feeRate: rate };
+      }
+      // Feature nextBlockFee: the wide bound (the relay minimum to MAX_FEE_RATE_SAT_PER_VB), still only with fresh
+      // estimates.
+      const limits = customFeeRateLimits(
+        await this.feeRates(network),
+        this.features?.isEnabled('nextBlockFee') === true,
+      );
+      if (rate < limits.min || rate > limits.max) {
+        throw walletError(422, 'FeeRateOutOfRange', { min: limits.min, max: limits.max });
+      }
+      return { feeRate: rate, feeRateLimits: limits };
     }
     if (!FEE_RATE_CHOICES.includes(dto.feeRate)) {
       throw walletError(400, 'FeeRateChoiceInvalid');
     }
-    return (await this.feeRates(network))[dto.feeRate];
+    return { feeRate: (await this.feeRates(network))[dto.feeRate] };
   }
 
   /**

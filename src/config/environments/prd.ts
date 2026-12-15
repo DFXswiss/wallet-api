@@ -2,7 +2,7 @@ import { EnvironmentConfig } from './environment-config';
 
 // PRD: the configuration of this environment, selected by ENVIRONMENT=prd.
 export const PrdEnvironment: EnvironmentConfig = {
-  // Owner decision 2026-11-27: the wallet starts with Bitcoin on-chain only; Spark and EVM are not offered.
+  // The chain families the wallet offers (README.md, "Wallet families").
   walletFamilies: {
     bitcoin: true, // Bitcoin on-chain: Esplora paths from the database, bitcoin addresses, /v1/wallet/bitcoin/* routes
     spark: false, // Spark and Lightning: spark addresses, LNURL and Lightning-address lookup (403 while off)
@@ -13,17 +13,24 @@ export const PrdEnvironment: EnvironmentConfig = {
     lnurl: false, // LNURL and Lightning-address lookup
     ens: false, // ENS name and reverse lookup
   },
-  // Features deployed switched off until they are released: 403 WalletFeatureDisabled while off.
+  // Features deployed switched off until they are released. While off, the routes of a feature answer 403
+  // WalletFeatureDisabled; lastPasskeyConfirmation has no route: while off, revoke/finish revokes the last passkey.
   walletFeatures: {
-    assetList: false, // GET /v1/wallet/assets: the central registry of networks and assets
-    businessReceipts: false, // PDF receipt of a history entry and the CoinTracking export (/v1/wallet/history/...)
-    chainReceipts: false, // PDF receipt of a chain transaction (GET .../transactions/:txid/receipt)
-    dfxHistory: false, // DFX account link and merged history (/v1/wallet/dfx-link, /v1/wallet/history) and its sync
+    assetList: true, // GET /v1/wallet/assets: the central registry of networks and assets
+    bitcoinCancel: true, // cancel an unconfirmed outgoing Bitcoin payment with a replacement (.../outgoing/:txid/cancel)
+    businessReceipts: true, // PDF receipt of a history entry and the CoinTracking export (/v1/wallet/history/...)
+    chainReceipts: true, // PDF receipt of a chain transaction (GET .../transactions/:txid/receipt)
+    customFeeRate: true, // bounds of a custom fee rate in GET .../fees and their check in POST .../prepare
+    dfxHistory: true, // DFX account link and merged history (/v1/wallet/dfx-link, /v1/wallet/history) and its sync
     fiatBalances: false, // EUR and CHF balances of the linked DFX account
+    fiatValues: true, // GET /v1/wallet/prices/btc/value and fiat of prepare: values in CHF, EUR, USD
     hardwareWallets: false, // BIP-32 derivation in prepared payments for Ledger, Trezor, and BitBox (403 while off)
-    passwordWallet: false, // wallet seed of a passkey without PRF under a personal password (/v1/wallet/seed)
-    portfolioHistory: false, // GET /v1/wallet/portfolio and /portfolio/history, and the portfolio sync job
-    sessionReloadSecret: false, // POST /v1/wallet/session/reload-secret: per-session secret for a page reload
+    lastPasskeyConfirmation: true, // revoke/finish refuses the last passkey without confirmLast (M-05)
+    liveUpdates: false, // GET /v1/wallet/events: live account events (Server-Sent Events) from database notifications
+    nextBlockFee: true, // nextBlock rate in GET .../fees and the custom fee bound up to 1000 sat/vB
+    passwordWallet: true, // wallet seed of a passkey without PRF under a personal password (/v1/wallet/seed)
+    portfolioHistory: true, // GET /v1/wallet/portfolio and /portfolio/history, and the portfolio sync job
+    sessionReloadSecret: true, // POST /v1/wallet/session/reload-secret: per-session secret for a page reload
     ultra: false, // DFX Ultra 2-of-3 multisig account, /v1/wallet/ultra/* (403 while off)
     walletManagement: false, // /v1/wallet/wallets: wallet list, watch-only and private-key wallets
   },
