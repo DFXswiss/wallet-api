@@ -54,9 +54,10 @@ describe('a retry of a confirmed payment while its earlier attempt queues it (Po
     const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
       .overrideProvider(WalletFamilies)
       .useValue(allFamiliesOn())
-      // The test sets the switch itself (CONTRIBUTING.md, "Switch changes").
+      // The test sets the switch itself (CONTRIBUTING.md, "Switch changes"). `customFeeRate` off: the test seeds no
+      // fee estimate, and with it on `prepare` answers 503 `FeeEstimatesStale`.
       .overrideProvider(WalletFeatures)
-      .useValue(featuresWith({ transactionPasskeyConfirmation: true }))
+      .useValue(featuresWith({ transactionPasskeyConfirmation: true, customFeeRate: false }))
       // The broadcaster does not run here: submit waits 300 ms for it instead of 5 s.
       .overrideProvider(BitcoinSendService)
       .useFactory({
