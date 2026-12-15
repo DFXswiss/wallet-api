@@ -19,11 +19,21 @@ export type DfxRow = {
   inputNetwork: string | null;
   inputPaymentMethod: string | null;
   inputTxId: string | null;
+  /**
+   * The address the crypto input came from (`sourceAccount` of the DFX API), only when the input is on a blockchain
+   * (`inputNetwork`); null for a bank, card or other fiat input, so no bank account is ever stored.
+   */
+  inputAddress: string | null;
   outputAmount: string | null;
   outputAsset: string | null;
   outputNetwork: string | null;
   outputPaymentMethod: string | null;
   outputTxId: string | null;
+  /**
+   * The address the crypto output went to (`targetAccount` of the DFX API: the payout address), only when the output is
+   * on a blockchain (`outputNetwork`); null for a bank payout, so no bank account is ever stored.
+   */
+  outputAddress: string | null;
   outputDate: Date | null;
   exchangeRate: string | null;
   rate: string | null;
@@ -36,6 +46,12 @@ export type DfxRow = {
 };
 
 export type DfxHistory = { rows: DfxRow[]; skipped: number };
+
+/**
+ * The longest `sourceAccount` or `targetAccount` read (and stored, migration DfxTransactionAddress1799180000000): room for
+ * the sender addresses of a pay-in with many inputs, which DFX may list in one field, separated by commas.
+ */
+export const MAX_ADDRESS_LENGTH = 2048;
 
 /** At most this many entries per answer; more is refused as malformed (the route answers one account). */
 export const MAX_DFX_ENTRIES = 10_000;
@@ -138,6 +154,11 @@ function row(entry: unknown, unassigned: boolean, where: string): DfxRow | undef
   if (kind === undefined) {
     return undefined;
   }
+  const inputNetwork = text(entry, 'inputBlockchain', 40, where);
+  const outputNetwork = text(entry, 'outputBlockchain', 40, where);
+  // Both are checked always; only the side on a blockchain is kept: on a fiat side DFX names the bank account.
+  const sourceAccount = text(entry, 'sourceAccount', MAX_ADDRESS_LENGTH, where);
+  const targetAccount = text(entry, 'targetAccount', MAX_ADDRESS_LENGTH, where);
   return {
     uid,
     kind,
@@ -145,14 +166,16 @@ function row(entry: unknown, unassigned: boolean, where: string): DfxRow | undef
     reason: text(entry, 'reason', 60, where),
     inputAmount: amount(entry, 'inputAmount', where),
     inputAsset: text(entry, 'inputAsset', 40, where),
-    inputNetwork: text(entry, 'inputBlockchain', 40, where),
+    inputNetwork,
     inputPaymentMethod: text(entry, 'inputPaymentMethod', 20, where),
     inputTxId: text(entry, 'inputTxId', 256, where),
+    inputAddress: inputNetwork === null ? null : sourceAccount,
     outputAmount: amount(entry, 'outputAmount', where),
     outputAsset,
-    outputNetwork: text(entry, 'outputBlockchain', 40, where),
+    outputNetwork,
     outputPaymentMethod: text(entry, 'outputPaymentMethod', 20, where),
     outputTxId: text(entry, 'outputTxId', 256, where),
+    outputAddress: outputNetwork === null ? null : targetAccount,
     outputDate: date(entry, 'outputDate', where),
     exchangeRate: amount(entry, 'exchangeRate', where),
     rate: amount(entry, 'rate', where),

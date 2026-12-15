@@ -154,8 +154,8 @@ export function matchJob(
       const due = await matches.dueAccounts(batch + 1);
       for (const account of due.slice(0, batch)) {
         try {
-          await matches.rematch(account, (chain, dfx, fiat) => {
-            const entries = matchHistory(chain, dfx, fiat);
+          await matches.rematch(account, (chain, dfx, fiat, addresses) => {
+            const entries = matchHistory(chain, dfx, fiat, addresses);
             return { entries, fingerprint: fingerprint(entries) };
           });
           matched += 1;

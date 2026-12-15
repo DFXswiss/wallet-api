@@ -1,5 +1,5 @@
-import { MAX_DFX_ENTRIES, decimalString, parseDfxHistory } from '../../../src/sync/dfx/dfx-parser';
-import { DFX_ANSWER, TXID } from './fixtures';
+import { MAX_ADDRESS_LENGTH, MAX_DFX_ENTRIES, decimalString, parseDfxHistory } from '../../../src/sync/dfx/dfx-parser';
+import { DFX_ANSWER, OTHER_ADDRESS, OWN_ADDRESS, TXID } from './fixtures';
 
 const entry = (fields: Record<string, unknown>) => ({
   uid: 'T9',
@@ -26,11 +26,13 @@ describe('DFX history answer', () => {
         inputNetwork: null,
         inputPaymentMethod: 'Bank',
         inputTxId: null,
+        inputAddress: null,
         outputAmount: null,
         outputAsset: null,
         outputNetwork: null,
         outputPaymentMethod: null,
         outputTxId: null,
+        outputAddress: null,
         outputDate: null,
         exchangeRate: null,
         rate: null,
@@ -51,6 +53,9 @@ describe('DFX history answer', () => {
         outputAsset: 'BTC',
         outputNetwork: 'Bitcoin',
         outputTxId: TXID(1),
+        // the payout address is kept, the bank account the buy was paid from is not
+        inputAddress: null,
+        outputAddress: OWN_ADDRESS,
         outputDate: new Date('2026-12-01T12:00:00.000Z'),
         exchangeRate: '98000.5',
         rate: '100000',
@@ -100,6 +105,38 @@ describe('DFX history answer', () => {
     });
   });
 
+  it('keeps the address of each side on a blockchain and never a bank account', () => {
+    const iban = 'CH93 0076 2011 6238 5295 7';
+    // a sell: from an address to a bank account
+    expect(parseOne({ inputBlockchain: 'Monero', sourceAccount: OTHER_ADDRESS, targetAccount: iban })).toMatchObject({
+      inputAddress: OTHER_ADDRESS,
+      outputAddress: null,
+    });
+    // a buy: from a bank account to an address
+    expect(
+      parseOne({
+        type: 'Buy',
+        outputAsset: 'BTC',
+        outputBlockchain: 'Bitcoin',
+        sourceAccount: iban,
+        targetAccount: OWN_ADDRESS,
+      }),
+    ).toMatchObject({ inputAddress: null, outputAddress: OWN_ADDRESS });
+    // a swap: both sides on a blockchain
+    expect(
+      parseOne({
+        type: 'Swap',
+        inputBlockchain: 'Bitcoin',
+        outputBlockchain: 'Ethereum',
+        sourceAccount: OWN_ADDRESS,
+        targetAccount: '0x52908400098527886E0F7030069857D2E4169EE7',
+      }),
+    ).toMatchObject({ inputAddress: OWN_ADDRESS, outputAddress: '0x52908400098527886E0F7030069857D2E4169EE7' });
+    // absent or empty: none
+    expect(parseOne({ inputBlockchain: 'Bitcoin', sourceAccount: '' })).toMatchObject({ inputAddress: null });
+    expect(parseOne({ inputBlockchain: 'Bitcoin' })).toMatchObject({ inputAddress: null, outputAddress: null });
+  });
+
   it('writes amounts without an exponent', () => {
     expect(decimalString(1e-7)).toBe('0.0000001');
     expect(decimalString(1234567.25)).toBe('1234567.25');
@@ -121,6 +158,12 @@ describe('DFX history answer', () => {
     ['an amount as text', { transactions: [entry({ outputAmount: '1' })], unassigned: [] }, 'outputAmount'],
     ['an infinite rate', { transactions: [entry({ rate: Infinity })], unassigned: [] }, 'rate'],
     ['a too long text', { transactions: [entry({ inputTxId: 'x'.repeat(257) })], unassigned: [] }, 'inputTxId'],
+    ['an address that is no text', { transactions: [entry({ sourceAccount: 1 })], unassigned: [] }, 'sourceAccount'],
+    [
+      'a too long address',
+      { transactions: [entry({ targetAccount: 'x'.repeat(MAX_ADDRESS_LENGTH + 1) })], unassigned: [] },
+      'targetAccount',
+    ],
     ['fees that are no object', { transactions: [entry({ fees: [1] })], unassigned: [] }, 'fees'],
     ['a fee as text', { transactions: [entry({ fees: { dfx: '1' } })], unassigned: [] }, 'fees.dfx'],
   ])('refuses %s', (_case, body, where) => {
