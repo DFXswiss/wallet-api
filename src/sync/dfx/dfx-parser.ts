@@ -88,6 +88,16 @@ function text(entry: Record<string, unknown>, key: string, max: number, where: s
   return value === '' ? null : value;
 }
 
+/**
+ * An address field (`sourceAccount`, `targetAccount`): a non-empty text of at most {@link MAX_ADDRESS_LENGTH}
+ * characters, else null. Never malformed: an address that cannot be read leaves only that side without an address (the
+ * row then belongs to the wallet only by a chain transaction), and the rest of the answer is still stored.
+ */
+function address(entry: Record<string, unknown>, key: string): string | null {
+  const value = entry[key];
+  return typeof value === 'string' && value !== '' && value.length <= MAX_ADDRESS_LENGTH ? value : null;
+}
+
 function amount(entry: Record<string, unknown>, key: string, where: string): string | null {
   const value = entry[key];
   if (value === undefined || value === null) {
@@ -156,9 +166,9 @@ function row(entry: unknown, unassigned: boolean, where: string): DfxRow | undef
   }
   const inputNetwork = text(entry, 'inputBlockchain', 40, where);
   const outputNetwork = text(entry, 'outputBlockchain', 40, where);
-  // Both are checked always; only the side on a blockchain is kept: on a fiat side DFX names the bank account.
-  const sourceAccount = text(entry, 'sourceAccount', MAX_ADDRESS_LENGTH, where);
-  const targetAccount = text(entry, 'targetAccount', MAX_ADDRESS_LENGTH, where);
+  // Only the side on a blockchain is read: on a fiat side DFX names the bank account, which is never looked at.
+  const sourceAccount = inputNetwork === null ? null : address(entry, 'sourceAccount');
+  const targetAccount = outputNetwork === null ? null : address(entry, 'targetAccount');
   return {
     uid,
     kind,
@@ -169,13 +179,13 @@ function row(entry: unknown, unassigned: boolean, where: string): DfxRow | undef
     inputNetwork,
     inputPaymentMethod: text(entry, 'inputPaymentMethod', 20, where),
     inputTxId: text(entry, 'inputTxId', 256, where),
-    inputAddress: inputNetwork === null ? null : sourceAccount,
+    inputAddress: sourceAccount,
     outputAmount: amount(entry, 'outputAmount', where),
     outputAsset,
     outputNetwork,
     outputPaymentMethod: text(entry, 'outputPaymentMethod', 20, where),
     outputTxId: text(entry, 'outputTxId', 256, where),
-    outputAddress: outputNetwork === null ? null : targetAccount,
+    outputAddress: targetAccount,
     outputDate: date(entry, 'outputDate', where),
     exchangeRate: amount(entry, 'exchangeRate', where),
     rate: amount(entry, 'rate', where),

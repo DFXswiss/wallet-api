@@ -580,18 +580,31 @@ export function addressKey(address: string): string {
  * transactions are none of this account's and are left out. A row without either address (a bank deposit, a row stored
  * before the addresses were, until the next sync of the link stores them) that names none of the account's chain
  * transactions is left out as well: a row is shown only when it provably belongs to the wallet.
+ *
+ * One exception keeps the fiat balance whole: the fiat balance belongs to the account's own DFX link, so a row on no
+ * blockchain at all (neither `inputNetwork` nor `outputNetwork`: a bank deposit to the balance, for example) that a
+ * movement of the account's fiat balance names (as order id or transaction uid, `fiatMovements`) is the wallet's too.
+ * A row with a crypto side (a buy of XMR paid from the balance) still needs an address or a chain transaction of the
+ * wallet.
  */
 export function ownDfxRows(
   dfxRows: readonly DfxRow[],
   chainTxs: readonly ChainTx[],
   addresses: readonly string[],
+  fiatMovements: readonly StoredFiatMovement[] = [],
 ): DfxRow[] {
   const own = new Set(addresses.map(addressKey));
   const chain = new Set(chainTxs.map((tx) => chainKey(tx.networkId, tx.txId)));
+  const named = new Set(
+    fiatMovements.flatMap((movement) =>
+      [movement.orderId, movement.transactionUid].filter((uid): uid is string => uid !== null),
+    ),
+  );
   return dfxRows.filter(
     (row) =>
       [row.inputAddress, row.outputAddress].some((field) => listedAddresses(field).some((one) => own.has(one))) ||
-      dfxReferences(row).some(({ ref }) => chain.has(chainKey(ref.networkId, ref.txId))),
+      dfxReferences(row).some(({ ref }) => chain.has(chainKey(ref.networkId, ref.txId))) ||
+      (row.inputNetwork === null && row.outputNetwork === null && named.has(row.uid)),
   );
 }
 
@@ -622,8 +635,9 @@ function listedAddresses(field: string | null): string[] {
  * their own (`fiatHistoryEntries`): a deposit, a buy from the balance, a sale into the
  * balance, a payout, one per order. An entry without movements has no `fiatMovements` in its detail.
  *
- * Only the DFX rows of the account's `addresses` count ({@link ownDfxRows}); the others make no entry, and the movements
- * of the fiat balance that belong to them make none either (they are business transactions of another wallet).
+ * Only the DFX rows of the wallet count ({@link ownDfxRows}: of the account's `addresses` or chain transactions, or a
+ * row on no blockchain that a movement of its fiat balance names); the others make no entry, and the movements of the
+ * fiat balance that belong to them make none either (they are business transactions of another wallet).
  */
 export function matchHistory(
   chainTxs: readonly ChainTx[],
@@ -633,7 +647,7 @@ export function matchHistory(
 ): MatchedEntry[] {
   const chain = new Map(chainTxs.map((tx) => [chainKey(tx.networkId, tx.txId), tx]));
   const used = new Set<string>();
-  const dfxRows = ownDfxRows(allDfxRows, chainTxs, addresses);
+  const dfxRows = ownDfxRows(allDfxRows, chainTxs, addresses, fiatMovements);
   const payouts = unnamedPayouts(chain, dfxRows);
   const merged = new Set(allDfxRows.map((row) => row.uid));
   const byReference = fiatMovementsByReference(fiatMovements, merged);

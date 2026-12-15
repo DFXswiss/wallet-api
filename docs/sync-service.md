@@ -778,7 +778,7 @@ again.
 | Job             | Interval | What it does                                                                                                                                                                                                                                                                                                                                                          |
 | --------------- | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `dfx.links`     | 10 s     | First the unlinked accounts (`revoking`): revokes the credential at the DFX API (`DELETE /v1/historyGrant/current`), then deletes it and the account's DFX rows. Then up to 20 due links (`active`): reads `GET /v1/historyGrant/transactions` with the credential (header `DFX-HISTORY-TOKEN`) and replaces the account's `dfx_transaction` rows in one transaction. |
-| `history.match` | 10 s     | Up to 50 due accounts: reads the account's chain transactions and DFX rows on one snapshot and replaces its `wallet_history_entry` rows when the result changed.                                                                                                                                                                                                      |
+| `history.match` | 10 s     | Up to 50 due accounts: reads the account's chain transactions, DFX rows and addresses on one snapshot, keeps only the DFX rows of the wallet (README.md "Which DFX transactions are the wallet's"), and replaces its `wallet_history_entry` rows when the result changed.                                                                                             |
 
 - **Schedule.** A link is read again after 30 s while one of its business transactions created within the last day is
   open, else after 5 minutes (an unassigned deposit, or a transaction that waits longer, for KYC for example).
@@ -806,7 +806,10 @@ again.
   account owns, and the addresses it asked for whose request has not expired, each once it was synced after the
   account's first request of it (`requestVisibleSql`, the rule of `account` and of the portfolio). So a wallet without
   a descriptor (its requested and watched addresses, a fixed address) has the same history and the same matching as
-  one with a descriptor.
+  one with a descriptor. The same addresses decide which DFX rows are the wallet's: a row whose crypto source or
+  payout address (`input_address`, `output_address`) is one of them, or that names one of the account's chain
+  transactions; the business transactions of other addresses of the DFX account are left out (README.md "Which DFX
+  transactions are the wallet's").
 - **Due accounts.** An account with descriptors, a current request of an address, a link, or stored entries (so the
   entries of an account that lost every other source are rebuilt) is matched when it never was, when its DFX rows
   changed (the link job marks its `wallet_history_state` as `due`), when a chain transaction of its addresses was
@@ -821,10 +824,12 @@ again.
   "Fiat balances").
 - **Fiat balances.** While the features `fiatBalances` and `dfxHistory` are both on, a match also reads the movements
   of the account's fiat balances of its `active` link (`fiat_balance_movement`) in its snapshot, after the lock of the
-  link: a movement that names the uid of one of the account's DFX rows (as order id or transaction uid) is listed in
-  the detail of that DFX entry (`fiatMovements`), and the other movements of its order with it, every other order or
-  movement becomes an entry of the fiat balance (`deposit`, `buy`, `sell`, `payout`, id `f-<hash>`; README.md "DFX
-  history"). Every writer takes the link row first and the state row after it: the match `FOR SHARE`, the DFX link
+  link: a movement that names the uid of one of the wallet's DFX rows (as order id or transaction uid) is listed in
+  the detail of that DFX entry (`fiatMovements`), and the other movements of its order with it; a DFX row on no
+  blockchain that a movement names (a bank deposit to the balance) is one of the wallet's rows. A movement that names
+  a DFX row of another wallet (another address of the DFX account, README.md "Which DFX transactions are the wallet's")
+  makes no entry, with the other movements of its order. Every other order or movement becomes an entry of the fiat
+  balance (`deposit`, `buy`, `sell`, `payout`, id `f-<hash>`; README.md "DFX history"). Every writer takes the link row first and the state row after it: the match `FOR SHARE`, the DFX link
   job and the fiat balance store `FOR UPDATE`, so they never wait for each other in the opposite order. A fiat store
   that comes during a match waits for it and then marks the account due. While either feature is off, the match does
   not read the movements and the history is the same as without them.

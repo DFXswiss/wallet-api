@@ -137,6 +137,33 @@ describe('DFX history answer', () => {
     expect(parseOne({ inputBlockchain: 'Bitcoin' })).toMatchObject({ inputAddress: null, outputAddress: null });
   });
 
+  it('keeps the row without the address of a side whose address cannot be read, and never reads the bank side', () => {
+    const { rows } = parseDfxHistory({
+      transactions: [
+        // a sender list longer than the limit, a target that is no text
+        entry({
+          uid: 'L1',
+          type: 'Swap',
+          inputBlockchain: 'Bitcoin',
+          outputBlockchain: 'Ethereum',
+          sourceAccount: 'x'.repeat(MAX_ADDRESS_LENGTH + 1),
+          targetAccount: 42,
+        }),
+        // the longest address that is kept
+        entry({ uid: 'L2', inputBlockchain: 'Bitcoin', sourceAccount: 'y'.repeat(MAX_ADDRESS_LENGTH) }),
+        // on a fiat side anything goes: it is not read
+        entry({ uid: 'L3', type: 'Buy', outputAsset: 'BTC', sourceAccount: { iban: 1 }, targetAccount: [1] }),
+      ],
+      unassigned: [entry({ uid: 'L4', type: 'Buy', state: 'Unassigned', sourceAccount: 'x'.repeat(5000) })],
+    });
+    expect(rows.map((row) => [row.uid, row.inputAddress, row.outputAddress])).toEqual([
+      ['L4', null, null],
+      ['L1', null, null],
+      ['L2', 'y'.repeat(MAX_ADDRESS_LENGTH), null],
+      ['L3', null, null],
+    ]);
+  });
+
   it('writes amounts without an exponent', () => {
     expect(decimalString(1e-7)).toBe('0.0000001');
     expect(decimalString(1234567.25)).toBe('1234567.25');
@@ -158,12 +185,6 @@ describe('DFX history answer', () => {
     ['an amount as text', { transactions: [entry({ outputAmount: '1' })], unassigned: [] }, 'outputAmount'],
     ['an infinite rate', { transactions: [entry({ rate: Infinity })], unassigned: [] }, 'rate'],
     ['a too long text', { transactions: [entry({ inputTxId: 'x'.repeat(257) })], unassigned: [] }, 'inputTxId'],
-    ['an address that is no text', { transactions: [entry({ sourceAccount: 1 })], unassigned: [] }, 'sourceAccount'],
-    [
-      'a too long address',
-      { transactions: [entry({ targetAccount: 'x'.repeat(MAX_ADDRESS_LENGTH + 1) })], unassigned: [] },
-      'targetAccount',
-    ],
     ['fees that are no object', { transactions: [entry({ fees: [1] })], unassigned: [] }, 'fees'],
     ['a fee as text', { transactions: [entry({ fees: { dfx: '1' } })], unassigned: [] }, 'fees.dfx'],
   ])('refuses %s', (_case, body, where) => {

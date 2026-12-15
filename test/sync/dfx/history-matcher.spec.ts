@@ -788,6 +788,41 @@ describe('history matcher: only the DFX transactions of the wallet', () => {
     expect(matchHistory([], [xmrBuy], [settled], [OWN_ADDRESS])).toEqual([]);
   });
 
+  it('keeps a bank deposit to the fiat balance that a movement of the balance names', () => {
+    const deposit = dfxRow({
+      uid: 'TX1',
+      kind: 'deposit',
+      state: 'Completed',
+      inputAmount: '200',
+      inputAsset: 'EUR',
+      inputAddress: null,
+    });
+    const credited = {
+      id: 'd1',
+      type: 'DepositCredited' as const,
+      currency: 'EUR' as const,
+      amount: 20_000n,
+      orderId: null,
+      transactionUid: 'TX1',
+      created: new Date('2026-12-01T10:00:00.000Z'),
+    };
+    const [entry, ...rest] = matchHistory([], [deposit], [credited], [OWN_ADDRESS]);
+    expect(rest).toEqual([]);
+    expect(entry.id).toBe('d-TX1');
+    expect(entry.detail.fiatMovements?.map((movement) => movement.id)).toEqual(['d1']);
+    // also when the movement names it as its order
+    expect(
+      matchHistory([], [deposit], [{ ...credited, orderId: 'TX1', transactionUid: null }], []).map((e) => e.id),
+    ).toEqual(['d-TX1']);
+    // without a movement that names it, a row of no address is still none of the wallet's
+    expect(matchHistory([], [deposit], [{ ...credited, transactionUid: 'OTHER' }], [OWN_ADDRESS])).toEqual([
+      expect.objectContaining({ kind: 'deposit', dfxUid: null }),
+    ]);
+    // a row with a crypto side needs an address or a chain transaction of the wallet, also when a movement names it
+    const xmrFromBalance = { ...xmrBuy, uid: 'TX1' };
+    expect(matchHistory([], [xmrFromBalance], [credited], [OWN_ADDRESS])).toEqual([]);
+  });
+
   it('compares addresses by the rules of their chain', () => {
     const evm = '0x52908400098527886E0F7030069857D2E4169EE7';
     expect(addressKey(evm)).toBe(addressKey(evm.toLowerCase()));

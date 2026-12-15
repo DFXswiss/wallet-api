@@ -2224,11 +2224,15 @@ asset such as XMR, an address outside the DFX Wallet), so the history of a walle
 take only the business transactions of the wallet (`ownDfxRows`, `src/sync/dfx/history-matcher.ts`): one whose crypto
 input came from an address of the account (`sourceAccount` of the DFX API, stored as `input_address`; DFX may list
 several senders, separated by commas) or whose crypto output went to one (`targetAccount`, the payout address, stored as
-`output_address`), or one that names a chain transaction of the account (below). The addresses are the account's
+`output_address`), or one that names a chain transaction of the account (below), or a row on no blockchain at all (a
+bank deposit to the fiat balance, for example) that a movement of the account's fiat balance names (section "Fiat
+balances": the balance belongs to the account's own link). An address DFX answers that cannot be read (no text, longer
+than 2048 characters) is stored as none, and the rest of the answer is stored; the bank side is never read. The
+addresses are the account's
 address set of the chain transactions (below). They are compared by the rules of their chain: an EVM hex address without
 letter case, a bech32 address in its all lower or all upper case form, every other address (base58, Monero) exactly.
 Every other DFX row is left out, with the movements of the fiat balances that belong to it: a row without an address of
-the account, such as an unassigned bank deposit, or a row stored before the addresses were (migration
+the account, such as an unassigned bank deposit no movement of the balance names, or a row stored before the addresses were (migration
 `1799180000000-DfxTransactionAddress`), until the next sync of its link stores them (every sync writes every row again,
 at the latest after 5 minutes). This is a bug fix and has no feature switch.
 
