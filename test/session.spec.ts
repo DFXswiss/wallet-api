@@ -5,6 +5,8 @@ import {
   SessionService,
   WALLET_SESSION_AUDIENCE,
   WALLET_SESSION_ISSUER,
+  WALLET_SESSION_IDLE_SECONDS,
+  WALLET_SESSION_TOUCH_SECONDS,
   WALLET_SESSION_TTL_SECONDS,
 } from '../src/auth/session.service';
 
@@ -37,7 +39,12 @@ describe('wallet session tokens', () => {
     };
     const sessions = service();
     const token = await sessions.issue('5b2f1d94-2b5a-4f45-bca2-4a2e7f9e2028', manager as any);
-    expect(queries).toEqual([[OPEN_SESSION_SQL, ['5b2f1d94-2b5a-4f45-bca2-4a2e7f9e2028', WALLET_SESSION_TTL_SECONDS]]]);
+    expect(queries).toEqual([
+      [
+        OPEN_SESSION_SQL,
+        ['5b2f1d94-2b5a-4f45-bca2-4a2e7f9e2028', WALLET_SESSION_TTL_SECONDS, WALLET_SESSION_IDLE_SECONDS],
+      ],
+    ]);
     const payload = await new JwtService().verifyAsync(token, { secret: SECRET });
     expect(payload.iss).toBe(WALLET_SESSION_ISSUER);
     expect(payload.aud).toBe(WALLET_SESSION_AUDIENCE);
@@ -67,6 +74,14 @@ describe('wallet session tokens', () => {
       },
     );
     await expect(service().verify(notUuid)).rejects.toMatchObject({ response: { code: 'SessionInvalid' } });
+  });
+
+  it('limits the idle time of a reload secret to 15 minutes, below the lifetime, measured in steps far below it', () => {
+    expect(WALLET_SESSION_IDLE_SECONDS).toBe(15 * 60);
+    expect(WALLET_SESSION_IDLE_SECONDS).toBeLessThan(WALLET_SESSION_TTL_SECONDS);
+    // The session check erases an idle secret only in a write; a step at or above the limit would skip that write.
+    expect(WALLET_SESSION_TOUCH_SECONDS).toBeGreaterThan(0);
+    expect(WALLET_SESSION_TOUCH_SECONDS * 10).toBeLessThanOrEqual(WALLET_SESSION_IDLE_SECONDS);
   });
 
   it('refuses a session secret shorter than 32 characters at boot', () => {

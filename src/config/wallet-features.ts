@@ -56,7 +56,8 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 // - `portfolioHistory`: `GET /v1/wallet/portfolio` and `GET /v1/wallet/portfolio/history`, the pre-computed total value
 //   of the account and its history, and the sync job that computes them (README.md, "Portfolio").
 // - `sessionReloadSecret`: `POST /v1/wallet/session/reload-secret`, the per-session secret the passkey wallet keeps
-//   its page-reload entry under, handed out only while the session is live (README.md, "Reload secret").
+//   its page-reload entry under, handed out only while the session is live (README.md, "Reload secret"). The activity
+//   signal `POST /v1/wallet/session/activity` belongs to no switch.
 // - `transactionPasskeyConfirmation`: `POST /v1/wallet/bitcoin/:blockchain/prepare/:prepareId/confirm/begin`, the
 //   passkey ceremony bound to one prepared payment, and the field `confirmation` that `POST submit` of the Bitcoin and
 //   Ultra routes then require before they queue a signed payment (README.md, "Transaction confirmation"); while on,

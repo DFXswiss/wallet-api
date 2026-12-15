@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import type { BitcoinSale } from '../../bitcoin/bitcoin-sale';
 import type {
   AssetLeg,
   ChainTxRef,
@@ -39,6 +40,11 @@ export type ChainTx = {
   blockTime: Date | null;
   /** When the sync service last stored the transaction: the time of an unconfirmed one. */
   seenAt: Date;
+  /**
+   * The DFX sale the account named when it prepared this transaction (README.md "Sales": the `sale` of its outbox row),
+   * or none: a payment of a sale is a sale from the first second, never a `send`.
+   */
+  sale?: BitcoinSale | null;
 };
 
 /** One row of `wallet_history_entry`. */
@@ -311,11 +317,55 @@ function unnamedPayouts(chain: ReadonlyMap<string, ChainTx>, rows: readonly DfxR
   return payouts;
 }
 
+/** The satoshis a transaction of the account paid away: its outflow without the network fee the account paid. */
+function paidAway(tx: ChainTx): bigint {
+  return tx.sent - tx.received - paidFee(tx);
+}
+
+/**
+ * Pay-ins of sales the wallet paid (README.md "Sales") that DFX lists without naming them yet. The wallet names the
+ * sale when it pays it, DFX names the chain transaction in a later sync of the link; meanwhile the two must make one
+ * entry, not a sale of the wallet next to a sale of DFX. The open sells of DFX (a native-coin input on a network, no
+ * pay-in named, not failed or returned) are taken oldest first, the sale payments of the wallet that no DFX transaction
+ * names earliest first: a payment on the input network that paid away exactly the input amount is the pay-in of that
+ * sell.
+ */
+function unnamedPayIns(chain: ReadonlyMap<string, ChainTx>, rows: readonly DfxRow[]): Map<string, ChainTx> {
+  const named = new Set(rows.flatMap((row) => dfxReferences(row).map(({ ref }) => chainKey(ref.networkId, ref.txId))));
+  const candidates = [...chain]
+    .filter(([key, tx]) => !named.has(key) && tx.sale && !isSelf(tx) && tx.sent > tx.received)
+    .sort(([keyA, a], [keyB, b]) => seen(a) - seen(b) || keyA.localeCompare(keyB));
+  const open = rows
+    .filter(
+      (row) =>
+        row.kind === 'sell' &&
+        row.inputTxId === null &&
+        row.inputNetwork !== null &&
+        row.inputAsset === NATIVE_SYMBOL &&
+        sats(row.inputAmount) !== null &&
+        !['failed', 'returned'].includes(dfxState(row.state)),
+    )
+    .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.uid.localeCompare(b.uid));
+  const payIns = new Map<string, ChainTx>();
+  const taken = new Set<string>();
+  for (const row of open) {
+    const found = candidates.find(
+      ([key, tx]) => !taken.has(key) && tx.networkId === row.inputNetwork && paidAway(tx) === sats(row.inputAmount),
+    );
+    if (found) {
+      taken.add(found[0]);
+      payIns.set(row.uid, found[1]);
+    }
+  }
+  return payIns;
+}
+
 function dfxEntry(
   row: DfxRow,
   chain: ReadonlyMap<string, ChainTx>,
   used: Set<string>,
   payout: ChainTx | undefined,
+  payIn?: ChainTx,
 ): MatchedEntry {
   const state = dfxState(row.state);
   const legs: AssetLeg[] = [];
@@ -327,10 +377,11 @@ function dfxEntry(
   } else if (row.kind === 'referral') {
     leg(output, row.outputAmount, 'in', legs, fiatLegs);
   } else {
-    // The crypto pay-in of a sell or a swap counts only once DFX names its chain transaction. Before that, the wallet's
-    // payment (if it was sent) is an entry of its own (`send`), so the amount is never shown twice, and a request that
-    // was never paid shows no coins leaving.
-    if (input?.assetId === undefined || row.inputTxId !== null) {
+    // The crypto pay-in of a sell or a swap counts once DFX names its chain transaction, or once the wallet's own payment
+    // of that sale is found (`payIn`, {@link unnamedPayIns}). Before that, the wallet's payment (if it was sent) is an
+    // entry of its own (a `sell` when the wallet named the sale, else a `send`), so the amount is never shown twice, and
+    // a request that was never paid shows no coins leaving.
+    if (input?.assetId === undefined || row.inputTxId !== null || payIn !== undefined) {
       leg(input, row.inputAmount, 'out', legs, fiatLegs);
     }
     // Nothing arrives from a business transaction that failed or went back; its chargeback is what comes back.
@@ -348,9 +399,14 @@ function dfxEntry(
   const chainTransactions: HistoryChainTransaction[] = [];
   const fees: HistoryFee[] = [];
   const references = dfxReferences(row);
+  if (payIn !== undefined) {
+    references.unshift({ ref: { networkId: payIn.networkId, txId: payIn.txId }, amount: null, unit: null, out: true });
+  }
   if (payout !== undefined) {
     references.push({ ref: { networkId: payout.networkId, txId: payout.txId }, amount: null, unit: null, out: false });
   }
+  // The sale the wallet named for its pay-in of a sell (README.md "Sales"): its payout account goes into the detail.
+  let sale: BitcoinSale | undefined;
   for (const reference of references) {
     const key = chainKey(reference.ref.networkId, reference.ref.txId);
     const tx = chain.get(key);
@@ -358,6 +414,9 @@ function dfxEntry(
       continue;
     }
     if (tx) {
+      if (row.kind === 'sell' && reference.out && tx.sale && sale === undefined) {
+        sale = tx.sale;
+      }
       used.add(key);
       chainTransactions.push(chainView(tx));
       fees.push(...networkFee(tx));
@@ -434,12 +493,56 @@ function dfxEntry(
       times: { created: row.createdAt.toISOString(), updated: updated.toISOString(), completed },
       chainTransactions,
       dfx: { uid: row.uid, state: row.state, reason: row.reason },
+      ...(sale ? { payoutAccount: sale.payoutAccount } : {}),
+    },
+  };
+}
+
+/**
+ * A payment of a DFX sale the wallet named (README.md "Sales") that no DFX transaction names yet: a `sell` from the
+ * first second, never a `send`. Its legs are the coins it paid away and the proceeds DFX quoted, marked `estimated`
+ * until DFX processes the sale (then the DFX entry, with DFX's amounts and state, takes the transaction); its state is
+ * `pending` while the transaction waits for a block and `processing` once it is in one (DFX has not processed it yet).
+ * It keeps the id of the chain transaction, so the payment's history id stays the same until DFX names it.
+ */
+function saleEntry(tx: ChainTx, sale: BitcoinSale): MatchedEntry {
+  const view = chainView(tx);
+  const state: HistoryState = tx.status === 'confirmed' ? 'processing' : 'pending';
+  const time = tx.blockTime ?? tx.seenAt;
+  const id = `c-${tx.networkId}-${tx.txId}`;
+  return {
+    id,
+    kind: 'sell',
+    state,
+    time,
+    dfxUid: null,
+    entry: {
+      id,
+      kind: 'sell',
+      state,
+      time: time.toISOString(),
+      legs: [{ assetId: view.assetId, amount: view.amount as string, direction: 'out' }],
+      fiatLegs: [{ currency: sale.currency, amount: sale.amount, direction: 'in', estimated: true }],
+      chainTxIds: [{ networkId: tx.networkId, txId: tx.txId }],
+      dfxReference: null,
+    },
+    detail: {
+      fees: networkFee(tx),
+      rates: [],
+      paymentMethod: 'bank',
+      times: { created: time.toISOString(), updated: tx.seenAt.toISOString(), completed: null },
+      chainTransactions: [view],
+      dfx: null,
+      payoutAccount: sale.payoutAccount,
     },
   };
 }
 
 function chainEntry(tx: ChainTx): MatchedEntry {
   const view = chainView(tx);
+  if (tx.sale && view.direction === 'out') {
+    return saleEntry(tx, tx.sale);
+  }
   const kind: HistoryKind = view.direction === 'self' ? 'self' : view.direction === 'in' ? 'receive' : 'send';
   const state = CHAIN_STATES[tx.status];
   const time = tx.blockTime ?? tx.seenAt;
@@ -649,10 +752,11 @@ export function matchHistory(
   const used = new Set<string>();
   const dfxRows = ownDfxRows(allDfxRows, chainTxs, addresses, fiatMovements);
   const payouts = unnamedPayouts(chain, dfxRows);
+  const payIns = unnamedPayIns(chain, dfxRows);
   const merged = new Set(allDfxRows.map((row) => row.uid));
   const byReference = fiatMovementsByReference(fiatMovements, merged);
   const entries = dfxRows.map((row) => {
-    const entry = dfxEntry(row, chain, used, payouts.get(row.uid));
+    const entry = dfxEntry(row, chain, used, payouts.get(row.uid), payIns.get(row.uid));
     const movements = byReference.get(row.uid);
     if (movements !== undefined) {
       entry.detail.fiatMovements = movements.map(fiatMovementView);

@@ -923,9 +923,12 @@ describe('prepareSpeedUp', () => {
    * hashes to `replacesTxid`, spends exactly the PSBT's inputs, and its fee (proven input amounts minus its outputs) is
    * `originalFee`. Answers the proven fee.
    */
-  function provenFee(cancel: { psbt: string; replacesTxid: string }, replacedHex: string): number {
-    const replaced = parseRawTransaction(Buffer.from(replacedHex, 'hex'));
+  function provenFee(cancel: { psbt: string; replacesTxid: string; originalTransaction: string }): number {
+    const raw = Buffer.from(cancel.originalTransaction, 'hex');
+    const replaced = parseRawTransaction(raw);
+    // The txid of the stripped serialization is `replacesTxid`, and the transaction carries its witnesses (signed).
     expect(txidFromSerialization(replaced.withoutWitness)).toBe(cancel.replacesTxid);
+    expect(replaced.withoutWitness.length).toBeLessThan(raw.length);
     const psbt = btc.Transaction.fromPSBT(new Uint8Array(Buffer.from(cancel.psbt, 'base64')));
     const amounts = new Map<string, bigint>();
     for (let index = 0; index < psbt.inputsLength; index++) {
@@ -951,8 +954,13 @@ describe('prepareSpeedUp', () => {
     const afterOne = await service.prepareCancel(ACCOUNT, REGTEST, first.txid);
     expect(count).toHaveBeenCalledWith(ACCOUNT, { blockchain: REGTEST, replacesTxid: payment.txid });
     count.mockRestore();
-    expect(afterOne).toMatchObject({ replacesTxid: first.txid, inputs: first.inputs, originalFee: first.fee });
-    expect(provenFee(afterOne, signedHex(first))).toBe(afterOne.originalFee);
+    expect(afterOne).toMatchObject({
+      replacesTxid: first.txid,
+      originalTransaction: signedHex(first),
+      inputs: first.inputs,
+      originalFee: first.fee,
+    });
+    expect(provenFee(afterOne)).toBe(afterOne.originalFee);
     // The payment's own txid is out of date: refused with the live version, never answered for another txid.
     expect(await details(() => service.prepareCancel(ACCOUNT, REGTEST, payment.txid))).toMatchObject({
       code: 'PaymentSpedUp',
@@ -961,8 +969,13 @@ describe('prepareSpeedUp', () => {
     const second = await service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb: 14 });
     await submit(service, second);
     const afterTwo = await service.prepareCancel(ACCOUNT, REGTEST, second.txid);
-    expect(afterTwo).toMatchObject({ replacesTxid: second.txid, inputs: second.inputs, originalFee: second.fee });
-    expect(provenFee(afterTwo, signedHex(second))).toBe(afterTwo.originalFee);
+    expect(afterTwo).toMatchObject({
+      replacesTxid: second.txid,
+      originalTransaction: signedHex(second),
+      inputs: second.inputs,
+      originalFee: second.fee,
+    });
+    expect(provenFee(afterTwo)).toBe(afterTwo.originalFee);
     for (const outOfDate of [payment.txid, first.txid]) {
       expect(await details(() => service.prepareCancel(ACCOUNT, REGTEST, outOfDate))).toMatchObject({
         code: 'PaymentSpedUp',
@@ -999,6 +1012,7 @@ describe('prepareSpeedUp', () => {
     // The cancellation spends the inputs of the live version and is priced against its fee.
     const cancel = await service.prepareCancel(ACCOUNT, REGTEST, speedUp.txid);
     expect(cancel).toMatchObject({ replacesTxid: speedUp.txid, inputs: speedUp.inputs, originalFee: 1_410 });
+    expect(cancel.originalTransaction).toBe(signedHex(speedUp));
     expect(cancel.fee).toBeGreaterThan(1_410);
     await submit(service, cancel);
     expect(

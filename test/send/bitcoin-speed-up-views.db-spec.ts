@@ -9,6 +9,8 @@ import { MAX_LIVE_PREPARES } from '../../src/bitcoin/bitcoin-limits';
 import { REGTEST_PARAMS } from '../../src/bitcoin/bitcoin-network';
 import { BitcoinSendService } from '../../src/bitcoin/bitcoin-send.service';
 import { BitcoinSendStore } from '../../src/bitcoin/bitcoin-send.store';
+import { txidFromSerialization } from '../../src/bitcoin/psbt-builder';
+import { parseRawTransaction } from '../../src/bitcoin/raw-transaction';
 import { BitcoinController } from '../../src/bitcoin/bitcoin.controller';
 import { ChainService } from '../../src/bitcoin/chain/chain.service';
 import { ChainStore } from '../../src/bitcoin/chain/chain.store';
@@ -442,6 +444,47 @@ describe('history, balance, portfolio, receipts and export after a speed-up (dat
       ],
     );
   }
+
+  // README.md "Sales": a payment the wallet named as a DFX sale is a sale in every view from the first second.
+  it('shows a payment of a sale as a sale in the account answer and the merged history, unconfirmed and confirmed', async () => {
+    const sale = { currency: 'EUR', amount: '10.53', payoutAccount: 'CH…2957' };
+    const funding = receive([{ address: R0, value: 100_000n }]);
+    tip = 99;
+    mine(funding);
+    const payment = spend(
+      [{ txid: funding.txid, vout: 0 }],
+      [
+        { address: DESTINATION, value: 40_000n },
+        { address: C0, value: 59_718n },
+      ],
+    );
+    await queue(payment, 40_000n, DESTINATION, { sale: JSON.stringify(sale) });
+    broadcast(payment);
+    await syncPass();
+    let now = await views();
+    expect(now.account.history.find((entry) => entry.txid === payment.txid)).toMatchObject({ sale });
+    expect(now.account.history.find((entry) => entry.txid === funding.txid)).not.toHaveProperty('sale');
+    expect(now.account.outgoing.find((row) => row.txid === payment.txid)).toMatchObject({ sale });
+    expect(now.merged).toEqual(
+      [
+        [entryId(payment), 'sell', 'pending'],
+        [entryId(funding), 'receive', 'completed'],
+      ].sort(),
+    );
+    // A sale DFX has not processed is not exported yet; the receive is.
+    expect(now.csv).toHaveLength(1);
+
+    mine(payment);
+    await syncPass();
+    now = await views();
+    expect(now.merged).toEqual(
+      [
+        [entryId(payment), 'sell', 'processing'],
+        [entryId(funding), 'receive', 'completed'],
+      ].sort(),
+    );
+    expect(now.account.history.find((entry) => entry.txid === payment.txid)).toMatchObject({ sale });
+  });
 
   it('counts a payment sped up once as one entry, unconfirmed and after the speed-up confirmed', async () => {
     const { funding, payment } = await paymentSent();
@@ -1001,8 +1044,22 @@ describe('history, balance, portfolio, receipts and export after a speed-up (dat
     expect(refusal).toMatchObject({ code: 'PaymentSpedUp', replacedBy: faster.txid });
     const cancel = await send.prepareCancel(ACCOUNT, REGTEST, faster.txid);
     // The device's proof: the live version hashes to `replacesTxid` (the requested txid) and paid `originalFee`.
-    expect(cancel).toMatchObject({ replacesTxid: faster.txid, originalFee: 1_410, totalInput: 100_000 });
-    expect(btc.Transaction.fromRaw(Buffer.from(faster.hex, 'hex')).id).toBe(cancel.replacesTxid);
+    expect(cancel).toMatchObject({
+      replacesTxid: faster.txid,
+      originalTransaction: faster.hex,
+      originalFee: 1_410,
+      totalInput: 100_000,
+    });
+    const raw = Buffer.from(cancel.originalTransaction, 'hex');
+    const replaced = parseRawTransaction(raw);
+    expect(txidFromSerialization(replaced.withoutWitness)).toBe(cancel.replacesTxid);
+    // Signed: it carries its witnesses.
+    expect(replaced.withoutWitness.length).toBeLessThan(raw.length);
+    // Its fee, proven from it: the input it spends (the funding's 100,000 sat) minus its outputs.
+    expect(replaced.inputs.map((input) => [input.txid, input.vout])).toEqual([[funding.txid, 0]]);
+    expect(100_000n - replaced.outputs.reduce((sum, output) => sum + output.value, 0n)).toBe(
+      BigInt(cancel.originalFee),
+    );
     expect(cancel.inputs.map((input) => [input.txid, input.vout])).toEqual([[funding.txid, 0]]);
     await expect(
       send.submit(ACCOUNT, REGTEST, { prepareId: cancel.prepareId, transactionHex: signedHex(cancel) }),

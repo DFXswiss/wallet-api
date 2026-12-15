@@ -52,6 +52,14 @@ export class FiatLegDto {
 
   @ApiProperty({ enum: ['in', 'out'] })
   direction: string;
+
+  @ApiPropertyOptional({
+    enum: [true],
+    description:
+      'Only on the proceeds of a sale the wallet paid that DFX has not processed yet (README.md "Sales"): the amount ' +
+      'DFX quoted, shown as "about"; DFX fixes the rate when it processes the sale. Absent otherwise.',
+  })
+  estimated?: true;
 }
 
 export class ChainTxRefDto {
@@ -237,4 +245,13 @@ export class DfxHistoryEntryDetailDto extends DfxHistoryEntryDto {
       'first; absent on an entry without any.',
   })
   fiatMovements?: HistoryFiatMovementDto[];
+
+  @ApiPropertyOptional({
+    type: String,
+    nullable: true,
+    description:
+      'A sale the wallet paid (README.md "Sales"): the payout account DFX pays to, masked to its country code and ' +
+      'last four characters (`CH…2957`), or null when the wallet did not name it. Absent on every other entry.',
+  })
+  payoutAccount?: string | null;
 }

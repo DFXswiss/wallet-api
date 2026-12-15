@@ -102,6 +102,30 @@ describe('wallet exception filter', () => {
     }
   });
 
+  it('passes on the packageFee of FeeExceedsAmount with its sentence, and nothing that is no whole number of sats', () => {
+    expect(respond(walletError(422, 'FeeExceedsAmount', { packageFee: 525 }))).toEqual({
+      status: 422,
+      body: {
+        statusCode: 422,
+        code: 'FeeExceedsAmount',
+        message: 'FeeExceedsAmount',
+        userMessage: WALLET_ERROR_CATALOG.FeeExceedsAmount.packageFeeMessage,
+        retryable: false,
+        packageFee: 525,
+      },
+    });
+    expect(respond(walletError(422, 'FeeExceedsAmount', { packageFee: 0 })).body).toMatchObject({
+      userMessage: WALLET_ERROR_CATALOG.FeeExceedsAmount.userMessage,
+      packageFee: 0,
+    });
+    for (const packageFee of ['5', -1, 1.5, Number.NaN, null]) {
+      expect(respond(new HttpException({ code: 'Odd', message: 'x', packageFee }, 422))).toEqual({
+        status: 422,
+        body: { statusCode: 422, code: 'Odd', message: 'Odd' },
+      });
+    }
+  });
+
   it('maps entity.parse.failed with status 400 to BadRequest', () => {
     const body = { statusCode: 400, code: 'BadRequest', message: 'BadRequest' };
     expect(respond({ type: 'entity.parse.failed', status: 400, message: 'invalid json' })).toEqual({

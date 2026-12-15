@@ -405,7 +405,12 @@ describe('speeding up a transaction against regtest (wallet-api, sync service, e
     const cancel = await patiently(() => service.prepareCancel(ACCOUNT, REGTEST, second.txid));
     expect(cancel.inputs).toEqual(second.inputs);
     expect(cancel.replacesTxid).toBe(second.txid);
-    expect(cliJson<{ txid: string }>('decoderawtransaction', sign(second)).txid).toBe(cancel.replacesTxid);
+    // `originalTransaction` is the signed live version the node holds (with witnesses), its txid `replacesTxid`, and
+    // the node's fee of it is `originalFee`.
+    expect(cancel.originalTransaction).toBe(cli('getrawtransaction', second.txid));
+    const decoded = cliJson<{ txid: string; hash: string }>('decoderawtransaction', cancel.originalTransaction);
+    expect(decoded.txid).toBe(cancel.replacesTxid);
+    expect(decoded.hash).not.toBe(decoded.txid);
     expect(cancel.originalFee).toBe(Math.round(entry(second.txid).fees.base * 1e8));
     expect(await submit(cancel)).toMatchObject({ httpStatus: 200, body: { status: 'broadcast' } });
     expect(mempool()).toContain(cancel.txid);
@@ -693,6 +698,7 @@ describe('speeding up a transaction against regtest (wallet-api, sync service, e
     const healthy = await onChange();
     expect(healthy.inputs.map((input) => input.txid)).toEqual([faster.txid]);
     const cancel = await patiently(() => service.prepareCancel(ACCOUNT, REGTEST, faster.txid));
+    expect(cancel).toMatchObject({ replacesTxid: faster.txid, originalTransaction: sign(faster) });
     expect(await submit(cancel)).toMatchObject({ httpStatus: 200, body: { status: 'broadcast' } });
     expect(mempool()).not.toContain(faster.txid);
     expect(await code(() => submit(healthy))).toEqual({ status: 410, code: 'PrepareExpired' });

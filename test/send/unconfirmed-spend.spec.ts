@@ -341,6 +341,70 @@ describe('prepare from unconfirmed outputs (the refund of a cancelled payment)',
   });
 });
 
+describe('a fee above the amount because the payment also pays for an unconfirmed parent', () => {
+  // The case of 15.12.2026, 16:05 UTC: the only coin of the wallet is the change of its own sale, 27,687 sats of a
+  // parent of 142 vB that paid 43 sats (0.3 sat/vB), and 1000 sats are sent.
+  function changeOfASale() {
+    const context = sendSetup();
+    const change = context.store.fund(27_687, 'a', RECEIVE, false);
+    context.store.mempool.set(change.txid, ancestor(change.txid, 43, 142));
+    context.store.synced(CHANGE);
+    return context;
+  }
+
+  async function refusal(run: () => Promise<unknown>): Promise<Record<string, unknown>> {
+    try {
+      await run();
+    } catch (error) {
+      if (error instanceof HttpException) return error.getResponse() as Record<string, unknown>;
+      throw error;
+    }
+    throw new Error('expected an error');
+  }
+
+  it('names the share for the parent and says what helps', async () => {
+    const { service } = changeOfASale();
+    // 4 sat/vB: 141 vB × 4 = 564 sats for the payment and 142 × 4 − 43 = 525 for the parent, 1089 > 1000.
+    const body = await refusal(() =>
+      service.prepare(ACCOUNT, REGTEST, prepareDto({ amount: '1000', feeRateSatPerVb: 4, includeUnconfirmed: true })),
+    );
+    expect(body).toMatchObject({
+      statusCode: 422,
+      code: 'FeeExceedsAmount',
+      message: 'FeeExceedsAmount',
+      retryable: false,
+      packageFee: 525,
+      userMessage:
+        'The network fee would be higher than the amount, because it also pays for an incoming payment that is not confirmed yet. Choose a lower fee, wait for the confirmation, or send a larger amount.',
+    });
+  });
+
+  it('prepares the same payment at a lower fee rate', async () => {
+    const { service } = changeOfASale();
+    // 1 sat/vB: 141 + (142 − 43) = 240 sats.
+    const prepared = await service.prepare(
+      ACCOUNT,
+      REGTEST,
+      prepareDto({ amount: '1000', feeRateSatPerVb: 1, includeUnconfirmed: true }),
+    );
+    expect(prepared).toMatchObject({ amount: 1_000, fee: 240, packageFee: { fee: 99 } });
+  });
+
+  it('keeps the sentence of a fee that pays for the payment alone, with packageFee 0', async () => {
+    const context = sendSetup();
+    context.store.fund(100_000, 'b', RECEIVE, true);
+    context.store.synced(CHANGE);
+    const body = await refusal(() =>
+      context.service.prepare(ACCOUNT, REGTEST, prepareDto({ amount: '300', feeRateSatPerVb: 5 })),
+    );
+    expect(body).toMatchObject({
+      code: 'FeeExceedsAmount',
+      packageFee: 0,
+      userMessage: 'The network fee would be higher than the amount.',
+    });
+  });
+});
+
 describe('leaving out outputs of an unknown unconfirmed ancestry', () => {
   const utxo = (id: string, confirmed: boolean): BudgetedUtxo => ({
     txid: id.repeat(64),
