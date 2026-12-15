@@ -1461,7 +1461,10 @@ Errors:
   (`unresolvedPayment` of `account`); its outcome is not known yet. Checked under the spend lock.
 - 409 `TooManyAddresses`: as for `account` (prepare asks the sync service to watch its addresses as well).
 - 422 `DestinationIsOwnAddress`, `InsufficientFunds`, `AmountBelowDust` (below the destination's dust threshold: 546
-  P2PKH, 540 P2SH, 294 P2WPKH, 330 P2WSH and P2TR), `FeeExceedsAmount`, `TooManyInputs`, `PsbtTooLarge` (the
+  P2PKH, 540 P2SH, 294 P2WPKH, 330 P2WSH and P2TR), `FeeExceedsAmount` (with `packageFee`, the sats of the fee that
+  pay for unconfirmed parents of the spent outputs; above 0 its `userMessage` says that the fee also pays for an
+  unconfirmed incoming payment and names a lower fee, waiting for the confirmation, or a larger amount),
+  `TooManyInputs`, `PsbtTooLarge` (the
   UTXOs that can be used within the bound on previous transactions cannot pay the amount),
   `TooManyUnconfirmedAncestors` (`includeUnconfirmed`: the payment would exceed the mempool's ancestor limits;
   `retryable: true`, a confirmation lifts it).

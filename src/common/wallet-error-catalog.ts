@@ -6,7 +6,15 @@
  * only when `retryable` is true; it never has to show a code or guess. `message` stays the code, as released clients
  * compare it. A code answers with its entry on every route that answers it, whichever route that is.
  */
-export type WalletErrorEntry = { userMessage: string; retryable: boolean };
+export type WalletErrorEntry = {
+  userMessage: string;
+  retryable: boolean;
+  /**
+   * The sentence instead of `userMessage` when the error's `packageFee` is above 0: the fee is high because it also
+   * pays for an unconfirmed incoming payment (child pays for parent), which the user should be told with what helps.
+   */
+  packageFeeMessage?: string;
+};
 
 export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = {
   // The life cycle of a payment.
@@ -189,6 +197,8 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
   FeeExceedsAmount: {
     userMessage: 'The network fee would be higher than the amount.',
     retryable: false,
+    packageFeeMessage:
+      'The network fee would be higher than the amount, because it also pays for an incoming payment that is not confirmed yet. Choose a lower fee, wait for the confirmation, or send a larger amount.',
   },
   TooManyInputs: {
     userMessage: 'This amount needs too many coins for one payment. Please send a smaller amount.',
