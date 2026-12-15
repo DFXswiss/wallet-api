@@ -2,7 +2,12 @@ import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/commo
 import { DataSource, EntityManager, QueryFailedError } from 'typeorm';
 import { walletError } from '../common/wallet-error';
 import { BitcoinPreparedInput, BitcoinPreparedOutput } from '../entities/bitcoin-prepared-payment.entity';
-import { PREPARE_RETENTION_MS, PREPARE_SWEEP_INTERVAL_MS, SPEND_LOCK_TIMEOUT_MS } from './bitcoin-limits';
+import {
+  MAX_PAYMENT_VERSIONS,
+  PREPARE_RETENTION_MS,
+  PREPARE_SWEEP_INTERVAL_MS,
+  SPEND_LOCK_TIMEOUT_MS,
+} from './bitcoin-limits';
 import { requestWatchedAddresses } from './chain/chain.store';
 import type { StoredDerivation } from './hardware-wallet';
 import type { MempoolAncestor } from './package-fee';
@@ -145,6 +150,11 @@ export type OutgoingRow = {
   replacedByKind?: ReplacementKind | null;
   /** The signed transaction of a broadcast payment (not of a replacement), to read whether it signals BIP 125. */
   signalHex?: string | null;
+  /**
+   * A broadcast payment (not a replacement) only: its versions a speed-up builds on ({@link versionCountSql}; feature
+   * `bitcoinSpeedUp`), at most {@link MAX_PAYMENT_VERSIONS} + 1; null otherwise.
+   */
+  versionCount?: number | null;
 };
 
 /**
@@ -269,6 +279,30 @@ const staleVersionSql = (blockchain: string, txid: string) => `(EXISTS (
     SELECT 1 FROM "btc_transaction" st
     WHERE st."blockchain" = ${blockchain} AND st."txid" = ${txid} AND st."block_height" IS NOT NULL))`;
 
+/**
+ * SQL: the number of versions of the payment `alias` a speed-up builds on, as the outgoing speed-up reads them
+ * (`paymentSpeedUps`, then `versionChain`): the payment plus its speed-ups ({@link speedUpVersionRows}), a txid stored
+ * twice counted once, read up to {@link MAX_PAYMENT_VERSIONS} speed-ups. Above {@link MAX_PAYMENT_VERSIONS} versions
+ * the route refuses (feature `bitcoinSpeedUp`). Read through the index of `replaces_txid`.
+ */
+const versionCountSql = (alias: string) => `(1 + (
+  SELECT count(*)::int FROM (
+    SELECT DISTINCT v."txid" FROM "btc_outgoing_transaction" v
+    WHERE ${speedUpVersionRows('v', `${alias}."blockchain"`, `${alias}."wallet_account_id"`, `${alias}."txid"`)}
+    LIMIT ${MAX_PAYMENT_VERSIONS}) vc))`;
+
+/**
+ * SQL condition: the outbox row `alias` is a speed-up of the account `account` of the payment `payment` on `blockchain`
+ * (SQL expressions) that is or was a version of it in the mempool or a block: queued, broadcast, confirmed or
+ * `replaced`, never one the node refused or that failed, never a cancellation, never a DFX Ultra row.
+ */
+function speedUpVersionRows(alias: string, blockchain: string, account: string, payment: string): string {
+  return `${alias}."blockchain" = ${blockchain} AND ${alias}."wallet_account_id" = ${account}
+    AND ${alias}."replaces_txid" = ${payment} AND ${alias}."replacement_kind" = 'speedUp'
+    AND ${alias}."multisig_descriptor_id" IS NULL
+    AND ${alias}."status" IN ('queued', 'broadcast', 'confirmed', 'replaced')`;
+}
+
 /** SQL: the kind of the replacement `alias`; a replacement without a stored kind is a cancellation. */
 const replacementKindSql = (alias: string) =>
   `CASE WHEN ${alias}."replaces_txid" IS NOT NULL THEN COALESCE(${alias}."replacement_kind", 'cancel') END`;
@@ -322,7 +356,8 @@ const OUTGOING_COLUMNS = `o."txid", o."prepare_id" AS "prepareId", o."status", o
   CASE WHEN o."replaces_txid" IS NULL AND o."status" = 'broadcast' THEN ${preparedDescendantSql('o')} ELSE false END
     AS "preparedDescendant",
   b."txid" AS "replacedByTxid", b."kind" AS "replacedByKind",
-  CASE WHEN o."replaces_txid" IS NULL AND o."status" = 'broadcast' THEN o."raw_hex" END AS "signalHex"`;
+  CASE WHEN o."replaces_txid" IS NULL AND o."status" = 'broadcast' THEN o."raw_hex" END AS "signalHex",
+  CASE WHEN o."replaces_txid" IS NULL AND o."status" = 'broadcast' THEN ${versionCountSql('o')} END AS "versionCount"`;
 
 // `live` at the moment of the read (`clock_timestamp()`), not at the start of the transaction (`now()`): a submit that
 // waited for its locks must not queue a payment that expired meanwhile (a delete of its import may have run then), and
@@ -755,19 +790,23 @@ export class SpendTransaction {
    * The speed-ups of the account's payment `txid` (feature `bitcoinSpeedUp`) that are or were a version of it in the
    * mempool or a block: queued, broadcast, confirmed or `replaced`, never one the node refused or that failed, with
    * their signed transactions, oldest first (the order of the versions, as {@link REPLACED_BY_JOIN} reads it), at most
-   * `limit`. A cancellation is none. Read under the spend lock, so no speed-up of the payment is queued meanwhile.
+   * `limit` versions ({@link speedUpVersionRows}). A cancellation is none. Read under the spend lock, so no speed-up of the payment is queued meanwhile.
    */
   async paymentSpeedUps(
     txid: string,
     walletAccountId: string,
     limit: number,
   ): Promise<Array<{ txid: string; rawHex: string }>> {
+    // A txid stored twice (the same transaction queued again) is one version: at the place of its first row, with the
+    // transaction of its newest row; `limit` counts versions, as {@link versionCountSql} does.
     return this.runner.query(
-      `SELECT o."txid", o."raw_hex" AS "rawHex" FROM "btc_outgoing_transaction" o
-       WHERE o."blockchain" = $1 AND o."wallet_account_id" = $2 AND o."replaces_txid" = $3
-         AND o."replacement_kind" = 'speedUp' AND o."multisig_descriptor_id" IS NULL
-         AND o."status" IN ('queued', 'broadcast', 'confirmed', 'replaced')
-       ORDER BY o."created_at", o."id" LIMIT $4`,
+      `SELECT v."txid", v."rawHex" FROM (
+         SELECT DISTINCT ON (o."txid") o."txid", o."raw_hex" AS "rawHex",
+           min(o."created_at") OVER (PARTITION BY o."txid") AS "firstAt"
+         FROM "btc_outgoing_transaction" o
+         WHERE ${speedUpVersionRows('o', '$1', '$2', '$3')}
+         ORDER BY o."txid", o."created_at" DESC, o."id" DESC) v
+       ORDER BY v."firstAt", v."txid" LIMIT $4`,
       [this.blockchain, walletAccountId, txid, limit],
     );
   }

@@ -767,6 +767,46 @@ describe('prepareSpeedUp', () => {
     expect(store.versionReads.every(([txid]) => txid === payment.txid)).toBe(true);
   });
 
+  it('says SpeedUpNotPossible on the outgoing row once the payment has more versions than the limit', async () => {
+    const { service, store, payment, features } = await sent();
+    const view = async () =>
+      (await service.outgoing(ACCOUNT, REGTEST, null)).find((row) => row.txid === payment.txid)?.speedUp;
+    const paymentRow = store.rowOf(payment.prepareId)!;
+    /** `count` earlier speed-ups of the payment (versions, `replaced`), each with its own txid. */
+    const versions = (count: number, from = 0) => {
+      for (let index = from; index < from + count; index++) {
+        const txid = index.toString(16).padStart(64, 'e');
+        store.outbox.set(`v${index}`, {
+          ...paymentRow,
+          txid,
+          prepareId: null,
+          replacesTxid: payment.txid,
+          replacementKind: 'speedUp',
+          status: 'replaced',
+        });
+      }
+    };
+    // The payment and MAX_PAYMENT_VERSIONS - 1 speed-ups: the route may still build on them.
+    versions(MAX_PAYMENT_VERSIONS - 1);
+    expect(await view()).toEqual({ possible: true });
+    // A txid stored twice is one version, as for the route.
+    store.outbox.set('again', { ...store.outbox.get('v0')! });
+    expect(await view()).toEqual({ possible: true });
+    // One more: the route refuses the next speed-up, and so does the row.
+    versions(1, MAX_PAYMENT_VERSIONS - 1);
+    expect(await view()).toEqual({ possible: false, reason: 'SpeedUpNotPossible' });
+    expect(
+      await walletCodeAsync(() => service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb: 10 })),
+    ).toEqual({ status: 409, code: 'SpeedUpNotPossible' });
+    // A refusal the route answers first is the row's reason as well.
+    paymentRow.status = 'queued';
+    expect(await view()).toEqual({ possible: false, reason: 'PaymentNotBroadcast' });
+    paymentRow.status = 'broadcast';
+    // Only while the switch is on.
+    jest.spyOn(features, 'isEnabled').mockImplementation((feature) => feature !== 'bitcoinSpeedUp');
+    expect(await view()).toBeUndefined();
+  });
+
   it('refuses a speed-up whose versions are no readable chain', async () => {
     const { service, store, payment } = await sent();
     const speed = () => service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb: 30 });

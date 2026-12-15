@@ -1,4 +1,5 @@
 import { DataSource } from 'typeorm';
+import { MAX_PAYMENT_VERSIONS } from '../../src/bitcoin/bitcoin-limits';
 import { BitcoinSendStore, NewOutgoing, SpendTransaction } from '../../src/bitcoin/bitcoin-send.store';
 import { API_ROLE } from '../../src/database/database-roles';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
@@ -205,6 +206,43 @@ describe('BitcoinSendStore and the speed-up (Postgres, role wallet_api)', () => 
     ]);
     expect(await read(OTHER)).toEqual([{ txid: txid('7'), rawHex: '77' }]);
     expect(await read(ACCOUNT, 25, 'BitcoinTestnet4')).toEqual([]);
+    // The account view counts the same versions: the payment and its four speed-ups.
+    const count = async () => (await rowsOf()).get(txid('a'))?.versionCount;
+    expect(await count()).toBe(5);
+    expect((await rowsOf()).get(txid('4'))?.versionCount).toBeNull();
+
+    // The first speed-up stored again later (the same transaction queued again): one version, at its first place, with
+    // the newest row's transaction; the limit counts versions.
+    await owner.query(
+      `INSERT INTO "btc_outgoing_transaction" ("blockchain", "txid", "wallet_account_id", "raw_hex", "inputs", "amount",
+         "fee", "destination", "status", "replaces_txid", "replacement_kind", "created_at")
+       VALUES ($1, $2, $3, '1111', '[]', 1, 1, 'bcrt1qdestination', 'broadcast', $4, 'speedUp', $5)`,
+      [REGTEST, txid('1'), ACCOUNT, txid('a'), ago(10)],
+    );
+    expect(await read(ACCOUNT, 2)).toEqual([
+      { txid: txid('1'), rawHex: '1111' },
+      { txid: txid('4'), rawHex: '44' },
+    ]);
+    expect(await count()).toBe(5);
+
+    // Up to the limit: MAX_PAYMENT_VERSIONS versions, then one more, which the route would refuse to build on.
+    for (let index = 0; index < MAX_PAYMENT_VERSIONS - 5; index++) {
+      await owner.query(
+        `INSERT INTO "btc_outgoing_transaction" ("blockchain", "txid", "wallet_account_id", "raw_hex", "inputs", "amount",
+           "fee", "destination", "status", "replaces_txid", "replacement_kind", "created_at")
+         VALUES ($1, $2, $3, '00', '[]', 1, 1, 'bcrt1qdestination', 'replaced', $4, 'speedUp', $5)`,
+        [REGTEST, index.toString(16).padStart(64, 'e'), ACCOUNT, txid('a'), ago(5)],
+      );
+    }
+    expect(await count()).toBe(MAX_PAYMENT_VERSIONS);
+    await owner.query(
+      `INSERT INTO "btc_outgoing_transaction" ("blockchain", "txid", "wallet_account_id", "raw_hex", "inputs", "amount",
+         "fee", "destination", "status", "replaces_txid", "replacement_kind", "created_at")
+       VALUES ($1, $2, $3, '00', '[]', 1, 1, 'bcrt1qdestination', 'replaced', $4, 'speedUp', $5)`,
+      [REGTEST, 'd'.repeat(63) + 'e', ACCOUNT, txid('a'), ago(4)],
+    );
+    expect(await count()).toBe(MAX_PAYMENT_VERSIONS + 1);
+    expect(await read(ACCOUNT, MAX_PAYMENT_VERSIONS)).toHaveLength(MAX_PAYMENT_VERSIONS);
   });
 
   /** A prepared payment of `account` (as the owner) that spends `inputs`; live unless `expires` says otherwise. */

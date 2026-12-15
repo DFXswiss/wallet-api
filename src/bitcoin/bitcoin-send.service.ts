@@ -416,8 +416,10 @@ function speedUpFields(
     hasDescendant: row.hasDescendant === true || row.preparedDescendant === true,
     signals: signalsFromHex(row.signalHex),
   });
+  // At the version limit the route refuses the next speed-up (`versionChain`), after the refusals above.
+  const atLimit = (row.versionCount ?? 0) > MAX_PAYMENT_VERSIONS;
   return {
-    speedUp: speedUpView(refusal),
+    speedUp: speedUpView(refusal ?? (atLimit ? walletError(409, 'SpeedUpNotPossible') : null)),
     replacementKind: row.replacementKind ?? null,
     currentTxid: row.currentTxid ?? row.txid,
     parentTxid: row.parentTxid ?? null,

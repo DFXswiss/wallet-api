@@ -1670,7 +1670,9 @@ While the feature is on, every outgoing row of `POST account` adds `speedUp: { p
 the route would answer), `replacementKind` (`cancel`, `speedUp` or null), `currentTxid` (the live version) and
 `parentTxid` (the parent a child pays for, else null), and every history row adds `speedUp` and `replacementKind`.
 `possible` covers what is known without a fee rate; the route may still refuse for the rate or the funds. Both read
-what the route reads: a prepared payment on an output of the payment makes the outgoing row `PaymentSpentOnward`, and an
+what the route reads: a payment with more than 25 versions (`MAX_PAYMENT_VERSIONS`, counted as for
+`versionTransactionsHex`) makes the outgoing row `SpeedUpNotPossible`, a prepared payment on an output of the payment
+makes it `PaymentSpentOnward`, and an
 incoming row whose unconfirmed outputs are all spent or reserved by a live prepared payment says `OutputAlreadySpent`.
 `test/sync/regtest/bitcoin-speed-up.regtest-spec.ts` proves both routes against Bitcoin Core and electrs.
 

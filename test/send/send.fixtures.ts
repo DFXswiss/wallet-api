@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { PREPARE_RETENTION_MS } from '../../src/bitcoin/bitcoin-limits';
+import { MAX_PAYMENT_VERSIONS, PREPARE_RETENTION_MS } from '../../src/bitcoin/bitcoin-limits';
 import { BitcoinSendService, SubmitTiming } from '../../src/bitcoin/bitcoin-send.service';
 import {
   BitcoinSendStore,
@@ -294,6 +294,23 @@ export class MemorySendStore {
       replacedByTxid: replacedBy?.txid ?? null,
       replacedByKind: replacedBy ? kindOf(replacedBy) : null,
       signalHex: !row.replacesTxid && row.status === 'broadcast' ? row.rawHex : null,
+      // Like `versionCountSql`: the payment and its distinct speed-up txids, read up to MAX_PAYMENT_VERSIONS of them.
+      versionCount:
+        !row.replacesTxid && row.status === 'broadcast'
+          ? 1 +
+            Math.min(
+              MAX_PAYMENT_VERSIONS,
+              new Set(
+                replacements
+                  .filter(
+                    (entry) =>
+                      kindOf(entry) === 'speedUp' &&
+                      ['queued', 'broadcast', 'confirmed', 'replaced'].includes(entry.status),
+                  )
+                  .map((entry) => entry.txid),
+              ).size,
+            )
+          : null,
     };
   }
 
@@ -566,17 +583,20 @@ class MemorySpendTransaction {
     limit: number,
   ): Promise<Array<{ txid: string; rawHex: string }>> {
     this.store.versionReads.push([txid, limit]);
-    return [...this.store.outbox.values()]
-      .filter(
-        (row) =>
-          row.blockchain === this.blockchain &&
-          row.walletAccountId === walletAccountId &&
-          row.replacesTxid === txid &&
-          row.replacementKind === 'speedUp' &&
-          ['queued', 'broadcast', 'confirmed', 'replaced'].includes(row.status),
-      )
-      .slice(0, limit)
-      .map((row) => ({ txid: row.txid, rawHex: row.rawHex }));
+    // Like the SQL: a txid stored twice is one version, at its first place, with its newest row's transaction.
+    const versions = new Map<string, string>();
+    for (const row of this.store.outbox.values()) {
+      if (
+        row.blockchain === this.blockchain &&
+        row.walletAccountId === walletAccountId &&
+        row.replacesTxid === txid &&
+        row.replacementKind === 'speedUp' &&
+        ['queued', 'broadcast', 'confirmed', 'replaced'].includes(row.status)
+      ) {
+        versions.set(row.txid, row.rawHex);
+      }
+    }
+    return [...versions].slice(0, limit).map(([version, rawHex]) => ({ txid: version, rawHex }));
   }
 
   /** Like the SQL: ends the account's live, unsubmitted prepared children of the parent now. */
