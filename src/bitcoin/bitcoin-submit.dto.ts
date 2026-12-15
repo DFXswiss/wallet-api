@@ -252,7 +252,8 @@ export class BitcoinCancelPrepareResponseDto {
   @ApiProperty({
     description:
       'The signed transaction of the payment it cancels, hex, as it was submitted: its txid is `replacesTxid`, so ' +
-      'the device can prove `originalFee` and the payment’s size from it and the input amounts of the PSBT.',
+      'the device can prove `originalFee` and the payment’s size from it and the input amounts of the PSBT. After a ' +
+      'speed-up (feature `bitcoinSpeedUp`) it is the signed live version, the one the cancellation replaces.',
   })
   originalTransaction: string;
 

@@ -1650,7 +1650,9 @@ account (its outbox row with `replacesTxid: null`), body `{ feeRateSatPerVb, add
 - **Cancel after a speed-up.** `POST outgoing/:txid/cancel` is called with the txid of the live version (`currentTxid`
   of the outgoing row; the payment's own txid while it has no speed-up). The cancellation spends every input of that
   version and is priced against its fee; its answer names that version: `replacesTxid` is the requested txid (the
-  live version) and `originalFee` its fee, so the device proves what it replaces from that version. The cancellation is
+  live version), `originalTransaction` the signed live version as it was submitted (with witnesses; its txid is
+  `replacesTxid`) and `originalFee` its fee, so the device proves what it replaces, and its fee (inputs minus outputs),
+  from that version as "Cancel a payment" describes. The cancellation is
   recorded against the payment as before (the prepared row and the outbox row have `replacesTxid` = the payment; the
   payment's outgoing row shows the `cancellation`; history, receipts and views count one payment). A request with the
   txid of an out-of-date version (the payment while a speed-up is live, or an older speed-up) answers 409
