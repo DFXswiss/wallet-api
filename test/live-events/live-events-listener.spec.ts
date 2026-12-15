@@ -158,10 +158,16 @@ describe('the live events listener', () => {
   it('sends no second ping while one is unanswered', async () => {
     const source = new FakeConnectionSource();
     const slow = { ...OPTIONS, pingTimeoutMs: OPTIONS.pingMs * 3 };
-    const subject = new LiveEventsListener(source, () => undefined, () => undefined, slow, {
-      log: jest.fn(),
-      warn: jest.fn(),
-    });
+    const subject = new LiveEventsListener(
+      source,
+      () => undefined,
+      () => undefined,
+      slow,
+      {
+        log: jest.fn(),
+        warn: jest.fn(),
+      },
+    );
     subject.start();
     await settle();
     source.last.hang = true;
