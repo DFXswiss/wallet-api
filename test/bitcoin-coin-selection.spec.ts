@@ -149,8 +149,29 @@ describe('coin selection', () => {
     expect(selectionCode({ utxos: [utxo(0, 'b')] })).toEqual({ status: 422, code: 'InsufficientFunds' });
   });
 
-  it('refuses a non-integer fee rate or amount', () => {
-    expect(() => selectCoins(request({ feeRate: 1.5 }))).toThrow();
+  it('pays fee rates below 1 sat/vB in 0.1 steps, rounded up to whole sats', () => {
+    // 141 vB with change: 0.1 sat/vB is 14.1 sats, paid as 15; 0.2 is 28.2, paid as 29.
+    expect(selectCoins(request({ feeRate: 0.1 }))).toMatchObject({ fee: 15, vsize: 141, change: 49_985 });
+    expect(selectCoins(request({ feeRate: 0.2 }))).toMatchObject({ fee: 29, vsize: 141, change: 49_971 });
+    expect(selectCoins(request({ feeRate: 1.5 }))).toMatchObject({ fee: 212, vsize: 141, change: 49_788 });
+    // Max without change: 110 vB at 0.1 sat/vB is exactly 11 sats.
+    expect(selectCoins(request({ feeRate: 0.1, amount: 'max' }))).toMatchObject({ fee: 11, vsize: 110 });
+    for (const feeRate of [0.1, 0.2, 0.3, 0.7, 1.3, 2.5]) {
+      const selection = selectCoins(request({ feeRate }));
+      expect(selection.fee / selection.vsize).toBeGreaterThanOrEqual(feeRate);
+    }
+    // An output is uneconomical when it does not pay its own input at the rate: 68 vB at 0.1 sat/vB is 7 sats.
+    expect(selectCoins(request({ feeRate: 0.1, utxos: [utxo(7, 'b'), utxo(100_000)] })).uneconomicalUtxos).toBe(1);
+    expect(selectCoins(request({ feeRate: 0.1, utxos: [utxo(8, 'b'), utxo(100_000)], amount: 'max' }))).toMatchObject({
+      uneconomicalUtxos: 0,
+      totalInput: 100_008,
+    });
+  });
+
+  it('refuses a fee rate that is no multiple of 0.1 from 0.1 to 1000, or a non-integer amount', () => {
+    for (const feeRate of [0, 0.05, 0.15, 1000.1, Number.NaN]) {
+      expect(() => selectCoins(request({ feeRate }))).toThrow('Coin selection received an invalid fee rate');
+    }
     expect(() => selectCoins(request({ amount: 1_000.5 }))).toThrow();
     expect(() => selectCoins(request({ utxos: [utxo(1_000.5)] }))).toThrow();
   });

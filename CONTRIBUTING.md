@@ -131,11 +131,14 @@ The heavy suites need a Postgres database. They are no required check and start 
   change and the migration `1798810000000-PasswordWallet`), of the asset registry with the feature switches
   (`test/wallet-features.spec.ts`), of the receipts of chain transactions, of the pre-computed portfolio (its sync job,
   its routes, and the migrations `1798800000000-PortfolioHistory` and `1799120000000-PortfolioFiatHolding`), of the
-  DFX history (its sync jobs, its routes, and the migrations `1798950000000-DfxHistory` and
-  `1799130000000-HistoryPayoutKind`) with its business receipts and CoinTracking export, of the wallets of an account
+  DFX history (its sync jobs, its routes, and the migrations `1798950000000-DfxHistory`,
+  `1799130000000-HistoryPayoutKind` and `1799180000000-DfxTransactionAddress`) with its business receipts and
+  CoinTracking export, of the wallets of an account
   (routes, the shared plaintext detector, and the migration `1799010000000-WalletManagement`), and of the fiat balances
   (their sync jobs, the route, and the migration `1799100000000-FiatBalance`), of the reload secret of a session (the
-  route and the migration `1799140000000-SessionReloadSecret`), among them the grants of the two
+  route and the migration `1799140000000-SessionReloadSecret`), of the fee rates (the migrations
+  `1799170000000-FractionalFeeRate` and `1799200000000-FeeHistogram`), of the live account events (the stream, its
+  listener, and the triggers of the migration `1799210000000-LiveAccountEvents`), among them the grants of the two
   database roles, and 100 % coverage of their modules; it also runs the passkey database tests (`test/passkey/`), which
   are not counted in its coverage.
 - `npm run test:spark` (Spark tests; needs `SYNC_TEST_DATABASE_URL` as well): the Spark endpoints, their tables and
@@ -894,7 +897,10 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    `feeRateSatPerVb` in `POST prepare` (422 `FeeRateOutOfRange`, `feeRateLimits`), and while it is off both answer
    exactly as before the feature (README.md, "Features"; `test/custom-fee-rate.spec.ts` tests both positions).
    Recommendation: keep it so; refusing `feeRateSatPerVb` while the feature is off would break the clients that send
-   it today. Deviation: `passwordWallet` is also a request value of
+   it today. Deviation: `nextBlockFee` refuses no route either: it adds `nextBlock` to `GET fees` and widens the bound
+   of `customFeeRate`, and while it is off both routes answer exactly as before (`test/next-block-fee.spec.ts` tests
+   both positions); the fee job of the sync service stores the mempool fee histogram whatever it says.
+   Recommendation: keep it so; the histogram is one more read of the same job. Deviation: `passwordWallet` is also a request value of
    the imported-seed writes, which stay on, and of the key slots of the wallet routes (`walletManagement`): while it is
    off, a `passphrase` slot answers 400 `SlotKindNotSupported`
    (not 403) after the session check, the JSON type check, and the write budget of the route (429
@@ -974,6 +980,79 @@ ist" (the feature switches of PRD and STG must always be identical; a difference
   `StgEnvironment` and `PrdEnvironment`: the union of the keys at every level and every value. It fails for every
   switch that differs or that only one file has, and names each one with both values, for example
   `walletFeatures.ultra: stg=true, prd=false`. It needs no change when a switch or a section is added.
+
+### External providers: mocks on Develop and Staging
+
+The owner's decision of 2026-12-14, verbatim, in two statements: "[...] Externe Anbieter wie Banken und Mails müssen
+mittels Mocks abgedeckt werden, so dass man alles vollständig simulieren kann." and "[...] Das sollte klar als Regel
+definiert sein, dass es auf Staging und Develop mit Mocks abgedeckt wird. Alles, was wir mit Tests abdecken können, wird
+mit Tests abgedeckt. Externe Anbieter wie Banken, die werden mit Mocks abgedeckt." (first statement: external providers
+such as banks and mail must be covered by mocks, so that everything can be simulated completely; second statement: it
+should be defined clearly as a rule that it is covered with mocks on Staging and Develop; whatever can be covered by
+tests is covered by tests; external providers such as banks are covered with mocks). The test-suite part of this rule
+stands in the public app repository (DFXswiss/app, CONTRIBUTING.md, "What 100 % means").
+
+- On Staging and Develop, external providers are covered by mocks, so that everything can be simulated completely.
+- Whatever can be covered by tests is covered by tests.
+
+Interpretation (by the session that wrote this rule, for the owner to correct):
+
+- The external providers of this service are the services outside this repository that it talks to, other than the DFX
+  API: the Bitcoin indexes and nodes (Electrum), the price source and the price proxy (DFXswiss/pricing-proxy, a company
+  service that fronts the real price source, which is why it counts as an external provider here), the Spark SDK and
+  its operators, the lookup servers (LNURL, ENS), and every outbound integration added later.
+- The DFX API of the same environment (the DFX history and the fiat balances, `SYNC_DFX_API_URL`) is an internal service
+  of the environment, not an external provider: on Develop and Staging this service talks to that environment's
+  instance, never to a mock of it and never to the production instance. The providers behind it are covered by the API
+  under the same rule. The test suites of this repository keep stubbing it.
+- In the test suites, too, every external provider is mocked (the test-suite rule named above). A simulator counts as
+  a mock. "The provider is switched off in the test environment" is not a mock; a disabled
+  provider leaves the function untested.
+- On Develop and Staging no feature, process, sync job or route may be off because an external provider is absent, so
+  that every flow can be simulated: balances and history, a payment with its broadcast, confirmations and reorgs, fees,
+  prices and fiat values, and Spark, Lightning and the lookups where they are on; the DFX history with its fiat balances
+  runs against the DFX API of the environment.
+- A non-production host (Develop, Staging, a local run or a test) must never reach a real provider with real effect,
+  and never a mainnet. Production must never reach a mock or a simulator.
+- Whether a public test network or a provider's sandbox counts as a simulator or as a real provider is not decided
+  here; the owner decides that. The test networks this service knows are named in section "Feature configuration"
+  above.
+- A feature switch never differs between `stg.ts` and `prd.ts` for want of a provider (section "Staging equals
+  Production"): a provider that is absent on Develop or Staging is covered by its mock or simulator, never by a switch
+  that differs; Staging must reach the mock where Production reaches the real provider.
+
+Where this repository still differs from this rule (each deviation is fixed in a pull request of its own; the pull
+request that added this section changed no behaviour):
+
+- Deviation: mainnet Bitcoin is allowed outside Production by design. `ALLOWED` in `src/sync/bitcoin/bitcoin-config.ts`
+  lets `stg`, `dev` and `loc` sync `Bitcoin` beside `BitcoinTestnet4` and `BitcoinRegtest`, and where the family
+  `bitcoin` is on, wallet-api serves the `Bitcoin` routes. Which blockchains Develop and Staging sync is set outside
+  this repository (`SYNC_BITCOIN_BLOCKCHAINS`, `SYNC_<BLOCKCHAIN>_ELECTRUM_URL`), and no check stops a non-production
+  host from naming a mainnet Electrum server. Recommendation: allow outside `prd` only the networks that count as
+  simulators, once the owner has decided on the test networks (above).
+- Deviation: while `SYNC_BITCOIN_BLOCKCHAINS` is empty the sync service syncs no blockchain, so where the family
+  `bitcoin` is on, the Bitcoin routes have no chain data for want of a configured index. Recommendation: Develop and
+  Staging each sync a chain that a simulator covers, for example the regtest chain of Staging
+  (docs/sync-migration-plan.md).
+- Deviation: the sync service reads prices from the real price source through the price proxy (DFXswiss/pricing-proxy,
+  docs/sync-service.md), and there is no price mock for a deployed environment. While neither `WALLET_PRICE_URL` nor
+  `WALLET_PRICE_HISTORY_URL` is set, the sync service writes no prices, and while no price is stored the price routes,
+  `fiatValues` and the portfolio answer 503 `PricesNotSynced`. Recommendation: a price simulator for Develop and
+  Staging.
+- Deviation: Spark runs on mainnet in every environment by design (README.md, "Spark addresses"; docs/sync-service.md,
+  "Spark"): while `walletFamilies.spark` is on in an environment outside `prd`, that environment reaches mainnet Spark.
+  No Spark simulator exists. Recommendation: a simulator, or the owner's decision on a test network, before
+  `walletFamilies.spark` is switched on outside `prd`.
+- Deviation: the lookups (`walletLookups.lnurl`, `ens`) accept only `false` until their sync exists
+  (docs/sync-migration-plan.md, step 7b), and no LNURL or ENS mock exists yet. Recommendation: their mocks come with
+  their sync.
+- Deviation: while `dfxHistory` is on, the DFX link job runs only while `SYNC_DFX_API_URL` and `SYNC_DFX_CREDENTIAL_KEY`
+  are both set (with neither, the sync service only warns; with one of them, it does not start), and any `https` origin
+  is accepted in every environment (`src/sync/dfx/dfx-config.ts`), so nothing refuses the production origin on Develop
+  or Staging. Recommendation: refuse the production origin outside `prd`.
+- Partly met: the Bitcoin tests of `test:sync` run against an Electrum mock (`test/sync/support/electrum-mock.ts`), and
+  the tests of the DFX clients stub the DFX API. Whether every outbound client is mocked in every suite has not been
+  checked.
 
 ### Switch changes
 

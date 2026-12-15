@@ -77,8 +77,8 @@ describe('wallet exception filter', () => {
     });
   });
 
-  it('passes on the integer bounds of FeeRateOutOfRange, and nothing else under their names', () => {
-    expect(respond(walletError(422, 'FeeRateOutOfRange', { min: 1, max: 15 }))).toEqual({
+  it('passes on the bounds of FeeRateOutOfRange, fractions such as 0.1 included, and nothing else under their names', () => {
+    expect(respond(walletError(422, 'FeeRateOutOfRange', { min: 0.1, max: 12.5 }))).toEqual({
       status: 422,
       body: {
         statusCode: 422,
@@ -86,13 +86,13 @@ describe('wallet exception filter', () => {
         message: 'FeeRateOutOfRange',
         userMessage: WALLET_ERROR_CATALOG.FeeRateOutOfRange.userMessage,
         retryable: false,
-        min: 1,
-        max: 15,
+        min: 0.1,
+        max: 12.5,
       },
     });
     for (const [min, max] of [
       ['1', '15'],
-      [1.5, Number.NaN],
+      [Number.POSITIVE_INFINITY, Number.NaN],
       [null, undefined],
     ]) {
       expect(respond(new HttpException({ code: 'Odd', message: 'x', min, max }, 422))).toEqual({
