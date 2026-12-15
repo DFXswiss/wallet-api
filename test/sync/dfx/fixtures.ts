@@ -1,7 +1,8 @@
 import { generateKeyPairSync } from 'node:crypto';
 import { rawPublicKey } from '../../../src/dfx-history/credential-seal';
+import type { StoredFiatMovement } from '../../../src/fiat/fiat-history';
 import type { DfxRow } from '../../../src/sync/dfx/dfx-parser';
-import type { ChainTx } from '../../../src/sync/dfx/history-matcher';
+import { ChainTx, MatchedEntry, matchHistory } from '../../../src/sync/dfx/history-matcher';
 
 export const CREDENTIAL = `dfxh_${'A'.repeat(43)}`;
 
@@ -12,7 +13,16 @@ export function testKeys(): { privateKey: string; publicKey: string } {
   return { privateKey: jwk.d, publicKey: rawPublicKey(pair.publicKey).toString('base64url') };
 }
 
-/** A DFX row with every field empty but the ones given. */
+/** An address of the wallet account of the matcher tests (bech32, as the account's Bitcoin addresses are). */
+export const OWN_ADDRESS = 'bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4';
+
+/** An address of another wallet of the same DFX account (a Monero address: base58, its case is part of it). */
+export const OTHER_ADDRESS = '48XmrAddressOfAnotherWalletOfTheSameDfxAccount';
+
+/**
+ * A DFX row with every field empty but the ones given. It belongs to the wallet account of the matcher tests by its
+ * address (`inputAddress` {@link OWN_ADDRESS}), unless a test gives other addresses.
+ */
 export function dfxRow(fields: Partial<DfxRow> & Pick<DfxRow, 'uid' | 'kind' | 'state'>): DfxRow {
   return {
     reason: null,
@@ -21,11 +31,13 @@ export function dfxRow(fields: Partial<DfxRow> & Pick<DfxRow, 'uid' | 'kind' | '
     inputNetwork: null,
     inputPaymentMethod: null,
     inputTxId: null,
+    inputAddress: OWN_ADDRESS,
     outputAmount: null,
     outputAsset: null,
     outputNetwork: null,
     outputPaymentMethod: null,
     outputTxId: null,
+    outputAddress: null,
     outputDate: null,
     exchangeRate: null,
     rate: null,
@@ -38,6 +50,13 @@ export function dfxRow(fields: Partial<DfxRow> & Pick<DfxRow, 'uid' | 'kind' | '
     ...fields,
   };
 }
+
+/** The merged history of the wallet account of the matcher tests, whose one address is {@link OWN_ADDRESS}. */
+export const matchOwn = (
+  chainTxs: readonly ChainTx[],
+  dfxRows: readonly DfxRow[],
+  fiatMovements: readonly StoredFiatMovement[] = [],
+): MatchedEntry[] => matchHistory(chainTxs, dfxRows, fiatMovements, [OWN_ADDRESS]);
 
 /** A chain transaction of the account on Bitcoin. */
 export function chainTx(fields: Partial<ChainTx> & Pick<ChainTx, 'txId'>): ChainTx {
@@ -74,6 +93,9 @@ export const DFX_ANSWER = {
       outputPaymentMethod: 'Crypto',
       outputTxId: TXID(1),
       outputTxUrl: 'https://example.invalid/tx',
+      // the bank account it was paid from (never stored) and the payout address
+      sourceAccount: 'CH93 0076 2011 6238 5295 7',
+      targetAccount: OWN_ADDRESS,
       outputDate: '2026-12-01T12:00:00.000Z',
       exchangeRate: 98000.5,
       rate: 100000,

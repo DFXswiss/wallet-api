@@ -246,6 +246,25 @@ function cases(context: Context): Case[] {
       session: true,
     },
 
+    // Settings of the account (feature walletSettings, switched on for this test): the database of this service only.
+    {
+      route: 'GET /v1/wallet/settings',
+      label: 'settings of the account',
+      status: 200,
+      method: 'GET',
+      path: '/v1/wallet/settings',
+      session: true,
+    },
+    {
+      route: 'POST /v1/wallet/settings',
+      label: 'change the display currency',
+      status: 200,
+      method: 'POST',
+      path: '/v1/wallet/settings',
+      session: true,
+      json: { currency: 'EUR' },
+    },
+
     {
       route: 'PUT /v1/wallet/addresses',
       label: 'store a bitcoin address',
@@ -976,6 +995,16 @@ function cases(context: Context): Case[] {
       session: true,
     },
     {
+      route: 'POST /v1/wallet/wallets/:id/name',
+      label: 'name a watch-only wallet (feature walletNames)',
+      status: 404,
+      code: 'WalletNotFound',
+      method: 'POST',
+      path: '/v1/wallet/wallets/00000000-0000-4000-8000-00000000c001/name',
+      session: true,
+      json: { name: 'Savings' },
+    },
+    {
       route: 'POST /v1/wallet/wallets/:id/delete',
       label: 'delete a wallet',
       status: 404,
@@ -1033,6 +1062,26 @@ function cases(context: Context): Case[] {
       method: 'GET',
       path: '/v1/wallet/portfolio/history?currency=chf&period=1w',
       session: true,
+    },
+    // Live account events (feature liveUpdates): the stream reads only the notifications of its own database (one
+    // LISTEN connection of the process) and the session row.
+    {
+      route: 'GET /v1/wallet/events',
+      label: 'live account events',
+      status: 200,
+      method: 'GET',
+      path: '/v1/wallet/events',
+      session: true,
+    },
+    {
+      route: 'GET /v1/wallet/events',
+      label: 'live account events while the liveUpdates feature is off',
+      status: 403,
+      code: 'WalletFeatureDisabled',
+      method: 'GET',
+      path: '/v1/wallet/events',
+      session: true,
+      featureOff: 'liveUpdates',
     },
   ];
 }
@@ -1273,8 +1322,22 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
       headers['content-type'] = 'text/plain';
       body = entry.text;
     }
-    const response = await fetch(`${baseUrl}${entry.path}`, { method: entry.method, headers, body });
-    const text = await response.text();
+    const controller = new AbortController();
+    const response = await fetch(`${baseUrl}${entry.path}`, {
+      method: entry.method,
+      headers,
+      body,
+      signal: controller.signal,
+    });
+    let text: string;
+    if (response.headers.get('content-type')?.startsWith('text/event-stream') && response.body) {
+      // A stream of the live events never ends by itself: its first event is its answer.
+      const first = await response.body.getReader().read();
+      text = new TextDecoder().decode(first.value);
+      controller.abort();
+    } else {
+      text = await response.text();
+    }
     let code: string | undefined;
     if (response.status >= 400) {
       try {

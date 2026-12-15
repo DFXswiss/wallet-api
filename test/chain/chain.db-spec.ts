@@ -29,6 +29,7 @@ import { TEST_VERSIONS, fundingTx, testAccount } from '../sync/support/chain-fix
 const descriptorAccountKeyText = (body: string): string =>
   (/\]([1-9A-HJ-NP-Za-km-z]+)\//.exec(body) as RegExpExecArray)[1];
 import { allFamiliesOff, allFamiliesOn } from '../wallet-families.fixtures';
+import { featuresWith } from '../wallet-features.fixtures';
 
 const ACCOUNT = '00000000-0000-4000-8000-0000000000c1';
 const OTHER_ACCOUNT = '00000000-0000-4000-8000-0000000000c2';
@@ -266,13 +267,14 @@ describe('the Bitcoin read routes from the database (step 3)', () => {
       );
 
     it('answers the stored estimates, fresh or stale', async () => {
-      await fees({ '1': 20.5, '6': 10, '144': 2 });
+      // Rates below 1 sat/vB stay, rounded up to 0.1 sat/vB.
+      await fees({ '1': 20.5, '6': 0.621, '144': 0.2 });
       const fresh = await service.fees('BitcoinRegtest');
       expect(fresh).toMatchObject({
         blockchain: 'BitcoinRegtest',
         source: 'sync',
         unit: 'sat/vB',
-        rates: { fast: 21, normal: 10, slow: 2 },
+        rates: { fast: 20.5, normal: 0.7, slow: 0.2 },
         stale: false,
       });
       const later = new Date(Date.now() + FEE_STALE_AFTER_MS + 1000);
@@ -294,6 +296,43 @@ describe('the Bitcoin read routes from the database (step 3)', () => {
       expect(await failure(service.fees('Bitcoin'))).toBe('503 FeeEstimatesUnavailable');
       environment = undefined as unknown as string;
       expect(await failure(service.fees('BitcoinTestnet4'))).toBe('503 FeeEstimatesUnavailable');
+    });
+
+    it('answers nextBlock from the histogram the sync service stored (feature nextBlockFee), none without one', async () => {
+      const url = new URL(testDatabaseUrl());
+      url.searchParams.set('options', '-c role=wallet_sync');
+      const syncDb = SyncDatabase.connect(url.toString(), new MemoryLogger());
+      try {
+        // Written as the fee job of the sync service writes it, read through ChainStore as GET fees reads it.
+        const store = new BitcoinStore(syncDb, 'BitcoinRegtest');
+        const withNextBlock = new ChainService(
+          { get: (key: string) => (key === 'ENVIRONMENT' ? environment : undefined) } as unknown as ConfigService,
+          new ChainStore(source),
+          allFamiliesOn(),
+          featuresWith({ nextBlockFee: true }),
+        );
+        // electrs' bands: 5,000 vB in [16, 32), then 20,000 vB in [8, 16): 10,000 vB are reached in the band labelled
+        // 15, so nextBlock is 16, above `fast` (5).
+        await store.saveFees({ '1': 5, '6': 2, '144': 1 }, [
+          [31, 5_000],
+          [15, 20_000],
+          [7, 1_000_000],
+        ]);
+        expect(await withNextBlock.fees('BitcoinRegtest')).toMatchObject({
+          source: 'sync',
+          rates: { fast: 5, normal: 2, slow: 1 },
+          nextBlock: 16,
+        });
+        // The switch off: no nextBlock from the same row.
+        expect(await service.fees('BitcoinRegtest')).not.toHaveProperty('nextBlock');
+        // No histogram stored (the server refused the method): no nextBlock.
+        await store.saveFees({ '1': 5, '6': 2, '144': 1 }, null);
+        const without = await withNextBlock.fees('BitcoinRegtest');
+        expect(without).toMatchObject({ source: 'sync', rates: { fast: 5, normal: 2, slow: 1 } });
+        expect(without).not.toHaveProperty('nextBlock');
+      } finally {
+        await syncDb.close();
+      }
     });
   });
 

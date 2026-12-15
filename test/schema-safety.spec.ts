@@ -30,6 +30,7 @@ const migrations = [
   'src/migrations/1799120000000-PortfolioFiatHolding.ts',
   'src/migrations/1799130000000-HistoryPayoutKind.ts',
   'src/migrations/1799140000000-SessionReloadSecret.ts',
+  'src/migrations/1799170000000-WalletSettingsNames.ts',
 ];
 const files = [
   ...migrations,
@@ -109,6 +110,7 @@ describe('wallet schema safety', () => {
       'fiat_sync_state',
       'fiat_balance',
       'fiat_balance_movement',
+      'wallet_account_setting',
     ]) {
       expect(source).toContain(`CREATE TABLE "${table}"`);
     }

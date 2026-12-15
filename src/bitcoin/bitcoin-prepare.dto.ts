@@ -2,7 +2,13 @@ import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { IsArray, IsBoolean, IsNumber, IsString } from 'class-validator';
 import { IsAbsentOr } from '../common/is-absent-or.decorator';
 import { FeeRateLimitsDto } from './bitcoin-fees.dto';
-import { FEE_RATE_CHOICES, FeeRateChoice, MAX_FEE_RATE_SAT_PER_VB } from './fee-estimates';
+import {
+  FEE_RATE_CHOICES,
+  FEE_RATE_STEP_SAT_PER_VB,
+  FeeRateChoice,
+  MAX_FEE_RATE_SAT_PER_VB,
+  MIN_RELAY_FEE_RATE_SAT_PER_VB,
+} from './fee-estimates';
 import { MAX_WALLET_ADDRESSES } from './bitcoin-limits';
 
 export const AMOUNT_PATTERN = /^(max|[1-9][0-9]{0,15})$/;
@@ -45,11 +51,13 @@ export class BitcoinPrepareRequestDto {
   feeRate?: FeeRateChoice;
 
   @ApiPropertyOptional({
-    minimum: 1,
+    minimum: MIN_RELAY_FEE_RATE_SAT_PER_VB,
     maximum: MAX_FEE_RATE_SAT_PER_VB,
-    type: 'integer',
+    multipleOf: FEE_RATE_STEP_SAT_PER_VB,
+    type: 'number',
     description:
-      'Integer sat/vB. While the feature `customFeeRate` is on, also within `custom` of `GET fees` (422 ' +
+      'sat/vB in steps of 0.1 (0.1 is the relay minimum). While the feature `customFeeRate` is on, also within ' +
+      '`custom` of `GET fees` (422 ' +
       '`FeeRateOutOfRange` with `min` and `max` otherwise).',
   })
   @IsAbsentOr()
@@ -61,7 +69,13 @@ export class BitcoinPrepareRequestDto {
   @IsBoolean()
   rbf?: boolean;
 
-  @ApiPropertyOptional({ default: false, description: 'Also spend unconfirmed UTXOs.' })
+  @ApiPropertyOptional({
+    default: false,
+    description:
+      'Also spend unconfirmed UTXOs: confirmed ones are spent first, unconfirmed ones only when those do not pay. The ' +
+      'fee then also pays what the unconfirmed ancestors lack for the fee rate (`packageFee`); more than 25 transactions ' +
+      'or 101 kvB with them answers 422 `TooManyUnconfirmedAncestors`.',
+  })
   @IsAbsentOr()
   @IsBoolean()
   includeUnconfirmed?: boolean;
@@ -146,6 +160,22 @@ export class BitcoinPrepareFiatDto {
   testValue: boolean;
 }
 
+export class BitcoinPackageFeeDto {
+  @ApiProperty({
+    description:
+      'Sats included in `fee` for the unconfirmed transactions the payment depends on, so that the payment and its ' +
+      'unconfirmed ancestors together pay `feeRate` (child pays for parent). 0 when they pay it already. At most ' +
+      '`feeRate` times `ancestorVsize`.',
+  })
+  fee: number;
+
+  @ApiProperty({ description: 'Unconfirmed transactions the payment depends on (itself not counted), at most 24.' })
+  ancestorCount: number;
+
+  @ApiProperty({ description: 'vB of the unconfirmed ancestors `fee` pays for; 0 when `fee` is 0.' })
+  ancestorVsize: number;
+}
+
 export class BitcoinPrepareResponseDto {
   @ApiProperty({ description: 'Pass to submit.' })
   prepareId: string;
@@ -175,7 +205,7 @@ export class BitcoinPrepareResponseDto {
   @ApiProperty({ description: 'Sats.' })
   fee: number;
 
-  @ApiProperty({ description: 'sat/vB used.' })
+  @ApiProperty({ description: 'sat/vB used, in steps of 0.1; `fee` is at least this rate times `vsize`, rounded up.' })
   feeRate: number;
 
   @ApiProperty({ description: 'Sats; 0 when there is no change output.' })
@@ -221,6 +251,15 @@ export class BitcoinPrepareResponseDto {
       '`feeRateSatPerVb` while the feature is on.',
   })
   feeRateLimits?: FeeRateLimitsDto;
+
+  @ApiPropertyOptional({
+    type: BitcoinPackageFeeDto,
+    description:
+      'Only when the payment spends an unconfirmed output (`includeUnconfirmed`) with at least one unconfirmed ancestor ' +
+      'stored: what `fee` adds for its unconfirmed ancestors. `fee` is then `feeRate` times `vsize`, plus ' +
+      '`changeAddedToFee`, plus `packageFee.fee`.',
+  })
+  packageFee?: BitcoinPackageFeeDto;
 
   @ApiPropertyOptional({
     type: BitcoinPrepareFiatDto,

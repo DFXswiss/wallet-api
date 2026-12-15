@@ -1,12 +1,19 @@
-import { coinAmount, dfxState, fingerprint, matchHistory } from '../../../src/sync/dfx/history-matcher';
+import {
+  addressKey,
+  coinAmount,
+  dfxState,
+  fingerprint,
+  matchHistory,
+  ownDfxRows,
+} from '../../../src/sync/dfx/history-matcher';
 import type { DfxRow } from '../../../src/sync/dfx/dfx-parser';
-import { TXID, chainTx, dfxRow } from './fixtures';
+import { OTHER_ADDRESS, OWN_ADDRESS, TXID, chainTx, dfxRow, matchOwn } from './fixtures';
 
 const T = (time: string) => new Date(`2026-12-01T${time}:00.000Z`);
 
 describe('history matcher', () => {
   it('shows a buy as one business transaction: bank payment, fiat paid, BTC received, status, and its payout', () => {
-    const entries = matchHistory(
+    const entries = matchOwn(
       [chainTx({ txId: TXID(1), received: 1_000_000n, fee: 300n, blockTime: T('11:00') })],
       [
         dfxRow({
@@ -81,7 +88,7 @@ describe('history matcher', () => {
   });
 
   it('merges the outgoing chain transaction of a sell with the sale and the bank payout', () => {
-    const [entry, ...rest] = matchHistory(
+    const [entry, ...rest] = matchOwn(
       [chainTx({ txId: TXID(2), sent: 20_000_000n, received: 9_990_000n, fee: 10_000n })],
       [
         dfxRow({
@@ -113,7 +120,7 @@ describe('history matcher', () => {
   });
 
   it('shows a swap of 1 BTC to 22 ETH as exactly one entry', () => {
-    const entries = matchHistory(
+    const entries = matchOwn(
       [chainTx({ txId: TXID(3), sent: 100_020_000n, fee: 20_000n })],
       [
         dfxRow({
@@ -167,7 +174,7 @@ describe('history matcher', () => {
       outputAsset: 'EUR',
     };
     // sent by the wallet, not yet named by DFX: the send and the waiting sell, the 0.1 BTC only once
-    const before = matchHistory([payment], [dfxRow(sell)]);
+    const before = matchOwn([payment], [dfxRow(sell)]);
     expect(before.map((entry) => entry.kind).sort()).toEqual(['sell', 'send']);
     const waiting = before.find((entry) => entry.kind === 'sell')!;
     expect(waiting.entry.legs).toEqual([]);
@@ -176,11 +183,11 @@ describe('history matcher', () => {
       { assetId: 'Bitcoin:BTC', amount: '0.1', direction: 'out' },
     ]);
     // named by DFX: one entry with the 0.1 BTC
-    const after = matchHistory([payment], [dfxRow({ ...sell, state: 'PayoutInProgress', inputTxId: TXID(4) })]);
+    const after = matchOwn([payment], [dfxRow({ ...sell, state: 'PayoutInProgress', inputTxId: TXID(4) })]);
     expect(after).toHaveLength(1);
     expect(after[0].entry.legs).toEqual([{ assetId: 'Bitcoin:BTC', amount: '0.1', direction: 'out' }]);
     // a swap request that was never paid shows no coins leaving
-    const [unpaid] = matchHistory(
+    const [unpaid] = matchOwn(
       [],
       [dfxRow({ ...sell, uid: 'W2', kind: 'swap', outputAsset: 'ETH', outputNetwork: 'Ethereum', outputAmount: '2' })],
     );
@@ -200,7 +207,7 @@ describe('history matcher', () => {
         outputNetwork: 'Bitcoin',
         ...fields,
       });
-    const entries = matchHistory(
+    const entries = matchOwn(
       [
         // the payout of B2, still unconfirmed
         chainTx({ txId: TXID(40), received: 10_000_000n, status: 'mempool', blockTime: null, seenAt: T('12:00') }),
@@ -245,7 +252,7 @@ describe('history matcher', () => {
   });
 
   it('keeps the amount of a spend positive when the account paid only part of its inputs, without a share of the fee', () => {
-    const entries = matchHistory(
+    const entries = matchOwn(
       [
         // the account's input is smaller than the fee of the whole transaction
         chainTx({ txId: TXID(50), sent: 1_000n, fee: 2_000n, blockTime: T('12:00') }),
@@ -269,7 +276,7 @@ describe('history matcher', () => {
   });
 
   it('shows a spend that returned exactly what the account put in as self without a fee, never as a receive of nothing', () => {
-    const entries = matchHistory(
+    const entries = matchOwn(
       [
         // another party paid the fee, known or not
         chainTx({ txId: TXID(53), sent: 5_000n, received: 5_000n, fee: 300n, blockTime: T('12:00') }),
@@ -298,7 +305,7 @@ describe('history matcher', () => {
         outputNetwork: 'Bitcoin',
         createdAt,
       });
-    const entries = matchHistory(
+    const entries = matchOwn(
       [
         chainTx({ txId: TXID(46), received: 10_000_000n, blockTime: T('11:30') }),
         chainTx({ txId: TXID(45), received: 10_000_000n, blockTime: T('10:30') }),
@@ -322,7 +329,7 @@ describe('history matcher', () => {
         outputNetwork,
         createdAt,
       });
-    const entries = matchHistory(
+    const entries = matchOwn(
       [
         // pays P1 and P2 (0.01 + 0.02)
         chainTx({ txId: TXID(50), received: 3_000_000n, blockTime: T('12:00') }),
@@ -356,7 +363,7 @@ describe('history matcher', () => {
   });
 
   it('shows a pending buy before any delivery, and an unassigned bank deposit on its own', () => {
-    const entries = matchHistory(
+    const entries = matchOwn(
       [],
       [
         dfxRow({
@@ -395,7 +402,7 @@ describe('history matcher', () => {
   });
 
   it('answers the chain transactions of no business transaction as receive, send, and self', () => {
-    const entries = matchHistory(
+    const entries = matchOwn(
       [
         chainTx({ txId: TXID(4), received: 50_000n, blockTime: T('14:00') }),
         chainTx({ txId: TXID(5), sent: 100_000n, received: 40_000n, fee: 1_000n, blockTime: T('13:00') }),
@@ -468,7 +475,7 @@ describe('history matcher', () => {
         outputNetwork: 'Bitcoin',
         outputTxId: TXID(9),
       });
-    const entries = matchHistory(
+    const entries = matchOwn(
       [chainTx({ txId: TXID(9), received: 3_000_000n })],
       [buy('B6', '0.01'), buy('B7', '0.02')],
     );
@@ -482,7 +489,7 @@ describe('history matcher', () => {
   });
 
   it('shows what went back of a returned sell and of a returned deposit, and nothing of the target', () => {
-    const entries = matchHistory(
+    const entries = matchOwn(
       [
         chainTx({ txId: TXID(10), sent: 5_000_000n, fee: 0n }),
         chainTx({ txId: TXID(11), received: 4_990_000n, blockTime: T('16:00') }),
@@ -554,7 +561,7 @@ describe('history matcher', () => {
   });
 
   it('shows a referral reward and a payout DFX reported on a network the wallet does not sync', () => {
-    const [entry] = matchHistory(
+    const [entry] = matchOwn(
       [],
       [
         dfxRow({
@@ -580,7 +587,7 @@ describe('history matcher', () => {
   });
 
   it('keeps a failed buy to what was paid, and handles rows without assets', () => {
-    const entries = matchHistory(
+    const entries = matchOwn(
       [],
       [
         dfxRow({
@@ -630,14 +637,14 @@ describe('history matcher', () => {
   });
 
   it('answers a confirmed transaction whose block time is not stored yet without a completion time', () => {
-    const [entry] = matchHistory([chainTx({ txId: TXID(31), received: 1n, blockTime: null })], []);
+    const [entry] = matchOwn([chainTx({ txId: TXID(31), received: 1n, blockTime: null })], []);
     expect(entry.state).toBe('completed');
     expect(entry.detail.times.completed).toBeNull();
     expect(entry.entry.time).toBe('2026-12-01T10:59:00.000Z');
   });
 
   it('names a chain transaction a business transaction refers to twice only once', () => {
-    const [entry] = matchHistory(
+    const [entry] = matchOwn(
       [chainTx({ txId: TXID(30), sent: 2_000n, received: 1_000n, fee: 0n })],
       [
         dfxRow({
@@ -672,10 +679,167 @@ describe('history matcher', () => {
   it('orders entries of the same time by id, and fingerprints their content', () => {
     const one = chainTx({ txId: TXID(20), received: 1n });
     const two = chainTx({ txId: TXID(21), received: 1n });
-    const entries = matchHistory([one, two], []);
+    const entries = matchOwn([one, two], []);
     expect(entries.map((entry) => entry.id)).toEqual([`c-Bitcoin-${TXID(21)}`, `c-Bitcoin-${TXID(20)}`]);
-    expect(matchHistory([two, one], []).map((entry) => entry.id)).toEqual(entries.map((entry) => entry.id));
-    expect(fingerprint(entries)).toBe(fingerprint(matchHistory([two, one], [])));
-    expect(fingerprint(entries)).not.toBe(fingerprint(matchHistory([one], [])));
+    expect(matchOwn([two, one], []).map((entry) => entry.id)).toEqual(entries.map((entry) => entry.id));
+    expect(fingerprint(entries)).toBe(fingerprint(matchOwn([two, one], [])));
+    expect(fingerprint(entries)).not.toBe(fingerprint(matchOwn([one], [])));
+  });
+});
+
+describe('history matcher: only the DFX transactions of the wallet', () => {
+  // A BTC wallet whose DFX account also buys and sells XMR for another address (DFXswiss/wallet-api#166).
+  const xmrBuy = dfxRow({
+    uid: 'XMRBUY',
+    kind: 'buy',
+    state: 'Completed',
+    inputAmount: '500',
+    inputAsset: 'CHF',
+    inputPaymentMethod: 'Bank',
+    inputAddress: null,
+    outputAmount: '2.5',
+    outputAsset: 'XMR',
+    outputNetwork: 'Monero',
+    outputTxId: 'f'.repeat(64),
+    outputAddress: OTHER_ADDRESS,
+    createdAt: new Date('2026-12-01T09:00:00.000Z'),
+  });
+  const xmrSell = dfxRow({
+    uid: 'XMRSELL',
+    kind: 'sell',
+    state: 'Completed',
+    inputAmount: '1',
+    inputAsset: 'XMR',
+    inputNetwork: 'Monero',
+    inputTxId: 'e'.repeat(64),
+    inputAddress: OTHER_ADDRESS,
+    outputAmount: '200',
+    outputAsset: 'CHF',
+    outputPaymentMethod: 'Bank',
+    createdAt: new Date('2025-11-25T09:00:00.000Z'),
+  });
+  const btcBuy = dfxRow({
+    uid: 'BTCBUY',
+    kind: 'buy',
+    state: 'Completed',
+    inputAmount: '100',
+    inputAsset: 'CHF',
+    inputAddress: null,
+    outputAmount: '0.001',
+    outputAsset: 'BTC',
+    outputNetwork: 'Bitcoin',
+    outputAddress: OWN_ADDRESS,
+  });
+
+  it('leaves out the business transactions of other addresses of the DFX account', () => {
+    const own = chainTx({ txId: TXID(40), received: 7n });
+    const entries = matchHistory([own], [xmrBuy, xmrSell, btcBuy], [], [OWN_ADDRESS]);
+    expect(entries.map((entry) => entry.id).sort()).toEqual(['c-Bitcoin-' + TXID(40), 'd-BTCBUY']);
+  });
+
+  it('keeps a DFX transaction that names a chain transaction of the wallet, whatever its addresses', () => {
+    const sell = dfxRow({
+      uid: 'S9',
+      kind: 'sell',
+      state: 'Completed',
+      inputAsset: 'BTC',
+      inputNetwork: 'Bitcoin',
+      inputTxId: TXID(41),
+      inputAddress: null,
+    });
+    const paid = chainTx({ txId: TXID(41), sent: 1_000n });
+    expect(matchHistory([paid], [sell], [], []).map((entry) => entry.id)).toEqual(['d-S9']);
+    // the same row without the wallet's chain transaction is not the wallet's
+    expect(matchHistory([], [sell], [], [])).toEqual([]);
+  });
+
+  it('keeps a row whose list of sender addresses holds an address of the wallet', () => {
+    const swap = (inputAddress: string) =>
+      dfxRow({ uid: 'W', kind: 'swap', state: 'Completed', inputNetwork: 'Bitcoin', inputAddress });
+    expect(ownDfxRows([swap(`${OTHER_ADDRESS}, ${OWN_ADDRESS.toUpperCase()}`)], [], [OWN_ADDRESS])).toHaveLength(1);
+    expect(ownDfxRows([swap(`${OTHER_ADDRESS},${OWN_ADDRESS}x`)], [], [OWN_ADDRESS])).toEqual([]);
+    expect(ownDfxRows([swap(' , ')], [], [OWN_ADDRESS])).toEqual([]);
+  });
+
+  it('leaves out a row without an address that names none of the wallet chain transactions', () => {
+    const deposit = dfxRow({ uid: 'D1', kind: 'deposit', state: 'Unassigned', inputAddress: null });
+    const stored = { ...btcBuy, uid: 'OLD', outputAddress: null };
+    expect(matchHistory([], [deposit, stored], [], [OWN_ADDRESS])).toEqual([]);
+  });
+
+  it('never takes a chain transaction of the wallet as the payout of another address', () => {
+    // An XMR-like buy of another address with the same native amount must not swallow the wallet's own receive.
+    const foreign = { ...btcBuy, uid: 'FOREIGN', outputAddress: 'bc1qanotherwalletofthedfxaccount00000000000' };
+    const receive = chainTx({ txId: TXID(42), received: 100_000n, seenAt: new Date('2026-12-01T10:30:00.000Z') });
+    const entries = matchHistory([receive], [foreign], [], [OWN_ADDRESS]);
+    expect(entries.map((entry) => [entry.id, entry.kind])).toEqual([[`c-Bitcoin-${TXID(42)}`, 'receive']]);
+  });
+
+  it('makes no entry for the fiat balance movements of a business transaction of another address', () => {
+    const settled = {
+      id: 'm1',
+      type: 'BuySettled' as const,
+      currency: 'CHF' as const,
+      amount: -50_000n,
+      orderId: 'o1',
+      transactionUid: 'XMRBUY',
+      created: new Date('2026-12-01T09:00:00.000Z'),
+    };
+    expect(matchHistory([], [xmrBuy], [settled], [OWN_ADDRESS])).toEqual([]);
+  });
+
+  it('keeps a bank deposit to the fiat balance that a movement of the balance names', () => {
+    const deposit = dfxRow({
+      uid: 'TX1',
+      kind: 'deposit',
+      state: 'Completed',
+      inputAmount: '200',
+      inputAsset: 'EUR',
+      inputAddress: null,
+    });
+    const credited = {
+      id: 'd1',
+      type: 'DepositCredited' as const,
+      currency: 'EUR' as const,
+      amount: 20_000n,
+      orderId: null,
+      transactionUid: 'TX1',
+      created: new Date('2026-12-01T10:00:00.000Z'),
+    };
+    const [entry, ...rest] = matchHistory([], [deposit], [credited], [OWN_ADDRESS]);
+    expect(rest).toEqual([]);
+    expect(entry.id).toBe('d-TX1');
+    expect(entry.detail.fiatMovements?.map((movement) => movement.id)).toEqual(['d1']);
+    // also when the movement names it as its order
+    expect(
+      matchHistory([], [deposit], [{ ...credited, orderId: 'TX1', transactionUid: null }], []).map((e) => e.id),
+    ).toEqual(['d-TX1']);
+    // without a movement that names it, a row of no address is still none of the wallet's
+    expect(matchHistory([], [deposit], [{ ...credited, transactionUid: 'OTHER' }], [OWN_ADDRESS])).toEqual([
+      expect.objectContaining({ kind: 'deposit', dfxUid: null }),
+    ]);
+    // a row with a crypto side needs an address or a chain transaction of the wallet, also when a movement names it
+    const xmrFromBalance = { ...xmrBuy, uid: 'TX1' };
+    expect(matchHistory([], [xmrFromBalance], [credited], [OWN_ADDRESS])).toEqual([]);
+  });
+
+  it('compares addresses by the rules of their chain', () => {
+    const evm = '0x52908400098527886E0F7030069857D2E4169EE7';
+    expect(addressKey(evm)).toBe(addressKey(evm.toLowerCase()));
+    expect(addressKey('BC1QAR0SRRR7XFKVY5L643LYDNW9RE59GTZZWF5MDQ')).toBe('bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq');
+    // a bech32 address in mixed case is no valid form and is compared as it is
+    expect(addressKey('bc1QAR0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq')).toBe('bc1QAR0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq');
+    // base58 (legacy Bitcoin, Monero): the case is part of the address
+    expect(addressKey('1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2')).toBe('1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2');
+    expect(addressKey(' 1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2 ')).toBe('1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2');
+
+    const row = (outputAddress: string) =>
+      dfxRow({ uid: 'E', kind: 'buy', state: 'Completed', inputAddress: null, outputAddress });
+    expect(ownDfxRows([row(evm.toLowerCase())], [], [evm])).toHaveLength(1);
+    expect(ownDfxRows([row(OWN_ADDRESS.toUpperCase())], [], [OWN_ADDRESS])).toHaveLength(1);
+    expect(ownDfxRows([row(OTHER_ADDRESS.toLowerCase())], [], [OTHER_ADDRESS])).toHaveLength(0);
+    expect(ownDfxRows([row('1bvbmseystwetqtfn5au4m4gfg7xjanvn2')], [], ['1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2'])).toEqual(
+      [],
+    );
   });
 });

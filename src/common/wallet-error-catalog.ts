@@ -131,6 +131,11 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     userMessage: 'This amount needs too many coins for one payment. Please send a smaller amount.',
     retryable: false,
   },
+  TooManyUnconfirmedAncestors: {
+    userMessage:
+      'This payment would depend on too many unconfirmed payments. Please wait for a confirmation and try again.',
+    retryable: true,
+  },
   DestinationInvalid: {
     userMessage: 'This is not a valid Bitcoin address.',
     retryable: false,
