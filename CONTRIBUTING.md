@@ -491,7 +491,9 @@ workflow name of the gate contains the protocol's name. The items and their cont
 | `release gate / release review`             | 4: the release-review record             |
 | `release gate / Cloudflare security review` | 5: the cloudflare-security-review record |
 
-Each item is `pending` while it is not started ("not started - start by hand: gh workflow run <file> --ref staging"),
+Each item is `pending` while it is not started ("not started - start by hand: gh workflow run <file> --ref staging";
+for the E2E "not started: gh workflow run full-stack-e2e.yml -R DFXswiss/app -f branch=staging -f wallet_api=<head
+SHA>", since the app's input `branch` defaults to `develop` and a run of another branch never counts),
 still runs ("running (attempt N)") or has no record yet; `success` when its run and job succeeded or its record passes;
 `failure` when its newest run ended `failure`, `cancelled`, `timed_out`, `skipped` or with a job that did not succeed
 ("failed: <conclusion>; start a new run by hand"), when a record fails or is blocked, or when a read fails. The target
@@ -520,8 +522,11 @@ failure. The judgement is `scripts/release-gate-main.sh`:
   or other status does not count), newest first. A run is of this release when its job "Resolve heads" logged
   `Branch staging: app <sha>, API <sha>, wallet-api <head SHA>, front-api <sha>`, and the step's inputs in that log are
   `BRANCH: staging`, no override of app, API (`BACKEND`) and front-api (each ran the head of its `staging`), and
-  `WALLET_API` empty or exactly the head SHA. The newest run of this release decides: `success` when it and its job
-  "Resolve heads" succeeded, `pending` while it runs, `failure` otherwise. A run that still runs and has not logged its
+  `WALLET_API` empty or exactly the head SHA. The newest run of this release decides: `success` when it, its job
+  "Resolve heads" and its summary job succeeded, `pending` while it runs, `failure` otherwise. The summary job (job
+  `result` of the app's workflow) carries the stack in its name, and the gate takes it only by exactly that name:
+  `Full-stack E2E (branch staging, app <sha>, api <sha>, wallet-api <head SHA>, front-api <sha>)` with the commits of
+  the log line; a missing summary job, or one of another name, is a `failure`. A run that still runs and has not logged its
   stack yet keeps the item `pending` (it may be this release's); a completed run of another stack, or whose jobs or log
   the gate cannot read, does not count. No record is needed for it.
 - 4 and 5: a release record in a comment on the pull request. One line per record:
@@ -595,7 +600,8 @@ Limits:
 - The app's run: the gate reads the log of "Resolve heads" of DFXswiss/app with the token of this repository's GitHub
   Actions. If GitHub refuses that token the log of another repository, no run counts and the item stays `pending`
   (never success); a token that may read the app's Actions logs is then the fix. The log line is written by the app's
-  workflow, so a change of that line in the app (its text or order) also leaves the item `pending` until the gate
+  workflow, so a change of that line in the app (its text or order) also leaves the item `pending`, and a change of the
+  summary job's name makes it a `failure`, until the gate
   follows it.
 - Forged statuses and the verdict run: any account that can push a branch of this repository can add a workflow that
   posts a status `release gate` with the source GitHub Actions, the same source as the gate's; requiring the
@@ -873,9 +879,12 @@ hold the colon, so the two never collide) with
 Before Review 1 no CI runs on a pull request; only the review-process runs on the A38 comments above. What still
 runs then is no pull request run: the pushes to `develop`,
 `staging` and `main` (light checks, deploys, release automation; light checks about 1 minute, a deploy within 9
-minutes, the release automation within 8), the guard's sweep at minutes 17 and 47 (up to 45 minutes) and the status
-sweep every 10 minutes (up to 3 minutes). A push to a branch, and the close of a pull request, starts the cancellers,
-whose jobs are skipped and take no runner.
+minutes, the release automation within 8), the guard's sweep at minutes 17 and 47 (up to 45 minutes), the status
+sweep every 10 minutes (up to 3 minutes), and the release gate of `main` (job `judge`, up to 3 minutes) on its sweep
+every 10 minutes, on the completion of a run on `staging` that was not skipped (`workflow_run`) and on a release record
+comment of a person (above). A push to a branch, and the close of a pull request, starts the cancellers,
+whose jobs are skipped and take no runner; so does every other comment, `workflow_run` or `pull_request` event of the
+release gate (both its jobs skipped).
 
 Cancellers: `cancel-light-wallet-api-ci.yml` runs on every push to a branch other than `develop`, `staging` and `main`
 (their push runs share the group of their branch and cancel each other), `cancel-heavy-wallet-api-heavy.yml` on every
@@ -973,7 +982,7 @@ runs of `wallet-api-ci.yml` run the light jobs, draft or not (no label needed); 
 | `a38-guard.yml`                                                           | job skipped but for a Review or local CI report comment of a listed author  | comments, dispatched light runs, release runs, sweep, by hand                                                          |
 | `release-source-branch.yml`, `release-pr-author.yml`                      | nothing (release pull requests only)                                        | pull request into `staging`/`main`                                                                                     |
 | `release-pr-status.yml`                                                   | job skipped for a signal that did not run                                   | signal completion, every 10 minutes, by hand                                                                           |
-| `release-gate-main.yml`                                                   | release pull request `staging` -> `main` and record comments of a user only | release pull request into `main`, completion of a run on `staging`, release record comments, every 10 minutes, by hand |
+| `release-gate-main.yml`                                                   | jobs skipped but for the release pull request and record comments of a user | release pull request into `main`, completion of a run on `staging`, release record comments, every 10 minutes, by hand |
 | `auto-release-pr.yaml`, `ensure-branches.yml`                             | nothing                                                                     | push to `develop`/`staging`, `main`                                                                                    |
 | `wallet-api-dev.yml`, `wallet-api-stg.yml`, `wallet-api-prd.yml` (deploy) | nothing                                                                     | push to their branch, by hand                                                                                          |
 
