@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { PasswordConfirmations, TransactionConfirmations } from '../../src/bitcoin/transaction-confirmations';
 import { BitcoinSendService } from '../../src/bitcoin/bitcoin-send.service';
 import { BitcoinSendStore } from '../../src/bitcoin/bitcoin-send.store';
@@ -155,6 +155,24 @@ describe('the binding of a confirmation challenge', () => {
     const nonce = randomBytes(32);
     expect(Buffer.from(confirmationChallenge(target, nonce)).subarray(0, 32)).toEqual(nonce);
     expect(() => confirmationChallenge(target, randomBytes(31))).toThrow('A confirmation nonce has 32 bytes');
+  });
+
+  it('is the SHA-256 of the literal domain, blockchain, lower-case prepareId and lower-case txid, one per line', () => {
+    const prepareId = 'A1B2C3D4-E5F6-4A7B-8C9D-0E1F2A3B4C5D';
+    const txid = '0123456789ABCDEF'.repeat(4);
+    const upper = { blockchain: REGTEST, prepareId, txid };
+    const expected = createHash('sha256')
+      .update(
+        `dfx-wallet-transaction-confirmation:v1\nBitcoinRegtest\n${prepareId.toLowerCase()}\n${txid.toLowerCase()}`,
+        'utf8',
+      )
+      .digest();
+    expect(confirmationDigest(upper)).toEqual(expected);
+    // The fixed vector the device side shares (README.md "Transaction confirmation"; the body of wallet-api #176).
+    expect(confirmationDigest(upper).toString('hex')).toBe(
+      '9f2307f743bd5cbae0912a283645efd3aba77c6cb1a564d0b81e6033b743689d',
+    );
+    expect(Buffer.from(confirmationChallenge(upper)).subarray(32)).toEqual(expected);
   });
 
   it('confirms exactly its own target', () => {
