@@ -260,9 +260,11 @@ field or value of a route that stays on refuses it while off as named below, wit
   `POST /v1/wallet/email/login` and `POST /v1/wallet/email/password`, a password wallet account that signs in with an
   e-mail address and a password instead of a passkey (section "E-mail login"). The routes also need `passwordWallet`:
   while either is off they answer 403 `WalletFeatureDisabled` before any other work. An e-mail account created while it
-  was on keeps its session routes, its seed and its payment confirmation (section "E-mail login", "Transaction
-  confirmation", which reads neither switch) while either is off, but cannot sign in again or change its password
-  until both are on.
+  was on keeps, while `emailPasswordLogin` is off, its session routes, its seed routes and its payment confirmation
+  (section "E-mail login", "Transaction confirmation", which reads neither switch), but cannot sign in again or change
+  its password until both are on. While `passwordWallet` is off, its seed routes (`GET/POST /v1/wallet/seed`) answer
+  403 `WalletFeatureDisabled` like those of every password wallet, so it cannot load its seed and reaches its coins
+  only with its recovery words.
   `features.emailPasswordLogin` of `GET /v1/wallet/config` is its effective state, not the switch alone: `true` only
   while the routes work, that is while `emailPasswordLogin` and `passwordWallet` are both on and the two secrets of the
   e-mail login are set (section "Configuration"); in every other combination `false`. A wallet feature has its switch
@@ -3037,7 +3039,9 @@ the digest, so the signature covers the challenge and the digest. This service v
   (catalog: "Please sign in again to confirm payments.") for an account without a public key, 409
   `EmailAccountRequired` for an account that is no e-mail account, 429 `ChallengeRateLimited`, 503 `ChallengeLockBusy`
   with `retryAfter` 2. It reads neither `emailPasswordLogin` nor `passwordWallet`: an existing e-mail account keeps
-  confirming its payments while either switch is off, so switching the feature off never strands its coins.
+  confirming its payments while either switch is off, so switching `emailPasswordLogin` off never strands its coins.
+  While `passwordWallet` is off its seed routes answer 403 `WalletFeatureDisabled` like those of every password wallet,
+  so it cannot load its seed and reaches its coins only with its recovery words.
 - `verifyConfirmation({ accountId, sessionKey, challengeId, digest, signature, client? })`, in submit before the spend
   lock with the submit's `confirmation: { challengeId, signature }`: every refusal is 400
   `TransactionConfirmationInvalid` (a `challengeId` that is no UUID; no e-mail account or no key; no
