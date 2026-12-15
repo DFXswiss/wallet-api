@@ -45,15 +45,22 @@ export class TransactionConfirmationController {
         { $ref: getSchemaPath(TransactionConfirmationBeginResponseDto) },
         { $ref: getSchemaPath(PasswordConfirmationBeginResponseDto) },
       ],
+      discriminator: {
+        propertyName: 'kind',
+        mapping: {
+          passkey: getSchemaPath(TransactionConfirmationBeginResponseDto),
+          password: getSchemaPath(PasswordConfirmationBeginResponseDto),
+        },
+      },
     },
     description:
-      'A passkey account: WebAuthn request options for its active passkeys. An e-mail account (feature ' +
-      '`emailPasswordLogin`): the challenge without WebAuthn options, signed by the device with the key of the wallet ' +
-      'password (README.md, "Transaction confirmation", "E-mail accounts"). Both carry `challenge`, `challengeId`, ' +
-      '`prepareId` and `txid`; the challenge carries the digest of this prepared payment and is valid for this session ' +
-      'for 5 minutes, once. 404 `PrepareNotFound`, `PasskeyCredentialNotFound`; 409 `PrepareAlreadySubmitted`; 410 ' +
-      '`PrepareExpired`; 429 `PrepareRateLimited` (10 begins per minute, a budget of its own), ' +
-      '`ChallengeRateLimited`; 503 `ChallengeLockBusy`.',
+      '`kind` `passkey`: WebAuthn request options for the active passkeys of the account. `kind` `password` (an ' +
+      'e-mail account, feature `emailPasswordLogin`): the challenge of the e-mail login and its `keyParameters`, ' +
+      'if any, passed through as its provider answered them (README.md, "Transaction confirmation"). Both carry ' +
+      '`challenge`, `challengeId`, `prepareId` and `txid`; the challenge is bound to this prepared payment and this ' +
+      'session, short-lived, single use. 404 `PrepareNotFound`, `PasskeyCredentialNotFound`; 409 ' +
+      '`PrepareAlreadySubmitted`; 410 `PrepareExpired`; 429 `PrepareRateLimited` (10 begins per minute, a budget of ' +
+      'its own), `ChallengeRateLimited`; 503 `ChallengeLockBusy`.',
   })
   async begin(
     @Req() request: AuthenticatedRequest,
@@ -84,6 +91,7 @@ export class TransactionConfirmationController {
       // An e-mail account (README.md, "Transaction confirmation", "E-mail accounts"): the provider's challenge for this
       // payment, no WebAuthn options, and what the provider hands the device with it, if anything.
       const answer: PasswordConfirmationBeginResponseDto = {
+        kind: 'password',
         challenge: result.challenge,
         challengeId: result.challengeId,
         prepareId: target.prepareId,
@@ -95,6 +103,7 @@ export class TransactionConfirmationController {
       return answer;
     }
     const answer: TransactionConfirmationBeginResponseDto = {
+      kind: 'passkey',
       ...result.options,
       challengeId: result.challengeId,
       prepareId: target.prepareId,

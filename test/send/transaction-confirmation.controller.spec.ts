@@ -1,9 +1,15 @@
 import { HttpException } from '@nestjs/common';
 import { GUARDS_METADATA } from '@nestjs/common/constants';
+import { getSchemaPath } from '@nestjs/swagger';
+import { DECORATORS } from '@nestjs/swagger/dist/constants';
 import { Response } from 'express';
 import { AuthenticatedRequest, SessionGuard } from '../../src/auth/session.guard';
 import { BitcoinFamilyGuard } from '../../src/bitcoin/bitcoin-family.guard';
 import { CONFIRM_BEGIN_REQUESTS_PER_WINDOW } from '../../src/bitcoin/bitcoin-limits';
+import {
+  PasswordConfirmationBeginResponseDto,
+  TransactionConfirmationBeginResponseDto,
+} from '../../src/bitcoin/bitcoin-submit.dto';
 import { ConfirmationBeginLimiter } from '../../src/bitcoin/confirmation-begin-limiter';
 import { PrepareLimiter } from '../../src/bitcoin/prepare-limiter';
 import { TransactionConfirmationController } from '../../src/bitcoin/transaction-confirmation.controller';
@@ -54,6 +60,7 @@ describe('POST prepare/:prepareId/confirm/begin', () => {
   it('takes the begin budget, then answers the options bound to the prepared payment of this session', async () => {
     const { controller, send, passkeys, begins, response, request, target } = setup();
     await expect(controller.begin(request, 'BitcoinRegtest', 'p', response)).resolves.toEqual({
+      kind: 'passkey',
       challenge: 'c',
       rpId: 'localhost',
       challengeId: 'challenge-id',
@@ -72,11 +79,12 @@ describe('POST prepare/:prepareId/confirm/begin', () => {
   });
 
   it('answers an e-mail account the provider challenge without WebAuthn options, and its key parameters if any', async () => {
-    const keyParameters = { kdf: { salt: 's' } };
+    // Opaque: whatever the provider answers in keyParameters is passed through unchanged.
+    const keyParameters = { anything: [1, { nested: 'x' }] };
     const withParameters = setup({
       begin: jest.fn(async () => ({ kind: 'password', challenge: 'c', challengeId: 'challenge-id', keyParameters })),
     });
-    const begun = { challenge: 'c', challengeId: 'challenge-id', prepareId: 'p', txid: 't' };
+    const begun = { kind: 'password', challenge: 'c', challengeId: 'challenge-id', prepareId: 'p', txid: 't' };
     await expect(
       withParameters.controller.begin(withParameters.request, 'BitcoinRegtest', 'p', withParameters.response),
     ).resolves.toEqual({ ...begun, keyParameters });
@@ -84,6 +92,35 @@ describe('POST prepare/:prepareId/confirm/begin', () => {
       begin: jest.fn(async () => ({ kind: 'password', challenge: 'c', challengeId: 'challenge-id' })),
     });
     await expect(controller.begin(request, 'BitcoinRegtest', 'p', response)).resolves.toEqual(begun);
+  });
+
+  it('documents both answers as oneOf with the required discriminator kind', () => {
+    type Responses = Record<string, { schema: Record<string, unknown> }>;
+    const begin = TransactionConfirmationController.prototype.begin;
+    const responses: Responses = Reflect.getMetadata(DECORATORS.API_RESPONSE, begin);
+    expect(responses['200'].schema).toMatchObject({
+      oneOf: [
+        { $ref: getSchemaPath(TransactionConfirmationBeginResponseDto) },
+        { $ref: getSchemaPath(PasswordConfirmationBeginResponseDto) },
+      ],
+      discriminator: {
+        propertyName: 'kind',
+        mapping: {
+          passkey: getSchemaPath(TransactionConfirmationBeginResponseDto),
+          password: getSchemaPath(PasswordConfirmationBeginResponseDto),
+        },
+      },
+    });
+    // `kind` is a required property of both answers, with one value each.
+    for (const [dto, kind] of [
+      [TransactionConfirmationBeginResponseDto, 'passkey'],
+      [PasswordConfirmationBeginResponseDto, 'password'],
+    ] as const) {
+      const property = Reflect.getMetadata(DECORATORS.API_MODEL_PROPERTIES, dto.prototype, 'kind');
+      expect(property).toMatchObject({ enum: [kind] });
+      // An @ApiProperty, not an optional one.
+      expect(property.required).not.toBe(false);
+    }
   });
 
   it('has a budget of its own: 10 begins per account and minute, apart from the prepare budget', async () => {

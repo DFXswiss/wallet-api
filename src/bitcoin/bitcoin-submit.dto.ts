@@ -8,9 +8,9 @@ import { BitcoinSpeedUpStateDto } from './bitcoin-speed-up.dto';
 /**
  * A transaction confirmation (feature `transactionPasskeyConfirmation`, README.md "Transaction confirmation"): the
  * `challengeId` of `POST prepare/:prepareId/confirm/begin` and, for a passkey account, the WebAuthn assertion of a
- * passkey of the account for its challenge (`response`) or, for an e-mail account, the signature its device makes with
- * the key of the wallet password (`signature`). wallet-api decides the kind of the account from its database. The
- * service checks every field.
+ * passkey of the account for its challenge (`response`) or, for an e-mail account, the signature in the form of the
+ * e-mail login's provider (`signature`, handed to it unchanged). wallet-api decides the kind of the account from its
+ * database. The service checks every field it defines; the provider checks `signature`.
  */
 export class TransactionConfirmationDto {
   @ApiProperty({ format: 'uuid' })
@@ -27,18 +27,15 @@ export class TransactionConfirmationDto {
 
   @ApiPropertyOptional({
     description:
-      'E-mail account (required for it; feature `emailPasswordLogin`): the signature of the challenge, in the form the ' +
-      'e-mail login defines (README.md, "Transaction confirmation", "E-mail accounts"). A passkey account that sends ' +
-      'it instead of `response` is refused.',
+      'E-mail account (required for it; feature `emailPasswordLogin`): the signature of the challenge in the form ' +
+      'the e-mail login defines, handed to its provider unchanged (README.md, "Transaction confirmation"). A ' +
+      'passkey account that sends it instead of `response` is refused.',
   })
-  signature?: string;
+  signature?: unknown;
 }
 
 /** The fields of both answers of `POST /v1/wallet/bitcoin/:blockchain/prepare/:prepareId/confirm/begin`. */
 class TransactionConfirmationBeginFieldsDto {
-  @ApiProperty({ description: 'base64url: 32 random bytes, then the SHA-256 digest of the prepared payment.' })
-  challenge: string;
-
   @ApiProperty({ format: 'uuid', description: 'Pass as `confirmation.challengeId` to submit.' })
   challengeId: string;
 
@@ -51,6 +48,12 @@ class TransactionConfirmationBeginFieldsDto {
 
 /** The begin answer for a passkey account: WebAuthn request options for its active passkeys. */
 export class TransactionConfirmationBeginResponseDto extends TransactionConfirmationBeginFieldsDto {
+  @ApiProperty({ enum: ['passkey'], description: 'The kind of the answer: a passkey account.' })
+  kind: 'passkey';
+
+  @ApiProperty({ description: 'base64url: 32 random bytes, then the SHA-256 digest of the prepared payment.' })
+  challenge: string;
+
   @ApiPropertyOptional()
   rpId?: string;
 
@@ -64,8 +67,17 @@ export class TransactionConfirmationBeginResponseDto extends TransactionConfirma
   allowCredentials?: object[];
 }
 
-/** The begin answer for an e-mail account: no WebAuthn options; the device signs the challenge with its password key. */
+/**
+ * The begin answer for an e-mail account: no WebAuthn options. `challenge` and `keyParameters` are the provider's,
+ * passed through as it answers them; the device signs the challenge in the provider's form.
+ */
 export class PasswordConfirmationBeginResponseDto extends TransactionConfirmationBeginFieldsDto {
+  @ApiProperty({ enum: ['password'], description: 'The kind of the answer: an e-mail account (no passkey).' })
+  kind: 'password';
+
+  @ApiProperty({ description: 'The challenge of the e-mail login, as its provider issued it for this payment.' })
+  challenge: string;
+
   @ApiPropertyOptional({
     type: 'object',
     additionalProperties: true,
