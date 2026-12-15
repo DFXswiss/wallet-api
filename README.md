@@ -2774,6 +2774,49 @@ Errors, in the order they are checked: 403 `WalletFeatureDisabled`; on `password
 and `password` 429 `EmailLoginRateLimited`, then 401 `EmailLoginFailed`; on `register` 409 `EmailTaken`; on `password`
 409 `PassphraseSlotsMismatch` and `EncryptedSecretIdTaken`.
 
+### Transaction confirmation
+
+Owner decision of 15.12.2026 (option A): wherever the wallet asks a passkey account for a passkey to confirm (a
+payment, a sale, a cancellation, a signature, opening the wallet), an e-mail account, which has no passkey, confirms
+with its wallet password. For the confirmation of a prepared payment by DFXswiss/wallet-api#176 (feature
+`transactionPasskeyConfirmation`) this service offers the same binding as the passkey confirmation there:
+`EmailConfirmations` and `useEmailConfirmation` in `src/email-login/email-confirmation.ts`, exported by
+`EmailLoginModule`. No route of this pull request calls them: until #176 uses them nothing changes. Opening the wallet
+needs no server: the device of an e-mail account opens its seed with the password, like a password wallet.
+
+The contract #176 calls, with `target = { blockchain, prepareId, txid }` of the prepared payment (the txid of its
+unsigned transaction):
+
+1. Which confirmation: `await emailConfirmations.isEmailAccount(walletAccountId)` is `true` for an e-mail account
+   (it confirms with its password), `false` for a passkey account (it confirms with its passkey, unchanged).
+2. Begin (in `confirm/begin`, after the route has checked that the prepared payment is a live, unsubmitted payment of
+   the account): `await emailConfirmations.begin(walletAccountId, sessionKey, client, target)` answers
+   `{ challengeId }`. It stores a `passkey_challenge` row of purpose `email-confirm` bound to the account and the
+   session (`session_key`, the SHA-256 of the session token): 32 random bytes followed by SHA-256 of the UTF-8 text
+   `dfx-wallet-email-transaction-confirmation:v1` + `\n` + blockchain + `\n` + lower-case prepareId + `\n` + lower-case
+   txid. It lives 5 minutes, is single use, and is counted like a revoke challenge under its own purpose (5 live per
+   session, the oldest replaced; 20 per account and client; 100 per account and network; 429 `ChallengeRateLimited`;
+   503 `ChallengeLockBusy` with `retryAfter` 2). The answer to the device carries no WebAuthn options: the device asks
+   for the wallet password, derives a fresh login proof with the parameters of `prelogin`, and sends it with the
+   submit.
+3. Check (in submit, where #176 calls `TransactionConfirmations.check`, before the spend lock), with the submit's
+   `confirmation: { challengeId, loginProof }`: `await emailConfirmations.verify(walletAccountId, sessionKey, target,
+confirmation, client)` answers a `VerifiedEmailConfirmation` (`kind: 'email'`) and uses nothing up. Refusals in this
+   order: 400 `TransactionConfirmationInvalid` (no object, no UUID `challengeId`), 400 `LoginProofInvalid`, 409
+   `EmailAccountRequired`, 429 `EmailLoginRateLimited` with `retryAfter` (the throttle of the login of the same
+   address, shared with it), 400 `TransactionConfirmationInvalid` (no unused, unexpired `email-confirm` challenge of
+   this account and session for exactly `target`), 401 `EmailLoginFailed` (a wrong proof, counted like a failed
+   sign-in).
+4. Use (under the spend lock, right before `spend.queue(...)`, in its transaction): `await useEmailConfirmation(runner,
+confirmed)` with the transaction's query runner deletes the challenge, only while the account's verifier is still
+   the one the proof matched (read `FOR SHARE`; a password change in progress makes it wait and then refuse); 400
+   `TransactionConfirmationInvalid` when it is gone. A payment refused afterwards rolls the use back.
+
+All of it answers 403 `WalletFeatureDisabled` while `emailPasswordLogin` or `passwordWallet` is off and 503
+`EmailLoginNotConfigured` without the two secrets. Unlike a passkey assertion the proof does not commit to the payment
+itself (it is the same for every payment); the binding is the single-use challenge this service keeps for exactly that
+payment, account and session. Whoever holds both the session and the password can confirm, as they can sign in.
+
 ### Threat model
 
 - A copy of the server or the database holds no password, no key and no address in clear. With the database alone an

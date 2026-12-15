@@ -5,6 +5,7 @@ import { WalletConfigModule } from '../config/config.module';
 import { WalletFeatureGuard } from '../config/wallet-feature.guard';
 import { EncryptedSecretModule } from '../encrypted-secret/encrypted-secret.module';
 import { PasskeyModule } from '../passkey/passkey.module';
+import { EmailConfirmations } from './email-confirmation';
 import { EmailLoginController } from './email-login.controller';
 import { EmailLoginKeys } from './email-login.keys';
 import { EmailLoginLimiter } from './email-login-limiter';
@@ -18,6 +19,16 @@ import { EmailLoginService } from './email-login.service';
 @Module({
   imports: [AuthModule, WalletConfigModule, PasskeyModule, EncryptedSecretModule],
   controllers: [EmailLoginController],
-  providers: [ClientKeyService, EmailLoginKeys, EmailLoginLimiter, EmailLoginService, WalletFeatureGuard],
+  providers: [
+    ClientKeyService,
+    EmailLoginKeys,
+    EmailLoginLimiter,
+    EmailLoginService,
+    EmailConfirmations,
+    WalletFeatureGuard,
+  ],
+  // EmailConfirmations: the transaction confirmation of an e-mail account, for the routes that queue a payment
+  // (DFXswiss/wallet-api#176); it shares the failure throttle of the login (one EmailLoginLimiter per instance).
+  exports: [EmailConfirmations],
 })
 export class EmailLoginModule {}
