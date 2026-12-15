@@ -7,6 +7,7 @@ import { BitcoinAccountRequestDto, BitcoinAccountResponseDto } from './bitcoin-a
 import { BitcoinDescriptorRequestDto, BitcoinDescriptorResponseDto } from './bitcoin-descriptor.dto';
 import { BitcoinFamilyGuard } from './bitcoin-family.guard';
 import { BitcoinFeesResponseDto } from './bitcoin-fees.dto';
+import { historyWithSales } from './bitcoin-sale';
 import { BITCOIN_NETWORKS } from './bitcoin-network';
 import { BitcoinSendService } from './bitcoin-send.service';
 import { ChainService } from './chain/chain.service';
@@ -62,11 +63,15 @@ export class BitcoinController {
         unresolvedPayment: await this.send.unresolved(walletAccountId, blockchain, db),
         // Feature `bitcoinSpeedUp`: the outputs live prepared payments reserve, on the same snapshot (not answered).
         reserved: await this.send.speedUpReservations(walletAccountId, blockchain, db),
+        // The sales of the account's sent transactions (README.md "Sales"), on the same snapshot (not answered).
+        sales: await this.send.sales(walletAccountId, blockchain, db),
       }),
     );
-    const { reserved, ...extra } = alongside as NonNullable<typeof alongside>;
+    const { reserved, sales, ...extra } = alongside as NonNullable<typeof alongside>;
     // Feature `bitcoinSpeedUp`: the history rows say whether each can be sped up (only while it is on).
-    const plain = { ...this.send.historyWithSpeedUp(view, extra.outgoing, reserved), ...extra };
+    const spedUp = this.send.historyWithSpeedUp(view, extra.outgoing, reserved);
+    // A row of a sale names its sale, so the wallet never shows it as a payment to a recipient (no feature switch).
+    const plain = { ...spedUp, history: historyWithSales(spedUp.history, sales), ...extra };
     // Feature `opaqueHistoryIds`: every row and payment names its entry of the history by `historyId`.
     const answer = this.historyIds ? await this.historyIds.withAccountIds(walletAccountId, blockchain, plain) : plain;
     if (!receive) {

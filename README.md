@@ -1437,7 +1437,8 @@ Errors:
 - 400 `BadRequest`: a required field missing or of the wrong JSON type (`addresses` not an array of strings;
   `changeAddress`, `destination`, or `amount` not a string; `feeRate` not a string; `feeRateSatPerVb` not a number;
   `rbf`, `includeUnconfirmed`, `allowOwnDestination`, or `bip32Derivation` not a boolean). An optional field sent as
-  `null` is of the wrong JSON type too.
+  `null` is of the wrong JSON type too. Not `sale`: every shape of it, `null` included, is checked by the service
+  (`SaleInvalid` below).
 - 403 `WalletFeatureDisabled`: `bip32Derivation: true` while the feature `hardwareWallets` is off.
 - 400 `AddressInvalid`: `addresses` empty, more than 50, or with an entry that is not P2WPKH on the network; a
   `changeAddress` that is not P2WPKH on the network.
@@ -1448,6 +1449,10 @@ Errors:
 - 400 `FeeRateChoiceInvalid`: none or both of `feeRate` and `feeRateSatPerVb`, a `feeRate` other than `fast`,
   `normal`, `slow` (for example `"instant"`), or a `feeRateSatPerVb` that is not a multiple of 0.1 from 0.1 to 1000
   (for example `0`, `0.05`, `0.15`, `1001`).
+- 400 `SaleInvalid`: `sale` is present (also `null`, a string, a number or a list) but no object of a `currency` of
+  three capital letters, an `amount` above zero with at most 2 decimals as a string, and an optional `payoutAccount`
+  that is null or masked as section "Sales" says (no other key). Checked with the other 400 checks, before anything is
+  read; nothing is stored.
 - 400 `AddressesOfSeveralWallets`: `addresses` belong to more than one wallet of the account (the passkey wallet and
   an imported seed, or two imported seeds; an address derived from a descriptor of an imported seed of this account
   belongs to that import, a fixed address of a private-key wallet of the account to that wallet, any other to the
@@ -2594,7 +2599,10 @@ Matching rules: a DFX business transaction names its chain transactions by netwo
 referral reward), and a crypto chargeback. Each named transaction that the wallet's own chain data holds becomes part of
 the DFX entry and gets no entry of its own; several DFX transactions paid out in one chain transaction each name it, and
 it is still counted once. Until DFX names the pay-in of a sell or a swap, its entry has no crypto `out` leg: the
-wallet's payment is a `send` of its own meanwhile, and a request that was never paid shows no coins leaving. A payout
+wallet's payment is an entry of its own meanwhile (a `sell` when the wallet named the sale, section "Sales", else a
+`send`), and a request that was never paid shows no coins leaving. A payment of a named sale that DFX lists without
+naming it yet (an open sell with a native-coin input on that network, oldest first) whose amount paid away is exactly
+the sell's input amount is that sell's pay-in: one entry, with the `out` leg. A payout
 that reaches the wallet before DFX names it (a buy, swap, or referral reward being paid out or completed) is part of
 that entry as well: the incoming transaction on its network, seen after the business transaction was created, with
 exactly its amount, that no DFX transaction names, or one that pays exactly the oldest such business transactions
@@ -2688,7 +2696,29 @@ fiatLegs: [{ currency, amount, direction }], chainTxIds: [{ networkId, txId }], 
   to it, oldest first; `type` as the DFX API names it, `amount` positive with two places, `direction` `in` when it
   adds to the available balance and `out` when it takes from it); an entry without movements has no such field. 404
   `HistoryEntryNotFound`, also for another account's id, and while `opaqueHistoryIds` is on for every id that is not
-  an opaque id of the account (the old forms `d-`, `c-`, `f-` included).
+  an opaque id of the account (the old forms `d-`, `c-`, `f-` included). On the entry of a sale the wallet paid
+  (section "Sales") also `payoutAccount`, and its fiat leg may carry `estimated: true`.
+
+### Sales
+
+A sale the user started on the Sell page of the app is a sale of the coin for fiat from the first second: while its
+payment waits for a block, after it, before DFX processed it, and once DFX processed, failed or returned it, never a
+payment to a third party (owner's decision of 15 December 2026). The wallet knows it without waiting for DFX's history:
+it names the sale when it prepares the payment (`sale` of `prepare`: `{ currency, amount, payoutAccount }`, the fiat
+currency, the proceeds DFX quoted as a decimal string, and the payout account masked on the device to its country code,
+`…` and its last four characters, `CH…2957`, or null; the full IBAN never reaches this service). It is stored with the
+prepared payment (`bitcoin_prepared_payment.sale`), copied to the outbox row when the payment is submitted
+(`btc_outgoing_transaction.sale`; a speed-up of the payment carries the same sale, a cancellation none; migration
+`1799230000000-BitcoinSale`), and answered everywhere the payment appears:
+
+- `account`: `sale` of each row of `outgoing` and of `unresolvedPayment` (null for an ordinary payment), and of each
+  row of `history` that is a transaction of such a payment (absent on other rows).
+- The merged history: a payment of a sale that no DFX transaction names yet is a `sell` entry (never a `send`), with the
+  id of its chain transaction, the coins paid away as its `out` leg and the quoted proceeds as its fiat `in` leg with
+  `estimated: true`; its state is `pending` while the transaction waits for a block and `processing` once it is in
+  one; its detail has the network fee, the payment method `bank`, and `payoutAccount`. Once DFX names the transaction
+  (or the open sell of DFX is matched to it, section "DFX history"), DFX's entry takes it with DFX's amounts, rate and
+  state (`completed`, `failed`, `returned`), and keeps `payoutAccount`. No feature switch: this is a bug fix.
 
 ### History ids
 

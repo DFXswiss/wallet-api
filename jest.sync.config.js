@@ -120,6 +120,9 @@ module.exports = {
     'src/bitcoin/bitcoin-speed-up.ts',
     'src/bitcoin/bitcoin-speed-up.controller.ts',
     'src/migrations/1799220000000-BitcoinSpeedUp.ts',
+    // A payment that pays a DFX sale: its sale with the payment, in the account answer and the merged history.
+    'src/bitcoin/bitcoin-sale.ts',
+    'src/migrations/1799230000000-BitcoinSale.ts',
     // Fee rates in 0.1 sat/vB steps in the prepared payments.
     'src/migrations/1799170000000-FractionalFeeRate.ts',
     // The mempool fee histogram of the next-block rate (feature nextBlockFee).

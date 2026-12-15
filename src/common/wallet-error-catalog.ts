@@ -225,6 +225,10 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     userMessage: 'This is an address of your own wallet.',
     retryable: false,
   },
+  SaleInvalid: {
+    userMessage: 'The details of this sale are not valid. Please start the sale again.',
+    retryable: false,
+  },
   AddressInvalid: {
     userMessage: 'The wallet addresses are not valid for this network.',
     retryable: false,
