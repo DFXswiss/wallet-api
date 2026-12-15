@@ -5,6 +5,8 @@ import * as crypto from 'node:crypto';
 import { DataSource } from 'typeorm';
 import { BitcoinSendService } from '../../src/bitcoin/bitcoin-send.service';
 import { BitcoinSendStore, SpendTransaction } from '../../src/bitcoin/bitcoin-send.store';
+import { TransactionConfirmations } from '../../src/bitcoin/transaction-confirmations';
+import { readWalletFeatures, WalletFeatures } from '../../src/config/wallet-features';
 import { ChainStore, PASSKEY_WALLET } from '../../src/bitcoin/chain/chain.store';
 import { UltraService } from '../../src/bitcoin/ultra/ultra.service';
 import { UltraStore } from '../../src/bitcoin/ultra/ultra.store';
@@ -531,6 +533,78 @@ describe('DFX Ultra (Postgres, role wallet_api)', () => {
       await expect(
         ultra.combine(ACCOUNT, REGTEST, { preparedId: again.preparedId, psbts: [cosign(again.psbt, a)] }),
       ).resolves.toMatchObject({ signatures: [1] });
+    });
+
+    // Feature transactionPasskeyConfirmation: the Ultra submit calls the same check as the submit of the Bitcoin routes
+    // and uses the confirmation up in the transaction that queues the payment.
+    it('queues an Ultra payment only with its passkey confirmation while transactionPasskeyConfirmation is on', async () => {
+      await owner.query(`UPDATE "btc_outgoing_transaction" SET "status" = 'rejected'`);
+      await owner.query(`DELETE FROM "passkey_challenge"`);
+      const features = new WalletFeatures({ ...readWalletFeatures('loc'), transactionPasskeyConfirmation: true });
+      const confirmed = {
+        challengeId: '00000000-0000-4000-8000-0000000000e1',
+        challenge: 'ultra-confirm-challenge',
+        walletAccountId: ACCOUNT,
+        sessionKey: 'session-ultra',
+      };
+      const check = jest.fn(async () => confirmed);
+      const timing = { waitMs: 50, pollMs: 10 };
+      const withFeature = (confirmations?: TransactionConfirmations) =>
+        new UltraService(
+          config('loc'),
+          api,
+          new UltraStore(api),
+          send,
+          new BitcoinSendService(config('loc'), send, timing, features, undefined, confirmations),
+        );
+      const prepared = await ultra.prepare(ACCOUNT, REGTEST, prepareDto({ amount: '1000' }));
+      const dto = { preparedId: prepared.preparedId, psbt: cosign(cosign(prepared.psbt, a), b) };
+      const queued = async () =>
+        (
+          await owner.query(`SELECT count(*)::int AS "n" FROM "btc_outgoing_transaction" WHERE "prepare_id" = $1`, [
+            prepared.preparedId,
+          ])
+        )[0].n;
+
+      // A service without the check refuses while the feature is on: nothing is queued.
+      expect(await code(withFeature().submit(ACCOUNT, REGTEST, dto, 'session-ultra'))).toBe(
+        'TransactionConfirmationRequired',
+      );
+      expect(await queued()).toBe(0);
+
+      // The check passes, but its confirm challenge is gone: refused in the queue transaction, nothing is queued.
+      const service = withFeature({ check } as unknown as TransactionConfirmations);
+      const confirmation = { challengeId: confirmed.challengeId, response: {} };
+      expect(await code(service.submit(ACCOUNT, REGTEST, { ...dto, confirmation }, 'session-ultra'))).toBe(
+        'TransactionConfirmationInvalid',
+      );
+      expect(await queued()).toBe(0);
+      expect(check).toHaveBeenLastCalledWith(
+        ACCOUNT,
+        'session-ultra',
+        { blockchain: REGTEST, prepareId: prepared.preparedId, txid: prepared.txid },
+        confirmation,
+      );
+
+      // With its challenge: queued, and the challenge is used up with it.
+      await owner.query(
+        `INSERT INTO "passkey_challenge" ("id", "wallet_account_id", "challenge", "purpose", "session_key", "expires_at")
+         VALUES ($1, $2, $3, 'confirm', $4, now() + interval '5 minutes')`,
+        [confirmed.challengeId, ACCOUNT, confirmed.challenge, confirmed.sessionKey],
+      );
+      await expect(service.submit(ACCOUNT, REGTEST, { ...dto, confirmation }, 'session-ultra')).resolves.toMatchObject({
+        httpStatus: 202,
+        body: { prepareId: prepared.preparedId, alreadySubmitted: false },
+      });
+      expect(await queued()).toBe(1);
+      expect(await owner.query(`SELECT "id" FROM "passkey_challenge"`)).toEqual([]);
+
+      // A retry of the queued payment answers its row before the check: no second confirmation.
+      check.mockClear();
+      await expect(service.submit(ACCOUNT, REGTEST, dto, 'session-ultra')).resolves.toMatchObject({
+        body: { alreadySubmitted: true },
+      });
+      expect(check).not.toHaveBeenCalled();
     });
   });
 });

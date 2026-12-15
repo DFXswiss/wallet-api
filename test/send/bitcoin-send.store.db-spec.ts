@@ -7,6 +7,7 @@ import {
   REQUESTED_ADDRESSES_WINDOW_DAYS,
   SPEND_LOCK_TIMEOUT_MS,
 } from '../../src/bitcoin/bitcoin-limits';
+import { walletError } from '../../src/common/wallet-error';
 import { walletCodeAsync } from '../bitcoin-fixtures';
 import {
   BITCOIN_SPEND_ADVISORY_LOCK,
@@ -709,6 +710,92 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     } finally {
       await listener.stop();
     }
+  });
+
+  // Feature transactionPasskeyConfirmation: the confirm challenge a checked confirmation names is used up in the
+  // transaction that queues the payment, as wallet-api's role, once, and only while it is its own and unused.
+  it('uses a transaction confirmation once, and only its own unused, unexpired confirm challenge', async () => {
+    await owner.query(`DELETE FROM "passkey_challenge"`);
+    const challenge = async (id: string, change: Record<string, string | null> = {}) => {
+      const row = {
+        account: ACCOUNT,
+        challenge: `challenge-${id.slice(-2)}`,
+        purpose: 'confirm',
+        session: 'session-1',
+        expires: '5 minutes',
+        used: null,
+        ...change,
+      };
+      await owner.query(
+        `INSERT INTO "passkey_challenge" ("id", "wallet_account_id", "challenge", "purpose", "session_key", "expires_at",
+           "used_at")
+         VALUES ($1, $2, $3, $4, $5, now() + $6::interval, $7)`,
+        [id, row.account, row.challenge, row.purpose, row.session, row.expires, row.used],
+      );
+      return { challengeId: id, challenge: row.challenge, walletAccountId: ACCOUNT, sessionKey: 'session-1' };
+    };
+    const id = (n: number) => `00000000-0000-4000-8000-0000000000${String(n).padStart(2, '0')}`;
+    const use = (confirmation: Parameters<SpendTransaction['useConfirmation']>[0]) =>
+      walletCodeAsync(() => store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.useConfirmation(confirmation)));
+    const refused = { status: 400, code: 'TransactionConfirmationInvalid' };
+    const left = async () =>
+      (await owner.query(`SELECT "id" FROM "passkey_challenge" ORDER BY "id"`)).map((row: { id: string }) => row.id);
+
+    // Null (the feature is off) reads and changes nothing.
+    await expect(store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.useConfirmation(null))).resolves.toBeUndefined();
+
+    const own = await challenge(id(1));
+    await challenge(id(2), { account: OTHER });
+    await challenge(id(3), { session: 'session-2' });
+    await challenge(id(4), { purpose: 'revoke' });
+    await challenge(id(5), { expires: '-1 second' });
+    await challenge(id(6), { used: new Date().toISOString() });
+    for (const other of [2, 3, 4, 5, 6]) {
+      await expect(use({ ...own, challengeId: id(other), challenge: `challenge-0${other}` })).resolves.toEqual(refused);
+    }
+    // Its own row, but another challenge text, account or session than the check read.
+    await expect(use({ ...own, challenge: 'challenge-02' })).resolves.toEqual(refused);
+    await expect(use({ ...own, walletAccountId: OTHER })).resolves.toEqual(refused);
+    await expect(use({ ...own, sessionKey: 'session-2' })).resolves.toEqual(refused);
+    expect(await left()).toEqual([1, 2, 3, 4, 5, 6].map(id));
+
+    await expect(store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.useConfirmation(own))).resolves.toBeUndefined();
+    expect(await left()).toEqual([2, 3, 4, 5, 6].map(id));
+    // Once: a second submit with the same confirmation finds nothing to use.
+    await expect(use(own)).resolves.toEqual(refused);
+
+    // A refusal later in the same transaction rolls the use back: the confirmation stays for the next submit.
+    const kept = await challenge(id(7));
+    await expect(
+      walletCodeAsync(() =>
+        store.underSpendLock(REGTEST, ACCOUNT, async (tx) => {
+          await tx.useConfirmation(kept);
+          throw walletError(410, 'PrepareExpired');
+        }),
+      ),
+    ).resolves.toEqual({ status: 410, code: 'PrepareExpired' });
+    expect(await left()).toContain(id(7));
+  });
+
+  it('reads a prepared payment of the account for its confirmation: txid, submitted and live', async () => {
+    const [live, submitted, expired] = await store.underSpendLock(REGTEST, ACCOUNT, async (tx) => [
+      await tx.insertPrepared(prepared()),
+      await tx.insertPrepared(prepared({ txid: txid('8') })),
+      await tx.insertPrepared(prepared({ txid: txid('7'), ttlMs: -1 })),
+    ]);
+    await store.underSpendLock(REGTEST, null, (tx) => tx.queue(outgoing({ prepareId: submitted.id, txid: txid('8') })));
+    await expect(store.findConfirmable(live.id, ACCOUNT, REGTEST)).resolves.toEqual({
+      id: live.id,
+      txid: txid('9'),
+      submittedAt: null,
+      live: true,
+    });
+    const sent = await store.findConfirmable(submitted.id, ACCOUNT, REGTEST);
+    expect(sent).toMatchObject({ id: submitted.id, txid: txid('8'), live: true });
+    expect(sent?.submittedAt).toBeInstanceOf(Date);
+    await expect(store.findConfirmable(expired.id, ACCOUNT, REGTEST)).resolves.toMatchObject({ live: false });
+    await expect(store.findConfirmable(live.id, OTHER, REGTEST)).resolves.toBeUndefined();
+    await expect(store.findConfirmable(live.id, ACCOUNT, 'BitcoinTestnet4')).resolves.toBeUndefined();
   });
 
   it('judges a prepared payment live at the time of the read, not at the start of the transaction', async () => {

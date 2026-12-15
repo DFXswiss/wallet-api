@@ -70,7 +70,7 @@ export class BitcoinSubmitRequestDto {
   psbt?: string;
 
   @ApiPropertyOptional({
-    type: () => TransactionConfirmationDto,
+    type: TransactionConfirmationDto,
     description:
       'Feature `transactionPasskeyConfirmation`: the passkey assertion of `POST prepare/:prepareId/confirm/begin` for ' +
       'this prepared payment. While the feature is on, a signed submit that queues the payment needs it (403 ' +

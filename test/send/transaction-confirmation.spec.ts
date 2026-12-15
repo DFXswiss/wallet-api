@@ -133,6 +133,10 @@ describe('the binding of a confirmation challenge', () => {
     expect(one.subarray(0, 32).equals(two.subarray(0, 32))).toBe(false);
     expect(one.subarray(32)).toEqual(confirmationDigest(target));
     expect(CONFIRMATION_DOMAIN).toBe('dfx-wallet-transaction-confirmation:v1');
+    // A given random part must have exactly 32 bytes.
+    const nonce = randomBytes(32);
+    expect(Buffer.from(confirmationChallenge(target, nonce)).subarray(0, 32)).toEqual(nonce);
+    expect(() => confirmationChallenge(target, randomBytes(31))).toThrow('A confirmation nonce has 32 bytes');
   });
 
   it('confirms exactly its own target', () => {
@@ -366,6 +370,13 @@ describe('the passkey confirmation of a payment (feature transactionPasskeyConfi
     for (const malformed of ['x', 1, [], {}, { challengeId: 'c' }, { response: {} }]) {
       expect(await submitWith(malformed)).toEqual(invalid);
     }
+
+    // A verifier that answers "not verified" instead of throwing refuses the same way.
+    const unverified = await setup.confirm(passkey, target);
+    jest
+      .spyOn(SimpleWebAuthnVerifier.prototype, 'verifyAuthentication')
+      .mockResolvedValueOnce({ verified: false } as never);
+    expect(await submitWith(unverified)).toEqual(invalid);
 
     const revoked = await setup.confirm(passkey, target);
     for (const credential of setup.credentials) {

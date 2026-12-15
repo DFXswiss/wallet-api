@@ -222,7 +222,7 @@ export class UltraSubmitRequestDto {
   psbt: string;
 
   @ApiPropertyOptional({
-    type: () => TransactionConfirmationDto,
+    type: TransactionConfirmationDto,
     description:
       'Feature `transactionPasskeyConfirmation`: the passkey assertion of ' +
       '`POST /v1/wallet/bitcoin/:blockchain/prepare/:prepareId/confirm/begin` for this prepared payment, as on ' +
