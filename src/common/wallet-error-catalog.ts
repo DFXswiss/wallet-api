@@ -101,7 +101,7 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     retryable: false,
   },
   PaymentSpedUp: {
-    userMessage: 'This payment was sped up. Its faster version takes its place.',
+    userMessage: 'Another version of this payment takes its place.',
     retryable: false,
   },
   ParentNotFound: {
