@@ -344,6 +344,7 @@ Rule of the owner, verbatim:
 In English: Internal work plans, roadmaps, audits and similar are documented only in the private repository [DFXswiss/intern](https://github.com/DFXswiss/intern). This repository contains only what belongs to it and describes only the current state: no history, no "planned"/roadmap/TODO content.
 
 This section is the single allowed mention of a private repository in this repository.
+
 ## Passkey wallet: permanent RP ID and frozen derivations
 
 **Both rules below are binding, approved by the owner on 2026-12-11, and every review checks them.** The seed of a PRF
