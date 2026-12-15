@@ -5,7 +5,11 @@ import { Test } from '@nestjs/testing';
 import { DataSource } from 'typeorm';
 import { SessionAccountService } from '../../src/auth/session-account.service';
 import { SessionGuard } from '../../src/auth/session.guard';
-import { SessionService, WALLET_SESSION_IDLE_SECONDS } from '../../src/auth/session.service';
+import {
+  SessionService,
+  WALLET_SESSION_IDLE_SECONDS,
+  WALLET_SESSION_TOUCH_SECONDS,
+} from '../../src/auth/session.service';
 import { WalletExceptionFilter } from '../../src/common/wallet-exception.filter';
 import { WalletFeatureGuard } from '../../src/config/wallet-feature.guard';
 import { WalletFeatures } from '../../src/config/wallet-features';
@@ -15,6 +19,7 @@ import {
   RELOAD_SECRET_BYTES,
   RELOAD_SECRET_SQL,
   SessionReloadService,
+  USE_SESSION_SQL,
 } from '../../src/session-reload/session-reload.service';
 import { featuresWith } from '../wallet-features.fixtures';
 
@@ -123,7 +128,85 @@ describe('POST /v1/wallet/session/reload-secret', () => {
   });
 });
 
+describe('POST /v1/wallet/session/activity (SEC-260)', () => {
+  const token = sessions.sign(ACCOUNT, SESSION_ID);
+  // USE_SESSION_SQL is a SELECT: the driver answers its rows alone.
+  async function startActivity(enabled: boolean, rows: unknown[]) {
+    const context = await start(enabled, []);
+    context.dataSource.query.mockImplementation(async () => rows as never);
+    return context;
+  }
+  const post = (baseUrl: string, authorization?: string) =>
+    fetch(`${baseUrl}/v1/wallet/session/activity`, {
+      method: 'POST',
+      headers: authorization ? { authorization } : {},
+    });
+
+  it('answers 403 WalletFeatureDisabled while the feature is off, before the session and the database', async () => {
+    const { app, accounts, dataSource, baseUrl } = await startActivity(false, [{ '?column?': 1 }]);
+    try {
+      const response = await post(baseUrl, `Bearer ${token}`);
+      expect(response.status).toBe(403);
+      expect(await response.json()).toMatchObject({ code: 'WalletFeatureDisabled' });
+      expect(accounts.requireAccountId).not.toHaveBeenCalled();
+      expect(dataSource.query).not.toHaveBeenCalled();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('needs a session while the feature is on', async () => {
+    const { app, dataSource, baseUrl } = await startActivity(true, [{ '?column?': 1 }]);
+    try {
+      const anonymous = await post(baseUrl);
+      expect(anonymous.status).toBe(401);
+      expect(await anonymous.json()).toMatchObject({ code: 'SessionRequired' });
+      expect(dataSource.query).not.toHaveBeenCalled();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('records a use of the token session with the idle limit and the write step: 204, never cached', async () => {
+    const { app, accounts, dataSource, baseUrl } = await startActivity(true, [{ '?column?': 1 }]);
+    try {
+      const response = await post(baseUrl, `Bearer ${token}`);
+      expect(response.status).toBe(204);
+      expect(response.headers.get('cache-control')).toBe('no-store');
+      expect(await response.text()).toBe('');
+      expect(accounts.requireAccountId).toHaveBeenCalledWith(token);
+      expect(dataSource.query).toHaveBeenCalledTimes(1);
+      expect(dataSource.query).toHaveBeenCalledWith(USE_SESSION_SQL, [
+        SESSION_ID,
+        ACCOUNT,
+        WALLET_SESSION_IDLE_SECONDS,
+        WALLET_SESSION_TOUCH_SECONDS,
+      ]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('answers 401 SessionInvalid when the session row is no longer live', async () => {
+    const { app, baseUrl } = await startActivity(true, []);
+    try {
+      const response = await post(baseUrl, `Bearer ${token}`);
+      expect(response.status).toBe(401);
+      expect(await response.json()).toMatchObject({ code: 'SessionInvalid' });
+    } finally {
+      await app.close();
+    }
+  });
+});
+
 describe('SessionReloadService', () => {
+  it('refuses a token it cannot verify before it records a use', async () => {
+    const dataSource = { query: jest.fn() };
+    const service = new SessionReloadService(sessions, dataSource as unknown as DataSource);
+    await expect(service.recordUse('not-a-token')).rejects.toMatchObject({ response: { code: 'SessionInvalid' } });
+    expect(dataSource.query).not.toHaveBeenCalled();
+  });
+
   it('refuses a token it cannot verify before it reads the database', async () => {
     const dataSource = { query: jest.fn() };
     const service = new SessionReloadService(sessions, dataSource as unknown as DataSource);

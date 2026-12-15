@@ -1,5 +1,5 @@
 import { Controller, Header, HttpCode, Post, Req, UseGuards } from '@nestjs/common';
-import { ApiBearerAuth, ApiOkResponse, ApiProperty, ApiTags } from '@nestjs/swagger';
+import { ApiBearerAuth, ApiNoContentResponse, ApiOkResponse, ApiProperty, ApiTags } from '@nestjs/swagger';
 import { AuthenticatedRequest, SessionGuard, readBearerToken } from '../auth/session.guard';
 import { walletError } from '../common/wallet-error';
 import { RequireWalletFeature, WalletFeatureGuard } from '../config/wallet-feature.guard';
@@ -18,7 +18,7 @@ class ReloadSecretDto implements ReloadSecretAnswer {
  * session of the bearer token, only while that session is live. The feature switch comes first (403
  * `WalletFeatureDisabled` while off, WalletFeatureGuard), then the session (401 `SessionRequired` without one, 401
  * `SessionInvalid` for one that is not live). POST, because the first call creates the secret; the answer is never
- * cached.
+ * cached. `POST /v1/wallet/session/activity` beside it records a use of the session (below).
  */
 @ApiTags('session')
 @ApiBearerAuth()
@@ -39,5 +39,24 @@ export class SessionReloadController {
       throw walletError(401, 'SessionRequired');
     }
     return this.reload.secret(token);
+  }
+
+  /**
+   * `POST /v1/wallet/session/activity` (SEC-260, README.md "What counts as use"): the app's signal that its user was
+   * active (pointer, key, wheel or touch on a visible page) since its last signal; it sends it at most once a minute.
+   * It records a use of the session, which keeps its reload secret within the idle limit; no other request does,
+   * neither polling nor the live stream. 204 without a body; the same feature switch and session refusals as above.
+   */
+  @Post('activity')
+  @HttpCode(204)
+  @Header('Cache-Control', 'no-store')
+  @ApiNoContentResponse({ description: 'The use of the session is recorded' })
+  async activity(@Req() request: AuthenticatedRequest): Promise<void> {
+    const token = readBearerToken(request);
+    /* istanbul ignore next -- SessionGuard has refused a request without a bearer token */
+    if (!token) {
+      throw walletError(401, 'SessionRequired');
+    }
+    await this.reload.recordUse(token);
   }
 }

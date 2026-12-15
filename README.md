@@ -636,14 +636,34 @@ answers the same one, and every session has its own. Once the session is ended o
 the session check.
 
 Idle limit (SEC-260): the secret is handed out only while the session was used within the last 15 minutes
-(`WALLET_SESSION_IDLE_SECONDS` in `src/auth/session.service.ts`, the idle lock of the passkey wallet). A use is every
-request that passes the session check (`wallet_session.last_used_at`, migration `1799226000000-SessionLastUse`); the
-check writes it at most once a minute (`WALLET_SESSION_TOUCH_SECONDS`), so the limit is measured to within that step and
-a session costs at most one write per minute. The first request after an idle time erases the secret before it records
-the use, so the token check of a page reload (`GET /v1/wallet/credentials`) cannot revive it; from then on this route
-answers 401 `SessionInvalid` for the session, which stays open for the other routes until it ends. A session without a
-secret gets one only within the idle limit after its sign-in (the app asks for it right after the sign-in), so an erased
-secret is never created again. The absolute limit stays the session's lifetime of 12 hours.
+(`WALLET_SESSION_IDLE_SECONDS` in `src/auth/session.service.ts`, the idle lock of the passkey wallet, decision E-07 of
+the app). The last use is `wallet_session.last_used_at` (migration `1799226000000-SessionLastUse`). The first request
+of any kind after an idle time erases the secret (the session check), so the token check of a page reload
+(`GET /v1/wallet/credentials`) cannot revive it; from then on this route answers 401 `SessionInvalid` for the session,
+which stays open for the other routes until it ends. A session without a secret gets one only within the idle limit
+after its sign-in (the app asks for it right after the sign-in), so an erased secret is never created again. The
+absolute limit stays the session's lifetime of 12 hours.
+
+What counts as use: activity of the user, not an open page. A use is recorded only by
+
+- the sign-in (a new session starts used), and
+- `POST /v1/wallet/session/activity` (same feature switch and session refusals as this route; 204, no body), which the
+  app sends only when its user touched, clicked, typed or scrolled on a visible page since its last signal, at most
+  once a minute.
+
+No other request records a use: not the session check of the other routes, so neither the polling of balances, prices,
+history and sync nor anything else a page sends by itself; not `GET /v1/wallet/events`, neither its reconnects (the
+browser's `EventSource` reconnects by itself) nor its timed session check with every heartbeat; and not this route. An
+open but abandoned page therefore loses the secret 15 minutes after its user's last activity. The activity route writes
+at most once a minute per session (`WALLET_SESSION_TOUCH_SECONDS`), so the limit is measured to within that step; a use
+after the limit erases the secret in the same write instead of reviving it.
+
+A client that sends the activity signal without its user gains nothing a token alone did not give before: within the
+idle limit the same token reads the secret from this route at once, and the secret alone opens nothing without the
+encrypted words and the non-extractable key that only the browser of the session holds. Keeping a stolen token's
+session "active" therefore only keeps a secret readable that the thief could read anyway; it cannot revive a secret the
+limit erased. What the limit protects is a copy of the browser profile, or an abandoned browser, taken more than 15
+minutes after the user's last activity: by then the secret is gone.
 
 What it is for: the passkey wallet of DFXswiss/app keeps the open wallet over a page reload. For a wallet whose seed
 comes from the passkey it keeps the recovery words encrypted on the device, under a non-extractable key of the browser
@@ -655,7 +675,7 @@ decrypt anything (CONTRIBUTING.md, "Seeds: device-encrypted ciphertext only").
 When the secret is erased:
 
 - sign-out (`POST /v1/wallet/logout`) and a passkey revocation erase it together with `revoked_at`;
-- the first request of the session after the idle limit erases it (the session check);
+- the first request of the session after the idle limit erases it (the session check, and the activity route);
 - the account's next call of this route erases the secrets of its expired and idle sessions, in the same statement;
 - a sign-in deletes the expired session rows of its account and erases the secrets of its idle ones.
 

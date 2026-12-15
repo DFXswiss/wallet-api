@@ -16,7 +16,11 @@ import { PasskeyDiagnostic } from '../../src/entities/passkey-diagnostic.entity'
 import { WalletAccount } from '../../src/entities/wallet-account.entity';
 import { SessionReloadSecret1799140000000 } from '../../src/migrations/1799140000000-SessionReloadSecret';
 import { SessionLastUse1799226000000 } from '../../src/migrations/1799226000000-SessionLastUse';
-import { RELOAD_SECRET_BYTES, SessionReloadService } from '../../src/session-reload/session-reload.service';
+import {
+  RELOAD_SECRET_BYTES,
+  SessionReloadService,
+  USE_SESSION_SQL,
+} from '../../src/session-reload/session-reload.service';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 
 const ACCOUNT = '00000000-0000-4000-8000-0000000007b1';
@@ -199,6 +203,16 @@ describe('reload secrets on Postgres', () => {
       expect(await lastUseAgo(token)).toBeLessThan(5);
     });
 
+    // Moves every time of the token's session `seconds` into the past: as if that much time had passed.
+    const passes = async (token: string, seconds: number) =>
+      source.query(
+        `UPDATE "wallet_session" SET "last_used_at" = "last_used_at" - make_interval(secs => $2),
+           "issued_at" = "issued_at" - make_interval(secs => $2) WHERE "id" = $1`,
+        [await idOf(token), seconds],
+      );
+    // The timed check of an open live stream (live-events.controller.ts): the session check of the token.
+    const heartbeat = async (token: string) => (await accounts.requireAccountId(token)) === ACCOUNT;
+
     it('hands out the same secret while the session was used within the limit', async () => {
       const token = await open();
       const first = await reload.secret(token);
@@ -207,18 +221,102 @@ describe('reload secrets on Postgres', () => {
       expect(await reload.secret(token)).toEqual(first);
     });
 
+    it('records no use in the session check of the other routes, the live stream and the reload route', async () => {
+      const token = await open();
+      await reload.secret(token);
+      await usedAgo(token, 10 * WALLET_SESSION_TOUCH_SECONDS);
+      await accounts.requireAccountId(token);
+      await reload.secret(token);
+      expect(await lastUseAgo(token)).toBeGreaterThanOrEqual(10 * WALLET_SESSION_TOUCH_SECONDS);
+    });
+
+    it('lets the secret expire under 16 minutes of live stream heartbeats without activity', async () => {
+      const token = await open();
+      const first = await reload.secret(token);
+      // One heartbeat every 15 s (LIVE_STREAM_TIMING), 64 of them.
+      for (let beat = 1; beat <= 64; beat += 1) {
+        await passes(token, 15);
+        expect(await heartbeat(token)).toBe(true);
+        if (beat === 56) {
+          // 14 minutes: still within the limit.
+          expect(await reload.secret(token)).toEqual(first);
+        }
+      }
+      expect(await stored(token)).toBeNull();
+      expect(await status(reload.secret(token))).toBe('401 SessionInvalid');
+      // The stream itself stays open: the session lives on for the other routes.
+      expect(await heartbeat(token)).toBe(true);
+    });
+
+    it('lets the secret expire under 16 minutes of automatic requests without activity', async () => {
+      const token = await open();
+      await reload.secret(token);
+      // Polling of balances, prices, history and sync every 30 s, a stream reconnect and a reload-secret call every minute.
+      for (let tick = 1; tick <= 32; tick += 1) {
+        await passes(token, 30);
+        await expect(accounts.requireAccountId(token)).resolves.toBe(ACCOUNT);
+        if (tick % 2 === 0 && tick < 30) {
+          await expect(accounts.requireAccountId(token)).resolves.toBe(ACCOUNT);
+          await reload.secret(token);
+        }
+      }
+      expect(await stored(token)).toBeNull();
+      expect(await status(reload.secret(token))).toBe('401 SessionInvalid');
+    });
+
+    it('keeps the secret while the user is active, also under heartbeats, and lets it expire 15 minutes after', async () => {
+      const token = await open();
+      const first = await reload.secret(token);
+      // 30 minutes with an activity signal every minute and heartbeats in between.
+      for (let minute = 1; minute <= 30; minute += 1) {
+        for (let beat = 0; beat < 4; beat += 1) {
+          await passes(token, 15);
+          expect(await heartbeat(token)).toBe(true);
+        }
+        await reload.recordUse(token);
+      }
+      expect(await lastUseAgo(token)).toBeLessThan(5);
+      expect(await reload.secret(token)).toEqual(first);
+      // The user leaves; the page and its stream stay open.
+      for (let beat = 1; beat <= 64; beat += 1) {
+        await passes(token, 15);
+        expect(await heartbeat(token)).toBe(true);
+      }
+      expect(await status(reload.secret(token))).toBe('401 SessionInvalid');
+    });
+
     it('erases the secret at the first request after the limit and refuses it from then on; the session stays', async () => {
       const token = await open();
       await reload.secret(token);
       await usedAgo(token, IDLE + 1);
-      // The restore checks the token first (GET credentials): that request erases the secret and records the use.
+      // The restore checks the token first (GET credentials): that request erases the secret, recording no use.
       await expect(accounts.requireAccountId(token)).resolves.toBe(ACCOUNT);
       expect(await stored(token)).toBeNull();
+      expect(await lastUseAgo(token)).toBeGreaterThan(IDLE);
+      // An activity signal after the limit records the use but never revives the secret.
+      await reload.recordUse(token);
       expect(await lastUseAgo(token)).toBeLessThan(5);
-      // The secret never comes back for this session, although it was just used.
       expect(await status(reload.secret(token))).toBe('401 SessionInvalid');
       expect(await stored(token)).toBeNull();
       expect(await status(reload.secret(token))).toBe('401 SessionInvalid');
+    });
+
+    it('erases an idle secret also when the activity signal is the first call after the limit', async () => {
+      const token = await open();
+      await reload.secret(token);
+      await usedAgo(token, IDLE + 1);
+      await reload.recordUse(token);
+      expect(await stored(token)).toBeNull();
+      expect(await status(reload.secret(token))).toBe('401 SessionInvalid');
+    });
+
+    it('refuses the activity signal of a session that is ended, expired or of another account', async () => {
+      const token = await open();
+      const foreign = await open(OTHER_ACCOUNT);
+      const { jti } = await sessions.verify(foreign);
+      expect(await status(reload.recordUse(sessions.sign(ACCOUNT, jti)))).toBe('401 SessionInvalid');
+      await accounts.endSession(token);
+      expect(await status(reload.recordUse(token))).toBe('401 SessionInvalid');
     });
 
     it('refuses and erases an idle secret also when the reload route is the first call after the limit', async () => {
@@ -234,11 +332,11 @@ describe('reload secrets on Postgres', () => {
       const first = await reload.secret(token);
       // A use within the step writes nothing.
       await usedAgo(token, WALLET_SESSION_TOUCH_SECONDS / 2);
-      await accounts.requireAccountId(token);
+      await reload.recordUse(token);
       expect(await lastUseAgo(token)).toBeGreaterThanOrEqual(WALLET_SESSION_TOUCH_SECONDS / 2);
       // A use after the step, still within the limit, starts the limit again.
       await usedAgo(token, IDLE - 1);
-      await accounts.requireAccountId(token);
+      await reload.recordUse(token);
       expect(await lastUseAgo(token)).toBeLessThan(5);
       // So the secret stays past the limit counted from the sign-in.
       const { jti } = await sessions.verify(token);
@@ -263,7 +361,7 @@ describe('reload secrets on Postgres', () => {
     });
 
     it('counts a use exactly the limit ago as idle, and one just inside it as used (one database clock)', async () => {
-      const edge = async (secondsAgo: number) => {
+      const edge = async (secondsAgo: number, sql: string, parameters: unknown[]) => {
         const token = await open();
         await reload.secret(token);
         const { jti } = await sessions.verify(token);
@@ -273,12 +371,18 @@ describe('reload secrets on Postgres', () => {
             `UPDATE "wallet_session" SET "last_used_at" = now() - make_interval(secs => $2) WHERE "id" = $1`,
             [jti, secondsAgo],
           );
-          await manager.query(LIVE_SESSION_SQL, [jti, ACCOUNT, IDLE, WALLET_SESSION_TOUCH_SECONDS]);
+          await manager.query(sql, [jti, ACCOUNT, ...parameters]);
         });
         return stored(token);
       };
-      expect(await edge(IDLE)).toBeNull();
-      expect(await edge(IDLE - 0.001)).not.toBeNull();
+      // The session check and the activity signal draw the same edge.
+      for (const [sql, parameters] of [
+        [LIVE_SESSION_SQL, [IDLE]],
+        [USE_SESSION_SQL, [IDLE, WALLET_SESSION_TOUCH_SECONDS]],
+      ] as const) {
+        expect(await edge(IDLE, sql, [...parameters])).toBeNull();
+        expect(await edge(IDLE - 0.001, sql, [...parameters])).not.toBeNull();
+      }
     });
 
     it('creates a secret only within the limit after the sign-in', async () => {

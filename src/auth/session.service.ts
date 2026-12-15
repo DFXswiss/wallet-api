@@ -8,14 +8,15 @@ export const WALLET_SESSION_ISSUER = 'wallet-api';
 export const WALLET_SESSION_AUDIENCE = 'wallet';
 export const WALLET_SESSION_TTL_SECONDS = 12 * 60 * 60;
 /**
- * The idle limit of a session's reload secret (README.md, "Reload secret"; SEC-260): once a session has had no
- * authenticated request for this long, its reload secret is erased and never handed out again, so a page reload needs
+ * The idle limit of a session's reload secret (README.md, "Reload secret"; SEC-260): once a session has had no use for
+ * this long (its sign-in or the app's activity signal, `POST /v1/wallet/session/activity`; requests a page sends without
+ * its user do not count), its reload secret is erased and never handed out again, so a page reload needs
  * the passkey. 15 minutes, the idle lock of the passkey wallet (decision E-07 of M-07 in DFXswiss/app). The absolute
  * limit stays {@link WALLET_SESSION_TTL_SECONDS}.
  */
 export const WALLET_SESSION_IDLE_SECONDS = 15 * 60;
 /**
- * How often the session check writes the last use of a session at most: a request within this time of the last
+ * How often the activity signal writes the last use of a session at most: a signal within this time of the last
  * written use writes nothing, so a session costs at most one write per minute, and the idle time is measured to
  * within this step. Must stay well below {@link WALLET_SESSION_IDLE_SECONDS}.
  */

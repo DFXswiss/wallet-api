@@ -2,7 +2,7 @@ import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
 import { DataSource, Repository } from 'typeorm';
 import { LIVE_SESSION_SQL, SessionAccountService } from '../src/auth/session-account.service';
-import { SessionService, WALLET_SESSION_IDLE_SECONDS, WALLET_SESSION_TOUCH_SECONDS } from '../src/auth/session.service';
+import { SessionService, WALLET_SESSION_IDLE_SECONDS } from '../src/auth/session.service';
 import { WalletAccount } from '../src/entities/wallet-account.entity';
 
 const ACCOUNT = '00000000-0000-4000-8000-0000000002a1';
@@ -11,7 +11,7 @@ const SECRET = 'session-account-spec-secret-with-32-characters';
 
 /**
  * The session check of every authenticated request (SEC-260): one statement that answers whether the session is live
- * and records its use with the idle limit of the reload secret. The statement itself runs on Postgres in
+ * and erases the reload secret of an idle one; it records no use (only the activity signal does). The statement itself runs on Postgres in
  * test/session-reload/session-reload.db-spec.ts (`npm run test:sync`).
  */
 describe('SessionAccountService.requireAccountId', () => {
@@ -30,15 +30,11 @@ describe('SessionAccountService.requireAccountId', () => {
     };
   };
 
-  it('checks and records the use of the token session with the idle limit and the write step', async () => {
+  it('checks the token session with the idle limit and records no use (no write step)', async () => {
     const { dataSource, accounts } = service([{ '?column?': 1 }]);
     await expect(accounts.requireAccountId(token)).resolves.toBe(ACCOUNT);
-    expect(dataSource.query).toHaveBeenCalledWith(LIVE_SESSION_SQL, [
-      SESSION_ID,
-      ACCOUNT,
-      WALLET_SESSION_IDLE_SECONDS,
-      WALLET_SESSION_TOUCH_SECONDS,
-    ]);
+    expect(dataSource.query).toHaveBeenCalledWith(LIVE_SESSION_SQL, [SESSION_ID, ACCOUNT, WALLET_SESSION_IDLE_SECONDS]);
+    expect(LIVE_SESSION_SQL).not.toMatch(/last_used_at"\s*=/);
   });
 
   it('answers 401 SessionInvalid when no live row comes back', async () => {
