@@ -805,7 +805,7 @@ export const STABLE_CONTROL_HASHES: Record<string, string> = {
   'ci-after-review-1.yml': 'c9cb517af1637c38d9978f8e70718ca4d2595986fc8ebf4838447a4d6b892280',
   'cancel-light-wallet-api-ci.yml': 'd7e2f8b92482c1deb6394fa2975e4908313b87c81473eee40d3ac6945c31e515',
   'cancel-heavy-wallet-api-heavy.yml': '1bd9a4c99d0e779e6af4a156c1a4fea2ced20a19d63dd5cdd48bd43a4b51a5f0',
-  'a38-guard.yml': '9cf3b6ec3d5cbf2c3759fbc136add42ea9141b2936c10d0332da64a4149032e7',
+  'a38-guard.yml': '80dd9dd07dc006847f54d3b89a249064e1b129401f942cfa101e45b8d2ce8807',
   'a38-pr-event.yml': 'fbfa30d6f305c1f2eebd51eeea7d255197225dd208e1a27241d3440b44c66937',
   'release-source-branch.yml': '749ea36e675907d88f4f1319656eeb436b4c1464e052dffca0c2780592b3fe8a',
   'release-pr-author.yml': 'bc7fa295979c51e0d1639df634024b7a107989580a0eaddb334efee4cef150b6',
