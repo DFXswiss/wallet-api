@@ -310,6 +310,41 @@ describe('reload secrets on Postgres', () => {
       expect(await status(reload.secret(token))).toBe('401 SessionInvalid');
     });
 
+    it('ends the password seed of the session for good with the first request after the limit', async () => {
+      const token = await open();
+      // A session without a reload secret (a password wallet) keeps the seed while it is used.
+      await usedAgo(token, IDLE - WALLET_SESSION_TOUCH_SECONDS);
+      await expect(accounts.requireAccountId(token)).resolves.toBe(ACCOUNT);
+      await expect(accounts.requireReloadLive(token)).resolves.toBeUndefined();
+      await reload.recordUse(token);
+      await usedAgo(token, IDLE + 1);
+      // The restore's first request (the session check) marks the reload ended; the seed is refused from then on.
+      await expect(accounts.requireAccountId(token)).resolves.toBe(ACCOUNT);
+      expect(await status(accounts.requireReloadLive(token))).toBe('401 SessionInvalid');
+      // An activity signal afterwards records the use but never revives the seed or the secret.
+      await reload.recordUse(token);
+      expect(await lastUseAgo(token)).toBeLessThan(5);
+      expect(await status(accounts.requireReloadLive(token))).toBe('401 SessionInvalid');
+      // A new sign-in is a new session with a live reload; another account's session is not touched.
+      await expect(accounts.requireReloadLive(await open())).resolves.toBeUndefined();
+    });
+
+    it('ends the password seed also when the activity signal is the first call after the limit', async () => {
+      const token = await open();
+      await usedAgo(token, IDLE + 1);
+      await reload.recordUse(token);
+      expect(await status(accounts.requireReloadLive(token))).toBe('401 SessionInvalid');
+    });
+
+    it('refuses the password seed for an ended, expired or foreign session', async () => {
+      const token = await open();
+      const foreign = await open(OTHER_ACCOUNT);
+      const { jti } = await sessions.verify(foreign);
+      expect(await status(accounts.requireReloadLive(sessions.sign(ACCOUNT, jti)))).toBe('401 SessionInvalid');
+      await accounts.endSession(token);
+      expect(await status(accounts.requireReloadLive(token))).toBe('401 SessionInvalid');
+    });
+
     it('refuses the activity signal of a session that is ended, expired or of another account', async () => {
       const token = await open();
       const foreign = await open(OTHER_ACCOUNT);
@@ -427,8 +462,11 @@ describe('reload secrets on Postgres', () => {
         const migration = new SessionLastUse1799226000000();
         await migration.down(runner);
         expect(await runner.hasColumn('wallet_session', 'last_used_at')).toBe(false);
+        expect(await runner.hasColumn('wallet_session', 'reload_ended_at')).toBe(false);
         await migration.up(runner);
         expect(await runner.hasColumn('wallet_session', 'last_used_at')).toBe(true);
+        // Existing rows start with a live reload.
+        await expect(accounts.requireReloadLive(token)).resolves.toBeUndefined();
         expect(await lastUseAgo(token)).toBeLessThan(5);
       } finally {
         await runner.release();

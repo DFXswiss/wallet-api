@@ -1,7 +1,7 @@
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
 import { DataSource, Repository } from 'typeorm';
-import { LIVE_SESSION_SQL, SessionAccountService } from '../src/auth/session-account.service';
+import { LIVE_SESSION_SQL, RELOAD_LIVE_SQL, SessionAccountService } from '../src/auth/session-account.service';
 import { SessionService, WALLET_SESSION_IDLE_SECONDS } from '../src/auth/session.service';
 import { WalletAccount } from '../src/entities/wallet-account.entity';
 
@@ -35,6 +35,16 @@ describe('SessionAccountService.requireAccountId', () => {
     await expect(accounts.requireAccountId(token)).resolves.toBe(ACCOUNT);
     expect(dataSource.query).toHaveBeenCalledWith(LIVE_SESSION_SQL, [SESSION_ID, ACCOUNT, WALLET_SESSION_IDLE_SECONDS]);
     expect(LIVE_SESSION_SQL).not.toMatch(/last_used_at"\s*=/);
+  });
+
+  it('asks whether the reload of the token session is live, and refuses when it is not', async () => {
+    const live = service([{ '?column?': 1 }]);
+    await expect(live.accounts.requireReloadLive(token)).resolves.toBeUndefined();
+    expect(live.dataSource.query).toHaveBeenCalledWith(RELOAD_LIVE_SQL, [SESSION_ID, ACCOUNT]);
+    const ended = service([]);
+    await expect(ended.accounts.requireReloadLive(token)).rejects.toMatchObject({
+      response: { code: 'SessionInvalid' },
+    });
   });
 
   it('answers 401 SessionInvalid when no live row comes back', async () => {

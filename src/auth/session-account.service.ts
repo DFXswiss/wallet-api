@@ -15,8 +15,9 @@ import { SessionService, WALLET_SESSION_IDLE_SECONDS } from './session.service';
  * ones a page sends without the user (polling, the reconnect of the live stream, the stream's own timed check every
  * heartbeat), so it cannot tell use from an open page. Only the sign-in and `POST /v1/wallet/session/activity`
  * (`USE_SESSION_SQL`) record a use. When the last use is at least `$3` seconds old
- * ({@link WALLET_SESSION_IDLE_SECONDS}) the check erases the session's reload secret, so the first request after an idle
- * time ends the secret for good. The data-modifying part sees the row as it was before the statement, and the answer
+ * ({@link WALLET_SESSION_IDLE_SECONDS}) the check erases the session's reload secret and marks its reload ended
+ * (`reload_ended_at`), so the first request after an idle time ends the secret and the password seed of the session for
+ * good ({@link RELOAD_LIVE_SQL}). The data-modifying part sees the row as it was before the statement, and the answer
  * is the `SELECT` of the live row.
  */
 export const LIVE_SESSION_SQL = `
@@ -24,11 +25,23 @@ WITH "live" AS (
   SELECT "id", "last_used_at" <= now() - make_interval(secs => $3) AS "idle" FROM "wallet_session"
   WHERE "id" = $1 AND "wallet_account_id" = $2 AND "revoked_at" IS NULL AND "expires_at" > now()
 ), "erased" AS (
-  UPDATE "wallet_session" AS "s" SET "reload_secret" = NULL
+  UPDATE "wallet_session" AS "s" SET "reload_secret" = NULL, "reload_ended_at" = COALESCE("s"."reload_ended_at", now())
   FROM "live"
-  WHERE "s"."id" = "live"."id" AND "live"."idle" AND "s"."reload_secret" IS NOT NULL
+  WHERE "s"."id" = "live"."id" AND "live"."idle" AND ("s"."reload_secret" IS NOT NULL OR "s"."reload_ended_at" IS NULL)
 )
 SELECT 1 FROM "live"`;
+
+/**
+ * Whether the reload of a live session is still live (SEC-260): no request found it idle yet (`reload_ended_at`). The
+ * password seed route asks it after `SessionGuard`, whose session check marks an idle session first, so a session that
+ * was idle for {@link WALLET_SESSION_IDLE_SECONDS} never reads the seed again, also after a later activity signal: a
+ * page reload of a password wallet kept with "Keep the wallet unlocked" then needs a new passkey sign-in, as a PRF
+ * wallet's reload needs it once its reload secret is gone.
+ */
+export const RELOAD_LIVE_SQL = `
+SELECT 1 FROM "wallet_session"
+WHERE "id" = $1 AND "wallet_account_id" = $2 AND "revoked_at" IS NULL AND "expires_at" > now()
+  AND "reload_ended_at" IS NULL`;
 
 /**
  * Ends one live session of one account, in database time, and erases its reload secret; an expired or already ended
@@ -63,6 +76,18 @@ export class SessionAccountService {
       throw walletError(401, 'SessionInvalid');
     }
     return account.id;
+  }
+
+  /**
+   * 401 `SessionInvalid` unless the reload of the session of `token` is still live ({@link RELOAD_LIVE_SQL}). Asked
+   * after {@link requireAccountId} (`SessionGuard`), which marks an idle session.
+   */
+  async requireReloadLive(token: string): Promise<void> {
+    const claims = await this.sessions.verify(token);
+    const live = (await this.dataSource.query(RELOAD_LIVE_SQL, [claims.jti, claims.sub])) as unknown[];
+    if (live.length === 0) {
+      throw walletError(401, 'SessionInvalid');
+    }
   }
 
   /**

@@ -45,7 +45,8 @@ WITH "live" AS (
   WHERE "id" = $1 AND "wallet_account_id" = $2 AND "revoked_at" IS NULL AND "expires_at" > now()
 ), "used" AS (
   UPDATE "wallet_session" AS "s"
-  SET "last_used_at" = now(), "reload_secret" = CASE WHEN "live"."idle" THEN NULL ELSE "s"."reload_secret" END
+  SET "last_used_at" = now(), "reload_secret" = CASE WHEN "live"."idle" THEN NULL ELSE "s"."reload_secret" END,
+    "reload_ended_at" = CASE WHEN "live"."idle" THEN COALESCE("s"."reload_ended_at", now()) ELSE "s"."reload_ended_at" END
   FROM "live"
   WHERE "s"."id" = "live"."id" AND "s"."last_used_at" <= now() - make_interval(secs => $4)
 )

@@ -659,6 +659,15 @@ open but abandoned page therefore loses the secret 15 minutes after its user's l
 at most once a minute per session (`WALLET_SESSION_TOUCH_SECONDS`), so the limit is measured to within that step; a use
 after the limit erases the secret in the same write instead of reviving it.
 
+The password seed follows the same limit (`wallet_session.reload_ended_at`): the first request that finds the session
+idle marks its reload ended for good, and from then on `GET /v1/wallet/seed` answers 401 `SessionInvalid` for the
+session, also after a later activity signal. A password wallet that a device keeps unlocked ("Keep the wallet
+unlocked") keeps only a data key; the ciphertext it opens comes from that route, so after the idle limit a page reload
+of such a wallet needs a new passkey sign-in, which opens a new session. The cost: a session that was idle for 15
+minutes, also one whose page stayed open in the background, can no longer read the seed (a password change or an import
+with the password then needs a new sign-in), and a password step left open for 15 minutes after the sign-in needs a new
+sign-in too.
+
 A client that sends the activity signal without its user gains nothing a token alone did not give before: within the
 idle limit the same token reads the secret from this route at once, and the secret alone opens nothing without the
 encrypted words and the non-extractable key that only the browser of the session holds. Keeping a stolen token's
@@ -2547,7 +2556,9 @@ gets a `prf` account; another value answers 400 `SeedProtectionInvalid`. The res
 
 - `GET /v1/wallet/seed`: `{ seedProtection: "prf" | "password", walletSeed }`. `walletSeed` is the stored seed in the
   form of an imported seed (`{ id, createdAt, updatedAt, payload, slots }`), or null for a `prf` account and for a
-  `password` account that has not stored its seed yet (the device then sets it up before it shows an address).
+  `password` account that has not stored its seed yet (the device then sets it up before it shows an address). Only
+  while the session's reload is live (SEC-260, section "Reload secret"): once a request found the session idle for 15
+  minutes it answers 401 `SessionInvalid` for good, before the read budget.
 - `POST /v1/wallet/seed`: `{ id, payload, slots: [PassphraseSlot] }`, exactly one slot. 201 with the stored seed. One
   seed per account, only for a `password` account; it is never replaced or deleted through a route (deleting the account
   deletes it).
