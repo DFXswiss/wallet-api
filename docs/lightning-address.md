@@ -244,7 +244,8 @@ L3 (section 12) fix test vectors that both sides check.
    by the sync service, and the device could check only its form.
 2. Recovery needs nothing stored. A new device with the same passkey has the same seed and so the same identity key
    ([spark-spike.md](spark-spike.md), sections 1 and 9), so it gets the same name. If the LNURL server's database were
-   lost, registering again would give every wallet the address its payers have stored.
+   lost, a new register would give every wallet the address its payers have stored; the job of section 7 does not
+   register a `registered` row again, so this needs the path of O8.
 3. There is no secret and no state to back up.
 
 **Why the domain is part of the hash.** DEV, STG and production give one wallet three different names, so an address
@@ -603,3 +604,7 @@ Open points for the owner or for a run:
 - **O7, the Breez API key.** On mainnet the server does not start without a default API key, to which it attributes
   the receives (`main.rs:138-141`, 304-318; `breez-sdk/lnurl/README.md:148-154`). Which key each environment's server
   uses is the owner's decision; only that server reads it.
+- **O8, a lost LNURL database.** Section 7, step 1 stops at a `registered` row, so after the server lost its database
+  the wallet keeps showing an address the server answers 404 for. Open: reset such rows to `requested`, or register a
+  `registered` row again when the server no longer holds its name; the same identity and name is a no-op on the server
+  (section 6).
