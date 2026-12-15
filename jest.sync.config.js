@@ -6,7 +6,8 @@
 // CoinTracking export, of the wallets
 // of an account (routes, migration `1799010000000-WalletManagement`), of the fiat balances (endpoint side in
 // test/fiat/, sync side in test/sync/dfx/, migration `1799100000000-FiatBalance`), of the reload secret of a session
-// (route, migration `1799140000000-SessionReloadSecret`), and of the feature switches and
+// (route, migration `1799140000000-SessionReloadSecret`), of the live account events (stream, listener, migration
+// `1799190000000-LiveAccountEvents`), and of the feature switches and
 // their guard (`test/wallet-features.spec.ts`), with 100 % coverage of these modules: `npm run test:sync`. It also runs
 // the passkey database tests (`test/passkey/`), which are not counted in its coverage. The `*.db-spec.ts` tests need a
 // Postgres database that they wipe, named by SYNC_TEST_DATABASE_URL (docs/sync-service.md). `npm test` runs the
@@ -58,6 +59,9 @@ module.exports = {
     // The reload secret of a wallet session (README, "Reload secret").
     '<rootDir>/test/session-reload/**/*.spec.ts',
     '<rootDir>/test/session-reload/**/*.db-spec.ts',
+    // The live account events (README, "Live events"): the stream, its listener, and the triggers.
+    '<rootDir>/test/live-events/**/*.spec.ts',
+    '<rootDir>/test/live-events/**/*.db-spec.ts',
   ],
   moduleFileExtensions: ['ts', 'js', 'json'],
   clearMocks: true,
@@ -139,6 +143,9 @@ module.exports = {
     // The reload secret of a wallet session.
     'src/session-reload/**/*.ts',
     'src/migrations/1799140000000-SessionReloadSecret.ts',
+    // The live account events: the stream, its listener, and the triggers that notify.
+    'src/live-events/**/*.ts',
+    'src/migrations/1799190000000-LiveAccountEvents.ts',
   ],
   // The regtest integration tests run on their own: `npm run test:sync:regtest`.
   testPathIgnorePatterns: ['/node_modules/', '<rootDir>/test/sync/regtest/'],

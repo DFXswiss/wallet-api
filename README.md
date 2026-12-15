@@ -128,6 +128,7 @@ Wallet API decides which chain families the passkey wallet offers. The app shows
     "fiatValues": false,
     "hardwareWallets": false,
     "lastPasskeyConfirmation": false,
+    "liveUpdates": false,
     "passwordWallet": false,
     "portfolioHistory": true,
     "sessionReloadSecret": false,
@@ -247,6 +248,10 @@ field or value of a route that stays on refuses it while off as named below, wit
   passkey is revoked as any other. The app's full-stack E2E (DFXswiss/app,
   `e2e-stack/specs/passkey-wallet-block.spec.ts`) tests the refusal against a local run of this service, so it needs
   the switch on in `loc.ts`. Switching it on in Staging and Production waits for the app that sends `confirmLast`.
+- `liveUpdates`: `GET /v1/wallet/events`, the Server-Sent Events stream of the account's changes (section "Live
+  events"). While it is off, the route answers 403 `WalletFeatureDisabled` before the session check and the process
+  holds no `LISTEN` connection; the database triggers send their notifications whatever the switch says, and nobody
+  receives them.
 - `passwordWallet`: the wallet seed of a passkey without PRF under a personal password (section "Password wallet"):
   `GET` and `POST /v1/wallet/seed`, `POST /v1/wallet/seed/password/begin` and `POST /v1/wallet/seed/password`, the
   field `seedProtection` of `POST /v1/wallet/register/finish` (while off, a request that carries it answers 403
@@ -2536,6 +2541,50 @@ both 503 `PasskeyNotConfigured` on an instance without a relying party, as on th
   "stay unlocked on this device" keeps a device-bound wrapping of the data key, opened only after a passkey sign-in with
   user verification, for at most 7 days, off by default. The password itself is never stored, and nothing is stored in
   plaintext.
+
+## Live events
+
+`GET /v1/wallet/events` (feature `liveUpdates`, section "Features") tells the open wallet within about a second that
+something of its account changed, so it reloads that part at once instead of polling. It needs a session in the
+`Authorization: Bearer` header, like the account routes; a token in the URL is not read. Before the stream starts it
+answers like every other route, as JSON: 403 `WalletFeatureDisabled` while the feature is off (before the session
+check), 401 `SessionRequired` or `SessionInvalid`, and 503 `LiveEventsBusy` when the process holds its maximum of open
+streams (2000). Then it answers 200 with `Content-Type: text/event-stream; charset=utf-8`,
+`Cache-Control: no-cache, no-transform`, `Connection: keep-alive`, and `X-Accel-Buffering: no`, sends the headers and
+the first event at once, and keeps the stream open:
+
+```text
+event: ready
+data: {}
+
+event: changed
+data: {"kinds":["chain","portfolio"]}
+
+: hb
+```
+
+- `ready` comes first and again whenever notifications may have been lost (the server's database listener was
+  reconnected): the client reloads everything on every `ready`. There is no replay of past events.
+- `changed` names what changed, a subset of `chain` (a transaction of an address of the account seen in the mempool,
+  confirmed, replaced or dropped, a balance, the end of an address sync, an outgoing payment queued or moved to another
+  status), `history` (the merged history and the DFX link), `fiat` (the fiat balances and their movements), and
+  `portfolio` (the pre-computed portfolio). It carries no amount, address, txid, or other id; the client reads the
+  data from the usual routes. The changes of one account within 100 ms come as one `changed`.
+- `: hb` is a comment every 15 seconds, so proxies keep the connection; each heartbeat also checks the session.
+- The server ends a stream after 30 minutes, as soon as a heartbeat finds its session ended (sign-out, passkey
+  revocation) or expired, when its reader stops reading, and when one account opens a sixth stream (the oldest of its
+  five ends). The client then opens a new one, which starts with `ready`.
+
+How it works: the triggers of the migration `1799190000000-LiveAccountEvents` send
+`NOTIFY wallet_account_changed, '<account id>:<kinds>'` in the same database transaction that changes a row the wallet
+shows, so a notification arrives exactly when the change is committed. The chain triggers sit on the row of a watched
+address, which the sync service updates in the transaction of every address sync, also of a mempool transaction that
+its Electrum subscription reported; a filter in the database lets only a change of its status, balances, Electrum
+status or sync time through. The other triggers sit on `btc_outgoing_transaction`, `wallet_history_entry`, `dfx_link`,
+`fiat_balance`, `fiat_balance_movement`, `fiat_sync_state`, `portfolio_account`, and `portfolio_holding`, each
+filtered to the columns the wallet shows. Each process of wallet-api holds one `LISTEN` connection, taken from its own
+database pool (it reads nothing but its database, docs/architecture-rule.md), and hands each notification to the open
+streams of that account only.
 
 ## Database
 
