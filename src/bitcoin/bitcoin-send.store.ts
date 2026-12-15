@@ -5,6 +5,8 @@ import { BitcoinPreparedInput, BitcoinPreparedOutput } from '../entities/bitcoin
 import { PREPARE_RETENTION_MS, PREPARE_SWEEP_INTERVAL_MS, SPEND_LOCK_TIMEOUT_MS } from './bitcoin-limits';
 import { requestWatchedAddresses } from './chain/chain.store';
 import type { StoredDerivation } from './hardware-wallet';
+import type { MempoolAncestor } from './package-fee';
+import { MAX_PREVIOUS_TRANSACTION_BYTES, parseRawTransaction } from './raw-transaction';
 
 /** SQLSTATE of a lock wait that ran past `lock_timeout`. */
 const LOCK_NOT_AVAILABLE = '55P03';
@@ -279,10 +281,11 @@ export class SpendTransaction {
   ) {}
 
   /**
-   * Unspent outputs of the addresses, at most `limit`, largest value first: outputs a mempool transaction spends
-   * (`spent_by_txid`), inputs of a live prepare or of a queued or broadcast outgoing transaction, and, unless
-   * `includeUnconfirmed`, unconfirmed outputs are left out. Each carries the size of its stored previous transaction
-   * (0 when none is stored), read from the column's length without reading the transaction.
+   * Unspent outputs of the addresses, at most `limit`, confirmed ones first and within them largest value first (the
+   * order of `compareUtxos`): outputs a mempool transaction spends (`spent_by_txid`), inputs of a live prepare or of a
+   * queued or broadcast outgoing transaction, and, unless `includeUnconfirmed`, unconfirmed outputs are left out. Each
+   * carries the size of its stored previous transaction (0 when none is stored), read from the column's length without
+   * reading the transaction.
    */
   async spendableOutputs(
     addresses: readonly string[],
@@ -306,7 +309,7 @@ export class SpendTransaction {
        WHERE u."blockchain" = $1 AND u."address" = ANY($2::text[]) AND u."spent_by_txid" IS NULL
          AND ($3::boolean OR u."block_height" IS NOT NULL)
          AND NOT EXISTS (SELECT 1 FROM "reserved" r WHERE r."txid" = u."txid" AND r."vout" = u."vout")
-       ORDER BY u."value" DESC, u."txid", u."vout"
+       ORDER BY (u."block_height" IS NULL), u."value" DESC, u."txid", u."vout"
        LIMIT $4`,
       [this.blockchain, addresses, includeUnconfirmed, limit],
     );
@@ -315,6 +318,68 @@ export class SpendTransaction {
       value: Number(row.value),
       previousBytes: Number(row.previousBytes),
     }));
+  }
+
+  /**
+   * The unconfirmed transactions the transactions `txids` depend on, themselves included when they are unconfirmed:
+   * every stored transaction without a block reached from them through the inputs, with its fee (the one the sync
+   * service stored, else the outbox's for a payment of this wallet; null when neither knows it) and vsize. An input
+   * whose transaction is in a block ends the walk there. An input whose transaction is not stored ends it too; then
+   * the transaction is `unknownParents` unless the sync service stored that Electrum named it without unconfirmed
+   * parents (`unconfirmed_parents` false): its chain may go on beyond what is stored. Stops once more than `limit` are
+   * found (the caller refuses such a payment anyway).
+   */
+  async mempoolAncestors(txids: readonly string[], limit: number): Promise<Map<string, MempoolAncestor>> {
+    const found = new Map<string, MempoolAncestor>();
+    const inputsOf = new Map<string, { inputs: string[]; noUnconfirmedParents: boolean }>();
+    const seen = new Set<string>();
+    const missing = new Set<string>();
+    let next = [...new Set(txids)];
+    while (next.length > 0 && found.size <= limit) {
+      next.forEach((txid) => seen.add(txid));
+      const rows: {
+        txid: string;
+        rawHex: string;
+        fee: string | null;
+        vsize: number;
+        blockHeight: number | null;
+        unconfirmedParents: boolean | null;
+      }[] = await this.runner.query(
+        `SELECT t."txid", t."raw_hex" AS "rawHex", t."vsize", t."block_height" AS "blockHeight",
+           t."unconfirmed_parents" AS "unconfirmedParents",
+           COALESCE(t."fee", (SELECT o."fee" FROM "btc_outgoing_transaction" o
+             WHERE o."blockchain" = t."blockchain" AND o."txid" = t."txid" ORDER BY o."created_at" DESC LIMIT 1)) AS "fee"
+         FROM "btc_transaction" t
+         WHERE t."blockchain" = $1 AND t."txid" = ANY($2::text[])`,
+        [this.blockchain, next],
+      );
+      const stored = new Set(rows.map((row) => row.txid));
+      next.filter((txid) => !stored.has(txid)).forEach((txid) => missing.add(txid));
+      const parents = new Set<string>();
+      for (const row of rows.filter((each) => each.blockHeight === null)) {
+        const tx = parseRawTransaction(Buffer.from(row.rawHex, 'hex'), MAX_PREVIOUS_TRANSACTION_BYTES);
+        const inputs = [...new Set(tx.inputs.map((input) => input.txid))];
+        found.set(row.txid, {
+          txid: row.txid,
+          fee: row.fee === null ? null : Number(row.fee),
+          vsize: Number(row.vsize),
+          parents: inputs,
+        });
+        inputsOf.set(row.txid, { inputs, noUnconfirmedParents: row.unconfirmedParents === false });
+        inputs.filter((txid) => !seen.has(txid)).forEach((txid) => parents.add(txid));
+      }
+      next = [...parents];
+    }
+    for (const ancestor of found.values()) {
+      const { inputs, noUnconfirmedParents } = inputsOf.get(ancestor.txid) as {
+        inputs: string[];
+        noUnconfirmedParents: boolean;
+      };
+      // Only unconfirmed transactions that were found are parents: a confirmed or unknown input ends the walk.
+      ancestor.parents = inputs.filter((txid) => found.has(txid));
+      ancestor.unknownParents = !noUnconfirmedParents && inputs.some((txid) => missing.has(txid));
+    }
+    return found;
   }
 
   /** The stored previous transactions (hex, without witness) by txid; missing ones are absent. */

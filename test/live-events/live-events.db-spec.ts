@@ -8,8 +8,8 @@ import {
   LIVE_FUNCTIONS,
   LIVE_HISTORY_TRIGGERS,
   LIVE_ROW_TRIGGERS,
-  LiveAccountEvents1799190000000,
-} from '../../src/migrations/1799190000000-LiveAccountEvents';
+  LiveAccountEvents1799210000000,
+} from '../../src/migrations/1799210000000-LiveAccountEvents';
 import { SyncDatabase } from '../../src/sync/database';
 import { AddressSync, BitcoinStore } from '../../src/sync/bitcoin/bitcoin-store';
 import { fixtureAccountKeySql } from '../sync/support/chain-fixtures';
@@ -51,7 +51,7 @@ const mempool = (status: string, unconfirmed: bigint): AddressSync => ({
 });
 
 /**
- * The live account events on Postgres (migration `1799190000000-LiveAccountEvents`): every write that changes what the
+ * The live account events on Postgres (migration `1799210000000-LiveAccountEvents`): every write that changes what the
  * wallet of an account shows sends `NOTIFY wallet_account_changed, '<account>:<kinds>'` in its transaction, written as
  * the role that writes it in production; bookkeeping writes send nothing. Needs SYNC_TEST_DATABASE_URL
  * (`npm run test:sync`), a database the test wipes.
@@ -419,7 +419,7 @@ describe('live account events on Postgres', () => {
           }[]
         )[0].n;
       try {
-        const migration = new LiveAccountEvents1799190000000();
+        const migration = new LiveAccountEvents1799210000000();
         expect(await triggers()).toBe(1 + LIVE_ROW_TRIGGERS.length + LIVE_HISTORY_TRIGGERS.length);
         await migration.down(runner);
         expect(await triggers()).toBe(0);

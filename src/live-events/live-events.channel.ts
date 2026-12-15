@@ -1,6 +1,6 @@
 /**
  * The database channel of the live account events (README.md, "Live events"). The triggers of the migration
- * `1799190000000-LiveAccountEvents` send `NOTIFY wallet_account_changed, '<account id>:<kind>[,<kind>]'` in the same
+ * `1799210000000-LiveAccountEvents` send `NOTIFY wallet_account_changed, '<account id>:<kind>[,<kind>]'` in the same
  * transaction that changes a row the wallet shows, and wallet-api's one `LISTEN` connection hands them to the open
  * streams of that account. The payload holds the internal account id and the kinds only: no amount, address, txid, or
  * other id.

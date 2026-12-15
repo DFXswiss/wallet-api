@@ -27,12 +27,17 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 // - `hardwareWallets`: the request field `bip32Derivation` of `POST /v1/wallet/bitcoin/:blockchain/prepare`, BIP-32
 //   derivation for a hardware wallet (README.md, "Hardware wallets"); while off, `true` answers 403
 //   `WalletFeatureDisabled` before the service's other checks (BitcoinSendService.prepare).
+// - `nextBlockFee`: `nextBlock` of `GET /v1/wallet/bitcoin/:blockchain/fees`, the rate that puts a payment near the top
+//   of the projected next block (README.md, "GET fees"), and, while `customFeeRate` is on, the wider bound of a custom
+//   fee rate (`max` 1000 sat/vB instead of 5 times `fast`); while off, both routes answer as before the feature
+//   (ChainService.fees, BitcoinSendService.prepare). The sync service stores the mempool histogram it needs whatever
+//   the switch says.
 // - `lastPasskeyConfirmation`: `POST /v1/wallet/revoke/finish` refuses the last active passkey of an account without
 //   `confirmLast: true` (409 `LastCredential`, measure M-05). It has no route of its own: while it is off, the
 //   revocation behaves as without the feature.
 // - `liveUpdates`: `GET /v1/wallet/events`, a Server-Sent Events stream of the account's changes (`ready`, then
 //   `changed` with the kinds `chain`, `history`, `fiat`, `portfolio`), fed by the database notifications of the
-//   triggers of the migration `1799190000000-LiveAccountEvents` through one `LISTEN` connection of the process
+//   triggers of the migration `1799210000000-LiveAccountEvents` through one `LISTEN` connection of the process
 //   (README.md, "Live events"); while off, the route answers 403 `WalletFeatureDisabled` and the process does not
 //   listen. The triggers send their notifications whatever the switch says; nobody receives them then.
 // - `passwordWallet`: the wallet seed of a passkey without PRF, stored as device-made ciphertext under a personal
@@ -63,6 +68,7 @@ export const WALLET_FEATURES = [
   'hardwareWallets',
   'lastPasskeyConfirmation',
   'liveUpdates',
+  'nextBlockFee',
   'passwordWallet',
   'portfolioHistory',
   'sessionReloadSecret',

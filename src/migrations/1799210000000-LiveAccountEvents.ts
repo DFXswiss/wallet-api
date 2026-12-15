@@ -121,8 +121,8 @@ export const LIVE_FUNCTIONS = ['live_account_row_changed', 'live_account_rows_ch
  * database. The functions run with the rights of the writer (`wallet_sync` reads every table they read); `EXECUTE` is
  * revoked from `PUBLIC`, which does not stop a trigger, only a direct call.
  */
-export class LiveAccountEvents1799190000000 implements MigrationInterface {
-  name = 'LiveAccountEvents1799190000000';
+export class LiveAccountEvents1799210000000 implements MigrationInterface {
+  name = 'LiveAccountEvents1799210000000';
 
   async up(queryRunner: QueryRunner): Promise<void> {
     await queryRunner.query(`CREATE FUNCTION "live_account_row_changed"() RETURNS trigger LANGUAGE plpgsql AS $$

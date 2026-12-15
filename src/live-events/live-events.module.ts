@@ -10,7 +10,7 @@ import { LiveConnectionSource, poolConnectionSource } from './live-events.listen
 /**
  * Live account events (README.md, "Live events"; feature `liveUpdates`): one `LISTEN` connection of the process taken
  * from its own database pool, and the open streams of `GET /v1/wallet/events`. Only this service's database is read
- * (docs/architecture-rule.md); the triggers of the migration `1799190000000-LiveAccountEvents` send the notifications.
+ * (docs/architecture-rule.md); the triggers of the migration `1799210000000-LiveAccountEvents` send the notifications.
  */
 @Module({
   imports: [AuthModule, WalletConfigModule],

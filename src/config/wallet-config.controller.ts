@@ -75,6 +75,14 @@ class WalletFeaturesDto {
   })
   liveUpdates: boolean;
 
+  @ApiProperty({
+    description:
+      'Next-block fee rate (nextBlock of GET /v1/wallet/bitcoin/:blockchain/fees) and, with customFeeRate, the ' +
+      'custom fee bound up to 1000 sat/vB',
+    example: false,
+  })
+  nextBlockFee: boolean;
+
   @ApiProperty({ description: 'Wallet seed of a passkey without PRF under a personal password', example: false })
   passwordWallet: boolean;
 
