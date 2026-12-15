@@ -1791,8 +1791,10 @@ confirm. The pull request that merges second (this one or the one with the e-mai
   another payment's challenge, a used or expired challenge, another session, and a passkey-shaped answer; a passkey
   account is refused with the e-mail form.
 
-Without the provider an e-mail account gets 404 at begin and 403 `TransactionConfirmationRequired` at every signed
-submit while both features are on, so the pull request that merges second does not merge without these lines.
+Without the provider, while both features are on, an e-mail account gets 404 `PasskeyCredentialNotFound` at begin,
+and a signed submit gets 403 `TransactionConfirmationRequired` without `confirmation` and 400
+`TransactionConfirmationInvalid` with any `confirmation`, so it can never queue a payment; the pull request that merges
+second does not merge without these lines.
 
 A later route that queues a signed payment itself (not through `POST submit`) calls the same check in two places, as `POST
 submit` does: `const checked = await this.sendService.confirmationOrQueued(walletAccountId, sessionKey, { blockchain,

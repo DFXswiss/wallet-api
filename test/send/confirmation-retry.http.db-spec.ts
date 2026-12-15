@@ -22,10 +22,13 @@ import { allFamiliesOn } from '../wallet-families.fixtures';
 import { featuresWith } from '../wallet-features.fixtures';
 
 /**
- * Feature transactionPasskeyConfirmation, a retry after an unknown outcome over HTTP on Postgres: the whole service, a
- * software passkey and the real check. The retry reads no outgoing row of its payment, then the earlier attempt queues
- * the payment and uses the confirmation up, and only then the retry's check runs. The retry must answer the queued
- * payment, not 400 TransactionConfirmationInvalid.
+ * Feature transactionPasskeyConfirmation, a retry after an unknown outcome over HTTP on Postgres: AppModule with a
+ * software passkey and the module's real check, with three overrides: all wallet families on, the feature switches of
+ * the test, and BitcoinSendService built here by a factory from the module's own config, store, switches and
+ * TransactionConfirmations, only to shorten its wait for the broadcaster. That the module itself injects the check is
+ * tested in confirmation-wiring.db-spec.ts. The retry reads no outgoing row of its payment, then the earlier attempt
+ * queues the payment and uses the confirmation up, and only then the retry's check runs. The retry must answer the
+ * queued payment, not 400 TransactionConfirmationInvalid.
  */
 
 const REGTEST = 'BitcoinRegtest';
