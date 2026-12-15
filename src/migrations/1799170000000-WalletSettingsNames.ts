@@ -6,16 +6,6 @@ export const WALLET_CURRENCIES = ['CHF', 'EUR', 'USD'] as const;
 /** The longest name of a watch-only wallet, in characters. */
 export const MAX_WALLET_NAME_LENGTH = 64;
 
-/** Adds the name of a watch-only wallet to `account_wallet` with its check and its column grant. */
-export async function addWalletNameColumn(queryRunner: QueryRunner): Promise<void> {
-  await queryRunner.query(
-    `ALTER TABLE "account_wallet" ADD COLUMN "name" text NULL CONSTRAINT "CHK_account_wallet_name" CHECK (
-      "name" IS NULL
-      OR ("kind" IN ('xpub', 'address') AND char_length("name") BETWEEN 1 AND ${MAX_WALLET_NAME_LENGTH}))`,
-  );
-  await queryRunner.query(`GRANT UPDATE ("name") ON "account_wallet" TO "${API_ROLE}"`);
-}
-
 /**
  * The wallet data the device no longer keeps (owner decision of 2026-12-12: the device stores no wallet data), stored
  * here instead:
@@ -30,9 +20,22 @@ export async function addWalletNameColumn(queryRunner: QueryRunner): Promise<voi
  * Grants: the endpoints read, insert, and update the settings (no delete: the row goes with its account) and update
  * only the name of a wallet (`account_wallet` keeps its other grants: rows are written once and deleted). The sync
  * service reads neither.
+ *
+ * The file exports no function besides this class: the application loads every export function of a migration file as
+ * a migration (the glob of `migrations` in app.module.ts), so the name column step is a static member.
  */
 export class WalletSettingsNames1799170000000 implements MigrationInterface {
   name = 'WalletSettingsNames1799170000000';
+
+  /** Adds the name of a watch-only wallet to `account_wallet` with its check and its column grant. */
+  static async addWalletNameColumn(queryRunner: QueryRunner): Promise<void> {
+    await queryRunner.query(
+      `ALTER TABLE "account_wallet" ADD COLUMN "name" text NULL CONSTRAINT "CHK_account_wallet_name" CHECK (
+        "name" IS NULL
+        OR ("kind" IN ('xpub', 'address') AND char_length("name") BETWEEN 1 AND ${MAX_WALLET_NAME_LENGTH}))`,
+    );
+    await queryRunner.query(`GRANT UPDATE ("name") ON "account_wallet" TO "${API_ROLE}"`);
+  }
 
   async up(queryRunner: QueryRunner): Promise<void> {
     await queryRunner.query(requireRoleSql(API_ROLE));
@@ -45,7 +48,7 @@ export class WalletSettingsNames1799170000000 implements MigrationInterface {
       CONSTRAINT "CHK_wallet_account_setting_currency" CHECK ("currency" IN (${currencies}))
     )`);
     await queryRunner.query(`GRANT SELECT, INSERT, UPDATE ON "wallet_account_setting" TO "${API_ROLE}"`);
-    await addWalletNameColumn(queryRunner);
+    await WalletSettingsNames1799170000000.addWalletNameColumn(queryRunner);
   }
 
   async down(queryRunner: QueryRunner): Promise<void> {

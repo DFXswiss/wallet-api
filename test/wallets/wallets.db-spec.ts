@@ -18,7 +18,7 @@ import {
   parseSlots,
 } from '../../src/encrypted-secret/encrypted-secret.format';
 import { WalletManagement1799010000000 } from '../../src/migrations/1799010000000-WalletManagement';
-import { addWalletNameColumn } from '../../src/migrations/1799170000000-WalletSettingsNames';
+import { WalletSettingsNames1799170000000 } from '../../src/migrations/1799170000000-WalletSettingsNames';
 import { BitcoinStore } from '../../src/sync/bitcoin/bitcoin-store';
 import { SyncDatabase } from '../../src/sync/database';
 import { parseExtendedKey, publicKeyAddresses } from '../../src/wallets/wallet-keys';
@@ -1835,7 +1835,7 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
       if (count === 0) {
         const runner = owner.createQueryRunner();
         try {
-          await addWalletNameColumn(runner);
+          await WalletSettingsNames1799170000000.addWalletNameColumn(runner);
         } finally {
           await runner.release();
         }
