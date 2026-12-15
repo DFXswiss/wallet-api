@@ -188,12 +188,31 @@ describe('release gate of main: the workflow', () => {
   it('starts nothing: no workflow, no heavy suite, no re-run; its only Actions write is the cancel of its own run', () => {
     const start =
       /\bgh\s+workflow\s+run\b|\bgh\s+run\s+rerun\b|\/dispatches\b|\/rerun|\bnpm\b|\bnpx\b|wallet-api-heavy\.ya?ml\s+--ref/;
-    // the pending descriptions name the manual start for people; no line of the script runs it
-    const code = script
-      .split('\n')
-      .filter((line) => !/^\s*#/.test(line) && !/item .*"not started - start by hand/.test(line) && !/^#/.test(line))
-      .join('\n');
+    // The pending descriptions name the manual start for people as data: a line that only passes one quoted text to
+    // `item ... pending` and runs nothing. The text runs to the end of the line and holds plain text and ${VAR}
+    // expansions only (no $( ), no backtick, no second command), so the exempt line can never start anything. Exactly
+    // two lines are such hints: the light and heavy hint and the E2E hint.
+    const hint =
+      /^\s*item "\$\{[A-Za-z0-9_]+\}" pending "not started(?: - start by hand)?: gh workflow run (?:[^"\\`$]|\$\{[A-Za-z0-9_]+\})*"$/;
+    const codeOf = (text: string) =>
+      text
+        .split('\n')
+        .filter((line) => !/^\s*#/.test(line) && !hint.test(line))
+        .join('\n');
+    expect(script.split('\n').filter((line) => hint.test(line))).toHaveLength(2);
+    const code = codeOf(script);
     expect(start.test(code)).toBe(false);
+    // a real start is still refused, also next to or inside a hint, or as a hint that is no pending description
+    for (const line of [
+      '  gh workflow run wallet-api-heavy.yml --ref staging',
+      '  item "${E2E_ITEM}" pending "not started: gh workflow run x.yml"; gh workflow run y.yml',
+      '  item "${E2E_ITEM}" pending "not started: gh workflow run $(gh workflow run y.yml)"',
+      '  item "${E2E_ITEM}" pending "not started: gh workflow run `gh workflow run y.yml`"',
+      '  item "${E2E_ITEM}" failure "not started: gh workflow run x.yml"',
+      '  gh api -X POST "repos/${REPO}/actions/workflows/x.yml/dispatches"',
+    ]) {
+      expect({ line, refused: start.test(codeOf(`${script}\n${line}\n`)) }).toEqual({ line, refused: true });
+    }
     // what the workflow runs (its comments name the manual start of the heavy suites for people)
     expect([...steps, ...verdictSteps].some((step) => start.test(String(step.run ?? '')))).toBe(false);
     // every write: the statuses, and the cancel of this run (RUN_ID) only
