@@ -1463,6 +1463,10 @@ that the replacement pays only back to the wallet, shows the fee and the refund,
   transaction) for the replacement's size. The size is the upper bound of one P2WPKH output and the payment's P2WPKH
   inputs, so the real fee rate is at least the reported one. 422 `CancelNotAffordable` when the refund would be below
   294 sat.
+- **The payment it replaces.** The answer carries `originalTransaction`, the signed transaction of the payment as it
+  was submitted (hex). Its txid is `replacesTxid` and the PSBT spends every one of its inputs with the previous
+  transaction of each, so the device proves the payment's fee (its inputs minus its outputs) and its size from it
+  instead of trusting `originalFee`, and bounds the replacement's fee by what the replacement rules ask of that fee.
 - **Address.** The change address of the payment, or the address of its first input when it had no change: both are
   provably the wallet's (the wallet chose the one and signed for the other) for every kind of wallet, also for a
   private-key wallet with one address. No new address is derived for it.

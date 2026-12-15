@@ -228,10 +228,13 @@ describe('prepareCancel', () => {
       refund: 99_670,
       originalFee: 282,
       originalAmount: 40_000,
+      // The signed payment as it was submitted (SEC-276): the device proves the payment's fee from it.
+      originalTransaction: signedHex(payment),
       totalInput: 100_000,
       inputs: payment.inputs,
       outputs: [{ address: CHANGE, value: 99_670, kind: 'destination' }],
     });
+    expect(parseRawTransaction(Buffer.from(cancel.originalTransaction, 'hex')).txid).toBe(payment.txid);
     expect(signed.inputs).toHaveLength(1);
     const psbt = btc.Transaction.fromPSBT(new Uint8Array(Buffer.from(cancel.psbt, 'base64')));
     expect(psbt.inputsLength).toBe(1);
