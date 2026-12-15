@@ -112,6 +112,11 @@ The guard takes its AI attribution patterns from the Actions variable `A38_ATTRI
 `attribution_patterns` of `a38-guard.yml`); without it every assessed pull request fails (section "Attribution
 patterns" of the guard guide).
 
+This is a public repository. The trusted `.github/pr-guard.json` sets `"public_ci_on_github": true`, so a pull request
+needs no author local CI report: the guard records the reason `public repository`, and the required light checks of
+`lifecycle.required_checks` are the Ready gate. The reviews, the required light checks and a pull request without
+conflict stay required.
+
 Required before every merge: these npm scripts, the light checks, pass on the head of the pull request. They run in
 GitHub Actions on GitHub-hosted runners, one job each of `.github/workflows/wallet-api-ci.yml` (the check name in
 brackets), and need no service. Without a green run of every light check on the head the pull request is not merged.
