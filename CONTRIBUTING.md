@@ -435,6 +435,7 @@ DFXswiss/app.
    ceiling needs the owner's decision.
 9. A pull request that changes anything listed in 5 to 8 other than by a new version beside it is rejected; reviews
    report it as a defect.
+
 ## Test and review protocol
 
 The A38 test and review protocol of the DFX core repositories applies here: section "Test and review protocol" of
