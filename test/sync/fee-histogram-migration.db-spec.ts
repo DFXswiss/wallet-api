@@ -1,6 +1,6 @@
 import { DataSource } from 'typeorm';
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
-import { FeeHistogram1799180000000 } from '../../src/migrations/1799180000000-FeeHistogram';
+import { FeeHistogram1799190000000 } from '../../src/migrations/1799190000000-FeeHistogram';
 import { freshSchema } from './support/database';
 
 const columns = (source: DataSource) =>
@@ -16,7 +16,7 @@ const insert = (source: DataSource, histogram: string | null) =>
     [histogram],
   );
 
-describe('migration FeeHistogram1799180000000', () => {
+describe('migration FeeHistogram1799190000000', () => {
   let source: DataSource;
 
   beforeAll(async () => {
@@ -43,9 +43,9 @@ describe('migration FeeHistogram1799180000000', () => {
   it('goes down and up again', async () => {
     const runner = source.createQueryRunner();
     try {
-      await new FeeHistogram1799180000000().down(runner);
+      await new FeeHistogram1799190000000().down(runner);
       expect(await columns(source)).toEqual([]);
-      await new FeeHistogram1799180000000().up(runner);
+      await new FeeHistogram1799190000000().up(runner);
       expect(await columns(source)).toEqual([{ table: 'btc_fee_estimate' }]);
     } finally {
       await runner.release();

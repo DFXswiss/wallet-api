@@ -1,8 +1,9 @@
 // The tests of the sync service, of the routes that read its tables (among them the receipts of chain transactions), of
 // the stored current prices (migration `1799110000000-PriceTick`), of sending through the database, of the central
 // asset registry, of the pre-computed portfolio (sync job, routes, migrations `1798800000000-PortfolioHistory` and
-// `1799120000000-PortfolioFiatHolding`), of the DFX history (migrations `1798950000000-DfxHistory` and
-// `1799130000000-HistoryPayoutKind`) and its business receipts and CoinTracking export, of the wallets
+// `1799120000000-PortfolioFiatHolding`), of the DFX history (migrations `1798950000000-DfxHistory`,
+// `1799130000000-HistoryPayoutKind` and `1799180000000-DfxTransactionAddress`) and its business receipts and
+// CoinTracking export, of the wallets
 // of an account (routes, migration `1799010000000-WalletManagement`), of the fiat balances (endpoint side in
 // test/fiat/, sync side in test/sync/dfx/, migration `1799100000000-FiatBalance`), of the reload secret of a session
 // (route, migration `1799140000000-SessionReloadSecret`), and of the feature switches and
@@ -96,6 +97,8 @@ module.exports = {
     'src/migrations/1799110000000-PriceTick.ts',
     // The kind `payout` of the merged history (the movements of the fiat balances).
     'src/migrations/1799130000000-HistoryPayoutKind.ts',
+    // The addresses of the DFX rows: the history shows only the DFX transactions of the wallet's addresses.
+    'src/migrations/1799180000000-DfxTransactionAddress.ts',
     // Step 6: sending through the database (endpoint side).
     'src/bitcoin/bitcoin-send.controller.ts',
     'src/bitcoin/bitcoin-send.service.ts',
@@ -107,7 +110,7 @@ module.exports = {
     // Fee rates in 0.1 sat/vB steps in the prepared payments.
     'src/migrations/1799170000000-FractionalFeeRate.ts',
     // The mempool fee histogram of the next-block rate (feature nextBlockFee).
-    'src/migrations/1799180000000-FeeHistogram.ts',
+    'src/migrations/1799190000000-FeeHistogram.ts',
     // The derivation of a hardware wallet's keys in a prepared payment.
     'src/bitcoin/hardware-wallet.ts',
     // Step 4: the price routes (endpoint side).
