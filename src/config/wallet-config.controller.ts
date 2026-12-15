@@ -1,7 +1,13 @@
 import { Controller, Get } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { ApiOkResponse, ApiProperty, ApiTags } from '@nestjs/swagger';
+import {
+  EMAIL_LOOKUP_SECRET_VARIABLE,
+  EMAIL_VERIFIER_SECRET_VARIABLE,
+  readEmailLoginSecrets,
+} from './email-login-secrets';
 import { WalletConfigResponse, WalletFamilies } from './wallet-families';
-import { WalletFeature, WalletFeatures } from './wallet-features';
+import { WalletFeature, WalletFeatures, effectiveWalletFeatures } from './wallet-features';
 
 class WalletFamiliesDto {
   @ApiProperty({ description: 'Bitcoin on-chain', example: true })
@@ -53,7 +59,8 @@ class WalletFeaturesDto {
 
   @ApiProperty({
     description:
-      'E-mail and password login of a password wallet account (/v1/wallet/email/*; also needs passwordWallet)',
+      'E-mail and password login of a password wallet account (/v1/wallet/email/*). The effective state: true only ' +
+      'while the routes work, its switch and passwordWallet on and the two secrets of the e-mail login set',
     example: false,
   })
   emailPasswordLogin: boolean;
@@ -142,15 +149,30 @@ class WalletConfigDto implements WalletConfigAnswer {
 @ApiTags('config')
 @Controller('wallet/config')
 export class WalletConfigController {
+  /** Whether the two secrets of the e-mail login are set (boot has refused a malformed pair already). */
+  private readonly emailLoginConfigured: boolean;
+
   constructor(
     private readonly families: WalletFamilies,
     private readonly features: WalletFeatures,
-  ) {}
+    config: ConfigService,
+  ) {
+    this.emailLoginConfigured =
+      readEmailLoginSecrets({
+        [EMAIL_LOOKUP_SECRET_VARIABLE]: config.get<string>(EMAIL_LOOKUP_SECRET_VARIABLE),
+        [EMAIL_VERIFIER_SECRET_VARIABLE]: config.get<string>(EMAIL_VERIFIER_SECRET_VARIABLE),
+        WALLET_SESSION_SECRET: config.get<string>('WALLET_SESSION_SECRET'),
+      }) !== undefined;
+  }
 
-  // Public: the app shows exactly the families and features that are true here.
+  // Public: the app shows exactly the families and features that are true here. Each feature is its effective state
+  // (`effectiveWalletFeatures`): `emailPasswordLogin` only while its routes work.
   @Get()
   @ApiOkResponse({ type: WalletConfigDto })
   get(): WalletConfigAnswer {
-    return { ...this.families.toResponse(), features: this.features.toResponse() };
+    return {
+      ...this.families.toResponse(),
+      features: effectiveWalletFeatures(this.features.toResponse(), this.emailLoginConfigured),
+    };
   }
 }

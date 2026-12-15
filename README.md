@@ -213,7 +213,10 @@ A feature that is deployed before it is released has a switch of its own in each
 `walletFeatures` (src/config/wallet-features.ts). Every file must set every feature to `true` or `false`; a missing
 switch, another value, or an unknown feature stops boot. While a feature is off, its routes answer 403
 `WalletFeatureDisabled` before any other work (no session check, no validation, no database access), and everything
-else behaves as without the feature. `GET /v1/wallet/config` lists every feature with its switch under `features`.
+else behaves as without the feature. `GET /v1/wallet/config` lists every feature under `features` with its effective
+state: its switch, except for a feature that needs more than its own switch, which is `true` only while its routes work
+(today `emailPasswordLogin`, below). Wallet features have their switches only in this service; the app reads them from
+there (an absent key counts as off).
 Which feature is on in which environment is stated only in `src/config/environments/<env>.ts` (CONTRIBUTING.md, "Feature
 configuration" and "Switch changes"); the tests of a feature set its switch themselves. A feature that is a request
 field or value of a route that stays on refuses it while off as named below, with the same answer or, for a
@@ -244,6 +247,11 @@ field or value of a route that stays on refuses it while off as named below, wit
   e-mail address and a password instead of a passkey (section "E-mail login"). The routes also need `passwordWallet`:
   while either is off they answer 403 `WalletFeatureDisabled` before any other work. An e-mail account created while it
   was on keeps its session routes and its seed while it is off, but cannot sign in again until it is on.
+  `features.emailPasswordLogin` of `GET /v1/wallet/config` is its effective state, not the switch alone: `true` only
+  while the routes work, that is while `emailPasswordLogin` and `passwordWallet` are both on and the two secrets of the
+  e-mail login are set (section "Configuration"); in every other combination `false`. A wallet feature has its switch
+  only here; the app reads it from `features` (an absent key counts as off) and offers the e-mail login exactly while
+  this field is `true`.
 - `fiatBalances`: `GET /v1/wallet/fiat` and the fiat balance job `dfx.fiat-balances` (section "Fiat balances"; it runs
   only while `dfxHistory` is on as well), and, with `dfxHistory` and `portfolioHistory`, the fiat balances as assets of
   the portfolio with the fiat rate job `dfx.fiat-rates` (section "Portfolio"). Switching it on in Staging and Production
@@ -2669,7 +2677,10 @@ both 503 `PasskeyNotConfigured` on an instance without a relying party, as on th
 
 A wallet account that signs in with an e-mail address and a password instead of a passkey (feature
 `emailPasswordLogin`, which also needs `passwordWallet`; section "Features": while either is off, every route of this
-section answers 403 `WalletFeatureDisabled` before any other work). It is the password wallet (section "Password
+section answers 403 `WalletFeatureDisabled` before any other work, and without the two secrets of section
+"Configuration" 503 `EmailLoginNotConfigured`). Whether the routes work is answered by `GET /v1/wallet/config`:
+`features.emailPasswordLogin` is the effective state, `true` exactly while both switches are on and both secrets are
+set (section "Features"); the client offers the e-mail login only then. It is the password wallet (section "Password
 wallet") with the passkey replaced by the address and a login proof: an account with seed protection `password` and no
 passkey, whose seed is stored with `GET` and `POST /v1/wallet/seed` in exactly the password wallet's envelope. Nothing
 of the seed format changes. Every route reads and writes only the database of this service. Binary fields are
