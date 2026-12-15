@@ -728,6 +728,14 @@ export class PasskeyService {
   // The passkeys of the account, newest first. `lastActive` marks the only active passkey of the account (M-05): the
   // app warns before it blocks that one and never counts the list itself. With two or more active passkeys, or none,
   // every row has `lastActive: false`.
+  /**
+   * Whether the account has any passkey credential, active or revoked. An account that ever had a passkey is a passkey
+   * account for the transaction confirmation (`TransactionConfirmations`), whatever else it has.
+   */
+  async hasAnyCredential(walletAccountId: string): Promise<boolean> {
+    return (await this.credentials.findOneBy({ walletAccountId })) !== null;
+  }
+
   async listCredentials(walletAccountId: string) {
     const credentials = await this.credentials.find({
       where: { walletAccountId },

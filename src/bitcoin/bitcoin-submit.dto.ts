@@ -19,6 +19,15 @@ export class TransactionConfirmationDto {
     description: 'The `PublicKeyCredential` of `navigator.credentials.get` as JSON (WebAuthn level 3), no PRF results.',
   })
   response: Record<string, unknown>;
+
+  @ApiPropertyOptional({
+    description:
+      'Instead of `challengeId` and `response`, for an e-mail account only (it has no passkey; feature ' +
+      '`emailPasswordLogin`): the login proof the device derives from the entered wallet password, as at the e-mail ' +
+      'login. wallet-api decides the kind of the account from its database; a passkey account always needs the ' +
+      'assertion (README.md, "Transaction confirmation").',
+  })
+  loginProof?: string;
 }
 
 /** `POST /v1/wallet/bitcoin/:blockchain/prepare/:prepareId/confirm/begin`: WebAuthn request options and their id. */

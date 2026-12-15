@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto';
-import { TransactionConfirmations } from '../../src/bitcoin/transaction-confirmations';
+import { PasswordConfirmations, TransactionConfirmations } from '../../src/bitcoin/transaction-confirmations';
 import { BitcoinSendService } from '../../src/bitcoin/bitcoin-send.service';
 import { BitcoinSendStore } from '../../src/bitcoin/bitcoin-send.store';
 import { walletError } from '../../src/common/wallet-error';
@@ -584,6 +584,109 @@ describe('a send service without the check', () => {
       code: 'TransactionConfirmationInvalid',
     });
     expect(store.outbox.size).toBe(0);
+  });
+});
+
+// An e-mail account (wallet-api#183) has no passkey: it confirms with its login proof, checked against its verifier by
+// the provider #183 registers. The kind of the account comes from the database (the provider and the passkey table),
+// never from the request; a passkey account is checked with its bound assertion whatever the provider says.
+describe('the confirmation of an e-mail account (PasswordConfirmations)', () => {
+  const TARGET = { blockchain: REGTEST, prepareId: randomUUID(), txid: 'c'.repeat(64) };
+  const PROOF = 'A'.repeat(43);
+  const PASSKEY_CONFIRMATION = { challengeId: 'c', response: { id: 'x' } };
+  const VERIFIED = { challengeId: 'c', challenge: 'x', walletAccountId: ACCOUNT, sessionKey: SESSION, credentialId: 'k' };
+
+  function checkWith(options: { emailAccount: boolean; hasPasskey: boolean; proofValid?: boolean; provider?: boolean }) {
+    const passkeys = {
+      verifyConfirmation: jest.fn(async () => VERIFIED),
+      hasAnyCredential: jest.fn(async () => options.hasPasskey),
+    };
+    const passwords = {
+      isPasswordAccount: jest.fn(async () => options.emailAccount),
+      verifyLoginProof: jest.fn(async () => options.proofValid !== false),
+    };
+    const check = new TransactionConfirmations(
+      featuresWith({ transactionPasskeyConfirmation: true }),
+      passkeys as never,
+      options.provider === false ? undefined : (passwords as PasswordConfirmations),
+    );
+    return { check, passkeys, passwords };
+  }
+
+  const code = (run: () => Promise<unknown>) => walletCodeAsync(run);
+
+  it('counts an account as a passkey account once it has had any passkey, also a revoked one', async () => {
+    const setup = await confirmationSetup();
+    await expect(setup.passkeys.hasAnyCredential(ACCOUNT)).resolves.toBe(false);
+    await setup.passkeyOf(ACCOUNT);
+    await expect(setup.passkeys.hasAnyCredential(ACCOUNT)).resolves.toBe(true);
+    setup.credentials[0].revokedAt = new Date();
+    await expect(setup.passkeys.hasAnyCredential(ACCOUNT)).resolves.toBe(true);
+    await expect(setup.passkeys.hasAnyCredential(OTHER_ACCOUNT)).resolves.toBe(false);
+  });
+
+  it('accepts the login proof of an e-mail account and uses nothing up', async () => {
+    const { check, passkeys, passwords } = checkWith({ emailAccount: true, hasPasskey: false });
+    await expect(check.check(ACCOUNT, SESSION, TARGET, { loginProof: PROOF })).resolves.toBeNull();
+    expect(passwords.verifyLoginProof).toHaveBeenCalledWith(ACCOUNT, PROOF);
+    expect(passkeys.verifyConfirmation).not.toHaveBeenCalled();
+  });
+
+  it('refuses an e-mail account without a valid login proof', async () => {
+    const wrong = checkWith({ emailAccount: true, hasPasskey: false, proofValid: false });
+    expect(await code(() => wrong.check.check(ACCOUNT, SESSION, TARGET, { loginProof: PROOF }))).toEqual({
+      status: 400,
+      code: 'TransactionConfirmationInvalid',
+    });
+    const { check, passwords } = checkWith({ emailAccount: true, hasPasskey: false });
+    for (const confirmation of [PASSKEY_CONFIRMATION, { loginProof: '' }, { loginProof: 'x'.repeat(257) }, { loginProof: 42 }, 'x']) {
+      expect(await code(() => check.check(ACCOUNT, SESSION, TARGET, confirmation))).toEqual({
+        status: 400,
+        code: 'TransactionConfirmationInvalid',
+      });
+    }
+    expect(passwords.verifyLoginProof).not.toHaveBeenCalled();
+    for (const missing of [undefined, null]) {
+      expect(await code(() => check.check(ACCOUNT, SESSION, TARGET, missing))).toEqual({
+        status: 403,
+        code: 'TransactionConfirmationRequired',
+      });
+    }
+    expect(await code(() => check.check(ACCOUNT, undefined, TARGET, { loginProof: PROOF }))).toEqual({
+      status: 400,
+      code: 'TransactionConfirmationInvalid',
+    });
+  });
+
+  it('checks a passkey account with its bound assertion, also when the provider calls it an e-mail account', async () => {
+    for (const options of [
+      { emailAccount: false, hasPasskey: true },
+      { emailAccount: true, hasPasskey: true },
+      { emailAccount: false, hasPasskey: false },
+      { emailAccount: true, hasPasskey: false, provider: false },
+    ]) {
+      const { check, passkeys, passwords } = checkWith(options);
+      await expect(check.check(ACCOUNT, SESSION, TARGET, PASSKEY_CONFIRMATION)).resolves.toBe(VERIFIED);
+      expect(passkeys.verifyConfirmation).toHaveBeenCalledWith(ACCOUNT, SESSION, TARGET, PASSKEY_CONFIRMATION);
+      // A login proof never replaces the assertion of a passkey account.
+      passkeys.verifyConfirmation.mockRejectedValueOnce(walletError(400, 'TransactionConfirmationInvalid'));
+      expect(await code(() => check.check(ACCOUNT, SESSION, TARGET, { loginProof: PROOF }))).toEqual({
+        status: 400,
+        code: 'TransactionConfirmationInvalid',
+      });
+      expect(passwords.verifyLoginProof).not.toHaveBeenCalled();
+    }
+  });
+
+  it('reads nothing while the feature is off', async () => {
+    const passwords = { isPasswordAccount: jest.fn(), verifyLoginProof: jest.fn() };
+    const check = new TransactionConfirmations(
+      featuresWith({ transactionPasskeyConfirmation: false }),
+      { verifyConfirmation: jest.fn(), hasAnyCredential: jest.fn() } as never,
+      passwords as PasswordConfirmations,
+    );
+    await expect(check.check(ACCOUNT, SESSION, TARGET, { loginProof: PROOF })).resolves.toBeNull();
+    expect(passwords.isPasswordAccount).not.toHaveBeenCalled();
   });
 });
 
