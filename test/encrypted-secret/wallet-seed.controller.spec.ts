@@ -33,6 +33,7 @@ const CLIENT = { key: 'client', networkKey: 'network' };
  */
 describe('wallet-seed routes over HTTP', () => {
   const calls: unknown[][] = [];
+  const reloadChecks: string[] = [];
   /** The step-up begin finds the challenge lock busy. */
   let beginBusy = false;
   const service = {
@@ -65,8 +66,13 @@ describe('wallet-seed routes over HTTP', () => {
           provide: SessionAccountService,
           useValue: {
             requireAccountId: async (token: string) => {
-              if (token !== 'good') throw walletError(401, 'SessionInvalid');
+              if (token !== 'good' && token !== 'idle') throw walletError(401, 'SessionInvalid');
               return ACCOUNT;
+            },
+            // 'idle': a live session whose reload a request found idle (SEC-260).
+            requireReloadLive: async (token: string) => {
+              reloadChecks.push(token);
+              if (token === 'idle') throw walletError(401, 'SessionInvalid');
             },
           },
         },
@@ -122,6 +128,19 @@ describe('wallet-seed routes over HTTP', () => {
 
   beforeEach(() => {
     calls.length = 0;
+    reloadChecks.length = 0;
+  });
+
+  it('reads the seed only while the session reload is live: 401 SessionInvalid after the idle limit (SEC-260)', async () => {
+    await start(true);
+    expect(await call('GET', '', undefined, 'idle')).toMatchObject({ status: 401, code: 'SessionInvalid' });
+    expect(calls).toEqual([]);
+    expect(reloadChecks).toEqual(['idle']);
+    expect(await call('GET', '')).toMatchObject({ status: 200 });
+    expect(reloadChecks).toEqual(['idle', 'good']);
+    // The other routes keep their own checks; the write budget and the step-up are unchanged.
+    expect(await call('POST', '/password/begin', {}, 'idle')).toMatchObject({ status: 200 });
+    expect(reloadChecks).toEqual(['idle', 'good']);
   });
 
   afterAll(async () => {
