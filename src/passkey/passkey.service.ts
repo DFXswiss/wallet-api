@@ -1,4 +1,4 @@
-import { Inject, Injectable } from '@nestjs/common';
+import { HttpException, Inject, Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { randomUUID } from 'node:crypto';
 import { DataSource, EntityManager, IsNull, Not, QueryFailedError, Repository } from 'typeorm';
@@ -154,12 +154,38 @@ export const RECORD_BEGIN_SQL = `WITH "expired" AS (
   DELETE FROM "passkey_ceremony_begin" WHERE "expires_at" <= $1
 )
 INSERT INTO "passkey_ceremony_begin" ("client_key", "client_network_key", "expires_at") VALUES ($2, $3, $4)`;
+/**
+ * Seconds until a client ($1) and its network ($2), as of $3, are both below their limits of begins ($4, $5) again: the
+ * time until the oldest unexpired begin record of each key that holds its limit expires (null when neither does, for
+ * example after a race with the expiry).
+ */
+export const SIGN_IN_RETRY_SQL = `
+WITH "client" AS (
+  SELECT count(*) AS "n", min("expires_at") AS "oldest" FROM "passkey_ceremony_begin"
+  WHERE "client_key" = $1 AND "expires_at" > $3
+), "network" AS (
+  SELECT count(*) AS "n", min("expires_at") AS "oldest" FROM "passkey_ceremony_begin"
+  WHERE "client_network_key" = $2 AND "expires_at" > $3
+)
+SELECT ceil(extract(epoch FROM GREATEST(
+  CASE WHEN "client"."n" >= $4 THEN "client"."oldest" END,
+  CASE WHEN "network"."n" >= $5 THEN "network"."oldest" END
+) - $3::timestamptz))::int AS "seconds"
+FROM "client", "network"`;
+/**
+ * The purposes of a challenge of one session of an account: counted like a revoke challenge (per session, per account
+ * and client, per account and network), each purpose apart. `confirm` is the passkey confirmation of one prepared
+ * payment (feature `transactionPasskeyConfirmation`, README.md "Transaction confirmation"); `password-confirm` is the
+ * transaction confirmation of an e-mail account (README.md, "E-mail login", "Transaction confirmation"), which stores no
+ * WebAuthn challenge but the nonce and digest of the payment its device signs with its confirmation key.
+ */
+const ACCOUNT_CEREMONIES: ReadonlySet<PasskeyChallengePurpose> = new Set<PasskeyChallengePurpose>([
+  'revoke',
+  'step-up',
+  'confirm',
+  'password-confirm',
+]);
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-
-/** The ceremonies of one session of an account, counted per session and account like a revocation. */
-function isSessionCeremony(purpose: PasskeyChallengePurpose): boolean {
-  return purpose === 'revoke' || purpose === 'step-up' || purpose === 'confirm';
-}
 
 /**
  * A checked transaction confirmation that is not used up yet (`PasskeyService.verifyConfirmation`). `credentialId` is
@@ -363,6 +389,61 @@ export class PasskeyService {
     });
     const stored = await this.storeChallenge(options.challenge, 'authenticate', null, client);
     return { options, challengeId: stored.id };
+  }
+
+  /**
+   * Counts a sign-in begin that stores no challenge (`POST /v1/wallet/email/prelogin`, README "E-mail login") against
+   * the client and network budget of the register and authenticate begins: checked before the challenge lock, then
+   * again under it, where it is recorded, exactly as {@link beginAuthentication} does; 429 `ChallengeRateLimited` once
+   * the client or its network is at its limit, 503 `ChallengeLockBusy` when the lock is not free in time. Without a
+   * public client address (null) nothing is counted, as for an authenticate begin, which then counts only in its pool.
+   * Both refusals carry `retryAfter` in whole seconds (the e-mail routes send it in the body and as `Retry-After`): for
+   * 429 the time until the oldest counted begin of the client or network at its limit leaves the window, for 503 2.
+   */
+  async takeSignInBegin(client: ClientKeys | null): Promise<void> {
+    if (client === null) {
+      return;
+    }
+    if (!client.key) {
+      throw new Error('A sign-in begin needs a non-empty client key');
+    }
+    try {
+      await this.checkCeremonyLimits(this.challenges, new Date(), client.key, client.networkKey);
+      await this.dataSource.transaction(async (manager) => {
+        await manager.query(`SELECT set_config('lock_timeout', $1, true)`, [`${CHALLENGE_LOCK_TIMEOUT_MS}ms`]);
+        await manager.query('SELECT pg_advisory_xact_lock($1::bigint)', [CHALLENGE_ADVISORY_LOCK]);
+        const now = new Date();
+        const challenges = manager.withRepository(this.challenges);
+        await this.checkCeremonyLimits(challenges, now, client.key, client.networkKey);
+        await this.recordBegin(challenges, now, client.key, client.networkKey);
+      });
+    } catch (error) {
+      if (lockNotAvailable(error)) {
+        throw walletError(503, 'ChallengeLockBusy', { retryAfter: CHALLENGE_RETRY_AFTER_SECONDS });
+      }
+      if (
+        error instanceof HttpException &&
+        (error.getResponse() as { code?: unknown }).code === 'ChallengeRateLimited'
+      ) {
+        throw walletError(429, 'ChallengeRateLimited', { retryAfter: await this.signInRetryAfter(client) });
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Whole seconds (at least 1) until the client, or its network, is below its limit of begins again: until the oldest
+   * counted begin of each one at its limit expires.
+   */
+  private async signInRetryAfter(client: ClientKeys): Promise<number> {
+    const [row] = (await this.challenges.query(SIGN_IN_RETRY_SQL, [
+      client.key,
+      client.networkKey,
+      new Date(),
+      MAX_LIVE_CHALLENGES_PER_CLIENT,
+      MAX_LIVE_CHALLENGES_PER_NETWORK,
+    ])) as { seconds: number | null }[];
+    return Math.max(1, row.seconds ?? 1);
   }
 
   async finishAuthentication(body: unknown): Promise<{ token: string; accountId: string }> {
@@ -588,6 +669,29 @@ export class PasskeyService {
     };
   }
 
+  /**
+   * Stores the challenge of a transaction confirmation of an e-mail account (`challenge`, base64url: a nonce and the
+   * digest of the payment, `EmailConfirmations`) under the purpose `password-confirm`, bound to the account and the
+   * session, for 5 minutes, with the limits of a revoke challenge under its own purpose (429 `ChallengeRateLimited`, 503
+   * `ChallengeLockBusy`). Answers its id. No passkey is involved: the account has none.
+   */
+  async storePasswordConfirmation(
+    walletAccountId: string,
+    sessionKey: string,
+    client: ClientKeys | null,
+    challenge: string,
+  ): Promise<string> {
+    const stored = await this.storeChallenge(
+      challenge,
+      'password-confirm',
+      walletAccountId,
+      client,
+      randomUUID(),
+      sessionKey,
+    );
+    return stored.id;
+  }
+
   /** The begin of a ceremony of one session of an account (`revoke`, `step-up` or `confirm`). */
   private async beginAccountCeremony(
     purpose: 'revoke' | 'step-up' | 'confirm',
@@ -779,8 +883,8 @@ export class PasskeyService {
     id = randomUUID(),
     sessionKey: string | null = null,
   ): Promise<PasskeyChallenge> {
-    // A step-up or confirm challenge is counted like a revoke challenge, under its own purpose.
-    const revoke = isSessionCeremony(purpose);
+    // A step-up, confirm or password-confirm challenge is counted like a revoke challenge, under its own purpose.
+    const revoke = ACCOUNT_CEREMONIES.has(purpose);
     // A revocation is owned by its account and session; an unowned one would escape the per-session limit.
     if (revoke && (!walletAccountId || !sessionKey)) {
       throw new Error('A revoke challenge needs its wallet account and session');
@@ -816,7 +920,7 @@ export class PasskeyService {
     id: string,
     sessionKey: string | null,
   ): Promise<PasskeyChallenge> {
-    const revoke = isSessionCeremony(purpose);
+    const revoke = ACCOUNT_CEREMONIES.has(purpose);
     return this.dataSource.transaction(async (manager) => {
       await manager.query(`SELECT set_config('lock_timeout', $1, true)`, [`${CHALLENGE_LOCK_TIMEOUT_MS}ms`]);
       await manager.query('SELECT pg_advisory_xact_lock($1::bigint)', [CHALLENGE_ADVISORY_LOCK]);

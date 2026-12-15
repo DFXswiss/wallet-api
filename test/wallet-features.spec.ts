@@ -45,6 +45,7 @@ describe('wallet feature configuration', () => {
       'chainReceipts',
       'customFeeRate',
       'dfxHistory',
+      'emailPasswordLogin',
       'fiatBalances',
       'fiatValues',
       'hardwareWallets',
@@ -69,6 +70,7 @@ describe('wallet feature configuration', () => {
     expect(isWalletFeature('chainReceipts')).toBe(true);
     expect(isWalletFeature('customFeeRate')).toBe(true);
     expect(isWalletFeature('dfxHistory')).toBe(true);
+    expect(isWalletFeature('emailPasswordLogin')).toBe(true);
     expect(isWalletFeature('fiatBalances')).toBe(true);
     expect(isWalletFeature('fiatValues')).toBe(true);
     expect(isWalletFeature('hardwareWallets')).toBe(true);
@@ -225,6 +227,17 @@ describe('WalletFeatureGuard over HTTP', () => {
     }
   }
 
+  // A controller that names two features, as the e-mail login needs `emailPasswordLogin` and `passwordWallet`.
+  @Controller('wallet/list-probe')
+  @RequireWalletFeature('ultra', 'walletManagement')
+  @UseGuards(WalletFeatureGuard)
+  class ListController {
+    @Get()
+    get() {
+      return work();
+    }
+  }
+
   @Controller('wallet/unmarked-probe')
   @UseGuards(WalletFeatureGuard)
   class UnmarkedController {
@@ -259,7 +272,7 @@ describe('WalletFeatureGuard over HTTP', () => {
     await app?.close();
     const features = new WalletFeatures(switches);
     const moduleRef = await Test.createTestingModule({
-      controllers: [ProbeController, UnmarkedController, PairController],
+      controllers: [ProbeController, UnmarkedController, PairController, ListController],
       providers: [WalletFeatureGuard, { provide: WalletFeatures, useValue: features }],
     }).compile();
     app = moduleRef.createNestApplication({ logger: false });
@@ -309,6 +322,24 @@ describe('WalletFeatureGuard over HTTP', () => {
       }
       expect((await fetch(`${baseUrl}/v1/wallet/pair-probe/plain`)).status).toBe(plain);
       expect(work).toHaveBeenCalledTimes((named === 200 ? 1 : 0) + (plain === 200 ? 1 : 0));
+    },
+  );
+
+  it.each([
+    [true, true, 200],
+    [true, false, 403],
+    [false, true, 403],
+    [false, false, 403],
+  ])(
+    'runs a controller that names two features only while both are on (ultra %s, walletManagement %s)',
+    async (ultra, walletManagement, status) => {
+      await start(ultra, { ...allFeatures(!ultra), ultra, walletManagement });
+      const response = await fetch(`${baseUrl}/v1/wallet/list-probe`);
+      expect(response.status).toBe(status);
+      expect(work).toHaveBeenCalledTimes(status === 200 ? 1 : 0);
+      if (status === 403) {
+        expect(await response.json()).toMatchObject({ code: 'WalletFeatureDisabled' });
+      }
     },
   );
 

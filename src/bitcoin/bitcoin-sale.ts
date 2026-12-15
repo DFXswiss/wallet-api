@@ -32,9 +32,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  * `currency`, `amount` above zero and an optional `payoutAccount` (masked, or null) answers 400 `SaleInvalid`.
  */
 export function parseSale(value: unknown): BitcoinSale | undefined {
-  if (value === undefined) {
-    return undefined;
-  }
+  return value === undefined ? undefined : checkSale(value);
+}
+
+/** A present `sale`, checked as {@link parseSale} says: the sale, or 400 `SaleInvalid`. */
+function checkSale(value: unknown): BitcoinSale {
   if (!isRecord(value) || Object.keys(value).some((key) => !['currency', 'amount', 'payoutAccount'].includes(key))) {
     throw walletError(400, 'SaleInvalid');
   }
@@ -60,7 +62,7 @@ export function parseSale(value: unknown): BitcoinSale | undefined {
  */
 export function storedSale(value: unknown): BitcoinSale | null {
   try {
-    return value === null || value === undefined ? null : (parseSale(value) ?? null);
+    return value === null || value === undefined ? null : checkSale(value);
   } catch {
     return null;
   }

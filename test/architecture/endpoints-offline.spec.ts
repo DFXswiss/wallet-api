@@ -70,6 +70,19 @@ const SPARK_RECEIVE = '00000000-0000-4000-8000-0000000005b1';
 const SPARK_SEND = '00000000-0000-4000-8000-0000000005c1';
 const SPARK_REFUSED_SEND = '00000000-0000-4000-8000-0000000005c2';
 
+/** A login proof (32 bytes, base64url) and its Argon2id parameters, as a device derives them, for the e-mail cases. */
+const EMAIL_LOGIN_PROOF = 'AQ'.repeat(21) + 'A';
+/** The public key of a confirmation key (Ed25519, 32 bytes, base64url). */
+const EMAIL_CONFIRM_PUBLIC_KEY = 'Aw'.repeat(21) + 'A';
+const EMAIL_LOGIN_KDF = {
+  name: 'argon2id',
+  version: 19,
+  memoryKiB: 65536,
+  iterations: 3,
+  parallelism: 1,
+  salt: 'A'.repeat(22),
+};
+
 /** The transaction the receipt case renders: the stored previous transaction of storeSyncedChain, paying RECEIVE. */
 const RECEIPT_TXID = spendableUtxo(100_000, 'f').txid;
 
@@ -115,7 +128,7 @@ type Case = {
    * test account of its own that the sign-out case ends, or of the account whose passkey signs the step-up of a
    * password change.
    */
-  session?: boolean | 'revoker' | 'signOut' | 'stepUp';
+  session?: boolean | 'revoker' | 'signOut' | 'stepUp' | 'email';
   /** The body, or a function that builds it right before the request (a passkey ceremony needs a fresh challenge). */
   json?: unknown | (() => Promise<unknown>);
   text?: string;
@@ -921,6 +934,77 @@ function cases(context: Context): Case[] {
       json: () => context.passwordChangeBody(),
     },
 
+    // The e-mail login (features emailPasswordLogin and passwordWallet, switched on for this test): the database of
+    // this service only. The cases run in this order: the registration creates the account the login signs in to.
+    {
+      route: 'POST /v1/wallet/email/prelogin',
+      label: 'parameters of the login proof',
+      status: 200,
+      method: 'POST',
+      path: '/v1/wallet/email/prelogin',
+      json: { email: 'architecture@example.com' },
+    },
+    {
+      route: 'POST /v1/wallet/email/prelogin',
+      label: 'parameters of the login proof while the emailPasswordLogin feature is off',
+      status: 403,
+      code: 'WalletFeatureDisabled',
+      method: 'POST',
+      path: '/v1/wallet/email/prelogin',
+      json: { email: 'architecture@example.com' },
+      featureOff: 'emailPasswordLogin',
+    },
+    {
+      route: 'POST /v1/wallet/email/register',
+      label: 'register an e-mail account',
+      status: 200,
+      method: 'POST',
+      path: '/v1/wallet/email/register',
+      json: {
+        email: 'architecture@example.com',
+        kdf: EMAIL_LOGIN_KDF,
+        loginProof: EMAIL_LOGIN_PROOF,
+        confirmPublicKey: EMAIL_CONFIRM_PUBLIC_KEY,
+      },
+    },
+    {
+      route: 'POST /v1/wallet/email/login',
+      label: 'sign in with e-mail and password',
+      status: 200,
+      method: 'POST',
+      path: '/v1/wallet/email/login',
+      json: { email: 'architecture@example.com', loginProof: EMAIL_LOGIN_PROOF },
+    },
+    {
+      // The right current proof reaches the replacement of the slots, which the account (no stored seed yet) refuses.
+      route: 'POST /v1/wallet/email/password',
+      label: 'change the password of an e-mail account',
+      status: 409,
+      code: 'PassphraseSlotsMismatch',
+      method: 'POST',
+      path: '/v1/wallet/email/password',
+      session: 'email',
+      json: {
+        loginProof: EMAIL_LOGIN_PROOF,
+        kdf: EMAIL_LOGIN_KDF,
+        newLoginProof: 'Ag'.repeat(21) + 'A',
+        newConfirmPublicKey: EMAIL_CONFIRM_PUBLIC_KEY,
+        slots: [
+          {
+            secretId: '00000000-0000-4000-8000-00000000d002',
+            slot: {
+              v: 1,
+              id: '00000000-0000-4000-8000-00000000e003',
+              kind: 'passphrase',
+              kdf: EMAIL_LOGIN_KDF,
+              nonce: 'AAAAAAAAAAAAAAAA',
+              wrappedKey: 'Q'.repeat(64),
+            },
+          },
+        ],
+      },
+    },
+
     // Wallets (feature walletManagement, switched on for this test): the database of this service only.
     {
       route: 'GET /v1/wallet/wallets',
@@ -1147,6 +1231,8 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
   let revokerToken: string;
   let signOutToken: string;
   let stepUpToken: string;
+  /** The session of an e-mail account of its own (the password change case). */
+  let emailToken: string;
   let submitBody: unknown;
   // Three software passkeys: one signs the authenticate case, one belongs to the account the revoke cases revoke, and
   // one signs the step-up of the password change (the revoke cases revoke the second one).
@@ -1247,6 +1333,9 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
       WALLET_SESSION_SECRET: process.env.WALLET_SESSION_SECRET ?? 'architecture-test-session-secret-32-chars',
       PASSKEY_RP_ID: 'localhost',
       PASSKEY_ORIGIN: 'http://localhost:3000',
+      // The two secrets of the e-mail login, so its routes run their whole logic.
+      WALLET_EMAIL_LOOKUP_SECRET: 'architecture-test-email-lookup-secret-32',
+      WALLET_EMAIL_VERIFIER_SECRET: 'architecture-test-email-verifier-secret',
     });
     guard.install();
 
@@ -1291,6 +1380,14 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     await registerPasskey(signer);
     revokerToken = await registerPasskey(revoked);
     stepUpToken = await registerPasskey(stepper);
+    emailToken = (
+      await post('/v1/wallet/email/register', {
+        email: 'password-change@example.com',
+        kdf: EMAIL_LOGIN_KDF,
+        loginProof: EMAIL_LOGIN_PROOF,
+        confirmPublicKey: EMAIL_CONFIRM_PUBLIC_KEY,
+      })
+    ).token;
     guard.take();
   }, 60_000);
 
@@ -1361,7 +1458,7 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     const headers: Record<string, string> = {};
     let body: string | undefined;
     if (entry.session) {
-      const sessions = { revoker: revokerToken, signOut: signOutToken, stepUp: stepUpToken };
+      const sessions = { revoker: revokerToken, signOut: signOutToken, stepUp: stepUpToken, email: emailToken };
       headers.authorization = `Bearer ${entry.session === true ? token : sessions[entry.session]}`;
     }
     if (json !== undefined) {
