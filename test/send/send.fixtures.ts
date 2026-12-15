@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { MAX_PAYMENT_VERSIONS, PREPARE_RETENTION_MS } from '../../src/bitcoin/bitcoin-limits';
+import type { BitcoinSale } from '../../src/bitcoin/bitcoin-sale';
 import { BitcoinSendService, SubmitTiming } from '../../src/bitcoin/bitcoin-send.service';
 import {
   BitcoinSendStore,
@@ -45,6 +46,8 @@ type MemoryPrepared = PreparedRow & {
   feeRate: number;
   replacesTxid?: string | null;
   multisigDescriptorId?: string;
+  /** The DFX sale it pays (README.md "Sales"), or null. */
+  sale?: BitcoinSale | null;
 };
 /** The live speed-up (`s` of the SQL) of an outbox row, or undefined. */
 type LiveSpeedUp = MemoryOutgoing | undefined;
@@ -55,6 +58,7 @@ type MemoryOutgoing = OutgoingRow & {
   walletAccountId: string;
   rawHex: string;
   inputs: NewOutgoing['inputs'];
+  sale?: BitcoinSale | null;
 };
 
 /**
@@ -247,6 +251,15 @@ export class MemorySendStore {
     return row && row.blockchain === blockchain && row.walletAccountId === walletAccountId
       ? this.withCancel(row)
       : undefined;
+  }
+
+  /** Like the SQL: the sales of the account's outbox rows of the blockchain by txid, newest first, at most `limit`. */
+  async salesOfAccount(walletAccountId: string, blockchain: string, limit: number): Promise<Map<string, BitcoinSale>> {
+    const rows = [...this.outbox.values()]
+      .filter((row) => row.walletAccountId === walletAccountId && row.blockchain === blockchain && row.sale)
+      .reverse()
+      .slice(0, limit);
+    return new Map(rows.map((row) => [row.txid, row.sale as BitcoinSale]));
   }
 
   async outgoingOfAccount(walletAccountId: string, blockchain: string): Promise<OutgoingRow[]> {
@@ -579,6 +592,7 @@ class MemorySpendTransaction {
       // Like PREPARED_COLUMNS: a replacement without a stored kind reads as a cancellation.
       replacementKind: payment.replacesTxid ? (payment.replacementKind ?? 'cancel') : null,
       parentTxid: payment.parentTxid ?? null,
+      sale: payment.sale ?? null,
     });
     return { id, expiresAt };
   }
@@ -800,6 +814,17 @@ class MemorySpendTransaction {
       replacesTxid: prepared.replacesTxid ?? null,
       replacementKind: prepared.replacementKind ?? null,
       parentTxid: prepared.parentTxid ?? null,
+      // Like the SQL: its own sale, or for a speed-up the sale of the payment it speeds up; a cancellation has none.
+      sale:
+        prepared.sale ??
+        (prepared.replacementKind === 'speedUp'
+          ? ([...this.store.outbox.values()].find(
+              (entry) =>
+                entry.txid === prepared.replacesTxid &&
+                entry.blockchain === prepared.blockchain &&
+                entry.walletAccountId === prepared.walletAccountId,
+            )?.sale ?? null)
+          : null),
     };
     this.store.outbox.set(randomUUID(), row);
     this.store.onQueue(row);

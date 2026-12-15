@@ -2,7 +2,7 @@ import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { IsBoolean, IsString } from 'class-validator';
 import { IsAbsentOr } from '../common/is-absent-or.decorator';
 import type { CancellationState } from './bitcoin-cancel';
-import { BitcoinPreparedInputDto, BitcoinPreparedOutputDto } from './bitcoin-prepare.dto';
+import { BitcoinPreparedInputDto, BitcoinPreparedOutputDto, BitcoinSaleDto } from './bitcoin-prepare.dto';
 import { BitcoinSpeedUpStateDto } from './bitcoin-speed-up.dto';
 
 // The decorators check only JSON type and presence (400 `BadRequest`). Format and size are checked by BitcoinService,
@@ -217,6 +217,16 @@ export class BitcoinOutgoingDto {
       'parent), else null.',
   })
   parentTxid?: string | null;
+
+  @ApiProperty({
+    type: BitcoinSaleDto,
+    nullable: true,
+    description:
+      'The DFX sale this payment pays, as named on its `prepare` (README.md "Sales"); a speed-up of it carries the ' +
+      'same. Null for an ordinary payment and for a cancellation. Show such a payment as a sale, never as a payment ' +
+      'to its `destination` (DFX’s deposit address).',
+  })
+  sale: BitcoinSaleDto | null;
 }
 
 /** The optional body of `POST /v1/wallet/bitcoin/:blockchain/outgoing/:txid/cancel`. */

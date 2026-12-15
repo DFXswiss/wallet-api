@@ -1,5 +1,5 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { IsArray, IsBoolean, IsNumber, IsString } from 'class-validator';
+import { Allow, IsArray, IsBoolean, IsNumber, IsString } from 'class-validator';
 import { IsAbsentOr } from '../common/is-absent-or.decorator';
 import { FeeRateLimitsDto } from './bitcoin-fees.dto';
 import {
@@ -12,6 +12,27 @@ import {
 import { MAX_WALLET_ADDRESSES } from './bitcoin-limits';
 
 export const AMOUNT_PATTERN = /^(max|[1-9][0-9]{0,15})$/;
+
+// Declared before BitcoinPrepareRequestDto: the decorator metadata of its `sale` reads this class when the module loads.
+export class BitcoinSaleDto {
+  @ApiProperty({ description: 'The fiat currency DFX pays out, three capital letters.', example: 'EUR' })
+  currency: string;
+
+  @ApiProperty({
+    description:
+      'The proceeds DFX quoted: a decimal string above zero, at most 2 decimals. A quote, not the final amount.',
+    example: '10.53',
+  })
+  amount: string;
+
+  @ApiPropertyOptional({
+    type: String,
+    nullable: true,
+    description: 'The payout account masked to its country code and last four characters (`CH…2957`), or null.',
+    example: 'CH…2957',
+  })
+  payoutAccount?: string | null;
+}
 
 // The decorators check only JSON type and presence (400 `BadRequest`). Count, format, and range are checked by
 // BitcoinService, which answers the documented codes (`AddressInvalid`, `DestinationInvalid`, `AmountInvalid`,
@@ -98,6 +119,17 @@ export class BitcoinPrepareRequestDto {
   @IsAbsentOr()
   @IsBoolean()
   bip32Derivation?: boolean;
+
+  @ApiPropertyOptional({
+    type: BitcoinSaleDto,
+    description:
+      'The DFX sale this payment pays (README.md "Sales"): the app names it when it pays a sale, so the history and the ' +
+      'account answer show the payment as a sale from the first second. Checked by the service: 400 `SaleInvalid` ' +
+      'for anything else than such an object (also `null`, a string or a list).',
+  })
+  // Only kept through the whitelist: the service checks every shape (parseSale) and answers 400 `SaleInvalid`.
+  @Allow()
+  sale?: BitcoinSaleDto;
 }
 
 export class BitcoinPreparedInputDto {
