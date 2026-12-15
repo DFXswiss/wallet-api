@@ -7,59 +7,39 @@ import { BitcoinSpeedUpStateDto } from './bitcoin-speed-up.dto';
 
 /**
  * A transaction confirmation (feature `transactionPasskeyConfirmation`, README.md "Transaction confirmation"): the
- * `challengeId` of `POST prepare/:prepareId/confirm/begin` and the WebAuthn assertion of a passkey of the account for its
- * challenge, without PRF results. The service checks every field.
+ * `challengeId` of `POST prepare/:prepareId/confirm/begin` and, for a passkey account, the WebAuthn assertion of a
+ * passkey of the account for its challenge (`response`) or, for an e-mail account, the signature its device makes with
+ * the key of the wallet password (`signature`). wallet-api decides the kind of the account from its database. The
+ * service checks every field.
  */
 export class TransactionConfirmationDto {
   @ApiProperty({ format: 'uuid' })
   challengeId: string;
 
-  @ApiProperty({
+  @ApiPropertyOptional({
     type: 'object',
     additionalProperties: true,
-    description: 'The `PublicKeyCredential` of `navigator.credentials.get` as JSON (WebAuthn level 3), no PRF results.',
+    description:
+      'Passkey account (required for it): the `PublicKeyCredential` of `navigator.credentials.get` as JSON (WebAuthn ' +
+      'level 3), no PRF results. Not sent by an e-mail account.',
   })
-  response: Record<string, unknown>;
+  response?: Record<string, unknown>;
 
   @ApiPropertyOptional({
     description:
-      'Instead of `response`, for an e-mail account only (it has no passkey; feature `emailPasswordLogin`): the ' +
-      'signature (base64url) of the key the device derives from the entered wallet password over ' +
-      '`dfx-wallet-email-transaction-confirmation:v1`, a line feed and the 64 bytes of the challenge of `challengeId`. ' +
-      'wallet-api decides the kind of the account from its database; a passkey account always needs the assertion ' +
-      '(README.md, "Transaction confirmation", "E-mail accounts").',
+      'E-mail account (required for it; feature `emailPasswordLogin`): the signature of the challenge, in the form the ' +
+      'e-mail login defines (README.md, "Transaction confirmation", "E-mail accounts"). A passkey account that sends ' +
+      'it instead of `response` is refused.',
   })
   signature?: string;
 }
 
-/** `POST /v1/wallet/bitcoin/:blockchain/prepare/:prepareId/confirm/begin`: WebAuthn request options and their id. */
-export class TransactionConfirmationBeginResponseDto {
+/** The fields of both answers of `POST /v1/wallet/bitcoin/:blockchain/prepare/:prepareId/confirm/begin`. */
+class TransactionConfirmationBeginFieldsDto {
   @ApiProperty({ description: 'base64url: 32 random bytes, then the SHA-256 digest of the prepared payment.' })
   challenge: string;
 
-  @ApiProperty()
-  rpId: string;
-
-  @ApiProperty()
-  timeout: number;
-
-  @ApiProperty({ enum: ['required'] })
-  userVerification: string;
-
-  @ApiProperty({ type: 'array', items: { type: 'object' }, description: 'The active passkeys of the account.' })
-  allowCredentials: Record<string, unknown>[];
-
-  @ApiPropertyOptional({
-    type: 'object',
-    additionalProperties: true,
-    description:
-      'For an e-mail account only, instead of the WebAuthn fields (`rpId`, `timeout`, `userVerification`, ' +
-      '`allowCredentials`): what the device needs to derive its confirmation key from the wallet password (README.md, ' +
-      '"Transaction confirmation", "E-mail accounts").',
-  })
-  keyParameters?: Record<string, unknown>;
-
-  @ApiProperty({ format: 'uuid', description: 'Pass with the assertion as `confirmation.challengeId` to submit.' })
+  @ApiProperty({ format: 'uuid', description: 'Pass as `confirmation.challengeId` to submit.' })
   challengeId: string;
 
   @ApiProperty({ format: 'uuid' })
@@ -67,6 +47,31 @@ export class TransactionConfirmationBeginResponseDto {
 
   @ApiProperty({ description: 'The txid of the prepared payment the challenge is bound to.' })
   txid: string;
+}
+
+/** The begin answer for a passkey account: WebAuthn request options for its active passkeys. */
+export class TransactionConfirmationBeginResponseDto extends TransactionConfirmationBeginFieldsDto {
+  @ApiPropertyOptional()
+  rpId?: string;
+
+  @ApiPropertyOptional()
+  timeout?: number;
+
+  @ApiPropertyOptional({ enum: ['required'] })
+  userVerification?: string;
+
+  @ApiPropertyOptional({ type: 'array', items: { type: 'object' }, description: 'The active passkeys of the account.' })
+  allowCredentials?: object[];
+}
+
+/** The begin answer for an e-mail account: no WebAuthn options; the device signs the challenge with its password key. */
+export class PasswordConfirmationBeginResponseDto extends TransactionConfirmationBeginFieldsDto {
+  @ApiPropertyOptional({
+    type: 'object',
+    additionalProperties: true,
+    description: 'What the e-mail login hands the device with the challenge, if anything (its provider decides).',
+  })
+  keyParameters?: Record<string, unknown>;
 }
 
 // The decorators check only JSON type and presence (400 `BadRequest`). Format and size are checked by BitcoinService,

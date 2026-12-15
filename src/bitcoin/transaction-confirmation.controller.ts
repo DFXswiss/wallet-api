@@ -1,5 +1,5 @@
 import { Controller, HttpCode, Param, Post, Req, Res, UseGuards } from '@nestjs/common';
-import { ApiBearerAuth, ApiOkResponse, ApiParam, ApiTags } from '@nestjs/swagger';
+import { ApiBearerAuth, ApiExtraModels, ApiOkResponse, ApiParam, ApiTags, getSchemaPath } from '@nestjs/swagger';
 import { Response } from 'express';
 import { AuthenticatedRequest, SessionGuard } from '../auth/session.guard';
 import { ClientKeyService } from '../common/client-key.service';
@@ -8,7 +8,7 @@ import { retryWhenBusy } from '../passkey/passkey.controller';
 import { BitcoinFamilyGuard } from './bitcoin-family.guard';
 import { BlockchainParam, retryLater } from './bitcoin-send.controller';
 import { BitcoinSendService } from './bitcoin-send.service';
-import { TransactionConfirmationBeginResponseDto } from './bitcoin-submit.dto';
+import { PasswordConfirmationBeginResponseDto, TransactionConfirmationBeginResponseDto } from './bitcoin-submit.dto';
 import { ConfirmationBeginLimiter } from './confirmation-begin-limiter';
 import { TransactionConfirmations } from './transaction-confirmations';
 
@@ -34,22 +34,33 @@ export class TransactionConfirmationController {
   @BlockchainParam()
   @ApiParam({
     name: 'prepareId',
-    description: 'A live, unsubmitted prepared payment of this account: a payment, a cancellation or a DFX Ultra one.',
-  })
-  @ApiOkResponse({
-    type: TransactionConfirmationBeginResponseDto,
     description:
-      'WebAuthn request options for the active passkeys of the account; the challenge carries the digest of this ' +
-      'prepared payment and is valid for this session for 5 minutes, once. 404 `PrepareNotFound`, ' +
-      '`PasskeyCredentialNotFound`; 409 `PrepareAlreadySubmitted`; 410 `PrepareExpired`; 429 `PrepareRateLimited` ' +
-      '(10 begins per minute, a budget of its own), `ChallengeRateLimited`; 503 `ChallengeLockBusy`.',
+      'A live, unsubmitted prepared payment of this account: a payment, a cancellation, a speed-up, a child or a DFX ' +
+      'Ultra one.',
+  })
+  @ApiExtraModels(TransactionConfirmationBeginResponseDto, PasswordConfirmationBeginResponseDto)
+  @ApiOkResponse({
+    schema: {
+      oneOf: [
+        { $ref: getSchemaPath(TransactionConfirmationBeginResponseDto) },
+        { $ref: getSchemaPath(PasswordConfirmationBeginResponseDto) },
+      ],
+    },
+    description:
+      'A passkey account: WebAuthn request options for its active passkeys. An e-mail account (feature ' +
+      '`emailPasswordLogin`): the challenge without WebAuthn options, signed by the device with the key of the wallet ' +
+      'password (README.md, "Transaction confirmation", "E-mail accounts"). Both carry `challenge`, `challengeId`, ' +
+      '`prepareId` and `txid`; the challenge carries the digest of this prepared payment and is valid for this session ' +
+      'for 5 minutes, once. 404 `PrepareNotFound`, `PasskeyCredentialNotFound`; 409 `PrepareAlreadySubmitted`; 410 ' +
+      '`PrepareExpired`; 429 `PrepareRateLimited` (10 begins per minute, a budget of its own), ' +
+      '`ChallengeRateLimited`; 503 `ChallengeLockBusy`.',
   })
   async begin(
     @Req() request: AuthenticatedRequest,
     @Param('blockchain') blockchain: string,
     @Param('prepareId') prepareId: string,
     @Res({ passthrough: true }) response: Response,
-  ): Promise<TransactionConfirmationBeginResponseDto> {
+  ): Promise<TransactionConfirmationBeginResponseDto | PasswordConfirmationBeginResponseDto> {
     const walletAccountId = request.walletAccountId as string;
     // A budget of its own, after the guards and before any service check: a confirmation (and its retry after a
     // dismissed passkey dialog) never takes the budget of `prepare`.
@@ -70,21 +81,25 @@ export class TransactionConfirmationController {
       ),
     );
     if (result.kind === 'password') {
-      // An e-mail account (README.md, "Transaction confirmation", "E-mail accounts"): the same bound challenge, no
-      // WebAuthn options, and what the device needs to derive its confirmation key from the password.
-      return {
+      // An e-mail account (README.md, "Transaction confirmation", "E-mail accounts"): the provider's challenge for this
+      // payment, no WebAuthn options, and what the provider hands the device with it, if anything.
+      const answer: PasswordConfirmationBeginResponseDto = {
         challenge: result.challenge,
         challengeId: result.challengeId,
         prepareId: target.prepareId,
         txid: target.txid,
-        keyParameters: result.keyParameters,
-      } as unknown as TransactionConfirmationBeginResponseDto;
+      };
+      if (result.keyParameters !== undefined) {
+        answer.keyParameters = result.keyParameters;
+      }
+      return answer;
     }
-    return {
+    const answer: TransactionConfirmationBeginResponseDto = {
       ...result.options,
       challengeId: result.challengeId,
       prepareId: target.prepareId,
       txid: target.txid,
-    } as unknown as TransactionConfirmationBeginResponseDto;
+    };
+    return answer;
   }
 }

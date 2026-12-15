@@ -71,18 +71,19 @@ describe('POST prepare/:prepareId/confirm/begin', () => {
     );
   });
 
-  it('answers an e-mail account the bound challenge with its key parameters and no WebAuthn options', async () => {
-    const keyParameters = { kdf: { salt: 's' }, algorithm: 'Ed25519', version: 1 };
-    const { controller, response, request } = setup({
+  it('answers an e-mail account the provider challenge without WebAuthn options, and its key parameters if any', async () => {
+    const keyParameters = { kdf: { salt: 's' } };
+    const withParameters = setup({
       begin: jest.fn(async () => ({ kind: 'password', challenge: 'c', challengeId: 'challenge-id', keyParameters })),
     });
-    await expect(controller.begin(request, 'BitcoinRegtest', 'p', response)).resolves.toEqual({
-      challenge: 'c',
-      challengeId: 'challenge-id',
-      prepareId: 'p',
-      txid: 't',
-      keyParameters,
+    const begun = { challenge: 'c', challengeId: 'challenge-id', prepareId: 'p', txid: 't' };
+    await expect(
+      withParameters.controller.begin(withParameters.request, 'BitcoinRegtest', 'p', withParameters.response),
+    ).resolves.toEqual({ ...begun, keyParameters });
+    const { controller, response, request } = setup({
+      begin: jest.fn(async () => ({ kind: 'password', challenge: 'c', challengeId: 'challenge-id' })),
     });
+    await expect(controller.begin(request, 'BitcoinRegtest', 'p', response)).resolves.toEqual(begun);
   });
 
   it('has a budget of its own: 10 begins per account and minute, apart from the prepare budget', async () => {
