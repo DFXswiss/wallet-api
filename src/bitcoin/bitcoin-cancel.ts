@@ -85,8 +85,8 @@ export type CancelFacts = {
    */
   cancelPrepared?: boolean;
   /**
-   * The status of its live version (feature `bitcoinSpeedUp`): its newest speed-up that is queued, broadcast or
-   * confirmed. Absent, or `status`, for a payment without one.
+   * The status of its live version (feature `bitcoinSpeedUp`): its speed-up in a block, else, while no version is in a
+   * block, its newest speed-up that is queued or broadcast. Absent, or `status`, for a payment without one.
    */
   currentStatus?: CancelOutgoingStatus;
 };

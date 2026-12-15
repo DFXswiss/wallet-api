@@ -918,9 +918,11 @@ fee, destination, createdAt, broadcastAt, confirmedAt, blockHeight, attempts, re
 cancellation }`. `status` is `queued` (the
   sync service has not sent it yet), `broadcast` (the node took it), `confirmed` (in a block; back to `broadcast` if a
   reorg removes the block), `rejected` (the node refused it, for example because its inputs were spent elsewhere),
-  `failed` (not sent within 24 hours), or `replaced` (its cancelling replacement is in a block; feature
-  `bitcoinCancel`); `reason` is the node's reason for `rejected` and `failed`. `replacesTxid` (the payment a
-  cancelling replacement replaces, else null), `cancellable` (always `false` while `bitcoinCancel` is off) and
+  `failed` (not sent within 24 hours), or `replaced` (a newer version of it is in a block: its cancelling replacement,
+  feature `bitcoinCancel`, so the payment did not reach its destination; or a speed-up of it, feature
+  `bitcoinSpeedUp`, so it reached its destination as that speed-up); `reason` is the node's reason for `rejected` and
+  `failed`. `replacesTxid` (on a replacement the payment it replaces, a cancellation or a speed-up, else null),
+  `cancellable` (always `false` while `bitcoinCancel` is off) and
   `cancellation` (`{ txid, state, fee, refund, reason }` of the payment's newest replacement, else null) are explained
   in "Cancel a payment". Show a `queued` or
   `broadcast` transaction as pending until `history` has it: its inputs are reserved, and prepare does not spend them.
@@ -1487,6 +1489,8 @@ Errors:
 - 409 `PaymentUnresolved` (with `Retry-After` and `prepareId`): another payment of the account is `queued`.
 - 409 `PaymentCancelled`: the payment is `replaced`, its cancelling replacement is in a block (feature `bitcoinCancel`,
   "Cancel a payment").
+- 409 `PaymentSpedUp` (with `replacedBy`): the payment is `replaced`, a speed-up of it is in a block (feature
+  `bitcoinSpeedUp`, "Speed up a transaction"): it reached its destination as `replacedBy`.
 - For a cancelling replacement only ("Cancel a payment"), checked again under the spend lock before it is queued:
   403 `WalletFeatureDisabled` (the feature `bitcoinCancel` was switched off after it was prepared), 404
   `PaymentNotFound`, 409 `PaymentConfirmed`, `PaymentNotBroadcast`, `PaymentNotCancellable`, `CancelPending`,
@@ -1575,11 +1579,13 @@ prepare` of the wallet's addresses, which replaces an unsubmitted replacement li
 - **State.** The replacement is an outbox row with `replacesTxid`. In the account answer every outgoing row carries
   `replacesTxid`, `cancellable` (this service's decision; always `false` while the feature is off), and `cancellation`,
   the replacement that is queued, broadcast or confirmed (else the newest one) with its `state`: `pending` (being sent or waiting for a block), `cancelled` (in a block),
-  `confirmedFirst` (the payment reached a block first: the node refuses the replacement, whose inputs are spent), or
-  `failed` (refused while the payment is still unconfirmed). The sync service sets a payment whose replacement is in a
-  block to the status `replaced` (and back to `broadcast` if a reorg takes that block away), and while its replacement
-  is in the mempool or in a block it does not send the payment again. A submit of a `replaced` payment answers 409
-  `PaymentCancelled`.
+  `confirmedFirst` (the payment, or a speed-up of it, reached a block first: the replacement is refused, its inputs
+  are spent), or `failed` (refused while the payment is still unconfirmed). The sync service sets a payment whose
+  replacement is in a block to the status `replaced` (and back to `broadcast` if a reorg takes that block away), and
+  while its replacement is in the mempool or in a block it does not send the payment again. A submit of a payment
+  `replaced` by its cancellation answers 409 `PaymentCancelled` (one `replaced` by its speed-up: 409 `PaymentSpedUp`,
+  "Speed up a transaction"). After a speed-up `cancellable` stays `true` and the cancellation is requested with the
+  live version's txid (`currentTxid`; "Cancel after a speed-up").
 
 The route uses the prepare budget (429 `PrepareRateLimited`) and the cap of live prepares, and runs under the locks of
 prepare and submit. Errors (in the catalog): 400 `AddressesOfSeveralWallets` (a wallet of the account was added
@@ -1718,7 +1724,8 @@ bounded by these limits, not a request body. Common errors of both: 400 `FeeRate
 `ChainSyncStale`, `FeeEstimatesStale`, `FeeEstimatesUnavailable`, `SpendLockBusy` (with `Retry-After: 5`).
 
 While the feature is on, every outgoing row of `POST account` adds `speedUp: { possible, reason? }` (`reason` the code
-the route would answer), `replacementKind` (`cancel`, `speedUp` or null), `currentTxid` (the live version) and
+the route would answer), `replacementKind` (`cancel`, `speedUp` or null), `currentTxid` (the live version: a version
+in a block, else the newest queued or broadcast speed-up, else the payment; the txid a cancellation names) and
 `parentTxid` (the parent a child pays for, else null), and every history row adds `speedUp` and `replacementKind`.
 `possible` covers what is known without a fee rate; the route may still refuse for the rate or the funds. Both read
 what the route reads: a payment with more than 25 versions (`MAX_PAYMENT_VERSIONS`, counted as for
