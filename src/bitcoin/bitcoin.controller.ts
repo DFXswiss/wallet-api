@@ -57,9 +57,13 @@ export class BitcoinController {
       async (db, wallet) => ({
         outgoing: await this.send.outgoing(walletAccountId, blockchain, wallet.importId, db),
         unresolvedPayment: await this.send.unresolved(walletAccountId, blockchain, db),
+        // Feature `bitcoinSpeedUp`: the outputs live prepared payments reserve, on the same snapshot (not answered).
+        reserved: await this.send.speedUpReservations(walletAccountId, blockchain, db),
       }),
     );
-    const answer = { ...view, ...(alongside as NonNullable<typeof alongside>) };
+    const { reserved, ...extra } = alongside as NonNullable<typeof alongside>;
+    // Feature `bitcoinSpeedUp`: the history rows say whether each can be sped up (only while it is on).
+    const answer = { ...this.send.historyWithSpeedUp(view, extra.outgoing, reserved), ...extra };
     if (!receive) {
       return answer;
     }

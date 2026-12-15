@@ -17,10 +17,12 @@ export const LocEnvironment: EnvironmentConfig = {
   // Features deployed switched off until they are released: 403 WalletFeatureDisabled while off. A test that needs a
   // feature switches it on itself (test/wallet-features.fixtures.ts). lastPasskeyConfirmation has no route; while off,
   // revoke/finish revokes the last passkey. The app's full-stack E2E runs against this configuration and needs it on
-  // to test the 409 LastCredential path (README.md, "Features").
+  // to test the 409 LastCredential path, and bitcoinSpeedUp on to test the speed-up of a transaction (README.md,
+  // "Features").
   walletFeatures: {
     assetList: true, // GET /v1/wallet/assets: the central registry of networks and assets
     bitcoinCancel: false, // cancel an unconfirmed outgoing Bitcoin payment with a replacement (.../outgoing/:txid/cancel)
+    bitcoinSpeedUp: true, // speed up an unconfirmed Bitcoin transaction, RBF or CPFP (.../outgoing/:txid/speed-up)
     businessReceipts: false, // PDF receipt of a history entry and the CoinTracking export (/v1/wallet/history/...)
     chainReceipts: false, // PDF receipt of a chain transaction (GET .../transactions/:txid/receipt)
     customFeeRate: false, // bounds of a custom fee rate in GET .../fees and their check in POST .../prepare

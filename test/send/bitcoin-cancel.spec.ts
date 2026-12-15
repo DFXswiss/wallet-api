@@ -107,6 +107,11 @@ describe('the state of a cancellation', () => {
     [{ status: 'confirmed', cancelStatus: 'broadcast' }, 'confirmedFirst'],
     [{ cancelStatus: 'rejected' }, 'failed'],
     [{ cancelStatus: 'failed' }, 'failed'],
+    // Feature bitcoinSpeedUp: a speed-up of the payment in a block reached its destination before the cancellation,
+    // and a payment replaced while its cancellation is not in a block was replaced by the cancellation.
+    [{ currentStatus: 'confirmed', cancelStatus: 'rejected' }, 'confirmedFirst'],
+    [{ status: 'replaced', currentStatus: 'confirmed', cancelStatus: 'broadcast' }, 'confirmedFirst'],
+    [{ status: 'replaced', cancelStatus: 'broadcast' }, 'cancelled'],
   ])('%j is %s', (change, state) => {
     expect(cancellationState(facts(change))).toBe(state);
   });
@@ -130,6 +135,10 @@ describe('the state of a cancellation', () => {
     [{ cancelStatus: 'broadcast' }, 'CancelPending'],
     [{ cancelStatus: 'confirmed' }, 'CancelPending'],
     [{ hasDescendant: true }, 'PaymentHasDescendants'],
+    // Feature bitcoinSpeedUp: the live speed-up decides whether the payment is out or in a block.
+    [{ currentStatus: 'confirmed' }, 'PaymentConfirmed'],
+    [{ currentStatus: 'queued' }, 'PaymentNotBroadcast'],
+    [{ currentStatus: 'broadcast' }, null],
   ])('%j is refused with %s', (change, code) => {
     expect(codeOf(change)).toBe(code);
   });
