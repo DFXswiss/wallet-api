@@ -227,7 +227,8 @@ field or value of a route that stays on refuses it while off as named below, wit
   `POST submit` refuses a payment that spends one (410 `PrepareExpired`); and a cancellation prepared again ends the
   one prepared before and not submitted, which no longer counts toward the cap of live prepares (section "Speed up a
   transaction", [docs/payment-lifecycle.md](docs/payment-lifecycle.md)). The sync service follows a speed-up queued
-  while it was on whatever the switch says.
+  while it was on whatever the switch says, and ends a replacement (also a cancellation) queued after a version of its
+  payment that is in a block `rejected` at once, instead of when the node refuses it.
 - `businessReceipts`: `GET /v1/wallet/history/:id/receipt` and `GET /v1/wallet/history/export/cointracking`, the PDF
   receipt of a history entry and the CoinTracking export (section "Business receipts"). Both also need `dfxHistory`.
 - `chainReceipts`: `GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt`, the PDF receipt of a chain

@@ -216,6 +216,12 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
     await outgoing('c', { status: 'broadcast', created_at: at(500) });
     await outgoing('7', speedUp('c', 300));
     await outgoing('8', speedUp('c', 400), 'BitcoinTestnet4');
+    // Payment 'd' whose cancellation '9' is in a block while a speed-up 'e' queued after it is out (read consistently,
+    // although the routes queue no speed-up after a pending cancellation).
+    await outgoing('d', { status: 'broadcast', created_at: at(500) });
+    await outgoing('9', { status: 'broadcast', replaces_txid: txid('d'), created_at: at(400) });
+    await outgoing('e', speedUp('d', 300));
+    await chain('9', 'confirmed', 102);
     await chain('a', 'dropped', null);
     await chain('1', 'dropped', null);
     await chain('2', 'confirmed', 102);
@@ -228,9 +234,9 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
     );
 
     await expect(store.followChain(600_000)).resolves.toMatchObject({
-      confirmed: [txid('2'), txid('5')],
-      replaced: [txid('1'), txid('a'), txid('b')],
-      superseded: [txid('3'), txid('4')],
+      confirmed: [txid('2'), txid('5'), txid('9')],
+      replaced: [txid('1'), txid('a'), txid('b'), txid('d')],
+      superseded: [txid('3'), txid('4'), txid('e')],
     });
     expect(await row('3')).toMatchObject({ status: 'rejected', last_error: SUPERSEDED_ERROR });
     expect(await row('4')).toMatchObject({ status: 'rejected', last_error: SUPERSEDED_ERROR });

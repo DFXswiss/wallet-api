@@ -1264,8 +1264,9 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    off no replacement can be made, and `POST submit` queues no replacement (403 `WalletFeatureDisabled`), so this
    concerns only replacements queued while it was on. Recommendation: keep it so; switching the feature off must not
    let the sync service send a cancelled payment again. The same holds for a speed-up (`bitcoinSpeedUp`): the sync
-   service follows every version of a payment (older versions `replaced` once a newer one is in a block) whatever the
-   switch says, and while it is off `POST submit` queues no speed-up and no child (403 `WalletFeatureDisabled`).
+   service follows every version of a payment (older versions `replaced` once a newer one is in a block, newer ones
+   `rejected` at once once an older one is, also a cancellation) whatever the switch says, and while it is off
+   `POST submit` queues no speed-up and no child (403 `WalletFeatureDisabled`).
    Recommendation: keep it so, for the same reason. Deviation: two changes of `bitcoinSpeedUp` hold whatever the switch
    says, so prepare, submit and cancel do not answer exactly as before it while it is off: `POST prepare` does not offer
    an unconfirmed output of an out-of-date version of a payment and `POST submit` refuses a payment that spends one
