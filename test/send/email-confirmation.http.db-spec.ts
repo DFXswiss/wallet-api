@@ -6,7 +6,9 @@ import { DataSource } from 'typeorm';
 import { SessionService } from '../../src/auth/session.service';
 import { bitcoinNetwork, decodeWalletAddress } from '../../src/bitcoin/bitcoin-network';
 import { BitcoinSendService } from '../../src/bitcoin/bitcoin-send.service';
-import { BitcoinSendStore } from '../../src/bitcoin/bitcoin-send.store';
+import { BitcoinSendStore, SpendTransaction } from '../../src/bitcoin/bitcoin-send.store';
+import { walletError } from '../../src/common/wallet-error';
+import { EMAIL_SESSION_FAILURES_PER_SESSION } from '../../src/email-login/email-login-limiter';
 import { TransactionConfirmations } from '../../src/bitcoin/transaction-confirmations';
 import { WalletFamilies } from '../../src/config/wallet-families';
 import { WalletFeatures } from '../../src/config/wallet-features';
@@ -192,6 +194,102 @@ describe('the payment confirmation of an e-mail account (Postgres)', () => {
   const queued = async () =>
     (await owner.query(`SELECT count(*)::int AS "n" FROM btc_outgoing_transaction`))[0].n as number;
   const invalid = { status: 400, body: { code: 'TransactionConfirmationInvalid' } };
+
+  /** A fresh e-mail account with one synced output and its session. */
+  async function emailAccount(): Promise<{ token: string; accountId: string }> {
+    await reset();
+    const registered = await call('POST', '/v1/wallet/email/register', {
+      email: 'alice@example.com',
+      kdf: kdf({ salt: b64(16, 21) }),
+      loginProof: proof(1),
+      confirmPublicKey: confirmPublicKey(1),
+    });
+    expect(registered.status).toBe(200);
+    await fund(registered.body.accountId);
+    return registered.body as { token: string; accountId: string };
+  }
+
+  /** The begin of a confirmation of `prepared`: its challenge id and challenge. */
+  async function begun(token: string, prepared: Answer): Promise<{ challengeId: string; challenge: string }> {
+    const answer = await begin(token, prepared.body.prepareId);
+    expect(answer).toMatchObject({ status: 200, body: { kind: 'password' } });
+    return answer.body as { challengeId: string; challenge: string };
+  }
+
+  it(`holds the session after ${EMAIL_SESSION_FAILURES_PER_SESSION} wrong signatures with 429 EmailLoginRateLimited`, async () => {
+    const { token } = await emailAccount();
+    const first = await prepare(token);
+    const own = await begun(token, first);
+    // One wrong signature fewer than the limit: each refused, and a right one still queues the payment.
+    for (let n = 1; n < EMAIL_SESSION_FAILURES_PER_SESSION; n++) {
+      expect(
+        await submit(token, first, { challengeId: own.challengeId, signature: signChallenge(own.challenge, 2) }),
+      ).toMatchObject(invalid);
+    }
+    expect(
+      await submit(token, first, { challengeId: own.challengeId, signature: signChallenge(own.challenge) }),
+    ).toMatchObject({ status: 202, body: { alreadySubmitted: false } });
+    // The payment is out of the way (refused by the node), so the account prepares the next one.
+    await owner.query(`UPDATE btc_outgoing_transaction SET status = 'rejected'`);
+    const second = await prepare(token);
+    const next = await begun(token, second);
+    // The last allowed failure, then the session is held: also the right signature answers 429, through the catalog
+    // mapping of the route unchanged, and nothing is queued.
+    expect(
+      await submit(token, second, { challengeId: next.challengeId, signature: signChallenge(next.challenge, 2) }),
+    ).toMatchObject(invalid);
+    const held = await submit(token, second, {
+      challengeId: next.challengeId,
+      signature: signChallenge(next.challenge),
+    });
+    expect(held).toMatchObject({ status: 429, body: { code: 'EmailLoginRateLimited' } });
+    expect(held.body.retryAfter).toBeGreaterThan(0);
+    expect(await queued()).toBe(1);
+  });
+
+  it('answers 409 ConfirmationKeyMissing at begin for an e-mail account without a stored key', async () => {
+    const { token } = await emailAccount();
+    await owner.query(`UPDATE email_login SET confirm_public_key = NULL, confirm_key_version = NULL`);
+    const prepared = await prepare(token);
+    expect(await begin(token, prepared.body.prepareId)).toMatchObject({
+      status: 409,
+      body: {
+        code: 'ConfirmationKeyMissing',
+        userMessage: 'Please sign in again to confirm payments.',
+        retryable: false,
+      },
+    });
+  });
+
+  it('keeps the challenge when the payment is refused in the queue transaction after the challenge was used there', async () => {
+    const { token } = await emailAccount();
+    const prepared = await prepare(token);
+    const own = await begun(token, prepared);
+    const confirmation = { challengeId: own.challengeId, signature: signChallenge(own.challenge) };
+    // The queue fails right after the provider used the challenge up on the runner of the same transaction.
+    const queue = jest
+      .spyOn(SpendTransaction.prototype, 'queue')
+      .mockRejectedValueOnce(walletError(409, 'PaymentUnresolved'));
+    try {
+      expect(await submit(token, prepared, confirmation)).toMatchObject({
+        status: 409,
+        body: { code: 'PaymentUnresolved' },
+      });
+      expect(queue).toHaveBeenCalledTimes(1);
+    } finally {
+      queue.mockRestore();
+    }
+    expect(await queued()).toBe(0);
+    // The use rolled back with the transaction: the challenge is still there and confirms the payment.
+    await expect(
+      owner.query(`SELECT id FROM passkey_challenge WHERE id = $1`, [own.challengeId]),
+    ).resolves.toHaveLength(1);
+    expect(await submit(token, prepared, confirmation)).toMatchObject({
+      status: 202,
+      body: { txid: prepared.body.txid, alreadySubmitted: false },
+    });
+    expect(await queued()).toBe(1);
+  });
 
   it('queues the payment of an e-mail account only with its key over its own challenge, once', async () => {
     await reset();
