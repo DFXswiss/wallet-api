@@ -1,5 +1,6 @@
 import { REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS, REQUESTED_ADDRESSES_WINDOW_DAYS } from '../../bitcoin/bitcoin-limits';
 import { accountAddressesSql } from '../../bitcoin/chain/account-addresses';
+import { storedSale } from '../../bitcoin/bitcoin-sale';
 import { requestLapsed } from '../../bitcoin/chain/address-request';
 import type { StoredFiatMovement } from '../../fiat/fiat-history';
 import { FiatCurrency, FiatMovementType, toCents } from '../../fiat/fiat-model';
@@ -31,6 +32,7 @@ type ChainRow = {
   status: ChainTx['status'];
   block_time: Date | null;
   synced_at: Date;
+  sale: unknown;
 };
 
 type DfxTransactionRow = {
@@ -232,10 +234,18 @@ export class HistoryStore {
     }));
   }
 
+  /**
+   * The account's chain transactions, each with the sale the account named for it (README.md "Sales": the `sale` of its
+   * outbox row, a payment of a DFX sale or a speed-up of one), or none.
+   */
   private async chainTransactions(tx: Queryable, walletAccountId: string): Promise<ChainTx[]> {
     const rows = await tx.query<ChainRow>(
       `SELECT x."blockchain", x."txid", sum(x."received")::text AS "received", sum(x."sent")::text AS "sent",
-         t."fee"::text AS "fee", t."status", t."block_time", t."synced_at"
+         t."fee"::text AS "fee", t."status", t."block_time", t."synced_at",
+         (SELECT o."sale" FROM "btc_outgoing_transaction" o
+          WHERE o."blockchain" = x."blockchain" AND o."txid" = x."txid" AND o."wallet_account_id" = $1
+            AND o."sale" IS NOT NULL
+          ORDER BY o."created_at" LIMIT 1) AS "sale"
        FROM (${accountAddressesSql({ account: '$1', windowDays: '$2', activeWindowDays: '$3' })}) w
        JOIN "btc_address_transaction" x ON x."blockchain" = w."blockchain" AND x."address" = w."address"
        JOIN "btc_transaction" t ON t."blockchain" = x."blockchain" AND t."txid" = x."txid"
@@ -252,6 +262,7 @@ export class HistoryStore {
       status: row.status,
       blockTime: row.block_time,
       seenAt: row.synced_at,
+      sale: storedSale(row.sale),
     }));
   }
 

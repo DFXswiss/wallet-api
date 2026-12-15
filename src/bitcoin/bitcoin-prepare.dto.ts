@@ -1,5 +1,5 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { IsArray, IsBoolean, IsNumber, IsString } from 'class-validator';
+import { IsArray, IsBoolean, IsNumber, IsObject, IsString } from 'class-validator';
 import { IsAbsentOr } from '../common/is-absent-or.decorator';
 import { FeeRateLimitsDto } from './bitcoin-fees.dto';
 import {
@@ -98,6 +98,35 @@ export class BitcoinPrepareRequestDto {
   @IsAbsentOr()
   @IsBoolean()
   bip32Derivation?: boolean;
+
+  @ApiPropertyOptional({
+    type: () => BitcoinSaleDto,
+    description:
+      'The DFX sale this payment pays (README.md "Sales"): the app names it when it pays a sale, so the history and the ' +
+      'account answer show the payment as a sale from the first second. Checked by the service: 400 `SaleInvalid`.',
+  })
+  @IsAbsentOr()
+  @IsObject()
+  sale?: BitcoinSaleDto;
+}
+
+export class BitcoinSaleDto {
+  @ApiProperty({ description: 'The fiat currency DFX pays out, three capital letters.', example: 'EUR' })
+  currency: string;
+
+  @ApiProperty({
+    description: 'The proceeds DFX quoted: a decimal string above zero, at most 2 decimals. A quote, not the final amount.',
+    example: '10.53',
+  })
+  amount: string;
+
+  @ApiPropertyOptional({
+    type: String,
+    nullable: true,
+    description: 'The payout account masked to its country code and last four characters (`CH…2957`), or null.',
+    example: 'CH…2957',
+  })
+  payoutAccount?: string | null;
 }
 
 export class BitcoinPreparedInputDto {

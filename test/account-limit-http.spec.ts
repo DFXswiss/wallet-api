@@ -35,6 +35,7 @@ describe('POST /v1/wallet/bitcoin/:blockchain/account per-account limit', () => 
           useValue: {
             historyWithSpeedUp: (view: unknown) => view,
             speedUpReservations: async (): Promise<ReadonlySet<string> | undefined> => undefined,
+            sales: async () => new Map(),
           },
         },
         AccountLimiter,

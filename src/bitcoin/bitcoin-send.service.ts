@@ -33,6 +33,7 @@ import {
   WatchedStatus,
 } from './bitcoin-send.store';
 import { cancellationState, cancelRefusal, replacementFee, vsizeOf } from './bitcoin-cancel';
+import { BitcoinSale, parseSale, storedSale } from './bitcoin-sale';
 import type { HistoryView, UtxoView } from './account-view';
 import {
   childInputs,
@@ -126,6 +127,11 @@ export const OUTGOING_RECENT_MS = 7 * 24 * 60 * 60 * 1000;
 
 /** Outgoing transactions in one account view. */
 export const MAX_OUTGOING_IN_VIEW = 50;
+/**
+ * Sales an account answer reads for the `sale` of its history rows (README.md "Sales"): at least as many as history rows
+ * it answers at most ({@link MAX_HISTORY_LIMIT}), so every row of a sale in the answer finds its sale.
+ */
+export const MAX_SALES_IN_VIEW = 1000;
 
 /** How long submit waits on the database for the broadcaster's first result, and how often it looks. */
 export type SubmitTiming = { waitMs: number; pollMs: number };
@@ -467,6 +473,7 @@ export function outgoingView(row: OutgoingRow, cancelEnabled = false, speedUpEna
             reason: state === 'failed' ? (row.cancelError ?? null) : null,
           },
     ...(speedUpEnabled ? speedUpFields(row) : {}),
+    sale: storedSale(row.sale),
   };
 }
 
@@ -516,6 +523,8 @@ export class BitcoinSendService {
       throw walletError(422, 'DestinationIsOwnAddress');
     }
     const amount = parseAmount(dto.amount);
+    // The DFX sale the payment pays (README.md "Sales"), checked before anything is read: 400 `SaleInvalid`.
+    const sale = parseSale(dto.sale);
     // A cheap, unlocked look first; the locked count below stays the binding check. It leaves out the prepares this
     // one replaces, as the locked count runs after their release.
     const replaced = { blockchain, addresses: wallet.map((decoded) => decoded.address) };
@@ -644,6 +653,7 @@ export class BitcoinSendService {
         fee: selection.fee,
         feeRate,
         ttlMs: PREPARE_TTL_MS,
+        sale,
       });
 
       return {
@@ -995,6 +1005,14 @@ export class BitcoinSendService {
       db,
     );
     return rows.map((row) => outgoingView(row, this.cancelEnabled, this.speedUpEnabled));
+  }
+
+  /**
+   * The sales of the account's sent transactions of the blockchain by txid (README.md "Sales"), read on `db` when given
+   * (the read snapshot of `account`), for the `sale` of its history rows.
+   */
+  sales(walletAccountId: string, blockchain: string, db?: Queryable): Promise<Map<string, BitcoinSale>> {
+    return this.store.salesOfAccount(walletAccountId, blockchain, MAX_SALES_IN_VIEW, db);
   }
 
   private get cancelEnabled(): boolean {
