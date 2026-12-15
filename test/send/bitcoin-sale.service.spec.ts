@@ -1,3 +1,5 @@
+import { ValidationPipe } from '@nestjs/common';
+import { BitcoinPrepareRequestDto } from '../../src/bitcoin/bitcoin-prepare.dto';
 import { walletCodeAsync } from '../bitcoin-fixtures';
 import { ACCOUNT, CHANGE, prepareDto, sendSetup, signedHex } from './send.fixtures';
 
@@ -33,6 +35,28 @@ describe('the sale of a payment', () => {
     const [outgoing] = await service.outgoing(ACCOUNT, REGTEST, null);
     expect(outgoing.sale).toBeNull();
     expect(await service.sales(ACCOUNT, REGTEST)).toEqual(new Map());
+  });
+
+  it.each([
+    ['a string', 'EUR'],
+    ['null', null],
+    ['a list', [SALE]],
+    ['a number', 10.53],
+    ['an object of bad contents', { currency: 'EUR' }],
+  ])('answers %s as sale with 400 SaleInvalid through the ValidationPipe of the route', async (_, sale) => {
+    const { service, store } = funded();
+    // The pipe of the application (app-setup.ts): it keeps `sale` as sent, and the service refuses it.
+    const pipe = new ValidationPipe({ whitelist: true, transform: true, forbidNonWhitelisted: false });
+    const dto = (await pipe.transform(
+      { ...prepareDto(), sale },
+      { type: 'body', metatype: BitcoinPrepareRequestDto },
+    )) as BitcoinPrepareRequestDto;
+    expect(dto.sale).toEqual(sale);
+    expect(await walletCodeAsync(() => service.prepare(ACCOUNT, REGTEST, dto))).toEqual({
+      status: 400,
+      code: 'SaleInvalid',
+    });
+    expect(store.prepared.size).toBe(0);
   });
 
   it('refuses an invalid sale with 400 SaleInvalid before anything is stored', async () => {

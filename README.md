@@ -1437,7 +1437,8 @@ Errors:
 - 400 `BadRequest`: a required field missing or of the wrong JSON type (`addresses` not an array of strings;
   `changeAddress`, `destination`, or `amount` not a string; `feeRate` not a string; `feeRateSatPerVb` not a number;
   `rbf`, `includeUnconfirmed`, `allowOwnDestination`, or `bip32Derivation` not a boolean). An optional field sent as
-  `null` is of the wrong JSON type too.
+  `null` is of the wrong JSON type too. Not `sale`: every shape of it, `null` included, is checked by the service
+  (`SaleInvalid` below).
 - 403 `WalletFeatureDisabled`: `bip32Derivation: true` while the feature `hardwareWallets` is off.
 - 400 `AddressInvalid`: `addresses` empty, more than 50, or with an entry that is not P2WPKH on the network; a
   `changeAddress` that is not P2WPKH on the network.
@@ -1448,9 +1449,10 @@ Errors:
 - 400 `FeeRateChoiceInvalid`: none or both of `feeRate` and `feeRateSatPerVb`, a `feeRate` other than `fast`,
   `normal`, `slow` (for example `"instant"`), or a `feeRateSatPerVb` that is not a multiple of 0.1 from 0.1 to 1000
   (for example `0`, `0.05`, `0.15`, `1001`).
-- 400 `SaleInvalid`: `sale` is present but no object of a `currency` of three capital letters, an `amount` above zero
-  with at most 2 decimals as a string, and an optional `payoutAccount` that is null or masked as section "Sales" says
-  (no other key). Checked with the other 400 checks, before anything is read; nothing is stored.
+- 400 `SaleInvalid`: `sale` is present (also `null`, a string, a number or a list) but no object of a `currency` of
+  three capital letters, an `amount` above zero with at most 2 decimals as a string, and an optional `payoutAccount`
+  that is null or masked as section "Sales" says (no other key). Checked with the other 400 checks, before anything is
+  read; nothing is stored.
 - 400 `AddressesOfSeveralWallets`: `addresses` belong to more than one wallet of the account (the passkey wallet and
   an imported seed, or two imported seeds; an address derived from a descriptor of an imported seed of this account
   belongs to that import, a fixed address of a private-key wallet of the account to that wallet, any other to the

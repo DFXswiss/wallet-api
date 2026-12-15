@@ -1,5 +1,5 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { IsArray, IsBoolean, IsNumber, IsObject, IsString } from 'class-validator';
+import { Allow, IsArray, IsBoolean, IsNumber, IsString } from 'class-validator';
 import { IsAbsentOr } from '../common/is-absent-or.decorator';
 import { FeeRateLimitsDto } from './bitcoin-fees.dto';
 import {
@@ -103,10 +103,11 @@ export class BitcoinPrepareRequestDto {
     type: () => BitcoinSaleDto,
     description:
       'The DFX sale this payment pays (README.md "Sales"): the app names it when it pays a sale, so the history and the ' +
-      'account answer show the payment as a sale from the first second. Checked by the service: 400 `SaleInvalid`.',
+      'account answer show the payment as a sale from the first second. Checked by the service: 400 `SaleInvalid` ' +
+      'for anything else than such an object (also `null`, a string or a list).',
   })
-  @IsAbsentOr()
-  @IsObject()
+  // Only kept through the whitelist: the service checks every shape (parseSale) and answers 400 `SaleInvalid`.
+  @Allow()
   sale?: BitcoinSaleDto;
 }
 
