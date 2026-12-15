@@ -7,11 +7,7 @@ import { KdfParams, parseKdf } from '../encrypted-secret/encrypted-secret.format
 import { EncryptedSecretStore, StoredSlot } from '../encrypted-secret/encrypted-secret.store';
 import { parsePasswordChange, refused } from '../encrypted-secret/wallet-seed.service';
 import { PasskeyService } from '../passkey/passkey.service';
-import {
-  EMAIL_CONFIRMATION_KEY_INFO,
-  EMAIL_CONFIRMATION_KEY_VERSION,
-  verifyEmailConfirmationSignature,
-} from './email-confirmation';
+import { EMAIL_CONFIRMATION_KEY_VERSION } from './email-confirmation';
 import { EmailLoginLimiter } from './email-login-limiter';
 import { EmailLoginKeys } from './email-login.keys';
 import {
@@ -229,60 +225,6 @@ export class EmailLoginService {
       throw walletError(401, 'EmailLoginFailed');
     }
     return typeof stored === 'string' ? refused(stored) : { slots: stored };
-  }
-
-  // The provider of the transaction confirmation of an e-mail account: `PasswordConfirmations` of
-  // DFXswiss/wallet-api#176 (src/bitcoin/transaction-confirmations.ts, token `PASSWORD_CONFIRMATIONS`), which owns the
-  // challenge, its binding to the payment and the session, and its use; this service owns the key, its algorithm and
-  // the throttle of wrong signatures (README.md, "E-mail login", "Transaction confirmation").
-
-  /** True when the account signs in with e-mail and password (it has an e-mail login row). */
-  async isPasswordAccount(walletAccountId: string): Promise<boolean> {
-    const rows: unknown[] = await this.dataSource.query(`SELECT 1 FROM "email_login" WHERE "wallet_account_id" = $1`, [
-      walletAccountId,
-    ]);
-    return rows.length > 0;
-  }
-
-  /**
-   * What the device needs to derive the confirmation key from the entered password, answered by `confirm/begin`:
-   * `{ kdf, algorithm: 'Ed25519', keyInfo: 'dfx-wallet-email-confirm-v1' }` (`kdf`, the account's `auth_kdf` in
-   * canonical order). 409 `ConfirmationKeyMissing` for an account without a public key (registered before the key
-   * existed): it signs in again with `confirmPublicKey`.
-   */
-  async keyParameters(walletAccountId: string): Promise<Record<string, unknown>> {
-    const [row]: { auth_kdf: Record<string, unknown>; confirm_public_key: Buffer | null }[] =
-      await this.dataSource.query(
-        `SELECT "auth_kdf", "confirm_public_key" FROM "email_login" WHERE "wallet_account_id" = $1`,
-        [walletAccountId],
-      );
-    if (!row?.confirm_public_key) {
-      throw walletError(409, 'ConfirmationKeyMissing');
-    }
-    return { kdf: kdfView(row.auth_kdf), algorithm: 'Ed25519', keyInfo: EMAIL_CONFIRMATION_KEY_INFO };
-  }
-
-  /**
-   * Verifies `signature` (base64url, as the device sent it) over the 64 challenge bytes with the account's stored public
-   * key (Ed25519, {@link verifyEmailConfirmationSignature}). While the address holds its failures of the e-mail login,
-   * 429 `EmailLoginRateLimited` with `retryAfter` before the check; a wrong signature counts as such a failure. False for
-   * an account without a key or row, uncounted.
-   */
-  async verifyConfirmationSignature(walletAccountId: string, challenge: Buffer, signature: string): Promise<boolean> {
-    const [row]: { email_key: Buffer; confirm_public_key: Buffer | null }[] = await this.dataSource.query(
-      `SELECT "email_key", "confirm_public_key" FROM "email_login" WHERE "wallet_account_id" = $1`,
-      [walletAccountId],
-    );
-    if (!row?.confirm_public_key) {
-      return false;
-    }
-    const throttleKey = row.email_key.toString('hex');
-    this.assertNotThrottled(throttleKey, null);
-    if (verifyEmailConfirmationSignature(row.confirm_public_key, challenge, Buffer.from(signature, 'base64url'))) {
-      return true;
-    }
-    this.limiter.fail(throttleKey, null);
-    return false;
   }
 
   /** 429 `EmailLoginRateLimited` with `retryAfter` (body and `Retry-After` header) while the address or client is held. */

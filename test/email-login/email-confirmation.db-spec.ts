@@ -1,11 +1,17 @@
 import { JwtService } from '@nestjs/jwt';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash } from 'node:crypto';
+import { Client } from 'pg';
 import { DataSource } from 'typeorm';
 import { SessionService } from '../../src/auth/session.service';
+import { ClientKeys } from '../../src/common/client-key.service';
+import { walletError } from '../../src/common/wallet-error';
 import { API_ROLE } from '../../src/database/database-roles';
 import {
   EMAIL_CONFIRMATION_KEY_INFO,
   EMAIL_CONFIRMATION_SIGNATURE_DOMAIN,
+  EmailConfirmations,
+  VerifiedEmailConfirmation,
+  VerifiedPasswordConfirmation,
   emailConfirmationMessage,
   verifyEmailConfirmationSignature,
 } from '../../src/email-login/email-confirmation';
@@ -18,7 +24,7 @@ import { PasskeyChallenge } from '../../src/entities/passkey-challenge.entity';
 import { PasskeyCredential } from '../../src/entities/passkey-credential.entity';
 import { PasskeyDiagnostic } from '../../src/entities/passkey-diagnostic.entity';
 import { WalletAccount } from '../../src/entities/wallet-account.entity';
-import { PasskeyService } from '../../src/passkey/passkey.service';
+import { MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION, PasskeyService } from '../../src/passkey/passkey.service';
 import { b64, failure, kdf } from '../encrypted-secret/fixtures';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 import { featuresWith } from '../wallet-features.fixtures';
@@ -26,27 +32,34 @@ import { SESSION_SECRET, configOf, confirmPublicKey, confirmSignature, emailLogi
 
 const LOGIN = 'wallet_api_email_confirm_test';
 const PASSKEY_ACCOUNT = '00000000-0000-4000-8000-0000000000ea';
+const SESSION = 'session-key-a';
+/** The digest #176 binds a payment with (`confirmationDigest(target)`); here of two arbitrary payments. */
+const DIGEST = createHash('sha256').update('payment one').digest();
+const OTHER_DIGEST = createHash('sha256').update('payment two').digest();
+const client = (name: string): ClientKeys => ({ key: `${name}-key`, networkKey: `${name}-network` });
 
-/** A confirmation challenge as #176 makes it: 32 random bytes, then the 32-byte digest of the payment. */
-const challengeOf = (payment: string) =>
-  Buffer.concat([randomBytes(32), createHash('sha256').update(payment).digest()]);
+/** What the device signs for a challenge (base64url), with the confirmation key of `fill`. */
+const sign = (challenge: string, fill = 1) =>
+  confirmSignature(emailConfirmationMessage(Buffer.from(challenge, 'base64url')), fill);
 
 /**
  * The provider of the transaction confirmation of an e-mail account (`PasswordConfirmations` of
  * DFXswiss/wallet-api#176; README.md, "E-mail login", "Transaction confirmation") on Postgres, as the login of the
- * service with only the grants of `wallet_api`: which account is an e-mail account, the key parameters for the device,
- * and the Ed25519 verification of a signature over exactly #176's message with the stored public key, with the failure
- * throttle of the login. The challenge itself (one time, bound to the payment and the session, its expiry and its use)
- * is #176's and tested there. Needs SYNC_TEST_DATABASE_URL.
+ * service with only the grants of `wallet_api`: the one-time challenge bound to the payment's digest, the account and
+ * the session; the Ed25519 signature of exactly the challenge under the stored public key with the failure throttle of
+ * the login; and its use in the caller's transaction while the key is unchanged. Needs SYNC_TEST_DATABASE_URL.
  */
-describe('the confirmation key of an e-mail account', () => {
+describe('the transaction confirmation of an e-mail account', () => {
   let owner: DataSource;
   let api: DataSource;
   let sessions: SessionService;
   let passkeys: PasskeyService;
   let limiter: EmailLoginLimiter;
   let logins: EmailLoginService;
+  let confirmations: EmailConfirmations;
   let account: string;
+
+  const build = (switches = {}) => new EmailConfirmations(api, limiter, passkeys, featuresWith(switches));
 
   beforeAll(async () => {
     owner = await freshSchema();
@@ -92,9 +105,19 @@ describe('the confirmation key of an e-mail account', () => {
 
   beforeEach(async () => {
     await owner.query(`TRUNCATE "wallet_account" CASCADE`);
-    await owner.query(`INSERT INTO "wallet_account" ("id", "seed_protection") VALUES ($1, 'prf')`, [PASSKEY_ACCOUNT]);
+    await owner.query(`DELETE FROM "passkey_challenge"`);
+    await owner.query(`INSERT INTO "wallet_account" ("id", "seed_protection") VALUES ($1, 'password')`, [
+      PASSKEY_ACCOUNT,
+    ]);
+    await owner.query(
+      `INSERT INTO "passkey_credential" ("wallet_account_id", "credential_id", "public_key", "user_handle")
+       VALUES ($1, 'Y3JlZGVudGlhbA', 'pk', 'handle')`,
+      [PASSKEY_ACCOUNT],
+    );
+    // A fresh throttle per test, shared by the login and the confirmation as in the module.
     limiter = new EmailLoginLimiter();
     logins = new EmailLoginService(api, emailLoginKeys(), sessions, passkeys, new EncryptedSecretStore(api), limiter);
+    confirmations = build();
     ({ accountId: account } = await logins.register({
       email: 'alice@example.com',
       kdf: kdf({ salt: b64(16, 21) }),
@@ -103,14 +126,31 @@ describe('the confirmation key of an e-mail account', () => {
     }));
   });
 
-  /** What the device signs for `challenge`, with the confirmation key of `fill`. */
-  const signed = (challenge: Buffer, fill = 1) => confirmSignature(emailConfirmationMessage(challenge), fill);
+  const begin = (digest: Uint8Array = DIGEST, session = SESSION, accountId = account) =>
+    confirmations.beginConfirmation({ accountId, sessionKey: session, client: client('a'), digest });
+  const verify = (
+    challengeId: unknown,
+    signature: unknown,
+    digest: Uint8Array = DIGEST,
+    session = SESSION,
+    from: ClientKeys | null | undefined = client('a'),
+    accountId = account,
+  ) =>
+    confirmations.verifyConfirmation({ accountId, sessionKey: session, challengeId, digest, signature, client: from });
+  /** A begin and the device's signature: what a submit carries, checked. */
+  const confirmed = async () => {
+    const { challengeId, challenge } = await begin();
+    return verify(challengeId, sign(challenge));
+  };
+  const inTransaction = (value: VerifiedPasswordConfirmation) =>
+    api.transaction((manager) => confirmations.useConfirmation(manager, value));
+  const rows = () => owner.query(`SELECT "id" FROM "passkey_challenge" WHERE "purpose" = 'password-confirm'`);
   const withoutKey = () =>
     owner.query(`UPDATE "email_login" SET "confirm_public_key" = NULL, "confirm_key_version" = NULL`);
 
   describe('the message and the verification', () => {
     it('is the UTF-8 domain, a line feed and the 64 challenge bytes', () => {
-      const challenge = challengeOf('payment');
+      const challenge = Buffer.alloc(64, 3);
       expect(emailConfirmationMessage(challenge)).toEqual(
         Buffer.concat([Buffer.from('dfx-wallet-email-transaction-confirmation:v1\n', 'utf8'), challenge]),
       );
@@ -118,19 +158,16 @@ describe('the confirmation key of an e-mail account', () => {
     });
 
     it('verifies an Ed25519 signature of exactly that message with the public key, and never throws', () => {
-      const challenge = challengeOf('payment');
+      const challenge = Buffer.concat([Buffer.alloc(32, 9), DIGEST]);
       const key = Buffer.from(confirmPublicKey(1), 'base64url');
-      const signature = Buffer.from(signed(challenge), 'base64url');
+      const signature = Buffer.from(sign(challenge.toString('base64url')), 'base64url');
       expect(verifyEmailConfirmationSignature(key, challenge, signature)).toBe(true);
-      // Another key, another challenge (another payment or a fresh nonce), a changed signature.
       expect(
         verifyEmailConfirmationSignature(Buffer.from(confirmPublicKey(2), 'base64url'), challenge, signature),
       ).toBe(false);
-      expect(verifyEmailConfirmationSignature(key, challengeOf('other payment'), signature)).toBe(false);
-      const changed = Buffer.from(signature);
-      changed[0] ^= 1;
-      expect(verifyEmailConfirmationSignature(key, challenge, changed)).toBe(false);
-      // Wrong lengths, and a key that is no point of the curve.
+      expect(verifyEmailConfirmationSignature(key, Buffer.concat([Buffer.alloc(32, 9), OTHER_DIGEST]), signature)).toBe(
+        false,
+      );
       expect(verifyEmailConfirmationSignature(key.subarray(1), challenge, signature)).toBe(false);
       expect(verifyEmailConfirmationSignature(key, challenge.subarray(1), signature)).toBe(false);
       expect(verifyEmailConfirmationSignature(key, challenge, signature.subarray(1))).toBe(false);
@@ -139,25 +176,35 @@ describe('the confirmation key of an e-mail account', () => {
   });
 
   describe('isPasswordAccount', () => {
-    it('is true for an account with an e-mail login row only', async () => {
-      expect(await logins.isPasswordAccount(account)).toBe(true);
-      expect(await logins.isPasswordAccount(PASSKEY_ACCOUNT)).toBe(false);
+    it('is true only for an e-mail account that never had a passkey, also a revoked one, whatever the switches', async () => {
+      expect(await confirmations.isPasswordAccount(account)).toBe(true);
+      expect(await confirmations.isPasswordAccount(PASSKEY_ACCOUNT)).toBe(false);
+      expect(await build({ emailPasswordLogin: false, passwordWallet: false }).isPasswordAccount(account)).toBe(true);
       // Without a key it is still an e-mail account (its begin answers 409 ConfirmationKeyMissing).
       await withoutKey();
-      expect(await logins.isPasswordAccount(account)).toBe(true);
+      expect(await confirmations.isPasswordAccount(account)).toBe(true);
+      await owner.query(
+        `INSERT INTO "passkey_credential" ("wallet_account_id", "credential_id", "public_key", "user_handle",
+           "revoked_at") VALUES ($1, 'b3RoZXI', 'pk', 'handle', now())`,
+        [account],
+      );
+      expect(await confirmations.isPasswordAccount(account)).toBe(false);
     });
   });
 
-  describe('keyParameters', () => {
-    it('answers the parameters of the account for the device to derive the key', async () => {
-      const parameters = await logins.keyParameters(account);
-      expect(parameters).toEqual({
+  describe('beginConfirmation', () => {
+    it('stores a one-time challenge of the account and session that ends with the digest, with the key parameters', async () => {
+      const begun = await begin();
+      const bytes = Buffer.from(begun.challenge, 'base64url');
+      expect(bytes).toHaveLength(64);
+      expect(bytes.subarray(32)).toEqual(DIGEST);
+      expect(begun.keyParameters).toEqual({
         kdf: kdf({ salt: b64(16, 21) }),
         algorithm: 'Ed25519',
         keyInfo: 'dfx-wallet-email-confirm-v1',
       });
       expect(EMAIL_CONFIRMATION_KEY_INFO).toBe('dfx-wallet-email-confirm-v1');
-      expect(Object.keys(parameters.kdf as object)).toEqual([
+      expect(Object.keys(begun.keyParameters.kdf as object)).toEqual([
         'name',
         'version',
         'memoryKiB',
@@ -165,11 +212,32 @@ describe('the confirmation key of an e-mail account', () => {
         'parallelism',
         'salt',
       ]);
+      const [row] = await owner.query(
+        `SELECT "purpose", "wallet_account_id", "session_key", "challenge", "client_key",
+           "expires_at" - now() <= interval '5 minutes' AS "short" FROM "passkey_challenge" WHERE "id" = $1`,
+        [begun.challengeId],
+      );
+      expect(row).toEqual({
+        purpose: 'password-confirm',
+        wallet_account_id: account,
+        session_key: SESSION,
+        challenge: begun.challenge,
+        client_key: 'a-key',
+        short: true,
+      });
+      expect((await begin()).challenge).not.toBe(begun.challenge);
     });
 
-    it('answers 409 ConfirmationKeyMissing, with its catalog sentence, for an account without a key or row', async () => {
+    it('keeps at most 5 live challenges per session, like a revocation', async () => {
+      for (let n = 0; n < MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION + 2; n++) {
+        await begin();
+      }
+      expect(await rows()).toHaveLength(MAX_LIVE_REVOKE_CHALLENGES_PER_SESSION);
+    });
+
+    it('answers 409 ConfirmationKeyMissing, with its catalog sentence, for an account without a key', async () => {
       await withoutKey();
-      const refusal = await logins.keyParameters(account).catch((error) => error);
+      const refusal = await begin().catch((error) => error);
       expect(refusal.getResponse()).toEqual({
         statusCode: 409,
         code: 'ConfirmationKeyMissing',
@@ -177,78 +245,227 @@ describe('the confirmation key of an e-mail account', () => {
         userMessage: 'Please sign in again to confirm payments.',
         retryable: false,
       });
-      expect(await failure(logins.keyParameters(PASSKEY_ACCOUNT))).toBe('409 ConfirmationKeyMissing');
-      // A sign-in with the key stores it; then the parameters are answered.
+      expect(await rows()).toEqual([]);
+      // A sign-in with the key stores it; then the begin works.
       await logins.login(
         { email: 'alice@example.com', loginProof: proof(1), confirmPublicKey: confirmPublicKey(1) },
         null,
       );
-      expect((await logins.keyParameters(account)).algorithm).toBe('Ed25519');
+      expect((await begin()).challengeId).toBeDefined();
+    });
+
+    it('answers 409 EmailAccountRequired for a passkey account and 400 for a digest that is not 32 bytes', async () => {
+      expect(await failure(begin(DIGEST, SESSION, PASSKEY_ACCOUNT))).toBe('409 EmailAccountRequired');
+      expect(await failure(begin(DIGEST.subarray(1)))).toBe('400 TransactionConfirmationInvalid');
+      expect(await rows()).toEqual([]);
+    });
+
+    it.each([[{ emailPasswordLogin: false }], [{ passwordWallet: false }]])(
+      'answers 403 WalletFeatureDisabled with %j, and verify 400',
+      async (switches) => {
+        const off = build(switches);
+        expect(
+          await failure(
+            off.beginConfirmation({ accountId: account, sessionKey: SESSION, client: null, digest: DIGEST }),
+          ),
+        ).toBe('403 WalletFeatureDisabled');
+        const { challengeId, challenge } = await begin();
+        expect(
+          await failure(
+            off.verifyConfirmation({
+              accountId: account,
+              sessionKey: SESSION,
+              challengeId,
+              digest: DIGEST,
+              signature: sign(challenge),
+            }),
+          ),
+        ).toBe('400 TransactionConfirmationInvalid');
+      },
+    );
+
+    it('answers 503 ChallengeLockBusy with retryAfter 2 while the challenge lock is held', async () => {
+      const holder = new Client({ connectionString: testDatabaseUrl() });
+      await holder.connect();
+      try {
+        await holder.query('BEGIN');
+        await holder.query('SELECT pg_advisory_xact_lock(481201001::bigint)');
+        const refusal = await begin().catch((error) => error);
+        expect(refusal.getResponse()).toEqual({
+          statusCode: 503,
+          code: 'ChallengeLockBusy',
+          message: 'ChallengeLockBusy',
+          retryAfter: 2,
+        });
+      } finally {
+        await holder.query('ROLLBACK');
+        await holder.end();
+      }
+    });
+
+    it('passes every other refusal and error of the store on', async () => {
+      for (const error of [walletError(429, 'ChallengeRateLimited'), new Error('connection lost')]) {
+        const store = jest.spyOn(passkeys, 'storePasswordConfirmation').mockRejectedValueOnce(error);
+        await expect(begin()).rejects.toBe(error);
+        store.mockRestore();
+      }
     });
   });
 
-  describe('verifyConfirmationSignature', () => {
-    it('is true for a signature of the challenge with the account key', async () => {
-      const challenge = challengeOf('payment');
-      expect(await logins.verifyConfirmationSignature(account, challenge, signed(challenge))).toBe(true);
-      expect(limiter.accounts.size).toBe(0);
+  describe('verifyConfirmation', () => {
+    it('accepts the signature of the challenge under the account key, without using it up', async () => {
+      const { challengeId, challenge } = await begin();
+      const value = (await verify(challengeId, sign(challenge))) as VerifiedEmailConfirmation;
+      expect(value).toEqual({
+        kind: 'password',
+        challengeId,
+        walletAccountId: account,
+        sessionKey: SESSION,
+        challenge,
+        confirmPublicKey: Buffer.from(confirmPublicKey(1), 'base64url'),
+      });
+      expect(await rows()).toHaveLength(1);
+      // Without client keys (no public address) only the address counts in the throttle.
+      expect(await verify(challengeId, sign(challenge), DIGEST, SESSION, undefined)).toEqual(value);
     });
 
-    it('is false for another key, another transaction or a malformed signature, each counted', async () => {
-      const challenge = challengeOf('payment');
+    it('refuses a signature under another key or of another challenge, or malformed, and counts each', async () => {
+      const { challengeId, challenge } = await begin();
+      const other = await begin(OTHER_DIGEST);
       for (const signature of [
-        signed(challenge, 2),
-        signed(challengeOf('other payment')),
-        signed(challenge).slice(0, 40),
-        'not base64url!',
-        '',
+        sign(challenge, 2),
+        sign(other.challenge),
+        b64(64, 0xff),
+        b64(63),
+        `${sign(challenge)}=`,
+        42,
+        undefined,
       ]) {
-        expect(await logins.verifyConfirmationSignature(account, challenge, signature)).toBe(false);
+        expect(await failure(verify(challengeId, signature))).toBe('400 TransactionConfirmationInvalid');
       }
       expect(limiter.accounts.size).toBe(1);
     });
 
-    it('verifies with the key of the new password once the password changed', async () => {
-      const challenge = challengeOf('payment');
-      await owner.query(`UPDATE "email_login" SET "confirm_public_key" = $1`, [
-        Buffer.from(confirmPublicKey(2), 'base64url'),
+    it('refuses another transaction, another session, another account, unknown or expired challenges, uncounted', async () => {
+      const { challengeId, challenge } = await begin();
+      const bob = await logins.register({
+        email: 'bob@example.com',
+        kdf: kdf(),
+        loginProof: proof(3),
+        confirmPublicKey: confirmPublicKey(1),
+      });
+      const bobs = await begin(DIGEST, SESSION, bob.accountId);
+      for (const attempt of [
+        // The challenge of this payment presented for another one.
+        () => verify(challengeId, sign(challenge), OTHER_DIGEST),
+        () => verify(challengeId, sign(challenge), DIGEST, 'session-key-b'),
+        () => verify(bobs.challengeId, sign(bobs.challenge)),
+        () => verify('00000000-0000-4000-8000-0000000000ff', sign(challenge)),
+        () => verify(challengeId, sign(challenge), DIGEST.subarray(1)),
+        () => verify('not-a-uuid', sign(challenge)),
+        () => verify(undefined, sign(challenge)),
+        // A passkey account (no e-mail row) and an account without a key.
+        () => verify(challengeId, sign(challenge), DIGEST, SESSION, client('a'), PASSKEY_ACCOUNT),
+      ]) {
+        expect(await failure(attempt())).toBe('400 TransactionConfirmationInvalid');
+      }
+      await owner.query(`UPDATE "passkey_challenge" SET "expires_at" = now() - interval '1 second' WHERE "id" = $1`, [
+        challengeId,
       ]);
-      expect(await logins.verifyConfirmationSignature(account, challenge, signed(challenge))).toBe(false);
-      expect(await logins.verifyConfirmationSignature(account, challenge, signed(challenge, 2))).toBe(true);
-    });
-
-    it('is false, uncounted, for an account without a key or without e-mail login', async () => {
-      const challenge = challengeOf('payment');
-      expect(await logins.verifyConfirmationSignature(PASSKEY_ACCOUNT, challenge, signed(challenge))).toBe(false);
+      expect(await failure(verify(challengeId, sign(challenge)))).toBe('400 TransactionConfirmationInvalid');
       await withoutKey();
-      expect(await logins.verifyConfirmationSignature(account, challenge, signed(challenge))).toBe(false);
+      expect(await failure(verify(bobs.challengeId, sign(bobs.challenge)))).toBe('400 TransactionConfirmationInvalid');
       expect(limiter.accounts.size).toBe(0);
     });
 
     it('holds the address after 10 wrong signatures, also for a right one, and the sign-in with it', async () => {
-      const challenge = challengeOf('payment');
+      const { challengeId, challenge } = await begin();
       for (let n = 0; n < EMAIL_LOGIN_FAILURES_PER_ACCOUNT; n++) {
-        expect(await logins.verifyConfirmationSignature(account, challenge, signed(challenge, 2))).toBe(false);
+        await verify(challengeId, sign(challenge, 2), DIGEST, SESSION, client(`c${n}`)).catch(() => undefined);
       }
-      const held = await logins
-        .verifyConfirmationSignature(account, challenge, signed(challenge))
-        .catch((error) => error);
+      const held = await verify(challengeId, sign(challenge), DIGEST, SESSION, client('fresh')).catch((error) => error);
       expect(held.getResponse()).toMatchObject({ code: 'EmailLoginRateLimited', retryAfter: 900 });
-      expect(
-        await failure(
-          logins.login({ email: 'alice@example.com', loginProof: proof(1) }, { key: 'k', networkKey: null }),
-        ),
-      ).toBe('429 EmailLoginRateLimited');
+      expect(await failure(logins.login({ email: 'alice@example.com', loginProof: proof(1) }, client('other')))).toBe(
+        '429 EmailLoginRateLimited',
+      );
     });
 
     it('is held by failed sign-ins of the address as well', async () => {
-      const challenge = challengeOf('payment');
+      const { challengeId, challenge } = await begin();
       for (let n = 0; n < EMAIL_LOGIN_FAILURES_PER_ACCOUNT; n++) {
-        await logins.login({ email: 'alice@example.com', loginProof: proof(9) }, null).catch(() => undefined);
+        await logins
+          .login({ email: 'alice@example.com', loginProof: proof(9) }, client('guesser'))
+          .catch(() => undefined);
       }
-      expect(await failure(logins.verifyConfirmationSignature(account, challenge, signed(challenge)))).toBe(
-        '429 EmailLoginRateLimited',
+      expect(await failure(verify(challengeId, sign(challenge)))).toBe('429 EmailLoginRateLimited');
+    });
+  });
+
+  describe('useConfirmation, in the transaction that queues the payment', () => {
+    it('uses the confirmation up once: a replay is refused', async () => {
+      const value = await confirmed();
+      await inTransaction(value);
+      expect(await rows()).toEqual([]);
+      expect(await failure(inTransaction(value))).toBe('400 TransactionConfirmationInvalid');
+      expect(await failure(verify(value.challengeId, sign((value as VerifiedEmailConfirmation).challenge)))).toBe(
+        '400 TransactionConfirmationInvalid',
       );
+    });
+
+    it('keeps it when the payment is refused afterwards (the transaction rolls back)', async () => {
+      const value = await confirmed();
+      await expect(
+        api.transaction(async (manager) => {
+          await confirmations.useConfirmation(manager, value);
+          throw new Error('refused under the lock');
+        }),
+      ).rejects.toThrow('refused under the lock');
+      expect(await rows()).toHaveLength(1);
+      await inTransaction(value);
+    });
+
+    it('lets one of two parallel uses win', async () => {
+      const value = await confirmed();
+      const results = await Promise.allSettled([inTransaction(value), inTransaction(value)]);
+      expect(results.map((result) => result.status).sort()).toEqual(['fulfilled', 'rejected']);
+    });
+
+    it('refuses a confirmation this provider did not check', async () => {
+      const value = await confirmed();
+      const bare: VerifiedPasswordConfirmation = {
+        kind: 'password',
+        challengeId: value.challengeId,
+        walletAccountId: value.walletAccountId,
+        sessionKey: value.sessionKey,
+      };
+      expect(await failure(inTransaction(bare))).toBe('400 TransactionConfirmationInvalid');
+      expect(await failure(inTransaction({ ...bare, challenge: 'x' } as VerifiedPasswordConfirmation))).toBe(
+        '400 TransactionConfirmationInvalid',
+      );
+      expect(await rows()).toHaveLength(1);
+    });
+
+    it('refuses once the password (its public key) changed, also while the change is still running', async () => {
+      const value = await confirmed();
+      const holder = new Client({ connectionString: testDatabaseUrl() });
+      await holder.connect();
+      try {
+        await holder.query('BEGIN');
+        await holder.query(`UPDATE "email_login" SET "confirm_public_key" = $2 WHERE "wallet_account_id" = $1`, [
+          account,
+          Buffer.from(confirmPublicKey(2), 'base64url'),
+        ]);
+        const use = inTransaction(value).catch((error) => error);
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        await holder.query('COMMIT');
+        expect((await use).getResponse()).toMatchObject({ code: 'TransactionConfirmationInvalid' });
+      } finally {
+        await holder.end();
+      }
+      expect(await rows()).toHaveLength(1);
+      const challenge = (value as VerifiedEmailConfirmation).challenge;
+      expect(await failure(verify(value.challengeId, sign(challenge)))).toBe('400 TransactionConfirmationInvalid');
+      expect((await verify(value.challengeId, sign(challenge, 2))).challengeId).toBe(value.challengeId);
     });
   });
 });

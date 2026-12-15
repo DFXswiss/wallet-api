@@ -2996,38 +2996,61 @@ and `password` 429 `EmailLoginRateLimited`, then 401 `EmailLoginFailed`; on `reg
 Owner decisions of 15.12.2026, in the contract of DFXswiss/wallet-api#176 (feature `transactionPasskeyConfirmation`;
 its README, "Transaction confirmation", paragraph "E-mail accounts"): where the wallet asks a passkey account for a
 passkey to confirm a payment, an e-mail account, which has no passkey, confirms with its wallet password, one time and
-bound to the one transaction like the passkey form. The device derives the Ed25519 confirmation key from the password
-(section "Keys") and signs #176's one-time challenge, which carries the payment's digest and is bound to the account
-and the session. Opening the wallet needs no server: the device opens its seed with the password, as a password wallet
-does.
+bound to the one transaction like the passkey form. #176 decides which payment is confirmed (`digest`, the 32-byte
+digest of its blockchain, prepareId and txid), the account and session, when it is checked, and that the
+confirmation is used up in the database transaction that queues the payment; it prescribes no algorithm. This service
+owns the rest: the key and its storage (`confirm_public_key`, `confirm_key_version`), the algorithm (Ed25519), the
+signed message, the challenge and its purpose, and the throttle of wrong signatures. Opening the wallet needs no
+server: the device opens its seed with the password, as a password wallet does.
 
-#176 owns the routes and the challenge (`confirm/begin`, its binding, expiry, single use, and its use in the
-transaction that queues the payment). This service owns the key: its storage (`confirm_public_key`,
-`confirm_key_version`), its algorithm and the failure throttle of wrong signatures. `EmailLoginService` implements
-#176's `PasswordConfirmations` (`src/bitcoin/transaction-confirmations.ts` of #176, token `PASSWORD_CONFIRMATIONS`):
+The device derives the Ed25519 confirmation key from the password (section "Keys") and signs the UTF-8 text
+`dfx-wallet-email-transaction-confirmation:v1`, a line feed, then the 64 bytes of the challenge; the challenge holds
+the digest, so the signature covers the challenge and the digest. This service verifies it with Node's own crypto
+(`crypto.verify` with the stored Ed25519 public key, `verifyEmailConfirmationSignature` of
+`src/email-login/email-confirmation.ts`) and adds no library.
 
-- `isPasswordAccount(walletAccountId)`: true when the account has an e-mail login row (#176 also requires that it has
-  never had a passkey credential).
-- `keyParameters(walletAccountId)`: `{ kdf, algorithm: "Ed25519", keyInfo: "dfx-wallet-email-confirm-v1" }`, `kdf`
-  the account's `auth_kdf` in canonical order; 409 `ConfirmationKeyMissing` (catalog: "Please sign in again to confirm
-  payments.") for an account without a key. #176 answers it in `confirm/begin` next to `challengeId`, `challenge`,
-  `prepareId` and `txid`.
-- `verifyConfirmationSignature(walletAccountId, challenge, signature)`: the Ed25519 signature (base64url, 64 bytes) of
-  `"dfx-wallet-email-transaction-confirmation:v1"` + line feed + the 64 challenge bytes (`emailConfirmationMessage`)
-  under `confirm_public_key`, verified with Node's own crypto (`crypto.verify` with an Ed25519 key,
-  `verifyEmailConfirmationSignature` of `src/email-login/email-confirmation.ts`, the same as #176's); no library is
-  added. While the address holds its failures of the e-mail login: 429 `EmailLoginRateLimited` with `retryAfter`
-  before the check; a wrong signature counts as such a failure. False, uncounted, for an account without a key.
+`EmailConfirmations` (`src/email-login/email-confirmation.ts`, provided and exported by `EmailLoginModule`) implements
+#176's `PasswordConfirmations`:
 
-The provider is not bound in this pull request: #176 is not on `develop`. Whichever of #176 and #183 merges second binds
-it and adds the Postgres tests of both account kinds: in `BitcoinModule`, `imports: [..., EmailLoginModule]` and
-`{ provide: PASSWORD_CONFIRMATIONS, useExisting: EmailLoginService }` (`EmailLoginModule` exports `EmailLoginService`),
-and keeps one copy of `emailConfirmationMessage` and `verifyEmailConfirmationSignature`. Until then nothing calls the
-three methods, and nothing changes.
+- `isPasswordAccount(walletAccountId)`: true only for an account with an e-mail login row that has never had a passkey
+  credential, not even a revoked one; decided from the database, whatever the switches say.
+- `beginConfirmation({ accountId, sessionKey, client, digest })`, in `confirm/begin` after #176 checked the prepared
+  payment: stores the challenge, 32 random bytes followed by `digest`, as a `passkey_challenge` row of purpose
+  `password-confirm`, bound to the account and the session, 5 minutes, single use, with the limits of a revoke
+  challenge under its own purpose (5 live per session, the oldest replaced; 20 per account and client; 100 per account
+  and network). It answers `{ challengeId, challenge, keyParameters }` with `keyParameters` =
+  `{ kdf, algorithm: "Ed25519", keyInfo: "dfx-wallet-email-confirm-v1" }` (`kdf` the account's `auth_kdf` in canonical
+  order), so the device needs no prelogin after a reload or on another device. Refusals: 409 `ConfirmationKeyMissing`
+  (catalog: "Please sign in again to confirm payments.") for an account without a public key, 409
+  `EmailAccountRequired` for an account that is no e-mail account, 403 `WalletFeatureDisabled` while
+  `emailPasswordLogin` or `passwordWallet` is off, 429 `ChallengeRateLimited`, 503 `ChallengeLockBusy` with
+  `retryAfter` 2.
+- `verifyConfirmation({ accountId, sessionKey, challengeId, digest, signature, client? })`, in submit before the spend
+  lock with the submit's `confirmation: { challengeId, signature }`: every refusal is 400
+  `TransactionConfirmationInvalid` (the switches off; a `challengeId` that is no UUID; no e-mail account or no key; no
+  unused, unexpired `password-confirm` challenge of this account and session that ends with exactly `digest`, none of
+  these counted; a signature that is not 64 bytes of canonical base64url or does not verify, counted in the failure
+  throttle of the e-mail login). While that throttle holds the address or the client: 429 `EmailLoginRateLimited`
+  with `retryAfter`. Nothing is used up; the answer is #176's `VerifiedPasswordConfirmation` with the challenge and the
+  key added.
+- `useConfirmation(runner, confirmed)`, under the spend lock right before the payment is queued, with the runner of
+  that transaction: deletes the challenge there, only while `confirm_public_key` is still the key that verified (read
+  `FOR SHARE`; a password change in progress makes it wait and then refuse), so a payment refused later rolls the use
+  back and a parallel submit cannot use it twice; 400 `TransactionConfirmationInvalid` when it is gone.
+
+#176 is not on `develop`, so this pull request declares the interface types (`PasswordConfirmations`,
+`VerifiedPasswordConfirmation`, `QueryRunnerLike`) as local, structurally identical copies and no token of its own.
+Whichever of #176 and #183 merges second imports `PASSWORD_CONFIRMATIONS`, `PasswordConfirmations`,
+`VerifiedPasswordConfirmation` and `QueryRunnerLike` from `src/bitcoin/transaction-confirmations.ts` instead, provides
+`{ provide: PASSWORD_CONFIRMATIONS, useExisting: EmailConfirmations }` from `EmailLoginModule` (exporting the token),
+imports `EmailLoginModule` in `BitcoinModule`, and adds the test on Postgres over the whole service (an e-mail
+account's payment queued with the signature of its key over its challenge, refused with a wrong key, a signature of
+another payment's challenge, a used or expired challenge, another session and a passkey-shaped answer; a passkey
+account refused with a signature). Until then nothing calls `EmailConfirmations`, and nothing changes.
 
 An account registered before its key existed (`confirm_public_key` null, a development row) sends `confirmPublicKey`
 with its next `POST /v1/wallet/email/login`; it is stored only after the proof matched and only while the column is
-empty. A registration always sets the key and a password change replaces it with the verifier.
+empty. A registration always sets the key and a password change replaces it with the verifier (`newConfirmPublicKey`).
 
 ### Threat model
 
