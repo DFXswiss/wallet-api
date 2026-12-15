@@ -21,8 +21,8 @@ const TABLES = ['bitcoin_prepared_payment', 'btc_outgoing_transaction'];
  * wallet-api writes both columns (column grants on the outbox; the prepared payments are its own table), the sync
  * service only reads them (it reads every column of the outbox already).
  */
-export class BitcoinSpeedUp1799200000000 implements MigrationInterface {
-  name = 'BitcoinSpeedUp1799200000000';
+export class BitcoinSpeedUp1799220000000 implements MigrationInterface {
+  name = 'BitcoinSpeedUp1799220000000';
 
   async up(queryRunner: QueryRunner): Promise<void> {
     await queryRunner.query(requireRoleSql(API_ROLE));

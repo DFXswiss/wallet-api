@@ -1618,7 +1618,8 @@ export class BitcoinSendService {
   /**
    * The fee rate of a prepare: a choice from the stored estimates, or an explicit rate, a multiple of 0.1 sat/vB from
    * the relay minimum of 0.1 to 1000 sat/vB ({@link isValidFeeRate}). While the feature
-   * `customFeeRate` is on, an explicit rate must lie within {@link customFeeRateLimits} of the stored estimates (503
+   * `customFeeRate` is on, an explicit rate must lie within {@link customFeeRateLimits} of the stored estimates (the
+   * wide bound while `nextBlockFee` is on as well; 503
    * `FeeEstimatesStale` or `FeeEstimatesUnavailable` like a choice when they are missing, 422 `FeeRateOutOfRange` with
    * `min` and `max` outside them), and the limits go into the answer; while it is off, an explicit rate reads no
    * estimate, as before the feature.
@@ -1640,7 +1641,12 @@ export class BitcoinSendService {
       if (this.features?.isEnabled('customFeeRate') !== true) {
         return { feeRate: rate };
       }
-      const limits = customFeeRateLimits(await this.feeRates(network));
+      // Feature nextBlockFee: the wide bound (the relay minimum to MAX_FEE_RATE_SAT_PER_VB), still only with fresh
+      // estimates.
+      const limits = customFeeRateLimits(
+        await this.feeRates(network),
+        this.features?.isEnabled('nextBlockFee') === true,
+      );
       if (rate < limits.min || rate > limits.max) {
         throw walletError(422, 'FeeRateOutOfRange', { min: limits.min, max: limits.max });
       }

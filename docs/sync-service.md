@@ -81,6 +81,14 @@ backs, also a signature-verified claim of the new code whose payment is still qu
 `failed`); such an address is claimed again by its holder's next submit, and meanwhile a descriptor of another account
 can take it.
 
+The writes of both sides that change what a wallet shows send `NOTIFY wallet_account_changed` from triggers in the
+same transaction (migration `1799210000000-LiveAccountEvents`, README.md "Live events"): the address sync through the
+update of its `btc_watched_address` row, the broadcaster through the status of `btc_outgoing_transaction`, and the
+history, fiat, and portfolio jobs through their rows. The trigger functions run with the rights of the writing role
+and need no grant of their own; nobody may call them directly. The sync service sends no notification itself. The
+Spark sync (feature `spark`, `src/sync/spark/spark-store.ts`) sends none yet: `spark_wallet_state`, `spark_payment`,
+`spark_send_request`, and `spark_receive_request` have no trigger.
+
 The grants make a write of the wrong side fail (`test/sync/schema.db-spec.ts`, `test/sync/prices.db-spec.ts`); a
 migrating user without CREATEROLE is tested in `test/sync/roles.db-spec.ts`. The wallet-api container runs the
 migrations with `MIGRATION_DATABASE_URL` (the schema owner) when it is set, so the API itself can run as `wallet_api`.
@@ -240,7 +248,12 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   answers with the node's `getrawtransaction`); its `confirmations` minus 1 is the lag of the index behind the node.
   When this cannot be measured, `node_height` is null.
 - **Fees.** `blockchain.estimatefee` per target (1, 2, 3, 6, 12, 24, 144, 504, 1008 blocks), stored in sat/vB in
-  `btc_fee_estimate`; targets the node cannot estimate yet (answer -1) are left out.
+  `btc_fee_estimate`; targets the node cannot estimate yet (answer -1) are left out. With them the mempool fee
+  histogram of `mempool.get_fee_histogram` (`[feeRate, vsize]` pairs, highest rate first): its top 4,000,000 vB (four
+  blocks) is stored in `btc_fee_estimate.mempool_histogram`, the source of the next-block rate (feature `nextBlockFee`).
+  It is stored whatever that switch says, and null when the server refuses the method or answers something malformed,
+  so the estimates are never held up. A server that does not know the method logs nothing; any other failure of the
+  request logs the warning `mempool fee histogram not read` with the method and the error's name.
 - **Broadcast** (step 6, `src/sync/bitcoin/bitcoin-broadcaster.ts`). `submit` of wallet-api writes the signed
   transaction to `btc_outgoing_transaction` (status `queued`) and sends `NOTIFY btc_outgoing, '<blockchain>'`. One
   `LISTEN` connection of the sync service (`src/sync/database-listener.ts`, reconnects with backoff) wakes the job
@@ -590,7 +603,8 @@ The Spark part (`src/sync/spark/`, [spark-spike.md](spark-spike.md), step S2) ru
 environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`). Then:
 
 - **SDK.** Breez SDK Spark `0.28.3` (Node build) in server mode (`defaultServerConfig`, no background work), mainnet in
-  every environment. One instance per wallet whose device holds a live session (`spark_session`, seen within the 60 s
+  every environment (a known deviation from the rule of CONTRIBUTING.md, "External providers: mocks on Develop and
+  Staging"). One instance per wallet whose device holds a live session (`spark_session`, seen within the 60 s
   that the endpoints use as well, `src/spark/spark-session.ts`); it is closed when the session ends, once its current
   work is done. At most `SPARK_MAX_PARALLEL_OPENS` wallets build their instance at the same time; the steps of an open
   that wait for the device (the operator login when private mode is turned on, at every open) run on the wallet's own
