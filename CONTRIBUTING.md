@@ -345,6 +345,7 @@ Rule of the owner, verbatim:
 In English: Internal work plans, roadmaps, audits and similar are documented only in the private repository [DFXswiss/intern](https://github.com/DFXswiss/intern). This repository contains only what belongs to it and describes only the current state: no history, no "planned"/roadmap/TODO content.
 
 This section is the single allowed mention of a private repository in this repository.
+
 ## Passkey wallet: permanent RP ID and frozen derivations
 
 **Both rules below are binding, approved by the owner on 2026-12-11, and every review checks them.** The seed of a PRF
@@ -435,6 +436,7 @@ DFXswiss/app.
    ceiling needs the owner's decision.
 9. A pull request that changes anything listed in 5 to 8 other than by a new version beside it is rejected; reviews
    report it as a defect.
+
 ## Test and review protocol
 
 The A38 test and review protocol of the DFX core repositories applies here: section "Test and review protocol" of
