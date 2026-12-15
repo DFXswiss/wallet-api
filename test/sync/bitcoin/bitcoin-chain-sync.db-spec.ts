@@ -403,6 +403,31 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       expect(await histogram()).toBeNull();
       delete mock.handlers['mempool.get_fee_histogram'];
     });
+
+    it('logs no warning when the server does not know the histogram method, and one for any other failure', async () => {
+      const warnings = () => log.entries.filter((entry) => entry.message === 'mempool fee histogram not read');
+      await connect();
+      // Unknown method (JSON-RPC -32601): expected of a server without it, nothing logged.
+      await sync.syncFees();
+      expect(warnings()).toHaveLength(0);
+      // Another error answer of the server: logged with the method and the error's name, the estimates still stored.
+      mock.handlers['mempool.get_fee_histogram'] = () => {
+        throw new Error('internal error');
+      };
+      await sync.syncFees();
+      expect(warnings()).toHaveLength(1);
+      expect(warnings()[0].fields).toEqual({
+        blockchain: 'BitcoinRegtest',
+        method: 'mempool.get_fee_histogram',
+        error: 'ElectrumError',
+      });
+      const row = await one<{ estimates: Record<string, number>; mempool_histogram: unknown }>(
+        `SELECT "estimates", "mempool_histogram" FROM "btc_fee_estimate"`,
+      );
+      expect(row.estimates).toEqual({ '1': 12.345, '2': 12.345, '3': 12.345, '6': 12.345 });
+      expect(row.mempool_histogram).toBeNull();
+      delete mock.handlers['mempool.get_fee_histogram'];
+    });
   });
 
   describe('addresses and the gap limit', () => {

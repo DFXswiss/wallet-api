@@ -1127,6 +1127,8 @@ electrs 0.12 answers one pair per power-of-two band of whole sat/vB, labelled wi
 `nextBlock` is one above the label of the band at which the vsize from the top reaches 10,000 vB, so less than
 10,000 vB of the mempool pays as much or more; at least `fast`, at most 1000; `fast` when the mempool is smaller.
 Without a stored histogram (a server that refuses the method, or before the first fee run) there is no `nextBlock`.
+Outside `prd`, an answer with the fallback rates (`source: "fallback"`) still takes `nextBlock` from a stored
+histogram, without checking its age (`stale` is false there).
 
 How the depth was chosen, and what it does not promise (DFXswiss/wallet-api#167): on 5,081 mempool states of
 mempool.space between 2026-11-06 and 2026-12-14 (its statistics of one day, one week and one month), the rate this
@@ -1140,6 +1142,15 @@ block was 14.4 sat/vB). The price: `nextBlock` was 16 sat/vB in the median, eigh
 block. No fee rate can promise the next block: the next block can be found before the payment has reached the miners'
 templates, 14 of the 5,340 blocks of the period were empty (0.26 %), and a miner may leave a payment out.
 `nextBlock` is the rate that makes the fee rate no reason to miss the next block.
+
+Limits of that backtest: electrs puts each transaction into a band by its own fee rate (`fees.base` of its mempool
+entry over its vsize), not by the rate of its package, while the backtest used mempool.space's effective (package)
+rates. A child that pays for a parent (CPFP) lifts the parent's effective rate but not its band in electrs, so the
+stored histogram may show less vsize at the top than the miners see, and `nextBlock` may come out lower than the
+backtest suggests; the backtest does not cover that difference. mempool.space's mempool is also not the mempool of
+DFX's node, whose policy and view of unconfirmed transactions can differ. The statistics of one day, one week and one
+month overlap in time; the scripts of the backtest are not kept, so whether overlapping states were counted once can
+no longer be verified, and the figures above may count some states twice.
 
 Errors: 404 `EsploraNotConfigured` (unknown `:blockchain`, or `BitcoinRegtest` on `prd`); 503
 `FeeEstimatesUnavailable`.

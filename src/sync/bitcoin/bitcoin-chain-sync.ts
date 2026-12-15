@@ -29,7 +29,10 @@ import {
 import { REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS, REQUESTED_ADDRESSES_WINDOW_DAYS } from '../../bitcoin/bitcoin-limits';
 import { FeeHistogram, isFeeHistogram } from '../../bitcoin/fee-estimates';
 import type { HealthCheck } from '../health-server';
-import { ElectrumDisconnectedError, ElectrumTimeoutError } from './electrum-client';
+import { ElectrumDisconnectedError, ElectrumError, ElectrumTimeoutError } from './electrum-client';
+
+/** The JSON-RPC error code of a method the server does not know: an Electrum server without the fee histogram. */
+const JSON_RPC_METHOD_NOT_FOUND = -32601;
 
 /** The part of the Electrum connection the sync uses. */
 export type ElectrumApi = {
@@ -616,12 +619,25 @@ export class BitcoinChainSync {
     await this.store.saveFees(estimates, await this.feeHistogram());
   }
 
-  /** The top of the mempool fee histogram, or null (see `syncFees`). */
+  /**
+   * The top of the mempool fee histogram, or null (see `syncFees`). A server that does not know the method (JSON-RPC
+   * "method not found") is expected and logs nothing; every other failure (another error answer, a timeout, a lost
+   * connection) is logged as a warning with the method and the error's name, and still stores null.
+   */
   private async feeHistogram(): Promise<FeeHistogram | null> {
+    const method = 'mempool.get_fee_histogram';
     let answer: unknown;
     try {
-      answer = await this.electrum.request<unknown>('mempool.get_fee_histogram', []);
-    } catch {
+      answer = await this.electrum.request<unknown>(method, []);
+    } catch (error) {
+      if (!(error instanceof ElectrumError && error.code === JSON_RPC_METHOD_NOT_FOUND)) {
+        this.log.warn('mempool fee histogram not read', {
+          blockchain: this.blockchain,
+          method,
+          // The Electrum client rejects with errors only.
+          error: (error as Error).name,
+        });
+      }
       return null;
     }
     return isFeeHistogram(answer) ? topOfHistogram(answer) : null;
