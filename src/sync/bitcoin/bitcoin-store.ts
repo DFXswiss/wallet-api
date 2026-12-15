@@ -137,7 +137,7 @@ export class BitcoinStore {
   }
 
   /** The estimates and the top of the mempool fee histogram (null: the server gave none) of one fee run. */
-  async saveFees(estimates: Record<string, number>, histogram: FeeHistogram | null = null): Promise<void> {
+  async saveFees(estimates: Record<string, number>, histogram: FeeHistogram | null): Promise<void> {
     await this.db.query(
       `INSERT INTO "btc_fee_estimate" ("blockchain", "estimates", "mempool_histogram", "synced_at")
        VALUES ($1, $2, $3, now())
