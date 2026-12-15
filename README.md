@@ -1127,14 +1127,18 @@ electrs 0.12 answers one pair per power-of-two band of whole sat/vB, labelled wi
 10,000 vB of the mempool pays as much or more; at least `fast`, at most 1000; `fast` when the mempool is smaller.
 Without a stored histogram (a server that refuses the method, or before the first fee run) there is no `nextBlock`.
 
-How the depth was chosen, and what it does not promise (DFXswiss/wallet-api#167): on 2,720 mempool states of
-mempool.space between 2026-12-08 and 2026-12-15 (one per minute for one day, one per five minutes for one week,
-leaving out every state with a block inside), the rate was at least the lowest fee rate of the next block in 2,717
-(99.89 %); 25,000 vB made 99.74 %, 50,000 vB 99.49 %, and the projected first block alone (1,000,000 vB) 85 %. That
-is too few states to show 99.9 % (3,000 without a miss would be needed), and no fee rate can promise the next block:
-the next block can be found before the payment has reached the miners' templates (with 10 s from sending to the
-templates, 1.7 % of payments), 13 of 4,665 blocks of the 32 days before were empty (0.28 %), and a miner may leave a
-payment out. `nextBlock` is the rate that makes the fee rate no reason to miss the next block.
+How the depth was chosen, and what it does not promise (DFXswiss/wallet-api#167): on 5,081 mempool states of
+mempool.space between 2026-11-06 and 2026-12-14 (its statistics of one day, one week and one month), the rate this
+method gives with electrs' bands, without the floor at `fast`, was at least the lowest effective fee rate of the next
+block (coinbase left out) in 5,079 (99.96 %, 95 % interval 99.86 % to 99.995 %), and the 1,931 blocks those states
+precede had a miss in 2 (99.90 %, 99.63 % to 99.99 %). Both misses were states with less than 10,000 vB above
+1 sat/vB, answered 1 sat/vB, before a block with a lowest rate of 1.00 and 1.01 sat/vB some 20 minutes later. 25,000
+vB made 99.88 %, 50,000 vB 99.74 %, and the projected first block alone (1,000,000 vB) 86 %. The point estimate
+reaches 99.9 %, the lower end of its interval does not, and the period had no fee spike (the highest lowest rate of a
+block was 14.4 sat/vB). The price: `nextBlock` was 16 sat/vB in the median, eight times the median rate of the next
+block. No fee rate can promise the next block: the next block can be found before the payment has reached the miners'
+templates, 14 of the 5,340 blocks of the period were empty (0.26 %), and a miner may leave a payment out.
+`nextBlock` is the rate that makes the fee rate no reason to miss the next block.
 
 Errors: 404 `EsploraNotConfigured` (unknown `:blockchain`, or `BitcoinRegtest` on `prd`); 503
 `FeeEstimatesUnavailable`.

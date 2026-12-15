@@ -92,9 +92,10 @@ export type FeeHistogram = ReadonlyArray<readonly [number, number]>;
 /**
  * Depth of the next-block rate: a payment at that rate has less than this much vsize of the mempool paying as much or
  * more ahead of it. A block holds about 1,000,000 vB; the rest of the block takes the transactions that pay more and
- * arrive before the block is found. Chosen with the backtest of DFXswiss/wallet-api#167: of 2,720 mempool states of
- * mempool.space (2026-12-08 to 2026-12-15), the rate this method gives with electrs' bands was at least the lowest
- * fee rate of the next block in 2,717 (99.89 %); 25,000 vB made 99.74 % and 50,000 vB 99.49 %.
+ * arrive before the block is found. Chosen with the backtest of DFXswiss/wallet-api#167: of 5,081 mempool states of
+ * mempool.space (2026-11-06 to 2026-12-14), the rate this method gives with electrs' bands was at least the lowest
+ * effective fee rate of the next block in 5,079 (99.96 %, 95 % interval 99.86 % to 99.995 %); 25,000 vB made 99.88 %
+ * and 50,000 vB 99.74 % (README.md, "GET fees").
  */
 export const NEXT_BLOCK_DEPTH_VB = 10_000;
 
