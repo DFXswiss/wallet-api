@@ -2050,7 +2050,7 @@ describeScript('release gate of main: the script', () => {
     ],
     [
       'the inputs of the release stack',
-      [['      release_inputs "${log}" "${sha}"; then', '      true; then']],
+      [[' && release_inputs "${log}" "${sha}"; then', '; then']],
       'the E2E overrode front-api',
     ],
     [
@@ -2089,7 +2089,7 @@ describeScript('release gate of main: the script', () => {
     [
       // a prefix match would take the summary job of any stack
       'the exact name of the summary job',
-      [['select(.name == $name)', 'select(.name | startswith("Full-stack E2E"))']],
+      [['[.[] | select(.name == $name)] | first', '[.[] | select(.name | startswith("Full-stack E2E"))] | first']],
       'the E2E summary job names another wallet-api commit',
     ],
   ];

@@ -316,7 +316,8 @@ e2e_item() {
         item "${E2E_ITEM}" pending "running (attempt ${rattempt})" "${url}"
       elif [ "${rconclusion}" = "success" ] && [ "${jconclusion:-}" = "success" ] && [ "${sconclusion}" = "success" ]; then
         item "${E2E_ITEM}" success "run ${run} of ${APP_REPO} ran wallet-api at ${sha:0:12}" "${url}"
-      elif [ "${rconclusion}" = "success" ] && [ "${jconclusion:-}" = "success" ]; then
+      elif [ "${jconclusion:-}" = "success" ] && [ "${rconclusion}" = "success" ]; then
+        # (the order of this test keeps the mutation texts of the success test above unique)
         item "${E2E_ITEM}" failure "its summary job for this stack is ${sconclusion}; start a new run by hand" "${url}"
       else
         item "${E2E_ITEM}" failure "failed: ${rconclusion:-none}; start a new run by hand" "${url}"
