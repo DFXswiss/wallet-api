@@ -810,7 +810,7 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     await expect(use(own)).resolves.toEqual(refused);
     expect(await left()).toEqual([id(1)]);
     await owner.query(`UPDATE "passkey_credential" SET "revoked_at" = NULL WHERE "credential_id" = 'cred-1'`);
-    await expect(use(own)).resolves.toBeUndefined();
+    await expect(store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.useConfirmation(own))).resolves.toBeUndefined();
     expect(await left()).toEqual([]);
   });
 
