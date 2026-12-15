@@ -137,7 +137,8 @@ The heavy suites need a Postgres database. They are no required check and start 
   (routes, the shared plaintext detector, and the migration `1799010000000-WalletManagement`), and of the fiat balances
   (their sync jobs, the route, and the migration `1799100000000-FiatBalance`), of the reload secret of a session (the
   route and the migration `1799140000000-SessionReloadSecret`), of the fee rates (the migrations
-  `1799170000000-FractionalFeeRate` and `1799200000000-FeeHistogram`), among them the grants of the two
+  `1799170000000-FractionalFeeRate` and `1799200000000-FeeHistogram`), of the live account events (the stream, its
+  listener, and the triggers of the migration `1799210000000-LiveAccountEvents`), among them the grants of the two
   database roles, and 100 % coverage of their modules; it also runs the passkey database tests (`test/passkey/`), which
   are not counted in its coverage.
 - `npm run test:spark` (Spark tests; needs `SYNC_TEST_DATABASE_URL` as well): the Spark endpoints, their tables and

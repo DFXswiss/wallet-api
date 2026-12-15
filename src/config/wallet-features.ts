@@ -35,6 +35,11 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 // - `lastPasskeyConfirmation`: `POST /v1/wallet/revoke/finish` refuses the last active passkey of an account without
 //   `confirmLast: true` (409 `LastCredential`, measure M-05). It has no route of its own: while it is off, the
 //   revocation behaves as without the feature.
+// - `liveUpdates`: `GET /v1/wallet/events`, a Server-Sent Events stream of the account's changes (`ready`, then
+//   `changed` with the kinds `chain`, `history`, `fiat`, `portfolio`), fed by the database notifications of the
+//   triggers of the migration `1799210000000-LiveAccountEvents` through one `LISTEN` connection of the process
+//   (README.md, "Live events"); while off, the route answers 403 `WalletFeatureDisabled` and the process does not
+//   listen. The triggers send their notifications whatever the switch says; nobody receives them then.
 // - `passwordWallet`: the wallet seed of a passkey without PRF, stored as device-made ciphertext under a personal
 //   password (`GET` and `POST /v1/wallet/seed`, `POST /v1/wallet/seed/password[/begin]`, `seedProtection` of
 //   `POST /v1/wallet/register/finish`, and `passphrase` key slots of imported seeds and private-key wallets; README.md,
@@ -62,6 +67,7 @@ export const WALLET_FEATURES = [
   'fiatValues',
   'hardwareWallets',
   'lastPasskeyConfirmation',
+  'liveUpdates',
   'nextBlockFee',
   'passwordWallet',
   'portfolioHistory',

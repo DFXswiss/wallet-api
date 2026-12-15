@@ -81,6 +81,14 @@ backs, also a signature-verified claim of the new code whose payment is still qu
 `failed`); such an address is claimed again by its holder's next submit, and meanwhile a descriptor of another account
 can take it.
 
+The writes of both sides that change what a wallet shows send `NOTIFY wallet_account_changed` from triggers in the
+same transaction (migration `1799210000000-LiveAccountEvents`, README.md "Live events"): the address sync through the
+update of its `btc_watched_address` row, the broadcaster through the status of `btc_outgoing_transaction`, and the
+history, fiat, and portfolio jobs through their rows. The trigger functions run with the rights of the writing role
+and need no grant of their own; nobody may call them directly. The sync service sends no notification itself. The
+Spark sync (feature `spark`, `src/sync/spark/spark-store.ts`) sends none yet: `spark_wallet_state`, `spark_payment`,
+`spark_send_request`, and `spark_receive_request` have no trigger.
+
 The grants make a write of the wrong side fail (`test/sync/schema.db-spec.ts`, `test/sync/prices.db-spec.ts`); a
 migrating user without CREATEROLE is tested in `test/sync/roles.db-spec.ts`. The wallet-api container runs the
 migrations with `MIGRATION_DATABASE_URL` (the schema owner) when it is set, so the API itself can run as `wallet_api`.
