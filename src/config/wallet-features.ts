@@ -35,6 +35,9 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 // - `lastPasskeyConfirmation`: `POST /v1/wallet/revoke/finish` refuses the last active passkey of an account without
 //   `confirmLast: true` (409 `LastCredential`, measure M-05). It has no route of its own: while it is off, the
 //   revocation behaves as without the feature.
+// - `lightningAddress`: `GET /v1/wallet/spark/lightning-address`, the wallet's own Lightning address as the sync service
+//   keeps it (README.md, "Spark"; docs/lightning-address.md, section 7). It needs the `spark` family, which the route
+//   checks first.
 // - `passwordWallet`: the wallet seed of a passkey without PRF, stored as device-made ciphertext under a personal
 //   password (`GET` and `POST /v1/wallet/seed`, `POST /v1/wallet/seed/password[/begin]`, `seedProtection` of
 //   `POST /v1/wallet/register/finish`, and `passphrase` key slots of imported seeds and private-key wallets; README.md,
@@ -62,6 +65,7 @@ export const WALLET_FEATURES = [
   'fiatValues',
   'hardwareWallets',
   'lastPasskeyConfirmation',
+  'lightningAddress',
   'nextBlockFee',
   'passwordWallet',
   'portfolioHistory',

@@ -627,6 +627,16 @@ function cases(context: Context): Case[] {
       session: true,
       json: { code: 'user-declined' },
     },
+    // The wallet's own Lightning address (feature lightningAddress, switched on for this test): the registered row of
+    // the account's identity (storeSparkRows).
+    {
+      route: 'GET /v1/wallet/spark/lightning-address',
+      label: 'Spark Lightning address',
+      status: 200,
+      method: 'GET',
+      path: '/v1/wallet/spark/lightning-address',
+      session: true,
+    },
     {
       route: 'DELETE /v1/wallet/spark/session',
       label: 'Spark session end',
@@ -1338,7 +1348,8 @@ export function registeredRoutes(app: INestApplication): string[] {
 
 /**
  * Stores what the Spark cases act on: the account's Spark address, a live session, two pending sign requests, a
- * receive request, and a send whose package the sync service has prepared.
+ * receive request, a send whose package the sync service has prepared, and the registered Lightning address of the
+ * identity.
  */
 async function storeSparkRows(dataSource: DataSource): Promise<void> {
   await dataSource.query(`INSERT INTO passkey_address (wallet_account_id, chain, address) VALUES ($1, 'spark', $2)`, [
@@ -1367,6 +1378,11 @@ async function storeSparkRows(dataSource: DataSource): Promise<void> {
       [id, ACCOUNT_ID, VALID_SPARK_ADDRESS],
     );
   }
+  await dataSource.query(
+    `INSERT INTO spark_lightning_address (wallet_account_id, identity_public_key, domain, name, status, registered_at)
+     VALUES ($1, $2, 'example.com', '0123456789abcdef', 'registered', now())`,
+    [ACCOUNT_ID, SPARK_IDENTITY],
+  );
 }
 
 /**

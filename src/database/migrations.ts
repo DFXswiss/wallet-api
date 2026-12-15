@@ -35,6 +35,7 @@ import { FractionalFeeRate1799170000000 } from '../migrations/1799170000000-Frac
 import { DfxTransactionAddress1799180000000 } from '../migrations/1799180000000-DfxTransactionAddress';
 import { TransactionUnconfirmedParents1799190000000 } from '../migrations/1799190000000-TransactionUnconfirmedParents';
 import { FeeHistogram1799200000000 } from '../migrations/1799200000000-FeeHistogram';
+import { SparkLightningAddress1799210000000 } from '../migrations/1799210000000-SparkLightningAddress';
 
 /** Every migration, in order. The data source of the migration CLI and the tests use this list. */
 export const WALLET_MIGRATIONS = [
@@ -75,4 +76,5 @@ export const WALLET_MIGRATIONS = [
   DfxTransactionAddress1799180000000,
   TransactionUnconfirmedParents1799190000000,
   FeeHistogram1799200000000,
+  SparkLightningAddress1799210000000,
 ];

@@ -70,6 +70,12 @@ class WalletFeaturesDto {
   lastPasskeyConfirmation: boolean;
 
   @ApiProperty({
+    description: "The wallet's own Lightning address (GET /v1/wallet/spark/lightning-address); needs the spark family",
+    example: false,
+  })
+  lightningAddress: boolean;
+
+  @ApiProperty({
     description:
       'Next-block fee rate (nextBlock of GET /v1/wallet/bitcoin/:blockchain/fees) and, with customFeeRate, the ' +
       'custom fee bound up to 1000 sat/vB',
