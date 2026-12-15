@@ -1560,6 +1560,15 @@ prepareId, txid }, dto.confirmation)` after its answer of an already queued paym
 `await spend.useConfirmation(confirmed)` under the spend lock right before `spend.queue(...)`; its prepared payment
 is then confirmable through `confirm/begin` as long as it is a row of `bitcoin_prepared_payment`.
 
+The Spark send (`POST /v1/wallet/spark/send/:id/signature`, family `spark`) is the one route that accepts a signed
+transfer without this check: a prepared Spark send is no row of `bitcoin_prepared_payment`, so `confirm/begin` cannot
+bind a challenge to it. The app (DFXswiss/app) has no Spark send. The family `spark` is therefore not switched on
+in an environment where `transactionPasskeyConfirmation` is on until that route takes the confirmation: `confirm/begin`
+for a prepared Spark send with the target `{ blockchain: 'Spark', prepareId: <send id>, txid: <SHA-256 hex of the
+prepared package> }`, and in the signature route
+`const confirmed = await this.confirmations.check(walletAccountId, request.walletSessionKey, target, dto.confirmation)`
+before the signature is stored, with the challenge used up in the transaction that stores it.
+
 ### Cancel a payment
 
 Feature `bitcoinCancel` (section "Features"). `POST /v1/wallet/bitcoin/:blockchain/outgoing/:txid/cancel` (no body, or the optional body of "Hardware wallets" below; 201) prepares the replacement that cancels an unconfirmed outgoing payment of the account, the way the DFX Bitcoin
