@@ -414,18 +414,19 @@ lookup), then the session (401 without a valid session), then body and parameter
 | `GET /v1/wallet/spark/send/:id`                   | its status and, once prepared, the package the device checks and signs                                   |
 | `POST /v1/wallet/spark/send/:id/signature`        | stores the device's signature of a prepared, unexpired package                                           |
 | `POST /v1/wallet/spark/send/:id/refusal`          | closes a prepared send the device will not sign, a short code only                                       |
-| `GET /v1/wallet/spark/lightning-address`          | the wallet's own Lightning address as the sync service keeps it (below); feature `lightningAddress`      |
+| `GET /v1/wallet/spark/lightning-address`          | the wallet's own Lightning address from its stored row (below); feature `lightningAddress`               |
 
 `GET /v1/wallet/spark/lightning-address` reads only the row of `spark_lightning_address` of the identity of the
-account's Spark address; the sync service writes it at a device session, and no route writes it. Response 200, one
-of:
+account's Spark address. No route writes it; the writer is the sync service's later job `spark.address` (step L2 of
+[docs/lightning-address.md](docs/lightning-address.md), not built yet), so until then every answer is `pending`.
+Response 200, one of:
 
 - `{ "status": "pending" }`: no row of the account yet, or no Spark address;
 - `{ "status": "pending", "id": "<uuid>" }`: the row is `requested`; a sign request of the job `address` names this
   `id` in `jobRef`;
 - `{ "status": "registered", "address": "<name>@<domain>" }`: the LNURL server has registered the address;
-- `{ "status": "failed", "errorCode": "<code>" }`: the last attempt failed with this short code; the sync service
-  tries again at a later session, except after `name-taken`.
+- `{ "status": "failed", "errorCode": "<code>" }`: the last attempt failed with this short code; the job of step
+  L2 is to try again at a later session, except after `name-taken`.
 
 Error codes of these routes, besides `WalletFamilyDisabled`, `SessionRequired`, and validation errors:
 

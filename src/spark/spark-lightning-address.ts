@@ -1,8 +1,8 @@
 /**
- * The wallet's own Lightning address as the device reads it, step L1 of docs/lightning-address.md (section 7). The sync
- * service decides and registers the address at a device session and keeps its row in `spark_lightning_address`
- * (migration 1799230000000-SparkLightningAddress); this module only reads that row and the account's stored Spark
- * address. Nothing here reaches Spark, Breez or the LNURL server (docs/architecture-rule.md).
+ * The wallet's own Lightning address as the device reads it, step L1 of docs/lightning-address.md (section 7). The row in
+ * `spark_lightning_address` (migration 1799230000000-SparkLightningAddress) is to be written by the sync service's later
+ * job `spark.address` (step L2, not part of this change); this module only reads that row and the account's stored
+ * Spark address. Nothing here reaches Spark, Breez or the LNURL server (docs/architecture-rule.md).
  */
 import { decodeSparkAddress } from '../addresses/spark-address';
 import type { SparkDb, SparkStore } from './spark.store';
@@ -53,8 +53,8 @@ export class SparkLightningAddressService {
 
   /**
    * The Lightning address of the identity of the account's current Spark address. An account without a Spark address,
-   * or whose identity has no row of its own yet (the sync service moves a row of another account at the next session),
-   * gets `pending` without `id`.
+   * or whose identity has no row of its own yet (moving a row of another account is the later job of step L2), gets
+   * `pending` without `id`.
    */
   async read(accountId: string): Promise<LightningAddressView> {
     const stored = decodeSparkAddress(await this.spark.storedSparkAddress(accountId));
