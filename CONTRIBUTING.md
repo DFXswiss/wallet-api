@@ -879,7 +879,10 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    which stay on: while it is off, submit ignores the field whatever it holds, and while it is on it refuses a signed
    submit without a valid one after the family check, the session check, the JSON type check, the submit budget and
    the service's checks of the signed transaction and of an already queued payment (README.md, "Transaction
-   confirmation").
+   confirmation"). It is also a refusal of the Spark send, which takes no confirmation yet: while it is on,
+   `POST /v1/wallet/spark/send` and its `signature` answer 403 `TransactionConfirmationRequired` after the family
+   check, the session check and the validation of the body (`test/spark/spark-service.spec.ts`,
+   `test/spark/spark-http.spec.ts`).
    `fiatValues` is also the response field `fiat` of `POST prepare`, a route that stays on: while it is off, prepare
    reads no price and answers without it (README.md, "Features"). Deviation: the broadcaster of the sync service follows a cancelling replacement (status
    `replaced`, no new broadcast of the payment while its replacement is out) whatever `bitcoinCancel` says; while it is

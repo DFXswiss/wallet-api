@@ -45,9 +45,10 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 //   its page-reload entry under, handed out only while the session is live (README.md, "Reload secret").
 // - `transactionPasskeyConfirmation`: `POST /v1/wallet/bitcoin/:blockchain/prepare/:prepareId/confirm/begin`, the
 //   passkey ceremony bound to one prepared payment, and the field `confirmation` that `POST submit` of the Bitcoin and
-//   Ultra routes then require before they queue a signed payment (README.md, "Transaction confirmation"); while off,
-//   the begin route answers 403 `WalletFeatureDisabled` and submit ignores `confirmation`, exactly as before the
-//   feature.
+//   Ultra routes then require before they queue a signed payment (README.md, "Transaction confirmation"); while on,
+//   the Spark send (`POST /v1/wallet/spark/send` and its `signature`), which takes no confirmation yet, answers 403
+//   `TransactionConfirmationRequired`; while off, the begin route answers 403 `WalletFeatureDisabled`, submit ignores
+//   `confirmation` and the Spark send works, exactly as before the feature.
 // - `ultra`: the DFX Ultra 2-of-3 multisig account, the routes `/v1/wallet/ultra/:blockchain/*` (README.md, "DFX
 //   Ultra").
 // - `walletManagement`: the `/v1/wallet/wallets` routes, the wallet list of the account, watch-only wallets from

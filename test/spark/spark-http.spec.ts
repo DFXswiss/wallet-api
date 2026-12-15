@@ -8,7 +8,10 @@ import { SparkFamilyGuard } from '../../src/spark/spark-family.guard';
 import { SparkIdentityProof, SparkIdentityProofs } from '../../src/spark/spark-identity-proof';
 import { SparkController } from '../../src/spark/spark.controller';
 import { SparkService } from '../../src/spark/spark.service';
+import type { SparkStore } from '../../src/spark/spark.store';
 import { allFamiliesOn, launchFamilies } from '../wallet-families.fixtures';
+import { featuresWith } from '../wallet-features.fixtures';
+import { BOLT11_INVOICE } from './bolt11.fixtures';
 
 const ACCOUNT = 'account-1';
 const ID = '00000000-0000-4000-8000-000000000002';
@@ -93,6 +96,57 @@ function request(baseUrl: string, method: string, path: string, body?: unknown, 
     signal,
   });
 }
+
+// Feature `transactionPasskeyConfirmation` with the real service: the two routes that move value refuse after the
+// family check, the session check and the validation of the body, and store nothing.
+describe.each([
+  ['on', true],
+  ['off', false],
+])('Spark send routes while transactionPasskeyConfirmation is %s', (_state, on) => {
+  let app: INestApplication;
+  let baseUrl: string;
+  const store = {
+    createSend: jest.fn(async () => undefined),
+    hasUnsettledSendTo: jest.fn(async () => false),
+    signSend: jest.fn(async () => false),
+    send: jest.fn(async () => undefined),
+  };
+
+  beforeAll(async () => {
+    const service = new SparkService(
+      store as unknown as SparkStore,
+      featuresWith({ transactionPasskeyConfirmation: on }),
+    );
+    ({ app, baseUrl } = await start(allFamiliesOn(), service as unknown as FakeService));
+  });
+  afterAll(() => app?.close());
+  beforeEach(() => jest.clearAllMocks());
+
+  it.each<[string, unknown, number, string]>([
+    ['/v1/wallet/spark/send', { destination: BOLT11_INVOICE }, 429, 'SparkTooManyOpenRequests'],
+    [`/v1/wallet/spark/send/${ID}/signature`, { signature: { type: 'transfer' } }, 404, 'SparkRequestNotFound'],
+  ])('POST %s', async (path, body, offStatus, offCode) => {
+    const response = await request(baseUrl, 'POST', path, body);
+    const answer = await response.json();
+    if (on) {
+      expect(response.status).toBe(403);
+      expect(answer).toMatchObject({ code: 'TransactionConfirmationRequired', retryable: false });
+      for (const call of Object.values(store)) {
+        expect(call).not.toHaveBeenCalled();
+      }
+    } else {
+      // The store's answers of the fake: the route reached the store, as before the feature.
+      expect(response.status).toBe(offStatus);
+      expect(answer).toMatchObject({ code: offCode });
+    }
+  });
+
+  it('checks the session and the body first', async () => {
+    expect((await request(baseUrl, 'POST', '/v1/wallet/spark/send', { destination: 'x' }, false)).status).toBe(401);
+    expect((await request(baseUrl, 'POST', `/v1/wallet/spark/send/${ID}/signature`, {})).status).toBe(400);
+    expect((await request(baseUrl, 'POST', '/v1/wallet/spark/send', {})).status).toBe(400);
+  });
+});
 
 describe('Spark routes while the spark family is off', () => {
   let app: INestApplication;
