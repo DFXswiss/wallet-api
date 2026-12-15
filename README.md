@@ -2621,13 +2621,18 @@ data: {"kinds":["chain","portfolio"]}
 : hb
 ```
 
-- `ready` comes first and again whenever notifications may have been lost (the server's database listener was
-  reconnected): the client reloads everything on every `ready`. There is no replay of past events.
+- `ready` comes first and again whenever notifications may have been lost (the server's database listener connected,
+  also for the first time, or was reconnected; a listening connection that answers no `SELECT 1` within 10 seconds,
+  sent every 30 seconds, counts as lost): the client reloads everything on every `ready`. There is no replay of past
+  events.
 - `changed` names what changed, a subset of `chain` (a transaction of an address of the account seen in the mempool,
   confirmed, replaced or dropped, a balance, the end of an address sync, an outgoing payment queued or moved to another
   status), `history` (the merged history and the DFX link), `fiat` (the fiat balances and their movements), and
   `portfolio` (the pre-computed portfolio). It carries no amount, address, txid, or other id; the client reads the
   data from the usual routes. The changes of one account within 100 ms come as one `changed`.
+- Spark (feature `spark`) sends no notification yet: a change of `spark_wallet_state`, `spark_payment`,
+  `spark_send_request`, or `spark_receive_request` (written by the Spark sync, `src/sync/spark/spark-store.ts`) reaches
+  no stream, so a client that shows Spark data still reloads it by itself.
 - `: hb` is a comment every 15 seconds, so proxies keep the connection; each heartbeat also checks the session.
 - The server ends a stream after 30 minutes, as soon as a heartbeat finds its session ended (sign-out, passkey
   revocation) or expired, when its reader stops reading, and when one account opens a sixth stream (the oldest of its
@@ -2635,7 +2640,7 @@ data: {"kinds":["chain","portfolio"]}
 
 How it works: the triggers of the migration `1799210000000-LiveAccountEvents` send
 `NOTIFY wallet_account_changed, '<account id>:<kinds>'` in the same database transaction that changes a row the wallet
-shows, so a notification arrives exactly when the change is committed. The chain triggers sit on the row of a watched
+shows (except the Spark tables, above), so a notification arrives exactly when the change is committed. The chain triggers sit on the row of a watched
 address, which the sync service updates in the transaction of every address sync, also of a mempool transaction that
 its Electrum subscription reported; a filter in the database lets only a change of its status, balances, Electrum
 status or sync time through. The other triggers sit on `btc_outgoing_transaction`, `wallet_history_entry`, `dfx_link`,

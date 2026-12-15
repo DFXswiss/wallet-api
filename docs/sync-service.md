@@ -85,7 +85,9 @@ The writes of both sides that change what a wallet shows send `NOTIFY wallet_acc
 same transaction (migration `1799210000000-LiveAccountEvents`, README.md "Live events"): the address sync through the
 update of its `btc_watched_address` row, the broadcaster through the status of `btc_outgoing_transaction`, and the
 history, fiat, and portfolio jobs through their rows. The trigger functions run with the rights of the writing role
-and need no grant of their own; nobody may call them directly. The sync service sends no notification itself.
+and need no grant of their own; nobody may call them directly. The sync service sends no notification itself. The
+Spark sync (feature `spark`, `src/sync/spark/spark-store.ts`) sends none yet: `spark_wallet_state`, `spark_payment`,
+`spark_send_request`, and `spark_receive_request` have no trigger.
 
 The grants make a write of the wrong side fail (`test/sync/schema.db-spec.ts`, `test/sync/prices.db-spec.ts`); a
 migrating user without CREATEROLE is tested in `test/sync/roles.db-spec.ts`. The wallet-api container runs the

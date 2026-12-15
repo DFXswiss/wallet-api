@@ -7,9 +7,11 @@ class FakeResponse extends EventEmitter {
   written: string[] = [];
   writableLength = 0;
   ended = 0;
+  destroyed = false;
+  writableEnded = false;
   head: [number, Record<string, string>] | undefined;
   flushed = false;
-  socket: { setNoDelay: jest.Mock } | null = { setNoDelay: jest.fn() };
+  socket: { setNoDelay: jest.Mock; destroyed?: boolean } | null = { setNoDelay: jest.fn() };
 
   writeHead(status: number, headers: Record<string, string>) {
     this.head = [status, headers];
@@ -49,6 +51,26 @@ describe('a live events stream', () => {
     subject.changed(['chain', 'fiat']);
     expect(response.written[1]).toBe('event: changed\ndata: {"kinds":["chain","fiat"]}\n\n');
     subject.close();
+  });
+
+  it.each([
+    ['the response is destroyed', (response: FakeResponse) => (response.destroyed = true)],
+    ['the response has ended', (response: FakeResponse) => (response.writableEnded = true)],
+    ['the socket is destroyed', (response: FakeResponse) => (response.socket!.destroyed = true)],
+  ])('ends at once without writing when %s before start', async (_case, gone) => {
+    const sessionLive = jest.fn(async () => true);
+    const response = new FakeResponse();
+    gone(response);
+    const { subject, closed } = stream(sessionLive, response);
+    subject.start();
+    expect(subject.isClosed).toBe(true);
+    expect(closed).toHaveBeenCalledTimes(1);
+    expect(response.head).toBeUndefined();
+    expect(response.written).toEqual([]);
+    expect(response.listenerCount('close')).toBe(0);
+    await jest.advanceTimersByTimeAsync(TIMING.maxAgeMs);
+    expect(sessionLive).not.toHaveBeenCalled();
+    expect(closed).toHaveBeenCalledTimes(1);
   });
 
   it('beats every interval and checks the session once at a time', async () => {

@@ -111,6 +111,8 @@ export const LIVE_FUNCTIONS = ['live_account_row_changed', 'live_account_rows_ch
  * wallet-api) that changes what the wallet of an account shows sends `NOTIFY wallet_account_changed,
  * '<account id>:<kinds>'` in the same transaction, so the notification is delivered exactly when the change is
  * committed and never for a write that rolls back. Postgres folds equal notifications of one transaction into one.
+ * Not yet the Spark data (feature `spark`): `spark_wallet_state`, `spark_payment`, `spark_send_request`, and
+ * `spark_receive_request`, written by `src/sync/spark/spark-store.ts`, have no trigger and send no notification.
  *
  * Triggers, not calls in the sync's code, so no writer can forget one, also a later one. A chain change of an address
  * (a transaction seen in the mempool, confirmed, replaced or dropped, a balance, the end of a sync, a rollback after a

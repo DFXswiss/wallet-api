@@ -5,9 +5,14 @@ import type { LiveConnection, LiveConnectionSource } from '../../src/live-events
 export class FakeListenClient extends EventEmitter {
   readonly queries: string[] = [];
   failQuery: Error | undefined;
+  /** Leaves every query unanswered (a half-open connection). */
+  hang = false;
 
   query(sql: string): Promise<unknown> {
     this.queries.push(sql);
+    if (this.hang) {
+      return new Promise(() => undefined);
+    }
     return this.failQuery ? Promise.reject(this.failQuery) : Promise.resolve([]);
   }
 

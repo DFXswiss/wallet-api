@@ -52,8 +52,16 @@ export class LiveStream implements LiveSink {
     return this.closed;
   }
 
-  /** Writes the headers and `ready` at once, and starts the heartbeat and the end of life. */
+  /**
+   * Writes the headers and `ready` at once, and starts the heartbeat and the end of life. A client that went away while
+   * the request was checked (its `close` fired before this listener existed) ends the stream at once, so it holds no
+   * place of the account's or the process's limit and checks no session.
+   */
   start(): void {
+    if (this.response.destroyed || this.response.writableEnded || this.response.socket?.destroyed) {
+      this.close();
+      return;
+    }
     this.response.on('close', () => this.close());
     this.response.socket?.setNoDelay(true);
     this.response.writeHead(200, LIVE_STREAM_HEADERS);
