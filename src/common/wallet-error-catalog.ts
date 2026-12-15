@@ -292,6 +292,12 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     userMessage: 'Too many requests were sent for your payments. Please try again in a minute.',
     retryable: true,
   },
+  // The transaction confirmation of an e-mail account (README.md, "E-mail login", "Transaction confirmation"): an
+  // account registered before its confirmation key existed signs in again with `confirmPublicKey`.
+  ConfirmationKeyMissing: {
+    userMessage: 'Please sign in again to confirm payments.',
+    retryable: false,
+  },
   AccountRateLimited: {
     userMessage: 'Your wallet was refreshed too often. Please try again in a minute.',
     retryable: true,

@@ -22,6 +22,10 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 //   the feature (BitcoinSendService.prepare, ChainService.fees).
 // - `dfxHistory`: the DFX account link and the merged history of chain and DFX business transactions
 //   (`/v1/wallet/dfx-link`, `/v1/wallet/history`; README.md, "DFX history"), and its sync jobs.
+// - `emailPasswordLogin`: `POST /v1/wallet/email/prelogin`, `register`, `login` and `password`, a wallet account that
+//   signs in with an e-mail address and a login proof the device derives from the password, instead of a passkey
+//   (README.md, "E-mail login"). Its routes also need `passwordWallet`; while either is off they answer 403
+//   `WalletFeatureDisabled` before any other work.
 // - `fiatBalances`: `GET /v1/wallet/fiat`, the EUR and CHF balances of the linked DFX account, and the sync job that
 //   reads them from the DFX API (`dfx.fiat-balances`; README.md, "Fiat balances"); with `dfxHistory` also whether the
 //   merged history, its receipts, and its export contain their movements (README.md, "DFX history").
@@ -73,7 +77,9 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 //
 // Every environment file sets every switch to `true` or `false`; a missing switch, another value, or an unknown key
 // stops boot. While a feature is off, its routes answer 403 `WalletFeatureDisabled` before any other work
-// (WalletFeatureGuard). `GET /v1/wallet/config` answers every switch under `features`.
+// (WalletFeatureGuard). `GET /v1/wallet/config` answers every switch under `features`, `emailPasswordLogin` as its
+// effective state (`effectiveWalletFeatures`: `true` only while it and `passwordWallet` are on and the two secrets of
+// the e-mail login are set).
 export const WALLET_FEATURES = [
   'assetList',
   'bitcoinCancel',
@@ -82,6 +88,7 @@ export const WALLET_FEATURES = [
   'chainReceipts',
   'customFeeRate',
   'dfxHistory',
+  'emailPasswordLogin',
   'fiatBalances',
   'fiatValues',
   'hardwareWallets',
@@ -135,6 +142,24 @@ export function readWalletFeatures(environment: WalletEnvironment): WalletFeatur
     throw new Error(`No environment configuration for ${environment}`);
   }
   return parseWalletFeatureSwitches(config.walletFeatures, `src/config/environments/${environment}.ts`);
+}
+
+/**
+ * `features` of GET /v1/wallet/config: every switch as it is, except `emailPasswordLogin`, which is reported as its
+ * effective state, so a client that reads only this answer (the app; a wallet feature has no switch of its own there,
+ * absent counts as off) never offers an e-mail login the routes refuse. Other features that need a further switch
+ * (`walletNames`, `businessReceipts`) are reported as their own switch. `emailPasswordLogin` is true only while its routes
+ * work: its switch and `passwordWallet` are on and the two secrets of the e-mail login are set
+ * (`emailLoginConfigured`); otherwise they answer 403 `WalletFeatureDisabled` or 503 `EmailLoginNotConfigured`.
+ */
+export function effectiveWalletFeatures(
+  switches: Record<WalletFeature, boolean>,
+  emailLoginConfigured: boolean,
+): Record<WalletFeature, boolean> {
+  return {
+    ...switches,
+    emailPasswordLogin: switches.emailPasswordLogin && switches.passwordWallet && emailLoginConfigured,
+  };
 }
 
 // The feature switches of the running process, read once when the application starts (WalletConfigModule).

@@ -27,12 +27,17 @@ export type WalletErrorBody = {
    * parent); 0 when the fee pays for the payment alone.
    */
   packageFee?: number;
+  /**
+   * On the refusals of the e-mail routes that ask to wait (429, and 503 `ChallengeLockBusy`): the whole seconds of the
+   * `Retry-After` header, for a client that cannot read response headers.
+   */
+  retryAfter?: number;
 };
 
 /**
  * Fields an error may carry besides its code: `prepareId`, `min` and `max` of `FeeRateOutOfRange` (`min` also of
- * `FeeRateTooLow`), `replacedBy` of `PaymentSpedUp` (submit: the speed-up in a block; cancel: the live version), and
- * `packageFee` of `FeeExceedsAmount`.
+ * `FeeRateTooLow`), `replacedBy` of `PaymentSpedUp` (submit: the speed-up in a block; cancel: the live version),
+ * `packageFee` of `FeeExceedsAmount`, and `retryAfter`.
  */
 export type WalletErrorDetails = {
   prepareId?: string;
@@ -40,6 +45,7 @@ export type WalletErrorDetails = {
   max?: number;
   replacedBy?: string;
   packageFee?: number;
+  retryAfter?: number;
 };
 
 export function walletError(status: number, code: string, details: WalletErrorDetails = {}): HttpException {
