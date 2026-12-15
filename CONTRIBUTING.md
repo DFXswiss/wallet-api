@@ -105,9 +105,17 @@ branch, so the exclusion of `staging` needs the default branch `develop` (switch
 gates below).
 
 The standard is pinned at
-<https://github.com/DFXswiss/agent/blob/3528240c62d72e8f50f8ec5ddda0c4d213f0f04a/docs/a38.md>.
+<https://github.com/DFXswiss/agent/blob/4893350b5f6317a3f04a7a2607b44e03187acc10/docs/a38.md>.
 The guard guide is pinned at
-<https://github.com/DFXswiss/agent/blob/3528240c62d72e8f50f8ec5ddda0c4d213f0f04a/docs/a38-guard.md>.
+<https://github.com/DFXswiss/agent/blob/4893350b5f6317a3f04a7a2607b44e03187acc10/docs/a38-guard.md>.
+The guard takes its AI attribution patterns from the Actions variable `A38_ATTRIBUTION_PATTERNS` (input
+`attribution_patterns` of `a38-guard.yml`); without it every assessed pull request fails (section "Attribution
+patterns" of the guard guide).
+
+This is a public repository. The trusted `.github/pr-guard.json` sets `"public_ci_on_github": true`, so a pull request
+needs no author local CI report: the guard records the reason `public repository`, and the required light checks of
+`lifecycle.required_checks` are the Ready gate. The reviews, the required light checks and a pull request without
+conflict stay required.
 
 Required before every merge: these npm scripts, the light checks, pass on the head of the pull request. They run in
 GitHub Actions on GitHub-hosted runners, one job each of `.github/workflows/wallet-api-ci.yml` (the check name in
