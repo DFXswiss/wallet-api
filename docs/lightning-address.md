@@ -190,8 +190,8 @@ sign bytes the caller chooses with the identity key, ECDSA over SHA-256, the sch
 `startWatchtowerExitRecovery` (`src/sync/spark/sign-bridge.ts:322-333`; [spark-spike.md](spark-spike.md), section 6.2).
 Today the device allows `signAuthenticationChallenge` only for the job `session` and never signs the static-deposit
 claim and refund or the watchtower recovery ([spark-spike.md](spark-spike.md), section 6.2); on all four it refuses
-bytes that contain the proof title or are no byte form (section 9 there). So both the device and the
-proxy signer refuse, on each of these four calls, bytes that are an LNURL server message: bytes that start with
+bytes that contain the proof title or are no byte form (section 9 there). Neither refuses an LNURL
+message on them today. As a new rule, added by L0 for the proxy and by L3 for the device, both refuse, on each of these four calls, bytes that are an LNURL server message: bytes that start with
 `breez-lnurl:`, and bytes that are valid UTF-8 in one of the forms from before `v2` above (`<name>-<timestamp>`,
 `unregister:<name>-<timestamp>`, `<identity>-<timestamp>`, `transfer:<name>-<to identity>`). The proxy refuses them
 with its own code and writes no sign request; the device refuses them whatever the job. That the operator challenges
@@ -563,7 +563,7 @@ Findings, where the decided setup does not work exactly as stated:
   without setting `lnurlDomain` (`src/sync/spark/spark-sdk-build.ts:28-45`), so the SDK keeps `breez.tips`
   (`breez-sdk/core/src/sdk/mod.rs:257-260`; `0.28.3` 269-271). From the source, every `syncWallet` would therefore
   read the payment metadata from Breez's hosted server and ask the device for a `signMessage` of a `metadata` text,
-  which the device refuses today (section 7, step 6). Nothing happens while `walletFamilies.spark` is off; L0 fixes it
+  which the device refuses today (section 4). Nothing happens while `walletFamilies.spark` is off; L0 fixes it
   before Spark is switched on. Not confirmed by a run.
 - **F5, the LNURL server's version.** The decision reads the server at the wallet's pin `0.27.2`, but the sync
   service, the only client of the server's signed `/lnurlpay` API (the edge calls only the public GET paths), runs
