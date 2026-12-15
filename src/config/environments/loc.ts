@@ -32,7 +32,7 @@ export const LocEnvironment: EnvironmentConfig = {
     lastPasskeyConfirmation: true, // revoke/finish refuses the last passkey without confirmLast (M-05)
     liveUpdates: true, // GET /v1/wallet/events: live account events (Server-Sent Events) from database notifications
     nextBlockFee: false, // nextBlock rate in GET .../fees and the custom fee bound up to 1000 sat/vB
-    passwordWallet: false, // wallet seed of a passkey without PRF under a personal password (/v1/wallet/seed)
+    passwordWallet: true, // wallet seed of a passkey without PRF under a personal password (/v1/wallet/seed)
     portfolioHistory: true, // GET /v1/wallet/portfolio and /portfolio/history, and the portfolio sync job
     sessionReloadSecret: false, // POST /v1/wallet/session/reload-secret: per-session secret for a page reload
     ultra: false, // DFX Ultra 2-of-3 multisig account, /v1/wallet/ultra/* (403 while off)
