@@ -154,6 +154,16 @@
       "reason": "Posts the statuses Release PR from the bot and Release source branch on the head of a pull request into staging or main. It is not an author test."
     },
     {
+      "workflow": ".github/workflows/release-gate-main.yml",
+      "job": "judge",
+      "reason": "Release gate of main (stage 3): posts the statuses release gate and release gate / <item> on the head of a pull request into main from the runs and release records it reads through the API. It starts nothing, checks out only the default branch and is not an author test."
+    },
+    {
+      "workflow": ".github/workflows/release-gate-main.yml",
+      "job": "verdict",
+      "reason": "Release gate of main (stage 3), verdict of the release pull request into main: succeeds only when the release gate holds on its head, fails on a failure and cancels its own run while the gate is pending. It posts no status, starts nothing, checks out only the default branch and is not an author test."
+    },
+    {
       "workflow": ".github/workflows/wallet-api-dev.yml",
       "job": "build-and-push",
       "reason": "Publishes the develop container image by its commit SHA in the environment development. It is not an author test."
@@ -196,7 +206,7 @@
     {
       "workflow": ".github/workflows/cancel-light-wallet-api-ci.yml",
       "job": "cancel",
-      "reason": "Canceller of the CI start rule: on a push to a branch other than develop, staging and main, and on a closed pull request the gate could have dispatched for (head in this repository, base develop, head no long-lived branch), its run joins the light checks' concurrency group of that branch and cancels the older run; any other closed pull request is keyed release-pr:<number>, the group of its own pull_request runs, so its close cancels those and no run of a branch; its job is always skipped and takes no runner. It is not an author test."
+      "reason": "Canceller of the CI start rule: on a push to a branch other than develop, staging and main, and on a closed pull request the gate could have dispatched for (head in this repository, base develop, head no long-lived branch), its run joins the light checks' group of that branch and cancels the older run; any other closed pull request is keyed release-pr:<number>, the group of its own pull_request runs, which its close cancels. Its job is always skipped (no runner). It is not an author test."
     },
     {
       "workflow": ".github/workflows/cancel-heavy-wallet-api-heavy.yml",

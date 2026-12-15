@@ -2,6 +2,7 @@ import type { SparkSdkLoader } from '../../../src/sync/spark/sdk-port';
 import { SPARK_JOBS, SPARK_PURGE_INTERVAL_MS, sparkModule } from '../../../src/sync/spark/spark-module';
 import type { SyncContext } from '../../../src/sync/sync-app';
 import { SyncMetrics } from '../../../src/sync/metrics';
+import { withSwitchesAsync } from '../../environment-switches.fixtures';
 import { FakeListenClient, MemoryLogger, RecordingDb } from '../support/fakes';
 
 function context(db = new RecordingDb(), triggered: string[] = []): SyncContext {
@@ -21,14 +22,17 @@ function context(db = new RecordingDb(), triggered: string[] = []): SyncContext 
 }
 
 describe('Spark module of the sync service', () => {
-  it('has no jobs and never loads the SDK while the spark family is off (every environment today)', async () => {
-    const loader = { load: jest.fn() };
-    const module = await sparkModule({ loader: loader as unknown as SparkSdkLoader })(context());
-    expect(module.jobs).toEqual([]);
-    expect(module.stop).toBeUndefined();
-    expect(loader.load).not.toHaveBeenCalled();
-    // The default module reads the real environment configuration, where spark is off.
-    expect((await sparkModule()(context())).jobs).toEqual([]);
+  it('has no jobs and never loads the SDK while the spark family is off', async () => {
+    // The module reads the switch spark of the environment file; the test sets it itself (CONTRIBUTING.md, "Switch
+    // changes").
+    await withSwitchesAsync('stg', { walletFamilies: { spark: false } }, async () => {
+      const loader = { load: jest.fn() };
+      const module = await sparkModule({ loader: loader as unknown as SparkSdkLoader })(context());
+      expect(module.jobs).toEqual([]);
+      expect(module.stop).toBeUndefined();
+      expect(loader.load).not.toHaveBeenCalled();
+      expect((await sparkModule()(context())).jobs).toEqual([]);
+    });
   });
 
   it('runs sessions, sync, requests and purge once the family is on', async () => {

@@ -27,8 +27,12 @@ import {
   parseRegisteredDescriptor,
 } from '../../bitcoin/chain/registered-descriptor';
 import { REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS, REQUESTED_ADDRESSES_WINDOW_DAYS } from '../../bitcoin/bitcoin-limits';
+import { FeeHistogram, isFeeHistogram } from '../../bitcoin/fee-estimates';
 import type { HealthCheck } from '../health-server';
-import { ElectrumDisconnectedError, ElectrumTimeoutError } from './electrum-client';
+import { ElectrumDisconnectedError, ElectrumError, ElectrumTimeoutError } from './electrum-client';
+
+/** The JSON-RPC error code of a method the server does not know: an Electrum server without the fee histogram. */
+const JSON_RPC_METHOD_NOT_FOUND = -32601;
 
 /** The part of the Electrum connection the sync uses. */
 export type ElectrumApi = {
@@ -51,6 +55,7 @@ export type ElectrumApi = {
 type ElectrumReads = Pick<ElectrumApi, 'tip' | 'request'>;
 
 const SUBSCRIBE = 'blockchain.scripthash.subscribe';
+const GET_HISTORY = 'blockchain.scripthash.get_history';
 
 /** Names one request (method and parameters), to tell which request was the first timeout of a run. */
 function timeoutKey(method: string, params: readonly unknown[]): string {
@@ -61,7 +66,9 @@ function timeoutKey(method: string, params: readonly unknown[]): string {
  * Longest history (entries of `blockchain.scripthash.get_history`) of a requested address without descriptor that the
  * sync follows. Anyone can ask to watch any address, and every status change of an address reads and writes its whole
  * history under the lock of the blockchain; a longer one is marked `HISTORY_TOO_LONG`, unsubscribed, and not read
- * again. The addresses of registered descriptors are always followed.
+ * again. electrs builds a whole history in memory before it answers, so a history far too long for this bound never
+ * arrives: the first own timeout of its lookup, read after the server proved idle, marks such an address the same way
+ * (`bookReadTimeout`). The addresses of registered descriptors are always followed.
  */
 export const MAX_REQUESTED_ADDRESS_HISTORY = 5_000;
 
@@ -109,6 +116,7 @@ export const ELECTRUM_METHODS = [
   'blockchain.block.header',
   'blockchain.block.headers',
   'blockchain.estimatefee',
+  'mempool.get_fee_histogram',
   'blockchain.scripthash.subscribe',
   'blockchain.scripthash.unsubscribe',
   'blockchain.scripthash.get_history',
@@ -120,6 +128,24 @@ export const ELECTRUM_METHODS = [
 
 /** Confirmation targets asked at `blockchain.estimatefee`; they cover today's fee choices (1, 6, 144) and Esplora's. */
 export const FEE_TARGETS = [1, 2, 3, 6, 12, 24, 144, 504, 1008];
+
+/** The part of the mempool fee histogram that is stored: the highest rates down to this much vsize (four blocks). */
+export const STORED_HISTOGRAM_VB = 4_000_000;
+
+/**
+ * The pairs of the histogram from the highest rate down to the first pair at which {@link STORED_HISTOGRAM_VB} is
+ * reached, that pair included; the next-block rate reads only the top, and the stored row stays small.
+ */
+export function topOfHistogram(histogram: FeeHistogram): FeeHistogram {
+  let ahead = 0;
+  for (let index = 0; index < histogram.length; index += 1) {
+    ahead += histogram[index][1];
+    if (ahead >= STORED_HISTOGRAM_VB) {
+      return histogram.slice(0, index + 1);
+    }
+  }
+  return histogram;
+}
 
 /** Rounds of gap extension per address run; more continue in the next run. */
 export const MAX_GAP_ROUNDS = 10;
@@ -315,6 +341,43 @@ export class BitcoinChainSync {
     this.log.warn('address timed out behind an earlier timeout of this run, nothing booked', {
       blockchain: this.blockchain,
       error,
+    });
+  }
+
+  /**
+   * Books a timed-out read on probation or in a decision (`bookTimeout`). When the server proved idle before the read
+   * (`serverIdle`: in a decision, or on probation after the control request passed, `syncRows`), the first timeout of
+   * this run was its history lookup, and it is a requested address (no descriptor), it is refused like a history over
+   * {@link MAX_REQUESTED_ADDRESS_HISTORY} at once: marked `HISTORY_TOO_LONG`, its rows deleted, and no longer watched
+   * (no unsubscribe is sent after a timeout of the run; the timeout closed the connection, which does not subscribe it
+   * again). electrs 0.12 builds a whole history in memory, has no limit, and goes on with a lookup after the client gave
+   * up, so a history far too long never arrives and every lookup of it can cost the server a restart; quarantine and a
+   * retry would only repeat that. A read without the proof could have waited behind a lookup an earlier run abandoned,
+   * so it is booked as before.
+   */
+  private async bookReadTimeout(
+    row: WatchedAddress,
+    error: Error,
+    sent: ReadonlySet<string>,
+    serverIdle: boolean,
+  ): Promise<void> {
+    const hash = row.scripthash as string;
+    const lookup = timeoutKey(GET_HISTORY, [hash]);
+    if (!serverIdle || row.descriptorId !== null || this.firstTimeout !== lookup || !sent.has(lookup)) {
+      await this.bookTimeout(hash, error, sent);
+      return;
+    }
+    // Under the chain lock, like every write of address rows, so it never interleaves with a rollback.
+    if (!(await this.lock.run(() => this.store.refuseAfterHistoryTimeout(row.address)))) {
+      await this.quarantine(hash, error);
+      return;
+    }
+    this.log.warn('address refused', { blockchain: this.blockchain, reason: 'history lookup timed out' });
+    this.addressElectrum.unwatch(hash);
+    this.suspects.delete(hash);
+    this.metrics.inc('wallet_sync_bitcoin_address_syncs_total', 'Address syncs by result.', {
+      ...this.labels,
+      result: 'history_timed_out',
     });
   }
 
@@ -536,7 +599,10 @@ export class BitcoinChainSync {
 
   /**
    * `blockchain.estimatefee` per target (electrs asks its node's `estimatesmartfee`), stored in sat/vB; targets the
-   * node cannot estimate yet (answer -1) are left out.
+   * node cannot estimate yet (answer -1) are left out. With them the mempool fee histogram of
+   * `mempool.get_fee_histogram` (the next-block rate of feature `nextBlockFee`, `nextBlockFeeRate`), stored whatever
+   * that switch says: its top {@link STORED_HISTOGRAM_VB}, or null when the server refuses it or answers something
+   * else, so a server without it never stops the estimates.
    */
   async syncFees(): Promise<void> {
     if (!this.electrum.connected) {
@@ -550,7 +616,31 @@ export class BitcoinChainSync {
         estimates[String(target)] = Math.round(answer * 1e8) / 1000;
       }
     }
-    await this.store.saveFees(estimates);
+    await this.store.saveFees(estimates, await this.feeHistogram());
+  }
+
+  /**
+   * The top of the mempool fee histogram, or null (see `syncFees`). A server that does not know the method (JSON-RPC
+   * "method not found") is expected and logs nothing; every other failure (another error answer, a timeout, a lost
+   * connection) is logged as a warning with the method and the error's name, and still stores null.
+   */
+  private async feeHistogram(): Promise<FeeHistogram | null> {
+    const method = 'mempool.get_fee_histogram';
+    let answer: unknown;
+    try {
+      answer = await this.electrum.request<unknown>(method, []);
+    } catch (error) {
+      if (!(error instanceof ElectrumError && error.code === JSON_RPC_METHOD_NOT_FOUND)) {
+        this.log.warn('mempool fee histogram not read', {
+          blockchain: this.blockchain,
+          method,
+          // The Electrum client rejects with errors only.
+          error: (error as Error).name,
+        });
+      }
+      return null;
+    }
+    return isFeeHistogram(answer) ? topOfHistogram(answer) : null;
   }
 
   // ---- addresses ---------------------------------------------------------------------------------------------------
@@ -582,7 +672,8 @@ export class BitcoinChainSync {
    * during a read or a subscription (the batch of the confirmed addresses, or the subscription that confirms an address
    * after its read on probation), when the server fails the control request after the read or the confirming
    * subscription of an address failed other than by a timeout, when the server fails the control request before the
-   * suspects are decided, or when the database fails. A failed control request while refused batch subscriptions are
+   * suspects are decided or before the first requested address of a probe pass is read, or when the database fails. A
+   * failed control request while refused batch subscriptions are
    * handled fails nothing: nothing is booked, every confirmed address is loaded again, and the run goes on. A timeout
    * closes its connection. After a timed-out read or decision the remaining addresses of that connection wait for the
    * next run, and the run does not fail; a timed-out subscription fails its scripthash, and the other subscriptions
@@ -1041,7 +1132,8 @@ export class BitcoinChainSync {
    * held while a connection resubscribes, or the connection is gone). `pass` says whose a timeout is: on `probation`
    * (each address alone after its read is confirmed by its subscription, `confirmAddress`) and in a `verdict`
    * (`judgeSuspects`) it is the address's own and puts it into quarantine; among the `confirmed` addresses it makes the
-   * address a suspect, decided on a later run. `read` follows every row whose read was sent and ended (synced, failed,
+   * address a suspect, decided on a later run. On probation, the first requested address (no descriptor) of the pass is
+   * read only after the control request passed; when it does not pass, the run fails. `read` follows every row whose read was sent and ended (synced, failed,
    * timed out, or refused for its long history), before its confirmation and before the next one starts; not a row the
    * pass did not reach, nor a read held while a connection resubscribes (`HELD`), nor one that a lost connection or a
    * failing database ended.
@@ -1055,13 +1147,27 @@ export class BitcoinChainSync {
     let ok = 0;
     let descriptorUsed = false;
     let cut = false;
+    // Whether the server has proved idle before the next read: a decision follows the control request
+    // (`judgeSuspects`), and every read of a pass follows the answer to the one before it.
+    let idle = pass === 'verdict';
     for (const row of rows) {
       if (!electrum.connected || this.runTimedOut) {
         // Lost before this row, or a timeout of this run (also of a reconnect meanwhile); the rest waits for the next run.
         cut = true;
         break;
       }
-      const used = await this.syncAddressOrQuarantine(row, electrum, pass !== 'confirmed');
+      // The first requested address of a pass on probation is read only after the control request passed: a lookup an
+      // earlier run abandoned is done then, so a timeout of its history lookup is its own and refuses it
+      // (`bookReadTimeout`). When it fails or times out, the server is busy or fails: no requested address is read,
+      // nothing is booked or taken, and the run fails, as before a decision (`judgeSuspects`). While a connection
+      // resubscribes, the read is held (`guarded`) and no control request is sent either.
+      if (pass === 'probation' && row.descriptorId === null && !idle && !this.resubscribing) {
+        if (!(await this.serverWorks())) {
+          throw new Error(`${this.blockchain} Electrum server failing: control request before a requested address`);
+        }
+        idle = true;
+      }
+      const used = await this.syncAddressOrQuarantine(row, electrum, pass !== 'confirmed', idle);
       if (used === HELD) {
         // Not read: nothing booked, no turn taken; the address waits for a later run.
         cut = true;
@@ -1102,7 +1208,8 @@ export class BitcoinChainSync {
    * Syncs one address; answers whether it is used, or `undefined` when it was not synced: it failed and was put into
    * quarantine (it is no longer watched until then), or it is a requested address whose history is too long (marked,
    * unsubscribed, and left out until a descriptor derives it; no failure of the run or of the address). A timeout
-   * answers `TIMED_OUT`, without a control request: with `timeoutIsOwn` it is the address's failure; otherwise the
+   * answers `TIMED_OUT`, without a control request: with `timeoutIsOwn` it is the address's failure (an own timeout of a
+   * requested address's history lookup refuses it, `bookReadTimeout`); otherwise the
    * address becomes a suspect and nothing is booked on it yet. A read held while a connection resubscribes answers
    * `HELD`. A lost Electrum connection, a failing server (an error answer, and the control request fails too), and a
    * failing database (`AddressStoreError`) are no failure of the address: they end the run and book nothing on it.
@@ -1111,6 +1218,7 @@ export class BitcoinChainSync {
     row: WatchedAddress,
     electrum: ElectrumReads,
     timeoutIsOwn: boolean,
+    serverIdle: boolean,
   ): Promise<boolean | undefined | typeof TIMED_OUT | typeof HELD> {
     const sent = new Set<string>();
     try {
@@ -1124,7 +1232,8 @@ export class BitcoinChainSync {
       }
       if (error instanceof HistoryTooLong) {
         this.log.warn('address refused', { blockchain: this.blockchain, reason: 'history too long' });
-        await this.store.markHistoryTooLong(row.address);
+        // Under the chain lock, like every write of address rows, so it never interleaves with a rollback.
+        await this.lock.run(() => this.store.markHistoryTooLong(row.address));
         if (this.runTimedOut) {
           // No request after a timeout of this run: no longer watched here; the server forgets it at the next connect.
           this.addressElectrum.unwatch(row.scripthash as string);
@@ -1157,7 +1266,7 @@ export class BitcoinChainSync {
         // one (also of a reconnect, an unsubscribe, or a read refused by `guarded`) books nothing (`bookTimeout`).
         this.runTimedOut = true;
         if (timeoutIsOwn) {
-          await this.bookTimeout(row.scripthash as string, error, sent);
+          await this.bookReadTimeout(row, error, sent, serverIdle);
         } else {
           this.log.warn('address read timed out, decided on a later run', { blockchain: this.blockchain, error });
           this.suspects.set(row.scripthash as string, error);
@@ -1261,6 +1370,9 @@ export class BitcoinChainSync {
         blockTime: block?.time ?? null,
         fee: typeof electrumFee === 'number' ? BigInt(electrumFee) : (fees.get(txid) ?? null),
         vsize: tx.vsize,
+        // Electrum's height of a mempool entry: -1 when it spends an unconfirmed output, 0 when all its inputs are in
+        // blocks. A payment that spends an output of it needs to know whether its chain goes on beyond what is stored.
+        unconfirmedParents: block ? false : heightOf.get(txid) === -1,
       });
       sync.addressTransactions.push({
         txid,

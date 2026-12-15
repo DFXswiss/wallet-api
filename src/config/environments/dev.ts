@@ -2,7 +2,7 @@ import { EnvironmentConfig } from './environment-config';
 
 // DEV: the configuration of this environment, selected by ENVIRONMENT=dev.
 export const DevEnvironment: EnvironmentConfig = {
-  // Owner decision 2026-11-27: the wallet starts with Bitcoin on-chain only; Spark and EVM are not offered.
+  // The chain families the wallet offers (README.md, "Wallet families").
   walletFamilies: {
     bitcoin: true, // Bitcoin on-chain: Esplora paths from the database, bitcoin addresses, /v1/wallet/bitcoin/* routes
     spark: false, // Spark and Lightning: spark addresses, LNURL and Lightning-address lookup (403 while off)
@@ -27,6 +27,8 @@ export const DevEnvironment: EnvironmentConfig = {
     fiatValues: true, // GET /v1/wallet/prices/btc/value and fiat of prepare: values in CHF, EUR, USD
     hardwareWallets: true, // BIP-32 derivation in prepared payments for Ledger, Trezor, and BitBox (403 while off)
     lastPasskeyConfirmation: true, // revoke/finish refuses the last passkey without confirmLast (M-05)
+    liveUpdates: true, // GET /v1/wallet/events: live account events (Server-Sent Events) from database notifications
+    nextBlockFee: true, // nextBlock rate in GET .../fees and the custom fee bound up to 1000 sat/vB
     passwordWallet: true, // wallet seed of a passkey without PRF under a personal password (/v1/wallet/seed)
     portfolioHistory: true, // GET /v1/wallet/portfolio and /portfolio/history, and the portfolio sync job
     sessionReloadSecret: true, // POST /v1/wallet/session/reload-secret: per-session secret for a page reload

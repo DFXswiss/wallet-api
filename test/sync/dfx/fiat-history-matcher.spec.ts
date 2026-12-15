@@ -1,6 +1,6 @@
 import type { StoredFiatMovement } from '../../../src/fiat/fiat-history';
-import { fiatEntryId, fingerprint, matchHistory } from '../../../src/sync/dfx/history-matcher';
-import { TXID, chainTx, dfxRow } from './fixtures';
+import { fiatEntryId, fingerprint } from '../../../src/sync/dfx/history-matcher';
+import { TXID, chainTx, dfxRow, matchOwn } from './fixtures';
 
 const T = (day: number, hour = 10) => new Date(Date.UTC(2026, 11, day, hour));
 
@@ -27,7 +27,7 @@ const ENTRY_ID = /^[a-z]-[A-Za-z0-9_-]{1,200}$/;
 describe('history matcher with the movements of the fiat balances', () => {
   it('makes an independent deposit an entry of its own, with its movement in the detail', () => {
     const deposit = mv('d1', 'DepositCredited', 15_000n, T(1), { transactionUid: 'TX1' });
-    const [entry] = matchHistory([], [], [deposit]);
+    const [entry] = matchOwn([], [], [deposit]);
     const id = fiatEntryId('fiat:movement:d1');
     expect(id).toMatch(ENTRY_ID);
     expect(id).toMatch(/^f-[A-Za-z0-9_-]{43}$/);
@@ -82,7 +82,7 @@ describe('history matcher with the movements of the fiat balances', () => {
       mv('q2', 'PayoutSent', -10_000n, T(7), { orderId: 'o2' }),
       mv('w1', 'PayoutReserved', 2_500n, T(8), { orderId: 'o3' }),
     ];
-    const entries = matchHistory([], [], movements);
+    const entries = matchOwn([], [], movements);
     expect(entries.map((entry) => [entry.kind, entry.state, entry.entry.fiatLegs, entry.entry.dfxReference])).toEqual([
       ['payout', 'processing', [{ currency: 'EUR', amount: '25.00', direction: 'out' }], 'o3'],
       ['payout', 'completed', [{ currency: 'EUR', amount: '100.00', direction: 'out' }], 'o2'],
@@ -121,9 +121,9 @@ describe('history matcher with the movements of the fiat balances', () => {
 
   it('updates a pending payout once it is sent, and shows a returned one as returned', () => {
     const reserved = mv('q1', 'PayoutReserved', 10_000n, T(6), { orderId: 'o2' });
-    const [before] = matchHistory([], [], [reserved]);
-    const [sent] = matchHistory([], [], [reserved, mv('q2', 'PayoutSent', -10_000n, T(7), { orderId: 'o2' })]);
-    const [returned] = matchHistory([], [], [reserved, mv('q3', 'PayoutReturned', 10_000n, T(9), { orderId: 'o2' })]);
+    const [before] = matchOwn([], [], [reserved]);
+    const [sent] = matchOwn([], [], [reserved, mv('q2', 'PayoutSent', -10_000n, T(7), { orderId: 'o2' })]);
+    const [returned] = matchOwn([], [], [reserved, mv('q3', 'PayoutReturned', 10_000n, T(9), { orderId: 'o2' })]);
     // the same entry, with the state of its latest movement
     expect(new Set([before.id, sent.id, returned.id]).size).toBe(1);
     expect([before.state, sent.state, returned.state]).toEqual(['processing', 'completed', 'returned']);
@@ -156,7 +156,7 @@ describe('history matcher with the movements of the fiat balances', () => {
       mv('r2', 'BuyReserved', 4_000n, T(5), { orderId: 'B2' }),
       mv('x2', 'BuyReservationReleased', 4_000n, T(6), { orderId: 'B2' }),
     ];
-    const entries = matchHistory([], [failed, returned], movements);
+    const entries = matchOwn([], [failed, returned], movements);
     const byId = new Map(entries.map((entry) => [entry.id, entry]));
     expect(byId.get('d-B1')?.entry.fiatLegs).toEqual([
       { currency: 'EUR', amount: '50', direction: 'out' },
@@ -168,7 +168,7 @@ describe('history matcher with the movements of the fiat balances', () => {
       { currency: 'EUR', amount: '40', direction: 'in' },
     ]);
     // a completed DFX entry gets no such leg
-    const completed = matchHistory([], [{ ...failed, state: 'Completed' }], movements.slice(0, 2));
+    const completed = matchOwn([], [{ ...failed, state: 'Completed' }], movements.slice(0, 2));
     expect(completed[0].entry.fiatLegs).toEqual([{ currency: 'EUR', amount: '50', direction: 'out' }]);
   });
 
@@ -179,7 +179,7 @@ describe('history matcher with the movements of the fiat balances', () => {
       mv('p1', 'SaleProceedsCredited', 10_000n, T(3), { orderId: 'o1', transactionUid: 'S1' }),
       mv('p2', 'SaleProceedsCredited', 25_000n, T(4), { orderId: 'o1', transactionUid: 'S2' }),
     ];
-    const entries = matchHistory([], [sale('S1', 2), sale('S2', 3)], movements);
+    const entries = matchOwn([], [sale('S1', 2), sale('S2', 3)], movements);
     expect(entries.map((entry) => [entry.id, entry.detail.fiatMovements?.map((movement) => movement.id)])).toEqual([
       ['d-S2', ['p2']],
       ['d-S1', ['p1']],
@@ -196,7 +196,7 @@ describe('history matcher with the movements of the fiat balances', () => {
       mv('s1', 'BuySettled', -3_000n, T(3), { orderId: 'o1' }),
       mv('x1', 'BuyReservationReleased', 2_000n, T(4), { orderId: 'o1' }),
     ].map((movement) => (movement.id === naming ? { ...movement, transactionUid: 'B1' } : movement));
-    const entries = matchHistory([], [buy], movements);
+    const entries = matchOwn([], [buy], movements);
     expect(entries.map((entry) => entry.id)).toEqual(['d-B1']);
     expect(entries[0].entry.fiatLegs).toEqual([{ currency: 'EUR', amount: '30', direction: 'out' }]);
     expect(entries[0].detail.fiatMovements?.map((movement) => movement.id)).toEqual(['r1', 's1', 'x1']);
@@ -237,7 +237,7 @@ describe('history matcher with the movements of the fiat balances', () => {
       mv('d1', 'DepositCredited', 1_000n, T(6)),
     ];
     const chain = [chainTx({ txId: TXID(1), received: 30_000n, blockTime: T(3, 12) })];
-    const entries = matchHistory(chain, [buy, sell, other], movements);
+    const entries = matchOwn(chain, [buy, sell, other], movements);
     expect(entries.map((entry) => entry.id)).toEqual([fiatEntryId('fiat:movement:d1'), 'd-S1', 'd-B1', 'd-R1']);
     const byId = new Map(entries.map((entry) => [entry.id, entry]));
     // the amounts of the merged entries are those of the business transaction: nothing counts twice
@@ -247,20 +247,16 @@ describe('history matcher with the movements of the fiat balances', () => {
     // an entry without movements has no field at all, as before
     expect(byId.get('d-R1')?.detail).not.toHaveProperty('fiatMovements');
     // without movements the history is exactly the one of before
-    expect(matchHistory(chain, [buy, sell, other], [])).toEqual(matchHistory(chain, [buy, sell, other]));
-    for (const entry of matchHistory(chain, [buy, sell, other])) {
+    expect(matchOwn(chain, [buy, sell, other], [])).toEqual(matchOwn(chain, [buy, sell, other]));
+    for (const entry of matchOwn(chain, [buy, sell, other])) {
       expect(entry.detail).not.toHaveProperty('fiatMovements');
     }
   });
 
   it('gives an entry the same id in every match and sorts it among the others by its first movement', () => {
     const movements = [mv('d1', 'DepositCredited', 1_000n, T(2)), mv('d2', 'DepositCredited', 2_000n, T(2))];
-    const first = matchHistory([chainTx({ txId: TXID(2), received: 5n, blockTime: T(3) })], [], movements);
-    const second = matchHistory(
-      [chainTx({ txId: TXID(2), received: 5n, blockTime: T(3) })],
-      [],
-      [...movements].reverse(),
-    );
+    const first = matchOwn([chainTx({ txId: TXID(2), received: 5n, blockTime: T(3) })], [], movements);
+    const second = matchOwn([chainTx({ txId: TXID(2), received: 5n, blockTime: T(3) })], [], [...movements].reverse());
     expect(first.map((entry) => entry.id)).toEqual(second.map((entry) => entry.id));
     expect(first[0].id).toBe(`c-Bitcoin-${TXID(2)}`);
     expect(new Set(first.map((entry) => entry.id)).size).toBe(3);

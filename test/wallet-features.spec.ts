@@ -15,86 +15,20 @@ import {
   readWalletFeatures,
 } from '../src/config/wallet-features';
 import { WalletExceptionFilter } from '../src/common/wallet-exception.filter';
+import { withSwitches } from './environment-switches.fixtures';
 
 const BASE_ENV = {
   DATABASE_URL: 'postgres://wallet:wallet@127.0.0.1:5432/wallet',
   WALLET_SESSION_SECRET: 'a-session-secret-with-at-least-32-characters',
 };
 
-// The switches each environment file must carry: on in dev, off in stg and prd until released, and in loc as in
-// Production (CONTRIBUTING.md, "Feature configuration", point 7). Released: assetList and portfolioHistory. Except
-// lastPasskeyConfirmation, which loc already has as Production will have it once M-05 is released
-// (src/config/environments/loc.ts).
-const EXPECTED = {
-  prd: {
-    assetList: true,
-    bitcoinCancel: false,
-    businessReceipts: false,
-    chainReceipts: false,
-    customFeeRate: false,
-    dfxHistory: false,
-    fiatBalances: false,
-    fiatValues: false,
-    hardwareWallets: false,
-    lastPasskeyConfirmation: false,
-    passwordWallet: false,
-    portfolioHistory: true,
-    sessionReloadSecret: false,
-    ultra: false,
-    walletManagement: false,
-  },
-  stg: {
-    assetList: true,
-    bitcoinCancel: false,
-    businessReceipts: false,
-    chainReceipts: false,
-    customFeeRate: false,
-    dfxHistory: false,
-    fiatBalances: false,
-    fiatValues: false,
-    hardwareWallets: false,
-    lastPasskeyConfirmation: false,
-    passwordWallet: false,
-    portfolioHistory: true,
-    sessionReloadSecret: false,
-    ultra: false,
-    walletManagement: false,
-  },
-  dev: {
-    assetList: true,
-    bitcoinCancel: true,
-    businessReceipts: true,
-    chainReceipts: true,
-    customFeeRate: true,
-    dfxHistory: true,
-    fiatBalances: true,
-    fiatValues: true,
-    hardwareWallets: true,
-    lastPasskeyConfirmation: true,
-    passwordWallet: true,
-    portfolioHistory: true,
-    sessionReloadSecret: true,
-    ultra: true,
-    walletManagement: true,
-  },
-  loc: {
-    assetList: true,
-    bitcoinCancel: false,
-    businessReceipts: false,
-    chainReceipts: false,
-    customFeeRate: false,
-    dfxHistory: false,
-    fiatBalances: false,
-    fiatValues: false,
-    hardwareWallets: false,
-    lastPasskeyConfirmation: true,
-    passwordWallet: false,
-    portfolioHistory: true,
-    sessionReloadSecret: false,
-    ultra: false,
-    walletManagement: false,
-  },
-} as const;
+// No test here pins the shipped value of a switch (CONTRIBUTING.md, "Switch changes"): the tests compare with the value
+// the file has, or set a switch themselves (test/environment-switches.fixtures.ts).
+
+// A stub, not `new ConfigService(...)`: ConfigService prefers process.env, where CI sets ENVIRONMENT=loc.
+function configOf(environment: string): ConfigService {
+  return { get: (key: string) => (key === 'ENVIRONMENT' ? environment : undefined) } as ConfigService;
+}
 
 // Every feature set to the same value.
 function allFeatures(flag: boolean): Record<WalletFeature, boolean> {
@@ -102,7 +36,7 @@ function allFeatures(flag: boolean): Record<WalletFeature, boolean> {
 }
 
 describe('wallet feature configuration', () => {
-  it('knows exactly the fifteen wallet features, in alphabetical order', () => {
+  it('knows exactly the sixteen wallet features, in alphabetical order', () => {
     expect([...WALLET_FEATURES]).toEqual([
       'assetList',
       'bitcoinCancel',
@@ -114,6 +48,8 @@ describe('wallet feature configuration', () => {
       'fiatValues',
       'hardwareWallets',
       'lastPasskeyConfirmation',
+      'liveUpdates',
+      'nextBlockFee',
       'passwordWallet',
       'portfolioHistory',
       'sessionReloadSecret',
@@ -130,6 +66,8 @@ describe('wallet feature configuration', () => {
     expect(isWalletFeature('fiatValues')).toBe(true);
     expect(isWalletFeature('hardwareWallets')).toBe(true);
     expect(isWalletFeature('lastPasskeyConfirmation')).toBe(true);
+    expect(isWalletFeature('liveUpdates')).toBe(true);
+    expect(isWalletFeature('nextBlockFee')).toBe(true);
     expect(isWalletFeature('passwordWallet')).toBe(true);
     expect(isWalletFeature('portfolioHistory')).toBe(true);
     expect(isWalletFeature('sessionReloadSecret')).toBe(true);
@@ -139,14 +77,30 @@ describe('wallet feature configuration', () => {
     expect(isWalletFeature(1)).toBe(false);
   });
 
-  it.each(WALLET_ENVIRONMENTS)('sets every feature in %s', (environment) => {
-    expect(ENVIRONMENT_CONFIGS[environment].walletFeatures).toEqual(EXPECTED[environment]);
-    expect(readWalletFeatures(environment)).toEqual(EXPECTED[environment]);
-    // A stub, not `new ConfigService(...)`: ConfigService prefers process.env, where CI sets ENVIRONMENT=loc.
-    const config = { get: (key: string) => (key === 'ENVIRONMENT' ? environment : undefined) } as ConfigService;
-    const features = createWalletFeatures(config);
+  it.each(WALLET_ENVIRONMENTS)(
+    'sets every feature in %s to true or false and reads it from the file',
+    (environment) => {
+      const file = ENVIRONMENT_CONFIGS[environment].walletFeatures as Record<string, unknown>;
+      expect(Object.keys(file).sort()).toEqual([...WALLET_FEATURES].sort());
+      for (const feature of WALLET_FEATURES) {
+        expect(typeof file[feature]).toBe('boolean');
+      }
+      expect(readWalletFeatures(environment)).toEqual(file);
+      const features = createWalletFeatures(configOf(environment));
+      for (const feature of WALLET_FEATURES) {
+        expect(features.isEnabled(feature)).toBe(file[feature]);
+      }
+    },
+  );
+
+  it.each(WALLET_ENVIRONMENTS)('follows each switch of %s in both positions', (environment) => {
     for (const feature of WALLET_FEATURES) {
-      expect(features.isEnabled(feature)).toBe(EXPECTED[environment][feature]);
+      for (const flag of [true, false]) {
+        withSwitches(environment, { walletFeatures: { [feature]: flag } }, () => {
+          expect(readWalletFeatures(environment)[feature]).toBe(flag);
+          expect(createWalletFeatures(configOf(environment)).isEnabled(feature)).toBe(flag);
+        });
+      }
     }
   });
 
@@ -192,6 +146,7 @@ describe('wallet feature configuration', () => {
   it('stops boot when an environment file has an invalid switch', () => {
     const config = PrdEnvironment as unknown as { walletFeatures: unknown };
     const original = config.walletFeatures;
+    const before = readWalletFeatures('prd');
     try {
       config.walletFeatures = { ...allFeatures(false), ultra: 'yes' };
       expect(() => readWalletRuntimeConfig({ ...BASE_ENV, ENVIRONMENT: 'prd' })).toThrow(
@@ -211,7 +166,7 @@ describe('wallet feature configuration', () => {
     } finally {
       config.walletFeatures = original;
     }
-    expect(readWalletFeatures('prd')).toEqual(EXPECTED.prd);
+    expect(readWalletFeatures('prd')).toEqual(before);
   });
 
   it('has no configuration for an unknown environment', () => {
