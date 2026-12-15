@@ -6,7 +6,7 @@ import {
   SPARK_LIGHTNING_ADDRESS_NAME_INDEX,
   SPARK_LIGHTNING_ADDRESS_TABLE,
   SPARK_SIGN_JOBS,
-} from '../../src/migrations/1799230000000-SparkLightningAddress';
+} from '../../src/migrations/1799240000000-SparkLightningAddress';
 import { SparkLightningAddressService, SparkLightningAddressStore } from '../../src/spark/spark-lightning-address';
 import { SparkStore } from '../../src/spark/spark.store';
 import { VALID_SPARK_ADDRESS } from '../spark-address.fixtures';

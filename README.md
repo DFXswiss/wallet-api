@@ -379,7 +379,7 @@ backed by a mainnet network of the registry with the same name and family.
 The Breez SDK runs in the sync service; the device only signs ([docs/spark-spike.md](docs/spark-spike.md)). These
 routes connect the two through the database of wallet-api only: they read and write the Spark tables of migrations
 `1798200000000-SparkWallet` and `1798360000000-SparkIdentityProof`, read the Lightning-address table of
-`1799230000000-SparkLightningAddress`, and reach nothing else.
+`1799240000000-SparkLightningAddress`, and reach nothing else.
 
 A Spark identity is bound to an account only when the device proves that it holds the identity key: storing the Spark
 address (`PUT /v1/wallet/addresses`) and starting a session each need a signature of a challenge of
