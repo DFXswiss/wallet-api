@@ -585,7 +585,7 @@ export class PasskeyService {
     sessionKey: string,
     client: ClientKeys | null,
     origin?: string,
-    challengeBytes?: Uint8Array,
+    challengeBytes?: Uint8Array<ArrayBuffer>,
   ): Promise<AuthenticateBeginResult> {
     const rp = this.relyingParty.assertConfigured(origin);
     const credentials = await this.credentials.findBy({ walletAccountId });

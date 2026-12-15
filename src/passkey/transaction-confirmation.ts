@@ -16,7 +16,9 @@ const DIGEST_BYTES = 32;
 /** SHA-256 of the domain and the target, one field per line. */
 export function confirmationDigest(target: ConfirmationTarget): Buffer {
   return createHash('sha256')
-    .update([CONFIRMATION_DOMAIN, target.blockchain, target.prepareId.toLowerCase(), target.txid.toLowerCase()].join('\n'))
+    .update(
+      [CONFIRMATION_DOMAIN, target.blockchain, target.prepareId.toLowerCase(), target.txid.toLowerCase()].join('\n'),
+    )
     .digest();
 }
 
@@ -25,11 +27,17 @@ export function confirmationDigest(target: ConfirmationTarget): Buffer {
  * client data that holds this challenge, so the assertion itself commits to the prepared payment; the random part keeps
  * every challenge single and unpredictable.
  */
-export function confirmationChallenge(target: ConfirmationTarget, nonce: Buffer = randomBytes(NONCE_BYTES)): Uint8Array {
+export function confirmationChallenge(
+  target: ConfirmationTarget,
+  nonce: Buffer = randomBytes(NONCE_BYTES),
+): Uint8Array<ArrayBuffer> {
   if (nonce.length !== NONCE_BYTES) {
     throw new Error(`A confirmation nonce has ${NONCE_BYTES} bytes`);
   }
-  return new Uint8Array(Buffer.concat([nonce, confirmationDigest(target)]));
+  const bytes = new Uint8Array(new ArrayBuffer(NONCE_BYTES + DIGEST_BYTES));
+  bytes.set(nonce, 0);
+  bytes.set(confirmationDigest(target), NONCE_BYTES);
+  return bytes;
 }
 
 /** True when the stored challenge (base64url) is a confirmation challenge of exactly this target. */

@@ -73,6 +73,6 @@ export class TransactionConfirmationController {
       challengeId: result.challengeId,
       prepareId: target.prepareId,
       txid: target.txid,
-    } as TransactionConfirmationBeginResponseDto;
+    } as unknown as TransactionConfirmationBeginResponseDto;
   }
 }

@@ -44,10 +44,11 @@ async function confirmationSetup(options: { on?: boolean } = {}) {
   const credentials: Row[] = [];
   // The challenge rows other than the `confirm` ones of the memory store (a login challenge, for one test).
   const otherChallenges: Row[] = [];
-  let store!: MemorySendStore;
+  // The memory store of sendSetup below; the repositories read it only once the setup is done.
+  const held = {} as { store: MemorySendStore };
   const challengeRows = (): Row[] => [
     ...otherChallenges,
-    ...[...store.confirmations].map(([id, row]) => ({
+    ...[...held.store.confirmations].map(([id, row]) => ({
       id,
       challenge: row.challenge,
       purpose: 'confirm',
@@ -67,25 +68,23 @@ async function confirmationSetup(options: { on?: boolean } = {}) {
     features,
   );
   // The begin stores its challenge as the database would (one live row, account and session bound).
-  jest
-    .spyOn(passkeys as never, 'storeChallenge')
-    .mockImplementation((async (
-      challenge: string,
-      purpose: string,
-      walletAccountId: string,
-      _client: unknown,
-      id: string,
-      sessionKey: string,
-    ) => {
-      expect(purpose).toBe('confirm');
-      store.confirmations.set(id, { challenge, walletAccountId, sessionKey, expiresAt: Date.now() + 300_000 });
-      return { id, challenge };
-    }) as never);
+  jest.spyOn(passkeys as never, 'storeChallenge').mockImplementation((async (
+    challenge: string,
+    purpose: string,
+    walletAccountId: string,
+    _client: unknown,
+    id: string,
+    sessionKey: string,
+  ) => {
+    expect(purpose).toBe('confirm');
+    held.store.confirmations.set(id, { challenge, walletAccountId, sessionKey, expiresAt: Date.now() + 300_000 });
+    return { id, challenge };
+  }) as never);
   const confirmations = new TransactionConfirmations(features, passkeys);
   const context = sendSetup({ features, confirmations });
-  store = context.store;
-  store.fund(100_000, 'a');
-  store.synced(CHANGE);
+  held.store = context.store;
+  context.store.fund(100_000, 'a');
+  context.store.synced(CHANGE);
 
   /** A software passkey registered for `account`, verified by the real verifier as register/finish would. */
   async function passkeyOf(account: string): Promise<TestAuthenticator> {
@@ -306,6 +305,21 @@ describe('the passkey confirmation of a payment (feature transactionPasskeyConfi
     }
   });
 
+  it('checks the session in the assertion check itself, before the queue transaction checks it again', async () => {
+    const setup = await confirmationSetup();
+    const passkey = await setup.passkeyOf(ACCOUNT);
+    const { target } = await preparedPayment(setup);
+    const confirmation = await setup.confirm(passkey, target, OTHER_SESSION);
+    expect(
+      await walletCodeAsync(() => setup.passkeys.verifyConfirmation(ACCOUNT, SESSION, target, confirmation)),
+    ).toEqual({ status: 400, code: 'TransactionConfirmationInvalid' });
+    expect(await setup.passkeys.verifyConfirmation(ACCOUNT, OTHER_SESSION, target, confirmation)).toMatchObject({
+      challengeId: confirmation.challengeId,
+      walletAccountId: ACCOUNT,
+      sessionKey: OTHER_SESSION,
+    });
+  });
+
   it('refuses an assertion without user verification, with PRF results, of a revoked passkey, or of a login challenge', async () => {
     const setup = await confirmationSetup();
     const passkey = await setup.passkeyOf(ACCOUNT);
@@ -387,6 +401,40 @@ describe('the passkey confirmation of a payment (feature transactionPasskeyConfi
     expect(setup.store.outbox.size).toBe(1);
   });
 
+  it('asks the cancelling replacement of a payment for its own confirmation', async () => {
+    const setup = await confirmationSetup();
+    const passkey = await setup.passkeyOf(ACCOUNT);
+    const { payment, target, transactionHex } = await preparedPayment(setup);
+    const sent = await setup.confirm(passkey, target);
+    await setup.service.submit(
+      ACCOUNT,
+      REGTEST,
+      { prepareId: payment.prepareId, transactionHex, confirmation: sent } as never,
+      SESSION,
+    );
+    const cancel = await setup.service.prepareCancel(ACCOUNT, REGTEST, payment.txid);
+    const cancelTarget = await setup.service.confirmationTarget(ACCOUNT, REGTEST, cancel.prepareId);
+    expect(cancelTarget).toEqual({ blockchain: REGTEST, prepareId: cancel.prepareId, txid: cancel.txid });
+    const submitCancel = (confirmation: unknown) =>
+      setup.service.submit(
+        ACCOUNT,
+        REGTEST,
+        { prepareId: cancel.prepareId, transactionHex: signedHex(cancel), confirmation } as never,
+        SESSION,
+      );
+    expect(await walletCodeAsync(() => submitCancel(undefined))).toEqual({
+      status: 403,
+      code: 'TransactionConfirmationRequired',
+    });
+    // The confirmation of the payment does not confirm its cancellation.
+    expect(await walletCodeAsync(() => submitCancel(sent))).toEqual({
+      status: 400,
+      code: 'TransactionConfirmationInvalid',
+    });
+    const result = await submitCancel(await setup.confirm(passkey, cancelTarget));
+    expect(result.body).toMatchObject({ txid: cancel.txid, alreadySubmitted: false });
+  });
+
   it('keeps the confirmation when the payment is refused under the lock', async () => {
     const setup = await confirmationSetup();
     const passkey = await setup.passkeyOf(ACCOUNT);
@@ -411,9 +459,9 @@ describe('the passkey confirmation of a payment (feature transactionPasskeyConfi
     const setup = await confirmationSetup();
     const passkey = await setup.passkeyOf(ACCOUNT);
     const { payment, target, transactionHex } = await preparedPayment(setup);
-    expect(await walletCodeAsync(() => setup.service.confirmationTarget(OTHER_ACCOUNT, REGTEST, payment.prepareId))).toEqual(
-      { status: 404, code: 'PrepareNotFound' },
-    );
+    expect(
+      await walletCodeAsync(() => setup.service.confirmationTarget(OTHER_ACCOUNT, REGTEST, payment.prepareId)),
+    ).toEqual({ status: 404, code: 'PrepareNotFound' });
     expect(await walletCodeAsync(() => setup.service.confirmationTarget(ACCOUNT, REGTEST, 'x'))).toEqual({
       status: 404,
       code: 'PrepareNotFound',

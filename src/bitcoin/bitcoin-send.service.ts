@@ -648,7 +648,11 @@ export class BitcoinSendService {
    * unsubmitted prepared payment of the account on this blockchain, single-key, a cancelling replacement or DFX Ultra.
    * 404 `PrepareNotFound`, 409 `PrepareAlreadySubmitted`, 410 `PrepareExpired` (also when it was released).
    */
-  async confirmationTarget(walletAccountId: string, blockchain: string, prepareId: string): Promise<ConfirmationTarget> {
+  async confirmationTarget(
+    walletAccountId: string,
+    blockchain: string,
+    prepareId: string,
+  ): Promise<ConfirmationTarget> {
     chainNetwork(this.environment, blockchain);
     if (!UUID_PATTERN.test(prepareId)) {
       throw walletError(404, 'PrepareNotFound');

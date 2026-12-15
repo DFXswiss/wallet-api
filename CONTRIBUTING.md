@@ -873,7 +873,13 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    (`test/dfx-history/dfx-history-http.spec.ts`, `test/sync/dfx/dfx-config.spec.ts`, `test/sync/dfx/dfx-module.spec.ts`
    for `dfxHistory`, `test/ultra-feature-guard.spec.ts` for `ultra`, `test/business-receipts/business-receipt-http.spec.ts`
    for `businessReceipts`, `test/send/bitcoin-cancel.controller.spec.ts` and `test/send/bitcoin-cancel.spec.ts` for
-   `bitcoinCancel`, `test/price-value.spec.ts` and `test/send/bitcoin-send-fiat.spec.ts` for `fiatValues`).
+   `bitcoinCancel`, `test/price-value.spec.ts` and `test/send/bitcoin-send-fiat.spec.ts` for `fiatValues`,
+   `test/send/transaction-confirmation.spec.ts` for `transactionPasskeyConfirmation`).
+   `transactionPasskeyConfirmation` is also the field `confirmation` of `POST submit` of the Bitcoin and Ultra routes,
+   which stay on: while it is off, submit ignores the field whatever it holds, and while it is on it refuses a signed
+   submit without a valid one after the family check, the session check, the JSON type check, the submit budget and
+   the service's checks of the signed transaction and of an already queued payment (README.md, "Transaction
+   confirmation").
    `fiatValues` is also the response field `fiat` of `POST prepare`, a route that stays on: while it is off, prepare
    reads no price and answers without it (README.md, "Features"). Deviation: the broadcaster of the sync service follows a cancelling replacement (status
    `replaced`, no new broadcast of the payment while its replacement is out) whatever `bitcoinCancel` says; while it is

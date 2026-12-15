@@ -132,6 +132,7 @@ Wallet API decides which chain families the passkey wallet offers. The app shows
     "passwordWallet": false,
     "portfolioHistory": true,
     "sessionReloadSecret": false,
+    "transactionPasskeyConfirmation": false,
     "ultra": false,
     "walletManagement": false
   }
@@ -268,6 +269,12 @@ field or value of a route that stays on refuses it while off as named below, wit
 - `sessionReloadSecret`: `POST /v1/wallet/session/reload-secret`, the per-session secret of a page reload of the
   passkey wallet (section "Reload secret"). While it is off, sign-out and a passkey revocation still erase a secret
   stored while it was on.
+- `transactionPasskeyConfirmation`: `POST /v1/wallet/bitcoin/:blockchain/prepare/:prepareId/confirm/begin` and the
+  field `confirmation` that `POST submit` of the Bitcoin and Ultra routes then require before they queue a signed
+  payment (section "Transaction confirmation"). While it is off, the route answers 403 `WalletFeatureDisabled` and
+  submit ignores `confirmation`, exactly as before the feature. The app's full-stack E2E tests it against a local run of
+  this service (`loc.ts`). Switching it on in an environment needs the app that confirms (DFXswiss/app) released there
+  first: a client that sends no confirmation can no longer send a payment while it is on.
 - `ultra`: the five `/v1/wallet/ultra/:blockchain/*` routes (section "DFX Ultra").
 - `walletManagement`: every route of `/v1/wallet/wallets` (section "Wallets"): the wallet list of the account,
   watch-only wallets from addresses, extended public keys, or output descriptors, the script-type candidates of an
@@ -1500,6 +1507,58 @@ Errors:
 - 503 `SpendLockBusy` (with `Retry-After: 5`): the locks were not free within 5 seconds; nothing was released.
 
 These codes are in the catalog: the answers add `userMessage` and `retryable`, as on prepare and submit.
+
+### Transaction confirmation
+
+Feature `transactionPasskeyConfirmation` (section "Features"). While it is on, a signed payment is queued only with a
+fresh passkey confirmation of exactly that payment: the owner's order of 2026-12-15 for the passkey wallet ("wenn ich
+eine transaktion mache, will ich immer mit passkey bestätigen müssen, bei passkey ohne PRF soll Passkey alleine
+reichen": every transaction is confirmed with the passkey; for a passkey without PRF the passkey alone suffices). It
+covers every route that queues a signed payment: `POST submit` of a payment and of a cancelling replacement ("Cancel a
+payment"), and `POST /v1/wallet/ultra/:blockchain/submit` ("DFX Ultra").
+
+1. After the user saw the final review, the client asks
+   `POST /v1/wallet/bitcoin/:blockchain/prepare/:prepareId/confirm/begin` (no body; 200) for any live, unsubmitted
+   prepared payment of the account on this blockchain: a payment, a cancelling replacement or a DFX Ultra payment. The
+   answer is WebAuthn request options for the active passkeys of the account (`userVerification: "required"`) with
+   `challengeId`, `prepareId` and `txid`. The `challenge` is 32 random bytes followed by
+   `SHA-256("dfx-wallet-transaction-confirmation:v1\n" + blockchain + "\n" + prepareId + "\n" + txid)` (lower-case
+   `prepareId` and `txid`, base64url as a whole), so the passkey signs client data that commits to the prepared payment
+   itself; the txid commits to every input and output (destination, amount, change and fee). The challenge is bound to
+   the account and the session of the request, lives 5 minutes, and counts like a revocation challenge (per session and
+   account) under its own purpose `confirm`. Errors: 403 `WalletFamilyDisabled`, 403 `WalletFeatureDisabled` while the
+   feature is off (before the session check and any database access), 401 without a valid session, 404
+   `EsploraNotConfigured`, 404 `PrepareNotFound`, 404 `PasskeyCredentialNotFound` (no active passkey), 409
+   `PrepareAlreadySubmitted`, 410 `PrepareExpired` (also when it was released), 429 `PrepareRateLimited` (the prepare
+   budget), 429 `ChallengeRateLimited`, 503 `ChallengeLockBusy` (with `Retry-After`).
+2. The device runs the ceremony and signs the payment only after it succeeded.
+3. The signed submit carries `confirmation: { challengeId, response }`, the assertion as JSON without PRF results.
+   Submit checks it after the answers of an already submitted payment and before the spend lock: a `confirm` challenge
+   of this account and session that carries the digest of exactly this payment, unused and unexpired, answered with user
+   verification by an active passkey of the account, verified with the same WebAuthn verifier as a login. It uses the
+   challenge up in the database transaction that queues the payment, right before the payment is queued; a payment
+   refused there (for example 410 `PrepareExpired` or 409 `PaymentUnresolved`) keeps its confirmation, which then
+   expires. Errors, in the catalog: 403 `TransactionConfirmationRequired` (no `confirmation`), 400
+   `TransactionConfirmationInvalid` (any other refusal: another payment, account or session, used, expired, without user
+   verification, with PRF results, a revoked passkey, a malformed value). Nothing is queued after either.
+
+A repeat of a payment that is queued already, and a submit without a signed transaction (the outcome), answer as
+before without a confirmation: a retry of a signed payment whose outcome the client does not know needs no second
+ceremony. While the feature is off, `confirm/begin` answers 403 `WalletFeatureDisabled` and submit ignores
+`confirmation`, whatever it holds, exactly as before the feature.
+
+What it covers: someone at an open wallet who does not hold the passkey, a stolen or replayed session token used to
+send through this service, and a click without intent; a confirmation of one payment never confirms another one, also
+not its cancellation. What it does not cover: code running in the wallet's origin while the seed is in memory can sign
+and broadcast elsewhere, a compromised device, and a user who confirms a payment they did not read. A password account
+confirms with its passkey alone like a PRF account (no password, no PRF output reaches this service); the ceremony
+evaluates no PRF.
+
+A later route that queues a signed payment (for example a speed-up) calls the same check in two places, as `POST
+submit` does: `const confirmed = await this.sendService.confirmationOf(walletAccountId, sessionKey, { blockchain,
+prepareId, txid }, dto.confirmation)` after its answer of an already queued payment, and
+`await spend.useConfirmation(confirmed)` under the spend lock right before `spend.queue(...)`; its prepared payment
+is then confirmable through `confirm/begin` as long as it is a row of `bitcoin_prepared_payment`.
 
 ### Cancel a payment
 
