@@ -534,4 +534,25 @@ describe('release workflows', () => {
     expect(run).toContain('failed="${failed} ${head}->${base}"');
     expect(run.slice(run.lastIndexOf('done'))).toContain('exit 1');
   });
+
+  // The deploy gate compares the label org.opencontainers.image.revision of an approved image with the approved
+  // commit: every image build sets it to the commit it builds, the workflows and the release by hand alike.
+  it('labels every image with the commit it was built from', () => {
+    for (const file of ['wallet-api-dev.yml', 'wallet-api-stg.yml', 'wallet-api-prd.yml']) {
+      const builds = jobsOf(readWorkflow(file)).flatMap((job) =>
+        ((job.body.steps ?? []) as Mapping[]).filter((step) =>
+          String(step.uses ?? '').startsWith('docker/build-push-action@'),
+        ),
+      );
+      expect({ file, builds: builds.length }).toEqual({ file, builds: 1 });
+      expect({ file, labels: (builds[0].with as Mapping).labels }).toEqual({
+        file,
+        labels: 'org.opencontainers.image.revision=${{ github.sha }}',
+      });
+    }
+    const script = readFileSync(join(__dirname, '..', 'scripts', 'release-image.sh'), 'utf8');
+    const build = script.slice(script.indexOf('\n  build)'), script.indexOf('\n  publish)'));
+    expect(build).toContain('docker buildx build ');
+    expect(build).toContain('--label "org.opencontainers.image.revision=$sha"');
+  });
 });

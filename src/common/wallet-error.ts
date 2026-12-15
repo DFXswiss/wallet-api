@@ -16,10 +16,15 @@ export type WalletErrorBody = {
   min?: number;
   /** For `FeeRateOutOfRange`: the highest fee rate in sat/vB that a custom rate may have. */
   max?: number;
+  /** For `PaymentSpedUp`: the txid of the speed-up of the payment that is in a block. */
+  replacedBy?: string;
 };
 
-/** Fields an error may carry besides its code: `prepareId`, and `min` and `max` of `FeeRateOutOfRange`. */
-export type WalletErrorDetails = { prepareId?: string; min?: number; max?: number };
+/**
+ * Fields an error may carry besides its code: `prepareId`, `min` and `max` of `FeeRateOutOfRange` (`min` also of
+ * `FeeRateTooLow`), and `replacedBy` of `PaymentSpedUp`.
+ */
+export type WalletErrorDetails = { prepareId?: string; min?: number; max?: number; replacedBy?: string };
 
 export function walletError(status: number, code: string, details: WalletErrorDetails = {}): HttpException {
   const entry = WALLET_ERROR_CATALOG[code];
