@@ -977,14 +977,14 @@ ist" (the feature switches of PRD and STG must always be identical; a difference
 
 ### External providers: mocks on Develop and Staging
 
-The owner's decision of 2026-12-14, verbatim: "Externe Anbieter wie Banken und Mails müssen mittels Mocks abgedeckt
-werden, so dass man alles vollständig simulieren kann." and "Das sollte klar als Regel definiert sein, dass es auf
-Staging und Develop mit Mocks abgedeckt wird. Alles, was wir mit Tests abdecken können, wird mit Tests abgedeckt.
-Externe Anbieter wie Banken, die werden mit Mocks abgedeckt." (external providers such as banks and mail must be covered
-by mocks, so that everything can be simulated completely; it should be defined clearly as a rule that Staging and
-Develop are covered with mocks; whatever can be covered by tests is covered by tests; external providers such as banks
-are covered with mocks). The test-suite part of this rule stands in the public app repository (DFXswiss/app,
-CONTRIBUTING.md, "What 100 % means").
+The owner's decision of 2026-12-14, verbatim, in two statements: "[...] Externe Anbieter wie Banken und Mails müssen
+mittels Mocks abgedeckt werden, so dass man alles vollständig simulieren kann." and "[...] Das sollte klar als Regel
+definiert sein, dass es auf Staging und Develop mit Mocks abgedeckt wird. Alles, was wir mit Tests abdecken können, wird
+mit Tests abgedeckt. Externe Anbieter wie Banken, die werden mit Mocks abgedeckt." (first statement: external providers
+such as banks and mail must be covered by mocks, so that everything can be simulated completely; second statement: it
+should be defined clearly as a rule that it is covered with mocks on Staging and Develop; whatever can be covered by
+tests is covered by tests; external providers such as banks are covered with mocks). The test-suite part of this rule
+stands in the public app repository (DFXswiss/app, CONTRIBUTING.md, "What 100 % means").
 
 - On Staging and Develop, external providers are covered by mocks, so that everything can be simulated completely.
 - Whatever can be covered by tests is covered by tests.
@@ -1011,9 +1011,9 @@ Interpretation (by the session that wrote this rule, for the owner to correct):
 - Whether a public test network or a provider's sandbox counts as a simulator or as a real provider is not decided
   here; the owner decides that. The test networks this service knows are named in section "Feature configuration"
   above.
-- Once every external provider is mocked on Develop and Staging, no feature switch needs to differ between Staging and
-  Production for want of a provider (section "Staging equals Production"); Staging must reach the mock where Production
-  reaches the real provider.
+- A feature switch never differs between `stg.ts` and `prd.ts` for want of a provider (section "Staging equals
+  Production"): a provider that is absent on Develop or Staging is covered by its mock or simulator, never by a switch
+  that differs; Staging must reach the mock where Production reaches the real provider.
 
 Where this repository still differs from this rule (each deviation is fixed in a pull request of its own; the pull
 request that added this section changed no behaviour):
@@ -1041,9 +1041,9 @@ request that added this section changed no behaviour):
   (docs/sync-migration-plan.md, step 7b), and no LNURL or ENS mock exists yet. Recommendation: their mocks come with
   their sync.
 - Deviation: while `dfxHistory` is on, the DFX link job runs only while `SYNC_DFX_API_URL` and `SYNC_DFX_CREDENTIAL_KEY`
-  are both set (with neither, the sync service only warns; with one of them, it does not start), and outside `prd` any
-  `https` origin is accepted, so no check stops Develop or Staging from naming the production DFX API
-  (`src/sync/dfx/dfx-config.ts`). Recommendation: refuse the production origin outside `prd`.
+  are both set (with neither, the sync service only warns; with one of them, it does not start), and any `https` origin
+  is accepted in every environment (`src/sync/dfx/dfx-config.ts`), so nothing refuses the production origin on Develop
+  or Staging. Recommendation: refuse the production origin outside `prd`.
 - Partly met: the Bitcoin tests of `test:sync` run against an Electrum mock (`test/sync/support/electrum-mock.ts`), and
   the tests of the DFX clients stub the DFX API. Whether every outbound client is mocked in every suite has not been
   checked.
