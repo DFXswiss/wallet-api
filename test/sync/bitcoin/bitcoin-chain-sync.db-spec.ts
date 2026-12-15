@@ -17,7 +17,8 @@ import {
   REQUEST_CURSOR_MARGIN_MS,
 } from '../../../src/sync/bitcoin/bitcoin-chain-sync';
 import { HISTORY_TOO_LONG } from '../../../src/bitcoin/chain/address-request';
-import { requestWatchedAddresses } from '../../../src/bitcoin/chain/chain.store';
+import { buildChainAccountView } from '../../../src/bitcoin/chain/chain-account';
+import { ChainStore, requestWatchedAddresses } from '../../../src/bitcoin/chain/chain.store';
 import {
   BitcoinStore,
   QUARANTINE_MAX_SECONDS,
@@ -795,6 +796,78 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         await one(`SELECT "block_height", "spent_by_txid" FROM "btc_utxo" WHERE "txid" = $1`, [parent.txid]),
       ).toEqual({ block_height: null, spent_by_txid: child.txid });
       expect(await watched(address)).toMatchObject({ confirmed_balance: '4000', unconfirmed_balance: '0' });
+    });
+
+    it('shows an unconfirmed incoming payment with unconfirmed parents in history and balance, then confirmed', async () => {
+      // The sender's transaction spends an output that is not confirmed and not stored here (Electrum height -1):
+      // wallet-api does not spend it until it confirms, but history and balance show it at once, as pending.
+      await connect();
+      const address = account.address(0, 0);
+      await insertAddresses(address);
+      const incoming = fundingTx([[address, 7_000n]]);
+      addTx(incoming);
+      histories.set(hashOf(0, 0), [{ tx_hash: incoming.txid, height: -1 }]);
+      unspent.set(hashOf(0, 0), [{ tx_hash: incoming.txid, tx_pos: 0, height: -1, value: 7_000 }]);
+      await sync.syncAddresses();
+      expect(await one(`SELECT "status", "block_height", "unconfirmed_parents" FROM "btc_transaction"`)).toEqual({
+        status: 'mempool',
+        block_height: null,
+        unconfirmed_parents: true,
+      });
+      expect(await watched(address)).toMatchObject({ confirmed_balance: '0', unconfirmed_balance: '7000' });
+
+      // What the account route answers (the passkey wallet's history and balance).
+      const store = new ChainStore(source);
+      const view = async () =>
+        buildChainAccountView({
+          blockchain: 'BitcoinRegtest',
+          addresses: [address],
+          tip: await store.tip('BitcoinRegtest'),
+          rows: await store.addresses('BitcoinRegtest', [address]),
+          utxos: await store.utxos('BitcoinRegtest', [address]),
+          history: await store.history('BitcoinRegtest', [address], 50),
+          historyLimit: 50,
+          now: Date.now(),
+        });
+      const pending = await view();
+      expect(pending.balance).toEqual({ confirmed: 0, unconfirmed: 7_000, total: 7_000 });
+      expect(pending.history).toEqual([
+        expect.objectContaining({
+          txid: incoming.txid,
+          confirmed: false,
+          height: null,
+          direction: 'incoming',
+          netAmount: 7_000,
+        }),
+      ]);
+      expect(pending.utxos).toEqual([expect.objectContaining({ txid: incoming.txid, confirmed: false })]);
+
+      // Confirmed in block 101: the same row turns confirmed.
+      await setChain(makeChain(101, 0, 0, chain));
+      await setAddress(
+        hashOf(0, 0),
+        [{ tx_hash: incoming.txid, height: 101 }],
+        [{ tx_hash: incoming.txid, tx_pos: 0, height: 101, value: 7_000 }],
+      );
+      await sync.syncTip();
+      await sync.syncAddresses();
+      expect(await one(`SELECT "status", "block_height", "unconfirmed_parents" FROM "btc_transaction"`)).toEqual({
+        status: 'confirmed',
+        block_height: 101,
+        unconfirmed_parents: false,
+      });
+      const confirmed = await view();
+      expect(confirmed.balance).toEqual({ confirmed: 7_000, unconfirmed: 0, total: 7_000 });
+      expect(confirmed.history).toEqual([
+        expect.objectContaining({
+          txid: incoming.txid,
+          confirmed: true,
+          height: 101,
+          confirmations: 1,
+          direction: 'incoming',
+          netAmount: 7_000,
+        }),
+      ]);
     });
 
     it('marks an address of another network as an error and syncs the others', async () => {

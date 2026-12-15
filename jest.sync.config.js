@@ -110,7 +110,7 @@ module.exports = {
     // Fee rates in 0.1 sat/vB steps in the prepared payments.
     'src/migrations/1799170000000-FractionalFeeRate.ts',
     // The mempool fee histogram of the next-block rate (feature nextBlockFee).
-    'src/migrations/1799190000000-FeeHistogram.ts',
+    'src/migrations/1799200000000-FeeHistogram.ts',
     // The derivation of a hardware wallet's keys in a prepared payment.
     'src/bitcoin/hardware-wallet.ts',
     // Step 4: the price routes (endpoint side).

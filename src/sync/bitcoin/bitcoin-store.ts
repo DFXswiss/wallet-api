@@ -82,6 +82,8 @@ export type TransactionRow = {
   blockTime: Date | null;
   fee: bigint | null;
   vsize: number;
+  /** Electrum's height -1 (`true`) or 0 (`false`) of a mempool transaction; `false` in a block; absent: not known. */
+  unconfirmedParents?: boolean | null;
 };
 
 export type AddressTransactionRow = {
@@ -617,14 +619,16 @@ export class BitcoinStore {
     await this.db.transaction(async (tx) => {
       await tx.query(
         `INSERT INTO "btc_transaction" ("blockchain", "txid", "raw_hex", "block_height", "block_hash", "block_time",
-           "fee", "vsize", "status", "synced_at")
+           "fee", "vsize", "status", "synced_at", "unconfirmed_parents")
          SELECT $1, t."txid", t."raw_hex", t."block_height", t."block_hash", t."block_time", t."fee", t."vsize",
-           CASE WHEN t."block_height" IS NULL THEN 'mempool' ELSE 'confirmed' END, now()
-         FROM unnest($2::text[], $3::text[], $4::int[], $5::text[], $6::timestamptz[], $7::bigint[], $8::int[])
-           AS t("txid", "raw_hex", "block_height", "block_hash", "block_time", "fee", "vsize")
+           CASE WHEN t."block_height" IS NULL THEN 'mempool' ELSE 'confirmed' END, now(), t."unconfirmed_parents"
+         FROM unnest($2::text[], $3::text[], $4::int[], $5::text[], $6::timestamptz[], $7::bigint[], $8::int[],
+             $9::boolean[])
+           AS t("txid", "raw_hex", "block_height", "block_hash", "block_time", "fee", "vsize", "unconfirmed_parents")
          ON CONFLICT ("blockchain", "txid") DO UPDATE SET "block_height" = EXCLUDED."block_height",
            "block_hash" = EXCLUDED."block_hash", "block_time" = EXCLUDED."block_time",
-           "fee" = COALESCE(EXCLUDED."fee", "btc_transaction"."fee"), "status" = EXCLUDED."status", "synced_at" = now()`,
+           "fee" = COALESCE(EXCLUDED."fee", "btc_transaction"."fee"), "status" = EXCLUDED."status", "synced_at" = now(),
+           "unconfirmed_parents" = EXCLUDED."unconfirmed_parents"`,
         [
           this.blockchain,
           transactions.map((row) => row.txid),
@@ -634,6 +638,7 @@ export class BitcoinStore {
           transactions.map((row) => row.blockTime),
           transactions.map((row) => big(row.fee)),
           transactions.map((row) => row.vsize),
+          transactions.map((row) => row.unconfirmedParents ?? null),
         ],
       );
       const current = sync.addressTransactions.map((row) => row.txid);

@@ -18,6 +18,7 @@ import {
 } from '../../src/bitcoin/bitcoin-send.store';
 import { compareUtxos } from '../../src/bitcoin/coin-selection';
 import type { StoredDerivation } from '../../src/bitcoin/hardware-wallet';
+import type { MempoolAncestor } from '../../src/bitcoin/package-fee';
 import { WalletFeatures } from '../../src/config/wallet-features';
 import { PriceValueService } from '../../src/prices/price-value.service';
 import { isolatedConfig } from '../bitcoin-fixtures';
@@ -64,6 +65,10 @@ export class MemorySendStore {
   readonly watched = new Map<string, WatchedStatus>();
   readonly outputs: Array<StoredOutput & { spentBy?: string }> = [];
   readonly transactions = new Map<string, string>();
+  /** Unconfirmed transactions as `btc_transaction` rows without a block: fee, vsize and unconfirmed parents. */
+  readonly mempool = new Map<string, MempoolAncestor>();
+  /** The txids of every `mempoolAncestors` read. */
+  readonly ancestorReads: string[][] = [];
   readonly prepared = new Map<string, MemoryPrepared>();
   /** Outgoing rows by an id of their own; several rows may have one txid. */
   readonly outbox = new Map<string, MemoryOutgoing>();
@@ -294,21 +299,46 @@ class MemorySpendTransaction {
     limit: number,
   ): Promise<SpendableOutput[]> {
     const reserved = this.reserved();
-    return this.store.outputs
-      .filter((output) => addresses.includes(output.address) && !output.spentBy)
-      .filter((output) => includeUnconfirmed || output.blockHeight !== null)
-      .filter((output) => !reserved.has(`${output.txid}:${output.vout}`))
-      .map((output) => ({
-        txid: output.txid,
-        vout: output.vout,
-        value: output.value,
-        address: output.address,
-        blockHeight: output.blockHeight,
-        // As octet_length(raw_hex) / 2 of the SQL: 0 when the previous transaction is not stored.
-        previousBytes: Math.floor((this.store.transactions.get(output.txid) ?? '').length / 2),
-      }))
-      .sort((a, b) => compareUtxos({ ...a, confirmed: true }, { ...b, confirmed: true }))
-      .slice(0, limit);
+    return (
+      this.store.outputs
+        .filter((output) => addresses.includes(output.address) && !output.spentBy)
+        .filter((output) => includeUnconfirmed || output.blockHeight !== null)
+        .filter((output) => !reserved.has(`${output.txid}:${output.vout}`))
+        .map((output) => ({
+          txid: output.txid,
+          vout: output.vout,
+          value: output.value,
+          address: output.address,
+          blockHeight: output.blockHeight,
+          // As octet_length(raw_hex) / 2 of the SQL: 0 when the previous transaction is not stored.
+          previousBytes: Math.floor((this.store.transactions.get(output.txid) ?? '').length / 2),
+        }))
+        // Like the SQL: confirmed first, then largest value first.
+        .sort((a, b) =>
+          compareUtxos({ ...a, confirmed: a.blockHeight !== null }, { ...b, confirmed: b.blockHeight !== null }),
+        )
+        .slice(0, limit)
+    );
+  }
+
+  /** Like the SQL: the unconfirmed transactions reached from `txids` through the inputs, themselves included. */
+  async mempoolAncestors(txids: readonly string[], limit: number): Promise<Map<string, MempoolAncestor>> {
+    this.store.ancestorReads.push([...txids]);
+    const found = new Map<string, MempoolAncestor>();
+    const queue = [...txids];
+    while (queue.length > 0 && found.size <= limit) {
+      const txid = queue.shift() as string;
+      const entry = this.store.mempool.get(txid);
+      if (!entry || found.has(txid)) {
+        continue;
+      }
+      found.set(txid, { ...entry, parents: [...entry.parents] });
+      queue.push(...entry.parents);
+    }
+    for (const entry of found.values()) {
+      entry.parents = entry.parents.filter((txid) => found.has(txid));
+    }
+    return found;
   }
 
   async previousTransactions(txids: readonly string[]): Promise<Map<string, string>> {

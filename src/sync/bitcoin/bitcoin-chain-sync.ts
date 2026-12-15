@@ -1370,6 +1370,9 @@ export class BitcoinChainSync {
         blockTime: block?.time ?? null,
         fee: typeof electrumFee === 'number' ? BigInt(electrumFee) : (fees.get(txid) ?? null),
         vsize: tx.vsize,
+        // Electrum's height of a mempool entry: -1 when it spends an unconfirmed output, 0 when all its inputs are in
+        // blocks. A payment that spends an output of it needs to know whether its chain goes on beyond what is stored.
+        unconfirmedParents: block ? false : heightOf.get(txid) === -1,
       });
       sync.addressTransactions.push({
         txid,
