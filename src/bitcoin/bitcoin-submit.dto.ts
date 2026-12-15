@@ -25,11 +25,19 @@ export class TransactionConfirmationDto {
   })
   response?: Record<string, unknown>;
 
+  // Opaque: any JSON value. The `oneOf` keeps swagger from writing the reflected `Object` of `unknown` as its type.
   @ApiPropertyOptional({
+    oneOf: [
+      { type: 'string' },
+      { type: 'number' },
+      { type: 'boolean' },
+      { type: 'array', items: {} },
+      { type: 'object', additionalProperties: true },
+    ],
     description:
       'E-mail account (required for it; feature `emailPasswordLogin`): the signature of the challenge in the form ' +
-      'the e-mail login defines, handed to its provider unchanged (README.md, "Transaction confirmation"). A ' +
-      'passkey account that sends it instead of `response` is refused.',
+      'the e-mail login defines, any JSON value, handed to its provider unchanged (README.md, "Transaction ' +
+      'confirmation"). A passkey account that sends it instead of `response` is refused.',
   })
   signature?: unknown;
 }

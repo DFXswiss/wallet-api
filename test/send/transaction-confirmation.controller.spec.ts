@@ -2,6 +2,9 @@ import { HttpException } from '@nestjs/common';
 import { GUARDS_METADATA } from '@nestjs/common/constants';
 import { getSchemaPath } from '@nestjs/swagger';
 import { DECORATORS } from '@nestjs/swagger/dist/constants';
+import { ModelPropertiesAccessor } from '@nestjs/swagger/dist/services/model-properties-accessor';
+import { SchemaObjectFactory } from '@nestjs/swagger/dist/services/schema-object-factory';
+import { SwaggerTypesMapper } from '@nestjs/swagger/dist/services/swagger-types-mapper';
 import { Response } from 'express';
 import { AuthenticatedRequest, SessionGuard } from '../../src/auth/session.guard';
 import { BitcoinFamilyGuard } from '../../src/bitcoin/bitcoin-family.guard';
@@ -9,6 +12,7 @@ import { CONFIRM_BEGIN_REQUESTS_PER_WINDOW } from '../../src/bitcoin/bitcoin-lim
 import {
   PasswordConfirmationBeginResponseDto,
   TransactionConfirmationBeginResponseDto,
+  TransactionConfirmationDto,
 } from '../../src/bitcoin/bitcoin-submit.dto';
 import { ConfirmationBeginLimiter } from '../../src/bitcoin/confirmation-begin-limiter';
 import { PrepareLimiter } from '../../src/bitcoin/prepare-limiter';
@@ -121,6 +125,28 @@ describe('POST prepare/:prepareId/confirm/begin', () => {
       // An @ApiProperty, not an optional one.
       expect(property.required).not.toBe(false);
     }
+  });
+
+  it('documents the provider fields as opaque: signature any JSON value, keyParameters any object', () => {
+    const factory = new SchemaObjectFactory(new ModelPropertiesAccessor(), new SwaggerTypesMapper());
+    type Schema = { properties: Record<string, Record<string, unknown>>; required?: string[] };
+    const schemas: Record<string, Schema> = {};
+    factory.exploreModelSchema(TransactionConfirmationDto, schemas as never);
+    factory.exploreModelSchema(PasswordConfirmationBeginResponseDto, schemas as never);
+    // `unknown` reflects as Object; without the oneOf swagger would write `type: object`.
+    const signature = schemas[TransactionConfirmationDto.name].properties.signature;
+    expect(signature).not.toHaveProperty('type');
+    expect(signature.oneOf).toEqual([
+      { type: 'string' },
+      { type: 'number' },
+      { type: 'boolean' },
+      { type: 'array', items: {} },
+      { type: 'object', additionalProperties: true },
+    ]);
+    expect(schemas[TransactionConfirmationDto.name].required).toEqual(['challengeId']);
+    const keyParameters = schemas[PasswordConfirmationBeginResponseDto.name].properties.keyParameters;
+    expect(keyParameters).toMatchObject({ type: 'object', additionalProperties: true });
+    expect(keyParameters).not.toHaveProperty('properties');
   });
 
   it('has a budget of its own: 10 begins per account and minute, apart from the prepare budget', async () => {
