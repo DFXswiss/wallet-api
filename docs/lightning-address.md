@@ -467,12 +467,18 @@ renderable as a page.**
      server's invoice lifetime and checks that it is at most 7 days, so only expired invoices go. Should it be
      longer, an invoice deleted while open can still be paid (the payment goes to the wallet's identity, section 8),
      but `/lnurlp/verify` answers "Not found" for it.
-  3. Growth: at most 600 × 1440 = 864,000 invoice rows and as many comment rows per day; with the cleanup at most 9
-     days of them (8 days and one more for the daily run), 7,776,000 of each. L4 measures the largest invoice and
-     comment row with its indexes and sizes the volume to twice the resulting maximum. At the ceiling the database
-     reaches that maximum after 9 days and stays there, so the volume does not fill while the ceiling and the cleanup
-     work.
-  4. A disk alarm fires at 80 % of the volume, which means the ceiling or the cleanup failed. At a full disk the server cannot write an invoice: the invoice callback answers an
+  3. Growth of the invoices: at most 600 × 1440 = 864,000 invoice rows and as many comment rows per day; with the
+     cleanup at most 9 days of them (8 days and one more for the daily run), 7,776,000 of each. At the ceiling this
+     part reaches its maximum after 9 days and stays there.
+  4. Growth of the registrations: the same database holds one registration row per registered wallet and domain,
+     never cleaned up. The name is derived and never changes, and the device signs no other name (sections 4 and 5),
+     so no identity gives up a name and no reserved names accrue: this part grows by one row per new wallet. L4 takes
+     an expected wallet count per environment (O2) and measures the registration row with its indexes.
+  5. Volume: twice the sum of the invoice maximum (largest invoice and comment row with indexes) and the expected
+     wallet count × the registration row. L4 records the row sizes, the wallet count and the volume; the volume is
+     raised when the registered wallets approach the expected count.
+  6. A disk alarm fires at 80 % of the volume, which means the ceiling or the cleanup failed, or the wallets exceed
+     the expected count. At a full disk the server cannot write an invoice: the invoice callback answers an
      error, which the edge passes on as JSON (section 9); the payer gets no invoice and no money moves, lookups keep
      working, and a register ends `failed` with `server-error` and is tried again (section 6).
 - **Registration.** Not reachable from outside (section 9). Inside, the server allows 5 name changes per identity and
@@ -576,7 +582,8 @@ advance (section 5), and section 10 relies on that refusal. In detail:
   and an `amount` (millisatoshi) or `comment` over the bound of section 9 and a repeated `amount` or `comment` get the edge's 404, and no response is ever `text/html`; and when, on DEV,
   the cleanup job of section 10 deletes `invoices` rows and their comments older than 8 days while the server keeps
   answering, the edge answers 429 above 600 invoices per minute, the disk alarm fires in a test, and the server's
-  invoice lifetime (at most 7 days), the measured row sizes and the volume size of section 10 are recorded.
+  invoice lifetime (at most 7 days), the measured invoice, comment and registration row sizes, the expected wallet
+  count and the volume size of section 10 are recorded.
 - **L5.** Receive shows the address with copy and QR code, and the `pending` and `failed` states. Accepted with UI
   tests of the three states; the app reads the address only through `WalletApi`. Once L0 to L4 are in, also live on
   DEV: a new wallet gets its address at the first session; an outside wallet pays 1000 sats to it while the device is
