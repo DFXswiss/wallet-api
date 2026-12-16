@@ -3003,6 +3003,30 @@ describe('prepareChildPaysForParent', () => {
     ).toEqual({ status: 409, code: 'ParentIsOutgoingPayment' });
   });
 
+  // The route checks the ancestor limits before AncestryUnknown, whatever is unknown: the walk of a parent over 30
+  // chained ancestors stops after 26 transactions, and the unknown fee of its first ancestor changes nothing.
+  it('answers TooManyUnconfirmedAncestors before AncestryUnknown for a parent beyond the ancestor limits', async () => {
+    const chained = (length: number) => {
+      const context = incoming();
+      const ids = Array.from({ length }, (_, index) => `a${index}`);
+      context.store.mempool.get(context.parent)!.parents = [ids[0]];
+      ids.forEach((txid, index) =>
+        context.store.mempool.set(txid, {
+          txid,
+          fee: index === 0 ? null : 1_000,
+          vsize: 100,
+          parents: index + 1 < length ? [ids[index + 1]] : [],
+        }),
+      );
+      return context;
+    };
+    expect(await walletCodeAsync(() => child(chained(30)))).toEqual({
+      status: 422,
+      code: 'TooManyUnconfirmedAncestors',
+    });
+    expect(await walletCodeAsync(() => child(chained(5)))).toEqual({ status: 422, code: 'AncestryUnknown' });
+  });
+
   it('answers a stored transaction that pays none of the addresses as an unknown txid', async () => {
     const context = incoming();
     const unknown = await walletCodeAsync(() => child(context, {}, 'f'.repeat(64)));
