@@ -30,6 +30,7 @@ import {
   signalsReplaceability,
   speedUpRefusal,
   speedUpView,
+  txidBefore,
   versionChain,
 } from '../../src/bitcoin/bitcoin-speed-up';
 import * as speedUpRules from '../../src/bitcoin/bitcoin-speed-up';
@@ -534,7 +535,7 @@ describe('the plan of a replace-by-fee speed-up', () => {
       expect(fee).toBeGreaterThanOrEqual(currentFee);
       expect(fee - currentFee).toBeGreaterThanOrEqual(feeForVsize(vsize, 0.1));
       expect(fee * currentVsize).toBeGreaterThan(currentFee * vsize);
-      // ... also in whole sat/kvB, each cut off, as Bitcoin Core up to v29 compares them.
+      // ... also in whole sat/kvB, each cut off, as Bitcoin Core v29.0 compares them.
       expect(Math.floor((fee * 1000) / vsize)).toBeGreaterThan(Math.floor((currentFee * 1000) / currentVsize));
       // The replacement's package rate: as a miner takes it, at least the chosen rate and above the live version's.
       const replacementPackage = packageRate(fee, vsize, ancestors);
@@ -721,6 +722,174 @@ describe('the plan of a replace-by-fee speed-up', () => {
     expect(coreReachedRate(plan.fee, plan.vsize, ancestors)).toBe(10);
   });
 
+  // Ancestors whose scores tie are taken in the order Core gives their txids (`CompareTxMemPoolEntryByAncestorFee`), not
+  // in the order the walk found them: both walk orders answer the same, the answer Core gives.
+  describe('a tie of ancestors', () => {
+    // Txids that Core sorts a0 < a1 < ... (it compares the last byte of the shown hex first); the shown hex sorts the
+    // other way round.
+    const id = (index: number) => (0x50 - index).toString(16) + '00'.repeat(30) + index.toString(16).padStart(2, '0');
+    const a = (index: number, fee: number, vsize: number, parents: number[] = []): [string, MempoolAncestor] => [
+      id(index),
+      { txid: id(index), fee, vsize, parents: parents.map(id) },
+    ];
+    /** The walk starts at the youngest ancestor (the map from the last one to the first), or the other way round. */
+    const walks = (entries: Array<[string, MempoolAncestor]>) => ({
+      youngestFirst: new Map([...entries].reverse()),
+      oldestFirst: new Map(entries),
+    });
+    /** Two packages whose tied ancestors decide: [fee, vsize, parents] of a0, a1, ... */
+    const SHAPES: Record<'fee' | 'rate', Array<[number, number, number[]]>> = {
+      fee: [
+        [600, 200, []],
+        [500, 100, [0]],
+        [600, 100, [0]],
+        [500, 100, [0, 1]],
+        [600, 200, [0, 1]],
+        [400, 100, [1, 2, 3, 4]],
+      ],
+      rate: [
+        [200, 200, []],
+        [800, 200, [0]],
+        [1_000, 200, [0]],
+        [200, 200, [1, 2]],
+        [500, 100, [1, 3]],
+      ],
+    };
+
+    it('prices a replacement as Core orders the tied ancestors', () => {
+      // a2 with a0, a3 with a0 and a1, and a5 with all of them score 4.0. In the order of the walk (a5 first) a5 would be
+      // taken first with all, and the replacement would be taken alone at 3.7 for 522 sat. Core takes a2 with a0 first
+      // (the lowest txid), then a1 and a3 (5.0 each, a1 first), then a5 with a4 (3.33); at 522 sat the replacement is
+      // taken after them with a4 and a5 at 1,522 sat over 441 vB, 3.45. At 3.7 it is taken before any of them, with
+      // all six, only when it scores above 4.0: 565 sat ((565 + 3,200) / (141 + 800) is 4.001), the least fee.
+      const entries = SHAPES.fee.map(([fee, vsize, parents], index) => a(index, fee, vsize, parents));
+      for (const [walk, ancestors] of Object.entries(walks(entries))) {
+        const plan = planSpeedUp({ ...base, currentFee: 141, currentVsize: 141, feeRate: 3.7, ancestors });
+        expect([walk, plan.fee, plan.vsize, plan.packageFee]).toEqual([
+          walk,
+          565,
+          141,
+          { fee: 43, ancestorCount: 6, ancestorVsize: 800 },
+        ]);
+        // At 564 sat it only ties with a5's set (3,764 over 941 vB is 4.0): taken first only if its own txid wins.
+        expect([
+          walk,
+          coreTakes(565, 141, ancestors, 3.7, false),
+          coreTakes(564, 141, ancestors, 3.7, false),
+          coreTakes(564, 141, ancestors, 3.7, true),
+        ]).toEqual([walk, true, false, true]);
+        expect([walk, reachedPackageRate(565, 141, ancestors), coreReachedRate(565, 141, ancestors)]).toEqual([
+          walk,
+          4,
+          4,
+        ]);
+        expect([walk, reachedPackageRate(522, 141, ancestors), coreReachedRate(522, 141, ancestors)]).toEqual([
+          walk,
+          3.4,
+          3.4,
+        ]);
+      }
+    });
+
+    it('answers the current fee rate as Core orders the tied ancestors', () => {
+      // a2 with a0 (1,200 sat over 400 vB) and a4 with all four (2,700 over 900) tie at 3.0. In the order of the walk (a4
+      // first) a4 would be taken first with all, and the live version alone at 2.965, 3.0 rounded up. Core takes a2 with
+      // a0 first (the lower txid), then a1 (4.0); the live version then scores (593 + 700) / (200 + 300) = 2.586, above
+      // a4 with a3 (2.33): 2.6 rounded up.
+      const entries = SHAPES.rate.map(([fee, vsize, parents], index) => a(index, fee, vsize, parents));
+      for (const [walk, ancestors] of Object.entries(walks(entries))) {
+        expect([walk, packageRate(593, 200, ancestors), coreRate(593, 200, ancestors)]).toEqual([walk, 2.6, 2.6]);
+        expect([walk, coreScore(593, 200, ancestors)]).toEqual([walk, [1_293, 500]]);
+      }
+    });
+
+    it('answers as Core for random packages where the order of tied ancestors decides', () => {
+      // Random ties seldom decide (a tie decides only where the set taken first changes what is left of the other), so
+      // the packages here are the two above, scaled, sometimes with a further random ancestor, under random txids, txids
+      // that Core sorts in the order of the walk, and in the opposite one; the version and the rate are random. Each
+      // answer is the independent miner's, and another order of the walk changes none.
+      const random = seeded(0x7135);
+      const pick = (low: number, high: number) => low + Math.floor(random() * (high - low + 1));
+      const decided = { fee: 0, rate: 0, reached: 0 };
+      const orders = ['random', 'walk', 'reverse'] as const;
+      for (let round = 0; round < 3_000; round++) {
+        const scale = pick(1, 4);
+        const named = new Map<string, MempoolAncestor>();
+        SHAPES[round % 2 === 0 ? 'fee' : 'rate'].forEach(([fee, vsize, parents], index) =>
+          named.set(`t${index}`, {
+            txid: `t${index}`,
+            fee: fee * scale,
+            vsize: vsize * scale,
+            parents: parents.map((parent) => `t${parent}`),
+          }),
+        );
+        if (random() < 0.5) {
+          const index = named.size;
+          const parents = [...Array(index).keys()].filter(() => random() < 0.3).map((parent) => `t${parent}`);
+          named.set(`t${index}`, { txid: `t${index}`, fee: pick(0, 8) * 100, vsize: pick(1, 3) * 100, parents });
+        }
+        const youngestFirst = new Map([...named].reverse());
+        const vsize = pick(100, 250);
+        const fee = Math.round((vsize * pick(200, 400)) / 100);
+        const rate = pick(20, 50) / 10;
+        const answers = orders.map((order) => {
+          const ancestors = withTxids(youngestFirst, random, order);
+          const ancestorPackage = new AncestorPackage(ancestors);
+          const least = ancestorPackage.leastFee(vsize, rate).fee;
+          const answer = {
+            least,
+            rate: ancestorPackage.rateOf(fee, vsize),
+            reached: ancestorPackage.reachedRateOf(fee, vsize),
+          };
+          // The least fee at which Core takes the new transaction at the rate, its own tie counted against it, and the
+          // rates of a version that paid `fee`: the independent miner's.
+          expect([
+            round,
+            order,
+            coreTakes(least, vsize, ancestors, rate, false),
+            coreTakes(least - 1, vsize, ancestors, rate, false),
+            answer.rate,
+            answer.reached,
+          ]).toEqual([
+            round,
+            order,
+            true,
+            false,
+            coreRate(fee, vsize, ancestors),
+            coreReachedRate(fee, vsize, ancestors),
+          ]);
+          const other = new AncestorPackage(shuffled(ancestors, random));
+          expect([
+            round,
+            order,
+            other.leastFee(vsize, rate).fee,
+            other.rateOf(fee, vsize),
+            other.reachedRateOf(fee, vsize),
+          ]).toEqual([round, order, answer.least, answer.rate, answer.reached]);
+          return answer;
+        });
+        const [, walk, reverse] = answers;
+        decided.fee += walk.least !== reverse.least ? 1 : 0;
+        decided.rate += walk.rate !== reverse.rate ? 1 : 0;
+        decided.reached += walk.reached !== reverse.reached ? 1 : 0;
+      }
+      // The order of a tie decides each answer in about a fifth of these packages (595, 616 and 623 of 3,000).
+      expect(decided.fee).toBeGreaterThan(400);
+      expect(decided.rate).toBeGreaterThan(400);
+      expect(decided.reached).toBeGreaterThan(400);
+    });
+
+    it('compares txids in the byte order Core compares them', () => {
+      // Core compares the 32 bytes from the last pair of the shown hex to the first.
+      expect([txidBefore(id(0), id(1)), txidBefore(id(1), id(0)), txidBefore(id(1), id(1))]).toEqual([
+        true,
+        false,
+        false,
+      ]);
+      expect(txidBefore('01' + 'ff'.repeat(31), 'ff'.repeat(31) + '01')).toBe(false);
+    });
+  });
+
   // The ancestor limits come before the floor computed from the ancestors and before AncestryUnknown: a rate below the
   // floor, or no rate at all up to the maximum, is not what refuses a payment with too many unconfirmed ancestors.
   it('refuses ancestors beyond the limits before the floor and before AncestryUnknown', () => {
@@ -880,18 +1049,22 @@ describe('the plan of a replace-by-fee speed-up', () => {
   });
 
   it('takes as package rate what Core takes, and prices what Core needs, for random packages with ties and overlaps', () => {
-    // Small multiples of 100 vB and of 5 sat/vB, so ties and overlapping ancestor sets are frequent.
+    // Small multiples of 100 vB and of 5 sat/vB, so ties and overlapping ancestor sets are frequent. The txids are
+    // random, or sorted by Core in the order of the walk, or in the opposite order; the walk order itself never counts.
     const random = seeded(0x71e);
     const pick = (low: number, high: number) => low + Math.floor(random() * (high - low + 1));
+    const orders = ['random', 'walk', 'reverse'] as const;
     for (let round = 0; round < 20_000; round++) {
-      const ancestors = new Map<string, MempoolAncestor>();
+      const named = new Map<string, MempoolAncestor>();
       const count = pick(1, 6);
       for (let index = 0; index < count; index++) {
         const vsize = pick(1, 5) * 100;
         const parents = [...Array(index).keys()].filter(() => random() < 0.5).map((parent) => `t${parent}`);
         const fee = pick(0, 8) * vsize * (random() < 0.5 ? 1 : 5);
-        ancestors.set(`t${index}`, { txid: `t${index}`, fee, vsize, parents });
+        named.set(`t${index}`, { txid: `t${index}`, fee, vsize, parents });
       }
+      // The walk starts at the youngest: the map lists the ancestors from the last one to the first.
+      const ancestors = withTxids(new Map([...named].reverse()), random, orders[round % 3]);
       const vsize = pick(1, 5) * 100;
       const fee = pick(0, 8) * vsize * 5;
       const ancestorPackage = new AncestorPackage(ancestors);
@@ -900,6 +1073,21 @@ describe('the plan of a replace-by-fee speed-up', () => {
       const rate = pick(1, 400) / 10;
       const paid = feeForVsize(141, rate) + ancestorPackage.deficit(141, rate).fee;
       expect([round, rate, coreRate(paid, 141, ancestors) >= rate]).toEqual([round, rate, true]);
+      // Another order of the walk changes no answer.
+      const other = new AncestorPackage(shuffled(ancestors, random));
+      expect([
+        round,
+        other.rateOf(fee, vsize),
+        other.reachedRateOf(fee, vsize),
+        other.deficit(141, rate),
+        other.leastFee(vsize, rate),
+      ]).toEqual([
+        round,
+        ancestorPackage.rateOf(fee, vsize),
+        ancestorPackage.reachedRateOf(fee, vsize),
+        ancestorPackage.deficit(141, rate),
+        ancestorPackage.leastFee(vsize, rate),
+      ]);
     }
   });
 
@@ -1088,14 +1276,17 @@ describe('the plan of a replace-by-fee speed-up', () => {
     const random = seeded(0x1ea57);
     const pick = (low: number, high: number) => low + Math.floor(random() * (high - low + 1));
     const cases = { least: 0, rules34: 0, dust: 0 };
+    const orders = ['random', 'walk', 'reverse'] as const;
     for (let round = 0; round < 6_000; round++) {
-      const ancestors = new Map<string, MempoolAncestor>();
+      const named = new Map<string, MempoolAncestor>();
       for (let index = 0; index < pick(0, 6); index++) {
         const vsize = pick(1, 5) * 100;
         const parents = [...Array(index).keys()].filter(() => random() < 0.5).map((parent) => `t${parent}`);
         const fee = pick(0, 8) * vsize * (random() < 0.5 ? 1 : 5);
-        ancestors.set(`t${index}`, { txid: `t${index}`, fee, vsize, parents });
+        named.set(`t${index}`, { txid: `t${index}`, fee, vsize, parents });
       }
+      // Txids random, or sorted by Core in the order of the walk (the youngest first), or in the opposite order.
+      const ancestors = withTxids(new Map([...named].reverse()), random, orders[round % 3]);
       const currentVsize = pick(110, 260);
       const currentFee = pick(1, 40) * currentVsize;
       const input = {
@@ -1122,6 +1313,11 @@ describe('the plan of a replace-by-fee speed-up', () => {
       // A tie counts against the replacement (Core breaks it by txid), so "one sat lower" is checked as it does.
       const least = takes(fee, false) && takes(fee, true) && !takes(fee - 1, false);
       expect([round, least || (fee === rules34 && takes(fee, false))]).toEqual([round, true]);
+      // Another order of the walk plans the same.
+      expect([round, planSpeedUp({ ...input, ancestors: shuffled(ancestors, random), feeRate: rate })]).toEqual([
+        round,
+        plan,
+      ]);
       cases[least ? 'least' : 'rules34']++;
       if (plan.changeAddedToFee > 0) cases.dust++;
     }
@@ -1293,7 +1489,7 @@ describe('the plan of a replace-by-fee speed-up', () => {
     expect(packageRate(alone.fee, alone.vsize, new Map())).toBe(feeRateOf(alone.fee, alone.vsize));
   });
 
-  it('compares own rates in whole sat/kvB, cut off, as Bitcoin Core up to v29 does', () => {
+  it('compares own rates in whole sat/kvB, cut off, as Bitcoin Core v29.0 does', () => {
     // The live version: 1,000 sat over 141 vB, 7,092.19 sat/kvB, 7,092 cut off.
     expect(ownRateAbove(1_008, 142, 1_000, 141)).toBe(true); // 7,098.59: 7,098
     expect(ownRateAbove(7_093, 1_000, 1_000, 141)).toBe(true); // exactly 7,093
@@ -1376,7 +1572,8 @@ describe('the plan of a replace-by-fee speed-up', () => {
  *   (`CTxMemPoolModifiedEntry`, src/node/miner.h, `nModFeesWithAncestors`, `nSizeWithAncestors`);
  * - the next entry is the first by `CompareTxMemPoolEntryByAncestorFee` (src/txmempool.h lines 163-201): its key is the
  *   own fee and size when `fee × sizeWithAncestors <= feesWithAncestors × size`, else the totals (lines 186-200), the
- *   higher key first; on a tie Core compares hashes, here the version comes first and the ancestors in map order;
+ *   higher key first; on a tie the lower hash ({@link coreHashLess}), and a tie of the version, whose hash is not known
+ *   before signing, as `versionFirst` of {@link coreSelection} says;
  * - the entry is added with its ancestors not in the block yet (`addPackageTxs`, src/node/miner.cpp lines 299-439), and
  *   every remaining entry that descends from an added one loses its fee and size from its totals
  *   (`UpdatePackagesForAdded`, lines 251-276; `update_for_parent_inclusion`, miner.h lines 132-135).
@@ -1431,7 +1628,8 @@ function coreScore(
 
 /**
  * The keys of the entries the miner of {@link coreRate} selects, in order, up to and with the version's. A tie of keys
- * goes to the version when `versionFirst`, else to the ancestor; ancestors among themselves in map order.
+ * goes to the version when `versionFirst`, else to the ancestor; ancestors among themselves by hash, as Core
+ * ({@link coreHashLess}), whatever the order of the map.
  */
 function coreSelection(
   fee: number,
@@ -1485,24 +1683,30 @@ function coreSelection(
       };
     }),
   ];
-  // The first entry of the list wins a tie (a later one must have a strictly higher key).
-  const entries = versionFirst ? [version, ...others] : [...others, version];
+  const entries = [version, ...others];
   const key = (entry: Entry): [number, number] =>
     entry.fee * entry.sizeWithAncestors > entry.feesWithAncestors * entry.size
       ? [entry.feesWithAncestors, entry.sizeWithAncestors]
       : [entry.fee, entry.size];
+  // `CompareTxMemPoolEntryByAncestorFee`: the higher key first; on a tie the lower hash (lines 178-180). The version's
+  // hash is not known before signing: `versionFirst` decides its ties.
+  const sortsFirst = (a: Entry, b: Entry): boolean => {
+    const [aFee, aSize] = key(a);
+    const [bFee, bSize] = key(b);
+    if (aFee * bSize !== aSize * bFee) {
+      return aFee * bSize > aSize * bFee;
+    }
+    if (a.txid === VERSION || b.txid === VERSION) {
+      return (a.txid === VERSION) === versionFirst;
+    }
+    return coreHashLess(a.txid, b.txid);
+  };
   const inBlock = new Set<string>();
   const selected: Array<[number, number]> = [];
   for (;;) {
     let next: Entry | undefined;
     for (const entry of entries.filter((each) => !inBlock.has(each.txid))) {
-      if (next === undefined) {
-        next = entry;
-        continue;
-      }
-      const [aFee, aSize] = key(entry);
-      const [bFee, bSize] = key(next);
-      if (aFee * bSize > aSize * bFee) {
+      if (next === undefined || sortsFirst(entry, next)) {
         next = entry;
       }
     }
@@ -1523,6 +1727,67 @@ function coreSelection(
       }
     }
   }
+}
+
+/**
+ * `GetHash() <` of two transactions in Bitcoin Core v29.0: a `memcmp` of the 32 bytes of each `uint256` in their
+ * internal order (src/uint256.h lines 64, 68), whose shown hex lists them last byte first (`GetHex`, src/uint256.cpp
+ * lines 11-18). Here each txid is read back into its internal bytes and compared byte by byte. A fixture whose ancestors
+ * tie needs real txids (64 hex digits): a name there has no order Core would give it.
+ */
+function coreHashLess(a: string, b: string): boolean {
+  const internal = (txid: string): number[] => {
+    if (!/^[0-9a-f]{64}$/.test(txid)) {
+      throw new Error(`The ancestors ${a} and ${b} tie: the fixture needs real txids`);
+    }
+    return Array.from({ length: 32 }, (_, byte) => parseInt(txid.slice(62 - 2 * byte, 64 - 2 * byte), 16));
+  };
+  const [x, y] = [internal(a), internal(b)];
+  const at = x.findIndex((byte, index) => byte !== y[index]);
+  return at >= 0 && x[at] < y[at];
+}
+
+/**
+ * The same ancestors under txids of 64 hex digits: every name becomes a random txid (`order` `random`), or txids that
+ * Core sorts in the order of the map (`walk`, the order the walk found them in) or in the opposite order (`reverse`).
+ * Their shown hex sorts the other way round than Core does, so an order by the shown hex is never Core's.
+ */
+function withTxids(
+  named: ReadonlyMap<string, MempoolAncestor>,
+  random: () => number,
+  order: 'random' | 'walk' | 'reverse' = 'random',
+): Map<string, MempoolAncestor> {
+  const names = [...named.keys()];
+  const byte = (value: number) => value.toString(16).padStart(2, '0');
+  const txids = new Map(
+    names.map((name, index) => {
+      const middle = Array.from({ length: 30 }, () => byte(Math.floor(random() * 256))).join('');
+      const rank = order === 'walk' ? index : order === 'reverse' ? names.length - 1 - index : -1;
+      // Core compares the last byte of the shown hex first: the rank goes there, and its opposite to the first byte.
+      const txid =
+        rank < 0
+          ? byte(Math.floor(random() * 256)) + middle + byte(Math.floor(random() * 256))
+          : byte(255 - rank) + middle + byte(rank);
+      return [name, txid];
+    }),
+  );
+  const rename = (name: string) => txids.get(name) as string;
+  return new Map(
+    [...named.values()].map((ancestor): [string, MempoolAncestor] => [
+      rename(ancestor.txid),
+      { ...ancestor, txid: rename(ancestor.txid), parents: ancestor.parents.map(rename) },
+    ]),
+  );
+}
+
+/** The same map in another order (another order of the walk): a random permutation. */
+function shuffled<T>(map: ReadonlyMap<string, T>, random: () => number): Map<string, T> {
+  const entries = [...map];
+  for (let index = entries.length - 1; index > 0; index--) {
+    const other = Math.floor(random() * (index + 1));
+    [entries[index], entries[other]] = [entries[other], entries[index]];
+  }
+  return new Map(entries);
 }
 
 /** A small deterministic random generator (mulberry32), so a failure can be run again. */
@@ -1872,20 +2137,28 @@ describe('the plan of a child that pays for its parent', () => {
   it('names the ancestors of the earliest take-point when two take-points cost the same', () => {
     // At 9 sat/vB a transaction of 100 vB is taken for 601 sat with all 1,000 vB of ancestors, and for the same 601 sat
     // after t1 alone (900 vB left): the earliest take-point is named, the ancestors taken with it.
-    const tied = new Map<string, MempoolAncestor>([
+    const named = new Map<string, MempoolAncestor>([
       ['t0', { txid: 't0', fee: 0, vsize: 300, parents: [] }],
       ['t1', { txid: 't1', fee: 1_500, vsize: 100, parents: [] }],
       ['t2', { txid: 't2', fee: 5_000, vsize: 200, parents: ['t0', 't1'] }],
       ['t3', { txid: 't3', fee: 200, vsize: 100, parents: ['t1'] }],
       ['t4', { txid: 't4', fee: 9_000, vsize: 300, parents: ['t0', 't1'] }],
     ]);
-    expect(new AncestorPackage(tied).deficit(100, 9)).toEqual({ fee: 601, ancestorCount: 5, ancestorVsize: 1_000 });
-    // One sat less only ties with a set: taken only when the miner breaks the tie for the transaction.
-    expect([
-      coreTakes(900 + 601, 100, tied, 9, false),
-      coreTakes(900 + 600, 100, tied, 9, false),
-      coreTakes(900 + 600, 100, tied, 9, true),
-    ]).toEqual([true, false, true]);
+    // t1 alone and t4 with t0 and t1 tie (15 sat/vB): their txids decide, either order here.
+    for (const order of ['walk', 'reverse'] as const) {
+      const tied = withTxids(named, seeded(0x7ed), order);
+      expect([order, new AncestorPackage(tied).deficit(100, 9)]).toEqual([
+        order,
+        { fee: 601, ancestorCount: 5, ancestorVsize: 1_000 },
+      ]);
+      // One sat less only ties with a set: taken only when the miner breaks the tie for the transaction.
+      expect([
+        order,
+        coreTakes(900 + 601, 100, tied, 9, false),
+        coreTakes(900 + 600, 100, tied, 9, false),
+        coreTakes(900 + 600, 100, tied, 9, true),
+      ]).toEqual([order, true, false, true]);
+    }
   });
 
   it('pays exactly the least fee at which a miner takes the child at the rate', () => {
@@ -1946,7 +2219,15 @@ describe('the plan of a child that pays for its parent', () => {
           }
         });
       walk(parent.parents);
-      const all = new Map([...ofParent, ['p', parent]]);
+      // As the route reads them: the parent first, then its ancestors as the walk found them; the txids random, or
+      // sorted by Core in that order, or in the opposite order.
+      const named = new Map([['p', parent], ...ofParent]);
+      const all = withTxids(named, random, (['random', 'walk', 'reverse'] as const)[round % 3]);
+      const parentTxid = [...all.keys()][0];
+      ofParent.clear();
+      [...all].slice(1).forEach(([txid, ancestor]) => ofParent.set(txid, ancestor));
+      const planChildPaysForParent = (input: Omit<Parameters<typeof planChild>[0], 'parentTxid'>) =>
+        planChild({ ...input, parentTxid });
       const rate = pick(1, 400) / 10;
       const current = coreRate(parent.fee as number, parent.vsize, ofParent);
       if (Math.round(rate * 10) <= Math.round(current * 10)) {
@@ -1987,6 +2268,11 @@ describe('the plan of a child that pays for its parent', () => {
         true,
       ]);
       if (oneSat) oneSatCases++;
+      // Another order of the walk plans the same.
+      expect([
+        round,
+        planChildPaysForParent({ inputValues: [100_000], feeRate: rate, ancestors: shuffled(all, random) }),
+      ]).toEqual([round, plan]);
       const plain = feeRateOf(plan.fee + plan.currentFee, plan.vsize + plan.currentVsize);
       if (plain < plan.feeRate) differs.below++;
       if (plain > plan.feeRate) differs.above++;
@@ -1998,8 +2284,8 @@ describe('the plan of a child that pays for its parent', () => {
     // score, so their average does too.
     expect(differs.above).toBeGreaterThan(1_000);
     expect(differs.below).toBe(0);
-    // The exception is rare (the 1-sat test above has one); in these packages it did not occur.
-    expect(oneSatCases).toBe(0);
+    // The exception is rare (the 1-sat test above has one); in these packages it occurs once.
+    expect(oneSatCases).toBe(1);
   });
 
   it('refuses a parent or ancestor whose fee or chain is not stored, instead of paying for all of it', () => {

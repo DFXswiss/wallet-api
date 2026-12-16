@@ -1960,14 +1960,18 @@ account (its outbox row with `replacesTxid: null`), body `{ feeRateSatPerVb, add
   the live version, rounded up to 0.1. Bitcoin Core (v29.0, `BlockAssembler::addPackageTxs`) takes, of the
   transactions not taken yet, the one with the highest score together with its ancestors not taken yet, and scores the
   rest again; the score (`CompareTxMemPoolEntryByAncestorFee`) is the LOWER of a transaction's own rate and its rate
-  with its ancestors not taken yet. Over the live version and its unconfirmed ancestors, ancestors that score higher
+  with its ancestors not taken yet. Of two transactions whose scores tie, Core takes first the one whose txid sorts
+  first, its 32 bytes compared in their internal order (the reverse of the hex a txid is shown in); the service orders
+  ties among the ancestors the same way, from their txids, so no answer depends on the order in which it read the
+  ancestors. Over the live version and its unconfirmed ancestors, ancestors that score higher
   are taken first (with their own ancestors), and the live version is taken at its score then. So it is never above
   its own rate; without such ancestors, and with ancestors that pay at least its own rate, it is its own rate (its fee
-  over the vsize of its signed transaction, rounded up to 0.1), and ancestors it pays for make it lower. On a tie the
-  live version is counted as taken first, which gives the higher rate. The replacement has the same ancestors, so
-  the fee is the higher of two. EXACT: the least fee at which Bitcoin Core's block assembly with the chosen rate as
-  its minimum (it stops at the first package below it) takes the replacement at a score of that rate or more, a tie
-  counted against it (Core breaks a tie by txid, unknown before signing): `packageFee` is that fee less the rate for
+  over the vsize of its signed transaction, rounded up to 0.1), and ancestors it pays for make it lower. On a tie of
+  the live version itself with a set of ancestors it is counted as taken first, which gives the higher rate. The
+  replacement has the same ancestors, so the fee is the higher of two. EXACT in this model: the least fee at which
+  Bitcoin Core's block assembly with the chosen rate as its minimum (it stops at the first package below it) takes the
+  replacement at a score of that rate or more, a tie of the replacement itself with a set of ancestors counted against
+  it (Core breaks it by the replacement's txid, unknown before signing): `packageFee` is that fee less the rate for
   the replacement's size (never below 0), `ancestorVsize` the vsize of the ancestors a miner takes together with it at
   that fee while `packageFee.fee` is above 0, and 0 when it is 0 (the rate for the replacement's own size already
   makes a miner take it, also where it takes ancestors with it then); `ancestorCount` is the number of all its
@@ -1980,9 +1984,12 @@ account (its outbox row with `replacesTxid: null`), body `{ feeRateSatPerVb, add
   3 and 4), when it is higher; and a remainder below the dust limit goes to the fee. The ancestors are paid for once,
   and the replacement scores at least the rate (`packageFeeRate`). `POST prepare` keeps its own model of what unconfirmed ancestors lack. A replacement larger than the live version (a further
   coin) must also pay a higher rate of its own than the live version, or a node refuses it. Own rates are compared
-  in whole sat/kvB, each cut off, as Bitcoin Core up to v29 compares them; a rate higher cut off is also higher
-  exactly, so newer nodes, which compare exact rates, accept the same replacements (a replacement that is higher only
-  as an exact fraction is refused here, with a `min` that is higher in both). Unconfirmed ancestors beyond the limits
+  in whole sat/kvB, each cut off, as Bitcoin Core v29.0 compares them (`CFeeRate`, `PaysMoreThanConflicts`); a rate
+  that is higher cut off is also higher as an exact fraction (a replacement that is higher only as an exact fraction
+  is refused here, with a `min` that is higher in both). The model of this route, and of the incoming one, is
+  Bitcoin Core v29.0's ancestor-score block assembly and replacement rules; other versions of Bitcoin Core order and
+  judge by other rules, and whether they accept and take the same replacements at the same rates is not claimed
+  here. Unconfirmed ancestors beyond the limits
   of `POST prepare` (more than 24, or 101,000 vB with the replacement) answer 422 `TooManyUnconfirmedAncestors` first,
   before `AncestryUnknown` and before any rate is computed from them, checked with the smallest replacement (the live
   version's inputs, the destination and a change output), so at every rate; a plan with further coins checks its own
@@ -2066,9 +2073,10 @@ unspent output of the parent at `addresses` (checked like the addresses of `POST
 reserves, to the address of the first of them. The PSBT carries the parent once per input, so the child spends at most
 as many of them as copies of the parent fit 600,000 bytes (`MAX_PREVIOUS_TRANSACTIONS_BYTES`, the bound of
 `POST prepare`) and at most 200, the largest first (a standard parent has at most 100,000 bytes without witness, so
-at least six); a parent larger than the bound answers 422 `PsbtTooLarge`. Its fee is EXACT: the least fee at which
-Bitcoin Core's block assembly with the chosen rate as its minimum takes the child, with the parent, at that rate or
-more, a tie counted against it (the same model as the outgoing route); `packageFee` is that fee less the rate for the
+at least six); a parent larger than the bound answers 422 `PsbtTooLarge`. Its fee is EXACT in the model of the
+outgoing route (Bitcoin Core v29.0, ties among the ancestors ordered by their txids as Core orders them): the least
+fee at which Bitcoin Core's block assembly with the chosen rate as its minimum takes the child, with the parent, at
+that rate or more, a tie of the child itself with a set of ancestors counted against it; `packageFee` is that fee less the rate for the
 child's own size. The one exception: when the child alone at the rate for its own size is already taken (the
 ancestors a miner takes with it pay more than the rate together although the parent's package rate is below it), it
 still carries 1 sat in `packageFee`, because a child that pays nothing for its parent is refused by the device.
@@ -2103,13 +2111,15 @@ ancestors, defined as `currentFeeRate` is for the live version (without such anc
 `currentFeeRate` is the parent's package rate (the score at which a miner takes it with its unconfirmed ancestors now,
 defined as for the live version of a payment, not the sum of their fees over the sum of their sizes) and `feeRate` the
 child's, with the parent and those ancestors, at least the chosen rate and above `currentFeeRate`: the pair to show;
-the incoming answer has no `packageFeeRate`. A tie of scores with a set of ancestors (Core breaks it by txid) counts
-FOR the live version or the parent in `currentFeeRate`, the higher of the two scores a miner may give it, so a rate
-above it outscores the version whichever way the tie goes; it counts AGAINST the new transaction in the new rate to
-show, the lower score, as it does in the fee. Rounding to 0.1 sat/vB: `currentFeeRate` is rounded UP (it may be up to
-0.1 above what is paid now, and the lowest rate a speed-up takes is that figure plus 0.1), the new rate to show
-(`packageFeeRate`, and the incoming `feeRate`) is rounded DOWN, so it is always a rate the new transaction reaches,
-whichever way a miner breaks a tie, and still at least the chosen rate; the outgoing `feeRate` is rounded UP, as the device checks it against the PSBT (it may be
+the incoming answer has no `packageFeeRate`. Ties among the ancestors are ordered by their txids, as Core orders
+them. A tie of the transaction itself with a set of ancestors (Core breaks it by txid) counts
+FOR the live version or the parent in `currentFeeRate`, the higher of the two scores it may get, so a rate
+above it outscores the version whichever way that tie goes; it counts AGAINST the new transaction in the new rate to
+show, the lower score, as it does in the fee (its txid is not known before signing). Rounding to 0.1 sat/vB:
+`currentFeeRate` is rounded UP (it may be up to 0.1 above what is paid now, and the lowest rate a speed-up takes is
+that figure plus 0.1), the new rate to show (`packageFeeRate`, and the incoming `feeRate`) is rounded DOWN, so in the
+model it is always a rate the new transaction reaches, whichever way its own tie is broken, and still at least the
+chosen rate; the outgoing `feeRate` is rounded UP, as the device checks it against the PSBT (it may be
 up to 0.1 above the replacement's own rate, and it is not the rate to show). `currentFee` stays the sum of the
 fees of the parent and its unconfirmed ancestors. `versionTransactionsHex` (array of hex
 strings) holds the signed transactions of every version of the payment, in order, from the payment itself (txid

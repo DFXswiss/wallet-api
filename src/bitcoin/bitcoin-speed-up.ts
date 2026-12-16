@@ -259,6 +259,17 @@ const feeAbove = (score: Rate, vsize: number): number => Math.floor((score.fee *
 const lowerOf = (own: Rate, withAncestors: Rate): Rate => (above(own, withAncestors) ? withAncestors : own);
 
 /**
+ * Whether Bitcoin Core (v29.0) sorts the transaction `a` before `b` when their scores tie, both txids in the hex they
+ * are shown and stored in. `CompareTxMemPoolEntryByAncestorFee` then answers `a.GetTx().GetHash() < b.GetTx().GetHash()`
+ * (src/txmempool.h lines 178-180): `Txid::operator<` is `uint256::Compare` (src/util/transaction_identifier.h lines
+ * 20-21, 37), a `memcmp` of the 32 bytes in their internal order (src/uint256.h lines 64, 68), and the shown hex is
+ * those bytes reversed (`base_blob::GetHex`, src/uint256.cpp lines 11-18). So the bytes of the hex are compared from the
+ * last one to the first.
+ */
+export const txidBefore = (a: string, b: string): boolean =>
+  Buffer.compare(Buffer.from(a, 'hex').reverse(), Buffer.from(b, 'hex').reverse()) < 0;
+
+/**
  * The unconfirmed ancestors of a speed-up as a miner takes them, read once per prepare: the price of a replacement at any
  * rate ({@link deficit}) and the package rate of a version ({@link rateOf}) come from the same order, so they agree.
  *
@@ -271,8 +282,14 @@ const lowerOf = (own: Rate, withAncestors: Rate): Rate => (above(own, withAncest
  * and an ancestor that pays more than the version is taken before it, whatever its own ancestors pay.
  *
  * Over the ancestors alone that order does not depend on the version (it is their descendant): {@link taken} is it,
- * each step with the set taken and its score; Core breaks a tie by txid, here the earlier ancestor of the map wins.
- * Every ancestor's fee must be known ({@link assertAncestryKnown}).
+ * each step with the set taken and its score. Two ancestors whose scores tie are ordered by txid as Core orders them
+ * ({@link txidBefore}; the keys of the map are the txids), so the order, and every answer of this class, does not
+ * depend on the order of the map (the order the walk found the ancestors in). Core takes the next entry from two
+ * indexes, the entries none of whose ancestors are taken yet (`mapTx` by `ancestor_score`) and those with ancestors
+ * taken (`mapModifiedTx`), each sorted by that comparison, and takes the modified one only when it sorts first
+ * (src/node/miner.cpp lines 346-364): of all entries not taken yet, the first by score and then by txid, as here.
+ * Every ancestor's fee must be known ({@link assertAncestryKnown}). Only the version's own txid is not known before it
+ * is signed: its ties are counted as each method says.
  */
 export class AncestorPackage {
   /** The sets in the order a miner takes them without the version, each with its score. */
@@ -291,7 +308,7 @@ export class AncestorPackage {
       );
     this.total = of(left);
     while (left.size > 0) {
-      let best: { txids: Set<string>; set: Rate; score: Rate } | undefined;
+      let best: { txid: string; txids: Set<string>; set: Rate; score: Rate } | undefined;
       for (const txid of left) {
         // The transaction with its ancestors not taken yet.
         const txids = new Set<string>();
@@ -305,11 +322,12 @@ export class AncestorPackage {
         }
         const set = of(txids);
         const score = lowerOf(of([txid]), set);
-        if (!best || above(score, best.score)) {
-          best = { txids, set, score };
+        // The higher score first; of two that tie, the txid Core sorts first.
+        if (!best || above(score, best.score) || (!above(best.score, score) && txidBefore(txid, best.txid))) {
+          best = { txid, txids, set, score };
         }
       }
-      const chosen = best as { txids: Set<string>; set: Rate; score: Rate };
+      const chosen = best as { txid: string; txids: Set<string>; set: Rate; score: Rate };
       chosen.txids.forEach((txid) => left.delete(txid));
       this.taken.push({ set: chosen.set, score: chosen.score });
     }
@@ -348,8 +366,9 @@ export class AncestorPackage {
    * changes none of their scores). So the transaction is taken at the rate exactly when, for some take-point j, the first
    * j sets all score at least the rate ({@link takenAlone}), and its score after them, the lower of its own rate and its
    * rate with the ancestors left, `K_j(fee)`, is at least the rate and beats the next set (a tie counts against it:
-   * Core breaks it by txid, which is not known before signing; then the next set, which scores at least the rate, is
-   * taken first and take-point j + 1 applies). Each `K_j` only rises with the fee, so "taken at the rate" is monotone in
+   * Core breaks it by the transaction's own txid, which is not known before signing; then the next set, which scores at
+   * least the rate, is taken first and take-point j + 1 applies). Ties among the ancestors are no such case: their txids
+   * are known and order {@link taken} as Core orders them. Each `K_j` only rises with the fee, so "taken at the rate" is monotone in
    * the fee, and the least fee is the least, over the take-points, of the least integer fee meeting take-point j's
    * bounds: at most 25 take-points, no search. It never falls as the rate rises (a fee taken at a rate is taken at every
    * lower one: more sets qualify, every bound is lower).
@@ -387,9 +406,10 @@ export class AncestorPackage {
 
   /**
    * The rate at which a miner takes a live version that paid `fee` for `vsize` with these ancestors, rounded up to the
-   * next 0.1 sat/vB ({@link feeRateOf}): its score ({@link scoreOf}) with a tie counted FOR it, the higher of the two
-   * scores a miner may give it (Core breaks a tie by txid). This is `currentFeeRate`, a floor: a replacement or a child
-   * above it outscores the live version whichever way a miner breaks a tie, and a rate up to it is refused
+   * next 0.1 sat/vB ({@link feeRateOf}): its score ({@link scoreOf}) with a tie of it and a set of ancestors counted FOR
+   * it, the higher of the two scores it may get (Core breaks that tie by txid; ties among the ancestors are ordered by
+   * txid as Core orders them, {@link txidBefore}). This is `currentFeeRate`, a floor: a replacement or a child
+   * above it outscores the live version whichever way its own tie is broken, and a rate up to it is refused
    * (`FeeRateTooLow`, `ParentFeeSufficient`) even where the other order would leave the version a little lower. Never
    * above its own rate; without ancestors, and with ancestors that pay at least its own rate, its own rate.
    */
@@ -400,8 +420,8 @@ export class AncestorPackage {
 
   /**
    * The rate a new transaction that pays `fee` for `vsize` reaches, rounded DOWN to 0.1 sat/vB: its score
-   * ({@link scoreOf}) with a tie counted AGAINST it, the lower of the two scores a miner may give it, so a miner takes it
-   * at this rate or more whichever way it breaks a tie. Used for the new rate the answer shows (`packageFeeRate`, the
+   * ({@link scoreOf}) with a tie of it and a set of ancestors counted AGAINST it, the lower of the two scores it may get,
+   * so a miner takes it at this rate or more whichever way that tie is broken (its txid is not known before signing). Used for the new rate the answer shows (`packageFeeRate`, the
    * `feeRate` of a child). It is at least the requested rate (a multiple of 0.1): the planned fee is at least the least
    * fee at which a miner takes the transaction at that rate with a tie counted against it ({@link leastFee}), and the
    * score only rises with the fee. So it is also above `currentFeeRate`, which every requested rate is above.
@@ -466,8 +486,9 @@ export function minimumSpeedUpRate(
 /**
  * Whether a replacement of `vsize` vB that pays `fee` pays a higher rate of its own than the version it replaces
  * (`currentFee` over `currentVsize`): a node refuses a replacement whose own rate is not above it. Compared in whole
- * sat/kvB, each rate cut off, as Bitcoin Core up to v29 compares them (`CFeeRate`); a higher rate cut off is also a
- * higher exact rate, so newer nodes that compare exact rates accept it as well. `vsize` is an upper bound of the signed
+ * sat/kvB, each rate cut off, as Bitcoin Core v29.0 compares them (`PaysMoreThanConflicts`, src/policy/rbf.cpp lines
+ * 149-150; `CFeeRate`, src/policy/feerate.h lines 64-69); a higher rate cut off is also a higher exact rate. The model
+ * is v29.0; what other versions of Bitcoin Core accept is not claimed. `vsize` is an upper bound of the signed
  * replacement's size, so the signed one pays at least this rate.
  */
 export function ownRateAbove(fee: number, vsize: number, currentFee: number, currentVsize: number): boolean {
