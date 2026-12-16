@@ -88,13 +88,14 @@ public address domain as `Host`.**
 - **What the internal route requires.** The address the SDK calls may differ from the public one in scheme and in how
   its name resolves, never in its host:
 
-  1. The sync service sets `lnurlDomain` to `http://<address domain>` (for production `http://dfx.swiss`). The SDK then
+  1. Once the check of point 2 passes, the sync service sets `lnurlDomain` to `http://<address domain>` (for
+     production `http://dfx.swiss`); until then it sets `undefined` (L0). The SDK then
      calls `http://dfx.swiss/lnurlpay/…` and signs `dfx.swiss`: the parse drops the scheme's default port
      (`breez-sdk/core/src/lnurl.rs:551`, `http://localhost:80` gives `localhost`).
   2. Only inside the sync service's container the address domain resolves to the LNURL server's private address (a
      host entry of that container; nothing else in it uses the address domain), on a private network. The sync
-     service checks before each register that the address domain resolves to that private address, and registers
-     nothing otherwise, so a missing entry cannot send a register over the public network. The server
+     service checks, when it builds a wallet's SDK instance and before each register, that the address domain resolves to
+     that private address; otherwise it keeps `lnurlDomain = undefined` and registers nothing, so a missing entry cannot send a register over the public network. The server
      listens on plain HTTP and leaves TLS to a proxy (`main.rs:100-103`); on the internal route there is none, or one
      with a certificate for the address domain.
   3. Nothing on the internal route rewrites `Host`; it arrives as the address domain.
@@ -403,7 +404,7 @@ renderable as a page.**
   `{"status":"ERROR","reason":…}` for a missing or broken amount, an amount out of bounds or a comment that is too long
   (`lnurl_error`, `routes.rs:1929-1941`); 404 `""` for an unknown name (639-641). The edge requires the name pattern
   and passes only the query parameters `amount` (digits, in millisatoshi, no longer than the digit count of
-  `maxSendable` in millisatoshi, that is the satoshi maximum × 1000: 10 digits for the default) and `comment` (at most 255 characters); it refuses a longer value like a malformed name (below). This bound holds until
+  `maxSendable` in millisatoshi, that is the satoshi maximum × 1000: 10 digits for the default) and `comment` (at most 255 characters); it refuses a longer value, and a query that repeats `amount` or `comment`, like a malformed name (below). This bound holds until
   O4 is decided, which may relax it. `nostr`, `expiry` and every other parameter are dropped.
 - `/lnurlp/verify/<hash>`, the verify URL the server hands out (F1). The server answers 200 `{"status":"OK",…}`, or
   200 `{"status":"ERROR","reason":"Not found"}` for an unknown hash (`routes.rs:811-839`). The edge requires the hash
@@ -496,13 +497,13 @@ after the configuration pull requests of L6.
 
 | Step | Repository               | Content                                                                            | Acceptance test                                               |
 | ---- | ------------------------ | ---------------------------------------------------------------------------------- | ------------------------------------------------------------- |
-| L0   | wallet-api (sync)        | no LNURL server while off; the proxy forwards only the expected register signature | `syncWallet` asks for no `signMessage`, calls no LNURL server |
+| L0   | wallet-api (sync)        | no LNURL client before L2/L4; proxy forwards only the expected register signatures | `syncWallet` asks for no `signMessage`, calls no LNURL server |
 | L1   | wallet-api               | table, job `address`, `GET /v1/wallet/spark/lightning-address`                     | `test:spark` and `check:architecture`                         |
 | L2   | wallet-api (sync)        | job `spark.address`, proxy register check, derivation                              | register against a local LNURL server on regtest              |
 | L3   | DFXswiss/packages        | device rule of section 4, derivation, `WalletApi` route                            | unit tests of every message of section 4                      |
 | L4   | deployment configuration | LNURL server, internal route, edge rules                                           | the public surface of section 9, checked from outside on DEV  |
 | L5   | DFXswiss/app             | Receive shows the address and its states                                           | UI tests of `pending`, `registered`, `failed`                 |
-| L6   | wallet-api               | configuration pull request: `stg.ts` and `prd.ts` together                         | live test on DEV, described below the table                   |
+| L6   | wallet-api               | configuration pull request: `stg.ts` and `prd.ts` together                         | live test on Staging, described below the table               |
 
 L0 can come first and on its own; L1 before L2 and L3; L5 after L3; L0, L2, L3 and L4 before L6. L0 and L3 also come
 before `walletFamilies.spark` is switched on in any environment, and every app build that can answer Spark sign
@@ -517,7 +518,8 @@ advance (section 5), and section 10 relies on that refusal. In detail:
   test below confirms it with the Node build. The proxy signer forwards a
   `signMessage` only as the register of an `address` job (section 4) and refuses every other one, without a sign
   request. Accepted when `npm run test:sync`
-  shows that a `syncWallet` of the pinned SDK on regtest asks the device for no `signMessage` and makes no request to
+  shows that a `syncWallet` of the pinned SDK on regtest, also with `walletFamilies.spark` and the key on and the
+  address domain not yet pinned, asks the device for no `signMessage` and makes no request to
   an LNURL server (the claim's `prepareClaim` and the login's `signAuthenticationChallenge` stay allowed), and that the proxy refuses `metadata`, `recover`, `available`, `transfer-from`, `transfer-to`, `unregister`
   and the forms from before `v2`; and, as bypass tests, that it refuses each of these messages and a `register` when
   they come through `signAuthenticationChallenge` or the `userStatement` of `prepareStaticDepositClaim`,
@@ -550,15 +552,17 @@ advance (section 5), and section 10 relies on that refusal. In detail:
   Breez API key and `--scheme https`; the internal route from the sync service's container (section 3); the edge
   rules of section 9 on the address domain. Accepted when, on DEV from outside, the public paths answer JSON with the
   headers of section 9, while `/lnurlpay/*`, `/verify/<hash>`, `/webhook`, `/health`, other methods, malformed names
-  and an `amount` (millisatoshi) or `comment` over the bound of section 9 get the edge's 404, and no response is ever `text/html`.
+  and an `amount` (millisatoshi) or `comment` over the bound of section 9 and a repeated `amount` or `comment` get the edge's 404, and no response is ever `text/html`.
 - **L5.** Receive shows the address with copy and QR code, and the `pending` and `failed` states. Accepted with UI
-  tests of the three states; the app reads the address only through `WalletApi`.
+  tests of the three states; the app reads the address only through `WalletApi`. Once L0 to L4 are in, also live on
+  DEV: a new wallet gets its address at the first session; an outside wallet pays 1000 sats to it while the device is
+  offline and the payment completes; the next session claims it.
 - **L6.** Isolated configuration pull requests, each only on a person's order (`CONTRIBUTING.md`, "Development and
   release workflow"), each only for an environment where `walletFamilies.spark` is already on (switched by a configuration pull request of
   its own before, each pull request changing one switch line per file):
   one that changes the `lightningAddress` line in `stg.ts` and `prd.ts` together (and in `loc.ts` when the order names
   it), so `stg.ts` and `prd.ts` stay equal and the deployed Staging and Production differ only during
-  that ordered release, while it is tested on Staging; only the owner merges into Production. Accepted live on DEV: a new wallet gets its address at the first session; an outside wallet pays 1000 sats to it while the device is
+  that ordered release, while it is tested on Staging; only the owner merges into Production. Accepted live on Staging: a new wallet gets its address at the first session; an outside wallet pays 1000 sats to it while the device is
   offline and the payment completes; the next session claims it; the same passkey on a second device shows the same
   address.
 
