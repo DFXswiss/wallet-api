@@ -14,23 +14,38 @@ export class WalletErrorResponseDto {
   @ApiProperty({ description: 'The code again; released clients compare it.' })
   message: string;
 
-  @ApiPropertyOptional({ description: 'For a code of the payment routes: a sentence meant for the user.' })
+  @ApiPropertyOptional({
+    description:
+      'For a code of the error catalogue (src/common/wallet-error-catalog.ts), on whichever route answers it, for ' +
+      'example `PaymentSpedUp` or `EmailLoginRateLimited`: a sentence meant for the user.',
+  })
   userMessage?: string;
 
   @ApiPropertyOptional({
-    description: 'For a code of the payment routes: whether the same request can succeed when it is sent again.',
+    description:
+      'For a code of the error catalogue, with `userMessage`: whether the same request can succeed when it is sent ' +
+      'again.',
   })
   retryable?: boolean;
 
-  @ApiPropertyOptional({ description: 'For `PaymentUnresolved`: the prepared payment that is still being sent.' })
+  @ApiPropertyOptional({
+    description: 'For `PaymentUnresolved`: the prepared payment that is still being sent, when it has one.',
+  })
   prepareId?: string;
 
   @ApiPropertyOptional({
-    description: 'For `FeeRateOutOfRange` and `FeeRateTooLow`: the lowest fee rate in sat/vB the route takes.',
+    description:
+      'For `FeeRateOutOfRange`: the lowest fee rate in sat/vB a custom fee rate may have. For `FeeRateTooLow` (the ' +
+      'outgoing speed-up): the lowest 0.1 step from the requested rate (and from `currentFeeRate` plus 0.1) up to ' +
+      '`max` of `feeRateLimits` that the rate guards of the speed-up do not refuse; a prepare at it answers the ' +
+      'speed-up or another refusal at that rate. It is no lower bound of the accepted rates: a rate below the ' +
+      'requested one may be accepted where a higher one is refused.',
   })
   min?: number;
 
-  @ApiPropertyOptional({ description: 'For `FeeRateOutOfRange`: the highest fee rate in sat/vB the route takes.' })
+  @ApiPropertyOptional({
+    description: 'For `FeeRateOutOfRange`: the highest fee rate in sat/vB a custom fee rate may have.',
+  })
   max?: number;
 
   @ApiPropertyOptional({
@@ -44,12 +59,17 @@ export class WalletErrorResponseDto {
   replacedBy?: string;
 
   @ApiPropertyOptional({
-    description: 'For `FeeExceedsAmount`: the sats of the fee that pay for unconfirmed parents; 0 when none.',
+    description:
+      'For `FeeExceedsAmount`: the whole sats of the fee that pay for unconfirmed parents of the spent outputs; 0 ' +
+      'when the fee pays for the payment alone.',
   })
   packageFee?: number;
 
   @ApiPropertyOptional({
-    description: 'For the refusals of the e-mail routes that ask to wait: the whole seconds of `Retry-After`.',
+    description:
+      'For the refusals that ask to wait (429 `ChallengeRateLimited`, `EmailLoginRateLimited`, ' +
+      '`RegistrationRateLimited`, `WalletSeedRateLimited`; 503 `ChallengeLockBusy`), on the passkey and the e-mail ' +
+      'routes: the whole seconds to wait, also sent as the `Retry-After` header.',
   })
   retryAfter?: number;
 }

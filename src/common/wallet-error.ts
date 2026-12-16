@@ -6,13 +6,17 @@ export type WalletErrorBody = {
   code: string;
   /** The code. Released clients compare it; the sentence for the user is `userMessage`. */
   message: string;
-  /** For the codes of the payment routes (`WALLET_ERROR_CATALOG`): a sentence meant for the user. */
+  /** For the codes of `WALLET_ERROR_CATALOG`, on whichever route answers them: a sentence meant for the user. */
   userMessage?: string;
-  /** For the codes of the payment routes: whether the same request can succeed when it is sent again. */
+  /** For the codes of `WALLET_ERROR_CATALOG`: whether the same request can succeed when it is sent again. */
   retryable?: boolean;
-  /** For `PaymentUnresolved`: the prepared payment that is still being sent. */
+  /** For `PaymentUnresolved`: the prepared payment that is still being sent, when it has one. */
   prepareId?: string;
-  /** For `FeeRateOutOfRange`: the lowest fee rate in sat/vB that a custom rate may have. */
+  /**
+   * For `FeeRateOutOfRange`: the lowest fee rate in sat/vB that a custom rate may have. For `FeeRateTooLow`: the lowest
+   * 0.1 step from the requested rate up that the rate guards of the speed-up do not refuse (no lower bound of the
+   * accepted rates).
+   */
   min?: number;
   /** For `FeeRateOutOfRange`: the highest fee rate in sat/vB that a custom rate may have. */
   max?: number;
@@ -28,8 +32,9 @@ export type WalletErrorBody = {
    */
   packageFee?: number;
   /**
-   * On the refusals of the e-mail routes that ask to wait (429, and 503 `ChallengeLockBusy`): the whole seconds of the
-   * `Retry-After` header, for a client that cannot read response headers.
+   * On the refusals of the passkey and e-mail routes that ask to wait (429 `ChallengeRateLimited`,
+   * `EmailLoginRateLimited`, `RegistrationRateLimited`, `WalletSeedRateLimited`; 503 `ChallengeLockBusy`): the whole
+   * seconds of the `Retry-After` header, for a client that cannot read response headers.
    */
   retryAfter?: number;
 };

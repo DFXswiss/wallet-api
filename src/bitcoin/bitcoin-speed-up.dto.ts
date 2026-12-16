@@ -27,7 +27,9 @@ const FEE_RATE_PROPERTY = {
     'that neither refuses: a prepare at `min` answers the speed-up, or at that rate 422 `InsufficientFunds`, ' +
     '`SpeedUpSendsEverything`, `PsbtTooLarge` or `TooManyUnconfirmedAncestors`. When they refuse every rate up to ' +
     'that `max`, 409 `SpeedUpNotPossible`. A lower rate with fewer coins may also be accepted, since the accepted ' +
-    'rates need not be one range.',
+    'rates need not be one range. A child (incoming) needs at least `currentFeeRate` plus 0.1 (422 ' +
+    '`ParentFeeSufficient` otherwise). Unconfirmed ancestors beyond the limits of prepare answer 422 ' +
+    '`TooManyUnconfirmedAncestors` on both routes before any rate is checked against them.',
 } as const;
 
 const BIP32_PROPERTY = {
@@ -264,7 +266,13 @@ export class BitcoinChildPaysForParentResponseDto extends BitcoinSpeedUpPrepareB
 
 /** `speedUp` of an outgoing or history row (feature `bitcoinSpeedUp`). */
 export class BitcoinSpeedUpStateDto {
-  @ApiProperty({ description: 'True when the route would prepare a speed-up now (the rate and funds aside).' })
+  @ApiProperty({
+    description:
+      'True when the route would prepare a speed-up now, as far as it is known without a fee rate: the rate and the ' +
+      'funds aside; on an outgoing row also the unconfirmed ancestors of its inputs, which the row does not read (the ' +
+      'route answers `AncestryUnknown` or `TooManyUnconfirmedAncestors` for them); on an incoming row the ancestor ' +
+      'limits are checked for the smallest child, so a child of more inputs may still exceed them.',
+  })
   possible: boolean;
 
   @ApiPropertyOptional({ description: 'The code the route answers instead, while `possible` is false.' })
