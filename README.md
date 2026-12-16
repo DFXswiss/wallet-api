@@ -891,8 +891,11 @@ Errors have the shape `{ statusCode, code, message }`. For the codes listed belo
 raises one of them the answer adds `userMessage` (a sentence meant for the user) and `retryable` (whether the same
 request can succeed when it is sent again); `userMessage` is always a fixed sentence (the passkey app uses it as its
 translation key), and what varies comes as fields of its own (`prepareId` of `PaymentUnresolved`, `min` and `max` of
-`FeeRateOutOfRange`, `min` of `FeeRateTooLow`, `replacedBy` of `PaymentSpedUp`, a txid, and `packageFee` of
-`FeeExceedsAmount`). `BadRequest`, `PayloadTooLarge`, the session codes,
+`FeeRateOutOfRange`, `min` of `FeeRateTooLow`, `replacedBy` of `PaymentSpedUp`, a txid, `packageFee` of
+`FeeExceedsAmount`, and `retryAfter`, the whole seconds to wait, also sent as the `Retry-After` header, of the
+refusals that ask to wait: 429 `ChallengeRateLimited`, `EmailLoginRateLimited` (for example of `submit`),
+`RegistrationRateLimited` and `WalletSeedRateLimited`, and 503 `ChallengeLockBusy`; the fields are those of
+`WalletErrorResponseDto`, `src/common/wallet-error.dto.ts`). `BadRequest`, `PayloadTooLarge`, the session codes,
 `WalletFamilyDisabled` and `WalletFeatureDisabled` are not in the catalog. The life cycle of a payment is
 [docs/payment-lifecycle.md](docs/payment-lifecycle.md). The
 request body is checked in two steps. First, the JSON types: a missing required field, or a field of the wrong JSON
