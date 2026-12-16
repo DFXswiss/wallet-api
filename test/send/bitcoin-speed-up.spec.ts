@@ -31,7 +31,7 @@ import {
 import * as speedUpRules from '../../src/bitcoin/bitcoin-speed-up';
 import { REGTEST_PARAMS } from '../../src/bitcoin/bitcoin-network';
 import { MAX_INPUTS } from '../../src/bitcoin/coin-selection';
-import { feeForVsize, feeRateOf } from '../../src/bitcoin/fee-estimates';
+import { feeForVsize, feeRateOf, reachedFeeRateOf } from '../../src/bitcoin/fee-estimates';
 import {
   MAX_ANCESTOR_COUNT,
   MAX_ANCESTOR_VSIZE,
@@ -1091,9 +1091,41 @@ describe('the plan of a replace-by-fee speed-up', () => {
  * - the entry is added with its ancestors not in the block yet (`addPackageTxs`, src/node/miner.cpp lines 299-439), and
  *   every remaining entry that descends from an added one loses its fee and size from its totals
  *   (`UpdatePackagesForAdded`, lines 251-276; `update_for_parent_inclusion`, miner.h lines 132-135).
- * Answers the key of the version when it is selected, rounded up to 0.1 sat/vB.
+ * Answers the key of the version when it is selected, rounded up to 0.1 sat/vB ({@link coreScore} is that key exact).
  */
 function coreRate(fee: number, vsize: number, ancestors: ReadonlyMap<string, MempoolAncestor>): number {
+  return feeRateOf(...coreScore(fee, vsize, ancestors));
+}
+
+/** {@link coreRate} rounded down to 0.1 sat/vB: the rate the version reaches. */
+function coreReachedRate(fee: number, vsize: number, ancestors: ReadonlyMap<string, MempoolAncestor>): number {
+  return reachedFeeRateOf(...coreScore(fee, vsize, ancestors));
+}
+
+/**
+ * The least fee at which the miner of {@link coreScore} takes a transaction of `vsize` at `rate` or more, searched up
+ * to `upper` (its key only rises with its fee).
+ */
+function coreLeastFee(vsize: number, ancestors: ReadonlyMap<string, MempoolAncestor>, rate: number, upper: number) {
+  const reaches = (fee: number) => {
+    const [keyFee, keySize] = coreScore(fee, vsize, ancestors);
+    return keyFee * 10 >= Math.round(rate * 10) * keySize;
+  };
+  let low = 0;
+  let high = upper;
+  while (low < high) {
+    const middle = Math.floor((low + high) / 2);
+    if (reaches(middle)) {
+      high = middle;
+    } else {
+      low = middle + 1;
+    }
+  }
+  return high;
+}
+
+/** The key of the version when the miner of {@link coreRate} selects it, exact: [fee, size]. */
+function coreScore(fee: number, vsize: number, ancestors: ReadonlyMap<string, MempoolAncestor>): [number, number] {
   type Entry = {
     txid: string;
     fee: number;
@@ -1160,8 +1192,7 @@ function coreRate(fee: number, vsize: number, ancestors: ReadonlyMap<string, Mem
     }
     const chosen = next as Entry;
     if (chosen.txid === VERSION) {
-      const [chosenFee, chosenSize] = key(chosen);
-      return feeRateOf(chosenFee, chosenSize);
+      return key(chosen);
     }
     const added = [chosen.txid, ...[...chosen.ancestorTxids].filter((txid) => !inBlock.has(txid))];
     for (const txid of added) {
@@ -1304,10 +1335,59 @@ describe('the plan of a child that pays for its parent', () => {
       fee: 2_255 + 1,
       packageFee: { fee: 1, ancestorCount: 5, ancestorVsize: 1_700 },
       currentFeeRate: 20,
-      // 2,256 sat for 110 vB, taken before t2 with every ancestor: its own rate, 20.51, rounded up.
-      feeRate: 20.6,
+      // 2,256 sat for 110 vB, taken before t2 with every ancestor: its own rate, 20.51, rounded down to a rate it
+      // reaches (rounded up it would be 20.6, which it does not reach).
+      feeRate: 20.5,
     });
-    expect(coreRate(2_256, 110, lifted)).toBe(20.6);
+    expect([coreReachedRate(2_256, 110, lifted), coreRate(2_256, 110, lifted)]).toEqual([20.5, 20.6]);
+  });
+
+  it('answers ParentFeeSufficient for a rate not above the current fee rate as answered, rounded up', () => {
+    // A parent of 300 sat for 141 vB without ancestors pays 2.128 sat/vB; its current fee rate as answered is 2.2.
+    const alone = ancestors(300, 141);
+    const refusalText = (feeRate: number) => {
+      try {
+        planChildPaysForParent({ inputValues: [30_000], feeRate, ancestors: alone });
+      } catch (error) {
+        const { code } = (error as HttpException).getResponse() as { code: string };
+        return [code, WALLET_ERROR_CATALOG[code as keyof typeof WALLET_ERROR_CATALOG].userMessage];
+      }
+      return undefined;
+    };
+    const notHigher = [
+      'ParentFeeSufficient',
+      "This fee rate is not higher than the transaction's current fee rate. Please choose a higher fee rate.",
+    ];
+    // 2.1 is below what the parent pays; 2.2 is above it (2.128) but not above the current fee rate shown: the text
+    // says the second, which is true for both.
+    expect([refusalText(2.1), refusalText(2.2)]).toEqual([notHigher, notHigher]);
+    expect(planChildPaysForParent({ inputValues: [30_000], feeRate: 2.3, ancestors: alone })).toMatchObject({
+      currentFeeRate: 2.2,
+      fee: 253 + 25,
+      feeRate: 2.3,
+    });
+    // The child reaches 2.3 (278 + 300 sat for 251 vB: 2.303), not 2.4 as the rate rounded up would say.
+    expect([coreReachedRate(278, 110, alone), coreRate(278, 110, alone)]).toEqual([2.3, 2.4]);
+  });
+
+  it('prices the ancestors as an upper bound: rarely more than the least fee at which a miner takes the child', () => {
+    // a1 (with a0) scores 7.98 and is counted as paying for itself at 7.9; a3 and a2, then p, are paid with the child
+    // (4,852 sat over 650 vB). A miner takes the child with all of them already at 5,706 sat: a1's surplus above 7.9
+    // pays part of the rest.
+    const upper = new Map<string, MempoolAncestor>([
+      ['a0', { txid: 'a0', fee: 141, vsize: 250, parents: [] }],
+      ['a1', { txid: 'a1', fee: 5_000, vsize: 400, parents: ['a0'] }],
+      ['a2', { txid: 'a2', fee: 282, vsize: 250, parents: ['a0', 'a1'] }],
+      ['a3', { txid: 'a3', fee: 2_000, vsize: 250, parents: ['a0'] }],
+      ['p', { txid: 'p', fee: 1, vsize: 400, parents: ['a2', 'a3'] }],
+    ]);
+    const plan = planChildPaysForParent({ inputValues: [1_000_000], feeRate: 7.9, ancestors: upper });
+    expect(plan).toMatchObject({ fee: 5_721, packageFee: { fee: 4_852, ancestorCount: 5, ancestorVsize: 650 } });
+    const least = coreLeastFee(plan.vsize, upper, 7.9, plan.fee);
+    expect(least).toBe(5_706);
+    // Taken at no less than the requested rate, and the overpay within the provable bound (below).
+    expect(coreReachedRate(plan.fee, plan.vsize, upper)).toBeGreaterThanOrEqual(7.9);
+    expect(plan.fee - least).toBeLessThanOrEqual(plan.packageFee.fee);
   });
 
   it('answers for every package the rates of the independent miner, which the device accepts', () => {
@@ -1315,6 +1395,8 @@ describe('the plan of a child that pays for its parent', () => {
     const pick = (low: number, high: number) => low + Math.floor(random() * (high - low + 1));
     let planned = 0;
     let sufficient = 0;
+    let overpaid = 0;
+    const OVERPAID = 2;
     const differs = { below: 0, above: 0 };
     for (let round = 0; round < 20_000; round++) {
       const pool = new Map<string, MempoolAncestor>();
@@ -1364,7 +1446,7 @@ describe('the plan of a child that pays for its parent', () => {
       expect([
         round,
         plan.currentFeeRate === current,
-        plan.feeRate === coreRate(plan.fee, plan.vsize, all),
+        plan.feeRate === coreReachedRate(plan.fee, plan.vsize, all),
         plan.feeRate > plan.currentFeeRate,
         plan.feeRate >= rate,
         // The device (`verifyBitcoinChildPaysForParentPrepare`): a rate in 0.1 steps not below the requested one, a
@@ -1374,6 +1456,12 @@ describe('the plan of a child that pays for its parent', () => {
         ancestorCount <= MAX_ANCESTOR_COUNT && ancestorVsize <= MAX_ANCESTOR_VSIZE,
         plan.fee <= Math.ceil((steps * plan.vsize) / 10) + ancestorFee,
       ]).toEqual([round, true, true, true, true, true, true, true, true]);
+      // The package fee is an upper bound: the least fee at which the miner takes the child at the rate is at most the
+      // planned fee and at least `ceil(rate × vsize)` (the miner never takes it above its own rate), so the overpay is
+      // between 0 and the package fee: proven, and checked here.
+      const least = coreLeastFee(plan.vsize, all, rate, plan.fee);
+      expect([round, least <= plan.fee, plan.fee - least <= ancestorFee]).toEqual([round, true, true]);
+      if (least < plan.fee) overpaid++;
       const plain = feeRateOf(plan.fee + plan.currentFee, plan.vsize + plan.currentVsize);
       if (plain < plan.feeRate) differs.below++;
       if (plain > plan.feeRate) differs.above++;
@@ -1385,6 +1473,8 @@ describe('the plan of a child that pays for its parent', () => {
     // score, so their average does too.
     expect(differs.above).toBeGreaterThan(1_000);
     expect(differs.below).toBe(0);
+    // Overpaying is rare in these packages (the count is pinned, so a change of the model shows here).
+    expect(overpaid).toBe(OVERPAID);
   });
 
   it('refuses a parent or ancestor whose fee or chain is not stored, instead of paying for all of it', () => {

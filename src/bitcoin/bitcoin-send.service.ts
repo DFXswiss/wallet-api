@@ -42,6 +42,7 @@ import {
   childInputs,
   historyWithSpeedUp,
   packageRate,
+  reachedPackageRate,
   parentStateRefusal,
   paysOneOf,
   planChildPaysForParent,
@@ -1550,7 +1551,8 @@ export class BitcoinSendService {
         // The replacement's own rate (fee over vsize), which the device checks.
         feeRate: replacementRate,
         // The rate a miner takes the replacement with its unconfirmed ancestors at: the pair of `currentFeeRate`.
-        packageFeeRate: packageRate(plan.fee, plan.vsize, ancestors),
+        // Rounded down: a rate the replacement reaches (`currentFeeRate` above is rounded up).
+        packageFeeRate: reachedPackageRate(plan.fee, plan.vsize, ancestors),
         additionalFee: plan.fee - currentFee,
         remaining: plan.change,
         vsize: plan.vsize,

@@ -1965,7 +1965,11 @@ account (its outbox row with `replacesTxid: null`), body `{ feeRateSatPerVb, add
   the fee is the higher of the package fee at the rate (the rate for the replacement's size plus what the ancestors a
   miner does not take before it at that rate lack for it, `packageFee`) and the live version's fee plus 0.1 sat/vB for
   the replacement's size (BIP 125 rules 3 and 4); the ancestors are paid for once, and the replacement scores at least
-  the rate (`packageFeeRate`). `POST prepare` keeps its own model of what unconfirmed ancestors lack. A replacement larger than the live version (a further
+  the rate (`packageFeeRate`). `packageFee` is an upper bound: the ancestor sets that score at least the rate are
+  counted as paying for themselves, and what they pay above it is not counted, while a miner may take such a set
+  together with the replacement, where that surplus pays part of the rest. In rare packages a lower fee would then do;
+  the overpay is at most `packageFee.fee` (Bitcoin Core never takes a transaction above its own rate, so it needs at
+  least the rate for its size), and the replacement is always taken at no less than the rate. `POST prepare` keeps its own model of what unconfirmed ancestors lack. A replacement larger than the live version (a further
   coin) must also pay a higher rate of its own than the live version, or a node refuses it. Own rates are compared
   in whole sat/kvB, each cut off, as Bitcoin Core up to v29 compares them; a rate higher cut off is also higher
   exactly, so newer nodes, which compare exact rates, accept the same replacements (a replacement that is higher only
@@ -2050,9 +2054,10 @@ reserves, to the address of the first of them. The PSBT carries the parent once 
 as many of them as copies of the parent fit 600,000 bytes (`MAX_PREVIOUS_TRANSACTIONS_BYTES`, the bound of
 `POST prepare`) and at most 200, the largest first (a standard parent has at most 100,000 bytes without witness, so
 at least six); a parent larger than the bound answers 422 `PsbtTooLarge`. Its fee is the rate for its own size plus what the parent and its
-unconfirmed ancestors lack for the rate as a miner takes them (`packageFee`, the same model as the outgoing route:
-the ancestors a miner takes before the child at that rate pay for themselves), so a miner takes the child with the
-parent at the chosen rate or more. Rarely the ancestors lack nothing although the parent's package rate is below the
+unconfirmed ancestors lack for the rate as a miner takes them (`packageFee`, the same model as the outgoing route, and
+the same upper bound: the ancestor sets that score at least the rate are counted as paying for themselves, without
+what they pay above it), so a miner takes the child with the parent at the chosen rate or more; in rare packages a
+miner would take it at that rate for less, by at most `packageFee.fee`. Rarely the ancestors lack nothing although the parent's package rate is below the
 rate (an ancestor that pays much is taken only together with one that pays little); the child then lifts the parent
 by its own fee and still carries 1 sat in `packageFee`, because a child that pays nothing for its parent is refused by
 the device.
@@ -2066,9 +2071,10 @@ submit` would not queue a child of them), `ParentIsOutgoingPayment` (a payment
 of the account: use the outgoing route), `OutputNotSpendable` (no output at `addresses`), `OutputAlreadySpent`; 422
 `OutputBelowCost` (less than 294 sat would remain), `TooManyUnconfirmedAncestors` (the limits of `POST prepare`),
 `AncestryUnknown` (the fee of the transaction or of an unconfirmed ancestor is not stored yet, or an ancestor's chain
-may go beyond what is stored: the child cannot know what it pays for; retryable), `ParentFeeSufficient` (the parent's
-package rate, `currentFeeRate` of the answer, is already at least the requested rate: a child needs at least
-`currentFeeRate` plus 0.1, as a replacement does).
+may go beyond what is stored: the child cannot know what it pays for; retryable), `ParentFeeSufficient` (the requested
+rate is not above the transaction's current fee rate as the answer shows it, `currentFeeRate`, its package rate rounded
+up to 0.1; the transaction itself may pay up to 0.1 less: a child needs at least `currentFeeRate` plus 0.1, as a
+replacement does, so the answer never shows a new rate equal to the current one).
 
 Both answer 201 with `prepareId`, `expiresAt`, `blockchain`, `kind` (`speedUp` or `childPaysForParent`), `psbt`,
 `txid`, `destination`, `amount`, `currentFee` and `currentFeeRate` (what is paid now), `fee` and `feeRate` (the new
@@ -2080,12 +2086,16 @@ outgoing route adds `replacesTxid`, `currentTxid`, `versionTransactionsHex`, `ch
 `changeAddedToFee`, `addedInputs` and `packageFeeRate`; the incoming route adds `parentTxid`. Outgoing, `feeRate` is
 the replacement's own rate (its fee, which also pays for unconfirmed ancestors, over its vsize; the device checks it
 against the PSBT), and `packageFeeRate` the rate at which a miner takes the replacement with its unconfirmed
-ancestors, defined as `currentFeeRate` is for the live version and rounded up to 0.1 the same way (without such
-ancestors it equals `feeRate`): `currentFeeRate` and `packageFeeRate` are the pair to show as the current and the new
-rate. Incoming, `currentFeeRate` is the parent's package rate (the score at which a miner takes it with its
-unconfirmed ancestors now, defined as for the live version of a payment, not the sum of their fees over the sum of
-their sizes) and `feeRate` the child's, with the parent and those ancestors, at least the chosen rate and above
-`currentFeeRate`: the pair to show; the incoming answer has no `packageFeeRate`. `currentFee` stays the sum of the
+ancestors, defined as `currentFeeRate` is for the live version (without such ancestors its own rate):
+`currentFeeRate` and `packageFeeRate` are the pair to show as the current and the new rate. Incoming,
+`currentFeeRate` is the parent's package rate (the score at which a miner takes it with its unconfirmed ancestors now,
+defined as for the live version of a payment, not the sum of their fees over the sum of their sizes) and `feeRate` the
+child's, with the parent and those ancestors, at least the chosen rate and above `currentFeeRate`: the pair to show;
+the incoming answer has no `packageFeeRate`. Rounding to 0.1 sat/vB: `currentFeeRate` is rounded UP (it may be up to
+0.1 above what is paid now, and the lowest rate a speed-up takes is that figure plus 0.1), the new rate to show
+(`packageFeeRate`, and the incoming `feeRate`) is rounded DOWN, so it is always a rate the new transaction reaches and
+still at least the chosen rate; the outgoing `feeRate` is rounded UP, as the device checks it against the PSBT (it may be
+up to 0.1 above the replacement's own rate, and it is not the rate to show). `currentFee` stays the sum of the
 fees of the parent and its unconfirmed ancestors. `versionTransactionsHex` (array of hex
 strings) holds the signed transactions of every version of the payment, in order, from the payment itself (txid
 `replacesTxid`) to the version that is replaced (txid `currentTxid`), both included, so the device can prove that the

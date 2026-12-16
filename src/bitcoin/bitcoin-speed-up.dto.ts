@@ -117,7 +117,8 @@ export class BitcoinSpeedUpPrepareBaseDto {
 
   @ApiProperty({
     description:
-      'sat/vB rounded up to 0.1: the score at which a miner takes the version that is replaced, the lower of its own ' +
+      'sat/vB rounded UP to 0.1 (so up to 0.1 above what is paid now): the score at which a miner takes the version ' +
+      'that is replaced, the lower of its own ' +
       'rate and its rate with its unconfirmed ancestors not taken before it (outgoing; never above its own rate, and ' +
       'its own rate without such ancestors or with ancestors that pay at least its own rate), from which a speed-up ' +
       'counts (a replacement needs at least this plus 0.1); incoming, the same score of the parent with its ' +
@@ -131,11 +132,11 @@ export class BitcoinSpeedUpPrepareBaseDto {
 
   @ApiProperty({
     description:
-      'sat/vB rounded up to 0.1, at least the chosen rate: outgoing, the own rate of the replacement (its fee, which ' +
-      'also pays for unconfirmed ancestors, over its vsize), which the device checks against the PSBT; incoming, the ' +
-      'score at which a miner takes the child with the parent and its unconfirmed ancestors (as `currentFeeRate`), ' +
-      'above `currentFeeRate`. The rate to show next to `currentFeeRate` is `packageFeeRate` outgoing, this one ' +
-      'incoming.',
+      'sat/vB, at least the chosen rate: outgoing, the own rate of the replacement (its fee, which also pays for ' +
+      'unconfirmed ancestors, over its vsize) rounded UP to 0.1, which the device checks against the PSBT; incoming, ' +
+      'the score at which a miner takes the child with the parent and its unconfirmed ancestors (as `currentFeeRate`) ' +
+      'rounded DOWN to 0.1, a rate the child reaches, above `currentFeeRate`. The rate to show next to ' +
+      '`currentFeeRate` is `packageFeeRate` outgoing, this one incoming.',
   })
   feeRate: number;
 
@@ -177,7 +178,11 @@ export class BitcoinSpeedUpPrepareBaseDto {
 
   @ApiPropertyOptional({
     type: BitcoinPackageFeeDto,
-    description: 'Sats of `fee` for unconfirmed ancestors, as on prepare; always present for incoming.',
+    description:
+      'Sats of `fee` for unconfirmed ancestors, as on prepare; always present for incoming. An upper bound: ancestor ' +
+      'sets that score at least the rate are counted as paying for themselves without what they pay above it, so in ' +
+      'rare packages a miner would take the transaction at the rate for less, by at most this fee; it is always taken ' +
+      'at no less than the rate.',
   })
   packageFee?: BitcoinPackageFeeDto;
 
@@ -198,10 +203,11 @@ export class BitcoinSpeedUpPrepareResponseDto extends BitcoinSpeedUpPrepareBaseD
 
   @ApiProperty({
     description:
-      'sat/vB rounded up to 0.1: the score at which a miner takes the replacement with its unconfirmed ancestors, ' +
-      'defined as `currentFeeRate` is for the version it replaces (at least the chosen rate); without such ancestors it ' +
-      'equals `feeRate`. `currentFeeRate` and `packageFeeRate` are the pair to compare (what is paid now, what the ' +
-      'speed-up pays); `feeRate` is the transaction’s own rate, which the device verifies. Only in this answer.',
+      'sat/vB rounded DOWN to 0.1, a rate the replacement reaches: the score at which a miner takes the replacement ' +
+      'with its unconfirmed ancestors, defined as `currentFeeRate` is for the version it replaces (at least the chosen ' +
+      'rate); without such ancestors its own rate. `currentFeeRate` and `packageFeeRate` are the pair to compare (what ' +
+      'is paid now, what the speed-up pays); `feeRate` is the transaction’s own rate rounded up, which the device ' +
+      'verifies. Only in this answer.',
   })
   packageFeeRate: number;
 

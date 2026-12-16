@@ -150,10 +150,12 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     userMessage: 'This transaction depends on transactions that are not known yet. Please try again in a few minutes.',
     retryable: true,
   },
-  // Answered when the parent's package rate (`currentFeeRate` of the incoming answer, rounded up to 0.1) is at least
-  // the requested rate: exactly when the text is true.
+  // Answered when the requested rate is not above the transaction's current fee rate as the incoming answer shows it
+  // (`currentFeeRate`, its package rate rounded UP to 0.1). The transaction itself may pay up to 0.1 less, so the text
+  // speaks of that current fee rate, not of what the transaction pays.
   ParentFeeSufficient: {
-    userMessage: 'This transaction already pays this fee rate. Please choose a higher fee rate.',
+    userMessage:
+      "This fee rate is not higher than the transaction's current fee rate. Please choose a higher fee rate.",
     retryable: false,
   },
   // The signed payment does not fit the prepared one.

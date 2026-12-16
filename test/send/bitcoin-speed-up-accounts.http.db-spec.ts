@@ -200,6 +200,19 @@ describe('speeding up a transaction of a prf and of a password account (Postgres
       expect((await submit(token, payment.body)).status).toBe(202);
       await broadcast(payment.body.txid);
 
+      // At 10.3 the fee is whole sats a little above the rate: the new rate to show is rounded down (a rate the
+      // replacement reaches), the own rate the device checks rounded up. The next prepare ends this one.
+      const rounded = await call(
+        'POST',
+        `${BITCOIN}/outgoing/${payment.body.txid}/speed-up`,
+        { feeRateSatPerVb: 10.3 },
+        token,
+      );
+      expect(rounded.status).toBe(201);
+      const { fee, vsize, feeRate, packageFeeRate } = rounded.body;
+      expect(fee * 10).toBeGreaterThan(103 * vsize);
+      expect([packageFeeRate, feeRate]).toEqual([10.3, 10.4]);
+
       const speedUp = await call(
         'POST',
         `${BITCOIN}/outgoing/${payment.body.txid}/speed-up`,

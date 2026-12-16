@@ -6,7 +6,7 @@ import { MAX_PAYMENT_VERSIONS } from './bitcoin-limits';
 import { DUST_THRESHOLD } from './bitcoin-network';
 import type { ParentTransaction } from './bitcoin-send.store';
 import { MAX_INPUTS, P2WPKH_INPUT_VBYTES, P2WPKH_SCRIPT_LENGTH, estimateVsize } from './coin-selection';
-import { feeForVsize, feeRateOf, feeRateSteps, rateOfSteps } from './fee-estimates';
+import { feeForVsize, feeRateOf, feeRateSteps, rateOfSteps, reachedFeeRateOf } from './fee-estimates';
 import { MAX_ANCESTOR_COUNT, MAX_ANCESTOR_VSIZE, MempoolAncestor, PackageFee } from './package-fee';
 import { txidFromSerialization } from './psbt-builder';
 import { MAX_PREVIOUS_TRANSACTION_BYTES, ParsedTransaction, parseRawTransaction } from './raw-transaction';
@@ -276,11 +276,16 @@ export class AncestorPackage {
   }
 
   /**
-   * What a transaction at `feeRate` must pay on top of `ceil(rate × vsize)` so a miner takes it at that rate with its
-   * ancestors: the sets the miner takes before it at that rate (the steps of {@link taken} from the first on, as long
-   * as each scores at least the rate) pay for themselves; the rest is paid with it, `ceil(rate × their vsize)` less
-   * their fees, never below 0. The transaction is then taken at least at the rate: its own rate is at least the rate,
-   * and so is the rate of itself with what is left. Its shape is that of `packageFeeDeficit`.
+   * An upper bound of what a transaction at `feeRate` must pay on top of `ceil(rate × vsize)` so a miner takes it at
+   * that rate with its ancestors: the sets the miner takes before it at that rate (the steps of {@link taken} from the
+   * first on, as long as each scores at least the rate) are counted as paying for themselves, and the rest is paid with
+   * it, `ceil(rate × their vsize)` less their fees, never below 0. What it guarantees: the transaction is then taken at
+   * least at the rate (its own rate is at least the rate, and so is the rate of itself with what is left). What it does
+   * not: what those sets pay above the rate is never counted, while a miner may take one of them, or a set behind it,
+   * together with the transaction, where that surplus pays part of the deficit. Then less would do: Bitcoin Core's
+   * least fee is at least `ceil(rate × vsize)` (it never takes a transaction above its own rate), so the overpay is at
+   * most this deficit, and it reaches it (the transaction alone would have sufficed). In random packages about 1 in
+   * 2,000 children pays more than Core's least fee (the spec measures it). Its shape is that of `packageFeeDeficit`.
    */
   deficit(vsize: number, feeRate: number): PackageFee {
     this.assertLimits(vsize);
@@ -317,21 +322,46 @@ export class AncestorPackage {
    * pay at least its own rate, its own rate.
    */
   rateOf(fee: number, vsize: number): number {
+    const score = this.scoreOf(fee, vsize);
+    return feeRateOf(score.fee, score.vsize);
+  }
+
+  /**
+   * {@link rateOf} rounded DOWN to 0.1 sat/vB: a rate the transaction reaches. Used for a new rate the answer shows
+   * (`packageFeeRate`, the `feeRate` of a child): never a rate the transaction does not reach, and still at least a
+   * requested rate it reaches, which is a multiple of 0.1.
+   */
+  reachedRateOf(fee: number, vsize: number): number {
+    const score = this.scoreOf(fee, vsize);
+    return reachedFeeRateOf(score.fee, score.vsize);
+  }
+
+  /** The score of {@link rateOf}, exact (fee and vsize). */
+  private scoreOf(fee: number, vsize: number): Rate {
     let left = this.total;
     for (const step of this.taken) {
       const score = lowerOf({ fee, vsize }, { fee: fee + left.fee, vsize: vsize + left.vsize });
       if (!above(step.score, score)) {
-        return feeRateOf(score.fee, score.vsize);
+        return score;
       }
       left = { fee: left.fee - step.set.fee, vsize: left.vsize - step.set.vsize };
     }
-    return feeRateOf(fee, vsize);
+    return { fee, vsize };
   }
 }
 
 /** The package rate of a version that paid `fee` for `vsize` with its unconfirmed `ancestors` ({@link AncestorPackage.rateOf}). */
 export function packageRate(fee: number, vsize: number, ancestors: ReadonlyMap<string, MempoolAncestor>): number {
   return new AncestorPackage(ancestors).rateOf(fee, vsize);
+}
+
+/** {@link packageRate} rounded down to 0.1 sat/vB ({@link AncestorPackage.reachedRateOf}): a rate the version reaches. */
+export function reachedPackageRate(
+  fee: number,
+  vsize: number,
+  ancestors: ReadonlyMap<string, MempoolAncestor>,
+): number {
+  return new AncestorPackage(ancestors).reachedRateOf(fee, vsize);
 }
 
 /**
@@ -659,22 +689,30 @@ export type ChildPlan = {
   /** Fee and vsize of the parent with its unconfirmed ancestors. */
   currentFee: number;
   currentVsize: number;
-  /** The package rate of the parent now: the score at which a miner takes it with its ancestors ({@link packageRate}). */
+  /**
+   * The package rate of the parent now: the score at which a miner takes it with its ancestors, rounded UP to 0.1
+   * ({@link packageRate}), so it may be up to 0.1 above what the parent pays.
+   */
   currentFeeRate: number;
-  /** The package rate of the child, with the parent and its ancestors: at least `feeRate`, above `currentFeeRate`. */
+  /**
+   * The package rate of the child, with the parent and its ancestors, rounded DOWN to 0.1
+   * ({@link AncestorPackage.reachedRateOf}): a rate the child reaches, at least the requested rate, above
+   * `currentFeeRate`.
+   */
   feeRate: number;
 };
 
 /**
  * The child that spends the parent's outputs to the wallet: its fee is `ceil(rate × vsize)` plus what the parent and
- * its unconfirmed ancestors lack for the rate, as a miner takes them ({@link AncestorPackage.deficit}), so the package
- * pays the rate. Throws 422
+ * its unconfirmed ancestors lack for the rate as an upper bound ({@link AncestorPackage.deficit}), so a miner takes it
+ * at no less than the rate (in rare packages for more than the least fee that would do). Throws 422
  * `AncestryUnknown` while the fee of the parent or of an ancestor is not stored, or an ancestor's chain may go beyond
  * what is stored ({@link assertAncestryKnown}: the child cannot know what it pays for), 422
- * `TooManyUnconfirmedAncestors` beyond the ancestor limits, 422 `ParentFeeSufficient` when the parent's package rate
- * (`currentFeeRate`, rounded up to 0.1 as answered) is at least the rate, so the lowest rate a child is planned for is
- * `currentFeeRate + 0.1` as for a replacement, and 422 `OutputBelowCost` when less than the dust limit of a P2WPKH output
- * would remain.
+ * `TooManyUnconfirmedAncestors` beyond the ancestor limits, 422 `ParentFeeSufficient` when the rate is not above the
+ * parent's current fee rate as answered (`currentFeeRate`, its package rate rounded UP to 0.1; the parent itself may
+ * pay up to 0.1 less, so the refusal says the rate is not above that figure, not that the parent pays it), so the lowest
+ * rate a child is planned for is `currentFeeRate + 0.1` as for a replacement and the answer never shows a new rate equal
+ * to the current one, and 422 `OutputBelowCost` when less than the dust limit of a P2WPKH output would remain.
  *
  * Rarely the ancestors a miner does not take before the child pay more than the rate together although the parent's
  * own package rate is below it (an ancestor that pays much is taken only with one that pays little, so the parent
@@ -712,7 +750,7 @@ export function planChildPaysForParent(input: ChildPlanInput): ChildPlan {
     currentFee: all.reduce((sum, ancestor) => sum + (ancestor.fee as number), 0),
     currentVsize: all.reduce((sum, ancestor) => sum + ancestor.vsize, 0),
     currentFeeRate,
-    feeRate: ancestors.rateOf(fee, vsize),
+    feeRate: ancestors.reachedRateOf(fee, vsize),
   };
 }
 

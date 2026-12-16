@@ -82,7 +82,8 @@ export class BitcoinSpeedUpController {
       '`ParentIsOutgoingPayment`, `OutputNotSpendable`, `OutputAlreadySpent`; 422 `OutputBelowCost`, ' +
       '`AncestryUnknown` (the fee or chain of the transaction or of an unconfirmed ancestor is not stored yet; ' +
       'retryable), `ParentFeeSufficient` (the requested rate is not above `currentFeeRate`, the rate at which a ' +
-      'miner takes the transaction with its unconfirmed ancestors now), `PsbtTooLarge`; ' +
+      'miner takes the transaction with its unconfirmed ancestors now, rounded up to 0.1; the transaction may pay up ' +
+      'to 0.1 less), `PsbtTooLarge`; ' +
       COMMON_ERRORS,
   })
   async speedUpIncoming(
