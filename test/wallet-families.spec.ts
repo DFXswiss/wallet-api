@@ -14,7 +14,7 @@ import {
   parseWalletFamilySwitches,
   readWalletFamilies,
 } from '../src/config/wallet-families';
-import { WALLET_FEATURES } from '../src/config/wallet-features';
+import { WALLET_FEATURES, effectiveWalletFeatures } from '../src/config/wallet-features';
 import { WalletLookups } from '../src/config/wallet-lookups';
 import { EnsService } from '../src/ens/ens.service';
 import { LnurlService } from '../src/lnurl/lnurl.service';
@@ -309,7 +309,8 @@ describe('GET /v1/wallet/config', () => {
     const body = await response.json();
     expect(body).toEqual({
       families: { ...ENVIRONMENT_CONFIGS.loc.walletFamilies },
-      features: { ...ENVIRONMENT_CONFIGS.loc.walletFeatures },
+      // The effective state of each feature; this module has no secrets of the e-mail login.
+      features: effectiveWalletFeatures({ ...ENVIRONMENT_CONFIGS.loc.walletFeatures }, false),
     });
     expect(Object.keys(body.families).sort()).toEqual([...WALLET_FAMILIES].sort());
     expect(Object.keys(body.features).sort()).toEqual([...WALLET_FEATURES].sort());

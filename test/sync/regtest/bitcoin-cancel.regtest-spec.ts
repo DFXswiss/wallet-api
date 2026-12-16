@@ -183,7 +183,8 @@ describe('cancelling a payment with a replacement against regtest (wallet-api, s
       { get: (name: string) => (name === 'ENVIRONMENT' ? 'loc' : undefined) } as unknown as ConfigService,
       new BitcoinSendStore(api),
       undefined,
-      featuresWith({}),
+      // The passkey confirmation of a payment has its own tests (test/send/transaction-confirmation.spec.ts).
+      featuresWith({ transactionPasskeyConfirmation: false }),
     );
     await owner.query('INSERT INTO "wallet_account" ("id") VALUES ($1)', [ACCOUNT]);
     const info = cliJson<{ checksum: string }>('getdescriptorinfo', body);

@@ -19,7 +19,8 @@ function setup(fiatValues: boolean | undefined, read: () => Promise<PriceQuoteRo
   const store = { quotes: jest.fn(read) };
   const prices = new PriceValueService(store as unknown as PriceStore);
   const context = sendSetup({
-    features: fiatValues === undefined ? undefined : featuresWith({ fiatValues }),
+    features:
+      fiatValues === undefined ? undefined : featuresWith({ fiatValues, transactionPasskeyConfirmation: false }),
     prices,
   });
   context.store.fund(100_000, 'a');
@@ -64,7 +65,9 @@ describe('fiat of prepare', () => {
   });
 
   it('leaves fiat out without a price service', async () => {
-    const context = sendSetup({ features: featuresWith({ fiatValues: true }) });
+    const context = sendSetup({
+      features: featuresWith({ fiatValues: true, transactionPasskeyConfirmation: false }),
+    });
     context.store.fund(100_000, 'a');
     context.store.synced(CHANGE);
     const prepared = await context.service.prepare(ACCOUNT, REGTEST, prepareDto());

@@ -24,6 +24,7 @@ export const DevEnvironment: EnvironmentConfig = {
     chainReceipts: true, // PDF receipt of a chain transaction (GET .../transactions/:txid/receipt)
     customFeeRate: true, // bounds of a custom fee rate in GET .../fees and their check in POST .../prepare
     dfxHistory: true, // DFX account link and merged history (/v1/wallet/dfx-link, /v1/wallet/history) and its sync
+    emailPasswordLogin: true, // POST /v1/wallet/email/*: e-mail and password login of a password wallet account
     fiatBalances: true, // EUR and CHF balances of the linked DFX account
     fiatValues: true, // GET /v1/wallet/prices/btc/value and fiat of prepare: values in CHF, EUR, USD
     hardwareWallets: true, // BIP-32 derivation in prepared payments for Ledger, Trezor, and BitBox (403 while off)
@@ -34,6 +35,7 @@ export const DevEnvironment: EnvironmentConfig = {
     passwordWallet: true, // wallet seed of a passkey without PRF under a personal password (/v1/wallet/seed)
     portfolioHistory: true, // GET /v1/wallet/portfolio and /portfolio/history, and the portfolio sync job
     sessionReloadSecret: true, // POST /v1/wallet/session/reload-secret: per-session secret for a page reload
+    transactionPasskeyConfirmation: true, // passkey ceremony per prepared payment, required by POST .../submit
     ultra: true, // DFX Ultra 2-of-3 multisig account, /v1/wallet/ultra/* (403 while off)
     walletManagement: true, // /v1/wallet/wallets: wallet list, watch-only and private-key wallets
     walletNames: true, // names of watch-only wallets stored here (POST /v1/wallet/wallets/:id/name, name of the list)

@@ -102,8 +102,20 @@ out a per-session secret only while the session is valid, and the stored words a
 request is incomplete when it lets the reload secret outlive the end of its session (sign-out, revocation) in the
 database, hands it out for a session that is not live, or lets that ciphertext reach this service.
 
+One value derived from the personal password reaches this service on purpose: the login proof of the e-mail login
+(feature `emailPasswordLogin`, README.md, "E-mail login"), by the owner's order of 15.12.2026 that the wallet must be
+usable with an e-mail address and a password only, with the security of the password wallet. The device derives it
+with Argon2id under a salt of its own and then HKDF-SHA-256 with its own info, so it is independent of the key of a
+passphrase slot and cannot open a seed or a wrapped key; this service keeps only an HMAC of it under a server secret
+(`verifier`) and only compares HMACs, so it still derives no key from a password and can decrypt nothing. A pull
+request is incomplete when it lets the proof, or the key the device derives it from, open or wrap anything, stores or
+logs the proof, or derives the proof or anything else from a password in this service. The confirmation key of an e-mail account (README.md, "E-mail
+login", "Transaction confirmation") is no such value: only its public key reaches this service, which verifies Ed25519
+signatures with it and derives nothing; a pull request is incomplete when it lets the private key or the seed it comes
+from reach this service.
+
 A pull request is incomplete when it lets a seed, a BIP-39 passphrase, a private key, a PRF output, a personal
-password, a key derived from one, a data key, or a key that wraps one reach this service in plaintext (in a request, a
+password, a key derived from one (but the login proof above), a data key, or a key that wraps one reach this service in plaintext (in a request, a
 response, a log, the database, or a backup); when it adds code that could decrypt a stored ciphertext or wrapped key, or
 derive a key from a password (`test/encrypted-secret/imported-seed.controller.spec.ts` checks `src/` for both); when it
 weakens the minimum Argon2id parameters of README.md, section "Password wallet"; or when it logs a stored ciphertext or
@@ -181,8 +193,9 @@ The heavy suites need a Postgres database. They are no required check and start 
   `1799200000000-FeeHistogram`), of the settings of an account and the names of its watch-only wallets (the routes and
   the migration `1799170000000-WalletSettingsNames`), of the opaque ids of the history (the migration
   `1799172400000-OpaqueHistoryId`), of the live account events (the stream, its listener, and the triggers of the
-  migration `1799210000000-LiveAccountEvents`), among them the grants of the two database roles, and 100 % coverage of
-  their modules; it also runs the passkey database tests (`test/passkey/`), which are not counted in its coverage.
+  migration `1799210000000-LiveAccountEvents`), of the e-mail login (its routes, keys, throttle and secrets, and the
+  migration `1799231000000-EmailLogin`), among them the grants of the two database roles, and 100 % coverage of their
+  modules; it also runs the passkey database tests (`test/passkey/`), which are not counted in its coverage.
 - `npm run test:spark` (Spark tests; needs `SYNC_TEST_DATABASE_URL` as well): the Spark endpoints, their tables and
   grants, and 100 % coverage of `src/spark/` and the Spark migration.
 
@@ -1273,7 +1286,24 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    `test/dfx-history/history-ids.spec.ts`, `test/dfx-history/dfx-history.spec.ts`,
    `test/bitcoin-account-answer.spec.ts`, `test/send/bitcoin-send.controller.spec.ts`,
    `test/send/ultra.controller.spec.ts` and `test/business-receipts/business-receipt-http.spec.ts` for
-   `opaqueHistoryIds`).
+   `opaqueHistoryIds`, `test/send/transaction-confirmation.spec.ts` for `transactionPasskeyConfirmation`,
+   `test/email-login/email-login.controller.spec.ts` for `emailPasswordLogin` with `passwordWallet`, which its routes
+   need as well). Deviation: an e-mail account (`emailPasswordLogin`) created while the feature was on
+   keeps, while `emailPasswordLogin` is off, its sessions, its seed routes (`GET/POST /v1/wallet/seed`), every other
+   account route and its payment confirmation (`EmailConfirmations`, which reads neither `emailPasswordLogin` nor
+   `passwordWallet`); only its sign-in (`login`) and its password change are refused. While `passwordWallet` is off,
+   its seed routes answer 403 `WalletFeatureDisabled` like those of every password wallet, so it cannot load its seed
+   and reaches its coins only with its recovery words. Recommendation: keep it so; switching `emailPasswordLogin` off
+   must not strand the coins of such an account. Exempting e-mail accounts from `passwordWallet` would be an owner
+   decision.
+   `transactionPasskeyConfirmation` is also the field `confirmation` of `POST submit` of the Bitcoin and Ultra routes,
+   which stay on: while it is off, submit ignores the field whatever it holds, and while it is on it refuses a signed
+   submit without a valid one after the family check, the session check, the JSON type check, the submit budget and
+   the service's checks of the signed transaction and of an already queued payment (README.md, "Transaction
+   confirmation"). It is also a refusal of the Spark send, which takes no confirmation yet: while it is on,
+   `POST /v1/wallet/spark/send` and its `signature` answer 403 `TransactionConfirmationRequired` after the family
+   check, the session check and the validation of the body (`test/spark/spark-service.spec.ts`,
+   `test/spark/spark-http.spec.ts`).
    `fiatValues` is also the response field `fiat` of `POST prepare`, a route that stays on: while it is off, prepare
    reads no price and answers without it (README.md, "Features"). Deviation: the broadcaster of the sync service follows a cancelling replacement (status
    `replaced`, no new broadcast of the payment while its replacement is out) whatever `bitcoinCancel` says; while it is
