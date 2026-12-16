@@ -870,7 +870,7 @@ describe('BitcoinSendStore and the speed-up (Postgres, role wallet_api)', () => 
     expect(await spent()).toEqual({ locked: false, view: false });
   });
 
-  it('reads the account answer and the cancel lock as before while the switch is off: no read of a stored spend', async () => {
+  it('reads no stored spend for the account answer and the cancel lock while the switch is off', async () => {
     await owner.query(
       `INSERT INTO "btc_watched_address" ("blockchain", "address", "status") VALUES ($1, $2, 'synced')`,
       [REGTEST, ADDRESS],

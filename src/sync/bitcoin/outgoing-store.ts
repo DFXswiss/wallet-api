@@ -79,7 +79,7 @@ const SUPERSEDED = `EXISTS (SELECT 1 FROM "btc_outgoing_transaction" r
  * with the `last_error` `$3`, {@link SUPERSEDED_ERROR}), and the version that supersedes it is still in a block, in the
  * outbox and in the chain sync's view. Ending it again would change nothing but take it through `broadcast` (a live
  * event, a metric and a log in every run while the chain sync lists it in the mempool). Every other row, among them
- * one whose superseding version a reorg took out of its block, goes through `seen` as before.
+ * one whose superseding version a reorg took out of its block, goes through `seen`.
  */
 const ENDED_AS_SUPERSEDED = `o."status" = 'rejected' AND o."last_error" = $3 AND EXISTS (
   SELECT 1 FROM "btc_outgoing_transaction" r

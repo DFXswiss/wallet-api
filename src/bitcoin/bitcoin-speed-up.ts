@@ -594,8 +594,7 @@ function acceptedPlan<T extends SpeedUpCandidate>(
  * where its outcome may change ({@link nextChange}); every step before it is refused the same way. A plan is made only
  * at such steps: each one changes the usable coins (at most once per coin over all rates), or the number of coins or
  * whether the plan keeps change within those (at most twice per number of coins), so at most
- * `3 × (coins + 1) × (coins + 1)` plans, within the earlier bound `3 × (coins + 1) × (ancestors + coins + 1)`, and never
- * more than one per step up to `maxFeeRate`.
+ * `3 × (coins + 1) × (coins + 1)` plans, and never more than one per step up to `maxFeeRate`.
  */
 function lowestAcceptedRate<T extends SpeedUpCandidate>(
   input: SpeedUpPlanInput<T>,

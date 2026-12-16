@@ -255,7 +255,7 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
   it('ends a superseded speed-up the chain still lists in the mempool once, without flapping in later runs', async () => {
     const at = (seconds: number) => new Date(Date.now() - seconds * 1_000);
     // Payment 'a' in a block, its speed-up '1' still listed in the mempool by the chain sync (until it learns that the
-    // node dropped it). A speed-up '2' of payment 'b', the node refused it, is in the mempool after all: seen as before.
+    // node dropped it). A speed-up '2' of payment 'b', the node refused it, is in the mempool after all: `seen` takes it.
     await outgoing('a', { status: 'broadcast', created_at: at(300) });
     await outgoing('1', {
       status: 'broadcast',
@@ -366,8 +366,8 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
   });
 
   // After a reorg (BitcoinStore.rollback lists every transaction of the removed blocks in the mempool), every version
-  // ends where it ended before the guard of `seen` existed: the expected states are those of develop, three runs each.
-  describe('versions after a reorg, as before the guard of the seen step', () => {
+  // ends where it would end without the guard of `seen`: the expected states are those of develop, three runs each.
+  describe('versions after a reorg, in the states they end in without the guard of the seen step', () => {
     const at = (seconds: number) => new Date(Date.now() - seconds * 1_000);
     type State = [string, string, number | null, string | null];
     const states = async (bytes: string[]): Promise<State[]> =>
