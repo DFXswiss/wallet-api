@@ -542,9 +542,9 @@ function nextChange<T extends SpeedUpCandidate>(
   }, end);
   const feeAt = (at: number) => {
     const rate = rateOfSteps(at);
-    const deficit = input.ancestors.size > 0 ? ancestors.deficit(plan.vsize, rate).fee : 0;
+    // 0 without ancestors; `plan.vsize` is within the ancestor limits (planCoins checked it).
     return Math.max(
-      feeForVsize(plan.vsize, rate) + deficit,
+      feeForVsize(plan.vsize, rate) + ancestors.deficit(plan.vsize, rate).fee,
       input.currentFee + feeForVsize(plan.vsize, INCREMENTAL_RELAY_SAT_PER_VB),
     );
   };
