@@ -7,7 +7,7 @@ import { DUST_THRESHOLD } from './bitcoin-network';
 import type { ParentTransaction } from './bitcoin-send.store';
 import { MAX_INPUTS, P2WPKH_INPUT_VBYTES, P2WPKH_SCRIPT_LENGTH, estimateVsize } from './coin-selection';
 import { feeForVsize, feeRateOf, feeRateSteps, rateOfSteps } from './fee-estimates';
-import { MempoolAncestor, PackageFee, packageFeeDeficit } from './package-fee';
+import { MAX_ANCESTOR_VSIZE, MempoolAncestor, PackageFee, packageFeeDeficit } from './package-fee';
 import { txidFromSerialization } from './psbt-builder';
 import { MAX_PREVIOUS_TRANSACTION_BYTES, ParsedTransaction, parseRawTransaction } from './raw-transaction';
 
@@ -199,33 +199,58 @@ export function assertAncestryKnown(ancestors: ReadonlyMap<string, MempoolAncest
 }
 
 /**
- * The rate a version that paid `fee` for `vsize` pays for itself together with the unconfirmed ancestors it pays for
- * (its package), rounded up to the next 0.1 sat/vB: the lowest multiple of 0.1 sat/vB that is at least `fee` less what
- * the ancestors lack for that rate ({@link packageFeeDeficit}), over `vsize`; that is, `rate × vsize` plus that deficit,
- * unrounded, reaches `fee`. Without ancestors, and with ancestors that lack nothing (they pay the rate themselves), this
- * is its own rate rounded up ({@link feeRateOf}); ancestors it pays for make it lower. Every ancestor's fee must be known
- * ({@link assertAncestryKnown}).
+ * The rate at which a miner takes a version that paid `fee` for `vsize` together with its unconfirmed `ancestors` (its
+ * package rate), rounded up to the next 0.1 sat/vB ({@link feeRateOf}). Miners select by ancestor score: of the
+ * transactions not taken yet, the one whose ancestor set (itself with its ancestors not taken yet) has the highest fee
+ * rate is taken with that set, and the rest is scored again. Over the ancestors and the version alone, ancestors whose
+ * set scores higher than the version's set are taken first (they pay for themselves, and their surplus pays for nothing
+ * of the version); the version is taken with every ancestor still left, and the rate of that set is the version's
+ * package rate. A miner may break a tie either way; here the version's set is taken, which gives the higher rate (taking
+ * the tying ancestor set first leaves the version's set at the same rate, and every later set taken before it pays
+ * more, which lowers it), so a replacement above this rate beats the live version either way. Without ancestors, and with ancestors that
+ * pay at least the version's own rate, this is its own rate; ancestors it pays for make it lower, and ancestors whose
+ * sets overlap may make it higher (their union may score above each of their sets). The fee a version lacks for a
+ * target rate ({@link packageFeeDeficit}) is no monotonic function of that rate, so it does not define this rate. Every
+ * ancestor's fee must be known ({@link assertAncestryKnown}).
  */
 export function packageRate(fee: number, vsize: number, ancestors: ReadonlyMap<string, MempoolAncestor>): number {
-  const own = feeRateSteps(feeRateOf(fee, vsize)) as number;
-  if (ancestors.size === 0) {
-    return rateOfSteps(own);
-  }
-  // steps × vsize / 10 + deficit >= fee, in integers: steps × vsize + 10 × deficit >= 10 × fee.
-  const reaches = (steps: number) =>
-    steps * vsize + 10 * packageFeeDeficit(ancestors, vsize, rateOfSteps(steps)).fee >= 10 * fee;
-  // It grows with the rate, and the own rate always reaches `fee`: the lowest step that reaches it.
-  let low = 0;
-  let high = own;
-  while (low < high) {
-    const middle = Math.floor((low + high) / 2);
-    if (reaches(middle)) {
-      high = middle;
-    } else {
-      low = middle + 1;
+  const left = new Set(ancestors.keys());
+  /** The ancestor set of `txid` among the ancestors not taken yet, `txid` included. */
+  const setOf = (txid: string): MempoolAncestor[] => {
+    const set = new Map<string, MempoolAncestor>();
+    const queue = [txid];
+    while (queue.length > 0) {
+      const next = queue.pop() as string;
+      if (left.has(next) && !set.has(next)) {
+        const ancestor = ancestors.get(next) as MempoolAncestor;
+        set.set(next, ancestor);
+        queue.push(...ancestor.parents);
+      }
     }
+    return [...set.values()];
+  };
+  const total = (set: MempoolAncestor[]) => ({
+    fee: set.reduce((sum, each) => sum + (each.fee as number), 0),
+    vsize: set.reduce((sum, each) => sum + each.vsize, 0),
+  });
+  for (;;) {
+    // The version's set: itself and every ancestor not taken yet (all of them are its ancestors).
+    const rest = total([...left].map((txid) => ancestors.get(txid) as MempoolAncestor));
+    const own = { fee: fee + rest.fee, vsize: vsize + rest.vsize };
+    let best: { set: MempoolAncestor[]; fee: number; vsize: number } | undefined;
+    for (const txid of left) {
+      const set = setOf(txid);
+      const sum = total(set);
+      // sum.fee / sum.vsize > best.fee / best.vsize without the rounding of a division.
+      if (!best || sum.fee * best.vsize > best.fee * sum.vsize) {
+        best = { set, ...sum };
+      }
+    }
+    if (!best || best.fee * own.vsize <= own.fee * best.vsize) {
+      return feeRateOf(own.fee, own.vsize);
+    }
+    best.set.forEach((each) => left.delete(each.txid));
   }
-  return rateOfSteps(high);
 }
 
 /**
@@ -244,61 +269,12 @@ export function minimumSpeedUpRate(
 }
 
 /**
- * The fee of a replacement of `vsize` vB at `feeRate` whose inputs have the unconfirmed `ancestors`, which replaces a
- * version that paid `currentFee`: the higher of the package fee at the rate (`ceil(rate × vsize)` plus what the
- * ancestors lack for it, {@link packageFeeDeficit}) and the live fee plus the incremental relay fee for the new size
- * (BIP 125 rules 3 and 4).
- */
-function speedUpFee(
-  vsize: number,
-  feeRate: number,
-  currentFee: number,
-  ancestors: ReadonlyMap<string, MempoolAncestor>,
-): { fee: number; packageFee: PackageFee | null } {
-  const packageFee = ancestors.size > 0 ? packageFeeDeficit(ancestors, vsize, feeRate) : null;
-  const fee = Math.max(
-    feeForVsize(vsize, feeRate) + (packageFee?.fee ?? 0),
-    currentFee + feeForVsize(vsize, INCREMENTAL_RELAY_SAT_PER_VB),
-  );
-  return { fee, packageFee };
-}
-
-/**
  * Whether a replacement of `vsize` vB that pays `fee` pays a higher rate of its own than the version it replaces
  * (`currentFee` over `currentVsize`): a node refuses a replacement whose own rate is not above it. `vsize` is an upper
  * bound of the signed replacement's size, so the signed one pays at least this rate.
  */
 function ownRateAbove(fee: number, vsize: number, currentFee: number, currentVsize: number): boolean {
   return fee * currentVsize > currentFee * vsize;
-}
-
-/**
- * The lowest rate at which a replacement of `vsize` vB pays a higher own rate than the live version
- * ({@link ownRateAbove}), not below `from`: at most the live version's own rate plus 0.1 sat/vB.
- */
-function lowestRateAboveOwn(input: SpeedUpPlanInput<SpeedUpCandidate>, vsize: number, from: number): number {
-  const pays = (steps: number) =>
-    ownRateAbove(
-      speedUpFee(vsize, rateOfSteps(steps), input.currentFee, input.ancestors).fee,
-      vsize,
-      input.currentFee,
-      input.currentVsize,
-    );
-  let low = feeRateSteps(from) as number;
-  let high = Math.max(
-    low,
-    (feeRateSteps(feeRateOf(input.currentFee, input.currentVsize)) as number) +
-      (feeRateSteps(INCREMENTAL_RELAY_SAT_PER_VB) as number),
-  );
-  while (low < high) {
-    const middle = Math.floor((low + high) / 2);
-    if (pays(middle)) {
-      high = middle;
-    } else {
-      low = middle + 1;
-    }
-  }
-  return rateOfSteps(high);
 }
 
 /** A further coin a speed-up may add: its value and the bytes of its previous transaction the PSBT carries. */
@@ -351,71 +327,78 @@ export type SpeedUpPlan<T> = {
  * it. A coin whose previous transaction does not fit the rest of `previousBytesBudget` is skipped, so the signed PSBT
  * stays within the `psbt` limit of submit as a prepared payment does. The amount is never reduced.
  *
- * Throws 422 `AncestryUnknown` while an ancestor is not fully known ({@link assertAncestryKnown}), 422 `FeeRateTooLow`
- * below {@link minimumSpeedUpRate} of the live version's package, or when the replacement's own rate would not be above
- * the live version's own rate (a larger replacement at a low package rate); its `min` is the rate a prepare at it is not
- * refused with `FeeRateTooLow` again ({@link lowestAcceptedRate}), 422 `SpeedUpSendsEverything` when the live version has no change and there is no candidate coin, 422
+ * Throws 422 `AncestryUnknown` while an ancestor is not fully known ({@link assertAncestryKnown}); 422 `FeeRateTooLow`
+ * when the rate is below {@link minimumSpeedUpRate} of the live version's package, or when the replacement's own rate
+ * would not be above the live version's own rate (a larger replacement at a low package rate), with `min`, the lowest
+ * rate from the requested one (and from the package minimum) up that this function accepts ({@link lowestAcceptedRate});
+ * 422 `SpeedUpSendsEverything` when the live version has no change and there is no candidate coin, 422
  * `InsufficientFunds` when change and candidates do not cover the fee (or more than {@link MAX_INPUTS} inputs would be
  * needed), 422 `PsbtTooLarge` instead when a coin was skipped for the budget, and 422 `TooManyUnconfirmedAncestors` of
- * {@link packageFeeDeficit}.
+ * {@link packageFeeDeficit}. The accepted rates need not be one range: a lower rate that needs fewer coins (or gives a
+ * remainder below the dust limit to the fee) may be accepted where a higher one is refused.
  */
 export function planSpeedUp<T extends SpeedUpCandidate>(input: SpeedUpPlanInput<T>): SpeedUpPlan<T> {
   assertAncestryKnown(input.ancestors);
   const floor = minimumSpeedUpRate(input.currentFee, input.currentVsize, input.ancestors);
-  if (input.feeRate < floor) {
-    throw walletError(422, 'FeeRateTooLow', { min: lowestAcceptedRate(input, floor) });
+  if (input.feeRate >= floor) {
+    const plan = acceptedPlan(input, input.feeRate);
+    if (plan) {
+      return plan;
+    }
   }
-  const plan = planCoins(input);
-  if (!ownRateAbove(plan.fee, plan.vsize, input.currentFee, input.currentVsize)) {
-    const from = lowestRateAboveOwn(input, plan.vsize, input.feeRate);
-    throw walletError(422, 'FeeRateTooLow', { min: lowestAcceptedRate(input, from) });
-  }
-  return plan;
+  throw walletError(422, 'FeeRateTooLow', { min: lowestAcceptedRate(input, Math.max(floor, input.feeRate)) });
 }
 
-/** Rounds of {@link lowestAcceptedRate}; each one adds at least one coin, so few are needed. */
-const MAX_RATE_ROUNDS = 16;
+/** The plan at `rate`, or null when its own rate is not above the live version's; throws what {@link planCoins} throws. */
+function acceptedPlan<T extends SpeedUpCandidate>(input: SpeedUpPlanInput<T>, rate: number): SpeedUpPlan<T> | null {
+  const plan = planCoins({ ...input, feeRate: rate });
+  return ownRateAbove(plan.fee, plan.vsize, input.currentFee, input.currentVsize) ? plan : null;
+}
 
 /**
- * The rate `FeeRateTooLow` names (`min`), from `from` up: the lowest rate whose plan pays a higher own rate than the
- * live version. At a higher rate the plan may need a further coin, and the larger replacement may then need a higher
- * rate again ({@link lowestRateAboveOwn}); the rate is raised until it stops changing, so a client that prepares again at
- * the named rate is not refused with `FeeRateTooLow` once more. Coins only grow with the rate, so this ends; it is
- * bounded by {@link MAX_RATE_ROUNDS} anyway. A rate at which change and coins do not pay is named as it is: the prepare
- * at it answers that refusal (`InsufficientFunds`, `PsbtTooLarge`, ...), not `FeeRateTooLow`.
+ * The rate `FeeRateTooLow` names (`min`): the lowest multiple of 0.1 sat/vB from `from` up at which the replacement is
+ * planned ({@link planCoins}, with a remainder below the dust limit in its fee) and pays a higher own rate than the live
+ * version, found by planning every step in turn. When the plan of a step is refused before one is accepted (the funds,
+ * the bound of the PSBT, the ancestor limits), that refusal is the answer, without `min`: a prepare at that step answers
+ * it as well. The steps end at the live version's own rate plus 0.1 sat/vB at the latest, which every plan meets (its
+ * fee is at least that rate times its vsize, so its own rate is above the live version's). The rate may lie above the
+ * bounds of a custom fee rate; a prepare at it then answers 422 `FeeRateOutOfRange`.
  */
 function lowestAcceptedRate<T extends SpeedUpCandidate>(input: SpeedUpPlanInput<T>, from: number): number {
-  let rate = from;
-  for (let round = 0; round < MAX_RATE_ROUNDS; round++) {
-    let plan: SpeedUpPlan<T>;
-    try {
-      plan = planCoins({ ...input, feeRate: rate });
-    } catch {
-      return rate;
+  for (let steps = feeRateSteps(from) as number; ; steps++) {
+    if (acceptedPlan(input, rateOfSteps(steps))) {
+      return rateOfSteps(steps);
     }
-    if (ownRateAbove(plan.fee, plan.vsize, input.currentFee, input.currentVsize)) {
-      return rate;
-    }
-    const next = lowestRateAboveOwn(input, plan.vsize, rate);
-    if (next <= rate) {
-      return rate;
-    }
-    rate = next;
   }
-  return rate;
 }
 
-/** The coins and fee of {@link planSpeedUp} at the chosen rate. */
+/**
+ * The coins and fee of {@link planSpeedUp} at the chosen rate: the fee of a replacement of `vsize` vB is the higher of
+ * the package fee at the rate (`ceil(rate × vsize)` plus what the ancestors lack for it, {@link packageFeeDeficit}) and
+ * the live fee plus the incremental relay fee for the new size (BIP 125 rules 3 and 4).
+ */
 function planCoins<T extends SpeedUpCandidate>(input: SpeedUpPlanInput<T>): SpeedUpPlan<T> {
   const candidates = input.candidates.filter((coin) => coin.value > feeForVsize(P2WPKH_INPUT_VBYTES, input.feeRate));
   const added: T[] = [];
   let next = 0;
   let budget = input.previousBytesBudget;
   let skipped = false;
+  // What the ancestors lack for the rate does not depend on the replacement's size; only their limits do, checked for
+  // every size below. Read once per rate.
+  const firstVsize = estimateVsize(input.inputValues.length, [input.destinationScriptLength, P2WPKH_SCRIPT_LENGTH]);
+  const packageFee = input.ancestors.size > 0 ? packageFeeDeficit(input.ancestors, firstVsize, input.feeRate) : null;
+  const ancestorsVsize = [...input.ancestors.values()].reduce((sum, ancestor) => sum + ancestor.vsize, 0);
   for (;;) {
     const inputCount = input.inputValues.length + added.length;
     const vsize = estimateVsize(inputCount, [input.destinationScriptLength, P2WPKH_SCRIPT_LENGTH]);
-    const { fee, packageFee } = speedUpFee(vsize, input.feeRate, input.currentFee, input.ancestors);
+    if (ancestorsVsize + vsize > MAX_ANCESTOR_VSIZE) {
+      // As packageFeeDeficit refuses a payment beyond the limits of its ancestors.
+      throw walletError(422, 'TooManyUnconfirmedAncestors');
+    }
+    const fee = Math.max(
+      feeForVsize(vsize, input.feeRate) + (packageFee?.fee ?? 0),
+      input.currentFee + feeForVsize(vsize, INCREMENTAL_RELAY_SAT_PER_VB),
+    );
     const totalInput =
       input.inputValues.reduce((sum, value) => sum + value, 0) + added.reduce((sum, coin) => sum + coin.value, 0);
     const rest = totalInput - input.amount - fee;

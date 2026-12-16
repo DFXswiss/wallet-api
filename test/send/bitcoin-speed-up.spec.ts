@@ -477,23 +477,15 @@ describe('the plan of a replace-by-fee speed-up', () => {
         ancestors,
       };
       const package_ = packageRate(currentFee, currentVsize, ancestors);
-      // The package rate is the lowest multiple of 0.1 at which rate × vsize (unrounded) plus what the ancestors lack
-      // reaches the live fee.
-      const reaches = (rate: number) =>
-        steps(rate) * currentVsize + 10 * packageFeeDeficit(ancestors, currentVsize, rate).fee >= 10 * currentFee;
-      expect(reaches(package_)).toBe(true);
-      if (package_ > 0) {
-        expect(reaches((steps(package_) - 1) / 10)).toBe(false);
-      }
+      // The package rate is the rate of the set a miner takes the live version with (minedWith, independent of it).
+      expect(package_).toBe(minedWith(currentFee, currentVsize, ancestors));
       const min = minimumSpeedUpRate(currentFee, currentVsize, ancestors);
       expect(steps(min)).toBe(steps(package_) + 1);
-      expect(steps(min)).toBeLessThanOrEqual(steps(feeRateOf(currentFee, currentVsize)) + 1);
       if (min > 0.1) {
         const below = (steps(min) - 1) / 10;
-        const refusal = walletError(() => planSpeedUp({ ...input, feeRate: below }));
-        expect(refusal.code).toBe('FeeRateTooLow');
-        expect(refusal.min as number).toBeGreaterThanOrEqual(min);
-        namedMinHolds(input, refusal.min as number);
+        const code = codeAt(input, below);
+        expect(['FeeRateTooLow', ...FUNDS]).toContain(code);
+        namedMinHolds(input, below);
       }
       const feeRate = (steps(min) + pick(0, 400)) / 10;
       let plan: ReturnType<typeof planSpeedUp>;
@@ -501,17 +493,12 @@ describe('the plan of a replace-by-fee speed-up', () => {
         plan = planSpeedUp({ ...input, feeRate });
       } catch (error) {
         const refusal = (error as HttpException).getResponse() as { code: string; min?: number };
-        expect([
-          'InsufficientFunds',
-          'SpeedUpSendsEverything',
-          'TooManyUnconfirmedAncestors',
-          'FeeRateTooLow',
-        ]).toContain(refusal.code);
+        expect(['FeeRateTooLow', ...FUNDS]).toContain(refusal.code);
         if (refusal.code === 'FeeRateTooLow') {
-          // Only for a replacement larger than the live version, and the rate it names builds one.
+          // Only for a replacement larger than the live version.
           expect(refusal.min).toBeGreaterThan(feeRate);
-          namedMinHolds(input, refusal.min as number);
         }
+        namedMinHolds(input, feeRate);
         continue;
       }
       built++;
@@ -546,15 +533,136 @@ describe('the plan of a replace-by-fee speed-up', () => {
       return ((error as HttpException).getResponse() as { code: string }).code;
     }
   };
+  /** The refusals other than `FeeRateTooLow`: the funds, the bound of the PSBT, the ancestor limits. */
+  const FUNDS = ['InsufficientFunds', 'SpeedUpSendsEverything', 'PsbtTooLarge', 'TooManyUnconfirmedAncestors'];
+  /** The steps below a named `min` that {@link namedMinHolds} plans (each plan scans up to `min` again). */
+  const MAX_CHECKED_STEPS = 40;
+  /** The refusal of `rate` (its code, and `min` when there is one), or null when it plans. */
+  const refusalAt = (input: Parameters<typeof planSpeedUp>[0], rate: number): Record<string, unknown> | null => {
+    try {
+      planSpeedUp({ ...input, feeRate: rate });
+      return null;
+    } catch (error) {
+      const { code, min } = (error as HttpException).getResponse() as { code: string; min?: number };
+      return min === undefined ? { code } : { code, min };
+    }
+  };
+  /**
+   * A live version with one to three unconfirmed ancestors (chained or not, some paying more than it), little change,
+   * and up to 40 further coins: a higher rate soon needs a coin, and a remainder below the dust limit often goes to the
+   * fee.
+   */
+  function littleChange(pick: (low: number, high: number) => number, random: () => number) {
+    const ancestors = new Map<string, MempoolAncestor>();
+    for (let index = 0; index < pick(1, 3); index++) {
+      const vsize = pick(100, 8_000);
+      const parents = index > 0 && random() < 0.5 ? [`t${index - 1}`] : [];
+      ancestors.set(`t${index}`, { txid: `t${index}`, fee: pick(0, vsize * 40), vsize, parents });
+    }
+    const currentVsize = pick(110, 260);
+    const paidRate = pick(10, 500) / 10;
+    const currentFee =
+      feeForVsize(currentVsize, paidRate) +
+      packageFeeDeficit(ancestors, currentVsize, paidRate).fee +
+      (random() < 0.3 ? pick(1, 500) : 0);
+    const amount = pick(10_000, 200_000);
+    return {
+      ...base,
+      inputValues: [amount + currentFee + pick(0, 3_000)],
+      amount,
+      currentFee,
+      currentVsize,
+      hasChange: random() < 0.9,
+      candidates: Array.from({ length: pick(0, 40) }, (_, index) => coin(pick(300, 60_000), `c${index}`)),
+      ancestors,
+    };
+  }
+
+  it('takes as package rate the rate of the set a miner takes the version with', () => {
+    // A version of 139 vB that paid 4,398 sat (31.7 sat/vB), with four ancestors. A miner scores the sets of the
+    // transactions not taken yet: the version's set (all of them, 172,588 sat over 5,736 vB: 30.09) scores above every
+    // ancestor's set (t2 with t0: 29.07), so the version is taken with all of them at 30.09, which rounds up to 30.1.
+    const t = (txid: string, fee: number, vsize: number, parents: string[] = []): [string, MempoolAncestor] => [
+      txid,
+      { txid, fee, vsize, parents },
+    ];
+    const four = new Map<string, MempoolAncestor>([
+      t('t0', 1_774, 316),
+      t('t1', 29_866, 803, ['t0']),
+      t('t2', 121_334, 3_919, ['t0']),
+      t('t3', 15_216, 559),
+    ]);
+    expect(packageRate(4_398, 139, four)).toBe(30.1);
+    expect(minimumSpeedUpRate(4_398, 139, four)).toBe(30.2);
+    // The criterion of what the ancestors lack at a target rate holds at 28.2 and again at 30.1, not in between: what
+    // they lack is no monotonic function of the rate, so it does not define the package rate.
+    const reaches = (rate: number) =>
+      Math.round(rate * 10) * 139 + 10 * packageFeeDeficit(four, 139, rate).fee >= 10 * 4_398;
+    expect([28.1, 28.2, 29.0, 29.1, 30.0, 30.1].map(reaches)).toEqual([false, true, true, false, false, true]);
+    // A tie: the version's set (all five ancestors and the version, 15,000 sat over 1,500 vB) and t3's set (t0 to t3,
+    // 11,000 sat over 1,100 vB) both pay 10 sat/vB, above every other set. The version's set is taken: 10.0. Taking
+    // t3's set first would leave t4 alone (t1 is taken; 2,500 sat over 100 vB) above the version's set (t4 and the
+    // version, 4,000 over 400 vB), so the version would be taken alone at 5.0. A miner may break a tie either way; the
+    // version's set gives the higher rate, so a replacement above it beats the live version whichever the miner takes.
+    const tie = new Map<string, MempoolAncestor>([
+      t('t0', 1_000, 200),
+      t('t1', 0, 400),
+      t('t2', 6_000, 300, ['t0', 't1']),
+      t('t3', 4_000, 200, ['t2']),
+      t('t4', 2_500, 100, ['t1']),
+    ]);
+    expect(packageRate(1_500, 300, tie)).toBe(10);
+    // A single parent below the rate is taken with the version; one above it first.
+    const one = (fee: number) => new Map<string, MempoolAncestor>([t('p', fee, 200)]);
+    expect(packageRate(282, 141, one(100))).toBe(feeRateOf(382, 341));
+    expect(packageRate(282, 141, one(10_000))).toBe(2);
+    expect(packageRate(282, 141, new Map())).toBe(2);
+  });
+
+  it('takes as package rate what a miner takes, for random versions with chained ancestors', () => {
+    const random = seeded(0xa11);
+    const pick = (low: number, high: number) => low + Math.floor(random() * (high - low + 1));
+    for (let round = 0; round < 3_000; round++) {
+      const ancestors = new Map<string, MempoolAncestor>();
+      const count = pick(1, 6);
+      for (let index = 0; index < count; index++) {
+        const vsize = pick(100, 5_000);
+        const parents = [...Array(index).keys()].filter(() => random() < 0.4).map((parent) => `t${parent}`);
+        ancestors.set(`t${index}`, { txid: `t${index}`, fee: pick(0, vsize * 60), vsize, parents });
+      }
+      const vsize = pick(100, 400);
+      const fee = pick(100, vsize * 60);
+      const rate = packageRate(fee, vsize, ancestors);
+      expect([round, rate]).toEqual([round, minedWith(fee, vsize, ancestors)]);
+      // Without its ancestors it is the version's own rate.
+      expect(packageRate(fee, vsize, new Map())).toBe(feeRateOf(fee, vsize));
+    }
+  });
+
   let namedMins = 0;
   /**
-   * The rate a `FeeRateTooLow` names is the lowest the prepare accepts: at it, no `FeeRateTooLow` again (a client
-   * prepares once at it); 0.1 below it, refused.
+   * What a refusal of `requested` says: `FeeRateTooLow` names the lowest rate from the requested one (and from the
+   * package minimum) up that is accepted (`min` itself plans, and every 0.1 step from there to `min` - 0.1 is refused
+   * with `FeeRateTooLow` and the same `min`); any other refusal is one of the funds, the PSBT or the ancestor limits.
+   * Up to `MAX_CHECKED_STEPS` steps below `min` are checked, the nearest ones.
    */
-  function namedMinHolds(input: Parameters<typeof planSpeedUp>[0], named: number): void {
+  function namedMinHolds(input: Parameters<typeof planSpeedUp>[0], requested: number): void {
+    const refusal = refusalAt(input, requested);
+    if (refusal === null || refusal.code !== 'FeeRateTooLow') {
+      return;
+    }
     namedMins++;
-    expect([named, codeAt(input, named)]).not.toEqual([named, 'FeeRateTooLow']);
-    expect([named, codeAt(input, Math.round(named * 10 - 1) / 10)]).not.toEqual([named, null]);
+    const min = refusal.min as number;
+    const floor = minimumSpeedUpRate(input.currentFee, input.currentVsize, input.ancestors);
+    expect([requested, min, refusalAt(input, min)]).toEqual([requested, min, null]);
+    const first = Math.max(Math.round(Math.max(floor, requested) * 10), Math.round(min * 10) - MAX_CHECKED_STEPS);
+    for (let steps = first; steps < Math.round(min * 10); steps++) {
+      expect([requested, steps / 10, refusalAt(input, steps / 10)]).toEqual([
+        requested,
+        steps / 10,
+        { code: 'FeeRateTooLow', min },
+      ]);
+    }
   }
 
   it('names in FeeRateTooLow the lowest rate it accepts, for random payments with ancestors and further coins', () => {
@@ -562,40 +670,76 @@ describe('the plan of a replace-by-fee speed-up', () => {
     const pick = (low: number, high: number) => low + Math.floor(random() * (high - low + 1));
     const before = namedMins;
     let raised = 0;
-    for (let round = 0; round < 3_000; round++) {
-      const ancestors = new Map<string, MempoolAncestor>();
-      for (let index = 0; index < pick(1, 2); index++) {
-        const vsize = pick(500, 20_000);
-        ancestors.set(`t${index}`, { txid: `t${index}`, fee: pick(0, vsize * 5), vsize, parents: [] });
-      }
-      const currentVsize = pick(110, 260);
-      const paidRate = pick(20, 300) / 10;
-      const currentFee = feeForVsize(currentVsize, paidRate) + packageFeeDeficit(ancestors, currentVsize, paidRate).fee;
-      const amount = pick(10_000, 100_000);
-      // Little change, so a higher rate soon needs a further coin and the replacement grows.
-      const input = {
-        ...base,
-        inputValues: [amount + currentFee + pick(294, 5_000)],
-        amount,
-        currentFee,
-        currentVsize,
-        candidates: Array.from({ length: pick(1, 4) }, (_, index) => coin(pick(2_000, 300_000), `c${index}`)),
-        ancestors,
-      };
+    for (let round = 0; round < 2_000; round++) {
+      const input = littleChange(pick, random);
       const rate = pick(1, 600) / 10;
-      const refusal =
-        codeAt(input, rate) === 'FeeRateTooLow' ? walletError(() => planSpeedUp({ ...input, feeRate: rate })) : null;
-      if (refusal) {
-        const floor = minimumSpeedUpRate(currentFee, currentVsize, ancestors);
+      const refusal = refusalAt(input, rate);
+      if (refusal?.code === 'FeeRateTooLow') {
+        const floor = minimumSpeedUpRate(input.currentFee, input.currentVsize, input.ancestors);
         if ((refusal.min as number) > Math.max(floor, rate)) {
           raised++;
         }
-        namedMinHolds(input, refusal.min as number);
       }
+      namedMinHolds(input, rate);
     }
     // Enough refusals, among them ones whose rate had to be raised for a larger replacement.
-    expect(namedMins - before).toBeGreaterThan(500);
+    expect(namedMins - before).toBeGreaterThan(300);
     expect(raised).toBeGreaterThan(50);
+  });
+
+  it('names the lowest accepted rate where a remainder below the dust limit lifts the own rate', () => {
+    // A live version of 138 vB that paid 88,610 sat over a parent of 2,743 vB that paid 30,305 sat. From the package
+    // minimum of 41.4 sat/vB the change pays a replacement whose own rate is too low until 41.9, where the remainder of
+    // 38 sat goes to the fee and lifts it above the live version's; no coin is added.
+    const remainder = {
+      ...base,
+      inputValues: [274_385],
+      amount: 183_812,
+      currentFee: 88_610,
+      currentVsize: 138,
+      candidates: [8_738, 8_569, 7_133, 4_793, 3_419, 890, 345].map((value) => coin(value)),
+      ancestors: new Map<string, MempoolAncestor>([['p', { txid: 'p', fee: 30_305, vsize: 2_743, parents: [] }]]),
+    };
+    expect(minimumSpeedUpRate(88_610, 138, remainder.ancestors)).toBe(41.4);
+    for (const rate of [0.1, 41.3, 41.4, 41.8]) {
+      expect([rate, refusalAt(remainder, rate)]).toEqual([rate, { code: 'FeeRateTooLow', min: 41.9 }]);
+    }
+    expect(planSpeedUp({ ...remainder, feeRate: 41.9 })).toMatchObject({
+      added: [],
+      fee: 90_573,
+      changeAddedToFee: 38,
+    });
+    // From here no coin pays a higher rate: the answer is the refusal itself, without `min`.
+    expect(refusalAt(remainder, 55.8)).toEqual({ code: 'InsufficientFunds' });
+    namedMinHolds(remainder, 0.1);
+  });
+
+  it('names the lowest accepted rate, not one step above it', () => {
+    const plan = {
+      ...base,
+      inputValues: [178_818],
+      amount: 173_972,
+      currentFee: 3_998,
+      currentVsize: 120,
+      candidates: [coin(5_506), coin(728), coin(16_855)],
+      ancestors: new Map<string, MempoolAncestor>([['p', { txid: 'p', fee: 10_566, vsize: 779, parents: [] }]]),
+    };
+    expect(refusalAt(plan, 11.3)).toEqual({ code: 'FeeRateTooLow', min: 16.5 });
+    expect(refusalAt(plan, 16.5)).toBeNull();
+    namedMinHolds(plan, 11.3);
+  });
+
+  it('refuses a further coin that would take the package beyond the ancestor limits', () => {
+    // 100,800 vB of ancestors: the live version's inputs alone (141 vB) fit, with a further coin (209 vB) they do not.
+    const heavy = {
+      ...base,
+      inputValues: [41_000],
+      feeRate: 15,
+      candidates: [coin(500_000)],
+      ancestors: new Map<string, MempoolAncestor>([['p', { txid: 'p', fee: 2_000_000, vsize: 100_800, parents: [] }]]),
+    };
+    expect(walletCode(() => planSpeedUp(heavy))).toEqual({ status: 422, code: 'TooManyUnconfirmedAncestors' });
+    expect(planSpeedUp({ ...heavy, inputValues: [100_000] })).toMatchObject({ added: [], vsize: 141 });
   });
 
   it('names the rate at which the larger replacement is accepted, not the package minimum it outgrows', () => {
@@ -635,6 +779,43 @@ describe('the plan of a replace-by-fee speed-up', () => {
     }
   });
 });
+
+/**
+ * A miner over the ancestors and the version alone, written out step by step: each round it lists every transaction
+ * not taken yet with its ancestor set among those not taken, scores each set by its fee rate (the version's set first on
+ * a tie), and takes the best set; answers the rate, rounded up to 0.1 sat/vB, of the set the version is taken with.
+ */
+function minedWith(fee: number, vsize: number, ancestors: ReadonlyMap<string, MempoolAncestor>): number {
+  const taken = new Set<string>();
+  const closure = (txid: string, into = new Set<string>()): Set<string> => {
+    if (!taken.has(txid) && !into.has(txid) && ancestors.has(txid)) {
+      into.add(txid);
+      (ancestors.get(txid) as MempoolAncestor).parents.forEach((parent) => closure(parent, into));
+    }
+    return into;
+  };
+  for (;;) {
+    const open = [...ancestors.keys()].filter((txid) => !taken.has(txid));
+    const scored = [
+      { version: true, set: new Set(open) },
+      ...open.map((txid) => ({ version: false, set: closure(txid) })),
+    ].map((entry) => {
+      const members = [...entry.set].map((txid) => ancestors.get(txid) as MempoolAncestor);
+      return {
+        ...entry,
+        fee: members.reduce((sum, each) => sum + (each.fee as number), 0) + (entry.version ? fee : 0),
+        vsize: members.reduce((sum, each) => sum + each.vsize, 0) + (entry.version ? vsize : 0),
+      };
+    });
+    // Highest rate first; the version's set first on a tie (a stable sort keeps it in front).
+    scored.sort((a, b) => b.fee * a.vsize - a.fee * b.vsize);
+    const best = scored[0];
+    if (best.version) {
+      return feeRateOf(best.fee, best.vsize);
+    }
+    best.set.forEach((txid) => taken.add(txid));
+  }
+}
 
 /** A small deterministic random generator (mulberry32), so a failure can be run again. */
 function seeded(seed: number): () => number {
