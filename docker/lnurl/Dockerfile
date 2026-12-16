@@ -5,12 +5,12 @@
 # needs the server's behaviour, not its speed, and the build is several times faster. Local and CI use only.
 FROM rust:1.95.0-slim-bookworm AS build
 ARG SPARK_SDK_TAG=0.28.3
-ARG SPARK_SDK_COMMIT=a2732768
+ARG SPARK_SDK_COMMIT=a273276885f94cdc52366b9c85993648cd1d7445
 RUN apt-get update -qqy \
   && apt-get install -qqy --no-install-recommends ca-certificates git libprotobuf-dev libssl-dev pkg-config \
     protobuf-compiler
 RUN git clone --quiet --depth 1 --branch "$SPARK_SDK_TAG" https://github.com/breez/spark-sdk.git /build/spark-sdk \
-  && case "$(git -C /build/spark-sdk rev-parse HEAD)" in "$SPARK_SDK_COMMIT"*) ;; *) exit 1 ;; esac
+  && test "$(git -C /build/spark-sdk rev-parse HEAD)" = "$SPARK_SDK_COMMIT"
 WORKDIR /build/spark-sdk
 RUN cargo build --locked -p lnurl && cp target/debug/lnurl /usr/local/bin/lnurl
 
