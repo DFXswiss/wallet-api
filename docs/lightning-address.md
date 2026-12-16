@@ -328,8 +328,9 @@ paths of section 9.**
   `{ status: "pending" | "registered" | "failed", id?, address?, errorCode? }`; `pending` before a row exists and,
   with `id`, for a row in the table state `requested`. It reads the row of the identity of the account's current Spark
   address. The address is a wallet feature: a `walletFeatures` key `lightningAddress`, set in
-  `src/config/environments/<env>.ts` like every switch. While it is off, the route answers 403 `WalletFeatureDisabled` before the session check, validation and database access
-  (`WalletFeatureGuard`, `CONTRIBUTING.md`, "Feature configuration", point 5), and the job `spark.address` is not
+  `src/config/environments/<env>.ts` like every switch. The route checks the family first (`SparkFamilyGuard`, 403
+  `WalletFamilyDisabled` while `walletFamilies.spark` is off), then the feature: while the key is off, it answers 403
+  `WalletFeatureDisabled` before the session check, validation and database access (`WalletFeatureGuard`, `CONTRIBUTING.md`, "Feature configuration", point 5), and the job `spark.address` is not
   registered. It needs `walletFamilies.spark`, so it is switched on only where that family is on (section 12, L6).
 - As today: `GET /v1/wallet/spark/sign-requests` (now also job `address`), `POST /v1/wallet/spark/sign-requests/:id/answer`
   and `POST /v1/wallet/spark/sign-requests/:id/refusal`.
@@ -401,15 +402,17 @@ renderable as a page.**
 - `/lnurlp/<name>/invoice`, the callback. The server answers 200 `{ pr, routes, verify }`; 200
   `{"status":"ERROR","reason":…}` for a missing or broken amount, an amount out of bounds or a comment that is too long
   (`lnurl_error`, `routes.rs:1929-1941`); 404 `""` for an unknown name (639-641). The edge requires the name pattern
-  and passes only the query parameters `amount` (digits) and `comment` (O4); `nostr`, `expiry` and every other
-  parameter are dropped.
+  and passes only the query parameters `amount` (digits, no longer than the digit count of `maxSendable`) and
+  `comment` (at most 255 characters); it refuses a longer value like a malformed name (below). This bound holds until
+  O4 is decided, which may relax it. `nostr`, `expiry` and every other parameter are dropped.
 - `/lnurlp/verify/<hash>`, the verify URL the server hands out (F1). The server answers 200 `{"status":"OK",…}`, or
   200 `{"status":"ERROR","reason":"Not found"}` for an unknown hash (`routes.rs:811-839`). The edge requires the hash
   to match `^[0-9a-f]{64}$`.
-- `/verify/<hash>` as decided, with the same answer and the same check; the server keeps it only for URLs that older
-  versions handed out (`main.rs:578-579`), so it is not needed (F1).
 
 **Not public, refused by the edge:**
+
+- `/verify/<hash>`, named in the decision; the server keeps it only for URLs that older versions handed out
+  (`main.rs:578-579`), so it is not needed (F1).
 
 - `/lnurlpay/*`, every method: registration, availability, recover, transfer, and the payment metadata with preimages
   (`main.rs:528-554`). Without `--ca-cert` these routes check nothing but the signature (`breez-sdk/lnurl/src/auth.rs:27-29`).
@@ -492,13 +495,13 @@ until a person orders the configuration pull requests of L6.
 
 | Step | Repository               | Content                                                                            | Acceptance test                                               |
 | ---- | ------------------------ | ---------------------------------------------------------------------------------- | ------------------------------------------------------------- |
-| L0   | wallet-api (sync)        | no LNURL server while off; the proxy forwards only the expected register signature | `syncWallet` writes no sign request and calls no LNURL server |
+| L0   | wallet-api (sync)        | no LNURL server while off; the proxy forwards only the expected register signature | `syncWallet` asks for no `signMessage`, calls no LNURL server |
 | L1   | wallet-api               | table, job `address`, `GET /v1/wallet/spark/lightning-address`                     | `test:spark` and `check:architecture`                         |
 | L2   | wallet-api (sync)        | job `spark.address`, proxy register check, derivation                              | register against a local LNURL server on regtest              |
 | L3   | DFXswiss/packages        | device rule of section 4, derivation, `WalletApi` route                            | unit tests of every message of section 4                      |
 | L4   | deployment configuration | LNURL server, internal route, edge rules                                           | the public surface of section 9, checked from outside on DEV  |
 | L5   | DFXswiss/app             | Receive shows the address and its states                                           | UI tests of `pending`, `registered`, `failed`                 |
-| L6   | wallet-api               | configuration pull requests: `dev`, then `stg` and `prd` together                  | live test on DEV, described below the table                   |
+| L6   | wallet-api               | configuration pull requests: `dev.ts`, then `stg.ts` and `prd.ts` together         | live test on DEV, described below the table                   |
 
 L0 can come first and on its own; L1 before L2 and L3; L5 after L3; L0, L2, L3 and L4 before L6. In detail:
 
@@ -507,8 +510,8 @@ L0 can come first and on its own; L1 before L2 and L3; L5 after L3; L0, L2, L3 a
   test below confirms it with the Node build. The proxy signer forwards a
   `signMessage` only as the register of an `address` job (section 4) and refuses every other one, without a sign
   request. Accepted when `npm run test:sync`
-  shows that a `syncWallet` of the pinned SDK on regtest writes no sign request and makes no request to an LNURL
-  server, and that the proxy refuses `metadata`, `recover`, `available`, `transfer-from`, `transfer-to`, `unregister`
+  shows that a `syncWallet` of the pinned SDK on regtest asks the device for no `signMessage` and makes no request to
+  an LNURL server (the claim's `prepareClaim` and the login's `signAuthenticationChallenge` stay allowed), and that the proxy refuses `metadata`, `recover`, `available`, `transfer-from`, `transfer-to`, `unregister`
   and the forms from before `v2`; and, as bypass tests, that it refuses each of these messages and a `register` when
   they come through `signAuthenticationChallenge` or the `userStatement` of `prepareStaticDepositClaim`,
   `startStaticDepositRefund` and `startWatchtowerExitRecovery`, without a sign request, while an operator challenge
@@ -516,8 +519,9 @@ L0 can come first and on its own; L1 before L2 and L3; L5 after L3; L0, L2, L3 a
 - **L1.** Migration with `spark_lightning_address` and the job `address` in `spark_sign_request`;
   `GET /v1/wallet/spark/lightning-address`, database only, behind `walletFamilies.spark` and the `walletFeatures` key
   `lightningAddress` (section 7), added to the README's list of Spark routes. Accepted
-  when `npm run test:spark` (route, table, grants, 100 % coverage; the route answers 403 `WalletFeatureDisabled` before
-  the session check while the key is off), `test/wallet-features.spec.ts` and `npm run check:architecture` (the route
+  when `npm run test:spark` (route, table, grants, 100 % coverage; the guards run in the order family
+  (`SparkFamilyGuard`), `WalletFeatureGuard`, session, and with `walletFamilies.spark` on and the key off the route
+  answers 403 `WalletFeatureDisabled` before the session check), `test/wallet-features.spec.ts` and `npm run check:architecture` (the route
   reaches nothing outside the database) pass.
 - **L2.** The job `spark.address` of section 7, the proxy's register check bound to the row, and the derivation of
   section 5 with fixed test vectors. Accepted when, in `npm run test:sync`, a wallet with scripted device answers
@@ -534,14 +538,14 @@ L0 can come first and on its own; L1 before L2 and L3; L5 after L3; L0, L2, L3 a
   the LNURL server at the sync service's pin with its own database, allow-list, mainnet
   Breez API key and `--scheme https`; the internal route from the sync service's container (section 3); the edge
   rules of section 9 on the address domain. Accepted when, on DEV from outside, the public paths answer JSON with the
-  headers of section 9, while `/lnurlpay/*`, `/webhook`, `/health`, other methods and malformed names get the edge's
-  404, and no response is ever `text/html`.
+  headers of section 9, while `/lnurlpay/*`, `/verify/<hash>`, `/webhook`, `/health`, other methods, malformed names
+  and an `amount` or `comment` over the bound of section 9 get the edge's 404, and no response is ever `text/html`.
 - **L5.** Receive shows the address with copy and QR code, and the `pending` and `failed` states. Accepted with UI
   tests of the three states; the app reads the address only through `WalletApi`.
 - **L6.** Isolated configuration pull requests, each only on a person's order (`CONTRIBUTING.md`, "Development and
   release workflow"), each for an environment where `spark` is on or together with `spark` in the same pull request:
-  first `lightningAddress` on in `dev`; then one that switches it on in `stg` and `prd` together (and in `loc` when the
-  order names it), so `stg.ts` and `prd.ts` stay equal and the deployed Staging and Production differ only during
+  first one that changes the `lightningAddress` line in `dev.ts`; then one that changes it in `stg.ts` and `prd.ts`
+  together (and in `loc.ts` when the order names it), so `stg.ts` and `prd.ts` stay equal and the deployed Staging and Production differ only during
   that ordered release, while it is tested on Staging; only the owner merges into Production. Accepted live on DEV: a new wallet gets its address at the first session; an outside wallet pays 1000 sats to it while the device is
   offline and the payment completes; the next session claims it; the same passkey on a second device shows the same
   address.
