@@ -521,7 +521,11 @@ also a transfer message from before `v2`, which has no expiry, for a name known 
   and a deposit statement still pass.
 - **L1.** Migration with `spark_lightning_address` and the job `address` in `spark_sign_request`;
   `GET /v1/wallet/spark/lightning-address`, database only, behind `walletFamilies.spark` and the `walletFeatures` key
-  `lightningAddress` (section 7), added to the README's list of Spark routes. Accepted
+  `lightningAddress` (section 7), added to the README's list of Spark routes. L1 adds the key to every
+  `src/config/environments/<env>.ts`. Deviation from `CONTRIBUTING.md`, "Feature configuration", point 7: the key
+  needs `walletFamilies.spark`, so it follows that family's deviation of point 7 and stays off wherever the family is
+  off; L6 switches it once the family is on. Where it is on is stated only in `src/config/environments/<env>.ts`.
+  Accepted
   when `npm run test:spark` (route, table, grants, 100 % coverage; the guards run in the order family
   (`SparkFamilyGuard`), `WalletFeatureGuard`, session, and with `walletFamilies.spark` on and the key off the route
   answers 403 `WalletFeatureDisabled` before the session check), `test/wallet-features.spec.ts` and `npm run check:architecture` (the route
