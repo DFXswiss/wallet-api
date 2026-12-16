@@ -254,6 +254,37 @@ describe('the payment confirmation of an e-mail account (Postgres)', () => {
     expect(await queued()).toBe(1);
   });
 
+  it('refuses a confirm or step-up challenge of the account and session with the payment digest, signed right', async () => {
+    const { token, accountId } = await emailAccount();
+    const prepared = await prepare(token);
+    const own = await begun(token, prepared);
+    const [{ sessionKey }] = await owner.query(
+      `SELECT "session_key" AS "sessionKey" FROM passkey_challenge WHERE id = $1`,
+      [own.challengeId],
+    );
+    const digest = confirmationDigest({
+      blockchain: REGTEST,
+      prepareId: prepared.body.prepareId,
+      txid: prepared.body.txid,
+    });
+    for (const purpose of ['confirm', 'step-up']) {
+      const id = randomUUID();
+      const challenge = Buffer.concat([randomBytes(32), digest]).toString('base64url');
+      await owner.query(
+        `INSERT INTO passkey_challenge (id, wallet_account_id, challenge, purpose, session_key, expires_at)
+         VALUES ($1, $2, $3, $4, $5, now() + interval '5 minutes')`,
+        [id, accountId, challenge, purpose, sessionKey],
+      );
+      expect(await submit(token, prepared, { challengeId: id, signature: signChallenge(challenge) })).toMatchObject(
+        invalid,
+      );
+    }
+    expect(await queued()).toBe(0);
+    await expect(
+      owner.query(`SELECT purpose FROM passkey_challenge WHERE purpose IN ('confirm', 'step-up') ORDER BY purpose`),
+    ).resolves.toEqual([{ purpose: 'confirm' }, { purpose: 'step-up' }]);
+  });
+
   it('answers 409 ConfirmationKeyMissing at begin for an e-mail account without a stored key', async () => {
     const { token } = await emailAccount();
     await owner.query(`UPDATE email_login SET confirm_public_key = NULL, confirm_key_version = NULL`);
