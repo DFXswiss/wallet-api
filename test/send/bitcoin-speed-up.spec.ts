@@ -1224,8 +1224,9 @@ describe('the outputs of a parent a child spends', () => {
 describe('the plan of a child that pays for its parent', () => {
   const ancestors = (fee: number | null, vsize = 200) =>
     new Map<string, MempoolAncestor>([['p', { txid: 'p', fee, vsize, parents: [] }]]);
-  const planChildPaysForParent = (input: Omit<Parameters<typeof planChild>[0], 'parentTxid'> & { parentTxid?: string }) =>
-    planChild({ parentTxid: 'p', ...input });
+  const planChildPaysForParent = (
+    input: Omit<Parameters<typeof planChild>[0], 'parentTxid'> & { parentTxid?: string },
+  ) => planChild({ parentTxid: 'p', ...input });
 
   it('lets child and parent together pay the rate', () => {
     expect(planChildPaysForParent({ inputValues: [30_000], feeRate: 10, ancestors: ancestors(100) })).toEqual({
@@ -1348,9 +1349,10 @@ describe('the plan of a child that pays for its parent', () => {
       const rate = pick(1, 400) / 10;
       const current = coreRate(parent.fee as number, parent.vsize, ofParent);
       if (Math.round(rate * 10) <= Math.round(current * 10)) {
-        expect([round, walletCode(() => planChildPaysForParent({ inputValues: [100_000], feeRate: rate, ancestors: all }))]).toEqual(
-          [round, { status: 422, code: 'ParentFeeSufficient' }],
-        );
+        expect([
+          round,
+          walletCode(() => planChildPaysForParent({ inputValues: [100_000], feeRate: rate, ancestors: all })),
+        ]).toEqual([round, { status: 422, code: 'ParentFeeSufficient' }]);
         sufficient++;
         continue;
       }
