@@ -143,7 +143,8 @@ export type OutgoingRow = {
   preparedDescendant?: boolean;
   /**
    * A broadcast payment (not a replacement) only: a mempool transaction the sync service stored spends an output of its
-   * live version ({@link spentOnwardSql}; feature `bitcoinSpeedUp`).
+   * live version ({@link spentOnwardSql}; feature `bitcoinSpeedUp`). Read only while the switch is on
+   * (`outgoingOfAccount` with `speedUp`), absent otherwise.
    */
   spentOnward?: boolean;
   /** With `replacesTxid`: `cancel` or `speedUp`; null for a payment (feature `bitcoinSpeedUp`). */
@@ -192,9 +193,9 @@ export type CancelCandidate = {
   preparedDescendant: boolean;
   /**
    * A mempool transaction the sync service stored spends an output of its live version ({@link spentOnwardSql}): a
-   * speed-up would evict it.
+   * speed-up would evict it. Read for a speed-up only (`lockOutgoing` with `speedUp`), absent otherwise.
    */
-  spentOnward: boolean;
+  spentOnward?: boolean;
   /** A live, unsubmitted prepared replacement of it exists (other than the one named to `lockOutgoing`). */
   cancelPrepared: boolean;
   /** The change address of its prepared payment, when it had change. */
@@ -398,12 +399,18 @@ const OUTGOING_COLUMNS = `o."txid", o."prepare_id" AS "prepareId", o."status", o
   COALESCE(s."txid", o."txid") AS "currentTxid", COALESCE(s."status", o."status") AS "currentStatus",
   CASE WHEN o."replaces_txid" IS NULL AND o."status" = 'broadcast' THEN ${preparedDescendantSql('o')} ELSE false END
     AS "preparedDescendant",
-  CASE WHEN o."replaces_txid" IS NULL AND o."status" = 'broadcast' THEN ${spentOnwardSql('o')} ELSE false END
-    AS "spentOnward",
   b."txid" AS "replacedByTxid", b."kind" AS "replacedByKind",
   CASE WHEN o."replaces_txid" IS NULL AND o."status" = 'broadcast' THEN o."raw_hex" END AS "signalHex",
   CASE WHEN o."replaces_txid" IS NULL AND o."status" = 'broadcast' THEN ${versionCountSql('o')} END AS "versionCount",
   o."sale"`;
+
+/**
+ * Feature `bitcoinSpeedUp`: the column `spentOnward` ({@link spentOnwardSql}) of a broadcast payment, added to a read
+ * only while the switch is on (`speedUp`); with it off the read is the one without it, and no row of `btc_utxo` is
+ * read for it.
+ */
+const spentOnwardColumn = (speedUp: boolean, condition: string) =>
+  speedUp ? `, CASE WHEN ${condition} THEN ${spentOnwardSql('o')} ELSE false END AS "spentOnward"` : '';
 
 // `live` at the moment of the read (`clock_timestamp()`), not at the start of the transaction (`now()`): a submit that
 // waited for its locks must not queue a payment that expired meanwhile (a delete of its import may have run then), and
@@ -801,12 +808,14 @@ export class SpendTransaction {
    * (wallet-api may not update the outbox): every queue of the blockchain holds the spend lock, so no replacement or
    * payment is queued meanwhile, and the caller locks the payment's prepared row ({@link lockPrepared}); the sync
    * service may confirm the payment meanwhile, which is the race a replacement always runs (the node refuses it, and
-   * the account shows `confirmedFirst`).
+   * the account shows `confirmedFirst`). `speedUp` (a speed-up, feature `bitcoinSpeedUp`) also reads `spentOnward`;
+   * a cancellation reads exactly what it read before the feature.
    */
   async lockOutgoing(
     txid: string,
     walletAccountId: string,
     exceptPrepareId: string | null = null,
+    speedUp = false,
   ): Promise<CancelCandidate | undefined> {
     const [row] = await this.runner.query(
       `SELECT o."txid", o."status", COALESCE(s."raw_hex", o."raw_hex") AS "rawHex",
@@ -815,13 +824,13 @@ export class SpendTransaction {
          o."prepare_id" AS "prepareId", o."destination", o."raw_hex" AS "paymentRawHex",
          COALESCE(s."txid", o."txid") AS "currentTxid", COALESCE(s."status", o."status") AS "currentStatus",
          c."status" AS "cancelStatus", ${hasDescendantSql('o')} AS "hasDescendant",
-         ${preparedDescendantSql('o')} AS "preparedDescendant", ${spentOnwardSql('o')} AS "spentOnward",
+         ${preparedDescendantSql('o')} AS "preparedDescendant",
          EXISTS (SELECT 1 FROM "bitcoin_prepared_payment" lp
                  WHERE lp."blockchain" = o."blockchain" AND lp."wallet_account_id" = o."wallet_account_id"
                    AND lp."replaces_txid" = o."txid" AND lp."submitted_at" IS NULL
                    AND lp."expires_at" > clock_timestamp() AND lp."id" IS DISTINCT FROM $4::uuid) AS "cancelPrepared",
          (SELECT po->>'address' FROM "bitcoin_prepared_payment" p, jsonb_array_elements(p."outputs") po
-          WHERE p."id" = COALESCE(s."prepare_id", o."prepare_id") AND po->>'kind' = 'change' LIMIT 1) AS "changeAddress"
+          WHERE p."id" = COALESCE(s."prepare_id", o."prepare_id") AND po->>'kind' = 'change' LIMIT 1) AS "changeAddress"${spentOnwardColumn(speedUp, 'true')}
        FROM ${OUTGOING_FROM}
        WHERE o."blockchain" = $1 AND o."txid" = $2 AND o."wallet_account_id" = $3
          AND o."multisig_descriptor_id" IS NULL
@@ -1377,9 +1386,11 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
     limit: number,
     importId: string | null,
     runner: Runner = this.dataSource,
+    speedUp = false,
   ): Promise<OutgoingRow[]> {
+    const spentOnward = spentOnwardColumn(speedUp, `o."replaces_txid" IS NULL AND o."status" = 'broadcast'`);
     return runner.query(
-      `SELECT ${OUTGOING_COLUMNS} FROM ${OUTGOING_FROM}
+      `SELECT ${OUTGOING_COLUMNS}${spentOnward} FROM ${OUTGOING_FROM}
        WHERE o."wallet_account_id" = $1 AND o."blockchain" = $2
          AND (o."status" IN ('queued', 'broadcast')
               OR o."updated_at" > now() - make_interval(secs => $3::double precision / 1000))

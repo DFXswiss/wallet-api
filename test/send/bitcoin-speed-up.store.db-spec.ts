@@ -827,9 +827,18 @@ describe('BitcoinSendStore and the speed-up (Postgres, role wallet_api)', () => 
       replacement_kind: 'speedUp',
       created_at: ago(200),
     });
+    // Read for a speed-up (`lockOutgoing` with `speedUp`) and while the switch is on (`outgoingOfAccount` with it).
+    const lockForSpeedUp = (byte: string) =>
+      store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.lockOutgoing(txid(byte), ACCOUNT, null, true));
+    const rowsWithSpeedUp = async () =>
+      new Map(
+        (await store.outgoingOfAccount(ACCOUNT, REGTEST, 7 * 24 * 3_600_000, 50, null, undefined, true)).map(
+          (entry) => [entry.txid, entry],
+        ),
+      );
     const spent = async () => ({
-      locked: (await lock('a'))?.spentOnward,
-      view: (await rowsOf()).get(txid('a'))?.spentOnward,
+      locked: (await lockForSpeedUp('a'))?.spentOnward,
+      view: (await rowsWithSpeedUp()).get(txid('a'))?.spentOnward,
     });
     // The live version's change unspent; an output of the replaced payment spent (it left the mempool with it), and an
     // output with the live txid on another blockchain spent: neither is the live version's.
@@ -844,18 +853,61 @@ describe('BitcoinSendStore and the speed-up (Postgres, role wallet_api)', () => 
       REGTEST,
     ]);
     expect(await spent()).toEqual({ locked: true, view: true });
-    const viewRow = (await rowsOf()).get(txid('a')) as OutgoingRow;
+    const viewRow = (await rowsWithSpeedUp()).get(txid('a')) as OutgoingRow;
     expect(outgoingView(viewRow, true, true).speedUp).toEqual({ possible: false, reason: 'PaymentSpentOnward' });
-    // The cancellation keeps its own rule: no outbox payment spends an output of it.
-    expect((await lock('a'))?.hasDescendant).toBe(false);
+    // The cancellation keeps its own rule: no outbox payment spends an output of it, and its lock reads no spend.
+    expect(await lock('a')).toMatchObject({ hasDescendant: false });
+    expect(await lock('a')).not.toHaveProperty('spentOnward');
     expect(outgoingView(viewRow, true, true).cancellable).toBe(true);
     // The view reads it for a broadcast payment only (not for the speed-up's own row); the route for every row.
-    expect((await rowsOf()).get(txid('1'))?.spentOnward).toBe(false);
+    expect((await rowsWithSpeedUp()).get(txid('1'))?.spentOnward).toBe(false);
+    // While the switch is off the account answer reads no spend.
+    expect((await rowsOf()).get(txid('a'))).not.toHaveProperty('spentOnward');
     // Without a live speed-up the payment is its own live version: its spent output counts.
     await owner.query(`UPDATE "btc_outgoing_transaction" SET "status" = 'rejected' WHERE "txid" = $1`, [txid('1')]);
     expect(await spent()).toEqual({ locked: true, view: true });
     await owner.query(`UPDATE "btc_utxo" SET "spent_by_txid" = NULL WHERE "txid" = $1`, [txid('a')]);
     expect(await spent()).toEqual({ locked: false, view: false });
+  });
+
+  it('reads the account answer and the cancel lock as before while the switch is off: no read of a stored spend', async () => {
+    await owner.query(
+      `INSERT INTO "btc_watched_address" ("blockchain", "address", "status") VALUES ($1, $2, 'synced')`,
+      [REGTEST, ADDRESS],
+    );
+    await row('a', { status: 'broadcast', created_at: ago(300) });
+    await storedOutput('a', 1, txid('f'));
+    const statements: string[] = [];
+    const recording = {
+      query: (sql: string, parameters?: unknown[]) => {
+        statements.push(sql);
+        return api.query(sql, parameters);
+      },
+    };
+    const week = 7 * 24 * 3_600_000;
+    const [offRow] = await store.outgoingOfAccount(ACCOUNT, REGTEST, week, 50, null, recording);
+    const offLock = await new SpendTransaction(recording, REGTEST).lockOutgoing(txid('a'), ACCOUNT);
+    const [onRow] = await store.outgoingOfAccount(ACCOUNT, REGTEST, week, 50, null, recording, true);
+    const onLock = await new SpendTransaction(recording, REGTEST).lockOutgoing(txid('a'), ACCOUNT, null, true);
+    const [offView, offCancel, onView, onCancel] = statements;
+    // Off: no subquery on the stored outputs, and no such column.
+    for (const sql of [offView, offCancel]) {
+      expect(sql).not.toContain('spent_by_txid');
+      expect(sql).not.toContain('btc_utxo');
+    }
+    expect(offRow).not.toHaveProperty('spentOnward');
+    expect(offLock).not.toHaveProperty('spentOnward');
+    // On: the same statement with exactly one column more.
+    const without = (sql: string, after: string) =>
+      sql.slice(0, sql.indexOf(after) + after.length) +
+      sql.slice(sql.indexOf(' AS "spentOnward"') + ' AS "spentOnward"'.length);
+    expect(without(onView, 'o."sale"')).toBe(offView);
+    expect(without(onCancel, 'AS "changeAddress"')).toBe(offCancel);
+    expect(onRow).toMatchObject({ spentOnward: true });
+    expect(onLock).toMatchObject({ spentOnward: true });
+    // Every other column reads the same.
+    expect({ ...onRow, spentOnward: undefined }).toEqual(offRow);
+    expect({ ...onLock, spentOnward: undefined }).toEqual(offLock);
   });
 
   it('reads the out-of-date versions and the unconfirmed ancestors of the parents of the history', async () => {

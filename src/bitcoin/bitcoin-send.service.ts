@@ -892,7 +892,8 @@ export class BitcoinSendService {
         if (!(speedUp ? this.speedUpEnabled : this.cancelEnabled)) {
           throw WalletErrors.walletFeatureDisabled();
         }
-        const payment = await spend.lockOutgoing(locked.replacesTxid, walletAccountId, locked.id);
+        // A speed-up also reads the stored mempool spends of the live version; a cancellation reads what it read before.
+        const payment = await spend.lockOutgoing(locked.replacesTxid, walletAccountId, locked.id, speedUp);
         if (payment) {
           await lockPaymentRow(spend, payment, walletAccountId);
         }
@@ -904,7 +905,7 @@ export class BitcoinSendService {
                 replacesTxid: payment.replacesTxid,
                 cancelStatus: payment.cancelStatus,
                 currentStatus: payment.currentStatus as OutgoingStatus,
-                hasDescendant: payment.hasDescendant || payment.preparedDescendant || payment.spentOnward,
+                hasDescendant: payment.hasDescendant || payment.preparedDescendant || payment.spentOnward === true,
                 signals: signalsFromHex(payment.paymentRawHex),
               })
             : cancelRefusal({
@@ -1138,6 +1139,8 @@ export class BitcoinSendService {
       MAX_OUTGOING_IN_VIEW,
       importId,
       db,
+      // Feature `bitcoinSpeedUp`: the stored mempool spends of each payment's live version, read only while it is on.
+      this.speedUpEnabled,
     );
     return rows.map((row) => outgoingView(row, this.cancelEnabled, this.speedUpEnabled));
   }
@@ -1381,7 +1384,7 @@ export class BitcoinSendService {
     }
 
     const prepared = await this.store.underSpendLock(blockchain, walletAccountId, async (tx) => {
-      const payment = await tx.lockOutgoing(txid, walletAccountId);
+      const payment = await tx.lockOutgoing(txid, walletAccountId, null, true);
       if (!payment) {
         throw walletError(404, 'PaymentNotFound');
       }
@@ -1394,7 +1397,7 @@ export class BitcoinSendService {
         replacesTxid: payment.replacesTxid,
         cancelStatus: payment.cancelStatus,
         currentStatus: payment.currentStatus as OutgoingStatus,
-        hasDescendant: payment.hasDescendant || payment.preparedDescendant || payment.spentOnward,
+        hasDescendant: payment.hasDescendant || payment.preparedDescendant || payment.spentOnward === true,
         signals: signalsFromHex(payment.paymentRawHex),
       });
       if (refusal) {
