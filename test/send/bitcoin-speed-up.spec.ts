@@ -16,6 +16,7 @@ import {
   errorCode,
   historyWithSpeedUp,
   minimumSpeedUpRate,
+  ownRateAbove,
   packageRate,
   parentStateRefusal,
   paysOneOf,
@@ -482,9 +483,9 @@ describe('the plan of a replace-by-fee speed-up', () => {
       const min = minimumSpeedUpRate(currentFee, currentVsize, ancestors);
       expect(steps(min)).toBe(steps(package_) + 1);
       if (min > 0.1) {
+        // Below the package minimum: always FeeRateTooLow, whatever a higher rate would answer.
         const below = (steps(min) - 1) / 10;
-        const code = codeAt(input, below);
-        expect(['FeeRateTooLow', ...FUNDS]).toContain(code);
+        expect(codeAt(input, below)).toBe('FeeRateTooLow');
         namedMinHolds(input, below);
       }
       const feeRate = (steps(min) + pick(0, 400)) / 10;
@@ -510,6 +511,13 @@ describe('the plan of a replace-by-fee speed-up', () => {
       expect(fee).toBeGreaterThanOrEqual(currentFee);
       expect(fee - currentFee).toBeGreaterThanOrEqual(feeForVsize(vsize, 0.1));
       expect(fee * currentVsize).toBeGreaterThan(currentFee * vsize);
+      // ... also in whole sat/kvB, each cut off, as Bitcoin Core up to v29 compares them.
+      expect(Math.floor((fee * 1000) / vsize)).toBeGreaterThan(Math.floor((currentFee * 1000) / currentVsize));
+      // The replacement's package rate: as a miner takes it, at least the chosen rate and above the live version's.
+      const replacementPackage = packageRate(fee, vsize, ancestors);
+      expect([round, replacementPackage]).toEqual([round, minedWith(fee, vsize, ancestors)]);
+      expect(replacementPackage).toBeGreaterThanOrEqual(feeRate);
+      expect(replacementPackage).toBeGreaterThan(package_);
       // The package pays the rate, and nothing more than the higher of the package fee and rules 3 and 4 is paid.
       const packageFee = packageFeeDeficit(ancestors, vsize, feeRate).fee;
       expect(plan.packageFee?.fee).toBe(packageFee);
@@ -641,20 +649,25 @@ describe('the plan of a replace-by-fee speed-up', () => {
 
   let namedMins = 0;
   /**
-   * What a refusal of `requested` says: `FeeRateTooLow` names the lowest rate from the requested one (and from the
-   * package minimum) up that is accepted (`min` itself plans, and every 0.1 step from there to `min` - 0.1 is refused
-   * with `FeeRateTooLow` and the same `min`); any other refusal is one of the funds, the PSBT or the ancestor limits.
+   * What a refusal of `requested` says: a request below the package minimum is always refused with `FeeRateTooLow`;
+   * `FeeRateTooLow` names the lowest rate from the requested one (and from the package minimum) up that the rate guards
+   * do not refuse (`min` itself plans, or is refused for the funds, the PSBT or the ancestor limits, never with
+   * `FeeRateTooLow`), and every 0.1 step from there to `min` - 0.1 is refused with `FeeRateTooLow` and the same `min`.
    * Up to `MAX_CHECKED_STEPS` steps below `min` are checked, the nearest ones.
    */
   function namedMinHolds(input: Parameters<typeof planSpeedUp>[0], requested: number): void {
     const refusal = refusalAt(input, requested);
+    const floor = minimumSpeedUpRate(input.currentFee, input.currentVsize, input.ancestors);
+    if (requested < floor) {
+      expect([requested, refusal?.code]).toEqual([requested, 'FeeRateTooLow']);
+    }
     if (refusal === null || refusal.code !== 'FeeRateTooLow') {
       return;
     }
     namedMins++;
     const min = refusal.min as number;
-    const floor = minimumSpeedUpRate(input.currentFee, input.currentVsize, input.ancestors);
-    expect([requested, min, refusalAt(input, min)]).toEqual([requested, min, null]);
+    const atMin = refusalAt(input, min);
+    expect([requested, min, atMin === null || FUNDS.includes(atMin.code as string)]).toEqual([requested, min, true]);
     const first = Math.max(Math.round(Math.max(floor, requested) * 10), Math.round(min * 10) - MAX_CHECKED_STEPS);
     for (let steps = first; steps < Math.round(min * 10); steps++) {
       expect([requested, steps / 10, refusalAt(input, steps / 10)]).toEqual([
@@ -709,9 +722,69 @@ describe('the plan of a replace-by-fee speed-up', () => {
       fee: 90_573,
       changeAddedToFee: 38,
     });
-    // From here no coin pays a higher rate: the answer is the refusal itself, without `min`.
+    // A rate the guards accept that change and coins do not pay is refused for that, without `min`.
     expect(refusalAt(remainder, 55.8)).toEqual({ code: 'InsufficientFunds' });
     namedMinHolds(remainder, 0.1);
+  });
+
+  it('names in FeeRateTooLow the rate at which another refusal applies, never answering it for a rate below the floor', () => {
+    // A: 7,000 sat for 140 vB over a parent of 5,000 vB that paid 500 sat (package rate 1.5), 294 sat change, no coin.
+    // At 1 sat/vB the rate is too low; the lowest rate the guards allow is 1.6, where the change does not pay the parent.
+    const parentOf = (fee: number, vsize: number) =>
+      new Map<string, MempoolAncestor>([['p', { txid: 'p', fee, vsize, parents: [] }]]);
+    const a = {
+      ...base,
+      inputValues: [40_000 + 7_000 + 294],
+      currentFee: 7_000,
+      currentVsize: 140,
+      ancestors: parentOf(500, 5_000),
+    };
+    expect(minimumSpeedUpRate(7_000, 140, a.ancestors)).toBe(1.6);
+    expect(refusalAt(a, 1)).toEqual({ code: 'FeeRateTooLow', min: 1.6 });
+    expect(refusalAt(a, 1.6)).toEqual({ code: 'InsufficientFunds' });
+    namedMinHolds(a, 1);
+    // B: 700 sat for 140 vB (5 sat/vB) that sent everything, one confirmed coin of 340 sat. At 3 sat/vB the rate is too
+    // low; at 5.1 the coin is worth less than its own fee (347 sat), so only a smaller amount could pay.
+    const b = {
+      ...base,
+      inputValues: [40_000 + 700],
+      currentFee: 700,
+      currentVsize: 140,
+      hasChange: false,
+      candidates: [coin(340)],
+    };
+    expect(refusalAt(b, 3)).toEqual({ code: 'FeeRateTooLow', min: 5.1 });
+    expect(refusalAt(b, 5.1)).toEqual({ code: 'SpeedUpSendsEverything' });
+    namedMinHolds(b, 3);
+  });
+
+  it('answers the package rate of the replacement next to the one of the live version', () => {
+    // A with 20,000 sat change at 2 sat/vB: the live version is taken at 1.5, the replacement with the parent at 2.0;
+    // its own rate, which pays for the parent, is 69.4.
+    const a = {
+      ...base,
+      inputValues: [40_000 + 7_000 + 20_000],
+      currentFee: 7_000,
+      currentVsize: 140,
+      ancestors: new Map<string, MempoolAncestor>([['p', { txid: 'p', fee: 500, vsize: 5_000, parents: [] }]]),
+    };
+    const plan = planSpeedUp({ ...a, feeRate: 2 });
+    expect(plan).toMatchObject({ fee: 9_782, vsize: 141 });
+    expect([packageRate(7_000, 140, a.ancestors), packageRate(plan.fee, plan.vsize, a.ancestors)]).toEqual([1.5, 2]);
+    expect(feeRateOf(plan.fee, plan.vsize)).toBe(69.4);
+    // Without ancestors it is the own rate.
+    const alone = planSpeedUp({ ...base, feeRate: 10 });
+    expect(packageRate(alone.fee, alone.vsize, new Map())).toBe(feeRateOf(alone.fee, alone.vsize));
+  });
+
+  it('compares own rates in whole sat/kvB, cut off, as Bitcoin Core up to v29 does', () => {
+    // The live version: 1,000 sat over 141 vB, 7,092.19 sat/kvB, 7,092 cut off.
+    expect(ownRateAbove(1_008, 142, 1_000, 141)).toBe(true); // 7,098.59: 7,098
+    expect(ownRateAbove(7_093, 1_000, 1_000, 141)).toBe(true); // exactly 7,093
+    expect(ownRateAbove(1_007, 142, 1_000, 141)).toBe(false); // 7,091.54: lower
+    // 1,000,001 over 141,000 vB is 7,092.204 sat/kvB: higher as an exact fraction, equal cut off, so refused.
+    expect(1_000_001 * 141).toBeGreaterThan(1_000 * 141_000);
+    expect(ownRateAbove(1_000_001, 141_000, 1_000, 141)).toBe(false);
   });
 
   it('names the lowest accepted rate, not one step above it', () => {
@@ -1238,6 +1311,8 @@ describe('prepareSpeedUp', () => {
     });
     expect(store.versionReads).toEqual([[payment.txid, MAX_PAYMENT_VERSIONS]]);
     expect(speedUp.currentFeeRate).toBeGreaterThanOrEqual(2);
+    // Without unconfirmed ancestors the replacement's package rate is its own rate.
+    expect(speedUp.packageFeeRate).toBe(speedUp.feeRate);
     expect(speedUp.feeRateLimits).toEqual({ min: 0.1, max: 1_000 });
     expect(speedUp).not.toHaveProperty('packageFee');
     expect(speedUp).not.toHaveProperty('fiat');
@@ -1796,6 +1871,9 @@ describe('prepareSpeedUp', () => {
     expect(speedUp).toMatchObject({
       currentFee: 582,
       currentFeeRate: 2,
+      // The pair to compare: the replacement taken with the parent at 3.0; its own rate, paying for the parent, 6.6.
+      packageFeeRate: 3,
+      feeRate: 6.6,
       // 423 sat for itself at 3 sat/vB and 500 for what the parent lacks: the parent is paid for once.
       fee: 923,
       packageFee: { fee: 500, ancestorCount: 1, ancestorVsize: 200 },

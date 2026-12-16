@@ -1545,7 +1545,10 @@ export class BitcoinSendService {
         // The rate of the live version with the unconfirmed ancestors it pays for, from which `FeeRateTooLow` counts.
         currentFeeRate: packageRate(currentFee, currentVsize, ancestors),
         fee: plan.fee,
+        // The replacement's own rate (fee over vsize), which the device checks.
         feeRate: replacementRate,
+        // The rate a miner takes the replacement with its unconfirmed ancestors at: the pair of `currentFeeRate`.
+        packageFeeRate: packageRate(plan.fee, plan.vsize, ancestors),
         additionalFee: plan.fee - currentFee,
         remaining: plan.change,
         vsize: plan.vsize,

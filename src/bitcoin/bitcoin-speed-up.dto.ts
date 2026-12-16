@@ -22,9 +22,11 @@ const FEE_RATE_PROPERTY = {
   description:
     'sat/vB in steps of 0.1, within `custom` of `GET fees` (422 `FeeRateOutOfRange` with `min` and `max` otherwise). ' +
     'A replacement needs at least the package rate of the version it replaces plus 0.1 (`currentFeeRate` of the ' +
-    'answer), and a replacement made larger by a further coin a higher own rate than that version. A rate refused ' +
-    'for either answers 422 `FeeRateTooLow` with `min`, the lowest rate from the requested one up that the route ' +
-    'accepts; a lower rate with fewer coins may also be accepted, since the accepted rates need not be one range.',
+    'answer), and a replacement a higher own rate than that version (in whole sat/kvB). A rate refused for either ' +
+    'always answers 422 `FeeRateTooLow` with `min`, the lowest 0.1 step from the requested rate up that neither ' +
+    'refuses: a prepare at `min` answers the speed-up, or at that rate 422 `InsufficientFunds`, ' +
+    '`SpeedUpSendsEverything`, `PsbtTooLarge` or `TooManyUnconfirmedAncestors`. A lower rate with fewer coins may also ' +
+    'be accepted, since the accepted rates need not be one range.',
 } as const;
 
 const BIP32_PROPERTY = {
@@ -117,7 +119,8 @@ export class BitcoinSpeedUpPrepareBaseDto {
       'sat/vB rounded up to 0.1: the rate at which a miner, selecting by ancestor score, takes the version that is ' +
       'replaced with its unconfirmed ancestors (outgoing; its own rate without such ancestors or with ancestors that ' +
       'pay at least its own rate), from which a speed-up counts (a replacement needs at least this plus 0.1); or the ' +
-      'rate of the parent with its unconfirmed ancestors (incoming).',
+      'rate of the parent with its unconfirmed ancestors (incoming). Outgoing: shown next to `packageFeeRate`, the ' +
+      'same kind of rate for the replacement.',
   })
   currentFeeRate: number;
 
@@ -126,8 +129,10 @@ export class BitcoinSpeedUpPrepareBaseDto {
 
   @ApiProperty({
     description:
-      'sat/vB: the rate of the replacement (outgoing), or of child, parent and its ancestors together (incoming), ' +
-      'rounded up to 0.1; at least the chosen rate.',
+      'sat/vB rounded up to 0.1, at least the chosen rate: outgoing, the own rate of the replacement (its fee, which ' +
+      'also pays for unconfirmed ancestors, over its vsize), which the device checks against the PSBT; incoming, the ' +
+      'rate of child, parent and its ancestors together. Outgoing, the rate to show next to `currentFeeRate` is ' +
+      '`packageFeeRate`.',
   })
   feeRate: number;
 
@@ -153,9 +158,9 @@ export class BitcoinSpeedUpPrepareBaseDto {
     type: FeeRateLimitsDto,
     description:
       'The bounds of a custom fee rate the rate was checked against (`custom` of `GET fees`). A replacement ' +
-      '(outgoing) also needs at least `currentFeeRate` plus 0.1 and, when a further coin makes it larger, a higher own ' +
-      'rate than the version it replaces; a rate refused for either answers 422 `FeeRateTooLow` with `min`, the lowest ' +
-      'rate from the requested one up that the route accepts (a lower rate with fewer coins may also be accepted).',
+      '(outgoing) also needs at least `currentFeeRate` plus 0.1 and a higher own rate than the version it replaces; a ' +
+      'rate refused for either answers 422 `FeeRateTooLow` with `min`, the lowest step from the requested one up that ' +
+      'neither refuses (see `feeRateSatPerVb` of the request for what a prepare at `min` answers).',
   })
   feeRateLimits: FeeRateLimitsDto;
 
@@ -186,6 +191,15 @@ export class BitcoinSpeedUpPrepareResponseDto extends BitcoinSpeedUpPrepareBaseD
 
   @ApiProperty({ description: 'The version it replaces: the payment or its live speed-up.' })
   currentTxid: string;
+
+  @ApiProperty({
+    description:
+      'sat/vB rounded up to 0.1: the rate at which a miner, selecting by ancestor score, takes the replacement with its ' +
+      'unconfirmed ancestors, defined as `currentFeeRate` is for the version it replaces; without such ancestors it ' +
+      'equals `feeRate`. `currentFeeRate` and `packageFeeRate` are the pair to compare (what is paid now, what the ' +
+      'speed-up pays); `feeRate` is the transaction’s own rate, which the device verifies. Only in this answer.',
+  })
+  packageFeeRate: number;
 
   @ApiProperty({
     type: [String],

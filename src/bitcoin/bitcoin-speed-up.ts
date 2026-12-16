@@ -270,11 +270,13 @@ export function minimumSpeedUpRate(
 
 /**
  * Whether a replacement of `vsize` vB that pays `fee` pays a higher rate of its own than the version it replaces
- * (`currentFee` over `currentVsize`): a node refuses a replacement whose own rate is not above it. `vsize` is an upper
- * bound of the signed replacement's size, so the signed one pays at least this rate.
+ * (`currentFee` over `currentVsize`): a node refuses a replacement whose own rate is not above it. Compared in whole
+ * sat/kvB, each rate cut off, as Bitcoin Core up to v29 compares them (`CFeeRate`); a higher rate cut off is also a
+ * higher exact rate, so newer nodes that compare exact rates accept it as well. `vsize` is an upper bound of the signed
+ * replacement's size, so the signed one pays at least this rate.
  */
-function ownRateAbove(fee: number, vsize: number, currentFee: number, currentVsize: number): boolean {
-  return fee * currentVsize > currentFee * vsize;
+export function ownRateAbove(fee: number, vsize: number, currentFee: number, currentVsize: number): boolean {
+  return Math.floor((fee * 1000) / vsize) > Math.floor((currentFee * 1000) / currentVsize);
 }
 
 /** A further coin a speed-up may add: its value and the bytes of its previous transaction the PSBT carries. */
@@ -329,8 +331,9 @@ export type SpeedUpPlan<T> = {
  *
  * Throws 422 `AncestryUnknown` while an ancestor is not fully known ({@link assertAncestryKnown}); 422 `FeeRateTooLow`
  * when the rate is below {@link minimumSpeedUpRate} of the live version's package, or when the replacement's own rate
- * would not be above the live version's own rate (a larger replacement at a low package rate), with `min`, the lowest
- * rate from the requested one (and from the package minimum) up that this function accepts ({@link lowestAcceptedRate});
+ * would not be above the live version's own rate in whole sat/kvB (a larger replacement at a low package rate), always
+ * with `min`, the lowest rate from the requested one (and from the package minimum) up that these guards do not refuse
+ * ({@link lowestAcceptedRate}): at `min` this function plans or refuses for another reason below;
  * 422 `SpeedUpSendsEverything` when the live version has no change and there is no candidate coin, 422
  * `InsufficientFunds` when change and candidates do not cover the fee (or more than {@link MAX_INPUTS} inputs would be
  * needed), 422 `PsbtTooLarge` instead when a coin was skipped for the budget, and 422 `TooManyUnconfirmedAncestors` of
@@ -356,17 +359,22 @@ function acceptedPlan<T extends SpeedUpCandidate>(input: SpeedUpPlanInput<T>, ra
 }
 
 /**
- * The rate `FeeRateTooLow` names (`min`): the lowest multiple of 0.1 sat/vB from `from` up at which the replacement is
- * planned ({@link planCoins}, with a remainder below the dust limit in its fee) and pays a higher own rate than the live
- * version, found by planning every step in turn. When the plan of a step is refused before one is accepted (the funds,
- * the bound of the PSBT, the ancestor limits), that refusal is the answer, without `min`: a prepare at that step answers
- * it as well. The steps end at the live version's own rate plus 0.1 sat/vB at the latest, which every plan meets (its
- * fee is at least that rate times its vsize, so its own rate is above the live version's). The rate may lie above the
- * bounds of a custom fee rate; a prepare at it then answers 422 `FeeRateOutOfRange`.
+ * The rate `FeeRateTooLow` names (`min`): the lowest multiple of 0.1 sat/vB from `from` up that the rate guards do not
+ * refuse, found by planning every step in turn: the first step whose plan ({@link planCoins}, with a remainder below the
+ * dust limit in its fee) pays a higher own rate than the live version, or whose plan is refused for another reason (the
+ * funds, the bound of the PSBT, the ancestor limits). A prepare at `min` answers that plan or that refusal, at that rate.
+ * The steps end at the live version's own rate plus 0.1 sat/vB at the latest, which every plan meets (its fee is at
+ * least that rate times its vsize, so its own rate is above the live version's by 100 sat/kvB). The rate may lie above
+ * the bounds of a custom fee rate; a prepare at it then answers 422 `FeeRateOutOfRange`.
  */
 function lowestAcceptedRate<T extends SpeedUpCandidate>(input: SpeedUpPlanInput<T>, from: number): number {
   for (let steps = feeRateSteps(from) as number; ; steps++) {
-    if (acceptedPlan(input, rateOfSteps(steps))) {
+    try {
+      if (acceptedPlan(input, rateOfSteps(steps))) {
+        return rateOfSteps(steps);
+      }
+    } catch {
+      // Refused for another reason than the rate: a prepare at this step answers that refusal.
       return rateOfSteps(steps);
     }
   }

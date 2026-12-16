@@ -1964,16 +1964,20 @@ account (its outbox row with `replacesTxid: null`), body `{ feeRateSatPerVb, add
   same ancestors, so the fee is the higher of the package fee at the rate (the rate for the replacement's size plus
   what the ancestors lack for it, `packageFee`) and the live version's fee plus 0.1 sat/vB for the replacement's size
   (BIP 125 rules 3 and 4); the ancestors are paid for once. A replacement larger than the live version (a further
-  coin) must also pay a higher rate of its own than the live version, or a node refuses it. A rate below
-  `currentFeeRate` plus 0.1, or one whose replacement pays no higher own rate, answers 422 `FeeRateTooLow` with `min`:
-  the lowest rate from the requested one (and from `currentFeeRate` plus 0.1) up that the route accepts, found by
-  planning every 0.1 step; a prepare at `min` is accepted (as far as the plan goes; the bounds of a custom fee rate
-  still apply), and every step between the requested rate and `min` answers the same `min`. The accepted rates need
-  not be one range: a lower rate with fewer coins, or one whose remainder below the dust limit goes to the fee, may be
-  accepted where a higher one is refused. When change and coins cannot pay a step before an accepted one is found,
-  that refusal (422 `InsufficientFunds`, `PsbtTooLarge`, `TooManyUnconfirmedAncestors`) is the answer, without `min`.
-  From the live version's own rate plus 0.1 sat/vB every replacement pays a higher own rate, so the search ends
-  there at the latest. While an unconfirmed ancestor of its inputs has no stored fee, or its chain may go beyond what
+  coin) must also pay a higher rate of its own than the live version, or a node refuses it. Own rates are compared
+  in whole sat/kvB, each cut off, as Bitcoin Core up to v29 compares them; a rate higher cut off is also higher
+  exactly, so newer nodes, which compare exact rates, accept the same replacements (a replacement that is higher only
+  as an exact fraction is refused here, with a `min` that is higher in both). A rate below `currentFeeRate` plus 0.1,
+  or one whose replacement pays no higher own rate, always answers 422 `FeeRateTooLow` with `min`: the lowest 0.1
+  step from the requested rate (and from `currentFeeRate` plus 0.1) up that neither of these two guards refuses,
+  found by planning every step. A prepare at `min` answers the speed-up, or one of the refusals of the plan at that
+  rate: 422 `InsufficientFunds`, `SpeedUpSendsEverything`, `PsbtTooLarge`, `TooManyUnconfirmedAncestors` (the bounds
+  of a custom fee rate still apply: 422 `FeeRateOutOfRange`), so a client that shows such a refusal names `min` as
+  its rate, not the rate it requested first. Every step
+  between the requested rate and `min` answers the same `min`. The accepted rates need not be one range: a lower rate
+  with fewer coins, or one whose remainder below the dust limit goes to the fee, may be accepted where a higher one is
+  refused. From the live version's own rate plus 0.1 sat/vB every replacement pays a higher own rate (by 100 sat/kvB
+  at least), so the search ends there at the latest. While an unconfirmed ancestor of its inputs has no stored fee, or its chain may go beyond what
   is stored, the package cannot be priced: 422 `AncestryUnknown` (retryable).
 - **Which payments.** A payment of a single-key wallet of the account in the status `broadcast` that signals BIP 125
   (409 `PaymentNotReplaceable` for one prepared with `rbf: false`), none of whose versions is queued (409
@@ -2061,7 +2065,12 @@ transaction; for a child the rate of the whole package), `additionalFee`, `remai
 replaced, or the parent, so the device can check recipient, amount and the current fee itself), `packageFee` when
 ancestors are paid for (always for a child), and `fiat` as on `POST prepare` (only while `fiatValues` is on). The
 outgoing route adds `replacesTxid`, `currentTxid`, `versionTransactionsHex`, `change`, `changeAddress`,
-`changeAddedToFee` and `addedInputs`; the incoming route adds `parentTxid`. `versionTransactionsHex` (array of hex
+`changeAddedToFee`, `addedInputs` and `packageFeeRate`; the incoming route adds `parentTxid`. Outgoing, `feeRate` is
+the replacement's own rate (its fee, which also pays for unconfirmed ancestors, over its vsize; the device checks it
+against the PSBT), and `packageFeeRate` the rate at which a miner takes the replacement with its unconfirmed
+ancestors, defined as `currentFeeRate` is for the live version and rounded up to 0.1 the same way (without such
+ancestors it equals `feeRate`): `currentFeeRate` and `packageFeeRate` are the pair to show as the current and the new
+rate. `versionTransactionsHex` (array of hex
 strings) holds the signed transactions of every version of the payment, in order, from the payment itself (txid
 `replacesTxid`) to the version that is replaced (txid `currentTxid`), both included, so the device can prove that the
 version it replaces belongs to the payment the customer named: one element for a first speed-up, and the last element
