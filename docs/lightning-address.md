@@ -552,7 +552,8 @@ advance (section 5), and section 10 relies on that refusal. In detail:
   Breez API key and `--scheme https`; the internal route from the sync service's container (section 3); the edge
   rules of section 9 on the address domain. Accepted when, on DEV from outside, the public paths answer JSON with the
   headers of section 9, while `/lnurlpay/*`, `/verify/<hash>`, `/webhook`, `/health`, other methods, malformed names
-  and an `amount` (millisatoshi) or `comment` over the bound of section 9 and a repeated `amount` or `comment` get the edge's 404, and no response is ever `text/html`.
+  and an `amount` (millisatoshi) or `comment` over the bound of section 9 and a repeated `amount` or `comment` get the edge's 404, and no response is ever `text/html`; and when it is
+  recorded whether the server removes old rows of `invoices` (O6).
 - **L5.** Receive shows the address with copy and QR code, and the `pending` and `failed` states. Accepted with UI
   tests of the three states; the app reads the address only through `WalletApi`. Once L0 to L4 are in, also live on
   DEV: a new wallet gets its address at the first session; an outside wallet pays 1000 sats to it while the device is
