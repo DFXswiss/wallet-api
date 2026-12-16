@@ -595,9 +595,9 @@ describe('the plan of a replace-by-fee speed-up', () => {
   }
 
   it('takes as package rate the score at which a miner takes the version', () => {
-    // A version of 139 vB that paid 4,398 sat (31.7 sat/vB), with four ancestors. A miner scores every transaction by
+    // A version of 139 vB that paid 4,398 sat (31.64 sat/vB), with four ancestors. A miner scores every transaction by
     // the lower of its own rate and its rate with its ancestors not taken yet: the version 30.09 (with all of them,
-    // 172,588 sat over 5,736 vB, below its own 31.6), above every ancestor (t2 with t0: 29.07), so it is taken with all
+    // 172,588 sat over 5,736 vB, below its own 31.64), above every ancestor (t2 with t0: 29.07), so it is taken with all
     // of them at 30.09, which rounds up to 30.1.
     const t = (txid: string, fee: number, vsize: number, parents: string[] = []): [string, MempoolAncestor] => [
       txid,
@@ -988,14 +988,10 @@ describe('the plan of a replace-by-fee speed-up', () => {
         { code: 'SpeedUpNotPossible' },
         72,
       ],
-    ])('plans %s with the stated number of plans, far below the time of a scan', (_name, input, answer, steps) => {
-      const started = process.hrtime.bigint();
+    ])('plans %s with exactly the stated number of plans', (_name, input, answer, steps) => {
       expect(refusalAt(input, 1)).toEqual(answer);
-      const elapsedMs = Number(process.hrtime.bigint() - started) / 1e6;
-      // The number of plans pins the cost, deterministically: a scan of every step plans thousands. The time limit only
-      // guards against the order of magnitude of such a scan (1.4 s to 15 s for these fixtures), not the exact speed,
-      // which a shared runner varies.
-      expect(elapsedMs).toBeLessThan(2_000);
+      // The exact number of plans is the guard of the cost, deterministically: a scan of every step plans thousands
+      // here. No time is asserted, as a shared runner's speed varies; Jest's own test timeout ends a hang.
       expect(input.plannedSteps.count).toBe(steps);
       // The stated bound: never more than one plan per 0.1 sat/vB up to the maximum, and at most three per number of
       // coins and per change of the ancestors taken alone or of the usable coins.
