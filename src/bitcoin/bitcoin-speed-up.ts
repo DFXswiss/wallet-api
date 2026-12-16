@@ -199,7 +199,7 @@ export function assertAncestryKnown(ancestors: ReadonlyMap<string, MempoolAncest
 }
 
 /** A fee over a vsize, compared without the rounding of a division. */
-type Rate = { fee: number; vsize: number };
+export type Rate = { fee: number; vsize: number };
 
 /** `a` pays a higher rate than `b`. */
 const above = (a: Rate, b: Rate): boolean => a.fee * b.vsize > b.fee * a.vsize;
@@ -284,13 +284,18 @@ export class AncestorPackage {
    */
   deficit(vsize: number, feeRate: number): PackageFee {
     this.assertLimits(vsize);
+    const left = this.left(feeRate);
+    const fee = Math.max(0, feeForVsize(left.vsize, feeRate) - left.fee);
+    return { fee, ancestorCount: this.ancestors.size, ancestorVsize: fee > 0 ? left.vsize : 0 };
+  }
+
+  /** Fee and vsize of the ancestors a miner does not take before a transaction at `feeRate` ({@link takenAlone}). */
+  left(feeRate: number): Rate {
     let paidAlone: Rate = { fee: 0, vsize: 0 };
     for (const step of this.taken.slice(0, this.takenAlone(feeRate))) {
       paidAlone = { fee: paidAlone.fee + step.set.fee, vsize: paidAlone.vsize + step.set.vsize };
     }
-    const left = { fee: this.total.fee - paidAlone.fee, vsize: this.total.vsize - paidAlone.vsize };
-    const fee = Math.max(0, feeForVsize(left.vsize, feeRate) - left.fee);
-    return { fee, ancestorCount: this.ancestors.size, ancestorVsize: fee > 0 ? left.vsize : 0 };
+    return { fee: this.total.fee - paidAlone.fee, vsize: this.total.vsize - paidAlone.vsize };
   }
 
   /**
@@ -637,6 +642,8 @@ export type ChildPlanInput = {
   /** The values of the parent's outputs the child spends, all P2WPKH. */
   inputValues: readonly number[];
   feeRate: number;
+  /** The txid of the parent, a key of `ancestors`. */
+  parentTxid: string;
   /** The parent and its unconfirmed ancestors ({@link MempoolAncestor}), the parent included. */
   ancestors: ReadonlyMap<string, MempoolAncestor>;
 };
@@ -652,6 +659,10 @@ export type ChildPlan = {
   /** Fee and vsize of the parent with its unconfirmed ancestors. */
   currentFee: number;
   currentVsize: number;
+  /** The package rate of the parent now: the score at which a miner takes it with its ancestors ({@link packageRate}). */
+  currentFeeRate: number;
+  /** The package rate of the child, with the parent and its ancestors: at least `feeRate`, above `currentFeeRate`. */
+  feeRate: number;
 };
 
 /**
@@ -660,24 +671,37 @@ export type ChildPlan = {
  * pays the rate. Throws 422
  * `AncestryUnknown` while the fee of the parent or of an ancestor is not stored, or an ancestor's chain may go beyond
  * what is stored ({@link assertAncestryKnown}: the child cannot know what it pays for), 422
- * `TooManyUnconfirmedAncestors` beyond the ancestor limits, 422 `ParentFeeSufficient` when the ancestors lack nothing
- * (the parent is mined at the rate without help), and 422 `OutputBelowCost` when less than the dust limit of a P2WPKH
- * output would remain.
+ * `TooManyUnconfirmedAncestors` beyond the ancestor limits, 422 `ParentFeeSufficient` when the parent's package rate
+ * (`currentFeeRate`, rounded up to 0.1 as answered) is at least the rate, so the lowest rate a child is planned for is
+ * `currentFeeRate + 0.1` as for a replacement, and 422 `OutputBelowCost` when less than the dust limit of a P2WPKH output
+ * would remain.
+ *
+ * Rarely the ancestors a miner does not take before the child pay more than the rate together although the parent's
+ * own package rate is below it (an ancestor that pays much is taken only with one that pays little, so the parent
+ * scores lower than all of them together): then the child lifts the parent by its own fee and the ancestors lack
+ * nothing. It still carries 1 sat for them, the least whole fee, because a child that pays nothing for its parent is
+ * refused by the device (`@dfx.swiss/wallet`, `verifyBitcoinChildPaysForParentPrepare`).
  */
 export function planChildPaysForParent(input: ChildPlanInput): ChildPlan {
   assertAncestryKnown(input.ancestors);
   const vsize = estimateVsize(input.inputValues.length, [P2WPKH_SCRIPT_LENGTH]);
-  const packageFee = new AncestorPackage(input.ancestors).deficit(vsize, input.feeRate);
-  if (packageFee.fee === 0) {
+  const parent = input.ancestors.get(input.parentTxid) as MempoolAncestor;
+  const ofParent = new Map([...input.ancestors].filter(([txid]) => txid !== input.parentTxid));
+  const currentFeeRate = packageRate(parent.fee as number, parent.vsize, ofParent);
+  if ((feeRateSteps(input.feeRate) as number) <= (feeRateSteps(currentFeeRate) as number)) {
     throw walletError(422, 'ParentFeeSufficient');
   }
+  const ancestors = new AncestorPackage(input.ancestors);
+  const deficit = ancestors.deficit(vsize, input.feeRate);
+  const packageFee =
+    deficit.fee > 0 ? deficit : { ...deficit, fee: 1, ancestorVsize: ancestors.left(input.feeRate).vsize };
   const fee = feeForVsize(vsize, input.feeRate) + packageFee.fee;
   const totalInput = input.inputValues.reduce((sum, value) => sum + value, 0);
   const value = totalInput - fee;
   if (value < DUST_THRESHOLD.wpkh) {
     throw walletError(422, 'OutputBelowCost');
   }
-  const ancestors = [...input.ancestors.values()];
+  const all = [...input.ancestors.values()];
   return {
     vsize,
     fee,
@@ -685,8 +709,10 @@ export function planChildPaysForParent(input: ChildPlanInput): ChildPlan {
     totalInput,
     packageFee,
     // Every fee is known here (assertAncestryKnown above).
-    currentFee: ancestors.reduce((sum, ancestor) => sum + (ancestor.fee as number), 0),
-    currentVsize: ancestors.reduce((sum, ancestor) => sum + ancestor.vsize, 0),
+    currentFee: all.reduce((sum, ancestor) => sum + (ancestor.fee as number), 0),
+    currentVsize: all.reduce((sum, ancestor) => sum + ancestor.vsize, 0),
+    currentFeeRate,
+    feeRate: ancestors.rateOf(fee, vsize),
   };
 }
 

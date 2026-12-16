@@ -1653,7 +1653,12 @@ export class BitcoinSendService {
       const ancestors = await tx.mempoolAncestors([txid], MAX_ANCESTOR_COUNT);
       // An ancestor whose fee or chain is not stored: the child cannot know what it pays for (retryable).
       assertAncestryKnown(ancestors);
-      const plan = planChildPaysForParent({ inputValues: free.map((output) => output.value), feeRate, ancestors });
+      const plan = planChildPaysForParent({
+        inputValues: free.map((output) => output.value),
+        feeRate,
+        parentTxid: txid,
+        ancestors,
+      });
       const destination = decodeWalletAddress(network, free[0].address);
       const inputs: BitcoinPreparedInput[] = free.map(({ txid: inputTxid, vout, value, address }) => ({
         txid: inputTxid,
@@ -1718,9 +1723,10 @@ export class BitcoinSendService {
         destination: destination.address,
         amount: plan.value,
         currentFee: plan.currentFee,
-        currentFeeRate: feeRateOf(plan.currentFee, plan.currentVsize),
+        // Package rates as a miner scores them (Bitcoin Core's ancestor score): the parent's now, the child's with it.
+        currentFeeRate: plan.currentFeeRate,
         fee: plan.fee,
-        feeRate: feeRateOf(plan.currentFee + plan.fee, plan.currentVsize + plan.vsize),
+        feeRate: plan.feeRate,
         additionalFee: plan.fee,
         remaining: plan.value,
         vsize: plan.vsize,

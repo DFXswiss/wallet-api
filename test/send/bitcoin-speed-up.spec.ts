@@ -21,7 +21,7 @@ import {
   packageRate,
   parentStateRefusal,
   paysOneOf,
-  planChildPaysForParent,
+  planChildPaysForParent as planChild,
   planSpeedUp,
   signalsReplaceability,
   speedUpRefusal,
@@ -32,7 +32,12 @@ import * as speedUpRules from '../../src/bitcoin/bitcoin-speed-up';
 import { REGTEST_PARAMS } from '../../src/bitcoin/bitcoin-network';
 import { MAX_INPUTS } from '../../src/bitcoin/coin-selection';
 import { feeForVsize, feeRateOf } from '../../src/bitcoin/fee-estimates';
-import { MAX_ANCESTOR_COUNT, MempoolAncestor, packageFeeDeficit } from '../../src/bitcoin/package-fee';
+import {
+  MAX_ANCESTOR_COUNT,
+  MAX_ANCESTOR_VSIZE,
+  MempoolAncestor,
+  packageFeeDeficit,
+} from '../../src/bitcoin/package-fee';
 import { PriceValueService } from '../../src/prices/price-value.service';
 import { RBF_SEQUENCE } from '../../src/bitcoin/psbt-builder';
 import { parseRawTransaction } from '../../src/bitcoin/raw-transaction';
@@ -1219,6 +1224,8 @@ describe('the outputs of a parent a child spends', () => {
 describe('the plan of a child that pays for its parent', () => {
   const ancestors = (fee: number | null, vsize = 200) =>
     new Map<string, MempoolAncestor>([['p', { txid: 'p', fee, vsize, parents: [] }]]);
+  const planChildPaysForParent = (input: Omit<Parameters<typeof planChild>[0], 'parentTxid'> & { parentTxid?: string }) =>
+    planChild({ parentTxid: 'p', ...input });
 
   it('lets child and parent together pay the rate', () => {
     expect(planChildPaysForParent({ inputValues: [30_000], feeRate: 10, ancestors: ancestors(100) })).toEqual({
@@ -1229,7 +1236,153 @@ describe('the plan of a child that pays for its parent', () => {
       packageFee: { fee: 1_900, ancestorCount: 1, ancestorVsize: 200 },
       currentFee: 100,
       currentVsize: 200,
+      currentFeeRate: 0.5,
+      feeRate: 10,
     });
+  });
+
+  it('answers the rates a miner takes parent and child at, not the sums of their fees over their sizes', () => {
+    // A (5,000 sat / 100 vB) and its child, the parent P (200 sat / 100 vB). A miner takes A alone at 50 sat/vB and P at
+    // 2 today; the sums over sizes would say 26 now and 23 with the child.
+    const p = (fee: number, parents: string[]): MempoolAncestor => ({ txid: 'p', fee, vsize: 100, parents });
+    const outscored = new Map<string, MempoolAncestor>([
+      ['a', { txid: 'a', fee: 5_000, vsize: 100, parents: [] }],
+      ['p', p(200, ['a'])],
+    ]);
+    expect(planChildPaysForParent({ inputValues: [30_000], feeRate: 10, ancestors: outscored })).toMatchObject({
+      fee: 1_900,
+      packageFee: { fee: 800, ancestorCount: 2, ancestorVsize: 100 },
+      currentFee: 5_200,
+      currentVsize: 200,
+      currentFeeRate: 2,
+      feeRate: 10,
+    });
+    expect(feeRateOf(5_200, 200)).toBe(26);
+    expect(feeRateOf(5_200 + 1_900, 200 + 110)).toBe(23);
+    // At 3 the parent does not pay the rate yet (the sum over sizes, 26, would refuse it); at 2 or below it does.
+    expect(planChildPaysForParent({ inputValues: [30_000], feeRate: 3, ancestors: outscored })).toMatchObject({
+      fee: 330 + 100,
+      currentFeeRate: 2,
+      feeRate: 3,
+    });
+    expect(planChildPaysForParent({ inputValues: [30_000], feeRate: 2.1, ancestors: outscored }).feeRate).toBe(2.1);
+    expect(
+      walletCode(() => planChildPaysForParent({ inputValues: [30_000], feeRate: 2, ancestors: outscored })),
+    ).toEqual({ status: 422, code: 'ParentFeeSufficient' });
+    // A parent that outscores its ancestor (P 3,000 sat / 100 vB over G 0 sat / 1,000 vB): a miner takes them together
+    // at 2.73, so the child pays for both.
+    const outscoring = new Map<string, MempoolAncestor>([
+      ['g', { txid: 'g', fee: 0, vsize: 1_000, parents: [] }],
+      ['p', p(3_000, ['g'])],
+    ]);
+    expect(planChildPaysForParent({ inputValues: [30_000], feeRate: 10, ancestors: outscoring })).toMatchObject({
+      fee: 1_100 + 8_000,
+      packageFee: { fee: 8_000, ancestorCount: 2, ancestorVsize: 1_100 },
+      currentFeeRate: 2.8,
+      feeRate: 10,
+    });
+    expect(
+      walletCode(() => planChildPaysForParent({ inputValues: [30_000], feeRate: 2.8, ancestors: outscoring })),
+    ).toEqual({ status: 422, code: 'ParentFeeSufficient' });
+    expect(planChildPaysForParent({ inputValues: [30_000], feeRate: 2.9, ancestors: outscoring }).feeRate).toBe(2.9);
+  });
+
+  it('carries 1 sat for the ancestors when they lack nothing but the parent scores below the rate', () => {
+    // t2 (with t1 and t0) scores 20.42 and is taken first below 20.42; P scores 20 after t3. At 20.5 nothing is taken
+    // before the child, and all ancestors together pay 22.8: they lack nothing, yet a miner takes P at 20 without the
+    // child and at 20.5 with it.
+    const lifted = new Map<string, MempoolAncestor>([
+      ['t0', { txid: 't0', fee: 3_500, vsize: 500, parents: [] }],
+      ['t1', { txid: 't1', fee: 1_000, vsize: 200, parents: ['t0'] }],
+      ['t2', { txid: 't2', fee: 20_000, vsize: 500, parents: ['t1'] }],
+      ['t3', { txid: 't3', fee: 12_000, vsize: 400, parents: ['t1'] }],
+      ['p', { txid: 'p', fee: 2_000, vsize: 100, parents: ['t0', 't1', 't2', 't3'] }],
+    ]);
+    expect(new AncestorPackage(lifted).deficit(110, 20.5).fee).toBe(0);
+    expect(planChildPaysForParent({ inputValues: [30_000], feeRate: 20.5, ancestors: lifted })).toMatchObject({
+      fee: 2_255 + 1,
+      packageFee: { fee: 1, ancestorCount: 5, ancestorVsize: 1_700 },
+      currentFeeRate: 20,
+      // 2,256 sat for 110 vB, taken before t2 with every ancestor: its own rate, 20.51, rounded up.
+      feeRate: 20.6,
+    });
+    expect(coreRate(2_256, 110, lifted)).toBe(20.6);
+  });
+
+  it('answers for every package the rates of the independent miner, which the device accepts', () => {
+    const random = seeded(0xc4fc);
+    const pick = (low: number, high: number) => low + Math.floor(random() * (high - low + 1));
+    let planned = 0;
+    let sufficient = 0;
+    const differs = { below: 0, above: 0 };
+    for (let round = 0; round < 20_000; round++) {
+      const pool = new Map<string, MempoolAncestor>();
+      for (let index = 0; index < pick(0, 5); index++) {
+        const vsize = pick(1, 5) * 100;
+        const parents = [...Array(index).keys()].filter(() => random() < 0.5).map((parent) => `t${parent}`);
+        pool.set(`t${index}`, {
+          txid: `t${index}`,
+          fee: pick(0, 8) * vsize * (random() < 0.5 ? 1 : 5),
+          vsize,
+          parents,
+        });
+      }
+      const parentVsize = pick(1, 5) * 100;
+      const parent: MempoolAncestor = {
+        txid: 'p',
+        fee: pick(0, 8) * parentVsize * (random() < 0.5 ? 1 : 5),
+        vsize: parentVsize,
+        parents: [...pool.keys()].filter(() => random() < 0.6),
+      };
+      // Only the parent's ancestors, as they are read.
+      const ofParent = new Map<string, MempoolAncestor>();
+      const walk = (txids: readonly string[]) =>
+        txids.forEach((txid) => {
+          if (!ofParent.has(txid)) {
+            ofParent.set(txid, pool.get(txid) as MempoolAncestor);
+            walk((pool.get(txid) as MempoolAncestor).parents);
+          }
+        });
+      walk(parent.parents);
+      const all = new Map([...ofParent, ['p', parent]]);
+      const rate = pick(1, 400) / 10;
+      const current = coreRate(parent.fee as number, parent.vsize, ofParent);
+      if (Math.round(rate * 10) <= Math.round(current * 10)) {
+        expect([round, walletCode(() => planChildPaysForParent({ inputValues: [100_000], feeRate: rate, ancestors: all }))]).toEqual(
+          [round, { status: 422, code: 'ParentFeeSufficient' }],
+        );
+        sufficient++;
+        continue;
+      }
+      const plan = planChildPaysForParent({ inputValues: [100_000], feeRate: rate, ancestors: all });
+      planned++;
+      const steps = Math.round(rate * 10);
+      const feeSteps = Math.round(plan.feeRate * 10);
+      const { fee: ancestorFee, ancestorCount, ancestorVsize } = plan.packageFee;
+      expect([
+        round,
+        plan.currentFeeRate === current,
+        plan.feeRate === coreRate(plan.fee, plan.vsize, all),
+        plan.feeRate > plan.currentFeeRate,
+        plan.feeRate >= rate,
+        // The device (`verifyBitcoinChildPaysForParentPrepare`): a rate in 0.1 steps not below the requested one, a
+        // package fee above 0 within its bounds, and a fee within `ceil(rate × vsize)` plus the package fee.
+        Math.abs(plan.feeRate * 10 - feeSteps) < 1e-6 && feeSteps >= steps,
+        ancestorFee > 0 && ancestorFee <= Math.ceil((steps * ancestorVsize) / 10),
+        ancestorCount <= MAX_ANCESTOR_COUNT && ancestorVsize <= MAX_ANCESTOR_VSIZE,
+        plan.fee <= Math.ceil((steps * plan.vsize) / 10) + ancestorFee,
+      ]).toEqual([round, true, true, true, true, true, true, true, true]);
+      const plain = feeRateOf(plan.fee + plan.currentFee, plan.vsize + plan.currentVsize);
+      if (plain < plan.feeRate) differs.below++;
+      if (plain > plan.feeRate) differs.above++;
+    }
+    expect(planned).toBeGreaterThan(5_000);
+    expect(sufficient).toBeGreaterThan(1_000);
+    // The sum of fees over sizes is often above the miner's rate and never below it: every set a miner takes before the
+    // child pays at least its score, which is at least the child's, and the child's own set pays at least the child's
+    // score, so their average does too.
+    expect(differs.above).toBeGreaterThan(1_000);
+    expect(differs.below).toBe(0);
   });
 
   it('refuses a parent or ancestor whose fee or chain is not stored, instead of paying for all of it', () => {

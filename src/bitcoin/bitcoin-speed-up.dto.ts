@@ -120,9 +120,9 @@ export class BitcoinSpeedUpPrepareBaseDto {
       'sat/vB rounded up to 0.1: the score at which a miner takes the version that is replaced, the lower of its own ' +
       'rate and its rate with its unconfirmed ancestors not taken before it (outgoing; never above its own rate, and ' +
       'its own rate without such ancestors or with ancestors that pay at least its own rate), from which a speed-up ' +
-      'counts (a replacement needs at least this plus 0.1); or the ' +
-      'rate of the parent with its unconfirmed ancestors (incoming). Outgoing: shown next to `packageFeeRate`, the ' +
-      'same kind of rate for the replacement.',
+      'counts (a replacement needs at least this plus 0.1); incoming, the same score of the parent with its ' +
+      'unconfirmed ancestors (a child needs at least this plus 0.1, else 422 `ParentFeeSufficient`), not the sum of ' +
+      'their fees over the sum of their sizes. Shown next to `packageFeeRate` (outgoing) or `feeRate` (incoming).',
   })
   currentFeeRate: number;
 
@@ -133,8 +133,9 @@ export class BitcoinSpeedUpPrepareBaseDto {
     description:
       'sat/vB rounded up to 0.1, at least the chosen rate: outgoing, the own rate of the replacement (its fee, which ' +
       'also pays for unconfirmed ancestors, over its vsize), which the device checks against the PSBT; incoming, the ' +
-      'rate of child, parent and its ancestors together. Outgoing, the rate to show next to `currentFeeRate` is ' +
-      '`packageFeeRate`.',
+      'score at which a miner takes the child with the parent and its unconfirmed ancestors (as `currentFeeRate`), ' +
+      'above `currentFeeRate`. The rate to show next to `currentFeeRate` is `packageFeeRate` outgoing, this one ' +
+      'incoming.',
   })
   feeRate: number;
 

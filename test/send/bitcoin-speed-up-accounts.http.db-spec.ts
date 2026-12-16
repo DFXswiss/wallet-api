@@ -6,6 +6,7 @@ import { PostgresQueryRunner } from 'typeorm/driver/postgres/PostgresQueryRunner
 import { bitcoinNetwork, decodeWalletAddress } from '../../src/bitcoin/bitcoin-network';
 import { BitcoinSendService } from '../../src/bitcoin/bitcoin-send.service';
 import { BitcoinSendStore } from '../../src/bitcoin/bitcoin-send.store';
+import { MAX_PREVIOUS_TRANSACTION_BYTES, parseRawTransaction } from '../../src/bitcoin/raw-transaction';
 import { WalletFamilies } from '../../src/config/wallet-families';
 import { WalletFeatures } from '../../src/config/wallet-features';
 import { TestAuthenticator } from '../architecture/test-authenticator';
@@ -14,6 +15,7 @@ import {
   DESTINATION,
   PREVIOUS_TRANSACTIONS,
   RECEIVE,
+  previousTransaction,
   signedHex,
   spendableUtxo,
 } from '../bitcoin-service.fixtures';
@@ -356,4 +358,55 @@ describe('speeding up a transaction of a prf and of a password account (Postgres
       expect(row).toEqual({ parentTxid: parent });
     },
   );
+
+  it('answers the rates a miner takes the parent at now and the child at, over an unconfirmed grandparent', async () => {
+    const token = await wallet('prf');
+    const parent = await storeOutput(30_000, '7', false);
+    // The parent's input becomes an unconfirmed grandparent of 5,000 sat for 100 vB: a miner takes it alone at 50 and
+    // the parent (100 sat, 200 vB) at 0.5; the sums of fees over sizes would say 17 now and 19.8 with the child.
+    const [grandparent] = parseRawTransaction(
+      Buffer.from(PREVIOUS_TRANSACTIONS.get(parent) as string, 'hex'),
+      MAX_PREVIOUS_TRANSACTION_BYTES,
+    ).inputs.map((input) => input.txid);
+    await owner.query(
+      `INSERT INTO btc_transaction (blockchain, txid, raw_hex, block_height, vsize, fee, status, synced_at,
+         unconfirmed_parents)
+       VALUES ($1, $2, $3, NULL, 100, 5000, 'mempool', now(), false)`,
+      [REGTEST, grandparent, previousTransaction(1_000, '8', RECEIVE).toString('hex')],
+    );
+    const child = await call(
+      'POST',
+      `${BITCOIN}/incoming/${parent}/speed-up`,
+      { addresses: [RECEIVE], feeRateSatPerVb: 10 },
+      token,
+    );
+    expect(child).toMatchObject({
+      status: 201,
+      body: {
+        kind: 'childPaysForParent',
+        currentFee: 5_100,
+        currentFeeRate: 0.5,
+        fee: 1_100 + 1_900,
+        feeRate: 10,
+        packageFee: { fee: 1_900, ancestorCount: 2, ancestorVsize: 200 },
+      },
+    });
+    // At 0.5 the parent already pays the rate as a miner takes it; at 0.6 it does not.
+    for (const [rate, status] of [
+      [0.5, 422],
+      [0.6, 201],
+    ]) {
+      const answer = await call(
+        'POST',
+        `${BITCOIN}/incoming/${parent}/speed-up`,
+        { addresses: [RECEIVE], feeRateSatPerVb: rate },
+        token,
+      );
+      expect([rate, answer.status, answer.status === 422 ? answer.body.code : answer.body.feeRate]).toEqual([
+        rate,
+        status,
+        status === 422 ? 'ParentFeeSufficient' : 0.6,
+      ]);
+    }
+  });
 });

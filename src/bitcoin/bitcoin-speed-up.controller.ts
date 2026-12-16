@@ -81,7 +81,8 @@ export class BitcoinSpeedUpController {
       'mempool, or it is an out-of-date version of a payment its sender sped up or cancelled), ' +
       '`ParentIsOutgoingPayment`, `OutputNotSpendable`, `OutputAlreadySpent`; 422 `OutputBelowCost`, ' +
       '`AncestryUnknown` (the fee or chain of the transaction or of an unconfirmed ancestor is not stored yet; ' +
-      'retryable), `ParentFeeSufficient`, `PsbtTooLarge`; ' +
+      'retryable), `ParentFeeSufficient` (the requested rate is not above `currentFeeRate`, the rate at which a ' +
+      'miner takes the transaction with its unconfirmed ancestors now), `PsbtTooLarge`; ' +
       COMMON_ERRORS,
   })
   async speedUpIncoming(

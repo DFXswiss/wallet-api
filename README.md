@@ -2050,7 +2050,12 @@ reserves, to the address of the first of them. The PSBT carries the parent once 
 as many of them as copies of the parent fit 600,000 bytes (`MAX_PREVIOUS_TRANSACTIONS_BYTES`, the bound of
 `POST prepare`) and at most 200, the largest first (a standard parent has at most 100,000 bytes without witness, so
 at least six); a parent larger than the bound answers 422 `PsbtTooLarge`. Its fee is the rate for its own size plus what the parent and its
-unconfirmed ancestors lack for the rate (`packageFee`), so child, parent and ancestors together pay the chosen rate.
+unconfirmed ancestors lack for the rate as a miner takes them (`packageFee`, the same model as the outgoing route:
+the ancestors a miner takes before the child at that rate pay for themselves), so a miner takes the child with the
+parent at the chosen rate or more. Rarely the ancestors lack nothing although the parent's package rate is below the
+rate (an ancestor that pays much is taken only together with one that pays little); the child then lifts the parent
+by its own fee and still carries 1 sat in `packageFee`, because a child that pays nothing for its parent is refused by
+the device.
 A new child of the same parent ends the account's child that was prepared before and not submitted (its submit
 answers 410 `PrepareExpired`), so a child can be prepared again at another rate; for the history such a child reserves
 nothing of its parent. 404 `ParentNotFound` when no stored transaction with this txid pays one of `addresses` (or is a
@@ -2061,12 +2066,13 @@ submit` would not queue a child of them), `ParentIsOutgoingPayment` (a payment
 of the account: use the outgoing route), `OutputNotSpendable` (no output at `addresses`), `OutputAlreadySpent`; 422
 `OutputBelowCost` (less than 294 sat would remain), `TooManyUnconfirmedAncestors` (the limits of `POST prepare`),
 `AncestryUnknown` (the fee of the transaction or of an unconfirmed ancestor is not stored yet, or an ancestor's chain
-may go beyond what is stored: the child cannot know what it pays for; retryable), `ParentFeeSufficient` (the package
-already pays the rate).
+may go beyond what is stored: the child cannot know what it pays for; retryable), `ParentFeeSufficient` (the parent's
+package rate, `currentFeeRate` of the answer, is already at least the requested rate: a child needs at least
+`currentFeeRate` plus 0.1, as a replacement does).
 
 Both answer 201 with `prepareId`, `expiresAt`, `blockchain`, `kind` (`speedUp` or `childPaysForParent`), `psbt`,
 `txid`, `destination`, `amount`, `currentFee` and `currentFeeRate` (what is paid now), `fee` and `feeRate` (the new
-transaction; for a child the rate of the whole package), `additionalFee`, `remaining` (what stays in the wallet),
+transaction), `additionalFee`, `remaining` (what stays in the wallet),
 `vsize`, `totalInput`, `inputs`, `outputs`, `feeRateLimits`, `originalTransactionHex` (the signed transaction that is
 replaced, or the parent, so the device can check recipient, amount and the current fee itself), `packageFee` when
 ancestors are paid for (always for a child), and `fiat` as on `POST prepare` (only while `fiatValues` is on). The
@@ -2076,7 +2082,11 @@ the replacement's own rate (its fee, which also pays for unconfirmed ancestors, 
 against the PSBT), and `packageFeeRate` the rate at which a miner takes the replacement with its unconfirmed
 ancestors, defined as `currentFeeRate` is for the live version and rounded up to 0.1 the same way (without such
 ancestors it equals `feeRate`): `currentFeeRate` and `packageFeeRate` are the pair to show as the current and the new
-rate. `versionTransactionsHex` (array of hex
+rate. Incoming, `currentFeeRate` is the parent's package rate (the score at which a miner takes it with its
+unconfirmed ancestors now, defined as for the live version of a payment, not the sum of their fees over the sum of
+their sizes) and `feeRate` the child's, with the parent and those ancestors, at least the chosen rate and above
+`currentFeeRate`: the pair to show; the incoming answer has no `packageFeeRate`. `currentFee` stays the sum of the
+fees of the parent and its unconfirmed ancestors. `versionTransactionsHex` (array of hex
 strings) holds the signed transactions of every version of the payment, in order, from the payment itself (txid
 `replacesTxid`) to the version that is replaced (txid `currentTxid`), both included, so the device can prove that the
 version it replaces belongs to the payment the customer named: one element for a first speed-up, and the last element
