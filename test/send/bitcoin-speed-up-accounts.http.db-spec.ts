@@ -2,6 +2,7 @@ import { INestApplication } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Test } from '@nestjs/testing';
 import { DataSource } from 'typeorm';
+import { PostgresQueryRunner } from 'typeorm/driver/postgres/PostgresQueryRunner';
 import { bitcoinNetwork, decodeWalletAddress } from '../../src/bitcoin/bitcoin-network';
 import { BitcoinSendService } from '../../src/bitcoin/bitcoin-send.service';
 import { BitcoinSendStore } from '../../src/bitcoin/bitcoin-send.store';
@@ -217,6 +218,95 @@ describe('speeding up a transaction of a prf and of a password account (Postgres
       expect(row).toEqual({ replacesTxid: payment.body.txid, kind: 'speedUp' });
     },
   );
+
+  // The production flows that run whatever bitcoinSpeedUp says (bitcoinCancel is on in PRD) read what they read before
+  // the feature: the cancellation's prepare and submit never read the stored mempool spends of a payment, and the
+  // account answer reads them, the reservations and the parents of the history only while the switch is on.
+  describe('the statements of the cancel flow and of the account answer', () => {
+    /** The SQL statements the service runs while `work` runs (every query of a connection of the app). */
+    async function statementsOf(work: () => Promise<unknown>): Promise<string[]> {
+      const spy = jest.spyOn(PostgresQueryRunner.prototype, 'query');
+      try {
+        await work();
+        return spy.mock.calls.map(([sql]) => String(sql));
+      } finally {
+        spy.mockRestore();
+      }
+    }
+    // The read of the stored spends of a payment's live version (spentOnwardSql of bitcoin-send.store.ts); the chain's
+    // own read of unspent outputs (`spent_by_txid IS NULL`) is develop's and stays.
+    const SPENDS = '"btc_utxo" su';
+    const RESERVATIONS = 'p."parent_txid" IS NOT DISTINCT FROM u."txid"';
+    const ANCESTORS = '"unconfirmed_parents" AS "unconfirmedParents"';
+    const reads = (statements: string[], fragment: string) => statements.filter((sql) => sql.includes(fragment));
+
+    /** A broadcast payment of a prf account; answers its session and txid. */
+    async function broadcastPayment(): Promise<{ token: string; txid: string }> {
+      const token = await wallet('prf');
+      const payment = await call(
+        'POST',
+        `${BITCOIN}/prepare`,
+        {
+          addresses: [RECEIVE, CHANGE],
+          changeAddress: CHANGE,
+          destination: DESTINATION,
+          amount: '40000',
+          feeRateSatPerVb: 2,
+        },
+        token,
+      );
+      expect((await submit(token, payment.body)).status).toBe(202);
+      await broadcast(payment.body.txid);
+      return { token, txid: payment.body.txid };
+    }
+
+    /** Prepares and submits the cancellation of `txid`, recording the statements of each. */
+    async function cancel(token: string, txid: string): Promise<{ prepare: string[]; submit: string[] }> {
+      let prepared: Answer | undefined;
+      const prepare = await statementsOf(async () => {
+        prepared = await call('POST', `${BITCOIN}/outgoing/${txid}/cancel`, {}, token);
+      });
+      expect(prepared?.status).toBe(201);
+      let submitted: Answer | undefined;
+      const submitStatements = await statementsOf(async () => {
+        submitted = await submit(token, (prepared as Answer).body);
+      });
+      expect(submitted?.status).toBe(202);
+      return { prepare, submit: submitStatements };
+    }
+
+    const account = (token: string) =>
+      statementsOf(async () => {
+        expect((await call('POST', `${BITCOIN}/account`, { addresses: [RECEIVE, CHANGE] }, token)).status).toBe(200);
+      });
+
+    it('reads no stored spend in a cancellation while bitcoinSpeedUp is on, and reads it for the account answer', async () => {
+      const { token, txid } = await broadcastPayment();
+      // The account answer of a broadcast payment reads its stored spends while the switch is on.
+      expect(reads(await account(token), SPENDS)).toHaveLength(1);
+      const { prepare, submit: submitted } = await cancel(token, txid);
+      expect(prepare.length).toBeGreaterThan(0);
+      expect(submitted.length).toBeGreaterThan(0);
+      expect([...reads(prepare, SPENDS), ...reads(submitted, SPENDS)]).toEqual([]);
+    });
+
+    it('reads no stored spend, reservation or parent of the history while bitcoinSpeedUp is off', async () => {
+      const { token, txid } = await broadcastPayment();
+      const features = app.get(WalletFeatures);
+      const off = jest
+        .spyOn(features, 'isEnabled')
+        .mockImplementation((feature) => feature !== 'bitcoinSpeedUp' && feature !== 'transactionPasskeyConfirmation');
+      try {
+        const answer = await account(token);
+        expect(answer.length).toBeGreaterThan(0);
+        expect([...reads(answer, SPENDS), ...reads(answer, RESERVATIONS), ...reads(answer, ANCESTORS)]).toEqual([]);
+        const { prepare, submit: submitted } = await cancel(token, txid);
+        expect([...reads(prepare, SPENDS), ...reads(submitted, SPENDS)]).toEqual([]);
+      } finally {
+        off.mockRestore();
+      }
+    });
+  });
 
   it.each(['prf', 'password'] as const)(
     'speeds up an incoming transaction of a %s account by a child that pays for it',
