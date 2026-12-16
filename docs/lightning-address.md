@@ -620,9 +620,9 @@ Open points for the owner or for a run:
   and the bech32 LNURL form `/lnurlp/<name>` (needed only if the app shows an LNURL QR code instead of the address).
 - **O6, to be measured or checked.** Acceptance of L2: a register through the proxy signers
   and a device with the delays of [spark-spike.md](spark-spike.md), section 4; that the SDK's Node build reaches the
-  internal route through the container's host entry (its HTTP goes through the runtime's `fetch`). Acceptance of L4
-  and L6: a payment to the address while the device is offline and its claim at the next session; whether the server
-  removes old rows of `invoices`.
+  internal route through the container's host entry (its HTTP goes through the runtime's `fetch`). Acceptance of L5
+  and L6: a payment to the address while the device is offline and its claim at the next session; of L4: whether the
+  server removes old rows of `invoices`.
 - **O7, the Breez API key.** On mainnet the server does not start without a default API key, to which it attributes
   the receives (`main.rs:138-141`, 304-318; `breez-sdk/lnurl/README.md:148-154`). Which key each environment's server
   uses is the owner's decision; only that server reads it.
