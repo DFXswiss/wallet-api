@@ -10,11 +10,13 @@ import { txidFromSerialization } from '../../src/bitcoin/psbt-builder';
 import { outgoingView, signalsFromHex } from '../../src/bitcoin/bitcoin-send.service';
 import { OutgoingRow } from '../../src/bitcoin/bitcoin-send.store';
 import {
+  HistorySpeedUpView,
   SpeedUpFacts,
   childInputs,
   errorCode,
   historyWithSpeedUp,
   minimumSpeedUpRate,
+  packageRate,
   parentStateRefusal,
   paysOneOf,
   planChildPaysForParent,
@@ -27,8 +29,8 @@ import {
 import * as speedUpRules from '../../src/bitcoin/bitcoin-speed-up';
 import { REGTEST_PARAMS } from '../../src/bitcoin/bitcoin-network';
 import { MAX_INPUTS } from '../../src/bitcoin/coin-selection';
-import { feeRateOf } from '../../src/bitcoin/fee-estimates';
-import { MAX_ANCESTOR_COUNT, MempoolAncestor } from '../../src/bitcoin/package-fee';
+import { feeForVsize, feeRateOf } from '../../src/bitcoin/fee-estimates';
+import { MAX_ANCESTOR_COUNT, MempoolAncestor, packageFeeDeficit } from '../../src/bitcoin/package-fee';
 import { PriceValueService } from '../../src/prices/price-value.service';
 import { RBF_SEQUENCE } from '../../src/bitcoin/psbt-builder';
 import { parseRawTransaction } from '../../src/bitcoin/raw-transaction';
@@ -90,8 +92,8 @@ describe('the rules of a speed-up', () => {
     [{ replacesTxid: TXID }, 'SpeedUpNotPossible'],
     [{ status: 'confirmed' }, 'PaymentAlreadyConfirmed'],
     [{ currentStatus: 'confirmed' }, 'PaymentAlreadyConfirmed'],
-    // Replaced by its speed-up in a block (also an older one while a newer one is out; Review 2, F1): the store reads
-    // that speed-up as the live version, so the payment reached its destination.
+    // Replaced by its speed-up in a block (also an older one while a newer one is out): the store reads that speed-up
+    // as the live version, so the payment reached its destination.
     [{ status: 'replaced', currentStatus: 'confirmed' }, 'PaymentAlreadyConfirmed'],
     [{ status: 'replaced', currentStatus: 'confirmed', cancelStatus: 'broadcast' }, 'PaymentAlreadyConfirmed'],
     [{ status: 'replaced' }, 'PaymentCancelled'],
@@ -149,7 +151,7 @@ describe('the rules of a speed-up', () => {
     expect(versionChain(payment, many, many[MAX_PAYMENT_VERSIONS - 1].txid)).toBeNull();
   });
 
-  it('reads whether a stored transaction pays one of the scripts (F4)', () => {
+  it('reads whether a stored transaction pays one of the scripts', () => {
     const { store } = sendSetup();
     const output = store.fund(30_000, '7', RECEIVE, false);
     const rawHex = store.transactions.get(output.txid) as string;
@@ -236,7 +238,7 @@ describe('the plan of a replace-by-fee speed-up', () => {
     ancestors: new Map<string, MempoolAncestor>(),
   };
 
-  // Review 2, F2: the coins a speed-up adds stay within the bound of prepare on the previous transactions of the PSBT.
+  // The coins a speed-up adds stay within the bound of prepare on the previous transactions of the PSBT.
   it('skips a coin whose previous transaction does not fit the rest of the budget', () => {
     const tight = { ...base, inputValues: [41_000], feeRate: 15 };
     // 5,000 carries 600 bytes of the 1,000 left: it fits and pays.
@@ -380,9 +382,183 @@ describe('the plan of a replace-by-fee speed-up', () => {
     expect(plan.packageFee).toEqual({ fee: 1_900, ancestorCount: 1, ancestorVsize: 200 });
     expect(plan.fee).toBe(1_410 + 1_900);
   });
+
+  // A 141 vB payment that paid 91,410 sat: 10 sat/vB for itself and a parent of 10,000 vB that paid 10,000 sat.
+  const parent = new Map<string, MempoolAncestor>([['p', { txid: 'p', fee: 10_000, vsize: 10_000, parents: [] }]]);
+  const paidForParent = { ...base, inputValues: [500_000], currentFee: 91_410, currentVsize: 141, ancestors: parent };
+
+  it('bounds a payment that paid for unconfirmed ancestors by the rate of its package', () => {
+    expect(packageRate(91_410, 141, parent)).toBe(10);
+    expect(minimumSpeedUpRate(91_410, 141, parent)).toBe(10.1);
+    // Its own rate would be 648.3 sat/vB; the package is what a miner weighs.
+    expect(minimumSpeedUpRate(91_410, 141)).toBe(648.4);
+    expect(walletError(() => planSpeedUp({ ...paidForParent, feeRate: 10 }))).toEqual({
+      code: 'FeeRateTooLow',
+      min: 10.1,
+    });
+    // Without ancestors the package is the payment alone.
+    expect(packageRate(282, 141, new Map())).toBe(2);
+    expect(packageRate(283, 141, new Map())).toBe(2.1);
+  });
+
+  it('prices a payment that paid for unconfirmed ancestors by its package, without paying for them twice', () => {
+    // At 12 sat/vB: 12 × 10,141 vB less the parent's 10,000 sat. Rule 3: at least 91,410; rule 4: 20,282 above it, at
+    // least 0.1 × 141 = 15.
+    expect(planSpeedUp({ ...paidForParent, feeRate: 12 })).toMatchObject({
+      vsize: 141,
+      fee: 111_692,
+      packageFee: { fee: 110_000, ancestorCount: 1, ancestorVsize: 10_000 },
+    });
+    // At the lowest rate the package pays 10.1 sat/vB: 1,425 + 101,000 - 10,000, above rules 3 and 4 (91,410 + 15).
+    expect(planSpeedUp({ ...paidForParent, feeRate: 10.1 }).fee).toBe(92_425);
+  });
+
+  it('asks for a rate at which a larger replacement still pays a higher own rate than the live version', () => {
+    // Its change does not pay 12 sat/vB for the package: a further coin makes the replacement 209 vB. At 12 sat/vB its
+    // own rate would be 112,508 / 209 = 538 sat/vB, below the live version's 648.3, which a node refuses.
+    const larger = {
+      ...paidForParent,
+      inputValues: [40_000 + 91_410 + 1_000],
+      amount: 40_000,
+      candidates: [coin(200_000)],
+    };
+    expect(walletError(() => planSpeedUp({ ...larger, feeRate: 12 }))).toEqual({ code: 'FeeRateTooLow', min: 14.3 });
+    const plan = planSpeedUp({ ...larger, feeRate: 14.3 });
+    expect(plan).toMatchObject({ vsize: 209, fee: 135_989, added: [coin(200_000)] });
+    expect(plan.fee * 141).toBeGreaterThan(91_410 * 209);
+  });
+
+  it('refuses a payment whose unconfirmed ancestors are not fully stored', () => {
+    const unknownFee = new Map<string, MempoolAncestor>([['p', { txid: 'p', fee: null, vsize: 200, parents: [] }]]);
+    expect(walletCode(() => planSpeedUp({ ...base, ancestors: unknownFee }))).toEqual({
+      status: 422,
+      code: 'AncestryUnknown',
+    });
+    const unknownChain = new Map<string, MempoolAncestor>([
+      ['p', { txid: 'p', fee: 100, vsize: 200, parents: [], unknownParents: true }],
+    ]);
+    expect(walletCode(() => planSpeedUp({ ...base, ancestors: unknownChain }))).toEqual({
+      status: 422,
+      code: 'AncestryUnknown',
+    });
+  });
+
+  it('keeps the replacement rules for random payments with unconfirmed ancestors', () => {
+    const random = seeded(0x5eed);
+    const pick = (low: number, high: number) => low + Math.floor(random() * (high - low + 1));
+    const steps = (rate: number) => Math.round(rate * 10);
+    let built = 0;
+    for (let round = 0; round < 400; round++) {
+      // One to three ancestors, some of them paying more than the payment's rate (mined alone), chained or not.
+      const ancestors = new Map<string, MempoolAncestor>();
+      for (let index = 0; index < pick(1, 3); index++) {
+        const vsize = pick(100, 3_000);
+        const txid = `t${index}`;
+        const parents = index > 0 && random() < 0.5 ? [`t${index - 1}`] : [];
+        ancestors.set(txid, { txid, fee: pick(0, vsize * 30), vsize, parents });
+      }
+      // The live version as prepare built it: its own rate plus what the ancestors lacked, and maybe a little more.
+      const currentVsize = pick(110, 260);
+      const paidRate = pick(10, 400) / 10;
+      const currentFee =
+        feeForVsize(currentVsize, paidRate) +
+        packageFeeDeficit(ancestors, currentVsize, paidRate).fee +
+        (random() < 0.3 ? pick(1, 50) : 0);
+      const amount = pick(10_000, 200_000);
+      const liveChange = random() < 0.2 ? 0 : pick(294, 300_000);
+      const input = {
+        ...base,
+        inputValues: [amount + currentFee + liveChange],
+        amount,
+        currentFee,
+        currentVsize,
+        hasChange: liveChange > 0,
+        candidates: Array.from({ length: pick(0, 3) }, (_, index) => coin(pick(1_000, 400_000), `c${index}`)),
+        ancestors,
+      };
+      const package_ = packageRate(currentFee, currentVsize, ancestors);
+      // The package rate is the lowest at which the live fee covers itself and what the ancestors lack.
+      const needs = (rate: number) =>
+        feeForVsize(currentVsize, rate) + packageFeeDeficit(ancestors, currentVsize, rate).fee;
+      expect(needs(package_)).toBeGreaterThanOrEqual(currentFee);
+      if (package_ > 0) {
+        expect(needs((steps(package_) - 1) / 10)).toBeLessThan(currentFee);
+      }
+      const min = minimumSpeedUpRate(currentFee, currentVsize, ancestors);
+      expect(steps(min)).toBe(steps(package_) + 1);
+      expect(steps(min)).toBeLessThanOrEqual(steps(feeRateOf(currentFee, currentVsize)) + 1);
+      if (min > 0.1) {
+        expect(walletError(() => planSpeedUp({ ...input, feeRate: (steps(min) - 1) / 10 }))).toEqual({
+          code: 'FeeRateTooLow',
+          min,
+        });
+      }
+      const feeRate = (steps(min) + pick(0, 400)) / 10;
+      let plan: ReturnType<typeof planSpeedUp>;
+      try {
+        plan = planSpeedUp({ ...input, feeRate });
+      } catch (error) {
+        const refusal = (error as HttpException).getResponse() as { code: string; min?: number };
+        expect([
+          'InsufficientFunds',
+          'SpeedUpSendsEverything',
+          'TooManyUnconfirmedAncestors',
+          'FeeRateTooLow',
+        ]).toContain(refusal.code);
+        if (refusal.code === 'FeeRateTooLow') {
+          // Only for a replacement larger than the live version, and the rate it names builds one.
+          expect(refusal.min).toBeGreaterThan(feeRate);
+        }
+        continue;
+      }
+      built++;
+      const { fee, vsize, change, changeAddedToFee, totalInput } = plan;
+      expect(totalInput).toBe(amount + change + fee);
+      expect(change === 0 || change >= 294).toBe(true);
+      expect(changeAddedToFee === 0 || change === 0).toBe(true);
+      // BIP 125 rules 3 and 4, and an own rate above the live version's.
+      expect(fee).toBeGreaterThanOrEqual(currentFee);
+      expect(fee - currentFee).toBeGreaterThanOrEqual(feeForVsize(vsize, 0.1));
+      expect(fee * currentVsize).toBeGreaterThan(currentFee * vsize);
+      // The package pays the rate, and nothing more than the higher of the package fee and rules 3 and 4 is paid.
+      const packageFee = packageFeeDeficit(ancestors, vsize, feeRate).fee;
+      expect(plan.packageFee?.fee).toBe(packageFee);
+      expect(fee - changeAddedToFee).toBe(
+        Math.max(feeForVsize(vsize, feeRate) + packageFee, currentFee + feeForVsize(vsize, 0.1)),
+      );
+      // Within what the device allows for the requested rate.
+      expect(fee - changeAddedToFee).toBeLessThanOrEqual(
+        Math.max(feeForVsize(vsize, feeRate), currentFee + feeForVsize(vsize, 0.1)) + packageFee,
+      );
+    }
+    expect(built).toBeGreaterThan(200);
+  });
 });
 
-describe('the outputs of a parent a child spends (Review 2, F2)', () => {
+/** A small deterministic random generator (mulberry32), so a failure can be run again. */
+function seeded(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4_294_967_296;
+  };
+}
+
+/** The code and the details of a wallet error thrown by `run`. */
+function walletError(run: () => unknown): Record<string, unknown> {
+  try {
+    run();
+  } catch (error) {
+    const { code, min } = (error as HttpException).getResponse() as Record<string, unknown>;
+    return min === undefined ? { code } : { code, min };
+  }
+  throw new Error('Expected a wallet error');
+}
+
+describe('the outputs of a parent a child spends', () => {
   const output = (vout: number, value: number) => ({ vout, value });
   const outputs = [output(0, 1_000), output(1, 5_000), output(2, 3_000), output(3, 5_000)];
 
@@ -417,11 +593,33 @@ describe('the plan of a child that pays for its parent', () => {
       currentFee: 100,
       currentVsize: 200,
     });
-    // An unknown fee counts as 0.
-    expect(planChildPaysForParent({ inputValues: [30_000], feeRate: 10, ancestors: ancestors(null) })).toMatchObject({
-      fee: 1_100 + 2_000,
-      currentFee: 0,
-    });
+  });
+
+  it('refuses a parent or ancestor whose fee or chain is not stored, instead of paying for all of it', () => {
+    // Counted as 0, the child would pay for the whole parent and show a current fee of 0; the parent may well pay the
+    // rate itself (ParentFeeSufficient), which only its fee tells.
+    expect(
+      walletCode(() => planChildPaysForParent({ inputValues: [30_000], feeRate: 10, ancestors: ancestors(null) })),
+    ).toEqual({ status: 422, code: 'AncestryUnknown' });
+    const withGrandparent = (fee: number | null, unknownParents = false) =>
+      new Map<string, MempoolAncestor>([
+        ['p', { txid: 'p', fee: 100, vsize: 200, parents: ['g'] }],
+        ['g', { txid: 'g', fee, vsize: 300, parents: [], unknownParents }],
+      ]);
+    expect(
+      walletCode(() =>
+        planChildPaysForParent({ inputValues: [30_000], feeRate: 10, ancestors: withGrandparent(null) }),
+      ),
+    ).toEqual({ status: 422, code: 'AncestryUnknown' });
+    expect(
+      walletCode(() =>
+        planChildPaysForParent({ inputValues: [30_000], feeRate: 10, ancestors: withGrandparent(50, true) }),
+      ),
+    ).toEqual({ status: 422, code: 'AncestryUnknown' });
+    // Known: child, parent and grandparent pay the rate together.
+    expect(
+      planChildPaysForParent({ inputValues: [30_000], feeRate: 10, ancestors: withGrandparent(50) }),
+    ).toMatchObject({ fee: 1_100 + 5_000 - 150, currentFee: 150, currentVsize: 500 });
   });
 
   it('refuses a parent that pays the rate itself, and outputs below the cost', () => {
@@ -621,7 +819,7 @@ function storeChange(store: ReturnType<typeof sendSetup>['store'], version: Prep
 const prepareOnChange = (service: ReturnType<typeof sendSetup>['service']) =>
   service.prepare(ACCOUNT, REGTEST, prepareDto({ addresses: [CHANGE], amount: '10000', includeUnconfirmed: true }));
 
-describe('a payment of the account on an output of a payment that is sped up (Review 1, F1)', () => {
+describe('a payment of the account on an output of a payment that is sped up', () => {
   it('refuses the speed-up while a payment prepared on the change waits, and checks it again at submit', async () => {
     const { service, store, payment } = await sent();
     storeChange(store, payment);
@@ -1081,7 +1279,7 @@ describe('prepareSpeedUp', () => {
     await expect(submit(service, speedUp)).resolves.toMatchObject({ body: { txid: speedUp.txid } });
   });
 
-  it('adds only coins whose previous transactions fit the bound of prepare after the live inputs (Review 2, F2)', async () => {
+  it('adds only coins whose previous transactions fit the bound of prepare after the live inputs', async () => {
     const { service, store, payment } = await sent({ fund: 41_000 });
     const liveBytes = (store.transactions.get(payment.inputs[0].txid) as string).length / 2;
     const speed = () =>
@@ -1226,7 +1424,7 @@ describe('prepareSpeedUp', () => {
     expect(await walletCodeAsync(speed)).toEqual({ status: 429, code: 'PrepareRateLimited' });
     count.mockResolvedValueOnce(0).mockResolvedValueOnce(MAX_LIVE_PREPARES);
     expect(await walletCodeAsync(speed)).toEqual({ status: 429, code: 'PrepareRateLimited' });
-    // The early count leaves out the replacements of the payment that the prepare ends under the lock (F2): a speed-up
+    // The early count leaves out the replacements of the payment that the prepare ends under the lock: a speed-up
     // or a cancellation of it prepared before does not use up the cap.
     count.mockClear();
     await speed();
@@ -1297,6 +1495,69 @@ describe('prepareSpeedUp', () => {
     const speedUp = await context.service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb: 10 });
     expect(speedUp.packageFee).toEqual({ fee: 1_900, ancestorCount: 1, ancestorVsize: 200 });
     expect(speedUp.fee).toBe(1_410 + 1_900);
+  });
+
+  it('counts the rate of a payment that paid for its parent over its package, and pays for the parent once', async () => {
+    const context = sendSetup({ features: featuresWith(NO_CONFIRMATION) });
+    const parent = context.store.fund(100_000, '7', RECEIVE, false);
+    context.store.mempool.set(parent.txid, { txid: parent.txid, fee: 100, vsize: 200, parents: [] });
+    context.store.synced(CHANGE);
+    // 2 sat/vB for the payment and its parent: 282 sat for itself and 300 for what the parent lacks.
+    const payment = await context.service.prepare(ACCOUNT, REGTEST, prepareDto({ includeUnconfirmed: true }));
+    expect(payment.fee).toBe(582);
+    await submit(context.service, payment);
+    const speed = (feeRateSatPerVb: number) =>
+      context.service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb });
+    // Its own rate is 4.2 sat/vB, its package's 2: a replacement at 3 sat/vB is mined sooner, and rules 3 and 4 hold.
+    expect(await details(() => speed(2))).toMatchObject({ code: 'FeeRateTooLow', min: 2.1 });
+    const speedUp = await speed(3);
+    expect(speedUp).toMatchObject({
+      currentFee: 582,
+      currentFeeRate: 2,
+      // 423 sat for itself at 3 sat/vB and 500 for what the parent lacks: the parent is paid for once.
+      fee: 923,
+      packageFee: { fee: 500, ancestorCount: 1, ancestorVsize: 200 },
+      additionalFee: 923 - 582,
+    });
+    // An ancestor whose fee the sync service has not stored (yet): the route cannot price the package.
+    context.store.mempool.get(parent.txid)!.fee = null;
+    expect(await walletCodeAsync(() => speed(10))).toEqual({ status: 422, code: 'AncestryUnknown' });
+    context.store.mempool.get(parent.txid)!.fee = 100;
+    context.store.mempool.get(parent.txid)!.unknownParents = true;
+    expect(await walletCodeAsync(() => speed(10))).toEqual({ status: 422, code: 'AncestryUnknown' });
+  });
+
+  it('refuses a payment whose live version a stored mempool transaction spends, on the route, the row and at submit', async () => {
+    const { service, store, payment } = await sent();
+    const vout = storeChange(store, payment);
+    const speed = () => service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb: 10 });
+    const row = async () => (await service.outgoing(ACCOUNT, REGTEST, null)).find((view) => view.txid === payment.txid);
+    const change = store.outputs.find((output) => output.txid === payment.txid && output.vout === vout)!;
+    // Before: possible. A speed-up prepared now and submitted after the spend appeared is refused at submit.
+    expect((await row())?.speedUp).toEqual({ possible: true });
+    const early = await speed();
+    // Its change spent by a transaction sent outside this service (another app of the same seed): a speed-up would
+    // evict that transaction.
+    change.spentBy = 'e'.repeat(64);
+    expect(await walletCodeAsync(speed)).toEqual({ status: 409, code: 'PaymentSpentOnward' });
+    expect(await row()).toMatchObject({
+      speedUp: { possible: false, reason: 'PaymentSpentOnward' },
+      cancellable: true,
+    });
+    expect(await walletCodeAsync(() => submit(service, early))).toEqual({ status: 409, code: 'PaymentSpentOnward' });
+    // An output of an older version spent onward says nothing about the live version.
+    delete change.spentBy;
+    const speedUp = await speed();
+    await submit(service, speedUp);
+    change.spentBy = 'e'.repeat(64);
+    expect((await row())?.speedUp).toEqual({ possible: true });
+    // Its live version's change spent onward does.
+    const liveVout = storeChange(store, speedUp);
+    store.outputs.find((output) => output.txid === speedUp.txid && output.vout === liveVout)!.spentBy = 'f'.repeat(64);
+    expect((await row())?.speedUp).toEqual({ possible: false, reason: 'PaymentSpentOnward' });
+    expect(
+      await walletCodeAsync(() => service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb: 20 })),
+    ).toEqual({ status: 409, code: 'PaymentSpentOnward' });
   });
 });
 
@@ -1393,7 +1654,7 @@ describe('submitting a speed-up', () => {
     ]);
   });
 
-  it('reads the outputs live prepared payments reserve for the history, only while the feature is on (F3)', async () => {
+  it('reads the outputs live prepared payments reserve for the history, only while the feature is on', async () => {
     const { service, store, features, payment } = await sent();
     const vout = storeChange(store, payment);
     expect(await service.speedUpReservations(ACCOUNT, REGTEST)).toEqual(new Set());
@@ -1497,7 +1758,7 @@ describe('prepareChildPaysForParent', () => {
     expect(await walletCodeAsync(() => child(context))).toEqual({ status: 409, code: 'OutputAlreadySpent' });
   });
 
-  it('spends the outputs of the parent that fit the bound of prepare (Review 2, F2)', async () => {
+  it('spends the outputs of the parent that fit the bound of prepare', async () => {
     const context = incoming();
     const bound = jest.spyOn(speedUpRules, 'childInputs');
     await child(context);
@@ -1542,7 +1803,7 @@ describe('prepareChildPaysForParent', () => {
     ).toEqual({ status: 409, code: 'ParentIsOutgoingPayment' });
   });
 
-  it('answers a stored transaction that pays none of the addresses as an unknown txid (F4)', async () => {
+  it('answers a stored transaction that pays none of the addresses as an unknown txid', async () => {
     const context = incoming();
     const unknown = await walletCodeAsync(() => child(context, {}, 'f'.repeat(64)));
     expect(unknown).toEqual({ status: 404, code: 'ParentNotFound' });
@@ -1570,7 +1831,7 @@ describe('prepareChildPaysForParent', () => {
     });
   });
 
-  it('supersedes a child of the same parent prepared before and not submitted (F3)', async () => {
+  it('supersedes a child of the same parent prepared before and not submitted', async () => {
     const context = incoming();
     const count = jest.spyOn(context.store, 'countLive');
     const first = await child(context);
@@ -1614,7 +1875,7 @@ describe('prepareChildPaysForParent', () => {
   it('refuses outputs that are not the wallet’s, already spent, or too small, and a parent that pays enough', async () => {
     const context = incoming();
     context.store.synced(CHANGE);
-    // A parent that pays none of the addresses is not answered (F4); one that pays them without a stored output there
+    // A parent that pays none of the addresses is not answered; one that pays them without a stored output there
     // is not spendable.
     expect(await walletCodeAsync(() => child(context, { addresses: [CHANGE] }))).toEqual({
       status: 404,
@@ -1632,15 +1893,24 @@ describe('prepareChildPaysForParent', () => {
 
     const small = incoming({ value: 3_000 });
     expect(await walletCodeAsync(() => child(small))).toEqual({ status: 422, code: 'OutputBelowCost' });
-    // An unknown fee of the parent counts as 0.
-    const unknownFee = incoming({ fee: null });
-    await expect(child(unknownFee)).resolves.toMatchObject({ currentFee: 0, fee: 3_100 });
   });
 
   it('refuses a parent whose ancestry is not known or beyond the limits of prepare', async () => {
     const context = incoming();
     context.store.mempool.get(context.parent)!.unknownParents = true;
     expect(await walletCodeAsync(() => child(context))).toEqual({ status: 422, code: 'AncestryUnknown' });
+    // A parent whose fee the sync service has not stored: the child would pay for all of it and show a current fee of
+    // 0, although the parent may pay the rate itself.
+    const unknownFee = incoming({ fee: null });
+    expect(await walletCodeAsync(() => child(unknownFee))).toEqual({ status: 422, code: 'AncestryUnknown' });
+    expect(unknownFee.store.prepared.size).toBe(0);
+    // An unconfirmed ancestor of the parent without a stored fee likewise.
+    const grandparent = incoming();
+    grandparent.store.mempool.get(grandparent.parent)!.parents = ['9'.repeat(64)];
+    grandparent.store.mempool.set('9'.repeat(64), { txid: '9'.repeat(64), fee: null, vsize: 300, parents: [] });
+    expect(await walletCodeAsync(() => child(grandparent))).toEqual({ status: 422, code: 'AncestryUnknown' });
+    grandparent.store.mempool.get('9'.repeat(64))!.fee = 50;
+    await expect(child(grandparent)).resolves.toMatchObject({ currentFee: 150, currentFeeRate: 0.3 });
     // A chain of more unconfirmed ancestors than a payment may have.
     const deep = incoming();
     let previous = deep.parent;
@@ -1723,5 +1993,154 @@ describe('prepareChildPaysForParent', () => {
     });
     expect(prepared.fiat).toEqual(fiat);
     expect(prices.paymentFiat).toHaveBeenLastCalledWith(27_000, 3_000, REGTEST);
+  });
+
+  it('refuses a parent that is an out-of-date version of a payment, on the route and on the history row', async () => {
+    // A payment of another account of this service pays DESTINATION, an address of this account.
+    const { service, store, features, payment } = await sent();
+    store.synced(DESTINATION);
+    const raw = signedHex(payment);
+    const vout = payment.outputs.findIndex((output) => output.kind === 'destination');
+    store.outputs.push({ txid: payment.txid, vout, value: 40_000, address: DESTINATION, blockHeight: null });
+    store.transactions.set(payment.txid, raw);
+    store.parents.set(payment.txid, { status: 'mempool', blockHeight: null, rawHex: raw });
+    store.mempool.set(payment.txid, { txid: payment.txid, fee: 282, vsize: 141, parents: [] });
+    const childOf = () =>
+      service.prepareChildPaysForParent(OTHER_ACCOUNT, REGTEST, payment.txid, {
+        addresses: [DESTINATION],
+        feeRateSatPerVb: 10,
+      });
+    const entry: HistoryView = {
+      txid: payment.txid,
+      confirmed: false,
+      height: null,
+      time: null,
+      confirmations: 0,
+      netAmount: 40_000,
+      fee: 282,
+      direction: 'incoming',
+    };
+    const utxos: UtxoView[] = [
+      {
+        txid: payment.txid,
+        vout,
+        value: 40_000,
+        address: DESTINATION,
+        confirmed: false,
+        height: null,
+        confirmations: 0,
+      },
+    ];
+    const history = async () =>
+      service
+        .historyWithSpeedUp(
+          { history: [entry], utxos },
+          [],
+          new Set(),
+          await service.speedUpParents(REGTEST, { history: [entry] }),
+        )
+        .history.map((row) => (row as HistorySpeedUpView).speedUp)[0];
+    // While it is the live version of its payment, a child of it can be prepared.
+    expect(await history()).toEqual({ possible: true });
+    const early = await childOf();
+    await service.cancel(OTHER_ACCOUNT, REGTEST, early.prepareId);
+    // Its sender speeds it up: its outputs leave the mempool with it, and submit would never queue a child of them.
+    const speedUp = await service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb: 10 });
+    await submit(service, speedUp);
+    const before = store.prepared.size;
+    expect(await walletCodeAsync(childOf)).toEqual({ status: 409, code: 'ParentReplaced' });
+    expect(store.prepared.size).toBe(before);
+    expect(await history()).toEqual({ possible: false, reason: 'ParentReplaced' });
+    // Off: nothing is read.
+    jest.spyOn(features, 'isEnabled').mockImplementation(speedUpOff);
+    const read = jest.spyOn(store, 'speedUpParents');
+    expect(await service.speedUpParents(REGTEST, { history: [entry] })).toBeUndefined();
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it('answers AncestryUnknown on the history row while the parent’s fee or an ancestor is not stored', async () => {
+    const context = incoming({ fee: null });
+    const entry: HistoryView = {
+      txid: context.parent,
+      confirmed: false,
+      height: null,
+      time: null,
+      confirmations: 0,
+      netAmount: 30_000,
+      fee: 0,
+      direction: 'incoming',
+    };
+    const utxos: UtxoView[] = [
+      {
+        txid: context.parent,
+        vout: 0,
+        value: 30_000,
+        address: RECEIVE,
+        confirmed: false,
+        height: null,
+        confirmations: 0,
+      },
+    ];
+    const history = async (rows: HistoryView[] = [entry]) =>
+      context.service
+        .historyWithSpeedUp(
+          { history: rows, utxos },
+          [],
+          new Set(),
+          await context.service.speedUpParents(REGTEST, { history: rows }),
+        )
+        .history.map((row) => (row as HistorySpeedUpView).speedUp);
+    expect(await history()).toEqual([{ possible: false, reason: 'AncestryUnknown' }]);
+    expect(await walletCodeAsync(() => child(context))).toEqual({ status: 422, code: 'AncestryUnknown' });
+    context.store.mempool.get(context.parent)!.fee = 100;
+    expect(await history()).toEqual([{ possible: true }]);
+    context.store.mempool.get(context.parent)!.unknownParents = true;
+    expect(await history()).toEqual([{ possible: false, reason: 'AncestryUnknown' }]);
+    // Confirmed and outgoing rows are not read: their answer needs no ancestors.
+    context.store.ancestorReads.length = 0;
+    await history([
+      { ...entry, txid: 'c'.repeat(64), confirmed: true, height: 100 },
+      { ...entry, txid: 'd'.repeat(64), direction: 'outgoing' },
+    ]);
+    expect(context.store.ancestorReads).toEqual([]);
+  });
+});
+
+describe('speedUp of the history rows with what the incoming route reads', () => {
+  const entry = (txid: string): HistoryView => ({
+    txid,
+    confirmed: false,
+    height: null,
+    time: null,
+    confirmations: 0,
+    netAmount: 1,
+    fee: 1,
+    direction: 'incoming',
+  });
+  const utxo = (txid: string): UtxoView => ({
+    txid,
+    vout: 0,
+    value: 1,
+    address: RECEIVE,
+    confirmed: false,
+    height: null,
+    confirmations: 0,
+  });
+
+  it('answers ParentReplaced, OutputAlreadySpent and AncestryUnknown in the order of the route', () => {
+    const rows = historyWithSpeedUp(
+      ['1', '2', '3', '4', '5'].map(entry),
+      [],
+      [utxo('1'), utxo('3'), utxo('4'), utxo('5')],
+      new Set(['5:0']),
+      { stale: new Set(['1', '2']), ancestryUnknown: new Set(['1', '2', '3', '5']) },
+    );
+    expect(rows.map((row) => [row.txid, row.speedUp])).toEqual([
+      ['1', { possible: false, reason: 'ParentReplaced' }],
+      ['2', { possible: false, reason: 'ParentReplaced' }],
+      ['3', { possible: false, reason: 'AncestryUnknown' }],
+      ['4', { possible: true }],
+      ['5', { possible: false, reason: 'OutputAlreadySpent' }],
+    ]);
   });
 });

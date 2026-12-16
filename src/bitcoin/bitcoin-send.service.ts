@@ -36,8 +36,12 @@ import { cancellationState, cancelRefusal, replacementFee, vsizeOf } from './bit
 import { BitcoinSale, parseSale, storedSale } from './bitcoin-sale';
 import type { HistoryView, UtxoView } from './account-view';
 import {
+  SpeedUpParents,
+  ancestryUnknown,
+  assertAncestryKnown,
   childInputs,
   historyWithSpeedUp,
+  packageRate,
   parentStateRefusal,
   paysOneOf,
   planChildPaysForParent,
@@ -420,8 +424,9 @@ function speedUpFields(
     replacesTxid: row.replacesTxid ?? null,
     cancelStatus: row.cancelStatus ?? null,
     currentStatus: row.currentStatus ?? row.status,
-    // A live prepared payment of the account on an output of it counts as well, as for the route.
-    hasDescendant: row.hasDescendant === true || row.preparedDescendant === true,
+    // A live prepared payment of the account on an output of it, and a stored mempool spend of an output of its live
+    // version, count as well, as for the route.
+    hasDescendant: row.hasDescendant === true || row.preparedDescendant === true || row.spentOnward === true,
     signals: signalsFromHex(row.signalHex),
   });
   // At the version limit the route refuses the next speed-up (`versionChain`), after the refusals above.
@@ -899,7 +904,7 @@ export class BitcoinSendService {
                 replacesTxid: payment.replacesTxid,
                 cancelStatus: payment.cancelStatus,
                 currentStatus: payment.currentStatus as OutgoingStatus,
-                hasDescendant: payment.hasDescendant || payment.preparedDescendant,
+                hasDescendant: payment.hasDescendant || payment.preparedDescendant || payment.spentOnward,
                 signals: signalsFromHex(payment.paymentRawHex),
               })
             : cancelRefusal({
@@ -1078,17 +1083,40 @@ export class BitcoinSendService {
   }
 
   /**
+   * Feature `bitcoinSpeedUp`: what the incoming route reads of the parents the history rows of `view` name (its
+   * unconfirmed rows that are not outgoing), on `db` when given (the read snapshot of `account`), for
+   * {@link historyWithSpeedUp}: the out-of-date versions of a payment and those whose fee or unconfirmed ancestry is not
+   * stored. Undefined, and nothing read, while it is off.
+   */
+  async speedUpParents(
+    blockchain: string,
+    view: { history: readonly HistoryView[] },
+    db?: Queryable,
+  ): Promise<SpeedUpParents | undefined> {
+    if (!this.speedUpEnabled) {
+      return undefined;
+    }
+    const txids = view.history.filter((entry) => !entry.confirmed && entry.direction !== 'outgoing').map((e) => e.txid);
+    const { stale, ancestors } = await this.store.speedUpParents(blockchain, txids, MAX_ANCESTOR_COUNT, db);
+    return {
+      stale: new Set(stale),
+      ancestryUnknown: new Set([...ancestors].filter(([, found]) => ancestryUnknown(found)).map(([txid]) => txid)),
+    };
+  }
+
+  /**
    * Feature `bitcoinSpeedUp`: the history rows of an account answer with `speedUp` and `replacementKind`
    * ({@link historyWithSpeedUp}) while it is on, an output in `reserved` ({@link speedUpReservations}) counting as taken
-   * as for the route; while it is off they are answered as they are.
+   * and `parents` ({@link speedUpParents}) read as for the route; while it is off they are answered as they are.
    */
   historyWithSpeedUp<T extends { history: HistoryView[]; utxos: UtxoView[] }>(
     view: T,
     outgoing: readonly BitcoinOutgoingDto[],
     reserved: ReadonlySet<string> = new Set(),
+    parents?: SpeedUpParents,
   ): T {
     return this.speedUpEnabled
-      ? { ...view, history: historyWithSpeedUp(view.history, outgoing, view.utxos, reserved) }
+      ? { ...view, history: historyWithSpeedUp(view.history, outgoing, view.utxos, reserved, parents) }
       : view;
   }
 
@@ -1359,13 +1387,14 @@ export class BitcoinSendService {
       }
       await lockPaymentRow(tx, payment, walletAccountId);
       // A payment of the account prepared on an output of the payment (its change, `includeUnconfirmed`) and not
-      // submitted yet counts as a descendant: the speed-up would leave it without its input. Checked again at submit.
+      // submitted yet counts as a descendant: the speed-up would leave it without its input. So does a stored mempool
+      // transaction that spends an output of the live version (one sent outside this service). Checked again at submit.
       const refusal = speedUpRefusal({
         status: payment.status,
         replacesTxid: payment.replacesTxid,
         cancelStatus: payment.cancelStatus,
         currentStatus: payment.currentStatus as OutgoingStatus,
-        hasDescendant: payment.hasDescendant || payment.preparedDescendant,
+        hasDescendant: payment.hasDescendant || payment.preparedDescendant || payment.spentOnward,
         signals: signalsFromHex(payment.paymentRawHex),
       });
       if (refusal) {
@@ -1401,7 +1430,7 @@ export class BitcoinSendService {
         [...new Set(payment.inputs.map((input) => input.txid))],
         MAX_ANCESTOR_COUNT,
       );
-      // The PSBT carries the previous transaction of every input (Review 2, F2): what the live version's inputs carry
+      // The PSBT carries the previous transaction of every input: what the live version's inputs carry
       // counts against the bound of prepare first, the added coins get the rest.
       const livePrevious = await tx.previousTransactions([...new Set(payment.inputs.map((input) => input.txid))]);
       const liveBytes = payment.inputs.reduce((sum, input) => sum + (livePrevious.get(input.txid)?.length ?? 0) / 2, 0);
@@ -1510,7 +1539,8 @@ export class BitcoinSendService {
         changeAddress: plan.change > 0 ? change.address : null,
         changeAddedToFee: plan.changeAddedToFee,
         currentFee,
-        currentFeeRate: feeRateOf(currentFee, currentVsize),
+        // The rate of the live version with the unconfirmed ancestors it pays for, from which `FeeRateTooLow` counts.
+        currentFeeRate: packageRate(currentFee, currentVsize, ancestors),
         fee: plan.fee,
         feeRate: replacementRate,
         additionalFee: plan.fee - currentFee,
@@ -1585,6 +1615,12 @@ export class BitcoinSendService {
       if (sent) {
         throw walletError(409, 'ParentIsOutgoingPayment');
       }
+      // An out-of-date version of a payment (its sender in this system sped it up or cancelled it) leaves the mempool
+      // with its outputs: `POST prepare` does not offer them and submit never queues a payment on them (410
+      // `PrepareExpired`), so a child of it is refused here already.
+      if ((await tx.staleInputs([txid])).length > 0) {
+        throw walletError(409, 'ParentReplaced');
+      }
       const unresolved = await tx.unresolved(walletAccountId);
       if (unresolved) {
         throw paymentUnresolved(unresolved);
@@ -1600,16 +1636,15 @@ export class BitcoinSendService {
       if (unspent.length === 0) {
         throw walletError(409, 'OutputAlreadySpent');
       }
-      // The PSBT carries the parent once per input: as many of its outputs as fit the bound of prepare (Review 2, F2).
+      // The PSBT carries the parent once per input: as many of its outputs as fit the bound of prepare.
       const free = childInputs(
         unspent,
         (parent as ParentTransaction).rawHex.length / 2,
         MAX_PREVIOUS_TRANSACTIONS_BYTES,
       );
       const ancestors = await tx.mempoolAncestors([txid], MAX_ANCESTOR_COUNT);
-      if ([...ancestors.values()].some((ancestor) => ancestor.unknownParents === true)) {
-        throw walletError(422, 'AncestryUnknown');
-      }
+      // An ancestor whose fee or chain is not stored: the child cannot know what it pays for (retryable).
+      assertAncestryKnown(ancestors);
       const plan = planChildPaysForParent({ inputValues: free.map((output) => output.value), feeRate, ancestors });
       const destination = decodeWalletAddress(network, free[0].address);
       const inputs: BitcoinPreparedInput[] = free.map(({ txid: inputTxid, vout, value, address }) => ({

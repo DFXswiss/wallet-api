@@ -183,13 +183,120 @@ export function speedUpView(refusal: HttpException | null): SpeedUpView {
 }
 
 /**
- * The lowest fee rate a replacement of a version that paid `fee` for `vsize` may choose: that version's rate, rounded
- * up to the next 0.1 sat/vB ({@link feeRateOf}), plus {@link INCREMENTAL_RELAY_SAT_PER_VB}.
+ * Whether an unconfirmed ancestor of a speed-up is not fully known: its fee is not stored (`fee` null), or its own
+ * unconfirmed parents may go beyond what is stored (`unknownParents`). A speed-up then cannot price the package, so both
+ * routes refuse it with 422 `AncestryUnknown` (retryable: the sync service stores the fee or the chain later).
  */
-export function minimumSpeedUpRate(fee: number, vsize: number): number {
+export function ancestryUnknown(ancestors: ReadonlyMap<string, MempoolAncestor>): boolean {
+  return [...ancestors.values()].some((ancestor) => ancestor.fee === null || ancestor.unknownParents === true);
+}
+
+/** 422 `AncestryUnknown` while {@link ancestryUnknown}. */
+export function assertAncestryKnown(ancestors: ReadonlyMap<string, MempoolAncestor>): void {
+  if (ancestryUnknown(ancestors)) {
+    throw walletError(422, 'AncestryUnknown');
+  }
+}
+
+/**
+ * The rate a version that paid `fee` for `vsize` pays for itself together with the unconfirmed ancestors it pays for
+ * (its package): the lowest multiple of 0.1 sat/vB at which `ceil(rate × vsize)` plus what the ancestors lack for that
+ * rate ({@link packageFeeDeficit}) reaches `fee`. Without ancestors this is its own rate rounded up to the next 0.1
+ * sat/vB ({@link feeRateOf}); with ancestors it is at most that, since the fee also pays for them. Every ancestor's fee
+ * must be known ({@link assertAncestryKnown}).
+ */
+export function packageRate(fee: number, vsize: number, ancestors: ReadonlyMap<string, MempoolAncestor>): number {
+  const own = feeRateSteps(feeRateOf(fee, vsize)) as number;
+  if (ancestors.size === 0) {
+    return rateOfSteps(own);
+  }
+  const needs = (steps: number) =>
+    feeForVsize(vsize, rateOfSteps(steps)) + packageFeeDeficit(ancestors, vsize, rateOfSteps(steps)).fee;
+  // The need grows with the rate, and the own rate always reaches `fee`: the lowest step that reaches it.
+  let low = 0;
+  let high = own;
+  while (low < high) {
+    const middle = Math.floor((low + high) / 2);
+    if (needs(middle) >= fee) {
+      high = middle;
+    } else {
+      low = middle + 1;
+    }
+  }
+  return rateOfSteps(high);
+}
+
+/**
+ * The lowest fee rate a replacement of a version that paid `fee` for `vsize` may choose: the rate of that version's
+ * package ({@link packageRate}; its own rate without unconfirmed ancestors), plus {@link INCREMENTAL_RELAY_SAT_PER_VB}.
+ */
+export function minimumSpeedUpRate(
+  fee: number,
+  vsize: number,
+  ancestors: ReadonlyMap<string, MempoolAncestor> = new Map(),
+): number {
   return rateOfSteps(
-    (feeRateSteps(feeRateOf(fee, vsize)) as number) + (feeRateSteps(INCREMENTAL_RELAY_SAT_PER_VB) as number),
+    (feeRateSteps(packageRate(fee, vsize, ancestors)) as number) +
+      (feeRateSteps(INCREMENTAL_RELAY_SAT_PER_VB) as number),
   );
+}
+
+/**
+ * The fee of a replacement of `vsize` vB at `feeRate` whose inputs have the unconfirmed `ancestors`, which replaces a
+ * version that paid `currentFee`: the higher of the package fee at the rate (`ceil(rate × vsize)` plus what the
+ * ancestors lack for it, {@link packageFeeDeficit}) and the live fee plus the incremental relay fee for the new size
+ * (BIP 125 rules 3 and 4).
+ */
+function speedUpFee(
+  vsize: number,
+  feeRate: number,
+  currentFee: number,
+  ancestors: ReadonlyMap<string, MempoolAncestor>,
+): { fee: number; packageFee: PackageFee | null } {
+  const packageFee = ancestors.size > 0 ? packageFeeDeficit(ancestors, vsize, feeRate) : null;
+  const fee = Math.max(
+    feeForVsize(vsize, feeRate) + (packageFee?.fee ?? 0),
+    currentFee + feeForVsize(vsize, INCREMENTAL_RELAY_SAT_PER_VB),
+  );
+  return { fee, packageFee };
+}
+
+/**
+ * Whether a replacement of `vsize` vB that pays `fee` pays a higher rate of its own than the version it replaces
+ * (`currentFee` over `currentVsize`): a node refuses a replacement whose own rate is not above it. `vsize` is an upper
+ * bound of the signed replacement's size, so the signed one pays at least this rate.
+ */
+function ownRateAbove(fee: number, vsize: number, currentFee: number, currentVsize: number): boolean {
+  return fee * currentVsize > currentFee * vsize;
+}
+
+/**
+ * The lowest rate at which a replacement of `vsize` vB pays a higher own rate than the live version
+ * ({@link ownRateAbove}), not below `from`: at most the live version's own rate plus 0.1 sat/vB.
+ */
+function lowestRateAboveOwn(input: SpeedUpPlanInput<SpeedUpCandidate>, vsize: number, from: number): number {
+  const pays = (steps: number) =>
+    ownRateAbove(
+      speedUpFee(vsize, rateOfSteps(steps), input.currentFee, input.ancestors).fee,
+      vsize,
+      input.currentFee,
+      input.currentVsize,
+    );
+  let low = feeRateSteps(from) as number;
+  let high = Math.max(
+    low,
+    (feeRateSteps(feeRateOf(input.currentFee, input.currentVsize)) as number) +
+      (feeRateSteps(INCREMENTAL_RELAY_SAT_PER_VB) as number),
+  );
+  while (low < high) {
+    const middle = Math.floor((low + high) / 2);
+    if (pays(middle)) {
+      high = middle;
+    } else {
+      low = middle + 1;
+    }
+  }
+  return rateOfSteps(high);
 }
 
 /** A further coin a speed-up may add: its value and the bytes of its previous transaction the PSBT carries. */
@@ -235,22 +342,36 @@ export type SpeedUpPlan<T> = {
 
 /**
  * The replacement of a payment's live version: the same amount to the same destination, a change output, and the fee
- * `max(ceil(rate × vsize), currentFee + ceil(0.1 × vsize))` plus what unconfirmed ancestors of the inputs lack for the
- * rate ({@link packageFeeDeficit}). The fee comes from the change first; when it does not cover it, the next candidate
- * coin is added (only confirmed coins: rule 2), as long as a coin is worth more than the cost of spending it. A coin
- * whose previous transaction does not fit the rest of `previousBytesBudget` is skipped, so the signed PSBT stays within
- * the `psbt` limit of submit as a prepared payment does. The amount is never reduced.
+ * `max(ceil(rate × vsize) + packageFee, currentFee + ceil(0.1 × vsize))`, where `packageFee` is what unconfirmed
+ * ancestors of the inputs lack for the rate ({@link packageFeeDeficit}): the replacement has the same ancestors as the
+ * live version, whose fee already paid for them. The fee comes from the change first; when it does not cover it, the
+ * next candidate coin is added (only confirmed coins: rule 2), as long as a coin is worth more than the cost of spending
+ * it. A coin whose previous transaction does not fit the rest of `previousBytesBudget` is skipped, so the signed PSBT
+ * stays within the `psbt` limit of submit as a prepared payment does. The amount is never reduced.
  *
- * Throws 422 `FeeRateTooLow` (with `min`) below {@link minimumSpeedUpRate}, 422 `SpeedUpSendsEverything` when the live
- * version has no change and there is no candidate coin, 422 `InsufficientFunds` when change and candidates do not
- * cover the fee (or more than {@link MAX_INPUTS} inputs would be needed), 422 `PsbtTooLarge` instead when a coin was
- * skipped for the budget, and 422 `TooManyUnconfirmedAncestors` of {@link packageFeeDeficit}.
+ * Throws 422 `AncestryUnknown` while an ancestor is not fully known ({@link assertAncestryKnown}), 422 `FeeRateTooLow`
+ * (with `min`) below {@link minimumSpeedUpRate} of the live version's package, or when the replacement's own rate would
+ * not be above the live version's own rate (a larger replacement at a low package rate; `min` the lowest rate at which
+ * it is), 422 `SpeedUpSendsEverything` when the live version has no change and there is no candidate coin, 422
+ * `InsufficientFunds` when change and candidates do not cover the fee (or more than {@link MAX_INPUTS} inputs would be
+ * needed), 422 `PsbtTooLarge` instead when a coin was skipped for the budget, and 422 `TooManyUnconfirmedAncestors` of
+ * {@link packageFeeDeficit}.
  */
 export function planSpeedUp<T extends SpeedUpCandidate>(input: SpeedUpPlanInput<T>): SpeedUpPlan<T> {
-  const min = minimumSpeedUpRate(input.currentFee, input.currentVsize);
+  assertAncestryKnown(input.ancestors);
+  const min = minimumSpeedUpRate(input.currentFee, input.currentVsize, input.ancestors);
   if (input.feeRate < min) {
     throw walletError(422, 'FeeRateTooLow', { min });
   }
+  const plan = planCoins(input);
+  if (!ownRateAbove(plan.fee, plan.vsize, input.currentFee, input.currentVsize)) {
+    throw walletError(422, 'FeeRateTooLow', { min: lowestRateAboveOwn(input, plan.vsize, min) });
+  }
+  return plan;
+}
+
+/** The coins and fee of {@link planSpeedUp} at the chosen rate. */
+function planCoins<T extends SpeedUpCandidate>(input: SpeedUpPlanInput<T>): SpeedUpPlan<T> {
   const candidates = input.candidates.filter((coin) => coin.value > feeForVsize(P2WPKH_INPUT_VBYTES, input.feeRate));
   const added: T[] = [];
   let next = 0;
@@ -259,10 +380,7 @@ export function planSpeedUp<T extends SpeedUpCandidate>(input: SpeedUpPlanInput<
   for (;;) {
     const inputCount = input.inputValues.length + added.length;
     const vsize = estimateVsize(inputCount, [input.destinationScriptLength, P2WPKH_SCRIPT_LENGTH]);
-    const packageFee = input.ancestors.size > 0 ? packageFeeDeficit(input.ancestors, vsize, input.feeRate) : null;
-    const fee =
-      Math.max(feeForVsize(vsize, input.feeRate), input.currentFee + feeForVsize(vsize, INCREMENTAL_RELAY_SAT_PER_VB)) +
-      (packageFee?.fee ?? 0);
+    const { fee, packageFee } = speedUpFee(vsize, input.feeRate, input.currentFee, input.ancestors);
     const totalInput =
       input.inputValues.reduce((sum, value) => sum + value, 0) + added.reduce((sum, coin) => sum + coin.value, 0);
     const rest = totalInput - input.amount - fee;
@@ -331,7 +449,7 @@ export type ChildPlan = {
   value: number;
   totalInput: number;
   packageFee: PackageFee;
-  /** Fee and vsize of the parent with its unconfirmed ancestors (an unknown fee counts as 0). */
+  /** Fee and vsize of the parent with its unconfirmed ancestors. */
   currentFee: number;
   currentVsize: number;
 };
@@ -339,11 +457,14 @@ export type ChildPlan = {
 /**
  * The child that spends the parent's outputs to the wallet: its fee is `ceil(rate × vsize)` plus what the parent and
  * its unconfirmed ancestors lack for the rate ({@link packageFeeDeficit}), so the package pays the rate. Throws 422
+ * `AncestryUnknown` while the fee of the parent or of an ancestor is not stored, or an ancestor's chain may go beyond
+ * what is stored ({@link assertAncestryKnown}: the child cannot know what it pays for), 422
  * `TooManyUnconfirmedAncestors` beyond the ancestor limits, 422 `ParentFeeSufficient` when the ancestors lack nothing
  * (the parent is mined at the rate without help), and 422 `OutputBelowCost` when less than the dust limit of a P2WPKH
  * output would remain.
  */
 export function planChildPaysForParent(input: ChildPlanInput): ChildPlan {
+  assertAncestryKnown(input.ancestors);
   const vsize = estimateVsize(input.inputValues.length, [P2WPKH_SCRIPT_LENGTH]);
   const packageFee = packageFeeDeficit(input.ancestors, vsize, input.feeRate);
   if (packageFee.fee === 0) {
@@ -362,7 +483,8 @@ export function planChildPaysForParent(input: ChildPlanInput): ChildPlan {
     value,
     totalInput,
     packageFee,
-    currentFee: ancestors.reduce((sum, ancestor) => sum + (ancestor.fee ?? 0), 0),
+    // Every fee is known here (assertAncestryKnown above).
+    currentFee: ancestors.reduce((sum, ancestor) => sum + (ancestor.fee as number), 0),
     currentVsize: ancestors.reduce((sum, ancestor) => sum + ancestor.vsize, 0),
   };
 }
@@ -374,6 +496,13 @@ export type SpeedUpOutgoing = { txid: string; speedUp?: SpeedUpView; replacement
 export type HistorySpeedUpView = HistoryView & { speedUp: SpeedUpView; replacementKind: 'cancel' | 'speedUp' | null };
 
 /**
+ * What the incoming route reads of the unconfirmed parents of the history: the txids that are out-of-date versions of a
+ * payment (`stale`: 409 `ParentReplaced`), and those with an unconfirmed ancestor, themselves included, whose fee or
+ * chain is not stored (`ancestryUnknown`: 422 `AncestryUnknown`, {@link ancestryUnknown}).
+ */
+export type SpeedUpParents = { stale: ReadonlySet<string>; ancestryUnknown: ReadonlySet<string> };
+
+/**
  * `speedUp` and `replacementKind` of the history rows of `POST account` (feature `bitcoinSpeedUp`), from what the
  * account answer holds: a transaction the account sent (an outgoing row), confirmed or not, answers what its outgoing
  * row answers; a confirmed incoming or `self` one without such a row answers `ParentConfirmed`, as the incoming route;
@@ -383,14 +512,17 @@ export type HistorySpeedUpView = HistoryView & { speedUp: SpeedUpView; replaceme
  * `PaymentNotFound` on the route); an incoming one (or a transfer between own addresses not sent through this service) can be sped up by its
  * child while the wallet has an unspent output of it that no payment spends or reserves: `utxos` leave out what a
  * mempool transaction or a queued or broadcast payment spends, `reserved` names the outputs (`txid:vout`) live prepared
- * payments reserve, which the route counts as taken as well (`parentOutputs`). What needs the fee rate, the ancestors or
- * the stored fees is decided by the route.
+ * payments reserve, which the route counts as taken as well (`parentOutputs`). In the order of the route, such a row
+ * answers `ParentReplaced` when it is an out-of-date version of a payment (`parents.stale`), then `OutputAlreadySpent`,
+ * then `AncestryUnknown` while the fee or chain of it or of an unconfirmed ancestor is not stored
+ * (`parents.ancestryUnknown`). What needs the fee rate is decided by the route.
  */
 export function historyWithSpeedUp(
   history: readonly HistoryView[],
   outgoing: readonly SpeedUpOutgoing[],
   utxos: readonly UtxoView[],
   reserved: ReadonlySet<string> = new Set(),
+  parents: SpeedUpParents = { stale: new Set(), ancestryUnknown: new Set() },
 ): HistorySpeedUpView[] {
   const byTxid = new Map(outgoing.map((row) => [row.txid, row]));
   const unspent = new Set(
@@ -412,9 +544,14 @@ export function historyWithSpeedUp(
     if (entry.direction === 'outgoing') {
       return { ...entry, speedUp: { possible: false, reason: 'PaymentNotFound' }, replacementKind };
     }
-    const speedUp: SpeedUpView = unspent.has(entry.txid)
-      ? { possible: true }
-      : { possible: false, reason: 'OutputAlreadySpent' };
+    const reason = parents.stale.has(entry.txid)
+      ? 'ParentReplaced'
+      : !unspent.has(entry.txid)
+        ? 'OutputAlreadySpent'
+        : parents.ancestryUnknown.has(entry.txid)
+          ? 'AncestryUnknown'
+          : null;
+    const speedUp: SpeedUpView = reason === null ? { possible: true } : { possible: false, reason };
     return { ...entry, speedUp, replacementKind };
   });
 }

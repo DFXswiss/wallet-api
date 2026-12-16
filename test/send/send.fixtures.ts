@@ -353,6 +353,7 @@ export class MemorySendStore {
       currentStatus: speedUp?.status ?? row.status,
       // Like the SQL: read for a broadcast payment only.
       preparedDescendant: !row.replacesTxid && row.status === 'broadcast' && this.preparedDescendant(row),
+      spentOnward: !row.replacesTxid && row.status === 'broadcast' && this.spentOnward(speedUp?.txid ?? row.txid),
       replacedByTxid: replacedBy?.txid ?? null,
       replacedByKind: replacedBy ? kindOf(replacedBy) : null,
       signalHex: !row.replacesTxid && row.status === 'broadcast' ? row.rawHex : null,
@@ -374,6 +375,29 @@ export class MemorySendStore {
             )
           : null,
     };
+  }
+
+  /** Like `spentOnwardSql`: a stored mempool transaction spends an output of the live version `txid`. */
+  spentOnward(txid: string): boolean {
+    return this.outputs.some((output) => output.txid === txid && output.spentBy !== undefined);
+  }
+
+  /**
+   * Like the SQL of `speedUpParents`: of `txids`, the out-of-date versions of a payment, and the unconfirmed ancestors
+   * of each, itself included.
+   */
+  async speedUpParents(
+    blockchain: string,
+    txids: readonly string[],
+    limit: number,
+  ): Promise<{ stale: string[]; ancestors: Map<string, Map<string, MempoolAncestor>> }> {
+    const read = new MemorySpendTransaction(this, blockchain);
+    const distinct = [...new Set(txids)].sort();
+    const ancestors = new Map<string, Map<string, MempoolAncestor>>();
+    for (const txid of distinct) {
+      ancestors.set(txid, await read.mempoolAncestors([txid], limit));
+    }
+    return { stale: await read.staleInputs(distinct), ancestors };
   }
 
   /**
@@ -727,6 +751,7 @@ class MemorySpendTransaction {
       hasDescendant: facts.hasDescendant as boolean,
       // Like the SQL of `lockOutgoing`: whatever the row's status.
       preparedDescendant: this.store.preparedDescendant(row),
+      spentOnward: this.store.spentOnward(live.txid),
       cancelPrepared: [...this.store.prepared.values()].some(
         (prepared) =>
           prepared.replacesTxid === txid &&
