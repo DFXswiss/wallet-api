@@ -402,8 +402,8 @@ renderable as a page.**
 - `/lnurlp/<name>/invoice`, the callback. The server answers 200 `{ pr, routes, verify }`; 200
   `{"status":"ERROR","reason":…}` for a missing or broken amount, an amount out of bounds or a comment that is too long
   (`lnurl_error`, `routes.rs:1929-1941`); 404 `""` for an unknown name (639-641). The edge requires the name pattern
-  and passes only the query parameters `amount` (digits, no longer than the digit count of `maxSendable`) and
-  `comment` (at most 255 characters); it refuses a longer value like a malformed name (below). This bound holds until
+  and passes only the query parameters `amount` (digits, in millisatoshi, no longer than the digit count of
+  `maxSendable` in millisatoshi, that is the satoshi maximum × 1000: 10 digits for the default) and `comment` (at most 255 characters); it refuses a longer value like a malformed name (below). This bound holds until
   O4 is decided, which may relax it. `nostr`, `expiry` and every other parameter are dropped.
 - `/lnurlp/verify/<hash>`, the verify URL the server hands out (F1). The server answers 200 `{"status":"OK",…}`, or
   200 `{"status":"ERROR","reason":"Not found"}` for an unknown hash (`routes.rs:811-839`). The edge requires the hash
@@ -539,7 +539,7 @@ L0 can come first and on its own; L1 before L2 and L3; L5 after L3; L0, L2, L3 a
   Breez API key and `--scheme https`; the internal route from the sync service's container (section 3); the edge
   rules of section 9 on the address domain. Accepted when, on DEV from outside, the public paths answer JSON with the
   headers of section 9, while `/lnurlpay/*`, `/verify/<hash>`, `/webhook`, `/health`, other methods, malformed names
-  and an `amount` or `comment` over the bound of section 9 get the edge's 404, and no response is ever `text/html`.
+  and an `amount` (millisatoshi) or `comment` over the bound of section 9 get the edge's 404, and no response is ever `text/html`.
 - **L5.** Receive shows the address with copy and QR code, and the `pending` and `failed` states. Accepted with UI
   tests of the three states; the app reads the address only through `WalletApi`.
 - **L6.** Isolated configuration pull requests, each only on a person's order (`CONTRIBUTING.md`, "Development and
