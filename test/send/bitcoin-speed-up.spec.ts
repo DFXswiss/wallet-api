@@ -838,6 +838,48 @@ describe('the plan of a replace-by-fee speed-up', () => {
     namedMinHolds(b, 3);
   });
 
+  it('names the lowest accepted rate where the ancestors a miner takes alone change and the deficit falls', () => {
+    // t0 and t2 score 20.67 sat/vB together, t1 25 after t0: up to 20.6 a miner takes them before the replacement, which
+    // pays for t3 and t4 (4,640 sat at 20.6); from 20.7 on it takes them all with the replacement, where t1 pays more
+    // than the rate (2,550 sat at 20.7). The plan's fee falls there, so 20 to 20.6 are accepted, 20.7 to 21.6 refused.
+    const t = (txid: string, fee: number, vsize: number, parents: string[] = []): [string, MempoolAncestor] => [
+      txid,
+      { txid, fee, vsize, parents },
+    ];
+    const ancestors = new Map<string, MempoolAncestor>([
+      t('t0', 400, 200),
+      t('t1', 12_500, 500, ['t0']),
+      t('t2', 12_000, 400, ['t0']),
+      t('t3', 600, 200, ['t0']),
+      t('t4', 3_000, 200, ['t0', 't1', 't2']),
+    ]);
+    const falling = {
+      ...base,
+      inputValues: [43_788],
+      amount: 38_283,
+      currentFee: 4_961,
+      currentVsize: 121,
+      candidates: [coin(72_612, 'c0'), coin(61_866, 'c1'), coin(40_094, 'c2')],
+      ancestors,
+      maxFeeRate: 282,
+    };
+    const ancestorPackage = new AncestorPackage(ancestors);
+    expect([ancestorPackage.takenAlone(20.6), ancestorPackage.takenAlone(20.7)]).toEqual([2, 0]);
+    expect([ancestorPackage.deficit(172, 20.6).fee, ancestorPackage.deficit(172, 20.7).fee]).toEqual([4_640, 2_550]);
+    expect(minimumSpeedUpRate(4_961, 121, ancestors)).toBe(16.6);
+    for (let steps = 8; steps < 200; steps++) {
+      expect([steps / 10, refusalAt(falling, steps / 10)]).toEqual([steps / 10, { code: 'FeeRateTooLow', min: 20 }]);
+    }
+    expect(planSpeedUp({ ...falling, feeRate: 20 })).toMatchObject({ fee: 8_580, vsize: 209 });
+    expect(planSpeedUp({ ...falling, feeRate: 20.6 })).toMatchObject({ fee: 8_946, vsize: 209 });
+    for (let steps = 207; steps < 217; steps++) {
+      expect([steps / 10, refusalAt(falling, steps / 10)]).toEqual([steps / 10, { code: 'FeeRateTooLow', min: 21.7 }]);
+    }
+    expect(planSpeedUp({ ...falling, feeRate: 21.7 })).toMatchObject({ fee: 8_586, vsize: 209 });
+    namedMinHolds(falling, 0.8);
+    namedMinHolds(falling, 20.7);
+  });
+
   describe('the cost of the search for min', () => {
     // Versions that paid a package rate over a large package of ancestors: their own rate is hundreds of times higher,
     // so a replacement that needs further coins must climb far before its own rate is above the live version's.
