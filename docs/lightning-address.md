@@ -511,7 +511,8 @@ is switched on only in such builds. Without L3 the device signs a job-`session` 
 identity-proof title (section 4), also a transfer message from before `v2`, which has no expiry, for a name known in
 advance (section 5), and section 10 relies on that refusal. In detail:
 
-- **L0.** While the address is off, the sync service overwrites the default with `lnurlDomain = undefined`, so the
+- **L0.** Until L2 and L4 pin the address domain and the host-entry check of section 3 passes, whatever the switches
+  say, the sync service overwrites the default with `lnurlDomain = undefined`, so the
   SDK builds no LNURL server client (`resolve_lnurl_server_client`, `breez-sdk/core/src/sdk_builder.rs:1044`; F4); the
   test below confirms it with the Node build. The proxy signer forwards a
   `signMessage` only as the register of an `address` job (section 4) and refuses every other one, without a sign
