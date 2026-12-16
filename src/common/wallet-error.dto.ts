@@ -1,0 +1,55 @@
+import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+
+/**
+ * The body of an error answer with a code, as `WalletExceptionFilter` (src/common/wallet-exception.filter.ts) writes
+ * it: the fields after `retryable` come only with the codes named at each.
+ */
+export class WalletErrorResponseDto {
+  @ApiProperty({ description: 'The HTTP status of the answer.' })
+  statusCode: number;
+
+  @ApiProperty({ description: 'The error code, for example `PaymentSpedUp`.' })
+  code: string;
+
+  @ApiProperty({ description: 'The code again; released clients compare it.' })
+  message: string;
+
+  @ApiPropertyOptional({ description: 'For a code of the payment routes: a sentence meant for the user.' })
+  userMessage?: string;
+
+  @ApiPropertyOptional({
+    description: 'For a code of the payment routes: whether the same request can succeed when it is sent again.',
+  })
+  retryable?: boolean;
+
+  @ApiPropertyOptional({ description: 'For `PaymentUnresolved`: the prepared payment that is still being sent.' })
+  prepareId?: string;
+
+  @ApiPropertyOptional({
+    description: 'For `FeeRateOutOfRange` and `FeeRateTooLow`: the lowest fee rate in sat/vB the route takes.',
+  })
+  min?: number;
+
+  @ApiPropertyOptional({ description: 'For `FeeRateOutOfRange`: the highest fee rate in sat/vB the route takes.' })
+  max?: number;
+
+  @ApiPropertyOptional({
+    pattern: '^[0-9a-f]{64}$',
+    description:
+      'For `PaymentSpedUp`: on submit, the txid of the speed-up of the payment that is in a block (the payment reached ' +
+      'its destination as that one); on cancel, the txid of the payment’s live version to cancel instead. It comes in ' +
+      'both positions of the feature `bitcoinSpeedUp` (src/config/environments/<env>.ts); while it is off the outgoing ' +
+      'row carries no `currentTxid`, and this field is the way to the live version.',
+  })
+  replacedBy?: string;
+
+  @ApiPropertyOptional({
+    description: 'For `FeeExceedsAmount`: the sats of the fee that pay for unconfirmed parents; 0 when none.',
+  })
+  packageFee?: number;
+
+  @ApiPropertyOptional({
+    description: 'For the refusals of the e-mail routes that ask to wait: the whole seconds of `Retry-After`.',
+  })
+  retryAfter?: number;
+}

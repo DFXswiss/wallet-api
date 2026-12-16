@@ -126,6 +126,27 @@ describe('wallet exception filter', () => {
     }
   });
 
+  it('passes on the replacedBy of PaymentSpedUp, a txid, and nothing else under its name', () => {
+    const txid = 'ab'.repeat(32);
+    expect(respond(walletError(409, 'PaymentSpedUp', { replacedBy: txid }))).toEqual({
+      status: 409,
+      body: {
+        statusCode: 409,
+        code: 'PaymentSpedUp',
+        message: 'PaymentSpedUp',
+        userMessage: WALLET_ERROR_CATALOG.PaymentSpedUp.userMessage,
+        retryable: false,
+        replacedBy: txid,
+      },
+    });
+    for (const replacedBy of ['AB'.repeat(32), 'ab'.repeat(31), `${txid}0`, ` ${txid}`, 7, null, undefined]) {
+      expect(respond(new HttpException({ code: 'Odd', message: 'x', replacedBy }, 409))).toEqual({
+        status: 409,
+        body: { statusCode: 409, code: 'Odd', message: 'Odd' },
+      });
+    }
+  });
+
   it('maps entity.parse.failed with status 400 to BadRequest', () => {
     const body = { statusCode: 400, code: 'BadRequest', message: 'BadRequest' };
     expect(respond({ type: 'entity.parse.failed', status: 400, message: 'invalid json' })).toEqual({

@@ -294,7 +294,8 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
     }
   });
 
-  // Whatever bitcoinSpeedUp says (bitcoinCancel is on in PRD): a cancellation whose payment got into a block first.
+  // Whatever bitcoinSpeedUp says (a cancellation of the feature bitcoinCancel, src/config/environments/<env>.ts): a
+  // cancellation whose payment got into a block first.
   it('ends a cancellation whose payment is in a block once, while the chain still lists it in the mempool', async () => {
     const at = (seconds: number) => new Date(Date.now() - seconds * 1_000);
     await outgoing('a', { status: 'broadcast', created_at: at(300) });

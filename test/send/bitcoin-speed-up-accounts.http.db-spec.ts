@@ -235,9 +235,104 @@ describe('speeding up a transaction of a prf and of a password account (Postgres
     },
   );
 
-  // The production flows that run whatever bitcoinSpeedUp says (bitcoinCancel is on in PRD) read what they read before
-  // the feature: the cancellation's prepare and submit never read the stored mempool spends of a payment, and the
-  // account answer reads them, the reservations and the parents of the history only while the switch is on.
+  /** A broadcast payment of 40,000 sat of an account of `kind` and its submitted, broadcast speed-up at 10 sat/vB. */
+  async function spedUpPayment(kind: 'prf' | 'password') {
+    const token = await wallet(kind);
+    const payment = await call(
+      'POST',
+      `${BITCOIN}/prepare`,
+      {
+        addresses: [RECEIVE, CHANGE],
+        changeAddress: CHANGE,
+        destination: DESTINATION,
+        amount: '40000',
+        feeRateSatPerVb: 2,
+      },
+      token,
+    );
+    expect((await submit(token, payment.body)).status).toBe(202);
+    await broadcast(payment.body.txid);
+    const speedUp = await call(
+      'POST',
+      `${BITCOIN}/outgoing/${payment.body.txid}/speed-up`,
+      { feeRateSatPerVb: 10 },
+      token,
+    );
+    expect((await submit(token, speedUp.body)).status).toBe(202);
+    await broadcast(speedUp.body.txid);
+    return { token, payment: payment.body, speedUp: speedUp.body };
+  }
+
+  /** Runs `work` with bitcoinSpeedUp on, or off (as the configuration file of an environment may set it). */
+  async function withSpeedUp<T>(on: boolean, work: () => Promise<T>): Promise<T> {
+    if (on) return work();
+    const off = jest
+      .spyOn(app.get(WalletFeatures), 'isEnabled')
+      .mockImplementation((feature) => feature !== 'bitcoinSpeedUp' && feature !== 'transactionPasskeyConfirmation');
+    try {
+      return await work();
+    } finally {
+      off.mockRestore();
+    }
+  }
+
+  // The body of 409 PaymentSpedUp carries `replacedBy`, the txid the client needs, in both positions of the switch:
+  // without bitcoinSpeedUp the outgoing row has no `currentTxid`, and `replacedBy` is the only way to the live version.
+  describe.each([
+    ['on', true],
+    ['off', false],
+  ] as const)('the body of 409 PaymentSpedUp with bitcoinSpeedUp %s', (_position, on) => {
+    it.each(['prf', 'password'] as const)(
+      'names the live version to cancel instead when a %s account cancels the payment its speed-up replaces',
+      async (kind) => {
+        const { token, payment, speedUp } = await spedUpPayment(kind);
+        const answer = await withSpeedUp(on, () =>
+          call('POST', `${BITCOIN}/outgoing/${payment.txid}/cancel`, {}, token),
+        );
+        expect(answer).toEqual({
+          status: 409,
+          body: {
+            statusCode: 409,
+            code: 'PaymentSpedUp',
+            message: 'PaymentSpedUp',
+            userMessage: 'Another version of this payment takes its place.',
+            retryable: false,
+            replacedBy: speedUp.txid,
+          },
+        });
+      },
+    );
+
+    it.each(['prf', 'password'] as const)(
+      'names the speed-up in a block when a %s account submits the payment it replaced',
+      async (kind) => {
+        const { token, payment, speedUp } = await spedUpPayment(kind);
+        // The speed-up is in a block and the payment replaced, as the sync service writes them.
+        await owner.query(
+          `UPDATE btc_outgoing_transaction SET status = 'confirmed', block_height = 201 WHERE txid = $1`,
+          [speedUp.txid],
+        );
+        await owner.query(`UPDATE btc_outgoing_transaction SET status = 'replaced' WHERE txid = $1`, [payment.txid]);
+        const answer = await withSpeedUp(on, () => submit(token, payment));
+        expect(answer).toEqual({
+          status: 409,
+          body: {
+            statusCode: 409,
+            code: 'PaymentSpedUp',
+            message: 'PaymentSpedUp',
+            userMessage: 'Another version of this payment takes its place.',
+            retryable: false,
+            replacedBy: speedUp.txid,
+          },
+        });
+      },
+    );
+  });
+
+  // The flows that run whatever bitcoinSpeedUp says (the cancellation of the feature bitcoinCancel and the account
+  // answer; the switches are in src/config/environments/<env>.ts) read what they read before the feature: the
+  // cancellation's prepare and submit never read the stored mempool spends of a payment, and the account answer reads
+  // them, the reservations and the parents of the history only while the switch is on.
   describe('the statements of the cancel flow and of the account answer', () => {
     /** The SQL statements the service runs while `work` runs (every query of a connection of the app). */
     async function statementsOf(work: () => Promise<unknown>): Promise<string[]> {

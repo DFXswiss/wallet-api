@@ -1,7 +1,8 @@
 import { Body, Controller, HttpCode, Param, Post, Req, Res, UseGuards } from '@nestjs/common';
-import { ApiBearerAuth, ApiCreatedResponse, ApiParam, ApiTags } from '@nestjs/swagger';
+import { ApiBearerAuth, ApiConflictResponse, ApiCreatedResponse, ApiParam, ApiTags } from '@nestjs/swagger';
 import { Response } from 'express';
 import { AuthenticatedRequest, SessionGuard } from '../auth/session.guard';
+import { WalletErrorResponseDto } from '../common/wallet-error.dto';
 import { RequireWalletFeature, WalletFeatureGuard } from '../config/wallet-feature.guard';
 import { BitcoinFamilyGuard } from './bitcoin-family.guard';
 import { BlockchainParam, retryLater } from './bitcoin-send.controller';
@@ -41,6 +42,12 @@ export class BitcoinCancelController {
       '`PaymentConfirmed`, `PaymentNotBroadcast`, `PaymentNotCancellable`, `CancelPending`, `PaymentHasDescendants`, ' +
       '`PaymentUnresolved`; 422 `CancelNotAffordable`; 429 `PrepareRateLimited`; 503 `ChainSyncStale`, ' +
       '`FeeEstimatesStale`, `FeeEstimatesUnavailable`, `SpendLockBusy`.',
+  })
+  @ApiConflictResponse({
+    type: WalletErrorResponseDto,
+    description:
+      'The refusals with 409 (above). `PaymentSpedUp` carries `replacedBy`, the txid of the live version to cancel ' +
+      'instead, in both positions of the feature `bitcoinSpeedUp`.',
   })
   async cancel(
     @Req() request: AuthenticatedRequest,
