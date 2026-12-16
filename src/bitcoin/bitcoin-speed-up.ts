@@ -199,35 +199,48 @@ export function assertAncestryKnown(ancestors: ReadonlyMap<string, MempoolAncest
 }
 
 /**
- * Whether a transaction of `vsize` vB (at least 1) that spends from these unconfirmed ancestors would have more than
+ * Whether a transaction of `vsize` vB that spends from these unconfirmed ancestors would have more than
  * {@link MAX_ANCESTOR_COUNT} transactions in its ancestor set or more than {@link MAX_ANCESTOR_VSIZE} vB with them. It
  * reads only the count and the sizes, never a fee. The stored walk (`mempoolAncestors`) stops once it has found more
  * than {@link MAX_ANCESTOR_COUNT}, so a walk it cut off always exceeds the limits here: no rate is computed from it.
  */
-export function exceedsAncestorLimits(ancestors: ReadonlyMap<string, MempoolAncestor>, vsize = 1): boolean {
+export function exceedsAncestorLimits(ancestors: ReadonlyMap<string, MempoolAncestor>, vsize: number): boolean {
   const total = [...ancestors.values()].reduce((sum, ancestor) => sum + ancestor.vsize, 0);
   return ancestors.size + 1 > MAX_ANCESTOR_COUNT || total + vsize > MAX_ANCESTOR_VSIZE;
 }
 
 /**
- * 422 `TooManyUnconfirmedAncestors` while {@link exceedsAncestorLimits}. Both routes check it first, before
- * `AncestryUnknown` and before any rate is computed from the ancestors: what exceeds the limits is refused whatever
- * else is unknown (an unknown chain only adds ancestors), and whatever the rate.
+ * 422 `TooManyUnconfirmedAncestors` while {@link exceedsAncestorLimits} for a transaction of `vsize` vB. Both routes
+ * check it first, with the smallest transaction they may plan, before `AncestryUnknown` and before any rate is computed
+ * from the ancestors: what exceeds the limits then is refused at every rate (every plan is at least that large) and
+ * whatever else is unknown (an unknown chain only adds ancestors).
  */
-export function assertAncestorLimits(ancestors: ReadonlyMap<string, MempoolAncestor>, vsize = 1): void {
+export function assertAncestorLimits(ancestors: ReadonlyMap<string, MempoolAncestor>, vsize: number): void {
   if (exceedsAncestorLimits(ancestors, vsize)) {
     throw walletError(422, 'TooManyUnconfirmedAncestors');
   }
 }
 
+/** The vsize of the smallest child the incoming route plans: one P2WPKH input, one P2WPKH output (110 vB). */
+export const SMALLEST_CHILD_VSIZE = estimateVsize(1, [P2WPKH_SCRIPT_LENGTH]);
+
 /**
- * Whether the history row of an unconfirmed incoming transaction answers `AncestryUnknown` for its stored walk (it and
- * its unconfirmed ancestors): only within the ancestor limits. Beyond them the incoming route answers 422
- * `TooManyUnconfirmedAncestors` first, whatever is unknown, so the row leaves that to the route, as it leaves what
- * needs the fee rate.
+ * Whether the history row of an unconfirmed incoming transaction answers `TooManyUnconfirmedAncestors` for its stored
+ * walk (it and its unconfirmed ancestors): when even the smallest child ({@link SMALLEST_CHILD_VSIZE}) would exceed the
+ * ancestor limits, so the incoming route answers that at every rate, whatever is unknown. A child of more inputs is
+ * larger; the route checks its own size.
+ */
+export function historyTooManyAncestors(walk: ReadonlyMap<string, MempoolAncestor>): boolean {
+  return exceedsAncestorLimits(walk, SMALLEST_CHILD_VSIZE);
+}
+
+/**
+ * Whether the history row of an unconfirmed incoming transaction answers `AncestryUnknown` for its stored walk: an
+ * ancestor is not fully known ({@link ancestryUnknown}) and the walk is within the ancestor limits for the smallest
+ * child ({@link historyTooManyAncestors}), which the route checks first.
  */
 export function historyAncestryUnknown(walk: ReadonlyMap<string, MempoolAncestor>): boolean {
-  return !exceedsAncestorLimits(walk) && ancestryUnknown(walk);
+  return !historyTooManyAncestors(walk) && ancestryUnknown(walk);
 }
 
 /** A fee over a vsize, compared without the rounding of a division. */
@@ -518,8 +531,9 @@ export type SpeedUpPlan<T> = {
  * it. A coin whose previous transaction does not fit the rest of `previousBytesBudget` is skipped, so the signed PSBT
  * stays within the `psbt` limit of submit as a prepared payment does. The amount is never reduced.
  *
- * Throws, in this order, 422 `TooManyUnconfirmedAncestors` when the ancestors alone exceed the limits for any
- * transaction ({@link assertAncestorLimits}); 422 `AncestryUnknown` while an ancestor is not fully known
+ * Throws, in this order, 422 `TooManyUnconfirmedAncestors` when the ancestors exceed the limits with the smallest
+ * replacement, the live version's inputs with a destination and a change output, the size of every plan without added
+ * coins ({@link assertAncestorLimits}; so at every rate); 422 `AncestryUnknown` while an ancestor is not fully known
  * ({@link assertAncestryKnown}); 422 `FeeRateTooLow`
  * when the rate is below {@link minimumSpeedUpRate} of the live version's package, or when the replacement's own rate
  * would not be above the live version's own rate in whole sat/kvB (a larger replacement at a low package rate), always
@@ -534,8 +548,12 @@ export type SpeedUpPlan<T> = {
  * is refused.
  */
 export function planSpeedUp<T extends SpeedUpCandidate>(input: SpeedUpPlanInput<T>): SpeedUpPlan<T> {
-  // The limits first, before the floor is computed from the ancestors (the exact size check of each plan follows).
-  assertAncestorLimits(input.ancestors);
+  // The limits first, with the smallest replacement (every plan is at least as large; each checks its own size), before
+  // the floor is computed from the ancestors.
+  assertAncestorLimits(
+    input.ancestors,
+    estimateVsize(input.inputValues.length, [input.destinationScriptLength, P2WPKH_SCRIPT_LENGTH]),
+  );
   assertAncestryKnown(input.ancestors);
   const ancestors = new AncestorPackage(input.ancestors);
   const floor = rateOfSteps(
@@ -840,10 +858,16 @@ export type HistorySpeedUpView = HistoryView & { speedUp: SpeedUpView; replaceme
 
 /**
  * What the incoming route reads of the unconfirmed parents of the history: the txids that are out-of-date versions of a
- * payment (`stale`: 409 `ParentReplaced`), and those with an unconfirmed ancestor, themselves included, whose fee or
- * chain is not stored (`ancestryUnknown`: 422 `AncestryUnknown`, {@link ancestryUnknown}).
+ * payment (`stale`: 409 `ParentReplaced`), those whose walk exceeds the ancestor limits even for the smallest child
+ * (`tooManyAncestors`: 422 `TooManyUnconfirmedAncestors`, {@link historyTooManyAncestors}), and those with an
+ * unconfirmed ancestor, themselves included, whose fee or chain is not stored (`ancestryUnknown`: 422
+ * `AncestryUnknown`, {@link historyAncestryUnknown}).
  */
-export type SpeedUpParents = { stale: ReadonlySet<string>; ancestryUnknown: ReadonlySet<string> };
+export type SpeedUpParents = {
+  stale: ReadonlySet<string>;
+  tooManyAncestors: ReadonlySet<string>;
+  ancestryUnknown: ReadonlySet<string>;
+};
 
 /**
  * `speedUp` and `replacementKind` of the history rows of `POST account` (feature `bitcoinSpeedUp`), from what the
@@ -857,16 +881,18 @@ export type SpeedUpParents = { stale: ReadonlySet<string>; ancestryUnknown: Read
  * mempool transaction or a queued or broadcast payment spends, `reserved` names the outputs (`txid:vout`) live prepared
  * payments reserve, which the route counts as taken as well (`parentOutputs`). In the order of the route, such a row
  * answers `ParentReplaced` when it is an out-of-date version of a payment (`parents.stale`), then `OutputAlreadySpent`,
- * then `AncestryUnknown` while the fee or chain of it or of an unconfirmed ancestor is not stored and the stored walk
- * is within the ancestor limits (`parents.ancestryUnknown`, {@link historyAncestryUnknown}). What needs the fee rate,
- * and the ancestor limits, which the route checks before `AncestryUnknown`, are decided by the route.
+ * then `TooManyUnconfirmedAncestors` when the stored walk exceeds the ancestor limits even for the smallest child
+ * (`parents.tooManyAncestors`, {@link historyTooManyAncestors}; the route answers that at every rate), then
+ * `AncestryUnknown` while the fee or chain of it or of an unconfirmed ancestor is not stored
+ * (`parents.ancestryUnknown`, {@link historyAncestryUnknown}). What needs the fee rate, and the limits for a child of
+ * more than one input, are decided by the route.
  */
 export function historyWithSpeedUp(
   history: readonly HistoryView[],
   outgoing: readonly SpeedUpOutgoing[],
   utxos: readonly UtxoView[],
   reserved: ReadonlySet<string> = new Set(),
-  parents: SpeedUpParents = { stale: new Set(), ancestryUnknown: new Set() },
+  parents: SpeedUpParents = { stale: new Set(), tooManyAncestors: new Set(), ancestryUnknown: new Set() },
 ): HistorySpeedUpView[] {
   const byTxid = new Map(outgoing.map((row) => [row.txid, row]));
   const unspent = new Set(
@@ -892,9 +918,11 @@ export function historyWithSpeedUp(
       ? 'ParentReplaced'
       : !unspent.has(entry.txid)
         ? 'OutputAlreadySpent'
-        : parents.ancestryUnknown.has(entry.txid)
-          ? 'AncestryUnknown'
-          : null;
+        : parents.tooManyAncestors.has(entry.txid)
+          ? 'TooManyUnconfirmedAncestors'
+          : parents.ancestryUnknown.has(entry.txid)
+            ? 'AncestryUnknown'
+            : null;
     const speedUp: SpeedUpView = reason === null ? { possible: true } : { possible: false, reason };
     return { ...entry, speedUp, replacementKind };
   });

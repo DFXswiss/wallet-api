@@ -17,6 +17,7 @@ import {
   errorCode,
   exceedsAncestorLimits,
   historyAncestryUnknown,
+  historyTooManyAncestors,
   historyWithSpeedUp,
   minimumSpeedUpRate,
   ownRateAbove,
@@ -33,7 +34,7 @@ import {
 } from '../../src/bitcoin/bitcoin-speed-up';
 import * as speedUpRules from '../../src/bitcoin/bitcoin-speed-up';
 import { REGTEST_PARAMS } from '../../src/bitcoin/bitcoin-network';
-import { MAX_INPUTS } from '../../src/bitcoin/coin-selection';
+import { MAX_INPUTS, estimateVsize } from '../../src/bitcoin/coin-selection';
 import { feeForVsize, feeRateOf, reachedFeeRateOf } from '../../src/bitcoin/fee-estimates';
 import {
   MAX_ANCESTOR_COUNT,
@@ -64,6 +65,17 @@ import {
 
 const REGTEST = 'BitcoinRegtest';
 const TXID = 'a'.repeat(64);
+/** An unconfirmed incoming history row; `txid` is set by the test. */
+const HISTORY_ENTRY: HistoryView = {
+  txid: TXID,
+  confirmed: false,
+  height: null,
+  time: null,
+  confirmations: 0,
+  netAmount: 1,
+  fee: 1,
+  direction: 'incoming',
+};
 // The services of these tests have no confirmation check: with transactionPasskeyConfirmation on they would refuse every
 // signed submit (fail closed), so it is off here. The confirmation of a speed-up and of a child is tested in
 // transaction-confirmation.spec.ts.
@@ -750,6 +762,100 @@ describe('the plan of a replace-by-fee speed-up', () => {
     ).toMatchObject({
       code: 'FeeRateTooLow',
     });
+  });
+
+  // The size limit is checked first with the smallest replacement (the live version's inputs, the destination and a
+  // change output: 141 vB here), so ancestors that only fit a smaller transaction answer TooManyUnconfirmedAncestors at
+  // every rate, before the floor and before AncestryUnknown, not FeeRateTooLow first and the limit at `min`.
+  it('checks the size limit first with the smallest replacement, at every rate', () => {
+    // 24 chained ancestors of `total` vB, 1,000 sat each, under a live version of 2,000 sat for 141 vB.
+    const chain = (total: number, unknownFee?: string) =>
+      new Map<string, MempoolAncestor>(
+        Array.from({ length: MAX_ANCESTOR_COUNT - 1 }, (_, i): [string, MempoolAncestor] => [
+          `a${i}`,
+          {
+            txid: `a${i}`,
+            fee: `a${i}` === unknownFee ? null : 1_000,
+            vsize: i === 0 ? total - 100 * (MAX_ANCESTOR_COUNT - 2) : 100,
+            parents: i > 0 ? [`a${i - 1}`] : [],
+          },
+        ]),
+      );
+    const input = { ...base, currentFee: 2_000, currentVsize: 141 };
+    const edge = MAX_ANCESTOR_VSIZE - 141;
+    const rates = [0.1, 0.2, 0.5, 10, 900];
+    const codes = (total: number, unknownFee?: string) =>
+      rates.map((feeRate) => {
+        try {
+          planSpeedUp({ ...input, feeRate, ancestors: chain(total, unknownFee) });
+          return 'planned';
+        } catch (error) {
+          return errorCode(error as HttpException);
+        }
+      });
+    // The fixture of 100,950 vB: it fits a transaction of 1 vB, not the replacement.
+    for (const total of [100_950, edge + 1]) {
+      expect([total, codes(total)]).toEqual([total, rates.map(() => 'TooManyUnconfirmedAncestors')]);
+      expect([total, codes(total, 'a3')]).toEqual([total, rates.map(() => 'TooManyUnconfirmedAncestors')]);
+    }
+    // At the edge and one vB below the replacement fits: the rates and the unknown fee decide.
+    for (const total of [edge, edge - 1]) {
+      expect([total, codes(total)]).toEqual([
+        total,
+        ['FeeRateTooLow', 'FeeRateTooLow', 'planned', 'InsufficientFunds', 'InsufficientFunds'],
+      ]);
+      expect([total, codes(total, 'a3')]).toEqual([total, rates.map(() => 'AncestryUnknown')]);
+      expect(planSpeedUp({ ...input, feeRate: 0.5, ancestors: chain(total) }).vsize).toBe(141);
+    }
+  });
+
+  // The first check (the smallest replacement) and the check of each plan never disagree when no coin can be added:
+  // near the limits, every rate answers TooManyUnconfirmedAncestors exactly when the first check exceeds them.
+  it('refuses for the ancestor limits at every rate or at none, for random packages near the limits', () => {
+    const random = seeded(0x1d17);
+    const pick = (low: number, high: number) => low + Math.floor(random() * (high - low + 1));
+    let exceeded = 0;
+    for (let round = 0; round < 400; round++) {
+      const count = pick(MAX_ANCESTOR_COUNT - 3, MAX_ANCESTOR_COUNT);
+      const inputCount = pick(1, 3);
+      const destinationScriptLength = [22, 25, 34][pick(0, 2)];
+      const smallest = estimateVsize(inputCount, [destinationScriptLength, 22]);
+      const total = MAX_ANCESTOR_VSIZE - smallest + pick(-3, 3);
+      const ancestors = new Map<string, MempoolAncestor>(
+        Array.from({ length: count }, (_, i): [string, MempoolAncestor] => [
+          `a${i}`,
+          {
+            txid: `a${i}`,
+            fee: pick(0, 3_000),
+            vsize: i === 0 ? total - 100 * (count - 1) : 100,
+            parents: i > 0 && random() < 0.7 ? [`a${pick(0, i - 1)}`] : [],
+          },
+        ]),
+      );
+      const first = exceedsAncestorLimits(ancestors, smallest);
+      exceeded += first ? 1 : 0;
+      const input = {
+        ...base,
+        inputValues: Array.from({ length: inputCount }, () => pick(20_000, 200_000)),
+        amount: 10_000,
+        destinationScriptLength,
+        currentFee: pick(200, 20_000),
+        currentVsize: smallest,
+        ancestors,
+      };
+      for (const feeRate of [0.1, 1, 5, 30, 300]) {
+        let code = 'planned';
+        try {
+          planSpeedUp({ ...input, feeRate });
+        } catch (error) {
+          code = errorCode(error as HttpException);
+        }
+        expect([round, feeRate, code === 'TooManyUnconfirmedAncestors']).toEqual([round, feeRate, first]);
+      }
+    }
+    // Both sides of the limits occur.
+    expect(exceeded).toBeGreaterThan(50);
+    expect(exceeded).toBeLessThan(350);
   });
 
   it('takes as package rate what a miner takes, for random versions with chained ancestors', () => {
@@ -1583,20 +1689,111 @@ describe('the plan of a child that pays for its parent', () => {
       walletCode(() => planChildPaysForParent({ inputValues: [30_000], feeRate: 5, ancestors: chain(7, 'a20') })),
     ).toEqual({ status: 422, code: 'AncestryUnknown' });
     expect(planChildPaysForParent({ inputValues: [30_000], feeRate: 10.1, ancestors: chain(7) }).feeRate).toBe(10.1);
-    // The history row leaves the walk beyond the limits to the route as well (no AncestryUnknown there).
-    expect([historyAncestryUnknown(chain(5, 'a20')), historyAncestryUnknown(chain(7, 'a20'))]).toEqual([false, true]);
-    expect(historyAncestryUnknown(chain(7))).toBe(false);
-    // The size limit: 101,000 vB with the child, counted with its own size; the ancestors alone at least 1 vB below.
+    // The history row says what the route answers: the limits beyond them (also with an unknown fee), else the fee.
+    expect([historyTooManyAncestors(chain(5, 'a20')), historyAncestryUnknown(chain(5, 'a20'))]).toEqual([true, false]);
+    expect([historyTooManyAncestors(chain(7, 'a20')), historyAncestryUnknown(chain(7, 'a20'))]).toEqual([false, true]);
+    expect([historyTooManyAncestors(chain(7)), historyAncestryUnknown(chain(7))]).toEqual([false, false]);
+    // The size limit: 101,000 vB with the transaction, counted with its own size.
     const heavy = (vsize: number) =>
       new Map<string, MempoolAncestor>([['p', { txid: 'p', fee: 0, vsize, parents: [] }]]);
-    expect([
-      exceedsAncestorLimits(heavy(MAX_ANCESTOR_VSIZE - 1)),
-      exceedsAncestorLimits(heavy(MAX_ANCESTOR_VSIZE)),
-    ]).toEqual([false, true]);
     expect([
       exceedsAncestorLimits(heavy(MAX_ANCESTOR_VSIZE - 110), 110),
       exceedsAncestorLimits(heavy(MAX_ANCESTOR_VSIZE - 109), 110),
     ]).toEqual([false, true]);
+  });
+
+  // The history row checks the limits with the smallest child (110 vB), as the route checks its child: a walk that fits
+  // a transaction of 1 vB but not the child says TooManyUnconfirmedAncestors, not AncestryUnknown.
+  it('says TooManyUnconfirmedAncestors on the history row exactly where the route answers it for the smallest child', () => {
+    // The parent p and 23 chained ancestors, `total` vB together, 1,000 sat each.
+    const walk = (total: number, unknownFee?: string) =>
+      new Map<string, MempoolAncestor>(
+        Array.from({ length: MAX_ANCESTOR_COUNT - 1 }, (_, i): [string, MempoolAncestor] => {
+          const txid = i === MAX_ANCESTOR_COUNT - 2 ? 'p' : `a${i}`;
+          return [
+            txid,
+            {
+              txid,
+              fee: txid === unknownFee ? null : 1_000,
+              vsize: i === 0 ? total - 100 * (MAX_ANCESTOR_COUNT - 2) : 100,
+              parents: i > 0 ? [`a${i - 1}`] : [],
+            },
+          ];
+        }),
+      );
+    const route = (total: number, feeRate: number, unknownFee?: string) => {
+      try {
+        planChildPaysForParent({ inputValues: [100_000], feeRate, ancestors: walk(total, unknownFee) });
+        return 'planned';
+      } catch (error) {
+        return errorCode(error as HttpException);
+      }
+    };
+    const edge = MAX_ANCESTOR_VSIZE - 110;
+    // The fixture of 100,950 vB and one vB above the edge: the route at every rate, and the row, whatever is unknown.
+    for (const total of [100_950, edge + 1]) {
+      for (const unknownFee of [undefined, 'a3']) {
+        expect([total, unknownFee, [0.1, 0.5, 5, 50].map((rate) => route(total, rate, unknownFee))]).toEqual([
+          total,
+          unknownFee,
+          [0.1, 0.5, 5, 50].map(() => 'TooManyUnconfirmedAncestors'),
+        ]);
+        expect([
+          historyTooManyAncestors(walk(total, unknownFee)),
+          historyAncestryUnknown(walk(total, unknownFee)),
+        ]).toEqual([true, false]);
+      }
+    }
+    // At the edge and one vB below the child fits: the route answers the rate, the row is possible or AncestryUnknown.
+    for (const total of [edge, edge - 1]) {
+      expect([total, [0.1, 0.5, 5, 50].map((rate) => route(total, rate))]).toEqual([
+        total,
+        ['ParentFeeSufficient', 'planned', 'OutputBelowCost', 'OutputBelowCost'],
+      ]);
+      expect([total, route(total, 0.5, 'a3')]).toEqual([total, 'AncestryUnknown']);
+      expect([historyTooManyAncestors(walk(total)), historyAncestryUnknown(walk(total))]).toEqual([false, false]);
+      expect([historyTooManyAncestors(walk(total, 'a3')), historyAncestryUnknown(walk(total, 'a3'))]).toEqual([
+        false,
+        true,
+      ]);
+    }
+    // For random walks near the limits, the row says TooManyUnconfirmedAncestors exactly where the route answers it for
+    // a child of one input at every rate.
+    const random = seeded(0x110);
+    const pick = (low: number, high: number) => low + Math.floor(random() * (high - low + 1));
+    for (let round = 0; round < 300; round++) {
+      const total = edge + pick(-3, 3);
+      const count = pick(MAX_ANCESTOR_COUNT - 3, MAX_ANCESTOR_COUNT);
+      const ancestors = new Map<string, MempoolAncestor>(
+        Array.from({ length: count }, (_, i): [string, MempoolAncestor] => {
+          const txid = i === count - 1 ? 'p' : `a${i}`;
+          return [
+            txid,
+            {
+              txid,
+              fee: pick(0, 3_000),
+              vsize: i === 0 ? total - 100 * (count - 1) : 100,
+              parents: i > 0 ? [`a${pick(0, i - 1)}`] : [],
+            },
+          ];
+        }),
+      );
+      for (const feeRate of [0.1, 2, 20]) {
+        const code = (() => {
+          try {
+            planChildPaysForParent({ inputValues: [100_000], feeRate, ancestors });
+            return 'planned';
+          } catch (error) {
+            return errorCode(error as HttpException);
+          }
+        })();
+        expect([round, feeRate, code === 'TooManyUnconfirmedAncestors']).toEqual([
+          round,
+          feeRate,
+          historyTooManyAncestors(ancestors),
+        ]);
+      }
+    }
   });
 
   it('answers ParentFeeSufficient for a rate not above the current fee rate as answered, rounded up', () => {
@@ -3007,7 +3204,7 @@ describe('prepareChildPaysForParent', () => {
   // chained ancestors stops after 26 transactions, and the unknown fee of its first ancestor changes nothing.
   it('answers TooManyUnconfirmedAncestors before AncestryUnknown for a parent beyond the ancestor limits', async () => {
     const chained = (length: number) => {
-      const context = incoming();
+      const context = incoming({ switches: { bitcoinSpeedUp: true } });
       const ids = Array.from({ length }, (_, index) => `a${index}`);
       context.store.mempool.get(context.parent)!.parents = [ids[0]];
       ids.forEach((txid, index) =>
@@ -3025,6 +3222,15 @@ describe('prepareChildPaysForParent', () => {
       code: 'TooManyUnconfirmedAncestors',
     });
     expect(await walletCodeAsync(() => child(chained(5)))).toEqual({ status: 422, code: 'AncestryUnknown' });
+    // The history row reads the same walk and says the same (speedUpParents, historyWithSpeedUp).
+    const parents = async (context: ReturnType<typeof chained>) => {
+      const read = await context.service.speedUpParents(REGTEST, {
+        history: [{ ...HISTORY_ENTRY, txid: context.parent }],
+      });
+      return [read?.tooManyAncestors.has(context.parent), read?.ancestryUnknown.has(context.parent)];
+    };
+    expect(await parents(chained(30))).toEqual([true, false]);
+    expect(await parents(chained(5))).toEqual([false, true]);
   });
 
   it('answers a stored transaction that pays none of the addresses as an unknown txid', async () => {
@@ -3351,13 +3557,17 @@ describe('speedUp of the history rows with what the incoming route reads', () =>
     confirmations: 0,
   });
 
-  it('answers ParentReplaced, OutputAlreadySpent and AncestryUnknown in the order of the route', () => {
+  it('answers ParentReplaced, OutputAlreadySpent, TooManyUnconfirmedAncestors and AncestryUnknown in the order of the route', () => {
     const rows = historyWithSpeedUp(
-      ['1', '2', '3', '4', '5'].map(entry),
+      ['1', '2', '3', '4', '5', '6', '7'].map(entry),
       [],
-      [utxo('1'), utxo('3'), utxo('4'), utxo('5')],
+      [utxo('1'), utxo('3'), utxo('4'), utxo('5'), utxo('6'), utxo('7')],
       new Set(['5:0']),
-      { stale: new Set(['1', '2']), ancestryUnknown: new Set(['1', '2', '3', '5']) },
+      {
+        stale: new Set(['1', '2']),
+        tooManyAncestors: new Set(['1', '5', '6', '7']),
+        ancestryUnknown: new Set(['1', '2', '3', '5', '6']),
+      },
     );
     expect(rows.map((row) => [row.txid, row.speedUp])).toEqual([
       ['1', { possible: false, reason: 'ParentReplaced' }],
@@ -3365,6 +3575,8 @@ describe('speedUp of the history rows with what the incoming route reads', () =>
       ['3', { possible: false, reason: 'AncestryUnknown' }],
       ['4', { possible: true }],
       ['5', { possible: false, reason: 'OutputAlreadySpent' }],
+      ['6', { possible: false, reason: 'TooManyUnconfirmedAncestors' }],
+      ['7', { possible: false, reason: 'TooManyUnconfirmedAncestors' }],
     ]);
   });
 });

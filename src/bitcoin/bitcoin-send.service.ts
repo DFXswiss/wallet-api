@@ -39,6 +39,7 @@ import {
   SpeedUpParents,
   childInputs,
   historyAncestryUnknown,
+  historyTooManyAncestors,
   historyWithSpeedUp,
   packageRate,
   reachedPackageRate,
@@ -1101,6 +1102,9 @@ export class BitcoinSendService {
     const { stale, ancestors } = await this.store.speedUpParents(blockchain, txids, MAX_ANCESTOR_COUNT, db);
     return {
       stale: new Set(stale),
+      tooManyAncestors: new Set(
+        [...ancestors].filter(([, found]) => historyTooManyAncestors(found)).map(([txid]) => txid),
+      ),
       ancestryUnknown: new Set(
         [...ancestors].filter(([, found]) => historyAncestryUnknown(found)).map(([txid]) => txid),
       ),

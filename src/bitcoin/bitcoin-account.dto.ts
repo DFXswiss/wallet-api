@@ -151,8 +151,9 @@ export class BitcoinHistoryEntryDto {
       'sent, confirmed or not, as its outgoing row says (`POST outgoing/:txid/speed-up`), another one by a child that ' +
       'spends the wallet’s unspent output of it (`POST incoming/:txid/speed-up`); else the code the route answers ' +
       '(a confirmed incoming or self transaction: `ParentConfirmed`; an unconfirmed one that is an out-of-date version ' +
-      'of a payment its sender sped up or cancelled: `ParentReplaced`; one whose fee, or the fee or chain of an ' +
-      'unconfirmed ancestor, is not stored yet: `AncestryUnknown`). One exception: a confirmed outgoing transaction ' +
+      'of a payment its sender sped up or cancelled: `ParentReplaced`; one whose unconfirmed ancestors exceed the ' +
+      'ancestor limits even with the smallest child: `TooManyUnconfirmedAncestors`; one whose fee, or the fee or ' +
+      'chain of an unconfirmed ancestor, is not stored yet: `AncestryUnknown`). One exception: a confirmed outgoing transaction ' +
       'without an outgoing row answers `PaymentAlreadyConfirmed`, where the route answers 404 `PaymentNotFound`, ' +
       'because the answer cannot tell a payment older than the recent outgoing rows from one not sent through this ' +
       'service.',

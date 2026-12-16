@@ -73,7 +73,11 @@ describe('POST account answer', () => {
     const reserved = new Set(['ab'.repeat(32) + ':0']);
     send.speedUpReservations.mockResolvedValueOnce(reserved);
     // What the incoming route reads of the parents of the history, read for the history rows of the view.
-    const parents = { stale: new Set<string>(), ancestryUnknown: new Set([HISTORY_ROW.txid]) };
+    const parents = {
+      stale: new Set<string>(),
+      tooManyAncestors: new Set<string>(),
+      ancestryUnknown: new Set([HISTORY_ROW.txid]),
+    };
     send.speedUpParents.mockResolvedValueOnce(parents);
     const answer = await controller.account(request, 'BitcoinRegtest', { addresses: ['a'] });
     expect(answer).not.toHaveProperty('reserved');

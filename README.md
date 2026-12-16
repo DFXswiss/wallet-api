@@ -1984,7 +1984,9 @@ account (its outbox row with `replacesTxid: null`), body `{ feeRateSatPerVb, add
   exactly, so newer nodes, which compare exact rates, accept the same replacements (a replacement that is higher only
   as an exact fraction is refused here, with a `min` that is higher in both). Unconfirmed ancestors beyond the limits
   of `POST prepare` (more than 24, or 101,000 vB with the replacement) answer 422 `TooManyUnconfirmedAncestors` first,
-  before `AncestryUnknown` and before any rate is computed from them. A rate below `currentFeeRate` plus 0.1,
+  before `AncestryUnknown` and before any rate is computed from them, checked with the smallest replacement (the live
+  version's inputs, the destination and a change output), so at every rate; a plan with further coins checks its own
+  size. A rate below `currentFeeRate` plus 0.1,
   or one whose replacement pays no higher own rate, answers 422 `FeeRateTooLow` with `min`: the lowest 0.1 step from
   the requested rate (and from `currentFeeRate` plus 0.1) up to `max` of `feeRateLimits` that neither of these two
   guards refuses. A prepare at `min` answers the speed-up, or one of the refusals of the plan at that rate: 422
@@ -2136,8 +2138,10 @@ or a stored mempool spend of an output of its live version makes it `PaymentSpen
 read the unconfirmed ancestors of the inputs (the route answers `AncestryUnknown`). An unconfirmed incoming or `self`
 row says, in the order of the route, `ParentReplaced` when it is an out-of-date version of a payment, then
 `OutputAlreadySpent` when its unconfirmed outputs are all spent or reserved by a live prepared payment, then
-`AncestryUnknown` while its fee or that of an unconfirmed ancestor is not stored or an ancestor's chain may go beyond
-what is stored.
+`TooManyUnconfirmedAncestors` when it and its unconfirmed ancestors exceed the ancestor limits even with the smallest
+child (one input, one output, 110 vB; the route answers that at every rate; a child of more inputs is larger, and the
+route checks its size), then `AncestryUnknown` while its fee or that of an unconfirmed ancestor is not stored or an
+ancestor's chain may go beyond what is stored.
 A history row of a transaction the account sent answers what its outgoing row answers, confirmed or not (a confirmed
 replacement: `SpeedUpNotPossible`); a confirmed incoming or `self` row without an outgoing row says `ParentConfirmed`.
 One exception: a confirmed outgoing history row without an outgoing row says `PaymentAlreadyConfirmed`, where the
