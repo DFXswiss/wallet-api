@@ -294,6 +294,37 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
     }
   });
 
+  // `seen` leaves out only a row the `superseded` step ended (its `last_error` SUPERSEDED_ERROR). A superseded speed-up
+  // the node refused with another reason, which the chain sync lists in the mempool, goes through `seen` and is ended
+  // with SUPERSEDED_ERROR in the first run, as on develop; after every run its state is develop's. From the second run
+  // on develop takes it through `seen` and `superseded` again in every run (the round trip this change removes); here
+  // nothing changes.
+  it('ends a superseded speed-up the node refused with another reason as develop does', async () => {
+    const at = (seconds: number) => new Date(Date.now() - seconds * 1_000);
+    await outgoing('a', { status: 'broadcast', created_at: at(300) });
+    await outgoing('1', {
+      status: 'rejected',
+      last_error: 'bad-txns-inputs-missingorspent',
+      replaces_txid: txid('a'),
+      replacement_kind: 'speedUp',
+      created_at: at(200),
+    });
+    await chain('a', 'confirmed', 102);
+    await chain('1', 'mempool', null);
+    const runs = [];
+    for (let run = 0; run < 3; run++) {
+      runs.push(await store.followChain(600_000));
+      // develop's state after every run.
+      expect(await row('1')).toMatchObject({ status: 'rejected', last_error: SUPERSEDED_ERROR });
+    }
+    // The first run is develop's; the later ones change nothing (the row is now one the `superseded` step ended).
+    expect(runs.map((run) => [run.seen, run.superseded])).toEqual([
+      [[txid('1')], [txid('1')]],
+      [[], []],
+      [[], []],
+    ]);
+  });
+
   // Whatever bitcoinSpeedUp says (a cancellation of the feature bitcoinCancel, src/config/environments/<env>.ts): a
   // cancellation whose payment got into a block first.
   it('ends a cancellation whose payment is in a block once, while the chain still lists it in the mempool', async () => {

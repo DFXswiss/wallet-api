@@ -2564,6 +2564,36 @@ describe('prepareSpeedUp', () => {
     ).resolves.toMatchObject({ feeRateLimits: { max: 1_000 } });
   });
 
+  // The search for `min` stops at `max` of the bounds of a custom fee rate (here 15: five times fast): a payment whose
+  // lowest accepted rate lies above it answers SpeedUpNotPossible, one whose lowest rate is exactly it FeeRateTooLow
+  // with that `min`, and a prepare at `min` plans.
+  it('searches `min` only up to the maximum of a custom fee rate', async () => {
+    const speed = (context: Awaited<ReturnType<typeof sent>>, feeRateSatPerVb: number) =>
+      context.service.prepareSpeedUp(ACCOUNT, REGTEST, context.payment.txid, { feeRateSatPerVb });
+    // Sent at 15 sat/vB (2,115 sat for 141 vB): its replacement needs at least 15.1, above the maximum.
+    const above = await sent({ switches: { nextBlockFee: false }, dto: prepareDto({ feeRateSatPerVb: 15 }) });
+    expect(above.payment.fee).toBe(2_115);
+    const refusal = async (run: () => Promise<unknown>) => {
+      const { code, min } = await details(run);
+      return { code, min };
+    };
+    for (const rate of [1, 10, 15]) {
+      expect([rate, await refusal(() => speed(above, rate))]).toEqual([
+        rate,
+        { code: 'SpeedUpNotPossible', min: undefined },
+      ]);
+    }
+    // Sent at 14.8 (2,087 sat for 141 vB, 14.80, `currentFeeRate` 14.9): the lowest accepted rate is the maximum.
+    const at = await sent({ switches: { nextBlockFee: false }, dto: prepareDto({ feeRateSatPerVb: 14.8 }) });
+    expect(at.payment.fee).toBe(2_087);
+    expect(await refusal(() => speed(at, 10))).toEqual({ code: 'FeeRateTooLow', min: 15 });
+    await expect(speed(at, 15)).resolves.toMatchObject({
+      currentFeeRate: 14.9,
+      feeRate: 15,
+      feeRateLimits: { max: 15 },
+    });
+  });
+
   it('refuses addresses that are no wallet addresses or not synced, and waits for the sync service', async () => {
     const { service, store, payment } = await sent();
     const speed = (addresses?: string[] | null) =>
