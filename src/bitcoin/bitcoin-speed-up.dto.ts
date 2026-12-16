@@ -179,10 +179,11 @@ export class BitcoinSpeedUpPrepareBaseDto {
   @ApiPropertyOptional({
     type: BitcoinPackageFeeDto,
     description:
-      'Sats of `fee` for unconfirmed ancestors, as on prepare; always present for incoming. An upper bound: ancestor ' +
-      'sets that score at least the rate are counted as paying for themselves without what they pay above it, so in ' +
-      'rare packages a miner would take the transaction at the rate for less, by at most this fee; it is always taken ' +
-      'at no less than the rate.',
+      'Sats of `fee` for unconfirmed ancestors, as on prepare; always present for incoming. Exact: the least fee at ' +
+      'which Bitcoin Core takes the transaction at the chosen rate or more (its block assembly with that rate as its ' +
+      'minimum, a tie counted against it), less the rate for its own size; `ancestorVsize` is the size of the ' +
+      'ancestors taken with it. A child carries 1 sat when it alone would be taken, as the device needs some fee for ' +
+      'the parent; outgoing, the live fee plus 0.1 sat/vB for the new size may be the higher fee (BIP 125).',
   })
   packageFee?: BitcoinPackageFeeDto;
 

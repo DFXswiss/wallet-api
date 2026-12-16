@@ -1962,14 +1962,16 @@ account (its outbox row with `replacesTxid: null`), body `{ feeRateSatPerVb, add
   its own rate; without such ancestors, and with ancestors that pay at least its own rate, it is its own rate (its fee
   over the vsize of its signed transaction, rounded up to 0.1), and ancestors it pays for make it lower. On a tie the
   live version is counted as taken first, which gives the higher rate. The replacement has the same ancestors, so
-  the fee is the higher of the package fee at the rate (the rate for the replacement's size plus what the ancestors a
-  miner does not take before it at that rate lack for it, `packageFee`) and the live version's fee plus 0.1 sat/vB for
-  the replacement's size (BIP 125 rules 3 and 4); the ancestors are paid for once, and the replacement scores at least
-  the rate (`packageFeeRate`). `packageFee` is an upper bound: the ancestor sets that score at least the rate are
-  counted as paying for themselves, and what they pay above it is not counted, while a miner may take such a set
-  together with the replacement, where that surplus pays part of the rest. In rare packages a lower fee would then do;
-  the overpay is at most `packageFee.fee` (Bitcoin Core never takes a transaction above its own rate, so it needs at
-  least the rate for its size), and the replacement is always taken at no less than the rate. `POST prepare` keeps its own model of what unconfirmed ancestors lack. A replacement larger than the live version (a further
+  the fee is the higher of two. EXACT: the least fee at which Bitcoin Core's block assembly with the chosen rate as
+  its minimum (it stops at the first package below it) takes the replacement at a score of that rate or more, a tie
+  counted against it (Core breaks a tie by txid, unknown before signing): `packageFee` is that fee less the rate for
+  the replacement's size, `ancestorVsize` the ancestors taken together with it. The ancestors are taken in an order
+  the replacement does not change, so the replacement is taken after the first j sets that score at least the rate
+  (j from 0), when its score with the ancestors left is at least the rate and above the next set's; each such score
+  only rises with the fee, so the least fee is the least of one bound per take-point, at most 25 of them, and it never
+  falls as the rate rises. A FLOOR: the live version's fee plus 0.1 sat/vB for the replacement's size (BIP 125 rules
+  3 and 4), when it is higher; and a remainder below the dust limit goes to the fee. The ancestors are paid for once,
+  and the replacement scores at least the rate (`packageFeeRate`). `POST prepare` keeps its own model of what unconfirmed ancestors lack. A replacement larger than the live version (a further
   coin) must also pay a higher rate of its own than the live version, or a node refuses it. Own rates are compared
   in whole sat/kvB, each cut off, as Bitcoin Core up to v29 compares them; a rate higher cut off is also higher
   exactly, so newer nodes, which compare exact rates, accept the same replacements (a replacement that is higher only
@@ -2053,14 +2055,12 @@ unspent output of the parent at `addresses` (checked like the addresses of `POST
 reserves, to the address of the first of them. The PSBT carries the parent once per input, so the child spends at most
 as many of them as copies of the parent fit 600,000 bytes (`MAX_PREVIOUS_TRANSACTIONS_BYTES`, the bound of
 `POST prepare`) and at most 200, the largest first (a standard parent has at most 100,000 bytes without witness, so
-at least six); a parent larger than the bound answers 422 `PsbtTooLarge`. Its fee is the rate for its own size plus what the parent and its
-unconfirmed ancestors lack for the rate as a miner takes them (`packageFee`, the same model as the outgoing route, and
-the same upper bound: the ancestor sets that score at least the rate are counted as paying for themselves, without
-what they pay above it), so a miner takes the child with the parent at the chosen rate or more; in rare packages a
-miner would take it at that rate for less, by at most `packageFee.fee`. Rarely the ancestors lack nothing although the parent's package rate is below the
-rate (an ancestor that pays much is taken only together with one that pays little); the child then lifts the parent
-by its own fee and still carries 1 sat in `packageFee`, because a child that pays nothing for its parent is refused by
-the device.
+at least six); a parent larger than the bound answers 422 `PsbtTooLarge`. Its fee is EXACT: the least fee at which
+Bitcoin Core's block assembly with the chosen rate as its minimum takes the child, with the parent, at that rate or
+more, a tie counted against it (the same model as the outgoing route); `packageFee` is that fee less the rate for the
+child's own size. The one exception: when the child alone at the rate for its own size is already taken (the
+ancestors a miner takes with it pay more than the rate together although the parent's package rate is below it), it
+still carries 1 sat in `packageFee`, because a child that pays nothing for its parent is refused by the device.
 A new child of the same parent ends the account's child that was prepared before and not submitted (its submit
 answers 410 `PrepareExpired`), so a child can be prepared again at another rate; for the history such a child reserves
 nothing of its parent. 404 `ParentNotFound` when no stored transaction with this txid pays one of `addresses` (or is a

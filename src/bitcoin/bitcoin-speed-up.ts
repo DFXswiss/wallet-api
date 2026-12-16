@@ -204,6 +204,12 @@ export type Rate = { fee: number; vsize: number };
 /** `a` pays a higher rate than `b`. */
 const above = (a: Rate, b: Rate): boolean => a.fee * b.vsize > b.fee * a.vsize;
 
+/**
+ * The least whole fee for `vsize` vB above the rate `score`: `fee × score.vsize > score.fee × vsize`. The products are
+ * integers below 2^53 (fees and sizes of at most 25 transactions), so the division is exact before it is cut off.
+ */
+const feeAbove = (score: Rate, vsize: number): number => Math.floor((score.fee * vsize) / score.vsize) + 1;
+
 /** The lower of the two rates (Bitcoin Core's ancestor score; `own` on a tie). */
 const lowerOf = (own: Rate, withAncestors: Rate): Rate => (above(own, withAncestors) ? withAncestors : own);
 
@@ -276,31 +282,53 @@ export class AncestorPackage {
   }
 
   /**
-   * An upper bound of what a transaction at `feeRate` must pay on top of `ceil(rate × vsize)` so a miner takes it at
-   * that rate with its ancestors: the sets the miner takes before it at that rate (the steps of {@link taken} from the
-   * first on, as long as each scores at least the rate) are counted as paying for themselves, and the rest is paid with
-   * it, `ceil(rate × their vsize)` less their fees, never below 0. What it guarantees: the transaction is then taken at
-   * least at the rate (its own rate is at least the rate, and so is the rate of itself with what is left). What it does
-   * not: what those sets pay above the rate is never counted, while a miner may take one of them, or a set behind it,
-   * together with the transaction, where that surplus pays part of the deficit. Then less would do: Bitcoin Core's
-   * least fee is at least `ceil(rate × vsize)` (it never takes a transaction above its own rate), so the overpay is at
-   * most this deficit, and it reaches it (the transaction alone would have sufficed). In random packages about 1 in
-   * 2,000 children pays more than Core's least fee (the spec measures it). Its shape is that of `packageFeeDeficit`.
+   * What a transaction of `vsize` vB must pay on top of `ceil(rate × vsize)` so that a miner takes it at `feeRate` or
+   * more, exactly: {@link leastFee} less `ceil(rate × vsize)`, never below 0. `ancestorVsize` is the vsize of the
+   * ancestors taken together with it at the take-point of that least fee (0 when it pays nothing for them), and the fee
+   * is at most `ceil(rate × ancestorVsize)`. Its shape is that of `packageFeeDeficit`.
    */
   deficit(vsize: number, feeRate: number): PackageFee {
     this.assertLimits(vsize);
-    const left = this.left(feeRate);
-    const fee = Math.max(0, feeForVsize(left.vsize, feeRate) - left.fee);
-    return { fee, ancestorCount: this.ancestors.size, ancestorVsize: fee > 0 ? left.vsize : 0 };
+    const least = this.leastFee(vsize, feeRate);
+    const fee = least.fee - feeForVsize(vsize, feeRate);
+    return { fee, ancestorCount: this.ancestors.size, ancestorVsize: fee > 0 ? least.ancestorVsize : 0 };
   }
 
-  /** Fee and vsize of the ancestors a miner does not take before a transaction at `feeRate` ({@link takenAlone}). */
-  left(feeRate: number): Rate {
-    let paidAlone: Rate = { fee: 0, vsize: 0 };
-    for (const step of this.taken.slice(0, this.takenAlone(feeRate))) {
-      paidAlone = { fee: paidAlone.fee + step.set.fee, vsize: paidAlone.vsize + step.set.vsize };
+  /**
+   * The least fee at which Bitcoin Core's block assembly with `feeRate` as its minimum takes a transaction of `vsize` vB
+   * with these ancestors at a score of `feeRate` or more (`BlockAssembler::addPackageTxs`, src/node/miner.cpp: the best
+   * package by ancestor score next, and none once the best one is below the minimum).
+   *
+   * The ancestors are taken in the order of {@link taken} whatever the transaction pays (it is their descendant and
+   * changes none of their scores). So the transaction is taken at the rate exactly when, for some take-point j, the first
+   * j sets all score at least the rate ({@link takenAlone}), and its score after them, the lower of its own rate and its
+   * rate with the ancestors left, `K_j(fee)`, is at least the rate and beats the next set (a tie counts against it:
+   * Core breaks it by txid, which is not known before signing; then the next set, which scores at least the rate, is
+   * taken first and take-point j + 1 applies). Each `K_j` only rises with the fee, so "taken at the rate" is monotone in
+   * the fee, and the least fee is the least, over the take-points, of the least integer fee meeting take-point j's
+   * bounds: at most 25 take-points, no search. It never falls as the rate rises (a fee taken at a rate is taken at every
+   * lower one: more sets qualify, every bound is lower).
+   */
+  leastFee(vsize: number, feeRate: number): { fee: number; ancestorVsize: number } {
+    const prefix = this.takenAlone(feeRate);
+    let left = this.total;
+    let best = { fee: Number.POSITIVE_INFINITY, ancestorVsize: 0 };
+    for (let j = 0; j <= prefix; j++) {
+      // At least the rate: its own rate, and its rate with the ancestors left.
+      let fee = Math.max(feeForVsize(vsize, feeRate), feeForVsize(vsize + left.vsize, feeRate) - left.fee);
+      const next = this.taken[j];
+      if (j < prefix) {
+        // Above the next set's score, which is at least the rate: else that set is taken first.
+        fee = Math.max(fee, feeAbove(next.score, vsize), feeAbove(next.score, vsize + left.vsize) - left.fee);
+      }
+      if (fee < best.fee) {
+        best = { fee, ancestorVsize: left.vsize };
+      }
+      if (j < prefix) {
+        left = { fee: left.fee - next.set.fee, vsize: left.vsize - next.set.vsize };
+      }
     }
-    return { fee: this.total.fee - paidAlone.fee, vsize: this.total.vsize - paidAlone.vsize };
+    return best;
   }
 
   /**
@@ -499,9 +527,10 @@ function acceptedPlan<T extends SpeedUpCandidate>(
  *
  * Exactly the first such step, without planning every step: after a refused plan the search goes on at the next step
  * where its outcome may change ({@link nextChange}); every step before it is refused the same way. A plan is made only
- * at such steps: each one changes the ancestors a miner takes alone or the usable coins (each at most once over all
- * rates), or the number of coins or whether the plan keeps change within those (at most twice per number of coins), so
- * at most `3 × (coins + 1) × (ancestors + coins + 1)` plans and never more than one per step up to `maxFeeRate`.
+ * at such steps: each one changes the usable coins (at most once per coin over all rates), or the number of coins or
+ * whether the plan keeps change within those (at most twice per number of coins), so at most
+ * `3 × (coins + 1) × (coins + 1)` plans, within the earlier bound `3 × (coins + 1) × (ancestors + coins + 1)`, and never
+ * more than one per step up to `maxFeeRate`.
  */
 function lowestAcceptedRate<T extends SpeedUpCandidate>(
   input: SpeedUpPlanInput<T>,
@@ -533,10 +562,10 @@ function lowestAcceptedRate<T extends SpeedUpCandidate>(
 
 /**
  * The first step after `steps` (at most `end`) at which the plan of a step may differ from `plan`, the plan at `steps`
- * that the own-rate rule refused. Up to the next change of the ancestors a miner takes alone before the replacement
- * ({@link AncestorPackage.takenAlone}) or of the usable coins (those worth more than their own fee; both only shrink as
- * the rate rises), every plan spends the same coins in the same order, and its fee before the coins,
- * `max(ceil(rate × vsize) + deficit, currentFee + ceil(0.1 × vsize))` for a given vsize, only grows with the rate. So the
+ * that the own-rate rule refused. Up to the next change of the usable coins (those worth more than their own fee; they
+ * only shrink as the rate rises), every plan spends the same coins in the same order, and its fee before the coins,
+ * `max(least fee at the rate, currentFee + ceil(0.1 × vsize))` for a given vsize, only grows with the rate (the least
+ * fee never falls as the rate rises, {@link AncestorPackage.leastFee}). So the
  * plan keeps the number of coins of `plan` until that fee no longer fits them, keeps its change until the remainder
  * falls below the dust limit, and, with change, is refused by the own-rate rule until that fee pays a higher own rate;
  * without change its fee, the whole remainder, does not move. The first of these steps is found by halving, each
@@ -567,14 +596,10 @@ function nextChange<T extends SpeedUpCandidate>(
     const cost = feeForVsize(P2WPKH_INPUT_VBYTES, rateOfSteps(at));
     return values.length - firstIndex((index) => values[index] > cost, 0, values.length);
   };
-  const regime = (at: number) => [ancestors.takenAlone(rateOfSteps(at)), usable(at)];
-  const [alone, coins] = regime(steps);
+  const coins = usable(steps);
   /** The first step in (steps, before) where `turns` holds, `turns` false then true; `before` when none. */
   const first = (turns: (at: number) => boolean, before: number): number => firstIndex(turns, steps + 1, before);
-  const regimeEnd = first((at) => {
-    const [aloneAt, coinsAt] = regime(at);
-    return aloneAt !== alone || coinsAt !== coins;
-  }, end);
+  const regimeEnd = first((at) => usable(at) !== coins, end);
   const feeAt = (at: number) => {
     const rate = rateOfSteps(at);
     // 0 without ancestors; `plan.vsize` is within the ancestor limits (planCoins checked it).
@@ -604,15 +629,14 @@ function planCoins<T extends SpeedUpCandidate>(input: SpeedUpPlanInput<T>, ances
   let next = 0;
   let budget = input.previousBytesBudget;
   let skipped = false;
-  // What the ancestors lack for the rate does not depend on the replacement's size; only their limits do, checked for
-  // every size below. Read once per rate.
-  const firstVsize = estimateVsize(input.inputValues.length, [input.destinationScriptLength, P2WPKH_SCRIPT_LENGTH]);
-  const packageFee = input.ancestors.size > 0 ? ancestors.deficit(firstVsize, input.feeRate) : null;
   let totalInput = input.inputValues.reduce((sum, value) => sum + value, 0);
   for (;;) {
     const inputCount = input.inputValues.length + added.length;
     const vsize = estimateVsize(inputCount, [input.destinationScriptLength, P2WPKH_SCRIPT_LENGTH]);
-    ancestors.assertLimits(vsize);
+    // The least package fee depends on the replacement's size (its score with the ancestors left does). `deficit` checks
+    // the ancestor limits for this size; without ancestors they cannot be exceeded (MAX_INPUTS inputs stay far below
+    // MAX_ANCESTOR_VSIZE).
+    const packageFee = input.ancestors.size > 0 ? ancestors.deficit(vsize, input.feeRate) : null;
     const fee = Math.max(
       feeForVsize(vsize, input.feeRate) + (packageFee?.fee ?? 0),
       input.currentFee + feeForVsize(vsize, INCREMENTAL_RELAY_SAT_PER_VB),
@@ -703,9 +727,9 @@ export type ChildPlan = {
 };
 
 /**
- * The child that spends the parent's outputs to the wallet: its fee is `ceil(rate × vsize)` plus what the parent and
- * its unconfirmed ancestors lack for the rate as an upper bound ({@link AncestorPackage.deficit}), so a miner takes it
- * at no less than the rate (in rare packages for more than the least fee that would do). Throws 422
+ * The child that spends the parent's outputs to the wallet: its fee is exactly the least fee at which a miner takes
+ * it with the parent and its unconfirmed ancestors at the rate or more ({@link AncestorPackage.leastFee}; `packageFee`
+ * is what that adds to `ceil(rate × vsize)`), with the one exception below. Throws 422
  * `AncestryUnknown` while the fee of the parent or of an ancestor is not stored, or an ancestor's chain may go beyond
  * what is stored ({@link assertAncestryKnown}: the child cannot know what it pays for), 422
  * `TooManyUnconfirmedAncestors` beyond the ancestor limits, 422 `ParentFeeSufficient` when the rate is not above the
@@ -714,11 +738,11 @@ export type ChildPlan = {
  * rate a child is planned for is `currentFeeRate + 0.1` as for a replacement and the answer never shows a new rate equal
  * to the current one, and 422 `OutputBelowCost` when less than the dust limit of a P2WPKH output would remain.
  *
- * Rarely the ancestors a miner does not take before the child pay more than the rate together although the parent's
- * own package rate is below it (an ancestor that pays much is taken only with one that pays little, so the parent
- * scores lower than all of them together): then the child lifts the parent by its own fee and the ancestors lack
- * nothing. It still carries 1 sat for them, the least whole fee, because a child that pays nothing for its parent is
- * refused by the device (`@dfx.swiss/wallet`, `verifyBitcoinChildPaysForParentPrepare`).
+ * The exception: rarely the child alone at `ceil(rate × vsize)` is already taken at the rate (the ancestors taken with
+ * it pay more than the rate together although the parent's own package rate is below it: an ancestor that pays much is
+ * taken only with one that pays little), so the ancestors lack nothing. It still carries 1 sat for them, the least
+ * whole fee, because a child that pays nothing for its parent is refused by the device (`@dfx.swiss/wallet`,
+ * `verifyBitcoinChildPaysForParentPrepare`).
  */
 export function planChildPaysForParent(input: ChildPlanInput): ChildPlan {
   assertAncestryKnown(input.ancestors);
@@ -732,7 +756,11 @@ export function planChildPaysForParent(input: ChildPlanInput): ChildPlan {
   const ancestors = new AncestorPackage(input.ancestors);
   const deficit = ancestors.deficit(vsize, input.feeRate);
   const packageFee =
-    deficit.fee > 0 ? deficit : { ...deficit, fee: 1, ancestorVsize: ancestors.left(input.feeRate).vsize };
+    deficit.fee > 0
+      ? deficit
+      : // The ancestors taken with the child at its least fee: never none here, as the parent would then be taken alone
+        // at the rate, which ParentFeeSufficient refused above.
+        { ...deficit, fee: 1, ancestorVsize: ancestors.leastFee(vsize, input.feeRate).ancestorVsize };
   const fee = feeForVsize(vsize, input.feeRate) + packageFee.fee;
   const totalInput = input.inputValues.reduce((sum, value) => sum + value, 0);
   const value = totalInput - fee;
