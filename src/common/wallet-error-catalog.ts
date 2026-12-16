@@ -102,9 +102,11 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
   // Speed-up (README.md "Speed up a transaction"): always with `min`, the lowest rate from the requested one up to the
   // maximum of a custom fee rate that the rate guards do not refuse; a prepare at `min` answers the speed-up, or at that
   // rate InsufficientFunds, SpeedUpSendsEverything, PsbtTooLarge or TooManyUnconfirmedAncestors. When the guards refuse
-  // every rate up to that maximum, the speed-up answers 409 SpeedUpNotPossible instead.
+  // every rate up to that maximum, the speed-up answers 409 SpeedUpNotPossible instead. Only the outgoing speed-up
+  // answers it: the rate may be refused because it is not above `currentFeeRate`, or because the replacement it plans
+  // pays no higher own rate than the live version (then above `currentFeeRate`), so the text names neither cause.
   FeeRateTooLow: {
-    userMessage: 'This fee rate is not higher than the current one. Please choose a higher fee rate.',
+    userMessage: 'This fee rate is too low for this speed-up. Please choose at least the rate named.',
     retryable: false,
   },
   SpeedUpSendsEverything: {
@@ -148,6 +150,8 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     userMessage: 'This transaction depends on transactions that are not known yet. Please try again in a few minutes.',
     retryable: true,
   },
+  // Answered when the parent's package rate (`currentFeeRate` of the incoming answer, rounded up to 0.1) is at least
+  // the requested rate: exactly when the text is true.
   ParentFeeSufficient: {
     userMessage: 'This transaction already pays this fee rate. Please choose a higher fee rate.',
     retryable: false,
