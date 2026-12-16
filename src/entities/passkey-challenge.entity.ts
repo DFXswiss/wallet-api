@@ -7,7 +7,7 @@ import { WalletAccount } from './wallet-account.entity';
  * wallet"), `confirm` before one prepared payment is queued (feature `transactionPasskeyConfirmation`, README
  * "Transaction confirmation"; its challenge carries the digest of the payment, `src/passkey/transaction-confirmation.ts`),
  * and `password-confirm` the same for an e-mail account, answered with its confirmation key instead of a passkey
- * (`EmailConfirmations`).
+ * (the provider of the e-mail login).
  */
 export type PasskeyChallengePurpose =
   'register' | 'authenticate' | 'revoke' | 'step-up' | 'confirm' | 'password-confirm';
