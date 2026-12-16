@@ -45,8 +45,10 @@ export class BitcoinSpeedUpController {
     description:
       'The prepared replacement (replace-by-fee): the same amount to the same destination with a higher fee. 404 ' +
       '`PaymentNotFound`; 409 `SpeedUpNotPossible`, `PaymentNotBroadcast`, `PaymentAlreadyConfirmed`, ' +
-      '`PaymentCancelled`, `CancelPending`, `PaymentSpentOnward`, `PaymentNotReplaceable`; 422 `FeeRateTooLow`, ' +
-      '`SpeedUpSendsEverything`, `InsufficientFunds`, `PsbtTooLarge`; ' +
+      '`PaymentCancelled`, `CancelPending`, `PaymentSpentOnward` (also while a stored mempool transaction spends an ' +
+      'output of its live version), `PaymentNotReplaceable`; 422 `FeeRateTooLow` (with `min`), ' +
+      '`SpeedUpSendsEverything`, `InsufficientFunds`, `PsbtTooLarge`, `AncestryUnknown` (an unconfirmed ancestor of ' +
+      'its inputs whose fee or chain is not stored yet; retryable); ' +
       COMMON_ERRORS,
   })
   async speedUpOutgoing(
@@ -74,9 +76,11 @@ export class BitcoinSpeedUpController {
     description:
       'The prepared child (child pays for parent) that spends the wallet’s outputs of the transaction to the wallet. ' +
       'A child of the same transaction prepared before and not submitted is ended. 404 `ParentNotFound` (also for ' +
-      'a stored transaction that pays none of `addresses`); 409 `ParentConfirmed`, `ParentReplaced`, `ParentIsOutgoingPayment`, ' +
-      '`OutputNotSpendable`, `OutputAlreadySpent`; 422 `OutputBelowCost`, `AncestryUnknown`, ' +
-      '`ParentFeeSufficient`, `PsbtTooLarge`; ' +
+      'a stored transaction that pays none of `addresses`); 409 `ParentConfirmed`, `ParentReplaced` (it left the ' +
+      'mempool, or it is an out-of-date version of a payment its sender sped up or cancelled), ' +
+      '`ParentIsOutgoingPayment`, `OutputNotSpendable`, `OutputAlreadySpent`; 422 `OutputBelowCost`, ' +
+      '`AncestryUnknown` (the fee or chain of the transaction or of an unconfirmed ancestor is not stored yet; ' +
+      'retryable), `ParentFeeSufficient`, `PsbtTooLarge`; ' +
       COMMON_ERRORS,
   })
   async speedUpIncoming(

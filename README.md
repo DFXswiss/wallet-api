@@ -1952,16 +1952,25 @@ account (its outbox row with `replacesTxid: null`), body `{ feeRateSatPerVb, add
   transaction does not fit the rest is skipped, and when the coins that fit do not pay the fee the answer is 422
   `PsbtTooLarge` instead of `InsufficientFunds`.
 - **Fee.** `feeRateSatPerVb` within the bounds of a custom fee rate (`custom` of `GET fees`, from the stored estimates,
-  whatever `customFeeRate` says; 422 `FeeRateOutOfRange` with `min` and `max`), and at least the live version's rate
-  (its fee over the vsize of its signed transaction, rounded up to 0.1) plus 0.1 sat/vB (422 `FeeRateTooLow` with
-  `min`). The fee is the higher of the rate for the replacement's size and the live version's fee plus 0.1 sat/vB for
-  the replacement's size (BIP 125 rules 3 and 4), plus what unconfirmed ancestors of its inputs lack for the rate
-  (`packageFee`, as on `POST prepare`).
+  whatever `customFeeRate` says; 422 `FeeRateOutOfRange` with `min` and `max`), and at least the rate of the live
+  version's package plus 0.1 sat/vB (422 `FeeRateTooLow` with `min`). That rate, `currentFeeRate` of the answer, is the
+  lowest multiple of 0.1 at which the live version's fee covers the rate for its own vsize plus what its unconfirmed
+  ancestors lack for that rate (as `packageFee` of `POST prepare`): a payment that paid for unconfirmed ancestors is
+  weighed with them, as a miner weighs it; without such ancestors it is its own rate (its fee over the vsize of its
+  signed transaction, rounded up to 0.1). The replacement has the same ancestors, so the fee is the higher of the
+  package fee at the rate (the rate for the replacement's size plus what the ancestors lack for it, `packageFee`) and
+  the live version's fee plus 0.1 sat/vB for the replacement's size (BIP 125 rules 3 and 4); the ancestors are paid
+  for once. A replacement larger than the live version (a further coin) must also pay a higher rate of its own than
+  the live version, or a node refuses it: below the rate at which it does, 422 `FeeRateTooLow` names that rate
+  (`min`). While an unconfirmed ancestor of its inputs has no stored fee, or its chain may go beyond what is stored,
+  the package cannot be priced: 422 `AncestryUnknown` (retryable).
 - **Which payments.** A payment of a single-key wallet of the account in the status `broadcast` that signals BIP 125
   (409 `PaymentNotReplaceable` for one prepared with `rbf: false`), none of whose versions is queued (409
   `PaymentNotBroadcast`, retryable) or in a block (409 `PaymentAlreadyConfirmed`), without a cancellation that is
   pending (409 `CancelPending`) or in a block (409 `PaymentCancelled`), and whose live version's outputs no other
-  payment spends (409 `PaymentSpentOnward`). A payment of the account that is prepared and not submitted yet and
+  payment spends (409 `PaymentSpentOnward`): no queued or broadcast payment of the outbox, and no mempool transaction
+  the sync service stored as spending an output of the wallet (`spent_by_txid`; for example one sent by another app of
+  the same seed), which the speed-up would evict. A payment of the account that is prepared and not submitted yet and
   spends an output of any version of the payment (its change, prepared with `includeUnconfirmed`) counts as such a
   payment: the speed-up would take its input away, so it is refused until that payment is submitted, released or
   expired; `POST submit` of the speed-up checks it again. A replacement itself, or a rejected or failed payment,
@@ -1979,7 +1988,9 @@ account (its outbox row with `replacesTxid: null`), body `{ feeRateSatPerVb, add
   (409 `PaymentUnresolved`); `POST submit` checks the same again under the locks, with the payment's prepared row
   locked. After a speed-up the payment can be cancelled and sped up again; after a cancellation a speed-up is refused.
 - **Cancel after a speed-up.** `POST outgoing/:txid/cancel` is called with the txid of the live version (`currentTxid`
-  of the outgoing row; the payment's own txid while it has no speed-up). The cancellation spends every input of that
+  of the outgoing row; the payment's own txid while it has no speed-up). While `bitcoinSpeedUp` is off the rows carry
+  no `currentTxid`: a request with the payment's own txid then answers 409 `PaymentSpedUp`, and its `replacedBy` is
+  the txid to cancel. The cancellation spends every input of that
   version and is priced against its fee; its answer names that version: `replacesTxid` is the requested txid (the
   live version), `originalTransaction` the signed live version as it was submitted (with witnesses; its txid is
   `replacesTxid`) and `originalFee` its fee, so the device proves what it replaces, and its fee (inputs minus outputs),
@@ -1994,7 +2005,8 @@ account (its outbox row with `replacesTxid: null`), body `{ feeRateSatPerVb, add
   itself or an older speed-up while a newer speed-up is out. The sync service sets every older version of a payment to
   `replaced` once a newer version is in a block, ends every newer version than the one in a block `rejected` at once
   (`last_error` `superseded: an older version of the payment is in a block`; it can never be in a block, and the
-  node would refuse it), and sends no version again while a newer one is in the mempool or a block. A speed-up the node
+  node would refuse it; it stays so while the chain sync still lists it in the mempool), and sends no version again
+  while a newer one is in the mempool or a block. A speed-up the node
   refuses ends `rejected` as well; the version before it stays out and followed. Until the sync service has ended a
   newer version, wallet-api reads the same: the live version (`currentTxid` of the outgoing row, and what the route
   replaces) is the version in a block, the route and the row answer `PaymentAlreadyConfirmed` (also while the payment
@@ -2021,11 +2033,14 @@ A new child of the same parent ends the account's child that was prepared before
 answers 410 `PrepareExpired`), so a child can be prepared again at another rate; for the history such a child reserves
 nothing of its parent. 404 `ParentNotFound` when no stored transaction with this txid pays one of `addresses` (or is a
 payment of the account): a transaction of another account answers exactly as an unknown txid, whatever its state;
-409 `ParentConfirmed`, `ParentReplaced` (it left the mempool), `ParentIsOutgoingPayment` (a payment
+409 `ParentConfirmed`, `ParentReplaced` (it left the mempool, or it is an out-of-date version of a payment that its
+sender in this service sped up or cancelled: its outputs leave with it, `POST prepare` does not offer them and `POST
+submit` would not queue a child of them), `ParentIsOutgoingPayment` (a payment
 of the account: use the outgoing route), `OutputNotSpendable` (no output at `addresses`), `OutputAlreadySpent`; 422
 `OutputBelowCost` (less than 294 sat would remain), `TooManyUnconfirmedAncestors` (the limits of `POST prepare`),
-`AncestryUnknown` (an unconfirmed ancestor is not stored yet; retryable), `ParentFeeSufficient` (the package already
-pays the rate).
+`AncestryUnknown` (the fee of the transaction or of an unconfirmed ancestor is not stored yet, or an ancestor's chain
+may go beyond what is stored: the child cannot know what it pays for; retryable), `ParentFeeSufficient` (the package
+already pays the rate).
 
 Both answer 201 with `prepareId`, `expiresAt`, `blockchain`, `kind` (`speedUp` or `childPaysForParent`), `psbt`,
 `txid`, `destination`, `amount`, `currentFee` and `currentFeeRate` (what is paid now), `fee` and `feeRate` (the new
@@ -2057,8 +2072,12 @@ queued or broadcast speed-up; else the payment; on a replacement row its own txi
 `possible` covers what is known without a fee rate; the route may still refuse for the rate or the funds. Both read
 what the route reads: a payment with more than 25 versions (`MAX_PAYMENT_VERSIONS`, counted as for
 `versionTransactionsHex`) makes the outgoing row `SpeedUpNotPossible`, a prepared payment on an output of the payment
-makes it `PaymentSpentOnward`, and an
-incoming row whose unconfirmed outputs are all spent or reserved by a live prepared payment says `OutputAlreadySpent`.
+or a stored mempool spend of an output of its live version makes it `PaymentSpentOnward`; the outgoing row does not
+read the unconfirmed ancestors of the inputs (the route answers `AncestryUnknown`). An unconfirmed incoming or `self`
+row says, in the order of the route, `ParentReplaced` when it is an out-of-date version of a payment, then
+`OutputAlreadySpent` when its unconfirmed outputs are all spent or reserved by a live prepared payment, then
+`AncestryUnknown` while its fee or that of an unconfirmed ancestor is not stored or an ancestor's chain may go beyond
+what is stored.
 A history row of a transaction the account sent answers what its outgoing row answers, confirmed or not (a confirmed
 replacement: `SpeedUpNotPossible`); a confirmed incoming or `self` row without an outgoing row says `ParentConfirmed`.
 One exception: a confirmed outgoing history row without an outgoing row says `PaymentAlreadyConfirmed`, where the

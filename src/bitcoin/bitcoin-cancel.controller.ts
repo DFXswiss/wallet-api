@@ -29,8 +29,9 @@ export class BitcoinCancelController {
   @ApiParam({
     name: 'txid',
     description:
-      'The txid of an unconfirmed payment of this account (`outgoing`); after a speed-up the txid of its live version ' +
-      '(`currentTxid` of the outgoing row).',
+      'The txid of an unconfirmed payment of this account (`outgoing`); after a speed-up the txid of its live version: ' +
+      '`currentTxid` of the outgoing row while the feature `bitcoinSpeedUp` is on, else `replacedBy` of the 409 ' +
+      '`PaymentSpedUp` this route answers for the payment’s own txid.',
   })
   @ApiCreatedResponse({
     type: BitcoinCancelPrepareResponseDto,

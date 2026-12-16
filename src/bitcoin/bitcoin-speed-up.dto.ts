@@ -21,7 +21,8 @@ const FEE_RATE_PROPERTY = {
   type: 'number',
   description:
     'sat/vB in steps of 0.1, within `custom` of `GET fees` (422 `FeeRateOutOfRange` with `min` and `max` otherwise). ' +
-    'A replacement needs at least the rate of the version it replaces plus 0.1 (422 `FeeRateTooLow` with `min`).',
+    'A replacement needs at least the rate of the version it replaces plus 0.1 (422 `FeeRateTooLow` with `min`): ' +
+    'the rate of that version together with the unconfirmed ancestors it pays for, `currentFeeRate` of the answer.',
 } as const;
 
 const BIP32_PROPERTY = {
@@ -105,11 +106,16 @@ export class BitcoinSpeedUpPrepareBaseDto {
   @ApiProperty({
     description:
       'Sats; what is paid now: the fee of the version that is replaced (outgoing), or the fees of the parent and its ' +
-      'unconfirmed ancestors (incoming, an unknown fee counted as 0).',
+      'unconfirmed ancestors (incoming; while one of them is not stored the route answers 422 `AncestryUnknown`).',
   })
   currentFee: number;
 
-  @ApiProperty({ description: 'sat/vB of `currentFee`, rounded up to 0.1.' })
+  @ApiProperty({
+    description:
+      'sat/vB rounded up to 0.1: the rate the version that is replaced pays together with the unconfirmed ancestors ' +
+      'its fee pays for (outgoing; its own rate without such ancestors), from which a speed-up counts (`FeeRateTooLow` ' +
+      'asks for at least this plus 0.1); or the rate of the parent with its unconfirmed ancestors (incoming).',
+  })
   currentFeeRate: number;
 
   @ApiProperty({ description: 'Sats; the fee of the new transaction.' })
@@ -140,7 +146,12 @@ export class BitcoinSpeedUpPrepareBaseDto {
   @ApiProperty({ type: [BitcoinPreparedOutputDto] })
   outputs: BitcoinPreparedOutputDto[];
 
-  @ApiProperty({ type: FeeRateLimitsDto, description: 'The bounds the rate was checked against.' })
+  @ApiProperty({
+    type: FeeRateLimitsDto,
+    description:
+      'The bounds of a custom fee rate the rate was checked against (`custom` of `GET fees`). A replacement ' +
+      '(outgoing) also needs at least `currentFeeRate` plus 0.1, whichever is higher.',
+  })
   feeRateLimits: FeeRateLimitsDto;
 
   @ApiProperty({
