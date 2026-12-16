@@ -57,13 +57,19 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
     );
   }
 
-  async function chain(byte: string, status: string, height: number | null, syncedAt = 'now()'): Promise<void> {
+  async function chain(
+    byte: string,
+    status: string,
+    height: number | null,
+    syncedAt = 'now()',
+    blockchain = REGTEST,
+  ): Promise<void> {
     await source.query(
       `INSERT INTO "btc_transaction" ("blockchain", "txid", "raw_hex", "block_height", "block_hash", "block_time", "vsize",
          "status", "synced_at")
        VALUES ($1, $2, '00', $3, $4, $5, 100, $6, ${syncedAt})`,
       [
-        REGTEST,
+        blockchain,
         txid(byte),
         height,
         height === null ? null : 'f'.repeat(64),
@@ -479,6 +485,173 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
         expect(await threeRuns(['a', 'c'])).toEqual([end, end, end]);
       },
     );
+
+    it.each(kinds)(
+      'sends a %s ended as superseded again once a reorg took the payment out, beside other transactions in blocks',
+      async (_kind, kind) => {
+        // As above, while another transaction ('f', no row of the outbox) is in a block: the guard of `seen` asks for the
+        // superseding version itself in a block. develop: both broadcast in the first run, and so they stay.
+        await outgoing('a', { status: 'confirmed', block_height: 102, created_at: at(300) });
+        await outgoing('c', {
+          ...kind,
+          status: 'rejected',
+          last_error: SUPERSEDED_ERROR,
+          replaces_txid: txid('a'),
+          created_at: at(200),
+        });
+        await chain('a', 'mempool', null);
+        await chain('c', 'mempool', null);
+        await chain('f', 'confirmed', 101);
+        const end: State[] = [
+          ['a', 'broadcast', null, null],
+          ['c', 'broadcast', null, null],
+        ];
+        expect(await threeRuns(['a', 'c'])).toEqual([end, end, end]);
+      },
+    );
+
+    it.each(kinds)(
+      'ends a %s ended as superseded replaced once a reorg put a newer version into the new block',
+      async (_kind, kind) => {
+        // Speed-up 1 was in block 101, so the newer versions 2 and 3 ended as superseded. The reorg took 1 out (the
+        // chain sync lists it and 2 in the mempool) and put 3 into block 102. develop: 3 confirmed@102, 1 and 2 replaced
+        // by it, the payment stays replaced.
+        await outgoing('a', { status: 'replaced', created_at: at(400) });
+        await outgoing('1', {
+          status: 'confirmed',
+          block_height: 101,
+          replaces_txid: txid('a'),
+          replacement_kind: 'speedUp',
+          created_at: at(300),
+        });
+        await outgoing('2', {
+          ...kind,
+          status: 'rejected',
+          last_error: SUPERSEDED_ERROR,
+          replaces_txid: txid('a'),
+          created_at: at(200),
+        });
+        await outgoing('3', {
+          status: 'rejected',
+          last_error: SUPERSEDED_ERROR,
+          replaces_txid: txid('a'),
+          replacement_kind: 'speedUp',
+          created_at: at(100),
+        });
+        await chain('a', 'dropped', null);
+        await chain('1', 'mempool', null);
+        await chain('2', 'mempool', null);
+        await chain('3', 'confirmed', 102);
+        const end: State[] = [
+          ['a', 'replaced', null, null],
+          ['1', 'replaced', null, null],
+          ['2', 'replaced', null, null],
+          ['3', 'confirmed', 102, null],
+        ];
+        expect(await threeRuns(['a', '1', '2', '3'])).toEqual([end, end, end]);
+      },
+    );
+  });
+
+  // The guard of `seen` holds for a version ended by an older speed-up in a block as well, not only by the payment: such
+  // a version the chain sync still lists in the mempool is left as it is. develop: the same state after every run, but
+  // `seen` and `superseded` take it through `broadcast` again in each.
+  it('leaves a version ended as superseded by an older speed-up in a block as it is', async () => {
+    const at = (seconds: number) => new Date(Date.now() - seconds * 1_000);
+    await outgoing('a', { status: 'replaced', created_at: at(300) });
+    await outgoing('1', {
+      status: 'confirmed',
+      block_height: 102,
+      replaces_txid: txid('a'),
+      replacement_kind: 'speedUp',
+      created_at: at(250),
+    });
+    await outgoing('2', {
+      status: 'rejected',
+      last_error: SUPERSEDED_ERROR,
+      replaces_txid: txid('a'),
+      replacement_kind: 'speedUp',
+      created_at: at(200),
+    });
+    await chain('a', 'dropped', null);
+    await chain('1', 'confirmed', 102);
+    await chain('2', 'mempool', null);
+    for (let run = 0; run < 3; run++) {
+      expect(await store.followChain(600_000)).toMatchObject({ confirmed: [], seen: [], superseded: [] });
+      expect(await row('2')).toMatchObject({ status: 'rejected', last_error: SUPERSEDED_ERROR });
+      expect(await row('1')).toMatchObject({ status: 'confirmed', block_height: 102 });
+      expect(await row('a')).toMatchObject({ status: 'replaced' });
+    }
+  });
+
+  // `seen` and its guard read only the outbox and the chain sync of their own blockchain, as every step of followChain:
+  // a version on another blockchain, or the same txid in a block of another blockchain, changes nothing here (each
+  // pinned with the outcome of develop, which has no guard).
+  it('reads only its own blockchain in seen and in the guard of seen', async () => {
+    const at = (seconds: number) => new Date(Date.now() - seconds * 1_000);
+    const TESTNET = 'BitcoinTestnet4';
+    // Payment 'a' whose speed-up '2' ended as superseded; its older speed-up '8' of another blockchain is in a block
+    // there.
+    await outgoing('a', { status: 'broadcast', created_at: at(500) });
+    await outgoing(
+      '8',
+      { status: 'confirmed', block_height: 102, replaces_txid: txid('a'), created_at: at(400) },
+      TESTNET,
+    );
+    await outgoing('2', {
+      status: 'rejected',
+      last_error: SUPERSEDED_ERROR,
+      replaces_txid: txid('a'),
+      replacement_kind: 'speedUp',
+      created_at: at(300),
+    });
+    await chain('a', 'dropped', null);
+    await chain('2', 'mempool', null);
+    await chain('8', 'confirmed', 102, 'now()', TESTNET);
+    // Payment 'b' whose older speed-up '3' a reorg took out of its block here, while the same txid is in a block of
+    // another blockchain; its newer speed-up '4' ended as superseded.
+    await outgoing('b', { status: 'replaced', created_at: at(500) });
+    await outgoing('3', {
+      status: 'confirmed',
+      block_height: 101,
+      replaces_txid: txid('b'),
+      replacement_kind: 'speedUp',
+      created_at: at(400),
+    });
+    await outgoing('4', {
+      status: 'rejected',
+      last_error: SUPERSEDED_ERROR,
+      replaces_txid: txid('b'),
+      replacement_kind: 'speedUp',
+      created_at: at(300),
+    });
+    await chain('b', 'dropped', null);
+    await chain('3', 'mempool', null);
+    await chain('4', 'mempool', null);
+    await chain('3', 'confirmed', 101, 'now()', TESTNET);
+    // A failed payment 'f' the chain sync of another blockchain lists in the mempool.
+    await outgoing('f', { status: 'failed', last_error: 'gave up', created_at: at(500) });
+    await chain('f', 'mempool', null, 'now()', TESTNET);
+    const states = async () =>
+      Promise.all(
+        ['a', '2', 'b', '3', '4', 'f'].map(async (byte) => {
+          const entry = await row(byte);
+          return [byte, entry.status, entry.last_error];
+        }),
+      );
+    // develop: '2' and the versions of 'b' are taken back to broadcast, 'f' keeps its state; so they stay.
+    const end = [
+      ['a', 'broadcast', null],
+      ['2', 'broadcast', null],
+      ['b', 'broadcast', null],
+      ['3', 'broadcast', null],
+      ['4', 'broadcast', null],
+      ['f', 'failed', 'gave up'],
+    ];
+    for (let run = 0; run < 3; run++) {
+      await store.followChain(600_000);
+      expect([run, await states()]).toEqual([run, end]);
+    }
   });
 
   it('does not send an older version while a newer one is out, and sends it again once the newer one failed', async () => {
