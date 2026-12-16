@@ -294,6 +294,39 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
     }
   });
 
+  // Whatever bitcoinSpeedUp says (bitcoinCancel is on in PRD): a cancellation whose payment got into a block first.
+  it('ends a cancellation whose payment is in a block once, while the chain still lists it in the mempool', async () => {
+    const at = (seconds: number) => new Date(Date.now() - seconds * 1_000);
+    await outgoing('a', { status: 'broadcast', created_at: at(300) });
+    await outgoing('c', { status: 'broadcast', replaces_txid: txid('a'), created_at: at(200) });
+    await chain('a', 'confirmed', 102);
+    await chain('c', 'mempool', null);
+    const listen = new Client({ connectionString: testDatabaseUrl() });
+    await listen.connect();
+    const events: string[] = [];
+    listen.on('notification', (message) => events.push(message.payload ?? ''));
+    await listen.query(`LISTEN "${LIVE_EVENTS_CHANNEL}"`);
+    try {
+      const runs = [];
+      for (let run = 0; run < 3; run++) {
+        runs.push(await store.followChain(600_000));
+        expect(await row('c')).toMatchObject({ status: 'rejected', last_error: SUPERSEDED_ERROR });
+        expect(await row('a')).toMatchObject({ status: 'confirmed' });
+      }
+      expect(runs.map((run) => [run.confirmed, run.seen, run.superseded])).toEqual([
+        [[txid('a')], [], [txid('c')]],
+        [[], [], []],
+        [[], [], []],
+      ]);
+      // Its first broadcast time stays as it was: no later run sets it through `seen`.
+      expect((await row('c')).broadcast_at).toBeNull();
+      await listen.query('SELECT 1');
+      expect(events).toEqual([`${ACCOUNT}:chain`]);
+    } finally {
+      await listen.end();
+    }
+  });
+
   it('does not send an older version while a newer one is out, and sends it again once the newer one failed', async () => {
     const at = (seconds: number) => new Date(Date.now() - seconds * 1_000);
     const sent: string[] = [];
