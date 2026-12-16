@@ -1953,16 +1953,19 @@ account (its outbox row with `replacesTxid: null`), body `{ feeRateSatPerVb, add
   `PsbtTooLarge` instead of `InsufficientFunds`.
 - **Fee.** `feeRateSatPerVb` within the bounds of a custom fee rate (`custom` of `GET fees`, from the stored estimates,
   whatever `customFeeRate` says; 422 `FeeRateOutOfRange` with `min` and `max`), and at least the rate of the live
-  version's package plus 0.1 sat/vB (422 `FeeRateTooLow` with `min`). That rate, `currentFeeRate` of the answer, is the
-  lowest multiple of 0.1 at which the live version's fee covers the rate for its own vsize plus what its unconfirmed
-  ancestors lack for that rate (as `packageFee` of `POST prepare`): a payment that paid for unconfirmed ancestors is
-  weighed with them, as a miner weighs it; without such ancestors it is its own rate (its fee over the vsize of its
-  signed transaction, rounded up to 0.1). The replacement has the same ancestors, so the fee is the higher of the
-  package fee at the rate (the rate for the replacement's size plus what the ancestors lack for it, `packageFee`) and
-  the live version's fee plus 0.1 sat/vB for the replacement's size (BIP 125 rules 3 and 4); the ancestors are paid
-  for once. A replacement larger than the live version (a further coin) must also pay a higher rate of its own than
-  the live version, or a node refuses it: below the rate at which it does, 422 `FeeRateTooLow` names that rate
-  (`min`). While an unconfirmed ancestor of its inputs has no stored fee, or its chain may go beyond what is stored,
+  version's package plus 0.1 sat/vB. That rate, `currentFeeRate` of the answer, is the rate the live version's fee pays
+  for its own vsize once what its unconfirmed ancestors lack (as `packageFee` of `POST prepare`) is taken from it,
+  rounded up to 0.1: the lowest multiple of 0.1 at which the rate times its vsize, plus what the ancestors lack for
+  that rate, reaches its fee. A payment that paid for unconfirmed ancestors is weighed with them, as a miner weighs
+  it; without such ancestors, and with ancestors that pay the rate themselves, it is its own rate (its fee over the
+  vsize of its signed transaction, rounded up to 0.1). The replacement has the same ancestors, so the fee is the
+  higher of the package fee at the rate (the rate for the replacement's size plus what the ancestors lack for it,
+  `packageFee`) and the live version's fee plus 0.1 sat/vB for the replacement's size (BIP 125 rules 3 and 4); the
+  ancestors are paid for once. A replacement larger than the live version (a further coin) must also pay a higher
+  rate of its own than the live version, or a node refuses it. Below the lowest rate the route accepts it answers 422
+  `FeeRateTooLow` with that rate (`min`): at least `currentFeeRate` plus 0.1, higher when the replacement needs a
+  further coin there and then a higher rate for its own size (raised until the coins no longer change), so a prepare
+  at `min` is not refused with `FeeRateTooLow` again (it may still be refused for the funds). While an unconfirmed ancestor of its inputs has no stored fee, or its chain may go beyond what is stored,
   the package cannot be priced: 422 `AncestryUnknown` (retryable).
 - **Which payments.** A payment of a single-key wallet of the account in the status `broadcast` that signals BIP 125
   (409 `PaymentNotReplaceable` for one prepared with `rbf: false`), none of whose versions is queued (409

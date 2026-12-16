@@ -21,8 +21,9 @@ const FEE_RATE_PROPERTY = {
   type: 'number',
   description:
     'sat/vB in steps of 0.1, within `custom` of `GET fees` (422 `FeeRateOutOfRange` with `min` and `max` otherwise). ' +
-    'A replacement needs at least the rate of the version it replaces plus 0.1 (422 `FeeRateTooLow` with `min`): ' +
-    'the rate of that version together with the unconfirmed ancestors it pays for, `currentFeeRate` of the answer.',
+    'A replacement needs at least the rate of the version it replaces plus 0.1: the rate of that version together ' +
+    'with the unconfirmed ancestors it pays for, `currentFeeRate` of the answer, and more when a further coin makes ' +
+    'it larger. Below that 422 `FeeRateTooLow` names the lowest rate the route accepts (`min`).',
 } as const;
 
 const BIP32_PROPERTY = {
@@ -113,8 +114,9 @@ export class BitcoinSpeedUpPrepareBaseDto {
   @ApiProperty({
     description:
       'sat/vB rounded up to 0.1: the rate the version that is replaced pays together with the unconfirmed ancestors ' +
-      'its fee pays for (outgoing; its own rate without such ancestors), from which a speed-up counts (`FeeRateTooLow` ' +
-      'asks for at least this plus 0.1); or the rate of the parent with its unconfirmed ancestors (incoming).',
+      'its fee pays for (outgoing; its own rate without such ancestors or with ancestors that pay the rate ' +
+      'themselves), from which a speed-up counts (a replacement needs at least this plus 0.1); or the rate of the ' +
+      'parent with its unconfirmed ancestors (incoming).',
   })
   currentFeeRate: number;
 
@@ -150,7 +152,8 @@ export class BitcoinSpeedUpPrepareBaseDto {
     type: FeeRateLimitsDto,
     description:
       'The bounds of a custom fee rate the rate was checked against (`custom` of `GET fees`). A replacement ' +
-      '(outgoing) also needs at least `currentFeeRate` plus 0.1, whichever is higher.',
+      '(outgoing) also needs at least `currentFeeRate` plus 0.1, and more when a further coin makes it larger; below ' +
+      'that the route answers 422 `FeeRateTooLow` with the lowest rate it accepts (`min`).',
   })
   feeRateLimits: FeeRateLimitsDto;
 
