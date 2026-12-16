@@ -88,8 +88,9 @@ public address domain as `Host`.**
 - **What the internal route requires.** The address the SDK calls may differ from the public one in scheme and in how
   its name resolves, never in its host:
 
-  1. Once the check of point 2 passes, the sync service sets `lnurlDomain` to `http://<address domain>` (for
-     production `http://dfx.swiss`); until then it sets `undefined` (L0). The SDK then
+  1. While `walletFeatures.lightningAddress` is on and the check of point 2 passes, the sync service sets
+     `lnurlDomain` to `http://<address domain>` (for production `http://dfx.swiss`); otherwise it sets `undefined`
+     (L0). The SDK then
      calls `http://dfx.swiss/lnurlpay/…` and signs `dfx.swiss`: the parse drops the scheme's default port
      (`breez-sdk/core/src/lnurl.rs:551`, `http://localhost:80` gives `localhost`).
   2. Only inside the sync service's container the address domain resolves to the LNURL server's private address (a
@@ -332,7 +333,7 @@ paths of section 9.**
   `src/config/environments/<env>.ts` like every switch. The route checks the family first (`SparkFamilyGuard`, 403
   `WalletFamilyDisabled` while `walletFamilies.spark` is off), then the feature: while the key is off, it answers 403
   `WalletFeatureDisabled` before the session check, validation and database access (`WalletFeatureGuard`, `CONTRIBUTING.md`, "Feature configuration", point 5), and the job `spark.address` is not
-  registered. It needs `walletFamilies.spark`, so it has an effect only where that family is on (section 12, L1 and L6).
+  registered and the sync service builds no LNURL server client (`lnurlDomain = undefined`, section 3). It needs `walletFamilies.spark`, so it has an effect only where that family is on (section 12, L1 and L6).
 - As today: `GET /v1/wallet/spark/sign-requests` (now also job `address`), `POST /v1/wallet/spark/sign-requests/:id/answer`
   and `POST /v1/wallet/spark/sign-requests/:id/refusal`.
 
@@ -522,14 +523,14 @@ is switched on only in such builds. Without L3 the device signs a job-`session` 
 identity-proof title (section 4), also a transfer message from before `v2`, which has no expiry, for a name known in
 advance (section 5), and section 10 relies on that refusal. In detail:
 
-- **L0.** Until L2 and L4 pin the address domain and the host-entry check of section 3 passes, whatever the switches
-  say, the sync service overwrites the default with `lnurlDomain = undefined`, so the
+- **L0.** While `walletFeatures.lightningAddress` is off, and until L2 and L4 pin the address domain and the
+  host-entry check of section 3 passes, whatever `walletFamilies.spark` says, the sync service overwrites the default with `lnurlDomain = undefined`, so the
   SDK builds no LNURL server client (`resolve_lnurl_server_client`, `breez-sdk/core/src/sdk_builder.rs:1044`; F4); the
   test below confirms it with the Node build. The proxy signer forwards a
   `signMessage` only as the register of an `address` job (section 4) and refuses every other one, without a sign
   request. Accepted when `npm run test:sync`
-  shows that a `syncWallet` of the pinned SDK on regtest, also with `walletFamilies.spark` and the key on and the
-  address domain not yet pinned, asks the device for no `signMessage` and makes no request to
+  shows that a `syncWallet` of the pinned SDK on regtest, also with `walletFamilies.spark` on and the key off, and
+  with both on and the address domain not yet pinned, asks the device for no `signMessage` and makes no request to
   an LNURL server (the claim's `prepareClaim` and the login's `signAuthenticationChallenge` stay allowed), and that the proxy refuses `metadata`, `recover`, `available`, `transfer-from`, `transfer-to`, `unregister`
   and the forms from before `v2`; and, as bypass tests, that it refuses each of these messages and a `register` when
   they come through `signAuthenticationChallenge` or the `userStatement` of `prepareStaticDepositClaim`,
@@ -550,7 +551,8 @@ advance (section 5), and section 10 relies on that refusal. In detail:
   section 5 with fixed test vectors. Accepted when, in `npm run test:sync`, a wallet with scripted device answers
   gets `registered` with the derived name from an LNURL server of the sync service's pin with its own Postgres on
   regtest, reached through a host entry with `Host` = the address domain; a refusal, a timeout, 409 and 429 give the
-  codes of section 6, and a second identity with a forced colliding name ends `failed` with `name-taken`.
+  codes of section 6, and a second identity with a forced colliding name ends `failed` with `name-taken`; with the
+  family on and the key off, a `syncWallet` asks for no `signMessage`, makes no LNURL call and logs no metadata step.
 - **L3.** `@dfx.swiss/wallet`: the rule of section 4 for the job `address`, the derivation with the same test vectors,
   the address in the wallet state; `@dfx.swiss/core`: `WalletApi` for the new route. Accepted when unit tests show
   that a register message is signed only with the device's own name, domain, description and a fresh timestamp, that
