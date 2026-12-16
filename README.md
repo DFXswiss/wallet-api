@@ -1953,31 +1953,36 @@ account (its outbox row with `replacesTxid: null`), body `{ feeRateSatPerVb, add
   `PsbtTooLarge` instead of `InsufficientFunds`.
 - **Fee.** `feeRateSatPerVb` within the bounds of a custom fee rate (`custom` of `GET fees`, from the stored estimates,
   whatever `customFeeRate` says; 422 `FeeRateOutOfRange` with `min` and `max`), and at least the rate of the live
-  version's package plus 0.1 sat/vB. That rate, `currentFeeRate` of the answer, is the rate at which a miner takes the
-  live version, rounded up to 0.1: miners select by ancestor score, taking the transaction whose set of itself and its
-  ancestors not taken yet pays the highest rate, with that set, and scoring the rest again. Over the live version and
-  its unconfirmed ancestors, ancestors whose set scores higher are taken first; the live version is taken with every
-  ancestor left, and the rate of that set is its package rate. Without such ancestors, and with ancestors that pay
-  at least its own rate, it is its own rate (its fee over the vsize of its signed transaction, rounded up to 0.1);
-  ancestors it pays for make it lower, and ancestors whose sets overlap may make it higher. (What the ancestors lack
-  for a target rate is no monotonic function of that rate, so it does not define this rate.) The replacement has the
-  same ancestors, so the fee is the higher of the package fee at the rate (the rate for the replacement's size plus
-  what the ancestors lack for it, `packageFee`) and the live version's fee plus 0.1 sat/vB for the replacement's size
-  (BIP 125 rules 3 and 4); the ancestors are paid for once. A replacement larger than the live version (a further
+  version's package plus 0.1 sat/vB. That rate, `currentFeeRate` of the answer, is the score at which a miner takes
+  the live version, rounded up to 0.1. Bitcoin Core (v29.0, `BlockAssembler::addPackageTxs`) takes, of the
+  transactions not taken yet, the one with the highest score together with its ancestors not taken yet, and scores the
+  rest again; the score (`CompareTxMemPoolEntryByAncestorFee`) is the LOWER of a transaction's own rate and its rate
+  with its ancestors not taken yet. Over the live version and its unconfirmed ancestors, ancestors that score higher
+  are taken first (with their own ancestors), and the live version is taken at its score then. So it is never above
+  its own rate; without such ancestors, and with ancestors that pay at least its own rate, it is its own rate (its fee
+  over the vsize of its signed transaction, rounded up to 0.1), and ancestors it pays for make it lower. On a tie the
+  live version is counted as taken first, which gives the higher rate. The replacement has the same ancestors, so
+  the fee is the higher of the package fee at the rate (the rate for the replacement's size plus what the ancestors a
+  miner does not take before it at that rate lack for it, `packageFee`) and the live version's fee plus 0.1 sat/vB for
+  the replacement's size (BIP 125 rules 3 and 4); the ancestors are paid for once, and the replacement scores at least
+  the rate (`packageFeeRate`). `POST prepare` keeps its own model of what unconfirmed ancestors lack. A replacement larger than the live version (a further
   coin) must also pay a higher rate of its own than the live version, or a node refuses it. Own rates are compared
   in whole sat/kvB, each cut off, as Bitcoin Core up to v29 compares them; a rate higher cut off is also higher
   exactly, so newer nodes, which compare exact rates, accept the same replacements (a replacement that is higher only
   as an exact fraction is refused here, with a `min` that is higher in both). A rate below `currentFeeRate` plus 0.1,
-  or one whose replacement pays no higher own rate, always answers 422 `FeeRateTooLow` with `min`: the lowest 0.1
-  step from the requested rate (and from `currentFeeRate` plus 0.1) up that neither of these two guards refuses,
-  found by planning every step. A prepare at `min` answers the speed-up, or one of the refusals of the plan at that
-  rate: 422 `InsufficientFunds`, `SpeedUpSendsEverything`, `PsbtTooLarge`, `TooManyUnconfirmedAncestors` (the bounds
-  of a custom fee rate still apply: 422 `FeeRateOutOfRange`), so a client that shows such a refusal names `min` as
-  its rate, not the rate it requested first. Every step
-  between the requested rate and `min` answers the same `min`. The accepted rates need not be one range: a lower rate
-  with fewer coins, or one whose remainder below the dust limit goes to the fee, may be accepted where a higher one is
-  refused. From the live version's own rate plus 0.1 sat/vB every replacement pays a higher own rate (by 100 sat/kvB
-  at least), so the search ends there at the latest. While an unconfirmed ancestor of its inputs has no stored fee, or its chain may go beyond what
+  or one whose replacement pays no higher own rate, answers 422 `FeeRateTooLow` with `min`: the lowest 0.1 step from
+  the requested rate (and from `currentFeeRate` plus 0.1) up to `max` of `feeRateLimits` that neither of these two
+  guards refuses. A prepare at `min` answers the speed-up, or one of the refusals of the plan at that rate: 422
+  `InsufficientFunds`, `SpeedUpSendsEverything`, `PsbtTooLarge`, `TooManyUnconfirmedAncestors`, so a client that shows
+  such a refusal names `min` as its rate, not the rate it requested first. Every step between the requested rate and
+  `min` answers the same `min`. When the guards refuse every rate up to `max` of `feeRateLimits` (a payment whose own
+  rate is far above its package rate and whose speed-up needs further coins), the answer is 409 `SpeedUpNotPossible`
+  instead: no rate a prepare accepts speeds it up. The accepted rates need not be one range: a lower rate with fewer
+  coins, or one whose remainder below the dust limit goes to the fee, may be accepted where a higher one is refused.
+  The search plans only the steps at which the plan may change (where the ancestors a miner takes first, the coins
+  worth more than their own fee, the number of coins or the change of the plan change, or the own rate first holds;
+  every step between is refused the same way), so its cost is bounded by the coins and ancestors, never more than one
+  plan per step up to the maximum. While an unconfirmed ancestor of its inputs has no stored fee, or its chain may go beyond what
   is stored, the package cannot be priced: 422 `AncestryUnknown` (retryable).
 - **Which payments.** A payment of a single-key wallet of the account in the status `broadcast` that signals BIP 125
   (409 `PaymentNotReplaceable` for one prepared with `rbf: false`), none of whose versions is queued (409

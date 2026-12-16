@@ -23,10 +23,11 @@ const FEE_RATE_PROPERTY = {
     'sat/vB in steps of 0.1, within `custom` of `GET fees` (422 `FeeRateOutOfRange` with `min` and `max` otherwise). ' +
     'A replacement needs at least the package rate of the version it replaces plus 0.1 (`currentFeeRate` of the ' +
     'answer), and a replacement a higher own rate than that version (in whole sat/kvB). A rate refused for either ' +
-    'always answers 422 `FeeRateTooLow` with `min`, the lowest 0.1 step from the requested rate up that neither ' +
-    'refuses: a prepare at `min` answers the speed-up, or at that rate 422 `InsufficientFunds`, ' +
-    '`SpeedUpSendsEverything`, `PsbtTooLarge` or `TooManyUnconfirmedAncestors`. A lower rate with fewer coins may also ' +
-    'be accepted, since the accepted rates need not be one range.',
+    'answers 422 `FeeRateTooLow` with `min`, the lowest 0.1 step from the requested rate up to `max` of the bounds ' +
+    'that neither refuses: a prepare at `min` answers the speed-up, or at that rate 422 `InsufficientFunds`, ' +
+    '`SpeedUpSendsEverything`, `PsbtTooLarge` or `TooManyUnconfirmedAncestors`. When they refuse every rate up to ' +
+    'that `max`, 409 `SpeedUpNotPossible`. A lower rate with fewer coins may also be accepted, since the accepted ' +
+    'rates need not be one range.',
 } as const;
 
 const BIP32_PROPERTY = {
@@ -116,9 +117,10 @@ export class BitcoinSpeedUpPrepareBaseDto {
 
   @ApiProperty({
     description:
-      'sat/vB rounded up to 0.1: the rate at which a miner, selecting by ancestor score, takes the version that is ' +
-      'replaced with its unconfirmed ancestors (outgoing; its own rate without such ancestors or with ancestors that ' +
-      'pay at least its own rate), from which a speed-up counts (a replacement needs at least this plus 0.1); or the ' +
+      'sat/vB rounded up to 0.1: the score at which a miner takes the version that is replaced, the lower of its own ' +
+      'rate and its rate with its unconfirmed ancestors not taken before it (outgoing; never above its own rate, and ' +
+      'its own rate without such ancestors or with ancestors that pay at least its own rate), from which a speed-up ' +
+      'counts (a replacement needs at least this plus 0.1); or the ' +
       'rate of the parent with its unconfirmed ancestors (incoming). Outgoing: shown next to `packageFeeRate`, the ' +
       'same kind of rate for the replacement.',
   })
@@ -159,8 +161,9 @@ export class BitcoinSpeedUpPrepareBaseDto {
     description:
       'The bounds of a custom fee rate the rate was checked against (`custom` of `GET fees`). A replacement ' +
       '(outgoing) also needs at least `currentFeeRate` plus 0.1 and a higher own rate than the version it replaces; a ' +
-      'rate refused for either answers 422 `FeeRateTooLow` with `min`, the lowest step from the requested one up that ' +
-      'neither refuses (see `feeRateSatPerVb` of the request for what a prepare at `min` answers).',
+      'rate refused for either answers 422 `FeeRateTooLow` with `min`, the lowest step from the requested one up to ' +
+      'this `max` that neither refuses, or 409 `SpeedUpNotPossible` when there is none (see `feeRateSatPerVb` of the ' +
+      'request for what a prepare at `min` answers).',
   })
   feeRateLimits: FeeRateLimitsDto;
 
@@ -194,8 +197,8 @@ export class BitcoinSpeedUpPrepareResponseDto extends BitcoinSpeedUpPrepareBaseD
 
   @ApiProperty({
     description:
-      'sat/vB rounded up to 0.1: the rate at which a miner, selecting by ancestor score, takes the replacement with its ' +
-      'unconfirmed ancestors, defined as `currentFeeRate` is for the version it replaces; without such ancestors it ' +
+      'sat/vB rounded up to 0.1: the score at which a miner takes the replacement with its unconfirmed ancestors, ' +
+      'defined as `currentFeeRate` is for the version it replaces (at least the chosen rate); without such ancestors it ' +
       'equals `feeRate`. `currentFeeRate` and `packageFeeRate` are the pair to compare (what is paid now, what the ' +
       'speed-up pays); `feeRate` is the transaction’s own rate, which the device verifies. Only in this answer.',
   })

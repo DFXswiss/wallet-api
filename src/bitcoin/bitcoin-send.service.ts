@@ -1448,6 +1448,8 @@ export class BitcoinSendService {
         candidates,
         previousBytesBudget: MAX_PREVIOUS_TRANSACTIONS_BYTES - liveBytes,
         ancestors,
+        // Above the bounds of a custom fee rate a prepare answers FeeRateOutOfRange: the search for `min` stops there.
+        maxFeeRate: feeRateLimits.max,
       });
       const inputs: BitcoinPreparedInput[] = [...payment.inputs, ...plan.added].map(
         ({ txid: inputTxid, vout, value, address }) => ({ txid: inputTxid, vout, value, address }),

@@ -99,9 +99,10 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     userMessage: 'This payment was sent without the option to replace it, so it cannot be sped up.',
     retryable: false,
   },
-  // Speed-up (README.md "Speed up a transaction"): always with `min`, the lowest rate from the requested one up that the
-  // rate guards do not refuse; a prepare at `min` answers the speed-up, or at that rate InsufficientFunds,
-  // SpeedUpSendsEverything, PsbtTooLarge or TooManyUnconfirmedAncestors.
+  // Speed-up (README.md "Speed up a transaction"): always with `min`, the lowest rate from the requested one up to the
+  // maximum of a custom fee rate that the rate guards do not refuse; a prepare at `min` answers the speed-up, or at that
+  // rate InsufficientFunds, SpeedUpSendsEverything, PsbtTooLarge or TooManyUnconfirmedAncestors. When the guards refuse
+  // every rate up to that maximum, the speed-up answers 409 SpeedUpNotPossible instead.
   FeeRateTooLow: {
     userMessage: 'This fee rate is not higher than the current one. Please choose a higher fee rate.',
     retryable: false,
