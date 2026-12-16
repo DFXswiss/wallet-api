@@ -1,5 +1,6 @@
 import { decodeSparkAddress } from '../addresses/spark-address';
-import { WalletErrors } from '../common/wallet-error';
+import { WalletErrors, walletError } from '../common/wallet-error';
+import { WalletFeatures } from '../config/wallet-features';
 import { classifySparkDestination } from './spark-destination';
 import { SparkIdentityProof, SparkIdentityProofs, SparkIdentityPurpose } from './spark-identity-proof';
 import { SPARK_SESSION_LIVE_SECONDS } from './spark-session';
@@ -72,16 +73,28 @@ function fitsAnswer(value: unknown): boolean {
 }
 
 /**
+ * The refusal of a Spark send while the feature `transactionPasskeyConfirmation` is on (README.md, "Transaction
+ * confirmation"): a Spark send takes no passkey confirmation yet, so it fails closed until it does. Nothing is stored.
+ */
+function refuseUnconfirmedSend(features: WalletFeatures): void {
+  if (features.isEnabled('transactionPasskeyConfirmation')) {
+    throw walletError(403, 'TransactionConfirmationRequired');
+  }
+}
+
+/**
  * The Spark endpoints (docs/spark-spike.md, step S1). The Breez SDK runs in the sync service; the device signs. This
  * service only reads and writes the Spark tables: the device's session, the sign requests and their answers, the
  * wallet state and payments the sync service keeps, and the receive and send requests the user starts. Built by the
- * factory of SparkModule; the clock and the pause of the long poll are parameters for the tests.
+ * factory of SparkModule; the clock and the pause of the long poll are parameters for the tests. `features` is
+ * required, so a service cannot be built that skips the refusal of `refuseUnconfirmedSend`.
  */
 export class SparkService {
   private readonly proofs: SparkIdentityProofs;
 
   constructor(
     private readonly store: SparkStore,
+    private readonly features: WalletFeatures,
     private readonly now: () => number = Date.now,
     private readonly sleep: (ms: number) => Promise<void> = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   ) {
@@ -231,9 +244,12 @@ export class SparkService {
 
   /**
    * Stores a send to a Spark address or a BOLT11 invoice (see `classifySparkDestination`); everything else, also a
-   * blank destination, is refused before a request exists. A Spark address carries no amount, so it needs one.
+   * blank destination, is refused before a request exists. A Spark address carries no amount, so it needs one. While
+   * `transactionPasskeyConfirmation` is on, every send is refused first (403 `TransactionConfirmationRequired`), so the
+   * sync service prepares no package that could not be signed.
    */
   async createSend(accountId: string, request: { destination: string; amountSats?: number }) {
+    refuseUnconfirmedSend(this.features);
     const destination = classifySparkDestination(request.destination);
     if (!destination) {
       throw WalletErrors.sparkDestinationUnsupported();
@@ -267,9 +283,13 @@ export class SparkService {
 
   /**
    * Stores the device's signature of the prepared package. The device checked the package against what the user
-   * confirmed before it signed (docs/spark-spike.md, 6.1); the sync service publishes it.
+   * confirmed before it signed (docs/spark-spike.md, 6.1); the sync service publishes it. While
+   * `transactionPasskeyConfirmation` is on, it is refused first (403 `TransactionConfirmationRequired`) and stores
+   * nothing: a signed send is published by the sync service, and a Spark send takes no passkey confirmation yet. A
+   * send prepared before the feature was switched on stays prepared until it expires or the device refuses it.
    */
   async signSend(accountId: string, id: string, signature: unknown) {
+    refuseUnconfirmedSend(this.features);
     if (!fitsAnswer(signature)) {
       throw WalletErrors.sparkAnswerTooLarge();
     }

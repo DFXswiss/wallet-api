@@ -2,10 +2,15 @@ import { Column, Entity, Index, JoinColumn, ManyToOne, PrimaryGeneratedColumn } 
 import { WalletAccount } from './wallet-account.entity';
 
 /**
- * `revoke` and `step-up` belong to one session of one account: `revoke` before a passkey is revoked, `step-up` before a
- * change that could cost the user the wallet seed (the password change, README "Password wallet").
+ * `revoke`, `step-up`, `confirm` and `password-confirm` belong to one session of one account: `revoke` before a passkey
+ * is revoked, `step-up` before a change that could cost the user the wallet seed (the password change, README "Password
+ * wallet"), `confirm` before one prepared payment is queued (feature `transactionPasskeyConfirmation`, README
+ * "Transaction confirmation"; its challenge carries the digest of the payment, `src/passkey/transaction-confirmation.ts`),
+ * and `password-confirm` the same for an e-mail account, answered with its confirmation key instead of a passkey
+ * (the provider of the e-mail login).
  */
-export type PasskeyChallengePurpose = 'register' | 'authenticate' | 'revoke' | 'step-up' | 'password-confirm';
+export type PasskeyChallengePurpose =
+  'register' | 'authenticate' | 'revoke' | 'step-up' | 'confirm' | 'password-confirm';
 
 @Entity('passkey_challenge')
 @Index('IDX_passkey_challenge_client_key', ['clientKey', 'expiresAt'])
@@ -44,7 +49,10 @@ export class PasskeyChallenge {
   @Column({ name: 'client_network_key', type: 'text', nullable: true })
   clientNetworkKey: string | null;
 
-  /** SHA-256 of the session token that began a revocation or step-up; null for register and authenticate ceremonies. */
+  /**
+   * SHA-256 of the session token that began a revocation, step-up or confirmation; null for register and authenticate
+   * ceremonies.
+   */
   @Column({ name: 'session_key', type: 'text', nullable: true })
   sessionKey: string | null;
 }

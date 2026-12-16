@@ -116,6 +116,10 @@ module.exports = {
     'src/bitcoin/bitcoin-send.controller.ts',
     'src/bitcoin/bitcoin-send.service.ts',
     'src/bitcoin/bitcoin-send.store.ts',
+    // The confirmation of each signed payment (feature transactionPasskeyConfirmation).
+    'src/bitcoin/transaction-confirmations.ts',
+    'src/bitcoin/transaction-confirmation.controller.ts',
+    'src/bitcoin/confirmation-begin-limiter.ts',
     // Cancelling a payment with a replacement (feature bitcoinCancel).
     'src/bitcoin/bitcoin-cancel.ts',
     'src/bitcoin/bitcoin-cancel.controller.ts',

@@ -52,6 +52,12 @@ import {
 
 const REGTEST = 'BitcoinRegtest';
 const TXID = 'a'.repeat(64);
+// The services of these tests have no confirmation check: with transactionPasskeyConfirmation on they would refuse every
+// signed submit (fail closed), so it is off here. The confirmation of a speed-up and of a child is tested in
+// transaction-confirmation.spec.ts.
+const NO_CONFIRMATION = { transactionPasskeyConfirmation: false };
+/** `isEnabled` with bitcoinSpeedUp switched off at runtime; the confirmation stays off as above. */
+const speedUpOff = (feature: string) => feature !== 'bitcoinSpeedUp' && feature !== 'transactionPasskeyConfirmation';
 
 const details = async (run: () => Promise<unknown>) => {
   try {
@@ -571,7 +577,7 @@ describe('the fields of the feature on an outgoing row', () => {
 async function sent(
   options: { dto?: ReturnType<typeof prepareDto>; switches?: Parameters<typeof featuresWith>[0]; fund?: number } = {},
 ) {
-  const features = featuresWith(options.switches ?? {});
+  const features = featuresWith({ ...NO_CONFIRMATION, ...options.switches });
   const context = sendSetup({ features });
   context.store.fund(options.fund ?? 100_000, 'a');
   context.store.synced(CHANGE);
@@ -662,7 +668,8 @@ describe('a payment of the account on an output of a payment that is sped up (Re
   });
 
   it('guards every submit and prepare while the switches are off, and never refuses a healthy input', async () => {
-    const context = sendSetup({ features: featuresWith({ bitcoinCancel: false, bitcoinSpeedUp: false }) });
+    const features = featuresWith({ ...NO_CONFIRMATION, bitcoinCancel: false, bitcoinSpeedUp: false });
+    const context = sendSetup({ features });
     const { service, store } = context;
     store.fund(100_000, 'a');
     store.synced(CHANGE);
@@ -891,7 +898,7 @@ describe('prepareSpeedUp', () => {
     expect(await view()).toEqual({ possible: false, reason: 'PaymentNotBroadcast' });
     paymentRow.status = 'broadcast';
     // Only while the switch is on.
-    jest.spyOn(features, 'isEnabled').mockImplementation((feature) => feature !== 'bitcoinSpeedUp');
+    jest.spyOn(features, 'isEnabled').mockImplementation(speedUpOff);
     expect(await view()).toBeUndefined();
   });
 
@@ -1255,7 +1262,7 @@ describe('prepareSpeedUp', () => {
     const fiat = { currency: 'CHF', amount: 1, fee: 1 };
     const prices = { paymentFiat: jest.fn(async () => fiat) } as unknown as PriceValueService;
     for (const fiatValues of [true, false]) {
-      const context = sendSetup({ features: featuresWith({ fiatValues }), prices });
+      const context = sendSetup({ features: featuresWith({ ...NO_CONFIRMATION, fiatValues }), prices });
       context.store.fund(100_000, 'a');
       context.store.synced(CHANGE);
       const payment = await context.service.prepare(ACCOUNT, REGTEST, prepareDto());
@@ -1281,7 +1288,7 @@ describe('prepareSpeedUp', () => {
   });
 
   it('pays for the unconfirmed ancestors of the payment’s inputs', async () => {
-    const context = sendSetup({ features: featuresWith({}) });
+    const context = sendSetup({ features: featuresWith(NO_CONFIRMATION) });
     const parent = context.store.fund(100_000, '7', RECEIVE, false);
     context.store.mempool.set(parent.txid, { txid: parent.txid, fee: 100, vsize: 200, parents: [] });
     context.store.synced(CHANGE);
@@ -1346,7 +1353,7 @@ describe('submitting a speed-up', () => {
   it('queues no speed-up prepared before bitcoinSpeedUp was switched off, and cancellations stay as before', async () => {
     const { service, store, features, payment } = await sent();
     const speedUp = await service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb: 10 });
-    const switched = jest.spyOn(features, 'isEnabled').mockImplementation((feature) => feature !== 'bitcoinSpeedUp');
+    const switched = jest.spyOn(features, 'isEnabled').mockImplementation(speedUpOff);
     expect(await walletCodeAsync(() => submit(service, speedUp))).toEqual({
       status: 403,
       code: 'WalletFeatureDisabled',
@@ -1417,7 +1424,7 @@ describe('submitting a speed-up', () => {
         .history[0],
     ).toMatchObject({ speedUp: { possible: true } });
     // Off: nothing is read.
-    jest.spyOn(features, 'isEnabled').mockImplementation((feature) => feature !== 'bitcoinSpeedUp');
+    jest.spyOn(features, 'isEnabled').mockImplementation(speedUpOff);
     const read = jest.spyOn(store, 'reservedUnconfirmedOutpoints');
     expect(await service.speedUpReservations(ACCOUNT, REGTEST)).toBeUndefined();
     expect(read).not.toHaveBeenCalled();
@@ -1429,7 +1436,7 @@ describe('prepareChildPaysForParent', () => {
   function incoming(
     options: { switches?: Parameters<typeof featuresWith>[0]; value?: number; fee?: number | null } = {},
   ) {
-    const features = featuresWith(options.switches ?? {});
+    const features = featuresWith({ ...NO_CONFIRMATION, ...options.switches });
     const context = sendSetup({ features });
     const output = context.store.fund(options.value ?? 30_000, '7', RECEIVE, false);
     const rawHex = context.store.transactions.get(output.txid) as string;
@@ -1691,9 +1698,7 @@ describe('prepareChildPaysForParent', () => {
       code: 'ParentConfirmed',
     });
     context.store.parents.get(context.parent)!.status = 'mempool';
-    const switched = jest
-      .spyOn(context.features, 'isEnabled')
-      .mockImplementation((feature) => feature !== 'bitcoinSpeedUp');
+    const switched = jest.spyOn(context.features, 'isEnabled').mockImplementation(speedUpOff);
     expect(await walletCodeAsync(() => submit(context.service, prepared))).toEqual({
       status: 403,
       code: 'WalletFeatureDisabled',
@@ -1706,7 +1711,7 @@ describe('prepareChildPaysForParent', () => {
     const fiat = { currency: 'CHF', amount: 1, fee: 1 };
     const prices = { paymentFiat: jest.fn(async () => fiat) } as unknown as PriceValueService;
     const context = incoming();
-    const withPrices = sendSetup({ features: featuresWith({}), prices });
+    const withPrices = sendSetup({ features: featuresWith(NO_CONFIRMATION), prices });
     Object.assign(withPrices.store, { outputs: context.store.outputs });
     for (const [key, value] of context.store.transactions) withPrices.store.transactions.set(key, value);
     for (const [key, value] of context.store.parents) withPrices.store.parents.set(key, value);

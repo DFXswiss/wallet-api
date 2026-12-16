@@ -161,6 +161,17 @@ export const PREPARE_WINDOW_MS = 60 * 1000;
 export const PREPARE_LIMITER_MAX_ACCOUNTS = 100_000;
 
 /**
+ * `prepare/:prepareId/confirm/begin` requests (feature `transactionPasskeyConfirmation`) per wallet account and minute,
+ * in each running instance: a budget of its own, so a passkey confirmation never takes the budget of `prepare`. A
+ * person begins one per payment, and again after a dismissed passkey dialog; every begin also counts against the live
+ * `confirm` challenges of its session (`ChallengeRateLimited`).
+ */
+export const CONFIRM_BEGIN_REQUESTS_PER_WINDOW = 10;
+export const CONFIRM_BEGIN_WINDOW_MS = 60 * 1000;
+/** Accounts tracked by the confirmation begin limiter of one instance; the least recently used one is dropped beyond. */
+export const CONFIRM_BEGIN_LIMITER_MAX_ACCOUNTS = 100_000;
+
+/**
  * `submit` requests per wallet account and minute, in each running instance. A submit of a payment that is not queued
  * yet (with the signed transaction, or by its `prepareId` alone) waits for the spend lock of its blockchain, which
  * every prepare and submit of every account needs, so one account must not be able to ask for it without a bound. A

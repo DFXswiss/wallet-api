@@ -11,7 +11,7 @@ import type {
   PasswordConfirmations,
   QueryRunnerLike,
   VerifiedPasswordConfirmation,
-} from './password-confirmations.mirror';
+} from '../bitcoin/transaction-confirmations';
 
 /**
  * The transaction confirmation of an e-mail account (README.md, "E-mail login", "Transaction confirmation"): the
@@ -28,11 +28,9 @@ import type {
  * provider: 32 random bytes followed by the digest, so the signature covers the challenge and the digest. This service
  * verifies with Node's own crypto; it derives no key and adds no library.
  *
- * Until #176 is on `develop` the interface types come from the type-only mirror `./password-confirmations.mirror`,
- * identical to #176's, and there is no token here: whichever of #176 and #183 merges second imports `PASSWORD_CONFIRMATIONS`, `PasswordConfirmations`,
- * `VerifiedPasswordConfirmation` and `QueryRunnerLike` from `src/bitcoin/transaction-confirmations.ts` instead, provides
- * `{ provide: PASSWORD_CONFIRMATIONS, useExisting: EmailConfirmations }` in EmailLoginModule (and exports the token), and
- * imports EmailLoginModule in BitcoinModule.
+ * The interface types come from `src/bitcoin/transaction-confirmations.ts`; EmailLoginModule registers this class under
+ * its token (`{ provide: PASSWORD_CONFIRMATIONS, useExisting: EmailConfirmations }`, exported), and BitcoinModule
+ * imports EmailLoginModule, so `TransactionConfirmations` finds it.
  */
 
 /** The domain of the signed message, so the key signs nothing that could be read as another message. */

@@ -1,0 +1,190 @@
+import { HttpException } from '@nestjs/common';
+import { GUARDS_METADATA } from '@nestjs/common/constants';
+import { getSchemaPath } from '@nestjs/swagger';
+import { DECORATORS } from '@nestjs/swagger/dist/constants';
+import { ModelPropertiesAccessor } from '@nestjs/swagger/dist/services/model-properties-accessor';
+import { SchemaObjectFactory } from '@nestjs/swagger/dist/services/schema-object-factory';
+import { SwaggerTypesMapper } from '@nestjs/swagger/dist/services/swagger-types-mapper';
+import { Response } from 'express';
+import { AuthenticatedRequest, SessionGuard } from '../../src/auth/session.guard';
+import { BitcoinFamilyGuard } from '../../src/bitcoin/bitcoin-family.guard';
+import { CONFIRM_BEGIN_REQUESTS_PER_WINDOW } from '../../src/bitcoin/bitcoin-limits';
+import {
+  PasswordConfirmationBeginResponseDto,
+  TransactionConfirmationBeginResponseDto,
+  TransactionConfirmationDto,
+} from '../../src/bitcoin/bitcoin-submit.dto';
+import { ConfirmationBeginLimiter } from '../../src/bitcoin/confirmation-begin-limiter';
+import { PrepareLimiter } from '../../src/bitcoin/prepare-limiter';
+import { TransactionConfirmationController } from '../../src/bitcoin/transaction-confirmation.controller';
+import { walletError } from '../../src/common/wallet-error';
+import { WalletFeatureGuard } from '../../src/config/wallet-feature.guard';
+
+function setup(overrides: { target?: jest.Mock; begin?: jest.Mock; begins?: ConfirmationBeginLimiter } = {}) {
+  const target = { blockchain: 'BitcoinRegtest', prepareId: 'p', txid: 't' };
+  const send = { confirmationTarget: overrides.target ?? jest.fn(async () => target) };
+  // TransactionConfirmations.begin, here for a passkey account.
+  const passkeys = {
+    beginConfirmation:
+      overrides.begin ??
+      jest.fn(async () => ({
+        kind: 'passkey',
+        options: { challenge: 'c', rpId: 'localhost' },
+        challengeId: 'challenge-id',
+      })),
+  };
+  Object.assign(passkeys, { begin: passkeys.beginConfirmation });
+  const begins = overrides.begins ?? { take: jest.fn() };
+  const clients = { keysOf: jest.fn(() => ({ key: 'k', networkKey: 'n' })) };
+  const controller = new TransactionConfirmationController(
+    send as never,
+    passkeys as never,
+    clients as never,
+    begins as never,
+  );
+  const headers: Record<string, string> = {};
+  const response = { setHeader: (name: string, value: string) => (headers[name] = value) } as unknown as Response;
+  const request = {
+    walletAccountId: 'acc',
+    walletSessionKey: 'session-key',
+    headers: { origin: 'http://localhost:3001' },
+  } as unknown as AuthenticatedRequest;
+  return { controller, send, passkeys, begins: begins as { take: jest.Mock }, headers, response, request, target };
+}
+
+describe('POST prepare/:prepareId/confirm/begin', () => {
+  it('checks the family, then the feature, then the session', () => {
+    const guards = Reflect.getMetadata(GUARDS_METADATA, TransactionConfirmationController);
+    expect(guards).toEqual([BitcoinFamilyGuard, WalletFeatureGuard, SessionGuard]);
+    expect(Reflect.getMetadata('walletFeature', TransactionConfirmationController)).toEqual([
+      'transactionPasskeyConfirmation',
+    ]);
+  });
+
+  it('takes the begin budget, then answers the options bound to the prepared payment of this session', async () => {
+    const { controller, send, passkeys, begins, response, request, target } = setup();
+    await expect(controller.begin(request, 'BitcoinRegtest', 'p', response)).resolves.toEqual({
+      kind: 'passkey',
+      challenge: 'c',
+      rpId: 'localhost',
+      challengeId: 'challenge-id',
+      prepareId: 'p',
+      txid: 't',
+    });
+    expect(begins.take).toHaveBeenCalledWith('acc');
+    expect(send.confirmationTarget).toHaveBeenCalledWith('acc', 'BitcoinRegtest', 'p');
+    expect(passkeys.beginConfirmation).toHaveBeenCalledWith(
+      'acc',
+      'session-key',
+      { key: 'k', networkKey: 'n' },
+      target,
+      'http://localhost:3001',
+    );
+  });
+
+  it('answers an e-mail account the provider challenge without WebAuthn options, and its key parameters if any', async () => {
+    // Opaque: whatever the provider answers in keyParameters is passed through unchanged.
+    const keyParameters = { anything: [1, { nested: 'x' }] };
+    const withParameters = setup({
+      begin: jest.fn(async () => ({ kind: 'password', challenge: 'c', challengeId: 'challenge-id', keyParameters })),
+    });
+    const begun = { kind: 'password', challenge: 'c', challengeId: 'challenge-id', prepareId: 'p', txid: 't' };
+    await expect(
+      withParameters.controller.begin(withParameters.request, 'BitcoinRegtest', 'p', withParameters.response),
+    ).resolves.toEqual({ ...begun, keyParameters });
+    const { controller, response, request } = setup({
+      begin: jest.fn(async () => ({ kind: 'password', challenge: 'c', challengeId: 'challenge-id' })),
+    });
+    await expect(controller.begin(request, 'BitcoinRegtest', 'p', response)).resolves.toEqual(begun);
+  });
+
+  it('documents both answers as oneOf with the required discriminator kind', () => {
+    type Responses = Record<string, { schema: Record<string, unknown> }>;
+    const begin = TransactionConfirmationController.prototype.begin;
+    const responses: Responses = Reflect.getMetadata(DECORATORS.API_RESPONSE, begin);
+    expect(responses['200'].schema).toMatchObject({
+      oneOf: [
+        { $ref: getSchemaPath(TransactionConfirmationBeginResponseDto) },
+        { $ref: getSchemaPath(PasswordConfirmationBeginResponseDto) },
+      ],
+      discriminator: {
+        propertyName: 'kind',
+        mapping: {
+          passkey: getSchemaPath(TransactionConfirmationBeginResponseDto),
+          password: getSchemaPath(PasswordConfirmationBeginResponseDto),
+        },
+      },
+    });
+    // `kind` is a required property of both answers, with one value each.
+    for (const [dto, kind] of [
+      [TransactionConfirmationBeginResponseDto, 'passkey'],
+      [PasswordConfirmationBeginResponseDto, 'password'],
+    ] as const) {
+      const property = Reflect.getMetadata(DECORATORS.API_MODEL_PROPERTIES, dto.prototype, 'kind');
+      expect(property).toMatchObject({ enum: [kind] });
+      // An @ApiProperty, not an optional one.
+      expect(property.required).not.toBe(false);
+    }
+  });
+
+  it('documents the provider fields as opaque: signature any JSON value, keyParameters any object', () => {
+    const factory = new SchemaObjectFactory(new ModelPropertiesAccessor(), new SwaggerTypesMapper());
+    type Schema = { properties: Record<string, Record<string, unknown>>; required?: string[] };
+    const schemas: Record<string, Schema> = {};
+    factory.exploreModelSchema(TransactionConfirmationDto, schemas as never);
+    factory.exploreModelSchema(PasswordConfirmationBeginResponseDto, schemas as never);
+    // `unknown` reflects as Object; without the oneOf swagger would write `type: object`.
+    const signature = schemas[TransactionConfirmationDto.name].properties.signature;
+    expect(signature).not.toHaveProperty('type');
+    expect(signature.oneOf).toEqual([
+      { type: 'string' },
+      { type: 'number' },
+      { type: 'boolean' },
+      { type: 'array', items: {} },
+      { type: 'object', additionalProperties: true },
+    ]);
+    expect(schemas[TransactionConfirmationDto.name].required).toEqual(['challengeId']);
+    const keyParameters = schemas[PasswordConfirmationBeginResponseDto.name].properties.keyParameters;
+    expect(keyParameters).toMatchObject({ type: 'object', additionalProperties: true });
+    expect(keyParameters).not.toHaveProperty('properties');
+  });
+
+  it('has a budget of its own: 10 begins per account and minute, apart from the prepare budget', async () => {
+    // The controller asks for the begin limiter, never for the prepare limiter.
+    const params = Reflect.getMetadata('design:paramtypes', TransactionConfirmationController) as unknown[];
+    expect(params).toContain(ConfirmationBeginLimiter);
+    expect(params).not.toContain(PrepareLimiter);
+    expect(CONFIRM_BEGIN_REQUESTS_PER_WINDOW).toBe(10);
+
+    const begins = new ConfirmationBeginLimiter();
+    const { controller, send, passkeys, response, request } = setup({ begins });
+    for (let n = 0; n < CONFIRM_BEGIN_REQUESTS_PER_WINDOW; n++) {
+      await controller.begin(request, 'BitcoinRegtest', 'p', response);
+    }
+    expect(passkeys.beginConfirmation).toHaveBeenCalledTimes(CONFIRM_BEGIN_REQUESTS_PER_WINDOW);
+    // The next one is refused before any read, with the catalog's code for too many payments started.
+    const refusal = await controller.begin(request, 'BitcoinRegtest', 'p', response).catch((error: unknown) => error);
+    expect((refusal as HttpException).getResponse()).toMatchObject({ statusCode: 429, code: 'PrepareRateLimited' });
+    expect(send.confirmationTarget).toHaveBeenCalledTimes(CONFIRM_BEGIN_REQUESTS_PER_WINDOW);
+    // Another account has its own budget.
+    const other = { ...request, walletAccountId: 'other' } as unknown as AuthenticatedRequest;
+    await expect(controller.begin(other, 'BitcoinRegtest', 'p', response)).resolves.toMatchObject({ prepareId: 'p' });
+  });
+
+  it('begins no ceremony for a prepared payment it cannot confirm', async () => {
+    const refused = walletError(410, 'PrepareExpired');
+    const { controller, passkeys, response, request, headers } = setup({
+      target: jest.fn(async () => Promise.reject(refused)),
+    });
+    await expect(controller.begin(request, 'BitcoinRegtest', 'p', response)).rejects.toBe(refused);
+    expect(passkeys.beginConfirmation).not.toHaveBeenCalled();
+    expect(headers).toEqual({});
+  });
+
+  it('adds Retry-After when the challenge lock was busy', async () => {
+    const busy = walletError(503, 'ChallengeLockBusy');
+    const { controller, response, request, headers } = setup({ begin: jest.fn(async () => Promise.reject(busy)) });
+    await expect(controller.begin(request, 'BitcoinRegtest', 'p', response)).rejects.toBe(busy);
+    expect(headers).toEqual({ 'Retry-After': '2' });
+  });
+});
