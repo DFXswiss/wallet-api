@@ -1,0 +1,247 @@
+import { INestApplication } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { Test } from '@nestjs/testing';
+import { DataSource } from 'typeorm';
+import { bitcoinNetwork, decodeWalletAddress } from '../../src/bitcoin/bitcoin-network';
+import { BitcoinSendService } from '../../src/bitcoin/bitcoin-send.service';
+import { BitcoinSendStore } from '../../src/bitcoin/bitcoin-send.store';
+import { WalletFamilies } from '../../src/config/wallet-families';
+import { WalletFeatures } from '../../src/config/wallet-features';
+import { TestAuthenticator } from '../architecture/test-authenticator';
+import {
+  CHANGE,
+  DESTINATION,
+  PREVIOUS_TRANSACTIONS,
+  RECEIVE,
+  signedHex,
+  spendableUtxo,
+} from '../bitcoin-service.fixtures';
+import { freshSchema, testDatabaseUrl } from '../sync/support/database';
+import { allFamiliesOn } from '../wallet-families.fixtures';
+import { featuresWith } from '../wallet-features.fixtures';
+
+/**
+ * Feature bitcoinSpeedUp over HTTP on Postgres, for an account whose seed is protected by the PRF of its passkey and
+ * for one whose passkey has no PRF and whose seed a personal password protects (CONTRIBUTING.md, "Password accounts are
+ * equal to PRF accounts"): both routes prepare and submit for both alike. A speed-up stores no secret and needs no key
+ * on this service: the device signs the answer with the keys of its wallet, unlocked by the PRF or by the password.
+ * AppModule with a software passkey, all wallet families on, the switches of the test, and BitcoinSendService built
+ * here only to shorten its wait for the broadcaster, which does not run.
+ */
+
+const REGTEST = 'BitcoinRegtest';
+const BITCOIN = `/v1/wallet/bitcoin/${REGTEST}`;
+const ORIGIN = 'http://localhost:3000';
+
+type Answer = { status: number; body: any };
+
+describe('speeding up a transaction of a prf and of a password account (Postgres, HTTP)', () => {
+  let owner: DataSource;
+  let app: INestApplication;
+  let baseUrl: string;
+
+  beforeAll(async () => {
+    owner = await freshSchema();
+    Object.assign(process.env, {
+      ENVIRONMENT: 'loc',
+      DATABASE_URL: testDatabaseUrl(),
+      WALLET_SESSION_SECRET: 'speed-up-accounts-test-session-secret-32',
+      PASSKEY_RP_ID: 'localhost',
+      PASSKEY_ORIGIN: ORIGIN,
+    });
+    const { AppModule } = await import('../../src/app.module');
+    const { configureWalletApp } = await import('../../src/app-setup');
+    const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
+      .overrideProvider(WalletFamilies)
+      .useValue(allFamiliesOn())
+      // The test sets the switches itself (CONTRIBUTING.md, "Switch changes"): the speed-up on, the confirmation of a
+      // transaction off (tested in transaction-confirmation.spec.ts), `customFeeRate` off (no fee estimate is seeded).
+      .overrideProvider(WalletFeatures)
+      .useValue(featuresWith({ bitcoinSpeedUp: true, transactionPasskeyConfirmation: false, customFeeRate: false }))
+      .overrideProvider(BitcoinSendService)
+      .useFactory({
+        factory: (config: ConfigService, store: BitcoinSendStore, features: WalletFeatures) =>
+          new BitcoinSendService(config, store, { waitMs: 300, pollMs: 20 }, features),
+        inject: [ConfigService, BitcoinSendStore, WalletFeatures],
+      })
+      .compile();
+    app = moduleRef.createNestApplication({ bodyParser: false, logger: false });
+    configureWalletApp(app, 'loc', ORIGIN);
+    await app.listen(0, '127.0.0.1');
+    baseUrl = (await app.getUrl()).replace('[::1]', '127.0.0.1');
+  }, 60_000);
+
+  afterAll(async () => {
+    await app?.close();
+    await owner?.destroy();
+  });
+
+  async function call(method: string, path: string, json?: unknown, session?: string): Promise<Answer> {
+    const headers: Record<string, string> = {};
+    if (session) headers.authorization = `Bearer ${session}`;
+    if (json !== undefined) headers['content-type'] = 'application/json';
+    const response = await fetch(`${baseUrl}${path}`, {
+      method,
+      headers,
+      body: json === undefined ? undefined : JSON.stringify(json),
+    });
+    const text = await response.text();
+    return { status: response.status, body: text ? JSON.parse(text) : undefined };
+  }
+
+  const network = bitcoinNetwork(REGTEST) as NonNullable<ReturnType<typeof bitcoinNetwork>>;
+  const script = (address: string) => Buffer.from(decodeWalletAddress(network, address).script).toString('hex');
+
+  /** A stored transaction paying `value` to RECEIVE and its output, as the sync service writes them. */
+  async function storeOutput(value: number, byte: string, confirmed: boolean): Promise<string> {
+    const utxo = spendableUtxo(value, byte, RECEIVE, confirmed);
+    const raw = PREVIOUS_TRANSACTIONS.get(utxo.txid) as string;
+    await owner.query(
+      `INSERT INTO btc_transaction (blockchain, txid, raw_hex, block_height, vsize, fee, status, synced_at,
+         unconfirmed_parents)
+       VALUES ($1, $2, $3, $4, 200, 100, $5, now(), false)`,
+      [REGTEST, utxo.txid, raw, confirmed ? 100 : null, confirmed ? 'confirmed' : 'mempool'],
+    );
+    await owner.query(
+      `INSERT INTO btc_utxo (blockchain, txid, vout, address, value, script, block_height, synced_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, now())`,
+      [REGTEST, utxo.txid, utxo.vout, RECEIVE, utxo.value, script(RECEIVE), confirmed ? 100 : null],
+    );
+    return utxo.txid;
+  }
+
+  /**
+   * A registered account with seed protection `prf` or `password` (a passkey without PRF), its session, and one
+   * confirmed 100,000-sat output at RECEIVE.
+   */
+  async function wallet(seedProtection: 'prf' | 'password'): Promise<string> {
+    for (const table of [
+      'btc_outgoing_transaction',
+      'bitcoin_prepared_payment',
+      'btc_utxo',
+      'btc_transaction',
+      'btc_address_request',
+      'btc_address_owner',
+      'btc_watched_address',
+      'btc_chain_tip',
+      'btc_fee_estimate',
+      'passkey_challenge',
+      'passkey_credential',
+      'wallet_account',
+    ]) {
+      await owner.query(`DELETE FROM "${table}"`);
+    }
+    const passkey = new TestAuthenticator('localhost', ORIGIN);
+    const begin = await call('POST', '/v1/wallet/register/begin', {});
+    const finish = await call('POST', '/v1/wallet/register/finish', {
+      challengeId: begin.body.challengeId,
+      response: passkey.register(begin.body.challenge),
+      ...(seedProtection === 'password' ? { seedProtection } : {}),
+    });
+    expect(finish.status).toBe(200);
+    const account = finish.body.accountId;
+    const [{ protection }] = await owner.query(
+      `SELECT "seed_protection" AS "protection" FROM "wallet_account" WHERE "id" = $1`,
+      [account],
+    );
+    expect(protection).toBe(seedProtection);
+    await owner.query(
+      `INSERT INTO btc_chain_tip (blockchain, height, hash, node_height, synced_at) VALUES ($1, 200, $2, 200, now())`,
+      [REGTEST, '00'.repeat(32)],
+    );
+    // The rate of a speed-up is bounded by the stored estimates (`custom` of `GET fees`).
+    await owner.query(
+      `INSERT INTO "btc_fee_estimate" ("blockchain", "estimates", "synced_at") VALUES ($1, $2, now())`,
+      [REGTEST, JSON.stringify({ '1': 3, '6': 2, '144': 1 })],
+    );
+    for (const sql of [
+      `INSERT INTO btc_watched_address (blockchain, address, wallet_account_id, status, synced_at, synced_tip_height)
+       SELECT $1, address, $2, 'synced', now(), 200 FROM unnest($3::text[]) AS address`,
+      `INSERT INTO btc_address_request (blockchain, wallet_account_id, address, first_requested_at)
+       SELECT $1, $2, address, now() - interval '1 hour' FROM unnest($3::text[]) AS address`,
+      `INSERT INTO btc_address_owner (blockchain, address, wallet_account_id)
+       SELECT $1, address, $2 FROM unnest($3::text[]) AS address`,
+    ]) {
+      await owner.query(sql, [REGTEST, account, [RECEIVE, CHANGE]]);
+    }
+    await storeOutput(100_000, '1', true);
+    return finish.body.token;
+  }
+
+  /** Signs the prepared transaction as the device does and submits it. */
+  const submit = (token: string, prepared: { prepareId: string; psbt: string; inputs: { address: string }[] }) =>
+    call('POST', `${BITCOIN}/submit`, { prepareId: prepared.prepareId, transactionHex: signedHex(prepared) }, token);
+
+  /** The node accepted the outbox row `txid` (what the broadcaster writes). */
+  const broadcast = (txid: string) =>
+    owner.query(`UPDATE btc_outgoing_transaction SET status = 'broadcast', attempts = 1 WHERE txid = $1`, [txid]);
+
+  it.each(['prf', 'password'] as const)(
+    'speeds up an outgoing payment of a %s account by replace-by-fee',
+    async (kind) => {
+      const token = await wallet(kind);
+      const payment = await call(
+        'POST',
+        `${BITCOIN}/prepare`,
+        {
+          addresses: [RECEIVE, CHANGE],
+          changeAddress: CHANGE,
+          destination: DESTINATION,
+          amount: '40000',
+          feeRateSatPerVb: 2,
+        },
+        token,
+      );
+      expect(payment.status).toBe(201);
+      expect((await submit(token, payment.body)).status).toBe(202);
+      await broadcast(payment.body.txid);
+
+      const speedUp = await call(
+        'POST',
+        `${BITCOIN}/outgoing/${payment.body.txid}/speed-up`,
+        { feeRateSatPerVb: 10 },
+        token,
+      );
+      expect(speedUp).toMatchObject({
+        status: 201,
+        body: { kind: 'speedUp', replacesTxid: payment.body.txid, destination: DESTINATION, amount: 40_000 },
+      });
+      expect(await submit(token, speedUp.body)).toMatchObject({
+        status: 202,
+        body: { txid: speedUp.body.txid, alreadySubmitted: false },
+      });
+      const [row] = await owner.query(
+        `SELECT replaces_txid AS "replacesTxid", replacement_kind AS "kind" FROM btc_outgoing_transaction WHERE txid = $1`,
+        [speedUp.body.txid],
+      );
+      expect(row).toEqual({ replacesTxid: payment.body.txid, kind: 'speedUp' });
+    },
+  );
+
+  it.each(['prf', 'password'] as const)(
+    'speeds up an incoming transaction of a %s account by a child that pays for it',
+    async (kind) => {
+      const token = await wallet(kind);
+      const parent = await storeOutput(30_000, '7', false);
+      const child = await call(
+        'POST',
+        `${BITCOIN}/incoming/${parent}/speed-up`,
+        { addresses: [RECEIVE], feeRateSatPerVb: 10 },
+        token,
+      );
+      expect(child).toMatchObject({
+        status: 201,
+        body: { kind: 'childPaysForParent', parentTxid: parent, destination: RECEIVE, currentFee: 100 },
+      });
+      expect(await submit(token, child.body)).toMatchObject({
+        status: 202,
+        body: { txid: child.body.txid, alreadySubmitted: false },
+      });
+      const [row] = await owner.query(
+        `SELECT parent_txid AS "parentTxid" FROM btc_outgoing_transaction WHERE txid = $1`,
+        [child.body.txid],
+      );
+      expect(row).toEqual({ parentTxid: parent });
+    },
+  );
+});
