@@ -503,7 +503,10 @@ until a person orders the configuration pull requests of L6.
 | L5   | DFXswiss/app             | Receive shows the address and its states                                           | UI tests of `pending`, `registered`, `failed`                 |
 | L6   | wallet-api               | configuration pull requests: `dev.ts`, then `stg.ts` and `prd.ts` together         | live test on DEV, described below the table                   |
 
-L0 can come first and on its own; L1 before L2 and L3; L5 after L3; L0, L2, L3 and L4 before L6. In detail:
+L0 can come first and on its own; L1 before L2 and L3; L5 after L3; L0, L2, L3 and L4 before L6. L0 and L3 also come
+before `walletFamilies.spark` is switched on in any environment: until L3 the device signs any session challenge,
+also a transfer message from before `v2`, which has no expiry, for a name known in advance (section 5), and section
+10 relies on that refusal. In detail:
 
 - **L0.** While the address is off, the sync service overwrites the default with `lnurlDomain = undefined`, so the
   SDK builds no LNURL server client (`resolve_lnurl_server_client`, `breez-sdk/core/src/sdk_builder.rs:1044`; F4); the
@@ -543,7 +546,8 @@ L0 can come first and on its own; L1 before L2 and L3; L5 after L3; L0, L2, L3 a
 - **L5.** Receive shows the address with copy and QR code, and the `pending` and `failed` states. Accepted with UI
   tests of the three states; the app reads the address only through `WalletApi`.
 - **L6.** Isolated configuration pull requests, each only on a person's order (`CONTRIBUTING.md`, "Development and
-  release workflow"), each for an environment where `spark` is on or together with `spark` in the same pull request:
+  release workflow"), each only for an environment where `walletFamilies.spark` is already on (switched by a configuration pull request of
+  its own before, each pull request changing one switch line per file):
   first one that changes the `lightningAddress` line in `dev.ts`; then one that changes it in `stg.ts` and `prd.ts`
   together (and in `loc.ts` when the order names it), so `stg.ts` and `prd.ts` stay equal and the deployed Staging and Production differ only during
   that ordered release, while it is tested on Staging; only the owner merges into Production. Accepted live on DEV: a new wallet gets its address at the first session; an outside wallet pays 1000 sats to it while the device is
