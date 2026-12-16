@@ -1,4 +1,6 @@
+import { Client } from 'pg';
 import { DataSource } from 'typeorm';
+import { LIVE_EVENTS_CHANNEL } from '../../../src/live-events/live-events.channel';
 import {
   BroadcastOutcome,
   OUTGOING_CHANNEL,
@@ -193,7 +195,7 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
     await expect(store.followChain(600_000)).resolves.toMatchObject({ replaced: [], superseded: [] });
   });
 
-  // Review 2 (F1): a miner may take an older speed-up while a newer one is out; the newer one can never be in a block.
+  // A miner may take an older speed-up while a newer one is out; the newer one can never be in a block.
   it('ends every newer version rejected once an older speed-up is in a block, and only on its own blockchain', async () => {
     const at = (seconds: number) => new Date(Date.now() - seconds * 1_000);
     const speedUp = (payment: string, seconds: number, status = 'broadcast') => ({
@@ -242,6 +244,54 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
     expect(await row('4')).toMatchObject({ status: 'rejected', last_error: SUPERSEDED_ERROR });
     expect(await row('6')).toMatchObject({ status: 'rejected', last_error: 'insufficient fee' });
     expect(await row('7')).toMatchObject({ status: 'broadcast' });
+  });
+
+  it('ends a superseded speed-up the chain still lists in the mempool once, without flapping in later runs', async () => {
+    const at = (seconds: number) => new Date(Date.now() - seconds * 1_000);
+    // Payment 'a' in a block, its speed-up '1' still listed in the mempool by the chain sync (until it learns that the
+    // node dropped it). A speed-up '2' of payment 'b', the node refused it, is in the mempool after all: seen as before.
+    await outgoing('a', { status: 'broadcast', created_at: at(300) });
+    await outgoing('1', {
+      status: 'broadcast',
+      replaces_txid: txid('a'),
+      replacement_kind: 'speedUp',
+      created_at: at(200),
+    });
+    await outgoing('b', { status: 'broadcast', created_at: at(300) });
+    await outgoing('2', {
+      status: 'rejected',
+      replaces_txid: txid('b'),
+      replacement_kind: 'speedUp',
+      created_at: at(200),
+    });
+    await chain('a', 'confirmed', 102);
+    await chain('1', 'mempool', null);
+    await chain('b', 'dropped', null);
+    await chain('2', 'mempool', null);
+    const listen = new Client({ connectionString: testDatabaseUrl() });
+    await listen.connect();
+    const events: string[] = [];
+    listen.on('notification', (message) => events.push(message.payload ?? ''));
+    await listen.query(`LISTEN "${LIVE_EVENTS_CHANNEL}"`);
+    try {
+      const runs = [];
+      for (let run = 0; run < 3; run++) {
+        runs.push(await store.followChain(600_000));
+        expect(await row('1')).toMatchObject({ status: 'rejected', last_error: SUPERSEDED_ERROR });
+      }
+      expect(runs.map((run) => [run.seen, run.superseded])).toEqual([
+        [[txid('2')], [txid('1')]],
+        [[], []],
+        [[], []],
+      ]);
+      expect(await row('2')).toMatchObject({ status: 'broadcast' });
+      // One notification per run that changed a row the wallet shows (Postgres folds equal ones of a transaction): the
+      // first run only, none for the two after it.
+      await listen.query('SELECT 1');
+      expect(events).toEqual([`${ACCOUNT}:chain`]);
+    } finally {
+      await listen.end();
+    }
   });
 
   it('does not send an older version while a newer one is out, and sends it again once the newer one failed', async () => {
