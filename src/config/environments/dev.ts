@@ -14,7 +14,8 @@ export const DevEnvironment: EnvironmentConfig = {
     ens: false, // ENS name and reverse lookup
   },
   // Features deployed switched off until they are released: 403 WalletFeatureDisabled while off. A new feature is on
-  // for Develop (CONTRIBUTING.md, "Feature configuration", point 7). lastPasskeyConfirmation has no route: while off,
+  // for Develop unless point 7 records an exception (CONTRIBUTING.md, "Feature configuration", point 7).
+  // lastPasskeyConfirmation has no route: while off,
   // revoke/finish revokes the last passkey.
   walletFeatures: {
     assetList: true, // GET /v1/wallet/assets: the central registry of networks and assets
