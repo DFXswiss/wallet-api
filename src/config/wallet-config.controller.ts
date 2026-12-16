@@ -134,6 +134,13 @@ class WalletFeaturesDto {
   })
   sessionReloadSecret: boolean;
 
+  @ApiProperty({
+    description:
+      'Passkey ceremony bound to one prepared payment (POST /v1/wallet/bitcoin/:blockchain/prepare/:prepareId/confirm/begin), required by POST submit',
+    example: false,
+  })
+  transactionPasskeyConfirmation: boolean;
+
   @ApiProperty({ description: 'DFX Ultra 2-of-3 multisig account (/v1/wallet/ultra/:blockchain/*)', example: false })
   ultra: boolean;
 

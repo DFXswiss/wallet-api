@@ -28,6 +28,9 @@ import {
 
 const REGTEST = 'BitcoinRegtest';
 const TXID = 'a'.repeat(64);
+// Every feature on but the passkey confirmation of a payment, which test/send/transaction-confirmation.spec.ts tests
+// (with the cancelling replacement as well).
+const NO_CONFIRMATION = { transactionPasskeyConfirmation: false };
 
 const facts = (change: Partial<CancelFacts> = {}): CancelFacts => ({
   status: 'broadcast',
@@ -211,7 +214,7 @@ describe('the cancellation in the account view', () => {
 describe('prepareCancel', () => {
   /** A broadcast payment of 40,000 sat with change, and a service with `bitcoinCancel` on. */
   async function sent(dto = prepareDto()) {
-    const context = sendSetup({ features: featuresWith({}) });
+    const context = sendSetup({ features: featuresWith(NO_CONFIRMATION) });
     context.store.fund(100_000, 'a');
     context.store.synced(CHANGE);
     const payment = await context.service.prepare(ACCOUNT, REGTEST, dto);
@@ -397,7 +400,7 @@ describe('prepareCancel', () => {
   });
 
   it('does not queue a replacement prepared before bitcoinCancel was switched off', async () => {
-    const features = featuresWith({});
+    const features = featuresWith(NO_CONFIRMATION);
     const context = sendSetup({ features });
     context.store.fund(100_000, 'a');
     context.store.synced(CHANGE);
@@ -405,7 +408,9 @@ describe('prepareCancel', () => {
     const payment = await service.prepare(ACCOUNT, REGTEST, prepareDto());
     await service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, transactionHex: signedHex(payment) });
     const cancel = await service.prepareCancel(ACCOUNT, REGTEST, payment.txid);
-    const switched = jest.spyOn(features, 'isEnabled').mockImplementation((feature) => feature !== 'bitcoinCancel');
+    const switched = jest
+      .spyOn(features, 'isEnabled')
+      .mockImplementation((feature) => feature !== 'bitcoinCancel' && feature !== 'transactionPasskeyConfirmation');
     expect(
       await walletCodeAsync(() =>
         service.submit(ACCOUNT, REGTEST, { prepareId: cancel.prepareId, transactionHex: signedHex(cancel) }),
@@ -523,7 +528,7 @@ describe('prepareCancel', () => {
     await expect(service.prepareCancel(ACCOUNT, REGTEST, payment.txid)).resolves.toMatchObject({
       replacesTxid: payment.txid,
     });
-    const prd = sendSetup({ environment: 'prd', features: featuresWith({}) });
+    const prd = sendSetup({ environment: 'prd', features: featuresWith(NO_CONFIRMATION) });
     prd.store.fees = { estimates: {}, ageMs: 1_000 };
     expect(await walletCodeAsync(() => prd.service.prepareCancel(ACCOUNT, 'Bitcoin', 'b'.repeat(64)))).toEqual({
       status: 503,

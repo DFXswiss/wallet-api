@@ -169,6 +169,16 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     userMessage: 'The signature of the payment is not valid. Nothing was sent.',
     retryable: false,
   },
+  // The confirmation of the payment (feature `transactionPasskeyConfirmation`): with the passkey, or with the wallet
+  // password for an e-mail account, so the text names neither.
+  TransactionConfirmationRequired: {
+    userMessage: 'Please confirm this payment. Nothing was sent.',
+    retryable: false,
+  },
+  TransactionConfirmationInvalid: {
+    userMessage: 'The confirmation of this payment is not valid. Nothing was sent.',
+    retryable: false,
+  },
   // The request cannot succeed as it is.
   AddressesOfSeveralWallets: {
     userMessage: 'A payment can only spend the coins of one wallet. Please send from one wallet at a time.',
@@ -290,6 +300,12 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
   },
   SubmitRateLimited: {
     userMessage: 'Too many requests were sent for your payments. Please try again in a minute.',
+    retryable: true,
+  },
+  // The failure throttle of the e-mail login (README.md, "E-mail login"): its sign-in and password change, and the
+  // payment confirmation of an e-mail account at `submit`, so the text names none of them. `retryAfter` travels with it.
+  EmailLoginRateLimited: {
+    userMessage: 'Too many attempts. Please try again in a few minutes.',
     retryable: true,
   },
   // The transaction confirmation of an e-mail account (README.md, "E-mail login", "Transaction confirmation"): an

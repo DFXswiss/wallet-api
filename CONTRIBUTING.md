@@ -1286,8 +1286,10 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    `test/dfx-history/history-ids.spec.ts`, `test/dfx-history/dfx-history.spec.ts`,
    `test/bitcoin-account-answer.spec.ts`, `test/send/bitcoin-send.controller.spec.ts`,
    `test/send/ultra.controller.spec.ts` and `test/business-receipts/business-receipt-http.spec.ts` for
-   `opaqueHistoryIds`, `test/email-login/email-login.controller.spec.ts` for `emailPasswordLogin` with `passwordWallet`,
-   which its routes need as well, `test/spark/spark-lightning-address-http.spec.ts` for `lightningAddress`). Deviation: an e-mail account (`emailPasswordLogin`) created while the feature was on
+   `opaqueHistoryIds`, `test/send/transaction-confirmation.spec.ts` for `transactionPasskeyConfirmation`,
+   `test/email-login/email-login.controller.spec.ts` for `emailPasswordLogin` with `passwordWallet`, which its routes
+   need as well, `test/spark/spark-lightning-address-http.spec.ts` for `lightningAddress`). Deviation: an e-mail account
+   (`emailPasswordLogin`) created while the feature was on
    keeps, while `emailPasswordLogin` is off, its sessions, its seed routes (`GET/POST /v1/wallet/seed`), every other
    account route and its payment confirmation (`EmailConfirmations`, which reads neither `emailPasswordLogin` nor
    `passwordWallet`); only its sign-in (`login`) and its password change are refused. While `passwordWallet` is off,
@@ -1295,6 +1297,14 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    and reaches its coins only with its recovery words. Recommendation: keep it so; switching `emailPasswordLogin` off
    must not strand the coins of such an account. Exempting e-mail accounts from `passwordWallet` would be an owner
    decision.
+   `transactionPasskeyConfirmation` is also the field `confirmation` of `POST submit` of the Bitcoin and Ultra routes,
+   which stay on: while it is off, submit ignores the field whatever it holds, and while it is on it refuses a signed
+   submit without a valid one after the family check, the session check, the JSON type check, the submit budget and
+   the service's checks of the signed transaction and of an already queued payment (README.md, "Transaction
+   confirmation"). It is also a refusal of the Spark send, which takes no confirmation yet: while it is on,
+   `POST /v1/wallet/spark/send` and its `signature` answer 403 `TransactionConfirmationRequired` after the family
+   check, the session check and the validation of the body (`test/spark/spark-service.spec.ts`,
+   `test/spark/spark-http.spec.ts`).
    `fiatValues` is also the response field `fiat` of `POST prepare`, a route that stays on: while it is off, prepare
    reads no price and answers without it (README.md, "Features"). Deviation: the broadcaster of the sync service follows a cancelling replacement (status
    `replaced`, no new broadcast of the payment while its replacement is out) whatever `bitcoinCancel` says; while it is

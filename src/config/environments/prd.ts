@@ -35,6 +35,7 @@ export const PrdEnvironment: EnvironmentConfig = {
     passwordWallet: true, // wallet seed of a passkey without PRF under a personal password (/v1/wallet/seed)
     portfolioHistory: true, // GET /v1/wallet/portfolio and /portfolio/history, and the portfolio sync job
     sessionReloadSecret: true, // POST /v1/wallet/session/reload-secret: per-session secret for a page reload
+    transactionPasskeyConfirmation: false, // passkey ceremony per prepared payment, required by POST .../submit
     ultra: false, // DFX Ultra 2-of-3 multisig account, /v1/wallet/ultra/* (403 while off)
     walletManagement: false, // /v1/wallet/wallets: wallet list, watch-only and private-key wallets
     walletNames: false, // names of watch-only wallets stored here (POST /v1/wallet/wallets/:id/name, name of the list)

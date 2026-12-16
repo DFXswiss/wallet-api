@@ -952,9 +952,17 @@ describe('history, balance, portfolio, receipts and export after a speed-up (dat
 
   const fees = () =>
     source.query(`INSERT INTO "btc_fee_estimate" VALUES ($1, '{"1": 3, "6": 2, "144": 1}', now())`, [REGTEST]);
-  /** The service of the routes; a submit answers at once (no broadcaster runs here). */
+  /**
+   * The service of the routes; a submit answers at once (no broadcaster runs here). It has no confirmation check, so
+   * transactionPasskeyConfirmation is off (on, it would refuse every signed submit; tested in transaction-confirmation).
+   */
   const sendService = () =>
-    new BitcoinSendService(config, new BitcoinSendStore(api), { waitMs: 0, pollMs: 1 }, featuresWith({}));
+    new BitcoinSendService(
+      config,
+      new BitcoinSendStore(api),
+      { waitMs: 0, pollMs: 1 },
+      featuresWith({ transactionPasskeyConfirmation: false }),
+    );
 
   it('prepares a speed-up again at another rate with the coin the one it supersedes added, at the cap (F2)', async () => {
     const funding = receive([{ address: R0, value: 100_000n }]);

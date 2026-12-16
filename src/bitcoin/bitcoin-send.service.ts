@@ -97,6 +97,7 @@ import {
   parseRawTransaction,
   parseTransactionHex,
 } from './raw-transaction';
+import { CheckedConfirmation, ConfirmationTarget, TransactionConfirmations } from './transaction-confirmations';
 
 // The tip row must be at most MAX_TIP_AGE_MS old and the index at most MAX_INDEX_LAG_BLOCKS behind its node; more,
 // and its outputs may already be spent. The read routes use the same limits for `complete`.
@@ -495,6 +496,8 @@ export class BitcoinSendService {
     private readonly features?: WalletFeatures,
     // The stored prices for `fiat` of prepare (feature `fiatValues`, PricesModule provides it); without it no `fiat`.
     @Optional() private readonly prices?: PriceValueService,
+    // The check of a transaction confirmation (feature `transactionPasskeyConfirmation`, BitcoinModule provides it).
+    @Optional() private readonly confirmationCheck?: TransactionConfirmations,
   ) {
     this.timing = timing ?? DEFAULT_SUBMIT_TIMING;
   }
@@ -731,6 +734,33 @@ export class BitcoinSendService {
   }
 
   /**
+   * The prepared payment a transaction confirmation is begun for (feature `transactionPasskeyConfirmation`): any live,
+   * unsubmitted prepared payment of the account on this blockchain, single-key, a cancelling replacement or DFX Ultra.
+   * 404 `PrepareNotFound`, 409 `PrepareAlreadySubmitted`, 410 `PrepareExpired` (also when it was released).
+   */
+  async confirmationTarget(
+    walletAccountId: string,
+    blockchain: string,
+    prepareId: string,
+  ): Promise<ConfirmationTarget> {
+    chainNetwork(this.environment, blockchain);
+    if (!UUID_PATTERN.test(prepareId)) {
+      throw walletError(404, 'PrepareNotFound');
+    }
+    const record = await this.store.findConfirmable(prepareId, walletAccountId, blockchain);
+    if (!record) {
+      throw walletError(404, 'PrepareNotFound');
+    }
+    if (record.submittedAt) {
+      throw walletError(409, 'PrepareAlreadySubmitted');
+    }
+    if (!record.live) {
+      throw walletError(410, 'PrepareExpired');
+    }
+    return { blockchain, prepareId: record.id, txid: record.txid };
+  }
+
+  /**
    * Checks the signed transaction against the prepared payment and queues it for the broadcaster (one database
    * transaction, under the spend lock). Then waits up to {@link DEFAULT_SUBMIT_TIMING} on the database for the
    * broadcaster's first result: 200 `broadcast` (or `confirmed`), 202 `queued`, 422 `BroadcastRejected`, 502
@@ -739,7 +769,12 @@ export class BitcoinSendService {
    * account answers 409 `PaymentUnresolved`; an input from an out-of-date version of a payment (a replacement of it is
    * out) 410 `PrepareExpired`.
    */
-  async submit(walletAccountId: string, blockchain: string, dto: BitcoinSubmitRequestDto): Promise<SubmitResult> {
+  async submit(
+    walletAccountId: string,
+    blockchain: string,
+    dto: BitcoinSubmitRequestDto,
+    sessionKey?: string,
+  ): Promise<SubmitResult> {
     const network = chainNetwork(this.environment, blockchain);
     // A prepareId that is not a UUID can never name a prepared payment.
     if (typeof dto.prepareId !== 'string' || !UUID_PATTERN.test(dto.prepareId)) {
@@ -793,6 +828,21 @@ export class BitcoinSendService {
         body: { txid: record.txid, prepareId: record.id, status: 'broadcast', alreadySubmitted: true },
       };
     }
+    // Feature `transactionPasskeyConfirmation`: a fresh passkey assertion of this account and session for exactly this
+    // prepared payment, checked after the answers of an already submitted payment above (a retry needs no second
+    // ceremony) and used up below in the transaction that queues it. Null while the feature is off. A retry whose
+    // earlier attempt queued the payment (and used its confirmation up) after the read above is answered like a repeat.
+    const checked = await this.confirmationOrQueued(
+      walletAccountId,
+      sessionKey,
+      { blockchain, prepareId: record.id, txid: record.txid },
+      dto.confirmation,
+    );
+    // `=== true`: without strictNullChecks a truthiness test does not narrow the union.
+    if (checked.queued === true) {
+      return this.answer(blockchain, record, true);
+    }
+    const confirmed = checked.confirmed;
     // Expiry is checked under the locks only: a parallel submit of the same payment that is still queuing it must be
     // answered with its row, never with 410. Under the account's lock too, in the order prepare takes them (account,
     // then blockchain): deleting an imported seed and `cancel` hold that lock while they release unsubmitted prepares,
@@ -882,6 +932,7 @@ export class BitcoinSendService {
         walletAccountId,
         locked.inputs.map((input) => input.address),
       );
+      await spend.useConfirmation(confirmed);
       const destination = locked.outputs.find((output) => output.kind === 'destination') as BitcoinPreparedOutput;
       return spend.queue({
         blockchain,
@@ -896,6 +947,62 @@ export class BitcoinSendService {
       });
     });
     return this.answer(blockchain, record, !queued);
+  }
+
+  /**
+   * The check of a transaction confirmation (`TransactionConfirmations.check`), for every route that queues a signed
+   * payment (this submit, the Ultra submit, and any later one: call `confirmationOrQueued` after the answers of an
+   * already queued payment, answer `if (checked.queued === true)` like a repeat - `=== true`, because without
+   * strictNullChecks a truthiness test does not narrow the union -, then pass `checked.confirmed` to
+   * `spend.useConfirmation` right before `spend.queue`). A service built without the check (a
+   * test that does not name it) refuses every signed submit while the feature is on, so the check can never be skipped
+   * by leaving it out; while the feature is off it answers null, as without the feature.
+   */
+  async confirmationOf(
+    walletAccountId: string,
+    sessionKey: string | undefined,
+    target: ConfirmationTarget,
+    confirmation: unknown,
+  ): Promise<CheckedConfirmation | null> {
+    if (this.confirmationCheck) {
+      return this.confirmationCheck.check(walletAccountId, sessionKey, target, confirmation);
+    }
+    if (this.features?.isEnabled('transactionPasskeyConfirmation') === true) {
+      throw walletError(
+        confirmation === undefined || confirmation === null ? 403 : 400,
+        confirmation === undefined || confirmation === null
+          ? 'TransactionConfirmationRequired'
+          : 'TransactionConfirmationInvalid',
+      );
+    }
+    return null;
+  }
+
+  /**
+   * {@link confirmationOf} for a submit that read no outgoing row of its payment before: when the check refuses (403
+   * `TransactionConfirmationRequired`, 400 `TransactionConfirmationInvalid`), the row is read again. An earlier attempt
+   * of the same payment that was still running (a retry after an unknown outcome) may have queued it meanwhile and used
+   * its confirmation up in that transaction; then the payment is queued and the submit answers it like a repeat
+   * (`queued: true`) instead of refusing. Without such a row the refusal stands.
+   */
+  async confirmationOrQueued(
+    walletAccountId: string,
+    sessionKey: string | undefined,
+    target: ConfirmationTarget,
+    confirmation: unknown,
+  ): Promise<{ queued: true } | { queued: false; confirmed: CheckedConfirmation | null }> {
+    try {
+      return { queued: false, confirmed: await this.confirmationOf(walletAccountId, sessionKey, target, confirmation) };
+    } catch (error) {
+      const code = error instanceof HttpException ? (error.getResponse() as { code?: unknown }).code : undefined;
+      if (
+        (code === 'TransactionConfirmationRequired' || code === 'TransactionConfirmationInvalid') &&
+        (await this.store.outgoingOfPrepare(target.blockchain, target.prepareId, walletAccountId))
+      ) {
+        return { queued: true };
+      }
+      throw error;
+    }
   }
 
   /**

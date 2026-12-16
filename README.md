@@ -144,6 +144,7 @@ Wallet API decides which chain families the passkey wallet offers. The app shows
     "passwordWallet": false,
     "portfolioHistory": true,
     "sessionReloadSecret": false,
+    "transactionPasskeyConfirmation": false,
     "ultra": false,
     "walletManagement": false,
     "walletNames": false,
@@ -180,8 +181,8 @@ The routes per family:
 
 - `bitcoin`: `GET /v1/wallet/esplora/:blockchain/*`,
   `PUT /v1/wallet/addresses` with chain `bitcoin`, and every `/v1/wallet/bitcoin/:blockchain/*` route (`account`,
-  `balance-history`, `descriptor`, `fees`, `prepare`, `prepare/:prepareId/cancel`, `submit`,
-  `outgoing/:txid/cancel`, `transactions/:txid/receipt`), and every `/v1/wallet/ultra/:blockchain/*` route (`descriptor`, `account`, `prepare`,
+  `balance-history`, `descriptor`, `fees`, `prepare`, `prepare/:prepareId/cancel`, `prepare/:prepareId/confirm/begin`,
+  `submit`, `outgoing/:txid/cancel`, `transactions/:txid/receipt`), and every `/v1/wallet/ultra/:blockchain/*` route (`descriptor`, `account`, `prepare`,
   `combine`, `submit`). The Esplora, Bitcoin and Ultra routes belong to this family for every blockchain id
   (`Bitcoin`, `BitcoinTestnet4`, `BitcoinRegtest`, and any other id); the family check comes before
   the blockchain lookup, so an unknown id answers 403 rather than 404 while the family is off.
@@ -326,6 +327,17 @@ field or value of a route that stays on refuses it while off as named below, wit
   passkey wallet (section "Reload secret"). While it is off, sign-out and a passkey revocation still erase a secret
   stored while it was on. The activity signal `POST /v1/wallet/session/activity` belongs to no switch: the idle limit
   of the password seed counts it whatever this switch says.
+- `transactionPasskeyConfirmation`: `POST /v1/wallet/bitcoin/:blockchain/prepare/:prepareId/confirm/begin` and the
+  field `confirmation` that `POST submit` of the Bitcoin and Ultra routes then require before they queue a signed
+  payment (section "Transaction confirmation"). While it is on, the Spark send (`POST /v1/wallet/spark/send` and its
+  `signature`) answers 403 `TransactionConfirmationRequired`, because it takes no confirmation yet. While it is off,
+  the route answers 403 `WalletFeatureDisabled`, submit ignores `confirmation` and the Spark send works, exactly as
+  before the feature, and the app makes no extra request. This switch is the feature's only one: the app has no
+  switch of its own and follows `features.transactionPasskeyConfirmation` of `GET /v1/wallet/config`, so while it is
+  on the app confirms each payment (with the passkey, an e-mail account with its wallet password) and this service
+  checks it. An app version that does not know the feature yet sends no confirmation and gets 403
+  `TransactionConfirmationRequired` at submit while it is on, so the switch is switched on in an environment only
+  where an app that knows the feature (DFXswiss/app) is deployed.
 - `ultra`: the five `/v1/wallet/ultra/:blockchain/*` routes (section "DFX Ultra").
 - `walletManagement`: every route of `/v1/wallet/wallets` (section "Wallets"): the wallet list of the account,
   watch-only wallets from addresses, extended public keys, or output descriptors, the script-type candidates of an
@@ -469,6 +481,10 @@ Error codes of these routes, besides `WalletFamilyDisabled`, `SessionRequired`, 
 | `SparkDestinationUnsupported` | 400    | the destination is neither a mainnet Spark address nor a mainnet BOLT11 invoice         |
 | `SparkAmountRequired`         | 400    | a send to a Spark address has no amount                                                 |
 | `SparkInvoiceSendOpen`        | 409    | the account has a send to this invoice that is open or not settled yet                  |
+
+While the feature `transactionPasskeyConfirmation` is on, `POST /v1/wallet/spark/send` and
+`POST /v1/wallet/spark/send/:id/signature` answer 403 `TransactionConfirmationRequired` after the validation of the
+body and store nothing: a Spark send takes no passkey confirmation yet (section "Transaction confirmation").
 
 ## Esplora proxy
 
@@ -1448,6 +1464,8 @@ Each wallet account may send 10 prepares per minute (a sliding window, in each r
 the session check and the JSON type check uses this budget, also one that then fails. An account that already has 20
 unexpired, unsubmitted prepared payments, not counting those this prepare replaces (above), is refused with 429
 `PrepareRateLimited` after the request checks, and again under the lock, after the release, when the payment is stored.
+The passkey confirmation of a prepared payment (`POST prepare/:prepareId/confirm/begin`, section "Transaction
+confirmation") does not use this budget: it has one of its own, 10 per minute.
 
 `inputs[]` are `{ txid, vout, value, address }` in transaction order; the device signs input `i` with the key of
 `inputs[i].address`. `outputs[]` are `{ address, value, kind }` in transaction order, `kind` being `destination` or
@@ -1542,7 +1560,9 @@ Errors:
 ### `POST submit`
 
 Request: `{ "prepareId": uuid }` and at most one of `transactionHex` (the signed transaction) and `psbt` (the signed
-PSBT in base64, finalized or not; this service finalizes it, which needs no key).
+PSBT in base64, finalized or not; this service finalizes it, which needs no key), and, while the feature
+`transactionPasskeyConfirmation` is on, `confirmation: { challengeId, response }`, the passkey confirmation of exactly
+this prepared payment (section "Transaction confirmation"; ignored while the feature is off).
 
 Without either, submit answers the stored outcome of the prepared payment, for a client that lost the answer or the
 signed transaction (a reload, a new login): the answers of a repeated submit below, or 409 `PaymentNotSubmitted` when
@@ -1605,6 +1625,17 @@ Errors:
 - 400 `TransactionNotSigned`: an input is no complete P2WPKH spend of the prepared input (no witness, a witness not of
   two items, an empty or longer than 73-byte signature, a public key that is not compressed or not the key of the
   prepared input's address), also on a repeat after a successful submit; or the PSBT cannot be finalized.
+- 403 `TransactionConfirmationRequired` (feature `transactionPasskeyConfirmation` on): a signed submit that would queue
+  the payment without `confirmation`. Nothing is queued (section "Transaction confirmation").
+- 400 `TransactionConfirmationInvalid` (feature `transactionPasskeyConfirmation` on): `confirmation` is not a valid
+  passkey confirmation of exactly this payment, account and session (another payment, used, expired, without user
+  verification, with PRF results, a revoked passkey, a malformed value), or its passkey was revoked before the payment
+  was queued; for an e-mail account, not a valid signature of its key over its own challenge of this payment and
+  session. Nothing is queued (section "Transaction confirmation").
+- 429 `EmailLoginRateLimited` (with `retryAfter`; feature `transactionPasskeyConfirmation` on, an e-mail account): its
+  session holds the limit of wrong signatures of the e-mail login (10 in 15 minutes per account and session, section
+  "E-mail login"). In the catalog: "Too many attempts. Please try again in a few minutes.", `retryable: true` (the
+  same request succeeds after `retryAfter`). Nothing is queued.
 - 404 `EsploraNotConfigured`: unknown `:blockchain`, or `BitcoinRegtest` on `prd`.
 - 404 `PrepareNotFound`: `prepareId` is not a UUID, unknown, deleted, or another wallet's or another blockchain's id,
   or the id of a DFX Ultra prepared payment (submitted or not; section "DFX Ultra").
@@ -1656,6 +1687,194 @@ Errors:
 - 503 `SpendLockBusy` (with `Retry-After: 5`): the locks were not free within 5 seconds; nothing was released.
 
 These codes are in the catalog: the answers add `userMessage` and `retryable`, as on prepare and submit.
+
+### Transaction confirmation
+
+Feature `transactionPasskeyConfirmation` (section "Features"). While it is on, a signed payment is queued only with a
+fresh passkey confirmation of exactly that payment: the owner's order of 2026-12-15 for the passkey wallet ("wenn ich
+eine transaktion mache, will ich immer mit passkey bestätigen müssen, bei passkey ohne PRF soll Passkey alleine
+reichen": every transaction is confirmed with the passkey; for a passkey without PRF the passkey alone suffices). It
+covers every route that queues a signed payment: `POST submit` of a payment, of a cancelling replacement ("Cancel a
+payment"), of a speed-up and of a child that pays for an incoming transaction ("Speed up a transaction"; both are
+prepared by their own routes and queued by `POST submit`, each with a confirmation of its own), and
+`POST /v1/wallet/ultra/:blockchain/submit` ("DFX Ultra").
+
+1. After the user saw the final review, the client asks
+   `POST /v1/wallet/bitcoin/:blockchain/prepare/:prepareId/confirm/begin` (no body; 200) for any live, unsubmitted
+   prepared payment of the account on this blockchain: a payment, a cancelling replacement, a speed-up, a child that
+   pays for an incoming transaction or a DFX Ultra payment. The
+   answer is WebAuthn request options for the active passkeys of the account (`userVerification: "required"`) with
+   `kind: "passkey"`, `challengeId`, `prepareId` and `txid` (an e-mail account gets `kind: "password"`, see "E-mail
+   accounts" below). The `challenge` is 32 random bytes followed by
+   `SHA-256("dfx-wallet-transaction-confirmation:v1\n" + blockchain + "\n" + prepareId + "\n" + txid)` (lower-case
+   `prepareId` and `txid`, base64url as a whole), so the passkey signs client data that commits to the prepared payment
+   itself; the txid commits to every input and output (destination, amount, change and fee). The challenge is bound to
+   the account and the session of the request, lives 5 minutes, and counts like a revocation challenge (per session and
+   account) under its own purpose `confirm`. Errors: 403 `WalletFamilyDisabled`, 403 `WalletFeatureDisabled` while the
+   feature is off (before the session check and any database access), 401 without a valid session, 404
+   `EsploraNotConfigured`, 404 `PrepareNotFound`, 404 `PasskeyCredentialNotFound` (no active passkey), 409
+   `PrepareAlreadySubmitted`, 409 `ConfirmationKeyMissing` (an e-mail account without a stored confirmation key: it
+   signs in again with its password, section "E-mail login"), 410 `PrepareExpired` (also when it was released), 429 `PrepareRateLimited` (10 begins
+   per account and minute in each running instance, a budget of its own apart from that of `POST prepare`, taken after
+   the session check and before any database read, also by a begin that then fails), 429 `ChallengeRateLimited`, 503
+   `ChallengeLockBusy` (with `Retry-After`).
+2. The device runs the ceremony only for a challenge bound to the transaction it signs: the answer names its
+   `prepareId` and the txid the device computed from the PSBT it checked, and the last 32 bytes of the challenge are
+   the digest above of exactly these (`WalletApiAuth.transactionConfirmation` of `@dfx.swiss/wallet`); otherwise it
+   runs no ceremony and releases the prepared payment. It signs the payment only after the ceremony succeeded, and the
+   ceremony is pinned to the passkey that opened the session.
+3. The signed submit carries `confirmation: { challengeId, response }`, the assertion as JSON without PRF results.
+   Submit checks it after the answers of an already submitted payment and before the spend lock: a `confirm` challenge
+   of this account and session that carries the digest of exactly this payment, unused and unexpired, answered with user
+   verification by an active passkey of the account, verified with the same WebAuthn verifier as a login. It uses the
+   challenge up in the database transaction that queues the payment, right before the payment is queued, and only
+   while that passkey is still an active passkey of the account: the statement holds the passkey's row against a
+   revocation, so a passkey revoked after the check queues nothing (400 `TransactionConfirmationInvalid`); a payment
+   refused there (for example 410 `PrepareExpired` or 409 `PaymentUnresolved`) keeps its confirmation, which then
+   expires. Errors, in the catalog: 403 `TransactionConfirmationRequired` (no `confirmation`), 400
+   `TransactionConfirmationInvalid` (any other refusal: another payment, account or session, used, expired, without user
+   verification, with PRF results, a revoked passkey, a malformed value), and for an e-mail account 429
+   `EmailLoginRateLimited` while its session holds the limit of wrong signatures. Nothing is queued after any of them.
+
+A repeat of a payment that is queued already, and a submit without a signed transaction (the outcome), answer as
+before without a confirmation: a retry of a signed payment whose outcome the client does not know needs no second
+ceremony. While the feature is off, `confirm/begin` answers 403 `WalletFeatureDisabled` and submit ignores
+`confirmation`, whatever it holds, exactly as before the feature.
+
+What it covers: someone at an open wallet who does not hold the passkey, a stolen or replayed session token used to
+send through this service, and a click without intent; a confirmation of one payment never confirms another one, also
+not its cancellation. What it does not cover: code running in the wallet's origin while the seed is in memory can sign
+and broadcast elsewhere, a compromised device, and a user who confirms a payment they did not read. Nor does it keep a
+stolen session from slowing the account down: the budget of `confirm/begin` is per account (10 begins per minute in
+each running instance), so one stolen session can use up the begins of every session of that account for that minute
+(429 `PrepareRateLimited`); this holds for passkey and e-mail accounts alike, and it moves nothing. A password account
+confirms with its passkey alone like a PRF account (no password, no PRF output reaches this service); the ceremony
+evaluates no PRF.
+
+**E-mail accounts** (feature `emailPasswordLogin`, owner's decisions of 2026-12-15). An e-mail account has no passkey;
+it confirms every payment with its wallet password, in a form that is bound to the one transaction and single use
+like the passkey form. The provider, `EmailConfirmations` of the e-mail login (section "E-mail login"), owns
+everything specific to that form: the key the device derives from the password and how its public key is stored, the
+algorithm, the signed message, its challenge store and the throttle of wrong signatures. This service prescribes none
+of it. It owns the rest through one interface, frozen as it is, in `src/bitcoin/transaction-confirmations.ts`; the
+provider registers under the one token exported there (Nest matches tokens by identity: a symbol of its own would
+never be injected):
+
+```ts
+export const PASSWORD_CONFIRMATIONS = Symbol('PASSWORD_CONFIRMATIONS');
+
+export type QueryRunnerLike = { query(sql: string, parameters?: unknown[]): Promise<unknown> };
+
+export type VerifiedPasswordConfirmation = {
+  kind: 'password';
+  challengeId: string;
+  walletAccountId: string;
+  sessionKey: string;
+};
+
+export interface PasswordConfirmations {
+  isPasswordAccount(walletAccountId: string): Promise<boolean>;
+  beginConfirmation(input: {
+    accountId: string;
+    sessionKey: string;
+    client: ClientKeys | null;
+    digest: Uint8Array;
+  }): Promise<{ challengeId: string; challenge: string; keyParameters?: Record<string, unknown> }>;
+  verifyConfirmation(input: {
+    accountId: string;
+    sessionKey: string;
+    challengeId: unknown;
+    digest: Uint8Array;
+    signature: unknown;
+    client?: ClientKeys | null;
+  }): Promise<VerifiedPasswordConfirmation>;
+  useConfirmation(runner: QueryRunnerLike, confirmed: VerifiedPasswordConfirmation): Promise<void>;
+}
+```
+
+What each method must guarantee (`VerifiedPasswordConfirmation` may carry more of the provider's own fields; it gets
+the object back in `useConfirmation`):
+
+1. `isPasswordAccount`: true only for an account with e-mail login, read from the database. This service then checks
+   itself that the account has never had a passkey credential, not even a revoked one; every other account is a
+   passkey account and needs the passkey assertion above, unchanged, whatever the provider says.
+2. `beginConfirmation`: called by `POST /v1/wallet/bitcoin/:blockchain/prepare/:prepareId/confirm/begin` after it
+   checked the prepared payment (live, unsubmitted, of the account), with `digest`, the 32-byte digest of exactly this
+   payment (blockchain, prepareId, txid, as above). The provider issues and stores a challenge that carries this
+   digest, bound to the account and the session, short-lived and single use.
+3. `verifyConfirmation`: called by submit before the spend lock. It refuses (400 `TransactionConfirmationInvalid`)
+   unless an unused, unexpired challenge of this account and session carries exactly `digest` and `signature` is a
+   signature over that challenge (and so over the digest) that verifies with a public key the provider stored, never
+   with a secret that could act for the password. A wrong signature counts in the failure throttle of the e-mail
+   login (429 `EmailLoginRateLimited` while it holds). It uses nothing up. This service refuses an answer for another
+   account or session.
+4. `useConfirmation`: called by this service under the spend lock right before the payment is queued, with the runner
+   of that database transaction. The provider uses the challenge up on that runner, so a payment refused later rolls
+   the use back and a parallel submit cannot use it twice (400 `TransactionConfirmationInvalid` when it is gone). This
+   service calls it only while the account still has no passkey credential.
+
+The answers of this form, as this service passes them through:
+
+- `confirm/begin` answers `{ kind: 'password', challenge, challengeId, prepareId, txid, keyParameters? }`. This service
+  defines `kind`, `prepareId` and `txid`; `challenge` and `challengeId` are the provider's, and `keyParameters` is the
+  provider's, passed through unchanged and only when it answers one. A passkey account's answer is
+  `{ kind: 'passkey', challenge, challengeId, prepareId, txid, rpId?, timeout?, userVerification?, allowCredentials? }`.
+  `kind` is required in both and is the discriminator of their `oneOf` in the API documentation.
+- The signed submit carries `confirmation: { challengeId, signature }`. This service only refuses one that is no
+  object or carries `response` (the passkey form); it hands `challengeId` and `signature` to `verifyConfirmation`
+  unchanged, whatever their form.
+
+A retry of a payment that is queued already is answered before step 3, and a retry whose earlier attempt queued it
+meanwhile is answered with that payment, as for a passkey. Refusals: 403 `TransactionConfirmationRequired` without
+`confirmation`, 429 `EmailLoginRateLimited` (with `retryAfter`) while the session holds the limit of wrong signatures
+of the e-mail login, 400 `TransactionConfirmationInvalid` for every other failure, nothing queued after any of them;
+`confirm/begin` answers 409 `ConfirmationKeyMissing` for an e-mail account without a stored key.
+What it covers for an e-mail account: the same as for a passkey account (a stolen or replayed session token, a click
+without intent, a confirmation of another payment, session or account; a captured confirmation confirms exactly one
+payment once), and a copy of the database gives nothing that confirms a payment (only a public key). What it does not
+cover: the same as for a passkey account, and the password is the only factor, so whoever learns it (phishing, a
+keylogger) can confirm payments where a passkey would also need the device.
+
+The provider is `EmailConfirmations` of the e-mail login (`src/email-login/email-confirmation.ts`, README section
+"E-mail login", "Transaction confirmation"): it implements `PasswordConfirmations` with the guarantees above, wrapping
+the e-mail login's own key, challenge store and throttle, and imports `PasswordConfirmations`,
+`VerifiedPasswordConfirmation` and `QueryRunnerLike` from `src/bitcoin/transaction-confirmations.ts`, defining none of
+them itself. `EmailLoginModule` provides `{ provide: PASSWORD_CONFIRMATIONS, useExisting: EmailConfirmations }` and
+exports `PASSWORD_CONFIRMATIONS`, and `BitcoinModule` imports that module, so the `@Optional()` injection of
+`TransactionConfirmations` finds the provider (`test/send/confirmation-wiring.db-spec.ts`).
+`test/send/email-confirmation.http.db-spec.ts` tests it on Postgres over the whole service: an e-mail account's payment
+is queued with its device's answer to its challenge (the challenge used up with it) and refused with a wrong key, an
+answer to another payment's challenge, a used or expired challenge, another session, and a passkey-shaped answer; after
+10 wrong signatures in a session the next answer, also a right one, is 429 `EmailLoginRateLimited`, while a right one
+before that still queues; a payment refused in the queue transaction after the challenge was used there keeps the
+challenge (the use rolls back with it); begin answers 409 `ConfirmationKeyMissing` without a key; a passkey account is
+refused with the e-mail form. The counting of each wrong signature is tested in
+`test/email-login/email-confirmation.db-spec.ts` of the e-mail login.
+
+Without a registered provider every account would be checked as a passkey account: an e-mail account would get 404
+`PasskeyCredentialNotFound` at begin, and a signed submit 403 `TransactionConfirmationRequired` without `confirmation`
+and 400 `TransactionConfirmationInvalid` with any `confirmation`, so it could never queue a payment.
+
+A later route that queues a signed payment itself (not through `POST submit`) calls the same check in two places, as `POST
+submit` does: `const checked = await this.sendService.confirmationOrQueued(walletAccountId, sessionKey, { blockchain,
+prepareId, txid }, dto.confirmation)` after its answer of an already queued payment, then
+`if (checked.queued === true) return <the answer of a repeat>;` (an earlier attempt queued it and used the confirmation
+up meanwhile; `=== true`, because `tsconfig.json` has no `strictNullChecks` and a truthiness test does not narrow the
+union) and `const confirmed = checked.confirmed;`, and `await spend.useConfirmation(confirmed)` under the spend lock
+right before `spend.queue(...)`; its prepared
+payment is then confirmable through `confirm/begin` as long as it is a row of `bitcoin_prepared_payment`.
+
+The Spark send (family `spark`, section "Spark") takes no confirmation yet: a prepared Spark send is no row of
+`bitcoin_prepared_payment`, so `confirm/begin` cannot bind a challenge to it. So while this feature is on, the Spark
+send refuses: `POST /v1/wallet/spark/send` and `POST /v1/wallet/spark/send/:id/signature` answer 403
+`TransactionConfirmationRequired` after the family check, the session check and the validation of the body, and store
+nothing; no send is prepared and none is set to `signed`, so the sync service publishes nothing. A send prepared
+before the feature was switched on stays prepared until it expires or the device refuses it. This holds until the
+Spark send takes the confirmation: `confirm/begin` for a prepared Spark send with the target `{ blockchain: 'Spark',
+prepareId: <send id>, txid: <SHA-256 hex of the prepared package> }`, and in the signature route
+`const confirmed = await this.confirmations.check(walletAccountId, request.walletSessionKey, target, dto.confirmation)`
+before the signature is stored, with the challenge used up in the transaction that stores it. Every other route that
+reaches the Spark SDK through the sync service (session, sign requests, receive) moves no value out of the wallet.
 
 ### Cancel a payment
 
@@ -1731,7 +1950,9 @@ of the account into a block sooner; both are prepares like `POST prepare`: the d
 passes it to `POST submit` with its `prepareId`, the broadcaster of the sync service sends it. Both run under the locks
 of prepare and submit, use the prepare budget (429 `PrepareRateLimited`) and the cap of live prepares, and read only
 the database. The mechanism is the one of "Cancel a payment": the replacement is a prepared payment and an outbox row
-with `replacesTxid` (the payment), here with `replacementKind: speedUp`.
+with `replacesTxid` (the payment), here with `replacementKind: speedUp`. While the feature
+`transactionPasskeyConfirmation` is on, the submit of a speed-up or of a child needs a confirmation of its own, begun
+for its `prepareId` (section "Transaction confirmation"); the confirmation of the payment it speeds up does not count.
 
 `POST /v1/wallet/bitcoin/:blockchain/outgoing/:txid/speed-up` (replace-by-fee), `:txid` an unconfirmed payment of the
 account (its outbox row with `replacesTxid: null`), body `{ feeRateSatPerVb, addresses?, bip32Derivation? }`:
@@ -1912,10 +2133,13 @@ the session check and the body. Each one answers from the database only.
   A device PSBT carries the previous transactions of `prepare` and can come close to that limit alone, so a client
   combines the devices one at a time: it sends the first device's PSBT, then the `psbt` of that answer, which carries
   no previous transactions, together with the second device's PSBT.
-- `submit` `{ preparedId, psbt }`: finalizes a PSBT with two valid signatures on every input (400 `TransactionNotSigned`
-  otherwise) and queues the transaction for the broadcaster of the sync service. It answers like `POST submit` of the
-  Bitcoin routes (with `historyId` while `opaqueHistoryIds` is on), also 409 `PaymentUnresolved` while another
-  payment of the wallet account is `queued`.
+- `submit` `{ preparedId, psbt }`, and `confirmation: { challengeId, response }` while the feature
+  `transactionPasskeyConfirmation` is on (section "Transaction confirmation": `confirm/begin` with the `preparedId`):
+  finalizes a PSBT with two valid signatures on every input (400 `TransactionNotSigned` otherwise) and queues the
+  transaction for the broadcaster of the sync service. It answers like `POST submit` of the Bitcoin routes (with
+  `historyId` while `opaqueHistoryIds` is on), also 409 `PaymentUnresolved` while another payment of the wallet
+  account is `queued`, and 403 `TransactionConfirmationRequired`, 400 `TransactionConfirmationInvalid` and 429
+  `EmailLoginRateLimited` as there.
 - `combine` and `submit` share a budget of 20 requests per wallet account and minute in each instance (429
   `SignatureRateLimited`), taken before the PSBTs are decoded.
 - An Ultra prepared payment is released like a single-key one with
@@ -3049,8 +3273,10 @@ base64url without padding.
   as `retryAfter` (whole seconds, at least 1) in the JSON error body, for a client that cannot read response headers:
   429 `ChallengeRateLimited` and 503 `ChallengeLockBusy` (`retryAfter` 2) of `prelogin`, 429
   `RegistrationRateLimited` of `register`, 429 `EmailLoginRateLimited` of `login` and `password`, and 429
-  `WalletSeedRateLimited` of `password`. For example
-  `{ "statusCode": 429, "code": "EmailLoginRateLimited", "message": "EmailLoginRateLimited", "retryAfter": 840 }`.
+  `WalletSeedRateLimited` of `password`. `EmailLoginRateLimited` is a code of the error catalog
+  (`src/common/wallet-error-catalog.ts`), so it also carries its `userMessage` and `retryable: true` on every route that
+  answers it (also a payment's `submit`, section "Transaction confirmation"). For example
+  `{ "statusCode": 429, "code": "EmailLoginRateLimited", "message": "EmailLoginRateLimited", "userMessage": "Too many attempts. Please try again in a few minutes.", "retryable": true, "retryAfter": 840 }`.
 - Every route answers success with 200, `register` included (as `register/finish` and `authenticate/finish` do).
 
 ### Routes
@@ -3188,16 +3414,14 @@ the digest, so the signature covers the challenge and the digest. This service v
   `FOR SHARE`; a password change in progress makes it wait and then refuse), so a payment refused later rolls the use
   back and a parallel submit cannot use it twice; 400 `TransactionConfirmationInvalid` when it is gone.
 
-#176 is not on `develop`, so `EmailConfirmations` implements a type-only mirror of #176's frozen interface (at
-1e594fe8): `src/email-login/password-confirmations.mirror.ts` (`PasswordConfirmations`, `VerifiedPasswordConfirmation`,
-`QueryRunnerLike`, identical in every signature, marked for replacement), and this pull request has no token of its own.
-Whichever of #176 and #183 merges second deletes the mirror, imports `PASSWORD_CONFIRMATIONS`, `PasswordConfirmations`,
-`VerifiedPasswordConfirmation` and `QueryRunnerLike` from `src/bitcoin/transaction-confirmations.ts` instead, provides
-`{ provide: PASSWORD_CONFIRMATIONS, useExisting: EmailConfirmations }` from `EmailLoginModule` (exporting the token),
-imports `EmailLoginModule` in `BitcoinModule`, and adds the test on Postgres over the whole service (an e-mail
-account's payment queued with the signature of its key over its challenge, refused with a wrong key, a signature of
-another payment's challenge, a used or expired challenge, another session and a passkey-shaped answer; a passkey
-account refused with a signature). Until then nothing calls `EmailConfirmations`, and nothing changes.
+`EmailConfirmations` imports `PasswordConfirmations`, `VerifiedPasswordConfirmation` and `QueryRunnerLike` from
+`src/bitcoin/transaction-confirmations.ts`; `EmailLoginModule` provides
+`{ provide: PASSWORD_CONFIRMATIONS, useExisting: EmailConfirmations }` with the token of that file and exports it, and
+`BitcoinModule` imports `EmailLoginModule`, so `TransactionConfirmations` checks an e-mail account with it
+(`test/send/confirmation-wiring.db-spec.ts`). `test/send/email-confirmation.http.db-spec.ts` covers it on Postgres over
+the whole service: an e-mail account's payment queued with the signature of its key over its challenge, refused with a
+wrong key, a signature of another payment's challenge, a used or expired challenge, another session and a
+passkey-shaped answer; a passkey account refused with a signature.
 
 An account registered before its key existed (`confirm_public_key` null, a development row) sends `confirmPublicKey`
 with its next `POST /v1/wallet/email/login`; it is stored only after the proof matched and only while the column is

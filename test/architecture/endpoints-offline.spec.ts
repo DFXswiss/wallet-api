@@ -402,12 +402,25 @@ function cases(context: Context): Case[] {
     {
       route: `POST ${bitcoinRoute}/submit`,
       label: 'submit a signed payment (send)',
-      // Queued in the outbox; the broadcaster of the sync service does not run here, so submit answers `queued`.
+      // Queued in the outbox; the broadcaster of the sync service does not run here, so submit answers `queued`. The
+      // stored signed payment carries no passkey confirmation, so its feature is off for this case.
       status: 202,
+      featureOff: 'transactionPasskeyConfirmation',
       method: 'POST',
       path: `${bitcoin}/submit`,
       session: true,
       json: context.submitBody(),
+    },
+    {
+      route: `POST ${bitcoinRoute}/prepare/:prepareId/confirm/begin`,
+      label: 'begin the passkey confirmation of a prepared payment',
+      // A prepared payment this account never made: the feature switch and the session let it through, the logic ran
+      // and found none.
+      status: 404,
+      code: 'PrepareNotFound',
+      method: 'POST',
+      path: `${bitcoin}/prepare/00000000-0000-4000-8000-00000000c0de/confirm/begin`,
+      session: true,
     },
     {
       route: `POST ${bitcoinRoute}/prepare/:prepareId/cancel`,
@@ -503,8 +516,10 @@ function cases(context: Context): Case[] {
     {
       route: `POST ${ultraRoute}/submit`,
       label: 'submit an Ultra payment',
-      // Queued in the outbox; the broadcaster of the sync service does not run here.
+      // Queued in the outbox; the broadcaster of the sync service does not run here. The PSBT carries no passkey
+      // confirmation, so its feature is off for this case, as on the submit of the Bitcoin routes.
       status: 202,
+      featureOff: 'transactionPasskeyConfirmation',
       method: 'POST',
       path: `${ultra}/submit`,
       session: true,
@@ -657,6 +672,9 @@ function cases(context: Context): Case[] {
       route: 'POST /v1/wallet/spark/send',
       label: 'Spark send request',
       status: 201,
+      // The Spark send refuses while transactionPasskeyConfirmation is on (it takes no confirmation yet), so its
+      // feature is off for this case: the request must reach the route's logic.
+      featureOff: 'transactionPasskeyConfirmation',
       method: 'POST',
       path: '/v1/wallet/spark/send',
       session: true,
@@ -674,6 +692,8 @@ function cases(context: Context): Case[] {
       route: 'POST /v1/wallet/spark/send/:id/signature',
       label: 'Spark send signature',
       status: 201,
+      // As the send request: refused while transactionPasskeyConfirmation is on.
+      featureOff: 'transactionPasskeyConfirmation',
       method: 'POST',
       path: `/v1/wallet/spark/send/${SPARK_SEND}/signature`,
       session: true,
