@@ -21,9 +21,10 @@ const FEE_RATE_PROPERTY = {
   type: 'number',
   description:
     'sat/vB in steps of 0.1, within `custom` of `GET fees` (422 `FeeRateOutOfRange` with `min` and `max` otherwise). ' +
-    'A replacement needs at least the rate of the version it replaces plus 0.1: the rate of that version together ' +
-    'with the unconfirmed ancestors it pays for, `currentFeeRate` of the answer, and more when a further coin makes ' +
-    'it larger. Below that 422 `FeeRateTooLow` names the lowest rate the route accepts (`min`).',
+    'A replacement needs at least the package rate of the version it replaces plus 0.1 (`currentFeeRate` of the ' +
+    'answer), and a replacement made larger by a further coin a higher own rate than that version. A rate refused ' +
+    'for either answers 422 `FeeRateTooLow` with `min`, the lowest rate from the requested one up that the route ' +
+    'accepts; a lower rate with fewer coins may also be accepted, since the accepted rates need not be one range.',
 } as const;
 
 const BIP32_PROPERTY = {
@@ -113,10 +114,10 @@ export class BitcoinSpeedUpPrepareBaseDto {
 
   @ApiProperty({
     description:
-      'sat/vB rounded up to 0.1: the rate the version that is replaced pays together with the unconfirmed ancestors ' +
-      'its fee pays for (outgoing; its own rate without such ancestors or with ancestors that pay the rate ' +
-      'themselves), from which a speed-up counts (a replacement needs at least this plus 0.1); or the rate of the ' +
-      'parent with its unconfirmed ancestors (incoming).',
+      'sat/vB rounded up to 0.1: the rate at which a miner, selecting by ancestor score, takes the version that is ' +
+      'replaced with its unconfirmed ancestors (outgoing; its own rate without such ancestors or with ancestors that ' +
+      'pay at least its own rate), from which a speed-up counts (a replacement needs at least this plus 0.1); or the ' +
+      'rate of the parent with its unconfirmed ancestors (incoming).',
   })
   currentFeeRate: number;
 
@@ -152,8 +153,9 @@ export class BitcoinSpeedUpPrepareBaseDto {
     type: FeeRateLimitsDto,
     description:
       'The bounds of a custom fee rate the rate was checked against (`custom` of `GET fees`). A replacement ' +
-      '(outgoing) also needs at least `currentFeeRate` plus 0.1, and more when a further coin makes it larger; below ' +
-      'that the route answers 422 `FeeRateTooLow` with the lowest rate it accepts (`min`).',
+      '(outgoing) also needs at least `currentFeeRate` plus 0.1 and, when a further coin makes it larger, a higher own ' +
+      'rate than the version it replaces; a rate refused for either answers 422 `FeeRateTooLow` with `min`, the lowest ' +
+      'rate from the requested one up that the route accepts (a lower rate with fewer coins may also be accepted).',
   })
   feeRateLimits: FeeRateLimitsDto;
 

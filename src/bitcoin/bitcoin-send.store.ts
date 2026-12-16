@@ -258,8 +258,9 @@ const hasDescendantSql = (alias: string) => `EXISTS (
 
 /**
  * SQL: whether a mempool transaction the sync service stored spends an output of the live version of the outbox row
- * `alias` (its live speed-up `s`, else the row itself): an output of the wallet with `spent_by_txid`, also one spent
- * outside this service (another app of the same seed), which {@link hasDescendantSql} does not see. A speed-up would
+ * `alias` (its live speed-up `s`, else the row itself): any output of it the sync service stores (`btc_utxo`, an output
+ * at an address it watches: the change, or the destination when that is watched as well, for example for another
+ * account) with `spent_by_txid`, also one spent outside this service, which {@link hasDescendantSql} does not see. A speed-up would
  * evict that transaction (feature `bitcoinSpeedUp`). The sync service keeps such an output until its spender confirms.
  */
 const spentOnwardSql = (alias: string) => `EXISTS (
