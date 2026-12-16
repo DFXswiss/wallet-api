@@ -750,7 +750,7 @@ describe('the plan of a replace-by-fee speed-up', () => {
         code: 'TooManyUnconfirmedAncestors',
       },
     );
-    // Within the limits (24 ancestors) the floor and the unknown fee answer as before.
+    // Within the limits (24 ancestors) the unknown fee answers AncestryUnknown, and a rate below the floor FeeRateTooLow.
     expect(
       walletCode(() => planSpeedUp({ ...input, feeRate: 1, ancestors: chain(MAX_ANCESTOR_COUNT - 1, 'a3') })),
     ).toEqual({
@@ -1181,11 +1181,56 @@ describe('the plan of a replace-by-fee speed-up', () => {
       // here. No time is asserted, as a shared runner's speed varies; Jest's own test timeout ends a hang.
       expect(input.plannedSteps.count).toBe(steps);
       // The stated bound: never more than one plan per 0.1 sat/vB up to the maximum, and at most three per number of
-      // coins and per change of the ancestors taken alone or of the usable coins.
+      // coins and per change of the usable coins.
       expect(input.plannedSteps.count).toBeLessThanOrEqual(10 * input.maxFeeRate + 1);
       expect(input.plannedSteps.count).toBeLessThanOrEqual(
-        3 * (input.candidates.length + 1) * (input.ancestors.size + input.candidates.length + 1),
+        3 * (input.candidates.length + 1) * (input.candidates.length + 1),
       );
+    });
+
+    // A step at which the remainder only reaches zero (the coins still pay the fee) or the dust limit (the change
+    // stays) plans what the step before planned, so the search goes past it: the same `min` with one plan fewer than a
+    // search that stopped there.
+    it('plans no step at which the remainder only reaches zero or the dust limit', () => {
+      const search = (input: Parameters<typeof planSpeedUp>[0]) => {
+        const plannedSteps = { count: 0 };
+        return [walletError(() => planSpeedUp({ ...input, plannedSteps })), plannedSteps.count];
+      };
+      const fixture = (
+        inputValue: number,
+        amount: number,
+        currentFee: number,
+        hasChange: boolean,
+        coins: number[],
+        ancestors: Array<[number, number]>,
+        feeRate: number,
+        maxFeeRate: number,
+      ) => ({
+        ...base,
+        inputValues: [inputValue],
+        amount,
+        currentFee,
+        hasChange,
+        candidates: coins.map((value, index) => coin(value, `c${index}`)),
+        ancestors: new Map<string, MempoolAncestor>(
+          ancestors.map(([fee, vsize], i): [string, MempoolAncestor] => [
+            `t${i}`,
+            { txid: `t${i}`, fee, vsize, parents: i > 0 ? [`t${i - 1}`] : [] },
+          ]),
+        ),
+        feeRate,
+        maxFeeRate,
+      });
+      // Without change: at one step the remainder is exactly 0, the coins still pay the fee.
+      expect(search(fixture(41_929, 37_148, 4_611, false, [1_671, 1_709], [[1_600, 1_600]], 0.9, 101))).toEqual([
+        { code: 'FeeRateTooLow', min: 5.3 },
+        5,
+      ]);
+      // With change: at one step the remainder is exactly the dust limit, the change stays.
+      expect(search(fixture(26_206, 20_525, 5_649, true, [1_643], [[400, 400]], 1.4, 226))).toEqual([
+        { code: 'FeeRateTooLow', min: 12.7 },
+        3,
+      ]);
     });
 
     it('names exactly the rate that planning every step names, for random plans', () => {
