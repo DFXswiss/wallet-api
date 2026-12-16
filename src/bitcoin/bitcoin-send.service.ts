@@ -37,9 +37,8 @@ import { BitcoinSale, parseSale, storedSale } from './bitcoin-sale';
 import type { HistoryView, UtxoView } from './account-view';
 import {
   SpeedUpParents,
-  ancestryUnknown,
-  assertAncestryKnown,
   childInputs,
+  historyAncestryUnknown,
   historyWithSpeedUp,
   packageRate,
   reachedPackageRate,
@@ -1102,7 +1101,9 @@ export class BitcoinSendService {
     const { stale, ancestors } = await this.store.speedUpParents(blockchain, txids, MAX_ANCESTOR_COUNT, db);
     return {
       stale: new Set(stale),
-      ancestryUnknown: new Set([...ancestors].filter(([, found]) => ancestryUnknown(found)).map(([txid]) => txid)),
+      ancestryUnknown: new Set(
+        [...ancestors].filter(([, found]) => historyAncestryUnknown(found)).map(([txid]) => txid),
+      ),
     };
   }
 
@@ -1653,8 +1654,8 @@ export class BitcoinSendService {
         MAX_PREVIOUS_TRANSACTIONS_BYTES,
       );
       const ancestors = await tx.mempoolAncestors([txid], MAX_ANCESTOR_COUNT);
-      // An ancestor whose fee or chain is not stored: the child cannot know what it pays for (retryable).
-      assertAncestryKnown(ancestors);
+      // The plan refuses, in this order, ancestors beyond the limits (TooManyUnconfirmedAncestors) and an ancestor whose
+      // fee or chain is not stored (AncestryUnknown, retryable: the child cannot know what it pays for).
       const plan = planChildPaysForParent({
         inputValues: free.map((output) => output.value),
         feeRate,

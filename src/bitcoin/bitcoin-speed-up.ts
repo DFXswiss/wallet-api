@@ -198,6 +198,38 @@ export function assertAncestryKnown(ancestors: ReadonlyMap<string, MempoolAncest
   }
 }
 
+/**
+ * Whether a transaction of `vsize` vB (at least 1) that spends from these unconfirmed ancestors would have more than
+ * {@link MAX_ANCESTOR_COUNT} transactions in its ancestor set or more than {@link MAX_ANCESTOR_VSIZE} vB with them. It
+ * reads only the count and the sizes, never a fee. The stored walk (`mempoolAncestors`) stops once it has found more
+ * than {@link MAX_ANCESTOR_COUNT}, so a walk it cut off always exceeds the limits here: no rate is computed from it.
+ */
+export function exceedsAncestorLimits(ancestors: ReadonlyMap<string, MempoolAncestor>, vsize = 1): boolean {
+  const total = [...ancestors.values()].reduce((sum, ancestor) => sum + ancestor.vsize, 0);
+  return ancestors.size + 1 > MAX_ANCESTOR_COUNT || total + vsize > MAX_ANCESTOR_VSIZE;
+}
+
+/**
+ * 422 `TooManyUnconfirmedAncestors` while {@link exceedsAncestorLimits}. Both routes check it first, before
+ * `AncestryUnknown` and before any rate is computed from the ancestors: what exceeds the limits is refused whatever
+ * else is unknown (an unknown chain only adds ancestors), and whatever the rate.
+ */
+export function assertAncestorLimits(ancestors: ReadonlyMap<string, MempoolAncestor>, vsize = 1): void {
+  if (exceedsAncestorLimits(ancestors, vsize)) {
+    throw walletError(422, 'TooManyUnconfirmedAncestors');
+  }
+}
+
+/**
+ * Whether the history row of an unconfirmed incoming transaction answers `AncestryUnknown` for its stored walk (it and
+ * its unconfirmed ancestors): only within the ancestor limits. Beyond them the incoming route answers 422
+ * `TooManyUnconfirmedAncestors` first, whatever is unknown, so the row leaves that to the route, as it leaves what
+ * needs the fee rate.
+ */
+export function historyAncestryUnknown(walk: ReadonlyMap<string, MempoolAncestor>): boolean {
+  return !exceedsAncestorLimits(walk) && ancestryUnknown(walk);
+}
+
 /** A fee over a vsize, compared without the rounding of a division. */
 export type Rate = { fee: number; vsize: number };
 
@@ -273,19 +305,19 @@ export class AncestorPackage {
   /**
    * 422 `TooManyUnconfirmedAncestors` when a transaction of `vsize` vB would have more than {@link MAX_ANCESTOR_COUNT}
    * transactions in its ancestor set or more than {@link MAX_ANCESTOR_VSIZE} vB with them, as `packageFeeDeficit`
-   * refuses a payment.
+   * refuses a payment ({@link assertAncestorLimits} with the transaction's own size).
    */
   assertLimits(vsize: number): void {
-    if (this.ancestors.size + 1 > MAX_ANCESTOR_COUNT || this.total.vsize + vsize > MAX_ANCESTOR_VSIZE) {
-      throw walletError(422, 'TooManyUnconfirmedAncestors');
-    }
+    assertAncestorLimits(this.ancestors, vsize);
   }
 
   /**
    * What a transaction of `vsize` vB must pay on top of `ceil(rate × vsize)` so that a miner takes it at `feeRate` or
    * more, exactly: {@link leastFee} less `ceil(rate × vsize)`, never below 0. `ancestorVsize` is the vsize of the
-   * ancestors taken together with it at the take-point of that least fee (0 when it pays nothing for them), and the fee
-   * is at most `ceil(rate × ancestorVsize)`. Its shape is that of `packageFeeDeficit`.
+   * ancestors taken together with it at the take-point of that least fee while the fee is above 0, and 0 when the fee
+   * is 0 (the rate for its own size already makes a miner take it), also where a miner takes ancestors with it then;
+   * the fee is at most `ceil(rate × ancestorVsize)`. `ancestorCount` is the number of all its unconfirmed ancestors.
+   * Its shape is that of `packageFeeDeficit`.
    */
   deficit(vsize: number, feeRate: number): PackageFee {
     this.assertLimits(vsize);
@@ -341,35 +373,43 @@ export class AncestorPackage {
   }
 
   /**
-   * The rate at which a miner takes a transaction that paid `fee` for `vsize` with these ancestors, rounded up to the
-   * next 0.1 sat/vB ({@link feeRateOf}): its score, the lower of its own rate and its rate with the ancestors not taken
-   * yet, at the step a miner takes it (it is taken before the next set of {@link taken} as soon as it scores at least
-   * as high as that set). On a tie it is taken first: a miner may break the tie either way, and taking the other set
-   * first can only lower its score (what is left of its set loses a set that pays at least as much), so a replacement
-   * above this rate beats the version either way. Never above its own rate; without ancestors, and with ancestors that
-   * pay at least its own rate, its own rate.
+   * The rate at which a miner takes a live version that paid `fee` for `vsize` with these ancestors, rounded up to the
+   * next 0.1 sat/vB ({@link feeRateOf}): its score ({@link scoreOf}) with a tie counted FOR it, the higher of the two
+   * scores a miner may give it (Core breaks a tie by txid). This is `currentFeeRate`, a floor: a replacement or a child
+   * above it outscores the live version whichever way a miner breaks a tie, and a rate up to it is refused
+   * (`FeeRateTooLow`, `ParentFeeSufficient`) even where the other order would leave the version a little lower. Never
+   * above its own rate; without ancestors, and with ancestors that pay at least its own rate, its own rate.
    */
   rateOf(fee: number, vsize: number): number {
-    const score = this.scoreOf(fee, vsize);
+    const score = this.scoreOf(fee, vsize, 'for');
     return feeRateOf(score.fee, score.vsize);
   }
 
   /**
-   * {@link rateOf} rounded DOWN to 0.1 sat/vB: a rate the transaction reaches. Used for a new rate the answer shows
-   * (`packageFeeRate`, the `feeRate` of a child): never a rate the transaction does not reach, and still at least a
-   * requested rate it reaches, which is a multiple of 0.1.
+   * The rate a new transaction that pays `fee` for `vsize` reaches, rounded DOWN to 0.1 sat/vB: its score
+   * ({@link scoreOf}) with a tie counted AGAINST it, the lower of the two scores a miner may give it, so a miner takes it
+   * at this rate or more whichever way it breaks a tie. Used for the new rate the answer shows (`packageFeeRate`, the
+   * `feeRate` of a child). It is at least the requested rate (a multiple of 0.1): the planned fee is at least the least
+   * fee at which a miner takes the transaction at that rate with a tie counted against it ({@link leastFee}), and the
+   * score only rises with the fee. So it is also above `currentFeeRate`, which every requested rate is above.
    */
   reachedRateOf(fee: number, vsize: number): number {
-    const score = this.scoreOf(fee, vsize);
+    const score = this.scoreOf(fee, vsize, 'against');
     return reachedFeeRateOf(score.fee, score.vsize);
   }
 
-  /** The score of {@link rateOf}, exact (fee and vsize). */
-  private scoreOf(fee: number, vsize: number): Rate {
+  /**
+   * The score at which a miner takes a transaction that paid `fee` for `vsize` with these ancestors, exact (fee and
+   * vsize): the lower of its own rate and its rate with the ancestors not taken yet, at the step a miner takes it. It is
+   * taken before the next set of {@link taken} when it scores above that set, and on a tie of the two scores when `tie`
+   * is `for` (with `against` that set is taken first). Taking the other set first can only lower its score (what is left
+   * of its set loses a set that pays at least as much), so `against` gives the lower score and `for` the higher.
+   */
+  private scoreOf(fee: number, vsize: number, tie: 'for' | 'against'): Rate {
     let left = this.total;
     for (const step of this.taken) {
       const score = lowerOf({ fee, vsize }, { fee: fee + left.fee, vsize: vsize + left.vsize });
-      if (!above(step.score, score)) {
+      if (tie === 'for' ? !above(step.score, score) : above(score, step.score)) {
         return score;
       }
       left = { fee: left.fee - step.set.fee, vsize: left.vsize - step.set.vsize };
@@ -383,7 +423,10 @@ export function packageRate(fee: number, vsize: number, ancestors: ReadonlyMap<s
   return new AncestorPackage(ancestors).rateOf(fee, vsize);
 }
 
-/** {@link packageRate} rounded down to 0.1 sat/vB ({@link AncestorPackage.reachedRateOf}): a rate the version reaches. */
+/**
+ * The rate a new version that paid `fee` for `vsize` reaches with its unconfirmed `ancestors`, rounded down to 0.1
+ * sat/vB, a tie counted against it ({@link AncestorPackage.reachedRateOf}).
+ */
 export function reachedPackageRate(
   fee: number,
   vsize: number,
@@ -475,7 +518,9 @@ export type SpeedUpPlan<T> = {
  * it. A coin whose previous transaction does not fit the rest of `previousBytesBudget` is skipped, so the signed PSBT
  * stays within the `psbt` limit of submit as a prepared payment does. The amount is never reduced.
  *
- * Throws 422 `AncestryUnknown` while an ancestor is not fully known ({@link assertAncestryKnown}); 422 `FeeRateTooLow`
+ * Throws, in this order, 422 `TooManyUnconfirmedAncestors` when the ancestors alone exceed the limits for any
+ * transaction ({@link assertAncestorLimits}); 422 `AncestryUnknown` while an ancestor is not fully known
+ * ({@link assertAncestryKnown}); 422 `FeeRateTooLow`
  * when the rate is below {@link minimumSpeedUpRate} of the live version's package, or when the replacement's own rate
  * would not be above the live version's own rate in whole sat/kvB (a larger replacement at a low package rate), always
  * with `min`, the lowest rate from the requested one (and from the package minimum) up to `maxFeeRate` that these guards
@@ -484,11 +529,13 @@ export type SpeedUpPlan<T> = {
  * custom fee rate speeds the payment up); 422 `SpeedUpSendsEverything` when the live version has no change and there is
  * no candidate coin, 422 `InsufficientFunds` when change and candidates do not cover the fee (or more than
  * {@link MAX_INPUTS} inputs would be needed), 422 `PsbtTooLarge` instead when a coin was skipped for the budget, and 422
- * `TooManyUnconfirmedAncestors` ({@link AncestorPackage.assertLimits}). The accepted rates need not be one range: a lower
+ * `TooManyUnconfirmedAncestors` for the size of the plan ({@link AncestorPackage.assertLimits}). The accepted rates need not be one range: a lower
  * rate that needs fewer coins (or gives a remainder below the dust limit to the fee) may be accepted where a higher one
  * is refused.
  */
 export function planSpeedUp<T extends SpeedUpCandidate>(input: SpeedUpPlanInput<T>): SpeedUpPlan<T> {
+  // The limits first, before the floor is computed from the ancestors (the exact size check of each plan follows).
+  assertAncestorLimits(input.ancestors);
   assertAncestryKnown(input.ancestors);
   const ancestors = new AncestorPackage(input.ancestors);
   const floor = rateOfSteps(
@@ -729,10 +776,11 @@ export type ChildPlan = {
 /**
  * The child that spends the parent's outputs to the wallet: its fee is exactly the least fee at which a miner takes
  * it with the parent and its unconfirmed ancestors at the rate or more ({@link AncestorPackage.leastFee}; `packageFee`
- * is what that adds to `ceil(rate × vsize)`), with the one exception below. Throws 422
- * `AncestryUnknown` while the fee of the parent or of an ancestor is not stored, or an ancestor's chain may go beyond
- * what is stored ({@link assertAncestryKnown}: the child cannot know what it pays for), 422
- * `TooManyUnconfirmedAncestors` beyond the ancestor limits, 422 `ParentFeeSufficient` when the rate is not above the
+ * is what that adds to `ceil(rate × vsize)`), with the one exception below. Throws, in this order, 422
+ * `TooManyUnconfirmedAncestors` beyond the ancestor limits ({@link assertAncestorLimits}, before anything is computed
+ * from the ancestors), 422 `AncestryUnknown` while the fee of the parent or of an ancestor is not stored, or an
+ * ancestor's chain may go beyond what is stored ({@link assertAncestryKnown}: the child cannot know what it pays for),
+ * 422 `ParentFeeSufficient` when the rate is not above the
  * parent's current fee rate as answered (`currentFeeRate`, its package rate rounded UP to 0.1; the parent itself may
  * pay up to 0.1 less, so the refusal says the rate is not above that figure, not that the parent pays it), so the lowest
  * rate a child is planned for is `currentFeeRate + 0.1` as for a replacement and the answer never shows a new rate equal
@@ -745,8 +793,10 @@ export type ChildPlan = {
  * `verifyBitcoinChildPaysForParentPrepare`).
  */
 export function planChildPaysForParent(input: ChildPlanInput): ChildPlan {
-  assertAncestryKnown(input.ancestors);
   const vsize = estimateVsize(input.inputValues.length, [P2WPKH_SCRIPT_LENGTH]);
+  // The limits first, with the child's size, before the parent's rate is computed from the ancestors.
+  assertAncestorLimits(input.ancestors, vsize);
+  assertAncestryKnown(input.ancestors);
   const parent = input.ancestors.get(input.parentTxid) as MempoolAncestor;
   const ofParent = new Map([...input.ancestors].filter(([txid]) => txid !== input.parentTxid));
   const currentFeeRate = packageRate(parent.fee as number, parent.vsize, ofParent);
@@ -807,8 +857,9 @@ export type SpeedUpParents = { stale: ReadonlySet<string>; ancestryUnknown: Read
  * mempool transaction or a queued or broadcast payment spends, `reserved` names the outputs (`txid:vout`) live prepared
  * payments reserve, which the route counts as taken as well (`parentOutputs`). In the order of the route, such a row
  * answers `ParentReplaced` when it is an out-of-date version of a payment (`parents.stale`), then `OutputAlreadySpent`,
- * then `AncestryUnknown` while the fee or chain of it or of an unconfirmed ancestor is not stored
- * (`parents.ancestryUnknown`). What needs the fee rate is decided by the route.
+ * then `AncestryUnknown` while the fee or chain of it or of an unconfirmed ancestor is not stored and the stored walk
+ * is within the ancestor limits (`parents.ancestryUnknown`, {@link historyAncestryUnknown}). What needs the fee rate,
+ * and the ancestor limits, which the route checks before `AncestryUnknown`, are decided by the route.
  */
 export function historyWithSpeedUp(
   history: readonly HistoryView[],

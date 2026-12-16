@@ -123,7 +123,9 @@ export class BitcoinSpeedUpPrepareBaseDto {
       'its own rate without such ancestors or with ancestors that pay at least its own rate), from which a speed-up ' +
       'counts (a replacement needs at least this plus 0.1); incoming, the same score of the parent with its ' +
       'unconfirmed ancestors (a child needs at least this plus 0.1, else 422 `ParentFeeSufficient`), not the sum of ' +
-      'their fees over the sum of their sizes. Shown next to `packageFeeRate` (outgoing) or `feeRate` (incoming).',
+      'their fees over the sum of their sizes. A tie of scores with an ancestor set counts for the version (Core ' +
+      'breaks it by txid): the higher score, so a rate above this outscores the version either way. Shown next to ' +
+      '`packageFeeRate` (outgoing) or `feeRate` (incoming).',
   })
   currentFeeRate: number;
 
@@ -134,8 +136,9 @@ export class BitcoinSpeedUpPrepareBaseDto {
     description:
       'sat/vB, at least the chosen rate: outgoing, the own rate of the replacement (its fee, which also pays for ' +
       'unconfirmed ancestors, over its vsize) rounded UP to 0.1, which the device checks against the PSBT; incoming, ' +
-      'the score at which a miner takes the child with the parent and its unconfirmed ancestors (as `currentFeeRate`) ' +
-      'rounded DOWN to 0.1, a rate the child reaches, above `currentFeeRate`. The rate to show next to ' +
+      'the score at which a miner takes the child with the parent and its unconfirmed ancestors (as `currentFeeRate`, ' +
+      'but a tie of scores counted against the child, the lower score) rounded DOWN to 0.1, a rate the child reaches ' +
+      'whichever way a miner breaks a tie, above `currentFeeRate`. The rate to show next to ' +
       '`currentFeeRate` is `packageFeeRate` outgoing, this one incoming.',
   })
   feeRate: number;
@@ -181,9 +184,15 @@ export class BitcoinSpeedUpPrepareBaseDto {
     description:
       'Sats of `fee` for unconfirmed ancestors, as on prepare; always present for incoming. Exact: the least fee at ' +
       'which Bitcoin Core takes the transaction at the chosen rate or more (its block assembly with that rate as its ' +
-      'minimum, a tie counted against it), less the rate for its own size; `ancestorVsize` is the size of the ' +
-      'ancestors taken with it. A child carries 1 sat when it alone would be taken, as the device needs some fee for ' +
-      'the parent; outgoing, the live fee plus 0.1 sat/vB for the new size may be the higher fee (BIP 125).',
+      'minimum, a tie counted against it), less the rate for its own size, never below 0. `ancestorVsize` is the size ' +
+      'of the ancestors a miner takes together with it at that fee while `fee` is above 0; it is 0 when `fee` is 0 ' +
+      '(the rate for its own size already makes a miner take it), also where a miner takes ancestors with it then. ' +
+      '`ancestorCount` is the number of all its unconfirmed ancestors, not only those taken with it. A child carries 1 ' +
+      'sat when it alone would be taken, as the device needs some fee for the parent, with `ancestorVsize` the ' +
+      'ancestors taken with it; outgoing, the live fee plus 0.1 sat/vB for the new size may be the higher fee (BIP ' +
+      '125). The device checks only bounds on these fields: whole numbers, at most 24 ancestors and 101,000 vB, ' +
+      'nothing without an ancestor, `fee` at most the chosen rate times `ancestorVsize` rounded up, and above 0 for a ' +
+      'child.',
   })
   packageFee?: BitcoinPackageFeeDto;
 
@@ -204,9 +213,10 @@ export class BitcoinSpeedUpPrepareResponseDto extends BitcoinSpeedUpPrepareBaseD
 
   @ApiProperty({
     description:
-      'sat/vB rounded DOWN to 0.1, a rate the replacement reaches: the score at which a miner takes the replacement ' +
-      'with its unconfirmed ancestors, defined as `currentFeeRate` is for the version it replaces (at least the chosen ' +
-      'rate); without such ancestors its own rate. `currentFeeRate` and `packageFeeRate` are the pair to compare (what ' +
+      'sat/vB rounded DOWN to 0.1, a rate the replacement reaches whichever way a miner breaks a tie: the score at ' +
+      'which a miner takes the replacement with its unconfirmed ancestors, defined as `currentFeeRate` is for the ' +
+      'version it replaces but with a tie of scores counted against the replacement (the lower score; at least the ' +
+      'chosen rate); without such ancestors its own rate. `currentFeeRate` and `packageFeeRate` are the pair to compare (what ' +
       'is paid now, what the speed-up pays); `feeRate` is the transaction’s own rate rounded up, which the device ' +
       'verifies. Only in this answer.',
   })
