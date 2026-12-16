@@ -474,8 +474,8 @@ renderable as a page.**
      never cleaned up. The name is derived and never changes, and the device signs no other name (sections 4 and 5),
      so no identity gives up a name and no reserved names accrue: this part grows by one row per new wallet. L4 takes
      an expected wallet count per environment (O2) and measures the registration row with its indexes.
-  5. Volume: twice the sum of the invoice maximum (largest invoice and comment row with indexes) and the expected
-     wallet count × the registration row. L4 records the row sizes, the wallet count and the volume; the volume is
+  5. Volume, in bytes: 2 × (7,776,000 × the largest invoice row with indexes + 7,776,000 × the largest comment row
+     with indexes + the expected wallet count × the registration row with indexes). L4 records the row sizes, the wallet count and the volume; the volume is
      raised when the registered wallets approach the expected count.
   6. A disk alarm fires at 80 % of the volume, which means the ceiling or the cleanup failed, or the wallets exceed
      the expected count. At a full disk the server cannot write an invoice: the invoice callback answers an
