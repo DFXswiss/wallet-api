@@ -1724,7 +1724,10 @@ ceremony. While the feature is off, `confirm/begin` answers 403 `WalletFeatureDi
 What it covers: someone at an open wallet who does not hold the passkey, a stolen or replayed session token used to
 send through this service, and a click without intent; a confirmation of one payment never confirms another one, also
 not its cancellation. What it does not cover: code running in the wallet's origin while the seed is in memory can sign
-and broadcast elsewhere, a compromised device, and a user who confirms a payment they did not read. A password account
+and broadcast elsewhere, a compromised device, and a user who confirms a payment they did not read. Nor does it keep a
+stolen session from slowing the account down: the budget of `confirm/begin` is per account (10 begins per minute in
+each running instance), so one stolen session can use up the begins of every session of that account for that minute
+(429 `PrepareRateLimited`); this holds for passkey and e-mail accounts alike, and it moves nothing. A password account
 confirms with its passkey alone like a PRF account (no password, no PRF output reaches this service); the ceremony
 evaluates no PRF.
 
