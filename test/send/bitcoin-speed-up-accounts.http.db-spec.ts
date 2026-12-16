@@ -117,6 +117,7 @@ describe('speeding up a transaction of a prf and of a password account (Postgres
    */
   async function wallet(seedProtection: 'prf' | 'password'): Promise<string> {
     for (const table of [
+      'btc_address_transaction',
       'btc_outgoing_transaction',
       'bitcoin_prepared_payment',
       'btc_utxo',
@@ -240,6 +241,17 @@ describe('speeding up a transaction of a prf and of a password account (Postgres
     const ANCESTORS = '"unconfirmed_parents" AS "unconfirmedParents"';
     const reads = (statements: string[], fragment: string) => statements.filter((sql) => sql.includes(fragment));
 
+    /** An unconfirmed incoming transaction of 30,000 sat at RECEIVE in the history of the account. */
+    async function incomingInHistory(): Promise<void> {
+      const txid = await storeOutput(30_000, '7', false);
+      await owner.query(
+        `INSERT INTO "btc_address_transaction" ("blockchain", "address", "txid", "received", "sent", "block_height",
+           "block_time")
+         VALUES ($1, $2, $3, 30000, 0, NULL, NULL)`,
+        [REGTEST, RECEIVE, txid],
+      );
+    }
+
     /** A broadcast payment of a prf account; answers its session and txid. */
     async function broadcastPayment(): Promise<{ token: string; txid: string }> {
       const token = await wallet('prf');
@@ -282,8 +294,16 @@ describe('speeding up a transaction of a prf and of a password account (Postgres
 
     it('reads no stored spend in a cancellation while bitcoinSpeedUp is on, and reads it for the account answer', async () => {
       const { token, txid } = await broadcastPayment();
-      // The account answer of a broadcast payment reads its stored spends while the switch is on.
-      expect(reads(await account(token), SPENDS)).toHaveLength(1);
+      // An unconfirmed incoming transaction in the history: the account answer reads its parents for the speed-up.
+      await incomingInHistory();
+      // The account answer of a broadcast payment reads its stored spends while the switch is on, and the reservations
+      // of the outputs and the parents of the history.
+      const answer = await account(token);
+      expect(reads(answer, SPENDS)).toHaveLength(1);
+      expect([RESERVATIONS, ANCESTORS].map((fragment) => [fragment, reads(answer, fragment).length > 0])).toEqual([
+        [RESERVATIONS, true],
+        [ANCESTORS, true],
+      ]);
       const { prepare, submit: submitted } = await cancel(token, txid);
       expect(prepare.length).toBeGreaterThan(0);
       expect(submitted.length).toBeGreaterThan(0);
@@ -292,6 +312,8 @@ describe('speeding up a transaction of a prf and of a password account (Postgres
 
     it('reads no stored spend, reservation or parent of the history while bitcoinSpeedUp is off', async () => {
       const { token, txid } = await broadcastPayment();
+      // The same history as above, with an unconfirmed incoming transaction whose parents the switch on reads.
+      await incomingInHistory();
       const features = app.get(WalletFeatures);
       const off = jest
         .spyOn(features, 'isEnabled')
