@@ -458,8 +458,7 @@ lookup), then the session (401 without a valid session), then body and parameter
 row the answer is `pending`. Response 200, one of:
 
 - `{ "status": "pending" }`: no row of the account, or no Spark address;
-- `{ "status": "pending", "id": "<uuid>" }`: the row is `requested`; a sign request of the job `address` names this
-  `id` in `jobRef`;
+- `{ "status": "pending", "id": "<uuid>" }`: the row is `requested`;
 - `{ "status": "registered", "address": "<name>@<domain>" }`: the row is `registered`;
 - `{ "status": "failed", "errorCode": "<code>" }`: the row is `failed` with this short code.
 
