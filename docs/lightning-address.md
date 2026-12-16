@@ -455,14 +455,15 @@ renderable as a page.**
 - **Invoice spam.** Every invoice costs a request to the SSP under the instance's Breez API key, a preimage in the
   server's signer, a row in its `invoices` table and, with a comment, a row of that (`routes.rs:752-786`). A flood can
   use up the SSP's quota for the key and so make every address of the instance fail, and it grows the database. The
-  limits above bound the rate of both; the size of the database is bounded by the storage rule below.
+  limits above, once O4 sets them, bound the rate of both; the storage rule below limits the size.
 - **Storage.** The LNURL server's database grows by one `invoices` row per invoice and one row per comment. Whether
   the server removes old rows itself was not checked, so the deployment does it (L4), outside the server's code: a
   daily cleanup job deletes `invoices` rows, and their comments, whose invoice expired more than 7 days ago; an
-  invoice that is still open or expired more recently stays, so `/lnurlp/verify` keeps answering for it. Estimate and
-  bound: at most the instance's ceiling of invoices per minute (above) × 1440 × (the invoice expiry in days + 7) rows,
-  times the row size that L4 measures; L4 records the result and sizes the database volume above it. A disk alarm
-  fires at 80 % of that volume. At a full disk the server cannot write an invoice: the invoice callback answers an
+  invoice that is still open or expired more recently stays, so `/lnurlp/verify` keeps answering for it. There is no
+  numeric bound on the row count yet: the per-minute invoice ceiling is the open proposal O4, and the server's invoice
+  lifetime was not checked (O6). Until O4 is decided, the database volume, the disk alarm and the full-disk behaviour
+  are the only limits: L4 measures the size of an invoice row and of a comment row, sizes the volume from them and
+  records both, and a disk alarm fires at 80 % of that volume. At a full disk the server cannot write an invoice: the invoice callback answers an
   error, which the edge passes on as JSON (section 9); the payer gets no invoice and no money moves, lookups keep
   working, and a register ends `failed` with `server-error` and is tried again (section 6).
 - **Registration.** Not reachable from outside (section 9). Inside, the server allows 5 name changes per identity and
@@ -563,7 +564,7 @@ advance (section 5), and section 10 relies on that refusal. In detail:
   headers of section 9, while `/lnurlpay/*`, `/verify/<hash>`, `/webhook`, `/health`, other methods, malformed names
   and an `amount` (millisatoshi) or `comment` over the bound of section 9 and a repeated `amount` or `comment` get the edge's 404, and no response is ever `text/html`; and when, on DEV,
   the cleanup job of section 10 deletes expired `invoices` rows and their comments while the server keeps answering,
-  the disk alarm fires in a test, and the measured row size, the resulting bound and the volume size are recorded.
+  the disk alarm fires in a test, and the measured row sizes and the volume size are recorded.
 - **L5.** Receive shows the address with copy and QR code, and the `pending` and `failed` states. Accepted with UI
   tests of the three states; the app reads the address only through `WalletApi`. Once L0 to L4 are in, also live on
   DEV: a new wallet gets its address at the first session; an outside wallet pays 1000 sats to it while the device is
@@ -633,7 +634,7 @@ Open points for the owner or for a run:
   and a device with the delays of [spark-spike.md](spark-spike.md), section 4; that the SDK's Node build reaches the
   internal route through the container's host entry (its HTTP goes through the runtime's `fetch`). Acceptance of L5
   and L6: a payment to the address while the device is offline and its claim at the next session; of L4: the
-  storage rule of section 10 (cleanup, row size, bound, disk alarm).
+  storage rule of section 10 (cleanup, row sizes, volume, disk alarm); the server's invoice lifetime.
 - **O7, the Breez API key.** On mainnet the server does not start without a default API key, to which it attributes
   the receives (`main.rs:138-141`, 304-318; `breez-sdk/lnurl/README.md:148-154`). Which key each environment's server
   uses is the owner's decision; only that server reads it.
