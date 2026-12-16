@@ -327,6 +327,128 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
     }
   });
 
+  // After a reorg (BitcoinStore.rollback lists every transaction of the removed blocks in the mempool), every version
+  // ends where it ended before the guard of `seen` existed: the expected states are those of develop, three runs each.
+  describe('versions after a reorg, as before the guard of the seen step', () => {
+    const at = (seconds: number) => new Date(Date.now() - seconds * 1_000);
+    type State = [string, string, number | null, string | null];
+    const states = async (bytes: string[]): Promise<State[]> =>
+      Promise.all(
+        bytes.map(async (byte) => {
+          const entry = await row(byte);
+          return [byte, entry.status, entry.block_height, entry.last_error] as State;
+        }),
+      );
+    const threeRuns = async (bytes: string[]): Promise<State[][]> => {
+      const runs: State[][] = [];
+      for (let run = 0; run < 3; run++) {
+        await store.followChain(600_000);
+        runs.push(await states(bytes));
+      }
+      return runs;
+    };
+    const kinds = [
+      ['cancellation', {}],
+      ['speed-up', { replacement_kind: 'speedUp' }],
+    ] as const;
+
+    it.each(kinds)(
+      'ends a %s confirmed before a reorg that put the payment into the new block',
+      async (_kind, kind) => {
+        // The replacement was in block 101; the reorg put the payment into block 102 and the replacement back into the
+        // mempool. develop: the payment confirmed@102, the replacement rejected as superseded.
+        await outgoing('a', { status: 'replaced', created_at: at(300) });
+        await outgoing('c', {
+          ...kind,
+          status: 'confirmed',
+          block_height: 101,
+          replaces_txid: txid('a'),
+          created_at: at(200),
+        });
+        await chain('a', 'confirmed', 102);
+        await chain('c', 'mempool', null);
+        const end: State[] = [
+          ['a', 'confirmed', 102, null],
+          ['c', 'rejected', null, SUPERSEDED_ERROR],
+        ];
+        expect(await threeRuns(['a', 'c'])).toEqual([end, end, end]);
+      },
+    );
+
+    it.each(kinds)(
+      'ends a newer %s confirmed before a reorg that put an older version into the new block',
+      async (_kind, kind) => {
+        // Speed-up 1 (older) and the replacement 2 (newer, in block 101); the reorg put 1 into block 102. develop: 1
+        // confirmed@102, 2 rejected as superseded, the payment stays replaced.
+        await outgoing('a', { status: 'replaced', created_at: at(300) });
+        await outgoing('1', {
+          status: 'replaced',
+          replaces_txid: txid('a'),
+          replacement_kind: 'speedUp',
+          created_at: at(250),
+        });
+        await outgoing('2', {
+          ...kind,
+          status: 'confirmed',
+          block_height: 101,
+          replaces_txid: txid('a'),
+          created_at: at(200),
+        });
+        await chain('a', 'dropped', null);
+        await chain('1', 'confirmed', 102);
+        await chain('2', 'mempool', null);
+        const end: State[] = [
+          ['a', 'replaced', null, null],
+          ['1', 'confirmed', 102, null],
+          ['2', 'rejected', null, SUPERSEDED_ERROR],
+        ];
+        expect(await threeRuns(['a', '1', '2'])).toEqual([end, end, end]);
+      },
+    );
+
+    it.each(kinds)('ends a failed %s the chain lists in the mempool as superseded', async (_kind, kind) => {
+      // develop: seen takes it to broadcast, superseded ends it rejected in the same run.
+      await outgoing('a', { status: 'broadcast', created_at: at(300) });
+      await outgoing('c', {
+        ...kind,
+        status: 'failed',
+        last_error: 'gave up',
+        replaces_txid: txid('a'),
+        created_at: at(200),
+      });
+      await chain('a', 'confirmed', 102);
+      await chain('c', 'mempool', null);
+      const end: State[] = [
+        ['a', 'confirmed', 102, null],
+        ['c', 'rejected', null, SUPERSEDED_ERROR],
+      ];
+      expect(await threeRuns(['a', 'c'])).toEqual([end, end, end]);
+    });
+
+    it.each(kinds)(
+      'sends a %s ended as superseded again in the same run once a reorg took the payment out of its block',
+      async (_kind, kind) => {
+        // The payment was in block 102 and the replacement ended as superseded; the rollback lists both in the mempool.
+        // develop: both broadcast in the first run, and so they stay.
+        await outgoing('a', { status: 'confirmed', block_height: 102, created_at: at(300) });
+        await outgoing('c', {
+          ...kind,
+          status: 'rejected',
+          last_error: SUPERSEDED_ERROR,
+          replaces_txid: txid('a'),
+          created_at: at(200),
+        });
+        await chain('a', 'mempool', null);
+        await chain('c', 'mempool', null);
+        const end: State[] = [
+          ['a', 'broadcast', null, null],
+          ['c', 'broadcast', null, null],
+        ];
+        expect(await threeRuns(['a', 'c'])).toEqual([end, end, end]);
+      },
+    );
+  });
+
   it('does not send an older version while a newer one is out, and sends it again once the newer one failed', async () => {
     const at = (seconds: number) => new Date(Date.now() - seconds * 1_000);
     const sent: string[] = [];

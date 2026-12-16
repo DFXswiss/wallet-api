@@ -74,6 +74,21 @@ const SUPERSEDED = `EXISTS (SELECT 1 FROM "btc_outgoing_transaction" r
     AND (r."txid" = o."replaces_txid"
          OR (r."replaces_txid" = o."replaces_txid" AND (r."created_at", r."id") < (o."created_at", o."id"))))`;
 
+/**
+ * SQL: the outbox row `o` is one the `superseded` step of {@link OutgoingStore.followChain} ended already (`rejected`
+ * with the `last_error` `$3`, {@link SUPERSEDED_ERROR}), and the version that supersedes it is still in a block, in the
+ * outbox and in the chain sync's view. Ending it again would change nothing but take it through `broadcast` (a live
+ * event, a metric and a log in every run while the chain sync lists it in the mempool). Every other row, among them
+ * one whose superseding version a reorg took out of its block, goes through `seen` as before.
+ */
+const ENDED_AS_SUPERSEDED = `o."status" = 'rejected' AND o."last_error" = $3 AND EXISTS (
+  SELECT 1 FROM "btc_outgoing_transaction" r
+  JOIN "btc_transaction" rt ON rt."blockchain" = r."blockchain" AND rt."txid" = r."txid"
+    AND rt."status" = 'confirmed' AND rt."block_height" IS NOT NULL
+  WHERE r."blockchain" = o."blockchain" AND r."status" = 'confirmed' AND r."txid" <> o."txid"
+    AND (r."txid" = o."replaces_txid"
+         OR (r."replaces_txid" = o."replaces_txid" AND (r."created_at", r."id") < (o."created_at", o."id"))))`;
+
 export type OutgoingCounts = { queued: number; broadcast: number; oldestQueuedSeconds: number };
 
 type Database = Queryable & Pick<SyncDatabase, 'transaction'>;
@@ -112,8 +127,8 @@ export class OutgoingStore {
          RETURNING o."txid"`,
         [this.blockchain],
       );
-      // A superseded version the chain sync still lists in the mempool (until it learns that the node dropped it) is
-      // left as it is: `superseded` below would end it `rejected` again in every run.
+      // A version `superseded` below ended already, which the chain sync still lists in the mempool (until it learns that
+      // the node dropped it), is left as it is: `superseded` would end it `rejected` again in every run.
       const seen = await tx.query<{ txid: string }>(
         `UPDATE "btc_outgoing_transaction" o SET "status" = 'broadcast',
            "broadcast_at" = COALESCE(o."broadcast_at", now()), "confirmed_at" = NULL, "block_height" = NULL,
@@ -121,9 +136,9 @@ export class OutgoingStore {
            "updated_at" = now()
          FROM "btc_transaction" t
          WHERE o."blockchain" = $1 AND t."blockchain" = o."blockchain" AND t."txid" = o."txid"
-           AND t."status" = 'mempool' AND o."status" NOT IN ('broadcast', 'replaced') AND NOT ${SUPERSEDED}
+           AND t."status" = 'mempool' AND o."status" NOT IN ('broadcast', 'replaced') AND NOT (${ENDED_AS_SUPERSEDED})
          RETURNING o."txid"`,
-        [this.blockchain, rebroadcastMs],
+        [this.blockchain, rebroadcastMs, SUPERSEDED_ERROR],
       );
       const unconfirmed = await tx.query<{ txid: string }>(
         `UPDATE "btc_outgoing_transaction" o SET "status" = 'broadcast', "confirmed_at" = NULL,

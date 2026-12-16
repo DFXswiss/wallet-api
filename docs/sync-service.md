@@ -269,6 +269,9 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
      a queued or broadcast replacement queued after a version of its payment that is in a block (the payment itself,
      or an older speed-up) conflicts with it and ends `rejected` at once (`last_error` `superseded: an older version of
 the payment is in a block`, change `superseded`), instead of when the node refuses it after the rebroadcast pause;
+     a row ended so stays as it is while the chain sync still lists it in the mempool and the version that supersedes it
+     is still in a block (no `seen` and `superseded` again in every run, so no live event, metric or log for it); once
+     a reorg took that version out of its block, the row follows the mempool as every other row does;
   2. takes the due rows one by one (`FOR UPDATE SKIP LOCKED`, the attempt and its result in one database transaction,
      so a crash leaves the row due) and sends each with `blockchain.transaction.broadcast`: the txid back, or "already
      in the mempool / in the chain", is `broadcast`; a reason of the node for a transaction it will not take (spent
