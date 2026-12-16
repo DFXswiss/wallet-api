@@ -456,17 +456,25 @@ renderable as a page.**
 - **Invoice spam.** Every invoice costs a request to the SSP under the instance's Breez API key, a preimage in the
   server's signer, a row in its `invoices` table and, with a comment, a row of that (`routes.rs:752-786`). A flood can
   use up the SSP's quota for the key and so make every address of the instance fail, and it grows the database. The
-  limits above, once O4 sets them, bound the rate of both; the storage rule below limits the size.
-- **Storage.** The LNURL server's database grows by one `invoices` row per invoice and one row per comment. Whether
-  the server removes old rows itself was not checked, so the deployment does it (L4), outside the server's code: a
-  daily cleanup job deletes `invoices` rows, and their comments, whose invoice expired more than 7 days ago; an
-  invoice that is still open or expired more recently stays, so `/lnurlp/verify` keeps answering for it. There is no
-  numeric bound on the row count yet: the per-minute invoice ceiling is the open proposal O4, and the server's invoice
-  lifetime was not checked (O6). Until O4 is decided, the database volume, the disk alarm and the full-disk behaviour
-  are the only limits: L4 measures the size of an invoice row and of a comment row, sizes the volume from them and
-  records both, and a disk alarm fires at 80 % of that volume. At a full disk the server cannot write an invoice: the invoice callback answers an
-  error, which the edge passes on as JSON (section 9); the payer gets no invoice and no money moves, lookups keep
-  working, and a register ends `failed` with `server-error` and is tried again (section 6).
+  interim instance ceiling of the storage rule below, and the limits above once O4 sets them, bound the rate of both;
+  the storage rule limits the size.
+- **Storage.** The LNURL server's database grows by one `invoices` row per invoice and at most one comment row per
+  invoice. Whether the server removes old rows itself, and its invoice lifetime, were not checked (O6), so until O4 is
+  decided the deployment (L4) bounds both outside the server's code:
+  1. The edge enforces an interim ceiling of 600 invoices per minute for the instance (429 above it, as the limits
+     above); O4 may change it.
+  2. A daily cleanup job deletes `invoices` rows, and their comments, created more than 8 days ago. L4 records the
+     server's invoice lifetime and checks that it is at most 7 days, so only expired invoices go. Should it be
+     longer, an invoice deleted while open can still be paid (the payment goes to the wallet's identity, section 8),
+     but `/lnurlp/verify` answers "Not found" for it.
+  3. Growth: at most 600 × 1440 = 864,000 invoice rows and as many comment rows per day; with the cleanup at most 9
+     days of them (8 days and one more for the daily run), 7,776,000 of each. L4 measures the largest invoice and
+     comment row with its indexes and sizes the volume to twice the resulting maximum. At the ceiling the database
+     reaches that maximum after 9 days and stays there, so the volume does not fill while the ceiling and the cleanup
+     work.
+  4. A disk alarm fires at 80 % of the volume, which means the ceiling or the cleanup failed. At a full disk the server cannot write an invoice: the invoice callback answers an
+     error, which the edge passes on as JSON (section 9); the payer gets no invoice and no money moves, lookups keep
+     working, and a register ends `failed` with `server-error` and is tried again (section 6).
 - **Registration.** Not reachable from outside (section 9). Inside, the server allows 5 name changes per identity and
   domain per day (`main.rs:113-116`), and the sync service registers only identities that wallet-api bound by proof
   ([spark-spike.md](spark-spike.md), section 9).
@@ -516,7 +524,8 @@ after the configuration pull requests of L6.
 | L5   | DFXswiss/app             | Receive shows the address and its states                                           | UI tests of `pending`, `registered`, `failed`                 |
 | L6   | wallet-api               | configuration pull request: `stg.ts` and `prd.ts` together                         | live test on Staging, described below the table               |
 
-L0 can come first and on its own; L1 before L2 and L3; L5 after L3; L0, L2, L3 and L4 before L6. L0 and L3 also come
+L0 can come first and on its own (until L1 adds the key, L0 treats it as off: it builds no LNURL server client and
+forwards no `signMessage`); L1 before L2 and L3; L5 after L3; L0, L2, L3 and L4 before L6. L0 and L3 also come
 before `walletFamilies.spark` is switched on in any environment, and every app build that can answer Spark sign
 requests includes L3 before then; `enabled` of `@dfx.swiss/wallet` ([spark-spike.md](spark-spike.md), introduction)
 is switched on only in such builds. Without L3 the device signs a job-`session` challenge of plain bytes without the
@@ -565,8 +574,9 @@ advance (section 5), and section 10 relies on that refusal. In detail:
   rules of section 9 on the address domain. Accepted when, on DEV from outside, the public paths answer JSON with the
   headers of section 9, while `/lnurlpay/*`, `/verify/<hash>`, `/webhook`, `/health`, other methods, malformed names
   and an `amount` (millisatoshi) or `comment` over the bound of section 9 and a repeated `amount` or `comment` get the edge's 404, and no response is ever `text/html`; and when, on DEV,
-  the cleanup job of section 10 deletes expired `invoices` rows and their comments while the server keeps answering,
-  the disk alarm fires in a test, and the measured row sizes and the volume size are recorded.
+  the cleanup job of section 10 deletes `invoices` rows and their comments older than 8 days while the server keeps
+  answering, the edge answers 429 above 600 invoices per minute, the disk alarm fires in a test, and the server's
+  invoice lifetime (at most 7 days), the measured row sizes and the volume size of section 10 are recorded.
 - **L5.** Receive shows the address with copy and QR code, and the `pending` and `failed` states. Accepted with UI
   tests of the three states; the app reads the address only through `WalletApi`. Once L0 to L4 are in, also live on
   DEV: a new wallet gets its address at the first session; an outside wallet pays 1000 sats to it while the device is
