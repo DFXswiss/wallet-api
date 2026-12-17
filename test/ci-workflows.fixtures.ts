@@ -433,11 +433,24 @@ function globMatches(pattern: string, branch: string): boolean {
   return new RegExp(`^${source}$`).test(branch);
 }
 
-/** Whether the branch filter of a push or pull_request trigger matches a branch. */
-function matches(cfg: unknown, branch: string): boolean {
-  const filter = (cfg ?? {}) as { branches?: string[]; 'branches-ignore'?: string[] };
-  if (filter.branches) return filter.branches.some((p) => globMatches(p, branch));
-  return !(filter['branches-ignore'] ?? []).some((p) => globMatches(p, branch));
+/**
+ * Whether the branch filter of a push or pull_request trigger matches a branch, as GitHub reads it: the patterns of
+ * `branches` in order, a later `!pattern` excluding what an earlier one included; `branches-ignore` excludes; a push
+ * filter that names only `tags` or `tags-ignore` starts no run for a branch.
+ */
+export function matches(cfg: unknown, branch: string): boolean {
+  const filter = (cfg ?? {}) as Record<string, string[] | undefined>;
+  if (filter.branches) {
+    let matched = false;
+    for (const pattern of filter.branches) {
+      if (pattern.startsWith('!')) {
+        if (globMatches(pattern.slice(1), branch)) matched = false;
+      } else if (globMatches(pattern, branch)) matched = true;
+    }
+    return matched;
+  }
+  if (filter['branches-ignore']) return !filter['branches-ignore'].some((p) => globMatches(p, branch));
+  return !(filter.tags || filter['tags-ignore']);
 }
 
 /** Whether at least one job runs for the event: a job without `if`, or one whose `if` is true. */
@@ -488,7 +501,7 @@ export function parseCell(cell: string): { labels?: string[]; error?: string } {
 }
 
 /** The errors of a WORKFLOWS entry against its YAML. */
-export function checkEntry(file: string, doc: Doc, entry: WorkflowEntry, disabled = DISABLED): string[] {
+export function checkEntry(file: string, doc: Doc, entry: WorkflowEntry, disabled: ReadonlySet<string>): string[] {
   const errors: string[] = [];
   const actual = digestOf(doc);
   if (entry.digest !== actual) {

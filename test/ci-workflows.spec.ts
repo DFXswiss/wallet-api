@@ -20,6 +20,7 @@ import {
   HEADER,
   isCanceller,
   isManualOnly,
+  matches,
   meanOf,
   MEASUREMENTS,
   parseCell,
@@ -328,6 +329,28 @@ describe('expectedLabels', () => {
     expect(expectedLabels('prd.yml', FILES['prd.yml'], 'main', new Set())).toEqual(['push']);
     expect(expectedLabels('c.yml', CANCELLER, 'develop')).toEqual([]);
     expect(expectedLabels('x.yml', {}, 'develop')).toEqual([]);
+  });
+
+  it('reads branch filters as GitHub does: globs, negated patterns, ignores and tags-only pushes', () => {
+    expect(matches(null, 'main')).toBe(true);
+    expect(matches({ types: ['closed'] }, 'main')).toBe(true);
+    expect(matches({ branches: ['**', '!main'] }, 'main')).toBe(false);
+    expect(matches({ branches: ['**', '!main'] }, 'develop')).toBe(true);
+    expect(matches({ branches: ['!main', 'main'] }, 'main')).toBe(true);
+    expect(matches({ branches: ['rel/*'] }, 'rel/a')).toBe(true);
+    expect(matches({ branches: ['rel/*'] }, 'rel/a/b')).toBe(false);
+    expect(matches({ branches: ['rel/**'] }, 'rel/a/b')).toBe(true);
+    expect(matches({ 'branches-ignore': ['main'] }, 'main')).toBe(false);
+    expect(matches({ tags: ['v*'] }, 'main')).toBe(false);
+    expect(matches({ 'tags-ignore': ['v*'] }, 'develop')).toBe(false);
+    expect(matches({ branches: ['main'], tags: ['v*'] }, 'main')).toBe(true);
+    const tagsOnly: Doc = { on: { push: { tags: ['v*'] } }, jobs: { a: {} } };
+    for (const branch of BRANCHES) expect(expectedLabels('t.yml', tagsOnly, branch)).toEqual([]);
+    const negated: Doc = { on: { push: { branches: ['**', '!main'] } }, jobs: { a: {} } };
+    expect(expectedLabels('n.yml', negated, 'main')).toEqual([]);
+    expect(expectedLabels('n.yml', negated, 'staging')).toEqual(['push']);
+    const digest = { digest: digestOf(tagsOnly) };
+    has(checkEntry('t.yml', tagsOnly, { ...NO, main: 'push', ...digest }, new Set()), 't.yml main: the YAML gives "—"');
   });
 
   it('follows job conditions: release pull requests, skipped events, comment and completion filters', () => {
