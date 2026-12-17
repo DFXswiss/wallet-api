@@ -44,10 +44,12 @@ export class BitcoinSpeedUpController {
     type: BitcoinSpeedUpPrepareResponseDto,
     description:
       'The prepared replacement (replace-by-fee): the same amount to the same destination with a higher fee. 404 ' +
-      '`PaymentNotFound`; 409 `SpeedUpNotPossible` (also when no rate up to `max` of the bounds of a custom fee rate ' +
-      'pays a higher rate than the live version), `PaymentNotBroadcast`, `PaymentAlreadyConfirmed`, ' +
+      '`PaymentNotFound`; 409 `SpeedUpNotPossible` (also when no rate from `currentFeeRate` plus 0.1 up to `max` of ' +
+      'the bounds of a custom fee rate passes the rate guards), `PaymentNotBroadcast`, `PaymentAlreadyConfirmed`, ' +
       '`PaymentCancelled`, `CancelPending`, `PaymentSpentOnward` (also while a stored mempool transaction spends an ' +
-      'output of its live version), `PaymentNotReplaceable`; 422 `FeeRateTooLow` (with `min`), ' +
+      'output of its live version), `PaymentNotReplaceable`; 422 `FeeRateTooLow` (with `min`), `FeeRateOutOfRange` ' +
+      '(also with `min` and `max` the lowest and highest step below the requested rate that the rate guards pass, when ' +
+      'they refuse every rate from the requested one up to the maximum), ' +
       '`SpeedUpSendsEverything`, `InsufficientFunds`, `PsbtTooLarge`, `AncestryUnknown` (an unconfirmed ancestor of ' +
       'its inputs whose fee or chain is not stored yet; retryable); ' +
       COMMON_ERRORS,

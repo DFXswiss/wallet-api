@@ -25,9 +25,11 @@ const FEE_RATE_PROPERTY = {
     'answer), and a replacement a higher own rate than that version (in whole sat/kvB). A rate refused for either ' +
     'answers 422 `FeeRateTooLow` with `min`, the lowest 0.1 step from the requested rate up to `max` of the bounds ' +
     'that neither refuses: a prepare at `min` answers the speed-up, or at that rate 422 `InsufficientFunds`, ' +
-    '`SpeedUpSendsEverything`, `PsbtTooLarge` or `TooManyUnconfirmedAncestors`. When they refuse every rate up to ' +
-    'that `max`, 409 `SpeedUpNotPossible`. A lower rate with fewer coins may also be accepted, since the accepted ' +
-    'rates need not be one range. A child (incoming) needs at least `currentFeeRate` plus 0.1 (422 ' +
+    '`SpeedUpSendsEverything`, `PsbtTooLarge` or `TooManyUnconfirmedAncestors`. The accepted rates need not be one ' +
+    'range: when they refuse every rate from the requested one up to that `max` but pass a lower step from ' +
+    '`currentFeeRate` plus 0.1 up, 422 `FeeRateOutOfRange` with `min` and `max` the lowest and the highest such step ' +
+    'below the requested rate; only when they refuse every step from `currentFeeRate` plus 0.1 up to that `max`, 409 ' +
+    '`SpeedUpNotPossible`. A child (incoming) needs at least `currentFeeRate` plus 0.1 (422 ' +
     '`ParentFeeSufficient` otherwise). Unconfirmed ancestors beyond the limits of prepare answer 422 ' +
     '`TooManyUnconfirmedAncestors` on both routes before any rate is checked against them.',
 } as const;
@@ -172,8 +174,9 @@ export class BitcoinSpeedUpPrepareBaseDto {
       'The bounds of a custom fee rate the rate was checked against (`custom` of `GET fees`). A replacement ' +
       '(outgoing) also needs at least `currentFeeRate` plus 0.1 and a higher own rate than the version it replaces; a ' +
       'rate refused for either answers 422 `FeeRateTooLow` with `min`, the lowest step from the requested one up to ' +
-      'this `max` that neither refuses, or 409 `SpeedUpNotPossible` when there is none (see `feeRateSatPerVb` of the ' +
-      'request for what a prepare at `min` answers).',
+      'this `max` that neither refuses, else 422 `FeeRateOutOfRange` with the lowest and highest such step below the ' +
+      'requested rate, or 409 `SpeedUpNotPossible` when no step from `currentFeeRate` plus 0.1 up to this `max` passes ' +
+      '(see `feeRateSatPerVb` of the request).',
   })
   feeRateLimits: FeeRateLimitsDto;
 

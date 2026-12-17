@@ -463,11 +463,11 @@ export type SpeedUpPlanInput<T extends SpeedUpCandidate> = {
   /** The unconfirmed ancestors of the inputs (every input's unconfirmed ancestry); empty when all are confirmed. */
   ancestors: ReadonlyMap<string, MempoolAncestor>;
   /**
-   * The highest rate a prepare accepts, `max` of `feeRateLimits` (sat/vB): the search for the `min` of `FeeRateTooLow`
-   * plans no rate above it.
+   * The highest rate a prepare accepts, `max` of `feeRateLimits` (sat/vB): the searches for a rate to name plan no rate
+   * above it.
    */
   maxFeeRate: number;
-  /** Counts the steps the search for `min` plans, when given (a test pins the cost). */
+  /** Counts the steps the searches for a rate to name plan, when given (a test pins the cost). */
   plannedSteps?: { count: number };
 };
 
@@ -496,10 +496,13 @@ export type SpeedUpPlan<T> = {
  * Throws 422 `TooManyUnconfirmedAncestors` when the ancestors exceed the limits with the smallest replacement (checked
  * first, so at every rate) or with the size of a plan; 422 `AncestryUnknown` while an ancestor is not fully known; 422
  * `FeeRateTooLow` with `min` ({@link lowestAcceptedRate}) when the rate is below the live version's package rate
- * ({@link AncestorPackage.rateOf}) plus {@link INCREMENTAL_RELAY_SAT_PER_VB} or the replacement's own rate would not be above the live version's ({@link ownRateAbove}), or 409
- * `SpeedUpNotPossible` when no step up to `maxFeeRate` passes these two guards; and what {@link planCoins} throws for
- * the funds: 422 `SpeedUpSendsEverything`, `InsufficientFunds` or `PsbtTooLarge`. The accepted rates need not be one
- * range.
+ * ({@link AncestorPackage.rateOf}) plus {@link INCREMENTAL_RELAY_SAT_PER_VB} (the floor) or the replacement's own rate
+ * would not be above the live version's ({@link ownRateAbove}), and a step from the requested rate up to `maxFeeRate`
+ * passes these two guards; the accepted rates need not be one range, so when none does but a step from the floor up to
+ * below the requested rate does, 422 `FeeRateOutOfRange` with `min` and `max` the lowest and the highest such step
+ * ({@link highestAcceptedBelow}); 409 `SpeedUpNotPossible` only when no step from the floor up to `maxFeeRate` passes
+ * them; and what {@link planCoins} throws for the funds: 422 `SpeedUpSendsEverything`, `InsufficientFunds` or
+ * `PsbtTooLarge`.
  */
 export function planSpeedUp<T extends SpeedUpCandidate>(input: SpeedUpPlanInput<T>): SpeedUpPlan<T> {
   // The limits first, with the smallest replacement: every plan is at least as large.
@@ -520,10 +523,16 @@ export function planSpeedUp<T extends SpeedUpCandidate>(input: SpeedUpPlanInput<
     }
   }
   const min = lowestAcceptedRate(input, ancestors, Math.max(floor, input.feeRate));
-  if (min === null) {
+  if (min !== null) {
+    throw walletError(422, 'FeeRateTooLow', { min });
+  }
+  // No step from the requested rate up to `maxFeeRate` passes the guards, but a lower one from the floor up may: the
+  // accepted rates need not be one range.
+  const max = highestAcceptedBelow(input, ancestors, floor);
+  if (max === null) {
     throw walletError(409, 'SpeedUpNotPossible');
   }
-  throw walletError(422, 'FeeRateTooLow', { min });
+  throw walletError(422, 'FeeRateOutOfRange', { min: lowestAcceptedRate(input, ancestors, floor) as number, max });
 }
 
 /** The plan at `rate`, or null when its own rate is not above the live version's; throws what {@link planCoins} throws. */
@@ -575,6 +584,96 @@ function lowestAcceptedRate<T extends SpeedUpCandidate>(
     steps = nextChange(input, ancestors, values, plan, steps, last + 1);
   }
   return null;
+}
+
+/**
+ * The highest multiple of 0.1 sat/vB from `floor` up to below the requested rate (and up to `maxFeeRate`) that the rate
+ * guards do not refuse, as {@link lowestAcceptedRate} defines it; null when they refuse every such step.
+ *
+ * Downward, without planning every step: a plan the own-rate rule refused at a step is refused at every lower step down
+ * to the start of its segment ({@link segmentStart}), so the search goes on just below that start. Each segment holds
+ * the same usable coins and the same number of added coins, so at most `(coins + 1) × (coins + 1)` plans are made.
+ */
+function highestAcceptedBelow<T extends SpeedUpCandidate>(
+  input: SpeedUpPlanInput<T>,
+  ancestors: AncestorPackage,
+  floor: number,
+): number | null {
+  const lowest = feeRateSteps(floor) as number;
+  const values = input.candidates.map((coin) => coin.value).sort((a, b) => a - b);
+  let steps = Math.min((feeRateSteps(input.feeRate) as number) - 1, feeRateSteps(input.maxFeeRate) as number);
+  while (steps >= lowest) {
+    if (input.plannedSteps) {
+      input.plannedSteps.count++;
+    }
+    let plan: SpeedUpPlan<T>;
+    try {
+      plan = planCoins({ ...input, feeRate: rateOfSteps(steps) }, ancestors);
+    } catch {
+      // Refused for another reason than the rate: a prepare at this step answers that refusal.
+      return rateOfSteps(steps);
+    }
+    if (ownRateAbove(plan.fee, plan.vsize, input.currentFee, input.currentVsize)) {
+      return rateOfSteps(steps);
+    }
+    steps = segmentStart(input, ancestors, values, plan, steps, lowest) - 1;
+  }
+  return null;
+}
+
+/**
+ * The lowest step from `low` up to `steps` whose plan adds the same coins as `plan`, the plan at `steps` that the
+ * own-rate rule refused: the usable coins (those worth more than their own fee) only grow as the rate falls, so down to
+ * the first step with more of them the candidates are the same, and the fee before the coins only falls with the rate,
+ * so the plan adds the coins of `plan` down to the first step at which one coin fewer pays it. On every step of that
+ * segment the plan has the size of `plan` and pays at most its fee (its change only grows as the rate falls, and a
+ * plan without change pays the whole remainder, the fee of `plan`), so the own-rate rule refuses it as well.
+ */
+function segmentStart<T extends SpeedUpCandidate>(
+  input: SpeedUpPlanInput<T>,
+  ancestors: AncestorPackage,
+  values: readonly number[],
+  plan: SpeedUpPlan<T>,
+  steps: number,
+  low: number,
+): number {
+  /** The first step in [from, steps] where `turns` holds, `turns` false then true (it holds at `steps`). */
+  const first = (turns: (at: number) => boolean, from: number): number => {
+    let high = steps;
+    while (from < high) {
+      const middle = Math.floor((from + high) / 2);
+      if (turns(middle)) {
+        high = middle;
+      } else {
+        from = middle + 1;
+      }
+    }
+    return high;
+  };
+  const usable = (at: number) => {
+    const cost = feeForVsize(P2WPKH_INPUT_VBYTES, rateOfSteps(at));
+    return values.filter((value) => value > cost).length;
+  };
+  const coins = usable(steps);
+  const start = first((at) => usable(at) === coins, low);
+  if (plan.added.length === 0) {
+    return start;
+  }
+  // The plan with the last added coin left out: it does not pay the fee from the segment's start up.
+  const fewer = plan.totalInput - plan.added[plan.added.length - 1].value;
+  const vsize = estimateVsize(input.inputValues.length + plan.added.length - 1, [
+    input.destinationScriptLength,
+    P2WPKH_SCRIPT_LENGTH,
+  ]);
+  const short = (at: number) => {
+    const rate = rateOfSteps(at);
+    const fee = Math.max(
+      feeForVsize(vsize, rate) + ancestors.deficit(vsize, rate).fee,
+      input.currentFee + feeForVsize(vsize, INCREMENTAL_RELAY_SAT_PER_VB),
+    );
+    return fewer - input.amount - fee < 0;
+  };
+  return first(short, start);
 }
 
 /**
@@ -725,9 +824,8 @@ export type ChildPlan = {
   value: number;
   totalInput: number;
   packageFee: PackageFee;
-  /** Fee and vsize of the parent with its unconfirmed ancestors. */
+  /** The fees of the parent and its unconfirmed ancestors. */
   currentFee: number;
-  currentVsize: number;
   /** The parent's package rate ({@link packageRate}), rounded UP to 0.1. */
   currentFeeRate: number;
   /** The child's package rate with the parent and its ancestors ({@link AncestorPackage.reachedRateOf}), rounded DOWN. */
@@ -779,7 +877,6 @@ export function planChildPaysForParent(input: ChildPlanInput): ChildPlan {
     totalInput,
     packageFee,
     currentFee: all.reduce((sum, ancestor) => sum + (ancestor.fee as number), 0),
-    currentVsize: all.reduce((sum, ancestor) => sum + ancestor.vsize, 0),
     currentFeeRate,
     feeRate: ancestors.reachedRateOf(fee, vsize),
   };

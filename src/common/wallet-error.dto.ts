@@ -35,16 +35,20 @@ export class WalletErrorResponseDto {
 
   @ApiPropertyOptional({
     description:
-      'For `FeeRateOutOfRange`: the lowest fee rate in sat/vB a custom fee rate may have. For `FeeRateTooLow` (the ' +
-      'outgoing speed-up): the lowest 0.1 step from the requested rate (and from `currentFeeRate` plus 0.1) up to ' +
-      '`max` of `feeRateLimits` that the rate guards of the speed-up do not refuse; a prepare at it answers the ' +
-      'speed-up or another refusal at that rate. It is no lower bound of the accepted rates: a rate below the ' +
-      'requested one may be accepted where a higher one is refused.',
+      'For `FeeRateOutOfRange`: the lowest fee rate in sat/vB a custom fee rate may have; from the outgoing speed-up ' +
+      'also the lowest 0.1 step from `currentFeeRate` plus 0.1 up that its rate guards do not refuse, when they ' +
+      'refuse every rate from the requested one up to `max` of `feeRateLimits`. For `FeeRateTooLow` (the outgoing ' +
+      'speed-up): the lowest 0.1 step from the requested rate (and from `currentFeeRate` plus 0.1) up to `max` of ' +
+      '`feeRateLimits` that the rate guards of the speed-up do not refuse. A prepare at either answers the speed-up or ' +
+      'another refusal at that rate. It is no lower bound of the accepted rates: a rate below the requested one may be ' +
+      'accepted where a higher one is refused.',
   })
   min?: number;
 
   @ApiPropertyOptional({
-    description: 'For `FeeRateOutOfRange`: the highest fee rate in sat/vB a custom fee rate may have.',
+    description:
+      'For `FeeRateOutOfRange`: the highest fee rate in sat/vB a custom fee rate may have; from the outgoing speed-up ' +
+      'also the highest 0.1 step below the requested rate that its rate guards do not refuse (with `min` above).',
   })
   max?: number;
 

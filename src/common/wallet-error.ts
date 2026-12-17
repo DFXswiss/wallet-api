@@ -13,12 +13,16 @@ export type WalletErrorBody = {
   /** For `PaymentUnresolved`: the prepared payment that is still being sent, when it has one. */
   prepareId?: string;
   /**
-   * For `FeeRateOutOfRange`: the lowest fee rate in sat/vB that a custom rate may have. For `FeeRateTooLow`: the lowest
-   * 0.1 step from the requested rate up that the rate guards of the speed-up do not refuse (no lower bound of the
-   * accepted rates).
+   * For `FeeRateOutOfRange`: the lowest fee rate in sat/vB that a custom rate may have, or, from the outgoing speed-up,
+   * the lowest step from its floor up that its rate guards do not refuse. For `FeeRateTooLow`: the lowest 0.1 step
+   * from the requested rate up that the rate guards of the speed-up do not refuse (no lower bound of the accepted
+   * rates).
    */
   min?: number;
-  /** For `FeeRateOutOfRange`: the highest fee rate in sat/vB that a custom rate may have. */
+  /**
+   * For `FeeRateOutOfRange`: the highest fee rate in sat/vB that a custom rate may have, or, from the outgoing speed-up,
+   * the highest step below the requested rate that its rate guards do not refuse.
+   */
   max?: number;
   /**
    * For `PaymentSpedUp`: on submit, the txid of the speed-up of the payment that is in a block; on cancel, the txid of

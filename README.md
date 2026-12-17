@@ -235,15 +235,15 @@ field or value of a route that stays on refuses it while off as named below, wit
   `POST /v1/wallet/bitcoin/:blockchain/incoming/:txid/speed-up` (section "Speed up a transaction"). While it is off,
   the outgoing and history rows of `POST account` carry none of its fields (`speedUp`, `replacementKind`,
   `currentTxid`, `parentTxid`), `POST submit` queues no speed-up and no child (403 `WalletFeatureDisabled`), and
-  cancel, prepare, submit and the history answer as before the feature, with two exceptions that hold whatever the
+  cancel, prepare, submit and the history answer as before the feature, with three exceptions that hold whatever the
   switch says: `POST prepare` does not offer an unconfirmed output of an out-of-date version of a payment and
-  `POST submit` refuses a payment that spends one (410 `PrepareExpired`); and a cancellation prepared again ends the
+  `POST submit` refuses a payment that spends one (410 `PrepareExpired`); a cancellation prepared again ends the
   one prepared before and not submitted, which no longer counts toward the cap of live prepares (section "Speed up a
-  transaction", [docs/payment-lifecycle.md](docs/payment-lifecycle.md)). The sync service follows a speed-up queued
-  while it was on whatever the switch says, and ends a replacement (also a cancellation) queued after a version of its
-  payment that is in a block `rejected` at once, instead of when the node refuses it. A payment with a speed-up queued
-  while it was on answers 409 `PaymentSpedUp` with `replacedBy` whatever the switch says: on `outgoing/:txid/cancel`
-  for a version that is out of date, and on `POST submit` once its speed-up is in a block.
+  transaction", [docs/payment-lifecycle.md](docs/payment-lifecycle.md)); and a payment with a speed-up queued while it
+  was on answers 409 `PaymentSpedUp` with `replacedBy`, on `outgoing/:txid/cancel` for a version that is out of date,
+  and on `POST submit` once its speed-up is in a block. The sync service follows a speed-up queued while it was on
+  whatever the switch says, and ends a replacement (also a cancellation) queued after a version of its payment that is
+  in a block `rejected` at once, instead of when the node refuses it.
 - `businessReceipts`: `GET /v1/wallet/history/:id/receipt` and `GET /v1/wallet/history/export/cointracking`, the PDF
   receipt of a history entry and the CoinTracking export (section "Business receipts"). Both also need `dfxHistory`.
 - `chainReceipts`: `GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt`, the PDF receipt of a chain
@@ -2008,14 +2008,21 @@ account (its outbox row with `replacesTxid: null`), body `{ feeRateSatPerVb, add
   guards refuses. A prepare at `min` answers the speed-up, or one of the refusals of the plan at that rate: 422
   `InsufficientFunds`, `SpeedUpSendsEverything`, `PsbtTooLarge`, `TooManyUnconfirmedAncestors`, so a client that shows
   such a refusal names `min` as its rate, not the rate it requested first. Every step between the requested rate and
-  `min` answers the same `min`. When the guards refuse every rate up to `max` of `feeRateLimits` (a payment whose own
-  rate is far above its package rate and whose speed-up needs further coins), the answer is 409 `SpeedUpNotPossible`
-  instead: no rate a prepare accepts speeds it up. The accepted rates need not be one range: a lower rate with fewer
-  coins, or one whose remainder below the dust limit goes to the fee, may be accepted where a higher one is refused.
-  The search plans only the steps at which the plan may change (where the coins worth more than their own fee, the
-  number of coins or the change of the plan change, or the own rate first holds; the fee for the ancestors never falls
-  as the rate rises, so it adds no such step; every step between is refused the same way), so its cost is bounded by
-  the coins alone: at most `3 × (coins + 1)²` plans, and never more than one plan per step up to the maximum. While an unconfirmed ancestor of its inputs has no stored fee, or its chain may go beyond what
+  `min` answers the same `min`. The accepted rates need not be one range: a lower rate with fewer coins, or one whose
+  remainder below the dust limit goes to the fee, may be accepted where a higher one is refused. So when the guards
+  refuse the requested rate and every rate above it up to `max` of `feeRateLimits` (a payment whose own rate is far
+  above its package rate and whose speed-up needs further coins above some rate), but accept a lower step from
+  `currentFeeRate` plus 0.1 up, the answer is 422 `FeeRateOutOfRange` with `min` and `max` the lowest and the highest
+  such step below the requested rate: the rates this speed-up can take now lie within them (a step between them that
+  the guards refuse answers `FeeRateTooLow` with its `min`, which is at most that `max`), and a prepare at either
+  answers the speed-up or one of the refusals of the plan at that rate. Only when the guards refuse every step from
+  `currentFeeRate` plus 0.1 up to `max` of `feeRateLimits` the answer is 409 `SpeedUpNotPossible`: no rate a prepare
+  accepts speeds it up. The searches plan only the steps at which the plan may change (where the coins worth more than
+  their own fee, the number of coins or the change of the plan change, or the own rate first holds; the fee for the
+  ancestors never falls as the rate rises, so it adds no such step; every step between is refused the same way), so
+  their cost is bounded by the coins alone: at most `3 × (coins + 1)²` plans upward from the requested rate, at most
+  `(coins + 1)²` downward below it and at most `3 × (coins + 1)²` upward from `currentFeeRate` plus 0.1, so at most
+  `7 × (coins + 1)² + 1` for a prepare. While an unconfirmed ancestor of its inputs has no stored fee, or its chain may go beyond what
   is stored, the package cannot be priced: 422 `AncestryUnknown` (retryable).
 - **Which payments.** A payment of a single-key wallet of the account in the status `broadcast` that signals BIP 125
   (409 `PaymentNotReplaceable` for one prepared with `rbf: false`), none of whose versions is queued (409

@@ -82,6 +82,8 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     retryable: false,
   },
   // Speeding up a transaction (`outgoing/:txid/speed-up`, `incoming/:txid/speed-up`, feature `bitcoinSpeedUp`).
+  // For the rate of a speed-up only when no rate from the floor up to the maximum of a custom fee rate passes its rate
+  // guards; when a lower rate does, the answer is FeeRateOutOfRange with that range.
   SpeedUpNotPossible: {
     userMessage: 'This transaction cannot be sped up.',
     retryable: false,
@@ -268,7 +270,9 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     retryable: false,
   },
   // A fixed sentence like every entry: the passkey app uses it as its translation key. The bounds travel as the fields
-  // `min` and `max` of the answer, and `GET fees` answers them as `custom` before the user types.
+  // `min` and `max` of the answer, and `GET fees` answers them as `custom` before the user types. The outgoing speed-up
+  // also answers it with the range of the rates it can take now, below the requested one (README.md "Speed up a
+  // transaction").
   FeeRateOutOfRange: {
     userMessage: 'This fee rate is not possible right now. Please enter a fee rate within the limits shown.',
     retryable: false,

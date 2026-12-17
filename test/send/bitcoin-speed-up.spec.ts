@@ -571,16 +571,18 @@ describe('the plan of a replace-by-fee speed-up', () => {
   const FUNDS = ['InsufficientFunds', 'SpeedUpSendsEverything', 'PsbtTooLarge', 'TooManyUnconfirmedAncestors'];
   /** The steps below a named `min` that {@link namedMinHolds} plans (each plan scans up to `min` again). */
   const MAX_CHECKED_STEPS = 40;
-  /** The refusal of `rate` (its code, and `min` when there is one), or null when it plans. */
+  /** The refusal of `rate` (its code, and `min` and `max` when there are), or null when it plans. */
   const refusalAt = (input: Parameters<typeof planSpeedUp>[0], rate: number): Record<string, unknown> | null => {
     try {
       planSpeedUp({ ...input, feeRate: rate });
       return null;
     } catch (error) {
-      const { code, min } = (error as HttpException).getResponse() as { code: string; min?: number };
-      return min === undefined ? { code } : { code, min };
+      const { code, min, max } = (error as HttpException).getResponse() as { code: string; min?: number; max?: number };
+      return { code, ...(min === undefined ? {} : { min }), ...(max === undefined ? {} : { max }) };
     }
   };
+  /** The codes the rate guards answer with (every other refusal is one of the plan at that rate). */
+  const RATE_CODES = ['FeeRateTooLow', 'FeeRateOutOfRange', 'SpeedUpNotPossible'];
   /**
    * A live version with unconfirmed ancestors (chained or not, some paying more than it), little change, and further
    * coins: a higher rate soon needs a coin, and a remainder below the dust limit may go to the fee.
@@ -1420,9 +1422,9 @@ describe('the plan of a replace-by-fee speed-up', () => {
         const floor = minimumSpeedUpRate(input.currentFee, input.currentVsize, input.ancestors);
         let expected: Record<string, unknown> = { code: 'SpeedUpNotPossible' };
         for (let steps = Math.round(Math.max(floor, requested) * 10); steps <= input.maxFeeRate * 10; steps++) {
-          // A step the rate guards refuse answers FeeRateTooLow or SpeedUpNotPossible; any other answer ends the search.
+          // A step the rate guards refuse answers one of RATE_CODES; any other answer ends the search.
           const code = refusalAt(input, steps / 10)?.code;
-          if (code !== 'FeeRateTooLow' && code !== 'SpeedUpNotPossible') {
+          if (!RATE_CODES.includes(code as string)) {
             expected = { code: 'FeeRateTooLow', min: steps / 10 };
             break;
           }
@@ -1442,6 +1444,156 @@ describe('the plan of a replace-by-fee speed-up', () => {
       expect(refusalAt({ ...capped, maxFeeRate: 241 }, 1)).toEqual({ code: 'FeeRateTooLow', min: 241 });
       // A maximum below the package minimum: nothing to search.
       expect(refusalAt({ ...capped, maxFeeRate: 5 }, 1)).toEqual({ code: 'SpeedUpNotPossible' });
+    });
+
+    // A live version over a parent it paid for, with little change and one further coin: the change pays the lowest
+    // steps; from a higher step on the coin is needed, and the larger replacement's own rate is not above the live
+    // version's until far above a narrow maximum.
+    const lowerOnly = {
+      ...base,
+      inputValues: [163_692],
+      currentFee: 120_692,
+      currentVsize: 141,
+      candidates: [coin(200_000)],
+      ancestors: new Map<string, MempoolAncestor>([['p', { txid: 'p', fee: 1_000, vsize: 10_000, parents: [] }]]),
+    };
+
+    it('names the accepted range below the requested rate when no rate from it up to the maximum passes', () => {
+      const narrow = { ...lowerOnly, maxFeeRate: 15 };
+      const answers = [3, 12, 12.1, 12.2, 12.3, 13, 14, 15].map((rate) => [rate, refusalAt(narrow, rate)]);
+      expect(answers).toEqual([
+        [3, { code: 'FeeRateTooLow', min: 12.1 }],
+        [12, { code: 'FeeRateTooLow', min: 12.1 }],
+        [12.1, null],
+        [12.2, null],
+        [12.3, { code: 'FeeRateOutOfRange', min: 12.1, max: 12.2 }],
+        [13, { code: 'FeeRateOutOfRange', min: 12.1, max: 12.2 }],
+        [14, { code: 'FeeRateOutOfRange', min: 12.1, max: 12.2 }],
+        [15, { code: 'FeeRateOutOfRange', min: 12.1, max: 12.2 }],
+      ]);
+      expect(planSpeedUp({ ...narrow, feeRate: 12.1 })).toMatchObject({ fee: 121_707, added: [] });
+      expect(planSpeedUp({ ...narrow, feeRate: 12.2 })).toMatchObject({ fee: 122_721, added: [] });
+      // With a wide maximum a higher step passes: FeeRateTooLow names it.
+      const wide = { ...lowerOnly, maxFeeRate: 1_000 };
+      for (const rate of [12.3, 13, 14, 15]) {
+        expect([rate, refusalAt(wide, rate)]).toEqual([rate, { code: 'FeeRateTooLow', min: 17.7 }]);
+      }
+      // A step below refused for another reason than the rate passes the guards: the range reaches it. Here a small coin,
+      // usable only up to 13.2, takes the budget the large one needs (PsbtTooLarge from 12.4 to 13.2).
+      const budgeted = {
+        ...narrow,
+        candidates: [coin(900, 'small', 600), coin(200_000, 'large', 600)],
+        previousBytesBudget: 1_000,
+      };
+      expect([12.3, 13.2, 14].map((rate) => refusalAt(budgeted, rate))).toEqual([
+        { code: 'FeeRateTooLow', min: 12.4 },
+        { code: 'PsbtTooLarge' },
+        { code: 'FeeRateOutOfRange', min: 12.1, max: 13.2 },
+      ]);
+      // The same with the small coin worth exactly its own fee at 13.2 (68 vB × 13.2 = 897.6, so 898): usable up to 13.1.
+      const edge = { ...budgeted, candidates: [coin(898, 'small', 600), coin(200_000, 'large', 600)] };
+      expect([13.1, 14].map((rate) => refusalAt(edge, rate))).toEqual([
+        { code: 'PsbtTooLarge' },
+        { code: 'FeeRateOutOfRange', min: 12.1, max: 13.1 },
+      ]);
+      // A maximum below the lowest accepted step: nothing passes from the floor up to it. The range ends at the maximum.
+      expect(refusalAt({ ...lowerOnly, maxFeeRate: 12 }, 12)).toEqual({ code: 'SpeedUpNotPossible' });
+      expect(refusalAt({ ...lowerOnly, maxFeeRate: 12.1 }, 13)).toEqual({
+        code: 'FeeRateOutOfRange',
+        min: 12.1,
+        max: 12.1,
+      });
+      // The searches plan at most 3 × (coins + 1)² steps upward from the requested rate and from the floor, and at most
+      // (coins + 1)² downward.
+      const plannedSteps = { count: 0 };
+      expect(refusalAt({ ...narrow, plannedSteps }, 15)).toEqual({ code: 'FeeRateOutOfRange', min: 12.1, max: 12.2 });
+      expect(plannedSteps.count).toBe(4);
+      expect(plannedSteps.count).toBeLessThanOrEqual(7 * 2 * 2 + 1);
+    });
+
+    it('names exactly what planning every step names, for random plans under narrow maxima', () => {
+      const ROUNDS = Number(process.env.SPEED_UP_ROUNDS ?? 3_000);
+      const random = seeded(Number(process.env.SPEED_UP_SEED ?? 0x2a7e));
+      const pick = (low: number, high: number) => low + Math.floor(random() * (high - low + 1));
+      const counts = { planned: 0, other: 0, tooLow: 0, range: 0, impossible: 0 };
+      // Whether the rate guards pass a step: its own answer, with the maximum at that step, is no answer of theirs.
+      const accepted = (input: Parameters<typeof planSpeedUp>[0], steps: number) =>
+        !RATE_CODES.includes(
+          refusalAt({ ...input, maxFeeRate: steps / 10, plannedSteps: undefined }, steps / 10)?.code as string,
+        );
+      /** A payment that paid for a large parent: its own rate far above its package rate, little change, large coins. */
+      const paidForParentPlan = () => {
+        const parentVsize = pick(1_000, 20_000);
+        const ancestors = new Map<string, MempoolAncestor>([
+          ['p', { txid: 'p', fee: pick(0, parentVsize), vsize: parentVsize, parents: [] }],
+        ]);
+        const paidRate = pick(20, 200) / 10;
+        const currentFee = feeForVsize(141, paidRate) + packageFeeDeficit(ancestors, 141, paidRate).fee;
+        const amount = pick(10_000, 500_000);
+        return {
+          ...base,
+          inputValues: [amount + currentFee + pick(0, 8_000)],
+          amount,
+          currentFee,
+          currentVsize: 141,
+          hasChange: random() < 0.9,
+          candidates: Array.from({ length: pick(0, 3) }, (_, index) => coin(pick(20_000, 400_000), `c${index}`)),
+          ancestors,
+        };
+      };
+      for (let round = 0; round < ROUNDS; round++) {
+        const generated = round % 2 === 0 ? littleChange(pick, random) : paidForParentPlan();
+        const floorOf = minimumSpeedUpRate(generated.currentFee, generated.currentVsize, generated.ancestors);
+        const input = {
+          ...generated,
+          candidates: generated.candidates.slice(0, pick(0, 4)),
+          // Narrow maxima, around the floor and far above it.
+          maxFeeRate: random() < 0.5 ? pick(5, 40) : Math.round(floorOf * 10 + pick(0, 80)) / 10,
+          plannedSteps: { count: 0 },
+        };
+        const floor = Math.round(floorOf * 10);
+        const top = Math.round(input.maxFeeRate * 10);
+        const requested = random() < 0.5 || floor > top ? pick(1, top) : pick(floor, top);
+        const answer = refusalAt(input, requested / 10);
+        const coins = input.candidates.length;
+        expect([round, input.plannedSteps.count <= 7 * (coins + 1) * (coins + 1) + 1]).toEqual([round, true]);
+        // Brute force: every step from the floor to the maximum, each by its own plan.
+        const passes = Array.from({ length: Math.max(0, top - floor + 1) }, (_, index) => floor + index).filter(
+          (steps) => accepted(input, steps),
+        );
+        let expected: Record<string, unknown> | null | 'plan' = 'plan';
+        if (requested < floor || !passes.includes(requested)) {
+          const above = passes.filter((steps) => steps >= Math.max(requested, floor));
+          const below = passes.filter((steps) => steps < requested);
+          expected =
+            above.length > 0
+              ? { code: 'FeeRateTooLow', min: above[0] / 10 }
+              : below.length > 0
+                ? { code: 'FeeRateOutOfRange', min: below[0] / 10, max: below[below.length - 1] / 10 }
+                : { code: 'SpeedUpNotPossible' };
+        }
+        if (expected === 'plan') {
+          // The requested step passes: it plans, or is refused for a reason other than the rate.
+          expect([round, answer === null || !RATE_CODES.includes(answer.code as string)]).toEqual([round, true]);
+          counts[answer === null ? 'planned' : 'other']++;
+          continue;
+        }
+        expect([round, requested, answer]).toEqual([round, requested, expected]);
+        // Every rate an answer names passes the guards.
+        for (const named of [answer?.min, answer?.max].filter((rate) => rate !== undefined) as number[]) {
+          expect([round, named, accepted(input, Math.round(named * 10))]).toEqual([round, named, true]);
+        }
+        counts[
+          answer?.code === 'FeeRateTooLow' ? 'tooLow' : answer?.code === 'FeeRateOutOfRange' ? 'range' : 'impossible'
+        ]++;
+      }
+      if (process.env.SPEED_UP_COUNTS) {
+        console.log(JSON.stringify(counts));
+      }
+      expect(counts.planned).toBeGreaterThan(50);
+      expect(counts.tooLow).toBeGreaterThan(50);
+      expect(counts.range).toBeGreaterThan(50);
+      expect(counts.impossible).toBeGreaterThan(10);
     });
   });
 
@@ -1821,7 +1973,6 @@ describe('the plan of a child that pays for its parent', () => {
       totalInput: 30_000,
       packageFee: { fee: 1_900, ancestorCount: 1, ancestorVsize: 200 },
       currentFee: 100,
-      currentVsize: 200,
       currentFeeRate: 0.5,
       feeRate: 10,
     });
@@ -1839,7 +1990,6 @@ describe('the plan of a child that pays for its parent', () => {
       fee: 1_900,
       packageFee: { fee: 800, ancestorCount: 2, ancestorVsize: 100 },
       currentFee: 5_200,
-      currentVsize: 200,
       currentFeeRate: 2,
       feeRate: 10,
     });
@@ -2247,7 +2397,8 @@ describe('the plan of a child that pays for its parent', () => {
         round,
         planChildPaysForParent({ inputValues: [100_000], feeRate: rate, ancestors: shuffled(all, random) }),
       ]).toEqual([round, plan]);
-      const plain = feeRateOf(plan.fee + plan.currentFee, plan.vsize + plan.currentVsize);
+      const currentVsize = [...all.values()].reduce((sum, ancestor) => sum + ancestor.vsize, 0);
+      const plain = feeRateOf(plan.fee + plan.currentFee, plan.vsize + currentVsize);
       if (plain < plan.feeRate) differs.below++;
       if (plain > plan.feeRate) differs.above++;
     }
@@ -2260,6 +2411,38 @@ describe('the plan of a child that pays for its parent', () => {
     expect(differs.below).toBe(0);
     // The exception is rare (the 1-sat test above has one); in these packages it occurs once.
     expect(oneSatCases).toBe(1);
+  });
+
+  // The incoming route has no gap the outgoing one has: over the rates, a child is refused with ParentFeeSufficient up
+  // to some rate, plans above it, and is refused with OutputBelowCost from some higher rate on (its fee only rises with
+  // the rate), so every refusal names a side on which no rate helps.
+  it('refuses a child for the rate only below the rates it plans at or above them', () => {
+    const random = seeded(0x0bc);
+    const pick = (low: number, high: number) => low + Math.floor(random() * (high - low + 1));
+    const shapes = { all: 0, refusedBelow: 0, refusedAbove: 0 };
+    for (let round = 0; round < 300; round++) {
+      const parentVsize = pick(100, 600);
+      const walk = new Map<string, MempoolAncestor>([
+        ['g', { txid: 'g', fee: pick(0, 8) * 100, vsize: 100, parents: [] }],
+        ['p', { txid: 'p', fee: pick(0, 3_000), vsize: parentVsize, parents: random() < 0.5 ? ['g'] : [] }],
+      ]);
+      if (walk.get('p')?.parents.length === 0) walk.delete('g');
+      const inputValues = [pick(300, 12_000)];
+      const codes = Array.from({ length: 300 }, (_, index) => {
+        try {
+          planChildPaysForParent({ inputValues, feeRate: (index + 1) / 10, ancestors: walk });
+          return 'P';
+        } catch (error) {
+          const code = errorCode(error as HttpException);
+          return code === 'ParentFeeSufficient' ? 'F' : code === 'OutputBelowCost' ? 'O' : code;
+        }
+      }).join('');
+      expect([round, /^F*P*O*$/.test(codes)]).toEqual([round, true]);
+      if (/F/.test(codes)) shapes.refusedBelow++;
+      if (/O/.test(codes)) shapes.refusedAbove++;
+      if (/F+P+O+/.test(codes)) shapes.all++;
+    }
+    expect(shapes.all).toBeGreaterThan(20);
   });
 
   it('answers ParentConfirmed for a walk without the parent, before anything else', () => {
@@ -2312,7 +2495,7 @@ describe('the plan of a child that pays for its parent', () => {
     // Known: child, parent and grandparent pay the rate together.
     expect(
       planChildPaysForParent({ inputValues: [30_000], feeRate: 10, ancestors: withGrandparent(50) }),
-    ).toMatchObject({ fee: 1_100 + 5_000 - 150, currentFee: 150, currentVsize: 500 });
+    ).toMatchObject({ fee: 1_100 + 5_000 - 150, currentFee: 150 });
   });
 
   it('refuses a parent that pays the rate itself, and outputs below the cost', () => {
@@ -3164,6 +3347,47 @@ describe('prepareSpeedUp', () => {
       feeRate: 15,
       feeRateLimits: { max: 15 },
     });
+  });
+
+  // The accepted rates need not be one range: under the maximum of a custom fee rate, a payment over a parent it paid
+  // for is sped up from its change at the lowest steps, while every higher step needs a further coin whose larger
+  // replacement pays no higher own rate up to the maximum.
+  it('answers FeeRateOutOfRange with the accepted range below the requested rate under a narrow maximum', async () => {
+    const context = sendSetup({ features: featuresWith({ ...NO_CONFIRMATION, nextBlockFee: false }) });
+    const parent = context.store.fund(623_692, '7', RECEIVE, false);
+    context.store.mempool.set(parent.txid, { txid: parent.txid, fee: 1_000, vsize: 10_000, parents: [] });
+    context.store.synced(CHANGE);
+    const payment = await context.service.prepare(
+      ACCOUNT,
+      REGTEST,
+      prepareDto({ includeUnconfirmed: true, feeRateSatPerVb: 12, amount: '500000' }),
+    );
+    expect(payment.fee).toBe(120_692);
+    await submit(context.service, payment);
+    context.store.fund(200_000, '8', RECEIVE, true);
+    const speed = (feeRateSatPerVb: number) =>
+      context.service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb, addresses: [RECEIVE] });
+    const answer = async (rate: number) => {
+      try {
+        const prepared = await speed(rate);
+        return { fee: prepared.fee, addedInputs: prepared.addedInputs, max: prepared.feeRateLimits.max };
+      } catch (error) {
+        const { code, min, max } = (error as HttpException).getResponse() as Record<string, unknown>;
+        return { status: (error as HttpException).getStatus(), code, min, max };
+      }
+    };
+    const answers: Array<[number, unknown]> = [];
+    for (const rate of [12, 12.1, 12.2, 12.3, 13, 15]) {
+      answers.push([rate, await answer(rate)]);
+    }
+    expect(answers).toEqual([
+      [12, { status: 422, code: 'FeeRateTooLow', min: 12.1, max: undefined }],
+      [12.1, { fee: 121_707, addedInputs: 0, max: 15 }],
+      [12.2, { fee: 122_721, addedInputs: 0, max: 15 }],
+      [12.3, { status: 422, code: 'FeeRateOutOfRange', min: 12.1, max: 12.2 }],
+      [13, { status: 422, code: 'FeeRateOutOfRange', min: 12.1, max: 12.2 }],
+      [15, { status: 422, code: 'FeeRateOutOfRange', min: 12.1, max: 12.2 }],
+    ]);
   });
 
   it('refuses addresses that are no wallet addresses or not synced, and waits for the sync service', async () => {
