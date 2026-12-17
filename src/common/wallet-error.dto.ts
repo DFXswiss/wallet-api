@@ -67,9 +67,12 @@ export class WalletErrorResponseDto {
 
   @ApiPropertyOptional({
     description:
-      'For the refusals that ask to wait (429 `ChallengeRateLimited`, `EmailLoginRateLimited`, ' +
-      '`RegistrationRateLimited`, `WalletSeedRateLimited`; 503 `ChallengeLockBusy`), on the passkey and the e-mail ' +
-      'routes: the whole seconds to wait, also sent as the `Retry-After` header.',
+      'The whole seconds to wait, also sent as the `Retry-After` header, only on these refusals: of the e-mail ' +
+      'routes, 429 `ChallengeRateLimited` and 503 `ChallengeLockBusy` of `prelogin`, 429 `RegistrationRateLimited` ' +
+      'of `register`, 429 `EmailLoginRateLimited` of `login` and `password`, 429 `WalletSeedRateLimited` of ' +
+      '`password`; for the password confirmation of an e-mail account, 429 `EmailLoginRateLimited` of `submit` and ' +
+      '503 `ChallengeLockBusy` of `prepare/:prepareId/confirm/begin`. The passkey routes and the `/v1/wallet/seed` ' +
+      'routes send none in the body.',
   })
   retryAfter?: number;
 }
