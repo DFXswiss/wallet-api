@@ -2288,6 +2288,16 @@ describe('the plan of a child that pays for its parent', () => {
     expect(oneSatCases).toBe(1);
   });
 
+  it('answers ParentConfirmed for a walk without the parent, before anything else', () => {
+    // The walk reads only transactions without a block: without the parent, it is in a block.
+    const others = new Map<string, MempoolAncestor>([['g', { txid: 'g', fee: null, vsize: 300, parents: [] }]]);
+    for (const walk of [new Map<string, MempoolAncestor>(), others]) {
+      expect(walletCode(() => planChildPaysForParent({ inputValues: [30_000], feeRate: 10, ancestors: walk }))).toEqual(
+        { status: 409, code: 'ParentConfirmed' },
+      );
+    }
+  });
+
   it('refuses a parent or ancestor whose fee or chain is not stored, instead of paying for all of it', () => {
     // Counted as 0, the child would pay for the whole parent and show a current fee of 0; the parent may well pay the
     // rate itself (ParentFeeSufficient), which only its fee tells.
@@ -3529,6 +3539,15 @@ describe('prepareChildPaysForParent', () => {
         }),
       ),
     ).toEqual({ status: 409, code: 'ParentIsOutgoingPayment' });
+  });
+
+  // The parent's state and the walk of its ancestors are two reads: a block the chain sync stores between them leaves
+  // the parent out of the walk, which reads only transactions without a block.
+  it('answers ParentConfirmed when the parent is in a block by the time its ancestors are read', async () => {
+    const context = incoming();
+    // The state read first still says mempool; the walk no longer finds the parent.
+    context.store.mempool.delete(context.parent);
+    expect(await walletCodeAsync(() => child(context))).toEqual({ status: 409, code: 'ParentConfirmed' });
   });
 
   // The route checks the ancestor limits before AncestryUnknown, whatever is unknown: the walk of a parent over 30

@@ -814,8 +814,9 @@ export type ChildPlan = {
 /**
  * The child that spends the parent's outputs to the wallet: its fee is exactly the least fee at which a miner takes
  * it with the parent and its unconfirmed ancestors at the rate or more ({@link AncestorPackage.leastFee}; `packageFee`
- * is what that adds to `ceil(rate × vsize)`), with the one exception below. Throws, in this order, 422
- * `TooManyUnconfirmedAncestors` beyond the ancestor limits ({@link assertAncestorLimits}, before anything is computed
+ * is what that adds to `ceil(rate × vsize)`), with the one exception below. Throws, in this order, 409
+ * `ParentConfirmed` when `ancestors` lacks the parent (the walk reads only transactions without a block, so the chain
+ * sync stored the parent's block after its state was read), 422 `TooManyUnconfirmedAncestors` beyond the ancestor limits ({@link assertAncestorLimits}, before anything is computed
  * from the ancestors), 422 `AncestryUnknown` while the fee of the parent or of an ancestor is not stored, or an
  * ancestor's chain may go beyond what is stored ({@link assertAncestryKnown}: the child cannot know what it pays for),
  * 422 `ParentFeeSufficient` when the rate is not above the
@@ -831,11 +832,16 @@ export type ChildPlan = {
  * `verifyBitcoinChildPaysForParentPrepare`).
  */
 export function planChildPaysForParent(input: ChildPlanInput): ChildPlan {
+  // The walk holds every stored transaction without a block it reaches, the parent first (`mempoolAncestors`, also a
+  // dropped one): without the parent, the chain sync stored the parent's block after the route read its state.
+  const parent = input.ancestors.get(input.parentTxid);
+  if (parent === undefined) {
+    throw walletError(409, 'ParentConfirmed');
+  }
   const vsize = estimateVsize(input.inputValues.length, [P2WPKH_SCRIPT_LENGTH]);
   // The limits first, with the child's size, before the parent's rate is computed from the ancestors.
   assertAncestorLimits(input.ancestors, vsize);
   assertAncestryKnown(input.ancestors);
-  const parent = input.ancestors.get(input.parentTxid) as MempoolAncestor;
   const ofParent = new Map([...input.ancestors].filter(([txid]) => txid !== input.parentTxid));
   const currentFeeRate = packageRate(parent.fee as number, parent.vsize, ofParent);
   if ((feeRateSteps(input.feeRate) as number) <= (feeRateSteps(currentFeeRate) as number)) {

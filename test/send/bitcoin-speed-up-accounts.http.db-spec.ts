@@ -5,7 +5,7 @@ import { DataSource } from 'typeorm';
 import { PostgresQueryRunner } from 'typeorm/driver/postgres/PostgresQueryRunner';
 import { bitcoinNetwork, decodeWalletAddress } from '../../src/bitcoin/bitcoin-network';
 import { BitcoinSendService } from '../../src/bitcoin/bitcoin-send.service';
-import { BitcoinSendStore } from '../../src/bitcoin/bitcoin-send.store';
+import { BitcoinSendStore, SpendTransaction } from '../../src/bitcoin/bitcoin-send.store';
 import { MAX_PREVIOUS_TRANSACTION_BYTES, parseRawTransaction } from '../../src/bitcoin/raw-transaction';
 import { WalletFamilies } from '../../src/config/wallet-families';
 import { WalletFeatures } from '../../src/config/wallet-features';
@@ -466,6 +466,39 @@ describe('speeding up a transaction of a prf and of a password account (Postgres
       expect(row).toEqual({ parentTxid: parent });
     },
   );
+
+  // The route reads the parent's state, then the walk of its ancestors, in one READ COMMITTED transaction: a block the
+  // chain sync commits between the two reads leaves the parent out of the walk.
+  it('answers ParentConfirmed when the chain sync stores the parent in a block between the two reads', async () => {
+    const token = await wallet('prf');
+    const parent = await storeOutput(30_000, '7', false);
+    const walk = SpendTransaction.prototype.mempoolAncestors;
+    const spy = jest.spyOn(SpendTransaction.prototype, 'mempoolAncestors').mockImplementationOnce(async function (
+      this: SpendTransaction,
+      ...args: Parameters<SpendTransaction['mempoolAncestors']>
+    ) {
+      // Committed on another connection, as the chain sync writes it.
+      await owner.query(
+        `UPDATE btc_transaction SET status = 'confirmed', block_height = 101 WHERE blockchain = $1 AND txid = $2`,
+        [REGTEST, parent],
+      );
+      return walk.apply(this, args);
+    });
+    try {
+      const answer = await call(
+        'POST',
+        `${BITCOIN}/incoming/${parent}/speed-up`,
+        { addresses: [RECEIVE], feeRateSatPerVb: 10 },
+        token,
+      );
+      expect(answer).toMatchObject({ status: 409, body: { code: 'ParentConfirmed' } });
+      expect(spy).toHaveBeenCalledTimes(1);
+    } finally {
+      spy.mockRestore();
+    }
+    // Nothing was prepared.
+    expect(await owner.query(`SELECT 1 FROM bitcoin_prepared_payment WHERE parent_txid = $1`, [parent])).toEqual([]);
+  });
 
   it('answers the rates a miner takes the parent at now and the child at, over an unconfirmed grandparent', async () => {
     const token = await wallet('prf');
