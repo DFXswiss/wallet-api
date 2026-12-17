@@ -2009,10 +2009,10 @@ account (its outbox row with `replacesTxid: null`), body `{ feeRateSatPerVb, add
   rate is far above its package rate and whose speed-up needs further coins), the answer is 409 `SpeedUpNotPossible`
   instead: no rate a prepare accepts speeds it up. The accepted rates need not be one range: a lower rate with fewer
   coins, or one whose remainder below the dust limit goes to the fee, may be accepted where a higher one is refused.
-  The search plans only the steps at which the plan may change (where the ancestors a miner takes first, the coins
-  worth more than their own fee, the number of coins or the change of the plan change, or the own rate first holds;
-  every step between is refused the same way), so its cost is bounded by the coins and ancestors, never more than one
-  plan per step up to the maximum. While an unconfirmed ancestor of its inputs has no stored fee, or its chain may go beyond what
+  The search plans only the steps at which the plan may change (where the coins worth more than their own fee, the
+  number of coins or the change of the plan change, or the own rate first holds; the fee for the ancestors never falls
+  as the rate rises, so it adds no such step; every step between is refused the same way), so its cost is bounded by
+  the coins alone: at most `3 × (coins + 1)²` plans, and never more than one plan per step up to the maximum. While an unconfirmed ancestor of its inputs has no stored fee, or its chain may go beyond what
   is stored, the package cannot be priced: 422 `AncestryUnknown` (retryable).
 - **Which payments.** A payment of a single-key wallet of the account in the status `broadcast` that signals BIP 125
   (409 `PaymentNotReplaceable` for one prepared with `rbf: false`), none of whose versions is queued (409
