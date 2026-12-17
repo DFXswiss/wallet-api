@@ -21,9 +21,11 @@ import { MAX_PREVIOUS_TRANSACTION_BYTES, ParsedTransaction, parseRawTransaction 
  *
  * The rules of Bitcoin Core that a replacement must meet (doc/policy/mempool-replacements.md): it pays at least the
  * absolute fee of what it replaces (rule 3), the extra fee pays for its own size at the incremental relay fee (rule 4),
- * and it adds no unconfirmed input that the replaced transaction did not have (rule 2). On top of these, its fee rate
- * is above the rate of the replaced version by at least the incremental relay fee, {@link INCREMENTAL_RELAY_SAT_PER_VB}
- * (the default of Bitcoin Core since 29.1).
+ * and it adds no unconfirmed input that the replaced transaction did not have (rule 2). On top of these, the chosen
+ * rate, which the replacement reaches with its unconfirmed ancestors, is at least the package rate of the replaced
+ * version ({@link AncestorPackage.rateOf}) plus the incremental relay fee, {@link INCREMENTAL_RELAY_SAT_PER_VB} (the
+ * default of Bitcoin Core since 29.1); its own rate only has to be higher than the replaced version's
+ * ({@link ownRateAbove}).
  */
 
 /** The answer of `speedUp` on an outgoing or history row of `POST account`. */

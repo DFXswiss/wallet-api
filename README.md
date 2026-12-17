@@ -1986,7 +1986,7 @@ account (its outbox row with `replacesTxid: null`), body `{ feeRateSatPerVb, add
   an ancestor, `fee` at most the rate times `ancestorVsize`, rounded up). The ancestors are taken in an order
   the replacement does not change, so the replacement is taken after the first j sets that score at least the rate
   (j from 0), when its score with the ancestors left is at least the rate and above the next set's; each such score
-  only rises with the fee, so the least fee is the least of one bound per take-point, at most 25 of them, and it never
+  only rises with the fee, so the least fee is the least of one bound per take-point, and it never
   falls as the rate rises. A FLOOR: the live version's fee plus 0.1 sat/vB for the replacement's size (BIP 125 rules
   3 and 4; 0.1 sat/vB is `INCREMENTAL_RELAY_SAT_PER_VB`, the constant the cancellation uses, the default incremental
   relay fee of Bitcoin Core since 29.1, where v29.0's default is 1 sat/vB), when it is higher; and a remainder below the dust limit goes to the fee. The ancestors are paid for once,
@@ -1994,7 +1994,7 @@ account (its outbox row with `replacesTxid: null`), body `{ feeRateSatPerVb, add
   coin) must also pay a higher rate of its own than the live version, or a node refuses it. Own rates are compared
   in whole sat/kvB, each cut off, as Bitcoin Core v29.0 compares them (`CFeeRate`, `PaysMoreThanConflicts`); a rate
   that is higher cut off is also higher as an exact fraction (a replacement that is higher only as an exact fraction
-  is refused here, with a `min` that is higher in both). What this route and the incoming one take from Bitcoin Core
+  is refused here). What this route and the incoming one take from Bitcoin Core
   v29.0 is its block assembly by ancestor score and its comparison of own rates in whole sat/kvB; the increment of
   rule 4 and of the floor of `currentFeeRate` is 0.1 sat/vB, the default since 29.1 (above). Other versions of Bitcoin
   Core order and judge by other rules, and whether they accept and take the same replacements at the same rates is not
@@ -2079,14 +2079,13 @@ service sent is sped up on the outgoing route (409 `ParentIsOutgoingPayment` her
 unspent output of the parent at `addresses` (checked like the addresses of `POST prepare`) that no payment spends or
 reserves, to the address of the first of them. The PSBT carries the parent once per input, so the child spends at most
 as many of them as copies of the parent fit 600,000 bytes (`MAX_PREVIOUS_TRANSACTIONS_BYTES`, the bound of
-`POST prepare`) and at most 200, the largest first (a standard parent has at most 100,000 bytes without witness, so
-at least six); a parent larger than the bound answers 422 `PsbtTooLarge`. Its fee is EXACT in the model of the
+`POST prepare`) and at most 200, the largest first; a parent larger than the bound answers 422 `PsbtTooLarge`. Its fee is EXACT in the model of the
 outgoing route (Bitcoin Core v29.0, ties among the ancestors ordered by their txids as Core orders them): the least
 fee at which Bitcoin Core's block assembly with the chosen rate as its minimum takes the child, with the parent, at
 that rate or more, a tie of the child itself with a set of ancestors counted against it; `packageFee` is that fee less the rate for the
-child's own size. The one exception: when the child alone at the rate for its own size is already taken (the
-ancestors a miner takes with it pay more than the rate together although the parent's package rate is below it), it
-still carries 1 sat in `packageFee`, because a child that pays nothing for its parent is refused by the device.
+child's own size. The one exception: when the child alone at the rate for its own size is already taken at the rate
+(the ancestors a miner takes with it pay at least the rate together although the parent's package rate is below
+it), it still carries 1 sat in `packageFee`, because a child that pays nothing for its parent is refused by the device.
 A new child of the same parent ends the account's child that was prepared before and not submitted (its submit
 answers 410 `PrepareExpired`), so a child can be prepared again at another rate; for the history such a child reserves
 nothing of its parent. 404 `ParentNotFound` when no stored transaction with this txid pays one of `addresses` (or is a
@@ -2123,8 +2122,8 @@ them. A tie of the transaction itself with a set of ancestors (Core breaks it by
 FOR the live version or the parent in `currentFeeRate`, the higher of the two scores it may get, so a rate
 above it outscores the version whichever way that tie goes; it counts AGAINST the new transaction in the new rate to
 show, the lower score, as it does in the fee (its txid is not known before signing). Rounding to 0.1 sat/vB:
-`currentFeeRate` is rounded UP (it may be up to 0.1 above what is paid now, and the lowest rate a speed-up takes is
-that figure plus 0.1), the new rate to show (`packageFeeRate`, and the incoming `feeRate`) is rounded DOWN, so in the
+`currentFeeRate` is rounded UP (it may be up to 0.1 above what is paid now, and a speed-up needs at least that figure
+plus 0.1), the new rate to show (`packageFeeRate`, and the incoming `feeRate`) is rounded DOWN, so in the
 model it is always a rate the new transaction reaches, whichever way its own tie is broken, and still at least the
 chosen rate; the outgoing `feeRate` is rounded UP, as the device checks it against the PSBT (it may be
 up to 0.1 above the replacement's own rate, and it is not the rate to show). `currentFee` stays the sum of the

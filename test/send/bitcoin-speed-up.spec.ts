@@ -544,6 +544,16 @@ describe('the plan of a replace-by-fee speed-up', () => {
       expect(fee - changeAddedToFee).toBeLessThanOrEqual(
         Math.max(feeForVsize(vsize, feeRate), currentFee + feeForVsize(vsize, 0.1)) + packageFee,
       );
+      // The bounds of `packageFeeOf` of the device: whole numbers, at most 24 ancestors (`MAX_UNCONFIRMED_ANCESTORS`)
+      // and `MAX_ANCESTOR_VSIZE`, and the fee at most the rate for `ancestorVsize`.
+      const reported = plan.packageFee as NonNullable<typeof plan.packageFee>;
+      expect([
+        round,
+        [reported.fee, reported.ancestorCount, reported.ancestorVsize].every(Number.isSafeInteger),
+        reported.fee >= 0 && reported.ancestorCount >= 1 && reported.ancestorCount <= 24,
+        reported.ancestorVsize >= 0 && reported.ancestorVsize <= MAX_ANCESTOR_VSIZE,
+        reported.fee <= feeForVsize(reported.ancestorVsize, feeRate),
+      ]).toEqual([round, true, true, true, true]);
     }
     expect(built).toBeGreaterThan(200);
   });
@@ -1885,6 +1895,14 @@ describe('the plan of a child that pays for its parent', () => {
       feeRate: 20.5,
     });
     expect([coreReachedRate(2_256, 110, lifted), coreRate(2_256, 110, lifted)]).toEqual([20.5, 20.6]);
+    // At the edge, ancestors that pay exactly the rate together: 1 sat as well.
+    const exactly = new Map(lifted);
+    exactly.set('p', { ...(lifted.get('p') as MempoolAncestor), fee: 1_750 });
+    expect(planChildPaysForParent({ inputValues: [30_000], feeRate: 22.5, ancestors: exactly }).packageFee).toEqual({
+      fee: 1,
+      ancestorCount: 5,
+      ancestorVsize: 1_700,
+    });
     // The declared exception to the least fee: the child alone at ceil(rate × vsize) is already taken at the rate.
     expect([coreTakes(2_255, 110, lifted, 20.5, false), coreTakes(2_254, 110, lifted, 20.5, true)]).toEqual([
       true,
@@ -2203,7 +2221,13 @@ describe('the plan of a child that pays for its parent', () => {
         // package fee above 0 within its bounds, and a fee within `ceil(rate × vsize)` plus the package fee.
         Math.abs(plan.feeRate * 10 - feeSteps) < 1e-6 && feeSteps >= steps,
         ancestorFee > 0 && ancestorFee <= Math.ceil((steps * ancestorVsize) / 10),
-        ancestorCount <= MAX_ANCESTOR_COUNT && ancestorVsize <= MAX_ANCESTOR_VSIZE,
+        // `packageFeeOf`: whole numbers, at most 24 ancestors (`MAX_UNCONFIRMED_ANCESTORS` of the device) and
+        // `MAX_ANCESTOR_VSIZE`.
+        [ancestorFee, ancestorCount, ancestorVsize].every(Number.isSafeInteger) &&
+          ancestorCount >= 1 &&
+          ancestorCount <= 24 &&
+          ancestorVsize >= 0 &&
+          ancestorVsize <= MAX_ANCESTOR_VSIZE,
         plan.fee <= Math.ceil((steps * plan.vsize) / 10) + ancestorFee,
       ]).toEqual([round, true, true, true, true, true, true, true, true]);
       // Exactly the least fee: the miner with the rate as its minimum takes the child at the planned fee whichever way
@@ -3099,6 +3123,17 @@ describe('prepareSpeedUp', () => {
     await expect(
       wide.service.prepareSpeedUp(ACCOUNT, REGTEST, wide.payment.txid, { feeRateSatPerVb: 15.1 }),
     ).resolves.toMatchObject({ feeRateLimits: { max: 1_000 } });
+    // The bounds hold whatever `customFeeRate` says.
+    const off = await sent({ switches: { nextBlockFee: false } });
+    jest
+      .spyOn(off.features, 'isEnabled')
+      .mockImplementation(
+        (feature) =>
+          feature !== 'customFeeRate' && feature !== 'nextBlockFee' && feature !== 'transactionPasskeyConfirmation',
+      );
+    expect(
+      await details(() => off.service.prepareSpeedUp(ACCOUNT, REGTEST, off.payment.txid, { feeRateSatPerVb: 15.1 })),
+    ).toMatchObject({ code: 'FeeRateOutOfRange', min: 0.1, max: 15 });
   });
 
   // The search for `min` stops at `max` of the bounds of a custom fee rate (here 15): a payment whose
@@ -3462,6 +3497,8 @@ describe('prepareChildPaysForParent', () => {
   it('spends the wallet’s outputs of the parent to the wallet with a fee for both', async () => {
     const context = incoming();
     const prepared = await child(context);
+    // `packageFeeRate` is only in the outgoing answer.
+    expect(prepared).not.toHaveProperty('packageFeeRate');
     expect(prepared).toMatchObject({
       kind: 'childPaysForParent',
       parentTxid: context.parent,
@@ -3605,6 +3642,24 @@ describe('prepareChildPaysForParent', () => {
       context.store.mempool.set(foreign.txid, { txid: foreign.txid, fee: 100, vsize: 200, parents: [] });
       expect(await walletCodeAsync(() => child(context, {}, foreign.txid))).toEqual(unknown);
     }
+    // Nor is a stored chain beyond the ancestor limits.
+    const deep = context.store.fund(30_000, 'd', FOREIGN, false);
+    context.store.parents.set(deep.txid, {
+      status: 'mempool',
+      blockHeight: null,
+      rawHex: context.store.transactions.get(deep.txid) as string,
+    });
+    const chain = Array.from({ length: 30 }, (_, index) => index.toString(16).padStart(64, 'd'));
+    context.store.mempool.set(deep.txid, { txid: deep.txid, fee: 100, vsize: 200, parents: [chain[0]] });
+    chain.forEach((txid, index) =>
+      context.store.mempool.set(txid, {
+        txid,
+        fee: 100,
+        vsize: 200,
+        parents: index + 1 < chain.length ? [chain[index + 1]] : [],
+      }),
+    );
+    expect(await walletCodeAsync(() => child(context, {}, deep.txid))).toEqual(unknown);
     // The same transaction answers its state to an account it pays (CHANGE is no output of it, RECEIVE is).
     context.store.synced(CHANGE);
     context.store.parents.get(context.parent)!.status = 'dropped';
@@ -3838,6 +3893,19 @@ describe('prepareChildPaysForParent', () => {
     // With all its outputs spent as well, the route answers ParentReplaced before OutputAlreadySpent.
     store.outputs.find((output) => output.txid === payment.txid && output.vout === vout)!.spentBy = 'e'.repeat(64);
     expect(await walletCodeAsync(childOf)).toEqual({ status: 409, code: 'ParentReplaced' });
+    // Out of date, it answers its state only to a party: its sender is sent to the outgoing route, and an account it
+    // does not pay gets the answer to an unknown txid.
+    const childFor = (account: string, address: string) =>
+      service.prepareChildPaysForParent(account, REGTEST, payment.txid, { addresses: [address], feeRateSatPerVb: 10 });
+    expect(await walletCodeAsync(() => childFor(ACCOUNT, RECEIVE))).toEqual({
+      status: 409,
+      code: 'ParentIsOutgoingPayment',
+    });
+    store.synced(FOREIGN);
+    expect(await walletCodeAsync(() => childFor('third-account', FOREIGN))).toEqual({
+      status: 404,
+      code: 'ParentNotFound',
+    });
     // Off: nothing is read.
     jest.spyOn(features, 'isEnabled').mockImplementation(speedUpOff);
     const read = jest.spyOn(store, 'speedUpParents');

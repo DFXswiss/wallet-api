@@ -139,12 +139,20 @@ describe('wallet exception filter', () => {
         replacedBy: txid,
       },
     });
+    // Every hex digit, the decimal ones as well.
+    const digits = '0123456789abcdef'.repeat(4);
+    expect(respond(walletError(409, 'PaymentSpedUp', { replacedBy: digits })).body).toMatchObject({
+      replacedBy: digits,
+    });
     for (const replacedBy of [
       'AB'.repeat(32),
       'ab'.repeat(31),
       'ab'.repeat(31) + 'a',
+      'z'.repeat(64),
       `${txid}0`,
       ` ${txid}`,
+      `${txid}\nmore`,
+      [txid],
       7,
       null,
       undefined,

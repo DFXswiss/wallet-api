@@ -495,6 +495,30 @@ describe('speeding up a transaction of a prf and of a password account (Postgres
     expect(await owner.query(`SELECT 1 FROM bitcoin_prepared_payment WHERE parent_txid = $1`, [parent])).toEqual([]);
   });
 
+  // A transaction answers its state only to an account that sent it or that it pays, also once it is out of date.
+  it('answers an out-of-date payment as its sender’s payment, and to another account as an unknown txid', async () => {
+    const { token, payment } = await spedUpPayment('prf');
+    await owner.query(
+      `INSERT INTO btc_transaction (blockchain, txid, raw_hex, block_height, vsize, fee, status, synced_at,
+         unconfirmed_parents)
+       VALUES ($1, $2, $3, NULL, 141, 282, 'mempool', now(), false)`,
+      [REGTEST, payment.txid, signedHex(payment)],
+    );
+    const child = () =>
+      call(
+        'POST',
+        `${BITCOIN}/incoming/${payment.txid}/speed-up`,
+        { addresses: [RECEIVE], feeRateSatPerVb: 10 },
+        token,
+      );
+    expect(await child()).toMatchObject({ status: 409, body: { code: 'ParentIsOutgoingPayment' } });
+    // The same out-of-date payment as one of another account of this service: it pays none of `addresses`.
+    const other = '00000000-0000-4000-8000-0000000000d2';
+    await owner.query(`INSERT INTO "wallet_account" ("id") VALUES ($1)`, [other]);
+    await owner.query(`UPDATE btc_outgoing_transaction SET wallet_account_id = $1`, [other]);
+    expect(await child()).toMatchObject({ status: 404, body: { code: 'ParentNotFound' } });
+  });
+
   it('answers the rates a miner takes the parent at now and the child at, over an unconfirmed grandparent', async () => {
     const token = await wallet('prf');
     const parent = await storeOutput(30_000, '7', false);
