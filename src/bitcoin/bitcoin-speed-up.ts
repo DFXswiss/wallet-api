@@ -274,9 +274,9 @@ export const txidBefore = (a: string, b: string): boolean =>
  * rate ({@link deficit}) and the package rate of a version ({@link rateOf}) come from the same order, so they agree.
  *
  * Bitcoin Core (v29.0) assembles a block by ancestor score (`BlockAssembler::addPackageTxs`, src/node/miner.cpp
- * lines 299-439): of the transactions not taken yet it takes the one that sorts first (lines 346-360) together with its
+ * lines 299-438): of the transactions not taken yet it takes the one that sorts first (lines 346-366) together with its
  * ancestors not taken yet, then subtracts what it took from the ancestor totals of their descendants
- * (`UpdatePackagesForAdded`, lines 251-276; src/node/miner.h lines 132-135). The order is
+ * (`UpdatePackagesForAdded`, lines 251-276; src/node/miner.h lines 132-137). The order is
  * `CompareTxMemPoolEntryByAncestorFee` (src/txmempool.h lines 163-201): the LOWER of a transaction's own rate and its
  * rate with those ancestors (lines 186-200), the higher first. So a transaction is never taken at more than its own rate,
  * and an ancestor that pays more than the version is taken before it, whatever its own ancestors pay.
@@ -287,7 +287,7 @@ export const txidBefore = (a: string, b: string): boolean =>
  * depend on the order of the map (the order the walk found the ancestors in). Core takes the next entry from two
  * indexes, the entries none of whose ancestors are taken yet (`mapTx` by `ancestor_score`) and those with ancestors
  * taken (`mapModifiedTx`), each sorted by that comparison, and takes the modified one only when it sorts first
- * (src/node/miner.cpp lines 346-364): of all entries not taken yet, the first by score and then by txid, as here.
+ * (src/node/miner.cpp lines 346-366): of all entries not taken yet, the first by score and then by txid, as here.
  * Every ancestor's fee must be known ({@link assertAncestryKnown}). Only the version's own txid is not known before it
  * is signed: its ties are counted as each method says.
  */

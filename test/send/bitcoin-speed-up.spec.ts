@@ -1574,9 +1574,9 @@ describe('the plan of a replace-by-fee speed-up', () => {
  *   own fee and size when `fee × sizeWithAncestors <= feesWithAncestors × size`, else the totals (lines 186-200), the
  *   higher key first; on a tie the lower hash ({@link coreHashLess}), and a tie of the version, whose hash is not known
  *   before signing, as `versionFirst` of {@link coreSelection} says;
- * - the entry is added with its ancestors not in the block yet (`addPackageTxs`, src/node/miner.cpp lines 299-439), and
+ * - the entry is added with its ancestors not in the block yet (`addPackageTxs`, src/node/miner.cpp lines 299-438), and
  *   every remaining entry that descends from an added one loses its fee and size from its totals
- *   (`UpdatePackagesForAdded`, lines 251-276; `update_for_parent_inclusion`, miner.h lines 132-135).
+ *   (`UpdatePackagesForAdded`, lines 251-276; `update_for_parent_inclusion`, miner.h lines 132-137).
  * Answers the key of the version when it is selected, rounded up to 0.1 sat/vB ({@link coreScore} is that key exact).
  */
 function coreRate(fee: number, vsize: number, ancestors: ReadonlyMap<string, MempoolAncestor>): number {
