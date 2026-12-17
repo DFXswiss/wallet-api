@@ -2057,9 +2057,7 @@ account (its outbox row with `replacesTxid: null`), body `{ feeRateSatPerVb, add
   itself or an older speed-up while a newer speed-up is out. The sync service sets every older version of a payment to
   `replaced` once a newer version is in a block, ends every newer version than the one in a block `rejected` at once
   (`last_error` `superseded: an older version of the payment is in a block`; it can never be in a block, and the
-  node would refuse it; it stays so while the chain sync still lists it in the mempool and the older version is still
-  in a block), and sends no version again
-  while a newer one is in the mempool or a block. A speed-up the node
+  node would refuse it), and sends no version again while a newer one is in the mempool or a block. A speed-up the node
   refuses ends `rejected` as well; the version before it stays out and followed. Until the sync service has ended a
   newer version, wallet-api reads the same: the live version (`currentTxid` of the outgoing row, and what the route
   replaces) is the version in a block, the route and the row answer `PaymentAlreadyConfirmed` (also while the payment

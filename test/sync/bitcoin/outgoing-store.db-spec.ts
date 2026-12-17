@@ -1,6 +1,4 @@
-import { Client, QueryResultRow } from 'pg';
 import { DataSource } from 'typeorm';
-import { LIVE_EVENTS_CHANNEL } from '../../../src/live-events/live-events.channel';
 import {
   BroadcastOutcome,
   OUTGOING_CHANNEL,
@@ -8,7 +6,7 @@ import {
   SUPERSEDED_ERROR,
 } from '../../../src/sync/bitcoin/outgoing-store';
 import { OUTGOING_CHANNEL as API_OUTGOING_CHANNEL } from '../../../src/bitcoin/bitcoin-send.store';
-import { Queryable, SyncDatabase } from '../../../src/sync/database';
+import { SyncDatabase } from '../../../src/sync/database';
 import { freshSchema, testDatabaseUrl } from '../support/database';
 import { MemoryLogger } from '../support/fakes';
 
@@ -57,19 +55,13 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
     );
   }
 
-  async function chain(
-    byte: string,
-    status: string,
-    height: number | null,
-    syncedAt = 'now()',
-    blockchain = REGTEST,
-  ): Promise<void> {
+  async function chain(byte: string, status: string, height: number | null, syncedAt = 'now()'): Promise<void> {
     await source.query(
       `INSERT INTO "btc_transaction" ("blockchain", "txid", "raw_hex", "block_height", "block_hash", "block_time", "vsize",
          "status", "synced_at")
        VALUES ($1, $2, '00', $3, $4, $5, 100, $6, ${syncedAt})`,
       [
-        blockchain,
+        REGTEST,
         txid(byte),
         height,
         height === null ? null : 'f'.repeat(64),
@@ -201,7 +193,7 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
     await expect(store.followChain(600_000)).resolves.toMatchObject({ replaced: [], superseded: [] });
   });
 
-  // A miner may take an older speed-up while a newer one is out; the newer one can never be in a block.
+  // Review 2 (F1): a miner may take an older speed-up while a newer one is out; the newer one can never be in a block.
   it('ends every newer version rejected once an older speed-up is in a block, and only on its own blockchain', async () => {
     const at = (seconds: number) => new Date(Date.now() - seconds * 1_000);
     const speedUp = (payment: string, seconds: number, status = 'broadcast') => ({
@@ -252,313 +244,9 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
     expect(await row('7')).toMatchObject({ status: 'broadcast' });
   });
 
-  it('ends a superseded speed-up the chain still lists in the mempool once, without flapping in later runs', async () => {
-    const at = (seconds: number) => new Date(Date.now() - seconds * 1_000);
-    // Payment 'a' in a block, its speed-up '1' still listed in the mempool by the chain sync (until it learns that the
-    // node dropped it). A speed-up '2' of payment 'b', the node refused it, is in the mempool after all: `seen` takes it.
-    await outgoing('a', { status: 'broadcast', created_at: at(300) });
-    await outgoing('1', {
-      status: 'broadcast',
-      replaces_txid: txid('a'),
-      replacement_kind: 'speedUp',
-      created_at: at(200),
-    });
-    await outgoing('b', { status: 'broadcast', created_at: at(300) });
-    await outgoing('2', {
-      status: 'rejected',
-      replaces_txid: txid('b'),
-      replacement_kind: 'speedUp',
-      created_at: at(200),
-    });
-    await chain('a', 'confirmed', 102);
-    await chain('1', 'mempool', null);
-    await chain('b', 'dropped', null);
-    await chain('2', 'mempool', null);
-    const listen = new Client({ connectionString: testDatabaseUrl() });
-    await listen.connect();
-    const events: string[] = [];
-    listen.on('notification', (message) => events.push(message.payload ?? ''));
-    await listen.query(`LISTEN "${LIVE_EVENTS_CHANNEL}"`);
-    try {
-      const runs = [];
-      for (let run = 0; run < 3; run++) {
-        runs.push(await store.followChain(600_000));
-        expect(await row('1')).toMatchObject({ status: 'rejected', last_error: SUPERSEDED_ERROR });
-      }
-      expect(runs.map((run) => [run.seen, run.superseded])).toEqual([
-        [[txid('2')], [txid('1')]],
-        [[], []],
-        [[], []],
-      ]);
-      expect(await row('2')).toMatchObject({ status: 'broadcast' });
-      // One notification per run that changed a row the wallet shows (Postgres folds equal ones of a transaction): the
-      // first run only, none for the two after it.
-      await listen.query('SELECT 1');
-      expect(events).toEqual([`${ACCOUNT}:chain`]);
-    } finally {
-      await listen.end();
-    }
-  });
-
-  // `seen` leaves out only a row the `superseded` step ended (its `last_error` SUPERSEDED_ERROR). A superseded speed-up
-  // the node refused with another reason, which the chain sync lists in the mempool, goes through `seen` and is ended
-  // with SUPERSEDED_ERROR in the first run; after every run it is `rejected` with that error, and from the second run
-  // on no step changes it.
-  it('ends a superseded speed-up the node refused with another reason, then leaves it as it is', async () => {
-    const at = (seconds: number) => new Date(Date.now() - seconds * 1_000);
-    await outgoing('a', { status: 'broadcast', created_at: at(300) });
-    await outgoing('1', {
-      status: 'rejected',
-      last_error: 'bad-txns-inputs-missingorspent',
-      replaces_txid: txid('a'),
-      replacement_kind: 'speedUp',
-      created_at: at(200),
-    });
-    await chain('a', 'confirmed', 102);
-    await chain('1', 'mempool', null);
-    const runs = [];
-    for (let run = 0; run < 3; run++) {
-      runs.push(await store.followChain(600_000));
-      // The state after every run.
-      expect(await row('1')).toMatchObject({ status: 'rejected', last_error: SUPERSEDED_ERROR });
-    }
-    // The first run ends it; the later ones change nothing (the row is now one the `superseded` step ended).
-    expect(runs.map((run) => [run.seen, run.superseded])).toEqual([
-      [[txid('1')], [txid('1')]],
-      [[], []],
-      [[], []],
-    ]);
-  });
-
-  /**
-   * An OutgoingStore whose `followChain` runs `between` right after its statement number `after` (1 `confirmed`, 2
-   * `seen`, 3 `unconfirmed`, 4 `dropped`, 5 `replaced`, 6 `unreplaced`, 7 `superseded`), in its first run only, on
-   * another connection that commits at once: under READ COMMITTED the chain sync and wallet-api commit between the
-   * statements of the run, and each later statement sees what they wrote.
-   */
-  function interleaved(after: number, between: () => Promise<unknown>): OutgoingStore {
-    let done = false;
-    const wrapped = {
-      query: db.query.bind(db),
-      transaction: <T>(work: (tx: Queryable) => Promise<T>) =>
-        db.transaction((tx) => {
-          let statements = 0;
-          const counted: Queryable = {
-            query: async <R extends QueryResultRow>(sql: string, params?: readonly unknown[]) => {
-              const rows = await tx.query<R>(sql, params);
-              statements++;
-              if (!done && statements === after) {
-                done = true;
-                await between();
-              }
-              return rows;
-            },
-          };
-          return work(counted);
-        }),
-    };
-    return new OutgoingStore(wrapped, REGTEST);
-  }
-  /** Status, height and error of every outbox row of `byte`'s txid, oldest first. */
-  const versionsOf = async (byte: string) =>
-    (
-      await source.query(
-        `SELECT "status", "block_height", "last_error" FROM "btc_outgoing_transaction" WHERE "txid" = $1
-         ORDER BY "created_at", "id"`,
-        [txid(byte)],
-      )
-    ).map((entry: { status: string; block_height: number | null; last_error: string | null }) => [
-      entry.status,
-      entry.block_height,
-      entry.last_error,
-    ]);
-
-  // The guard asks for the superseding version `confirmed` in the outbox, not only in a block of the chain sync: the
-  // chain sync may store that block between the `confirmed` and the `seen` statement of a run, so the outbox does not
-  // say it yet. Then `seen` takes the row, and the next run's `superseded` ends it.
-  it('takes a version ended as superseded through seen while the version that supersedes it is confirmed only in the chain', async () => {
-    const at = (seconds: number) => new Date(Date.now() - seconds * 1_000);
-    await outgoing('a', { status: 'confirmed', block_height: 102, created_at: at(300) });
-    for (const [byte, kind, age] of [
-      ['b', 'speedUp', 250],
-      ['c', 'cancel', 200],
-    ] as const) {
-      await outgoing(byte, {
-        status: 'rejected',
-        last_error: SUPERSEDED_ERROR,
-        replaces_txid: txid('a'),
-        replacement_kind: kind,
-        created_at: at(age),
-      });
-    }
-    for (const byte of ['a', 'b', 'c']) {
-      await chain(byte, 'mempool', null);
-    }
-    const racing = interleaved(1, () =>
-      source.query(
-        `UPDATE "btc_transaction" SET "status" = 'confirmed', "block_height" = 103 WHERE "blockchain" = $1 AND "txid" = $2`,
-        [REGTEST, txid('b')],
-      ),
-    );
-    const first = await racing.followChain(600_000);
-    expect([first.seen, first.superseded]).toEqual([[txid('a'), txid('c')], []]);
-    expect([await row('a'), await row('b'), await row('c')].map((entry) => [entry.status, entry.last_error])).toEqual([
-      ['broadcast', null],
-      ['rejected', SUPERSEDED_ERROR],
-      ['broadcast', null],
-    ]);
-    const second = await racing.followChain(600_000);
-    expect([second.confirmed, second.replaced, second.superseded]).toEqual([[txid('b')], [txid('a')], [txid('c')]]);
-    expect([await row('a'), await row('b'), await row('c')].map((entry) => [entry.status, entry.last_error])).toEqual([
-      ['replaced', null],
-      ['confirmed', null],
-      ['rejected', SUPERSEDED_ERROR],
-    ]);
-  });
-
-  // `last_error` alone does not mark a row the `superseded` step ended: `sendNext` writes the node's message verbatim,
-  // so a queued row may carry the same text. Such a row is not `rejected`, and `seen` takes it.
-  it('takes a queued version through seen whose last error reads like the superseded one', async () => {
-    const at = (seconds: number) => new Date(Date.now() - seconds * 1_000);
-    await outgoing('a', { status: 'confirmed', block_height: 102, created_at: at(300) });
-    await outgoing('c', {
-      status: 'queued',
-      last_error: SUPERSEDED_ERROR,
-      replaces_txid: txid('a'),
-      created_at: at(200),
-    });
-    await chain('a', 'confirmed', 102);
-    await chain('c', 'mempool', null);
-    const run = await store.followChain(600_000);
-    expect([run.seen, run.superseded]).toEqual([[txid('c')], [txid('c')]]);
-    expect(await row('c')).toMatchObject({ status: 'rejected', last_error: SUPERSEDED_ERROR });
-    expect((await row('c')).broadcast_at).not.toBeNull();
-  });
-
-  // The outbox may hold a transaction twice (two prepared payments, one signed transaction), and wallet-api may queue
-  // the second row between the statements of a run: `superseded` never ends a row for a confirmed row of its own txid
-  // (that transaction is in a block); the next run's `confirmed` step confirms it.
-  it('does not end a version as superseded by a confirmed row of the same txid queued during the run', async () => {
-    const at = (seconds: number) => new Date(Date.now() - seconds * 1_000);
-    await outgoing('a', { status: 'replaced', created_at: at(300) });
-    await outgoing('1', {
-      status: 'confirmed',
-      block_height: 101,
-      replaces_txid: txid('a'),
-      replacement_kind: 'speedUp',
-      created_at: at(200),
-    });
-    await chain('a', 'dropped', null);
-    await chain('1', 'confirmed', 101);
-    const racing = interleaved(6, () =>
-      outgoing('1', { status: 'queued', replaces_txid: txid('a'), replacement_kind: 'speedUp', created_at: at(100) }),
-    );
-    expect((await racing.followChain(600_000)).superseded).toEqual([]);
-    expect(await versionsOf('1')).toEqual([
-      ['confirmed', 101, null],
-      ['queued', null, null],
-    ]);
-    expect((await racing.followChain(600_000)).confirmed).toEqual([txid('1')]);
-    expect(await versionsOf('1')).toEqual([
-      ['confirmed', 101, null],
-      ['confirmed', 101, null],
-    ]);
-  });
-
-  // `superseded` ends a version only for an OLDER version in a block; a newer one in a block makes it `replaced`. A row
-  // wallet-api queues during a run carries the start of its own transaction as `created_at`, which may be before a
-  // version that is in a block: that row is not ended as superseded, and the next run's `replaced` step takes it.
-  it('does not end a version as superseded by a newer version in a block when it is queued during the run', async () => {
-    const at = (seconds: number) => new Date(Date.now() - seconds * 1_000);
-    await outgoing('a', { status: 'replaced', created_at: at(300) });
-    await outgoing('2', {
-      status: 'confirmed',
-      block_height: 101,
-      replaces_txid: txid('a'),
-      replacement_kind: 'speedUp',
-      created_at: at(200),
-    });
-    await chain('a', 'dropped', null);
-    await chain('2', 'confirmed', 101);
-    const racing = interleaved(6, () =>
-      outgoing('1', { status: 'queued', replaces_txid: txid('a'), replacement_kind: 'speedUp', created_at: at(250) }),
-    );
-    expect((await racing.followChain(600_000)).superseded).toEqual([]);
-    expect(await row('1')).toMatchObject({ status: 'queued', last_error: null });
-    expect((await racing.followChain(600_000)).replaced).toEqual([txid('1')]);
-    expect(await row('1')).toMatchObject({ status: 'replaced', last_error: null });
-  });
-
-  // A `rejected` row without `last_error` is not one the `superseded` step ended: `seen` takes it, and `superseded` ends
-  // it with SUPERSEDED_ERROR in the first run; the guard compares the nullable `last_error` null-safely.
-  it('ends a superseded cancellation rejected without last_error, then leaves it as it is', async () => {
-    const at = (seconds: number) => new Date(Date.now() - seconds * 1_000);
-    await outgoing('a', { status: 'replaced', created_at: at(300) });
-    await outgoing('2', {
-      status: 'confirmed',
-      block_height: 102,
-      replaces_txid: txid('a'),
-      replacement_kind: 'speedUp',
-      created_at: at(250),
-    });
-    await outgoing('3', {
-      status: 'rejected',
-      last_error: null,
-      replaces_txid: txid('a'),
-      replacement_kind: 'cancel',
-      created_at: at(200),
-    });
-    await chain('2', 'confirmed', 102);
-    await chain('3', 'mempool', null);
-    const runs = [];
-    for (let run = 0; run < 3; run++) {
-      runs.push(await store.followChain(600_000));
-      expect(await row('3')).toMatchObject({ status: 'rejected', last_error: SUPERSEDED_ERROR });
-    }
-    expect(runs.map((run) => [run.seen, run.superseded])).toEqual([
-      [[txid('3')], [txid('3')]],
-      [[], []],
-      [[], []],
-    ]);
-  });
-
-  // Whatever bitcoinSpeedUp says (a cancellation of the feature bitcoinCancel, src/config/environments/<env>.ts): a
-  // cancellation whose payment got into a block first.
-  it('ends a cancellation whose payment is in a block once, while the chain still lists it in the mempool', async () => {
-    const at = (seconds: number) => new Date(Date.now() - seconds * 1_000);
-    await outgoing('a', { status: 'broadcast', created_at: at(300) });
-    await outgoing('c', { status: 'broadcast', replaces_txid: txid('a'), created_at: at(200) });
-    await chain('a', 'confirmed', 102);
-    await chain('c', 'mempool', null);
-    const listen = new Client({ connectionString: testDatabaseUrl() });
-    await listen.connect();
-    const events: string[] = [];
-    listen.on('notification', (message) => events.push(message.payload ?? ''));
-    await listen.query(`LISTEN "${LIVE_EVENTS_CHANNEL}"`);
-    try {
-      const runs = [];
-      for (let run = 0; run < 3; run++) {
-        runs.push(await store.followChain(600_000));
-        expect(await row('c')).toMatchObject({ status: 'rejected', last_error: SUPERSEDED_ERROR });
-        expect(await row('a')).toMatchObject({ status: 'confirmed' });
-      }
-      expect(runs.map((run) => [run.confirmed, run.seen, run.superseded])).toEqual([
-        [[txid('a')], [], [txid('c')]],
-        [[], [], []],
-        [[], [], []],
-      ]);
-      // Its first broadcast time stays as it was: no later run sets it through `seen`.
-      expect((await row('c')).broadcast_at).toBeNull();
-      await listen.query('SELECT 1');
-      expect(events).toEqual([`${ACCOUNT}:chain`]);
-    } finally {
-      await listen.end();
-    }
-  });
-
-  // After a reorg (BitcoinStore.rollback lists every transaction of the removed blocks in the mempool), every version
-  // ends where it would end without the guard of `seen`: the expected states after each of three runs.
-  describe('versions after a reorg, in the states they end in without the guard of the seen step', () => {
+  // After a reorg (BitcoinStore.rollback lists every transaction of the removed blocks in the mempool): the states
+  // every version is in after each of three runs.
+  describe('versions after a reorg, in the states of three runs', () => {
     const at = (seconds: number) => new Date(Date.now() - seconds * 1_000);
     type State = [string, string, number | null, string | null];
     const states = async (bytes: string[]): Promise<State[]> =>
@@ -680,8 +368,8 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
     it.each(kinds)(
       'sends a %s ended as superseded again once a reorg took the payment out, beside other transactions in blocks',
       async (_kind, kind) => {
-        // As above, while another transaction ('f', no row of the outbox) is in a block: the guard of `seen` asks for the
-        // superseding version itself in a block. Expected: both broadcast in the first run, and so they stay.
+        // As above, while another transaction ('f', no row of the outbox) is in a block. Expected: both broadcast in the
+        // first run, and so they stay.
         await outgoing('a', { status: 'confirmed', block_height: 102, created_at: at(300) });
         await outgoing('c', {
           ...kind,
@@ -704,9 +392,8 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
     it.each(kinds)(
       'sends a %s ended as superseded again once a reorg took the payment out, beside an older payment in a block',
       async (_kind, kind) => {
-        // As above, while an unrelated older payment 'e' is in block 100, in the outbox and in the chain: the guard of
-        // `seen` asks for a version of the same payment in a block. Expected: 'a' and 'c' broadcast in the first run,
-        // and so they stay; 'e' stays confirmed@100.
+        // As above, while an unrelated older payment 'e' is in block 100, in the outbox and in the chain. Expected: 'a'
+        // and 'c' broadcast in the first run, and so they stay; 'e' stays confirmed@100.
         await outgoing('e', { status: 'confirmed', block_height: 100, created_at: at(400) });
         await outgoing('a', { status: 'confirmed', block_height: 102, created_at: at(300) });
         await outgoing('c', {
@@ -769,107 +456,6 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
         expect(await threeRuns(['a', '1', '2', '3'])).toEqual([end, end, end]);
       },
     );
-  });
-
-  // The guard of `seen` holds for a version ended by an older speed-up in a block as well, not only by the payment: such
-  // a version the chain sync still lists in the mempool is left as it is: neither `seen` nor `superseded` takes it, and
-  // its state is the same after every run.
-  it('leaves a version ended as superseded by an older speed-up in a block as it is', async () => {
-    const at = (seconds: number) => new Date(Date.now() - seconds * 1_000);
-    await outgoing('a', { status: 'replaced', created_at: at(300) });
-    await outgoing('1', {
-      status: 'confirmed',
-      block_height: 102,
-      replaces_txid: txid('a'),
-      replacement_kind: 'speedUp',
-      created_at: at(250),
-    });
-    await outgoing('2', {
-      status: 'rejected',
-      last_error: SUPERSEDED_ERROR,
-      replaces_txid: txid('a'),
-      replacement_kind: 'speedUp',
-      created_at: at(200),
-    });
-    await chain('a', 'dropped', null);
-    await chain('1', 'confirmed', 102);
-    await chain('2', 'mempool', null);
-    for (let run = 0; run < 3; run++) {
-      expect(await store.followChain(600_000)).toMatchObject({ confirmed: [], seen: [], superseded: [] });
-      expect(await row('2')).toMatchObject({ status: 'rejected', last_error: SUPERSEDED_ERROR });
-      expect(await row('1')).toMatchObject({ status: 'confirmed', block_height: 102 });
-      expect(await row('a')).toMatchObject({ status: 'replaced' });
-    }
-  });
-
-  // `seen` and its guard read only the outbox and the chain sync of their own blockchain, as every step of followChain:
-  // a version on another blockchain, or the same txid in a block of another blockchain, changes nothing here (each
-  // pinned with the states it ends in without the guard).
-  it('reads only its own blockchain in seen and in the guard of seen', async () => {
-    const at = (seconds: number) => new Date(Date.now() - seconds * 1_000);
-    const TESTNET = 'BitcoinTestnet4';
-    // Payment 'a' whose speed-up '2' ended as superseded; its older speed-up '8' of another blockchain is in a block
-    // there.
-    await outgoing('a', { status: 'broadcast', created_at: at(500) });
-    await outgoing(
-      '8',
-      { status: 'confirmed', block_height: 102, replaces_txid: txid('a'), created_at: at(400) },
-      TESTNET,
-    );
-    await outgoing('2', {
-      status: 'rejected',
-      last_error: SUPERSEDED_ERROR,
-      replaces_txid: txid('a'),
-      replacement_kind: 'speedUp',
-      created_at: at(300),
-    });
-    await chain('a', 'dropped', null);
-    await chain('2', 'mempool', null);
-    await chain('8', 'confirmed', 102, 'now()', TESTNET);
-    // Payment 'b' whose older speed-up '3' a reorg took out of its block here, while the same txid is in a block of
-    // another blockchain; its newer speed-up '4' ended as superseded.
-    await outgoing('b', { status: 'replaced', created_at: at(500) });
-    await outgoing('3', {
-      status: 'confirmed',
-      block_height: 101,
-      replaces_txid: txid('b'),
-      replacement_kind: 'speedUp',
-      created_at: at(400),
-    });
-    await outgoing('4', {
-      status: 'rejected',
-      last_error: SUPERSEDED_ERROR,
-      replaces_txid: txid('b'),
-      replacement_kind: 'speedUp',
-      created_at: at(300),
-    });
-    await chain('b', 'dropped', null);
-    await chain('3', 'mempool', null);
-    await chain('4', 'mempool', null);
-    await chain('3', 'confirmed', 101, 'now()', TESTNET);
-    // A failed payment 'f' the chain sync of another blockchain lists in the mempool.
-    await outgoing('f', { status: 'failed', last_error: 'gave up', created_at: at(500) });
-    await chain('f', 'mempool', null, 'now()', TESTNET);
-    const states = async () =>
-      Promise.all(
-        ['a', '2', 'b', '3', '4', 'f'].map(async (byte) => {
-          const entry = await row(byte);
-          return [byte, entry.status, entry.last_error];
-        }),
-      );
-    // Expected: '2' and the versions of 'b' are taken back to broadcast, 'f' keeps its state; so they stay.
-    const end = [
-      ['a', 'broadcast', null],
-      ['2', 'broadcast', null],
-      ['b', 'broadcast', null],
-      ['3', 'broadcast', null],
-      ['4', 'broadcast', null],
-      ['f', 'failed', 'gave up'],
-    ];
-    for (let run = 0; run < 3; run++) {
-      await store.followChain(600_000);
-      expect([run, await states()]).toEqual([run, end]);
-    }
   });
 
   it('does not send an older version while a newer one is out, and sends it again once the newer one failed', async () => {

@@ -64,33 +64,6 @@ const replacementIn = (statuses: string) => `EXISTS (SELECT 1 FROM "btc_outgoing
     AND r."txid" <> o."txid" AND r."status" IN (${statuses})
     AND (o."replaces_txid" IS NULL OR (r."created_at", r."id") > (o."created_at", o."id")))`;
 
-/**
- * SQL: the outbox row `o` is a replacement queued after a version of its payment that is in a block (the payment itself,
- * or an earlier replacement of it): it conflicts with that version and can never be in a block
- * ({@link ChainFollow.superseded}). A payment (`replaces_txid` null) never is: nothing is older than it.
- */
-const SUPERSEDED = `EXISTS (SELECT 1 FROM "btc_outgoing_transaction" r
-  WHERE r."blockchain" = o."blockchain" AND r."status" = 'confirmed' AND r."txid" <> o."txid"
-    AND (r."txid" = o."replaces_txid"
-         OR (r."replaces_txid" = o."replaces_txid" AND (r."created_at", r."id") < (o."created_at", o."id"))))`;
-
-/**
- * SQL: the outbox row `o` is one the `superseded` step of {@link OutgoingStore.followChain} ended already (`rejected`
- * with the `last_error` `$3`, {@link SUPERSEDED_ERROR}), and the version that supersedes it is still in a block, in the
- * outbox and in the chain sync's view. Ending it again would change nothing but take it through `broadcast` (a live
- * event, a metric and a log in every run while the chain sync lists it in the mempool). Every other row, among them
- * one whose superseding version a reorg took out of its block, goes through `seen`. The comparison of the nullable
- * `last_error` is null-safe (`IS NOT DISTINCT FROM`): a `rejected` row without one is not such a row, and under
- * `NOT (...)` a null would leave it out of `seen`.
- */
-const ENDED_AS_SUPERSEDED = `o."status" = 'rejected' AND o."last_error" IS NOT DISTINCT FROM $3::text AND EXISTS (
-  SELECT 1 FROM "btc_outgoing_transaction" r
-  JOIN "btc_transaction" rt ON rt."blockchain" = r."blockchain" AND rt."txid" = r."txid"
-    AND rt."status" = 'confirmed' AND rt."block_height" IS NOT NULL
-  WHERE r."blockchain" = o."blockchain" AND r."status" = 'confirmed' AND r."txid" <> o."txid"
-    AND (r."txid" = o."replaces_txid"
-         OR (r."replaces_txid" = o."replaces_txid" AND (r."created_at", r."id") < (o."created_at", o."id"))))`;
-
 export type OutgoingCounts = { queued: number; broadcast: number; oldestQueuedSeconds: number };
 
 type Database = Queryable & Pick<SyncDatabase, 'transaction'>;
@@ -129,8 +102,6 @@ export class OutgoingStore {
          RETURNING o."txid"`,
         [this.blockchain],
       );
-      // A version `superseded` below ended already, which the chain sync still lists in the mempool (until it learns that
-      // the node dropped it), is left as it is: `superseded` would end it `rejected` again in every run.
       const seen = await tx.query<{ txid: string }>(
         `UPDATE "btc_outgoing_transaction" o SET "status" = 'broadcast',
            "broadcast_at" = COALESCE(o."broadcast_at", now()), "confirmed_at" = NULL, "block_height" = NULL,
@@ -138,9 +109,9 @@ export class OutgoingStore {
            "updated_at" = now()
          FROM "btc_transaction" t
          WHERE o."blockchain" = $1 AND t."blockchain" = o."blockchain" AND t."txid" = o."txid"
-           AND t."status" = 'mempool' AND o."status" NOT IN ('broadcast', 'replaced') AND NOT (${ENDED_AS_SUPERSEDED})
+           AND t."status" = 'mempool' AND o."status" NOT IN ('broadcast', 'replaced')
          RETURNING o."txid"`,
-        [this.blockchain, rebroadcastMs, SUPERSEDED_ERROR],
+        [this.blockchain, rebroadcastMs],
       );
       const unconfirmed = await tx.query<{ txid: string }>(
         `UPDATE "btc_outgoing_transaction" o SET "status" = 'broadcast', "confirmed_at" = NULL,
@@ -177,10 +148,15 @@ export class OutgoingStore {
       );
       // A replacement queued after a version of its payment that is in a block (the payment itself, or an earlier
       // replacement of it) conflicts with that version: it ends `rejected` now instead of when the node refuses it
-      // after the pause before it is sent again, so no account shows it as the live version meanwhile.
+      // after the pause before it is sent again, so no account shows it as the live version meanwhile. A payment
+      // (`replaces_txid` null) matches neither condition: nothing is older than it.
       const superseded = await tx.query<{ txid: string }>(
         `UPDATE "btc_outgoing_transaction" o SET "status" = 'rejected', "last_error" = $2, "updated_at" = now()
-         WHERE o."blockchain" = $1 AND o."status" IN ('queued', 'broadcast') AND ${SUPERSEDED}
+         WHERE o."blockchain" = $1 AND o."status" IN ('queued', 'broadcast')
+           AND EXISTS (SELECT 1 FROM "btc_outgoing_transaction" r
+             WHERE r."blockchain" = o."blockchain" AND r."status" = 'confirmed' AND r."txid" <> o."txid"
+               AND (r."txid" = o."replaces_txid"
+                    OR (r."replaces_txid" = o."replaces_txid" AND (r."created_at", r."id") < (o."created_at", o."id"))))
          RETURNING o."txid"`,
         [this.blockchain, SUPERSEDED_ERROR],
       );
