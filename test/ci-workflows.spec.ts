@@ -182,6 +182,21 @@ describe('checkTable', () => {
     has(check(md([...Object.values(ROW), '| Notes | — | — | — | — |'])), '"Notes" links no workflow file');
   });
 
+  it('fails any text beside the link in the workflow cell', () => {
+    const only = 'must be only [name](link)';
+    has(check(replaced('build', '(../.github/workflows/build.yml)', '(../.github/workflows/build.yml) manual')), only);
+    has(check(replaced('build', '[Build]', 'Runs by hand too [Build]')), only);
+    has(check(replaced('build', '[Build]', '[Build, by hand]')), only);
+    has(check(replaced('build', '[Build]', '[Build](x) [Build]')), only);
+    has(check(replaced('cancel', 'Cancel: ', '')), only);
+    has(check(replaced('cancel', 'Cancel: ', 'Cancel by hand: ')), only);
+    has(check(replaced('cancel', ', [b]', ' and [b]')), only);
+    has(check(replaced('cancel', '-b.yml)', '-b.yml) too')), only);
+    const single = '| Cancel: [a](../.github/workflows/cancel-a.yml) | — | — | — | — |';
+    has(check(md([single, '| [b](../.github/workflows/cancel-b.yml) | — | — | — | — |', ...others('cancel')])), only);
+    expect(check(replaced('build', '[Build]', '[Build 2]'))).toEqual([]);
+  });
+
   it('fails a file in two rows', () => {
     has(check(md([...Object.values(ROW), ROW.build])), 'build.yml is in two rows');
     has(check(md([...Object.values(ROW), ROW.dyn])), 'dynamic/q is in two rows');

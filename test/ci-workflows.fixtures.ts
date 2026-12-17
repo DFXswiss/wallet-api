@@ -20,7 +20,8 @@
 // are in MEASUREMENTS. checkTable() fails when
 // - a workflow file is linked by no row or by two, a link names no workflow file, or a row without a link is no
 //   GitHub-managed workflow of DYNAMIC (a one-to-one match); also a file without a WORKFLOWS entry and an entry
-//   without a file;
+//   without a file; also a workflow cell with any text beside its link (only `[Name](link)`, or the combined row
+//   `Group: [a](link), [b](link)`);
 // - a branch cell differs from the canonical cell of a file of its row (a swapped or missing branch included);
 // - the digest of a file's `on` and the `if` of each of its jobs (digestOf) differs from WORKFLOWS: any change of an
 //   event, activity type, branch, path, cron, input or job condition fails until its cells are reviewed and its digest
@@ -544,12 +545,21 @@ export function parseTable(md: string): { rows: { line: number; cells: string[] 
   return { rows, errors };
 }
 
+// A workflow cell: one link whose name is words, or one group word and a colon before two or more such links.
+const LINK = String.raw`\[[A-Za-z0-9]+(?: [A-Za-z0-9]+)*\]\([^)\s]+\)`;
+const SINGLE_LINK = new RegExp(`^${LINK}$`);
+const COMBINED_LINKS = new RegExp(`^[A-Z][a-z]+: ${LINK}(?:, ${LINK})+$`);
+
 /** The files a workflow cell links, or the GitHub-managed workflow it names. */
 function filesOf(cell: string, dynamic: Record<string, DynamicEntry>): { files?: string[]; error?: string } {
   const links = [...cell.matchAll(/\[[^\]]+\]\(([^)]*)\)/g)].map((m) => m[1]);
   if (links.length === 0) {
     const file = Object.keys(dynamic).find((f) => dynamic[f].name === cell);
     return file ? { files: [file] } : { error: `"${cell}" links no workflow file and is no GitHub-managed workflow` };
+  }
+  // Nothing but the link: `[Name](path)`, or the combined row `Group: [a](path), [b](path)`; no text beside a link.
+  if (!(SINGLE_LINK.test(cell) || COMBINED_LINKS.test(cell))) {
+    return { error: `"${cell}" must be only [name](link) or <group>: [a](link), [b](link)` };
   }
   const bad = links.find((l) => !/^\.\.\/\.github\/workflows\/[^/]+\.ya?ml$/.test(l));
   if (bad) return { error: `link ${bad} is not ../.github/workflows/<file>.yml or .yaml` };
