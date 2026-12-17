@@ -279,7 +279,8 @@ export const txidBefore = (a: string, b: string): boolean =>
  * (`UpdatePackagesForAdded`, lines 251-276; src/node/miner.h lines 132-137). The order is
  * `CompareTxMemPoolEntryByAncestorFee` (src/txmempool.h lines 163-201): the LOWER of a transaction's own rate and its
  * rate with those ancestors (lines 186-200), the higher first. So a transaction is never taken at more than its own rate,
- * and an ancestor that pays more than the version is taken before it, whatever its own ancestors pay.
+ * and ancestors that score higher than the version are taken first (with their own ancestors); an ancestor that pays
+ * more than the version but scores lower with its own ancestors is taken with the version.
  *
  * Over the ancestors alone that order does not depend on the version (it is their descendant): {@link taken} is it,
  * each step with the set taken and its score. Two ancestors whose scores tie are ordered by txid as Core orders them
@@ -360,7 +361,9 @@ export class AncestorPackage {
   /**
    * The least fee at which Bitcoin Core's block assembly with `feeRate` as its minimum takes a transaction of `vsize` vB
    * with these ancestors at a score of `feeRate` or more (`BlockAssembler::addPackageTxs`, src/node/miner.cpp: the best
-   * package by ancestor score next, and none once the best one is below the minimum).
+   * package by ancestor score next). Core itself stops at the first package whose fee with its ancestors left is below
+   * the minimum for their size (lines 372-384), not at a score below it: "a score of `feeRate` or more" is the model's
+   * criterion, stricter than Core's stop, so a transaction priced here is taken by Core at the rate.
    *
    * The ancestors are taken in the order of {@link taken} whatever the transaction pays (it is their descendant and
    * changes none of their scores). So the transaction is taken at the rate exactly when, for some take-point j, the first

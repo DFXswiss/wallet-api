@@ -1975,8 +1975,9 @@ account (its outbox row with `replacesTxid: null`), body `{ feeRateSatPerVb, add
   over the vsize of its signed transaction, rounded up to 0.1), and ancestors it pays for make it lower. On a tie of
   the live version itself with a set of ancestors it is counted as taken first, which gives the higher rate. The
   replacement has the same ancestors, so the fee is the higher of two. EXACT in this model: the least fee at which
-  Bitcoin Core's block assembly with the chosen rate as its minimum (it stops at the first package below it) takes the
-  replacement at a score of that rate or more, a tie of the replacement itself with a set of ancestors counted against
+  Bitcoin Core's block assembly with the chosen rate as its minimum takes the replacement at a score of that rate or
+  more (Core itself stops at the first package whose fee with its ancestors left is below that rate, not at a score
+  below it: the score is the model's criterion, stricter than Core's stop), a tie of the replacement itself with a set of ancestors counted against
   it (Core breaks it by the replacement's txid, unknown before signing): `packageFee` is that fee less the rate for
   the replacement's size (never below 0), `ancestorVsize` the vsize of the ancestors a miner takes together with it at
   that fee while `packageFee.fee` is above 0, and 0 when it is 0 (the rate for the replacement's own size already

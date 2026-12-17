@@ -1595,10 +1595,12 @@ function coreReachedRate(fee: number, vsize: number, ancestors: ReadonlyMap<stri
 }
 
 /**
- * Whether the miner of {@link coreRate}, with `rate` as its minimum fee rate, takes a transaction of `vsize` that pays
- * `fee`: `addPackageTxs` stops at the first package whose key is below the minimum ("everything else we might consider
- * has a lower fee rate", src/node/miner.cpp), so the version is taken when every key selected before it and its own are
- * at least the rate. `versionFirst`: whether the version wins a tie of keys (Core compares txids).
+ * Whether the miner of {@link coreRate} takes a transaction of `vsize` that pays `fee` at a key of at least `rate`: every
+ * key selected before it and its own are at least the rate. That is the criterion of the model (README "Speed up a
+ * transaction", `AncestorPackage.leastFee`: taken at a score of the rate or more), and it is stricter than Core's own
+ * stop: `addPackageTxs` stops at the first package whose fee with its ancestors left is below the minimum for their size
+ * (src/node/miner.cpp lines 372-384), not at a key below it, so Core may still take a transaction whose key is below the
+ * rate. `versionFirst`: whether the version wins a tie of keys (Core compares txids).
  */
 function coreTakes(
   fee: number,
@@ -2627,6 +2629,22 @@ describe('a payment of the account on an output of a payment that is sped up', (
 });
 
 describe('prepareSpeedUp', () => {
+  // A remainder below the dust limit goes to the fee, and the replacement pays it: the rate to show is that of the
+  // whole fee, 1,551 sat over 141 vB (11.0), not of the fee before it (1,410 sat, 10.0).
+  it('shows the package rate of the whole fee when the remainder below the dust limit goes to it', async () => {
+    const { service, payment } = await sent({ fund: 41_551 });
+    expect(payment).toMatchObject({ amount: 40_000, fee: 282 });
+    const speedUp = await service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb: 10 });
+    expect(speedUp).toMatchObject({
+      fee: 1_551,
+      vsize: 141,
+      change: 0,
+      changeAddedToFee: 141,
+      feeRate: 11,
+      packageFeeRate: 11,
+    });
+  });
+
   it('replaces the payment with the same payment at the higher fee, from its change', async () => {
     const { service, store, payment } = await sent();
     const signed = signedHex(payment);
