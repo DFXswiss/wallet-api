@@ -935,7 +935,28 @@ describe('BitcoinSendStore and the speed-up (Postgres, role wallet_api)', () => 
       replacement_kind: 'speedUp',
       created_at: ago(200),
     });
-    const read = await store.speedUpParents(REGTEST, [known, onUnknown, unknownFee, txid('a'), known], 25);
+    // One walk per distinct txid (known is named twice), in txid order, and one read of the out-of-date versions.
+    const walks = jest.spyOn(SpendTransaction.prototype, 'mempoolAncestors');
+    const staleReads = jest.spyOn(SpendTransaction.prototype, 'staleInputs');
+    let read: Awaited<ReturnType<typeof store.speedUpParents>>;
+    try {
+      read = await store.speedUpParents(REGTEST, [known, onUnknown, unknownFee, txid('a'), known], 25);
+      expect(walks.mock.calls).toEqual([known, onUnknown, unknownFee, txid('a')].sort().map((id) => [[id], 25]));
+      expect(staleReads.mock.calls).toEqual([[[known, onUnknown, unknownFee, txid('a')].sort()]]);
+    } finally {
+      walks.mockRestore();
+      staleReads.mockRestore();
+    }
+    // Without a txid nothing is read at all.
+    const statements: string[] = [];
+    const recording = {
+      query: (sql: string, parameters?: unknown[]) => {
+        statements.push(sql);
+        return api.query(sql, parameters);
+      },
+    };
+    expect(await store.speedUpParents(REGTEST, [], 25, recording)).toEqual({ stale: [], ancestors: new Map() });
+    expect(statements).toEqual([]);
     expect(read.stale).toEqual([txid('a')]);
     expect([...read.ancestors.keys()]).toEqual([known, onUnknown, unknownFee, txid('a')].sort());
     expect(read.ancestors.get(known)).toEqual(
