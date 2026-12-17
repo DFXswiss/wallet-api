@@ -193,7 +193,7 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
     await expect(store.followChain(600_000)).resolves.toMatchObject({ replaced: [], superseded: [] });
   });
 
-  // Review 2 (F1): a miner may take an older speed-up while a newer one is out; the newer one can never be in a block.
+  // A miner may take an older speed-up while a newer one is out; the newer one can never be in a block.
   it('ends every newer version rejected once an older speed-up is in a block, and only on its own blockchain', async () => {
     const at = (seconds: number) => new Date(Date.now() - seconds * 1_000);
     const speedUp = (payment: string, seconds: number, status = 'broadcast') => ({

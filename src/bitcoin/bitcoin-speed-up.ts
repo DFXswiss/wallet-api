@@ -251,8 +251,11 @@ export type Rate = { fee: number; vsize: number };
 const above = (a: Rate, b: Rate): boolean => a.fee * b.vsize > b.fee * a.vsize;
 
 /**
- * The least whole fee for `vsize` vB above the rate `score`: `fee × score.vsize > score.fee × vsize`. The products are
- * integers below 2^53 (fees and sizes of at most 25 transactions), so the division is exact before it is cut off.
+ * The least whole fee for `vsize` vB above the rate `score`: `fee × score.vsize > score.fee × vsize`. Exact while the
+ * quotient is below 2^36 sat (about 687 BTC): `score.vsize` is at most 101,000 vB (the ancestor limits are checked
+ * first), so the product `score.fee × vsize` is then an integer below 2^53, and the rounded quotient lies within 2^-18
+ * of the true one, nearer than the next integer is to a quotient that is not one (at least 1 / 101,000 away); cut off,
+ * it is the exact floor.
  */
 const feeAbove = (score: Rate, vsize: number): number => Math.floor((score.fee * vsize) / score.vsize) + 1;
 

@@ -502,7 +502,7 @@ describe('the plan of a replace-by-fee speed-up', () => {
         ancestors,
       };
       const package_ = packageRate(currentFee, currentVsize, ancestors);
-      // The package rate is the rate of the set a miner takes the live version with (minedWith, independent of it).
+      // The package rate is the score at which the independent miner takes the live version (coreRate).
       expect(package_).toBe(coreRate(currentFee, currentVsize, ancestors));
       const min = minimumSpeedUpRate(currentFee, currentVsize, ancestors);
       expect(steps(min)).toBe(steps(package_) + 1);
@@ -650,8 +650,9 @@ describe('the plan of a replace-by-fee speed-up', () => {
       t('t4', 2_500, 100, ['t1']),
     ]);
     expect(packageRate(1_500, 300, richer)).toBe(5);
-    // The two children of a cheap parent pay for it and are taken first (b1 with a at 10, then b2 alone at 100); the
-    // version of 141 vB that paid 705 sat follows alone at its own 5.0, so 6 sat/vB is a speed-up: 846 sat.
+    // The two children of a cheap parent pay for it and are taken first (one of them with a at 10, then the other
+    // alone at 100); the version of 141 vB that paid 705 sat follows alone at its own 5.0, so 6 sat/vB is a speed-up:
+    // 846 sat.
     const children = new Map<string, MempoolAncestor>([
       t('a', 1_000, 1_000),
       t('b1', 10_000, 100, ['a']),
@@ -759,9 +760,10 @@ describe('the plan of a replace-by-fee speed-up', () => {
     it('prices a replacement as Core orders the tied ancestors', () => {
       // a2 with a0, a3 with a0 and a1, and a5 with all of them score 4.0. In the order of the walk (a5 first) a5 would be
       // taken first with all, and the replacement would be taken alone at 3.7 for 522 sat. Core takes a2 with a0 first
-      // (the lowest txid), then a1 and a3 (5.0 each, a1 first), then a5 with a4 (3.33); at 522 sat the replacement is
-      // taken after them with a4 and a5 at 1,522 sat over 441 vB, 3.45. At 3.7 it is taken before any of them, with
-      // all six, only when it scores above 4.0: 565 sat ((565 + 3,200) / (141 + 800) is 4.001), the least fee.
+      // (the lowest txid), then a1 and a3 (5.0 each, a1 first); a5 with a4 would then score 3.33, so at 522 sat the
+      // replacement is taken next, with a4 and a5, at 1,522 sat over 441 vB, 3.45. At 3.7 it is taken before any of
+      // them, with all six, only when it scores above 4.0: 565 sat ((565 + 3,200) / (141 + 800) is 4.001), the least
+      // fee.
       const entries = SHAPES.fee.map(([fee, vsize, parents], index) => a(index, fee, vsize, parents));
       for (const [walk, ancestors] of Object.entries(walks(entries))) {
         const plan = planSpeedUp({ ...base, currentFee: 141, currentVsize: 141, feeRate: 3.7, ancestors });
@@ -771,7 +773,8 @@ describe('the plan of a replace-by-fee speed-up', () => {
           141,
           { fee: 43, ancestorCount: 6, ancestorVsize: 800 },
         ]);
-        // At 564 sat it only ties with a5's set (3,764 over 941 vB is 4.0): taken first only if its own txid wins.
+        // At 564 sat it only ties with the sets that score 4.0 (3,764 over 941 vB is 4.0): taken first only if its own
+        // txid wins.
         expect([
           walk,
           coreTakes(565, 141, ancestors, 3.7, false),
@@ -1461,7 +1464,7 @@ describe('the plan of a replace-by-fee speed-up', () => {
     it('answers SpeedUpNotPossible when no rate up to the maximum speeds the payment up', () => {
       const input = over(parent(0), 100, 1_000_000);
       namedMinHolds(input, 1);
-      // The bound of a custom fee rate decides: with a maximum of 250 sat/vB the first example has no accepted rate.
+      // The bound of a custom fee rate decides: with a maximum of 240.9 sat/vB the first example has no accepted rate.
       const capped = { ...over(parent(72_000), 9, 100_000), maxFeeRate: 240.9 };
       expect(refusalAt(capped, 1)).toEqual({ code: 'SpeedUpNotPossible' });
       expect(refusalAt({ ...capped, maxFeeRate: 241 }, 1)).toEqual({ code: 'FeeRateTooLow', min: 241 });
@@ -1471,8 +1474,8 @@ describe('the plan of a replace-by-fee speed-up', () => {
   });
 
   it('answers the package rate of the replacement next to the one of the live version', () => {
-    // A with 20,000 sat change at 2 sat/vB: the live version is taken at 1.5, the replacement with the parent at 2.0;
-    // its own rate, which pays for the parent, is 69.4.
+    // A with 20,000 sat change at 2 sat/vB: the live version is taken at 1.46 (1.5 rounded up), the replacement with
+    // the parent at 2.0; its own rate, which pays for the parent, is 69.38 (69.4 rounded up).
     const a = {
       ...base,
       inputValues: [40_000 + 7_000 + 20_000],
@@ -1490,11 +1493,11 @@ describe('the plan of a replace-by-fee speed-up', () => {
   });
 
   it('compares own rates in whole sat/kvB, cut off, as Bitcoin Core v29.0 does', () => {
-    // The live version: 1,000 sat over 141 vB, 7,092.19 sat/kvB, 7,092 cut off.
+    // The live version: 1,000 sat over 141 vB, 7,092.199 sat/kvB, 7,092 cut off.
     expect(ownRateAbove(1_008, 142, 1_000, 141)).toBe(true); // 7,098.59: 7,098
     expect(ownRateAbove(7_093, 1_000, 1_000, 141)).toBe(true); // exactly 7,093
-    expect(ownRateAbove(1_007, 142, 1_000, 141)).toBe(false); // 7,091.54: lower
-    // 1,000,001 over 141,000 vB is 7,092.204 sat/kvB: higher as an exact fraction, equal cut off, so refused.
+    expect(ownRateAbove(1_007, 142, 1_000, 141)).toBe(false); // 7,091.549: lower
+    // 1,000,001 over 141,000 vB is 7,092.206 sat/kvB: higher as an exact fraction, equal cut off, so refused.
     expect(1_000_001 * 141).toBeGreaterThan(1_000 * 141_000);
     expect(ownRateAbove(1_000_001, 141_000, 1_000, 141)).toBe(false);
   });
@@ -1905,8 +1908,8 @@ describe('the plan of a child that pays for its parent', () => {
 
   it('carries 1 sat for the ancestors when they lack nothing but the parent scores below the rate', () => {
     // t2 (with t1 and t0) scores 20.42 and is taken first below 20.42; P scores 20 after t3. At 20.5 nothing is taken
-    // before the child, and all ancestors together pay 22.8: they lack nothing, yet a miner takes P at 20 without the
-    // child and at 20.5 with it.
+    // before the child, and its five ancestors, P included, together pay 22.65 (38,500 sat over 1,700 vB): they lack
+    // nothing, yet a miner takes P at 20 without the child and at 20.5 with it.
     const lifted = new Map<string, MempoolAncestor>([
       ['t0', { txid: 't0', fee: 3_500, vsize: 500, parents: [] }],
       ['t1', { txid: 't1', fee: 1_000, vsize: 200, parents: ['t0'] }],
@@ -1938,7 +1941,7 @@ describe('the plan of a child that pays for its parent', () => {
 
   // The fee counts a tie of scores against the child (Core breaks it by txid, unknown before signing), and so does the
   // `feeRate` the answer shows: with the tie for it, it would show 22.5, a rate it does not reach when a miner takes
-  // t1 with t0 first (the child is then taken with p and t2, at 15.0).
+  // t1 with t0 first (the child is then taken with p only, after t2 alone: 4,950 sat over 330 vB, 15.0).
   it('answers the feeRate the child reaches with a tie counted against it', () => {
     const tied = new Map<string, MempoolAncestor>([
       ['t0', { txid: 't0', fee: 1_650, vsize: 550, parents: [] }],
@@ -2137,8 +2140,9 @@ describe('the plan of a child that pays for its parent', () => {
   });
 
   it('names the ancestors of the earliest take-point when two take-points cost the same', () => {
-    // At 9 sat/vB a transaction of 100 vB is taken for 601 sat with all 1,000 vB of ancestors, and for the same 601 sat
-    // after t1 alone (900 vB left): the earliest take-point is named, the ancestors taken with it.
+    // At 9 sat/vB a transaction of 100 vB is taken with 601 sat for the ancestors (1,501 sat in all) with all 1,000 vB
+    // of them, and for the same 601 sat after t1 alone (900 vB left): the earliest take-point is named, the ancestors
+    // taken with it.
     const named = new Map<string, MempoolAncestor>([
       ['t0', { txid: 't0', fee: 0, vsize: 300, parents: [] }],
       ['t1', { txid: 't1', fee: 1_500, vsize: 100, parents: [] }],
@@ -2164,9 +2168,9 @@ describe('the plan of a child that pays for its parent', () => {
   });
 
   it('pays exactly the least fee at which a miner takes the child at the rate', () => {
-    // a1 (with a0) scores 7.98 and would be taken alone at 7.9, leaving a3, a2 and p to the child (5,721 sat). A miner
-    // takes the child with all of them already at 5,706 sat (take-point 0: a1's surplus above 7.9 pays part of the rest),
-    // and not at 5,705.
+    // a1 (with a0) scores 7.91 (5,141 sat over 650 vB): a1 with a0 and then a3 (8.0) would be taken alone at 7.9,
+    // leaving a2 and p to the child (5,721 sat). A miner takes the child with all of them already at 5,706 sat
+    // (take-point 0: a1's surplus above 7.9 pays part of the rest), and not at 5,705.
     const upper = new Map<string, MempoolAncestor>([
       ['a0', { txid: 'a0', fee: 141, vsize: 250, parents: [] }],
       ['a1', { txid: 'a1', fee: 5_000, vsize: 400, parents: ['a0'] }],
@@ -3261,13 +3265,13 @@ describe('prepareSpeedUp', () => {
     await submit(context.service, payment);
     const speed = (feeRateSatPerVb: number) =>
       context.service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb });
-    // Its own rate is 4.2 sat/vB, its package's 2: a replacement at 3 sat/vB is mined sooner, and rules 3 and 4 hold.
+    // Its own rate is 4.13 sat/vB, its package's 2: a replacement at 3 sat/vB is mined sooner, and rules 3 and 4 hold.
     expect(await details(() => speed(2))).toMatchObject({ code: 'FeeRateTooLow', min: 2.1 });
     const speedUp = await speed(3);
     expect(speedUp).toMatchObject({
       currentFee: 582,
       currentFeeRate: 2,
-      // The pair to compare: the replacement taken with the parent at 3.0; its own rate, paying for the parent, 6.6.
+      // The pair to compare: the replacement taken with the parent at 3.0; its own rate, paying for the parent, 6.55 (6.6 rounded up).
       packageFeeRate: 3,
       feeRate: 6.6,
       // 423 sat for itself at 3 sat/vB and 500 for what the parent lacks: the parent is paid for once.
