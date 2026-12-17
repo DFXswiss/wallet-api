@@ -1588,6 +1588,65 @@ describe('the plan of a replace-by-fee speed-up', () => {
       }
     });
 
+    it('plans the upward search where the fee for the rate stays within 0.2 sat/vB of the live fee', () => {
+      // Ancestors whose deficit rises and falls along the steps: G pays nothing, nine Y on G pay 1.15 sat/vB, T on all
+      // Y pays 0.4, and A, apart, nothing. The live version is 200 sat over 246 vB, three inputs, no change. A search
+      // that predicted the fee with 0.2 sat/vB for rules 3 and 4 gives the same answers here with 4 plans at 0.1 and 0.2
+      // and 3 at 0.3: the counts pin that the prediction uses the 0.1 sat/vB the plan pays.
+      const id = (i: number) => i.toString(16).padStart(2, '0') + 'ab'.repeat(31);
+      const ys = Array.from({ length: 9 }, (_, i) => id(0x20 + i));
+      const rising = {
+        ...base,
+        inputValues: [28_200, 1_000, 1_000],
+        amount: 30_000,
+        currentFee: 200,
+        currentVsize: 246,
+        hasChange: false,
+        candidates: [coin(50, 'c', 200)],
+        previousBytesBudget: 400_000,
+        maxFeeRate: 10,
+        ancestors: new Map<string, MempoolAncestor>([
+          [id(0x10), { txid: id(0x10), fee: 0, vsize: 200, parents: [] }],
+          ...ys.map((y): [string, MempoolAncestor] => [y, { txid: y, fee: 115, vsize: 100, parents: [id(0x10)] }]),
+          [id(0x30), { txid: id(0x30), fee: 40, vsize: 100, parents: ys }],
+          [id(0x40), { txid: id(0x40), fee: 0, vsize: 1_754, parents: [] }],
+        ]),
+      };
+      const plansOf = (rate: number) => {
+        const plannedSteps = { count: 0 };
+        return [rate, refusalAt({ ...rising, plannedSteps }, rate), plannedSteps.count];
+      };
+      expect([0.1, 0.2, 0.3, 0.4, 0.5].map(plansOf)).toEqual([
+        [0.1, { code: 'FeeRateTooLow', min: 0.5 }, 2],
+        [0.2, { code: 'FeeRateTooLow', min: 0.5 }, 2],
+        [0.3, { code: 'FeeRateTooLow', min: 0.5 }, 2],
+        [0.4, { code: 'FeeRateTooLow', min: 0.5 }, 2],
+        [0.5, { code: 'InsufficientFunds' }, 0],
+      ]);
+    });
+
+    it('takes a remainder of exactly -1 sat as short when it searches the next change', () => {
+      // At 19.4 the replacement that keeps its change (141 vB) lacks exactly 1 sat (30,638 against 30,637), so it drops
+      // the change and pays the 30,637 sat as fee. A search that took a remainder of -1 as enough names 19.9 below.
+      const short = {
+        ...base,
+        inputValues: [114_895],
+        amount: 84_258,
+        currentFee: 29_670,
+        currentVsize: 140,
+        candidates: [coin(943, 'c0', 251), coin(1_981, 'c1', 342)],
+        previousBytesBudget: 1_000_000,
+        ancestors: new Map<string, MempoolAncestor>([['z', { txid: 'z', fee: 190, vsize: 1_448, parents: [] }]]),
+        maxFeeRate: 20.8,
+      };
+      expect(planSpeedUp({ ...short, feeRate: 19.4 })).toMatchObject({ fee: 30_637, change: 0, added: [] });
+      expect([19.5, 19.6, 19.7].map((rate) => refusalAt(short, rate))).toEqual([
+        { code: 'FeeRateTooLow', min: 19.8 },
+        { code: 'FeeRateTooLow', min: 19.8 },
+        { code: 'FeeRateTooLow', min: 19.8 },
+      ]);
+    });
+
     it('names exactly what planning every step names, for random plans under narrow maxima', () => {
       const ROUNDS = Number(process.env.SPEED_UP_ROUNDS ?? 3_000);
       const random = seeded(Number(process.env.SPEED_UP_SEED ?? 0x2a7e));
@@ -1748,25 +1807,40 @@ describe('the plan of a replace-by-fee speed-up', () => {
         const parents = index > 0 && random() < 0.5 ? [`a${index - 1}`] : [];
         ancestors.set(`a${index}`, { txid: `a${index}`, fee: Math.floor(vsize * rate), vsize, parents });
       }
+      // A fifth of the others: a diamond at low rates, whose deficit rises and falls along the first steps: a root G
+      // that pays almost nothing, 2 to 9 children of G that pay around 1 sat/vB, one child T of all of them that pays
+      // little, and an ancestor A apart that pays nothing; a live version that paid 0.1 to 1.5 sat/vB.
+      const diamond = !paidForParents && random() < 0.2;
+      if (diamond) {
+        ancestors.clear();
+        ancestors.set('e0', { txid: 'e0', fee: pick(0, 50), vsize: pick(100, 400), parents: [] });
+        const middle = Array.from({ length: pick(2, 9) }, (_, index) => `d${index}`);
+        middle.forEach((txid) => ancestors.set(txid, { txid, fee: pick(50, 200), vsize: 100, parents: ['e0'] }));
+        ancestors.set('c0', { txid: 'c0', fee: pick(0, 100), vsize: 100, parents: middle });
+        ancestors.set('b0', { txid: 'b0', fee: 0, vsize: pick(500, 3_000), parents: [] });
+      }
       // Destinations of every script length (P2WPKH, P2SH, P2PKH, P2WSH or P2TR) and 1 to 3 inputs: their sizes include
       // multiples of 10 vB, where 0.1 sat/vB of rules 3 and 4 is a whole number of sat.
       const destinationScriptLength = [22, 23, 25, 34][pick(0, 3)];
-      const inputCount = paidForParents ? 1 : pick(1, 3);
+      const inputCount = paidForParents ? 1 : diamond ? 3 : pick(1, 3);
       // The live version with change as the plan estimates it, or any size.
+      // The diamond's live version: three inputs and no change, all of whose remainder went to its fee.
       const currentVsize = paidForParents
         ? estimateVsize(1, [destinationScriptLength, 22])
-        : pick(110, 300) + (inputCount - 1) * 68;
-      const paid = pick(10, 400) / 10;
+        : diamond
+          ? estimateVsize(3, [destinationScriptLength])
+          : pick(110, 300) + (inputCount - 1) * 68;
+      const paid = diamond ? pick(1, 15) / 10 : pick(10, 400) / 10;
       const currentFee =
         feeForVsize(currentVsize, paid) +
-        (count > 0 ? new AncestorPackage(ancestors).deficit(currentVsize, paid).fee : 0) +
+        (ancestors.size > 0 ? new AncestorPackage(ancestors).deficit(currentVsize, paid).fee : 0) +
         (random() < 0.3 ? pick(1, 3_000) : 0);
       const amount = pick(5_000, 300_000);
       // Change for a few steps: each 0.1 sat/vB costs 0.1 sat per vB of the whole package.
       const packageVsize = [...ancestors.values()].reduce((sum, ancestor) => sum + ancestor.vsize, currentVsize);
-      const total = amount + currentFee + pick(0, paidForParents ? Math.ceil(packageVsize / 2) : 6_000);
+      const total = amount + currentFee + (diamond ? 0 : pick(0, paidForParents ? Math.ceil(packageVsize / 2) : 6_000));
       const others = Array.from({ length: inputCount - 1 }, () => pick(1, Math.floor(total / 4)));
-      const shrunk = !paidForParents && random() < 0.4;
+      const shrunk = !paidForParents && !diamond && random() < 0.4;
       const input = {
         ...base,
         inputValues: [total - others.reduce((sum, value) => sum + value, 0), ...others],
@@ -1777,15 +1851,18 @@ describe('the plan of a replace-by-fee speed-up', () => {
         // so that the own-rate rule refuses even plans without coins or change and the searches meet the boundaries
         // just above the floor.
         currentVsize: shrunk ? pick(100, 140) : currentVsize,
-        hasChange: random() < 0.9,
-        // Small and large coins; large ones for states that paid for parents, whose steps cost much.
-        candidates: Array.from({ length: paidForParents ? pick(1, 4) : pick(0, 4) }, (_, index) =>
-          coin(
-            !paidForParents && random() < 0.4 ? pick(300, 5_000) : pick(20_000, 400_000),
-            `c${index}`,
-            pick(100, 700),
-          ),
-        ),
+        hasChange: !diamond && random() < 0.9,
+        // Small and large coins; large ones for states that paid for parents, whose steps cost much; one tiny coin, or
+        // a large one, for the diamond.
+        candidates: diamond
+          ? [coin(random() < 0.5 ? pick(20, 100) : pick(20_000, 400_000), 'c0', 200)]
+          : Array.from({ length: paidForParents ? pick(1, 4) : pick(0, 4) }, (_, index) =>
+              coin(
+                !paidForParents && random() < 0.4 ? pick(300, 5_000) : pick(20_000, 400_000),
+                `c${index}`,
+                pick(100, 700),
+              ),
+            ),
         previousBytesBudget: random() < 0.3 ? pick(200, 2_000) : MAX_PREVIOUS_TRANSACTIONS_BYTES,
         ancestors,
         maxFeeRate: 0,
@@ -1831,18 +1908,19 @@ describe('the plan of a replace-by-fee speed-up', () => {
           }
         }
       }
-      return { input, floor, top, target, built };
+      return { input, floor, top, target, built, diamond };
     }
 
     it('names exactly what a brute force over every step names, for states on the boundaries of the searches', () => {
       // 3 × 1,000 states and about 66,000 requests, each against the brute force: about 1.5 s.
       const SEEDS = [0x51e7, 0xb0d1, 0x7ea5];
       const STATES = Number(process.env.SPEED_UP_BOUNDARY_STATES ?? 1_000);
-      // At least these many requests of each answer, on each boundary and below the floor (at the seeds above: 16,475
-      // plans, 9,967 other refusals, 21,041 FeeRateTooLow, 3,758 FeeRateOutOfRange, 15,429 SpeedUpNotPossible;
-      // 22,116, 19,971 and 20,368 on the three boundaries; 22,671 below the floor; 66,670 requests).
+      // At least these many requests of each answer, on each boundary and below the floor (at the seeds above: 15,151
+      // plans, 12,529 other refusals, 20,751 FeeRateTooLow, 3,729 FeeRateOutOfRange, 13,781 SpeedUpNotPossible;
+      // 21,939, 18,762 and 19,275 on the three boundaries; 22,108 below the floor; 5,720 over the diamond; 65,941
+      // requests).
       // The plans of all requests at the seeds above (see the end of the test).
-      const PLANS_AT_SEEDS = { total: 85_053, weighted: 844_299_119 };
+      const PLANS_AT_SEEDS = { total: 78_224, weighted: 631_448_699 };
       const MINIMUM_COUNTS: Record<string, number> = {
         requests: 50_000,
         planned: 10_000,
@@ -1854,6 +1932,7 @@ describe('the plan of a replace-by-fee speed-up', () => {
         zero: 10_000,
         dust: 10_000,
         belowFloor: 10_000,
+        diamond: 3_000,
       };
       const counts = {
         requests: 0,
@@ -1866,6 +1945,7 @@ describe('the plan of a replace-by-fee speed-up', () => {
         zero: 0,
         dust: 0,
         belowFloor: 0,
+        diamond: 0,
       };
       const mismatches: unknown[] = [];
       // The plans of every request, summed plain and weighted by the request's place: the searches' cost at these seeds.
@@ -1875,7 +1955,7 @@ describe('the plan of a replace-by-fee speed-up', () => {
         const pick = (low: number, high: number) => low + Math.floor(random() * (high - low + 1));
         for (let round = 0; round < STATES; round++) {
           const boundary = BOUNDARIES[round % BOUNDARIES.length];
-          const { input, floor, top, target, built } = boundaryState(pick, random, boundary);
+          const { input, floor, top, target, built, diamond } = boundaryState(pick, random, boundary);
           const steps = new Map<number, ReturnType<typeof stepOf>>();
           const step = (at: number) => {
             if (!steps.has(at)) {
@@ -1942,6 +2022,7 @@ describe('the plan of a replace-by-fee speed-up', () => {
                       : 'other'
             ]++;
             counts.belowFloor += requested < floor ? 1 : 0;
+            counts.diamond += diamond ? 1 : 0;
             counts[boundary] += built ? 1 : 0;
           }
         }
@@ -2099,6 +2180,16 @@ function coreTakes(
 }
 
 /**
+ * The vsize of the ancestors the miner of {@link coreRate} takes together with a version that pays `fee`: those not in
+ * the block when it selects the version, a tie of keys counted against the version.
+ */
+function coreTakenWith(fee: number, vsize: number, ancestors: ReadonlyMap<string, MempoolAncestor>): number {
+  const before = new Set<string>();
+  coreSelection(fee, vsize, ancestors, false, before);
+  return [...ancestors.values()].filter((ancestor) => !before.has(ancestor.txid)).reduce((sum, a) => sum + a.vsize, 0);
+}
+
+/**
  * The key of the version when the miner of {@link coreRate} selects it, exact: [fee, size]; `versionFirst` as in
  * {@link coreSelection}.
  */
@@ -2122,6 +2213,7 @@ function coreSelection(
   vsize: number,
   ancestors: ReadonlyMap<string, MempoolAncestor>,
   versionFirst: boolean,
+  takenBefore?: Set<string>,
 ): Array<[number, number]> {
   type Entry = {
     txid: string;
@@ -2199,6 +2291,8 @@ function coreSelection(
     const chosen = next as Entry;
     selected.push(key(chosen));
     if (chosen.txid === VERSION) {
+      // The ancestors in the block before the version; the rest is taken with it.
+      inBlock.forEach((txid) => takenBefore?.add(txid));
       return selected;
     }
     const added = [chosen.txid, ...[...chosen.ancestorTxids].filter((txid) => !inBlock.has(txid))];
@@ -2419,6 +2513,139 @@ describe('the plan of a child that pays for its parent', () => {
       true,
       false,
     ]);
+  });
+
+  it('names the ancestors a miner takes with the child at the 1 sat more it pays, not at its least fee', () => {
+    // At its least fee (2,101 sat) a miner takes the child after `02` alone, with 10,506 vB; at the 2,102 sat the
+    // prepared child pays it is taken before `02`, with all 12,258 vB.
+    const id = (i: number) => i.toString(16).padStart(2, '0') + 'ab'.repeat(31);
+    const ancestors = new Map<string, MempoolAncestor>([
+      [id(0), { txid: id(0), fee: 49_781, vsize: 2_634, parents: [] }],
+      [id(1), { txid: id(1), fee: 31_196, vsize: 1_608, parents: [id(0)] }],
+      [id(2), { txid: id(2), fee: 33_464, vsize: 1_752, parents: [] }],
+      [id(3), { txid: id(3), fee: 91_448, vsize: 4_763, parents: [id(0)] }],
+      [id(4), { txid: id(4), fee: 28_369, vsize: 1_501, parents: [id(1), id(2), id(3)] }],
+    ]);
+    expect([coreTakenWith(2_101, 110, ancestors), coreTakenWith(2_102, 110, ancestors)]).toEqual([10_506, 12_258]);
+    expect(planChild({ inputValues: [100_000], feeRate: 19.1, parentTxid: id(4), ancestors })).toEqual({
+      vsize: 110,
+      fee: 2_102,
+      value: 97_898,
+      totalInput: 100_000,
+      packageFee: { fee: 1, ancestorCount: 5, ancestorVsize: 12_258 },
+      currentFee: 234_258,
+      currentFeeRate: 19,
+      feeRate: 19.1,
+    });
+  });
+
+  it('names in packageFee what a miner takes with the child at the fee it pays, for random parents', () => {
+    const random = seeded(0x15a7);
+    const pick = (low: number, high: number) => low + Math.floor(random() * (high - low + 1));
+    const txid = () => Array.from({ length: 64 }, () => '0123456789abcdef'[pick(0, 15)]).join('');
+    const counts = { plans: 0, oneSat: 0, earlier: 0 };
+    const mismatches: unknown[] = [];
+    for (let round = 0; round < 3_000; round++) {
+      const ancestors = new Map<string, MempoolAncestor>();
+      const add = (fee: number, vsize: number, parents: string[]) => {
+        const name = txid();
+        ancestors.set(name, { txid: name, fee, vsize, parents });
+        return name;
+      };
+      // Ancestors of the parent, then the parent, which spends every one that nothing else spends: all of them are its
+      // ancestors. Three families: up to 4 with any fees (0 to 50 sat/vB, each spending some of the earlier ones); up to
+      // 4 alternating low and high fees; and the shape of the 1-sat case: a root below a rate that no single one of its
+      // 2 or 3 high-fee children lifts to the rate but all of them together do, often with an ancestor apart that pays
+      // exactly the rate (its score then ties a child that pays exactly the rate), asked at the steps around that rate.
+      const family = round % 3;
+      const center = pick(10, 300);
+      const names: string[] = [];
+      if (family === 2) {
+        const below = pick(1, 10);
+        const rootSize = pick(500, 3_000);
+        const root = add(Math.round((rootSize * (center - below)) / 10), rootSize, []);
+        names.push(root);
+        for (let index = 0; index < pick(2, 3); index++) {
+          const above = pick(1, 10);
+          const size = Math.max(60, Math.round((rootSize * below * pick(40, 90)) / 100 / above));
+          names.push(add(Math.round((size * (center + above)) / 10), size, [root]));
+        }
+        if (random() < 0.7) {
+          // Exactly the rate, or up to 1/55 sat/vB above it: a child of 110 vB then needs 1 or 2 sat above its own
+          // fee to be taken before this ancestor.
+          const size = pick(6, 300) * 10;
+          names.push(add((size * center) / 10 + (random() < 0.5 ? 0 : pick(1, Math.floor(size / 55))), size, []));
+        }
+      } else {
+        for (let index = 0; index < pick(1, 4); index++) {
+          const size = pick(60, 5_000);
+          const rate = family === 0 ? pick(0, 500) : index % 2 === 0 ? pick(0, 300) : pick(100, 600);
+          names.push(
+            add(
+              Math.round((size * rate) / 10),
+              size,
+              names.filter(() => random() < 0.4),
+            ),
+          );
+        }
+      }
+      const spent = new Set([...ancestors.values()].flatMap((ancestor) => ancestor.parents));
+      const size = pick(60, 2_000);
+      // The parent pays below the rate of the 1-sat shape, else any rate.
+      const parentRate = family === 2 ? center - pick(1, 5) : pick(0, 300);
+      const parentTxid = add(
+        Math.round((size * parentRate) / 10),
+        size,
+        names.filter((name) => !spent.has(name)),
+      );
+      const parent = ancestors.get(parentTxid) as MempoolAncestor;
+      const ofParent = new Map([...ancestors].filter(([name]) => name !== parentTxid));
+      const current = Math.round(coreRate(parent.fee as number, parent.vsize, ofParent) * 10);
+      // Every step around the rate of the 1-sat shape above the parent's package rate, else 6 random steps above it.
+      const steps =
+        family === 2
+          ? Array.from({ length: 17 }, (_, index) => center - 8 + index).filter((step) => step > current)
+          : Array.from({ length: 6 }, () => current + pick(1, 40));
+      for (const step of steps) {
+        const rate = step / 10;
+        let plan: ReturnType<typeof planChild>;
+        try {
+          plan = planChild({ inputValues: [1_000_000], feeRate: rate, parentTxid, ancestors });
+        } catch (error) {
+          mismatches.push({ round, rate, refused: errorCode(error as HttpException) });
+          continue;
+        }
+        counts.plans++;
+        // The least fee a miner takes the child at the rate for, a tie counted against it, found by halving.
+        const own = feeForVsize(plan.vsize, rate);
+        let [low, high] = [own, plan.fee];
+        while (low < high) {
+          const middle = Math.floor((low + high) / 2);
+          [low, high] = coreTakes(middle, plan.vsize, ancestors, rate, false) ? [low, middle] : [middle + 1, high];
+        }
+        const ancestorFee = Math.max(low - own, 1);
+        const expected = {
+          fee: ancestorFee,
+          ancestorCount: ancestors.size,
+          ancestorVsize: coreTakenWith(own + ancestorFee, plan.vsize, ancestors),
+        };
+        if (!coreTakes(plan.fee, plan.vsize, ancestors, rate, false) || !isDeepStrictEqual(plan.packageFee, expected)) {
+          mismatches.push({ round, rate, packageFee: plan.packageFee, expected, ancestors: [...ancestors.values()] });
+        }
+        if (low === own) {
+          counts.oneSat++;
+          // The 1 sat lets a miner take the child at an earlier point, with more ancestors than at its least fee.
+          counts.earlier += expected.ancestorVsize > coreTakenWith(own, plan.vsize, ancestors) ? 1 : 0;
+        }
+      }
+    }
+    if (process.env.SPEED_UP_COUNTS) {
+      console.log(JSON.stringify(counts));
+    }
+    expect(mismatches.slice(0, 1)).toEqual([]);
+    // The generator keeps reaching the 1-sat case, and the case where its 1 sat reaches an earlier take-point.
+    // At the seed: 22,613 plans, 852 in the 1-sat case, 258 of them taken at an earlier take-point.
+    expect([counts.plans >= 15_000, counts.oneSat >= 600, counts.earlier >= 200]).toEqual([true, true, true]);
   });
 
   // The fee counts a tie of scores against the child (Core breaks it by txid, unknown before signing), and so does the
@@ -3178,6 +3405,14 @@ describe('prepareSpeedUp', () => {
       feeRate: 11,
       packageFeeRate: 11,
     });
+  });
+
+  it('shows the package rate rounded down and the own rate rounded up when whole sats exceed the rate', async () => {
+    // 10.3 × 141 vB is 1,452.3 sat: the fee is 1,453, the rate a miner takes it at is shown as 10.3 (rounded down, a
+    // rate it reaches), its own rate as 10.4 (rounded up, as every rate the service shows).
+    const { service, payment } = await sent();
+    const speedUp = await service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb: 10.3 });
+    expect(speedUp).toMatchObject({ fee: 1_453, vsize: 141, feeRate: 10.4, packageFeeRate: 10.3 });
   });
 
   it('replaces the payment with the same payment at the higher fee, from its change', async () => {

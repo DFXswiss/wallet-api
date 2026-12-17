@@ -2092,7 +2092,10 @@ fee at which Bitcoin Core's block assembly with the chosen rate as its minimum t
 that rate or more, a tie of the child itself with a set of ancestors counted against it; `packageFee` is that fee less the rate for the
 child's own size. The one exception: when the child alone at the rate for its own size is already taken at the rate
 (the ancestors a miner takes with it pay at least the rate together although the parent's package rate is below
-it), it still carries 1 sat in `packageFee`, because a child that pays nothing for its parent is refused by the device.
+it), it still carries 1 sat in `packageFee`, because a child that pays nothing for its parent is refused by the device;
+its `ancestorVsize` then names the ancestors a miner takes with it at the fee it pays, that 1 sat included (with it a
+miner may take the child at an earlier point, with more ancestors). `ancestorCount` counts all its unconfirmed
+ancestors.
 A new child of the same parent ends the account's child that was prepared before and not submitted (its submit
 answers 410 `PrepareExpired`), so a child can be prepared again at another rate; for the history such a child reserves
 nothing of its parent. 404 `ParentNotFound` when no stored transaction with this txid pays one of `addresses` (or is a

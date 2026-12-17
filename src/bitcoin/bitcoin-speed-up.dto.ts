@@ -199,7 +199,8 @@ export class BitcoinSpeedUpPrepareBaseDto {
       '(the rate for its own size already makes a miner take it), also where a miner takes ancestors with it then. ' +
       '`ancestorCount` is the number of all its unconfirmed ancestors, not only those taken with it. A child carries 1 ' +
       'sat when it alone would be taken, as the device needs some fee for the parent, with `ancestorVsize` the ' +
-      'ancestors taken with it; outgoing, the live fee plus 0.1 sat/vB for the new size may be the higher fee (BIP ' +
+      'ancestors a miner takes with it at the fee it pays (that 1 sat may let it be taken earlier, with more of ' +
+      'them); outgoing, the live fee plus 0.1 sat/vB for the new size may be the higher fee (BIP ' +
       '125). The device checks only bounds on these fields: whole numbers, at most 24 ancestors and 101,000 vB, ' +
       'nothing without an ancestor, `fee` at most the chosen rate times `ancestorVsize` rounded up, and above 0 for a ' +
       'child.',

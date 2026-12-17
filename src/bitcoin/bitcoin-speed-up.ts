@@ -342,9 +342,35 @@ export class AncestorPackage {
    * take-points of each one's least integer fee.
    */
   leastFee(vsize: number, feeRate: number): { fee: number; ancestorVsize: number } {
+    let best = { fee: Number.POSITIVE_INFINITY, ancestorVsize: 0 };
+    for (const point of this.takePoints(vsize, feeRate)) {
+      if (point.fee < best.fee) {
+        best = point;
+      }
+    }
+    return best;
+  }
+
+  /**
+   * The vsize of the ancestors a miner takes together with a transaction of `vsize` vB that pays `fee`, at least its
+   * {@link leastFee} at `feeRate`: a miner meets the take-points in order and takes the transaction at the first one
+   * whose least fee it pays, with the ancestors left there. A fee above the least one may reach an earlier take-point,
+   * with more ancestors (a tie counts against the transaction, as in {@link leastFee}).
+   */
+  takenWith(vsize: number, fee: number, feeRate: number): number {
+    return (this.takePoints(vsize, feeRate).find((point) => point.fee <= fee) as { ancestorVsize: number })
+      .ancestorVsize;
+  }
+
+  /**
+   * The take-points of {@link leastFee} in the order a miner meets them: for each j up to {@link takenAlone}, the least
+   * integer fee at which a transaction of `vsize` vB is taken at `feeRate` or more right after the first j sets of
+   * {@link taken}, and the vsize of the ancestors left to be taken with it there.
+   */
+  private takePoints(vsize: number, feeRate: number): Array<{ fee: number; ancestorVsize: number }> {
     const prefix = this.takenAlone(feeRate);
     let left = this.total;
-    let best = { fee: Number.POSITIVE_INFINITY, ancestorVsize: 0 };
+    const points: Array<{ fee: number; ancestorVsize: number }> = [];
     for (let j = 0; j <= prefix; j++) {
       // At least the rate: its own rate, and its rate with the ancestors left.
       let fee = Math.max(feeForVsize(vsize, feeRate), feeForVsize(vsize + left.vsize, feeRate) - left.fee);
@@ -353,14 +379,12 @@ export class AncestorPackage {
         // Above the next set's score, which is at least the rate: else that set is taken first.
         fee = Math.max(fee, feeAbove(next.score, vsize), feeAbove(next.score, vsize + left.vsize) - left.fee);
       }
-      if (fee < best.fee) {
-        best = { fee, ancestorVsize: left.vsize };
-      }
+      points.push({ fee, ancestorVsize: left.vsize });
       if (j < prefix) {
         left = { fee: left.fee - next.set.fee, vsize: left.vsize - next.set.vsize };
       }
     }
-    return best;
+    return points;
   }
 
   /**
@@ -835,7 +859,8 @@ export type ChildPlan = {
 /**
  * The child that spends the parent's outputs to the wallet: its fee is the least fee at which a miner takes it with the
  * parent and its unconfirmed ancestors at the rate or more ({@link AncestorPackage.leastFee}), except that it carries
- * at least 1 sat for the ancestors (the device refuses a child that pays nothing for its parent). Throws, in this
+ * at least 1 sat for the ancestors (the device refuses a child that pays nothing for its parent); `packageFee` names the
+ * ancestors a miner takes with the child at the fee it pays ({@link AncestorPackage.takenWith}). Throws, in this
  * order, 409 `ParentConfirmed` when `ancestors` lacks the parent, 422 `TooManyUnconfirmedAncestors`, 422
  * `AncestryUnknown`, 422 `ParentFeeSufficient` when the rate is not above `currentFeeRate`, and 422 `OutputBelowCost`
  * when less than the dust limit of a P2WPKH output would remain.
@@ -860,9 +885,14 @@ export function planChildPaysForParent(input: ChildPlanInput): ChildPlan {
   const packageFee =
     deficit.fee > 0
       ? deficit
-      : // The ancestors taken with the child at its least fee: never none here, as the parent would then be taken alone
-        // at the rate, which ParentFeeSufficient refused above.
-        { ...deficit, fee: 1, ancestorVsize: ancestors.leastFee(vsize, input.feeRate).ancestorVsize };
+      : // The ancestors taken with the child at the fee it pays, 1 sat above its least fee (a miner may then take it at
+        // an earlier take-point, with more of them): never none here, as at its least fee the parent would then be taken
+        // alone at the rate, which ParentFeeSufficient refused above, and the earlier take-point leaves no fewer.
+        {
+          ...deficit,
+          fee: 1,
+          ancestorVsize: ancestors.takenWith(vsize, feeForVsize(vsize, input.feeRate) + 1, input.feeRate),
+        };
   const fee = feeForVsize(vsize, input.feeRate) + packageFee.fee;
   const totalInput = input.inputValues.reduce((sum, value) => sum + value, 0);
   const value = totalInput - fee;
