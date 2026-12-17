@@ -546,26 +546,34 @@ export function parseTable(md: string): { rows: { line: number; cells: string[] 
 }
 
 // A workflow cell: one link whose name is words, or a group word of GROUPS and a colon before two or more such links.
-// The only group today is the cancellers' row; a new group word is added here with its row.
-export const GROUPS = ['Cancel'];
+// Each group word names what every file of its row must be; the only group today is the cancellers' row. A new group
+// word is added here with its test.
+export const GROUPS: Record<string, { what: string; holds: (doc: Doc) => boolean }> = {
+  Cancel: { what: 'canceller (every job skipped)', holds: isCanceller },
+};
 const LINK = String.raw`\[[A-Za-z0-9]+(?: [A-Za-z0-9]+)*\]\([^)\s]+\)`;
 const SINGLE_LINK = new RegExp(`^${LINK}$`);
-const COMBINED_LINKS = new RegExp(`^(?:${GROUPS.join('|')}): ${LINK}(?:, ${LINK})+$`);
+const COMBINED_LINKS = new RegExp(`^(${Object.keys(GROUPS).join('|')}): ${LINK}(?:, ${LINK})+$`);
 
-/** The files a workflow cell links, or the GitHub-managed workflow it names. */
-function filesOf(cell: string, dynamic: Record<string, DynamicEntry>): { files?: string[]; error?: string } {
+/** The files a workflow cell links (with the group word of a combined row), or the GitHub-managed workflow it names. */
+function filesOf(
+  cell: string,
+  dynamic: Record<string, DynamicEntry>,
+): { files?: string[]; group?: string; error?: string } {
   const links = [...cell.matchAll(/\[[^\]]+\]\(([^)]*)\)/g)].map((m) => m[1]);
   if (links.length === 0) {
     const file = Object.keys(dynamic).find((f) => dynamic[f].name === cell);
     return file ? { files: [file] } : { error: `"${cell}" links no workflow file and is no GitHub-managed workflow` };
   }
   // Nothing but the link: `[Name](path)`, or the combined row `Group: [a](path), [b](path)`; no text beside a link.
-  if (!(SINGLE_LINK.test(cell) || COMBINED_LINKS.test(cell))) {
-    return { error: `"${cell}" must be only [name](link) or ${GROUPS.join('|')}: [a](link), [b](link)` };
+  const combined = COMBINED_LINKS.exec(cell);
+  if (!(SINGLE_LINK.test(cell) || combined)) {
+    const groups = Object.keys(GROUPS).join('|');
+    return { error: `"${cell}" must be only [name](link) or ${groups}: [a](link), [b](link)` };
   }
   const bad = links.find((l) => !/^\.\.\/\.github\/workflows\/[^/]+\.ya?ml$/.test(l));
   if (bad) return { error: `link ${bad} is not ../.github/workflows/<file>.yml or .yaml` };
-  return { files: links.map((l) => l.slice('../.github/workflows/'.length)) };
+  return { files: links.map((l) => l.slice('../.github/workflows/'.length)), group: combined?.[1] };
 }
 
 export interface CheckOptions {
@@ -606,6 +614,9 @@ export function checkTable(md: string, files: Record<string, Doc>, opts: CheckOp
       if (!isDynamic && !files[file]) {
         errors.push(`${at}: ${file} is no file under .github/workflows`);
         continue;
+      }
+      if (linked.group && !GROUPS[linked.group].holds(files[file])) {
+        errors.push(`${at}: ${file} is in the ${linked.group} row but is no ${GROUPS[linked.group].what}`);
       }
       const entry = isDynamic ? dynamic[file] : workflows[file];
       if (!entry) errors.push(`${at}: WORKFLOWS has no entry for ${file}`);

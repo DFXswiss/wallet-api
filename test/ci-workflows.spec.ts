@@ -192,6 +192,15 @@ describe('checkTable', () => {
     has(check(replaced('cancel', 'Cancel: ', 'Cancel by hand: ')), only);
     has(check(replaced('cancel', 'Cancel: ', 'Manual: ')), only);
     has(check(replaced('cancel', 'Cancel: ', 'Disabled: ')), only);
+    const noCancellers =
+      '| Cancel: [Hand](../.github/workflows/hand.yaml), [Idle](../.github/workflows/idle.yml) | — | — | — | — |';
+    const notCanceller = 'is in the Cancel row but is no canceller';
+    const errors = check(md([noCancellers, ...others('hand').filter((r) => r !== ROW.idle)]));
+    has(errors, `hand.yaml ${notCanceller}`);
+    has(errors, `idle.yml ${notCanceller}`);
+    const mixed = check(replaced('cancel', 'cancel-b.yml)', 'cancel-b.yml), [Hand](../.github/workflows/hand.yaml)'));
+    has(mixed, `hand.yaml ${notCanceller}`);
+    expect(mixed.some((e) => e.includes(`cancel-a.yml ${notCanceller}`))).toBe(false);
     has(check(replaced('cancel', ', [b]', ' and [b]')), only);
     has(check(replaced('cancel', '-b.yml)', '-b.yml) too')), only);
     const single = '| Cancel: [a](../.github/workflows/cancel-a.yml) | — | — | — | — |';
