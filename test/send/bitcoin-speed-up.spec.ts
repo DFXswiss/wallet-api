@@ -795,10 +795,10 @@ describe('the plan of a replace-by-fee speed-up', () => {
     });
 
     it('answers as Core for random packages where the order of tied ancestors decides', () => {
-      // Random ties seldom decide (a tie decides only where the set taken first changes what is left of the other), so
-      // the packages here are the two above, scaled, sometimes with a further random ancestor, under random txids, txids
-      // that Core sorts in the order of the walk, and in the opposite one; the version and the rate are random. Each
-      // answer is the independent miner's, and another order of the walk changes none.
+      // A tie decides an answer only where the set taken first changes what is left of the other, so the packages here
+      // are the two above, scaled 1 to 4 times, with a chance of 1 in 2 with a further random ancestor, under random
+      // txids, txids that Core sorts in the order of the walk, and in the opposite one; the version and the rate are
+      // random. Each answer is the independent miner's, and another order of the walk changes none.
       const random = seeded(0x7135);
       const pick = (low: number, high: number) => low + Math.floor(random() * (high - low + 1));
       const decided = { fee: 0, rate: 0, reached: 0 };
@@ -1858,9 +1858,10 @@ describe('the plan of a replace-by-fee speed-up', () => {
         amount,
         destinationScriptLength,
         currentFee,
-        // With a chance of 4 in 10 for the other states that are no diamond: a live version smaller than the
-        // replacement with the fee priced for the size above, so that the own-rate rule can refuse even plans without
-        // coins or change and the searches meet the boundaries just above the floor.
+        // With a chance of 4 in 10 for the other states that are no diamond: a live version of 100 to 140 vB with the
+        // fee priced for the size above, smaller than every replacement with change or with more than one input, so
+        // that the own-rate rule can refuse even plans without coins or change and the searches meet the boundaries
+        // just above the floor.
         currentVsize: shrunk ? pick(100, 140) : currentVsize,
         hasChange: !diamond && random() < 0.9,
         // 1 to 4 coins of 20,000 to 400,000 sat for states that paid for parents; 0 to 4 for the others, each of 300 to
