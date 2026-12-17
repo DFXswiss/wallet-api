@@ -348,6 +348,22 @@ login, the exception of the architecture rule. This rule
 follows the owner's order of 8 December 2026 for the wallet product requirements ("make sure everything is completed in
 full").
 
+## Every API call within 100 ms
+
+Rule of the owner, verbatim: "die 100 ms regel will ich auch für app.dfx.swiss" and "Ich will keine RUnner Schwankungs
+ausreden, ich will eine top performante api". The decision record is [docs/100-ms-rule.md](docs/100-ms-rule.md).
+
+- **Every call within 100 ms.** No call of this service takes longer than 100 ms, for every single request: from the
+  request line and headers received to the last byte of the answer handed to the transport, every wait inside the
+  service included. One request over 100 ms breaks the rule; a percentile is never the bound.
+- **Every statement within 100 ms.** A database statement behind a call that alone takes longer breaks the rule.
+- **No call to another system inside the request** where it can take longer: the sync service or a job does it, and
+  the request reads the stored result.
+- **A violation is a product defect.** It is repaired in a pull request of its own with the figures before and after,
+  never explained with the noise of a CI runner and never answered with a higher bound. Only the owner exempts a call.
+- **Every review checks it.** A pull request that adds or changes a call, or a statement behind it, shows that it holds
+  the rule.
+
 ## Internal content belongs in DFXswiss/intern
 
 Rule of the owner, verbatim:
