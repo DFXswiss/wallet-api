@@ -194,6 +194,7 @@ describe('checkTable', () => {
     has(check(replaced('cancel', 'Cancel: ', 'Disabled: ')), only);
     has(check(replaced('cancel', 'Cancel: ', 'By hand Cancel: ')), only);
     has(check(replaced('cancel', 'Cancel: ', 'Cancel ')), only);
+    has(check(replaced('cancel', 'Cancel: ', 'Cancel:')), only);
     has(check(replaced('cancel', 'Cancel: ', 'cancel: ')), only);
     has(check(replaced('cancel', 'Cancel: ', 'CANCEL: ')), only);
     has(check(replaced('cancel', ', [b]', ' [b]')), only);
