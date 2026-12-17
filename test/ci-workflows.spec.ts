@@ -192,6 +192,12 @@ describe('checkTable', () => {
     has(check(replaced('cancel', 'Cancel: ', 'Cancel by hand: ')), only);
     has(check(replaced('cancel', 'Cancel: ', 'Manual: ')), only);
     has(check(replaced('cancel', 'Cancel: ', 'Disabled: ')), only);
+    has(check(replaced('cancel', 'Cancel: ', 'By hand Cancel: ')), only);
+    has(check(replaced('cancel', ', [b]', ' [b]')), only);
+    has(check(replaced('cancel', ', [b]', ',[b]')), only);
+    const dynamic = { ...DYN, 'dq.yml': { name: 'DQ (GitHub-managed)', ...NO } };
+    const withDynamic = replaced('cancel', 'cancel-b.yml)', 'cancel-b.yml), [DQ](../.github/workflows/dq.yml)');
+    has(check(withDynamic, FILES, { ...OPTS, dynamic }), 'dq.yml is in the Cancel row but is no canceller');
     const noCancellers =
       '| Cancel: [Hand](../.github/workflows/hand.yaml), [Idle](../.github/workflows/idle.yml) | — | — | — | — |';
     const notCanceller = 'is in the Cancel row but is no canceller';

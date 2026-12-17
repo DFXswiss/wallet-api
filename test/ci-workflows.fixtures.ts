@@ -615,7 +615,7 @@ export function checkTable(md: string, files: Record<string, Doc>, opts: CheckOp
         errors.push(`${at}: ${file} is no file under .github/workflows`);
         continue;
       }
-      if (linked.group && !GROUPS[linked.group].holds(files[file])) {
+      if (linked.group && !(files[file] && GROUPS[linked.group].holds(files[file]))) {
         errors.push(`${at}: ${file} is in the ${linked.group} row but is no ${GROUPS[linked.group].what}`);
       }
       const entry = isDynamic ? dynamic[file] : workflows[file];
