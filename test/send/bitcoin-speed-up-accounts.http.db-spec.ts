@@ -330,8 +330,8 @@ describe('speeding up a transaction of a prf and of a password account (Postgres
   });
 
   // The flows that run whatever bitcoinSpeedUp says (the cancellation of the feature bitcoinCancel and the account
-  // answer; the switches are in src/config/environments/<env>.ts) read what they read before the feature: the
-  // cancellation's prepare and submit never read the stored mempool spends of a payment, and the account answer reads
+  // answer; the switches are in src/config/environments/<env>.ts): the cancellation's prepare and submit never read
+  // the stored mempool spends of a payment, and the account answer reads
   // them, the reservations and the parents of the history only while the switch is on.
   describe('the statements of the cancel flow and of the account answer', () => {
     /** The SQL statements the service runs while `work` runs (every query of a connection of the app). */

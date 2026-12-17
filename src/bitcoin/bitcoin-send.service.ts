@@ -893,7 +893,7 @@ export class BitcoinSendService {
         if (!(speedUp ? this.speedUpEnabled : this.cancelEnabled)) {
           throw WalletErrors.walletFeatureDisabled();
         }
-        // A speed-up also reads the stored mempool spends of the live version; a cancellation reads what it read before.
+        // A speed-up also reads the stored mempool spends of the live version; a cancellation reads none of them.
         const payment = await spend.lockOutgoing(locked.replacesTxid, walletAccountId, locked.id, speedUp);
         if (payment) {
           await lockPaymentRow(spend, payment, walletAccountId);

@@ -810,7 +810,7 @@ export class SpendTransaction {
    * payment is queued meanwhile, and the caller locks the payment's prepared row ({@link lockPrepared}); the sync
    * service may confirm the payment meanwhile, which is the race a replacement always runs (the node refuses it, and
    * the account shows `confirmedFirst`). `speedUp` (a speed-up, feature `bitcoinSpeedUp`) also reads `spentOnward`;
-   * a cancellation reads exactly what it read before the feature.
+   * a cancellation reads no stored mempool spend and has no such column.
    */
   async lockOutgoing(
     txid: string,
