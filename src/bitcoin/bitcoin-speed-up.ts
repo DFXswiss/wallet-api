@@ -22,7 +22,8 @@ import { MAX_PREVIOUS_TRANSACTION_BYTES, ParsedTransaction, parseRawTransaction 
  * The rules of Bitcoin Core that a replacement must meet (doc/policy/mempool-replacements.md): it pays at least the
  * absolute fee of what it replaces (rule 3), the extra fee pays for its own size at the incremental relay fee (rule 4),
  * and it adds no unconfirmed input that the replaced transaction did not have (rule 2). On top of these, its fee rate
- * is above the rate of the replaced version by at least the incremental relay fee, {@link INCREMENTAL_RELAY_SAT_PER_VB}.
+ * is above the rate of the replaced version by at least the incremental relay fee, {@link INCREMENTAL_RELAY_SAT_PER_VB}:
+ * 0.1 sat/vB, the default of Bitcoin Core since 29.1 (v29.0's default is 1 sat/vB, src/policy/policy.h line 42).
  */
 
 /** The answer of `speedUp` on an outgoing or history row of `POST account`. */
@@ -490,8 +491,8 @@ export function minimumSpeedUpRate(
  * Whether a replacement of `vsize` vB that pays `fee` pays a higher rate of its own than the version it replaces
  * (`currentFee` over `currentVsize`): a node refuses a replacement whose own rate is not above it. Compared in whole
  * sat/kvB, each rate cut off, as Bitcoin Core v29.0 compares them (`PaysMoreThanConflicts`, src/policy/rbf.cpp lines
- * 149-150; `CFeeRate`, src/policy/feerate.h lines 64-69); a higher rate cut off is also a higher exact rate. The model
- * is v29.0; what other versions of Bitcoin Core accept is not claimed. `vsize` is an upper bound of the signed
+ * 149-150; `CFeeRate`, src/policy/feerate.h lines 64-69); a higher rate cut off is also a higher exact rate. This
+ * comparison is v29.0's; what other versions of Bitcoin Core accept is not claimed. `vsize` is an upper bound of the signed
  * replacement's size, so the signed one pays at least this rate.
  */
 export function ownRateAbove(fee: number, vsize: number, currentFee: number, currentVsize: number): boolean {

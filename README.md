@@ -1988,15 +1988,17 @@ account (its outbox row with `replacesTxid: null`), body `{ feeRateSatPerVb, add
   (j from 0), when its score with the ancestors left is at least the rate and above the next set's; each such score
   only rises with the fee, so the least fee is the least of one bound per take-point, at most 25 of them, and it never
   falls as the rate rises. A FLOOR: the live version's fee plus 0.1 sat/vB for the replacement's size (BIP 125 rules
-  3 and 4), when it is higher; and a remainder below the dust limit goes to the fee. The ancestors are paid for once,
+  3 and 4; 0.1 sat/vB is `INCREMENTAL_RELAY_SAT_PER_VB`, the constant the cancellation uses, the default incremental
+  relay fee of Bitcoin Core since 29.1, where v29.0's default is 1 sat/vB), when it is higher; and a remainder below the dust limit goes to the fee. The ancestors are paid for once,
   and the replacement scores at least the rate (`packageFeeRate`). `POST prepare` keeps its own model of what unconfirmed ancestors lack. A replacement larger than the live version (a further
   coin) must also pay a higher rate of its own than the live version, or a node refuses it. Own rates are compared
   in whole sat/kvB, each cut off, as Bitcoin Core v29.0 compares them (`CFeeRate`, `PaysMoreThanConflicts`); a rate
   that is higher cut off is also higher as an exact fraction (a replacement that is higher only as an exact fraction
-  is refused here, with a `min` that is higher in both). The model of this route, and of the incoming one, is
-  Bitcoin Core v29.0's ancestor-score block assembly and replacement rules; other versions of Bitcoin Core order and
-  judge by other rules, and whether they accept and take the same replacements at the same rates is not claimed
-  here. Unconfirmed ancestors beyond the limits
+  is refused here, with a `min` that is higher in both). What this route and the incoming one take from Bitcoin Core
+  v29.0 is its block assembly by ancestor score and its comparison of own rates in whole sat/kvB; the increment of
+  rule 4 and of the floor of `currentFeeRate` is 0.1 sat/vB, the default since 29.1 (above). Other versions of Bitcoin
+  Core order and judge by other rules, and whether they accept and take the same replacements at the same rates is not
+  claimed here. Unconfirmed ancestors beyond the limits
   of `POST prepare` (more than 24, or 101,000 vB with the replacement) answer 422 `TooManyUnconfirmedAncestors` first,
   before `AncestryUnknown` and before any rate is computed from them, checked with the smallest replacement (the live
   version's inputs, the destination and a change output), so at every rate; a plan with further coins checks its own
