@@ -345,7 +345,7 @@ describe('speeding up a transaction of a prf and of a password account (Postgres
       }
     }
     // The read of the stored spends of a payment's live version (spentOnwardSql of bitcoin-send.store.ts); the chain's
-    // own read of unspent outputs (`spent_by_txid IS NULL`) is develop's and stays.
+    // own read of unspent outputs (`spent_by_txid IS NULL`) is not it.
     const SPENDS = '"btc_utxo" su';
     const RESERVATIONS = 'p."parent_txid" IS NOT DISTINCT FROM u."txid"';
     const ANCESTORS = '"unconfirmed_parents" AS "unconfirmedParents"';

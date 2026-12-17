@@ -302,10 +302,9 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
 
   // `seen` leaves out only a row the `superseded` step ended (its `last_error` SUPERSEDED_ERROR). A superseded speed-up
   // the node refused with another reason, which the chain sync lists in the mempool, goes through `seen` and is ended
-  // with SUPERSEDED_ERROR in the first run, as on develop; after every run its state is develop's. From the second run
-  // on develop takes it through `seen` and `superseded` again in every run (the round trip this change removes); here
-  // nothing changes.
-  it('ends a superseded speed-up the node refused with another reason as develop does', async () => {
+  // with SUPERSEDED_ERROR in the first run; after every run it is `rejected` with that error, and from the second run
+  // on no step changes it.
+  it('ends a superseded speed-up the node refused with another reason, then leaves it as it is', async () => {
     const at = (seconds: number) => new Date(Date.now() - seconds * 1_000);
     await outgoing('a', { status: 'broadcast', created_at: at(300) });
     await outgoing('1', {
@@ -320,10 +319,10 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
     const runs = [];
     for (let run = 0; run < 3; run++) {
       runs.push(await store.followChain(600_000));
-      // develop's state after every run.
+      // The state after every run.
       expect(await row('1')).toMatchObject({ status: 'rejected', last_error: SUPERSEDED_ERROR });
     }
-    // The first run is develop's; the later ones change nothing (the row is now one the `superseded` step ended).
+    // The first run ends it; the later ones change nothing (the row is now one the `superseded` step ended).
     expect(runs.map((run) => [run.seen, run.superseded])).toEqual([
       [[txid('1')], [txid('1')]],
       [[], []],
@@ -399,7 +398,7 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
   });
 
   // After a reorg (BitcoinStore.rollback lists every transaction of the removed blocks in the mempool), every version
-  // ends where it would end without the guard of `seen`: the expected states are those of develop, three runs each.
+  // ends where it would end without the guard of `seen`: the expected states after each of three runs.
   describe('versions after a reorg, in the states they end in without the guard of the seen step', () => {
     const at = (seconds: number) => new Date(Date.now() - seconds * 1_000);
     type State = [string, string, number | null, string | null];
@@ -427,7 +426,7 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
       'ends a %s confirmed before a reorg that put the payment into the new block',
       async (_kind, kind) => {
         // The replacement was in block 101; the reorg put the payment into block 102 and the replacement back into the
-        // mempool. develop: the payment confirmed@102, the replacement rejected as superseded.
+        // mempool. Expected: the payment confirmed@102, the replacement rejected as superseded.
         await outgoing('a', { status: 'replaced', created_at: at(300) });
         await outgoing('c', {
           ...kind,
@@ -449,7 +448,7 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
     it.each(kinds)(
       'ends a newer %s confirmed before a reorg that put an older version into the new block',
       async (_kind, kind) => {
-        // Speed-up 1 (older) and the replacement 2 (newer, in block 101); the reorg put 1 into block 102. develop: 1
+        // Speed-up 1 (older) and the replacement 2 (newer, in block 101); the reorg put 1 into block 102. Expected: 1
         // confirmed@102, 2 rejected as superseded, the payment stays replaced.
         await outgoing('a', { status: 'replaced', created_at: at(300) });
         await outgoing('1', {
@@ -478,7 +477,7 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
     );
 
     it.each(kinds)('ends a failed %s the chain lists in the mempool as superseded', async (_kind, kind) => {
-      // develop: seen takes it to broadcast, superseded ends it rejected in the same run.
+      // Expected: seen takes it to broadcast, superseded ends it rejected in the same run.
       await outgoing('a', { status: 'broadcast', created_at: at(300) });
       await outgoing('c', {
         ...kind,
@@ -500,7 +499,7 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
       'sends a %s ended as superseded again in the same run once a reorg took the payment out of its block',
       async (_kind, kind) => {
         // The payment was in block 102 and the replacement ended as superseded; the rollback lists both in the mempool.
-        // develop: both broadcast in the first run, and so they stay.
+        // Expected: both broadcast in the first run, and so they stay.
         await outgoing('a', { status: 'confirmed', block_height: 102, created_at: at(300) });
         await outgoing('c', {
           ...kind,
@@ -523,7 +522,7 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
       'sends a %s ended as superseded again once a reorg took the payment out, beside other transactions in blocks',
       async (_kind, kind) => {
         // As above, while another transaction ('f', no row of the outbox) is in a block: the guard of `seen` asks for the
-        // superseding version itself in a block. develop: both broadcast in the first run, and so they stay.
+        // superseding version itself in a block. Expected: both broadcast in the first run, and so they stay.
         await outgoing('a', { status: 'confirmed', block_height: 102, created_at: at(300) });
         await outgoing('c', {
           ...kind,
@@ -547,7 +546,7 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
       'ends a %s ended as superseded replaced once a reorg put a newer version into the new block',
       async (_kind, kind) => {
         // Speed-up 1 was in block 101, so the newer versions 2 and 3 ended as superseded. The reorg took 1 out (the
-        // chain sync lists it and 2 in the mempool) and put 3 into block 102. develop: 3 confirmed@102, 1 and 2 replaced
+        // chain sync lists it and 2 in the mempool) and put 3 into block 102. Expected: 3 confirmed@102, 1 and 2 replaced
         // by it, the payment stays replaced.
         await outgoing('a', { status: 'replaced', created_at: at(400) });
         await outgoing('1', {
@@ -587,8 +586,8 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
   });
 
   // The guard of `seen` holds for a version ended by an older speed-up in a block as well, not only by the payment: such
-  // a version the chain sync still lists in the mempool is left as it is. develop: the same state after every run, but
-  // `seen` and `superseded` take it through `broadcast` again in each.
+  // a version the chain sync still lists in the mempool is left as it is: neither `seen` nor `superseded` takes it, and
+  // its state is the same after every run.
   it('leaves a version ended as superseded by an older speed-up in a block as it is', async () => {
     const at = (seconds: number) => new Date(Date.now() - seconds * 1_000);
     await outgoing('a', { status: 'replaced', created_at: at(300) });
@@ -619,7 +618,7 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
 
   // `seen` and its guard read only the outbox and the chain sync of their own blockchain, as every step of followChain:
   // a version on another blockchain, or the same txid in a block of another blockchain, changes nothing here (each
-  // pinned with the outcome of develop, which has no guard).
+  // pinned with the states it ends in without the guard).
   it('reads only its own blockchain in seen and in the guard of seen', async () => {
     const at = (seconds: number) => new Date(Date.now() - seconds * 1_000);
     const TESTNET = 'BitcoinTestnet4';
@@ -672,7 +671,7 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
           return [byte, entry.status, entry.last_error];
         }),
       );
-    // develop: '2' and the versions of 'b' are taken back to broadcast, 'f' keeps its state; so they stay.
+    // Expected: '2' and the versions of 'b' are taken back to broadcast, 'f' keeps its state; so they stay.
     const end = [
       ['a', 'broadcast', null],
       ['2', 'broadcast', null],
