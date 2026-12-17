@@ -1312,9 +1312,9 @@ describe('the plan of a replace-by-fee speed-up', () => {
   });
 
   describe('the cost of the search for min', () => {
-    // Versions that paid a package rate over a large package of ancestors (`over`: the rate for the ancestors and 141
-    // vB): their own rate is at least that rate × (ancestors' vsize + 141) / 141, and a replacement that needs further
-    // coins is accepted only once its own rate is above that.
+    // Versions that paid a package rate over a large package of ancestors (`over`: the rate for the ancestors' vsize
+    // and 141 vB): their own rate is at least that rate × (ancestors' vsize + 141) / 141, and a replacement that needs
+    // further coins is accepted only once its own rate is above that.
     const coins = (value: number) => Array.from({ length: 199 }, (_, index) => coin(value + index, `c${index}`));
     const over = (ancestors: Map<string, MempoolAncestor>, rate: number, value: number) => {
       const total = [...ancestors.values()].reduce((sum, ancestor) => sum + ancestor.vsize, 0);

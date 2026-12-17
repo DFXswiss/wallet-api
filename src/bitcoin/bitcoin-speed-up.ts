@@ -259,8 +259,8 @@ export const txidBefore = (a: string, b: string): boolean =>
   Buffer.compare(Buffer.from(a, 'hex').reverse(), Buffer.from(b, 'hex').reverse()) < 0;
 
 /**
- * The unconfirmed ancestors of a speed-up as a miner takes them: the fee of a new transaction ({@link deficit}) and the
- * package rate of a version ({@link rateOf}) come from the same order.
+ * The unconfirmed ancestors of a speed-up as a miner takes them: the least fee of a new transaction ({@link leastFee}),
+ * what it pays for them ({@link deficit}) and the package rate of a version ({@link rateOf}) come from the same order.
  *
  * Bitcoin Core (v29.0) assembles a block by ancestor score (`BlockAssembler::addPackageTxs`): of the transactions not
  * taken yet it takes the one that sorts first by `CompareTxMemPoolEntryByAncestorFee`, the LOWER of its own rate and its
@@ -759,7 +759,7 @@ function nextChange<T extends SpeedUpCandidate>(
 
 /**
  * The coins and fee of {@link planSpeedUp} at the chosen rate: the fee of a replacement of `vsize` vB is the higher of
- * the package fee at the rate (`ceil(rate × vsize)` plus what the ancestors lack for it, {@link AncestorPackage.deficit})
+ * the least fee at the rate (`ceil(rate × vsize)` plus what the ancestors lack for it, {@link AncestorPackage.deficit})
  * and the live fee plus the incremental relay fee for the new size (BIP 125 rules 3 and 4).
  */
 function planCoins<T extends SpeedUpCandidate>(input: SpeedUpPlanInput<T>, ancestors: AncestorPackage): SpeedUpPlan<T> {
@@ -773,7 +773,8 @@ function planCoins<T extends SpeedUpCandidate>(input: SpeedUpPlanInput<T>, ances
   for (;;) {
     const inputCount = input.inputValues.length + added.length;
     const vsize = estimateVsize(inputCount, [input.destinationScriptLength, P2WPKH_SCRIPT_LENGTH]);
-    // The least package fee depends on the replacement's size; `deficit` also checks the ancestor limits for it.
+    // What the ancestors lack (`packageFee`) depends on the replacement's size; `deficit` also checks the ancestor
+    // limits for it.
     const packageFee = input.ancestors.size > 0 ? ancestors.deficit(vsize, input.feeRate) : null;
     const fee = Math.max(
       feeForVsize(vsize, input.feeRate) + (packageFee?.fee ?? 0),

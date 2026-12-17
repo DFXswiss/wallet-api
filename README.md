@@ -2018,8 +2018,9 @@ account (its outbox row with `replacesTxid: null`), body `{ feeRateSatPerVb, add
   answers the speed-up or one of the refusals of the plan at that rate. Only when the guards refuse every step from
   `currentFeeRate` plus 0.1 up to `max` of `feeRateLimits` the answer is 409 `SpeedUpNotPossible`: no rate a prepare
   accepts speeds it up. The searches plan only the steps at which the plan may change (where the coins worth more than
-  their own fee, the number of coins or the change of the plan change, or the own rate first holds; the fee for the
-  ancestors never falls as the rate rises, so it adds no such step; every step between is refused the same way), so
+  their own fee, the number of coins or the change of the plan change, or the own rate first holds; the least fee,
+  which includes what the ancestors need, never falls as the rate rises, so the ancestors add no such step; every
+  step between is refused the same way), so
   their cost is bounded by the coins alone: at most `3 × (coins + 1)²` plans upward from the requested rate, at most
   `(coins + 1)²` downward below it and at most `3 × (coins + 1)²` upward from `currentFeeRate` plus 0.1, so at most
   `7 × (coins + 1)² + 1` for a prepare. While an unconfirmed ancestor of its inputs has no stored fee, or its chain may go beyond what
