@@ -1,5 +1,6 @@
 import * as btc from '@scure/btc-signer';
 import { HttpException } from '@nestjs/common';
+import { isDeepStrictEqual } from 'util';
 import type { HistoryView, UtxoView } from '../../src/bitcoin/account-view';
 import {
   MAX_LIVE_PREPARES,
@@ -1503,8 +1504,10 @@ describe('the plan of a replace-by-fee speed-up', () => {
       ]);
       // And worth one sat more than its own fee at 13.2 (899): usable up to 13.2.
       const above = { ...budgeted, candidates: [coin(899, 'small', 600), coin(200_000, 'large', 600)] };
-      expect([13.2, 14].map((rate) => refusalAt(above, rate))).toEqual([
+      // At 13.4 the downward search plans 13.3 first, where only the large coin is usable (two are at 13.2).
+      expect([13.2, 13.4, 14].map((rate) => refusalAt(above, rate))).toEqual([
         { code: 'PsbtTooLarge' },
+        { code: 'FeeRateOutOfRange', min: 12.1, max: 13.2 },
         { code: 'FeeRateOutOfRange', min: 12.1, max: 13.2 },
       ]);
       // A maximum below the lowest accepted step: nothing passes from the floor up to it. The range ends at the maximum.
@@ -1561,6 +1564,28 @@ describe('the plan of a replace-by-fee speed-up', () => {
         [{ code: 'SpeedUpNotPossible' }, 2],
         [{ code: 'SpeedUpNotPossible' }, 2],
       ]);
+    });
+
+    it('reaches a step whose fee the rule 3/4 term sets with a remainder of exactly 0', () => {
+      // A P2PKH destination and three inputs: the replacement without a coin has 280 vB, so its rule 3/4 term is the
+      // live fee plus exactly 28 sat (0.1 × 280). At 11.3 and 11.4 that term (9,669 sat) is above the fee for the rate
+      // and the inputs pay it with nothing left; from 11.5 the coin is needed and the larger replacement is refused.
+      const ruled = {
+        ...base,
+        inputValues: [66_564, 1_434, 4_824],
+        amount: 63_153,
+        destinationScriptLength: 25,
+        currentFee: 9_641,
+        currentVsize: 308,
+        candidates: [coin(262_923)],
+        ancestors: new Map<string, MempoolAncestor>([['a0', { txid: 'a0', fee: 7_176, vsize: 1_196, parents: [] }]]),
+        maxFeeRate: 11.7,
+      };
+      expect(planSpeedUp({ ...ruled, feeRate: 11.3 })).toMatchObject({ fee: 9_669, vsize: 280, change: 0, added: [] });
+      expect(planSpeedUp({ ...ruled, feeRate: 11.4 })).toMatchObject({ fee: 9_669, vsize: 280, change: 0, added: [] });
+      for (const rate of [11.5, 11.6, 11.7]) {
+        expect([rate, refusalAt(ruled, rate)]).toEqual([rate, { code: 'FeeRateOutOfRange', min: 11.3, max: 11.4 }]);
+      }
     });
 
     it('names exactly what planning every step names, for random plans under narrow maxima', () => {
@@ -1646,6 +1671,290 @@ describe('the plan of a replace-by-fee speed-up', () => {
       expect(counts.tooLow).toBeGreaterThan(50);
       expect(counts.range).toBeGreaterThan(50);
       expect(counts.impossible).toBeGreaterThan(10);
+    });
+
+    /**
+     * One step of the outgoing plan, written again from its rules without any search: the plan at `steps` (0.1 sat/vB
+     * each) and whether its own rate is above the live version's, or the code that refuses the step for its funds. The
+     * fee is `max(ceil(rate × vsize) + what the ancestors lack, live fee + ceil(0.1 × vsize))` (rules 3 and 4); it comes
+     * from the change first, then from the next candidate worth more than its own input at the rate (68 vB) whose
+     * previous transaction fits the budget; a remainder below 294 sat (the dust limit) goes to the fee.
+     */
+    const stepOf = (input: Parameters<typeof planSpeedUp>[0], steps: number) => {
+      const rate = steps / 10;
+      const ancestors = new AncestorPackage(input.ancestors);
+      const coins = input.candidates.filter((candidate) => candidate.value > feeForVsize(68, rate));
+      const added: typeof coins = [];
+      let budget = input.previousBytesBudget;
+      let skipped = false;
+      let totalInput = input.inputValues.reduce((sum, value) => sum + value, 0);
+      let next = 0;
+      for (;;) {
+        const vsize = estimateVsize(input.inputValues.length + added.length, [input.destinationScriptLength, 22]);
+        const packageFee = input.ancestors.size > 0 ? ancestors.deficit(vsize, rate) : null;
+        const fee = Math.max(
+          feeForVsize(vsize, rate) + (packageFee?.fee ?? 0),
+          input.currentFee + feeForVsize(vsize, 0.1),
+        );
+        const rest = totalInput - input.amount - fee;
+        if (rest >= 0) {
+          const change = rest >= 294 ? rest : 0;
+          const plan = {
+            added,
+            vsize,
+            fee: fee + rest - change,
+            change,
+            changeAddedToFee: rest - change,
+            totalInput,
+            packageFee,
+          };
+          return { plan, accepted: ownRateAbove(plan.fee, vsize, input.currentFee, input.currentVsize) };
+        }
+        while (next < coins.length && coins[next].previousBytes > budget) {
+          next++;
+          skipped = true;
+        }
+        if (next === coins.length || input.inputValues.length + added.length === MAX_INPUTS) {
+          const code =
+            !input.hasChange && coins.length === 0
+              ? 'SpeedUpSendsEverything'
+              : skipped
+                ? 'PsbtTooLarge'
+                : 'InsufficientFunds';
+          return { code };
+        }
+        budget -= coins[next].previousBytes;
+        totalInput += coins[next].value;
+        added.push(coins[next]);
+        next++;
+      }
+    };
+
+    // A state built to sit on a boundary the searches use, at a target step: a coin worth its own input's fee there
+    // within 2 sat, or a remainder of the plan there within 2 sat of 0 or of the dust limit (294 sat). Ancestors that
+    // pay little and ancestors that pay much, so that what they lack rises and falls along the steps.
+    const BOUNDARIES = ['coin', 'zero', 'dust'] as const;
+    function boundaryState(pick: (low: number, high: number) => number, random: () => number, boundary: string) {
+      const ancestors = new Map<string, MempoolAncestor>();
+      // Half of the states paid for large parents that pay little: their own rate is far above their package rate, so
+      // that a larger replacement soon falls below it (the lower ranges of FeeRateOutOfRange).
+      const paidForParents = random() < 0.5;
+      const count = paidForParents ? pick(1, 2) : pick(0, 4);
+      for (let index = 0; index < count; index++) {
+        // Small ancestors too: then 0.1 sat/vB of the whole package costs less than the dust limit, so that a plan
+        // without change goes on for several steps.
+        const vsize = paidForParents ? pick(2_000, 20_000) : random() < 0.5 ? pick(100, 2_000) : pick(100, 12_000);
+        const rate = paidForParents ? pick(0, 10) / 10 : random() < 0.5 ? pick(0, 30) / 10 : pick(50, 600) / 10;
+        const parents = index > 0 && random() < 0.5 ? [`a${index - 1}`] : [];
+        ancestors.set(`a${index}`, { txid: `a${index}`, fee: Math.floor(vsize * rate), vsize, parents });
+      }
+      // Destinations of every script length (P2WPKH, P2SH, P2PKH, P2WSH or P2TR) and 1 to 3 inputs: their sizes include
+      // multiples of 10 vB, where 0.1 sat/vB of rules 3 and 4 is a whole number of sat.
+      const destinationScriptLength = [22, 23, 25, 34][pick(0, 3)];
+      const inputCount = paidForParents ? 1 : pick(1, 3);
+      // The live version with change as the plan estimates it, or any size.
+      const currentVsize = paidForParents
+        ? estimateVsize(1, [destinationScriptLength, 22])
+        : pick(110, 300) + (inputCount - 1) * 68;
+      const paid = pick(10, 400) / 10;
+      const currentFee =
+        feeForVsize(currentVsize, paid) +
+        (count > 0 ? new AncestorPackage(ancestors).deficit(currentVsize, paid).fee : 0) +
+        (random() < 0.3 ? pick(1, 3_000) : 0);
+      const amount = pick(5_000, 300_000);
+      // Change for a few steps: each 0.1 sat/vB costs 0.1 sat per vB of the whole package.
+      const packageVsize = [...ancestors.values()].reduce((sum, ancestor) => sum + ancestor.vsize, currentVsize);
+      const total = amount + currentFee + pick(0, paidForParents ? Math.ceil(packageVsize / 2) : 6_000);
+      const others = Array.from({ length: inputCount - 1 }, () => pick(1, Math.floor(total / 4)));
+      const shrunk = !paidForParents && random() < 0.4;
+      const input = {
+        ...base,
+        inputValues: [total - others.reduce((sum, value) => sum + value, 0), ...others],
+        amount,
+        destinationScriptLength,
+        currentFee,
+        // 40 % of the other states: a live version smaller than the replacement with the fee priced for the size above,
+        // so that the own-rate rule refuses even plans without coins or change and the searches meet the boundaries
+        // just above the floor.
+        currentVsize: shrunk ? pick(100, 140) : currentVsize,
+        hasChange: random() < 0.9,
+        // Small and large coins; large ones for states that paid for parents, whose steps cost much.
+        candidates: Array.from({ length: paidForParents ? pick(1, 4) : pick(0, 4) }, (_, index) =>
+          coin(
+            !paidForParents && random() < 0.4 ? pick(300, 5_000) : pick(20_000, 400_000),
+            `c${index}`,
+            pick(100, 700),
+          ),
+        ),
+        previousBytesBudget: random() < 0.3 ? pick(200, 2_000) : MAX_PREVIOUS_TRANSACTIONS_BYTES,
+        ancestors,
+        maxFeeRate: 0,
+      };
+      const floor = Math.round(packageRate(currentFee, input.currentVsize, ancestors) * 10) + 1;
+      // Narrow maxima around the floor, or wide ones far above it; the targets of states that paid for parents near the
+      // floor, where the change runs out.
+      const top = Math.max(1, random() < (paidForParents ? 0.8 : 0.6) ? floor + pick(-5, 40) : floor + pick(100, 400));
+      input.maxFeeRate = top / 10;
+      const target = shrunk
+        ? floor + pick(1, 7)
+        : pick(Math.max(1, floor - 5), Math.max(1, Math.min(top, floor + (paidForParents ? 15 : 80))));
+      let built = false;
+      if (boundary === 'coin') {
+        if (input.candidates.length === 0) {
+          input.candidates.push(coin(1, 'c0', pick(100, 700)));
+        }
+        const index = pick(0, input.candidates.length - 1);
+        const value = Math.max(1, feeForVsize(68, target / 10) + pick(-2, 2));
+        input.candidates[index] = { ...input.candidates[index], value };
+        // Often further coins on boundaries a few steps away, so that the usable coins change at neighbouring steps.
+        input.candidates = input.candidates.map((candidate, other) =>
+          other !== index && random() < 0.5
+            ? { ...candidate, value: Math.max(1, feeForVsize(68, (target + pick(-3, 3)) / 10) + pick(-2, 2)) }
+            : candidate,
+        );
+        built = true;
+      } else {
+        // The remainder of the plan at the target, or (half of the states) of the plan without further coins there: its
+        // inputs raised by a billion sat so that it plans, the billion taken off again.
+        const lift = random() < 0.5 ? 1_000_000_000 : 0;
+        const probe =
+          lift > 0
+            ? { ...input, candidates: [], inputValues: [input.inputValues[0] + lift, ...input.inputValues.slice(1)] }
+            : input;
+        const step = stepOf(probe, target);
+        if ('plan' in step) {
+          const rest = step.plan.change + step.plan.changeAddedToFee - lift;
+          const moved = input.inputValues[0] + (boundary === 'zero' ? 0 : 294) + pick(-2, 2) - rest;
+          if (moved > 0) {
+            input.inputValues = [moved, ...input.inputValues.slice(1)];
+            built = true;
+          }
+        }
+      }
+      return { input, floor, top, target, built };
+    }
+
+    it('names exactly what a brute force over every step names, for states on the boundaries of the searches', () => {
+      // 3 × 1,000 states and about 66,000 requests, each against the brute force: about 1.5 s.
+      const SEEDS = [0x51e7, 0xb0d1, 0x7ea5];
+      const STATES = Number(process.env.SPEED_UP_BOUNDARY_STATES ?? 1_000);
+      // At least these many requests of each answer, on each boundary and below the floor (at the seeds above: 16,475
+      // plans, 9,967 other refusals, 21,041 FeeRateTooLow, 3,758 FeeRateOutOfRange, 15,429 SpeedUpNotPossible;
+      // 22,116, 19,971 and 20,368 on the three boundaries; 22,671 below the floor; 66,670 requests).
+      // The plans of all requests at the seeds above (see the end of the test).
+      const PLANS_AT_SEEDS = { total: 85_053, weighted: 844_299_119 };
+      const MINIMUM_COUNTS: Record<string, number> = {
+        requests: 50_000,
+        planned: 10_000,
+        other: 5_000,
+        tooLow: 10_000,
+        range: 2_500,
+        impossible: 8_000,
+        coin: 10_000,
+        zero: 10_000,
+        dust: 10_000,
+        belowFloor: 10_000,
+      };
+      const counts = {
+        requests: 0,
+        planned: 0,
+        other: 0,
+        tooLow: 0,
+        range: 0,
+        impossible: 0,
+        coin: 0,
+        zero: 0,
+        dust: 0,
+        belowFloor: 0,
+      };
+      const mismatches: unknown[] = [];
+      // The plans of every request, summed plain and weighted by the request's place: the searches' cost at these seeds.
+      const plans = { total: 0, weighted: 0 };
+      for (const seed of SEEDS) {
+        const random = seeded(seed);
+        const pick = (low: number, high: number) => low + Math.floor(random() * (high - low + 1));
+        for (let round = 0; round < STATES; round++) {
+          const boundary = BOUNDARIES[round % BOUNDARIES.length];
+          const { input, floor, top, target, built } = boundaryState(pick, random, boundary);
+          const steps = new Map<number, ReturnType<typeof stepOf>>();
+          const step = (at: number) => {
+            if (!steps.has(at)) {
+              steps.set(at, stepOf(input, at));
+            }
+            return steps.get(at) as ReturnType<typeof stepOf>;
+          };
+          // A step passes the rate guards when it plans with a higher own rate, or is refused for its funds.
+          const passes = (at: number) => {
+            const own = step(at);
+            return 'code' in own || own.accepted;
+          };
+          const coins = input.candidates.length;
+          for (let requested = Math.max(1, target - 12); requested <= Math.min(top, target + 12); requested++) {
+            let expected: unknown = null;
+            const own = requested >= floor ? step(requested) : null;
+            if (own !== null && 'code' in own) {
+              expected = { status: 422, code: own.code };
+            } else if (own !== null && own.accepted) {
+              expected = { plan: own.plan };
+            } else {
+              let min: number | null = null;
+              for (let at = Math.max(requested, floor); at <= top && min === null; at++) {
+                min = passes(at) ? at : null;
+              }
+              const below: number[] = [];
+              for (let at = floor; at < requested && at <= top; at++) {
+                if (passes(at)) {
+                  below.push(at);
+                }
+              }
+              expected =
+                min !== null
+                  ? { status: 422, code: 'FeeRateTooLow', min: min / 10 }
+                  : below.length > 0
+                    ? { status: 422, code: 'FeeRateOutOfRange', min: below[0] / 10, max: below[below.length - 1] / 10 }
+                    : { status: 409, code: 'SpeedUpNotPossible' };
+            }
+            const plannedSteps = { count: 0 };
+            let actual: unknown;
+            try {
+              actual = { plan: planSpeedUp({ ...input, feeRate: requested / 10, plannedSteps }) };
+            } catch (error) {
+              const { code, min, max } = (error as HttpException).getResponse() as Record<string, unknown>;
+              const status = (error as HttpException).getStatus();
+              actual = { status, code, ...(min === undefined ? {} : { min }), ...(max === undefined ? {} : { max }) };
+            }
+            if (!isDeepStrictEqual(actual, expected) || plannedSteps.count > 7 * (coins + 1) * (coins + 1) + 1) {
+              mismatches.push({ seed, round, requested, actual, expected, plans: plannedSteps.count, input });
+            }
+            const code = (expected as { code?: string }).code;
+            counts.requests++;
+            plans.total += plannedSteps.count;
+            plans.weighted = (plans.weighted + plannedSteps.count * counts.requests) % 1_000_000_007;
+            counts[
+              code === undefined
+                ? 'planned'
+                : code === 'FeeRateTooLow'
+                  ? 'tooLow'
+                  : code === 'FeeRateOutOfRange'
+                    ? 'range'
+                    : code === 'SpeedUpNotPossible'
+                      ? 'impossible'
+                      : 'other'
+            ]++;
+            counts.belowFloor += requested < floor ? 1 : 0;
+            counts[boundary] += built ? 1 : 0;
+          }
+        }
+      }
+      if (process.env.SPEED_UP_COUNTS) {
+        console.log(JSON.stringify({ counts, plans }));
+      }
+      expect(mismatches.slice(0, 1)).toEqual([]);
+      // The exact number of plans of all requests (the bound above only caps each one): a change of the searches that
+      // keeps every answer but plans a step more or less changes it. A deliberate change of the searches' cost updates it.
+      expect(plans).toEqual(PLANS_AT_SEEDS);
+      // The generator keeps reaching every answer and every boundary.
+      expect(Object.entries(counts).filter(([key, count]) => count < MINIMUM_COUNTS[key])).toEqual([]);
     });
   });
 
