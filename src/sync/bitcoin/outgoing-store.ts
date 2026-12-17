@@ -79,9 +79,11 @@ const SUPERSEDED = `EXISTS (SELECT 1 FROM "btc_outgoing_transaction" r
  * with the `last_error` `$3`, {@link SUPERSEDED_ERROR}), and the version that supersedes it is still in a block, in the
  * outbox and in the chain sync's view. Ending it again would change nothing but take it through `broadcast` (a live
  * event, a metric and a log in every run while the chain sync lists it in the mempool). Every other row, among them
- * one whose superseding version a reorg took out of its block, goes through `seen`.
+ * one whose superseding version a reorg took out of its block, goes through `seen`. The comparison of the nullable
+ * `last_error` is null-safe (`IS NOT DISTINCT FROM`): a `rejected` row without one is not such a row, and under
+ * `NOT (...)` a null would leave it out of `seen`.
  */
-const ENDED_AS_SUPERSEDED = `o."status" = 'rejected' AND o."last_error" = $3 AND EXISTS (
+const ENDED_AS_SUPERSEDED = `o."status" = 'rejected' AND o."last_error" IS NOT DISTINCT FROM $3::text AND EXISTS (
   SELECT 1 FROM "btc_outgoing_transaction" r
   JOIN "btc_transaction" rt ON rt."blockchain" = r."blockchain" AND rt."txid" = r."txid"
     AND rt."status" = 'confirmed' AND rt."block_height" IS NOT NULL

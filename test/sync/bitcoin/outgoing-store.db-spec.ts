@@ -331,6 +331,39 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
     ]);
   });
 
+  // A `rejected` row without `last_error` is not one the `superseded` step ended: `seen` takes it, and `superseded` ends
+  // it with SUPERSEDED_ERROR in the first run; the guard compares the nullable `last_error` null-safely.
+  it('ends a superseded cancellation rejected without last_error, then leaves it as it is', async () => {
+    const at = (seconds: number) => new Date(Date.now() - seconds * 1_000);
+    await outgoing('a', { status: 'replaced', created_at: at(300) });
+    await outgoing('2', {
+      status: 'confirmed',
+      block_height: 102,
+      replaces_txid: txid('a'),
+      replacement_kind: 'speedUp',
+      created_at: at(250),
+    });
+    await outgoing('3', {
+      status: 'rejected',
+      last_error: null,
+      replaces_txid: txid('a'),
+      replacement_kind: 'cancel',
+      created_at: at(200),
+    });
+    await chain('2', 'confirmed', 102);
+    await chain('3', 'mempool', null);
+    const runs = [];
+    for (let run = 0; run < 3; run++) {
+      runs.push(await store.followChain(600_000));
+      expect(await row('3')).toMatchObject({ status: 'rejected', last_error: SUPERSEDED_ERROR });
+    }
+    expect(runs.map((run) => [run.seen, run.superseded])).toEqual([
+      [[txid('3')], [txid('3')]],
+      [[], []],
+      [[], []],
+    ]);
+  });
+
   // Whatever bitcoinSpeedUp says (a cancellation of the feature bitcoinCancel, src/config/environments/<env>.ts): a
   // cancellation whose payment got into a block first.
   it('ends a cancellation whose payment is in a block once, while the chain still lists it in the mempool', async () => {
