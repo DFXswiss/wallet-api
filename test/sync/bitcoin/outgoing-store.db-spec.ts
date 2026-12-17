@@ -330,8 +330,6 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
     ]);
   });
 
-  // A `rejected` row without `last_error` is not one the `superseded` step ended: `seen` takes it, and `superseded` ends
-  // it with SUPERSEDED_ERROR in the first run; the guard compares the nullable `last_error` null-safely.
   /**
    * An OutgoingStore whose `followChain` runs `between` right after its statement number `after` (1 `confirmed`, 2
    * `seen`, 3 `unconfirmed`, 4 `dropped`, 5 `replaced`, 6 `unreplaced`, 7 `superseded`), in its first run only, on
@@ -491,6 +489,8 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
     expect(await row('1')).toMatchObject({ status: 'replaced', last_error: null });
   });
 
+  // A `rejected` row without `last_error` is not one the `superseded` step ended: `seen` takes it, and `superseded` ends
+  // it with SUPERSEDED_ERROR in the first run; the guard compares the nullable `last_error` null-safely.
   it('ends a superseded cancellation rejected without last_error, then leaves it as it is', async () => {
     const at = (seconds: number) => new Date(Date.now() - seconds * 1_000);
     await outgoing('a', { status: 'replaced', created_at: at(300) });
