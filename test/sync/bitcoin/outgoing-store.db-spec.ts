@@ -543,6 +543,33 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
     );
 
     it.each(kinds)(
+      'sends a %s ended as superseded again once a reorg took the payment out, beside an older payment in a block',
+      async (_kind, kind) => {
+        // As above, while an unrelated older payment 'e' is in block 100, in the outbox and in the chain: the guard of
+        // `seen` asks for a version of the same payment in a block. Expected: 'a' and 'c' broadcast in the first run,
+        // and so they stay; 'e' stays confirmed@100.
+        await outgoing('e', { status: 'confirmed', block_height: 100, created_at: at(400) });
+        await outgoing('a', { status: 'confirmed', block_height: 102, created_at: at(300) });
+        await outgoing('c', {
+          ...kind,
+          status: 'rejected',
+          last_error: SUPERSEDED_ERROR,
+          replaces_txid: txid('a'),
+          created_at: at(200),
+        });
+        await chain('e', 'confirmed', 100);
+        await chain('a', 'mempool', null);
+        await chain('c', 'mempool', null);
+        const end: State[] = [
+          ['e', 'confirmed', 100, null],
+          ['a', 'broadcast', null, null],
+          ['c', 'broadcast', null, null],
+        ];
+        expect(await threeRuns(['e', 'a', 'c'])).toEqual([end, end, end]);
+      },
+    );
+
+    it.each(kinds)(
       'ends a %s ended as superseded replaced once a reorg put a newer version into the new block',
       async (_kind, kind) => {
         // Speed-up 1 was in block 101, so the newer versions 2 and 3 ended as superseded. The reorg took 1 out (the
