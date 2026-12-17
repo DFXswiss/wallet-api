@@ -200,7 +200,8 @@ describe('speeding up a transaction of a prf and of a password account (Postgres
       expect((await submit(token, payment.body)).status).toBe(202);
       await broadcast(payment.body.txid);
 
-      // At 10.3 the fee in whole sats is a little above the rate: the rate to show is rounded down, the own rate up.
+      // At 10.3 the fee in whole sats is above the rate (asserted below): the rate to show is rounded down, the own
+      // rate up.
       const rounded = await call(
         'POST',
         `${BITCOIN}/outgoing/${payment.body.txid}/speed-up`,
@@ -523,7 +524,7 @@ describe('speeding up a transaction of a prf and of a password account (Postgres
     const token = await wallet('prf');
     const parent = await storeOutput(30_000, '7', false);
     // The parent's input becomes an unconfirmed grandparent that pays much: a miner takes it alone and the parent at
-    // 0.5, where the sums of fees over sizes would be far higher.
+    // 0.5, where the sums of fees over sizes would be higher.
     const [grandparent] = parseRawTransaction(
       Buffer.from(PREVIOUS_TRANSACTIONS.get(parent) as string, 'hex'),
       MAX_PREVIOUS_TRANSACTION_BYTES,
