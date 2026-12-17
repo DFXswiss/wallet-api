@@ -40,8 +40,8 @@ export class WalletErrorResponseDto {
       'refuse every rate from the requested one up to `max` of `feeRateLimits`. For `FeeRateTooLow` (the outgoing ' +
       'speed-up): the lowest 0.1 step from the requested rate (and from `currentFeeRate` plus 0.1) up to `max` of ' +
       '`feeRateLimits` that the rate guards of the speed-up do not refuse. A prepare at either answers the speed-up or ' +
-      'another refusal at that rate. It is no lower bound of the accepted rates: a rate below the requested one may be ' +
-      'accepted where a higher one is refused.',
+      'another refusal at that rate. The `min` of `FeeRateTooLow` is no lower bound of the accepted rates: a rate ' +
+      'below the requested one may be accepted where a higher one is refused.',
   })
   min?: number;
 

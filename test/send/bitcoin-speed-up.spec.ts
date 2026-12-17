@@ -1963,7 +1963,8 @@ describe('the plan of a replace-by-fee speed-up', () => {
         diamond: 0,
       };
       const mismatches: unknown[] = [];
-      // The plans of every request, summed plain and weighted by the request's place: the searches' cost at these seeds.
+      // The plans of every request, summed plain, and weighted by the request's place modulo 1,000,000,007: the
+      // searches' cost at these seeds.
       const plans = { total: 0, weighted: 0 };
       for (const seed of SEEDS) {
         const random = seeded(seed);

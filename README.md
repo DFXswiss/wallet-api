@@ -2021,9 +2021,9 @@ account (its outbox row with `replacesTxid: null`), body `{ feeRateSatPerVb, add
   their own fee, the number of coins or the change of the plan change, or the own rate first holds; the least fee,
   which includes what the ancestors need, never falls as the rate rises, so the ancestors add no such step; every
   step between is refused the same way), so
-  their cost is bounded by the coins alone: at most `3 × (coins + 1)²` plans upward from the requested rate, at most
-  `(coins + 1)²` downward below it and at most `3 × (coins + 1)²` upward from `currentFeeRate` plus 0.1, so at most
-  `7 × (coins + 1)² + 1` for a prepare. While an unconfirmed ancestor of its inputs has no stored fee, or its chain may go beyond what
+  their cost is bounded by the coins alone: the searches make at most `3 × (coins + 1)²` plans upward from the
+  requested rate, at most `(coins + 1)²` downward below it and at most `3 × (coins + 1)²` upward from `currentFeeRate`
+  plus 0.1, so a prepare makes at most `7 × (coins + 1)² + 1` plans with the one at the requested rate. While an unconfirmed ancestor of its inputs has no stored fee, or its chain may go beyond what
   is stored, the package cannot be priced: 422 `AncestryUnknown` (retryable).
 - **Which payments.** A payment of a single-key wallet of the account in the status `broadcast` that signals BIP 125
   (409 `PaymentNotReplaceable` for one prepared with `rbf: false`), none of whose versions is queued (409
