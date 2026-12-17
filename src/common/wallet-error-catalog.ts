@@ -127,7 +127,7 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
   },
   // Answered when the transaction left the mempool (dropped), and when its sender in this service queued, sent or got
   // into a block another version of it (a speed-up or cancellation), or another version of it is in a block: a queued
-  // version may still be refused by the node, so the text does not say that it left the mempool.
+  // version may still be refused by the node, so the text offers "is replacing it" beside "it left the mempool".
   ParentReplaced: {
     userMessage:
       'This transaction cannot be sped up: it left the mempool, or its sender replaced it or is replacing it with another version.',

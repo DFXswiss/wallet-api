@@ -19,7 +19,6 @@ import {
   historyAncestryUnknown,
   historyTooManyAncestors,
   historyWithSpeedUp,
-  minimumSpeedUpRate,
   ownRateAbove,
   packageRate,
   parentStateRefusal,
@@ -83,6 +82,10 @@ const HISTORY_ENTRY: HistoryView = {
 const NO_CONFIRMATION = { transactionPasskeyConfirmation: false };
 /** `isEnabled` with bitcoinSpeedUp switched off at runtime; the confirmation stays off as above. */
 const speedUpOff = (feature: string) => feature !== 'bitcoinSpeedUp' && feature !== 'transactionPasskeyConfirmation';
+
+/** The floor `planSpeedUp` refuses below with `FeeRateTooLow`: the live version's package rate plus 0.1 sat/vB. */
+const minimumSpeedUpRate = (fee: number, vsize: number, ancestors: ReadonlyMap<string, MempoolAncestor> = new Map()) =>
+  (Math.round(packageRate(fee, vsize, ancestors) * 10) + 1) / 10;
 
 const details = async (run: () => Promise<unknown>) => {
   try {
@@ -206,13 +209,6 @@ describe('the rules of a speed-up', () => {
     expect(signalsFromHex(undefined)).toBe(false);
     expect(signalsFromHex(null)).toBe(false);
     expect(signalsFromHex('zz')).toBe(false);
-  });
-
-  it('asks for the live rate plus the incremental relay fee', () => {
-    // 282 sat for 141 vB is 2.0 sat/vB; 283 sat is 2.1 after rounding up.
-    expect(minimumSpeedUpRate(282, 141)).toBe(2.1);
-    expect(minimumSpeedUpRate(283, 141)).toBe(2.2);
-    expect(minimumSpeedUpRate(15, 141)).toBe(0.3);
   });
 
   it('has a user message for every code of the two routes', () => {
@@ -1346,8 +1342,7 @@ describe('the plan of a replace-by-fee speed-up', () => {
       ],
     ])('plans %s with exactly the stated number of plans', (_name, input, answer, steps) => {
       expect(refusalAt(input, 1)).toEqual(answer);
-      // The exact number of plans is the guard of the cost. No time is asserted, as a shared runner's speed varies;
-      // Jest's own test timeout ends a hang.
+      // The exact number of plans is the guard of the cost. No time is asserted, as a shared runner's speed varies.
       expect(input.plannedSteps.count).toBe(steps);
       // The stated bound: never more than one plan per 0.1 sat/vB up to the maximum, and at most three per number of
       // coins and per change of the usable coins.
@@ -2094,7 +2089,6 @@ describe('the plan of a child that pays for its parent', () => {
   });
 
   it('pays the least fee and names the ancestors taken with it when sets tie with the transaction', () => {
-    // Two take-points cost the same: the earliest is named, with all ancestors.
     const named = new Map<string, MempoolAncestor>([
       ['t0', { txid: 't0', fee: 0, vsize: 300, parents: [] }],
       ['t1', { txid: 't1', fee: 1_500, vsize: 100, parents: [] }],
@@ -2247,7 +2241,15 @@ describe('the plan of a child that pays for its parent', () => {
   it('answers ParentConfirmed for a walk without the parent, before anything else', () => {
     // The walk reads only transactions without a block: without the parent, it is in a block.
     const others = new Map<string, MempoolAncestor>([['g', { txid: 'g', fee: null, vsize: 300, parents: [] }]]);
-    for (const walk of [new Map<string, MempoolAncestor>(), others]) {
+    // Also before the ancestor limits.
+    const beyondLimits = new Map<string, MempoolAncestor>(
+      Array.from({ length: MAX_ANCESTOR_COUNT }, (_, i): [string, MempoolAncestor] => [
+        `a${i}`,
+        { txid: `a${i}`, fee: 0, vsize: 100, parents: i > 0 ? [`a${i - 1}`] : [] },
+      ]),
+    );
+    expect(exceedsAncestorLimits(beyondLimits, 110)).toBe(true);
+    for (const walk of [new Map<string, MempoolAncestor>(), others, beyondLimits]) {
       expect(walletCode(() => planChildPaysForParent({ inputValues: [30_000], feeRate: 10, ancestors: walk }))).toEqual(
         { status: 409, code: 'ParentConfirmed' },
       );
@@ -2275,6 +2277,14 @@ describe('the plan of a child that pays for its parent', () => {
         planChildPaysForParent({ inputValues: [30_000], feeRate: 10, ancestors: withGrandparent(50, true) }),
       ),
     ).toEqual({ status: 422, code: 'AncestryUnknown' });
+    // Also for a rate a parent that pays much may already pay: AncestryUnknown comes before ParentFeeSufficient.
+    const richParent = new Map<string, MempoolAncestor>([
+      ['p', { txid: 'p', fee: 2_000, vsize: 200, parents: ['g'] }],
+      ['g', { txid: 'g', fee: null, vsize: 300, parents: [] }],
+    ]);
+    expect(
+      walletCode(() => planChildPaysForParent({ inputValues: [30_000], feeRate: 2, ancestors: richParent })),
+    ).toEqual({ status: 422, code: 'AncestryUnknown' });
     // Known: child, parent and grandparent pay the rate together.
     expect(
       planChildPaysForParent({ inputValues: [30_000], feeRate: 10, ancestors: withGrandparent(50) }),
@@ -2284,6 +2294,10 @@ describe('the plan of a child that pays for its parent', () => {
   it('refuses a parent that pays the rate itself, and outputs below the cost', () => {
     expect(
       walletCode(() => planChildPaysForParent({ inputValues: [30_000], feeRate: 10, ancestors: ancestors(2_000) })),
+    ).toEqual({ status: 422, code: 'ParentFeeSufficient' });
+    // ParentFeeSufficient comes before OutputBelowCost.
+    expect(
+      walletCode(() => planChildPaysForParent({ inputValues: [300], feeRate: 10, ancestors: ancestors(2_000) })),
     ).toEqual({ status: 422, code: 'ParentFeeSufficient' });
     expect(
       walletCode(() => planChildPaysForParent({ inputValues: [3_000 + 293], feeRate: 10, ancestors: ancestors(100) })),
@@ -2771,6 +2785,20 @@ describe('prepareSpeedUp', () => {
     paymentRow.status = 'queued';
     expect(await view()).toEqual({ possible: false, reason: 'PaymentNotBroadcast' });
     paymentRow.status = 'broadcast';
+    // A pending cancellation of the broadcast payment comes before the version limit, on the route and on the row.
+    store.outbox.set('cancel', {
+      ...paymentRow,
+      txid: 'c'.repeat(64),
+      prepareId: null,
+      replacesTxid: payment.txid,
+      replacementKind: 'cancel',
+      status: 'queued',
+    });
+    expect(await view()).toEqual({ possible: false, reason: 'CancelPending' });
+    expect(
+      await walletCodeAsync(() => service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb: 10 })),
+    ).toEqual({ status: 409, code: 'CancelPending' });
+    store.outbox.delete('cancel');
     // Only while the switch is on.
     jest.spyOn(features, 'isEnabled').mockImplementation(speedUpOff);
     expect(await view()).toBeUndefined();
@@ -3553,6 +3581,10 @@ describe('prepareChildPaysForParent', () => {
     };
     expect(await parents(chained(30))).toEqual([true, false]);
     expect(await parents(chained(5))).toEqual([false, true]);
+    // With all its outputs spent, the route answers OutputAlreadySpent before the ancestor limits.
+    const spent = chained(30);
+    spent.store.outputs.find((output) => output.txid === spent.parent)!.spentBy = 'e'.repeat(64);
+    expect(await walletCodeAsync(() => child(spent))).toEqual({ status: 409, code: 'OutputAlreadySpent' });
   });
 
   it('answers a stored transaction that pays none of the addresses as an unknown txid', async () => {
@@ -3803,6 +3835,9 @@ describe('prepareChildPaysForParent', () => {
     expect(await walletCodeAsync(childOf)).toEqual({ status: 409, code: 'ParentReplaced' });
     expect(store.prepared.size).toBe(before);
     expect(await history()).toEqual({ possible: false, reason: 'ParentReplaced' });
+    // With all its outputs spent as well, the route answers ParentReplaced before OutputAlreadySpent.
+    store.outputs.find((output) => output.txid === payment.txid && output.vout === vout)!.spentBy = 'e'.repeat(64);
+    expect(await walletCodeAsync(childOf)).toEqual({ status: 409, code: 'ParentReplaced' });
     // Off: nothing is read.
     jest.spyOn(features, 'isEnabled').mockImplementation(speedUpOff);
     const read = jest.spyOn(store, 'speedUpParents');

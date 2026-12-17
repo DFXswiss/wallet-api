@@ -426,21 +426,6 @@ export function reachedPackageRate(
 }
 
 /**
- * The lowest fee rate a replacement of a version that paid `fee` for `vsize` may choose: the rate of that version's
- * package ({@link packageRate}; its own rate without unconfirmed ancestors), plus {@link INCREMENTAL_RELAY_SAT_PER_VB}.
- */
-export function minimumSpeedUpRate(
-  fee: number,
-  vsize: number,
-  ancestors: ReadonlyMap<string, MempoolAncestor> = new Map(),
-): number {
-  return rateOfSteps(
-    (feeRateSteps(packageRate(fee, vsize, ancestors)) as number) +
-      (feeRateSteps(INCREMENTAL_RELAY_SAT_PER_VB) as number),
-  );
-}
-
-/**
  * Whether a replacement of `vsize` vB that pays `fee` pays a higher rate of its own than the version it replaces
  * (`currentFee` over `currentVsize`): a node refuses a replacement whose own rate is not above it. Compared in whole
  * sat/kvB, each rate cut off, as Bitcoin Core v29.0 compares them (`PaysMoreThanConflicts`, `CFeeRate`).
@@ -508,8 +493,8 @@ export type SpeedUpPlan<T> = {
  *
  * Throws 422 `TooManyUnconfirmedAncestors` when the ancestors exceed the limits with the smallest replacement (checked
  * first, so at every rate) or with the size of a plan; 422 `AncestryUnknown` while an ancestor is not fully known; 422
- * `FeeRateTooLow` with `min` ({@link lowestAcceptedRate}) when the rate is below {@link minimumSpeedUpRate} of the live
- * version's package or the replacement's own rate would not be above the live version's ({@link ownRateAbove}), or 409
+ * `FeeRateTooLow` with `min` ({@link lowestAcceptedRate}) when the rate is below the live version's package rate
+ * ({@link AncestorPackage.rateOf}) plus {@link INCREMENTAL_RELAY_SAT_PER_VB} or the replacement's own rate would not be above the live version's ({@link ownRateAbove}), or 409
  * `SpeedUpNotPossible` when no step up to `maxFeeRate` passes these two guards; and what {@link planCoins} throws for
  * the funds: 422 `SpeedUpSendsEverything`, `InsufficientFunds` or `PsbtTooLarge`. The accepted rates need not be one
  * range.

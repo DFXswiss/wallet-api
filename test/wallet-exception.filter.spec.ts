@@ -139,7 +139,16 @@ describe('wallet exception filter', () => {
         replacedBy: txid,
       },
     });
-    for (const replacedBy of ['AB'.repeat(32), 'ab'.repeat(31), `${txid}0`, ` ${txid}`, 7, null, undefined]) {
+    for (const replacedBy of [
+      'AB'.repeat(32),
+      'ab'.repeat(31),
+      'ab'.repeat(31) + 'a',
+      `${txid}0`,
+      ` ${txid}`,
+      7,
+      null,
+      undefined,
+    ]) {
       expect(respond(new HttpException({ code: 'Odd', message: 'x', replacedBy }, 409))).toEqual({
         status: 409,
         body: { statusCode: 409, code: 'Odd', message: 'Odd' },
