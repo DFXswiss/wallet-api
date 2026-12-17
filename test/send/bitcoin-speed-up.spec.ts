@@ -1473,6 +1473,11 @@ describe('the plan of a replace-by-fee speed-up', () => {
       ]);
       expect(planSpeedUp({ ...narrow, feeRate: 12.1 })).toMatchObject({ fee: 121_707, added: [] });
       expect(planSpeedUp({ ...narrow, feeRate: 12.2 })).toMatchObject({ fee: 122_721, added: [] });
+      // With 2,029 sat of live change the change pays exactly the fee at 12.2 (a remainder of 0, so no change): the step
+      // the downward search reaches from the segment above with the coin added, whose plan without the coin pays.
+      const exact = { ...narrow, inputValues: [162_721] };
+      expect(refusalAt(exact, 15)).toEqual({ code: 'FeeRateOutOfRange', min: 12.1, max: 12.2 });
+      expect(planSpeedUp({ ...exact, feeRate: 12.2 })).toMatchObject({ fee: 122_721, change: 0, added: [] });
       // With a wide maximum a higher step passes: FeeRateTooLow names it.
       const wide = { ...lowerOnly, maxFeeRate: 1_000 };
       for (const rate of [12.3, 13, 14, 15]) {
@@ -1496,6 +1501,12 @@ describe('the plan of a replace-by-fee speed-up', () => {
         { code: 'PsbtTooLarge' },
         { code: 'FeeRateOutOfRange', min: 12.1, max: 13.1 },
       ]);
+      // And worth one sat more than its own fee at 13.2 (899): usable up to 13.2.
+      const above = { ...budgeted, candidates: [coin(899, 'small', 600), coin(200_000, 'large', 600)] };
+      expect([13.2, 14].map((rate) => refusalAt(above, rate))).toEqual([
+        { code: 'PsbtTooLarge' },
+        { code: 'FeeRateOutOfRange', min: 12.1, max: 13.2 },
+      ]);
       // A maximum below the lowest accepted step: nothing passes from the floor up to it. The range ends at the maximum.
       expect(refusalAt({ ...lowerOnly, maxFeeRate: 12 }, 12)).toEqual({ code: 'SpeedUpNotPossible' });
       expect(refusalAt({ ...lowerOnly, maxFeeRate: 12.1 }, 13)).toEqual({
@@ -1509,6 +1520,47 @@ describe('the plan of a replace-by-fee speed-up', () => {
       expect(refusalAt({ ...narrow, plannedSteps }, 15)).toEqual({ code: 'FeeRateOutOfRange', min: 12.1, max: 12.2 });
       expect(plannedSteps.count).toBe(4);
       expect(plannedSteps.count).toBeLessThanOrEqual(7 * 2 * 2 + 1);
+      // The exact number of plans where the downward search starts, ends and jumps: it plans first the step below the
+      // requested one (12.2 for 12.3), goes on just below the start of each refused segment, and stops at the floor.
+      const plansOf = (input: Parameters<typeof planSpeedUp>[0], rate: number) => {
+        const counted = { count: 0 };
+        return [refusalAt({ ...input, plannedSteps: counted }, rate), counted.count];
+      };
+      expect([
+        plansOf(narrow, 12.3),
+        plansOf(above, 14),
+        // 1 sat less of live change: the change misses the fee at 12.2 by 1 sat, so 12.2 needs the coin as well.
+        plansOf({ ...narrow, inputValues: [162_720] }, 15),
+        // The change pays no step: every step needs the coin, and its own rate is refused up to the maximum.
+        plansOf({ ...narrow, inputValues: [150_000] }, 15),
+        // Ancestors that pay more than the live version's package rate (15.8) needs, and a replacement smaller than the
+        // live version (141 vB against 153): at the lowest steps the fee of the plan without a coin is the live fee plus
+        // 0.1 per vB (rules 3 and 4), 4,075 sat at 15.9, above the 3,944 sat the rate needs.
+        plansOf(
+          {
+            ...base,
+            inputValues: [56_898],
+            amount: 52_824,
+            currentFee: 4_060,
+            currentVsize: 153,
+            candidates: [coin(2_342, 'c0', 142), coin(1_976, 'c1', 694), coin(2_490, 'c2', 374)],
+            previousBytesBudget: 909,
+            ancestors: new Map<string, MempoolAncestor>([
+              ['t0', { txid: 't0', fee: 103_655, vsize: 5_592, parents: [] }],
+              ['t1', { txid: 't1', fee: 180_806, vsize: 4_838, parents: ['t0'] }],
+              ['t2', { txid: 't2', fee: 1_828, vsize: 222, parents: ['t1'] }],
+            ]),
+            maxFeeRate: 17,
+          },
+          16.4,
+        ),
+      ]).toEqual([
+        [{ code: 'FeeRateOutOfRange', min: 12.1, max: 12.2 }, 3],
+        [{ code: 'FeeRateOutOfRange', min: 12.1, max: 13.2 }, 4],
+        [{ code: 'FeeRateOutOfRange', min: 12.1, max: 12.1 }, 4],
+        [{ code: 'SpeedUpNotPossible' }, 2],
+        [{ code: 'SpeedUpNotPossible' }, 2],
+      ]);
     });
 
     it('names exactly what planning every step names, for random plans under narrow maxima', () => {
