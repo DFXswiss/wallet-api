@@ -101,12 +101,9 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     userMessage: 'This payment was sent without the option to replace it, so it cannot be sped up.',
     retryable: false,
   },
-  // Speed-up (README.md "Speed up a transaction"): always with `min`, the lowest rate from the requested one up to the
-  // maximum of a custom fee rate that the rate guards do not refuse; a prepare at `min` answers the speed-up, or at that
-  // rate InsufficientFunds, SpeedUpSendsEverything, PsbtTooLarge or TooManyUnconfirmedAncestors. When the guards refuse
-  // every rate up to that maximum, the speed-up answers 409 SpeedUpNotPossible instead. Only the outgoing speed-up
-  // answers it: the rate may be refused because it is not above `currentFeeRate`, or because the replacement it plans
-  // pays no higher own rate than the live version (then above `currentFeeRate`), so the text names neither cause.
+  // Only the outgoing speed-up answers it, always with `min` (README.md "Speed up a transaction"): the rate may be
+  // refused because it is not above `currentFeeRate`, or because the replacement pays no higher own rate than the live
+  // version, so the text names neither cause.
   FeeRateTooLow: {
     userMessage: 'This fee rate is too low for this speed-up. Please choose at least the rate named.',
     retryable: false,
@@ -160,8 +157,8 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     retryable: true,
   },
   // Answered when the requested rate is not above the transaction's current fee rate as the incoming answer shows it
-  // (`currentFeeRate`, its package rate rounded UP to 0.1). The transaction itself may pay up to 0.1 less, so the text
-  // speaks of that current fee rate, not of what the transaction pays.
+  // (`currentFeeRate`, its package rate rounded UP). The transaction itself may pay a little less, so the text speaks of
+  // that current fee rate, not of what the transaction pays.
   ParentFeeSufficient: {
     userMessage:
       "This fee rate is not higher than the transaction's current fee rate. Please choose a higher fee rate.",

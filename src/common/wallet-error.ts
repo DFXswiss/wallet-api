@@ -32,12 +32,8 @@ export type WalletErrorBody = {
    */
   packageFee?: number;
   /**
-   * The whole seconds of the `Retry-After` header, for a client that cannot read response headers, only on these
-   * refusals: of the e-mail routes, 429 `ChallengeRateLimited` and 503 `ChallengeLockBusy` of `prelogin`, 429
-   * `RegistrationRateLimited` of `register`, 429 `EmailLoginRateLimited` of `login` and `password`, 429
-   * `WalletSeedRateLimited` of `password`; for the password confirmation of an e-mail account, 429
-   * `EmailLoginRateLimited` of `submit` and 503 `ChallengeLockBusy` of `prepare/:prepareId/confirm/begin`. The passkey
-   * routes and the `/v1/wallet/seed` routes send none in the body.
+   * The whole seconds of the `Retry-After` header, for a client that cannot read response headers, on the refusals
+   * whose throw site sets it (README.md lists them).
    */
   retryAfter?: number;
 };

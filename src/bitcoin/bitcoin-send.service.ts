@@ -893,7 +893,6 @@ export class BitcoinSendService {
         if (!(speedUp ? this.speedUpEnabled : this.cancelEnabled)) {
           throw WalletErrors.walletFeatureDisabled();
         }
-        // A speed-up also reads the stored mempool spends of the live version; a cancellation reads none of them.
         const payment = await spend.lockOutgoing(locked.replacesTxid, walletAccountId, locked.id, speedUp);
         if (payment) {
           await lockPaymentRow(spend, payment, walletAccountId);
@@ -1085,10 +1084,9 @@ export class BitcoinSendService {
   }
 
   /**
-   * Feature `bitcoinSpeedUp`: what the incoming route reads of the parents the history rows of `view` name (its
-   * unconfirmed rows that are not outgoing), on `db` when given (the read snapshot of `account`), for
-   * {@link historyWithSpeedUp}: the out-of-date versions of a payment and those whose fee or unconfirmed ancestry is not
-   * stored. Undefined, and nothing read, while it is off.
+   * Feature `bitcoinSpeedUp`: what the incoming route reads of the unconfirmed history rows of `view` that are not
+   * outgoing, on `db` when given, for {@link historyWithSpeedUp}: `stale`, `tooManyAncestors` and `ancestryUnknown`
+   * ({@link SpeedUpParents}). Undefined, and nothing read, while it is off.
    */
   async speedUpParents(
     blockchain: string,
@@ -1145,7 +1143,7 @@ export class BitcoinSendService {
       MAX_OUTGOING_IN_VIEW,
       importId,
       db,
-      // Feature `bitcoinSpeedUp`: the stored mempool spends of each payment's live version, read only while it is on.
+      // Feature `bitcoinSpeedUp`: `spentOnward` is read only while it is on.
       this.speedUpEnabled,
     );
     return rows.map((row) => outgoingView(row, this.cancelEnabled, this.speedUpEnabled));
@@ -1397,7 +1395,7 @@ export class BitcoinSendService {
       await lockPaymentRow(tx, payment, walletAccountId);
       // A payment of the account prepared on an output of the payment (its change, `includeUnconfirmed`) and not
       // submitted yet counts as a descendant: the speed-up would leave it without its input. So does a stored mempool
-      // transaction that spends an output of the live version (one sent outside this service). Checked again at submit.
+      // transaction that spends an output of the live version (also one sent outside this service). Checked again at submit.
       const refusal = speedUpRefusal({
         status: payment.status,
         replacesTxid: payment.replacesTxid,
@@ -1553,10 +1551,8 @@ export class BitcoinSendService {
         // The rate of the live version with the unconfirmed ancestors it pays for, from which `FeeRateTooLow` counts.
         currentFeeRate: packageRate(currentFee, currentVsize, ancestors),
         fee: plan.fee,
-        // The replacement's own rate (fee over vsize), which the device checks.
         feeRate: replacementRate,
-        // The rate a miner takes the replacement with its unconfirmed ancestors at: the pair of `currentFeeRate`.
-        // Rounded down: a rate the replacement reaches (`currentFeeRate` above is rounded up).
+        // Rounded down, a rate the replacement reaches; `currentFeeRate` is rounded up.
         packageFeeRate: reachedPackageRate(plan.fee, plan.vsize, ancestors),
         additionalFee: plan.fee - currentFee,
         remaining: plan.change,
@@ -1630,9 +1626,8 @@ export class BitcoinSendService {
       if (sent) {
         throw walletError(409, 'ParentIsOutgoingPayment');
       }
-      // An out-of-date version of a payment (its sender in this system sped it up or cancelled it) leaves the mempool
-      // with its outputs: `POST prepare` does not offer them and submit never queues a payment on them (410
-      // `PrepareExpired`), so a child of it is refused here already.
+      // An out-of-date version of a payment (one its sender in this service sped up or cancelled) leaves the mempool
+      // once its replacement is accepted, and a child of it with it.
       if ((await tx.staleInputs([txid])).length > 0) {
         throw walletError(409, 'ParentReplaced');
       }
@@ -1658,8 +1653,6 @@ export class BitcoinSendService {
         MAX_PREVIOUS_TRANSACTIONS_BYTES,
       );
       const ancestors = await tx.mempoolAncestors([txid], MAX_ANCESTOR_COUNT);
-      // The plan refuses, in this order, ancestors beyond the limits (TooManyUnconfirmedAncestors) and an ancestor whose
-      // fee or chain is not stored (AncestryUnknown, retryable: the child cannot know what it pays for).
       const plan = planChildPaysForParent({
         inputValues: free.map((output) => output.value),
         feeRate,
@@ -1730,7 +1723,6 @@ export class BitcoinSendService {
         destination: destination.address,
         amount: plan.value,
         currentFee: plan.currentFee,
-        // Package rates as a miner scores them (Bitcoin Core's ancestor score): the parent's now, the child's with it.
         currentFeeRate: plan.currentFeeRate,
         fee: plan.fee,
         feeRate: plan.feeRate,

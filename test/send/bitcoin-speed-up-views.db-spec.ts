@@ -1014,7 +1014,7 @@ describe('history, balance, portfolio, receipts and export after a speed-up (dat
     expect((await accountAnswer()).history.find((row) => row.txid === incoming.txid)).toMatchObject({
       speedUp: { possible: false, reason: 'AncestryUnknown' },
     });
-    // Electrum names the fee of a transaction in the mempool, also of one whose inputs the wallet does not know.
+    // The sync service stores the parent's fee.
     incoming.fee = 200n;
     await syncPass();
     const first = await child(10);

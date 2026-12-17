@@ -311,7 +311,7 @@ export class MemorySendStore {
 
   /**
    * Like the SQL of `OUTGOING_COLUMNS`: the newest replacement of the row and whether a payment spends its outputs;
-   * with `speedUp` (the switch on) also `spentOnward`, as `outgoingOfAccount` reads it.
+   * with `withSpentOnward` also `spentOnward`, as `outgoingOfAccount` with `speedUp` reads it.
    */
   withCancel(row: MemoryOutgoing, withSpentOnward = false): MemoryOutgoing {
     const rows = [...this.outbox.values()];

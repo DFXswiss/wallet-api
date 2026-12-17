@@ -272,8 +272,6 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
     it.each(kinds)(
       'ends a %s confirmed before a reorg that put the payment into the new block',
       async (_kind, kind) => {
-        // The replacement was in block 101; the reorg put the payment into block 102 and the replacement back into the
-        // mempool. Expected: the payment confirmed@102, the replacement rejected as superseded.
         await outgoing('a', { status: 'replaced', created_at: at(300) });
         await outgoing('c', {
           ...kind,
@@ -295,8 +293,6 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
     it.each(kinds)(
       'ends a newer %s confirmed before a reorg that put an older version into the new block',
       async (_kind, kind) => {
-        // Speed-up 1 (older) and the replacement 2 (newer, in block 101); the reorg put 1 into block 102. Expected: 1
-        // confirmed@102, 2 rejected as superseded, the payment stays replaced.
         await outgoing('a', { status: 'replaced', created_at: at(300) });
         await outgoing('1', {
           status: 'replaced',
@@ -324,7 +320,6 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
     );
 
     it.each(kinds)('ends a failed %s the chain lists in the mempool as superseded', async (_kind, kind) => {
-      // Expected: seen takes it to broadcast, superseded ends it rejected in the same run.
       await outgoing('a', { status: 'broadcast', created_at: at(300) });
       await outgoing('c', {
         ...kind,
@@ -343,10 +338,8 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
     });
 
     it.each(kinds)(
-      'sends a %s ended as superseded again in the same run once a reorg took the payment out of its block',
+      'takes a %s ended as superseded back to broadcast once a reorg took the payment out of its block',
       async (_kind, kind) => {
-        // The payment was in block 102 and the replacement ended as superseded; the rollback lists both in the mempool.
-        // Expected: both broadcast in the first run, and so they stay.
         await outgoing('a', { status: 'confirmed', block_height: 102, created_at: at(300) });
         await outgoing('c', {
           ...kind,
@@ -366,10 +359,8 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
     );
 
     it.each(kinds)(
-      'sends a %s ended as superseded again once a reorg took the payment out, beside other transactions in blocks',
+      'takes a %s ended as superseded back to broadcast once a reorg took the payment out, beside a chain row in a block',
       async (_kind, kind) => {
-        // As above, while another transaction ('f', no row of the outbox) is in a block. Expected: both broadcast in the
-        // first run, and so they stay.
         await outgoing('a', { status: 'confirmed', block_height: 102, created_at: at(300) });
         await outgoing('c', {
           ...kind,
@@ -390,10 +381,8 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
     );
 
     it.each(kinds)(
-      'sends a %s ended as superseded again once a reorg took the payment out, beside an older payment in a block',
+      'takes a %s ended as superseded back to broadcast once a reorg took the payment out, beside an older payment in a block',
       async (_kind, kind) => {
-        // As above, while an unrelated older payment 'e' is in block 100, in the outbox and in the chain. Expected: 'a'
-        // and 'c' broadcast in the first run, and so they stay; 'e' stays confirmed@100.
         await outgoing('e', { status: 'confirmed', block_height: 100, created_at: at(400) });
         await outgoing('a', { status: 'confirmed', block_height: 102, created_at: at(300) });
         await outgoing('c', {
@@ -418,9 +407,6 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
     it.each(kinds)(
       'ends a %s ended as superseded replaced once a reorg put a newer version into the new block',
       async (_kind, kind) => {
-        // Speed-up 1 was in block 101, so the newer versions 2 and 3 ended as superseded. The reorg took 1 out (the
-        // chain sync lists it and 2 in the mempool) and put 3 into block 102. Expected: 3 confirmed@102, 1 and 2 replaced
-        // by it, the payment stays replaced.
         await outgoing('a', { status: 'replaced', created_at: at(400) });
         await outgoing('1', {
           status: 'confirmed',

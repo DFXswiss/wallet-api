@@ -827,7 +827,6 @@ describe('BitcoinSendStore and the speed-up (Postgres, role wallet_api)', () => 
       replacement_kind: 'speedUp',
       created_at: ago(200),
     });
-    // Read for a speed-up (`lockOutgoing` with `speedUp`) and while the switch is on (`outgoingOfAccount` with it).
     const lockForSpeedUp = (byte: string) =>
       store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.lockOutgoing(txid(byte), ACCOUNT, null, true));
     const rowsWithSpeedUp = async () =>
@@ -859,7 +858,7 @@ describe('BitcoinSendStore and the speed-up (Postgres, role wallet_api)', () => 
     expect(await lock('a')).toMatchObject({ hasDescendant: false });
     expect(await lock('a')).not.toHaveProperty('spentOnward');
     expect(outgoingView(viewRow, true, true).cancellable).toBe(true);
-    // The view reads it for a broadcast payment only (not for the speed-up's own row); the route for every row.
+    // The view reads it for the payment, not for the speed-up's own row.
     expect((await rowsWithSpeedUp()).get(txid('1'))?.spentOnward).toBe(false);
     // While the switch is off the account answer reads no spend.
     expect((await rowsOf()).get(txid('a'))).not.toHaveProperty('spentOnward');
@@ -899,7 +898,6 @@ describe('BitcoinSendStore and the speed-up (Postgres, role wallet_api)', () => 
     const [onRow] = await store.outgoingOfAccount(ACCOUNT, REGTEST, week, 50, null, recording, true);
     const onLock = await new SpendTransaction(recording, REGTEST).lockOutgoing(txid('a'), ACCOUNT, null, true);
     const [offView, offCancel, onView, onCancel] = statements;
-    // Off: no subquery on the stored outputs, and no such column.
     for (const sql of [offView, offCancel]) {
       expect(sql).not.toContain('spent_by_txid');
       expect(sql).not.toContain('btc_utxo');
@@ -914,7 +912,6 @@ describe('BitcoinSendStore and the speed-up (Postgres, role wallet_api)', () => 
     expect(without(onCancel, 'AS "changeAddress"')).toBe(offCancel);
     expect(onRow).toMatchObject({ spentOnward: true });
     expect(onLock).toMatchObject({ spentOnward: true });
-    // Every other column reads the same.
     expect({ ...onRow, spentOnward: undefined }).toEqual(offRow);
     expect({ ...onLock, spentOnward: undefined }).toEqual(offLock);
   });

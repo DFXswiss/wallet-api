@@ -142,9 +142,9 @@ export type OutgoingRow = {
    */
   preparedDescendant?: boolean;
   /**
-   * A broadcast payment (not a replacement) only: a mempool transaction the sync service stored spends an output of its
-   * live version ({@link spentOnwardSql}; feature `bitcoinSpeedUp`). Read only while the switch is on
-   * (`outgoingOfAccount` with `speedUp`), absent otherwise.
+   * A mempool transaction the sync service stored spends an output of its live version ({@link spentOnwardSql}; feature
+   * `bitcoinSpeedUp`): read by `outgoingOfAccount` with `speedUp`, true only for a broadcast payment (not a
+   * replacement); absent otherwise.
    */
   spentOnward?: boolean;
   /** With `replacesTxid`: `cancel` or `speedUp`; null for a payment (feature `bitcoinSpeedUp`). */
@@ -193,7 +193,7 @@ export type CancelCandidate = {
   preparedDescendant: boolean;
   /**
    * A mempool transaction the sync service stored spends an output of its live version ({@link spentOnwardSql}): a
-   * speed-up would evict it. Read for a speed-up only (`lockOutgoing` with `speedUp`), absent otherwise.
+   * speed-up would evict it. Read by `lockOutgoing` with `speedUp`, absent otherwise.
    */
   spentOnward?: boolean;
   /** A live, unsubmitted prepared replacement of it exists (other than the one named to `lockOutgoing`). */
@@ -257,11 +257,10 @@ const hasDescendantSql = (alias: string) => `EXISTS (
     AND di->>'txid' IN (${alias}."txid", s."txid"))`;
 
 /**
- * SQL: whether a mempool transaction the sync service stored spends an output of the live version of the outbox row
- * `alias` (its live speed-up `s`, else the row itself): any output of it the sync service stores (`btc_utxo`, an output
- * at an address it watches: the change, or the destination when that is watched as well, for example for another
- * account) with `spent_by_txid`, also one spent outside this service, which {@link hasDescendantSql} does not see. A speed-up would
- * evict that transaction (feature `bitcoinSpeedUp`). The sync service keeps such an output until its spender confirms.
+ * SQL: whether an output of the live version of the outbox row `alias` (its live speed-up `s`, else the row itself)
+ * that the sync service stores (`btc_utxo`) has `spent_by_txid`: a stored mempool transaction spends it, also one sent
+ * outside this service, which {@link hasDescendantSql} does not see. A speed-up would evict that transaction (feature
+ * `bitcoinSpeedUp`).
  */
 const spentOnwardSql = (alias: string) => `EXISTS (
   SELECT 1 FROM "btc_utxo" su
@@ -406,9 +405,8 @@ const OUTGOING_COLUMNS = `o."txid", o."prepare_id" AS "prepareId", o."status", o
   o."sale"`;
 
 /**
- * Feature `bitcoinSpeedUp`: the column `spentOnward` ({@link spentOnwardSql}) of a broadcast payment, added to a read
- * only while the switch is on (`speedUp`); with it off the read is the one without it, and no row of `btc_utxo` is
- * read for it.
+ * Feature `bitcoinSpeedUp`: the column `spentOnward` ({@link spentOnwardSql}) for the rows where `condition` holds
+ * (false for the others), added to a read only with `speedUp`; without it the read is the one without the column.
  */
 const spentOnwardColumn = (speedUp: boolean, condition: string) =>
   speedUp ? `, CASE WHEN ${condition} THEN ${spentOnwardSql('o')} ELSE false END AS "spentOnward"` : '';
@@ -809,8 +807,7 @@ export class SpendTransaction {
    * (wallet-api may not update the outbox): every queue of the blockchain holds the spend lock, so no replacement or
    * payment is queued meanwhile, and the caller locks the payment's prepared row ({@link lockPrepared}); the sync
    * service may confirm the payment meanwhile, which is the race a replacement always runs (the node refuses it, and
-   * the account shows `confirmedFirst`). `speedUp` (a speed-up, feature `bitcoinSpeedUp`) also reads `spentOnward`;
-   * a cancellation reads no stored mempool spend and has no such column.
+   * the account shows `confirmedFirst`). With `speedUp` (feature `bitcoinSpeedUp`) it also reads `spentOnward`.
    */
   async lockOutgoing(
     txid: string,

@@ -259,7 +259,6 @@ describe('the plan of a replace-by-fee speed-up', () => {
     candidates: [] as Array<{ value: number; id: string; previousBytes: number }>,
     previousBytesBudget: MAX_PREVIOUS_TRANSACTIONS_BYTES,
     ancestors: new Map<string, MempoolAncestor>(),
-    // The widest bound of a custom fee rate (`nextBlockFee`).
     maxFeeRate: 1_000,
   };
 
@@ -408,14 +407,13 @@ describe('the plan of a replace-by-fee speed-up', () => {
     expect(plan.fee).toBe(1_410 + 1_900);
   });
 
-  // A 141 vB payment that paid 91,410 sat: 10 sat/vB for itself and a parent of 10,000 vB that paid 10,000 sat.
   const parent = new Map<string, MempoolAncestor>([['p', { txid: 'p', fee: 10_000, vsize: 10_000, parents: [] }]]);
   const paidForParent = { ...base, inputValues: [500_000], currentFee: 91_410, currentVsize: 141, ancestors: parent };
 
   it('bounds a payment that paid for unconfirmed ancestors by the rate of its package', () => {
     expect(packageRate(91_410, 141, parent)).toBe(10);
     expect(minimumSpeedUpRate(91_410, 141, parent)).toBe(10.1);
-    // Its own rate would be 648.3 sat/vB; the package is what a miner weighs.
+    // Without its parent the floor comes from its own rate.
     expect(minimumSpeedUpRate(91_410, 141)).toBe(648.4);
     expect(walletError(() => planSpeedUp({ ...paidForParent, feeRate: 10 }))).toEqual({
       code: 'FeeRateTooLow',
@@ -427,20 +425,17 @@ describe('the plan of a replace-by-fee speed-up', () => {
   });
 
   it('prices a payment that paid for unconfirmed ancestors by its package, without paying for them twice', () => {
-    // At 12 sat/vB: 12 × 10,141 vB less the parent's 10,000 sat. Rule 3: at least 91,410; rule 4: 20,282 above it, at
-    // least 0.1 × 141 = 15.
     expect(planSpeedUp({ ...paidForParent, feeRate: 12 })).toMatchObject({
       vsize: 141,
       fee: 111_692,
       packageFee: { fee: 110_000, ancestorCount: 1, ancestorVsize: 10_000 },
     });
-    // At the lowest rate the package pays 10.1 sat/vB: 1,425 + 101,000 - 10,000, above rules 3 and 4 (91,410 + 15).
     expect(planSpeedUp({ ...paidForParent, feeRate: 10.1 }).fee).toBe(92_425);
   });
 
   it('asks for a rate at which a larger replacement still pays a higher own rate than the live version', () => {
-    // Its change does not pay 12 sat/vB for the package: a further coin makes the replacement 209 vB. At 12 sat/vB its
-    // own rate would be 112,508 / 209 = 538 sat/vB, below the live version's 648.3, which a node refuses.
+    // Its change does not pay 12 sat/vB for the package; with a further coin the replacement's own rate stays below the
+    // live version's, which a node refuses.
     const larger = {
       ...paidForParent,
       inputValues: [40_000 + 91_410 + 1_000],
@@ -474,7 +469,6 @@ describe('the plan of a replace-by-fee speed-up', () => {
     const steps = (rate: number) => Math.round(rate * 10);
     let built = 0;
     for (let round = 0; round < 400; round++) {
-      // One to three ancestors, some of them paying more than the payment's rate (mined alone), chained or not.
       const ancestors = new Map<string, MempoolAncestor>();
       for (let index = 0; index < pick(1, 3); index++) {
         const vsize = pick(100, 3_000);
@@ -520,7 +514,6 @@ describe('the plan of a replace-by-fee speed-up', () => {
         const refusal = (error as HttpException).getResponse() as { code: string; min?: number };
         expect(['FeeRateTooLow', ...FUNDS]).toContain(refusal.code);
         if (refusal.code === 'FeeRateTooLow') {
-          // Only for a replacement larger than the live version.
           expect(refusal.min).toBeGreaterThan(feeRate);
         }
         namedMinHolds(input, feeRate);
@@ -537,26 +530,21 @@ describe('the plan of a replace-by-fee speed-up', () => {
       expect(fee * currentVsize).toBeGreaterThan(currentFee * vsize);
       // ... also in whole sat/kvB, each cut off, as Bitcoin Core v29.0 compares them.
       expect(Math.floor((fee * 1000) / vsize)).toBeGreaterThan(Math.floor((currentFee * 1000) / currentVsize));
-      // The replacement's package rate: as a miner takes it, at least the chosen rate and above the live version's.
       const replacementPackage = packageRate(fee, vsize, ancestors);
       expect([round, replacementPackage]).toEqual([round, coreRate(fee, vsize, ancestors)]);
       expect(replacementPackage).toBeGreaterThanOrEqual(feeRate);
       expect(replacementPackage).toBeGreaterThan(package_);
-      // The rate the answer shows (`packageFeeRate`): reached whichever way a miner breaks a tie, at least the chosen
-      // rate, above the live version's.
       const shown = reachedPackageRate(fee, vsize, ancestors);
       expect([round, shown]).toEqual([round, coreReachedRate(fee, vsize, ancestors)]);
       expect(shown).toBeLessThanOrEqual(reachedFeeRateOf(...coreScore(fee, vsize, ancestors, false)));
       expect(shown).toBeLessThanOrEqual(reachedFeeRateOf(...coreScore(fee, vsize, ancestors, true)));
       expect(shown).toBeGreaterThanOrEqual(feeRate);
       expect(shown).toBeGreaterThan(package_);
-      // The package pays the rate, and nothing more than the higher of the package fee and rules 3 and 4 is paid.
       const packageFee = new AncestorPackage(ancestors).deficit(vsize, feeRate).fee;
       expect(plan.packageFee?.fee).toBe(packageFee);
       expect(fee - changeAddedToFee).toBe(
         Math.max(feeForVsize(vsize, feeRate) + packageFee, currentFee + feeForVsize(vsize, 0.1)),
       );
-      // Within what the device allows for the requested rate.
       expect(fee - changeAddedToFee).toBeLessThanOrEqual(
         Math.max(feeForVsize(vsize, feeRate), currentFee + feeForVsize(vsize, 0.1)) + packageFee,
       );
@@ -588,9 +576,8 @@ describe('the plan of a replace-by-fee speed-up', () => {
     }
   };
   /**
-   * A live version with one to three unconfirmed ancestors (chained or not, some paying more than it), little change,
-   * and up to 40 further coins: a higher rate soon needs a coin, and a remainder below the dust limit often goes to the
-   * fee.
+   * A live version with unconfirmed ancestors (chained or not, some paying more than it), little change, and further
+   * coins: a higher rate soon needs a coin, and a remainder below the dust limit may go to the fee.
    */
   function littleChange(pick: (low: number, high: number) => number, random: () => number) {
     const ancestors = new Map<string, MempoolAncestor>();
@@ -619,10 +606,8 @@ describe('the plan of a replace-by-fee speed-up', () => {
   }
 
   it('takes as package rate the score at which a miner takes the version', () => {
-    // A version of 139 vB that paid 4,398 sat (31.64 sat/vB), with four ancestors. A miner scores every transaction by
-    // the lower of its own rate and its rate with its ancestors not taken yet: the version 30.09 (with all of them,
-    // 172,588 sat over 5,736 vB, below its own 31.64), above every ancestor (t2 with t0: 29.07), so it is taken with all
-    // of them at 30.09, which rounds up to 30.1.
+    // A miner scores every transaction by the lower of its own rate and its rate with its ancestors not taken yet; here
+    // the version scores above every ancestor and is taken with all of them.
     const t = (txid: string, fee: number, vsize: number, parents: string[] = []): [string, MempoolAncestor] => [
       txid,
       { txid, fee, vsize, parents },
@@ -636,12 +621,12 @@ describe('the plan of a replace-by-fee speed-up', () => {
     expect(packageRate(4_398, 139, four)).toBe(30.1);
     expect(minimumSpeedUpRate(4_398, 139, four)).toBe(30.2);
     // What prepare's model (packageFeeDeficit, the rate of whole sets) lets the ancestors lack at a target rate holds at
-    // 28.2 and again at 30.1, not in between: no monotonic function of the rate, so it does not define the package rate.
+    // 28.2 and 29.0, not at 29.1 and 30.0, and again at 30.1: no monotonic function of the rate, so it does not define
+    // the package rate.
     const reaches = (rate: number) =>
       Math.round(rate * 10) * 139 + 10 * packageFeeDeficit(four, 139, rate).fee >= 10 * 4_398;
     expect([28.1, 28.2, 29.0, 29.1, 30.0, 30.1].map(reaches)).toEqual([false, true, true, false, false, true]);
-    // A version of 5 sat/vB whose ancestors pay more: never taken above its own rate. With all five ancestors its set
-    // pays 10 sat/vB, but its key is its own 5.0; t3 with t0 to t2 (10) and then t4 alone (25) are taken before it.
+    // A version whose ancestors pay more is never taken above its own rate.
     const richer = new Map<string, MempoolAncestor>([
       t('t0', 1_000, 200),
       t('t1', 0, 400),
@@ -650,9 +635,8 @@ describe('the plan of a replace-by-fee speed-up', () => {
       t('t4', 2_500, 100, ['t1']),
     ]);
     expect(packageRate(1_500, 300, richer)).toBe(5);
-    // The two children of a cheap parent pay for it and are taken first (one of them with a at 10, then the other
-    // alone at 100); the version of 141 vB that paid 705 sat follows alone at its own 5.0, so 6 sat/vB is a speed-up:
-    // 846 sat.
+    // The two children of a cheap parent pay for it and are taken first; the version follows alone at its own rate, so
+    // a speed-up pays nothing for the ancestors.
     const children = new Map<string, MempoolAncestor>([
       t('a', 1_000, 1_000),
       t('b1', 10_000, 100, ['a']),
@@ -663,9 +647,9 @@ describe('the plan of a replace-by-fee speed-up', () => {
     const sixPlan = planSpeedUp({ ...base, currentFee: 705, currentVsize: 141, feeRate: 6, ancestors: children });
     expect(sixPlan).toMatchObject({ fee: 846, vsize: 141, packageFee: { fee: 0, ancestorCount: 3, ancestorVsize: 0 } });
     expect(new AncestorPackage(children).rateOf(846, 141)).toBe(6);
-    // An ancestor whose own rate is below its rate with its ancestors scores by its own rate: t5 (7 sat/vB, with t2,
-    // t3, t4 and their parents much more) is not taken before a version at 10 sat/vB, so the version pays for it and
-    // what it leaves: 1,200 sat on top of 1,410. Scored by its whole set it would seem to pay for itself.
+    // An ancestor whose own rate is below its rate with its ancestors scores by its own rate: t5 is not taken before a
+    // version at 10 sat/vB, so the version pays for it and what it leaves. Scored by its whole set it would seem to pay
+    // for itself.
     const overlapping = new Map<string, MempoolAncestor>([
       t('t0', 2_100, 300),
       t('t1', 3_200, 400),
@@ -677,10 +661,9 @@ describe('the plan of a replace-by-fee speed-up', () => {
     expect(new AncestorPackage(overlapping).deficit(141, 10).fee).toBe(1_200);
     expect(coreRate(1_410 + 1_200, 141, overlapping)).toBeGreaterThanOrEqual(10);
     expect(coreRate(1_410, 141, overlapping)).toBeLessThan(10);
-    // A tie of the version (17.5 sat/vB with every ancestor left) and an ancestor: the version first gives 17.5, as a
-    // miner may take it; taking t4 first would leave it at 15.33 (4,600 sat over 300 vB). The live version's rate
-    // (`currentFeeRate`, a floor, rounded up) counts the tie for it, the higher; the rate a new version reaches
-    // (rounded down) counts it against it, the lower.
+    // A tie of the version with an ancestor set: the version first gives the higher score, the set first the lower. The
+    // live version's rate (`currentFeeRate`, rounded up) counts the tie for it; the rate a new version reaches (rounded
+    // down) counts it against it.
     const tie = new Map<string, MempoolAncestor>([
       t('t0', 4_500, 300),
       t('t1', 1_500, 300),
@@ -702,7 +685,7 @@ describe('the plan of a replace-by-fee speed-up', () => {
 
   // Core breaks a tie of scores by txid, unknown before signing. The fee counts a tie against the replacement, and so
   // does the rate the answer shows (`packageFeeRate`): with the tie for it, it would show 17.5, a rate it does not
-  // reach when a miner takes the set that ties with it first (it is then taken with t4 only, at 10.0).
+  // reach when a miner takes the set that ties with it first (10.0).
   it('shows the new rate a miner takes the replacement at with a tie counted against it', () => {
     const t = (txid: string, fee: number, vsize: number, parents: string[] = []): [string, MempoolAncestor] => [
       txid,
@@ -758,12 +741,9 @@ describe('the plan of a replace-by-fee speed-up', () => {
     };
 
     it('prices a replacement as Core orders the tied ancestors', () => {
-      // a2 with a0, a3 with a0 and a1, and a5 with all of them score 4.0. In the order of the walk (a5 first) a5 would be
-      // taken first with all, and the replacement would be taken alone at 3.7 for 522 sat. Core takes a2 with a0 first
-      // (the lowest txid), then a1 and a3 (5.0 each, a1 first); a5 with a4 would then score 3.33, so at 522 sat the
-      // replacement is taken next, with a4 and a5, at 1,522 sat over 441 vB, 3.45. At 3.7 it is taken before any of
-      // them, with all six, only when it scores above 4.0: 565 sat ((565 + 3,200) / (141 + 800) is 4.001), the least
-      // fee.
+      // Several ancestor sets tie, and Core takes them in its txid order, whatever the order of the walk. At 3.7 the
+      // replacement is taken before them only when it outscores them: 565 sat, the least fee; at 522 sat it reaches
+      // only 3.4.
       const entries = SHAPES.fee.map(([fee, vsize, parents], index) => a(index, fee, vsize, parents));
       for (const [walk, ancestors] of Object.entries(walks(entries))) {
         const plan = planSpeedUp({ ...base, currentFee: 141, currentVsize: 141, feeRate: 3.7, ancestors });
@@ -773,8 +753,7 @@ describe('the plan of a replace-by-fee speed-up', () => {
           141,
           { fee: 43, ancestorCount: 6, ancestorVsize: 800 },
         ]);
-        // At 564 sat it only ties with the sets that score 4.0 (3,764 over 941 vB is 4.0): taken first only if its own
-        // txid wins.
+        // At 564 sat it only ties with them: taken first only if its own txid wins.
         expect([
           walk,
           coreTakes(565, 141, ancestors, 3.7, false),
@@ -795,10 +774,8 @@ describe('the plan of a replace-by-fee speed-up', () => {
     });
 
     it('answers the current fee rate as Core orders the tied ancestors', () => {
-      // a2 with a0 (1,200 sat over 400 vB) and a4 with all four (2,700 over 900) tie at 3.0. In the order of the walk (a4
-      // first) a4 would be taken first with all, and the live version alone at 2.965, 3.0 rounded up. Core takes a2 with
-      // a0 first (the lower txid), then a1 (4.0); the live version then scores (593 + 700) / (200 + 300) = 2.586, above
-      // a4 with a3 (2.33): 2.6 rounded up.
+      // Two ancestor sets tie; Core takes the one with the lower txid first, after which the live version scores 1,293
+      // sat over 500 vB, 2.6 rounded up, whatever the order of the walk.
       const entries = SHAPES.rate.map(([fee, vsize, parents], index) => a(index, fee, vsize, parents));
       for (const [walk, ancestors] of Object.entries(walks(entries))) {
         expect([walk, packageRate(593, 200, ancestors), coreRate(593, 200, ancestors)]).toEqual([walk, 2.6, 2.6]);
@@ -876,14 +853,14 @@ describe('the plan of a replace-by-fee speed-up', () => {
         decided.rate += walk.rate !== reverse.rate ? 1 : 0;
         decided.reached += walk.reached !== reverse.reached ? 1 : 0;
       }
-      // The order of a tie decides each answer in about a fifth of these packages (595, 616 and 623 of 3,000).
+      // The order of a tie decides each answer in more than 400 of these packages.
       expect(decided.fee).toBeGreaterThan(400);
       expect(decided.rate).toBeGreaterThan(400);
       expect(decided.reached).toBeGreaterThan(400);
     });
 
     it('compares txids in the byte order Core compares them', () => {
-      // Core compares the 32 bytes from the last pair of the shown hex to the first.
+      // Core compares the bytes of the shown hex from the last pair to the first.
       expect([txidBefore(id(0), id(1)), txidBefore(id(1), id(0)), txidBefore(id(1), id(1))]).toEqual([
         true,
         false,
@@ -896,7 +873,6 @@ describe('the plan of a replace-by-fee speed-up', () => {
   // The ancestor limits come before the floor computed from the ancestors and before AncestryUnknown: a rate below the
   // floor, or no rate at all up to the maximum, is not what refuses a payment with too many unconfirmed ancestors.
   it('refuses ancestors beyond the limits before the floor and before AncestryUnknown', () => {
-    // 25 chained ancestors of 100 vB at 10 sat/vB under the live version: with the replacement 26 transactions.
     const chain = (count: number, unknownFee?: string) =>
       new Map<string, MempoolAncestor>(
         Array.from({ length: count }, (_, i): [string, MempoolAncestor] => [
@@ -922,7 +898,7 @@ describe('the plan of a replace-by-fee speed-up', () => {
         code: 'TooManyUnconfirmedAncestors',
       },
     );
-    // Within the limits (24 ancestors) the unknown fee answers AncestryUnknown, and a rate below the floor FeeRateTooLow.
+    // Within the limits the unknown fee answers AncestryUnknown, and a rate below the floor FeeRateTooLow.
     expect(
       walletCode(() => planSpeedUp({ ...input, feeRate: 1, ancestors: chain(MAX_ANCESTOR_COUNT - 1, 'a3') })),
     ).toEqual({
@@ -940,7 +916,6 @@ describe('the plan of a replace-by-fee speed-up', () => {
   // change output: 141 vB here), so ancestors that only fit a smaller transaction answer TooManyUnconfirmedAncestors at
   // every rate, before the floor and before AncestryUnknown, not FeeRateTooLow first and the limit at `min`.
   it('checks the size limit first with the smallest replacement, at every rate', () => {
-    // 24 chained ancestors of `total` vB, 1,000 sat each, under a live version of 2,000 sat for 141 vB.
     const chain = (total: number, unknownFee?: string) =>
       new Map<string, MempoolAncestor>(
         Array.from({ length: MAX_ANCESTOR_COUNT - 1 }, (_, i): [string, MempoolAncestor] => [
@@ -965,7 +940,7 @@ describe('the plan of a replace-by-fee speed-up', () => {
           return errorCode(error as HttpException);
         }
       });
-    // The fixture of 100,950 vB: it fits a transaction of 1 vB, not the replacement.
+    // Beyond the edge, also with an unknown fee.
     for (const total of [100_950, edge + 1]) {
       expect([total, codes(total)]).toEqual([total, rates.map(() => 'TooManyUnconfirmedAncestors')]);
       expect([total, codes(total, 'a3')]).toEqual([total, rates.map(() => 'TooManyUnconfirmedAncestors')]);
@@ -1025,7 +1000,6 @@ describe('the plan of a replace-by-fee speed-up', () => {
         expect([round, feeRate, code === 'TooManyUnconfirmedAncestors']).toEqual([round, feeRate, first]);
       }
     }
-    // Both sides of the limits occur.
     expect(exceeded).toBeGreaterThan(50);
     expect(exceeded).toBeLessThan(350);
   });
@@ -1045,15 +1019,15 @@ describe('the plan of a replace-by-fee speed-up', () => {
       const fee = pick(100, vsize * 60);
       const rate = packageRate(fee, vsize, ancestors);
       expect([round, rate]).toEqual([round, coreRate(fee, vsize, ancestors)]);
-      // Never above its own rate, and its own rate without ancestors.
       expect([round, rate <= feeRateOf(fee, vsize)]).toEqual([round, true]);
       expect(packageRate(fee, vsize, new Map())).toBe(feeRateOf(fee, vsize));
     }
   });
 
   it('takes as package rate what Core takes, and prices what Core needs, for random packages with ties and overlaps', () => {
-    // Small multiples of 100 vB and of 5 sat/vB, so ties and overlapping ancestor sets are frequent. The txids are
-    // random, or sorted by Core in the order of the walk, or in the opposite order; the walk order itself never counts.
+    // Sizes in 100 vB and rates in whole sat/vB from 0 to 8 or multiples of 5 up to 40, so ties and overlapping
+    // ancestor sets are frequent. The txids are random, or sorted by Core in the order of the walk, or in the opposite
+    // order.
     const random = seeded(0x71e);
     const pick = (low: number, high: number) => low + Math.floor(random() * (high - low + 1));
     const orders = ['random', 'walk', 'reverse'] as const;
@@ -1096,11 +1070,11 @@ describe('the plan of a replace-by-fee speed-up', () => {
 
   let namedMins = 0;
   /**
-   * What a refusal of `requested` says: a request below the package minimum is always refused with `FeeRateTooLow`;
-   * `FeeRateTooLow` names the lowest rate from the requested one (and from the package minimum) up that the rate guards
-   * do not refuse (`min` itself plans, or is refused for the funds, the PSBT or the ancestor limits, never with
-   * `FeeRateTooLow`), and every 0.1 step from there to `min` - 0.1 is refused with `FeeRateTooLow` and the same `min`.
-   * Up to `MAX_CHECKED_STEPS` steps below `min` are checked, the nearest ones.
+   * What a refusal of `requested` says: a request below the package minimum is refused with `FeeRateTooLow` or
+   * `SpeedUpNotPossible`; after `SpeedUpNotPossible` the nearest and the last steps up to the maximum answer the same;
+   * at the `min` of `FeeRateTooLow` the plan succeeds or is refused for the funds, the PSBT or the ancestor limits, and
+   * the up to `MAX_CHECKED_STEPS` steps below it, from the requested rate and the package minimum on, answer
+   * `FeeRateTooLow` with the same `min`.
    */
   function namedMinHolds(input: Parameters<typeof planSpeedUp>[0], requested: number): void {
     const refusal = refusalAt(input, requested);
@@ -1164,9 +1138,8 @@ describe('the plan of a replace-by-fee speed-up', () => {
   });
 
   it('names the lowest accepted rate where a remainder below the dust limit lifts the own rate', () => {
-    // A live version of 138 vB that paid 88,610 sat over a parent of 2,743 vB that paid 30,305 sat. From the package
-    // minimum of 41.4 sat/vB the change pays a replacement whose own rate is too low until 41.9, where the remainder of
-    // 38 sat goes to the fee and lifts it above the live version's; no coin is added.
+    // From the package minimum the change pays a replacement whose own rate is too low until the remainder below the
+    // dust limit goes to the fee and lifts it above the live version's; no coin is added.
     const remainder = {
       ...base,
       inputValues: [274_385],
@@ -1191,8 +1164,8 @@ describe('the plan of a replace-by-fee speed-up', () => {
   });
 
   it('names in FeeRateTooLow the rate at which another refusal applies, never answering it for a rate below the floor', () => {
-    // A: 7,000 sat for 140 vB over a parent of 5,000 vB that paid 500 sat (package rate 1.5), 294 sat change, no coin.
-    // At 1 sat/vB the rate is too low; the lowest rate the guards allow is 1.6, where the change does not pay the parent.
+    // A: a live version over a cheap parent, change at the dust limit, no coin. The lowest rate the guards allow is 1.6,
+    // where the change does not pay the parent.
     const parentOf = (fee: number, vsize: number) =>
       new Map<string, MempoolAncestor>([['p', { txid: 'p', fee, vsize, parents: [] }]]);
     const a = {
@@ -1206,8 +1179,7 @@ describe('the plan of a replace-by-fee speed-up', () => {
     expect(refusalAt(a, 1)).toEqual({ code: 'FeeRateTooLow', min: 1.6 });
     expect(refusalAt(a, 1.6)).toEqual({ code: 'InsufficientFunds' });
     namedMinHolds(a, 1);
-    // B: 700 sat for 140 vB (5 sat/vB) that sent everything, one confirmed coin of 340 sat. At 3 sat/vB the rate is too
-    // low; at 5.1 the coin is worth less than its own fee (347 sat), so only a smaller amount could pay.
+    // B: a payment that sent everything, with one confirmed coin worth less than its own fee at 5.1.
     const b = {
       ...base,
       inputValues: [40_000 + 700],
@@ -1222,10 +1194,8 @@ describe('the plan of a replace-by-fee speed-up', () => {
   });
 
   it('names the lowest accepted rate where the replacement is taken with a set that scores above the rate', () => {
-    // t0 and t2 score 20.67 sat/vB together, t1 25 after t0. At 20.6 a replacement that outscores them is taken with all
-    // of them, where t1 pays more than the rate: 2,511 sat for the ancestors, not the 4,640 that paying for t3 and t4
-    // after taking t0, t2 and t1 alone would cost; at 20.7 it is 2,550. The least fee only rises with the rate, so the
-    // accepted rates are one run: everything below 21.7 is refused with that `min`, everything from it plans.
+    // At 20.6 two sets score at least the rate, at 20.7 none; at either rate the least fee takes the replacement with
+    // all ancestors. The least fee only rises with the rate, so the accepted rates are one run.
     const t = (txid: string, fee: number, vsize: number, parents: string[] = []): [string, MempoolAncestor] => [
       txid,
       { txid, fee, vsize, parents },
@@ -1271,8 +1241,8 @@ describe('the plan of a replace-by-fee speed-up', () => {
   });
 
   it('pays exactly the least fee at which a miner takes the replacement, or the floor of BIP 125 rules 3 and 4', () => {
-    // Random live versions over 0 to 6 chained and overlapping ancestors (sizes in 100 vB, rates in 5 sat/vB, so ties
-    // are frequent), random rates, a few further coins. Each accepted plan, less a remainder below the dust limit that
+    // Random live versions over chained and overlapping ancestors (sizes in 100 vB, rates in whole sat/vB from 0 to 8
+    // or multiples of 5 up to 40, so ties are frequent). Each accepted plan, less a remainder below the dust limit that
     // went to its fee, is the least fee at which the miner with the rate as its minimum takes the replacement, whichever
     // way it breaks a tie, and not one sat lower; or, the one exception by name, the live fee plus the incremental relay
     // fee for the new size (rules 3 and 4), when that is higher.
@@ -1331,8 +1301,8 @@ describe('the plan of a replace-by-fee speed-up', () => {
   });
 
   describe('the cost of the search for min', () => {
-    // Versions that paid a package rate over a large package of ancestors: their own rate is hundreds of times higher,
-    // so a replacement that needs further coins must climb far before its own rate is above the live version's.
+    // Versions that paid a package rate over a large package of ancestors: their own rate is far higher, so a
+    // replacement that needs further coins must climb far before its own rate is above the live version's.
     const coins = (value: number) => Array.from({ length: 199 }, (_, index) => coin(value + index, `c${index}`));
     const over = (ancestors: Map<string, MempoolAncestor>, rate: number, value: number) => {
       const total = [...ancestors.values()].reduce((sum, ancestor) => sum + ancestor.vsize, 0);
@@ -1357,27 +1327,27 @@ describe('the plan of a replace-by-fee speed-up', () => {
     );
     it.each([
       [
-        '9 sat/vB over a 72,000 vB parent, 199 coins of 100,000 sat',
+        'a version over a 72,000 vB parent that pays 72,000 sat, 199 coins from 100,000 sat',
         over(parent(72_000), 9, 100_000),
         { code: 'FeeRateTooLow', min: 241 },
         206,
       ],
       [
-        '30 sat/vB over 24 chained ancestors of 3,000 vB, 199 coins of 400,000 sat',
+        'a version over 24 chained ancestors of 3,000 vB that pay nothing, 199 coins from 400,000 sat',
         over(chain, 30, 400_000),
         { code: 'FeeRateTooLow', min: 954.7 },
         209,
       ],
       [
-        '100 sat/vB over a 72,000 vB parent, 199 coins of 1,000,000 sat',
+        'a version over a 72,000 vB parent that pays nothing, 199 coins from 1,000,000 sat',
         over(parent(0), 100, 1_000_000),
         { code: 'SpeedUpNotPossible' },
         72,
       ],
     ])('plans %s with exactly the stated number of plans', (_name, input, answer, steps) => {
       expect(refusalAt(input, 1)).toEqual(answer);
-      // The exact number of plans is the guard of the cost, deterministically: a scan of every step plans thousands
-      // here. No time is asserted, as a shared runner's speed varies; Jest's own test timeout ends a hang.
+      // The exact number of plans is the guard of the cost. No time is asserted, as a shared runner's speed varies;
+      // Jest's own test timeout ends a hang.
       expect(input.plannedSteps.count).toBe(steps);
       // The stated bound: never more than one plan per 0.1 sat/vB up to the maximum, and at most three per number of
       // coins and per change of the usable coins.
@@ -1388,9 +1358,8 @@ describe('the plan of a replace-by-fee speed-up', () => {
     });
 
     // A step at which the remainder only reaches zero (the coins still pay the fee) or the dust limit (the change
-    // stays) plans what the step before planned, so the search goes past it: the same `min` with one plan fewer than a
-    // search that stopped there.
-    it('plans no step at which the remainder only reaches zero or the dust limit', () => {
+    // stays) plans what the step before planned, so the search goes past it.
+    it('names min with the exact number of plans where the remainder only reaches zero or the dust limit', () => {
       const search = (input: Parameters<typeof planSpeedUp>[0]) => {
         const plannedSteps = { count: 0 };
         return [walletError(() => planSpeedUp({ ...input, plannedSteps })), plannedSteps.count];
@@ -1420,12 +1389,10 @@ describe('the plan of a replace-by-fee speed-up', () => {
         feeRate,
         maxFeeRate,
       });
-      // Without change: at one step the remainder is exactly 0, the coins still pay the fee.
       expect(search(fixture(41_929, 37_148, 4_611, false, [1_671, 1_709], [[1_600, 1_600]], 0.9, 101))).toEqual([
         { code: 'FeeRateTooLow', min: 5.3 },
         5,
       ]);
-      // With change: at one step the remainder is exactly the dust limit, the change stays.
       expect(search(fixture(26_206, 20_525, 5_649, true, [1_643], [[400, 400]], 1.4, 226))).toEqual([
         { code: 'FeeRateTooLow', min: 12.7 },
         3,
@@ -1474,8 +1441,8 @@ describe('the plan of a replace-by-fee speed-up', () => {
   });
 
   it('answers the package rate of the replacement next to the one of the live version', () => {
-    // A with 20,000 sat change at 2 sat/vB: the live version is taken at 1.46 (1.5 rounded up), the replacement with
-    // the parent at 2.0; its own rate, which pays for the parent, is 69.38 (69.4 rounded up).
+    // Rounded up: the live version's package rate 1.5, the replacement's 2; its own rate, which pays for the parent,
+    // 69.4.
     const a = {
       ...base,
       inputValues: [40_000 + 7_000 + 20_000],
@@ -1492,12 +1459,11 @@ describe('the plan of a replace-by-fee speed-up', () => {
     expect(packageRate(alone.fee, alone.vsize, new Map())).toBe(feeRateOf(alone.fee, alone.vsize));
   });
 
-  it('compares own rates in whole sat/kvB, cut off, as Bitcoin Core v29.0 does', () => {
-    // The live version: 1,000 sat over 141 vB, 7,092.199 sat/kvB, 7,092 cut off.
-    expect(ownRateAbove(1_008, 142, 1_000, 141)).toBe(true); // 7,098.59: 7,098
-    expect(ownRateAbove(7_093, 1_000, 1_000, 141)).toBe(true); // exactly 7,093
-    expect(ownRateAbove(1_007, 142, 1_000, 141)).toBe(false); // 7,091.549: lower
-    // 1,000,001 over 141,000 vB is 7,092.206 sat/kvB: higher as an exact fraction, equal cut off, so refused.
+  it('compares own rates in whole sat/kvB, each cut off', () => {
+    expect(ownRateAbove(1_008, 142, 1_000, 141)).toBe(true);
+    expect(ownRateAbove(7_093, 1_000, 1_000, 141)).toBe(true);
+    expect(ownRateAbove(1_007, 142, 1_000, 141)).toBe(false);
+    // Higher as an exact fraction, equal cut off: refused.
     expect(1_000_001 * 141).toBeGreaterThan(1_000 * 141_000);
     expect(ownRateAbove(1_000_001, 141_000, 1_000, 141)).toBe(false);
   });
@@ -1518,7 +1484,7 @@ describe('the plan of a replace-by-fee speed-up', () => {
   });
 
   it('refuses a further coin that would take the package beyond the ancestor limits', () => {
-    // 100,800 vB of ancestors: the live version's inputs alone (141 vB) fit, with a further coin (209 vB) they do not.
+    // The live version's inputs alone fit the ancestor limits; with a further coin they do not.
     const heavy = {
       ...base,
       inputValues: [41_000],
@@ -1537,7 +1503,7 @@ describe('the plan of a replace-by-fee speed-up', () => {
       amount: 40_000,
       candidates: [coin(200_000)],
     };
-    // At 10.1 sat/vB, the package minimum, the change no longer pays: the coin makes it 209 vB, which needs 14.3.
+    // At the package minimum the change no longer pays: the coin makes the replacement 209 vB, which needs 14.3.
     expect(walletError(() => planSpeedUp({ ...larger, feeRate: 5 }))).toEqual({ code: 'FeeRateTooLow', min: 14.3 });
     expect(walletError(() => planSpeedUp({ ...larger, feeRate: 10.1 }))).toEqual({ code: 'FeeRateTooLow', min: 14.3 });
     expect(walletError(() => planSpeedUp({ ...larger, feeRate: 14.2 }))).toEqual({ code: 'FeeRateTooLow', min: 14.3 });
@@ -1545,7 +1511,7 @@ describe('the plan of a replace-by-fee speed-up', () => {
   });
 
   it('rounds the package rate as the own rate when the ancestors lack nothing', () => {
-    // 804 sat for 277 vB is 2.90... sat/vB: 3.0 rounded up, with or without an ancestor that pays for itself.
+    // Rounded up as the own rate, with or without an ancestor that pays for itself.
     const rich = new Map<string, MempoolAncestor>([['r', { txid: 'r', fee: 100_000, vsize: 200, parents: [] }]]);
     expect(packageRate(804, 277, new Map())).toBe(3);
     expect(packageRate(804, 277, rich)).toBe(3);
@@ -1572,15 +1538,14 @@ describe('the plan of a replace-by-fee speed-up', () => {
  * Bitcoin Core v29.0's block assembly over the ancestors and the version alone, transcribed entry by entry (written
  * apart from src/bitcoin/bitcoin-speed-up.ts, which orders the ancestors once instead):
  * - every entry carries its own fee and size and the totals with all its ancestors still in the mempool
- *   (`CTxMemPoolModifiedEntry`, src/node/miner.h, `nModFeesWithAncestors`, `nSizeWithAncestors`);
- * - the next entry is the first by `CompareTxMemPoolEntryByAncestorFee` (src/txmempool.h lines 163-201): its key is the
- *   own fee and size when `fee × sizeWithAncestors <= feesWithAncestors × size`, else the totals (lines 186-200), the
- *   higher key first; on a tie the lower hash ({@link coreHashLess}), and a tie of the version, whose hash is not known
- *   before signing, as `versionFirst` of {@link coreSelection} says;
- * - the entry is added with its ancestors not in the block yet (`addPackageTxs`, src/node/miner.cpp lines 299-438), and
- *   every remaining entry that descends from an added one loses its fee and size from its totals
- *   (`UpdatePackagesForAdded`, lines 251-276; `update_for_parent_inclusion`, miner.h lines 132-137).
- * Answers the key of the version when it is selected, rounded up to 0.1 sat/vB ({@link coreScore} is that key exact).
+ *   (`CTxMemPoolModifiedEntry`, `nModFeesWithAncestors`, `nSizeWithAncestors`);
+ * - the next entry is the first by `CompareTxMemPoolEntryByAncestorFee`: its key is the own fee and size when
+ *   `fee × sizeWithAncestors <= feesWithAncestors × size`, else the totals, the higher key first; on a tie the lower
+ *   hash ({@link coreHashLess}), and a tie of the version, whose hash is not known before signing, as `versionFirst` of
+ *   {@link coreSelection} says;
+ * - the entry is added with its ancestors not in the block yet (`addPackageTxs`), and every remaining entry that
+ *   descends from an added one loses its fee and size from its totals (`UpdatePackagesForAdded`).
+ * Answers the key of the version when it is selected with `versionFirst`, rounded up to 0.1 sat/vB.
  */
 function coreRate(fee: number, vsize: number, ancestors: ReadonlyMap<string, MempoolAncestor>): number {
   return feeRateOf(...coreScore(fee, vsize, ancestors));
@@ -1599,11 +1564,9 @@ function coreReachedRate(fee: number, vsize: number, ancestors: ReadonlyMap<stri
 
 /**
  * Whether the miner of {@link coreRate} takes a transaction of `vsize` that pays `fee` at a key of at least `rate`: every
- * key selected before it and its own are at least the rate. That is the criterion of the model (README "Speed up a
- * transaction", `AncestorPackage.leastFee`: taken at a score of the rate or more), and it is stricter than Core's own
- * stop: `addPackageTxs` stops at the first package whose fee with its ancestors left is below the minimum for their size
- * (src/node/miner.cpp lines 372-384), not at a key below it, so Core may still take a transaction whose key is below the
- * rate. `versionFirst`: whether the version wins a tie of keys (Core compares txids).
+ * key selected before it and its own are at least the rate: the criterion of `AncestorPackage.leastFee`, stricter than
+ * Core's own stop (the first package whose fee is below the minimum for its size). `versionFirst`: whether the version
+ * wins a tie of keys.
  */
 function coreTakes(
   fee: number,
@@ -1619,7 +1582,7 @@ function coreTakes(
 
 /**
  * The key of the version when the miner of {@link coreRate} selects it, exact: [fee, size]; `versionFirst` as in
- * {@link coreSelection} (the version wins a tie of keys: the higher of the two keys it may get).
+ * {@link coreSelection}.
  */
 function coreScore(
   fee: number,
@@ -1693,7 +1656,7 @@ function coreSelection(
     entry.fee * entry.sizeWithAncestors > entry.feesWithAncestors * entry.size
       ? [entry.feesWithAncestors, entry.sizeWithAncestors]
       : [entry.fee, entry.size];
-  // `CompareTxMemPoolEntryByAncestorFee`: the higher key first; on a tie the lower hash (lines 178-180). The version's
+  // `CompareTxMemPoolEntryByAncestorFee`: the higher key first; on a tie the lower hash. The version's
   // hash is not known before signing: `versionFirst` decides its ties.
   const sortsFirst = (a: Entry, b: Entry): boolean => {
     const [aFee, aSize] = key(a);
@@ -1735,10 +1698,9 @@ function coreSelection(
 }
 
 /**
- * `GetHash() <` of two transactions in Bitcoin Core v29.0: a `memcmp` of the 32 bytes of each `uint256` in their
- * internal order (src/uint256.h lines 64, 68), whose shown hex lists them last byte first (`GetHex`, src/uint256.cpp
- * lines 11-18). Here each txid is read back into its internal bytes and compared byte by byte. A fixture whose ancestors
- * tie needs real txids (64 hex digits): a name there has no order Core would give it.
+ * `GetHash() <` of two transactions in Bitcoin Core v29.0: a `memcmp` of the bytes of each `uint256` in their internal
+ * order, whose shown hex lists them last byte first (`GetHex`). Here each txid is read back into its internal bytes and
+ * compared byte by byte. A fixture whose ancestors tie needs real txids: a name there has no order Core would give it.
  */
 function coreHashLess(a: string, b: string): boolean {
   const internal = (txid: string): number[] => {
@@ -1861,8 +1823,8 @@ describe('the plan of a child that pays for its parent', () => {
   });
 
   it('answers the rates a miner takes parent and child at, not the sums of their fees over their sizes', () => {
-    // A (5,000 sat / 100 vB) and its child, the parent P (200 sat / 100 vB). A miner takes A alone at 50 sat/vB and P at
-    // 2 today; the sums over sizes would say 26 now and 23 with the child.
+    // A pays much, its child, the parent P, little: a miner takes A alone and then P at 2; the sums over sizes would say
+    // 26 now and 23 with the child.
     const p = (fee: number, parents: string[]): MempoolAncestor => ({ txid: 'p', fee, vsize: 100, parents });
     const outscored = new Map<string, MempoolAncestor>([
       ['a', { txid: 'a', fee: 5_000, vsize: 100, parents: [] }],
@@ -1878,7 +1840,7 @@ describe('the plan of a child that pays for its parent', () => {
     });
     expect(feeRateOf(5_200, 200)).toBe(26);
     expect(feeRateOf(5_200 + 1_900, 200 + 110)).toBe(23);
-    // At 3 the parent does not pay the rate yet (the sum over sizes, 26, would refuse it); at 2 or below it does.
+    // At 3 the parent does not pay the rate yet (the sum over sizes would refuse it); at 2 it does.
     expect(planChildPaysForParent({ inputValues: [30_000], feeRate: 3, ancestors: outscored })).toMatchObject({
       fee: 330 + 100,
       currentFeeRate: 2,
@@ -1888,8 +1850,7 @@ describe('the plan of a child that pays for its parent', () => {
     expect(
       walletCode(() => planChildPaysForParent({ inputValues: [30_000], feeRate: 2, ancestors: outscored })),
     ).toEqual({ status: 422, code: 'ParentFeeSufficient' });
-    // A parent that outscores its ancestor (P 3,000 sat / 100 vB over G 0 sat / 1,000 vB): a miner takes them together
-    // at 2.73, so the child pays for both.
+    // A parent that outscores its ancestor is taken together with it, so the child pays for both.
     const outscoring = new Map<string, MempoolAncestor>([
       ['g', { txid: 'g', fee: 0, vsize: 1_000, parents: [] }],
       ['p', p(3_000, ['g'])],
@@ -1907,9 +1868,7 @@ describe('the plan of a child that pays for its parent', () => {
   });
 
   it('carries 1 sat for the ancestors when they lack nothing but the parent scores below the rate', () => {
-    // t2 (with t1 and t0) scores 20.42 and is taken first below 20.42; P scores 20 after t3. At 20.5 nothing is taken
-    // before the child, and its five ancestors, P included, together pay 22.65 (38,500 sat over 1,700 vB): they lack
-    // nothing, yet a miner takes P at 20 without the child and at 20.5 with it.
+    // At 20.5 the ancestors lack nothing for the child, yet without the child a miner takes P at 20.
     const lifted = new Map<string, MempoolAncestor>([
       ['t0', { txid: 't0', fee: 3_500, vsize: 500, parents: [] }],
       ['t1', { txid: 't1', fee: 1_000, vsize: 200, parents: ['t0'] }],
@@ -1918,8 +1877,8 @@ describe('the plan of a child that pays for its parent', () => {
       ['p', { txid: 'p', fee: 2_000, vsize: 100, parents: ['t0', 't1', 't2', 't3'] }],
     ]);
     expect(new AncestorPackage(lifted).deficit(110, 20.5).fee).toBe(0);
-    // With a fee of 0 `ancestorVsize` is 0, although a miner takes the transaction together with all five ancestors
-    // (1,700 vB): it names the ancestors a positive fee pays for. `ancestorCount` names all of them.
+    // With a fee of 0 `ancestorVsize` is 0, although a miner takes the transaction together with all ancestors: it
+    // names the ancestors a positive fee pays for. `ancestorCount` names all of them.
     expect(new AncestorPackage(lifted).deficit(141, 20.5)).toEqual({ fee: 0, ancestorCount: 5, ancestorVsize: 0 });
     expect(new AncestorPackage(lifted).leastFee(141, 20.5).ancestorVsize).toBe(1_700);
     expect(coreTakes(feeForVsize(141, 20.5), 141, lifted, 20.5, false)).toBe(true);
@@ -1927,8 +1886,7 @@ describe('the plan of a child that pays for its parent', () => {
       fee: 2_255 + 1,
       packageFee: { fee: 1, ancestorCount: 5, ancestorVsize: 1_700 },
       currentFeeRate: 20,
-      // 2,256 sat for 110 vB, taken before t2 with every ancestor: its own rate, 20.51, rounded down to a rate it
-      // reaches (rounded up it would be 20.6, which it does not reach).
+      // Rounded down to a rate the child reaches (rounded up it would be 20.6, below).
       feeRate: 20.5,
     });
     expect([coreReachedRate(2_256, 110, lifted), coreRate(2_256, 110, lifted)]).toEqual([20.5, 20.6]);
@@ -1941,7 +1899,7 @@ describe('the plan of a child that pays for its parent', () => {
 
   // The fee counts a tie of scores against the child (Core breaks it by txid, unknown before signing), and so does the
   // `feeRate` the answer shows: with the tie for it, it would show 22.5, a rate it does not reach when a miner takes
-  // t1 with t0 first (the child is then taken with p only, after t2 alone: 4,950 sat over 330 vB, 15.0).
+  // the tied set first (4,950 sat over 330 vB).
   it('answers the feeRate the child reaches with a tie counted against it', () => {
     const tied = new Map<string, MempoolAncestor>([
       ['t0', { txid: 't0', fee: 1_650, vsize: 550, parents: [] }],
@@ -1959,7 +1917,6 @@ describe('the plan of a child that pays for its parent', () => {
   // The ancestor limits come before every rate computed from the ancestors and before AncestryUnknown: what exceeds
   // them is refused whatever the rate and whatever else is unknown.
   it('refuses ancestors beyond the limits before any rate, also a walk the store cut off', () => {
-    // A chain a0 .. a29 under p: a0 .. a4 pay 0 sat for 10,000 vB each, the others and p 1,000 sat for 100 vB.
     const chain = (from: number, unknownFee?: string) =>
       new Map<string, MempoolAncestor>([
         ['p', { txid: 'p', fee: 1_000, vsize: 100, parents: ['a29'] }],
@@ -1978,8 +1935,7 @@ describe('the plan of a child that pays for its parent', () => {
           ];
         }),
       ]);
-    // The stored walk stops beyond the limit: 26 entries, p and a29 down to a5 (a5's parent cut off). The parent's
-    // rate from it would be 10; still every rate is refused for the limits.
+    // The stored walk stops beyond the limit (a5's parent cut off): every rate is refused for the limits.
     const walk = chain(5);
     expect(walk.size).toBe(26);
     for (const feeRate of [5, 10, 10.1]) {
@@ -1988,7 +1944,7 @@ describe('the plan of a child that pays for its parent', () => {
         walletCode(() => planChildPaysForParent({ inputValues: [30_000], feeRate, ancestors: walk })),
       ]).toEqual([feeRate, { status: 422, code: 'TooManyUnconfirmedAncestors' }]);
     }
-    // Complete data of 25 entries (p and 24 ancestors): the child would be the 26th.
+    // A complete walk with which the child exceeds the count limit.
     expect(
       walletCode(() => planChildPaysForParent({ inputValues: [30_000], feeRate: 5, ancestors: chain(6) })),
     ).toEqual({
@@ -1999,7 +1955,7 @@ describe('the plan of a child that pays for its parent', () => {
     expect(
       walletCode(() => planChildPaysForParent({ inputValues: [30_000], feeRate: 5, ancestors: chain(5, 'a20') })),
     ).toEqual({ status: 422, code: 'TooManyUnconfirmedAncestors' });
-    // Within the limits (p and 23 ancestors) the same unknown fee answers AncestryUnknown, and a known chain plans.
+    // Within the limits the same unknown fee answers AncestryUnknown, and a known chain plans.
     expect(
       walletCode(() => planChildPaysForParent({ inputValues: [30_000], feeRate: 5, ancestors: chain(7, 'a20') })),
     ).toEqual({ status: 422, code: 'AncestryUnknown' });
@@ -2008,7 +1964,7 @@ describe('the plan of a child that pays for its parent', () => {
     expect([historyTooManyAncestors(chain(5, 'a20')), historyAncestryUnknown(chain(5, 'a20'))]).toEqual([true, false]);
     expect([historyTooManyAncestors(chain(7, 'a20')), historyAncestryUnknown(chain(7, 'a20'))]).toEqual([false, true]);
     expect([historyTooManyAncestors(chain(7)), historyAncestryUnknown(chain(7))]).toEqual([false, false]);
-    // The size limit: 101,000 vB with the transaction, counted with its own size.
+    // The size limit counts the transaction's own size.
     const heavy = (vsize: number) =>
       new Map<string, MempoolAncestor>([['p', { txid: 'p', fee: 0, vsize, parents: [] }]]);
     expect([
@@ -2017,10 +1973,9 @@ describe('the plan of a child that pays for its parent', () => {
     ]).toEqual([false, true]);
   });
 
-  // The history row checks the limits with the smallest child (110 vB), as the route checks its child: a walk that fits
-  // a transaction of 1 vB but not the child says TooManyUnconfirmedAncestors, not AncestryUnknown.
+  // The history row checks the limits with the smallest child, as the route checks its child: a walk that fits a
+  // smaller transaction but not the child says TooManyUnconfirmedAncestors, not AncestryUnknown.
   it('says TooManyUnconfirmedAncestors on the history row exactly where the route answers it for the smallest child', () => {
-    // The parent p and 23 chained ancestors, `total` vB together, 1,000 sat each.
     const walk = (total: number, unknownFee?: string) =>
       new Map<string, MempoolAncestor>(
         Array.from({ length: MAX_ANCESTOR_COUNT - 1 }, (_, i): [string, MempoolAncestor] => {
@@ -2045,7 +2000,7 @@ describe('the plan of a child that pays for its parent', () => {
       }
     };
     const edge = MAX_ANCESTOR_VSIZE - 110;
-    // The fixture of 100,950 vB and one vB above the edge: the route at every rate, and the row, whatever is unknown.
+    // Beyond the edge: the route at every rate, and the row, whatever is unknown.
     for (const total of [100_950, edge + 1]) {
       for (const unknownFee of [undefined, 'a3']) {
         expect([total, unknownFee, [0.1, 0.5, 5, 50].map((rate) => route(total, rate, unknownFee))]).toEqual([
@@ -2112,7 +2067,7 @@ describe('the plan of a child that pays for its parent', () => {
   });
 
   it('answers ParentFeeSufficient for a rate not above the current fee rate as answered, rounded up', () => {
-    // A parent of 300 sat for 141 vB without ancestors pays 2.128 sat/vB; its current fee rate as answered is 2.2.
+    // A parent without ancestors whose rate is rounded up to its current fee rate as answered.
     const alone = ancestors(300, 141);
     const refusalText = (feeRate: number) => {
       try {
@@ -2127,22 +2082,19 @@ describe('the plan of a child that pays for its parent', () => {
       'ParentFeeSufficient',
       "This fee rate is not higher than the transaction's current fee rate. Please choose a higher fee rate.",
     ];
-    // 2.1 is below what the parent pays; 2.2 is above it (2.128) but not above the current fee rate shown: the text
-    // says the second, which is true for both.
+    // Both are refused with the text that speaks of the current fee rate shown, true for both.
     expect([refusalText(2.1), refusalText(2.2)]).toEqual([notHigher, notHigher]);
     expect(planChildPaysForParent({ inputValues: [30_000], feeRate: 2.3, ancestors: alone })).toMatchObject({
       currentFeeRate: 2.2,
       fee: 253 + 25,
       feeRate: 2.3,
     });
-    // The child reaches 2.3 (278 + 300 sat for 251 vB: 2.303), not 2.4 as the rate rounded up would say.
+    // The child reaches 2.3, not 2.4 as its score rounded up would say.
     expect([coreReachedRate(278, 110, alone), coreRate(278, 110, alone)]).toEqual([2.3, 2.4]);
   });
 
-  it('names the ancestors of the earliest take-point when two take-points cost the same', () => {
-    // At 9 sat/vB a transaction of 100 vB is taken with 601 sat for the ancestors (1,501 sat in all) with all 1,000 vB
-    // of them, and for the same 601 sat after t1 alone (900 vB left): the earliest take-point is named, the ancestors
-    // taken with it.
+  it('pays the least fee and names the ancestors taken with it when sets tie with the transaction', () => {
+    // Two take-points cost the same: the earliest is named, with all ancestors.
     const named = new Map<string, MempoolAncestor>([
       ['t0', { txid: 't0', fee: 0, vsize: 300, parents: [] }],
       ['t1', { txid: 't1', fee: 1_500, vsize: 100, parents: [] }],
@@ -2150,7 +2102,7 @@ describe('the plan of a child that pays for its parent', () => {
       ['t3', { txid: 't3', fee: 200, vsize: 100, parents: ['t1'] }],
       ['t4', { txid: 't4', fee: 9_000, vsize: 300, parents: ['t0', 't1'] }],
     ]);
-    // t1 alone and t4 with t0 and t1 tie (15 sat/vB): their txids decide, either order here.
+    // t1 alone and t4 with t0 and t1 tie: their txids decide, either order here.
     for (const order of ['walk', 'reverse'] as const) {
       const tied = withTxids(named, seeded(0x7ed), order);
       expect([order, new AncestorPackage(tied).deficit(100, 9)]).toEqual([
@@ -2168,9 +2120,8 @@ describe('the plan of a child that pays for its parent', () => {
   });
 
   it('pays exactly the least fee at which a miner takes the child at the rate', () => {
-    // a1 (with a0) scores 7.91 (5,141 sat over 650 vB): a1 with a0 and then a3 (8.0) would be taken alone at 7.9,
-    // leaving a2 and p to the child (5,721 sat). A miner takes the child with all of them already at 5,706 sat
-    // (take-point 0: a1's surplus above 7.9 pays part of the rest), and not at 5,705.
+    // A miner takes the child with all ancestors at 5,706 sat (a1's surplus above the rate pays part of the rest), and
+    // not at 5,705.
     const upper = new Map<string, MempoolAncestor>([
       ['a0', { txid: 'a0', fee: 141, vsize: 250, parents: [] }],
       ['a1', { txid: 'a1', fee: 5_000, vsize: 400, parents: ['a0'] }],
@@ -2179,7 +2130,6 @@ describe('the plan of a child that pays for its parent', () => {
       ['p', { txid: 'p', fee: 1, vsize: 400, parents: ['a2', 'a3'] }],
     ]);
     const plan = planChildPaysForParent({ inputValues: [1_000_000], feeRate: 7.9, ancestors: upper });
-    // 869 sat for the child's 110 vB at 7.9, 4,837 for all 1,550 vB of ancestors.
     expect(plan).toMatchObject({ fee: 5_706, packageFee: { fee: 4_837, ancestorCount: 5, ancestorVsize: 1_550 } });
     expect([
       coreTakes(5_706, plan.vsize, upper, 7.9, false),
@@ -2633,8 +2583,7 @@ describe('a payment of the account on an output of a payment that is sped up', (
 });
 
 describe('prepareSpeedUp', () => {
-  // A remainder below the dust limit goes to the fee, and the replacement pays it: the rate to show is that of the
-  // whole fee, 1,551 sat over 141 vB (11.0), not of the fee before it (1,410 sat, 10.0).
+  // A remainder below the dust limit goes to the fee: the rate to show is that of the whole fee.
   it('shows the package rate of the whole fee when the remainder below the dust limit goes to it', async () => {
     const { service, payment } = await sent({ fund: 41_551 });
     expect(payment).toMatchObject({ amount: 40_000, fee: 282 });
@@ -3124,13 +3073,13 @@ describe('prepareSpeedUp', () => {
     ).resolves.toMatchObject({ feeRateLimits: { max: 1_000 } });
   });
 
-  // The search for `min` stops at `max` of the bounds of a custom fee rate (here 15: five times fast): a payment whose
+  // The search for `min` stops at `max` of the bounds of a custom fee rate (here 15): a payment whose
   // lowest accepted rate lies above it answers SpeedUpNotPossible, one whose lowest rate is exactly it FeeRateTooLow
   // with that `min`, and a prepare at `min` plans.
   it('searches `min` only up to the maximum of a custom fee rate', async () => {
     const speed = (context: Awaited<ReturnType<typeof sent>>, feeRateSatPerVb: number) =>
       context.service.prepareSpeedUp(ACCOUNT, REGTEST, context.payment.txid, { feeRateSatPerVb });
-    // Sent at 15 sat/vB (2,115 sat for 141 vB): its replacement needs at least 15.1, above the maximum.
+    // Sent at the maximum: its replacement needs more.
     const above = await sent({ switches: { nextBlockFee: false }, dto: prepareDto({ feeRateSatPerVb: 15 }) });
     expect(above.payment.fee).toBe(2_115);
     const refusal = async (run: () => Promise<unknown>) => {
@@ -3143,7 +3092,7 @@ describe('prepareSpeedUp', () => {
         { code: 'SpeedUpNotPossible', min: undefined },
       ]);
     }
-    // Sent at 14.8 (2,087 sat for 141 vB, 14.80, `currentFeeRate` 14.9): the lowest accepted rate is the maximum.
+    // Sent just below: the lowest accepted rate is the maximum.
     const at = await sent({ switches: { nextBlockFee: false }, dto: prepareDto({ feeRateSatPerVb: 14.8 }) });
     expect(at.payment.fee).toBe(2_087);
     expect(await refusal(() => speed(at, 10))).toEqual({ code: 'FeeRateTooLow', min: 15 });
@@ -3259,22 +3208,23 @@ describe('prepareSpeedUp', () => {
     const parent = context.store.fund(100_000, '7', RECEIVE, false);
     context.store.mempool.set(parent.txid, { txid: parent.txid, fee: 100, vsize: 200, parents: [] });
     context.store.synced(CHANGE);
-    // 2 sat/vB for the payment and its parent: 282 sat for itself and 300 for what the parent lacks.
+    // 2 sat/vB for the payment and its parent together.
     const payment = await context.service.prepare(ACCOUNT, REGTEST, prepareDto({ includeUnconfirmed: true }));
     expect(payment.fee).toBe(582);
     await submit(context.service, payment);
     const speed = (feeRateSatPerVb: number) =>
       context.service.prepareSpeedUp(ACCOUNT, REGTEST, payment.txid, { feeRateSatPerVb });
-    // Its own rate is 4.13 sat/vB, its package's 2: a replacement at 3 sat/vB is mined sooner, and rules 3 and 4 hold.
+    // Its package rate is 2: a replacement at 3 sat/vB is taken sooner, and rules 3 and 4 hold.
     expect(await details(() => speed(2))).toMatchObject({ code: 'FeeRateTooLow', min: 2.1 });
     const speedUp = await speed(3);
     expect(speedUp).toMatchObject({
       currentFee: 582,
       currentFeeRate: 2,
-      // The pair to compare: the replacement taken with the parent at 3.0; its own rate, paying for the parent, 6.55 (6.6 rounded up).
+      // The pair to compare is `currentFeeRate` and `packageFeeRate`; `feeRate` is its own rate, which pays for the
+      // parent.
       packageFeeRate: 3,
       feeRate: 6.6,
-      // 423 sat for itself at 3 sat/vB and 500 for what the parent lacks: the parent is paid for once.
+      // The parent is paid for once.
       fee: 923,
       packageFee: { fee: 500, ancestorCount: 1, ancestorVsize: 200 },
       additionalFee: 923 - 582,
@@ -3572,8 +3522,8 @@ describe('prepareChildPaysForParent', () => {
     expect(await walletCodeAsync(() => child(context))).toEqual({ status: 409, code: 'ParentConfirmed' });
   });
 
-  // The route checks the ancestor limits before AncestryUnknown, whatever is unknown: the walk of a parent over 30
-  // chained ancestors stops after 26 transactions, and the unknown fee of its first ancestor changes nothing.
+  // The route checks the ancestor limits before AncestryUnknown, whatever is unknown: the walk of a parent over a long
+  // chain stops beyond the limits, and the unknown fee of its first ancestor changes nothing.
   it('answers TooManyUnconfirmedAncestors before AncestryUnknown for a parent beyond the ancestor limits', async () => {
     const chained = (length: number) => {
       const context = incoming({ switches: { bitcoinSpeedUp: true } });

@@ -58,9 +58,9 @@ describe('speeding up a transaction of a prf and of a password account (Postgres
       .overrideProvider(WalletFamilies)
       .useValue(allFamiliesOn())
       // The test sets the switches itself (CONTRIBUTING.md, "Switch changes"): the speed-up on, the confirmation of a
-      // transaction off (tested in transaction-confirmation.spec.ts), `customFeeRate` off (no fee estimate is seeded).
+      // transaction off (tested in transaction-confirmation.spec.ts).
       .overrideProvider(WalletFeatures)
-      .useValue(featuresWith({ bitcoinSpeedUp: true, transactionPasskeyConfirmation: false, customFeeRate: false }))
+      .useValue(featuresWith({ bitcoinSpeedUp: true, transactionPasskeyConfirmation: false }))
       .overrideProvider(BitcoinSendService)
       .useFactory({
         factory: (config: ConfigService, store: BitcoinSendStore, features: WalletFeatures) =>
@@ -115,7 +115,7 @@ describe('speeding up a transaction of a prf and of a password account (Postgres
 
   /**
    * A registered account with seed protection `prf` or `password` (a passkey without PRF), its session, and one
-   * confirmed 100,000-sat output at RECEIVE.
+   * confirmed output at RECEIVE.
    */
   async function wallet(seedProtection: 'prf' | 'password'): Promise<string> {
     for (const table of [
@@ -200,8 +200,7 @@ describe('speeding up a transaction of a prf and of a password account (Postgres
       expect((await submit(token, payment.body)).status).toBe(202);
       await broadcast(payment.body.txid);
 
-      // At 10.3 the fee is whole sats a little above the rate: the new rate to show is rounded down (a rate the
-      // replacement reaches), the own rate the device checks rounded up. The next prepare ends this one.
+      // At 10.3 the fee in whole sats is a little above the rate: the rate to show is rounded down, the own rate up.
       const rounded = await call(
         'POST',
         `${BITCOIN}/outgoing/${payment.body.txid}/speed-up`,
@@ -235,7 +234,7 @@ describe('speeding up a transaction of a prf and of a password account (Postgres
     },
   );
 
-  /** A broadcast payment of 40,000 sat of an account of `kind` and its submitted, broadcast speed-up at 10 sat/vB. */
+  /** A broadcast payment of an account of `kind` and its submitted, broadcast speed-up. */
   async function spedUpPayment(kind: 'prf' | 'password') {
     const token = await wallet(kind);
     const payment = await call(
@@ -351,7 +350,7 @@ describe('speeding up a transaction of a prf and of a password account (Postgres
     const ANCESTORS = '"unconfirmed_parents" AS "unconfirmedParents"';
     const reads = (statements: string[], fragment: string) => statements.filter((sql) => sql.includes(fragment));
 
-    /** An unconfirmed incoming transaction of 30,000 sat at RECEIVE in the history of the account. */
+    /** An unconfirmed incoming transaction at RECEIVE in the history of the account. */
     async function incomingInHistory(): Promise<void> {
       const txid = await storeOutput(30_000, '7', false);
       await owner.query(
@@ -406,8 +405,6 @@ describe('speeding up a transaction of a prf and of a password account (Postgres
       const { token, txid } = await broadcastPayment();
       // An unconfirmed incoming transaction in the history: the account answer reads its parents for the speed-up.
       await incomingInHistory();
-      // The account answer of a broadcast payment reads its stored spends while the switch is on, and the reservations
-      // of the outputs and the parents of the history.
       const answer = await account(token);
       expect(reads(answer, SPENDS)).toHaveLength(1);
       expect([RESERVATIONS, ANCESTORS].map((fragment) => [fragment, reads(answer, fragment).length > 0])).toEqual([
@@ -422,7 +419,6 @@ describe('speeding up a transaction of a prf and of a password account (Postgres
 
     it('reads no stored spend, reservation or parent of the history while bitcoinSpeedUp is off', async () => {
       const { token, txid } = await broadcastPayment();
-      // The same history as above, with an unconfirmed incoming transaction whose parents the switch on reads.
       await incomingInHistory();
       const features = app.get(WalletFeatures);
       const off = jest
@@ -496,15 +492,14 @@ describe('speeding up a transaction of a prf and of a password account (Postgres
     } finally {
       spy.mockRestore();
     }
-    // Nothing was prepared.
     expect(await owner.query(`SELECT 1 FROM bitcoin_prepared_payment WHERE parent_txid = $1`, [parent])).toEqual([]);
   });
 
   it('answers the rates a miner takes the parent at now and the child at, over an unconfirmed grandparent', async () => {
     const token = await wallet('prf');
     const parent = await storeOutput(30_000, '7', false);
-    // The parent's input becomes an unconfirmed grandparent of 5,000 sat for 100 vB: a miner takes it alone at 50 and
-    // the parent (100 sat, 200 vB) at 0.5; the sums of fees over sizes would say 17 now and 19.8 with the child.
+    // The parent's input becomes an unconfirmed grandparent that pays much: a miner takes it alone and the parent at
+    // 0.5, where the sums of fees over sizes would be far higher.
     const [grandparent] = parseRawTransaction(
       Buffer.from(PREVIOUS_TRANSACTIONS.get(parent) as string, 'hex'),
       MAX_PREVIOUS_TRANSACTION_BYTES,
