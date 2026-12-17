@@ -190,6 +190,8 @@ describe('checkTable', () => {
     has(check(replaced('build', '[Build]', '[Build](x) [Build]')), only);
     has(check(replaced('cancel', 'Cancel: ', '')), only);
     has(check(replaced('cancel', 'Cancel: ', 'Cancel by hand: ')), only);
+    has(check(replaced('cancel', 'Cancel: ', 'Manual: ')), only);
+    has(check(replaced('cancel', 'Cancel: ', 'Disabled: ')), only);
     has(check(replaced('cancel', ', [b]', ' and [b]')), only);
     has(check(replaced('cancel', '-b.yml)', '-b.yml) too')), only);
     const single = '| Cancel: [a](../.github/workflows/cancel-a.yml) | — | — | — | — |';
