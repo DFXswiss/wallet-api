@@ -868,6 +868,15 @@ describe('BitcoinSendStore and the speed-up (Postgres, role wallet_api)', () => 
     expect(await spent()).toEqual({ locked: true, view: true });
     await owner.query(`UPDATE "btc_utxo" SET "spent_by_txid" = NULL WHERE "txid" = $1`, [txid('a')]);
     expect(await spent()).toEqual({ locked: false, view: false });
+    // The view reads it for a broadcast payment only: a payment in a block whose output a mempool transaction spends
+    // reads false there (its row offers no speed-up), while the route's lock reads every payment.
+    await owner.query(`UPDATE "btc_utxo" SET "spent_by_txid" = $1 WHERE "txid" = $2 AND "blockchain" = $3`, [
+      txid('f'),
+      txid('a'),
+      REGTEST,
+    ]);
+    await owner.query(`UPDATE "btc_outgoing_transaction" SET "status" = 'confirmed' WHERE "txid" = $1`, [txid('a')]);
+    expect(await spent()).toEqual({ locked: true, view: false });
   });
 
   it('reads no stored spend for the account answer and the cancel lock while the switch is off', async () => {
