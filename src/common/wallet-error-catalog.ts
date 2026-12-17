@@ -90,9 +90,11 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     userMessage: 'This payment is already confirmed. It needs no speed-up.',
     retryable: false,
   },
+  // Answered when a queued or sent payment of the outbox or a stored mempool transaction spends an output of the live
+  // version, and when a payment of the account prepared on one and not submitted yet would spend it (it may still be
+  // released or expire), so the text says "spends or is about to spend" and does not ask to wait for a confirmation.
   PaymentSpentOnward: {
-    userMessage:
-      'Another payment already spends an output of this payment, so it cannot be sped up now. Please wait until it is confirmed.',
+    userMessage: 'Another payment spends or is about to spend an output of this payment, so it cannot be sped up now.',
     retryable: false,
   },
   PaymentNotReplaceable: {
@@ -126,8 +128,12 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     userMessage: 'This transaction is already confirmed. It needs no speed-up.',
     retryable: false,
   },
+  // Answered when the transaction left the mempool (dropped), and when its sender in this service queued, sent or got
+  // into a block another version of it (a speed-up or cancellation), or another version of it is in a block: a queued
+  // version may still be refused by the node, so the text does not say that it left the mempool.
   ParentReplaced: {
-    userMessage: 'This transaction is no longer waiting for a block: it was replaced or dropped.',
+    userMessage:
+      'This transaction cannot be sped up: it left the mempool, or its sender replaced it or is replacing it with another version.',
     retryable: false,
   },
   ParentIsOutgoingPayment: {
@@ -146,8 +152,11 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     userMessage: 'What this transaction pays to your wallet is too small to pay for the speed-up.',
     retryable: false,
   },
+  // Answered while the fee of the transaction itself (incoming) or of one of its unconfirmed ancestors is not stored,
+  // or the chain of one of them may go on beyond what is stored (its unconfirmed parents, and so their fees, unknown).
   AncestryUnknown: {
-    userMessage: 'This transaction depends on transactions that are not known yet. Please try again in a few minutes.',
+    userMessage:
+      'The fees of this transaction and of the unconfirmed transactions it depends on are not all known yet. Please try again in a few minutes.',
     retryable: true,
   },
   // Answered when the requested rate is not above the transaction's current fee rate as the incoming answer shows it
