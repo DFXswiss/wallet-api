@@ -1626,8 +1626,10 @@ describe('the plan of a replace-by-fee speed-up', () => {
     });
 
     it('takes a remainder of exactly -1 sat as short when it searches the next change', () => {
-      // At 19.4 the replacement that keeps its change (141 vB) lacks exactly 1 sat (30,638 against 30,637), so it drops
-      // the change and pays the 30,637 sat as fee. A search that took a remainder of -1 as enough names 19.9 below.
+      // At 19.4 the replacement without a coin (141 vB) needs exactly the 30,637 sat the inputs leave: a remainder of 0,
+      // paid as fee. At 19.8 the one usable coin `c1` (`c0` is worth less than its own input) makes it 209 vB and 1 sat
+      // short (32,619 sat needed, 32,618 there): refused for its funds, which passes the rate guards, so the head names
+      // 19.8 below. A search that took a remainder of -1 as enough skips 19.8 and names 19.9.
       const short = {
         ...base,
         inputValues: [114_895],
@@ -1808,8 +1810,8 @@ describe('the plan of a replace-by-fee speed-up', () => {
         ancestors.set(`a${index}`, { txid: `a${index}`, fee: Math.floor(vsize * rate), vsize, parents });
       }
       // A fifth of the others: a diamond at low rates, whose deficit rises and falls along the first steps: a root G
-      // that pays almost nothing, 2 to 9 children of G that pay around 1 sat/vB, one child T of all of them that pays
-      // little, and an ancestor A apart that pays nothing; a live version that paid 0.1 to 1.5 sat/vB.
+      // that pays 0 to 0.5 sat/vB, 2 to 9 children of G that pay 0.5 to 2 sat/vB, one child T of all of them that pays
+      // 0 to 1 sat/vB, and an ancestor A apart that pays nothing; a live version priced at 0.1 to 1.5 sat/vB.
       const diamond = !paidForParents && random() < 0.2;
       if (diamond) {
         ancestors.clear();
@@ -1847,9 +1849,9 @@ describe('the plan of a replace-by-fee speed-up', () => {
         amount,
         destinationScriptLength,
         currentFee,
-        // 40 % of the other states: a live version smaller than the replacement with the fee priced for the size above,
-        // so that the own-rate rule refuses even plans without coins or change and the searches meet the boundaries
-        // just above the floor.
+        // 40 % of the other states that are no diamond: a live version smaller than the replacement with the fee priced
+        // for the size above, so that the own-rate rule refuses even plans without coins or change and the searches meet
+        // the boundaries just above the floor.
         currentVsize: shrunk ? pick(100, 140) : currentVsize,
         hasChange: !diamond && random() < 0.9,
         // Small and large coins; large ones for states that paid for parents, whose steps cost much; one tiny coin, or
@@ -2553,10 +2555,13 @@ describe('the plan of a child that pays for its parent', () => {
         return name;
       };
       // Ancestors of the parent, then the parent, which spends every one that nothing else spends: all of them are its
-      // ancestors. Three families: up to 4 with any fees (0 to 50 sat/vB, each spending some of the earlier ones); up to
-      // 4 alternating low and high fees; and the shape of the 1-sat case: a root below a rate that no single one of its
-      // 2 or 3 high-fee children lifts to the rate but all of them together do, often with an ancestor apart that pays
-      // exactly the rate (its score then ties a child that pays exactly the rate), asked at the steps around that rate.
+      // ancestors. Three families: 1 to 4 with any fees (0 to 50 sat/vB, each spending each earlier one with a chance of
+      // 4 in 10); 1 to 4 alternating low (0 to 30 sat/vB) and high (10 to 60 sat/vB) fees; and the shape of the 1-sat
+      // case: a root 0.1 to 1 sat/vB below a rate and 2 or 3 children of it 0.1 to 1 sat/vB above the rate, each paying
+      // about 40 to 90 % of what the root lacks, so that no single one lifts it to the rate and mostly all of them
+      // together do (957 of the 1,000 at the seed); seven in ten with an ancestor apart, half of these paying exactly
+      // the rate (its score then ties a child that pays exactly the rate); asked at those of the 17 steps from 0.8
+      // sat/vB below that rate to 0.8 above it that are above the parent's package rate.
       const family = round % 3;
       const center = pick(10, 300);
       const names: string[] = [];
@@ -2571,8 +2576,8 @@ describe('the plan of a child that pays for its parent', () => {
           names.push(add(Math.round((size * (center + above)) / 10), size, [root]));
         }
         if (random() < 0.7) {
-          // Exactly the rate, or up to 1/55 sat/vB above it: a child of 110 vB then needs 1 or 2 sat above its own
-          // fee to be taken before this ancestor.
+          // Exactly the rate, or up to 1/55 sat/vB above it: a child of 110 vB then needs 1 to 3 sat above its own
+          // fee to be taken before this ancestor (3 only at exactly 1/55 sat/vB above it).
           const size = pick(6, 300) * 10;
           names.push(add((size * center) / 10 + (random() < 0.5 ? 0 : pick(1, Math.floor(size / 55))), size, []));
         }
