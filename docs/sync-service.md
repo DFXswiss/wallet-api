@@ -653,14 +653,16 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
   account (the open cap of the endpoints) and in turns: every account's oldest request first, then every account's
   second, and so on. The endpoints check that cap under a lock per account, so requests that arrive at the same time
   cannot pass it together.
-- **What the SDK reaches.** The Spark operators, the SSP and Breez (with the API key), nothing else. Its chain service
+- **What the SDK reaches.** The Spark operators, the SSP and Breez (with the API key), and, while `lightningAddress` is
+  on, the environment's LNURL server for the register of the job `spark.address` (below); nothing else. Its chain service
   is the sync service's own (`src/sync/spark/spark-chain-service.ts`): tip and fee rates from `btc_chain_tip` and
   `btc_fee_estimate` of `Bitcoin`, every other chain lookup refused, so Spark's on-chain deposits and withdrawals stay
   off. The fiat service and the LNURL client refuse every call, and the SDK's external input parsers are off: wallet-api
-  accepts only Spark addresses and BOLT11 invoices as send destinations. The SDK's LNURL domain is cleared
-  (`lnurlDomain`, `breez.tips` by default on mainnet), so it builds no LNURL server client: a sync neither reads payment
-  metadata from an LNURL server nor asks the device to sign for it (Lightning address off, step L0 of the design of
-  the Lightning address; `test/sync/spark/spark-sdk-lnurl.spec.ts`). Before Spark is switched on, fiat rates for
+  accepts only Spark addresses and BOLT11 invoices as send destinations. The SDK's LNURL domain is never its default
+  (`lnurlDomain`, `breez.tips` by default on mainnet): while `lightningAddress` is off it is cleared, so the SDK builds
+  no LNURL server client and a sync neither reads payment metadata from an LNURL server nor asks the device to sign for
+  it (step L0 of the design of the Lightning address; `test/sync/spark/spark-sdk-lnurl.spec.ts`); while it is on, it is
+  the environment's own LNURL server (below). Before Spark is switched on, fiat rates for
   Spark (from the sync service's own price rows) are still open.
 - **Storage.** `SPARK_STORAGE` holds the SDK's state, among it the preimages of Lightning payments and its session
   tokens. It must be a database of its own: the sync service refuses to start when it names the database of
@@ -669,13 +671,29 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
   (before, every wallet with a remote signer shared one tenant and saw the others' payments;
   `test/sync/spark/spark-sdk-tenant.db-spec.ts` checks it with the pinned SDK). A directory keeps each identity in a
   directory of its own.
+- **Lightning address.** While the wallet feature `lightningAddress` is on as well
+  ([lightning-address.md](lightning-address.md), sections 3 to 7), the job `spark.address` registers each open
+  wallet's own Lightning address with the environment's LNURL server, once: the SDK's `lnurlDomain` is
+  `http://<SPARK_LIGHTNING_ADDRESS_DOMAIN>`, and that domain resolves to the LNURL server's private address only in the
+  sync service's container (a host entry). Before each register the job checks that the domain resolves to exactly
+  `SPARK_LNURL_SERVER_ADDRESS` and registers nothing otherwise. The name is derived from the domain and the identity
+  (`src/sync/spark/lightning-address-name.ts`, section 5). The row of `spark_lightning_address` is inserted
+  `requested` at the first session, moved to the session's account when the identity is bound to another, and becomes
+  `registered` when the server answers exactly `<name>@<domain>`; otherwise `failed` with `sign-refused`,
+  `sign-timeout`, `unreachable`, `server-error`, `rate-limited` (the server's 429) or `name-taken` (its 409 for a name
+  taken or reserved), tried again after a minute, twice as long after each further attempt, at most after 30 minutes;
+  `rate-limited` after 24 hours, `name-taken` never (it logs an error). While the feature is off the job does not
+  exist and the SDK's `lnurlDomain` stays cleared.
 - **Signers.** The SDK gets proxy signers. Every call becomes a row of `spark_sign_request` with the job that caused it
-  (`session`, `claim`, `receive`, `send`); the device answers through wallet-api. Each wallet runs one piece of work at
-  a time, and the label is the job that runs; the operator login is always `session`. The identity public key comes
-  from the session, leaf public keys are cached; nothing else is signed here. The proxy forwards no `signMessage` (no
-  job may have free text or an LNURL server message signed; refused as `lnurl-message` or `sign-message`), and refuses
-  an operator challenge or a `userStatement` whose bytes are an LNURL server message (`breez-lnurl:` or a form from
-  before `v2`, `lnurl-message`); neither writes a sign request. `supportsAdaptorV2` answers `false`, so
+  (`session`, `claim`, `receive`, `send`, `address`); the device answers through wallet-api. Each wallet runs one piece of work
+  at a time, and the label is the job that runs; the operator login is always `session`. The identity public key comes
+  from the session, leaf public keys are cached; nothing else is signed here. The proxy forwards a `signMessage` only
+  in the job `address`, and there only when its bytes are exactly the register message of the job's row (its domain
+  and name, the hash of `Pay to <name>@<domain>`, a timestamp within 600 seconds); any other `signMessage` of that job
+  is refused as `lnurl-register`, and in every other job every `signMessage` (no other job may have free text or an
+  LNURL server message signed; refused as `lnurl-message` or `sign-message`). In every job it refuses an operator
+  challenge or a `userStatement` whose bytes are an LNURL server message (`breez-lnurl:` or a form from before `v2`,
+  `lnurl-message`). No refusal writes a sign request. `supportsAdaptorV2` answers `false`, so
   FROST jobs keep the form the device signer of SDK `0.27.2` knows. The operator login waits at most
   `SPARK_LOGIN_SIGN_TIMEOUT_SECONDS` (operators refuse after one minute), every other call `SPARK_SIGN_TIMEOUT_SECONDS`.
   A waiting call learns of the answer from the notification `spark_sign_answer` (and polls once a second as a
@@ -687,7 +705,8 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
   stopped (from the newest page again after each open; at most 20 pages of 50 per sync); `spark.requests`
   expires overdue sign requests, packages and requests without a session, creates invoices and addresses, prepares send
   packages (`buildUnsignedTransferPackage`) and publishes the ones the device signed (`publishSignedTransferPackage`);
-  `spark.purge` removes closed sign requests after a day. Errors are stored as short codes, never as SDK text. The
+  `spark.purge` removes closed sign requests after a day; `spark.address` (only while `lightningAddress` is on, at the
+  interval of `spark.sessions`) registers the Lightning addresses. Errors are stored as short codes, never as SDK text. The
   database listener runs `spark.sessions` on `spark_session` and `spark.requests` on `spark_receive` and `spark_send`.
 - **Publishing once.** A signed send is claimed (`publishing`) before its package goes to the operators and is never
   published again. Any error of the publish, and a publish that a stop interrupted, leaves it `unknown`: the SDK's
@@ -698,19 +717,21 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
 - **Wire format** of SDK values in the tables: a `Uint8Array` is `{"$bytes":"<hex>"}`, a `bigint` is
   `{"$bigint":"<decimal>"}` (`src/sync/spark/spark-codec.ts`; the device uses the same).
 
-| Variable                           | Required         | Meaning                                                                                                                                                            |
-| ---------------------------------- | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `SPARK_BREEZ_API_KEY`              | when spark is on | Breez API key; only the sync service reads it                                                                                                                      |
-| `SPARK_STORAGE`                    | when spark is on | `postgres://` URL of the SDK's own database, or a directory                                                                                                        |
-| `SPARK_MAX_PARALLEL_OPENS`         | no               | wallets that may build their instance at the same time, 4 (1 to 32)                                                                                                |
-| `SPARK_MAX_OPEN_WALLETS`           | no               | SDK instances that may exist at the same time, 200 (1 to 10000)                                                                                                    |
-| `SPARK_SESSION_INTERVAL_SECONDS`   | no               | interval of `spark.sessions`, 5                                                                                                                                    |
-| `SPARK_SYNC_INTERVAL_SECONDS`      | no               | interval of `spark.sync`, 30                                                                                                                                       |
-| `SPARK_REQUEST_INTERVAL_SECONDS`   | no               | interval of `spark.requests`, 2                                                                                                                                    |
-| `SPARK_SIGN_TIMEOUT_SECONDS`       | no               | wait for the device's answer to a sign request, 60                                                                                                                 |
-| `SPARK_LOGIN_SIGN_TIMEOUT_SECONDS` | no               | the same for the operator login, 30 (at most 50)                                                                                                                   |
-| `SPARK_PACKAGE_LIFETIME_SECONDS`   | no               | how long a prepared send package may be signed and published, 300                                                                                                  |
-| `SPARK_REQUEST_TIMEOUT_SECONDS`    | no               | a receive or send request not taken up by an open wallet fails after this (`no-session`), also while its session is live and its wallet waits for an instance, 600 |
+| Variable                           | Required                                 | Meaning                                                                                                                                                            |
+| ---------------------------------- | ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `SPARK_BREEZ_API_KEY`              | when spark is on                         | Breez API key; only the sync service reads it                                                                                                                      |
+| `SPARK_STORAGE`                    | when spark is on                         | `postgres://` URL of the SDK's own database, or a directory                                                                                                        |
+| `SPARK_MAX_PARALLEL_OPENS`         | no                                       | wallets that may build their instance at the same time, 4 (1 to 32)                                                                                                |
+| `SPARK_MAX_OPEN_WALLETS`           | no                                       | SDK instances that may exist at the same time, 200 (1 to 10000)                                                                                                    |
+| `SPARK_SESSION_INTERVAL_SECONDS`   | no                                       | interval of `spark.sessions`, 5                                                                                                                                    |
+| `SPARK_SYNC_INTERVAL_SECONDS`      | no                                       | interval of `spark.sync`, 30                                                                                                                                       |
+| `SPARK_REQUEST_INTERVAL_SECONDS`   | no                                       | interval of `spark.requests`, 2                                                                                                                                    |
+| `SPARK_SIGN_TIMEOUT_SECONDS`       | no                                       | wait for the device's answer to a sign request, 60                                                                                                                 |
+| `SPARK_LOGIN_SIGN_TIMEOUT_SECONDS` | no                                       | the same for the operator login, 30 (at most 50)                                                                                                                   |
+| `SPARK_PACKAGE_LIFETIME_SECONDS`   | no                                       | how long a prepared send package may be signed and published, 300                                                                                                  |
+| `SPARK_REQUEST_TIMEOUT_SECONDS`    | no                                       | a receive or send request not taken up by an open wallet fails after this (`no-session`), also while its session is live and its wallet waits for an instance, 600 |
+| `SPARK_LIGHTNING_ADDRESS_DOMAIN`   | when spark and `lightningAddress` are on | the address domain of the environment's Lightning addresses, a lower-case host name                                                                                |
+| `SPARK_LNURL_SERVER_ADDRESS`       | when spark and `lightningAddress` are on | the LNURL server's private IP address, which the address domain must resolve to in the sync service's container                                                    |
 
 ## Fiat balances
 
@@ -878,8 +899,9 @@ again.
 
 The live regtest path of the Waystone experiment (README.md, "Live regtest path") has one job, `waystone.regtest`
 (every 10 s, `src/sync/waystone/`). It exists only while the feature `waystoneRegtest` of the environment is on, the
-environment answers `BitcoinRegtest` (never `prd`), and `WAYSTONE_REGTEST_NODE_RPC_PORT` and
-`WAYSTONE_REGTEST_NODE_COOKIE_PATH` are set; with the feature on and either missing, the module warns and has no job.
+environment answers `BitcoinRegtest` (never `prd`), the mode is `isolated` (`WAYSTONE_REGTEST_MODE=isolated`, or unset
+on `loc`), and `WAYSTONE_REGTEST_NODE_RPC_PORT` and `WAYSTONE_REGTEST_NODE_COOKIE_PATH` are set; with the feature on and
+either missing, the module warns and has no job.
 
 - **The node.** A patched, isolated regtest node on `127.0.0.1` (no host or URL variable), reached only through
   `src/sync/waystone/waystone-node-client.ts`: JSON-RPC over HTTP with the node's cookie file, read again for every
@@ -907,6 +929,68 @@ transaction>])` (`confirmed`, or `rejected` with the node's reason), replaces `w
   routes answer 503 `WaystoneNodeUnavailable` once the last `ok` is older than a minute.
 - **Rows.** The sync role reads only the scripts of `waystone_live_address`, the queued faucet requests and payments,
   and writes their results, `waystone_utxo` and `waystone_node_state` (migration `1799240000000-WaystoneRegtest`).
+
+### Shared mode
+
+Outside `loc`, `WAYSTONE_REGTEST_MODE` must name the mode (`isolated` or `shared`); unset, the module warns and has no
+job. With `WAYSTONE_REGTEST_MODE=shared` (README.md, "Live regtest path", "Shared mode"; only on `dev` and `loc`) the module
+registers the job `waystone.shared` (every 10 s, `src/sync/waystone/waystone-shared-job.ts`) instead, and only while
+`WAYSTONE_SHARED_NODE_RPC_PORT`, `WAYSTONE_SHARED_NODE_COOKIE_PATH`, `WAYSTONE_SHARED_SUBMIT_PORT` and
+`WAYSTONE_SHARED_SUBMIT_TOKEN_PATH` are set; otherwise it warns and has no job (also on `stg`).
+
+- **The node, read only.** The node of the shared Waystone DEV network, on `127.0.0.1` (the loopback end of the private
+  tunnel), with the sync service's own login from its file, read for every call. The client refuses every method but
+  `getblockchaininfo`, `getblockcount`, `getblockhash`, `getblock` (verbosity 2) and `scantxoutset` (only `start` with
+  `raw(<stored script>)`) before it calls the node: no `generatetoaddress`, no `generateblock`, no
+  `sendrawtransaction`. The node's `rpcwhitelist` of that login should name the same methods.
+- **The submission queue.** The block producer's private queue on `127.0.0.1`, with the bearer token of its file
+  (`src/sync/waystone/waystone-submit-client.ts`, 30 s per call; the interface of the producer's queue in
+  DFXswiss/packages, `packages/waystone/harness/site`, "Private submission queue"): `POST /v1/submit` with `{ hex }`
+  (202 `{ txid, wtxid, status }`, 200 with its record for a txid it knows; 400 or 413 refuse the transaction itself)
+  and `GET /v1/submit/<txid>` (200 `{ status: queued | mined | rejected, blockhash, height, reason }`, 404 for an
+  unknown txid). A 429 (`queue-full`, `rate-limited`) stops the run's submissions, and no call goes to the queue
+  before its `Retry-After` has passed (whole seconds, 1 to 600; 30 without a usable value). An answer for another txid
+  or with another status, 401, 503 and every other HTTP status are treated as an unreachable queue.
+- **Each run.** `getblockchaininfo` must answer `chain` `regtest` and `waystone_experimental` `true`, else the node is
+  unavailable and nothing else happens. The rest runs in one database transaction under the advisory lock
+  `7249000002` (`pg_try_advisory_xact_lock`); a second process that finds it held skips the run. It fails queued faucet
+  requests (`the shared network has no faucet`), then:
+  1. **Best chain.** The scanned blocks are stored in `waystone_chain_block` (height, hash). When the highest one is no
+     longer the node's block of its height (or above the node's tip), the run walks down the stored blocks to the
+     highest one the node still has, removes the blocks above it and sets every payment confirmed in them back to
+     `queued` (block hash and height cleared). When none is left, everything scanned is removed and the scan starts
+     again 1000 blocks below the lowest removed one.
+  2. **Bounded catch-up.** It reads at most 50 new blocks (`getblockhash`, `getblock`), each checked against the hash
+     of its parent (a block on another parent ends the run's scan; the next run follows the chain), stores each and
+     confirms every queued payment whose txid is in it. Blocks more than 1000 below the scanned tip are forgotten. The
+     first scan starts at the node's tip, or right after the earliest recorded submission of a queued payment.
+  3. **Submissions.** For up to 10 queued payments, those the queue never answered for first, then the least recently
+     answered (`queue_checked_at`), oldest first among equals; every answer of the queue moves the payment to the back,
+     so payments stuck in one answer take turns with newer ones and never hold them back. A payment never submitted is
+     posted; a submitted one is looked up, and posted again, always the identical stored hex, when the queue does not
+     know it (404: a queue that lost its state, or a finished record it dropped after its 1000 newest). `queued` and
+     `mined` answers change nothing: only a block of the node confirms. A `rejected`
+     answer makes the payment `rejected` with the queue's reason (or `rejected by the block producer`), and a refused
+     submission (400 or 413) with `submission refused: <code> (<reason>)`, but only when step 2 reached the node's
+     tip, so a payment in a block not read yet is never rejected. The queue's `rejected` is final (its node refused
+     the transaction alone with a consensus reason). A `mined` at a height the scan has read, of a payment still
+     queued, is logged as a warning: its block left the best chain, and the queue does not mine a finished txid again
+     (a submission of it answers its `mined` record), so such a payment stays `queued` until the operator acts; it is
+     looked up again in its turn, and a reorg is no reason to post it again. Each submission records
+     `submitted_at`, `submit_count` and, the first time, the node's height (`attempt_height`). An unreachable queue
+     leaves the payments queued and is logged; the node stays `ok`.
+  4. **UTXOs.** `scantxoutset` of the stored live scripts replaces `waystone_utxo`, so the UTXO view always follows the
+     node's best chain, also after a reorg.
+     Then the node is recorded as `ok` with its tip.
+- **Errors.** An unreachable node or an error answer anywhere in the run rolls the transaction back and records the
+  node as unavailable; the next run does the same work again (a submission again is the identical hex). Any other error
+  fails the run.
+- **Limits.** The calls to the node and the queue run inside the run's locked transaction, each bounded by its 30 s
+  timeout. The wait of a `Retry-After` is kept in the memory of the sync process: a restarted process, or a second one,
+  asks again after its own first 429.
+- **Rows.** Besides the rows of the isolated mode, the sync role reads and writes `waystone_chain_block` and the
+  columns `submitted_at`, `submit_count` and `queue_checked_at` of `waystone_payment`, and reads its `block_hash` and
+  `height` (migrations `1799250000000-WaystoneSharedMode` and `1799260000000-WaystoneQueueCheck`).
 
 ## Health and metrics
 
@@ -979,6 +1063,17 @@ docker run -d --name wallet-sync-test -e POSTGRES_USER=wallet -e POSTGRES_PASSWO
 SYNC_TEST_DATABASE_URL=postgres://wallet:wallet@127.0.0.1:55432/wallet_sync_test npm run test:sync
 ```
 
+The register test of the Lightning address (`test/sync/spark/lightning-address-register.db-spec.ts`,
+[lightning-address.md](lightning-address.md), step L2) also needs Breez's LNURL server at the sync service's pin with a
+Postgres of its own, on regtest (`npm run lnurl:up`: docker-compose.yml, profile `lnurl`, built from the tag by
+`docker/lnurl/Dockerfile`), and reaches it as the sync service does, as `http://dfx.swiss` through a host entry: the
+server listens on port 80 of 127.0.0.1, the variable `SPARK_LNURL_TEST_ADDRESS=127.0.0.1` names that address, and
+`127.0.0.1 dfx.swiss` must be an entry of the hosts file of the machine or container that runs the tests (the job "Sync
+tests" adds it to the runner's). The test checks both first. With scripted device answers it registers the derived name
+of a wallet, and shows `sign-refused`, `sign-timeout`, `name-taken` for a second identity with a forced colliding name
+(the server's 409), and `rate-limited` (its 429, `--max-registrations-per-day 1`). `npm run lnurl:down` removes the
+server.
+
 The Bitcoin tests of `test:sync` run against an Electrum mock (`test/sync/support/electrum-mock.ts`, a TCP server) and
 the real database, as the role `wallet_sync`: tip, node height and lag (`degraded`), the network check, fees,
 subscriptions, history, unspent outputs, spends, dropped transactions, the gap limit, reorgs, and reconnects. The mock
@@ -992,3 +1087,15 @@ answers each connection in order; with `serial` it serves all connections in one
   within 5 s), the confirmation, a reorg that takes it out of its block and back, a double spend (422
   `BroadcastRejected`), a payment queued while electrs is down, and one queued while the sync service is stopped.
   `npm run regtest:down` removes the chain.
+- `waystone-shared.regtest-spec.ts` (same command; skipped unless `WAYSTONE_BITCOIND` and `WAYSTONE_WALLET_BUNDLE`
+  are set, its header says how to make them) runs the shared Waystone mode against a real patched node it starts
+  itself, with a sync login limited by `rpcwhitelist`, and plays the operator and the block producer outside
+  wallet-api: one coinbase funds a `WaystoneLiveWallet` of `@dfx.swiss/wallet`, whose spend the node's mempool refuses
+  (`bad-txns-nonstandard-inputs`, recorded), goes to a stand-in of the submission queue, is mined with
+  `generateblock` by the producer and confirmed by its block; then a reorg with `invalidateblock` (queued again,
+  identical hex submitted again, confirmed in the new block), a bounded catch-up over 120 blocks, and the refusal of a
+  node without `-waystoneexperimental`. With `WAYSTONE_SITE` (the `bin/site.mjs` of the producer of
+  `packages/waystone/harness/site` in DFXswiss/packages, with `@noble/hashes` and `@noble/curves` next to it) it also
+  runs the real producer with its own limited login and its private queue at one block per second: funding with
+  `site.mjs fund`, the wallet's spend submitted, mined and confirmed by its block, a spend with a forged signature
+  rejected for good with the node's reason, and the warning after a reorg that takes a mined payment's block away.
