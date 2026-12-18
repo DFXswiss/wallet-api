@@ -157,7 +157,11 @@ jobs:
       - run: npm run test:spark
 
   # The opt-in Waystone acceptance (input `waystone`). Two preparing jobs in parallel, each cached by its pinned source,
-  # then the test; each within the 8 minutes of this workflow. The node: the existing harness build of
+  # then the test; each job within the 8 minutes of this workflow. Deviation from "the jobs run in parallel"
+  # (CONTRIBUTING.md, time limits): the job `waystone` waits for the two preparing jobs (`needs`), because it runs on
+  # what they built; with both caches cold one run takes at most 8 + 8 minutes plus the wait for a runner, with warm
+  # caches the preparing jobs end within seconds. It runs only on the opt-in input, never on a default start, and the
+  # three suites keep running in parallel. The node: the existing harness build of
   # DFXswiss/packages (`run.sh build`, patched Bitcoin Core 31.3 from its pinned tarball and patch), compiled without
   # optimisation (CMAKE_BUILD_TYPE=Debug, read by CMake from the environment) so a cache miss fits the budget.
   waystone-node:

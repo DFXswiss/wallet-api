@@ -588,12 +588,31 @@ export class WaystoneLiveService {
     if (!UUID.test(request.prepareId)) {
       throw walletError(404, 'WaystonePrepareNotFound');
     }
-    const confirmed = await this.stableConfirmation(walletAccountId, request, sessionKey);
+    const { checked, confirmed } = await this.stableConfirmation(walletAccountId, request, sessionKey);
     return this.dataSource.transaction(async (manager) => {
+      // The locks in the order `registerAddress` takes them: the account, then (below) the addresses the payment spends,
+      // so a registration that makes one of them stable runs wholly before or after this submit, never in between.
+      await manager.query(`SELECT pg_advisory_xact_lock($1::int, hashtext($2))`, [LIVE_ADDRESS_LOCK, walletAccountId]);
       // The lock of the account's prepares (`prepare` takes the same row): a submit and a prepare of the account never
       // overlap, so a prepare at the expiry either sees the payment or the submit sees the expiry. The expiry is judged
       // with the time after the lock, not the start of the transaction.
       await this.address(manager, walletAccountId, true);
+      const inputs = (await manager.query(
+        `SELECT DISTINCT i."script_pubkey" FROM "waystone_prepare_input" i JOIN "waystone_prepare" p
+           ON p."id" = i."prepare_id" WHERE i."prepare_id" = $1 AND p."wallet_account_id" = $2 ORDER BY i."script_pubkey"`,
+        [request.prepareId, walletAccountId],
+      )) as { script_pubkey: string }[];
+      for (const input of inputs) {
+        await manager.query(`SELECT pg_advisory_xact_lock($1::int, hashtext($2))`, [
+          LIVE_ADDRESS_LOCK,
+          input.script_pubkey,
+        ]);
+      }
+      // Under those locks: a payment that spends a stable address now, whose confirmation was not checked above (the
+      // address became stable after that check), is refused; the client confirms and submits again.
+      if (!checked && (await stablePrepare(manager, walletAccountId, request.prepareId))) {
+        throw walletError(403, 'TransactionConfirmationRequired');
+      }
       const [prepare] = (await manager.query(
         `SELECT "unsigned_tx", "leaf_script", "control_block", "expires_at" <= clock_timestamp() AS "expired"
            FROM "waystone_prepare" WHERE "id" = $1 AND "wallet_account_id" = $2`,
@@ -634,8 +653,8 @@ export class WaystoneLiveService {
       if (!witnessesValid) {
         throw walletError(400, 'WaystoneWitnessInvalid');
       }
-      // The prepare's `stable` never changes (wallet-api may only insert prepares), so this is the confirmation checked
-      // for it above; null while the feature is off or for a disposable address.
+      // The confirmation checked above (null while the feature is off, or for a payment that spends no stable address,
+      // which the check under the locks above confirmed), used up in this transaction.
       await useTransactionConfirmation(manager, confirmed);
       const paymentId = randomUUID();
       const txid = txidOf(unsigned);
@@ -649,19 +668,20 @@ export class WaystoneLiveService {
   }
 
   /**
-   * The checked transaction confirmation of a prepare of the stable address (`TransactionConfirmations.check`), or null
-   * for any other prepare and while the feature is off. Without the confirmation service a stable prepare is refused
-   * (403 `TransactionConfirmationRequired`): the check can never be skipped by leaving it out. After a refusal, a
-   * payment an earlier attempt queued meanwhile is answered as a repeat (409 `WaystonePrepareUsed`).
+   * The transaction confirmation of a prepare that spends a stable address (`TransactionConfirmations.check`):
+   * `checked` true with the confirmation (null while the feature is off); `checked` false for any other prepare, which
+   * the submit judges again under its locks. Without the confirmation service a stable prepare is refused (403
+   * `TransactionConfirmationRequired`): the check can never be skipped by leaving it out. After a refusal, a payment an
+   * earlier attempt queued meanwhile is answered as a repeat (409 `WaystonePrepareUsed`).
    */
   private async stableConfirmation(
     walletAccountId: string,
     request: { prepareId: string; confirmation?: unknown },
     sessionKey: string | undefined,
-  ): Promise<CheckedConfirmation | null> {
+  ): Promise<{ checked: boolean; confirmed: CheckedConfirmation | null }> {
     const prepare = await stablePrepare(this.dataSource.manager, walletAccountId, request.prepareId);
     if (!prepare) {
-      return null;
+      return { checked: false, confirmed: null };
     }
     if (prepare.used) {
       throw walletError(409, 'WaystonePrepareUsed');
@@ -675,7 +695,10 @@ export class WaystoneLiveService {
       txid: waystoneTxid(prepare.unsigned_tx),
     };
     try {
-      return await this.confirmations.check(walletAccountId, sessionKey, target, request.confirmation);
+      return {
+        checked: true,
+        confirmed: await this.confirmations.check(walletAccountId, sessionKey, target, request.confirmation),
+      };
     } catch (error) {
       const code = error instanceof HttpException ? (error.getResponse() as { code?: unknown }).code : undefined;
       if (
