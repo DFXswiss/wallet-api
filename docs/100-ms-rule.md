@@ -42,8 +42,10 @@ needs.
 
 This decision grants no exemption. Three kinds of call of this service do not end with an answer within 100 ms by
 their nature: the live account events (`text/event-stream`), a channel that stays open; a route that waits on purpose
-for another actor; and a route that answers a whole file, whose size the file sets (the CoinTracking export
-`GET /v1/wallet/history/export/cointracking` and the PDF receipt `GET /v1/wallet/history/:id/receipt`). Only the owner
+for another actor (the long poll `GET /v1/wallet/spark/sign-requests` with `waitSeconds`, up to 25 s); and a route that
+answers a whole file, whose size the file sets (the CoinTracking export `GET /v1/wallet/history/export/cointracking`,
+the PDF receipt `GET /v1/wallet/history/:id/receipt` and the Bitcoin receipt
+`GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt`). Only the owner
 decides an exemption for them; until then each is open. The proposal is that the opening, the preparation of every
 event and the answer once the awaited event is there hold the bound, while the time the channel stays open or the
 route waits does not count; and that a file is small enough to hold the bound, or gets a bound in bytes for the owner
@@ -56,8 +58,9 @@ no proof.
 ### 4. A violation is a product defect
 
 A call or a statement over the bound is a product defect. It is repaired in a pull request of its own, with the
-figures before and after, measured as section 2 says. It is never explained with the noise of a CI runner and never
-answered with a higher bound: the calls are made fast enough to stay far under 100 ms on the runners the CI uses.
+figures before and after, measured as section 2 says. It is never repaired behind a feature switch, and the repair
+never waits for another feature. It is never explained with the noise of a CI runner and never answered with a higher
+bound: the calls are made fast enough to stay far under 100 ms on the runners the CI uses.
 
 ### 5. What the rule requires of its enforcement
 
@@ -80,7 +83,8 @@ staff member opened every page of the app: the app called only `GET /v1/wallet/c
 6.7 ms in the browser through front-api.
 
 - Known violations: none measured.
-- Open calls: the live account events, the wait routes, `GET /v1/wallet/history/export/cointracking` and
-  `GET /v1/wallet/history/:id/receipt` (section 3).
+- Open calls: the live account events, `GET /v1/wallet/spark/sign-requests` with `waitSeconds`,
+  `GET /v1/wallet/history/export/cointracking`, `GET /v1/wallet/history/:id/receipt` and
+  `GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt` (section 3).
 - Not measured: the calls of the passkey wallet, which need a passkey ceremony, production's figures, and a volume like
   production's.
