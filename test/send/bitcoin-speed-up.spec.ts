@@ -1206,7 +1206,8 @@ describe('the plan of a replace-by-fee speed-up', () => {
 
   it('names the lowest accepted rate where the replacement is taken with a set that scores above the rate', () => {
     // At 20.6 two sets score at least the rate, at 20.7 none; at either rate the least fee takes the replacement with
-    // all ancestors. The least fee only rises with the rate, so the accepted rates are one run.
+    // all ancestors. The least fee never falls as the rate rises; from 21.7 to 30.0 every step is accepted
+    // (asserted below).
     const t = (txid: string, fee: number, vsize: number, parents: string[] = []): [string, MempoolAncestor] => [
       txid,
       { txid, fee, vsize, parents },

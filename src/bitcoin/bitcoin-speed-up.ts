@@ -812,7 +812,8 @@ function planCoins<T extends SpeedUpCandidate>(input: SpeedUpPlanInput<T>, ances
  * input (`nonWitnessUtxo`), so at most as many as copies of it fit `budget` (`MAX_PREVIOUS_TRANSACTIONS_BYTES`, the
  * bound of `POST prepare`) and at most {@link MAX_INPUTS}; the largest first when not all fit, answered in output order.
  * 422 `PsbtTooLarge` when not even one copy fits. A standard transaction has at most 100,000 bytes without witness,
- * so a child of one spends at least six of its outputs.
+ * so at least six copies of one fit `budget`: a child of one spends six of its free outputs or more, or all of them
+ * when it has fewer.
  */
 export function childInputs<T extends { vout: number; value: number }>(
   free: readonly T[],
