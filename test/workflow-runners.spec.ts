@@ -78,8 +78,9 @@ describe('workflow runners', () => {
   });
 });
 
-// The A38 guard is retired (ADR-871 of DFXswiss/agent, phase 3): the Hub of agent.dfx.swiss judges A38 with its check
-// run agent/approval and moves Draft/Ready, so no workflow here runs the guard action or keeps its file.
+// The A38 guard is retired (ADR-871 of DFXswiss/agent, phase 3): the gate of the Hub of agent.dfx.swiss judges A38
+// with the check run agent/approval, and Draft and Ready are the author's (lifecycle.auto_ready false), so no workflow
+// here runs the guard action or keeps its file.
 const GUARD_ACTION = /DFXswiss\/agent\/\.github\/actions\/a38-guard@/;
 
 describe('A38 guard is retired', () => {
