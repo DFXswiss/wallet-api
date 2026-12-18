@@ -1,11 +1,12 @@
 import { Body, Controller, Get, Header, HttpCode, Logger, Post, Req, Res, UseGuards } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { ApiBearerAuth, ApiOkResponse, ApiProperty, ApiTags } from '@nestjs/swagger';
-import { IsInt, IsString } from 'class-validator';
+import { IsBoolean, IsInt, IsOptional, IsString } from 'class-validator';
 import { Response } from 'express';
 import { AuthenticatedRequest, SessionGuard } from '../../auth/session.guard';
 import { walletError } from '../../common/wallet-error';
 import { RequireWalletFeature, WalletFeatureGuard } from '../../config/wallet-feature.guard';
+import { WalletFeatures } from '../../config/wallet-features';
 import { admitWaystone } from '../waystone-regtest.controller';
 import { WaystoneRegtestLimiter } from '../waystone-regtest.limiter';
 import {
@@ -16,7 +17,13 @@ import {
   readWaystoneLiveConfig,
 } from './live-config';
 import { LIVE_KEY_TYPES } from './live-keys';
-import { LiveAccountAnswer, LiveAddressAnswer, LivePrepareAnswer, WaystoneLiveService } from './live.service';
+import {
+  LiveAccountAnswer,
+  LiveAddressAnswer,
+  LivePrepareAnswer,
+  WaystoneLiveService,
+  WelcomeGrantGate,
+} from './live.service';
 
 // The decorators check only the JSON types (400 `BadRequest`); the values are checked by the service.
 export class LiveAddressRequestDto {
@@ -31,6 +38,17 @@ export class LiveAddressRequestDto {
   @ApiProperty({ description: 'The `bcrt1z` address the device computed; it must be the one of the key.' })
   @IsString()
   address: string;
+
+  @ApiProperty({
+    required: false,
+    description:
+      'True when the key is the stable live key of the wallet (the same on every unlock), not a disposable one: the ' +
+      'opt-in of the once-only welcome grant of the shared DEV network (feature waystoneWelcomeGrant). Absent or ' +
+      'false: no grant.',
+  })
+  @IsOptional()
+  @IsBoolean()
+  stableAddress?: boolean;
 }
 
 export class LivePrepareRequestDto {
@@ -74,14 +92,23 @@ export class LiveSubmitRequestDto {
 export class WaystoneLiveController {
   private readonly live: WaystoneLiveConfig;
   private readonly available: boolean;
+  /**
+   * The welcome grant acts only with its switch, in the shared mode, on an environment of the shared mode (`dev`,
+   * `loc`; `available` says so in the shared mode): never on `stg` or `prd` (README.md, "Welcome grant").
+   */
+  private readonly grant: WelcomeGrantGate;
 
   constructor(
     private readonly service: WaystoneLiveService,
     private readonly limiter: WaystoneRegtestLimiter,
     private readonly config: ConfigService,
+    features: WalletFeatures,
   ) {
     this.live = readWaystoneLiveConfig((name) => config.get<string>(name));
     this.available = liveAvailable(this.live, config.get<string>('ENVIRONMENT'));
+    this.grant = {
+      enabled: features.isEnabled('waystoneWelcomeGrant') && this.live.mode === 'shared' && this.available,
+    };
     const logger = new Logger(WaystoneLiveController.name);
     if (this.live.mode === null) {
       logger.warn(
@@ -124,7 +151,7 @@ export class WaystoneLiveController {
     @Body() dto: LiveAddressRequestDto,
     @Res({ passthrough: true }) response: Response,
   ): Promise<LiveAddressAnswer> {
-    return this.service.registerAddress(await this.admit('liveWrite', request, response, true), dto);
+    return this.service.registerAddress(await this.admit('liveWrite', request, response, true), dto, this.grant);
   }
 
   @Post('faucet')
@@ -157,6 +184,7 @@ export class WaystoneLiveController {
       await this.admit('liveRead', request, response, false),
       this.live.explorerUrl,
       this.live.mode as WaystoneMode,
+      this.grant,
     );
   }
 

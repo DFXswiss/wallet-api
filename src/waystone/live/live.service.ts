@@ -40,7 +40,32 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 export type LiveNodeState = { status: 'ok' | 'unavailable'; height: number | null };
 
-export type LiveAddressAnswer = { address: string; scriptPubKey: string; keyType: LiveKeyType };
+/** The amount of the welcome grant (README.md, "Welcome grant"); the database allows no other. */
+export const WELCOME_GRANT_SATS = 10_000;
+/** The incoming outputs the account answer lists, newest first. */
+export const INCOMING_LIST_LIMIT = 20;
+
+/** The welcome grant of an account (feature `waystoneWelcomeGrant`), or null. */
+export type WelcomeGrantAnswer = {
+  status: 'pending' | 'queued' | 'confirmed' | 'failed';
+  amountSats: number;
+  address: string;
+  txid: string | null;
+  height: number | null;
+  confirmations: number;
+  reason: string | null;
+} | null;
+
+export type LiveAddressAnswer = {
+  address: string;
+  scriptPubKey: string;
+  keyType: LiveKeyType;
+  /** The account's welcome grant; null while the grant is off (README.md, "Welcome grant"). */
+  welcomeGrant: WelcomeGrantAnswer;
+};
+
+/** Whether the welcome grant acts for this request (the switch, the shared mode and the environment; live.controller.ts). */
+export type WelcomeGrantGate = { enabled: boolean };
 
 export type LiveAccountAnswer = {
   address: string | null;
@@ -66,11 +91,30 @@ export type LiveAccountAnswer = {
     id: string;
     txid: string;
     status: 'queued' | 'confirmed' | 'rejected';
+    /** Sats to the destination and the fee of the payment. */
+    amountSats: number;
+    feeSats: number;
     blockHash: string | null;
     height: number | null;
+    /** Confirmations of a confirmed payment, else 0. */
+    confirmations: number;
     reason: string | null;
     createdAt: string;
   }[];
+  /**
+   * The outputs to the live address in the blocks of the best chain the sync service scanned (shared mode only; the
+   * isolated mode records none), newest first: `welcomeGrant` the grant, `change` the change of an own payment,
+   * `received` everything else (a payment of another wallet).
+   */
+  incoming: {
+    txid: string;
+    vout: number;
+    amountSats: number;
+    height: number;
+    confirmations: number;
+    kind: 'received' | 'change' | 'welcomeGrant';
+  }[];
+  welcomeGrant: WelcomeGrantAnswer;
   node: LiveNodeState;
   explorerUrl: string | null;
   /** `isolated` (the harness node) or `shared` (the shared DEV network: no faucet). */
@@ -113,6 +157,11 @@ function iso(value: Date | null): string | null {
   return value === null ? null : value.toISOString();
 }
 
+/** Confirmations of something in the block at `height` while the node is at `nodeHeight`; 0 when either is unknown. */
+function confirmationsOf(height: number | null, nodeHeight: number | null): number {
+  return height === null || nodeHeight === null ? 0 : Math.max(0, nodeHeight - height + 1);
+}
+
 /**
  * The live regtest path of the Waystone experiment on the side of wallet-api (README.md, "Live regtest path"): it
  * reads and writes only the database of this service. The sync service pays the faucet requests, mines the payments on
@@ -134,10 +183,17 @@ export class WaystoneLiveService {
       : { status: 'unavailable', height: row?.height ?? null };
   }
 
-  /** Stores the one live address of the account after recomputing it from the key (replaces an earlier one). */
+  /**
+   * Stores the one live address of the account after recomputing it from the key (replaces an earlier one). With
+   * `stableAddress: true` and the grant on (`gate`), the same transaction creates the account's welcome grant once
+   * (README.md, "Welcome grant"): only for an account created since the grant started, at most one per account (the
+   * unique constraint decides between concurrent calls), and a pending grant follows a new stable address. Without the
+   * opt-in, or with the grant off, nothing of the grant changes.
+   */
   async registerAddress(
     walletAccountId: string,
-    request: { keyType: string; publicKey: string; address: string },
+    request: { keyType: string; publicKey: string; address: string; stableAddress?: boolean },
+    gate: WelcomeGrantGate = { enabled: false },
   ): Promise<LiveAddressAnswer> {
     if (
       !isLiveKeyType(request.keyType) ||
@@ -152,24 +208,76 @@ export class WaystoneLiveService {
       throw walletError(400, 'WaystoneAddressMismatch');
     }
     const scriptPubKey = toHex(output.scriptPubKey);
-    await this.dataSource.query(
-      `INSERT INTO "waystone_live_address" ("wallet_account_id", "key_type", "public_key", "address", "script_pubkey",
-         "leaf_script", "control_block", "key_version")
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-       ON CONFLICT ("wallet_account_id") DO UPDATE SET "key_type" = $2, "public_key" = $3, "address" = $4,
-         "script_pubkey" = $5, "leaf_script" = $6, "control_block" = $7, "key_version" = $8, "updated_at" = now()`,
-      [
-        walletAccountId,
-        request.keyType,
-        request.publicKey,
-        output.address,
-        scriptPubKey,
-        toHex(output.leafScript),
-        toHex(output.controlBlock),
-        output.flag,
-      ],
-    );
-    return { address: output.address, scriptPubKey, keyType: request.keyType };
+    const keyType = request.keyType;
+    return this.dataSource.transaction(async (manager) => {
+      await manager.query(
+        `INSERT INTO "waystone_live_address" ("wallet_account_id", "key_type", "public_key", "address", "script_pubkey",
+           "leaf_script", "control_block", "key_version")
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+         ON CONFLICT ("wallet_account_id") DO UPDATE SET "key_type" = $2, "public_key" = $3, "address" = $4,
+           "script_pubkey" = $5, "leaf_script" = $6, "control_block" = $7, "key_version" = $8, "updated_at" = now()`,
+        [
+          walletAccountId,
+          keyType,
+          request.publicKey,
+          output.address,
+          scriptPubKey,
+          toHex(output.leafScript),
+          toHex(output.controlBlock),
+          output.flag,
+        ],
+      );
+      if (gate.enabled && request.stableAddress === true) {
+        // Eligible only when the account was created since the grant started; the unique constraint keeps one grant
+        // per account, also between concurrent calls. A pending grant (not signed yet) follows the new stable address;
+        // a signed one never changes.
+        await manager.query(
+          `INSERT INTO "waystone_grant" ("id", "wallet_account_id", "address", "script_pubkey")
+           SELECT $1, a."id", $3, $4 FROM "wallet_account" a, "waystone_grant_state" s
+            WHERE a."id" = $2 AND a."created_at" >= s."accounts_since"
+           ON CONFLICT ("wallet_account_id") DO UPDATE SET "address" = EXCLUDED."address",
+             "script_pubkey" = EXCLUDED."script_pubkey", "updated_at" = now()
+            WHERE "waystone_grant"."status" = 'pending' AND "waystone_grant"."script_pubkey" <> EXCLUDED."script_pubkey"`,
+          [randomUUID(), walletAccountId, output.address, scriptPubKey],
+        );
+      }
+      const welcomeGrant = gate.enabled
+        ? await this.welcomeGrant(manager, walletAccountId, (await this.nodeState(manager)).height)
+        : null;
+      return { address: output.address, scriptPubKey, keyType, welcomeGrant };
+    });
+  }
+
+  /** The welcome grant of the account as the sync service last recorded it, or null when it has none. */
+  private async welcomeGrant(
+    manager: EntityManager,
+    walletAccountId: string,
+    nodeHeight: number | null,
+  ): Promise<WelcomeGrantAnswer> {
+    const [row] = (await manager.query(
+      `SELECT "status", "amount_sats", "address", "txid", "height", "reason" FROM "waystone_grant"
+        WHERE "wallet_account_id" = $1`,
+      [walletAccountId],
+    )) as {
+      status: NonNullable<WelcomeGrantAnswer>['status'];
+      amount_sats: string;
+      address: string;
+      txid: string | null;
+      height: number | null;
+      reason: string | null;
+    }[];
+    if (!row) {
+      return null;
+    }
+    return {
+      status: row.status,
+      amountSats: Number(row.amount_sats),
+      address: row.address,
+      txid: row.txid,
+      height: row.height,
+      confirmations: confirmationsOf(row.status === 'confirmed' ? row.height : null, nodeHeight),
+      reason: row.reason,
+    };
   }
 
   /** Queues a faucet request within the budgets of the account and of all accounts. */
@@ -199,6 +307,7 @@ export class WaystoneLiveService {
     walletAccountId: string,
     explorerUrl: string | null,
     mode: WaystoneMode = 'isolated',
+    gate: WelcomeGrantGate = { enabled: false },
   ): Promise<LiveAccountAnswer> {
     const manager = this.dataSource.manager;
     const node = await this.nodeState(manager);
@@ -221,8 +330,10 @@ export class WaystoneLiveService {
       created_at: Date;
     }[];
     const payments = (await manager.query(
-      `SELECT "id", "txid", "status", "block_hash", "height", "reason", "created_at" FROM "waystone_payment"
-        WHERE "wallet_account_id" = $1 ORDER BY "created_at" DESC, "id" LIMIT $2`,
+      `SELECT pay."id", pay."txid", pay."status", pay."block_hash", pay."height", pay."reason", pay."created_at",
+         p."amount_sats", p."fee_sats"
+         FROM "waystone_payment" pay JOIN "waystone_prepare" p ON p."id" = pay."prepare_id"
+        WHERE pay."wallet_account_id" = $1 ORDER BY pay."created_at" DESC, pay."id" LIMIT $2`,
       [walletAccountId, LIVE_LIST_LIMIT],
     )) as {
       id: string;
@@ -232,7 +343,21 @@ export class WaystoneLiveService {
       height: number | null;
       reason: string | null;
       created_at: Date;
+      amount_sats: string;
+      fee_sats: string;
     }[];
+    const incoming = address
+      ? ((await manager.query(
+          `SELECT i."txid", i."vout", i."amount_sats", i."height",
+             EXISTS (SELECT 1 FROM "waystone_grant" g WHERE g."txid" = i."txid" AND g."wallet_account_id" = $2)
+               AS "grant",
+             EXISTS (SELECT 1 FROM "waystone_payment" p WHERE p."txid" = i."txid" AND p."wallet_account_id" = $2)
+               AS "own"
+             FROM "waystone_incoming" i WHERE i."script_pubkey" = $1
+            ORDER BY i."height" DESC, i."txid", i."vout" LIMIT $3`,
+          [address.script_pubkey, walletAccountId, INCOMING_LIST_LIMIT],
+        )) as { txid: string; vout: number; amount_sats: string; height: number; grant: boolean; own: boolean }[])
+      : [];
     return {
       address: address?.address ?? null,
       keyType: address?.key_type ?? null,
@@ -242,7 +367,7 @@ export class WaystoneLiveService {
         vout: utxo.vout,
         amountSats: Number(utxo.amount_sats),
         height: utxo.height,
-        confirmations: node.height === null ? 0 : Math.max(0, node.height - utxo.height + 1),
+        confirmations: confirmationsOf(utxo.height, node.height),
       })),
       faucet: {
         available: mode !== 'shared',
@@ -262,11 +387,23 @@ export class WaystoneLiveService {
         id: row.id,
         txid: row.txid,
         status: row.status,
+        amountSats: Number(row.amount_sats),
+        feeSats: Number(row.fee_sats),
         blockHash: row.block_hash,
         height: row.height,
+        confirmations: confirmationsOf(row.status === 'confirmed' ? row.height : null, node.height),
         reason: row.reason,
         createdAt: row.created_at.toISOString(),
       })),
+      incoming: incoming.map((row) => ({
+        txid: row.txid,
+        vout: row.vout,
+        amountSats: Number(row.amount_sats),
+        height: row.height,
+        confirmations: confirmationsOf(row.height, node.height),
+        kind: row.grant ? ('welcomeGrant' as const) : row.own ? ('change' as const) : ('received' as const),
+      })),
+      welcomeGrant: gate.enabled ? await this.welcomeGrant(manager, walletAccountId, node.height) : null,
       node,
       explorerUrl,
       mode,

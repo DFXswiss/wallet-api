@@ -129,7 +129,7 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
           publicKey: P521_KEY,
           address: OWN.address.toUpperCase(),
         }),
-      ).toEqual({ address: OWN.address, scriptPubKey: SCRIPT, keyType: 'secp521r1' });
+      ).toEqual({ address: OWN.address, scriptPubKey: SCRIPT, keyType: 'secp521r1', welcomeGrant: null });
       const stored = () =>
         owner.query(
           `SELECT "key_type", "public_key", "address", "script_pubkey", "leaf_script", "control_block", "key_version"
@@ -153,7 +153,12 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
           publicKey: `${K1_KEY}${P521_KEY}`,
           address: HYBRID.address,
         }),
-      ).toEqual({ address: HYBRID.address, scriptPubKey: toHex(HYBRID.scriptPubKey), keyType: 'secp256k1+secp521r1' });
+      ).toEqual({
+        address: HYBRID.address,
+        scriptPubKey: toHex(HYBRID.scriptPubKey),
+        keyType: 'secp256k1+secp521r1',
+        welcomeGrant: null,
+      });
       // A re-read answers the key type of the stored address.
       expect(await service.account(ACCOUNT, null)).toMatchObject({
         address: HYBRID.address,
@@ -269,6 +274,8 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
         utxos: [],
         faucet: { available: true, remaining: 2, nextAt: null, requests: [] },
         payments: [],
+        incoming: [],
+        welcomeGrant: null,
         node: { status: 'unavailable', height: null },
         explorerUrl: 'http://127.0.0.1:3002/',
         mode: 'isolated',
@@ -355,12 +362,17 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
             id: prepared,
             txid: 'tx1',
             status: 'confirmed',
+            amountSats: 1,
+            feeSats: 1,
             blockHash: 'h2',
             height: 151,
+            confirmations: 0,
             reason: null,
             createdAt: '2026-01-18T12:00:00.000Z',
           },
         ],
+        incoming: [],
+        welcomeGrant: null,
         node: { status: 'ok', height: 150 },
         explorerUrl: null,
         mode: 'isolated',
