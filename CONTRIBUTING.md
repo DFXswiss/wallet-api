@@ -207,8 +207,8 @@ section "CI start rule" below.
 
 The time limits keep every run of a pull request or a push, waiting included, under ten minutes:
 
-- `wallet-api-ci.yml`: the jobs run in parallel with 8 minutes each. Its concurrency group is the branch (a release
-  pull request: its number), never the commit: a newer push to the branch cancels the run of the older commit through
+- `wallet-api-ci.yml`: the jobs run in parallel with 8 minutes each. Its concurrency group is the branch, never the
+  commit: a newer push to the branch cancels the run of the older commit through
   `cancel-light-wallet-api-ci.yml`, and a newer start for the same branch cancels the older run, so no run waits.
 - `wallet-api-heavy.yml`: the jobs run in parallel with 8 minutes each; it starts only by hand. A newer commit of the
   branch cancels it through `cancel-heavy-wallet-api-heavy.yml`.
@@ -847,8 +847,9 @@ and two real runs for the same head only dispatch the light checks twice (the se
   after a review confirmed that no `.github/` change and no workflow or script change of the fork is taken over
   unreviewed; that branch's own pull request then follows this rule.
 - Release pull requests (`develop` -> `staging`, `staging` -> `main`, opened by the release automation) are the
-  exception of point 5: their own `pull_request` runs start the light checks only, draft or not; the gate dispatches
-  nothing for them (its base is not `develop`), and no heavy suite starts.
+  exception of point 5: their light checks are the push run of their head commit, the tip of `develop` or `staging`,
+  draft or not; they have no `pull_request` run of the light workflow (section "Default CI budget"), the gate
+  dispatches nothing for them (its base is not `develop`), and no heavy suite starts.
 
 ### Where the workflows run from
 
@@ -861,7 +862,8 @@ GitHub reads a workflow from a different commit per event, and this decides whic
   the gate reads that file at the head SHA first and dispatches only a version with the head check.
 - The cancellers run from the commit of their event: on a push, the pushed commit; on a closed pull request, the
   pull request's last merge commit.
-- A release pull request's own `pull_request` runs read its merge commit.
+- A release pull request's own `pull_request` runs (its signals and the verdict run) read its merge commit; its light
+  checks are the push run of its head commit and read that commit.
 
 ### Limits of the rule for changes to workflow files
 
@@ -894,12 +896,13 @@ an issue) takes no runner.
 Light checks (`.github/workflows/wallet-api-ci.yml`): Format, Lint, Build and Test, the required checks. They need no
 service, database, browser or Docker build and take well under a minute each (Format 27 s, Lint 32 s, Build 24 s, Test
 53 s on average). They start on `workflow_dispatch` (by the gate or a person, inputs `pr`
-and `head`), on a push to `develop`, `staging` or `main`, and on `pull_request` into `staging` or `main` with the types
-`opened`, `synchronize` and `reopened`, where every job runs only for a release pull request. There is no `labeled` and
+and `head`) and on a push to `develop`, `staging` or `main`. They have no `pull_request` trigger: a release pull
+request takes the push run of its head commit, which puts the four checks on exactly that commit (section "Default CI
+budget"). There is no `labeled` and
 no `ready_for_review` trigger: neither a label nor leaving draft starts CI. The concurrency group is
-`light-wallet-api-ci-<branch>` (a release pull request: `light-wallet-api-ci-release-pr:<number>`; no branch name can
-hold the colon, so the two never collide) with
-`cancel-in-progress: true`.
+`light-wallet-api-ci-<branch>` with `cancel-in-progress: true`; its key for a `pull_request` event,
+`light-wallet-api-ci-release-pr:<number>` (no branch name can hold the colon, so the two never collide), stays with
+the job condition as a guard, and no trigger of the light workflow uses it.
 
 Before Review 1 no CI runs on a pull request; only the review-process runs on the A38 comments above. What still
 runs then is no pull request run: the pushes to `develop`,
@@ -930,8 +933,9 @@ Limits of the cancellers:
 - GitHub starts no `pull_request` run for a pull request with a merge conflict, so the close of a conflicted pull
   request cancels nothing; its dispatched runs end by themselves within their time limits.
 - A newer commit that leaves a release pull request conflicted starts no `pull_request` run, so the older run ends by
-  itself within its time limits; its check runs stay on the old head. A canceller on the push of `develop` or `staging`
-  into the release group would race the new `pull_request` run, so there is none.
+  itself within its time limits; its check runs stay on the old head. That holds for the signal runs of the release
+  pull request; its light checks are the push runs of `develop` or `staging`, which share the group of their branch, so
+  the next push cancels the older one whether or not the release pull request is conflicted.
 - Skip instructions must not be used: the markers `[skip ci]`, `[ci skip]`, `[no ci]`, `[skip actions]` and
   `[actions skip]` in a commit message, and the commit trailer `skip-checks: true` or `skip-checks:true` (GitHub,
   "Skipping workflow runs"). A skip instruction in a push skips the cancellers of that push, and the run of the older
@@ -945,14 +949,16 @@ Limits of the cancellers:
   runs.
 
 A skipped light check is never green, although GitHub reports a skipped job as success and counts it as passing for a
-required check. It arises only on a pull request into `staging` or `main` that is no release pull request (below). A
+required check. The light workflow has no `pull_request` trigger, so no pull request gets a skipped light run of its
+own; a pull request into `staging` or `main` that is no release pull request (below) has no light run at all. A
 dispatched run whose `head` is no longer the head of the branch never ends skipped: its jobs fail in their first step
 (above), and the commit that moved the branch gets its real run after its own Review 1. A pull request whose newest
 light checks are skipped or failed gets a real `success` run before it is merged; the A38 guard requires `success` as
 well.
 
-A pull request into `staging` or `main` that is no release pull request cannot pass on skipped runs. Its light checks
-and its signal jobs are skipped, but the branch rules of `staging` and `main` require the commit statuses
+A pull request into `staging` or `main` that is no release pull request cannot pass on skipped runs. It has no light
+run of its own (its head carries the four checks only when that commit was pushed as the tip of `develop`, `staging`
+or `main`, and then real ones) and its signal jobs are skipped, but the branch rules of `staging` and `main` require the commit statuses
 `Release source branch` and `Release PR from the bot`, which only `release-pr-status.yml` posts. No job of any workflow
 carries one of those two names (the signal jobs are `Release source branch signal` and `Release PR author signal`, the
 status job `Post release pull request statuses`; the test refuses a job with such a name), so no skipped check run can
@@ -971,8 +977,9 @@ ordinary pull request only a run dispatched by the gate or started by a person f
 of the same commit from another run.
 
 Case variants of the release branches: GitHub's expressions compare without letter case, so the job conditions of the
-release-only jobs (the light jobs on `pull_request`, `a38-pr-event.yml`, `release-pr-author.yml`,
-`release-source-branch.yml`) also match a same-repo head such as `Develop` into `staging`. Each of these jobs therefore
+release-only jobs (`a38-pr-event.yml`, `release-pr-author.yml`, `release-source-branch.yml`; the light jobs keep the
+same condition for a `pull_request` event, which no trigger of theirs starts) also match a same-repo head such as
+`Develop` into `staging`. Each of these jobs therefore
 starts with a step that compares head, base and head repository exactly in bash ("Check the dispatched head" in the
 light jobs, "Check the release pull request" in the signal jobs) and fails for anything but `develop` -> `staging` or
 `staging` -> `main` of this repository, before any checkout. Such a run ends failed, and the guard and
@@ -990,16 +997,17 @@ or in GitHub under Actions -> "Wallet API heavy suites" -> Run workflow, choosin
 branch, and a newer commit of the branch, cancel the older run. Locally they run as `npm run check:architecture`, `npm run test:sync` and
 `npm run test:spark` against a Postgres database (docs/architecture-rule.md, docs/sync-service.md).
 
-Release pull requests are opened as drafts by `auto-release-pr.yaml` as `github-actions[bot]`. Their `pull_request`
-runs of `wallet-api-ci.yml` run the light jobs, draft or not (no label needed); GitHub may hold such a run for approval
-("Action required", for example the runs of #125), and then a person approves it. The push run of the head branch
-(`develop` or `staging`) runs the light checks on the same commit as well.
+Release pull requests are opened as drafts by `auto-release-pr.yaml` as `github-actions[bot]`. Their light checks are
+the push run of `wallet-api-ci.yml` of the head branch (`develop` or `staging`) on the head commit, draft or not (no
+label needed): check runs belong to the commit, so Format, Lint, Build and Test of that run are the required checks of
+the release pull request, and the release gate of `main` reads exactly that push run (above). Until the default CI
+budget they also had a `pull_request` run of the same tree, which doubled the runner time of every release head.
 
 ### Every workflow
 
 | Workflow                                                                  | On a pull request before Review 1                                           | Starts                                                                                                                 |
 | ------------------------------------------------------------------------- | --------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
-| `wallet-api-ci.yml` (light)                                               | nothing                                                                     | gate or person (dispatch), push to `develop`/`staging`/`main`, release pull requests                                   |
+| `wallet-api-ci.yml` (light)                                               | nothing                                                                     | gate or person (dispatch), push to `develop`/`staging`/`main` (the release pull requests' light checks)                |
 | `ci-after-review-1.yml` (gate)                                            | job skipped for every comment but a Review 1 comment                        | issue comment, by hand                                                                                                 |
 | `cancel-light-wallet-api-ci.yml`, `cancel-heavy-wallet-api-heavy.yml`     | no runner (job skipped)                                                     | push (light: other branches; heavy: every branch), closed pull request                                                 |
 | `wallet-api-heavy.yml` (heavy)                                            | nothing                                                                     | by hand only                                                                                                           |
@@ -1017,7 +1025,9 @@ with `OWNER`, `MEMBER`, `COLLABORATOR` or `CONTRIBUTOR` or the platform App (a f
 for example) reaches it through the sweep. Its own comments stay set aside
 as in the template. Unlike the template it follows the completed light runs (`Wallet API CI`), but only dispatched ones
 and successful `pull_request` runs whose head is `develop` or `staging` of this repository (a release pull request);
-every other completion is set aside. A cancelled or skipped run never starts the guard: a dispatched light run that a new commit or
+every other completion is set aside. The light workflow has no `pull_request` run any more, so of its runs only the
+dispatched ones start the guard; a release pull request reaches the guard through the completion of `a38 pr event`
+and through the sweep. A cancelled or skipped run never starts the guard: a dispatched light run that a new commit or
 the close of the pull request cancelled (while the new head has no Review 1 yet) has the conclusion `cancelled`, and
 the guard's condition (`github.event.workflow_run.conclusion == 'cancelled'` among the runs it sets aside, the same in
 its concurrency group) skips its job, which takes no runner. The race of the head check costs one guard job: the failed
