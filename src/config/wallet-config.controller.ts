@@ -92,6 +92,12 @@ class WalletFeaturesDto {
   lastPasskeyConfirmation: boolean;
 
   @ApiProperty({
+    description: "The wallet's own Lightning address (GET /v1/wallet/spark/lightning-address); needs the spark family",
+    example: false,
+  })
+  lightningAddress: boolean;
+
+  @ApiProperty({
     description: 'Live account events as Server-Sent Events (GET /v1/wallet/events)',
     example: false,
   })

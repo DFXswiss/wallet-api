@@ -14,7 +14,8 @@ export const DevEnvironment: EnvironmentConfig = {
     ens: false, // ENS name and reverse lookup
   },
   // Features deployed switched off until they are released: 403 WalletFeatureDisabled while off. A new feature is on
-  // for Develop (CONTRIBUTING.md, "Feature configuration", point 7). lastPasskeyConfirmation has no route: while off,
+  // for Develop unless point 7 records an exception (CONTRIBUTING.md, "Feature configuration", point 7).
+  // lastPasskeyConfirmation has no route: while off,
   // revoke/finish revokes the last passkey.
   walletFeatures: {
     assetList: true, // GET /v1/wallet/assets: the central registry of networks and assets
@@ -29,6 +30,7 @@ export const DevEnvironment: EnvironmentConfig = {
     fiatValues: true, // GET /v1/wallet/prices/btc/value and fiat of prepare: values in CHF, EUR, USD
     hardwareWallets: true, // BIP-32 derivation in prepared payments for Ledger, Trezor, and BitBox (403 while off)
     lastPasskeyConfirmation: true, // revoke/finish refuses the last passkey without confirmLast (M-05)
+    lightningAddress: false, // GET /v1/wallet/spark/lightning-address; needs spark (403 while off)
     liveUpdates: true, // GET /v1/wallet/events: live account events (Server-Sent Events) from database notifications
     nextBlockFee: true, // nextBlock rate in GET .../fees and the custom fee bound up to 1000 sat/vB
     opaqueHistoryIds: true, // random history entry ids that do not reveal the txid, historyId of the Bitcoin rows

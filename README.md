@@ -142,6 +142,7 @@ Wallet API decides which chain families the passkey wallet offers. The app shows
     "fiatValues": false,
     "hardwareWallets": false,
     "lastPasskeyConfirmation": false,
+    "lightningAddress": false,
     "liveUpdates": false,
     "nextBlockFee": false,
     "opaqueHistoryIds": false,
@@ -194,10 +195,11 @@ The routes per family:
   `GET /v1/wallet/esplora/:blockchain/*` needs no session and answers only the paths in "Esplora proxy" below, from the
   database.
 - `spark`: `PUT /v1/wallet/addresses` with chain `spark`, `GET /v1/wallet/lnurl`,
-  `GET /v1/wallet/lightning-address/:address`, and the thirteen `/v1/wallet/spark/*` routes of "Spark" below
-  (`PUT` and `DELETE session`, `GET state`, `GET sign-requests`, `POST sign-requests/:id/answer`,
-  `POST sign-requests/:id/refusal`, `GET payments`, `POST receive`, `GET receive/:id`, `POST send`, `GET send/:id`,
-  `POST send/:id/signature`, `POST send/:id/refusal`). Lightning is paid only through Spark in this wallet.
+  `GET /v1/wallet/lightning-address/:address`, and the `/v1/wallet/spark/*` routes of "Spark" below
+  (`POST identity-challenge`, `PUT` and `DELETE session`, `GET state`, `GET sign-requests`,
+  `POST sign-requests/:id/answer`, `POST sign-requests/:id/refusal`, `GET payments`, `POST receive`, `GET receive/:id`,
+  `POST send`, `GET send/:id`, `POST send/:id/signature`, `POST send/:id/refusal`, and `GET lightning-address`, which
+  also needs the feature `lightningAddress`). Lightning is paid only through Spark in this wallet.
 - `evm`: `GET /v1/wallet/ens/address`, `GET /v1/wallet/ens/name`, and `PUT /v1/wallet/addresses` with chain
   `ethereum`. The EVM JSON-RPC passthrough `POST /v1/wallet/evm/:chainId/rpc` is removed (step 8 of the sync
   migration); when EVM is switched on, it gets named endpoints over the database, and `EVM_RPC_URLS` is no longer read.
@@ -297,6 +299,10 @@ field or value of a route that stays on refuses it while off as named below, wit
   passkey is revoked as any other. The app's full-stack E2E (DFXswiss/app,
   `e2e-stack/specs/passkey-wallet-block.spec.ts`) tests the refusal against a local run of this service, so it needs
   the switch on in `loc.ts`. Switching it on in Staging and Production waits for the app that sends `confirmLast`.
+- `lightningAddress`: `GET /v1/wallet/spark/lightning-address`, the wallet's own Lightning address (section "Spark";
+  [docs/lightning-address.md](docs/lightning-address.md)). The route belongs to the family `spark`, which it checks
+  first: while the family is off it answers 403 `WalletFamilyDisabled`, and while the feature is off 403
+  `WalletFeatureDisabled`, both before the session check. It needs `spark` on wherever it is switched on.
 - `liveUpdates`: `GET /v1/wallet/events`, the Server-Sent Events stream of the account's changes (section "Live
   events"). While it is off, the route answers 403 `WalletFeatureDisabled` before the session check and the process
   holds no `LISTEN` connection; the database triggers send their notifications whatever the switch says, and nobody
@@ -422,7 +428,8 @@ backed by a mainnet network of the registry with the same name and family.
 
 The Breez SDK runs in the sync service; the device only signs ([docs/spark-spike.md](docs/spark-spike.md)). These
 routes connect the two through the database of wallet-api only: they read and write the Spark tables of migrations
-`1798200000000-SparkWallet` and `1798360000000-SparkIdentityProof` and reach nothing else.
+`1798200000000-SparkWallet` and `1798360000000-SparkIdentityProof`, read the Lightning-address table of
+`1799240000000-SparkLightningAddress`, and reach nothing else.
 
 A Spark identity is bound to an account only when the device proves that it holds the identity key: storing the Spark
 address (`PUT /v1/wallet/addresses`) and starting a session each need a signature of a challenge of
@@ -438,6 +445,8 @@ certain outcome; the sync service then settles it from the wallet's payments and
 
 **Guard order:** the spark family first (403 `WalletFamilyDisabled` while it is off, before the token check and any
 lookup), then the session (401 without a valid session), then body and parameter validation (400), then the route.
+`GET lightning-address` checks the feature `lightningAddress` between the family and the session (403
+`WalletFeatureDisabled` while it is off, before the token check and any lookup).
 
 | Route                                             | Does                                                                                                     |
 | ------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
@@ -455,6 +464,16 @@ lookup), then the session (401 without a valid session), then body and parameter
 | `GET /v1/wallet/spark/send/:id`                   | its status and, once prepared, the package the device checks and signs                                   |
 | `POST /v1/wallet/spark/send/:id/signature`        | stores the device's signature of a prepared, unexpired package                                           |
 | `POST /v1/wallet/spark/send/:id/refusal`          | closes a prepared send the device will not sign, a short code only                                       |
+| `GET /v1/wallet/spark/lightning-address`          | the wallet's own Lightning address from its stored row (below); feature `lightningAddress`               |
+
+`GET /v1/wallet/spark/lightning-address` reads the account's stored Spark address and the row of
+`spark_lightning_address` of its identity. No route and no process of this service writes that table, so without a
+row the answer is `pending`. Response 200, one of:
+
+- `{ "status": "pending" }`: no row of the account, or no Spark address;
+- `{ "status": "pending", "id": "<uuid>" }`: the row is `requested`;
+- `{ "status": "registered", "address": "<name>@<domain>" }`: the row is `registered`;
+- `{ "status": "failed", "errorCode": "<code>" }`: the row is `failed` with this short code.
 
 Error codes of these routes, besides `WalletFamilyDisabled`, `SessionRequired`, and validation errors:
 
