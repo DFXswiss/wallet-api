@@ -59,7 +59,10 @@ export const RELEASE_PR_IF =
   "((github.event.pull_request.head.ref == 'develop' && github.event.pull_request.base.ref == 'staging') || " +
   "(github.event.pull_request.head.ref == 'staging' && github.event.pull_request.base.ref == 'main'))";
 
-/** Every job of a light workflow: a push to a long-lived branch, a release pull request, or a dispatch. */
+/**
+ * Every job of a light workflow: a push to a long-lived branch or a dispatch. The release pull request branch is a
+ * fail-closed guard that no trigger of wallet-api-ci.yml starts (a release pull request takes the push run of its head).
+ */
 export const LIGHT_JOB_IF =
   "(github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/staging' || " +
   "github.ref == 'refs/heads/main')) || " +

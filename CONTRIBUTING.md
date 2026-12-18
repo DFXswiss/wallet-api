@@ -684,7 +684,7 @@ Where two rules meet (each read so that both hold):
 - `CONTRIBUTING.md:100-102` (release pull requests get no A38 review comments): the release review and the release
   records carry no A38 review marker, so the guard and the gate of the CI start rule ignore them.
 - Section "CI start rule", item 1 (no run before Review 1): the gate takes a runner on a pull request only for the
-  release pull request `staging` -> `main` (the exception of point 5, like its light checks and signals) and for a
+  release pull request `staging` -> `main` (the exception of point 5, like its signals; its light checks are the push run of its head commit) and for a
   comment with a release record of a user, a run of the review process like the guard's runs on A38 comments (section
   "Runs on comments are part of the review process"); it builds and tests nothing.
 
