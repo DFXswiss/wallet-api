@@ -1,8 +1,8 @@
 # The light checks: Format, Lint, Build, Test. None of them needs a service, a database, a browser or a Docker build.
 # The heavy suites (Architecture, Sync tests, Spark tests) are in wallet-api-heavy.yml and start only by hand.
 # CI start rule (CONTRIBUTING.md): no CI before Review 1. An ordinary pull request starts no run of this workflow; the
-# Hub of agent.dfx.swiss dispatches it once a Review 1 comment names the current head (workflow_dispatch with the
-# inputs pr and head). A commit pushed between the Hub's check and the dispatch makes every job of the dispatched run
+# gate ci-after-review-1.yml dispatches it once a Review 1 comment names the current head (workflow_dispatch with the
+# inputs pr and head). A commit pushed between the gate's check and the dispatch makes every job of the dispatched run
 # fail in its first step, before any checkout: a skipped required check would count as passed, so the race fails
 # closed (it costs a few seconds of a runner, only then). On a pull request the same step checks the release pair and
 # the head repository by exact names (the job condition compares them without case). That step has exactly the keys

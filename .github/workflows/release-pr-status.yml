@@ -4,7 +4,7 @@
 # repository's develop, of one into main this repository's staging, and that staging head must not carry a non-merge
 # commit that is neither on main nor on develop (read through the compare API).
 # Every run judges every open pull request into staging and main, whatever started it:
-# - workflow_run of a signal ("Release PR author", "Release source branch") for speed;
+# - workflow_run of a signal ("Release PR author", "Release source branch", "a38 pr event") for speed;
 # - schedule every 10 minutes and workflow_dispatch, which a pull request cannot remove or rename, so a pull request
 #   that deletes or renames its signal workflows still gets its statuses, a failing one when it fails.
 # GitHub runs workflow_run, schedule and workflow_dispatch from the default branch only: a pull request cannot change
@@ -34,6 +34,7 @@ on:
     workflows:
       - Release PR author
       - Release source branch
+      - a38 pr event
     types: [completed]
   schedule:
     - cron: '*/10 * * * *'

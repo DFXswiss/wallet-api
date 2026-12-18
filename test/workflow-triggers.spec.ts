@@ -26,11 +26,7 @@ function workflowFiles(): string[] {
 
 describe('workflow triggers', () => {
   it('finds the workflows', () => {
-    expect(workflowFiles()).toEqual(expect.arrayContaining(['wallet-api-ci.yml', 'release-pr-status.yml']));
-    // the retired gate, guard and event signal (the Hub of agent.dfx.swiss does their work) stay gone
-    for (const retired of ['a38-guard.yml', 'a38-pr-event.yml', 'ci-after-review-1.yml']) {
-      expect(workflowFiles()).not.toContain(retired);
-    }
+    expect(workflowFiles()).toEqual(expect.arrayContaining(['a38-guard.yml', 'a38-pr-event.yml']));
   });
 
   it.each(workflowFiles())('%s does not use pull_request_target', (name) => {

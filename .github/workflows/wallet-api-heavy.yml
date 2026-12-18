@@ -1,6 +1,6 @@
 # The heavy suites of this repository: the database checks of CONTRIBUTING.md. Each job starts a Postgres server of
 # its own that the tests wipe. CI start rule (CONTRIBUTING.md): they never start automatically (no push, pull request,
-# label, ready for review, workflow_run or schedule), only by hand, by a person or on a person's explicit order:
+# label, ready for review, workflow_run, schedule or guard), only by hand, by a person or on a person's explicit order:
 #   gh workflow run wallet-api-heavy.yml --ref <branch>
 # or Actions -> Wallet API heavy suites -> Run workflow. None of them is a required check.
 # test/workflow-ci-start-rule.spec.ts (part of npm test) fails when this workflow gets an automatic trigger.
