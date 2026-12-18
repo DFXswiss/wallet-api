@@ -38,9 +38,13 @@ describe('Spark module of the sync service', () => {
   it('runs sessions, sync, requests and purge once the family is on', async () => {
     const db = new RecordingDb(() => []);
     const loader = { load: jest.fn() };
-    const module = await sparkModule({ loader: loader as unknown as SparkSdkLoader, sparkEnabled: () => true })(
-      context(db),
-    );
+    // The Lightning address is set off by the test, not read from the environment file (CONTRIBUTING.md, "Switch
+    // changes").
+    const module = await sparkModule({
+      loader: loader as unknown as SparkSdkLoader,
+      sparkEnabled: () => true,
+      lightningAddressEnabled: () => false,
+    })(context(db));
     expect(module.jobs.map((job) => [job.name, job.intervalMs])).toEqual([
       ['spark.sessions', 5000],
       ['spark.sync', 30000],
@@ -95,6 +99,7 @@ describe('Spark module of the sync service', () => {
     const module = await sparkModule({
       loader: { load: jest.fn() } as unknown as SparkSdkLoader,
       sparkEnabled: () => true,
+      lightningAddressEnabled: () => false,
       listenClient: (url) => {
         urls.push(url);
         return listen;
