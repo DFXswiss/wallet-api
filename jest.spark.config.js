@@ -13,7 +13,7 @@ module.exports = {
     'src/spark/**/*.ts',
     'src/migrations/1798200000000-SparkWallet.ts',
     'src/migrations/1798360000000-SparkIdentityProof.ts',
-    'src/migrations/1799240000000-SparkLightningAddress.ts',
+    'src/migrations/1799250000000-SparkLightningAddress.ts',
   ],
   coverageReporters: ['text', 'text-summary'],
   coverageThreshold: { global: { branches: 100, functions: 100, lines: 100, statements: 100 } },

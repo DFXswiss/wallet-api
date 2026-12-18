@@ -40,8 +40,8 @@ function list(values: readonly string[]): string {
   return values.map((value) => `'${value}'`).join(', ');
 }
 
-export class SparkLightningAddress1799240000000 implements MigrationInterface {
-  name = 'SparkLightningAddress1799240000000';
+export class SparkLightningAddress1799250000000 implements MigrationInterface {
+  name = 'SparkLightningAddress1799250000000';
 
   async up(queryRunner: QueryRunner): Promise<void> {
     // As in SparkWallet: the roles must exist or be creatable, so the migration never counts as done without grants.

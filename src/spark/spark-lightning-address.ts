@@ -1,7 +1,7 @@
 /**
  * The wallet's own Lightning address as the device reads it, step L1 of docs/lightning-address.md (section 7). It reads the
  * account's stored Spark address and its row in `spark_lightning_address` (migration
- * 1799240000000-SparkLightningAddress); no route and no process of this service writes that table. Nothing here reaches Spark, Breez or the LNURL server (docs/architecture-rule.md).
+ * 1799250000000-SparkLightningAddress); no route and no process of this service writes that table. Nothing here reaches Spark, Breez or the LNURL server (docs/architecture-rule.md).
  */
 import { decodeSparkAddress } from '../addresses/spark-address';
 import type { SparkDb, SparkStore } from './spark.store';
