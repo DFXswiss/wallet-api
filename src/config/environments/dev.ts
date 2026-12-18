@@ -26,7 +26,7 @@ export const DevEnvironment: EnvironmentConfig = {
     customFeeRate: true, // bounds of a custom fee rate in GET .../fees and their check in POST .../prepare
     dfxHistory: true, // DFX account link and merged history (/v1/wallet/dfx-link, /v1/wallet/history) and its sync
     emailPasswordLogin: true, // POST /v1/wallet/email/*: e-mail and password login of a password wallet account
-    fiatBalances: true, // EUR and CHF balances of the linked DFX account
+    fiatBalances: false, // EUR and CHF balances of the linked DFX account
     fiatValues: true, // GET /v1/wallet/prices/btc/value and fiat of prepare: values in CHF, EUR, USD
     hardwareWallets: true, // BIP-32 derivation in prepared payments for Ledger, Trezor, and BitBox (403 while off)
     lastPasskeyConfirmation: true, // revoke/finish refuses the last passkey without confirmLast (M-05)
