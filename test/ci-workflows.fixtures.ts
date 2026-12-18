@@ -7,8 +7,8 @@
 // - `push`: a push to that branch;
 // - `PR`: a pull request into that branch (the target branch); `release PR`: only the release pull request into it
 //   (develop -> staging, staging -> main, opened by github-actions[bot]), as its job conditions require;
-// - `PR after Review 1`: a pull request into develop once its Review 1 comment exists (the gate ci-after-review-1.yml
-//   starts on the comment and dispatches wallet-api-ci.yml by itself, so both count as automatic);
+// - `PR after Review 1`: a pull request into develop once its Review 1 comment exists (the Hub of agent.dfx.swiss
+//   dispatches wallet-api-ci.yml with the inputs pr and head by itself, so it counts as automatic);
 // - `schedule`, `comment`, `CI run`: schedule, issue_comment and workflow_run, which GitHub takes from the default
 //   branch's file only, so they belong to the develop cell.
 // Job conditions decide: expectedLabels() evaluates the `if` of every job with the expression reader of
@@ -64,50 +64,6 @@ export const DISABLED: ReadonlySet<string> = new Set<string>();
 // 20), runner speed varies, and a run's work depends on its change, so the mean is no limit and no estimate of one run.
 export type Sample = readonly [runId: number, event: string, seconds: number];
 export const MEASUREMENTS: Record<string, readonly Sample[]> = {
-  'a38-guard.yml': [
-    [50168815657, 'issue_comment', 62],
-    [50166186435, 'issue_comment', 38],
-    [50164791571, 'issue_comment', 28],
-    [50159087782, 'issue_comment', 55],
-    [50151328755, 'schedule', 176],
-    [50109018243, 'issue_comment', 59],
-    [50096119507, 'schedule', 142],
-    [50025755741, 'issue_comment', 52],
-    [50024109576, 'schedule', 115],
-    [50010193747, 'issue_comment', 54],
-    [49995764356, 'issue_comment', 48],
-    [49985656391, 'issue_comment', 44],
-    [49977759639, 'issue_comment', 38],
-    [49970962629, 'issue_comment', 48],
-    [49962524296, 'schedule', 101],
-    [49953973518, 'issue_comment', 50],
-    [49941971268, 'issue_comment', 31],
-    [49922773799, 'schedule', 102],
-    [49891483895, 'issue_comment', 31],
-    [49881548467, 'issue_comment', 35],
-  ],
-  'a38-pr-event.yml': [
-    [49772241078, 'pull_request', 2],
-    [49772186883, 'pull_request', 3],
-    [49687735076, 'pull_request', 3],
-    [49665212975, 'pull_request', 4],
-    [49662570844, 'pull_request', 4],
-    [49662513394, 'pull_request', 2],
-    [49661584073, 'pull_request', 5],
-    [49628382442, 'pull_request', 4],
-    [49628044767, 'pull_request', 5],
-    [49560656253, 'pull_request', 3],
-    [49560353270, 'pull_request', 3],
-    [49550816741, 'pull_request', 2],
-    [49541065264, 'pull_request', 4],
-    [49539667679, 'pull_request', 3],
-    [49537853735, 'pull_request', 4],
-    [49537341790, 'pull_request', 3],
-    [49532883103, 'pull_request', 5],
-    [49526946524, 'pull_request', 4],
-    [49523420225, 'pull_request', 3],
-    [49523142502, 'pull_request', 3],
-  ],
   'auto-release-pr.yaml': [
     [50166417684, 'push', 15],
     [49772230249, 'push', 17],
@@ -132,28 +88,6 @@ export const MEASUREMENTS: Record<string, readonly Sample[]> = {
   ],
   'cancel-heavy-wallet-api-heavy.yml': [],
   'cancel-light-wallet-api-ci.yml': [],
-  'ci-after-review-1.yml': [
-    [50168815515, 'issue_comment', 7],
-    [50164791534, 'issue_comment', 7],
-    [50159087776, 'issue_comment', 7],
-    [50109018163, 'issue_comment', 7],
-    [50025755640, 'issue_comment', 6],
-    [50010193718, 'issue_comment', 6],
-    [49995764303, 'issue_comment', 7],
-    [49985656385, 'issue_comment', 8],
-    [49977759636, 'issue_comment', 7],
-    [49970962690, 'issue_comment', 6],
-    [49953973533, 'issue_comment', 8],
-    [49941971243, 'issue_comment', 8],
-    [49891483734, 'issue_comment', 5],
-    [49881548496, 'issue_comment', 7],
-    [49827566386, 'issue_comment', 8],
-    [49682852780, 'issue_comment', 11],
-    [49677093996, 'issue_comment', 5],
-    [49663536075, 'issue_comment', 6],
-    [49659739259, 'issue_comment', 9],
-    [49654005173, 'issue_comment', 6],
-  ],
   'ensure-branches.yml': [
     [49560706434, 'push', 4],
     [49456133733, 'push', 6],
@@ -335,16 +269,13 @@ export const DYNAMIC: Record<string, DynamicEntry> = {};
 
 // The canonical branch cells and the digest (digestOf) of every workflow file.
 export const WORKFLOWS: Record<string, WorkflowEntry> = {
-  'a38-guard.yml': { ...cells(NONE, NONE, 'schedule + comment + CI run'), digest: 'bbcb9ceda88ab336' },
-  'a38-pr-event.yml': { ...RELEASE, digest: 'a767fce42457f2b6' },
   'auto-release-pr.yaml': { ...cells(NONE, 'push', 'push'), digest: '1752b9f8c6e0f52b' },
   'cancel-heavy-wallet-api-heavy.yml': { ...OFF, digest: 'ce59d08f786724d5' },
   'cancel-light-wallet-api-ci.yml': { ...OFF, digest: '752eae41d2d750b1' },
-  'ci-after-review-1.yml': { ...cells(NONE, NONE, 'PR after Review 1'), digest: 'fdf22b084fa77a84' },
   'ensure-branches.yml': { ...cells('push', NONE, NONE), digest: '3373b42b2170f75e' },
   'release-gate-main.yml': { ...cells('release PR', NONE, 'schedule + comment + CI run'), digest: '3c327c67c9a3f0c8' },
   'release-pr-author.yml': { ...RELEASE, digest: '5fed27fcc1c7527a' },
-  'release-pr-status.yml': { ...cells(NONE, NONE, 'schedule + CI run'), digest: '56d48012433c58d5' },
+  'release-pr-status.yml': { ...cells(NONE, NONE, 'schedule + CI run'), digest: '3c244bfc714b8b48' },
   'release-source-branch.yml': { ...RELEASE, digest: 'bcdd0c53563fc784' },
   'wallet-api-ci.yml': {
     ...cells('push + release PR', 'push + release PR', 'push + PR after Review 1'),

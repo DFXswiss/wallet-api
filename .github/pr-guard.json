@@ -9,15 +9,13 @@
   "one_review_authors": ["davidleomay", "TaprootFreak", "TaprootFreakAI", "Danswar", "davidleomayAI", "Daniel-DFX"],
   "workflow_approval": {
     "enabled": true,
-    "workflows": [".github/workflows/wallet-api-ci.yml", ".github/workflows/a38-pr-event.yml"]
+    "workflows": [".github/workflows/wallet-api-ci.yml"]
   },
   "lifecycle": {
     "enabled": true,
     "auto_ready": true,
     "required_workflows": [".github/workflows/wallet-api-ci.yml"],
     "ignored_workflows": [
-      ".github/workflows/a38-guard.yml",
-      ".github/workflows/a38-pr-event.yml",
       ".github/workflows/ensure-branches.yml",
       ".github/workflows/auto-release-pr.yaml",
       ".github/workflows/release-pr-author.yml",
@@ -28,7 +26,6 @@
       ".github/workflows/release-pr-status.yml",
       ".github/workflows/release-gate-main.yml",
       ".github/workflows/wallet-api-heavy.yml",
-      ".github/workflows/ci-after-review-1.yml",
       ".github/workflows/cancel-light-wallet-api-ci.yml",
       ".github/workflows/cancel-heavy-wallet-api-heavy.yml"
     ],

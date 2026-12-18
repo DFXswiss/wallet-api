@@ -1,9 +1,6 @@
 | Workflow                                                                                                                              | main              | staging           | develop                     | Ø mm:ss |
 | ------------------------------------------------------------------------------------------------------------------------------------- | ----------------- | ----------------- | --------------------------- | ------- |
-| [A38 guard](../.github/workflows/a38-guard.yml)                                                                                       | —                 | —                 | schedule + comment + CI run | 01:05   |
-| [A38 PR event](../.github/workflows/a38-pr-event.yml)                                                                                 | release PR        | release PR        | —                           | 00:03   |
 | [Auto release PR](../.github/workflows/auto-release-pr.yaml)                                                                          | —                 | push              | push                        | 00:12   |
-| [CI after Review 1](../.github/workflows/ci-after-review-1.yml)                                                                       | —                 | —                 | PR after Review 1           | 00:07   |
 | [Wallet API CI](../.github/workflows/wallet-api-ci.yml)                                                                               | push + release PR | push + release PR | push + PR after Review 1    | 03:00   |
 | [Release PR author](../.github/workflows/release-pr-author.yml)                                                                       | release PR        | release PR        | —                           | 00:03   |
 | [Release source branch](../.github/workflows/release-source-branch.yml)                                                               | release PR        | release PR        | —                           | 00:03   |
