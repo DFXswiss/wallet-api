@@ -42,6 +42,7 @@ import { BitcoinSpeedUp1799220000000 } from '../migrations/1799220000000-Bitcoin
 import { SessionLastUse1799226000000 } from '../migrations/1799226000000-SessionLastUse';
 import { BitcoinSale1799230000000 } from '../migrations/1799230000000-BitcoinSale';
 import { EmailLogin1799231000000 } from '../migrations/1799231000000-EmailLogin';
+import { WaystoneRegtest1799240000000 } from '../migrations/1799240000000-WaystoneRegtest';
 
 /** Every migration, in order. The data source of the migration CLI and the tests use this list. */
 export const WALLET_MIGRATIONS = [
@@ -89,4 +90,5 @@ export const WALLET_MIGRATIONS = [
   SessionLastUse1799226000000,
   BitcoinSale1799230000000,
   EmailLogin1799231000000,
+  WaystoneRegtest1799240000000,
 ];

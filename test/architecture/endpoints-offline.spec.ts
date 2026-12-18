@@ -29,6 +29,8 @@ import {
   ultraDescriptor,
 } from '../ultra.fixtures';
 import { allFeaturesOn } from '../wallet-features.fixtures';
+import { WaystoneRegtestService } from '../../src/waystone/waystone-regtest.service';
+import { liveOutput } from '../../src/waystone/live/live-keys';
 import { KNOWN_ENDPOINT_VIOLATIONS } from './known-violations';
 import { NetworkGuard } from './network-guard';
 import { TestAuthenticator } from './test-authenticator';
@@ -85,6 +87,20 @@ const EMAIL_LOGIN_KDF = {
 
 /** The transaction the receipt case renders: the stored previous transaction of storeSyncedChain, paying RECEIVE. */
 const RECEIPT_TXID = spendableUtxo(100_000, 'f').txid;
+
+/** A BIP-340 x-only key (the generator's x) for the Waystone cases, and a verify body from its synthetic spend. */
+const WAYSTONE_KEY = '79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798';
+const WAYSTONE_SPEND = new WaystoneRegtestService().prepare(WAYSTONE_KEY).spend;
+const WAYSTONE_VERIFY_BODY = {
+  unsignedTx: WAYSTONE_SPEND.unsignedTx,
+  prevouts: WAYSTONE_SPEND.prevouts,
+  inputIndex: 0,
+  witness: [],
+};
+
+/** A secp521r1 key of the demo leaf of the live Waystone path and its address. */
+const WAYSTONE_LIVE_KEY = `01${'23'.repeat(65)}`;
+const WAYSTONE_LIVE_ADDRESS = liveOutput('secp521r1', Buffer.from(WAYSTONE_LIVE_KEY, 'hex')).address;
 
 /** A regtest account key (tpub) for the descriptor case, from a fixed seed. */
 const DESCRIPTOR_KEY = HDKey.fromMasterSeed(Buffer.alloc(32, 1), { private: 0x04358394, public: 0x043587cf }).derive(
@@ -284,6 +300,87 @@ function cases(context: Context): Case[] {
       path: '/v1/wallet/settings',
       session: true,
       json: { currency: 'EUR' },
+    },
+
+    // The Waystone regtest experiment (feature waystoneRegtest, switched on for this test; ENVIRONMENT loc answers
+    // BitcoinRegtest): computed in the process, no table, no other service.
+    {
+      route: 'POST /v1/wallet/waystone/regtest/prepare',
+      label: 'P2MR output and synthetic spend of the Waystone regtest experiment',
+      status: 200,
+      method: 'POST',
+      path: '/v1/wallet/waystone/regtest/prepare',
+      session: true,
+      json: { publicKey: WAYSTONE_KEY },
+    },
+    {
+      route: 'POST /v1/wallet/waystone/regtest/verify',
+      label: 'check of a P2MR witness of the Waystone regtest experiment',
+      status: 200,
+      method: 'POST',
+      path: '/v1/wallet/waystone/regtest/verify',
+      session: true,
+      json: WAYSTONE_VERIFY_BODY,
+    },
+    {
+      route: 'POST /v1/wallet/waystone/regtest/prepare',
+      label: 'Waystone prepare while the waystoneRegtest feature is off',
+      status: 403,
+      code: 'WalletFeatureDisabled',
+      method: 'POST',
+      path: '/v1/wallet/waystone/regtest/prepare',
+      session: true,
+      json: { publicKey: WAYSTONE_KEY },
+      featureOff: 'waystoneRegtest',
+    },
+    // The live regtest path: the database of this service only (the node state is stored before the cases run); only
+    // the sync service talks to the node.
+    {
+      route: 'POST /v1/wallet/waystone/regtest/live/address',
+      label: 'register the live address of the Waystone regtest path',
+      status: 200,
+      method: 'POST',
+      path: '/v1/wallet/waystone/regtest/live/address',
+      session: true,
+      json: { keyType: 'secp521r1', publicKey: WAYSTONE_LIVE_KEY, address: WAYSTONE_LIVE_ADDRESS },
+    },
+    {
+      route: 'POST /v1/wallet/waystone/regtest/live/faucet',
+      label: 'queue a faucet request of the Waystone regtest path',
+      status: 200,
+      method: 'POST',
+      path: '/v1/wallet/waystone/regtest/live/faucet',
+      session: true,
+      json: {},
+    },
+    {
+      route: 'GET /v1/wallet/waystone/regtest/live/account',
+      label: 'live account of the Waystone regtest path',
+      status: 200,
+      method: 'GET',
+      path: '/v1/wallet/waystone/regtest/live/account',
+      session: true,
+    },
+    {
+      route: 'POST /v1/wallet/waystone/regtest/live/prepare',
+      label: 'prepare a payment of the Waystone regtest path',
+      // No UTXO is stored for the address: the logic ran and found none.
+      status: 422,
+      code: 'WaystoneInsufficientFunds',
+      method: 'POST',
+      path: '/v1/wallet/waystone/regtest/live/prepare',
+      session: true,
+      json: { destination: WAYSTONE_LIVE_ADDRESS, amountSats: 1000 },
+    },
+    {
+      route: 'POST /v1/wallet/waystone/regtest/live/submit',
+      label: 'submit a payment of the Waystone regtest path',
+      status: 404,
+      code: 'WaystonePrepareNotFound',
+      method: 'POST',
+      path: '/v1/wallet/waystone/regtest/live/submit',
+      session: true,
+      json: { prepareId: '00000000-0000-4000-8000-00000000ab01', signedTx: '02' },
     },
 
     {
@@ -1336,6 +1433,9 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
       // The two secrets of the e-mail login, so its routes run their whole logic.
       WALLET_EMAIL_LOOKUP_SECRET: 'architecture-test-email-lookup-secret-32',
       WALLET_EMAIL_VERIFIER_SECRET: 'architecture-test-email-verifier-secret',
+      // The node of the live Waystone path: only the sync service would reach it; wallet-api must not.
+      WAYSTONE_REGTEST_NODE_RPC_PORT: '18443',
+      WAYSTONE_REGTEST_NODE_COOKIE_PATH: '/nonexistent/.cookie',
     });
     guard.install();
 
@@ -1364,6 +1464,8 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
 
     const dataSource = app.get(DataSource);
     await dataSource.query('INSERT INTO wallet_account (id) VALUES ($1)', [ACCOUNT_ID]);
+    // The node state as the sync service writes it, so the live Waystone routes reach their logic.
+    await dataSource.query(`INSERT INTO waystone_node_state (id, status, height) VALUES (1, 'ok', 100)`);
     // Prices as the sync service writes them, so the price routes and balance-history get past the price read.
     await dataSource.query(`INSERT INTO price_quote VALUES ('btc', 'chf', 72000, now(), now())`);
     await dataSource.query(
