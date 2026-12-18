@@ -504,6 +504,33 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
       expect((await service.prepare(ACCOUNT, { destination: DESTINATION, amountSats: 1000 })).prevouts).toHaveLength(1);
     });
 
+    it('queues one of two concurrent submits of a prepare and refuses the other as a replay', async () => {
+      await register();
+      await addUtxo('22'.repeat(32), 5000);
+      const prepared = await service.prepare(ACCOUNT, { destination: DESTINATION, amountSats: 1000 });
+      const good = signed(prepared.unsignedTx, () => [SIG, toHex(OWN.leafScript), toHex(OWN.controlBlock)]);
+      const results = await Promise.allSettled([
+        service.submit(ACCOUNT, { prepareId: prepared.prepareId, signedTx: good }),
+        service.submit(ACCOUNT, { prepareId: prepared.prepareId, signedTx: good }),
+      ]);
+      expect(results.map((result) => result.status).sort()).toEqual(['fulfilled', 'rejected']);
+      const refused = results.find((result) => result.status === 'rejected') as PromiseRejectedResult;
+      expect(await failure(Promise.reject(refused.reason))).toBe('409 WaystonePrepareUsed');
+      expect(await owner.query(`SELECT count(*)::int AS "n" FROM "waystone_payment"`)).toEqual([{ n: 1 }]);
+    });
+
+    it('never gives the same UTXO to two concurrent prepares of an account', async () => {
+      await register();
+      await addUtxo('22'.repeat(32), 5000);
+      await addUtxo('33'.repeat(32), 5000);
+      const answers = await Promise.all([
+        service.prepare(ACCOUNT, { destination: DESTINATION, amountSats: 3000 }),
+        service.prepare(ACCOUNT, { destination: DESTINATION, amountSats: 3000 }),
+      ]);
+      const inputs = answers.map((answer) => toHex(parseTransaction(fromHex(answer.unsignedTx)).inputs[0].txid));
+      expect(new Set(inputs).size).toBe(2);
+    });
+
     it('refuses an expired prepare that was never submitted with 410 WaystonePrepareExpired', async () => {
       await register();
       await addUtxo('22'.repeat(32), 5000);

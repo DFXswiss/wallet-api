@@ -371,14 +371,18 @@ export class WaystoneLiveService {
     walletAccountId: string,
     request: { prepareId: string; signedTx: string },
   ): Promise<{ paymentId: string; txid: string; status: 'queued' }> {
+    if (!UUID.test(request.prepareId)) {
+      throw walletError(404, 'WaystonePrepareNotFound');
+    }
     return this.dataSource.transaction(async (manager) => {
-      const [prepare] = UUID.test(request.prepareId)
-        ? ((await manager.query(
-            `SELECT "unsigned_tx", "leaf_script", "control_block", "expires_at" <= now() AS "expired"
-               FROM "waystone_prepare" WHERE "id" = $1 AND "wallet_account_id" = $2 FOR UPDATE`,
-            [request.prepareId, walletAccountId],
-          )) as { unsigned_tx: string; leaf_script: string; control_block: string; expired: boolean }[])
-        : [];
+      // Serializes the submits of one prepare (wallet-api may not lock its rows: it has no UPDATE on the table); the
+      // unique prepare of a payment refuses a second one in any case.
+      await manager.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [request.prepareId]);
+      const [prepare] = (await manager.query(
+        `SELECT "unsigned_tx", "leaf_script", "control_block", "expires_at" <= now() AS "expired"
+           FROM "waystone_prepare" WHERE "id" = $1 AND "wallet_account_id" = $2`,
+        [request.prepareId, walletAccountId],
+      )) as { unsigned_tx: string; leaf_script: string; control_block: string; expired: boolean }[];
       if (!prepare) {
         throw walletError(404, 'WaystonePrepareNotFound');
       }
