@@ -113,11 +113,6 @@ that points at a server. Error messages name the variable, never its value.
 | `WALLET_PRICE_HISTORY_URL`  | with URL | BTC series, CoinGecko `market_chart` template with `{currency}`, `{days}` |
 | `WALLET_PRICE_HOSTS`        | with URL | comma-separated HTTPS hosts both price URLs may name; optional with proxy |
 | `WALLET_PRICE_PROXY_ORIGIN` | no       | `http://host:port` of the price proxy (DFXswiss/pricing-proxy)            |
-| `SYNC_MODULES`              | no       | comma-separated parts to run; unset or empty: all (below)                 |
-
-`SYNC_MODULES` names the parts of a dedicated worker: `prices`, `bitcoin`, `spark`, `portfolio`, `dfx`, `dfxFiat`,
-`waystone`. The core part (the `database` job) always runs; every part not named has no job and no connection. Unset or
-empty, every part runs, as before the variable. An unknown or empty name stops the start (`src/sync/sync-app.ts`).
 
 Bitcoin (step 2). `SYNC_BITCOIN_BLOCKCHAINS` lists the blockchains to sync; per blockchain the variables are named
 `SYNC_<BLOCKCHAIN>_...` in upper case, for example `SYNC_BITCOINREGTEST_ELECTRUM_URL`.
@@ -1039,17 +1034,15 @@ The once-only grant of 10000 sats to the stable live address of a new account (R
   reads and inserts `waystone_grant_input`, and reads, inserts and deletes `waystone_incoming`; it cannot insert a
   grant or change its address or amount, and the database allows no amount but 10000 (migration
   `1799270000000-WaystoneWelcomeGrant`). wallet-api inserts a grant and reads it; it cannot change it.
-- **Dedicated worker.** The shared mode may run in a sync process of its own, `SYNC_MODULES=waystone`, connected as a
-  database role of its own that is no member of `wallet_sync` or of any other role. Its rights are exactly the
-  statements of `waystoneWorkerGrants(<role>)` (`src/sync/waystone/waystone-worker-grants.ts`): the job state, the node
-  state, the scripts of the live addresses, the faucet requests it fails, the payments and grants it submits and
-  confirms, the scanned blocks, the UTXOs, the incoming outputs and the reserve inputs of the grants; nothing of the
-  accounts, of Bitcoin, Spark, the portfolio or the DFX history. The infrastructure creates the role and runs the
-  statements before the worker starts; no migration grants anything to it, so a later migration the job needs adds its
-  statements there. `test/sync/waystone/waystone-grant.db-spec.ts` runs the job under a role with exactly these rights.
-  The other sync process of the environment then runs without the Waystone variables (or without `waystone` in its
-  `SYNC_MODULES`), so only one process signs and submits; the advisory lock of the shared mode keeps two from working
-  at the same time in any case.
+- **Isolated worker.** The shared mode may run in a worker process of its own that runs only `waystoneModule()` with
+  `startSync`, connected as a database role of its own that is no member of `wallet_sync` or of any other role. That
+  role needs only the rights the job uses (the infrastructure grants them, no migration does): the columns of the job
+  state, the node state, the scripts of the live addresses, the faucet requests it fails, the payments and grants it
+  submits and confirms, the scanned blocks, the UTXOs, the incoming outputs and the reserve inputs of the grants;
+  nothing of the accounts, of Bitcoin, Spark, the portfolio or the DFX history. `test/sync/waystone/waystone-grant.db-spec.ts`
+  runs the job under a role with exactly these rights (`test/sync/support/waystone-worker-grants.ts`) and checks that
+  everything else is refused. Only one process of an environment runs the shared mode; its advisory lock keeps two
+  from working at the same time in any case.
 
 ## Health and metrics
 

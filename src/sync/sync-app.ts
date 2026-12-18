@@ -56,46 +56,20 @@ export type SyncDependencies = {
   modules: readonly SyncModuleFactory[];
 };
 
-/** The parts of the sync service `SYNC_MODULES` can name; the core part (the database job) always runs. */
-export const SYNC_MODULE_NAMES = ['prices', 'bitcoin', 'spark', 'portfolio', 'dfx', 'dfxFiat', 'waystone'] as const;
-
-export type SyncModuleName = (typeof SYNC_MODULE_NAMES)[number];
-
-/**
- * The parts `SYNC_MODULES` names (comma-separated), or null while it is unset or empty: then every part runs, as before
- * the variable. A dedicated worker runs only its part, for example `SYNC_MODULES=waystone` for the shared Waystone
- * worker with a database role of its own (docs/sync-service.md, "Welcome grant"), so it starts no other job and never a
- * second instance of another part. An unknown or empty name stops the start (the message names the variable only).
- */
-export function selectedModules(env: Env): ReadonlySet<SyncModuleName> | null {
-  const raw = env.SYNC_MODULES?.trim() ?? '';
-  if (raw === '') {
-    return null;
-  }
-  const names = raw.split(',').map((name) => name.trim());
-  if (names.some((name) => !(SYNC_MODULE_NAMES as readonly string[]).includes(name))) {
-    throw new Error(`SYNC_MODULES may name only ${SYNC_MODULE_NAMES.join(', ')}`);
-  }
-  return new Set(names as SyncModuleName[]);
-}
-
-export const defaultDependencies = (env: Env = {}): SyncDependencies => {
-  const parts: [SyncModuleName, SyncModuleFactory][] = [
-    ['prices', pricesModule],
-    ['bitcoin', bitcoinModule()],
-    ['spark', sparkModule()],
-    ['portfolio', portfolioModule],
-    ['dfx', dfxModule()],
-    ['dfxFiat', dfxFiatModule()],
-    ['waystone', waystoneModule()],
-  ];
-  const only = selectedModules(env);
-  return {
-    connect: (url, log) => SyncDatabase.connect(url, log),
-    log: new JsonLogger(),
-    modules: [coreModule, ...parts.filter(([name]) => only === null || only.has(name)).map(([, factory]) => factory)],
-  };
-};
+export const defaultDependencies = (): SyncDependencies => ({
+  connect: (url, log) => SyncDatabase.connect(url, log),
+  log: new JsonLogger(),
+  modules: [
+    coreModule,
+    pricesModule,
+    bitcoinModule(),
+    sparkModule(),
+    portfolioModule,
+    dfxModule(),
+    dfxFiatModule(),
+    waystoneModule(),
+  ],
+});
 
 export type RunningSync = {
   port: number;
@@ -180,19 +154,16 @@ type ProcessLike = {
 /** The start of the `wallet-sync` process: runs until SIGTERM or SIGINT. */
 export async function runFromProcess(
   proc: ProcessLike = process,
-  deps?: SyncDependencies,
+  deps: SyncDependencies = defaultDependencies(),
 ): Promise<RunningSync | undefined> {
-  let dependencies = deps;
   try {
-    // The default parts follow `SYNC_MODULES` of the process; a wrong value is a start failure like any other.
-    dependencies ??= defaultDependencies(proc.env);
-    const running = await startSync(proc.env, dependencies);
+    const running = await startSync(proc.env, deps);
     const shutdown = () => void running.stop();
     proc.once('SIGTERM', shutdown);
     proc.once('SIGINT', shutdown);
     return running;
   } catch (error) {
-    (dependencies?.log ?? new JsonLogger()).error('sync service did not start', { error });
+    deps.log.error('sync service did not start', { error });
     proc.exitCode = 1;
     return undefined;
   }

@@ -16,7 +16,7 @@ import {
 } from '../../../src/sync/waystone/waystone-node-client';
 import { GRANTS_PER_HOUR, GRANT_SIGN_BATCH, waystoneSharedJob } from '../../../src/sync/waystone/waystone-shared-job';
 import { WaystoneSubmitClient } from '../../../src/sync/waystone/waystone-submit-client';
-import { waystoneWorkerGrants } from '../../../src/sync/waystone/waystone-worker-grants';
+import { waystoneWorkerGrants } from '../support/waystone-worker-grants';
 import { JobStateStore } from '../../../src/sync/job-state.store';
 import { liveOutput } from '../../../src/waystone/live/live-keys';
 import { fromHex, toHex } from '../../../src/waystone/p2mr';
@@ -476,9 +476,6 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
       await owner.query(`DROP OWNED BY "${role}"`);
       await owner.query(`DROP ROLE "${role}"`);
     }
-    expect(() => waystoneWorkerGrants('Bad-Role')).toThrow(
-      'the role of the Waystone worker must be a lower-case SQL identifier',
-    );
   });
 
   it('fails the run when a pending grant changed while it was signed (it never does under the row lock)', async () => {

@@ -1,23 +1,18 @@
 /**
- * The rights of a dedicated database role of the shared Waystone worker (docs/sync-service.md, "Welcome grant",
- * "Dedicated worker"): a sync process with `SYNC_MODULES=waystone` that runs only the core job and the job of the shared
- * mode with its welcome grant, connected as a role of its own that is no member of `wallet_sync` (or of any other role).
- * The infrastructure creates the role and runs these statements before the worker starts; nothing in this repository
- * runs them outside the tests, and no migration grants anything to that role, so a later migration that the job needs
- * names its rights here too. `test/sync/waystone/waystone-grant.db-spec.ts` runs the job under a role with exactly
- * these rights and nothing else.
+ * The least rights of the isolated shared Waystone worker's own database role, for the least-privilege test
+ * (`test/sync/waystone/waystone-grant.db-spec.ts`; docs/sync-service.md, "Welcome grant", "Isolated worker"): a role
+ * that is no member of `wallet_sync` or of any other role, running only `waystoneModule()`. The infrastructure grants
+ * them to its role outside this repository; nothing here grants anything to a role in production.
  *
- * Every right below is one the job uses: the job state of the runner (`sync_job_state`), the node state, the scripts of
- * the live addresses, the faucet requests it fails, the payments and grants it submits, confirms or rejects, the
- * scanned blocks, the UTXOs and the incoming outputs of the live addresses, and the reserve inputs of the grants.
+ * Every right is one the job uses: the columns of the job state its runner writes, the node state, the scripts of the
+ * live addresses, the faucet requests it fails, the payments and grants it submits, confirms or rejects, the scanned
+ * blocks, the UTXOs and incoming outputs of the live addresses, and the reserve inputs of the grants.
  */
 export function waystoneWorkerGrants(role: string): string[] {
-  if (!/^[a-z_][a-z0-9_]{0,62}$/.test(role)) {
-    throw new Error('the role of the Waystone worker must be a lower-case SQL identifier');
-  }
   const to = `TO "${role}"`;
+  const jobState = `"job", "lag_seconds", "last_error", "last_error_at", "last_run_at", "last_success_at"`;
   return [
-    `GRANT SELECT, INSERT, UPDATE ON "sync_job_state" ${to}`,
+    `GRANT SELECT (${jobState}), INSERT (${jobState}), UPDATE (${jobState}) ON "sync_job_state" ${to}`,
     `GRANT SELECT, INSERT, UPDATE ON "waystone_node_state" ${to}`,
     `GRANT SELECT ("script_pubkey") ON "waystone_live_address" ${to}`,
     `GRANT SELECT ("id", "address", "status", "block_hash", "attempt_height", "created_at") ON "waystone_faucet_request" ${to}`,
