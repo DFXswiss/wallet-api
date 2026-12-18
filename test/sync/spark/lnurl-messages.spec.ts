@@ -180,7 +180,8 @@ function setup() {
 }
 
 describe('LNURL server messages at the proxy signer (Lightning address, step L0)', () => {
-  it('refuses every LNURL server message as a signMessage, the register included, under every job', async () => {
+  // The job `address` forwards the register message of its row; its check is in test/sync/spark/sign-bridge.spec.ts.
+  it('refuses every LNURL server message as a signMessage, the register included, under every job but address', async () => {
     const { inserted, current, refusalOf } = setup();
     for (const job of JOBS) {
       current.job = job;
