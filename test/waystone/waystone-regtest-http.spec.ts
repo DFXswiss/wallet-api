@@ -42,7 +42,8 @@ const guard = new NetworkGuard();
 beforeAll(() => guard.install());
 afterAll(() => guard.uninstall());
 
-async function start(enabled: boolean, environment = 'loc') {
+/** `environment` null: the configuration has no ENVIRONMENT at all. */
+async function start(enabled: boolean, environment: string | null = 'loc') {
   const accounts = {
     requireAccountId: jest.fn(async (token: string) => {
       if (!ACCOUNTS[token]) {
@@ -57,7 +58,7 @@ async function start(enabled: boolean, environment = 'loc') {
     providers: [
       { provide: WalletFeatures, useValue: featuresWith({ waystoneRegtest: enabled }) },
       { provide: SessionAccountService, useValue: accounts },
-      { provide: ConfigService, useValue: { get: (key: string) => (key === 'ENVIRONMENT' ? environment : undefined) } },
+      { provide: ConfigService, useValue: { get: (key: string) => (key === 'ENVIRONMENT' ? (environment ?? undefined) : undefined) } },
       WaystoneRegtestService,
       WaystoneRegtestLimiter,
       SessionGuard,
@@ -270,6 +271,19 @@ describe('/v1/wallet/waystone/regtest (feature waystoneRegtest)', () => {
         limiter.take('prepare', ACCOUNTS['prf-token'].id);
       }
       expect((await call(baseUrl, PREPARE, { publicKey: PUBLIC_KEY })).body.code).toBe('WaystoneRateLimited');
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('answers 403 WaystoneRegtestUnavailable without an ENVIRONMENT, after the session and the budget', async () => {
+    const { app, accounts, baseUrl, limiter } = await start(true, null);
+    const take = jest.spyOn(limiter, 'take');
+    try {
+      const prepare = await call(baseUrl, PREPARE, { publicKey: PUBLIC_KEY });
+      expect([prepare.status, prepare.body.code, prepare.cache]).toEqual([403, 'WaystoneRegtestUnavailable', 'no-store']);
+      expect(accounts.requireAccountId).toHaveBeenCalledTimes(1);
+      expect(take.mock.calls).toEqual([['prepare', ACCOUNTS['prf-token'].id]]);
     } finally {
       await app.close();
     }
