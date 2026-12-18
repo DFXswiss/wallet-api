@@ -1471,6 +1471,16 @@ describe('CI start rule', () => {
     );
     expect(all).toContain('An ordinary pull request has no signal run');
     expect(all).not.toMatch(/runs on every pull request event/);
+    // Draft and Ready are the author's, never the Hub's; nothing returns a pull request to draft by itself
+    expect(all).toContain("Draft and Ready are the author's: the Hub moves no pull request between them");
+    expect(all).toContain('a Review 2 with defects blocks the merge instead.');
+    expect(all).not.toMatch(/Hub (?:leaves draft|sets Ready|has taken the pull request out of draft)|which sets Ready/);
+    // who approves held runs until the Hub releases them (release_held_runs, ADR-871 phase 2)
+    expect(prose).toContain(
+      'Until the Hub releases held runs itself (`release_held_runs`, ADR-871 of DFXswiss/agent, phase 2), a maintainer ' +
+        'with write access approves them ("Approve workflows to run"), for a fork\'s pull request only after its review ' +
+        'comments exist.',
+    );
     // old branches: the Hub dispatches with the inputs pr and head only
     expect(prose).toContain(
       "whose `workflow_dispatch` has no inputs `pr` and `head`, so it cannot take the Hub's dispatch and carries no head " +
@@ -1604,6 +1614,10 @@ describe('CI start rule', () => {
     const required = guard.lifecycle.required_checks as Record<string, string[]>;
     expect(required).toEqual({ '.github/workflows/wallet-api-ci.yml': REQUIRED_CHECK_NAMES });
     expect(guard.lifecycle.required_workflows).toEqual(['.github/workflows/wallet-api-ci.yml']);
+    // Draft and Ready are the author's (ADR-871 phase 3, ADR-1298): no auto-ready, and no workflow approval with it
+    expect(guard.lifecycle.enabled).toBe(true);
+    expect(guard.lifecycle.auto_ready).toBe(false);
+    expect(guard.workflow_approval.enabled).toBe(false);
     // every workflow is required or ignored by the lifecycle of the Hub
     expect([...guard.lifecycle.required_workflows, ...guard.lifecycle.ignored_workflows].sort()).toEqual(
       workflowFiles().map((file) => `.github/workflows/${file}`),

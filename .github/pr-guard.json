@@ -8,12 +8,12 @@
   },
   "one_review_authors": ["davidleomay", "TaprootFreak", "TaprootFreakAI", "Danswar", "davidleomayAI", "Daniel-DFX"],
   "workflow_approval": {
-    "enabled": true,
+    "enabled": false,
     "workflows": [".github/workflows/wallet-api-ci.yml"]
   },
   "lifecycle": {
     "enabled": true,
-    "auto_ready": true,
+    "auto_ready": false,
     "required_workflows": [".github/workflows/wallet-api-ci.yml"],
     "ignored_workflows": [
       ".github/workflows/ensure-branches.yml",

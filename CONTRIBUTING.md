@@ -142,8 +142,11 @@ other author, and the status "Release source branch" fails a pull request into `
 repository's `develop` and one into `main` whose head is not this repository's `staging`.
 
 A38 is the review and local CI standard. The job inventory is `.github/a38.json`. The branch scope is
-`.github/pr-guard.json`. The Hub of agent.dfx.swiss enforces A38 on pull requests into `develop`: it judges A38 with
-its check run `agent/approval`, which replaces `A38 / report`, and moves a pull request between Draft and Ready.
+`.github/pr-guard.json`. The Hub of agent.dfx.swiss enforces A38 on pull requests into `develop`: its gate judges A38
+with the check run `agent/approval`, which replaces `A38 / report`. Draft and Ready are the author's: the Hub moves no
+pull request between them (the lifecycle runs without auto-ready, `lifecycle.auto_ready` and
+`workflow_approval.enabled` are false), and nothing returns a pull request to draft by itself; a Review 2 with defects
+blocks the merge instead.
 `staging` and `main` are excluded: their only pull requests are the release pull requests, which carry changes that
 already passed A38 on `develop`, so the bot-opened release pull requests get no A38 review comments. The Hub reads
 `.github/pr-guard.json` from the default branch, so the exclusion of `staging` needs the default branch `develop`
@@ -155,8 +158,8 @@ No A38 guard workflow runs in this repository (ADR-871 of DFXswiss/agent, phase 
 
 This is a public repository. The trusted `.github/pr-guard.json` sets `"public_ci_on_github": true`, so a pull request
 needs no author local CI report: the Hub records the reason `public repository`, and the required light checks of
-`lifecycle.required_checks` are the Ready gate. The reviews, the required light checks and a pull request without
-conflict stay required.
+`lifecycle.required_checks` are required before the author marks it Ready. The reviews, the required light checks and
+a pull request without conflict stay required.
 
 Required before every merge: these npm scripts, the light checks, pass on the head of the pull request. They run in
 GitHub Actions on GitHub-hosted runners, one job each of `.github/workflows/wallet-api-ci.yml` (the check name in
@@ -901,8 +904,8 @@ minutes of waiting and running) posts the failing status, the required status is
 There is no window in which such a pull request passes.
 
 On a pull request into `develop` the order is: Review 1 (with the label `ci` set before it on a draft), the Hub's
-dispatch, the light checks, then the Hub's judgement (`agent/approval`), which sets Ready; Ready starts no run and
-stays.
+dispatch, the light checks, then the Hub's judgement (`agent/approval`); the author marks the pull request Ready,
+which starts no run.
 
 A pull request held Ready without a real light run of its head (no Review 1 for that head yet) is not merged. Check
 runs belong to the commit, not to the pull request: for an ordinary pull request only a run dispatched by the Hub or
@@ -930,7 +933,12 @@ branch, and a newer commit of the branch, cancel the older run. Locally they run
 
 Release pull requests are opened as drafts by `auto-release-pr.yaml` as `github-actions[bot]`. Their `pull_request`
 runs of `wallet-api-ci.yml` run the light jobs, draft or not (no label needed); GitHub may hold such a run for approval
-("Action required", for example the runs of #125), and then a person approves it. The push run of the head branch
+("Action required", for example the runs of #125), and then a maintainer with write access approves it.
+
+Held runs: GitHub holds the `pull_request` runs of a pull request from a fork and, at times, of the release pull
+requests for approval. Until the Hub releases held runs itself (`release_held_runs`, ADR-871 of DFXswiss/agent, phase
+2), a maintainer with write access approves them ("Approve workflows to run"), for a fork's pull request only after
+its review comments exist. The push run of the head branch
 (`develop` or `staging`) runs the light checks on the same commit as well.
 
 ### Every workflow
@@ -1047,14 +1055,14 @@ head of that pull request:
   Review 1 comment (section "CI start rule"); a pull request held Ready without them gets them first;
 - the comments of both reviews ([REVIEW.md](REVIEW.md), A38) name exactly that head and report no finding;
 - the A38 report or its waiver covers that head where the Hub requires one (`agent/approval`);
-- the Hub has taken the pull request out of draft;
+- the author has marked the pull request Ready (Draft and Ready are the author's, not the Hub's);
 - GitHub reports no conflict with the base;
 - the branch rule of the base is satisfied, a required approval included: while a rule requires one, the agent merges
   only after a person has given it.
 
 An AI agent also merges the release pull request from `develop` into `staging` itself. That pull request carries only
 changes that already passed the conditions above on `develop`. The Hub leaves it out for A38 (`.github/pr-guard.json`
-excludes `staging`), so no review comments are written for it and the Hub does not take it out of draft. Its
+excludes `staging`), so no review comments are written for it. Its
 conditions on its final head are:
 
 - it was opened by the release automation, and its head is `develop` of this repository;
@@ -1064,7 +1072,7 @@ conditions on its final head are:
   only after a person has given it.
 
 Its light checks start by themselves, draft or not: it is the one exception of the CI start rule (section "CI start
-rule"; a run held for approval needs a person's approval first). Once these light checks are green on the head and the
+rule"; a run held for approval needs the approval of a maintainer with write access first). Once these light checks are green on the head and the
 conditions above are met, the agent marks the pull request ready for review and merges it. Marking a release pull
 request ready for review starts no light check and no heavy suite; it starts only the signal jobs of
 `release-pr-author.yml` and `release-source-branch.yml` (their `ready_for_review` trigger, each job a few seconds, its
