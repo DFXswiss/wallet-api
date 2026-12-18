@@ -4,7 +4,8 @@ This document belongs to [architecture-rule.md](architecture-rule.md) and [spark
 the Lightning address every passkey wallet with Spark gets, and answers the open questions with evidence from the
 Breez SDK and its LNURL server. Nothing here changes code; the build steps follow in their own pull requests (section
 12). Where `walletFamilies.spark` and `walletFeatures.lightningAddress` are on is stated only in
-`src/config/environments/<env>.ts`; while either is off, the wallet has no Lightning address.
+`src/config/environments/<env>.ts`; while either is off, the wallet has no Lightning address: wallet-api's route and the
+sync work stop, and the edge answers no public path, also for an address registered before (section 9).
 
 ## 1. What is decided
 
@@ -431,6 +432,10 @@ renderable as a page.**
 
 **What the edge enforces.**
 
+- The public paths only while `walletFamilies.spark` and `walletFeatures.lightningAddress` are both on in the
+  environment (`CONTRIBUTING.md`, "Feature configuration", point 5). While either is off, the edge answers every path
+  with its own 404 below, so a name registered earlier can neither be looked up nor get an invoice; nothing is
+  unregistered, and switching both on again serves the same names.
 - Only `GET` on the paths above; any other method or path, and a name or hash that does not match its pattern, is
   answered by the edge itself with 404 and the body `{"status":"ERROR","reason":"not found"}`, without a request to
   the server. A malformed name and an unknown one tell a caller nothing it could not see from the pattern.
@@ -522,7 +527,8 @@ drops the `nostr` parameter (section 9).
 ## 12. Build steps
 
 One pull request each, in the order they can be built and tested; everything on DEV first. The address is served only
-where `walletFamilies.spark` is on (the family guard runs first, section 7), and beyond the initial values of L1 only
+where `walletFamilies.spark` and `lightningAddress` are on: wallet-api's route (the family guard runs first, see
+section 7) and the edge's public paths (section 9) alike, also after a registration; and beyond the initial values of L1 only
 after the configuration pull requests of L6.
 
 | Step | Repository               | Content                                                                            | Acceptance test                                               |
@@ -587,7 +593,8 @@ advance (section 5), and section 10 relies on that refusal. In detail:
   the cleanup job of section 10 deletes `invoices` rows and their comments older than 8 days while the server keeps
   answering, the edge answers 429 above 600 invoices per minute, the disk alarm fires in a test, and the server's
   invoice lifetime (at most 7 days), the measured invoice, comment and registration row sizes, the expected wallet
-  count and the volume size of section 10 are recorded.
+  count and the volume size of section 10 are recorded; and when, after a name is registered, switching either
+  `walletFamilies.spark` or `lightningAddress` off makes the edge answer its lookup and invoice paths with 404.
 - **L5.** Receive shows the address with copy and QR code, and the `pending` and `failed` states. Accepted with UI
   tests of the three states; the app reads the address only through `WalletApi`. Once L0 to L4 are in and, in `dev.ts`, the
   separate one-line pull request for `walletFamilies.spark` (after L0 and L3) and then L6's `lightningAddress` one, also
