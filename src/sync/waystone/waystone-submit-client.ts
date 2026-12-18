@@ -9,15 +9,26 @@ import { WAYSTONE_NODE_HOST } from '../../waystone/live/live-config';
  * every call. Two calls:
  *
  * - `POST /v1/submit` with `{ hex }` hands a signed transaction to the queue; idempotent by txid, so the same hex may be
- *   sent again any time. 202 (or 200) `{ txid, wtxid, status }`.
+ *   sent again any time. 202 `{ txid, wtxid, status }` (200 with its record for a txid it knows); 400 or 413 refuse the
+ *   transaction itself (`SubmitRefusedError`); 401, 429 (`queue-full`, `rate-limited`), 503 and anything else mean the
+ *   queue cannot take it now (`SubmitUnreachableError`).
  * - `GET /v1/submit/<txid>`: `{ status: queued | mined | rejected, blockhash, height, reason }`, 404 when the queue
  *   does not know the txid.
+ *
+ * The interface is the one of the producer's queue in DFXswiss/packages (`packages/waystone/harness/site`, "Private
+ * submission queue").
  *
  * The queue's `mined` is a hint only: a payment is confirmed only when the sync service sees it in a block of the node.
  */
 
 /** The queue cannot be asked right now: no token, no connection, a timeout, an unexpected status or answer. */
 export class SubmitUnreachableError extends Error {}
+
+/**
+ * The queue refused the transaction itself (400 or 413 to a submission: `invalid-hex`, `not-a-transaction`,
+ * `too-large`); the same hex would be refused again. The message is the queue's code and reason.
+ */
+export class SubmitRefusedError extends Error {}
 
 export type SubmitStatus = 'queued' | 'mined' | 'rejected';
 
@@ -37,6 +48,20 @@ export const SUBMIT_TIMEOUT_MS = 30_000;
 
 const TXID = /^[0-9a-f]{64}$/;
 const STATUSES: readonly string[] = ['queued', 'mined', 'rejected'];
+
+/** `submission refused: <code>[ (<reason>)]` of a refusal's body, or with the HTTP status when it names no code. */
+function refusal(status: number, body: string): string {
+  let parsed: { error?: unknown; reason?: unknown } | null = null;
+  try {
+    parsed = JSON.parse(body);
+  } catch {
+    // no JSON: the status alone
+  }
+  const code = typeof parsed?.error === 'string' ? parsed.error : `HTTP ${status}`;
+  return typeof parsed?.reason === 'string'
+    ? `submission refused: ${code} (${parsed.reason})`
+    : `submission refused: ${code}`;
+}
 
 export const httpCall: HttpCall = (port, method, path, token, body, timeoutMs) =>
   new Promise((resolve, reject) => {
@@ -76,6 +101,9 @@ export class WaystoneSubmitClient {
   /** Hands the signed transaction to the queue; its answer must name `txid`. */
   async submit(txid: string, hex: string): Promise<SubmitAnswer> {
     const answer = await this.request('POST', '/v1/submit', JSON.stringify({ hex }));
+    if (answer.status === 400 || answer.status === 413) {
+      throw new SubmitRefusedError(refusal(answer.status, answer.body));
+    }
     if (answer.status !== 200 && answer.status !== 202) {
       throw new SubmitUnreachableError(`submission queue answered HTTP ${answer.status}`);
     }

@@ -84,7 +84,11 @@ export class WaystoneLiveController {
     this.available = liveAvailable(this.live, config.get<string>('ENVIRONMENT'));
     const logger = new Logger(WaystoneLiveController.name);
     if (this.live.mode === null) {
-      logger.warn('WAYSTONE_REGTEST_MODE ignored: only isolated or shared is accepted; the live path is off');
+      logger.warn(
+        this.live.modeUnset
+          ? 'WAYSTONE_REGTEST_MODE is not set: outside loc it must be isolated or shared; the live path is off'
+          : 'WAYSTONE_REGTEST_MODE ignored: only isolated or shared is accepted; the live path is off',
+      );
     } else if (this.live.mode === 'shared' && !this.available) {
       logger.warn('the shared Waystone mode runs only on dev and loc; the live path is off');
     }

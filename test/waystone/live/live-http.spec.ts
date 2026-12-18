@@ -381,6 +381,22 @@ describe('/v1/wallet/waystone/regtest/live in the shared mode (WAYSTONE_REGTEST_
     }
   });
 
+  it('is off on dev while the mode is not set, also with an isolated node configured, and says why', async () => {
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    const { app, baseUrl, service } = await start({ environment: 'dev', env: NODE_ENV });
+    try {
+      expect(warn).toHaveBeenCalledWith(
+        'WAYSTONE_REGTEST_MODE is not set: outside loc it must be isolated or shared; the live path is off',
+      );
+      for (const route of ROUTES) {
+        expect((await call(baseUrl, route)).body.code).toBe('WaystoneNodeUnavailable');
+      }
+      expect(service.nodeState).not.toHaveBeenCalled();
+    } finally {
+      await app.close();
+    }
+  });
+
   it('turns the path off for an unknown mode, and logs a wrong explorer URL of the shared mode', async () => {
     const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
     const unknown = await start({ env: { ...NODE_ENV, WAYSTONE_REGTEST_MODE: 'public' } });

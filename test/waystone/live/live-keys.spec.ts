@@ -101,11 +101,13 @@ describe('the keys and scripts of the live regtest path', () => {
 });
 
 describe('the settings of the live regtest path', () => {
-  const read = (env: Record<string, string>) => readWaystoneLiveConfig((name) => env[name]);
+  const read = (env: Record<string, string>) =>
+    readWaystoneLiveConfig((name) => ({ ENVIRONMENT: 'loc', ...env })[name]);
 
   it('has no node and no explorer without the variables', () => {
     expect(read({})).toEqual({
       mode: 'isolated',
+      modeUnset: true,
       node: null,
       submit: null,
       explorerUrl: null,
@@ -143,7 +145,8 @@ describe('the settings of the live regtest path', () => {
 });
 
 describe('the modes of the live regtest path', () => {
-  const read = (env: Record<string, string>) => readWaystoneLiveConfig((name) => env[name]);
+  const read = (env: Record<string, string>) =>
+    readWaystoneLiveConfig((name) => ({ ENVIRONMENT: 'loc', ...env })[name]);
   const ISOLATED = { WAYSTONE_REGTEST_NODE_RPC_PORT: '18443', WAYSTONE_REGTEST_NODE_COOKIE_PATH: '/node/.cookie' };
   const SHARED = {
     WAYSTONE_REGTEST_MODE: 'shared',
@@ -156,6 +159,7 @@ describe('the modes of the live regtest path', () => {
   it.each([[''], [' isolated '], ['isolated']])('reads %j as the isolated mode, with its own variables', (mode) => {
     expect(read({ ...ISOLATED, ...SHARED, WAYSTONE_REGTEST_MODE: mode })).toEqual({
       mode: 'isolated',
+      modeUnset: mode === '',
       node: { port: 18443, cookiePath: '/node/.cookie' },
       submit: null,
       explorerUrl: null,
@@ -166,6 +170,7 @@ describe('the modes of the live regtest path', () => {
   it('reads the shared mode with its own node and queue variables, never the isolated ones', () => {
     expect(read({ ...ISOLATED, ...SHARED })).toEqual({
       mode: 'shared',
+      modeUnset: false,
       node: { port: 28443, cookiePath: '/run/waystone/rpc.login' },
       submit: { port: 28480, tokenPath: '/run/waystone/submit.token' },
       explorerUrl: null,
@@ -186,8 +191,29 @@ describe('the modes of the live regtest path', () => {
   it.each([['Shared'], ['prd'], ['on']])('turns the path off for the unknown mode %j', (mode) => {
     expect(
       read({ ...ISOLATED, ...SHARED, WAYSTONE_REGTEST_MODE: mode, WAYSTONE_REGTEST_EXPLORER_URL: SHARED_EXPLORER_URL }),
-    ).toEqual({ mode: null, node: null, submit: null, explorerUrl: null, explorerIgnored: true });
+    ).toEqual({ mode: null, modeUnset: false, node: null, submit: null, explorerUrl: null, explorerIgnored: true });
   });
+
+  it.each(['dev', 'stg', 'prd', undefined])(
+    'needs the mode named on %s: unset is no mode, so the switch alone connects no node',
+    (environment) => {
+      const env: Record<string, string> = { ...ISOLATED, WAYSTONE_REGTEST_MODE: ' ' };
+      const config = readWaystoneLiveConfig((name) => (name === 'ENVIRONMENT' ? environment : env[name]));
+      expect(config).toEqual({
+        mode: null,
+        modeUnset: true,
+        node: null,
+        submit: null,
+        explorerUrl: null,
+        explorerIgnored: false,
+      });
+      expect(liveAvailable(config, environment)).toBe(false);
+      const named = readWaystoneLiveConfig((name) =>
+        name === 'ENVIRONMENT' ? environment : { ...env, WAYSTONE_REGTEST_MODE: 'isolated' }[name],
+      );
+      expect(named).toMatchObject({ mode: 'isolated', node: { port: 18443 } });
+    },
+  );
 
   it.each([
     ['https://waystone.info/', 'https://waystone.info/', false],

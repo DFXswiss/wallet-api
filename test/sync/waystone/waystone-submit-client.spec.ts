@@ -4,6 +4,7 @@ import { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  SubmitRefusedError,
   SubmitUnreachableError,
   WaystoneSubmitClient,
   httpCall,
@@ -119,6 +120,31 @@ describe('the client of the submission queue of the shared Waystone network', ()
       const error = await failure(call());
       expect([error instanceof SubmitUnreachableError, error.message]).toEqual([true, message]);
     }
+  });
+
+  it.each([
+    [
+      400,
+      JSON.stringify({ error: 'not-a-transaction', reason: 'TX decode failed' }),
+      'submission refused: not-a-transaction (TX decode failed)',
+    ],
+    [400, JSON.stringify({ error: 'invalid-hex' }), 'submission refused: invalid-hex'],
+    [413, JSON.stringify({ error: 'too-large' }), 'submission refused: too-large'],
+    [400, 'bad', 'submission refused: HTTP 400'],
+    [400, 'null', 'submission refused: HTTP 400'],
+  ])('reports a refusal of the transaction itself (%i %s) as SubmitRefusedError', async (status, body, message) => {
+    queue.answer = () => ({ status, body });
+    const error = await failure(new WaystoneSubmitClient(port, '/t', undefined, token).submit('ab'.repeat(32), '02'));
+    expect([error instanceof SubmitRefusedError, error.message]).toEqual([true, message]);
+  });
+
+  it.each([429, 503])('reports %i to a submission as an unreachable queue, not as a refusal', async (status) => {
+    queue.answer = () => ({ status, body: JSON.stringify({ error: 'queue-full' }) });
+    const error = await failure(new WaystoneSubmitClient(port, '/t', undefined, token).submit('ab'.repeat(32), '02'));
+    expect([error instanceof SubmitUnreachableError, error.message]).toEqual([
+      true,
+      `submission queue answered HTTP ${status}`,
+    ]);
   });
 
   it('takes 200 for a submission as well, and ignores a reason that is no text', async () => {

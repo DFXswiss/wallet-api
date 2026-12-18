@@ -6,8 +6,8 @@
  *
  * Two modes (`WAYSTONE_REGTEST_MODE`):
  *
- * - `isolated` (also when unset or empty): the patched regtest node of the harness, which the sync service mines
- *   itself (faucet, `generateblock`). Unchanged.
+ * - `isolated` (also when unset or empty, but only on `loc`): the patched regtest node of the harness, which the sync
+ *   service mines itself (faucet, `generateblock`). On `dev` and `stg` it must be named explicitly.
  * - `shared`: the shared Waystone DEV network (waystone.info), reached through the loopback end of a private tunnel.
  *   The sync service reads the node only, never mines, has no faucet, hands signed payments to the producer's private
  *   submission queue and confirms them only by their inclusion in a block of the node's best chain. Only on `dev` and
@@ -31,8 +31,12 @@ export type WaystoneMode = 'isolated' | 'shared';
 export type WaystoneEndpoint = { port: number; path: string };
 
 export type WaystoneLiveConfig = {
-  /** The mode, or null when `WAYSTONE_REGTEST_MODE` has another value (the live path is off). */
+  /**
+   * The mode, or null when `WAYSTONE_REGTEST_MODE` has another value or is unset outside `loc` (the live path is off).
+   */
   mode: WaystoneMode | null;
+  /** Whether `WAYSTONE_REGTEST_MODE` is unset or empty (the caller names it in its log). */
+  modeUnset: boolean;
   /** The node's RPC port and cookie (or login) file, or null when either is missing or malformed. */
   node: { port: number; cookiePath: string } | null;
   /** Shared mode only: the port of the submission queue and its token file, or null. */
@@ -43,8 +47,12 @@ export type WaystoneLiveConfig = {
   explorerIgnored: boolean;
 };
 
-function readMode(raw: string): WaystoneMode | null {
-  if (raw === '' || raw === 'isolated') {
+/**
+ * The mode of `WAYSTONE_REGTEST_MODE`. Unset or empty means `isolated` only on `loc` (the harnesses); on every other
+ * environment the mode must be named, so the switch `waystoneRegtest` alone never connects a node there.
+ */
+function readMode(raw: string, environment: string | undefined): WaystoneMode | null {
+  if (raw === 'isolated' || (raw === '' && environment === 'loc')) {
     return 'isolated';
   }
   return raw === 'shared' ? 'shared' : null;
@@ -59,7 +67,8 @@ function readEndpoint(get: (name: string) => string | undefined, portName: strin
 }
 
 export function readWaystoneLiveConfig(get: (name: string) => string | undefined): WaystoneLiveConfig {
-  const mode = readMode(get('WAYSTONE_REGTEST_MODE')?.trim() ?? '');
+  const rawMode = get('WAYSTONE_REGTEST_MODE')?.trim() ?? '';
+  const mode = readMode(rawMode, get('ENVIRONMENT'));
   const shared = mode === 'shared';
   const node = shared
     ? readEndpoint(get, 'WAYSTONE_SHARED_NODE_RPC_PORT', 'WAYSTONE_SHARED_NODE_COOKIE_PATH')
@@ -70,6 +79,7 @@ export function readWaystoneLiveConfig(get: (name: string) => string | undefined
   const explorerUrl = mode !== null && fits ? rawExplorer : null;
   return {
     mode,
+    modeUnset: rawMode === '',
     node: mode !== null && node ? { port: node.port, cookiePath: node.path } : null,
     submit: submit ? { port: submit.port, tokenPath: submit.path } : null,
     explorerUrl,

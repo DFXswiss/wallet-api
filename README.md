@@ -2895,8 +2895,9 @@ database of this service; only the sync service talks to the node (docs/sync-ser
 docs/architecture-rule.md). The routes need no key of the account and no secret, so a password account gets exactly
 what a PRF account gets.
 
-It is on only while the feature `waystoneRegtest` is on and both of these variables are set, for wallet-api and the
-sync service alike; the node is always on `127.0.0.1` (there is no host or URL variable):
+In the isolated mode it is on only while the feature `waystoneRegtest` is on, the mode is `isolated` (named, or unset on
+`loc`) and both of these variables are set, for wallet-api and the sync service alike; the node is always on
+`127.0.0.1` (there is no host or URL variable):
 
 - `WAYSTONE_REGTEST_NODE_RPC_PORT`: the RPC port of the node, an integer from 1 to 65535.
 - `WAYSTONE_REGTEST_NODE_COOKIE_PATH`: the cookie file of the node, read by the sync service for every call.
@@ -2956,7 +2957,10 @@ expiresAt }` (`keyVersion` is the flag of the key). Its UTXOs are held for 10 mi
 
 #### Shared mode
 
-Everything above is the isolated mode (`WAYSTONE_REGTEST_MODE` unset, empty or `isolated`), unchanged. The shared mode
+Everything above is the isolated mode (`WAYSTONE_REGTEST_MODE=isolated`; unset or empty means `isolated` only on
+`loc`, the environment of the harnesses). On every other environment the mode must be named: unset there turns the live
+path off (logged, 503 `WaystoneNodeUnavailable`, no sync job), so the switch `waystoneRegtest` alone connects no node.
+The shared mode
 (`WAYSTONE_REGTEST_MODE=shared`) connects the same routes to the shared Waystone DEV network (a patched Bitcoin Core
 31.3 regtest chain with `-waystoneexperimental=1`, one block producer, explorer `https://waystone.info/`). It is an
 explicit opt-in for `dev` and `loc` only: on `stg` it is off (logged, every route 503 `WaystoneNodeUnavailable`, no
@@ -2972,7 +2976,7 @@ sync job), and `prd` answers 403 `WaystoneRegtestUnavailable` as in every mode. 
     meant to be limited by the node's `rpcwhitelist` to the methods below.
   - `WAYSTONE_SHARED_SUBMIT_PORT` (1 to 65535) and `WAYSTONE_SHARED_SUBMIT_TOKEN_PATH`: the private submission queue
     of the block producer and a file (0600) with its bearer token, read for every call.
-  The isolated variables are never read in the shared mode, and the shared ones never in the isolated mode.
+  - The isolated variables are never read in the shared mode, and the shared ones never in the isolated mode.
 - `WAYSTONE_REGTEST_EXPLORER_URL` is answered only when it is exactly `https://waystone.info/`; any other value is
   ignored and logged.
 - No faucet: `POST live/faucet` answers 403 `WaystoneFaucetUnavailable` (after the budget and the regtest check, without
@@ -2986,7 +2990,8 @@ sync job), and `prd` answers 403 `WaystoneRegtestUnavailable` as in every mode. 
   there): it hands the signed transaction to the producer's queue (`POST /v1/submit` with `{ hex }`, idempotent by
   txid; `GET /v1/submit/<txid>`). A payment becomes `confirmed` only when its txid is in a block of the node's best
   chain that the sync service read; the queue's `mined` is never taken as a confirmation. It becomes `rejected` with
-  the queue's reason only after the sync service has read every block up to the node's tip. Details:
+  the queue's reason (or `submission refused: <code>` when the queue refuses the transaction itself with 400 or 413)
+  only after the sync service has read every block up to the node's tip. Details:
   docs/sync-service.md, "Waystone regtest node".
 
 The error codes of the live path, each with a sentence and a retry hint in the error catalog

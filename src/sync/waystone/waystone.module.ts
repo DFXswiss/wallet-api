@@ -24,8 +24,8 @@ export type WaystoneModuleDependencies = {
  * only while the feature `waystoneRegtest` of the environment is on and the environment answers `BitcoinRegtest`
  * (never `prd`); otherwise it has no job (with the feature on, it says why). `WAYSTONE_REGTEST_MODE` chooses the job:
  *
- * - `isolated` (or unset): the job of the harness node, with `WAYSTONE_REGTEST_NODE_RPC_PORT` and
- *   `WAYSTONE_REGTEST_NODE_COOKIE_PATH`.
+ * - `isolated` (unset means `isolated` only on `loc`; elsewhere unset is no job): the job of the harness node, with
+ *   `WAYSTONE_REGTEST_NODE_RPC_PORT` and `WAYSTONE_REGTEST_NODE_COOKIE_PATH`.
  * - `shared`: only on `dev` and `loc`; the read-only job of the shared DEV network, with
  *   `WAYSTONE_SHARED_NODE_RPC_PORT`, `WAYSTONE_SHARED_NODE_COOKIE_PATH`, `WAYSTONE_SHARED_SUBMIT_PORT` and
  *   `WAYSTONE_SHARED_SUBMIT_TOKEN_PATH`.
@@ -42,7 +42,11 @@ export function waystoneModule(deps: WaystoneModuleDependencies = {}): SyncModul
     }
     const live = readWaystoneLiveConfig((name) => env[name]);
     if (live.mode === null) {
-      log.warn('waystone regtest node not synced: WAYSTONE_REGTEST_MODE is neither isolated nor shared');
+      log.warn(
+        live.modeUnset
+          ? 'waystone regtest node not synced: WAYSTONE_REGTEST_MODE is not set (outside loc it must be isolated or shared)'
+          : 'waystone regtest node not synced: WAYSTONE_REGTEST_MODE is neither isolated nor shared',
+      );
       return { jobs: [] };
     }
     if (live.mode === 'shared') {

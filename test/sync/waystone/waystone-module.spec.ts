@@ -63,11 +63,24 @@ describe('Waystone regtest module of the sync service', () => {
   });
 
   it.each(['loc', 'dev', 'stg'])('registers the job on %s with a configured node', async (environment) => {
-    const { ctx, log } = context(NODE, environment);
+    // Unset means isolated only on loc; elsewhere the mode is named.
+    const mode = environment === 'loc' ? {} : { WAYSTONE_REGTEST_MODE: 'isolated' };
+    const { ctx, log } = context({ ...NODE, ...mode }, environment);
     const module = await waystoneModule({ enabled: () => true, readCookie: async () => 'x:y' })(ctx);
     expect(module.jobs.map((job) => [job.name, job.intervalMs])).toEqual([[WAYSTONE_JOB, WAYSTONE_INTERVAL_MS]]);
     expect(log.entries).toEqual([]);
   });
+
+  it.each(['dev', 'stg'])(
+    'has no job on %s while the mode is not set, also with a node configured',
+    async (environment) => {
+      const { ctx, log } = context(NODE, environment);
+      expect((await waystoneModule({ enabled: () => true })(ctx)).jobs).toEqual([]);
+      expect(log.messages('warn')).toEqual([
+        'waystone regtest node not synced: WAYSTONE_REGTEST_MODE is not set (outside loc it must be isolated or shared)',
+      ]);
+    },
+  );
 
   it('has no job for an unknown mode, and says why', async () => {
     const { ctx, log } = context({ ...NODE, WAYSTONE_REGTEST_MODE: 'public' });

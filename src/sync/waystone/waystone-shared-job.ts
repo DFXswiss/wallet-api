@@ -5,7 +5,7 @@ import { WAYSTONE_INTERVAL_MS, nodeMismatch, satsOf } from './waystone-job';
 import { NodeRpcError, NodeUnreachableError, WaystoneNodeClient } from './waystone-node-client';
 import { SharedPayment, StoredBlock, WaystoneSharedStore } from './waystone-shared-store';
 import { WaystoneSyncStore } from './waystone-store';
-import { SubmitUnreachableError, WaystoneSubmitClient } from './waystone-submit-client';
+import { SubmitRefusedError, SubmitUnreachableError, WaystoneSubmitClient } from './waystone-submit-client';
 
 export const WAYSTONE_SHARED_JOB = 'waystone.shared';
 /** Blocks one run reads at most (bounded catch-up); the rest follows in the next runs. */
@@ -32,8 +32,9 @@ class NodeGone extends Error {}
  *    them again; then it reads at most `MAX_BLOCKS_PER_RUN` new blocks, each checked against its parent, and confirms
  *    every queued payment whose txid is in one of them. Nothing else confirms a payment, not the queue's `mined`;
  * 5. hands each queued payment to the queue: a first submission, or the identical hex again when the queue does not
- *    know it (any more). A payment the queue rejected becomes `rejected` with its reason, but only once the scan has
- *    caught up with the node, so a payment that is in a block not yet read is never rejected;
+ *    know it (any more). A payment the queue rejected, or whose submission it refused (400 or 413), becomes `rejected`
+ *    with its reason, but only once the scan has caught up with the node, so a payment that is in a block not yet read
+ *    is never rejected;
  * 6. replaces the UTXOs of the live addresses with `scantxoutset` (the node's best chain, so a reorg rebuilds them).
  *
  * An unreachable node or an error answer ends the run with the node unavailable and rolls its transaction back; the
@@ -135,7 +136,19 @@ export function waystoneSharedJob(
       }
     }
     // A first submission, or the queue does not know it (any more): the identical hex again.
-    const answer = await queue.submit(payment.txid, payment.signed_tx);
+    let answer;
+    try {
+      answer = await queue.submit(payment.txid, payment.signed_tx);
+    } catch (error) {
+      if (!(error instanceof SubmitRefusedError)) {
+        throw error;
+      }
+      // The queue refuses this transaction itself; it was never taken, so it is in no block of the queue's producer.
+      if (caughtUp) {
+        await store.rejected(payment.id, error.message);
+      }
+      return;
+    }
     await store.submitted(payment.id, nodeTip);
     if (answer.status === 'rejected' && caughtUp) {
       await store.rejected(payment.id, answer.reason ?? 'rejected by the block producer');

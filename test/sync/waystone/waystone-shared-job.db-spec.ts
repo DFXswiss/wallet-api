@@ -246,6 +246,40 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
     ]);
   });
 
+  it('rejects a payment whose submission the queue refuses, only once the scan has caught up', async () => {
+    await run();
+    await storePayment(1);
+    queue.answer = (method) =>
+      method === 'POST'
+        ? { status: 400, body: JSON.stringify({ error: 'not-a-transaction', reason: 'TX decode failed' }) }
+        : undefined;
+    // 60 new blocks: the first run reads 50 of them and must not reject yet.
+    for (let n = 0; n < 60; n++) {
+      node.mineTxids([]);
+    }
+    await run();
+    expect((await payments())[0]).toMatchObject({ status: 'queued', submit_count: 0, reason: null });
+    await run();
+    expect((await payments())[0]).toMatchObject({
+      status: 'rejected',
+      submit_count: 0,
+      reason: 'submission refused: not-a-transaction (TX decode failed)',
+    });
+  });
+
+  it('keeps a payment queued, not submitted, while the queue is full', async () => {
+    await run();
+    await storePayment(1);
+    queue.answer = (method) =>
+      method === 'POST' ? { status: 429, body: JSON.stringify({ error: 'queue-full' }) } : undefined;
+    await run();
+    expect((await payments())[0]).toMatchObject({ status: 'queued', submit_count: 0 });
+    expect(log.messages('warn')).toEqual(['waystone submission queue unavailable: payments stay queued']);
+    queue.answer = undefined;
+    await run();
+    expect((await payments())[0]).toMatchObject({ status: 'queued', submit_count: 1 });
+  });
+
   it('answers a submission rejected without a reason with a reason of its own', async () => {
     await run();
     await storePayment(1);
