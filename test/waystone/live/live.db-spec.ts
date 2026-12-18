@@ -102,7 +102,7 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
   describe('POST live/address', () => {
     it.each([
       ['an unknown key type', { keyType: 'secp256k1', publicKey: P521_KEY }],
-      ['upper-case hex', { keyType: 'secp521r1', publicKey: P521_KEY.toUpperCase() }],
+      ['upper-case hex', { keyType: 'secp521r1', publicKey: `01${'ab'.repeat(65)}`.toUpperCase() }],
       ['an odd length', { keyType: 'secp521r1', publicKey: P521_KEY.slice(1) }],
       ['an empty key', { keyType: 'secp521r1', publicKey: '' }],
       ['a hybrid key for secp521r1', { keyType: 'secp521r1', publicKey: `${K1_KEY}${P521_KEY}` }],

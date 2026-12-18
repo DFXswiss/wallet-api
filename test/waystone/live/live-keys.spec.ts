@@ -50,11 +50,12 @@ describe('the keys and scripts of the live regtest path', () => {
   });
 
   it.each([
+    // flag || key: 67 bytes, pushed directly; 99 bytes, pushed with OP_PUSHDATA1.
     ['secp521r1', P521_KEY, 'a1', '43'],
-    ['secp256k1+secp521r1', `${K1_KEY}${P521_KEY}`, 'a3', '63'],
-  ] as const)('builds the two demo leaves and the P2MR output of a %s key', (keyType, key, flag, length) => {
+    ['secp256k1+secp521r1', `${K1_KEY}${P521_KEY}`, 'a3', '4c63'],
+  ] as const)('builds the two demo leaves and the P2MR output of a %s key', (keyType, key, flag, push) => {
     const output = liveOutput(keyType, fromHex(key));
-    const leaf0 = `4c${length}${flag}${key}ac`;
+    const leaf0 = `${push}${flag}${key}ac`;
     expect(output.flag).toBe(parseInt(flag, 16));
     expect(toHex(output.leafScript)).toBe(leaf0);
     const hash0 = leafHash(fromHex(leaf0), DEMO_LEAF_VERSION);

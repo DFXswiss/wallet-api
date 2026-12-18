@@ -11,6 +11,7 @@ import { walletError } from '../../src/common/wallet-error';
 import { WalletFeatureGuard } from '../../src/config/wallet-feature.guard';
 import { WalletFeatures } from '../../src/config/wallet-features';
 import { fromHex, sha256, toHex } from '../../src/waystone/p2mr';
+import { WaystoneLiveController } from '../../src/waystone/live/live.controller';
 import { WaystoneRegtestController } from '../../src/waystone/waystone-regtest.controller';
 import {
   WAYSTONE_PREPARES_PER_HOUR,
@@ -110,7 +111,10 @@ describe('/v1/wallet/waystone/regtest (feature waystoneRegtest)', () => {
   });
 
   it('is a module of the service', () => {
-    expect(Reflect.getMetadata('controllers', WaystoneRegtestModule)).toEqual([WaystoneRegtestController]);
+    expect(Reflect.getMetadata('controllers', WaystoneRegtestModule)).toEqual([
+      WaystoneRegtestController,
+      WaystoneLiveController,
+    ]);
     // AppModule is loaded only with a database (test/architecture/endpoints-offline.spec.ts has a case per route).
     expect(readFileSync(join(__dirname, '../../src/app.module.ts'), 'utf8')).toMatch(/^ {4}WaystoneRegtestModule,$/m);
   });
