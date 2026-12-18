@@ -531,8 +531,8 @@ drops the `nostr` parameter (section 9).
 
 One pull request each, in the order they can be built and tested; everything on DEV first. The address is served only
 where `walletFamilies.spark` and `lightningAddress` are on: wallet-api's route (the family guard runs first, see
-section 7) and the edge's public paths (section 9) alike, also after a registration. DEV has both switched on in `dev.ts` by #216; `stg.ts` and
-`prd.ts` change only with L6.
+section 7) and the edge's public paths (section 9) alike, also after a registration. #216 changed both switch lines in `dev.ts`; where they are
+on is stated only in `src/config/environments/<env>.ts`.
 
 | Step | Repository               | Content                                                                            | Acceptance test                                               |
 | ---- | ------------------------ | ---------------------------------------------------------------------------------- | ------------------------------------------------------------- |
@@ -548,8 +548,9 @@ L0 can come first and on its own (until L1 adds the key, L0 treats it as off: it
 forwards no `signMessage`); L1 before L2 and L3; L5 after L3; L0, L2, L3 and L4 before L6. L0 and L3 also come
 before `walletFamilies.spark` is switched on in any environment, and every app build that can answer Spark sign
 requests includes L3 before then; `enabled` of `@dfx.swiss/wallet` ([spark-spike.md](spark-spike.md), introduction)
-is switched on only in such builds. #216 switched `walletFamilies.spark` on in `dev.ts`; whether every DEV app build
-that answers Spark sign requests includes L3 is decided in `DFXswiss/packages` and the app, not in this repository.
+is switched on only in such builds. #216 changed the `walletFamilies.spark` line in `dev.ts`; whether every app build
+that answers Spark sign requests there includes L3 is decided in `DFXswiss/packages` and the app, not in this
+repository.
 Without L3 the device signs a job-`session` challenge of plain bytes without the
 identity-proof title (section 4), also a transfer message from before `v2`, which has no expiry, for a name known in
 advance (section 5), and section 10 relies on that refusal. In detail:
@@ -600,14 +601,15 @@ advance (section 5), and section 10 relies on that refusal. In detail:
   count and the volume size of section 10 are recorded; and when, after a name is registered, switching either
   `walletFamilies.spark` or `lightningAddress` off makes the edge answer its lookup and invoice paths with 404.
 - **L5.** Receive shows the address with copy and QR code, and the `pending` and `failed` states. Accepted with UI
-  tests of the three states; the app reads the address only through `WalletApi`. Once L0 to L4 are in (`dev.ts` has both
-  switches on since #216), also live on DEV: a new wallet gets its address at the first session; an outside wallet pays 1000 sats to it while the device is
+  tests of the three states; the app reads the address only through `WalletApi`. Once L0 to L4 are in (the `dev.ts` switch
+  lines were changed by #216), also live on DEV: a new wallet gets its address at the first session; an outside wallet pays 1000 sats to it while the device is
   offline and the payment completes; the next session claims it.
 - **L6.** Isolated configuration pull requests, each only on a person's order (`CONTRIBUTING.md`, "Development and
   release workflow"), each only for an environment where `walletFamilies.spark` is already on (switched by a configuration pull request of
   its own before, each pull request changing one switch line per file):
-  `dev.ts` is already on (#216), so L6 is one that changes the `lightningAddress` line in `stg.ts` and `prd.ts`
-  together (and in `loc.ts` when the order names it), so `stg.ts` and `prd.ts` stay equal and the deployed Staging and Production differ only during
+  the `dev.ts` lines were changed by #216, so L6 is one that changes the `lightningAddress` line in `stg.ts` and
+  `prd.ts` together (and in `loc.ts` when the order names it), after a separate pull request has changed their
+  `walletFamilies.spark` line, so `stg.ts` and `prd.ts` stay equal and the deployed Staging and Production differ only during
   that ordered release, while it is tested on Staging; only the owner merges into Production. Accepted live on Staging: a new wallet gets its address at the first session; an outside wallet pays 1000 sats to it while the device is
   offline and the payment completes; the next session claims it; the same passkey on a second device shows the same
   address.
