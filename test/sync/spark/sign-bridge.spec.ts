@@ -197,8 +197,9 @@ describe('proxy signers', () => {
 
   it('forwards every other Spark and Breez method to the device, labelled with the current job', async () => {
     const { bridge, signers, current } = setup();
-    // The methods that sign bytes with the identity key get bytes; the others take any arguments. signMessage is never
-    // forwarded (see "signMessage" below).
+    // The methods that sign bytes with the identity key get bytes; the others take any arguments. signMessage is left
+    // out here because the cases below cover it: refused in every job but `address`, and forwarded there only as the
+    // register message of the job's row.
     const argsOf = (method: string): unknown[] => {
       if (['prepareStaticDepositClaim', 'startStaticDepositRefund', 'startWatchtowerExitRecovery'].includes(method)) {
         return [{ index: 0, userStatement: [1, 2] }];
