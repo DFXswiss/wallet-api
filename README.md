@@ -147,7 +147,8 @@ Wallet API decides which chain families the passkey wallet offers. The app shows
     "ultra": false,
     "walletManagement": false,
     "walletNames": false,
-    "walletSettings": false
+    "walletSettings": false,
+    "waystoneRegtest": false
   }
 }
 ```
@@ -346,6 +347,11 @@ field or value of a route that stays on refuses it while off as named below, wit
   ignored, as every unknown field was before the feature. Names stored while it was on stay in the database.
 - `walletSettings`: `GET` and `POST /v1/wallet/settings`, the settings of the account (its display currency), stored by
   this service instead of on the device (section "Wallet settings").
+- `waystoneRegtest`: `POST /v1/wallet/waystone/regtest/prepare` and `POST /v1/wallet/waystone/regtest/verify`, a
+  regtest-only P2MR (BIP-360) experiment for the Waystone proposal (section "Waystone regtest experiment"). While it
+  is off, both answer 403 `WalletFeatureDisabled` before the session check. While it is on, both answer 403
+  `WaystoneRegtestUnavailable` where this service does not answer `BitcoinRegtest` (on `prd`), whatever the switch
+  says.
 
 ## Assets
 
@@ -2787,6 +2793,66 @@ which reads and writes only the database of this service. The answers carry `Cac
 - `POST /v1/wallet/settings`: `{ currency: 'CHF' | 'EUR' | 'USD' }` (a string, else 400 `BadRequest`); stores it for
   the account and answers 200 with the same shape as `GET`. Exactly these three values in capitals, else 400
   `CurrencyInvalid`. A change is a `POST`, as every change of this service.
+
+## Waystone regtest experiment
+
+An experiment for the passkey wallet with P2MR (Pay to Merkle Root, BIP-360) outputs, the output type the Waystone
+proposal for a post-quantum upgrade builds on. It is regtest only and nothing of it reaches a network: the spend is
+synthetic and never broadcast, and nothing is stored. The device makes a disposable key for each run; the routes need no
+key of the account and no secret, so a password account gets exactly what a PRF account gets.
+
+The routes belong to the feature `waystoneRegtest` (section "Features"; its switch is in
+`src/config/environments/<env>.ts`). While it is off, both answer 403 `WalletFeatureDisabled` before the session check
+and any other work. While it is on, the checks run in this order: session (401), JSON types (400 `BadRequest`), the
+budget of the account (60 `prepare` and 600 `verify` per hour and instance; 429 `WaystoneRateLimited` with
+`Retry-After`), the network (403 `WaystoneRegtestUnavailable` where this service does not answer `BitcoinRegtest`, so
+always on `prd`), then the computation in the process: no table is read or written and no other service is reached
+(docs/architecture-rule.md). The answers carry `Cache-Control: no-store`.
+
+It follows BIP-360 0.13.0 (bitcoin/bips@01b72c1d9261c9c8fef2708387824180c217ee4f) and is tested against its reference
+vectors, pinned unchanged in `test/waystone/vectors/` with their source and hashes.
+
+- `POST /v1/wallet/waystone/regtest/prepare`: `{ publicKey }`, a BIP-340 x-only key as 64 lower-case hex digits that
+  lifts to a point of secp256k1, else 400 `WaystonePublicKeyInvalid`. Answers 200 with a two-leaf P2MR output of the
+  key and a synthetic spend of it:
+  - the leaves, both leaf version 0xc0 (192), in this order: leaf 0 `20 <key> ac` (`<key> OP_CHECKSIG`), leaf 1
+    `02 9000 b2 75 20 <key> ac` (`144 OP_CHECKSEQUENCEVERIFY OP_DROP <key> OP_CHECKSIG`), each with its leaf hash
+    (`tagged_hash('TapLeaf', leafVersion || compact_size(len) || script)`) and control block (`0xc1` and the other
+    leaf's hash);
+  - `output`: the Merkle root (BIP-341 `TapBranch` over the sorted pair), the scriptPubKey `5220<root>`, and the
+    bech32m address with HRP `bcrt` and witness version 2 (`bcrt1z...`);
+  - `spend`: a version 2 transaction with lock time 0 and one input (sequence `0xfffffffd`, empty scriptSig) that
+    spends output 0 of the synthetic previous transaction `SHA256("dfx.swiss/waystone-regtest/synthetic-prevout/v1" ||
+root)` (internal byte order), 100000 sats to the P2MR scriptPubKey; its outputs are 99000 sats to the same
+    scriptPubKey and 0 sats to `6a1f` with the UTF-8 text `dfx-waystone-regtest-experiment`. `sigHash` is the BIP-341
+    signature hash with ext_flag 1 and the BIP-342 extension (leaf 0, key version 0, no code separator) for
+    `SIGHASH_DEFAULT` without annex, as BIP-360, "Common Signature Message Construction", takes it over;
+  - `network` `regtest`, `blockchain` `BitcoinRegtest`, `broadcast` `false`, `sources` (the BIP-360 version and
+    commit), and `unsupported`: the parts of Waystone that are not implemented, each with its reason (no Waystone leaf
+    type, no secp521r1 Schnorr, no SHRINCS, no hybrid keys, and no consensus, relay or broadcast support).
+
+  The same key gives the same answer.
+
+- `POST /v1/wallet/waystone/regtest/verify`: `{ unsignedTx, prevouts: [{ amountSats, scriptPubKey }], inputIndex,
+witness: [hex] }` checks the witness of input `inputIndex`. The transaction has no witness data and at most 100000
+  bytes and 8 inputs, one previous output per input (an integer amount of at most 21 million BTC, a script of at most
+  10000 bytes), at most 16 witness elements of at most 4097 bytes each (the control block of a tree of depth 128); hex
+  in either case. Anything else is 400 `WaystoneRequestInvalid`. Answers 200 `{ valid, error?, leafVersion?,
+merkleRoot? }`, the last two once the control block has a valid size and control byte. The check follows BIP-360,
+  "Script Validation", in this order: the previous output is witness version 2 with a 32-byte program
+  (`not-p2mr-output`); the witness is not empty (`empty-witness`) and has two elements or more
+  (`fewer-than-two-witness-elements`); with exactly two, the last does not start with 0x50
+  (`annex-with-fewer-than-two-remaining-elements`), with three or more such a last element is the annex and is removed;
+  the control block is `1 + 32m` bytes with `m` at most 128 (`invalid-control-block-size`) and its low bit is 1
+  (`invalid-control-byte`); the Merkle path from the leaf leads to the program (`witness-program-mismatch`). It fails
+  closed where BIP-360 would accept without a check this experiment can make: a leaf version other than 0xc0
+  (`unsupported-leaf-version`; BIP-360 leaves such a spend unencumbered, the experiment does not judge it) and any
+  0xc0 script other than exactly `20 <32-byte key> ac` (`unsupported-script`; there is no general tapscript
+  interpreter). Then exactly one stack element must remain: none or an empty one is `missing-signature`, more than one
+  `unexpected-stack-size`. A 64-byte signature is `SIGHASH_DEFAULT`; a 65-byte one names its hash type in its last
+  byte, one of 0x01, 0x02, 0x03, 0x81, 0x82, 0x83 (`invalid-hash-type`, also for `SIGHASH_SINGLE` without an output at
+  the input's index); any other length is `invalid-signature`, and so is a signature that does not verify (BIP-340
+  over the BIP-341/342 signature hash, the annex included when there is one).
 
 ## DFX history
 

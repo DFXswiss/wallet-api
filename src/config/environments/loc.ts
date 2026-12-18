@@ -43,5 +43,6 @@ export const LocEnvironment: EnvironmentConfig = {
     walletManagement: false, // /v1/wallet/wallets: wallet list, watch-only and private-key wallets
     walletNames: false, // names of watch-only wallets stored here (POST /v1/wallet/wallets/:id/name, name of the list)
     walletSettings: false, // GET and POST /v1/wallet/settings: the display currency of the account
+    waystoneRegtest: false, // POST /v1/wallet/waystone/regtest/*: P2MR (BIP-360) regtest experiment, never broadcast
   },
 };

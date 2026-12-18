@@ -29,6 +29,7 @@ import {
   ultraDescriptor,
 } from '../ultra.fixtures';
 import { allFeaturesOn } from '../wallet-features.fixtures';
+import { WaystoneRegtestService } from '../../src/waystone/waystone-regtest.service';
 import { KNOWN_ENDPOINT_VIOLATIONS } from './known-violations';
 import { NetworkGuard } from './network-guard';
 import { TestAuthenticator } from './test-authenticator';
@@ -85,6 +86,16 @@ const EMAIL_LOGIN_KDF = {
 
 /** The transaction the receipt case renders: the stored previous transaction of storeSyncedChain, paying RECEIVE. */
 const RECEIPT_TXID = spendableUtxo(100_000, 'f').txid;
+
+/** A BIP-340 x-only key (the generator's x) for the Waystone cases, and a verify body from its synthetic spend. */
+const WAYSTONE_KEY = '79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798';
+const WAYSTONE_SPEND = new WaystoneRegtestService().prepare(WAYSTONE_KEY).spend;
+const WAYSTONE_VERIFY_BODY = {
+  unsignedTx: WAYSTONE_SPEND.unsignedTx,
+  prevouts: WAYSTONE_SPEND.prevouts,
+  inputIndex: 0,
+  witness: [],
+};
 
 /** A regtest account key (tpub) for the descriptor case, from a fixed seed. */
 const DESCRIPTOR_KEY = HDKey.fromMasterSeed(Buffer.alloc(32, 1), { private: 0x04358394, public: 0x043587cf }).derive(
@@ -284,6 +295,38 @@ function cases(context: Context): Case[] {
       path: '/v1/wallet/settings',
       session: true,
       json: { currency: 'EUR' },
+    },
+
+    // The Waystone regtest experiment (feature waystoneRegtest, switched on for this test; ENVIRONMENT loc answers
+    // BitcoinRegtest): computed in the process, no table, no other service.
+    {
+      route: 'POST /v1/wallet/waystone/regtest/prepare',
+      label: 'P2MR output and synthetic spend of the Waystone regtest experiment',
+      status: 200,
+      method: 'POST',
+      path: '/v1/wallet/waystone/regtest/prepare',
+      session: true,
+      json: { publicKey: WAYSTONE_KEY },
+    },
+    {
+      route: 'POST /v1/wallet/waystone/regtest/verify',
+      label: 'check of a P2MR witness of the Waystone regtest experiment',
+      status: 200,
+      method: 'POST',
+      path: '/v1/wallet/waystone/regtest/verify',
+      session: true,
+      json: WAYSTONE_VERIFY_BODY,
+    },
+    {
+      route: 'POST /v1/wallet/waystone/regtest/prepare',
+      label: 'Waystone prepare while the waystoneRegtest feature is off',
+      status: 403,
+      code: 'WalletFeatureDisabled',
+      method: 'POST',
+      path: '/v1/wallet/waystone/regtest/prepare',
+      session: true,
+      json: { publicKey: WAYSTONE_KEY },
+      featureOff: 'waystoneRegtest',
     },
 
     {

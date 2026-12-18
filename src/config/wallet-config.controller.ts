@@ -156,6 +156,13 @@ class WalletFeaturesDto {
     example: false,
   })
   walletSettings: boolean;
+
+  @ApiProperty({
+    description:
+      'Regtest-only P2MR (BIP-360) experiment of the Waystone proposal, never broadcast (POST /v1/wallet/waystone/regtest/*)',
+    example: false,
+  })
+  waystoneRegtest: boolean;
 }
 
 export type WalletConfigAnswer = WalletConfigResponse & { features: Record<WalletFeature, boolean> };
