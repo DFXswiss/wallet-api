@@ -195,8 +195,13 @@ describe('the job spark.address against the LNURL server (step L2, real SDK and 
       }
     }
     owner = await freshSchema();
+    // CONTRIBUTING.md, "Password accounts are equal to PRF accounts", point 5: C is a `password` account, A and B keep
+    // the column default `prf`; the job needs no key of the account, so C registers exactly as A does.
     for (const account of Object.keys(WALLETS)) {
-      await owner.query('INSERT INTO wallet_account (id) VALUES ($1)', [account]);
+      await owner.query('INSERT INTO wallet_account (id, seed_protection) VALUES ($1, $2)', [
+        account,
+        account === ACCOUNT_C ? 'password' : 'prf',
+      ]);
     }
     const name = decodeURIComponent(new URL(storageUrl()).pathname.slice(1));
     const admin = new Client({ connectionString: testDatabaseUrl() });
@@ -319,7 +324,11 @@ describe('the job spark.address against the LNURL server (step L2, real SDK and 
   it('ends a refused register with sign-refused and a silent device with sign-timeout', async () => {
     device.modes.set(ACCOUNT_C, 'refuse');
     await run(ACCOUNT_C);
-    expect(await row(ACCOUNT_C)).toMatchObject({ status: 'failed', error_code: 'sign-refused', next_in: 60 });
+    const refused = await row(ACCOUNT_C);
+    expect(refused).toMatchObject({ status: 'failed', error_code: 'sign-refused' });
+    // The next attempt is set to a minute after the claim, before the call; the round trip has passed since.
+    expect(refused.next_in).toBeGreaterThanOrEqual(55);
+    expect(refused.next_in).toBeLessThanOrEqual(60);
     // Not due yet: nothing happens.
     await run(ACCOUNT_C);
     expect(device.seen.filter((seen) => seen.account === ACCOUNT_C)).toHaveLength(1);
@@ -327,12 +336,11 @@ describe('the job spark.address against the LNURL server (step L2, real SDK and 
     device.modes.set(ACCOUNT_C, 'silent');
     await makeDue(ACCOUNT_C);
     await run(ACCOUNT_C);
-    expect(await row(ACCOUNT_C)).toMatchObject({
-      status: 'failed',
-      error_code: 'sign-timeout',
-      attempts: 2,
-      next_in: 120,
-    });
+    const timedOut = await row(ACCOUNT_C);
+    expect(timedOut).toMatchObject({ status: 'failed', error_code: 'sign-timeout', attempts: 2 });
+    // Two minutes after the claim, less the wait for the silent device (SIGN_TIMEOUT_MS) and the round trip.
+    expect(timedOut.next_in).toBeGreaterThanOrEqual(120 - SIGN_TIMEOUT_MS / 1000 - 5);
+    expect(timedOut.next_in).toBeLessThanOrEqual(120);
     expect(await lookupName(WALLETS[ACCOUNT_C].name)).toMatchObject({ status: 404 });
   }, 60_000);
 
@@ -366,7 +374,28 @@ describe('the job spark.address against the LNURL server (step L2, real SDK and 
     device.modes.set(ACCOUNT_C, 'sign');
     await makeDue(ACCOUNT_C);
     await run(ACCOUNT_C);
-    expect(await row(ACCOUNT_C)).toMatchObject({ status: 'registered', name: WALLETS[ACCOUNT_C].name });
+    const registered = await row(ACCOUNT_C);
+    expect(registered).toMatchObject({ status: 'registered', name: WALLETS[ACCOUNT_C].name });
+    // The `password` account C registered exactly as the `prf` account A: the same row and one sign request of the
+    // job address bound to its row with the register message of its own derived name.
+    expect(
+      await owner.query(`SELECT "id", "seed_protection" FROM "wallet_account" WHERE "id" = ANY($1) ORDER BY "id"`, [
+        [ACCOUNT_A, ACCOUNT_C],
+      ]),
+    ).toEqual([
+      { id: ACCOUNT_A, seed_protection: 'prf' },
+      { id: ACCOUNT_C, seed_protection: 'password' },
+    ]);
+    expect(registered).toMatchObject({ wallet_account_id: ACCOUNT_C, error_code: null, next_in: null });
+    const lastOfC = device.seen.filter((seen) => seen.account === ACCOUNT_C).at(-1)!;
+    expect(lastOfC).toMatchObject({ job: 'address', jobRef: registered.id, method: 'signMessage' });
+    expect(lastOfC.message.split('\n').slice(0, 4)).toEqual([
+      'breez-lnurl:v2',
+      'register',
+      DOMAIN,
+      WALLETS[ACCOUNT_C].name,
+    ]);
+    expect((await lookupName(WALLETS[ACCOUNT_C].name)).status).toBe(200);
     // The server allows one registration per identity and day (`--max-registrations-per-day 1`): changing the name
     // registered on the server is refused with 429 at the latest at the second change.
     const outcomes: string[] = [];

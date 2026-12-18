@@ -38,8 +38,7 @@ describe('Spark module of the sync service', () => {
   it('runs sessions, sync, requests and purge once the family is on', async () => {
     const db = new RecordingDb(() => []);
     const loader = { load: jest.fn() };
-    // The Lightning address is set off by the test, not read from the environment file (CONTRIBUTING.md, "Switch
-    // changes").
+    // The Lightning address stays off here whatever the environment file says (REVIEW.md, "Switch changes").
     const module = await sparkModule({
       loader: loader as unknown as SparkSdkLoader,
       sparkEnabled: () => true,

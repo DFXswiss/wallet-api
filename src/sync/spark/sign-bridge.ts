@@ -383,12 +383,11 @@ export function isLnurlServerMessage(bytes: Buffer): boolean {
 }
 
 /**
- * Why the proxy does not forward a `signMessage` (docs/lightning-address.md, section 4). The design allows exactly
- * one: the register message of the wallet's own name as a sign request of the job `address`, checked against that
- * job's row. That job, its row and the check bound to the row come with build steps L1 and L2; until then no job of
- * the sync service is `address`, so every `signMessage` is refused: an LNURL server message (also a register outside
- * that job) as `lnurl-message`, anything else as `sign-message`. With `lnurlDomain` unset (spark-sdk-build.ts) the SDK
- * asks for none.
+ * Why the proxy does not forward a `signMessage` in a job other than `address` (docs/lightning-address.md, section 4):
+ * there every `signMessage` is refused, an LNURL server message (also the register of a row) as `lnurl-message`,
+ * anything else as `sign-message`. The job `address` is decided by `lnurlSignRefusal`, which forwards only the
+ * register message of the job's row. While `lightningAddress` is off, `lnurlDomain` is unset (spark-sdk-build.ts) and
+ * the SDK asks for no LNURL signature at all.
  */
 export function signMessageRefusal(bytes: Buffer): string {
   return isLnurlServerMessage(bytes) ? LNURL_MESSAGE_REFUSAL : SIGN_MESSAGE_REFUSAL;

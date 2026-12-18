@@ -48,8 +48,7 @@ describe('Spark codec (wire format shared with the device)', () => {
 
 describe('Spark sync configuration', () => {
   const on = () => true;
-  // The feature lightningAddress, set by each test so that none reads its shipped value (CONTRIBUTING.md, "Switch
-  // changes"); the tests of the Lightning address below switch it on.
+  // The Lightning address stays off in these cases whatever the environment files say (REVIEW.md, "Switch changes").
   const off = () => false;
   const required = { SPARK_BREEZ_API_KEY: 'key', SPARK_STORAGE: 'postgres://spark@db/spark' };
 
