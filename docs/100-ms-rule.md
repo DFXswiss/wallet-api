@@ -40,11 +40,14 @@ Not allowed: raising the bound for a route, a client or an environment; a list o
 owner fills; measuring something narrower than section 2; dropping data or cutting an answer below what the wallet
 needs.
 
-This decision grants no exemption. Two kinds of call of this service do not end with an answer within 100 ms by their
-nature: the live account events (`text/event-stream`), a channel that stays open, and a route that waits on purpose
-for another actor. Only the owner decides an exemption for them; until then each is open, and the proposal is that the
-opening, the preparation of every event and the answer once the awaited event is there hold the bound, while the time
-the channel stays open or the route waits does not count.
+This decision grants no exemption. Three kinds of call of this service do not end with an answer within 100 ms by
+their nature: the live account events (`text/event-stream`), a channel that stays open; a route that waits on purpose
+for another actor; and a route that answers a whole file, whose size the file sets (the CoinTracking export
+`GET /v1/wallet/history/export/cointracking` and the PDF receipt `GET /v1/wallet/history/:id/receipt`). Only the owner
+decides an exemption for them; until then each is open. The proposal is that the opening, the preparation of every
+event and the answer once the awaited event is there hold the bound, while the time the channel stays open or the
+route waits does not count; and that a file is small enough to hold the bound, or gets a bound in bytes for the owner
+to decide.
 
 A pull request that adds or changes a call, or a statement behind it, shows that it holds the bound at a volume like
 production's (the rows of the tables it reads, as production has them); a measurement on an empty or small database is
@@ -77,6 +80,7 @@ staff member opened every page of the app: the app called only `GET /v1/wallet/c
 6.7 ms in the browser through front-api.
 
 - Known violations: none measured.
-- Open calls: the live account events and the wait routes (section 3).
+- Open calls: the live account events, the wait routes, `GET /v1/wallet/history/export/cointracking` and
+  `GET /v1/wallet/history/:id/receipt` (section 3).
 - Not measured: the calls of the passkey wallet, which need a passkey ceremony, production's figures, and a volume like
   production's.
