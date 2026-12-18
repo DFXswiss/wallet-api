@@ -129,7 +129,7 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
           publicKey: P521_KEY,
           address: OWN.address.toUpperCase(),
         }),
-      ).toEqual({ address: OWN.address, scriptPubKey: SCRIPT });
+      ).toEqual({ address: OWN.address, scriptPubKey: SCRIPT, keyType: 'secp521r1' });
       const stored = () =>
         owner.query(
           `SELECT "key_type", "public_key", "address", "script_pubkey", "leaf_script", "control_block", "key_version"
@@ -147,10 +147,17 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
           key_version: 0xa1,
         },
       ]);
-      await service.registerAddress(ACCOUNT, {
-        keyType: 'secp256k1+secp521r1',
-        publicKey: `${K1_KEY}${P521_KEY}`,
+      expect(
+        await service.registerAddress(ACCOUNT, {
+          keyType: 'secp256k1+secp521r1',
+          publicKey: `${K1_KEY}${P521_KEY}`,
+          address: HYBRID.address,
+        }),
+      ).toEqual({ address: HYBRID.address, scriptPubKey: toHex(HYBRID.scriptPubKey), keyType: 'secp256k1+secp521r1' });
+      // A re-read answers the key type of the stored address.
+      expect(await service.account(ACCOUNT, null)).toMatchObject({
         address: HYBRID.address,
+        keyType: 'secp256k1+secp521r1',
       });
       expect(await stored()).toEqual([
         {

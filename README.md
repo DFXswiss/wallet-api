@@ -2883,7 +2883,7 @@ is usable while `getblockchaininfo` answers `chain` `regtest` and `waystone_expe
 patched node); the sync service checks it before every run. The answers carry `Cache-Control: no-store`.
 
 - `POST /v1/wallet/waystone/regtest/live/address`: `{ keyType, publicKey, address }` stores the one live address of
-  the account (a new one replaces it) and answers 200 `{ address, scriptPubKey }`. `keyType` is `secp521r1` (a 66-byte
+  the account (a new one replaces it) and answers 200 `{ address, scriptPubKey, keyType }`. `keyType` is `secp521r1` (a 66-byte
   coordinate below p, flag 0xa1) or `secp256k1+secp521r1` (a BIP-340 x-only key that lifts, then such a coordinate:
   98 bytes, flag 0xa3), `publicKey` lower-case hex, else 400 `WaystonePublicKeyInvalid`. The service computes the tree
   itself: leaf 0 is one push of `flag || key` (direct up to 75 bytes, else `OP_PUSHDATA1`) and `OP_CHECKSIG`, leaf 1
@@ -2922,6 +2922,15 @@ expiresAt }` (`keyVersion` is the flag of the key). Its UTXOs are held for 10 mi
   leaves open whether the payment was mined, it stays `queued`, and a payment found in a block is never `rejected`.
   A submit and a prepare of an account run one after the other, and the expiry is judged at the time of the check, so
   a submit at the expiry and a prepare of the same UTXOs never both succeed.
+
+The error codes of the live path, each with a sentence and a retry hint in the error catalog
+(`src/common/wallet-error-catalog.ts`):
+
+- 400 `WaystonePublicKeyInvalid`, `WaystoneAddressMismatch`, `WaystoneDestinationInvalid`, `WaystoneAmountInvalid`,
+  `WaystoneRequestInvalid`, `WaystoneTransactionMismatch`, `WaystoneWitnessInvalid`.
+- 403 `WaystoneRegtestUnavailable`; 404 `WaystonePrepareNotFound`; 409 `WaystoneAddressMissing`, `WaystoneUtxoLocked`,
+  `WaystonePrepareUsed`; 410 `WaystonePrepareExpired`; 422 `WaystoneInsufficientFunds`.
+- 429 `WaystoneRateLimited`, `WaystoneFaucetLimited` (both with `Retry-After`); 503 `WaystoneNodeUnavailable`.
 
 The tables are those of the migration `1799240000000-WaystoneRegtest`; they go with their account.
 

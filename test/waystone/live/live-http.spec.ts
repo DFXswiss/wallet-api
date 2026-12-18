@@ -53,9 +53,10 @@ afterAll(() => guard.uninstall());
 function serviceMock(node: 'ok' | 'unavailable') {
   return {
     nodeState: jest.fn(async () => ({ status: node, height: node === 'ok' ? 7 : null })),
-    registerAddress: jest.fn(async (_account: string, dto: { address: string }) => ({
+    registerAddress: jest.fn(async (_account: string, dto: { address: string; keyType: string }) => ({
       address: dto.address,
       scriptPubKey: '5220',
+      keyType: dto.keyType,
     })),
     requestFaucet: jest.fn(async () => ({ requestId: 'r1', status: 'queued' })),
     account: jest.fn(async (_account: string, explorerUrl: string | null) => ({ address: null, explorerUrl })),
@@ -273,7 +274,7 @@ describe('/v1/wallet/waystone/regtest/live (feature waystoneRegtest)', () => {
         answers.push(answer.body);
       }
       expect(answers).toEqual([
-        { address: 'bcrt1z', scriptPubKey: '5220' },
+        { address: 'bcrt1z', scriptPubKey: '5220', keyType: 'secp521r1' },
         { requestId: 'r1', status: 'queued' },
         { address: null, explorerUrl: 'http://127.0.0.1:3002/' },
         { prepareId: 'p1' },

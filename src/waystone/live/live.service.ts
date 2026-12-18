@@ -39,7 +39,7 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 export type LiveNodeState = { status: 'ok' | 'unavailable'; height: number | null };
 
-export type LiveAddressAnswer = { address: string; scriptPubKey: string };
+export type LiveAddressAnswer = { address: string; scriptPubKey: string; keyType: LiveKeyType };
 
 export type LiveAccountAnswer = {
   address: string | null;
@@ -164,7 +164,7 @@ export class WaystoneLiveService {
         output.flag,
       ],
     );
-    return { address: output.address, scriptPubKey };
+    return { address: output.address, scriptPubKey, keyType: request.keyType };
   }
 
   /** Queues a faucet request within the budgets of the account and of all accounts. */
