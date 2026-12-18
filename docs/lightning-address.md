@@ -527,7 +527,7 @@ after the configuration pull requests of L6.
 
 | Step | Repository               | Content                                                                            | Acceptance test                                               |
 | ---- | ------------------------ | ---------------------------------------------------------------------------------- | ------------------------------------------------------------- |
-| L0   | wallet-api (sync)        | no LNURL client before L2/L4; proxy forwards only the expected register signatures | `syncWallet` asks for no `signMessage`, calls no LNURL server |
+| L0   | wallet-api (sync)        | no LNURL client before L2/L4; proxy refuses every `signMessage` (register from L2) | `syncWallet` asks for no `signMessage`, calls no LNURL server |
 | L1   | wallet-api               | table, job `address`, `GET /v1/wallet/spark/lightning-address`                     | `test:spark` and `check:architecture`                         |
 | L2   | wallet-api (sync)        | job `spark.address`, proxy register check, derivation                              | register against a local LNURL server on regtest              |
 | L3   | DFXswiss/packages        | device rule of section 4, derivation, `WalletApi` route                            | unit tests of every message of section 4                      |
