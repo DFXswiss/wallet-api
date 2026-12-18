@@ -195,11 +195,14 @@ The heavy suites need a Postgres database. They are no required check and start 
   `1799172400000-OpaqueHistoryId`), of the live account events (the stream, its listener, and the triggers of the
   migration `1799210000000-LiveAccountEvents`), of the e-mail login (its routes, keys, throttle and secrets, and the
   migration `1799231000000-EmailLogin`), of the Waystone regtest experiment (its routes, the live path, the sync job of
-  its node, and the migration `1799240000000-WaystoneRegtest`), among them the grants of the two database roles, and
+  its node, and the migration `1799240000000-WaystoneRegtest`), of the destination check
+  (`POST /v1/wallet/destination`, `src/destination/`), among them the grants of the two database roles, and
   100 % coverage of their
   modules; it also runs the passkey database tests (`test/passkey/`), which are not counted in its coverage.
 - `npm run test:spark` (Spark tests; needs `SYNC_TEST_DATABASE_URL` as well): the Spark endpoints, their tables and
-  grants, and 100 % coverage of `src/spark/` and the Spark migration.
+  grants, and 100 % coverage of `src/spark/` (the BOLT11 decoder of the destination check included) and the Spark
+  migrations (`1798200000000-SparkWallet`, `1798360000000-SparkIdentityProof`, `1799250000000-SparkSendRenew`,
+  `1799260000000-SparkSendSignContext`, `1799280000000-SparkSendLookup`, `1799290000000-SparkReceiveFiat`).
 
 The A38 job inventory (`.github/a38.json`) and the required checks of `.github/pr-guard.json` cover only the four light
 checks; the three heavy suites are listed as exclusions there. The rule that decides which checks start when is the
@@ -1237,7 +1240,7 @@ The feature configuration of this repository is in `src/config/environments/`: `
 (`environment-config.ts`) and listed in `index.ts`. Today it has three sections: `walletFamilies` (`bitcoin`, `spark`,
 `evm`, each `true` or `false`), `walletFeatures` (one switch per feature that is deployed before it is released, the
 list `WALLET_FEATURES` of `src/config/wallet-features.ts`, each `true` or `false`; README.md, "Features"), and
-`walletLookups` (`lnurl`, `ens`, each only `false` until step 7b of
+`walletLookups` (`lnurl`, `true` or `false`; `ens`, only `false` until step 7b of
 [docs/sync-migration-plan.md](docs/sync-migration-plan.md)). Feature switches live only in these files; no environment
 variable sets one (README.md, "Wallet families"; the Bitcoin sync is the exception named in point 5 below). Secrets
 and connection settings stay in environment variables. A new switch is a key of `EnvironmentConfig` or of one of its
@@ -1293,7 +1296,8 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    (`test/dfx-history/dfx-history-http.spec.ts`, `test/sync/dfx/dfx-config.spec.ts`, `test/sync/dfx/dfx-module.spec.ts`
    for `dfxHistory`, `test/ultra-feature-guard.spec.ts` for `ultra`, `test/business-receipts/business-receipt-http.spec.ts`
    for `businessReceipts`, `test/send/bitcoin-cancel.controller.spec.ts` and `test/send/bitcoin-cancel.spec.ts` for
-   `bitcoinCancel`, `test/send/bitcoin-speed-up.controller.spec.ts` and `test/send/bitcoin-speed-up.spec.ts` for
+   `bitcoinCancel`, `test/destination/destination-http.spec.ts` for `destinationCheck`, which has no sync job,
+   `test/send/bitcoin-speed-up.controller.spec.ts` and `test/send/bitcoin-speed-up.spec.ts` for
    `bitcoinSpeedUp`, `test/price-value.spec.ts` and `test/send/bitcoin-send-fiat.spec.ts` for `fiatValues`,
    `test/dfx-history/history-ids.spec.ts`, `test/dfx-history/dfx-history.spec.ts`,
    `test/bitcoin-account-answer.spec.ts`, `test/send/bitcoin-send.controller.spec.ts`,
@@ -1313,10 +1317,14 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    which stay on: while it is off, submit ignores the field whatever it holds, and while it is on it refuses a signed
    submit without a valid one after the family check, the session check, the JSON type check, the submit budget and
    the service's checks of the signed transaction and of an already queued payment (README.md, "Transaction
-   confirmation"). It is also a refusal of the Spark send, which takes no confirmation yet: while it is on,
-   `POST /v1/wallet/spark/send` and its `signature` answer 403 `TransactionConfirmationRequired` after the family
-   check, the session check and the validation of the body (`test/spark/spark-service.spec.ts`,
-   `test/spark/spark-http.spec.ts`).
+   confirmation"). It is also the confirmation of a Spark send: while it is on,
+   `POST /v1/wallet/spark/send/:id/confirm/begin` answers the challenge of a prepared send, `POST
+/v1/wallet/spark/send/:id/confirm` refuses a send without a valid `confirmation` (403
+   `TransactionConfirmationRequired`, 400 `TransactionConfirmationInvalid`), and `POST /v1/wallet/spark/send/:id/signature`
+   refuses the signature of a package whose amount and fee were not confirmed that way (403
+   `TransactionConfirmationRequired`), each after the family check, the session check and the validation of the body
+   (`test/spark/spark-confirmation.spec.ts`, `test/spark/spark-http.spec.ts`); while it is off the begin answers 403
+   `WalletFeatureDisabled` and the other two ignore it.
    `fiatValues` is also the response field `fiat` of `POST prepare`, a route that stays on: while it is off, prepare
    reads no price and answers without it (README.md, "Features"). Deviation: the broadcaster of the sync service follows a cancelling replacement (status
    `replaced`, no new broadcast of the payment while its replacement is out) whatever `bitcoinCancel` says; while it is
@@ -1520,8 +1528,8 @@ request that added this section changed no behaviour):
 
 Switching a feature on or off is a one-line change. This applies to every per-environment on/off value of this
 repository: `walletFamilies` and `walletFeatures` in `src/config/environments/<env>.ts`, and any comparable
-per-environment switch added later. `walletLookups` is no switch yet: it accepts only `false` until its sync exists
-(README.md, "Lookups"), so switching a lookup on is a code change of its own.
+per-environment switch added later, among them `walletLookups.lnurl`. `walletLookups.ens` is no switch yet: it
+accepts only `false` until its sync exists (README.md, "Lookups"), so switching it on is a code change of its own.
 
 - Switching a feature on or off in an environment is a change of exactly one line of code: the line of that switch for
   that environment in its versioned configuration file (`src/config/environments/<env>.ts`).

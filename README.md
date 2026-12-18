@@ -95,6 +95,9 @@ Optional variables:
   (finish) is exactly this value runs against `localhost`, every other ceremony against `PASSKEY_RP_ID`. Passkeys made
   on localhost are separate passkeys with their own wallets; they never reach a passkey of the environment's app host.
   The origin is also allowed by CORS. Any value on `prd` or `loc`, and any other value, turns passkeys off (503).
+- `WALLET_LIGHTNING_ADDRESS_DOMAIN`: the domain of the own Lightning addresses (`name@<domain>`, section "Lightning
+  address"); a connection setting, not a switch. Without it no address and no public LNURL answer is given. For a local
+  run and the Full-Stack harness, the harness's own host name.
 - `WALLET_DFX_CREDENTIAL_PUBLIC_KEY`: the public X25519 key (32 bytes, base64url) of the sync service that the DFX
   history credentials are sealed to (section "DFX history"); its private key is `SYNC_DFX_CREDENTIAL_KEY` of the sync
   service. Without it `PUT /v1/wallet/dfx-link` answers 503 `DfxLinkNotConfigured`; a malformed value stops boot.
@@ -136,6 +139,7 @@ Wallet API decides which chain families the passkey wallet offers. The app shows
     "businessReceipts": false,
     "chainReceipts": false,
     "customFeeRate": false,
+    "destinationCheck": false,
     "dfxHistory": false,
     "emailPasswordLogin": false,
     "fiatBalances": false,
@@ -198,25 +202,56 @@ The routes per family:
   `GET /v1/wallet/lightning-address/:address`, and the `/v1/wallet/spark/*` routes of "Spark" below
   (`POST identity-challenge`, `PUT` and `DELETE session`, `GET state`, `GET sign-requests`,
   `POST sign-requests/:id/answer`, `POST sign-requests/:id/refusal`, `GET payments`, `POST receive`, `GET receive/:id`,
-  `POST send`, `GET send/:id`, `POST send/:id/signature`, `POST send/:id/refusal`, and `GET lightning-address`, which
-  also needs the feature `lightningAddress`). Lightning is paid only through Spark in this wallet.
+  `POST send`, `GET send/:id`, `POST send/:id/signature`, `POST send/:id/refusal`, `POST send/:id/renew`,
+  `POST send/:id/confirm`, `POST send/:id/confirm/begin`, `GET sends`, and `GET lightning-address`, which also needs
+  the feature `lightningAddress`). Lightning is paid only through Spark in this wallet.
 - `evm`: `GET /v1/wallet/ens/address`, `GET /v1/wallet/ens/name`, and `PUT /v1/wallet/addresses` with chain
   `ethereum`. The EVM JSON-RPC passthrough `POST /v1/wallet/evm/:chainId/rpc` is removed (step 8 of the sync
   migration); when EVM is switched on, it gets named endpoints over the database, and `EVM_RPC_URLS` is no longer read.
 
 ### Lookups
 
-The LNURL and Lightning-address lookups (`GET /v1/wallet/lnurl`, `GET /v1/wallet/lightning-address/:address`) and the
-ENS lookups (`GET /v1/wallet/ens/address`, `GET /v1/wallet/ens/name`) reach no other service. They are switched off
-(step 7a of [docs/sync-migration-plan.md](docs/sync-migration-plan.md)) and will be answered from the database once
-the sync service resolves them through `external_lookup` (step 7b). Until then each environment file sets
-`walletLookups: { lnurl: false, ens: false }`; any other value stops boot. These routes answer 403
-`WalletFamilyDisabled` while their family is off, and 403 `LookupDisabled` otherwise, before any validation.
+The lookups reach no other service. `walletLookups` of `src/config/environments/<env>.ts` switches them: `lnurl` is
+`true` or `false`, `ens` must be `false` (it has no sync yet, step 7b of
+[docs/sync-migration-plan.md](docs/sync-migration-plan.md)); any other value stops boot.
+
+**LNURL lookups** (scan to pay, [docs/spark-scan-to-pay.md](docs/spark-scan-to-pay.md)). `POST /v1/wallet/lnurl/lookups`
+writes what the user scanned to `lnurl_lookup` (migration `1799270000000-LnurlLookup`); the sync service resolves it at
+the listed DFX API host (`src/config/lnurl-hosts.ts`, without a login) and writes the result. A third-party server is
+no lookup (owner decision D2, reversed flow): the destination check answers it with `resolver` `device`, the device
+fetches its invoice itself and sends it as a BOLT11 destination; `GET
+/v1/wallet/lnurl/lookups/:id` answers from the row. Guard order: 403 `WalletFamilyDisabled` while `spark` is off, 403
+`LookupDisabled` while `lnurl` is off, then the session (401), the body (400), and for the POST the budget of the account
+(429 `LnurlLookupRateLimited`, 20 per minute in each instance).
+
+- `POST` body: `input` (1 to 2048 characters: an LNURL, an `lnurlp://` URI, a DFX payment link, a Lightning address, or
+  a BIP-21 URI with one of them in `lightning`, which is looked up as the destination check answers it),
+  optional `amountSats` (the amount the user chose for a pay request without a fixed amount, whole sats) and
+  `seenAmountSats` (the amount the user saw before, for a renewal). 400 `DestinationUnrecognized` for text in no LNURL
+  form or a broken LNURL, 400 `DestinationUnsupported` for LNURL-withdraw, -auth, -channel and, with `reason`
+  `hostNotAllowed` and its own `userMessage`, for a host that is not reachable (neither listed nor a public name over
+  https on the default port), 429 `LnurlLookupTooMany` while the account has 5 pending lookups. 201 with the lookup, `status` `pending`.
+- `POST …/:id/renew` (no body): a new lookup of the same target and chosen amount with the amount the user saw (the old
+  invoice's, else the old `seenAmountSats`), for a send whose quote or invoice ran out; a pending lookup is answered as
+  it is. Counted against the same budget; 404 and 429 as above.
+- `GET …/:id?waitSeconds=0..20`: the lookup; with `waitSeconds` the route waits on the database while it is pending.
+  404 `LnurlLookupNotFound` for an unknown id or another account's.
+- The lookup: `id`, `kind` (`lnurlPay`, `lightningAddress`), `target`, `address`, `amountSats`, `seenAmountSats`,
+  `status` (`pending`, `invoice`, `amountRequired`, `failed`), `errorCode` (the codes of `src/lnurl/lnurl-offer.ts`,
+  among them `noLightning`, `notPayRequest`, `hostNotAllowed`, `expired`, `amountChanged`, `amountOutOfRange`,
+  `nothingToPay`), `offer` (merchant, metadata, description, fiat and sats, quote, link id, callback, the checked
+  invoice and the earliest expiry), `requestedAt`, `resolvedAt`. A lookup that is still pending after 60 seconds ends
+  `failed` with `unreachable`; lookups are removed after 24 hours.
+
+The first form of the LNURL lookups (`GET /v1/wallet/lnurl`, `GET /v1/wallet/lightning-address/:address`) and the ENS
+lookups (`GET /v1/wallet/ens/address`, `GET /v1/wallet/ens/name`) answer 403 `WalletFamilyDisabled` while their family
+is off, and 403 `LookupDisabled` otherwise, before any validation, whatever `lnurl` says.
 
 `GET /v1/wallet/chains` and `GET /v1/wallet/addresses` leave out the entries of a family that is off. Stored addresses
 stay in the database and are listed again when their family is switched on. `GET /v1/wallet/prices`,
 `GET /v1/wallet/prices/btc/history`, `GET /v1/wallet/prices/btc/value`, and `GET /v1/wallet/lists/:id` do not belong
-to a family.
+to a family. Neither does `POST /v1/wallet/destination` (section "Destination"): it stays on while a family is off and
+answers 400 `DestinationUnsupported` for a destination of that family.
 
 ### Features
 
@@ -263,6 +298,8 @@ field or value of a route that stays on refuses it while off as named below, wit
   `FeeRateOutOfRange` outside them) and adds `feeRateLimits` to its answer. While it is off, both answer exactly as
   before the feature: no `custom`, no `feeRateLimits`, no `FeeRateOutOfRange`, and `feeRateSatPerVb` reads no
   estimate. DFX Ultra (`feeRate` of its prepare) is not affected in either position.
+- `destinationCheck`: `POST /v1/wallet/destination`, what the text of a QR code, a paste or a manual entry is and which
+  family pays it (section "Destination"). It has no sync job and stores nothing.
 - `dfxHistory`: the DFX account link and the merged history (`/v1/wallet/dfx-link`, `/v1/wallet/history`) and their
   sync jobs (section "DFX history").
 - `emailPasswordLogin`: `POST /v1/wallet/email/prelogin`, `POST /v1/wallet/email/register`,
@@ -335,10 +372,10 @@ field or value of a route that stays on refuses it while off as named below, wit
   of the password seed counts it whatever this switch says.
 - `transactionPasskeyConfirmation`: `POST /v1/wallet/bitcoin/:blockchain/prepare/:prepareId/confirm/begin` and the
   field `confirmation` that `POST submit` of the Bitcoin and Ultra routes then require before they queue a signed
-  payment (section "Transaction confirmation"). While it is on, the Spark send (`POST /v1/wallet/spark/send` and its
-  `signature`) answers 403 `TransactionConfirmationRequired`, because it takes no confirmation yet. While it is off,
-  the route answers 403 `WalletFeatureDisabled`, submit ignores `confirmation` and the Spark send works, exactly as
-  before the feature, and the app makes no extra request. This switch is the feature's only one: the app has no
+  payment (section "Transaction confirmation"), and for a Spark send `POST /v1/wallet/spark/send/:id/confirm/begin`
+  and the field `confirmation` that `POST /v1/wallet/spark/send/:id/confirm` then requires before the device signs
+  anything (section "Spark sends"). While it is off, both begin routes answer 403 `WalletFeatureDisabled`, submit
+  and the Spark confirmation ignore `confirmation` and the Spark send works, exactly as before the feature, and the app makes no extra request. This switch is the feature's only one: the app has no
   switch of its own and follows `features.transactionPasskeyConfirmation` of `GET /v1/wallet/config`, so while it is
   on the app confirms each payment (with the passkey, an e-mail account with its wallet password) and this service
   checks it. An app version that does not know the feature yet sends no confirmation and gets 403
@@ -428,8 +465,10 @@ backed by a mainnet network of the registry with the same name and family.
 
 The Breez SDK runs in the sync service; the device only signs ([docs/spark-spike.md](docs/spark-spike.md)). These
 routes connect the two through the database of wallet-api only: they read and write the Spark tables of migrations
-`1798200000000-SparkWallet` and `1798360000000-SparkIdentityProof`, read the Lightning-address table of
-`1799240000000-SparkLightningAddress`, and reach nothing else.
+`1798200000000-SparkWallet`, `1798360000000-SparkIdentityProof`, `1799250000000-SparkSendRenew`,
+`1799260000000-SparkSendSignContext`, `1799290000000-SparkReceiveFiat` and `1799310000000-SparkSendConfirmation`,
+read the Lightning-address table of `1799240000000-SparkLightningAddress` and the current price the sync service
+keeps (`price_quote`, for a send amount in fiat), and reach nothing else.
 
 A Spark identity is bound to an account only when the device proves that it holds the identity key: storing the Spark
 address (`PUT /v1/wallet/addresses`) and starting a session each need a signature of a challenge of
@@ -438,33 +477,42 @@ address (`PUT /v1/wallet/addresses`) and starting a session each need a signatur
 
 A send goes to a mainnet Spark address (with an amount) or a mainnet BOLT11 invoice only; a Lightning address, an
 LNURL or anything else is refused before a request is stored, because the SDK would have to ask a third-party server
-about it. An invoice has at most one send that is open or whose outcome is not known yet. A send runs `requested` → `prepared` (the sync service built the package) → `signed` (the device signed it)
-→ `publishing` → `published`. It ends `refused` when the device declines the package, `expired` when it is not signed
-and published within its lifetime, `failed` when the SDK refuses it, and `unknown` when a publish ended without a
-certain outcome; the sync service then settles it from the wallet's payments and never publishes it a second time.
+about it. What counts as an invoice is decided by the decoder of section "Destination" (the bech32 checksum, the
+prefix `lnbc`, the amount, and tagged fields that fill the data exactly), so `POST /v1/wallet/destination` and
+`POST /v1/wallet/spark/send` never disagree about one. An invoice has at most one send that is open or whose outcome
+is not known yet. A send runs `requested` → `prepared` (the sync service built the package) → `signed` (the device
+signed it) → `publishing` → `published`. It ends `refused` when the device declines the package, `expired` when it is
+not signed and published within its lifetime, `failed` when the SDK refuses it, and `unknown` when a publish ended
+without a certain outcome; the sync service then settles it from the wallet's payments and never publishes it a second
+time. A send the device has not signed can be renewed (`POST send/:id/renew`): it goes back to `requested` and gets a
+new package. The details of the send routes are in "Spark sends" below.
 
 **Guard order:** the spark family first (403 `WalletFamilyDisabled` while it is off, before the token check and any
 lookup), then the session (401 without a valid session), then body and parameter validation (400), then the route.
 `GET lightning-address` checks the feature `lightningAddress` between the family and the session (403
 `WalletFeatureDisabled` while it is off, before the token check and any lookup).
 
-| Route                                             | Does                                                                                                     |
-| ------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
-| `POST /v1/wallet/spark/identity-challenge`        | a challenge for `identityPublicKey` and `purpose` (`address` or `session`), valid 120 s, single use      |
-| `PUT /v1/wallet/spark/session`                    | starts the device session for the identity of the account's Spark address, with `challenge`, `signature` |
-| `DELETE /v1/wallet/spark/session`                 | ends the session (204)                                                                                   |
-| `GET /v1/wallet/spark/state`                      | session (live or not), wallet status, balance, sync time                                                 |
-| `GET /v1/wallet/spark/sign-requests`              | the pending sign requests; `waitSeconds` 0–25 waits on the database; every call marks the session seen   |
-| `POST /v1/wallet/spark/sign-requests/:id/answer`  | stores the device's answer (204)                                                                         |
-| `POST /v1/wallet/spark/sign-requests/:id/refusal` | stores the device's refusal, a short code only (204)                                                     |
-| `GET /v1/wallet/spark/payments`                   | the payment history, `offset` 0–10000, `limit` 1–100                                                     |
-| `POST /v1/wallet/spark/receive`                   | a receive request (`bolt11` or `sparkAddress`)                                                           |
-| `GET /v1/wallet/spark/receive/:id`                | its status and, once ready, the invoice or address                                                       |
-| `POST /v1/wallet/spark/send`                      | a send request (Spark address with amount, or BOLT11 invoice)                                            |
-| `GET /v1/wallet/spark/send/:id`                   | its status and, once prepared, the package the device checks and signs                                   |
-| `POST /v1/wallet/spark/send/:id/signature`        | stores the device's signature of a prepared, unexpired package                                           |
-| `POST /v1/wallet/spark/send/:id/refusal`          | closes a prepared send the device will not sign, a short code only                                       |
-| `GET /v1/wallet/spark/lightning-address`          | the wallet's own Lightning address from its stored row (below); feature `lightningAddress`               |
+| Route                                             | Does                                                                                                                                               |
+| ------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `POST /v1/wallet/spark/identity-challenge`        | a challenge for `identityPublicKey` and `purpose` (`address` or `session`), valid 120 s, single use                                                |
+| `PUT /v1/wallet/spark/session`                    | starts the device session for the identity of the account's Spark address, with `challenge`, `signature`                                           |
+| `DELETE /v1/wallet/spark/session`                 | ends the session (204)                                                                                                                             |
+| `GET /v1/wallet/spark/state`                      | session (live or not), wallet status, balance, sync time                                                                                           |
+| `GET /v1/wallet/spark/sign-requests`              | the pending sign requests; `waitSeconds` 0–25 waits on the database; every call marks the session seen                                             |
+| `POST /v1/wallet/spark/sign-requests/:id/answer`  | stores the device's answer (204)                                                                                                                   |
+| `POST /v1/wallet/spark/sign-requests/:id/refusal` | stores the device's refusal, a short code only (204)                                                                                               |
+| `GET /v1/wallet/spark/payments`                   | the received and sent Lightning and Spark payments ("Spark payments" below), `offset` 0–10000, `limit` 1–100                                       |
+| `POST /v1/wallet/spark/receive`                   | a receive request (`bolt11` or `sparkAddress`); an invoice's amount in sats or fiat                                                                |
+| `GET /v1/wallet/spark/receive/:id`                | its status and, once ready, the invoice or address                                                                                                 |
+| `POST /v1/wallet/spark/send`                      | a send request (Spark address with amount, or BOLT11 invoice), amount in sats or fiat, with a request id                                           |
+| `GET /v1/wallet/spark/send/:id`                   | its status and, once prepared, the package the device checks and signs with its sign context, or the leaf swap to confirm first                    |
+| `POST /v1/wallet/spark/send/:id/confirm/begin`    | the passkey challenge of a prepared send, bound to its id, request id, destination, amount, fee and swap; feature `transactionPasskeyConfirmation` |
+| `POST /v1/wallet/spark/send/:id/confirm`          | stores that the user confirmed a prepared send (with `confirmation` while `transactionPasskeyConfirmation` is on); a leaf swap then runs, once     |
+| `POST /v1/wallet/spark/send/:id/signature`        | stores the device's signature of a prepared, unexpired package (while `transactionPasskeyConfirmation` is on: of a confirmed one)                  |
+| `POST /v1/wallet/spark/send/:id/refusal`          | closes a prepared send the device will not sign, a short code only: `refused`, or `failed` for the code `answer-too-large`                         |
+| `POST /v1/wallet/spark/send/:id/renew`            | sends a prepared send the device has not signed back to be prepared again                                                                          |
+| `GET /v1/wallet/spark/sends`                      | the sends that are not final, and those that became final in the last 24 hours                                                                     |
+| `GET /v1/wallet/spark/lightning-address`          | the wallet's own Lightning address from its stored row (below); feature `lightningAddress`                                                         |
 
 `GET /v1/wallet/spark/lightning-address` reads the account's stored Spark address and the row of
 `spark_lightning_address` of its identity. No route and no process of this service writes that table, so without a
@@ -477,26 +525,521 @@ row the answer is `pending`. Response 200, one of:
 
 Error codes of these routes, besides `WalletFamilyDisabled`, `SessionRequired`, and validation errors:
 
-| Code                          | Status | When                                                                                    |
-| ----------------------------- | ------ | --------------------------------------------------------------------------------------- |
-| `SparkAddressMissing`         | 409    | the account has no stored Spark address, so no session can be started                   |
-| `SparkIdentityMismatch`       | 409    | the session's identity is not that of the stored Spark address                          |
-| `SparkIdentityProofRequired`  | 400    | a Spark address or session without `challenge` or without `signature`                   |
-| `SparkIdentityProofInvalid`   | 403    | the challenge is unknown, used, expired or for another purpose, or the signature fails  |
-| `SparkIdentityInUse`          | 409    | another account holds a live session on this identity                                   |
-| `SparkSessionRequired`        | 409    | sign requests are polled without a live device session                                  |
-| `SparkRequestNotFound`        | 404    | no sign, receive, or send request of this id for the account                            |
-| `SparkRequestClosed`          | 409    | the request was already answered, refused, signed, or is not in the state for this step |
-| `SparkRequestExpired`         | 410    | the sign request or the prepared package has expired                                    |
-| `SparkAnswerTooLarge`         | 413    | an answer or signature is larger than 64 KB, or not JSON                                |
-| `SparkTooManyOpenRequests`    | 429    | the account already has 10 open receive requests, or 10 open sends                      |
-| `SparkDestinationUnsupported` | 400    | the destination is neither a mainnet Spark address nor a mainnet BOLT11 invoice         |
-| `SparkAmountRequired`         | 400    | a send to a Spark address has no amount                                                 |
-| `SparkInvoiceSendOpen`        | 409    | the account has a send to this invoice that is open or not settled yet                  |
+| Code                          | Status | When                                                                                         |
+| ----------------------------- | ------ | -------------------------------------------------------------------------------------------- |
+| `SparkAddressMissing`         | 409    | the account has no stored Spark address, so no session can be started                        |
+| `SparkIdentityMismatch`       | 409    | the session's identity is not that of the stored Spark address                               |
+| `SparkIdentityProofRequired`  | 400    | a Spark address or session without `challenge` or without `signature`                        |
+| `SparkIdentityProofInvalid`   | 403    | the challenge is unknown, used, expired or for another purpose, or the signature fails       |
+| `SparkIdentityInUse`          | 409    | another account holds a live session on this identity                                        |
+| `SparkSessionRequired`        | 409    | sign requests are polled without a live device session                                       |
+| `SparkRequestNotFound`        | 404    | no sign, receive, or send request of this id for the account                                 |
+| `SparkRequestClosed`          | 409    | the request was already answered, refused, signed, or is not in the state for this step      |
+| `SparkRequestExpired`         | 410    | the sign request or the prepared package has expired                                         |
+| `SparkAnswerTooLarge`         | 413    | an answer or signature is larger than 512 KiB as serialized JSON, or not JSON                |
+| `SparkTooManyOpenRequests`    | 429    | the account already has 10 open receive requests, or 10 open sends                           |
+| `SparkDestinationUnsupported` | 400    | the destination is neither a mainnet Spark address nor a mainnet BOLT11 invoice              |
+| `SparkAmountRequired`         | 400    | a send to a Spark address has no amount                                                      |
+| `SparkAmountConflict`         | 400    | a send or a receive with `amountSats` and `amountFiat` at once                               |
+| `SparkAmountInvalid`          | 400    | `amountFiat` is malformed, worth more than all bitcoin, or given for a Spark-address receive |
+| `SparkInvoiceSendOpen`        | 409    | the account has a send to this invoice that is open or not settled yet; `sendId` names it    |
+| `SparkInvoiceExpired`         | 410    | the invoice of a new send, or of a send to renew, has expired                                |
+| `SparkRequestIdConflict`      | 409    | `clientRequestId` belongs to a send of the account with another destination or amount        |
+| `PricesNotSynced`             | 503    | `amountFiat` without a price of the last 60 seconds for its currency (the code of "Prices")  |
 
-While the feature `transactionPasskeyConfirmation` is on, `POST /v1/wallet/spark/send` and
-`POST /v1/wallet/spark/send/:id/signature` answer 403 `TransactionConfirmationRequired` after the validation of the
-body and store nothing: a Spark send takes no passkey confirmation yet (section "Transaction confirmation").
+The limit of an answer and of a signature is 512 KiB (524,288 bytes) of the value as this service serializes it again
+(compact JSON, UTF-8), `SPARK_LIMITS.maxAnswerBytes`. An answer grows with the number of leaves it covers: the answer
+to `prepareClaim` for a swap of 14 leaves was 74,664 bytes, and under the former limit of 64 KiB every retry was
+refused, so the send never ended. The request body adds only its field name (`{"answer":…}`, 11 bytes; `{"signature":…}`,
+14 bytes), so the largest accepted answer arrives in a body of 524,299 bytes, about half of the 1 MB (1,048,576 bytes)
+JSON body limit. A body over 1 MB is refused before the route with 413 `PayloadTooLarge`, whatever it holds. The sync service keeps the answers below it: it asks a device to sign for at most 48 leaves at once, and a send or
+a claim over more ends with the error code `leaf-limit` (a send, `failed`) or `claim-leaf-limit` (the wallet state)
+without a sign request ([docs/sync-service.md](docs/sync-service.md), Spark, "Leaf cap"). A device that gets this 413
+refuses the sign request with the code `answer-too-large`; it does not send the answer again. For the signature of
+a send it closes the send with `POST send/:id/refusal` and the same code. Both end the send the same way: `failed`
+with the error code `answer-too-large`. Every other code of `POST send/:id/refusal` ends the send `refused`.
+
+### Spark sends
+
+`POST /v1/wallet/spark/send` takes:
+
+```json
+{
+  "destination": "lnbc1...",
+  "amountFiat": { "amount": "10.50", "currency": "chf" },
+  "clientRequestId": "0b9d0b1c-6c1f-4d6e-9d1e-0c5c7b6a5f01"
+}
+```
+
+| Field             | Type    | Required          | Meaning                                                                                                                                                                                                                                                                                 |
+| ----------------- | ------- | ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `lookupId`        | string  | no                | instead of `destination`: the id of a resolved LNURL lookup of the account (section "Lookups"); the send pays its invoice ("A send of an LNURL lookup" below)                                                                                                                           |
+| `destination`     | string  | unless `lookupId` | 1 to 2048 characters, at least one that is no white space: a mainnet Spark address or BOLT11 invoice, as `normalized` of `POST /v1/wallet/destination` answers it (a `lightning:` prefix, surrounding white space, and an invoice in upper case are taken as well)                      |
+| `amountSats`      | integer | no                | 1 to 2,100,000,000,000,000                                                                                                                                                                                                                                                              |
+| `amountFiat`      | object  | no                | `{ "amount": string, "currency": string }` instead of `amountSats`: `amount` a decimal string with at most nine digits before the point and at most two after it, without a sign or a leading zero, above zero (`"10.50"`, `"10.5"`, `"10"`); `currency` exactly `chf`, `eur`, or `usd` |
+| `clientRequestId` | string  | no                | a UUID the device makes once per payment intent                                                                                                                                                                                                                                         |
+
+A Spark address needs an amount, `amountSats` or `amountFiat` (400 `SparkAmountRequired` without one); for an invoice
+both are optional. Both at once answer 400 `SparkAmountConflict`. The JSON type check (400 `BadRequest`) covers
+`destination`, `amountSats`, `clientRequestId` (a UUID), and that `amountFiat` is a JSON object; what `amountFiat`
+holds is checked by the service (400 `SparkAmountInvalid`). The checks run in this order: both amounts, the shape of
+`amountFiat`, the destination, the amount a Spark address needs, the request id, the expiry of the invoice, the price.
+
+**A send of an LNURL lookup** ([docs/spark-scan-to-pay.md](docs/spark-scan-to-pay.md), plan PR 10). With `lookupId`
+the destination is the invoice of the lookup's offer, which must be `status` `invoice`: 404 `LnurlLookupNotFound`, 409
+`LnurlLookupNotReady` while it is pending or waits for an amount, 409 `LnurlLookupFailed` for a failed lookup (an
+amount the merchant changed, an expired link, no Lightning) and for an offer whose invoice is not the one it describes
+(its amount, the description hash of the metadata, the network). A `destination` next to it answers 400
+`SparkLookupConflict`, `amountFiat` or an `amountSats` other than the invoice's 400 `SparkAmountConflict`. A lookup
+whose quote or invoice has run out answers 410 `SparkInvoiceExpired`, at the send and again at the signature (`POST
+send/:id/signature` stores nothing then) and at a renewal of the send: the way on is `POST
+/v1/wallet/lnurl/lookups/:id/renew`, a new lookup with the amount the user saw (a changed amount ends it
+`amountChanged`), and a new send. The send keeps the lookup and its offer as they were (`spark_send_request.lnurl_lookup_id`,
+`lnurl_offer`, migration `1799280000000-SparkSendLookup`) and answers them as `lnurl: { lookupId, offer }` (null for
+every other send); `invoiceExpiresAt` is the earlier of the invoice's and the offer's expiry. The offer carries what the
+device checks before it signs, and the link, host, link id, callback and quote with which it can ask the DFX API for
+the same invoice itself (open decision D1), so that check can be added without a change of this answer.
+
+**Amount in fiat.** The service converts `amountFiat` to sats itself, once, with the current price of one bitcoin in
+that currency from `price_quote`, and rounds up to the next sat, so the send never falls short of the amount entered
+(`"10.50"` at a price of 72514.31 is 14480 sats). The conversion is exact: the amount is counted in cents, the price is
+taken as the decimal number it is stored as, and no step uses floating-point arithmetic. A price that is missing, or
+whose last sync is more than 60 seconds ago (what `GET /v1/wallet/prices` calls `stale`), answers 503
+`PricesNotSynced`: a send is never converted with a stale price. The send stores the sats (`amountSats`), the fiat
+amount, and the price used; they never change afterwards, also not when the send is renewed.
+
+**Request id.** `clientRequestId` makes the request safe to send again, for example after its answer was lost. The
+first request with an id stores the send. Every later request of the same account with that id and the same
+`destination` and amount answers that same send as it is now, in whatever state, with 201, and stores nothing; it is
+then checked neither against the clock (an invoice that has expired since) nor against the price nor against the open
+cap. The same amount means the same `amountSats` (or none in both), or the same `amountFiat` (`"10.5"` equals
+`"10.50"`, the currency must match; the sats were fixed by the first request). The same id with another destination or
+amount answers 409 `SparkRequestIdConflict`. Ids are compared in lower case and are unique per account, for good: an
+id is never free again. Two requests with one id at the same time store one send. A send without an id is never taken
+for another one.
+
+**An invoice that has expired** (its timestamp plus its expiry, section "Destination") answers 410
+`SparkInvoiceExpired` and stores nothing.
+
+**A second send to the same invoice.** While the account has a send to an invoice that is `requested`, `prepared`,
+`signed`, `publishing`, or `unknown`, another `POST /v1/wallet/spark/send` to that invoice (without the request id of
+that send) answers 409 `SparkInvoiceSendOpen`, and the error body names that send as `sendId`. This holds also while
+the package of that send has run out by time and the sync service has not set it `expired` yet: the invoice is not
+free, but the user is not stuck. The client reads the send (`GET send/:sendId`) and renews it
+(`POST send/:sendId/renew`), which gives it a new package. Once the sync service has set the send `expired`, it no
+longer holds the invoice: a new `POST` to the invoice stores a new send (201), and the expired one can still be renewed
+as long as no other send holds the invoice.
+
+**Answer.** `POST send`, `GET send/:id`, `POST send/:id/signature`, `POST send/:id/refusal`,
+`POST send/:id/renew`, and `POST send/:id/confirm` answer the send (201 for the five `POST` routes, 200 for `GET`):
+
+```json
+{
+  "id": "5d3c6f0e-8f2b-4a7e-9c55-2c1d7e0a9b11",
+  "destination": "lnbc1...",
+  "kind": "bolt11",
+  "invoiceExpiresAt": "2026-12-11T13:00:00.000Z",
+  "amountSats": 14480,
+  "amountFiat": { "amount": "10.50", "currency": "chf" },
+  "rate": { "currency": "chf", "price": 72514.31, "time": "2026-12-11T11:59:50.000Z" },
+  "clientRequestId": "0b9d0b1c-6c1f-4d6e-9d1e-0c5c7b6a5f01",
+  "status": "prepared",
+  "package": {},
+  "signContext": { "purpose": "send", "leaves": [] },
+  "swap": null,
+  "amountSat": 14480,
+  "feeSat": 3,
+  "target": {},
+  "paymentId": null,
+  "errorCode": null,
+  "createdAt": "2026-12-11T12:00:00.000Z",
+  "preparedAt": "2026-12-11T12:00:02.000Z",
+  "signedAt": null,
+  "publishedAt": null,
+  "expiresAt": "2026-12-11T12:02:02.000Z",
+  "updatedAt": "2026-12-11T12:00:02.000Z"
+}
+```
+
+Every field is always present; one without a value is `null`.
+
+| Field              | Type            | Meaning                                                                                                                                                                                                                                                                                                                                     |
+| ------------------ | --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `id`               | string (UUID)   | the send                                                                                                                                                                                                                                                                                                                                    |
+| `destination`      | string          | the destination as stored: the invoice in lower case, or the Spark address                                                                                                                                                                                                                                                                  |
+| `kind`             | string          | `bolt11` or `sparkAddress`                                                                                                                                                                                                                                                                                                                  |
+| `invoiceExpiresAt` | string or null  | for `bolt11`: when the invoice expires, ISO 8601; `null` for `sparkAddress`                                                                                                                                                                                                                                                                 |
+| `amountSats`       | integer or null | the amount requested, in sats: the request's `amountSats`, or the conversion of `amountFiat`; `null` for an invoice sent without an amount                                                                                                                                                                                                  |
+| `amountFiat`       | object or null  | `{ "amount": string, "currency": string }` as stored (`amount` always with two decimal places); `null` when the amount was not entered in fiat                                                                                                                                                                                              |
+| `rate`             | object or null  | the price `amountFiat` was converted with: `{ "currency": string, "price": number, "time": string }`, `price` the price of one bitcoin in `currency`, `time` the source time of that quote (ISO 8601); `null` without `amountFiat`                                                                                                          |
+| `clientRequestId`  | string or null  | the request id, in lower case                                                                                                                                                                                                                                                                                                               |
+| `status`           | string          | `requested`, `prepared`, `signed`, `publishing`, `published`, `unknown`, `failed`, `refused`, or `expired`                                                                                                                                                                                                                                  |
+| `package`          | any or null     | once prepared: the unsigned package the device checks and signs; `null` while a prepared send waits for its leaf swap (`swap`)                                                                                                                                                                                                              |
+| `signContext`      | object or null  | with `package`: the sign context of the leaves the package gives away, `{ "purpose": "send", "leaves": [...] }` ("The sign context" below). It is handed through as the sync service stored it; the device reads it strictly and signs no package without it                                                                                |
+| `swap`             | object or null  | set when the wallet's leaves have to be swapped with the service provider before the package can be built: `{ "sats": integer, "confirmedAt": string or null }`, the value of the leaves the swap gives away, and when the user confirmed the send with it ("Leaf swap after the confirmation" below); `null` for a send that needs no swap |
+| `amountSat`        | integer or null | once prepared: the amount of the package, in sats                                                                                                                                                                                                                                                                                           |
+| `feeSat`           | integer or null | once prepared: the fee of the package, in sats                                                                                                                                                                                                                                                                                              |
+| `target`           | any or null     | once prepared: the target of the package                                                                                                                                                                                                                                                                                                    |
+| `paymentId`        | string or null  | the id under which the payment is listed once it is sent                                                                                                                                                                                                                                                                                    |
+| `errorCode`        | string or null  | a short code for a send that failed, was refused, or whose outcome is not known                                                                                                                                                                                                                                                             |
+| `createdAt`        | string          | ISO 8601                                                                                                                                                                                                                                                                                                                                    |
+| `preparedAt`       | string or null  | when the current package was prepared                                                                                                                                                                                                                                                                                                       |
+| `signedAt`         | string or null  | when the device signed                                                                                                                                                                                                                                                                                                                      |
+| `publishedAt`      | string or null  | when the package was published                                                                                                                                                                                                                                                                                                              |
+| `expiresAt`        | string or null  | when the current package expires: it must be signed and published before                                                                                                                                                                                                                                                                    |
+| `updatedAt`        | string          | ISO 8601                                                                                                                                                                                                                                                                                                                                    |
+
+To show fiat next to the sats and the fee, the client multiplies with `rate.price` when the send has a `rate`, and
+with the price of `GET /v1/wallet/prices` otherwise.
+
+**The sign context.** The device signs a FROST share only for a refund transaction it built itself, so it needs the
+data of the leaves it signs for. The sync service hands it over, and the device checks all of it again
+([docs/spark-spike.md](docs/spark-spike.md), section 6.3): `signContext` of a send for the leaves of its package
+(purpose `send`), and `request.context` of a sign request, next to `request.args`, for the leaves of a
+`prepareTransfer` (purpose `swap`) and of a `prepareClaim` (purpose `claim`). The endpoints hand both through
+unchanged. Its form, all hex in lower case, with no other field:
+
+```json
+{
+  "purpose": "send",
+  "leaves": [
+    {
+      "leafId": "019c5a1e-3d2b-7a90-8f4e-6b1c2d3e4f50",
+      "nodeTx": "0300000001...",
+      "directTx": "0300000001...",
+      "refundSequence": 1073743824,
+      "verifyingKey": "02..."
+    }
+  ]
+}
+```
+
+| Field            | Type    | Meaning                                                                                |
+| ---------------- | ------- | -------------------------------------------------------------------------------------- |
+| `purpose`        | string  | `send`, `swap`, or `claim`                                                             |
+| `leaves`         | array   | 1 to 48 entries: exactly the leaves the package or the request names, each once        |
+| `leafId`         | string  | the id of the leaf                                                                     |
+| `nodeTx`         | string  | the leaf's node transaction, raw, as hex (at most 4096 bytes)                          |
+| `directTx`       | string  | the leaf's direct transaction, raw, as hex; the field is absent for a leaf without one |
+| `refundSequence` | integer | the sequence of input 0 of the leaf's refund transaction as it is before the request   |
+| `verifyingKey`   | string  | the leaf's verifying key, 33 bytes compressed, as hex                                  |
+
+**Leaf swap after the confirmation.** A wallet holds its sats in leaves of fixed values. When they do not add up to
+amount plus fee, they have to be swapped with the service provider first, and the device signs such a swap only
+inside a send the user confirmed. So the send is prepared without a package: `status` `prepared`, `package` `null`,
+`amountSat` and `feeSat` set, and `swap: { "sats": ..., "confirmedAt": null }`. The client shows amount, fee and the
+swap; after the user's yes the device calls
+
+`POST /v1/wallet/spark/send/:id/confirm` (body `{ confirmation }` while `transactionPasskeyConfirmation` is on, see
+below; anything else of a body is ignored). The route only writes the database. The sync service then carries out that one swap and stores the package with its `signContext`; the send
+stays `prepared`, now with `package` and `swap.confirmedAt`, and is signed with `POST send/:id/signature` as any
+other.
+
+| The send is                                                          | Answer                                        |
+| -------------------------------------------------------------------- | --------------------------------------------- |
+| `prepared` without a package, `swap` set, not confirmed, not run out | 201, the send with `swap.confirmedAt`         |
+| confirmed already (with or without its package by now)               | 201, the send as it is; nothing changes       |
+| `prepared` with its package and `swap` `null`                        | 201, the send as it is (no swap to carry out) |
+| not `prepared` (requested, signed, failed, refused, expired, ...)    | 409 `SparkRequestClosed`                      |
+| `prepared` for its swap, run out before the confirmation             | 410 `SparkRequestExpired`; `renew` it         |
+| not a send of the account                                            | 404 `SparkRequestNotFound`                    |
+
+The swap the user confirms is the one shown: the sync service keeps the SDK's swap package of the prepare and carries
+out exactly that one, as long as its leaves are still held and worth the value shown (SDK 0.28.3 picks the leaves of a
+swap in an order that changes between two builds, so a swap built anew at the confirmation could differ with nothing
+changed). When the swap shown can no longer be carried out (amount or fee changed, its leaves are spent or worth
+something else), nothing is signed and the send is offered anew: it is `requested` again and prepared with the swap of
+then, which the user confirms again (`swap.confirmedAt` is null again).
+
+One confirmation, one swap: the confirmation is stored once, and the sync service takes it once. `POST
+send/:id/signature` for a send without a package answers 409 `SparkRequestClosed`. A renewal clears `signContext`
+and `swap` with the package, so a renewed send that still needs a swap is confirmed again. A send that cannot be
+prepared or swapped ends `failed` with one of these `errorCode` values, besides the ones above: `sign-context` (the
+sync service has no leaf data to hand over), `package-value` (the leaves of the package are not worth exactly amount
+plus fee), `swap-cap` (the swap would give away more than 1,000,000 sats), `swap-changed` (after the swap, the package
+is not the payment the user confirmed), `swap-incomplete` (the leaves still do not add up after the swap),
+and `swap-interrupted` (the outcome of the swap is unknown: its publish failed, or the sync service stopped during
+the swap; what it moved comes back with a later sync). The states, what a repeated request does at each
+point, and what remains to be trusted are in [docs/spark-spike.md](docs/spark-spike.md), sections 6.4 and 6.5.
+
+`POST /v1/wallet/spark/send/:id/renew` takes no body (one that is sent is ignored). It is for a prepared send the
+device has not signed: the package ran out before the user confirmed, or the user wants a current one.
+
+| The send is                                                            | Answer                                                 |
+| ---------------------------------------------------------------------- | ------------------------------------------------------ |
+| `prepared`, not signed (its package valid or run out by time)          | 201, the send: `requested` again                       |
+| `expired`, never signed (the sync service set it so)                   | 201, the send: `requested` again                       |
+| `requested` (renewed before, or not prepared yet)                      | 201, the send as it is; nothing changes                |
+| `signed`, `publishing`, `published`, `unknown`, `failed`, or `refused` | 409 `SparkRequestClosed`                               |
+| `expired` after the device signed it                                   | 409 `SparkRequestClosed`                               |
+| to an invoice that has itself expired                                  | 410 `SparkInvoiceExpired`                              |
+| `expired`, and another send holds its invoice by now                   | 409 `SparkInvoiceSendOpen`, with that send as `sendId` |
+| `expired`, and the account has 10 open sends                           | 429 `SparkTooManyOpenRequests`                         |
+| not a send of the account                                              | 404 `SparkRequestNotFound`                             |
+
+A renewed send keeps its `id`, `destination`, `amountSats`, `amountFiat`, `rate`, `clientRequestId`, and `createdAt`.
+Its `package`, `amountSat`, `feeSat`, `target`, `paymentId`, `errorCode`, `preparedAt`, and `expiresAt` are `null`
+again until the sync service has prepared a new package, and the time the sync service waits for a device session
+(`SPARK_REQUEST_TIMEOUT_SECONDS`) starts again. The database carries the renewal out itself (a trigger of migration
+`1799250000000-SparkSendRenew`): only a send that is `prepared` or `expired` and has no signature can go back to
+`requested`, for the endpoints and the sync service alike, and its old package is cleared in the same step. A send
+with a signature is therefore never prepared again, and nothing is published twice: the sync service publishes only a
+`signed` send, once (docs/sync-service.md, "Publishing once"). The endpoints need no new right for it: they may still
+write only `status`, `signature`, `signed_at`, `error_code`, and `updated_at` of a send, and may newly insert
+`client_request_id` and the four fiat columns. Migration `1799260000000-SparkSendSignContext` adds `sign_context`,
+`swap_sats`, `confirmed_at`, and `swap_started_at`: the endpoints may update `confirmed_at` and none of the others,
+the sync service the other three and never `confirmed_at`, so the sync service cannot confirm a swap for the user.
+
+`GET /v1/wallet/spark/sends` lists the sends of the account, from the database only, so the device needs no storage
+of its own for an unfinished payment (owner decision of 2026-12-11: that logic belongs in this service). After a
+restart, or on another device of the account, the client reads the list and goes on with each send by its `status`; it
+finds the payment intents it started by `clientRequestId`. Guards as every Spark route (family, then session).
+
+- Query `open` (optional): exactly `true` or `false`; anything else answers 400 `BadRequest`.
+- Without `open`, or with `open=false`: every send that is not final (`requested`, `prepared`, `signed`, `publishing`,
+  `unknown`), and every send that became final (`published`, `failed`, `refused`, `expired`) within the last 24 hours,
+  so the client can show the end of a payment it started.
+- With `open=true`: only the sends that are not final.
+- Bounds: at most 50 sends that are not final (the newest; an account has at most 10 open sends, the rest is room for
+  sends with an `unknown` outcome) and at most 20 final ones (those that ended last). There is no paging.
+- Order: newest first by `createdAt`.
+
+Response 200, `sends` always present (empty when there is none), each entry exactly the send of `GET send/:id` above,
+`clientRequestId` included:
+
+```json
+{ "sends": [{ "id": "5d3c6f0e-8f2b-4a7e-9c55-2c1d7e0a9b11", "status": "prepared", "clientRequestId": null }] }
+```
+
+(The example shows three of the fields of a send.) The route raises no code of its own. The payment history is
+`GET /v1/wallet/spark/payments`; a `published` send names its payment there as `paymentId`.
+
+`POST send/:id/signature` answers 410 `SparkRequestExpired` for a package that has run out by time and 409
+`SparkRequestClosed` for a send that is not `prepared`; after a 410 the client renews the send.
+
+## Destination
+
+`POST /v1/wallet/destination` tells the wallet's one send field what it was given: the raw text of a QR code, a paste
+or a manual entry. The app sends the text as it is and shows what the answer says; it decodes nothing itself
+(section "Where the logic lives"). The route decodes its input and reads the family switches. It reaches no other
+service and reads no table besides the session: an LNURL or a Lightning address needs a lookup at another server, which
+only the sync service makes; this route never looks one up ([docs/architecture-rule.md](docs/architecture-rule.md)).
+
+The route is behind the feature switch `destinationCheck` of `walletFeatures` (`src/config/environments/<env>.ts`;
+`GET /v1/wallet/config` answers it under `features`):
+
+| Environment (`ENVIRONMENT`) | `destinationCheck` |
+| --------------------------- | ------------------ |
+| `prd`                       | `false`            |
+| `stg`                       | `false`            |
+| `dev`                       | `true`             |
+| `loc`                       | `false`            |
+
+`loc` follows Production (section "Features"); the tests of the feature switch it on themselves.
+
+**Guard order:** the feature switch first (403 `WalletFeatureDisabled` while it is off, before the session check), then
+the session (401 `SessionRequired` without one, 401 `SessionInvalid` for one that is not live), then the JSON type
+check of the body (400 `BadRequest`), then the budget of the account (429 `DestinationRateLimited`: 60 requests per
+account and minute in each running instance, refusals included), then the classification. The route belongs to no
+wallet family: it answers while `bitcoin` or `spark` is off.
+
+Request:
+
+```json
+{ "input": "bitcoin:bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4?amount=0.001", "blockchain": "Bitcoin" }
+```
+
+- `input` (required): a string of 1 to 2048 characters with at least one character that is no white space. Surrounding
+  white space is dropped.
+- `blockchain` (optional, default `Bitcoin`): the blockchain id of the Bitcoin routes the wallet pays on, a string of
+  at most 64 characters. A Bitcoin address is read for this network, exactly as
+  `POST /v1/wallet/bitcoin/:blockchain/prepare` reads its destination. An id the Bitcoin routes do not answer for
+  (unknown, or `BitcoinRegtest` on `prd`) answers 404 `EsploraNotConfigured`, their code, whatever the input is.
+
+Response 200 (the route stores nothing, so it does not answer 201):
+
+```json
+{
+  "kind": "bitcoinAddress",
+  "family": "bitcoin",
+  "normalized": "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+  "blockchain": "Bitcoin",
+  "amountSats": 100000,
+  "amountSource": "uri"
+}
+```
+
+| Field           | Type    | Present                                                                  | Meaning                                                                                                                                                                        |
+| --------------- | ------- | ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `kind`          | string  | always                                                                   | `bolt11`, `sparkAddress`, `bitcoinAddress`, and while the lookup `lnurl` is on `lnurlPay` or `lightningAddress`                                                                |
+| `family`        | string  | always                                                                   | the wallet family that pays it: `spark` for `bolt11` and `sparkAddress`, `bitcoin` else                                                                                        |
+| `normalized`    | string  | always                                                                   | the destination as the send routes take it: the invoice in lower case without a prefix, the Spark address, or the Bitcoin address in its canonical form (bech32 in lower case) |
+| `blockchain`    | string  | for `bitcoinAddress`                                                     | the blockchain id for `/v1/wallet/bitcoin/:blockchain/prepare`: the request's, or `Bitcoin`                                                                                    |
+| `amountSats`    | integer | when an amount is named                                                  | the amount to pay, in sats: the amount of the invoice, or the `amount` of a BIP-21 URI                                                                                         |
+| `amountSource`  | string  | with `amountSats`                                                        | `invoice`: the amount the BOLT11 invoice carries; `uri`: the `amount` of a BIP-21 URI                                                                                          |
+| `uriAmountSats` | integer | for `bolt11` from a BIP-21 URI whose `amount` differs from the invoice's | the `amount` of the URI, in sats; `amountSats` is the invoice's                                                                                                                |
+| `expiresAt`     | string  | for `bolt11`                                                             | when the invoice expires, ISO 8601                                                                                                                                             |
+| `address`       | string  | for `lightningAddress`                                                   | the Lightning address in lower case                                                                                                                                            |
+
+What the input can be:
+
+- **A BOLT11 invoice** of Bitcoin mainnet (`lnbc...`), in all lower or all upper case, with or without the prefix
+  `lightning:` (any letter case): `kind` `bolt11`. The decoder (`src/spark/bolt11.ts`) is pure and checks the form
+  only: the bech32 checksum, the prefix, the amount, and that the tagged fields fill the data between the timestamp and
+  the signature exactly. It verifies no signature and asks for no field (payment secret, features; it reads the
+  payment hash and the description hash for the LNURL checks of the sync service but requires neither); the SDK in
+  the sync service does that when it prepares the payment, so an invoice this route accepts can still fail
+  there. `amountSats` is the invoice's amount; an invoice without an amount has none. BOLT11 counts millisatoshi: an
+  amount that is no whole number of sats is rounded up to the next sat (1500 millisatoshi answer 2). `expiresAt` is
+  the invoice's timestamp plus its expiry field `x` (the first one), 3600 seconds without one; an expiry of more than
+  100 years is held at 100 years.
+- **A Spark address** of mainnet (`spark1...`, lower case only, the rules of section "Spark addresses"), with or
+  without the prefix `lightning:`: `kind` `sparkAddress`, never with an amount.
+- **A Bitcoin address** on the network of `blockchain` (P2PKH, P2SH, P2WPKH, P2WSH, or P2TR): `kind`
+  `bitcoinAddress`.
+- **An LNURL-pay or a Lightning address of a reachable host**, only while the lookup `lnurl` of `walletLookups` is on
+  (section "Lookups"): an LNURL (`lnurl1...`, with or without
+  `lightning:`), an `lnurlp://` URI, a link with an LNURL in its `lightning` parameter (the DFX payment page
+  `https://app.dfx.swiss/pl?lightning=LNURL1...`), a DFX API payment-link URL (`/v1/lnurlp/<id>`, `/v1/plp`,
+  `/v1/paymentLink/payment`): `kind` `lnurlPay`; `name@domain`: `kind` `lightningAddress` with `address`. `normalized`
+  is the URL of the pay request. The host must be on the fixed list of the environment (`resolver` `service`: the sync
+  service resolves it in a lookup, src/sync/lnurl/lnurl-resolver.ts) or, owner decision D2, a third-party LNURL
+  server: a public name over https on the default port without user info (`resolver` `device`: the device fetches the
+  pay request and the invoice itself and sends that invoice as a BOLT11 destination; this service asks nothing there;
+  `src/config/lnurl-hosts.ts`, [docs/spark-scan-to-pay.md](docs/spark-scan-to-pay.md), section 4; OpenCryptoPay only
+  on the fixed list); every other host answers `DestinationUnsupported` with `reason` `hostNotAllowed` and the sentence of that
+  reason as `userMessage` ("This payment request leads to a server the wallet does not pay. …",
+  `WALLET_ERROR_REASONS`), and LNURL-withdraw, -auth and -channel answer `DestinationUnsupported` as well. While the
+  lookup is off every LNURL and Lightning address answers `DestinationUnsupported` as below.
+- **A BIP-21 URI**, `bitcoin:<address>?amount=<BTC>&lightning=<invoice>`; the scheme and the parameter names in any
+  letter case, values percent-decoded, unknown parameters ignored. When it carries a `lightning` invoice that a send
+  can still pay (a mainnet BOLT11 invoice that has not expired) and the spark family is on, the answer is that invoice
+  (Lightning first); the address is then not looked at. Next, when its `lightning` value is an LNURL-pay or a
+  Lightning address that the item above would answer (the spark family and the lookup `lnurl` on, a reachable host, no
+  LNURL-withdraw, -auth or -channel), the answer is that `lnurlPay` or `lightningAddress`, with the URI's `amount` as
+  below (Lightning first as well); a `lightning` value that the item above would refuse is not answered as a refusal,
+  since the URI names an address to pay instead. That address is never paid silently (owner decision of 2026-12-17):
+  the answer carries `fallback: { from: "lightning", reason }`, the reason being `expired` or `otherNetwork` (an
+  invoice), `hostNotAllowed` (an LNURL-pay or Lightning address of a host that is not listed), `unsupported` (the spark
+  family or the lookup is off, LNURL-withdraw, -auth or -channel, a Spark address) or `unrecognized`; the client shows
+  the payment as on-chain, not Lightning, with its on-chain fee, and the user confirms that. A URI without a
+  `lightning` value has no `fallback`. Otherwise the answer is the address, with `amount` converted to sats digit by digit (no floating point): up to
+  eight decimal places, further ones only zeros, at most 21 million BTC; an `amount` of zero counts as none. A URI
+  without an address (`bitcoin:?lightning=...`) answers what its `lightning` value is by the rules of this list.
+
+**The amount of a BIP-21 URI with a Lightning answer** (owner decision of 2026-12-11). `amountSource` says where
+`amountSats` comes from, so nothing has to be guessed:
+
+- The invoice carries an amount: `amountSats` is the invoice's amount and `amountSource` is `invoice`. That amount is
+  what Lightning pays; the client sends the Spark send without an amount. When the URI names another `amount`, the
+  answer also carries it as `uriAmountSats` (the invoice's amount stays `amountSats`), so the client can show that the
+  two differ; the URI's amount is never paid and never silently dropped. The two are compared in sats, the invoice's
+  rounded up as above; equal amounts answer no `uriAmountSats`.
+- The invoice carries no amount and the URI names one: `amountSats` is the URI's `amount`, converted exactly as for
+  the address, and `amountSource` is `uri`. The client shows it for confirmation and sends it with the Spark send as
+  `amountSats`, because the invoice itself fixes none.
+- Neither names an amount: no `amountSats` and no `amountSource`; the user enters one.
+
+For a `bitcoinAddress` answer `amountSource` is always `uri`. A URI without an address whose `lightning` value is a
+Spark address or a Bitcoin address takes the URI's `amount` the same way (`amountSource` `uri`).
+
+Errors, besides `WalletFeatureDisabled`, the session codes, `BadRequest`, and `EsploraNotConfigured`. All five are in
+the catalog `src/common/wallet-error-catalog.ts`, so the answer adds `userMessage` and `retryable` (section "Bitcoin
+on-chain"):
+
+| Code                      | Status | When                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| ------------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `DestinationUnrecognized` | 400    | the text is none of the above, or a BIP-21 URI that is malformed (an `amount` that is no exact number of sats, `amount` or `lightning` given twice, a value that cannot be percent-decoded, an address that is none)                                                                                                                                                                                                                 |
+| `DestinationUnsupported`  | 400    | recognised but not offered: an LNURL (`lnurl1...`, or a URI with the scheme `lnurlp`, `lnurlw`, `lnurlc`, or `keyauth`) or a Lightning address (`name@domain`) while the lookup `lnurl` is off; while it is on, LNURL-withdraw, -auth and -channel and a target of a host that is not listed; a BOLT11 invoice or Spark address while `spark` is off, a Bitcoin address while `bitcoin` is off, a BIP-21 URI with a `req-` parameter |
+| `DestinationOtherNetwork` | 400    | a BOLT11 invoice of testnet, signet, or regtest (`lntb`, `lntbs`, `lnbcrt`), a Spark address of a test network (`sparkt`, `sparks`, `sparkrt`, `sparkl`), or a Bitcoin address that is valid on another Bitcoin network than `blockchain`                                                                                                                                                                                            |
+| `DestinationExpired`      | 400    | a mainnet BOLT11 invoice whose `expiresAt` is not in the future                                                                                                                                                                                                                                                                                                                                                                      |
+| `DestinationRateLimited`  | 429    | the account used its 60 requests of the last minute                                                                                                                                                                                                                                                                                                                                                                                  |
+
+The order of the checks for a Spark destination is: family off (`DestinationUnsupported`), other network
+(`DestinationOtherNetwork`), expired (`DestinationExpired`); for a Bitcoin address: no address at all
+(`DestinationUnrecognized`), family off (`DestinationUnsupported`), other network (`DestinationOtherNetwork`). Spark is
+off in every environment today ("Wallet families"), so an invoice or a Spark address answers `DestinationUnsupported`
+there, and a unified QR code answers its Bitcoin address.
+
+One source of truth: the classifiers are those of the routes that carry the payment out. A `bolt11` or `sparkAddress`
+answer is exactly what `POST /v1/wallet/spark/send` takes as `destination` (`readSparkInput`,
+`src/spark/spark-destination.ts`), and a `bitcoinAddress` answer exactly what
+`POST /v1/wallet/bitcoin/:blockchain/prepare` takes on that blockchain (`readDestination`,
+`src/bitcoin/bitcoin-network.ts`). This route does not check what only those routes can know: the balance, the dust
+limit, an address of the wallet itself, or whether the SDK can pay the invoice.
+
+### Spark payments
+
+`GET /v1/wallet/spark/payments` lists the Lightning and Spark payments of the account, received and sent, from the
+database only: the rows the sync service stored from the wallet's payments (`spark_payment`). It is the list a client
+shows as the Lightning part of its history; the client needs no logic of its own and no knowledge of the SDK. Guards as
+every Spark route (family, then session).
+
+- Query `offset` (0 to 10000, default 0) and `limit` (1 to 100, default 20); anything else answers 400 `BadRequest`.
+- Order: newest first by `time`. `offset` and `limit` count the payments of this list.
+- A payment the SDK reports with another method (a token, an on-chain deposit or withdrawal) is not listed: this
+  service starts none, and its amount is no amount in sats of this list.
+
+Response 200, `payments` always present (empty when there is none):
+
+```json
+{
+  "payments": [
+    {
+      "id": "0193f0a1-7c5e-7d2a-9a41-5d3c6f0e8f2b",
+      "direction": "out",
+      "kind": "lightning",
+      "status": "completed",
+      "amountSats": 2500,
+      "feeSats": 3,
+      "time": "2026-12-14T10:15:30.000Z",
+      "invoice": "lnbc25u1p…",
+      "address": null,
+      "description": "tea"
+    }
+  ]
+}
+```
+
+| Field         | Type           | Meaning                                                                                                                                                      |
+| ------------- | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `id`          | string         | the id of the payment, unique per account and stable; `paymentId` of a send (`GET send/:id`) names it                                                        |
+| `direction`   | string         | `in` (received) or `out` (sent); no other value                                                                                                              |
+| `kind`        | string         | `lightning` (paid over a BOLT11 invoice) or `spark` (a transfer between Spark wallets); no other value                                                       |
+| `status`      | string         | `pending` (not final yet), `completed` (final: the amount arrived or left), or `failed` (final: nothing arrived or left); no other value                     |
+| `amountSats`  | number         | the amount in sats, without the fee; a whole number                                                                                                          |
+| `feeSats`     | number         | the fee the wallet paid in sats                                                                                                                              |
+| `time`        | string         | the time of the payment, ISO 8601 in UTC with milliseconds                                                                                                   |
+| `invoice`     | string or null | the BOLT11 invoice of the payment: the one the wallet reports, else the invoice of the account's send that made it; `null` when neither names one            |
+| `address`     | string or null | the Spark address a sent payment went to, from the account's send that made it; `null` for a received payment and for a payment no send of this service made |
+| `description` | string or null | the description of the invoice of a Lightning payment, as the wallet reports it; `null` when it has none                                                     |
+
+Every field is always present. A `pending` payment may still change with a later sync; a final one does not. The
+list answers what the sync service stored last: `GET /v1/wallet/spark/state` says when
+(`wallet.syncedAt`).
+
+While the feature `transactionPasskeyConfirmation` is on (section "Transaction confirmation"), every prepared send is
+confirmed with the passkey before the device signs anything:
+
+1. `POST /v1/wallet/spark/send/:id/confirm/begin` (200; 403 `WalletFeatureDisabled` while the feature is off, before
+   the session check) answers the challenge of `TransactionConfirmations.begin` for the send as it is prepared now, in
+   the form of the account's kind (`kind` `passkey` with WebAuthn options, or `password` for an e-mail account), with
+   `challengeId` and `sendId`. Its last 32 bytes are SHA-256 of `dfx-wallet-spark-send-confirmation:v1`, the lower-case
+   send id, the lower-case request id (empty without one), the destination as stored, `amountSat`, `feeSat` and the
+   sats of the leaf swap (empty without one), one per line. 404 `SparkRequestNotFound`; 409 `SparkRequestClosed` (not
+   prepared, or no amount and fee yet); 410 `SparkRequestExpired`; 429 `PrepareRateLimited` (the budget of the
+   confirmation begins), `ChallengeRateLimited`; 503 `ChallengeLockBusy`.
+2. `POST /v1/wallet/spark/send/:id/confirm` with `confirmation` (`{ challengeId, response }`, or an e-mail account's
+   `signature`): checked as on the Bitcoin submit (403 `TransactionConfirmationRequired` without it, 400
+   `TransactionConfirmationInvalid` for one that is not a fresh confirmation of this account and session for exactly
+   this send as it is prepared now: another passkey, another send, another fee, a used challenge), then used up in the
+   transaction that stores `passkey_confirmed_at`, `confirmed_amount_sat` and `confirmed_fee_sat` (migration
+   `1799310000000-SparkSendConfirmation`), only while the send still has exactly that amount, fee and swap. A send that
+   waits for its leaf swap is confirmed for the swap in the same statement. A repeat for a send confirmed with its
+   current amount and fee answers the send and checks nothing again.
+3. `POST /v1/wallet/spark/send/:id/signature` stores only the signature of a package whose `amountSat` and `feeSat` are
+   exactly the confirmed ones (403 `TransactionConfirmationRequired` otherwise, nothing stored). A renewal clears the
+   confirmation: a send prepared anew is confirmed again.
 
 ## Esplora proxy
 
@@ -1876,16 +2419,12 @@ union) and `const confirmed = checked.confirmed;`, and `await spend.useConfirmat
 right before `spend.queue(...)`; its prepared
 payment is then confirmable through `confirm/begin` as long as it is a row of `bitcoin_prepared_payment`.
 
-The Spark send (family `spark`, section "Spark") takes no confirmation yet: a prepared Spark send is no row of
-`bitcoin_prepared_payment`, so `confirm/begin` cannot bind a challenge to it. So while this feature is on, the Spark
-send refuses: `POST /v1/wallet/spark/send` and `POST /v1/wallet/spark/send/:id/signature` answer 403
-`TransactionConfirmationRequired` after the family check, the session check and the validation of the body, and store
-nothing; no send is prepared and none is set to `signed`, so the sync service publishes nothing. A send prepared
-before the feature was switched on stays prepared until it expires or the device refuses it. This holds until the
-Spark send takes the confirmation: `confirm/begin` for a prepared Spark send with the target `{ blockchain: 'Spark',
-prepareId: <send id>, txid: <SHA-256 hex of the prepared package> }`, and in the signature route
-`const confirmed = await this.confirmations.check(walletAccountId, request.walletSessionKey, target, dto.confirmation)`
-before the signature is stored, with the challenge used up in the transaction that stores it. Every other route that
+The Spark send (family `spark`, section "Spark sends") takes the same confirmation, bound to the send instead of a
+txid: a Spark send has no transaction the device signs as a whole, so its target (`SparkConfirmationTarget`) names
+what the user is shown and the device signs: the send id, the request id, the destination, the amount, the fee and the
+sats of the leaf swap. It is checked and used up at `POST /v1/wallet/spark/send/:id/confirm`, before the device signs
+anything, and the signature route stores only the signature of a package with exactly the confirmed amount and fee.
+Every other route that
 reaches the Spark SDK through the sync service (session, sign requests, receive) moves no value out of the wallet.
 
 ### Cancel a payment
@@ -2273,6 +2812,17 @@ the fiat sync: `syncing` before the first sync of the linked account (its balanc
 the last sync is older than five minutes (then `syncedAt` is no later than that sync), else `synced`. While either
 switch is off, the link is no wallet of the portfolio and nothing of this paragraph applies.
 
+The account's Spark wallet (Lightning) is part of the portfolio while the spark family is on (`walletFamilies.spark`,
+`src/config/environments/<env>.ts`; with `portfolioHistory`): the asset `Spark:BTC` of the registry with the source
+`spark`, a balance in sats, valued like BTC. It is a wallet of the account once the sync service keeps its state
+(`spark_wallet_state`); its balance is the last balance the sync service stored, `syncing` (never 0) before the first.
+The balance changes only with a sync of the wallet, which runs while the device's session is live, and payments to the
+wallet wait for the device to claim them, so the last stored balance is answered as current. Its history counts each
+completed payment at its time (a receive with its amount, a send with its amount and its fee, every payment method); what
+the payments do not explain opens at the oldest payment, or without payments at the last sync. A sync that changes
+neither the balance nor a payment makes no account due. While the family is off, `spark_wallet_state` and
+`spark_payment` are not read and the portfolio is the same as without them.
+
 ### `GET portfolio`
 
 `GET /v1/wallet/portfolio?currency=chf|eur|usd`. Response 200:
@@ -2399,6 +2949,100 @@ session, the budget, `currency`, `period`, then the stored price. Errors:
   is not in the database yet.
 
 `POST balance-history` and `POST account` are unchanged.
+
+## Spark state and receive requests
+
+What `GET /v1/wallet/spark/state`, `PUT /v1/wallet/spark/session`, `POST /v1/wallet/spark/receive`, and
+`GET /v1/wallet/spark/receive/:id` (section "Spark") answer. All of it comes from the database of this service; the
+client converts nothing and decodes nothing (section "Where the logic lives").
+
+**State.** `GET state` and `PUT session` answer:
+
+```json
+{
+  "session": { "live": true, "startedAt": "2026-12-11T11:59:00.000Z", "lastSeenAt": "2026-12-11T12:00:00.000Z" },
+  "wallet": {
+    "status": "ready",
+    "errorCode": null,
+    "balanceSats": 2500,
+    "balanceFiat": {
+      "chf": "1.81",
+      "eur": "1.95",
+      "usd": "2.26",
+      "priceTime": "2026-12-11T11:59:50.000Z",
+      "stale": false
+    },
+    "syncedAt": "2026-12-11T11:59:58.000Z"
+  }
+}
+```
+
+`wallet.balanceFiat` is the value of `balanceSats` at the current prices the sync service keeps (`price_quote`, the
+prices of `GET /v1/wallet/prices`):
+
+| Field               | Type           | Meaning                                                                                                                                                                      |
+| ------------------- | -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `balanceFiat`       | object or null | `null` while `balanceSats` is `null` (no balance synced yet); else the object below                                                                                          |
+| `chf`, `eur`, `usd` | string or null | the value in that currency, a decimal string with two places, rounded half up; `null` when the price of that currency is missing or was last synced more than 60 seconds ago |
+| `priceTime`         | string or null | the oldest source time of the prices the values were computed with, ISO 8601; `null` when no currency has a value                                                            |
+| `stale`             | boolean        | `true` when at least one of the three currencies has no value                                                                                                                |
+
+The freshness rule is the one of the price routes (60 seconds since the last sync of the price, section "Prices").
+Unlike `GET /v1/wallet/prices`, which still answers an old price with `stale: true`, a balance is never valued at an
+old price: the currency then has no value. The conversion is exact (the price is taken as the decimal number it is
+stored as; no floating-point arithmetic).
+
+**Receive requests.** `POST receive` (201) and `GET receive/:id` (200) answer:
+
+```json
+{
+  "id": "5d3c6f0e-8f2b-4a7e-9c55-2c1d7e0a9b11",
+  "method": "bolt11",
+  "amountSats": 1000,
+  "description": "tea",
+  "status": "ready",
+  "paymentRequest": "lnbc10u1...",
+  "errorCode": null,
+  "invoiceExpiresAt": "2026-12-11T13:00:00.000Z",
+  "paid": true,
+  "paidAt": "2026-12-11T12:03:10.000Z",
+  "paymentId": "0198f1c2-...",
+  "amountFiat": null,
+  "rate": null,
+  "createdAt": "2026-12-11T12:00:00.000Z",
+  "updatedAt": "2026-12-11T12:00:02.000Z"
+}
+```
+
+**An invoice in fiat.** `POST receive` with `method` `bolt11` takes the amount in sats (`amountSats`) or in fiat
+(`amountFiat`, `{ "amount": "10.50", "currency": "chf" }`, the form and currencies of a send's `amountFiat`), never
+both (400 `SparkAmountConflict`). An amount in fiat is converted to sats here, once, with the current price of
+`price_quote` (rounded up to the next sat, as for a send; 503 `PricesNotSynced` without a price of the last 60
+seconds), and the invoice the sync service makes asks for exactly those sats. The request keeps the amount and the price
+(migration `1799290000000-SparkReceiveFiat`; the endpoints insert them and nobody changes them) and answers them as
+`amountFiat` (`{ amount, currency }`, two decimal places) and `rate` (`{ currency, price, time }`, the price of one
+bitcoin and its source time), both `null` for a request in sats or without an amount. A malformed `amountFiat`, one
+worth more than all bitcoin, and any `amountFiat` with `method` `sparkAddress` (an address is no request for one
+amount) answer 400 `SparkAmountInvalid`. The device checks before it shows the invoice that its amount is the answered
+`amountSats` and that these sats are the fiat amount at the answered price (DFXswiss/packages, `receive` of the device
+session).
+
+Every field is always present. New next to the request itself:
+
+| Field              | Type            | Meaning                                                                                                                                                                                                       |
+| ------------------ | --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `invoiceExpiresAt` | string or null  | for `method` `bolt11` once `paymentRequest` is there: when the invoice expires (its timestamp plus its expiry, 3600 seconds without an expiry field), ISO 8601; `null` before, and for `sparkAddress`         |
+| `paid`             | boolean or null | for `bolt11`: `true` once the sync service has stored a completed incoming payment of this invoice, else `false`; `null` for `sparkAddress` (an address is not paid once; its payments are in `GET payments`) |
+| `paidAt`           | string or null  | the time of that payment as the SDK reports it, ISO 8601; `null` while not paid                                                                                                                               |
+| `paymentId`        | string or null  | the id of that payment in `GET /v1/wallet/spark/payments`; `null` while not paid                                                                                                                              |
+
+How the payment is found: the sync service stores every payment the SDK lists in `spark_payment`, and keeps of a
+Lightning payment the invoice it paid (`details.invoice`). The request is paid when the account has an incoming
+(`direction` `receive`) payment with `status` `completed` whose invoice is the request's `paymentRequest`, compared
+without letter case; of several, the earliest counts. No new column and no new grant is needed: the endpoints only read
+`spark_payment`. `paid` turns `true` with the first sync after the payment (`spark.sync` runs every 30 seconds while
+the device session is live); a payment the SDK still lists as `pending` does not count. `status` of the request stays
+`ready`: it says that the invoice exists, `paid` says that it was paid.
 
 ## Spark addresses
 
@@ -3062,6 +3706,19 @@ an entry of its own. Movements of the same time are taken in the order of their 
 settled or sent, then released or returned). `dfxReference` is the DFX order id, else the transaction uid, else null.
 While either feature is off, the history is the same as without the fiat balances.
 
+Payments of the Spark wallet, only while the spark family is on (`walletFamilies.spark`): every payment the payment
+list answers (`GET /v1/wallet/spark/payments`, section "Spark payments": the methods `lightning` and `spark`) is an
+entry of its own in the same list, so the wallet shows Lightning and Bitcoin in one history from this service, and the
+client merges nothing. Its id is `s-` and the base64url SHA-256 of the payment's id; its kind `receive` or `send`; its
+state the payment's (`pending`, `completed`, `failed`); its time the time of the payment. A received or sent payment
+has one leg of BTC on the network `Spark` (`Spark:BTC`, the asset of the registry) with its amount, a send its fee as
+the `network` fee; a failed payment moved nothing and shows no leg and no fee. The detail names the payment as
+`spark`: `{ paymentId, method, invoice, address, description }` with the invoice the SDK reports, else the one the
+account's send named, and the Spark address a send went to, as the payment list names them. An account with a Spark
+payment has a history, and a payment the sync service stores or changes after the last match makes the account due.
+While the family is off, `spark_payment` is not read and the history is the same as without it. No DFX business
+transaction names a Spark payment today, so none is merged into a DFX entry.
+
 Every wallet has this history, with or without a registered descriptor. The chain transactions are those of the
 account's addresses, the same address set the portfolio values (`accountAddressesSql`,
 `src/bitcoin/chain/account-addresses.ts`): the addresses of its registered descriptors (the passkey wallet, its
@@ -3104,8 +3761,8 @@ fiatLegs: [{ currency, amount, direction }], chainTxIds: [{ networkId, txId }], 
   `sell`, `swap`, `deposit` (a deposit to the fiat balance; an unassigned bank deposit names no address of the wallet
   and is left out, see "Which DFX transactions are the wallet's"), `send`, `receive`, `self`,
   `referral`, or `payout` (a bank payout from the fiat balance); `id` is the opaque id of section "History ids" while
-  the feature `opaqueHistoryIds` is on, else `d-<DFX uid>`, `c-<network id>-<txid>`, or `f-<hash>` for an entry of the
-  fiat balance; `dfxReference` is the DFX uid, for an entry of the fiat balance its DFX order id or transaction uid, or
+  the feature `opaqueHistoryIds` is on, else `d-<DFX uid>`, `c-<network id>-<txid>`, `f-<hash>` for an entry of the
+  fiat balance, or `s-<hash>` for a payment of the Spark wallet; `dfxReference` is the DFX uid, for an entry of the fiat balance its DFX order id or transaction uid, or
   null. 400 `HistoryLimitInvalid`, 400 `HistoryCursorInvalid` (while `opaqueHistoryIds` is on, also for a cursor that
   does not name an entry by an opaque id of the account).
 - `GET /v1/wallet/history/:id`: the entry and its detail: `fees` (`[{ kind, amount, assetId? , currency? }]`, `kind`
@@ -3116,7 +3773,9 @@ fiatLegs: [{ currency, amount, direction }], chainTxIds: [{ networkId, txId }], 
   `dfx` (`{ uid, state, reason }` of DFX, or null), and on an entry that has any, `fiatMovements`
   (`[{ id, type, currency, amount, direction, time }]`, the movements of the fiat balance it is made of or that belong
   to it, oldest first; `type` as the DFX API names it, `amount` positive with two places, `direction` `in` when it
-  adds to the available balance and `out` when it takes from it); an entry without movements has no such field. 404
+  adds to the available balance and `out` when it takes from it); an entry without movements has no such field; and on
+  an entry of a Spark payment `spark` (`{ paymentId, method, invoice, address, description }`, above), absent on every
+  other entry. 404
   `HistoryEntryNotFound`, also for another account's id, and while `opaqueHistoryIds` is on for every id that is not
   an opaque id of the account (the old forms `d-`, `c-`, `f-` included). On the entry of a sale the wallet paid
   (section "Sales") also `payoutAccount`, and its fiat leg may carry `estimated: true`.
