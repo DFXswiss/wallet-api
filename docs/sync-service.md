@@ -770,7 +770,7 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
   `spark.requests` takes it up like a new one: the wallet stops holding its old package (the send is no longer among
   the pending ones), a new package is prepared, and only a signature of that new package makes the send `signed`. The
   database allows the way back to `requested` only for a send that is `prepared` or `expired` and has no signature (a
-  trigger of migration `1799250000000-SparkSendRenew`, which holds for `wallet_sync` and the owner of the tables as
+  trigger of migration `1799270000000-SparkSendRenew`, which holds for `wallet_sync` and the owner of the tables as
   well, and clears the old package in the same step). So a send that was signed, claimed, published, or left
   `unknown` is never prepared a second time, and "Publishing once" holds across a renewal: what is published is the one
   package the device signed, claimed once. The request timeout (`SPARK_REQUEST_TIMEOUT_SECONDS`) of a send counts from
@@ -810,7 +810,7 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
   a package and `swap: { sats, confirmedAt: null }` waits for the user; `POST send/:id/confirm` stores the yes once; this
   service takes it once and swaps only when amount, fee and value to swap are still the confirmed ones; then it stores
   the package with `swap.confirmedAt`. The swap carried out is the one shown: the SDK's swap package of the prepare is
-  kept with the send (`swap_package`, migration `1799300000000-SparkSwapPackage`) and carried out as it is while its
+  kept with the send (`swap_package`, migration `1799320000000-SparkSwapPackage`) and carried out as it is while its
   leaves are still held (available, not reserved, not missing: `PostgresLeafStore.held`), worth exactly the confirmed
   value and a swap the device takes. SDK 0.28.3 selects the leaves of a swap in the order its tree store returns them
   (`SLIM_LEAF_CANDIDATES_SQL` has no ORDER BY, and a refresh of the leaves rewrites the rows), so a swap built anew at

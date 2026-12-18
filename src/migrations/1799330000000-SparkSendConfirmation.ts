@@ -1,6 +1,6 @@
 import { MigrationInterface, QueryRunner } from 'typeorm';
 import { API_ROLE } from '../database/database-roles';
-import { SPARK_SWAP_PACKAGE_COLUMN, sparkSwapRenewFunction } from './1799300000000-SparkSwapPackage';
+import { SPARK_SWAP_PACKAGE_COLUMN, sparkSwapRenewFunction } from './1799320000000-SparkSwapPackage';
 
 /**
  * The passkey confirmation of a Spark send (feature `transactionPasskeyConfirmation`, README.md, "Transaction
@@ -26,7 +26,7 @@ export const SPARK_SEND_CONFIRMATION_CHECK = 'CHK_spark_send_request_passkey_con
 
 const quoted = (columns: readonly string[]) => columns.map((column) => `"${column}"`).join(', ');
 
-/** The renewal function of migration 1799300000000, and with `confirmation` the one that clears the new columns too. */
+/** The renewal function of migration `1799320000000-SparkSwapPackage`, and with `confirmation` the one that clears the new columns too. */
 export function sparkConfirmationRenewFunction(confirmation: boolean): string {
   const base = sparkSwapRenewFunction(true);
   if (!confirmation) {
@@ -37,8 +37,8 @@ export function sparkConfirmationRenewFunction(confirmation: boolean): string {
   return base.replace(anchor, `${anchor}\n        ${cleared}`);
 }
 
-export class SparkSendConfirmation1799310000000 implements MigrationInterface {
-  name = 'SparkSendConfirmation1799310000000';
+export class SparkSendConfirmation1799330000000 implements MigrationInterface {
+  name = 'SparkSendConfirmation1799330000000';
 
   async up(queryRunner: QueryRunner): Promise<void> {
     await queryRunner.query(`ALTER TABLE "spark_send_request"

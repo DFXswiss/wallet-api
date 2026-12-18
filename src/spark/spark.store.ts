@@ -1,7 +1,7 @@
 /**
  * The SQL of the Spark endpoints (docs/spark-spike.md, step S1). Every statement reads or writes only the Spark tables
- * of migrations 1798200000000-SparkWallet, 1798360000000-SparkIdentityProof, 1799250000000-SparkSendRenew,
- * 1799280000000-SparkSendLookup and 1799310000000-SparkSendConfirmation, the account's stored Spark address and its LNURL
+ * of migrations 1798200000000-SparkWallet, 1798360000000-SparkIdentityProof, 1799270000000-SparkSendRenew,
+ * 1799300000000-SparkSendLookup and 1799330000000-SparkSendConfirmation, the account's stored Spark address and its LNURL
  * lookups (`lnurl_lookup`), reads the current price the sync service keeps (`price_quote`), and uses up the passkey
  * challenge of a confirmation (`confirmSendWith`, `useTransactionConfirmation`); nothing here reaches Spark, Breez or
  * the SSP. Writes name only the columns the `wallet_api` role may write.
@@ -106,7 +106,7 @@ export type ReceiveRow = {
   amountSats: number | null;
   description: string | null;
   /**
-   * For an invoice asked for in fiat (migration 1799290000000-SparkReceiveFiat): the amount the user entered and the
+   * For an invoice asked for in fiat (migration 1799310000000-SparkReceiveFiat): the amount the user entered and the
    * price it was converted with, once, into `amountSats`; null for one asked for in sats or without an amount.
    */
   fiat: SendFiat | null;
@@ -134,7 +134,7 @@ export type NewSend = {
   amountSats: number | null;
   clientRequestId: string | null;
   fiat: SendFiat | null;
-  /** For a send of a lookup (migration 1799280000000-SparkSendLookup); absent or null otherwise. */
+  /** For a send of a lookup (migration 1799300000000-SparkSendLookup); absent or null otherwise. */
   lnurl?: SendLnurl | null;
 };
 
@@ -158,7 +158,7 @@ export type SendRow = {
   confirmedAt: Date | null;
   /**
    * The passkey confirmation of the send (feature `transactionPasskeyConfirmation`, migration
-   * 1799310000000-SparkSendConfirmation): when wallet-api took it and the amount and fee it was bound to; all null
+   * 1799330000000-SparkSendConfirmation): when wallet-api took it and the amount and fee it was bound to; all null
    * without one.
    */
   passkeyConfirmation: { at: Date; amountSat: number; feeSat: number } | null;
@@ -243,14 +243,14 @@ function toSend(row: any): SendRow {
     amountSats: sats(row.amount_sats),
     clientRequestId: row.client_request_id,
     fiat: toFiat(row),
-    // Both lookup columns are set or none (the check of migration 1799280000000-SparkSendLookup).
+    // Both lookup columns are set or none (the check of migration 1799300000000-SparkSendLookup).
     lnurl: row.lnurl_lookup_id === null ? null : { lookupId: row.lnurl_lookup_id, offer: row.lnurl_offer },
     status: row.status,
     package: row.package,
     signContext: row.sign_context,
     swapSats: sats(row.swap_sats),
     confirmedAt: row.confirmed_at,
-    // All three are set or none (the check of migration 1799310000000-SparkSendConfirmation).
+    // All three are set or none (the check of migration 1799330000000-SparkSendConfirmation).
     passkeyConfirmation:
       row.passkey_confirmed_at === null || row.passkey_confirmed_at === undefined
         ? null
@@ -713,7 +713,7 @@ export class SparkStore {
   /**
    * Sends a send back to be prepared again (`requested`) and notifies the sync service: one that is `prepared`
    * (whether its package has expired or not), or one the sync service set `expired`, in both cases only when the
-   * device never signed it. The trigger of migration 1799250000000-SparkSendRenew clears the old package and restarts
+   * device never signed it. The trigger of migration 1799270000000-SparkSendRenew clears the old package and restarts
    * the request timeout. An `expired` send is open again afterwards, so it is renewed only while the account has fewer
    * than `maxOpen` open sends and, for an invoice, no other send that is open or not settled; the lock of the account
    * makes both counts see every send committed before. Returns false when nothing was renewed.

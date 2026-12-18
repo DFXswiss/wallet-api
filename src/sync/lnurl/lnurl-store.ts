@@ -3,7 +3,7 @@ import { LnurlLookupRow, toLookup } from '../../lnurl/lnurl-lookup.store';
 import type { Queryable } from '../database';
 
 /**
- * The sync side of `lnurl_lookup` (migration 1799270000000-LnurlLookup): the pending lookups, their results, the end
+ * The sync side of `lnurl_lookup` (migration 1799290000000-LnurlLookup): the pending lookups, their results, the end
  * of lookups that waited too long, and the purge of old rows. Every result is written only to a row that is still
  * pending, so a lookup is answered once.
  */

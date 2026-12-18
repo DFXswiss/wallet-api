@@ -32,8 +32,8 @@ const migrations = [
   'src/migrations/1799140000000-SessionReloadSecret.ts',
   'src/migrations/1799170000000-WalletSettingsNames.ts',
   'src/migrations/1799172400000-OpaqueHistoryId.ts',
-  'src/migrations/1799250000000-SparkSendRenew.ts',
-  'src/migrations/1799260000000-SparkSendSignContext.ts',
+  'src/migrations/1799270000000-SparkSendRenew.ts',
+  'src/migrations/1799280000000-SparkSendSignContext.ts',
 ];
 const files = [
   ...migrations,

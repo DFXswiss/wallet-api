@@ -8,8 +8,8 @@ import {
   LNURL_LOOKUP_API_INSERT,
   LNURL_LOOKUP_CHANNEL,
   LNURL_LOOKUP_SYNC_UPDATE,
-  LnurlLookup1799270000000,
-} from '../../../src/migrations/1799270000000-LnurlLookup';
+  LnurlLookup1799290000000,
+} from '../../../src/migrations/1799290000000-LnurlLookup';
 import { lnurlModule } from '../../../src/sync/lnurl/lnurl-module';
 import { LnurlSyncStore } from '../../../src/sync/lnurl/lnurl-store';
 import { SyncMetrics } from '../../../src/sync/metrics';
@@ -288,9 +288,9 @@ describe('lnurl_lookup: table, grants, the store of the endpoints and of the syn
   it('migrates down and up again', async () => {
     const runner = owner.createQueryRunner();
     try {
-      await new LnurlLookup1799270000000().down(runner);
+      await new LnurlLookup1799290000000().down(runner);
       expect(await owner.query(`SELECT to_regclass('lnurl_lookup') AS t`)).toEqual([{ t: null }]);
-      await new LnurlLookup1799270000000().up(runner);
+      await new LnurlLookup1799290000000().up(runner);
       expect(await owner.query(`SELECT to_regclass('lnurl_lookup')::text AS t`)).toEqual([{ t: 'lnurl_lookup' }]);
     } finally {
       await runner.release();

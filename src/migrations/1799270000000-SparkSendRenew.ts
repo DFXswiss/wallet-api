@@ -47,8 +47,8 @@ export const SPARK_SEND_RENEW_API_INSERT = [
 
 const quoted = (columns: readonly string[]) => columns.map((column) => `"${column}"`).join(', ');
 
-export class SparkSendRenew1799250000000 implements MigrationInterface {
-  name = 'SparkSendRenew1799250000000';
+export class SparkSendRenew1799270000000 implements MigrationInterface {
+  name = 'SparkSendRenew1799270000000';
 
   async up(queryRunner: QueryRunner): Promise<void> {
     const currencies = FIAT_CURRENCIES.map((currency) => `'${currency}'`).join(', ');

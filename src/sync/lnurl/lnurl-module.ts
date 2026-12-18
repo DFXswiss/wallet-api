@@ -3,7 +3,7 @@ import { LNURL_LOCAL_ORIGINS_VARIABLE, LnurlHostList } from '../../config/lnurl-
 import { readWalletFamilies } from '../../config/wallet-families';
 import { readWalletLookups } from '../../config/wallet-lookups';
 import { LnurlLookupRow } from '../../lnurl/lnurl-lookup.store';
-import { LNURL_LOOKUP_CHANNEL } from '../../migrations/1799270000000-LnurlLookup';
+import { LNURL_LOOKUP_CHANNEL } from '../../migrations/1799290000000-LnurlLookup';
 import {
   DEFAULT_LISTEN_OPTIONS,
   DatabaseListener,

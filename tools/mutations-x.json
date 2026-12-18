@@ -100,14 +100,14 @@
   {
     "id": "X15",
     "rule": "migration (a renewal keeps the kept swap)",
-    "file": "src/migrations/1799300000000-SparkSwapPackage.ts",
+    "file": "src/migrations/1799320000000-SparkSwapPackage.ts",
     "find": "  const cleared = swap ? [...RENEW_CLEARED, SPARK_SWAP_PACKAGE_COLUMN] : RENEW_CLEARED;",
     "replace": "  const cleared = swap ? RENEW_CLEARED : RENEW_CLEARED;"
   },
   {
     "id": "X16",
     "rule": "migration (the sync service may not write the kept swap)",
-    "file": "src/migrations/1799300000000-SparkSwapPackage.ts",
+    "file": "src/migrations/1799320000000-SparkSwapPackage.ts",
     "find": "    await queryRunner.query(`GRANT UPDATE (\"${SPARK_SWAP_PACKAGE_COLUMN}\") ON \"spark_send_request\" TO \"${SYNC_ROLE}\"`);",
     "replace": "    await queryRunner.query(`SELECT \"${SYNC_ROLE}\"`.replace(/.*/, 'SELECT 1'));"
   },
@@ -121,7 +121,7 @@
   {
     "id": "X18",
     "rule": "migration (a kept swap without a value to swap is allowed)",
-    "file": "src/migrations/1799300000000-SparkSwapPackage.ts",
+    "file": "src/migrations/1799320000000-SparkSwapPackage.ts",
     "find": "\"${SPARK_SWAP_PACKAGE_COLUMN}\" IS NULL OR \"swap_sats\" IS NOT NULL",
     "replace": "\"${SPARK_SWAP_PACKAGE_COLUMN}\" IS NULL OR TRUE"
   }

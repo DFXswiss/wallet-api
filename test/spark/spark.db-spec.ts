@@ -9,13 +9,13 @@ import {
   SPARK_RENEW_TRIGGER,
   SPARK_SEND_RENEW_API_INSERT,
   SPARK_SEND_RENEW_COLUMNS,
-} from '../../src/migrations/1799250000000-SparkSendRenew';
+} from '../../src/migrations/1799270000000-SparkSendRenew';
 import {
   SPARK_CONFIRM_CHECK,
   SPARK_SIGN_CONTEXT_API_UPDATE,
   SPARK_SIGN_CONTEXT_COLUMNS,
   SPARK_SIGN_CONTEXT_SYNC_UPDATE,
-} from '../../src/migrations/1799260000000-SparkSendSignContext';
+} from '../../src/migrations/1799280000000-SparkSendSignContext';
 import {
   SPARK_ANSWER_TOO_LARGE_CODE,
   SPARK_CHANNELS,
@@ -23,12 +23,12 @@ import {
   SparkStore,
   isOpenIdentityConflict,
 } from '../../src/spark/spark.store';
-import { SPARK_SEND_LOOKUP_COLUMNS } from '../../src/migrations/1799280000000-SparkSendLookup';
+import { SPARK_SEND_LOOKUP_COLUMNS } from '../../src/migrations/1799300000000-SparkSendLookup';
 import {
   SPARK_RECEIVE_FIAT_CHECK,
   SPARK_RECEIVE_FIAT_COLUMNS,
-  SparkReceiveFiat1799290000000,
-} from '../../src/migrations/1799290000000-SparkReceiveFiat';
+  SparkReceiveFiat1799310000000,
+} from '../../src/migrations/1799310000000-SparkReceiveFiat';
 import { VALID_SPARK_ADDRESS } from '../spark-address.fixtures';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 
@@ -912,9 +912,9 @@ describe('Spark tables, grants and the store of the endpoints (step S1)', () => 
           )
         ).map((row: { column_name: string }) => row.column_name);
       try {
-        await new SparkReceiveFiat1799290000000().down(runner);
+        await new SparkReceiveFiat1799310000000().down(runner);
         expect(await columns()).toEqual([]);
-        await new SparkReceiveFiat1799290000000().up(runner);
+        await new SparkReceiveFiat1799310000000().up(runner);
         expect(await columns()).toEqual([...SPARK_RECEIVE_FIAT_COLUMNS]);
       } finally {
         await runner.release();

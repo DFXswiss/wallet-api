@@ -46,13 +46,13 @@ import { SparkLightningAddress1799240000000 } from '../migrations/1799240000000-
 import { WaystoneRegtest1799240000000 } from '../migrations/1799240000000-WaystoneRegtest';
 import { WaystoneSharedMode1799250000000 } from '../migrations/1799250000000-WaystoneSharedMode';
 import { WaystoneQueueCheck1799260000000 } from '../migrations/1799260000000-WaystoneQueueCheck';
-import { SparkSendRenew1799250000000 } from '../migrations/1799250000000-SparkSendRenew';
-import { SparkSendSignContext1799260000000 } from '../migrations/1799260000000-SparkSendSignContext';
-import { LnurlLookup1799270000000 } from '../migrations/1799270000000-LnurlLookup';
-import { SparkSendLookup1799280000000 } from '../migrations/1799280000000-SparkSendLookup';
-import { SparkReceiveFiat1799290000000 } from '../migrations/1799290000000-SparkReceiveFiat';
-import { SparkSwapPackage1799300000000 } from '../migrations/1799300000000-SparkSwapPackage';
-import { SparkSendConfirmation1799310000000 } from '../migrations/1799310000000-SparkSendConfirmation';
+import { SparkSendRenew1799270000000 } from '../migrations/1799270000000-SparkSendRenew';
+import { SparkSendSignContext1799280000000 } from '../migrations/1799280000000-SparkSendSignContext';
+import { LnurlLookup1799290000000 } from '../migrations/1799290000000-LnurlLookup';
+import { SparkSendLookup1799300000000 } from '../migrations/1799300000000-SparkSendLookup';
+import { SparkReceiveFiat1799310000000 } from '../migrations/1799310000000-SparkReceiveFiat';
+import { SparkSwapPackage1799320000000 } from '../migrations/1799320000000-SparkSwapPackage';
+import { SparkSendConfirmation1799330000000 } from '../migrations/1799330000000-SparkSendConfirmation';
 
 /** Every migration, in order. The data source of the migration CLI and the tests use this list. */
 export const WALLET_MIGRATIONS = [
@@ -104,11 +104,11 @@ export const WALLET_MIGRATIONS = [
   SparkLightningAddress1799240000000,
   WaystoneSharedMode1799250000000,
   WaystoneQueueCheck1799260000000,
-  SparkSendRenew1799250000000,
-  SparkSendSignContext1799260000000,
-  LnurlLookup1799270000000,
-  SparkSendLookup1799280000000,
-  SparkReceiveFiat1799290000000,
-  SparkSwapPackage1799300000000,
-  SparkSendConfirmation1799310000000,
+  SparkSendRenew1799270000000,
+  SparkSendSignContext1799280000000,
+  LnurlLookup1799290000000,
+  SparkSendLookup1799300000000,
+  SparkReceiveFiat1799310000000,
+  SparkSwapPackage1799320000000,
+  SparkSendConfirmation1799330000000,
 ];

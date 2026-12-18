@@ -220,7 +220,7 @@ The lookups reach no other service. `walletLookups` of `src/config/environments/
 [docs/sync-migration-plan.md](docs/sync-migration-plan.md)); any other value stops boot.
 
 **LNURL lookups** (scan to pay, [docs/spark-scan-to-pay.md](docs/spark-scan-to-pay.md)). `POST /v1/wallet/lnurl/lookups`
-writes what the user scanned to `lnurl_lookup` (migration `1799270000000-LnurlLookup`); the sync service resolves it at
+writes what the user scanned to `lnurl_lookup` (migration `1799290000000-LnurlLookup`); the sync service resolves it at
 the listed DFX API host (`src/config/lnurl-hosts.ts`, without a login) and writes the result. A third-party server is
 no lookup (owner decision D2, reversed flow): the destination check answers it with `resolver` `device`, the device
 fetches its invoice itself and sends it as a BOLT11 destination; `GET
@@ -469,8 +469,8 @@ backed by a mainnet network of the registry with the same name and family.
 
 The Breez SDK runs in the sync service; the device only signs ([docs/spark-spike.md](docs/spark-spike.md)). These
 routes connect the two through the database of wallet-api only: they read and write the Spark tables of migrations
-`1798200000000-SparkWallet`, `1798360000000-SparkIdentityProof`, `1799250000000-SparkSendRenew`,
-`1799260000000-SparkSendSignContext`, `1799290000000-SparkReceiveFiat` and `1799310000000-SparkSendConfirmation`,
+`1798200000000-SparkWallet`, `1798360000000-SparkIdentityProof`, `1799270000000-SparkSendRenew`,
+`1799280000000-SparkSendSignContext`, `1799310000000-SparkReceiveFiat` and `1799330000000-SparkSendConfirmation`,
 read the Lightning-address table of `1799240000000-SparkLightningAddress` and the current price the sync service
 keeps (`price_quote`, for a send amount in fiat), and reach nothing else.
 
@@ -599,7 +599,7 @@ whose quote or invoice has run out answers 410 `SparkInvoiceExpired`, at the sen
 send/:id/signature` stores nothing then) and at a renewal of the send: the way on is `POST
 /v1/wallet/lnurl/lookups/:id/renew`, a new lookup with the amount the user saw (a changed amount ends it
 `amountChanged`), and a new send. The send keeps the lookup and its offer as they were (`spark_send_request.lnurl_lookup_id`,
-`lnurl_offer`, migration `1799280000000-SparkSendLookup`) and answers them as `lnurl: { lookupId, offer }` (null for
+`lnurl_offer`, migration `1799300000000-SparkSendLookup`) and answers them as `lnurl: { lookupId, offer }` (null for
 every other send); `invoiceExpiresAt` is the earlier of the invoice's and the offer's expiry. The offer carries what the
 device checks before it signs, and the link, host, link id, callback and quote with which it can ask the DFX API for
 the same invoice itself (open decision D1), so that check can be added without a change of this answer.
@@ -785,12 +785,12 @@ A renewed send keeps its `id`, `destination`, `amountSats`, `amountFiat`, `rate`
 Its `package`, `amountSat`, `feeSat`, `target`, `paymentId`, `errorCode`, `preparedAt`, and `expiresAt` are `null`
 again until the sync service has prepared a new package, and the time the sync service waits for a device session
 (`SPARK_REQUEST_TIMEOUT_SECONDS`) starts again. The database carries the renewal out itself (a trigger of migration
-`1799250000000-SparkSendRenew`): only a send that is `prepared` or `expired` and has no signature can go back to
+`1799270000000-SparkSendRenew`): only a send that is `prepared` or `expired` and has no signature can go back to
 `requested`, for the endpoints and the sync service alike, and its old package is cleared in the same step. A send
 with a signature is therefore never prepared again, and nothing is published twice: the sync service publishes only a
 `signed` send, once (docs/sync-service.md, "Publishing once"). The endpoints need no new right for it: they may still
 write only `status`, `signature`, `signed_at`, `error_code`, and `updated_at` of a send, and may newly insert
-`client_request_id` and the four fiat columns. Migration `1799260000000-SparkSendSignContext` adds `sign_context`,
+`client_request_id` and the four fiat columns. Migration `1799280000000-SparkSendSignContext` adds `sign_context`,
 `swap_sats`, `confirmed_at`, and `swap_started_at`: the endpoints may update `confirmed_at` and none of the others,
 the sync service the other three and never `confirmed_at`, so the sync service cannot confirm a swap for the user.
 
@@ -1038,7 +1038,7 @@ confirmed with the passkey before the device signs anything:
    `TransactionConfirmationInvalid` for one that is not a fresh confirmation of this account and session for exactly
    this send as it is prepared now: another passkey, another send, another fee, a used challenge), then used up in the
    transaction that stores `passkey_confirmed_at`, `confirmed_amount_sat` and `confirmed_fee_sat` (migration
-   `1799310000000-SparkSendConfirmation`), only while the send still has exactly that amount, fee and swap. A send that
+   `1799330000000-SparkSendConfirmation`), only while the send still has exactly that amount, fee and swap. A send that
    waits for its leaf swap is confirmed for the swap in the same statement. A repeat for a send confirmed with its
    current amount and fee answers the send and checks nothing again.
 3. `POST /v1/wallet/spark/send/:id/signature` stores only the signature of a package whose `amountSat` and `feeSat` are
@@ -3023,7 +3023,7 @@ stored as; no floating-point arithmetic).
 both (400 `SparkAmountConflict`). An amount in fiat is converted to sats here, once, with the current price of
 `price_quote` (rounded up to the next sat, as for a send; 503 `PricesNotSynced` without a price of the last 60
 seconds), and the invoice the sync service makes asks for exactly those sats. The request keeps the amount and the price
-(migration `1799290000000-SparkReceiveFiat`; the endpoints insert them and nobody changes them) and answers them as
+(migration `1799310000000-SparkReceiveFiat`; the endpoints insert them and nobody changes them) and answers them as
 `amountFiat` (`{ amount, currency }`, two decimal places) and `rate` (`{ currency, price, time }`, the price of one
 bitcoin and its source time), both `null` for a request in sats or without an amount. A malformed `amountFiat`, one
 worth more than all bitcoin, and any `amountFiat` with `method` `sparkAddress` (an address is no request for one

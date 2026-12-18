@@ -34,8 +34,8 @@ export const LNURL_LOOKUP_MAX_TARGET = 2048;
 
 const quoted = (columns: readonly string[]) => columns.map((column) => `"${column}"`).join(', ');
 
-export class LnurlLookup1799270000000 implements MigrationInterface {
-  name = 'LnurlLookup1799270000000';
+export class LnurlLookup1799290000000 implements MigrationInterface {
+  name = 'LnurlLookup1799290000000';
 
   async up(queryRunner: QueryRunner): Promise<void> {
     await queryRunner.query(`CREATE TABLE "${LNURL_LOOKUP_TABLE}" (

@@ -66,7 +66,7 @@ and the renewal of a lookup. S01 to S21 run with `--config jest.spark.config.js 
 `tools/mutations-f.json` lists the variants of a Lightning invoice asked for in fiat (F01 to F15): both amounts at
 once, a malformed amount, an amount in fiat for the Spark address, the converted sats, the stored and the answered
 amount and price, the price of the entered currency, the store's write and read, the check and grants of migration
-`1799290000000-SparkReceiveFiat`, and the JSON type check of the route. They run with
+`1799310000000-SparkReceiveFiat`, and the JSON type check of the route. They run with
 `--config jest.spark.config.js --tests test/spark` and `SYNC_TEST_DATABASE_URL`.
 
 `tools/mutations-y.json` lists the variants of the Spark payments in the merged history (Y01 to Y21): payments not

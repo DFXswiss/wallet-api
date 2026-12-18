@@ -156,7 +156,7 @@ module.exports = {
     'src/config/wallet-lookups.ts',
     'src/config/lnurl-hosts.ts',
     'src/lnurl/**/*.ts',
-    'src/migrations/1799270000000-LnurlLookup.ts',
+    'src/migrations/1799290000000-LnurlLookup.ts',
     'src/ens/ens.service.ts',
     // The central asset registry and the feature switches.
     'src/assets/**/*.ts',
