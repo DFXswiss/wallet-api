@@ -589,14 +589,15 @@ advance (section 5), and section 10 relies on that refusal. In detail:
   invoice lifetime (at most 7 days), the measured invoice, comment and registration row sizes, the expected wallet
   count and the volume size of section 10 are recorded.
 - **L5.** Receive shows the address with copy and QR code, and the `pending` and `failed` states. Accepted with UI
-  tests of the three states; the app reads the address only through `WalletApi`. Once L0 to L4 are in, also live on
-  DEV: a new wallet gets its address at the first session; an outside wallet pays 1000 sats to it while the device is
+  tests of the three states; the app reads the address only through `WalletApi`. Once L0 to L4 are in and the DEV
+  configuration pull requests of L6 have switched `walletFamilies.spark`, then `lightningAddress`, on in `dev.ts`, also
+  live on DEV: a new wallet gets its address at the first session; an outside wallet pays 1000 sats to it while the device is
   offline and the payment completes; the next session claims it.
 - **L6.** Isolated configuration pull requests, each only on a person's order (`CONTRIBUTING.md`, "Development and
   release workflow"), each only for an environment where `walletFamilies.spark` is already on (switched by a configuration pull request of
   its own before, each pull request changing one switch line per file):
-  one that changes the `lightningAddress` line in `stg.ts` and `prd.ts` together (and in `loc.ts` when the order names
-  it), so `stg.ts` and `prd.ts` stay equal and the deployed Staging and Production differ only during
+  first one that changes the `lightningAddress` line in `dev.ts`, for L5's live test on DEV; then one that changes it
+  in `stg.ts` and `prd.ts` together (and in `loc.ts` when the order names it), so `stg.ts` and `prd.ts` stay equal and the deployed Staging and Production differ only during
   that ordered release, while it is tested on Staging; only the owner merges into Production. Accepted live on Staging: a new wallet gets its address at the first session; an outside wallet pays 1000 sats to it while the device is
   offline and the payment completes; the next session claims it; the same passkey on a second device shows the same
   address.
