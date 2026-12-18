@@ -38,8 +38,9 @@ import {
   swapRefusal,
   transferLeafIds,
 } from './sign-context';
+import type { SparkAddresses } from './spark-addresses';
 import { decodeSparkValue, encodeSparkValue } from './spark-codec';
-import type { SparkSyncConfig } from './spark-config';
+import { type SparkSyncConfig, lnurlDomainOf } from './spark-config';
 import { buildSparkSdk, sparkSdkConfig } from './spark-sdk-build';
 import { ConfirmedSwap, LiveSession, ReceiveRequest, SendRequest, SparkSyncStore, StoredPayment } from './spark-store';
 
@@ -291,6 +292,8 @@ export type SparkWalletsDependencies = {
    * SDK instances are built with (it names the operators). Without a source a claim ends `sign-context`.
    */
   claimLeaves?: (sdkConfig: unknown) => ClaimLeafSource | undefined;
+  /** The job `spark.address` (docs/lightning-address.md, section 7); only while the Lightning address is on. */
+  addresses?: SparkAddresses;
   now?: () => number;
 };
 
@@ -318,7 +321,7 @@ type SwapPlan = { unsigned: SdkUnsignedPackage; amountSat: number; feeSat: numbe
 
 /**
  * One SDK instance per wallet whose device holds a live session (server mode: no background work; the jobs below start
- * sync, claims, receives and sends). The jobs only queue work per wallet and return: a slow wallet (a device that takes
+ * sync, claims, receives, sends and, while the Lightning address is on, its register). The jobs only queue work per wallet and return: a slow wallet (a device that takes
  * its time to sign) holds up only its own queue. A wallet is closed when its session ends, once its current work is
  * done; nothing is written for it after that.
  *
@@ -538,8 +541,13 @@ export class SparkWallets {
       await this.deps.store.setWalletState(accountId, { status: 'connecting' });
       const module = await this.deps.loader.load();
       // The source of claim leaves is made once, from the configuration every instance is built with.
+      const lnurlDomain = lnurlDomainOf(this.deps.config.lightningAddress);
       if (this.claimSource === undefined) {
-        const sdkConfig = sparkSdkConfig(module, { network: SPARK_NETWORK, apiKey: this.deps.config.apiKey });
+        const sdkConfig = sparkSdkConfig(module, {
+          network: SPARK_NETWORK,
+          apiKey: this.deps.config.apiKey,
+          lnurlDomain,
+        });
         this.claimSource = this.deps.claimLeaves?.(sdkConfig) ?? null;
       }
       const signers = proxySigners(
@@ -553,6 +561,7 @@ export class SparkWallets {
           }
         },
         (purpose, leafIds, request) => this.requestContext(identityPublicKey, purpose, leafIds, request),
+        this.now,
       );
       sdk = await buildSparkSdk(module, {
         network: SPARK_NETWORK,
@@ -561,6 +570,7 @@ export class SparkWallets {
         chain: this.deps.chain,
         identityPublicKey,
         signers,
+        lnurlDomain,
       });
       wallet.signers = signers;
       // A consistency check only: the proxy signer answers the identity from the session. That the device holds its key
@@ -703,6 +713,31 @@ export class SparkWallets {
   async syncAll(): Promise<void> {
     for (const wallet of this.openWallets()) {
       this.enqueue(wallet, 'sync', { job: 'claim', jobRef: null }, 0, (sdk) => this.sync(wallet, sdk));
+    }
+  }
+
+  /**
+   * Queues the job `spark.address` (`SparkAddresses.run`) on every open wallet: it registers the wallet's Lightning
+   * address once, right after the wallet opened for a live session, and does nothing for a wallet whose address is
+   * registered or whose next attempt is not due. The register labels the wallet's sign requests `address`, bound to
+   * the row, until the work ends.
+   */
+  async addresses(): Promise<void> {
+    const addresses = this.deps.addresses;
+    if (!addresses) {
+      return;
+    }
+    for (const wallet of this.openWallets()) {
+      this.enqueue(wallet, 'address', { job: 'address', jobRef: null }, 0, (sdk) =>
+        addresses.run({
+          accountId: wallet.accountId,
+          identityPublicKey: wallet.identityPublicKey,
+          sdk,
+          setJob: (job) => {
+            wallet.job = job;
+          },
+        }),
+      );
     }
   }
 

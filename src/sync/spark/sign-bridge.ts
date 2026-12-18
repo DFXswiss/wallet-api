@@ -4,6 +4,7 @@ import { SPARK_LIMITS } from '../../spark/spark.service';
 import { SPARK_ANSWER_TOO_LARGE_CODE } from '../../spark/spark.store';
 import type { Queryable } from '../database';
 import { claimSigningPayload } from './claim-payload';
+import { isLightningAddressRegisterMessage } from './lightning-address-name';
 import { loginChallengeRefusal } from './login-challenge';
 import {
   RenewContext,
@@ -27,8 +28,13 @@ import type { SdkSignerObject } from './sdk-port';
  * whatever job made the SDK log in again.
  */
 
-export type SparkJob = 'session' | 'claim' | 'receive' | 'send';
-export type SignJob = { job: SparkJob; jobRef: string | null };
+export type SparkJob = 'session' | 'claim' | 'receive' | 'send' | 'address';
+/**
+ * The job of a sign request. The job `address` (docs/lightning-address.md, section 7) names in `jobRef` the id of the
+ * account's `spark_lightning_address` row and carries that row's domain and name in `register`: the proxy forwards a
+ * `signMessage` of this job only as the register message of exactly that name on exactly that domain.
+ */
+export type SignJob = { job: SparkJob; jobRef: string | null; register?: { domain: string; name: string } };
 
 export const SESSION_JOB: SignJob = { job: 'session', jobRef: null };
 
@@ -319,6 +325,27 @@ export const NOT_BYTES_REFUSAL = 'not-bytes';
 /** The refusal code of a request whose arguments are no plain data the proxy can copy (`plainSignerArgs`). */
 export const NOT_PLAIN_REFUSAL = 'not-plain';
 
+/**
+ * The refusal code of a `signMessage` of the job `address` that is not exactly the register message of the job's row
+ * (docs/lightning-address.md, section 4).
+ */
+export const LNURL_REGISTER_REFUSAL = 'lnurl-register';
+
+/**
+ * Why the proxy refuses `signMessage` with `bytes` in `job`, or `undefined` when it forwards it: in the job `address`
+ * only the register message of the row the job names (`register`: its domain and name), checked as section 4 says,
+ * and anything else as `lnurl-register`; in every other job every `signMessage` (`signMessageRefusal`: an LNURL server
+ * message as `lnurl-message`, anything else as `sign-message`).
+ */
+export function lnurlSignRefusal(bytes: Buffer, job: SignJob, nowMs: number): string | undefined {
+  if (job.job === 'address') {
+    return job.register && isLightningAddressRegisterMessage(bytes, job.register, nowMs)
+      ? undefined
+      : LNURL_REGISTER_REFUSAL;
+  }
+  return signMessageRefusal(bytes);
+}
+
 const notPlain = () => new SignRefusedError(NOT_PLAIN_REFUSAL);
 
 function plainValue(value: unknown, ancestors: readonly object[]): unknown {
@@ -486,12 +513,12 @@ export function isLnurlServerMessage(bytes: Buffer): boolean {
 }
 
 /**
- * Why the proxy does not forward a `signMessage` (docs/lightning-address.md, section 4). The design allows exactly
- * one: the register message of the wallet's own name as a sign request of the job `address`, checked against that
- * job's row. That job, its row and the check bound to the row come with build steps L1 and L2; until then no job of
- * the sync service is `address`, so every `signMessage` is refused: an LNURL server message (also a register outside
- * that job) as `lnurl-message`, anything else as `sign-message`. With `lnurlDomain` unset (spark-sdk-build.ts) the SDK
- * asks for none.
+ * Why the proxy does not forward a `signMessage` in a job other than `address` (docs/lightning-address.md, section 4):
+ * there every `signMessage` but the signing payload of an open claim (`proxySigners`) is refused, an LNURL server
+ * message (also the register of a row) as `lnurl-message`, anything else as `sign-message`. The job `address` is
+ * decided by `lnurlSignRefusal`, which forwards only the
+ * register message of the job's row. While `lightningAddress` is off, `lnurlDomain` is unset (spark-sdk-build.ts) and
+ * the SDK asks for no LNURL signature at all.
  */
 export function signMessageRefusal(bytes: Buffer): string {
   return isLnurlServerMessage(bytes) ? LNURL_MESSAGE_REFUSAL : SIGN_MESSAGE_REFUSAL;
@@ -588,6 +615,8 @@ export function proxySigners(
   // that renews leaves (docs/spark-spike.md, 6.6; `renew-context` without one). Without a source the calls go out as
   // they are.
   contextOf?: SignContextSource,
+  // The clock of the time check of the register message of the job `address` (`lnurlSignRefusal`).
+  now: () => number = Date.now,
 ): { breez: SdkSignerObject; spark: SdkSignerObject; namePackage: (leafIds: readonly string[]) => void } {
   const leafKeys = new Map<unknown, unknown>();
   // The claim signing payload each of this wallet's transfers may still have signed, by transfer id: the message the
@@ -657,22 +686,22 @@ export function proxySigners(
   // the device, signing what the request carries, for a signature that verifies as an identity proof; the device
   // applies the same refusals itself (docs/spark-spike.md, section 9).
   // The same five calls would also sign a message of an LNURL server (the scheme Breez's LNURL server verifies), which
-  // can register, hand over or remove a Lightning address of the identity. No job of the sync service registers one,
-  // so none is expected: bytes in such a form are refused on all five (`lnurl-message`, `isLnurlServerMessage`), and
-  // `signMessage` is refused (`sign-message`) unless its bytes are the signing payload of a claim package the device
-  // just prepared (`claim-payload.ts`), which SDK 0.28.3 signs at the end of every claim; all without a sign request. The SDK is built without
-  // an LNURL server (`buildSparkSdk`), so it asks for none.
+  // can register, hand over or remove a Lightning address of the identity. Only the job `address` registers one, and
+  // only the name of its row on that row's domain: `signMessage` is forwarded in that job only as exactly that register
+  // message (`lnurlSignRefusal`, any other bytes there as `lnurl-register`), and in every other job only as the signing
+  // payload of a claim package the device just prepared (`claim-payload.ts`), which SDK 0.28.3 signs at the end of every
+  // claim (any other bytes as `lnurl-message` or `sign-message`, `signMessageRefusal`). The other four are refused in
+  // every job when their bytes are an LNURL server message (`lnurl-message`, `isLnurlServerMessage`), so no operator
+  // challenge or user statement can carry a register, transfer or any other such message to the device. None of the
+  // refusals writes a sign request. While the Lightning address is off the SDK is built without an LNURL server
+  // (`buildSparkSdk`), so it asks for no LNURL signature at all.
   // Every call is checked and forwarded as one plain-data copy of its arguments (`plainSignerArgs`), never as the
   // caller's objects, which could answer the encoding of the sign request differently than the check.
-  // The same five calls sign in the scheme the LNURL server verifies (docs/lightning-address.md, section 4): all five
-  // are refused when their bytes are an LNURL server message (`lnurl-message`, `isLnurlServerMessage`), in every job,
-  // so no operator challenge, user statement or message can carry a register, transfer or any other such message to
-  // the device; a `signMessage` that is not the claim payload above is refused as `signMessageRefusal` names it. None
-  // of them writes a sign request.
   for (const method of SPARK_SIGNER_METHODS) {
     const proofBytes = IDENTITY_ECDSA_BYTES[method];
     spark[method] = async (...callerArgs: unknown[]) => {
       const args = plainSignerArgs(callerArgs);
+      const current = jobOf(method);
       if (proofBytes) {
         const bytes = signerBytes(proofBytes(args));
         if (bytes === undefined) {
@@ -681,8 +710,17 @@ export function proxySigners(
         if (isIdentityProofMessage(bytes)) {
           throw new SignRefusedError(IDENTITY_PROOF_REFUSAL);
         }
-        if (isLnurlServerMessage(bytes)) {
-          throw new SignRefusedError(LNURL_MESSAGE_REFUSAL);
+        // A `signMessage` of the job `address` is forwarded only as the register message of the job's row; anything
+        // else there is `lnurl-register`. In every other job, and on the other four calls, an LNURL server message is
+        // refused as `lnurl-message`.
+        const lnurlRefusal =
+          method === 'signMessage' && current.job === 'address'
+            ? lnurlSignRefusal(bytes, current, now())
+            : isLnurlServerMessage(bytes)
+              ? LNURL_MESSAGE_REFUSAL
+              : undefined;
+        if (lnurlRefusal) {
+          throw new SignRefusedError(lnurlRefusal);
         }
       }
       // After the checks above, so a proof text or an LNURL message keeps its own code on every call.
@@ -698,13 +736,17 @@ export function proxySigners(
           throw new SignRefusedError(refusal);
         }
       }
-      const current = jobOf(method);
-      // Checked above: the bytes of a `signMessage` are bytes. Exactly one message is forwarded, once per claim: the
-      // signing payload the proxy built itself from the `prepareClaim` request of a transfer and the device's answer
-      // to it, whole and unchanged, in the job that prepared that claim (`openClaims`, docs/spark-spike.md, 6.2).
-      // Every other `signMessage` is refused as `signMessageRefusal` names it (an LNURL server message was refused above
-      // as `lnurl-message`, so here `sign-message`).
-      if (method === 'signMessage' && !takeClaim(signerBytes(args[0]) as Buffer, current)) {
+      // Checked above: the bytes of a `signMessage` are bytes. In the job `address` it passed above only as the register
+      // message of the job's row. In every other job exactly one message is forwarded, once per claim: the signing
+      // payload the proxy built itself from the `prepareClaim` request of a transfer and the device's answer to it,
+      // whole and unchanged, in the job that prepared that claim (`openClaims`, docs/spark-spike.md, 6.2). Every other
+      // `signMessage` is refused as `signMessageRefusal` names it (an LNURL server message was refused above as
+      // `lnurl-message`, so here `sign-message`).
+      if (
+        method === 'signMessage' &&
+        current.job !== 'address' &&
+        !takeClaim(signerBytes(args[0]) as Buffer, current)
+      ) {
         throw new SignRefusedError(signMessageRefusal(signerBytes(args[0]) as Buffer));
       }
       const claimed = method === 'prepareClaim' ? (Object(args[0]) as { transferId?: unknown }).transferId : undefined;

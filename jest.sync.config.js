@@ -15,8 +15,9 @@
 // feature switches and
 // their guard (`test/wallet-features.spec.ts`), with 100 % coverage of these modules: `npm run test:sync`. It also runs
 // the passkey database tests (`test/passkey/`), which are not counted in its coverage. The `*.db-spec.ts` tests need a
-// Postgres database that they wipe, named by SYNC_TEST_DATABASE_URL (docs/sync-service.md). `npm test` runs the
-// `*.spec.ts` tests as well, without the database.
+// Postgres database that they wipe, named by SYNC_TEST_DATABASE_URL (docs/sync-service.md). The register test of the
+// Lightning address also needs Breez's LNURL server (SPARK_LNURL_TEST_ADDRESS, `npm run lnurl:up`, docs/sync-service.md,
+// "Tests"). `npm test` runs the `*.spec.ts` tests as well, without the database.
 module.exports = {
   preset: 'ts-jest',
   testEnvironment: 'node',

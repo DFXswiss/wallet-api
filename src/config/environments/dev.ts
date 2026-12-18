@@ -46,6 +46,6 @@ export const DevEnvironment: EnvironmentConfig = {
     // waystoneRegtest: the regtest prepare and verify routes and the live regtest path (POST live/*, GET live/account),
     // which also needs WAYSTONE_REGTEST_MODE (isolated: the harness node; shared: the shared DEV network, read only,
     // payments through the producer's queue, no faucet); the switch alone connects no node (README.md).
-    waystoneRegtest: false,
+    waystoneRegtest: true,
   },
 };

@@ -14,6 +14,7 @@ import {
   NOT_BYTES_REFUSAL,
   SESSION_JOB,
   SignBridge,
+  SignJob,
   SignRefusedError,
   SignRequestStore,
   proxySigners,
@@ -277,7 +278,7 @@ describe('signAuthenticationChallenge through the proxy signer', () => {
     jest.restoreAllMocks();
   });
 
-  function setup(job: { job: 'claim' | 'send' | 'receive' | 'session'; jobRef: string | null } = SESSION_JOB) {
+  function setup(job: SignJob = SESSION_JOB) {
     const db = new RecordingDb((sql) =>
       sql.startsWith('INSERT')
         ? [{ id: 'id-1' }]
