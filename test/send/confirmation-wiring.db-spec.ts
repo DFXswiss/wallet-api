@@ -11,7 +11,7 @@ import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 /**
  * Feature transactionPasskeyConfirmation, the wiring of the real application (AppModule, nothing overridden): Nest
  * injects the module's one TransactionConfirmations into BitcoinSendService (which the Ultra submit uses too), the
- * check reads the module's passkeys and switches, and the Spark send reads the same switches for its refusal. A
+ * check reads the module's passkeys and switches, and the Spark send confirms through the same check. A
  * BitcoinSendService without the check has every signed submit refused while the switch is on, so a lost injection
  * would refuse every payment; the HTTP tests build the send service themselves and would not notice it. The e-mail
  * login's EmailConfirmations is the check's PASSWORD_CONFIRMATIONS provider (README.md, "Transaction confirmation",
@@ -50,8 +50,10 @@ describe('the wiring of the transaction confirmation in AppModule (Postgres)', (
     expect(field(check, 'passkeys')).toBe(moduleRef.get(PasskeyService, { strict: false }));
     // The Ultra submit checks through the same send service.
     expect(field(moduleRef.get(UltraService, { strict: false }), 'sendService')).toBe(send);
-    // The Spark send refuses by the same switches.
-    expect(field(moduleRef.get(SparkService, { strict: false }), 'features')).toBe(features);
+    // The Spark send confirms through the same check and switches.
+    const spark = moduleRef.get(SparkService, { strict: false });
+    expect(field(spark, 'features')).toBe(features);
+    expect(field(spark, 'confirmations')).toBe(check);
   });
 
   it('hands the e-mail login provider to the check under PASSWORD_CONFIRMATIONS', () => {

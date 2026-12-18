@@ -1,3 +1,4 @@
+import { SPARK_SEND_CONFIRMATION_COLUMNS } from '../../src/migrations/1799330000000-SparkSendConfirmation';
 import { Client } from 'pg';
 import { DataSource } from 'typeorm';
 import { decodeSparkAddress } from '../../src/addresses/spark-address';
@@ -381,6 +382,8 @@ describe('Spark tables, grants and the store of the endpoints (step S1)', () => 
             'status',
             'updated_at',
             ...SPARK_SIGN_CONTEXT_API_UPDATE,
+            // The passkey confirmation of a send (migration 1799330000000-SparkSendConfirmation).
+            ...SPARK_SEND_CONFIRMATION_COLUMNS,
           ].sort(),
         },
       ]);
@@ -1275,6 +1278,67 @@ describe('Spark tables, grants and the store of the endpoints (step S1)', () => 
         expect(await store.signSend(account, send.id, { signed: 1 })).toBe(false);
         await prepare(send.id);
         expect(await store.signSend(account, send.id, { signed: 1 })).toBe(true);
+      });
+
+      it('confirms a prepared send with the passkey once, signs only its confirmed package, and a renewal clears it', async () => {
+        const send = (await createSend(store, account, 'spark1x', 1000, 10)) as SendRow;
+        await prepare(send.id);
+        const target = { amountSat: 1000, feeSat: 3, swapSats: null };
+        const used: unknown[][] = [];
+        const use = async (tx: { query(sql: string, parameters?: unknown[]): Promise<unknown> }) => {
+          used.push([await tx.query('SELECT 1 AS "inTransaction"')]);
+        };
+        // Without a confirmation, a signature that needs one is not stored.
+        expect(await store.signSend(account, send.id, { signed: 1 }, true)).toBe(false);
+        // Bound to another fee, to another account or to a swap: the use is rolled back, nothing is confirmed.
+        for (const [who, bound] of [
+          [account, { ...target, feeSat: 4 }],
+          [OTHER, target],
+          [account, { ...target, swapSats: 16 }],
+        ] as const) {
+          await expect(store.confirmSendWith(who, send.id, bound, use)).rejects.toMatchObject({
+            response: { code: 'TransactionConfirmationInvalid' },
+          });
+        }
+        notifications.length = 0;
+        await store.confirmSendWith(account, send.id, target, use);
+        expect(await store.send(account, send.id)).toMatchObject({
+          passkeyConfirmation: { amountSat: 1000, feeSat: 3 },
+          confirmedAt: null,
+        });
+        expect(used).toHaveLength(4);
+        expect((await notified(1)).filter((entry) => entry.channel === SPARK_CHANNELS.send)).toEqual([
+          { channel: SPARK_CHANNELS.send, payload: send.id },
+        ]);
+        // Once: a second confirmation of the same send changes nothing.
+        await expect(store.confirmSendWith(account, send.id, target, use)).rejects.toMatchObject({
+          response: { code: 'TransactionConfirmationInvalid' },
+        });
+        // A renewal clears the confirmation; the package prepared anew is not signed under the old one.
+        expect(await store.renewSend(account, send.id, 10)).toBe(true);
+        expect(await store.send(account, send.id)).toMatchObject({ passkeyConfirmation: null });
+        await prepare(send.id);
+        expect(await store.signSend(account, send.id, { signed: 1 }, true)).toBe(false);
+        await store.confirmSendWith(account, send.id, target, use);
+        expect(await store.signSend(account, send.id, { signed: 1 }, true)).toBe(true);
+      });
+
+      it('confirms a send that waits for its leaf swap for the swap in the same statement', async () => {
+        const send = (await createSend(store, account, 'spark1x', 1000, 10)) as SendRow;
+        await sync.query(
+          `UPDATE spark_send_request SET status = 'prepared', amount_sat = 1000, fee_sat = 3, swap_sats = 16,
+             prepared_at = now(), expires_at = now() + interval '1 hour', updated_at = now() WHERE id = $1`,
+          [send.id],
+        );
+        await store.confirmSendWith(
+          account,
+          send.id,
+          { amountSat: 1000, feeSat: 3, swapSats: 16 },
+          async () => undefined,
+        );
+        const row = (await store.send(account, send.id)) as SendRow;
+        expect(row.confirmedAt).toBeInstanceOf(Date);
+        expect(row.passkeyConfirmation).toMatchObject({ amountSat: 1000, feeSat: 3 });
       });
 
       // Open question 5: a package that ran out must not keep its invoice from the user for ever.
