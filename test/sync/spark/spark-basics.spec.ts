@@ -48,6 +48,8 @@ describe('Spark codec (wire format shared with the device)', () => {
 
 describe('Spark sync configuration', () => {
   const on = () => true;
+  // The Lightning address stays off in these cases whatever the environment files say (REVIEW.md, "Switch changes").
+  const off = () => false;
   const required = { SPARK_BREEZ_API_KEY: 'key', SPARK_STORAGE: 'postgres://spark@db/spark' };
 
   // By default it reads the switch spark of the environment file; the test sets it itself (CONTRIBUTING.md, "Switch
@@ -62,14 +64,18 @@ describe('Spark sync configuration', () => {
 
   it('is on while the spark family of the environment is on', () => {
     for (const environment of ['loc', 'dev', 'stg', 'prd'] as const) {
-      withSwitches(environment, { walletFamilies: { spark: true } }, () => {
-        expect(readSparkSyncConfig(required, environment)).toMatchObject({ enabled: true, apiKey: 'key' });
-      });
+      withSwitches(
+        environment,
+        { walletFamilies: { spark: true }, walletFeatures: { lightningAddress: false } },
+        () => {
+          expect(readSparkSyncConfig(required, environment)).toMatchObject({ enabled: true, apiKey: 'key' });
+        },
+      );
     }
   });
 
   it('reads the defaults once the family is on', () => {
-    expect(readSparkSyncConfig(required, 'stg', on)).toEqual({
+    expect(readSparkSyncConfig(required, 'stg', on, off)).toEqual({
       enabled: true,
       apiKey: 'key',
       storage: { kind: 'postgres', url: 'postgres://spark@db/spark' },
@@ -99,6 +105,7 @@ describe('Spark sync configuration', () => {
       },
       'dev',
       on,
+      off,
     );
     expect(config).toMatchObject({
       storage: { kind: 'directory', path: '/var/lib/spark' },
@@ -123,7 +130,7 @@ describe('Spark sync configuration', () => {
       'SPARK_STORAGE must be a database of its own, not the one of DATABASE_URL',
     ],
   ])('refuses an incomplete or shared configuration %#', (env, message) => {
-    expect(() => readSparkSyncConfig(env, 'prd', on)).toThrow(message);
+    expect(() => readSparkSyncConfig(env, 'prd', on, off)).toThrow(message);
   });
 
   it('accepts a storage database of its own next to the other databases', () => {
@@ -132,10 +139,16 @@ describe('Spark sync configuration', () => {
         { ...required, SYNC_DATABASE_URL: 'postgres://db/wallet', DATABASE_URL: 'postgres://db:5433/spark' },
         'prd',
         on,
+        off,
       ),
     ).toMatchObject({ enabled: true });
     expect(
-      readSparkSyncConfig({ ...required, SYNC_DATABASE_URL: 'not a url', DATABASE_URL: 'mysql://db/spark' }, 'prd', on),
+      readSparkSyncConfig(
+        { ...required, SYNC_DATABASE_URL: 'not a url', DATABASE_URL: 'mysql://db/spark' },
+        'prd',
+        on,
+        off,
+      ),
     ).toMatchObject({ enabled: true });
   });
 
