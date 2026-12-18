@@ -159,7 +159,9 @@ class WalletFeaturesDto {
 
   @ApiProperty({
     description:
-      'Regtest-only P2MR (BIP-360) experiment of the Waystone proposal, never broadcast (POST /v1/wallet/waystone/regtest/*)',
+      'Regtest-only P2MR (BIP-360) experiment of the Waystone proposal: the prepare and verify routes and the live ' +
+      'regtest path (POST /v1/wallet/waystone/regtest/live/*, GET .../live/account), which mines only on the isolated ' +
+      'regtest node and never broadcasts elsewhere',
     example: false,
   })
   waystoneRegtest: boolean;

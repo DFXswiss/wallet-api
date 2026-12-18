@@ -107,6 +107,11 @@ Optional variables:
 - `ESPLORA_BASE_URLS` and `ESPLORA_REGTEST_URL` are no longer read: no route forwards to Esplora (steps 3, 5, and 6
   of docs/sync-migration-plan.md). `BitcoinRegtest` is answered on `stg`, `dev`, and `loc` and answers 404
   `EsploraNotConfigured` on `prd`; the sync service reads the chain over Electrum (docs/sync-service.md).
+- `WAYSTONE_REGTEST_NODE_RPC_PORT`, `WAYSTONE_REGTEST_NODE_COOKIE_PATH` and `WAYSTONE_REGTEST_EXPLORER_URL`: the
+  patched regtest node of the Waystone experiment (feature `waystoneRegtest`). The live regtest path stays off, its
+  routes answering 503 `WaystoneNodeUnavailable` and the sync service having no job for the node, until both node
+  variables are set; the node is always on `127.0.0.1`. The explorer URL is answered only in the form
+  `http://127.0.0.1:<port>/` and ignored (and logged) otherwise. Section "Live regtest path".
 
 wallet-api does not read `WALLET_PRICE_URL`, `WALLET_PRICE_HOSTS`, `WALLET_PRICE_PROXY_ORIGIN`, or
 `WALLET_PRICE_HISTORY_URL`: since step 4 of the sync migration the sync service reads them and fills `price_quote` and
@@ -2903,7 +2908,8 @@ amountSats, height, confirmations }], faucet: { remaining, nextAt, requests: [..
 height }, explorerUrl }` from the database: the UTXOs of the live address as the sync service last scanned them
   (`scantxoutset` of the stored scripts), the last 20 faucet requests and payments, and the state of the node.
 - `POST /v1/wallet/waystone/regtest/live/prepare`: `{ destination, amountSats }`, a `bcrt1z` address with a 32-byte
-  program (else 400 `WaystoneDestinationInvalid`) and at least 1000 sats (else 400 `WaystoneAmountInvalid`). It spends
+  program (else 400 `WaystoneDestinationInvalid`) and a whole number of sats between 1000 sats and 21 million BTC
+  (else 400 `WaystoneAmountInvalid`). It spends
   the confirmed UTXOs of the live address, largest first, at most 8, without coinbase outputs of fewer than 100
   confirmations, pays a fee of 1000 sats and the change back to the live address, and answers 200 `{ prepareId,
 unsignedTx, prevouts, inputs: [{ index, leafScript, controlBlock }], hashType: 1, keyVersion, feeSats, changeSats,

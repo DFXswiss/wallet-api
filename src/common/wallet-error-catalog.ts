@@ -357,7 +357,7 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     retryable: false,
   },
   WaystoneAmountInvalid: {
-    userMessage: 'Please send at least 1000 sats.',
+    userMessage: 'Please send an amount between 1000 sats and 21 million BTC.',
     retryable: false,
   },
   WaystoneInsufficientFunds: {
