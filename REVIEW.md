@@ -44,8 +44,8 @@ Check every pull request for each of these points; each one that is not met is a
    balances and history, the business transactions, the fiat balances, their history, and the state of an order
    included, come only from wallet-api. DFX API use in the wallet outside that login, those flows, and those four
    routes (a new swap flow, or reading a balance, a history, or an order from the DFX API, for example) is not covered.
-   There is no exception for Spark: it stays off by its switch `walletFamilies.spark` until its traffic runs through wallet-api and the
-   sync service; a change that switches it on before that is a defect.
+   Spark has no exception besides the second one below: its traffic runs through wallet-api and the sync service, and
+   it stays off by its switch `walletFamilies.spark` until it is switched on per environment.
    The second exception is the direct check of scan to pay (owner decision D1 of 17.12.,
    [docs/spark-scan-to-pay.md](docs/spark-scan-to-pay.md), section 3): after the user confirmed a payment of a scanned
    DFX payment link and before the device signs it, the device sends exactly one `GET` of the link's callback

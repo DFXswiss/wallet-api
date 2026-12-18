@@ -112,7 +112,7 @@ async function code(promise: Promise<unknown>): Promise<{ status: number; code: 
   };
 }
 
-describe('a Spark send of an LNURL lookup (plan PR 10)', () => {
+describe('a Spark send of an LNURL lookup', () => {
   let offer: ScanToPayOffer;
 
   beforeAll(async () => {

@@ -794,8 +794,7 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
 
   A send never gets a signature of the device for its package from the proxy: the device signs the package itself,
   with its `send` context (`signContext` of the send), only a package whose leaves are worth exactly amount plus fee.
-  The rules are pinned by mutation: `node tools/mutate.mjs tools/mutations-p.json` applies one plausible wrong
-  variant of a rule at a time, and the unit tests kill every one of them ([tools/README-mutations.md](../tools/README-mutations.md)).
+  The rules are pinned by the unit tests of `test/sync/spark/`.
 
 - **The swap cap and what follows from it.** The device gives away at most 1,000,000 sats in one leaf swap per
   confirmed send (`SPARK_SWAP_MAX_SATS`), and only leaves the payment needs (the minimal set): what a dishonest sync

@@ -1,9 +1,9 @@
 # Scan to pay: OpenCryptoPay, LNURL-pay and Lightning address over Spark
 
-Stage 2 of the Spark wallet: the user scans a DFX payment link (OpenCryptoPay), an LNURL-pay or a Lightning address,
-sees merchant, amount in fiat and sats and the fee, confirms, and the device signs one Spark payment of the invoice the
-payment link returned. This note states what each party can check, where the device has to trust the sync service, and
-how the work is cut into branches. It builds on [spark-spike.md](spark-spike.md) (section 6, what the device checks
+Scan to pay over Spark: the user scans a DFX payment link (OpenCryptoPay), an LNURL-pay or a Lightning address, sees
+merchant, amount in fiat and sats and the fee, confirms, and the device signs one Spark payment of the invoice the
+payment link returned. This note states what each party checks and where the device would have to trust the sync
+service without its own request to the DFX API. It builds on [spark-spike.md](spark-spike.md) (section 6, what the device checks
 before it signs) and the architecture rule ([architecture-rule.md](architecture-rule.md)).
 
 ## 1. The DFX API flow (DFXswiss/backend, `develop` `c4ba44a0`)
@@ -46,7 +46,7 @@ L1-L6).
 5. On a renewal (the user waited, the invoice ran out) the amount the user saw is sent along; a pay request with
    another amount ends as `amountChanged` and the user sees the new amount before anything is signed.
 
-**Device** (`@dfx.swiss/wallet`, plan PR 11), from data it gets through wallet-api and its own decoding:
+**Device** (`@dfx.swiss/wallet`), from data it gets through wallet-api and its own decoding:
 
 1. The BOLT11 of the package (`target.lightning.bolt11`) is the invoice of the offer the user saw, and its amount, read
    on the device, is the confirmed amount in sats ([spark-spike.md](spark-spike.md) 6.1, checks 1, 3, 4).
@@ -58,9 +58,9 @@ L1-L6).
 **What the device cannot check from wallet-api data alone.** Every value above comes through the sync service. A
 dishonest sync service can make an invoice of its own (any Lightning or Spark wallet) with the genuine amount and
 `description_hash = sha256(genuine metadata)`; every device check passes and the money goes to the sync service's
-invoice. The payee key does not help: invoices of Spark wallets are issued by the SSP for every wallet alike. The
-plan's own words (#1219, "Bauplan v2" 2b): "Das Gerät kann nicht prüfen, ob die Rechnung wirklich zur Adresse gehört."
-Owner decision E3 accepted this residual trust; the security goal of stage 2 ("a dishonest sync service must not be
+invoice. The payee key does not help: invoices of Spark wallets are issued by the SSP for every wallet alike: from
+wallet-api data alone the device cannot check that the invoice belongs to the scanned address. Owner decision E3
+accepted this residual trust; the security goal of scan to pay ("a dishonest sync service must not be
 able to redirect") does not hold without one more step.
 
 ## 3. Closing the gap: the device asks the DFX API once
@@ -132,24 +132,7 @@ origin of the pay request (LUD-06 allows any callback URL; the conservative choi
 LNURL-withdraw, -auth and -channel stay refused. A server whose CORS does not allow the device's request cannot be
 paid; the app says so in a clear sentence.
 
-## 5. Plan PRs 9-14 and the branches
-
-| Plan PR | Content                                                                                                                                             | Repository | Branch (parent)                                                                       |
-| ------- | --------------------------------------------------------------------------------------------------------------------------------------------------- | ---------- | ------------------------------------------------------------------------------------- |
-| 9       | 7b for LNURL: host list, target parser, resolver in the sync service, offer with every value the device and the app need                            | wallet-api | `feat/spark-scan-to-pay-lnurl` (`fix/spark-sync-package-refunds-no-renewal`)          |
-| 9b      | `lnurl_lookup` table, `POST /v1/wallet/lnurl/lookups` and `GET …/:id` answered from it, the sync job (LISTEN), `walletLookups.lnurl` accepts `true` | wallet-api | `feat/spark-scan-to-pay-lookup-table` (`feat/spark-scan-to-pay-lnurl`)                |
-| 10      | `POST /v1/wallet/spark/send` with `lookupId`: the send pays the offer's invoice, renewal through the lookup                                         | wallet-api | `feat/spark-scan-to-pay-send` (9b)                                                    |
-| 11      | Device check of section 2 (and section 3 after D1), `WalletApi` methods for the lookup                                                              | packages   | `feat/wallet-spark-scan-to-pay-check` (`fix/wallet-spark-transfer-binding-hardening`) |
-| 12      | App: one scan entry, LNURL-pay and Lightning-address amount screen                                                                                  | services   | `feat/passkey-wallet-spark-scan-to-pay` (`fix/passkey-wallet-spark-error-texts`)      |
-| 13      | OpenCryptoPay recognised, Lightning chosen, `noLightning`: in wallet-api, part of PR 9 here (the plan's "wallet-api (sync)")                        | wallet-api | in `feat/spark-scan-to-pay-lnurl`                                                     |
-| 14      | App: merchant confirmation (merchant, fiat and sats, fee, expiry, "not supported" state)                                                            | services   | `feat/passkey-wallet-spark-merchant-confirm` (12)                                     |
-
-Full-Stack test of stage 2 on `test/passkey-wallet-spark-full-stack-6` (`test/passkey-wallet-spark-full-stack-5`):
-payment link with an amount in the local DFX API, QR as an image through the real scan path, confirm, Spark pays, the
-DFX API marks the payment completed; expired link, amount changed by the merchant, host not on the list, Lightning
-address, plain LNURL-pay.
-
-## 6. Open decisions
+## 5. Owner decisions
 
 - **D1** (decided 17.12., yes; section 3): the device sends the one `GET` of the callback to the DFX host of its own
   list itself and signs only exactly the invoice it gets; on by default for OpenCryptoPay, the second exception to
@@ -158,10 +141,8 @@ address, plain LNURL-pay.
   invoice the device fetched itself from the scanned host and checked exactly; wallet-api only classifies them and
   makes no request to such a host. The fixed list stays for OpenCryptoPay and every lookup.
 - **D3** (decided 17.12., yes): an OpenCryptoPay link without an available Lightning entry is `noLightning`, no
-  fallback to another method (on-chain from the wallet is stage 3 and out of scope here); the DFX API's `404`
+  fallback to another method (an on-chain payment of such a link is not offered); the DFX API's `404`
   `No BTC transfer amount found` of the pay request is read as the same (section 2, point 3), pinned by a test of the
-  resolver. Follow-up for DFX (DFXswiss/backend): the pay request should answer such a link with its
-  `transferAmounts` without a Lightning entry (or with `available: false`) instead of a `404`, so that no message text
-  has to be read; once it does, the `404` rule can go.
+  resolver.
 - **D4**: payer data (refund address, wallet id) is never sent: it would let the callback hand out another invoice
   than the one the device compares (section 3) and it reveals wallet data to the merchant.

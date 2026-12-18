@@ -455,7 +455,7 @@ does not name), there is no context, the `prepareClaim` is refused before a sign
 (`sign-context`), the reason is logged as a short code, and the transfer stays pending for the next sync. With
 `SPARK_STORAGE` as a directory there is no session to read, so nothing is claimed, as nothing is sent.
 
-**Measured against real operators** (2026-12-15; `spark-spike/claim-context-live/`, section 8): on a local Spark
+**Measured against real operators** (2026-12-15, section 8): on a local Spark
 network of three operators, a service provider and two Lightning nodes, with the device package
 (`@dfx.swiss/wallet`, `SparkDeviceSession`) as the signer of the wallet. An incoming Spark transfer (one leaf) and an
 incoming Lightning payment (six leaves) were claimed with the `claim` context, and a send that needed a leaf swap
@@ -667,7 +667,7 @@ one pull request; Spark stays off until the owner switches it on.
 The measurement of section 4 that is still open is part of S2's acceptance: a transfer and its claim over the database
 path with the device delay of the target.
 
-**No LNURL server (measured with SDK `0.28.3` on the hosted regtest, `spark-spike/lnurl-probe.mjs`).**
+**No LNURL server (measured with SDK `0.28.3` on the hosted regtest).**
 `defaultServerConfig('mainnet')` carries `lnurlDomain: 'breez.tips'`, Breez's hosted LNURL server; the regtest preset
 carries none. With that domain in the config of a fresh regtest wallet, every `syncWallet` made one `signMessage` call,
 its first signer call (a `breez-lnurl:v2` `metadata` statement of the identity), and one request to
@@ -726,34 +726,15 @@ to `requested`, so a renewal never leads to a second publish (README.md, "Spark 
 - `spark-spike/transfer-probe.mjs`: needs two regtest wallets `A` and `B`, with `A` funded from the Lightspark regtest
   faucet (a person has to use it). It claims the funding, sends 1000 sats from `A` to `B` through
   `buildUnsignedTransferPackage` / device signature / `publishSignedTransferPackage`, and lets `B` claim, all with
-  delayed signer calls. This measurement is still open (section 7). The steps:
+  delayed signer calls. This measurement is still open (section 7).
 
-  1. `npm i @breeztech/breez-sdk-spark@0.28.3 bip39` next to the script (the sync service's pin).
-  2. `node transfer-probe.mjs address A` prints the regtest Spark address of `A`; `node transfer-probe.mjs address B`
-     creates `B`. Each wallet's mnemonic is written next to the script on first use (play money).
-  3. A person funds the printed address of `A` at the Lightspark regtest faucet with at least 1000 sats (the probe
-     sends 1000; 10000 leaves a margin).
-  4. `DELAY_MS=2000 node transfer-probe.mjs run` in the same directory, so it finds the two mnemonics. It waits up to
-     about five minutes for the funding and prints the timings and every signer call.
+Both run with `npm i @breeztech/breez-sdk-spark@0.27.2 bip39` and Node 22 or later; they use regtest only and need no
+API key.
 
-The latency probe ran with `npm i @breeztech/breez-sdk-spark@0.27.2 bip39` (the numbers of section 4); the transfer
-probe runs with `@0.28.3`. Both need Node 22 or later, use regtest only and need no API key.
-
-`spark-spike/lnurl-probe.mjs` (section 7) runs with `npm i @breeztech/breez-sdk-spark@0.28.3 bip39`:
-`[LNURL_DOMAIN=<domain> | NO_DOMAIN=1] node lnurl-probe.mjs` connects a fresh regtest wallet in server mode, syncs twice
-and prints the signer calls, the texts of `signMessage` and the hosts reached, per phase. With `LNURL_DOMAIN` every sync
-sends one signed read for the fresh identity to that server.
-
-`spark-spike/claim-context-live/` (section 6.3) is the run against real operators: `up.sh` brings up the Spark part of
-the app's Full-Stack harness alone (`e2e-stack/compose.spark.yml` of the services repository, with its images built
-by `e2e-stack/spark/scripts/build-images.sh`: three operators, a service provider, two Lightning nodes, one regtest
-chain; `gen-compose.py` writes the compose file), and `run.mjs` runs the sync service's code of this repository
-(`SparkWallets` with its proxy signers, the leaf store and the claim leaf source) against it with the device package
-as the signer of the wallet under test and a second wallet with the SDK's own signer as the payer. It claims a Spark
-transfer and a Lightning payment, sends through the confirmation of a leaf swap, and writes the coordinator's answers
-and the stored leaves that the fixture `test/sync/spark/fixtures/claim-leaves-live.json` was made from. The paths at
-the top of the two scripts are those of the machine it ran on. It is not the product's wiring: the endpoints are
-called in process, and the SDK is given the local network's configuration, which this service has no setting for.
+The measurements of section 7 (the LNURL server) and of section 6.3 (the run against real operators: three operators, a
+service provider, two Lightning nodes and one regtest chain, with the device package as the signer of the wallet under
+test) were made with scripts that are not part of this repository; the fixture
+`test/sync/spark/fixtures/claim-leaves-live.json` comes from that run.
 
 ## 9. Binding a Spark identity to an account
 

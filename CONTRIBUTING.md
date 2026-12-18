@@ -8,7 +8,10 @@ Changes to Wallet API come through a draft pull request against `develop`. Pull 
 Every endpoint reads and writes only the database of this service; only the separate sync service reaches providers
 and other programs; the passkey wallet talks to this service only, except the DFX login for buy, sell, the banking
 orders of the fiat balance, and granting the read-only DFX history credential, which the rule names (wallet data,
-balances and history included, never comes through it). The rule is
+balances and history included, never comes through it), and the device's own requests of scan to pay (owner decisions
+D1 and D2 of 2026-12-17: "after the user's yes the device fetches the invoice from the DFX API itself, host from its
+own fixed list, host and link id from the scanned text, signs only on exact match"; "Lightning addresses/LNURL-pay of
+any host: the device fetches pay request and invoice from the scanned host and pays exactly that invoice"). The rule is
 [docs/architecture-rule.md](docs/architecture-rule.md). It is binding and comes before every other section here. A pull
 request that adds an outbound call (HTTP, RPC, websocket, forwarding) to an endpoint, imports a network client outside
 `src/sync/`, or lets endpoint code call the sync service is rejected.
@@ -31,12 +34,13 @@ For Bitcoin and EVM, balances, prices, fees, input selection, destination checks
 submission belong in this service. The device holds the seed, derives an address from that seed, signs the WebAuthn
 challenge, and signs the unsigned payment. It returns the signed payment.
 
-Spark is merged and stays switched off by its switch `walletFamilies.spark` (`src/config/environments/<env>.ts`) until
-it follows the architecture rule; it is completed rule-conforming, with its network traffic through
-this service and the sync service, not from the device (there is no exception for Spark). This service may store the
-Spark address and return destination checks and prices from its database. LNURL and Lightning-address lookups go
-through this service, which answers from its database; only the sync service contacts the LNURL servers (until step
-7b of docs/sync-migration-plan.md they are switched off). A pull
+Spark stays switched off by its switch `walletFamilies.spark` (`src/config/environments/<env>.ts`) until it is switched
+on per environment. Its network traffic runs through this service and the sync service, not from the device; the only
+requests of the device to another host are the two of scan to pay that the architecture rule names (D1 and D2). This
+service stores the Spark address and returns destination checks and prices from its database. A lookup of a DFX
+payment link goes through this service, which answers from its database; only the sync service contacts the DFX API
+for it, and the device checks the invoice once more itself (D1). A Lightning address or an LNURL-pay of another host
+is fetched by the device itself (D2); this service makes no request to such a host and stores no lookup of it. A pull
 request that moves the seed or the private key into this service in plaintext is incomplete; a seed or an imported
 private key reaches it only as device-made ciphertext, section "Seeds: device-encrypted ciphertext only".
 
@@ -202,7 +206,8 @@ The heavy suites need a Postgres database. They are no required check and start 
 - `npm run test:spark` (Spark tests; needs `SYNC_TEST_DATABASE_URL` as well): the Spark endpoints, their tables and
   grants, and 100 % coverage of `src/spark/` (the BOLT11 decoder of the destination check included) and the Spark
   migrations (`1798200000000-SparkWallet`, `1798360000000-SparkIdentityProof`, `1799270000000-SparkSendRenew`,
-  `1799280000000-SparkSendSignContext`, `1799300000000-SparkSendLookup`, `1799310000000-SparkReceiveFiat`).
+  `1799280000000-SparkSendSignContext`, `1799300000000-SparkSendLookup`, `1799310000000-SparkReceiveFiat`,
+  `1799320000000-SparkSwapPackage`, `1799330000000-SparkSendConfirmation`).
 
 The A38 job inventory (`.github/a38.json`) and the required checks of `.github/pr-guard.json` cover only the four light
 checks; the three heavy suites are listed as exclusions there. The rule that decides which checks start when is the

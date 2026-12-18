@@ -1,10 +1,8 @@
 import { Module } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { AuthModule } from '../auth/auth.module';
-import { ConfirmationBeginLimiter } from '../bitcoin/confirmation-begin-limiter';
 import { BitcoinModule } from '../bitcoin/bitcoin.module';
 import { TransactionConfirmations } from '../bitcoin/transaction-confirmations';
-import { ClientKeyService } from '../common/client-key.service';
 import { WalletConfigModule } from '../config/config.module';
 import { WalletFeatureGuard } from '../config/wallet-feature.guard';
 import { WalletFeatures } from '../config/wallet-features';
@@ -17,14 +15,14 @@ import { SparkService } from './spark.service';
 import { SparkStore } from './spark.store';
 
 @Module({
-  // BitcoinModule: the application's one TransactionConfirmations, which the Spark send confirms through.
+  // BitcoinModule: the application's one TransactionConfirmations, which the Spark send confirms through, and the
+  // budget of confirmation begins (ConfirmationBeginLimiter) and the client keys it shares with the Bitcoin begins: one
+  // budget per account for every begin of a transaction confirmation.
   imports: [AuthModule, WalletConfigModule, BitcoinModule],
   controllers: [SparkController, SparkConfirmationController, SparkLightningAddressController],
   providers: [
     SparkFamilyGuard,
     WalletFeatureGuard,
-    ClientKeyService,
-    ConfirmationBeginLimiter,
     { provide: SparkStore, useFactory: (dataSource: DataSource) => new SparkStore(dataSource), inject: [DataSource] },
     {
       provide: SparkService,

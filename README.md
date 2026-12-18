@@ -8,20 +8,21 @@ exception for Spark.
 
 **Every endpoint of wallet-api reads and writes only the database of wallet-api. No endpoint reaches an external
 service or another program while it answers a request. Only a separate sync service talks to providers and other
-programs, and the passkey wallet talks to wallet-api only (the one exception, the DFX login for buy, sell, the banking
-orders of the fiat balance, and granting the read-only history credential, is named in the rule; wallet data, balances
-and history included, never comes through it).**
+programs, and the passkey wallet talks to wallet-api only (the two exceptions, the DFX login for buy, sell, the banking
+orders of the fiat balance, and granting the read-only history credential, and the device's own requests of scan to
+pay of the owner decisions D1 and D2 of 2026-12-17, are named in the rule; wallet data, balances and history included,
+never comes through them).**
 
 The rule, its reasons, and its checks are in [docs/architecture-rule.md](docs/architecture-rule.md). It takes
 precedence over every other section of this README. With steps 1 to 8 of [docs/sync-migration-plan.md](docs/sync-migration-plan.md) no endpoint reaches outside the
 database any more (`test/architecture/known-violations.ts` lists no endpoint); where a section below names Esplora, a
 price source, an EVM node, or LNURL servers, it describes what the sync service reads or what is switched off. Step 9
-removes the network client that the API process still loads but no endpoint uses. There is no exception for Spark: its
-routes (section "Spark") answer from this database only, the Breez SDK runs in the sync service, and Spark stays
-switched off by its switch `walletFamilies.spark` (`src/config/environments/<env>.ts`) until it follows the
-architecture rule. LNURL and Lightning-address lookups go through this service, which
-answers from its database; only the sync service contacts the LNURL servers.
-Until that sync exists (step 7b of the plan) the lookups are switched off and answer 403 `LookupDisabled`.
+removes the network client that the API process still loads but no endpoint uses. Spark has no exception besides
+scan to pay: its routes (section "Spark") answer from this database only, the Breez SDK runs in the sync service, and
+Spark stays switched off by its switch `walletFamilies.spark` (`src/config/environments/<env>.ts`) until it is switched
+on per environment. A lookup of a DFX payment link goes through this service, which answers from its database; only the
+sync service contacts the DFX API for it. A Lightning address or an LNURL-pay of another host is fetched by the device
+itself (D2 of the rule); this service makes no request to such a host.
 `npm run check:architecture` checks the rule; it is a heavy suite that starts only by hand (CONTRIBUTING.md, "CI start
 rule").
 
@@ -43,8 +44,11 @@ never reaches this process in plaintext (a seed is stored only as device-made ci
 Spark is completed rule-conforming: the device signs, but its network traffic (preparing,
 submitting, balance, history) runs through this service and the sync service, not from the device to the Spark
 operators or to Breez. This service may store the Spark address and return destination checks and prices from its
-database. LNURL and Lightning-address lookups go through this service, which answers from its database; only the sync
-service contacts the LNURL servers (until step 7b of the plan they are switched off, 403 `LookupDisabled`). The payment after that lookup follows the Bitcoin rule or the Spark rule above.
+database. A lookup of a DFX payment link goes through this service, which answers from its database; only the sync
+service contacts the DFX API for it (403 `LookupDisabled` while its lookup `walletLookups.lnurl` is off), and the device
+checks the invoice once more itself (owner decision D1). A Lightning address or an LNURL-pay of another host is fetched
+by the device itself (owner decision D2); this service makes no request to such a host. The payment after that lookup
+follows the Bitcoin rule or the Spark rule above.
 
 Wallet API is the public, non-custodial wallet HTTP API. It stores passkey credentials, one-time WebAuthn challenges,
 wallet addresses, diagnostics, prepared Bitcoin payments (unsigned PSBT, inputs with their wallet addresses,
@@ -589,7 +593,7 @@ both are optional. Both at once answer 400 `SparkAmountConflict`. The JSON type 
 holds is checked by the service (400 `SparkAmountInvalid`). The checks run in this order: both amounts, the shape of
 `amountFiat`, the destination, the amount a Spark address needs, the request id, the expiry of the invoice, the price.
 
-**A send of an LNURL lookup** ([docs/spark-scan-to-pay.md](docs/spark-scan-to-pay.md), plan PR 10). With `lookupId`
+**A send of an LNURL lookup** ([docs/spark-scan-to-pay.md](docs/spark-scan-to-pay.md)). With `lookupId`
 the destination is the invoice of the lookup's offer, which must be `status` `invoice`: 404 `LnurlLookupNotFound`, 409
 `LnurlLookupNotReady` while it is pending or waits for an amount, 409 `LnurlLookupFailed` for a failed lookup (an
 amount the merchant changed, an expired link, no Lightning) and for an offer whose invoice is not the one it describes
@@ -3671,7 +3675,7 @@ runs none of its jobs.
 
 How it works, under the architecture rule:
 
-1. **Link.** The app is signed in to the DFX API through the DFX login (the one exception of the rule). With that login
+1. **Link.** The app is signed in to the DFX API through the DFX login (the first exception of the rule). With that login
    it asks the DFX API for a read-only history credential of the user's DFX account (`dfxh_` and 43 base64url
    characters; the user can revoke it at the DFX API) and hands it to this service with `PUT /v1/wallet/dfx-link`.
    This service never receives the DFX login itself. It seals the credential at once to the public X25519 key of the

@@ -2,7 +2,7 @@ import { MigrationInterface, QueryRunner } from 'typeorm';
 import { API_ROLE } from '../database/database-roles';
 
 /**
- * A Spark send of a scanned LNURL-pay or OpenCryptoPay link (docs/spark-scan-to-pay.md, plan PR 10): the send pays the
+ * A Spark send of a scanned LNURL-pay or OpenCryptoPay link (docs/spark-scan-to-pay.md): the send pays the
  * invoice of a resolved lookup (`POST /v1/wallet/spark/send` with `lookupId`) and keeps what the device checks before
  * it signs. New columns of `spark_send_request`:
  *

@@ -2,10 +2,10 @@
   "provenance": {
     "captured": "2026-12-15",
     "what": "The answers of a Spark coordinator to query_all_transfers for two pending transfers of one wallet, as the sync service read them (claim-leaves.ts), and the TreeNode of each of their leaves as SDK 0.28.3 stored it in brz_tree_leaves.data after the claim.",
-    "network": "A local Spark regtest network without outside contact and with play money: three operators (threshold 2), a service provider and two Lightning nodes, built by e2e-stack/compose.spark.yml of joshuakrueger-dfx/services at af05b3fc (operators: breez/spark b54845c6 with the harness patch; service provider: breez/spark-sdk 7b612422).",
+    "network": "A local Spark regtest network without outside contact and with play money: three operators (threshold 2), a service provider and two Lightning nodes, built from pinned public commits (operators: breez/spark b54845c6 with one patch; service provider: breez/spark-sdk 7b612422).",
     "wallet": "A wallet made for the run. Its signer was the device package @dfx.swiss/wallet at fbd0fce7 (SparkDeviceSession), which accepted the claim context of both transfers and signed their claims; the sync service was wallet-api at 0cec4543 with @breeztech/breez-sdk-spark 0.28.3.",
     "transport": "POST <coordinator>/spark.SparkService/query_all_transfers, gRPC-web (application/grpc-web+proto), with the operator session of the wallet from brz_sessions as the authorization header. The header is not part of the fixture.",
-    "script": "docs/spark-spike/claim-context-live/run.mjs"
+    "script": "a measurement script that is not part of this repository"
   },
   "queries": [
     {

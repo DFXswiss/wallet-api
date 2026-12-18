@@ -503,8 +503,7 @@ export class SparkService {
   }
 
   /**
-   * The invoice of a resolved lookup of the account, for `POST send` with `lookupId` (docs/spark-scan-to-pay.md, plan
-   * PR 10). 400 `SparkLookupConflict` with a destination as well, 400 `SparkAmountConflict` with an amount in fiat or
+   * The invoice of a resolved lookup of the account, for `POST send` with `lookupId` (docs/spark-scan-to-pay.md). 400 `SparkLookupConflict` with a destination as well, 400 `SparkAmountConflict` with an amount in fiat or
    * an amount in sats that is not the invoice's; 404 `LnurlLookupNotFound`; 409 `LnurlLookupNotReady` while it is
    * pending or waits for an amount, 409 `LnurlLookupFailed` for a failed lookup (an amount the merchant changed, an
    * expired link, no Lightning, ...) and for an offer whose invoice is not the one it describes (amount, description

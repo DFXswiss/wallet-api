@@ -36,8 +36,9 @@ The rule, as it applies here (German wording binding, English translation below)
 In English:
 
 1. The passkey wallet (the app and packages/wallet) talks to wallet-api only. The client calls no other service
-   directly: no Esplora, no mempool.space, no CoinGecko, no RPC. The one exception (owner decisions of 2026-12-01 and
-   2026-12-08): the DFX login (`passkey-dfx-account.ts` of the app), the app's existing buy and sell flows, and placing
+   directly: no Esplora, no mempool.space, no CoinGecko, no RPC. The second exception, the device's own requests of
+   scan to pay (owner decisions D1 and D2 of 2026-12-17), is in the section "Exceptions". The first exception (owner
+   decisions of 2026-12-01 and 2026-12-08): the DFX login (`passkey-dfx-account.ts` of the app), the app's existing buy and sell flows, and placing
    banking orders from the wallet (deposit instructions, buy from the balance, sell into the balance, payout, through
    exactly `GET /v1/fiat-balance/deposit`, `POST /v1/fiat-balance/buy`, `PUT /v1/fiat-balance/sell`, and
    `POST /v1/fiat-balance/payout`) may use the DFX API directly through the existing DFX login; with that login the app
@@ -81,8 +82,9 @@ In English:
 
 ## Exceptions
 
-There is exactly one exception, the DFX login, decided by the owner on 2026-12-01 and narrowly drawn, with its
-extensions of 2026-12-08:
+There are exactly two exceptions: the DFX login, decided by the owner on 2026-12-01 and narrowly drawn, with its
+extensions of 2026-12-08, and the device's own requests of scan to pay, decided by the owner on 2026-12-17 (the last
+item of this list):
 
 - **DFX login for buy, sell, and banking orders (app).** The DFX API is DFX's own core service, not a wallet data
   source. The app may sign in to it with the wallet key (`src/components/home/wallet/passkey-dfx-account.ts` in
@@ -103,13 +105,30 @@ extensions of 2026-12-08:
   swaps, rewards, unassigned deposits) and its fiat balances with their movements are read only by the sync service,
   with that credential, into the database of wallet-api, and the wallet shows them only from wallet-api (README.md,
   "DFX history" and "Fiat balances"). The app never reads the DFX history or the fiat balances itself for the wallet.
+- **The device's own requests of scan to pay (owner decisions D1 and D2 of 2026-12-17).** Two requests of the device
+  to a host other than wallet-api, both only for a Lightning payment the user scanned, both through the `get` of the
+  app (`lnurlDirectCheck`), never with a login, wallet data or payer data:
+  - **D1, the direct check:** "after the user's yes the device fetches the invoice from the DFX API itself, host from
+    its own fixed list, host and link id from the scanned text, signs only on exact match": exactly one `GET` of the
+    link's callback (`/v1/lnurlp/cb/<id>?amount=&quote=`), host from `SPARK_LNURL_DIRECT_HOSTS` of
+    `@dfx.swiss/wallet` per environment, the answer used only for the comparison with the package.
+  - **D2, Lightning addresses and LNURL-pay of any host:** "the device fetches pay request and invoice from the scanned
+    host and pays exactly that invoice": the `GET` of the pay request at the host named in the scanned text and, once
+    the user entered the amount, the `GET` of its callback with only `amount` on that same host. The invoice is the
+    destination the device hands to wallet-api and the only one it signs. wallet-api makes no request to such a host
+    and stores no lookup of it.
 
-There is **no exception for Spark** (owner decision of 2026-12-01). Spark is merged (DFXswiss/packages#275, the Breez
-SDK on the device) and **stays switched off by its switch** `walletFamilies.spark` (`src/config/environments/<env>.ts`)
-until it follows this rule. A task of its own completes it with low priority and makes it rule-conforming: its traffic runs through wallet-api and
-the sync service, not from the device to the Spark operators or to Breez. Until then the Breez SDK loader is a known
-violation of rule 1 in the client check of DFXswiss/packages (C7), which that task removes. Spark is switched on only
-when it follows this rule. Any sentence elsewhere that keeps Spark steps on the device is superseded by this one.
+  Every other request for scan to pay (the pay request of a DFX link, a lookup, a renewal) stays with the sync
+  service; a client change that sends one, or that takes host, link id or callback from a server answer, is a
+  violation. Details: [spark-scan-to-pay.md](spark-scan-to-pay.md), section 3, and REVIEW.md, rule 8.
+
+Spark has **no exception besides scan to pay** (owner decision of 2026-12-01, narrowed by D1 and D2 of 2026-12-17).
+Its traffic runs through wallet-api and the sync service: the Breez SDK runs in the sync service, and the device only
+signs, through wallet-api, and sends the two requests of scan to pay above. The device still imports the SDK module for
+its local signers, which open no connection; that loader stays a known violation in the client check of
+DFXswiss/packages (C7). Spark **stays switched off by its switch** `walletFamilies.spark`
+(`src/config/environments/<env>.ts`) until it is switched on per environment. Any sentence elsewhere that keeps other
+Spark steps on the device is superseded by this one.
 
 ## Why
 

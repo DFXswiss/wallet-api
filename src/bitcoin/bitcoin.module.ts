@@ -64,7 +64,8 @@ import { TransactionConfirmations } from './transaction-confirmations';
     SubmitLimiter,
     BitcoinFamilyGuard,
   ],
-  // The one transaction confirmation of the application: the Spark send confirms through the same instance.
-  exports: [TransactionConfirmations],
+  // The one transaction confirmation of the application: the Spark send confirms through the same instance, with the
+  // same per-account budget of its begins (ConfirmationBeginLimiter) and the same client keys.
+  exports: [TransactionConfirmations, ConfirmationBeginLimiter, ClientKeyService],
 })
 export class BitcoinModule {}
