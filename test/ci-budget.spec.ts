@@ -2,10 +2,10 @@
 // every recorded change of develop, staging, main and a feature branch keeps 600 runner-seconds with the current
 // workflows, the same changes broke it while the light workflow also ran on the release pull requests, and the
 // workflows still match the recording (no pull_request run of the light workflow).
-import { readFileSync } from 'fs';
+import { readdirSync, readFileSync } from 'fs';
 import { join } from 'path';
 import { parse } from 'yaml';
-import { BUDGET_SECONDS, budgetErrors, Change, CHANGES, totalOf } from './ci-budget.fixtures';
+import { BUDGET_SECONDS, budgetErrors, Change, CHANGES, RETIRED_WORKFLOWS, totalOf } from './ci-budget.fixtures';
 
 const ROOT = join(__dirname, '..');
 
@@ -34,13 +34,13 @@ describe('default CI budget', () => {
       e57e78f7: 395,
     });
     expect(after).toEqual({
-      ea495c01: 388,
-      caceb5b5: 368,
-      '914820f6': 437,
-      '428d2982': 534,
-      ed219b60: 433,
+      ea495c01: 365,
+      caceb5b5: 353,
+      '914820f6': 419,
+      '428d2982': 508,
+      ed219b60: 362,
       '4188024d': 338,
-      e57e78f7: 395,
+      e57e78f7: 279,
     });
     expect(budgetErrors(CHANGES, false)).toEqual([
       'develop ea495c01: 649 s > 600 s',
@@ -75,6 +75,12 @@ describe('default CI budget', () => {
     expect(ci.on.push.branches).toEqual(['develop', 'staging', 'main']);
     const contributing = readFileSync(join(ROOT, 'CONTRIBUTING.md'), 'utf8').replace(/\s+/g, ' ');
     expect(contributing).toContain('must use **at most 10 runner-minutes in total**');
+    // the totals after leave out the retired workflows: no workflow file carries their names any more
+    const names = readdirSync(join(ROOT, '.github', 'workflows'))
+      .filter((file) => /\.ya?ml$/.test(file))
+      .map((file) => String(parse(readFileSync(join(ROOT, '.github', 'workflows', file), 'utf8')).name));
+    for (const retired of RETIRED_WORKFLOWS)
+      expect({ retired, present: names.includes(retired) }).toEqual({ retired, present: false });
   });
 
   it('holds the boundary: 600 s keeps the budget, 601 s breaks it, an unknown time is never zero', () => {

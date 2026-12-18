@@ -14,8 +14,12 @@
 // Each run names its trigger. `dropped` marks the runs the current workflows no longer start: the pull_request run of
 // the light workflow on a release pull request (the push run of the same commit replaced it) and the one follow-up
 // each that its completion started (a guard run; on staging also a release gate run), attributed by the time the run
-// was created after that completion. A value is a measurement of one run, never a limit: runner speed varies and a
-// run's work depends on its change, so a total below the budget proves no hard maximum.
+// was created after that completion. The runs of the workflows that develop retired in favour of the Hub of
+// agent.dfx.swiss (ADR-871 of DFXswiss/agent, phase 3: `ci after review 1`, `dfx pr guard`, `a38 pr event`) are not
+// started any more either (RETIRED_WORKFLOWS). The runs of `Release pull request status` stay counted, also the one a
+// completion of `a38 pr event` started, so the totals after err high. A value is a measurement of one run, never a
+// limit: runner speed varies and a run's work depends on its change, so a total below the budget proves no hard
+// maximum.
 export type Run = {
   runId: number;
   workflow: string;
@@ -23,6 +27,9 @@ export type Run = {
   seconds: number | null;
   dropped?: true;
 };
+
+/** The workflows develop retired (the Hub starts the light checks and judges A38). */
+export const RETIRED_WORKFLOWS = ['ci after review 1', 'dfx pr guard', 'a38 pr event'];
 export type Change = { branch: string; sha: string; what: string; runs: Run[] };
 
 export const BUDGET_SECONDS = 600;
@@ -160,7 +167,7 @@ export const CHANGES: Change[] = [
 export function totalOf(change: Change, after: boolean): number {
   let total = 0;
   for (const run of change.runs) {
-    if (after && run.dropped) continue;
+    if (after && (run.dropped || RETIRED_WORKFLOWS.includes(run.workflow))) continue;
     // unknown is never zero
     if (run.seconds === null || !Number.isInteger(run.seconds) || run.seconds < 0) {
       throw new Error(`run ${run.runId} of ${change.sha} has no measured runner time`);
