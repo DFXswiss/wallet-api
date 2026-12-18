@@ -182,6 +182,42 @@ describe('checkTable', () => {
     has(check(md([...Object.values(ROW), '| Notes | — | — | — | — |'])), '"Notes" links no workflow file');
   });
 
+  it('fails any text beside the link in the workflow cell', () => {
+    const only = 'must be only [name](link)';
+    has(check(replaced('build', '(../.github/workflows/build.yml)', '(../.github/workflows/build.yml) manual')), only);
+    has(check(replaced('build', '[Build]', 'Runs by hand too [Build]')), only);
+    has(check(replaced('build', '[Build]', '[Build, by hand]')), only);
+    has(check(replaced('build', '[Build]', '[Build](x) [Build]')), only);
+    has(check(replaced('cancel', 'Cancel: ', '')), only);
+    has(check(replaced('cancel', 'Cancel: ', 'Cancel by hand: ')), only);
+    has(check(replaced('cancel', 'Cancel: ', 'Manual: ')), only);
+    has(check(replaced('cancel', 'Cancel: ', 'Disabled: ')), only);
+    has(check(replaced('cancel', 'Cancel: ', 'By hand Cancel: ')), only);
+    has(check(replaced('cancel', 'Cancel: ', 'Cancel ')), only);
+    has(check(replaced('cancel', 'Cancel: ', 'Cancel:')), only);
+    has(check(replaced('cancel', 'Cancel: ', 'cancel: ')), only);
+    has(check(replaced('cancel', 'Cancel: ', 'CANCEL: ')), only);
+    has(check(replaced('cancel', ', [b]', ' [b]')), only);
+    has(check(replaced('cancel', ', [b]', ',[b]')), only);
+    const dynamic = { ...DYN, 'dq.yml': { name: 'DQ (GitHub-managed)', ...NO } };
+    const withDynamic = replaced('cancel', 'cancel-b.yml)', 'cancel-b.yml), [DQ](../.github/workflows/dq.yml)');
+    has(check(withDynamic, FILES, { ...OPTS, dynamic }), 'dq.yml is in the Cancel row but is no canceller');
+    const noCancellers =
+      '| Cancel: [Hand](../.github/workflows/hand.yaml), [Idle](../.github/workflows/idle.yml) | — | — | — | — |';
+    const notCanceller = 'is in the Cancel row but is no canceller';
+    const errors = check(md([noCancellers, ...others('hand').filter((r) => r !== ROW.idle)]));
+    has(errors, `hand.yaml ${notCanceller}`);
+    has(errors, `idle.yml ${notCanceller}`);
+    const mixed = check(replaced('cancel', 'cancel-b.yml)', 'cancel-b.yml), [Hand](../.github/workflows/hand.yaml)'));
+    has(mixed, `hand.yaml ${notCanceller}`);
+    expect(mixed.some((e) => e.includes(`cancel-a.yml ${notCanceller}`))).toBe(false);
+    has(check(replaced('cancel', ', [b]', ' and [b]')), only);
+    has(check(replaced('cancel', '-b.yml)', '-b.yml) too')), only);
+    const single = '| Cancel: [a](../.github/workflows/cancel-a.yml) | — | — | — | — |';
+    has(check(md([single, '| [b](../.github/workflows/cancel-b.yml) | — | — | — | — |', ...others('cancel')])), only);
+    expect(check(replaced('build', '[Build]', '[Build 2]'))).toEqual([]);
+  });
+
   it('fails a file in two rows', () => {
     has(check(md([...Object.values(ROW), ROW.build])), 'build.yml is in two rows');
     has(check(md([...Object.values(ROW), ROW.dyn])), 'dynamic/q is in two rows');
