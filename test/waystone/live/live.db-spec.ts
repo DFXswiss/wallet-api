@@ -713,10 +713,21 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
         { stable: false },
         { stable: true },
       ]);
-      // Outside the shared mode the opt-in is ignored: the address stays disposable.
+      // Outside the shared mode the opt-in is ignored: the address stays disposable. (A key of its own: OWN is now stable
+      // for OTHER, and no account may register an address another holds as stable as disposable.)
       const third = '00000000-0000-4000-8000-00000000b003';
       await owner.query(`INSERT INTO "wallet_account" ("id") VALUES ($1)`, [third]);
-      expect((await stableRegister(third, LIVE_GATE_OFF)).welcomeGrant).toBeNull();
+      const thirdAnswer = await service.registerAddress(
+        third,
+        {
+          keyType: 'secp256k1+secp521r1',
+          publicKey: `${K1_KEY}${P521_KEY}`,
+          address: HYBRID.address,
+          stableAddress: true,
+        },
+        LIVE_GATE_OFF,
+      );
+      expect(thirdAnswer.welcomeGrant).toBeNull();
       expect(
         await owner.query(`SELECT "stable" FROM "waystone_live_address" WHERE "wallet_account_id" = $1`, [third]),
       ).toEqual([{ stable: false }]);
@@ -1056,8 +1067,11 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
         ]) {
           expect(await off.find(ACCOUNT, 'BitcoinRegtest', prepared.prepareId)).toBeNull();
         }
-        // A disposable prepare is no target.
+        // A prepare marked stable is a target, and so is one that spends an address some account holds as stable now.
         await owner.query(`UPDATE "waystone_prepare" SET "stable" = false`);
+        expect(await targets.find(ACCOUNT, 'BitcoinRegtest', prepared.prepareId)).toMatchObject({ txid });
+        // A prepare that spends no stable address is no target.
+        await owner.query(`UPDATE "waystone_live_address" SET "stable" = false`);
         expect(await targets.find(ACCOUNT, 'BitcoinRegtest', prepared.prepareId)).toBeNull();
       });
     });
