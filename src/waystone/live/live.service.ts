@@ -245,10 +245,11 @@ export class WaystoneLiveService {
         throw walletError(409, 'WaystoneStableAddressLocked');
       }
       // The coins belong to the address, not to an account: an address that another account holds as stable (one seed
-      // in two accounts) is never registered as disposable, so every spend of it needs the confirmation. The
-      // registrations of one address run one after the other as well.
+      // in two accounts) is never registered as disposable, so every spend of it needs the confirmation. The account's
+      // own stable address again (checked just above: the same address with `stableAddress: true`) stays stable in any
+      // mode. The registrations of one address run one after the other as well.
       await manager.query(`SELECT pg_advisory_xact_lock($1::int, hashtext($2))`, [LIVE_ADDRESS_LOCK, scriptPubKey]);
-      if (!stable && (await this.stableScript(manager, scriptPubKey))) {
+      if (!stable && !current?.stable && (await this.stableScript(manager, scriptPubKey))) {
         throw walletError(409, 'WaystoneStableAddressLocked');
       }
       await manager.query(
@@ -609,8 +610,13 @@ export class WaystoneLiveService {
         ]);
       }
       // Under those locks: a payment that spends a stable address now, whose confirmation was not checked above (the
-      // address became stable after that check), is refused; the client confirms and submits again.
-      if (!checked && (await stablePrepare(manager, walletAccountId, request.prepareId))) {
+      // address became stable after that check), is refused while the confirmation is required (or its service is
+      // missing, fail closed); the client confirms and submits again. While the feature is off nothing is checked.
+      if (
+        !checked &&
+        (this.confirmations?.required ?? true) &&
+        (await stablePrepare(manager, walletAccountId, request.prepareId))
+      ) {
         throw walletError(403, 'TransactionConfirmationRequired');
       }
       const [prepare] = (await manager.query(

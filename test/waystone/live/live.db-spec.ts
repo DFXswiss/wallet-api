@@ -932,6 +932,36 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
         expect(await owner.query(`SELECT count(*)::int AS "n" FROM "waystone_payment"`)).toEqual([{ n: 0 }]);
       });
 
+      it('queues a payment whose address becomes stable in that window while the confirmation is off', async () => {
+        const off = new WaystoneLiveService(api, {
+          required: false,
+          check: async () => null,
+        } as unknown as TransactionConfirmations);
+        await stableRegister(OTHER, SHARED, null);
+        await setNode('ok', 200);
+        await addUtxo('aa'.repeat(32), 50_000, 100);
+        const prepared = await off.prepare(OTHER, { destination: DESTINATION, amountSats: 10_000 });
+        const signedTx = signed(prepared.unsignedTx, () => [
+          SIG,
+          prepared.inputs[0].leafScript,
+          prepared.inputs[0].controlBlock,
+        ]);
+        const internal = off as unknown as { stableConfirmation: (...args: unknown[]) => Promise<unknown> };
+        const original = internal.stableConfirmation.bind(off);
+        const spy = jest.spyOn(internal, 'stableConfirmation').mockImplementationOnce(async (...args: unknown[]) => {
+          const result = await original(...args);
+          await stableRegister(ACCOUNT);
+          return result;
+        });
+        try {
+          expect(await off.submit(OTHER, { prepareId: prepared.prepareId, signedTx }, 'key')).toMatchObject({
+            status: 'queued',
+          });
+        } finally {
+          spy.mockRestore();
+        }
+      });
+
       it('refuses a stable payment without the confirmation service (fail closed)', async () => {
         const { prepared, signedTx } = await prepareStable(service);
         expect(await failure(service.submit(ACCOUNT, { prepareId: prepared.prepareId, signedTx }, 'key'))).toBe(
