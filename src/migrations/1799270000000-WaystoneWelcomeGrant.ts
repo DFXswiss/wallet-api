@@ -9,7 +9,9 @@ import { API_ROLE, SYNC_ROLE, requireRoleSql } from '../database/database-roles'
  *   after it gets a grant (a newly registered wallet).
  * - `waystone_live_address.stable`, `waystone_prepare.stable`: the stable live address of the shared mode (opt-in
  *   `stableAddress`); it never changes again, and the payments prepared from it need the transaction confirmation.
- * - `waystone_grant`: at most one grant per account (`UQ_waystone_grant_account`), always exactly 10000 sats
+ * - `waystone_grant`: at most one grant per account (`UQ_waystone_grant_account`) and per address
+ *   (`UQ_waystone_grant_script`: two accounts of the same seed have the same stable address, one wallet, and two grants
+ *   to one address from one reserve output would even be the same transaction), always exactly 10000 sats
  *   (`CHK_waystone_grant_amount`). wallet-api inserts it (`pending`) with the stable live address of the account (which
  *   never changes, so neither does the grant's); the sync service signs it from the operator reserve (`queued`, with
  *   `txid` and `signed_tx`, from then on fixed), hands it to the producer's queue, and records `confirmed` (block of
@@ -63,6 +65,7 @@ export class WaystoneWelcomeGrant1799270000000 implements MigrationInterface {
       "updated_at" timestamptz NOT NULL DEFAULT now(),
       CONSTRAINT "PK_waystone_grant" PRIMARY KEY ("id"),
       CONSTRAINT "UQ_waystone_grant_account" UNIQUE ("wallet_account_id"),
+      CONSTRAINT "UQ_waystone_grant_script" UNIQUE ("script_pubkey"),
       CONSTRAINT "UQ_waystone_grant_txid" UNIQUE ("txid"),
       CONSTRAINT "CHK_waystone_grant_amount" CHECK ("amount_sats" = 10000),
       CONSTRAINT "CHK_waystone_grant_status" CHECK ("status" IN ('pending', 'queued', 'confirmed', 'failed')),

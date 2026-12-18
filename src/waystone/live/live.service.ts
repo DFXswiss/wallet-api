@@ -244,6 +244,13 @@ export class WaystoneLiveService {
       if (current?.stable && (request.stableAddress !== true || current.script_pubkey !== scriptPubKey)) {
         throw walletError(409, 'WaystoneStableAddressLocked');
       }
+      // The coins belong to the address, not to an account: an address that another account holds as stable (one seed
+      // in two accounts) is never registered as disposable, so every spend of it needs the confirmation. The
+      // registrations of one address run one after the other as well.
+      await manager.query(`SELECT pg_advisory_xact_lock($1::int, hashtext($2))`, [LIVE_ADDRESS_LOCK, scriptPubKey]);
+      if (!stable && (await this.stableScript(manager, scriptPubKey))) {
+        throw walletError(409, 'WaystoneStableAddressLocked');
+      }
       await manager.query(
         `INSERT INTO "waystone_live_address" ("wallet_account_id", "key_type", "public_key", "address", "script_pubkey",
            "leaf_script", "control_block", "key_version", "stable")
@@ -264,13 +271,14 @@ export class WaystoneLiveService {
         ],
       );
       if (stable && gate.grant) {
-        // Eligible only when the account was created since the grant started; the unique constraint keeps one grant
-        // per account, also between concurrent calls. The stable address never changes, so neither does the grant's.
+        // Eligible only when the account was created since the grant started; the unique constraints keep one grant per
+        // account and one per address (two accounts of one seed are one wallet), also between concurrent calls. The
+        // stable address never changes, so neither does the grant's.
         await manager.query(
           `INSERT INTO "waystone_grant" ("id", "wallet_account_id", "address", "script_pubkey")
            SELECT $1, a."id", $3, $4 FROM "wallet_account" a, "waystone_grant_state" s
             WHERE a."id" = $2 AND a."created_at" >= s."accounts_since"
-           ON CONFLICT ("wallet_account_id") DO NOTHING`,
+           ON CONFLICT DO NOTHING`,
           [randomUUID(), walletAccountId, output.address, scriptPubKey],
         );
       }
@@ -279,6 +287,15 @@ export class WaystoneLiveService {
         : null;
       return { address: output.address, scriptPubKey, keyType, welcomeGrant };
     });
+  }
+
+  /** Whether any account holds the address of this script as its stable address. */
+  private async stableScript(manager: EntityManager, scriptPubKey: string): Promise<boolean> {
+    const [row] = (await manager.query(
+      `SELECT EXISTS (SELECT 1 FROM "waystone_live_address" WHERE "script_pubkey" = $1 AND "stable") AS "stable"`,
+      [scriptPubKey],
+    )) as { stable: boolean }[];
+    return row.stable;
   }
 
   /** The welcome grant of the account as the sync service last recorded it, or null when it has none. */
@@ -519,8 +536,9 @@ export class WaystoneLiveService {
           LIVE_FEE_SATS,
           changeSats,
           PREPARE_TTL_SECONDS,
-          // A payment of the stable address needs the transaction confirmation at submit (README.md, "Welcome grant").
-          address.stable,
+          // A payment of a stable address (of any account) needs the transaction confirmation at submit (README.md,
+          // "Welcome grant"); `stablePrepare` checks the address again at begin and submit.
+          address.stable || (await this.stableScript(manager, address.script_pubkey)),
         ],
       )) as { expires_at: Date }[];
       for (const [index, utxo] of chosen.entries()) {

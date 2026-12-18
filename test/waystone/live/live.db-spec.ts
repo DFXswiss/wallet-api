@@ -653,10 +653,16 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
 
   describe('the stable address and the welcome grant (README, "Welcome grant")', () => {
     const SHARED = { stable: true, grant: true };
-    const stableRegister = (account = ACCOUNT, gate = SHARED, stableAddress: boolean | undefined = true) =>
+    // `null`: a request without the field (a default parameter would turn an explicit `undefined` into `true`).
+    const stableRegister = (account = ACCOUNT, gate = SHARED, stableAddress: boolean | null = true) =>
       service.registerAddress(
         account,
-        { keyType: 'secp521r1', publicKey: P521_KEY, address: OWN.address, stableAddress },
+        {
+          keyType: 'secp521r1',
+          publicKey: P521_KEY,
+          address: OWN.address,
+          ...(stableAddress === null ? {} : { stableAddress }),
+        },
         gate,
       );
     const grants = () =>
@@ -699,7 +705,7 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
 
     it('makes no grant without the opt-in, without the grant switch, outside the shared mode, or for an old account', async () => {
       // No opt-in, or a false one: a disposable address.
-      await stableRegister(ACCOUNT, SHARED, undefined);
+      await stableRegister(ACCOUNT, SHARED, null);
       await stableRegister(ACCOUNT, SHARED, false);
       // The shared mode without the grant: stable, but no grant (and no welcomeGrant in the answer).
       expect((await stableRegister(OTHER, { stable: true, grant: false })).welcomeGrant).toBeNull();
@@ -725,6 +731,16 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
       expect(await grants()).toEqual([]);
     });
 
+    it('makes one grant per stable address: a second account of the same seed is the same wallet', async () => {
+      const [first, second] = await Promise.all([stableRegister(ACCOUNT), stableRegister(OTHER)]);
+      expect(await grants()).toHaveLength(1);
+      // The account that got the grant answers it; the other one answers none, its registration still succeeds.
+      expect([first.welcomeGrant, second.welcomeGrant].filter((grant) => grant !== null)).toHaveLength(1);
+      expect(await owner.query(`SELECT count(*)::int AS "n" FROM "waystone_live_address" WHERE "stable"`)).toEqual([
+        { n: 2 },
+      ]);
+    });
+
     it('makes exactly one grant of many concurrent stable registrations of an account', async () => {
       const answers = await Promise.all(Array.from({ length: 8 }, () => stableRegister()));
       expect(answers.every((answer) => answer.welcomeGrant?.status === 'pending')).toBe(true);
@@ -734,7 +750,7 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
     it('locks a stable address: no legacy registration and no other key replaces it, in any mode', async () => {
       await stableRegister();
       for (const gate of [SHARED, LIVE_GATE_OFF]) {
-        expect(await failure(stableRegister(ACCOUNT, gate, undefined))).toBe('409 WaystoneStableAddressLocked');
+        expect(await failure(stableRegister(ACCOUNT, gate, null))).toBe('409 WaystoneStableAddressLocked');
         expect(await failure(stableRegister(ACCOUNT, gate, false))).toBe('409 WaystoneStableAddressLocked');
         expect(
           await failure(
@@ -813,6 +829,11 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
       ]);
       expect(answer.payments).toEqual([
         expect.objectContaining({ txid: 'p1', amountSats: 4000, feeSats: 1000, height: 205, confirmations: 6 }),
+      ]);
+      // A payment that is not confirmed (here one taken out of its block again) has no confirmations.
+      await owner.query(`UPDATE "waystone_payment" SET "status" = 'queued'`);
+      expect((await service.account(ACCOUNT, null, 'shared', SHARED)).payments).toEqual([
+        expect.objectContaining({ txid: 'p1', status: 'queued', confirmations: 0 }),
       ]);
       // Without the grant switch the account answers no grant.
       expect((await service.account(ACCOUNT, null, 'shared', { stable: true, grant: false })).welcomeGrant).toBeNull();

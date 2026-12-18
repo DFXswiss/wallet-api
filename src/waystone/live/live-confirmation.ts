@@ -71,7 +71,11 @@ export class WaystoneConfirmationTargets {
   }
 }
 
-/** A prepare of the account made from its stable live address, or undefined. */
+/**
+ * A prepare of the account that spends a stable address, or undefined: made from the account's stable address, or
+ * spending an address that any account holds as stable now (one seed in two accounts, or a prepare made before the
+ * address became stable). The coins are the address's, so its stability is judged at the time of the call.
+ */
 export async function stablePrepare(
   manager: Pick<EntityManager, 'query'>,
   walletAccountId: string,
@@ -80,7 +84,10 @@ export async function stablePrepare(
   const [row] = (await manager.query(
     `SELECT p."unsigned_tx", EXISTS (SELECT 1 FROM "waystone_payment" pay WHERE pay."prepare_id" = p."id") AS "used",
        p."expires_at" <= clock_timestamp() AS "expired"
-       FROM "waystone_prepare" p WHERE p."id" = $1 AND p."wallet_account_id" = $2 AND p."stable"`,
+       FROM "waystone_prepare" p WHERE p."id" = $1 AND p."wallet_account_id" = $2
+        AND (p."stable" OR EXISTS (
+          SELECT 1 FROM "waystone_prepare_input" i JOIN "waystone_live_address" a ON a."script_pubkey" = i."script_pubkey"
+           WHERE i."prepare_id" = p."id" AND a."stable"))`,
     [prepareId, walletAccountId],
   )) as { unsigned_tx: string; used: boolean; expired: boolean }[];
   return row;

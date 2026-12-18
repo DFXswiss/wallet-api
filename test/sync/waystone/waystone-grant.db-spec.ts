@@ -1,4 +1,5 @@
 import * as btc from '@scure/btc-signer';
+import { createHash } from 'node:crypto';
 import { DataSource } from 'typeorm';
 import { SYNC_ROLE } from '../../../src/database/database-roles';
 import { SyncDatabase } from '../../../src/sync/database';
@@ -111,13 +112,16 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
     await queue.close();
   });
 
+  /** The P2MR script of a grant: the live address for `GRANT`, a script of its own for any other (one grant per address). */
+  const scriptOf = (id: string) => (id === GRANT ? SCRIPT : `5220${createHash('sha256').update(id).digest('hex')}`);
+
   async function addGrant(id = GRANT, account: string | null = ACCOUNT): Promise<void> {
     if (account && account !== ACCOUNT) {
       await owner.query(`INSERT INTO "wallet_account" ("id") VALUES ($1) ON CONFLICT DO NOTHING`, [account]);
     }
     await owner.query(
       `INSERT INTO "waystone_grant" ("id", "wallet_account_id", "address", "script_pubkey") VALUES ($1, $2, $3, $4)`,
-      [id, account, LIVE.address, SCRIPT],
+      [id, account, LIVE.address, scriptOf(id)],
     );
   }
 
@@ -248,6 +252,15 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
     expect(await inputs()).toEqual([{ txid: 'aa'.repeat(32), vout: 0, amount_sats: '5000000000' }]);
   });
 
+  it('spends at most 8 reserve outputs per grant and leaves it pending when 8 are not enough', async () => {
+    await addGrant();
+    // Nine outputs of 1000 sats of one transaction: 9000 in all, 8000 in the most one grant may spend, both below 11000.
+    node.unspents = Array.from({ length: 9 }, (_, n) => reserveOutput('ab'.repeat(32), 0.00001, 50, false, 8 - n));
+    await run();
+    expect(await grant()).toMatchObject({ status: 'pending' });
+    expect(log.entries.at(-1)?.fields).toMatchObject({ spendableSats: 9000, pending: 1 });
+  });
+
   it('puts change below the minimum into the fee, and spends several small outputs largest first', async () => {
     await addGrant();
     node.unspents = [
@@ -320,7 +333,7 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
     // The hourly budget is used up by grants signed within the hour (here as confirmed ones).
     await owner.query(
       `INSERT INTO "waystone_grant" ("id", "address", "script_pubkey", "status", "txid", "signed_tx", "signed_at")
-       SELECT gen_random_uuid(), 'a', 's', 'confirmed', md5(n::text), '02', now() - interval '10 minutes'
+       SELECT gen_random_uuid(), 'a', md5(n::text), 'confirmed', md5(n::text), '02', now() - interval '10 minutes'
          FROM generate_series(1, $1) n`,
       [GRANTS_PER_HOUR],
     );
@@ -493,7 +506,8 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
     }
     expect(await grant()).toMatchObject({ status: 'pending' });
     // Answered false by the store itself for a grant that is no longer pending to that script.
-    const store = new WaystoneGrantStore(owner.manager);
+    // The sync role's own connection (TypeORM's manager answers an UPDATE ... RETURNING as [rows, count]).
+    const store = new WaystoneGrantStore(db);
     const sig = RESERVE.sign([{ txid: 'aa'.repeat(32), vout: 0, amountSats: 50_000 }], SCRIPT);
     expect(await store.signed(GRANT, '5220', sig, [], 100)).toBe(false);
   });
