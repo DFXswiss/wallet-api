@@ -195,8 +195,10 @@ The heavy suites need a Postgres database. They are no required check and start 
   `1799172400000-OpaqueHistoryId`), of the live account events (the stream, its listener, and the triggers of the
   migration `1799210000000-LiveAccountEvents`), of the e-mail login (its routes, keys, throttle and secrets, and the
   migration `1799231000000-EmailLogin`), of the Waystone regtest experiment (its routes, the live path, the sync job of
-  its node, and the migration `1799240000000-WaystoneRegtest`), among them the grants of the two database roles, and
-  100 % coverage of their
+  its node, and the migration `1799240000000-WaystoneRegtest`), of the registration of the wallets' Lightning addresses
+  against Breez's LNURL server on regtest (the job "Sync tests" builds and starts the server of docker-compose.yml,
+  profile `lnurl`; docs/sync-service.md, "Tests"), among them the grants of the two database roles, and 100 % coverage
+  of their
   modules; it also runs the passkey database tests (`test/passkey/`), which are not counted in its coverage.
 - `npm run test:spark` (Spark tests; needs `SYNC_TEST_DATABASE_URL` as well): the Spark endpoints, their tables and
   grants, and 100 % coverage of `src/spark/` and the Spark migration.

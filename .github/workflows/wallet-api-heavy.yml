@@ -76,6 +76,9 @@ jobs:
       ENVIRONMENT: loc
       WALLET_SESSION_SECRET: wallet-api-ci-test-secret-32-characters
       SYNC_TEST_DATABASE_URL: postgres://wallet:wallet@127.0.0.1:55432/wallet_sync_test
+      # The LNURL server of the Lightning-address register test (docker-compose.yml, profile lnurl), reached as
+      # http://dfx.swiss through the host entry below (test/sync/spark/lightning-address-register.db-spec.ts).
+      SPARK_LNURL_TEST_ADDRESS: 127.0.0.1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -84,6 +87,23 @@ jobs:
         with:
           node-version: 24.24.0
           cache: npm
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      # Breez's LNURL server at the sync service's pin, built from its tag (docker/lnurl/Dockerfile); the layer cache
+      # keeps later runs from compiling it again.
+      - name: Build the LNURL server
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: docker/lnurl
+          load: true
+          push: false
+          tags: wallet-api-lnurl:0.28.3
+          cache-from: type=gha,scope=wallet-api-lnurl
+          cache-to: type=gha,mode=max,scope=wallet-api-lnurl
+      - name: Start the LNURL server
+        run: |
+          echo "127.0.0.1 dfx.swiss" | sudo tee -a /etc/hosts
+          docker compose --profile lnurl up -d --no-build --wait lnurl-postgres lnurl
       - run: npm ci --no-audit --no-fund
       - run: npm run test:sync
 

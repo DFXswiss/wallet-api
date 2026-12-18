@@ -11,6 +11,8 @@ import type { SyncModuleFactory } from '../sync-app';
 import { SparkSdkLoader } from './sdk-port';
 import { createSparkSimulator } from './simulator/spark-simulator';
 import { SignBridge, SignRequestStore } from './sign-bridge';
+import { SparkAddressStore } from './spark-address-store';
+import { SparkAddresses } from './spark-addresses';
 import { sparkBackendLoader } from './spark-backend';
 import { SparkChainService } from './spark-chain-service';
 import { readSparkSyncConfig } from './spark-config';
@@ -25,12 +27,15 @@ export const SPARK_JOBS = {
   sync: 'spark.sync',
   requests: 'spark.requests',
   purge: 'spark.purge',
+  address: 'spark.address',
 } as const;
 
 export type SparkModuleDependencies = {
   loader: SparkSdkLoader;
   /** The spark family switch of the environment; tests pass their own, production reads the environment config. */
   sparkEnabled?: (environment: WalletEnvironment) => boolean;
+  /** The wallet feature `lightningAddress`; tests pass their own, production reads the environment config. */
+  lightningAddressEnabled?: (environment: WalletEnvironment) => boolean;
   /** The `LISTEN` connection that wakes the jobs and the signer bridge; `pg` by default. */
   listenClient?: ListenClientFactory;
   listenOptions?: ListenOptions;
@@ -47,7 +52,7 @@ export type SparkModuleDependencies = {
  */
 export function sparkModule(deps: SparkModuleDependencies = { loader: new SparkSdkLoader() }): SyncModuleFactory {
   return ({ env, config, db, metrics, log, trigger }) => {
-    const spark = readSparkSyncConfig(env, config.environment, deps.sparkEnabled);
+    const spark = readSparkSyncConfig(env, config.environment, deps.sparkEnabled, deps.lightningAddressEnabled);
     if (!spark.enabled) {
       return { jobs: [] };
     }
@@ -62,6 +67,10 @@ export function sparkModule(deps: SparkModuleDependencies = { loader: new SparkS
       signTimeoutMs: spark.signTimeoutMs,
       loginSignTimeoutMs: spark.loginSignTimeoutMs,
     });
+    // The Lightning address (docs/lightning-address.md): its job exists only while the feature is on.
+    const addresses = spark.lightningAddress
+      ? new SparkAddresses({ config: spark.lightningAddress, store: new SparkAddressStore(db), log })
+      : undefined;
     const wallets = new SparkWallets({
       config: spark,
       loader: sparkBackendLoader(spark.backend, config.environment, deps.loader, simulator),
@@ -69,6 +78,7 @@ export function sparkModule(deps: SparkModuleDependencies = { loader: new SparkS
       store,
       chain: new SparkChainService(db),
       log,
+      addresses,
     });
     const listener = new DatabaseListener(
       config.databaseUrl,
@@ -95,6 +105,9 @@ export function sparkModule(deps: SparkModuleDependencies = { loader: new SparkS
           },
         },
         { name: SPARK_JOBS.purge, intervalMs: SPARK_PURGE_INTERVAL_MS, run: () => signRequests.purge() },
+        ...(addresses
+          ? [{ name: SPARK_JOBS.address, intervalMs: spark.sessionIntervalMs, run: () => wallets.addresses() }]
+          : []),
       ],
       start: async () => {
         listener.start();

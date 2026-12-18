@@ -173,8 +173,9 @@ describe('Spark simulator: no SDK, no network', () => {
       await b.syncWallet({});
       expect((await b.getInfo({})).balanceSats).toBe(5_000);
 
-      // Until step L2 the SDK gets no LNURL domain (spark-sdk-build.ts), so a register fails before any signature, as
-      // the SDK's does; and the proxy forwards no `signMessage` (refused before a sign request is written).
+      // While `lightningAddress` is off the SDK gets no LNURL domain (spark-sdk-build.ts), so a register fails before any
+      // signature, as the SDK's does; and outside the job `address` the proxy forwards no `signMessage` (refused before
+      // a sign request is written).
       await expect((a as SimulatedWallet).registerLightningAddress({ username: 'alice' })).rejects.toThrow(
         'lnurl server is not configured',
       );

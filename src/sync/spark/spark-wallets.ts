@@ -17,8 +17,9 @@ import {
   proxySigners,
 } from './sign-bridge';
 import { SparkSimulatorError } from './simulator/simulator-error';
+import type { SparkAddresses } from './spark-addresses';
 import { decodeSparkValue, encodeSparkValue } from './spark-codec';
-import type { SparkSyncConfig } from './spark-config';
+import { type SparkSyncConfig, lnurlDomainOf } from './spark-config';
 import { buildSparkSdk } from './spark-sdk-build';
 import { LiveSession, ReceiveRequest, SendRequest, SparkSyncStore, StoredPayment } from './spark-store';
 
@@ -183,12 +184,14 @@ export type SparkWalletsDependencies = {
   store: SparkSyncStore;
   chain: SdkChainService;
   log: SyncLogger;
+  /** The job `spark.address` (docs/lightning-address.md, section 7); only while the Lightning address is on. */
+  addresses?: SparkAddresses;
   now?: () => number;
 };
 
 /**
  * One SDK instance per wallet whose device holds a live session (server mode: no background work; the jobs below start
- * sync, claims, receives and sends). The jobs only queue work per wallet and return: a slow wallet (a device that takes
+ * sync, claims, receives, sends and, while the Lightning address is on, its register). The jobs only queue work per wallet and return: a slow wallet (a device that takes
  * its time to sign) holds up only its own queue. A wallet is closed when its session ends, once its current work is
  * done; nothing is written for it after that.
  *
@@ -410,7 +413,8 @@ export class SparkWallets {
         storage: this.deps.config.storage,
         chain: this.deps.chain,
         identityPublicKey,
-        signers: proxySigners(this.deps.bridge, accountId, identityPublicKey, () => wallet.job),
+        signers: proxySigners(this.deps.bridge, accountId, identityPublicKey, () => wallet.job, this.now),
+        lnurlDomain: lnurlDomainOf(this.deps.config.lightningAddress),
       });
       // A consistency check only: the proxy signer answers the identity from the session. That the device holds its key
       // is proven when the session starts (wallet-api, SparkService.startSession), and the operators check every
@@ -549,6 +553,31 @@ export class SparkWallets {
   async syncAll(): Promise<void> {
     for (const wallet of this.openWallets()) {
       this.enqueue(wallet, 'sync', { job: 'claim', jobRef: null }, 0, (sdk) => this.sync(wallet, sdk));
+    }
+  }
+
+  /**
+   * Queues the job `spark.address` (`SparkAddresses.run`) on every open wallet: it registers the wallet's Lightning
+   * address once, right after the wallet opened for a live session, and does nothing for a wallet whose address is
+   * registered or whose next attempt is not due. The register labels the wallet's sign requests `address`, bound to
+   * the row, until the work ends.
+   */
+  async addresses(): Promise<void> {
+    const addresses = this.deps.addresses;
+    if (!addresses) {
+      return;
+    }
+    for (const wallet of this.openWallets()) {
+      this.enqueue(wallet, 'address', { job: 'address', jobRef: null }, 0, (sdk) =>
+        addresses.run({
+          accountId: wallet.accountId,
+          identityPublicKey: wallet.identityPublicKey,
+          sdk,
+          setJob: (job) => {
+            wallet.job = job;
+          },
+        }),
+      );
     }
   }
 

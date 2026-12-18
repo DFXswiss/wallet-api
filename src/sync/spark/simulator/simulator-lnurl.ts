@@ -15,8 +15,10 @@ import { LedgerStore, readLedger } from './simulator-ledger';
  * - `payRequest` and `requestInvoice`: LNURL-pay (LUD-06, LUD-16) of a registered address; the invoice is a simulated
  *   BOLT11 invoice of the address's wallet, paid like any other invoice of the simulator.
  *
- * No job of the sync service calls it yet: the SDK gets no LNURL domain (`spark-sdk-build.ts`) and the proxy signer
- * forwards no `signMessage`, so a register through a simulated instance fails before any signature.
+ * Only the job `spark.address` reaches `register`, and only while `lightningAddress` is on: only then does a simulated
+ * instance get an LNURL domain (`lnurlDomainOf`, `spark-sdk-build.ts`), and the proxy signer forwards a `signMessage`
+ * only in that job, as the register message of the job's row (`lnurlSignRefusal`). While it is off a register through
+ * a simulated instance fails before any signature.
  */
 
 /** Registers the server accepts per identity and UTC day; more answer 429. */
