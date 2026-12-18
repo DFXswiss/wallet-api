@@ -1040,7 +1040,9 @@ The once-only grant of 10000 sats to the stable live address of a new account (R
   grants them, no migration does): `USAGE` on the schema `public`, and the columns of the job state, the node state,
   the scripts of the live addresses, the faucet requests it fails, the payments and grants it submits and confirms, the
   scanned blocks, the UTXOs (insert and delete only), the incoming outputs and the reserve inputs of the grants;
-  nothing of the accounts, of Bitcoin, Spark, the portfolio or the DFX history. `test/sync/waystone/waystone-grant.db-spec.ts`
+  nothing of the accounts, of Bitcoin, Spark, the portfolio or the DFX history. The one exception is the job state:
+  its statements need only `SELECT` of `job`, but the worker's existing role holds `SELECT`, `INSERT` and `UPDATE` of
+  its six columns, and the test grants exactly that. `test/sync/waystone/waystone-grant.db-spec.ts`
   runs the job under a role with exactly these rights (`test/sync/support/waystone-worker-grants.ts`) and checks that
   everything else is refused. Only one process of an environment runs the shared mode; its advisory lock keeps two
   from working at the same time in any case.
