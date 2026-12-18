@@ -2928,9 +2928,10 @@ patched node); the sync service checks it before every run. The answers carry `C
   before its payout and the block of the payout are recorded, and a retry reads that block or finds the payout in the
   blocks after that height before it mines (docs/sync-service.md, "Waystone regtest node").
 - `GET /v1/wallet/waystone/regtest/live/account`: 200 `{ address, keyType, balanceSats, utxos: [{ txid, vout,
-amountSats, height, confirmations }], faucet: { remaining, nextAt, requests: [...] }, payments: [...], node: { status,
-height }, explorerUrl }` from the database: the UTXOs of the live address as the sync service last scanned them
-  (`scantxoutset` of the stored scripts), the last 20 faucet requests and payments, and the state of the node.
+amountSats, height, confirmations }], faucet: { available, remaining, nextAt, requests: [...] }, payments: [...],
+node: { status, height }, explorerUrl, mode }` from the database: the UTXOs of the live address as the sync service
+  last scanned them (`scantxoutset` of the stored scripts), the last 20 faucet requests and payments, and the state of
+  the node. `faucet.available` is true and `mode` is `isolated` here (shared mode below).
 - `POST /v1/wallet/waystone/regtest/live/prepare`: `{ destination, amountSats }`, a `bcrt1z` address with a 32-byte
   program (else 400 `WaystoneDestinationInvalid`) and a whole number of sats between 1000 sats and 21 million BTC
   (else 400 `WaystoneAmountInvalid`). It spends
@@ -2975,7 +2976,8 @@ sync job), and `prd` answers 403 `WaystoneRegtestUnavailable` as in every mode. 
 - `WAYSTONE_REGTEST_EXPLORER_URL` is answered only when it is exactly `https://waystone.info/`; any other value is
   ignored and logged.
 - No faucet: `POST live/faucet` answers 403 `WaystoneFaucetUnavailable` (after the budget and the regtest check, without
-  looking at the node), the account answers `faucet.remaining` 0, and the sync service fails a queued request with
+  looking at the node), the account answers `faucet.available` false (true in the isolated mode) and
+  `faucet.remaining` 0, and the sync service fails a queued request with
   `the shared network has no faucet`. The operator funds a test address privately (one producer coinbase to it); the
   account shows the UTXO, and `prepare` spends it once it has 100 confirmations.
 - The account answer carries `mode` (`isolated` or `shared`) in both modes.

@@ -48,6 +48,8 @@ export type LiveAccountAnswer = {
   balanceSats: number;
   utxos: { txid: string; vout: number; amountSats: number; height: number; confirmations: number }[];
   faucet: {
+    /** Whether the faucet is offered at all: true in the isolated mode, false in the shared mode. */
+    available: boolean;
     remaining: number;
     nextAt: string | null;
     requests: {
@@ -243,6 +245,7 @@ export class WaystoneLiveService {
         confirmations: node.height === null ? 0 : Math.max(0, node.height - utxo.height + 1),
       })),
       faucet: {
+        available: mode !== 'shared',
         remaining: window.remaining,
         nextAt: iso(window.nextAt),
         requests: requests.map((row) => ({

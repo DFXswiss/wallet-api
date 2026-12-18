@@ -314,7 +314,12 @@ describeWithNode('the shared Waystone mode against a patched regtest node', () =
     await node.rpc('generatetoaddress', 100, BURN_ADDRESS);
     await run();
     const account = await wallet.account();
-    expect(account).toMatchObject({ mode: 'shared', explorerUrl: EXPLORER, node: { status: 'ok', height: 102 } });
+    expect(account).toMatchObject({
+      mode: 'shared',
+      explorerUrl: EXPLORER,
+      node: { status: 'ok', height: 102 },
+      faucet: { available: false, remaining: 0 },
+    });
     expect(account.utxos).toEqual([
       expect.objectContaining({ height: 2, amountSats: 5_000_000_000, confirmations: 101 }),
     ]);
