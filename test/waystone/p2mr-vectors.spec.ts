@@ -201,7 +201,8 @@ describe('invalid spending vectors of p2mr_spending.json', () => {
     expect(signed.inputs).toHaveLength(1);
     const tx = withoutWitnesses(signed);
     const prevouts = prevoutsOf([vector.given.utxoSpent]);
-    const witness = (signed.witnesses as Uint8Array[][])[0];
+    // A transaction without the segwit marker (the empty-witness vector) has an empty witness.
+    const witness = signed.witnesses?.[0] ?? [];
     const code = INVALID_SPENDING_CODES[vector.expected.error];
     expect(verifyP2mrInput(tx, 0, prevouts, witness)).toMatchObject({ valid: false, error: code });
 

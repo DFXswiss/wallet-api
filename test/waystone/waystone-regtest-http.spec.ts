@@ -72,7 +72,8 @@ async function start(enabled: boolean, environment = 'loc') {
   return { app, accounts, baseUrl, limiter: app.get(WaystoneRegtestLimiter) };
 }
 
-async function call(baseUrl: string, path: string, body: unknown, token: string | undefined = 'prf-token') {
+/** `token` null sends no session at all. */
+async function call(baseUrl: string, path: string, body: unknown, token: string | null = 'prf-token') {
   const response = await fetch(`${baseUrl}${path}`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) },
@@ -114,7 +115,7 @@ describe('/v1/wallet/waystone/regtest (feature waystoneRegtest)', () => {
     const { app, accounts, baseUrl, limiter } = await start(false);
     const take = jest.spyOn(limiter, 'take');
     try {
-      for (const token of [undefined, 'prf-token', 'password-token', 'not-live']) {
+      for (const token of [null, 'prf-token', 'password-token', 'not-live']) {
         for (const [path, body] of [
           [PREPARE, { publicKey: PUBLIC_KEY }],
           [PREPARE, { publicKey: 5 }],
@@ -136,7 +137,7 @@ describe('/v1/wallet/waystone/regtest (feature waystoneRegtest)', () => {
     const take = jest.spyOn(limiter, 'take');
     try {
       for (const path of [PREPARE, VERIFY]) {
-        const without = await call(baseUrl, path, { publicKey: PUBLIC_KEY }, undefined);
+        const without = await call(baseUrl, path, { publicKey: PUBLIC_KEY }, null);
         expect([without.status, without.body.code, without.cache]).toEqual([401, 'SessionRequired', 'no-store']);
         const notLive = await call(baseUrl, path, { publicKey: PUBLIC_KEY }, 'not-live');
         expect([notLive.status, notLive.body.code]).toEqual([401, 'SessionInvalid']);
