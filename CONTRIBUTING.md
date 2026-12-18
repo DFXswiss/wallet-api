@@ -34,8 +34,9 @@ For Bitcoin and EVM, balances, prices, fees, input selection, destination checks
 submission belong in this service. The device holds the seed, derives an address from that seed, signs the WebAuthn
 challenge, and signs the unsigned payment. It returns the signed payment.
 
-Spark stays switched off by its switch `walletFamilies.spark` (`src/config/environments/<env>.ts`) until it is switched
-on per environment. Its network traffic runs through this service and the sync service, not from the device; the only
+Spark stays switched off by its switch `walletFamilies.spark` (`src/config/environments/<env>.ts`) until it follows
+the architecture rule, and it is switched on only when it does; a pull request that switches it on before that is
+rejected (D1 and D2 do not change that). Its network traffic runs through this service and the sync service, not from the device; the only
 requests of the device to another host are the two of scan to pay that the architecture rule names (D1 and D2). This
 service stores the Spark address and returns destination checks and prices from its database. A lookup of a DFX
 payment link goes through this service, which answers from its database; only the sync service contacts the DFX API

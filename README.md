@@ -19,8 +19,8 @@ database any more (`test/architecture/known-violations.ts` lists no endpoint); w
 price source, an EVM node, or LNURL servers, it describes what the sync service reads or what is switched off. Step 9
 removes the network client that the API process still loads but no endpoint uses. Spark has no exception besides
 scan to pay: its routes (section "Spark") answer from this database only, the Breez SDK runs in the sync service, and
-Spark stays switched off by its switch `walletFamilies.spark` (`src/config/environments/<env>.ts`) until it is switched
-on per environment. A lookup of a DFX payment link goes through this service, which answers from its database; only the
+Spark stays switched off by its switch `walletFamilies.spark` (`src/config/environments/<env>.ts`) until it follows the
+architecture rule; it is switched on only when it does (the exception of scan to pay does not change that). A lookup of a DFX payment link goes through this service, which answers from its database; only the
 sync service contacts the DFX API for it. A Lightning address or an LNURL-pay of another host is fetched by the device
 itself (D2 of the rule); this service makes no request to such a host.
 `npm run check:architecture` checks the rule; it is a heavy suite that starts only by hand (CONTRIBUTING.md, "CI start

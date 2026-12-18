@@ -17,15 +17,18 @@ The owner's instruction of 2026-12-01, verbatim:
 The rule, as it applies here (German wording binding, English translation below):
 
 1. Die Passkey-Wallet (App und packages/wallet) spricht ausschliesslich mit wallet-api. Es gibt keinen direkten Aufruf
-   eines anderen Dienstes aus dem Client: kein Esplora, kein mempool.space, kein CoinGecko, kein RPC. Einzige Ausnahme
-   (Owner-Entscheide vom 2026-12-01 und vom 2026-12-08): der DFX-Login (`passkey-dfx-account.ts` der App), die
+   eines anderen Dienstes aus dem Client: kein Esplora, kein mempool.space, kein CoinGecko, kein RPC. Es gibt genau
+   zwei Ausnahmen. Erste Ausnahme (Owner-Entscheide vom 2026-12-01 und vom 2026-12-08): der DFX-Login (`passkey-dfx-account.ts` der App), die
    bestehenden Kauf- und Verkaufsflüsse der App und das Erteilen von Bankaufträgen aus der Wallet (Einzahlungsanweisung,
    Kauf aus dem Guthaben, Verkauf ins Guthaben, Auszahlung, genau über `GET /v1/fiat-balance/deposit`,
    `POST /v1/fiat-balance/buy`, `PUT /v1/fiat-balance/sell` und `POST /v1/fiat-balance/payout`) dürfen die DFX API
    direkt über die bestehende DFX-Anmeldung nutzen; mit diesem Login darf die App zudem den lesenden DFX-Verlaufszugang
    anlegen und an wallet-api übergeben (Owner-Auftrag vom 2026-12-08); Wallet-Daten (auch Guthaben, Verlauf und der
    Stand eines Auftrags) gelangen nie über die DFX API in die Wallet, sie kommen nur von wallet-api (siehe
-   „Exceptions“).
+   „Exceptions“). Zweite Ausnahme (Owner-Entscheide D1 und D2 vom 2026-12-17): die eigenen Anfragen des Geräts beim
+   Scannen und Bezahlen, beide nur für eine gescannte Lightning-Zahlung und ohne Login, Wallet-Daten oder Zahlerdaten.
+   D1: "after the user's yes the device fetches the invoice from the DFX API itself, host from its own fixed list, host and link id from the scanned text, signs only on exact match". D2: "Lightning addresses/LNURL-pay of any host: the device fetches pay request and invoice from the scanned host and pays exactly that invoice". Jede andere Anfrage
+   dafür bleibt beim Sync-Dienst (siehe „Exceptions“).
 2. Jeder Endpunkt von wallet-api liest und schreibt ausschliesslich die interne Datenbank von wallet-api. Kein Endpunkt
    greift während einer Anfrage auf einen externen Dienst oder ein anderes Programm zu: kein HTTP, kein RPC, kein
    Websocket, keine Weiterleitung.
@@ -36,15 +39,17 @@ The rule, as it applies here (German wording binding, English translation below)
 In English:
 
 1. The passkey wallet (the app and packages/wallet) talks to wallet-api only. The client calls no other service
-   directly: no Esplora, no mempool.space, no CoinGecko, no RPC. The second exception, the device's own requests of
-   scan to pay (owner decisions D1 and D2 of 2026-12-17), is in the section "Exceptions". The first exception (owner
-   decisions of 2026-12-01 and 2026-12-08): the DFX login (`passkey-dfx-account.ts` of the app), the app's existing buy and sell flows, and placing
+   directly: no Esplora, no mempool.space, no CoinGecko, no RPC. There are exactly two exceptions. The first exception
+   (owner decisions of 2026-12-01 and 2026-12-08): the DFX login (`passkey-dfx-account.ts` of the app), the app's existing buy and sell flows, and placing
    banking orders from the wallet (deposit instructions, buy from the balance, sell into the balance, payout, through
    exactly `GET /v1/fiat-balance/deposit`, `POST /v1/fiat-balance/buy`, `PUT /v1/fiat-balance/sell`, and
    `POST /v1/fiat-balance/payout`) may use the DFX API directly through the existing DFX login; with that login the app
    may also create the read-only DFX history credential and hand it to wallet-api (owner's order of 2026-12-08); wallet
    data (balances, history, and the state of an order included) never reaches the wallet through the DFX API, it comes
-   only from wallet-api (see "Exceptions").
+   only from wallet-api (see "Exceptions"). The second exception (owner decisions D1 and D2 of 2026-12-17): the
+   device's own requests of scan to pay, both only for a Lightning payment the user scanned and without a login, wallet
+   data or payer data. D1: "after the user's yes the device fetches the invoice from the DFX API itself, host from its own fixed list, host and link id from the scanned text, signs only on exact match". D2: "Lightning addresses/LNURL-pay of any host: the device fetches pay request and invoice from the scanned host and pays exactly that invoice". Every other
+   request for it stays with the sync service (see "Exceptions").
 2. Every endpoint of wallet-api reads and writes only the internal database of wallet-api. No endpoint reaches an
    external service or another program while it answers a request: no HTTP, no RPC, no websocket, no forwarding.
 3. Only a separate sync service reaches external providers and other programs. It synchronises the internal database
@@ -127,8 +132,9 @@ Its traffic runs through wallet-api and the sync service: the Breez SDK runs in 
 signs, through wallet-api, and sends the two requests of scan to pay above. The device still imports the SDK module for
 its local signers, which open no connection; that loader stays a known violation in the client check of
 DFXswiss/packages (C7). Spark **stays switched off by its switch** `walletFamilies.spark`
-(`src/config/environments/<env>.ts`) until it is switched on per environment. Any sentence elsewhere that keeps other
-Spark steps on the device is superseded by this one.
+(`src/config/environments/<env>.ts`) until it follows this rule, and it is switched on only when it follows this rule;
+a change that switches it on before that is a violation. D1 and D2 do not change that condition. Any sentence elsewhere
+that keeps other Spark steps on the device is superseded by this one.
 
 ## Why
 
