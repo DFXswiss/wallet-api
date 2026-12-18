@@ -10,6 +10,7 @@ import type { WalletFeature } from '../src/config/wallet-features';
 export interface EnvironmentSwitches {
   walletFamilies?: Partial<Record<WalletFamily, boolean>>;
   walletFeatures?: Partial<Record<WalletFeature, boolean>>;
+  walletLookups?: { lnurl?: boolean };
 }
 
 function apply(environment: WalletEnvironment, switches: EnvironmentSwitches): () => void {

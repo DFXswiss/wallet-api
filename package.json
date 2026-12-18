@@ -15,6 +15,7 @@
     "check:architecture": "jest -c jest.architecture.config.js",
     "test:sync": "jest -c jest.sync.config.js --runInBand",
     "test:spark": "jest -c jest.spark.config.js --runInBand",
+    "test:spark-contract": "jest -c jest.contract.config.js",
     "test:sync:regtest": "jest -c jest.regtest.config.js --runInBand",
     "regtest:up": "docker compose --profile regtest up -d bitcoind electrs",
     "regtest:down": "docker compose --profile regtest down -v",

@@ -1,5 +1,10 @@
 import type { SparkSdkLoader } from '../../../src/sync/spark/sdk-port';
-import { SPARK_JOBS, SPARK_PURGE_INTERVAL_MS, sparkModule } from '../../../src/sync/spark/spark-module';
+import {
+  SPARK_JOBS,
+  SPARK_PURGE_INTERVAL_MS,
+  claimLeafSources,
+  sparkModule,
+} from '../../../src/sync/spark/spark-module';
 import type { SyncContext } from '../../../src/sync/sync-app';
 import { SyncMetrics } from '../../../src/sync/metrics';
 import { withSwitchesAsync } from '../../environment-switches.fixtures';
@@ -62,6 +67,71 @@ describe('Spark module of the sync service', () => {
     ]);
     await module.stop?.();
     expect(loader.load).not.toHaveBeenCalled();
+  });
+
+  it('opens a connection of its own to the Postgres storage of the SDK for the leaf data, and closes it when it stops', async () => {
+    const opened: string[] = [];
+    const close = jest.fn(async () => undefined);
+    const storage = { ...context(), env: { SPARK_BREEZ_API_KEY: 'k', SPARK_STORAGE: 'postgres://spark@db/spark' } };
+    const module = await sparkModule({
+      loader: { load: jest.fn() } as unknown as SparkSdkLoader,
+      sparkEnabled: () => true,
+      connectStorage: (url) => {
+        opened.push(url);
+        return { query: jest.fn(async () => []), close };
+      },
+    })(storage);
+    expect(opened).toEqual(['postgres://spark@db/spark']);
+    expect(close).not.toHaveBeenCalled();
+    await module.stop?.();
+    expect(close).toHaveBeenCalledTimes(1);
+    // By default the connection is a pool of the sync service's own kind; it connects only with its first query.
+    const byDefault = await sparkModule({
+      loader: { load: jest.fn() } as unknown as SparkSdkLoader,
+      sparkEnabled: () => true,
+    })(storage);
+    await expect(byDefault.stop?.()).resolves.toBeUndefined();
+  });
+
+  it('makes the source of claim leaves from the storage and the coordinator of the SDK configuration', async () => {
+    const frame = (message: Buffer) => {
+      const head = Buffer.alloc(5);
+      head.writeUInt32BE(message.length, 1);
+      return Buffer.concat([head, message]);
+    };
+    const coordinator = `03${'c0'.repeat(32)}`;
+    const identity = `02${'ab'.repeat(32)}`;
+    const sdkConfig = {
+      network: 'regtest',
+      sparkConfig: {
+        coordinatorIdentifier: '01',
+        signingOperators: [{ identifier: '01', address: 'http://spark-proxy:8535', identityPublicKey: coordinator }],
+      },
+    };
+    const storage = new RecordingDb(() => [{ token: 'session-token', expiration: Date.now() / 1000 + 60 }]);
+    const urls: string[] = [];
+    const source = claimLeafSources(storage, async (url) => {
+      urls.push(url);
+      return new Response(new Uint8Array(frame(Buffer.alloc(0))), { status: 200 });
+    })(sdkConfig);
+    await expect(source?.(identity, { transferId: '019c5a1e-3d2b-7a90-8f4e-6b1c2d3e4f50' })).resolves.toEqual(
+      new Map(),
+    );
+    expect(urls).toEqual(['http://spark-proxy:8535/spark.SparkService/query_all_transfers']);
+    expect(storage.calls[0].params).toEqual([Buffer.from(identity, 'hex'), Buffer.from(coordinator, 'hex')]);
+    // A configuration that names no coordinator gives no source: nobody is asked.
+    expect(claimLeafSources(storage)({ network: 'regtest' })).toBeUndefined();
+  });
+
+  it('opens no storage connection while the SDK keeps its state in a directory', async () => {
+    const connectStorage = jest.fn();
+    const module = await sparkModule({
+      loader: { load: jest.fn() } as unknown as SparkSdkLoader,
+      sparkEnabled: () => true,
+      connectStorage,
+    })(context());
+    await module.stop?.();
+    expect(connectStorage).not.toHaveBeenCalled();
   });
 
   it('wakes the jobs and the waiting signer calls on the notifications of wallet-api', async () => {

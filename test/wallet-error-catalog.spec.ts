@@ -1,7 +1,7 @@
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { walletError } from '../src/common/wallet-error';
-import { WALLET_ERROR_CATALOG } from '../src/common/wallet-error-catalog';
+import { WALLET_ERROR_CATALOG, WALLET_ERROR_REASONS } from '../src/common/wallet-error-catalog';
 
 /** Every source file below `dir`. */
 function sources(dir: string): string[] {
@@ -84,6 +84,26 @@ describe('the codes of the payment routes', () => {
     // A code without such a sentence keeps its own, whatever packageFee says.
     expect(walletError(422, 'InsufficientFunds', { packageFee: 5 }).getResponse()).toMatchObject({
       userMessage: WALLET_ERROR_CATALOG.InsufficientFunds.userMessage,
+    });
+  });
+
+  it("gives a reason its own sentence in place of the code's, and keeps the code", () => {
+    for (const [reason, entry] of Object.entries(WALLET_ERROR_REASONS)) {
+      expect({
+        reason,
+        sentence: /^[A-Z].*[.]$/.test(entry.userMessage) && !entry.userMessage.includes(reason),
+      }).toEqual({ reason, sentence: true });
+    }
+    expect(WALLET_ERROR_REASONS.hostNotAllowed.userMessage).not.toBe(
+      WALLET_ERROR_CATALOG.DestinationUnsupported.userMessage,
+    );
+    expect(walletError(400, 'DestinationUnsupported', { reason: 'hostNotAllowed' }).getResponse()).toEqual({
+      statusCode: 400,
+      code: 'DestinationUnsupported',
+      message: 'DestinationUnsupported',
+      userMessage: WALLET_ERROR_REASONS.hostNotAllowed.userMessage,
+      retryable: false,
+      reason: 'hostNotAllowed',
     });
   });
 

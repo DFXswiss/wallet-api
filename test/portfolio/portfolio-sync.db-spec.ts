@@ -1072,24 +1072,26 @@ describe('portfolio job (sync service)', () => {
     const portfolioOnly = { portfolioHistory: true, fiatBalances: false, dfxHistory: false };
     const withFiat = { portfolioHistory: true, fiatBalances: true, dfxHistory: true };
     for (const environment of ['prd', 'loc'] as const) {
-      withSwitches(environment, { walletFeatures: portfolioOnly }, () => {
+      withSwitches(environment, { walletFeatures: portfolioOnly, walletFamilies: { spark: false } }, () => {
         expect(readPortfolioSyncConfig({}, environment)).toEqual({
           enabled: true,
           intervalMs: 30_000,
           batch: PORTFOLIO_BATCH,
           blockchains: [],
           fiat: false,
+          spark: false,
         });
       });
     }
     // With fiatBalances and dfxHistory on as well, the fiat balances are part of the portfolio; one of them is not enough.
-    withSwitches('dev', { walletFeatures: withFiat }, () => {
+    withSwitches('dev', { walletFeatures: withFiat, walletFamilies: { spark: false } }, () => {
       expect(readPortfolioSyncConfig({}, 'dev')).toEqual({
         enabled: true,
         intervalMs: 30_000,
         batch: PORTFOLIO_BATCH,
         blockchains: [],
         fiat: true,
+        spark: false,
       });
     });
     for (const [fiatBalances, dfxHistory] of [

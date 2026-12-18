@@ -32,27 +32,53 @@ async function code(operation: Promise<unknown>) {
 }
 
 describe('wallet lookup configuration', () => {
-  it.each(WALLET_ENVIRONMENTS)('switches every lookup off in %s', (environment) => {
-    expect(ENVIRONMENT_CONFIGS[environment].walletLookups).toEqual(OFF);
-    expect(readWalletLookups(environment)).toEqual(OFF);
-    expect(createWalletLookups(new ConfigService({ ENVIRONMENT: environment })).isEnabled('lnurl')).toBe(false);
+  it.each(WALLET_ENVIRONMENTS)('reads lnurl as a switch and ens as off in %s', (environment) => {
+    const switches = readWalletLookups(environment);
+    // Structural: the value of lnurl is the file's (CONTRIBUTING.md, "Switch changes"), ens is always off.
+    expect(switches).toEqual({ lnurl: ENVIRONMENT_CONFIGS[environment].walletLookups.lnurl, ens: false });
+    expect(typeof switches.lnurl).toBe('boolean');
+    expect(createWalletLookups(new ConfigService({ ENVIRONMENT: environment })).isEnabled('lnurl')).toBe(
+      switches.lnurl,
+    );
+    expect(createWalletLookups(new ConfigService({ ENVIRONMENT: environment })).isEnabled('ens')).toBe(false);
   });
 
   it('knows exactly lnurl and ens', () => {
     expect([...WALLET_LOOKUPS]).toEqual(['lnurl', 'ens']);
   });
 
+  it('takes lnurl in both positions', () => {
+    for (const lnurl of [true, false]) {
+      expect(parseWalletLookupSwitches({ lnurl, ens: false }, 'test')).toEqual({ lnurl, ens: false });
+      expect(new WalletLookups({ lnurl, ens: false }).isEnabled('lnurl')).toBe(lnurl);
+    }
+  });
+
   it.each([
-    ['a lookup switched on', { lnurl: true, ens: false }, 'walletLookups.lnurl must be false until its sync exists'],
-    ['a missing lookup', { lnurl: false }, 'walletLookups.ens must be false'],
-    ['a string', { lnurl: 'false', ens: false }, 'walletLookups.lnurl must be false'],
+    ['ens switched on', { lnurl: false, ens: true }, 'walletLookups.ens must be false until its sync exists'],
+    ['a missing lnurl', { ens: false }, 'walletLookups.lnurl must be true or false'],
+    ['a missing ens', { lnurl: true }, 'walletLookups.ens must be false'],
+    ['a string', { lnurl: 'false', ens: false }, 'walletLookups.lnurl must be true or false'],
     ['an unknown lookup', { lnurl: false, ens: false, spark: false }, 'unknown wallet lookups spark'],
-    ['an inherited key only', Object.create(OFF), 'walletLookups.lnurl must be false'],
+    ['an inherited key only', Object.create(OFF), 'walletLookups.lnurl must be true or false'],
+    [
+      'an inherited ens only',
+      Object.assign(Object.create({ ens: false }), { lnurl: true }),
+      'walletLookups.ens must be false',
+    ],
     ['an array', [false, false], 'walletLookups must be an object'],
     ['null', null, 'walletLookups must be an object'],
   ])('refuses %s', (_case, value, message) => {
     expect(() => parseWalletLookupSwitches(value, 'test')).toThrow(message);
     expect(() => new WalletLookups(value as never)).toThrow(message);
+  });
+
+  it('refuses a lookup that is off with 403 LookupDisabled, and lets one that is on through', () => {
+    expect(() => new WalletLookups({ lnurl: true, ens: false }).assertEnabled('lnurl')).not.toThrow();
+    expect(code(Promise.resolve().then(() => new WalletLookups(OFF).assertEnabled('lnurl')))).resolves.toEqual({
+      status: 403,
+      code: 'LookupDisabled',
+    });
   });
 
   it('stops boot when an environment file switches a lookup on', () => {
@@ -66,7 +92,7 @@ describe('wallet lookup configuration', () => {
     } finally {
       switches.ens = false;
     }
-    expect(readWalletLookups('prd')).toEqual(OFF);
+    expect(readWalletLookups('prd').ens).toBe(false);
   });
 
   it('has no configuration for an unknown environment', () => {
@@ -86,7 +112,12 @@ describe('lookup routes', () => {
     });
   });
 
-  it('answer 403 LookupDisabled with their family on', async () => {
+  it('answer 403 LookupDisabled with their family on, the first LNURL form also while lnurl is on', async () => {
+    const on = new WalletLookups({ lnurl: true, ens: false });
+    await expect(code(new LnurlService(allFamiliesOn(), on).lookup())).resolves.toEqual({
+      status: 403,
+      code: 'LookupDisabled',
+    });
     await expect(code(new LnurlService(allFamiliesOn(), lookups()).lookup())).resolves.toEqual({
       status: 403,
       code: 'LookupDisabled',

@@ -8,6 +8,7 @@ import {
   decodeDestination,
   decodeWalletAddress,
   normalizeAddress,
+  readDestination,
 } from '../src/bitcoin/bitcoin-network';
 import { p2pkh, p2shP2wpkh, p2tr, p2wpkh, walletCode } from './bitcoin-fixtures';
 
@@ -115,5 +116,15 @@ describe('destinations', () => {
         code: 'DestinationInvalid',
       });
     }
+  });
+
+  it('reads a destination without throwing, with the same three outcomes', () => {
+    const address = p2wpkh(3, REGTEST_PARAMS);
+    expect(readDestination(regtest, address)).toEqual(decodeDestination(regtest, address));
+    expect(readDestination(regtest, address.toUpperCase())).toMatchObject({ address, type: 'wpkh' });
+    expect(readDestination(regtest, p2wpkh(3, MAINNET_PARAMS))).toBe('wrongNetwork');
+    expect(readDestination(mainnet, p2tr(3, TESTNET_PARAMS))).toBe('wrongNetwork');
+    expect(readDestination(regtest, 'hello')).toBeUndefined();
+    expect(readDestination(regtest, `${address}x`)).toBeUndefined();
   });
 });

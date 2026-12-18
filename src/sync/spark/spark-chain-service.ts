@@ -86,8 +86,10 @@ export class SparkChainService implements SdkChainService {
 }
 
 /**
- * The SDK's fiat service: refused. Fiat rates for Spark would come from the sync service's own price rows; until they
- * do, the wallet shows Spark amounts in sats only (an open item before Spark is switched on).
+ * The SDK's fiat service: refused. In server mode SDK 0.28.3 calls it only from its two calls that list fiat rates
+ * and currencies and from its cross-chain flows, and the sync service makes none of them (docs/spark-spike.md,
+ * section 7; test/sync/spark/spark-chain-service.spec.ts fails when code under `src/` names one of the two calls). Fiat
+ * values of Spark amounts come from the endpoints out of `price_quote` (`GET /v1/wallet/prices`).
  */
 export const sparkFiatService: SdkFiatService = {
   fetchFiatCurrencies: unavailable('fiat currency list'),

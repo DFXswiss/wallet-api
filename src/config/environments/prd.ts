@@ -8,9 +8,9 @@ export const PrdEnvironment: EnvironmentConfig = {
     spark: false, // Spark and Lightning: spark addresses, LNURL and Lightning-address lookup (403 while off)
     evm: false, // EVM: ENS lookup, ethereum addresses (403 while off)
   },
-  // Off until the sync service resolves them (sync migration plan, step 7b): 403 LookupDisabled.
+  // The lookups (README.md, "Lookups"): 403 LookupDisabled while off. ens stays off until its sync exists.
   walletLookups: {
-    lnurl: false, // LNURL and Lightning-address lookup
+    lnurl: false, // LNURL-pay and Lightning-address lookup through the sync service (docs/spark-scan-to-pay.md)
     ens: false, // ENS name and reverse lookup
   },
   // Features deployed switched off until they are released. While off, the routes of a feature answer 403
@@ -22,6 +22,7 @@ export const PrdEnvironment: EnvironmentConfig = {
     businessReceipts: true, // PDF receipt of a history entry and the CoinTracking export (/v1/wallet/history/...)
     chainReceipts: true, // PDF receipt of a chain transaction (GET .../transactions/:txid/receipt)
     customFeeRate: true, // bounds of a custom fee rate in GET .../fees and their check in POST .../prepare
+    destinationCheck: false, // POST /v1/wallet/destination: what a scanned or pasted destination is
     dfxHistory: true, // DFX account link and merged history (/v1/wallet/dfx-link, /v1/wallet/history) and its sync
     emailPasswordLogin: false, // POST /v1/wallet/email/*: e-mail and password login of a password wallet account
     fiatBalances: false, // EUR and CHF balances of the linked DFX account

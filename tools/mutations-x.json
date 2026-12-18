@@ -1,0 +1,128 @@
+[
+  {
+    "id": "X01",
+    "rule": "kept swap (the swap is built anew at the confirmation, as before)",
+    "file": "src/sync/spark/spark-wallets.ts",
+    "find": "    if (confirmed.swapPackage === null || confirmed.swapPackage === undefined) {\n      return undefined;\n    }",
+    "replace": "    if (confirmed.swapPackage !== 'kept') {\n      return undefined;\n    }"
+  },
+  {
+    "id": "X02",
+    "rule": "kept swap (leaves the wallet no longer holds are taken)",
+    "file": "src/sync/spark/spark-wallets.ts",
+    "find": "const nodes = leafIds && (await this.deps.leaves?.held(wallet.identityPublicKey, leafIds));",
+    "replace": "const nodes = leafIds && (await this.deps.leaves?.nodes(wallet.identityPublicKey, leafIds));"
+  },
+  {
+    "id": "X03",
+    "rule": "kept swap (worth another value than the confirmed one)",
+    "file": "src/sync/spark/spark-wallets.ts",
+    "find": "if (sum(values as number[]) !== confirmed.swapSats || swapRefusal(values as number[], total)) {",
+    "replace": "if (swapRefusal(values as number[], total)) {"
+  },
+  {
+    "id": "X04",
+    "rule": "kept swap (one the device refuses: not minimal)",
+    "file": "src/sync/spark/spark-wallets.ts",
+    "find": "if (sum(values as number[]) !== confirmed.swapSats || swapRefusal(values as number[], total)) {",
+    "replace": "if (sum(values as number[]) !== confirmed.swapSats) {"
+  },
+  {
+    "id": "X05",
+    "rule": "confirmed plan (amount and fee of now not compared)",
+    "file": "src/sync/spark/spark-wallets.ts",
+    "find": "    if (amountSat !== confirmed.amountSat || feeSat !== confirmed.feeSat) {\n      return { reason: amountSat !== confirmed.amountSat ? 'amount' : 'fee' };\n    }",
+    "replace": "    if (amountSat !== confirmed.amountSat) {\n      return { reason: 'amount' };\n    }"
+  },
+  {
+    "id": "X06",
+    "rule": "re-offer (a swap that no longer fits ends the send, the dead end of before)",
+    "file": "src/sync/spark/spark-wallets.ts",
+    "find": "          // Nothing was signed: the user is shown the swap that can be carried out now and confirms it again.\n          const reoffered = await this.deps.store.reofferSwap(request.id);",
+    "replace": "          // Nothing was signed: the user is shown the swap that can be carried out now and confirms it again.\n          const reoffered = false;\n          throw new SendEndError('swap-changed');"
+  },
+  {
+    "id": "X07",
+    "rule": "re-offer (a send that needs no swap any more and is another payment ends instead)",
+    "file": "src/sync/spark/spark-wallets.ts",
+    "find": "        if (!swapped) {",
+    "replace": "        if (swapped && !swapped) {"
+  },
+  {
+    "id": "X08",
+    "rule": "re-offer (a send whose swap ran is offered anew)",
+    "file": "src/sync/spark/spark-wallets.ts",
+    "find": "        swapped = true;\n",
+    "replace": "\n"
+  },
+  {
+    "id": "X09",
+    "rule": "prepare (the swap shown is not kept)",
+    "file": "src/sync/spark/spark-wallets.ts",
+    "find": "          swapPackage: encodeSparkValue((plan as SwapPlan).unsigned),",
+    "replace": "          swapPackage: null,"
+  },
+  {
+    "id": "X10",
+    "rule": "store (the kept swap is not written)",
+    "file": "src/sync/spark/spark-store.ts",
+    "find": "\"swap_package\" = $6, \"prepared_at\" = now()",
+    "replace": "\"prepared_at\" = now()"
+  },
+  {
+    "id": "X11",
+    "rule": "store (the kept swap is not answered with the confirmation)",
+    "file": "src/sync/spark/spark-store.ts",
+    "find": "          swapPackage: row.swap_package ?? null,",
+    "replace": "          swapPackage: null,"
+  },
+  {
+    "id": "X12",
+    "rule": "store (a send whose confirmation was not taken is offered anew)",
+    "file": "src/sync/spark/spark-store.ts",
+    "find": "       WHERE \"id\" = $1 AND \"status\" = 'prepared' AND \"package\" IS NULL AND \"swap_started_at\" IS NOT NULL\n       RETURNING \"id\"`,",
+    "replace": "       WHERE \"id\" = $1 AND \"status\" = 'prepared' AND \"package\" IS NULL\n       RETURNING \"id\"`,"
+  },
+  {
+    "id": "X13",
+    "rule": "store (a re-offer ends the send)",
+    "file": "src/sync/spark/spark-store.ts",
+    "find": "      `UPDATE \"spark_send_request\" SET \"status\" = 'requested', \"updated_at\" = now()\n       WHERE \"id\" = $1 AND \"status\" = 'prepared' AND \"package\" IS NULL AND \"swap_started_at\" IS NOT NULL",
+    "replace": "      `UPDATE \"spark_send_request\" SET \"status\" = 'expired', \"updated_at\" = now()\n       WHERE \"id\" = $1 AND \"status\" = 'prepared' AND \"package\" IS NULL AND \"swap_started_at\" IS NOT NULL"
+  },
+  {
+    "id": "X14",
+    "rule": "held leaves (a leaf the SDK reserved counts as held)",
+    "file": "src/sync/spark/sign-context.ts",
+    "find": " AND \"reservation_id\" IS NULL`,",
+    "replace": "`,"
+  },
+  {
+    "id": "X15",
+    "rule": "migration (a renewal keeps the kept swap)",
+    "file": "src/migrations/1799300000000-SparkSwapPackage.ts",
+    "find": "  const cleared = swap ? [...RENEW_CLEARED, SPARK_SWAP_PACKAGE_COLUMN] : RENEW_CLEARED;",
+    "replace": "  const cleared = swap ? RENEW_CLEARED : RENEW_CLEARED;"
+  },
+  {
+    "id": "X16",
+    "rule": "migration (the sync service may not write the kept swap)",
+    "file": "src/migrations/1799300000000-SparkSwapPackage.ts",
+    "find": "    await queryRunner.query(`GRANT UPDATE (\"${SPARK_SWAP_PACKAGE_COLUMN}\") ON \"spark_send_request\" TO \"${SYNC_ROLE}\"`);",
+    "replace": "    await queryRunner.query(`SELECT \"${SYNC_ROLE}\"`.replace(/.*/, 'SELECT 1'));"
+  },
+  {
+    "id": "X17",
+    "rule": "log (the end of a send without its code and step)",
+    "file": "src/sync/spark/spark-wallets.ts",
+    "find": "    this.deps.log.warn('spark send ended', { send: request.id, step, code });",
+    "replace": "    this.deps.log.warn('spark send ended', { send: request.id, step });"
+  },
+  {
+    "id": "X18",
+    "rule": "migration (a kept swap without a value to swap is allowed)",
+    "file": "src/migrations/1799300000000-SparkSwapPackage.ts",
+    "find": "\"${SPARK_SWAP_PACKAGE_COLUMN}\" IS NULL OR \"swap_sats\" IS NOT NULL",
+    "replace": "\"${SPARK_SWAP_PACKAGE_COLUMN}\" IS NULL OR TRUE"
+  }
+]

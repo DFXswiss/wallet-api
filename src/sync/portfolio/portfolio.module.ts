@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
 import type { WalletEnvironment } from '../../config/environment';
+import { readWalletFamilies } from '../../config/wallet-families';
 import { readWalletFeatures } from '../../config/wallet-features';
+import { sparkHoldings } from '../spark/spark-portfolio-source';
 import { PORTFOLIO_STALE_AFTER_MS } from '../../portfolio/portfolio-model';
 import { syncedBitcoinBlockchains } from '../bitcoin/bitcoin-config';
 import { Env, integerVariable } from '../config';
@@ -32,7 +34,14 @@ export const FIAT_RATES_INTERVAL_MS = 60_000;
  * What the job needs: its interval, the accounts per run, the blockchains the sync service syncs, and `fiat`: whether
  * the fiat balances of the linked DFX account are holdings of the portfolio (absent: no).
  */
-export type PortfolioJobConfig = { intervalMs: number; batch: number; blockchains: readonly string[]; fiat?: boolean };
+export type PortfolioJobConfig = {
+  intervalMs: number;
+  batch: number;
+  blockchains: readonly string[];
+  fiat?: boolean;
+  /** Whether the account's Spark wallet (Lightning) is a holding of the portfolio (absent: no). */
+  spark?: boolean;
+};
 
 export type PortfolioSyncConfig = { enabled: false } | ({ enabled: true } & PortfolioJobConfig);
 
@@ -47,13 +56,15 @@ const fiatOf = (environment: WalletEnvironment): boolean => {
  * is on (src/config/environments/<env>.ts); `SYNC_PORTFOLIO_INTERVAL_SECONDS` sets its interval (default and at most 30 s).
  * It values the blockchains the sync service syncs (`SYNC_BITCOIN_BLOCKCHAINS`), and the EUR and CHF balances of the
  * linked DFX account while the features `fiatBalances` and `dfxHistory` are on as well (`fiat`), the same switches the
- * fiat balance job runs with (src/sync/dfx/dfx-fiat-config.ts).
+ * fiat balance job runs with (src/sync/dfx/dfx-fiat-config.ts), and the account's Spark wallet while the spark family
+ * is on (`spark`, `walletFamilies.spark`).
  */
 export function readPortfolioSyncConfig(
   env: Env,
   environment: WalletEnvironment,
   enabled: (environment: WalletEnvironment) => boolean = (name) => readWalletFeatures(name).portfolioHistory,
   fiat: (environment: WalletEnvironment) => boolean = fiatOf,
+  spark: (environment: WalletEnvironment) => boolean = (name) => readWalletFamilies(name).spark,
 ): PortfolioSyncConfig {
   if (!enabled(environment)) {
     return { enabled: false };
@@ -61,7 +72,14 @@ export function readPortfolioSyncConfig(
   const intervalMs =
     integerVariable(env, 'SYNC_PORTFOLIO_INTERVAL_SECONDS', 30, 5, PORTFOLIO_MAX_INTERVAL_SECONDS) * 1000;
   const blockchains = syncedBitcoinBlockchains(env, environment);
-  return { enabled: true, intervalMs, batch: PORTFOLIO_BATCH, blockchains, fiat: fiat(environment) };
+  return {
+    enabled: true,
+    intervalMs,
+    batch: PORTFOLIO_BATCH,
+    blockchains,
+    fiat: fiat(environment),
+    spark: spark(environment),
+  };
 }
 
 /** What the job reads per account of the chain: the Bitcoin on-chain holdings (the fiat ones come with `fiat`). */
@@ -92,7 +110,8 @@ export function portfolioJob(
   now: () => number = Date.now,
 ): SyncJob {
   const fiat = config.fiat === true;
-  const store = new PortfolioStore(db, fiat);
+  const spark = config.spark === true;
+  const store = new PortfolioStore(db, fiat, spark);
   const blockchains = new Set(config.blockchains);
   // The current prices the stored current values were last revalued with; unknown after a start.
   let revalued: string | undefined;
@@ -140,6 +159,9 @@ export function portfolioJob(
           const inputs: HoldingInput[] = await readHoldings(tx, account, tips, blockchains);
           if (fiat) {
             inputs.push(...(await fiatHoldings(tx, account, started)));
+          }
+          if (spark) {
+            inputs.push(...(await sparkHoldings(tx, account)));
           }
           // With the same wallets as stored, a holding computed before that syncs again (a reorg, an address back to
           // pending or in error, a descriptor scanned again after its gap grew) is no initial synchronization: its

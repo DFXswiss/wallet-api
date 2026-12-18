@@ -5,6 +5,7 @@ import { SessionAccountService } from '../../src/auth/session-account.service';
 import { SessionGuard } from '../../src/auth/session.guard';
 import { WalletExceptionFilter } from '../../src/common/wallet-exception.filter';
 import { WalletFeatureGuard } from '../../src/config/wallet-feature.guard';
+import { WalletFamilies } from '../../src/config/wallet-families';
 import { WalletFeature, WalletFeatures } from '../../src/config/wallet-features';
 import { PortfolioLimiter, PORTFOLIO_REQUESTS_PER_WINDOW } from '../../src/portfolio/portfolio-limiter';
 import { PortfolioController } from '../../src/portfolio/portfolio.controller';
@@ -48,6 +49,8 @@ describe('portfolio routes over HTTP', () => {
         { provide: DataSource, useValue: source },
         // Every other feature on, so only the switch of the portfolio decides.
         { provide: WalletFeatures, useValue: featuresWith({ portfolioHistory, ...switches }) },
+        // The Spark wallet in the portfolio has its own tests (portfolio-spark.db-spec.ts); here the family is off.
+        { provide: WalletFamilies, useValue: new WalletFamilies({ bitcoin: true, spark: false, evm: false }) },
         {
           provide: SessionAccountService,
           useValue: { requireAccountId: async (token: string) => token },

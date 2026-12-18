@@ -1,3 +1,5 @@
+import { readFileSync, readdirSync } from 'node:fs';
+import { join, relative } from 'node:path';
 import {
   SPARK_CHAIN_BLOCKCHAIN,
   SPARK_MAX_FEE_AGE_MS,
@@ -65,5 +67,21 @@ describe('the chain, fiat and LNURL services the SDK gets', () => {
     for (const call of refused) {
       await expect(call).rejects.toBeInstanceOf(SparkLookupUnavailableError);
     }
+  });
+
+  // The fiat service may refuse because nothing asks it: in server mode SDK 0.28.3 reaches it only from these two
+  // calls and its cross-chain flows (docs/spark-spike.md, section 7). Code that wires one of them needs a fiat service
+  // that answers, from the sync service's own price rows.
+  it('has no code that asks the SDK for fiat rates or currencies', () => {
+    const sources = (directory: string): string[] =>
+      readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
+        const path = join(directory, entry.name);
+        return entry.isDirectory() ? sources(path) : entry.name.endsWith('.ts') ? [path] : [];
+      });
+    const root = join(__dirname, '../../../src');
+    const files = sources(root);
+    expect(files).toContain(join(root, 'sync/spark/spark-wallets.ts'));
+    const asking = files.filter((file) => /listFiat(?:Rates|Currencies)/.test(readFileSync(file, 'utf8')));
+    expect(asking.map((file) => relative(root, file))).toEqual([]);
   });
 });

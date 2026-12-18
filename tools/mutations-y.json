@@ -1,0 +1,149 @@
+[
+  {
+    "id": "Y01",
+    "rule": "store (the Spark payments not read while the family is on)",
+    "file": "src/sync/dfx/history-store.ts",
+    "find": "const spark = this.spark ? await this.sparkPayments(tx, walletAccountId) : [];",
+    "replace": "const spark: StoredSparkPayment[] = [];"
+  },
+  {
+    "id": "Y02",
+    "rule": "store (the Spark payments read while the family is off)",
+    "file": "src/sync/dfx/history-store.ts",
+    "find": "const spark = this.spark ? await this.sparkPayments(tx, walletAccountId) : [];",
+    "replace": "const spark = await this.sparkPayments(tx, walletAccountId);"
+  },
+  {
+    "id": "Y03",
+    "rule": "store (an account with Spark payments only has no history)",
+    "file": "src/sync/dfx/history-store.ts",
+    "find": "${this.spark ? SPARK_ACCOUNTS : ''}",
+    "replace": "${''}"
+  },
+  {
+    "id": "Y04",
+    "rule": "store (accounts with Spark payments counted while the family is off)",
+    "file": "src/sync/dfx/history-store.ts",
+    "find": "${this.spark ? SPARK_ACCOUNTS : ''}",
+    "replace": "${SPARK_ACCOUNTS}"
+  },
+  {
+    "id": "Y05",
+    "rule": "store (a changed payment does not make the account due)",
+    "file": "src/sync/dfx/history-store.ts",
+    "find": "    const sparkWritten = this.spark\n",
+    "replace": "    const sparkWritten = false\n"
+  },
+  {
+    "id": "Y06",
+    "rule": "store (a changed payment makes the account due while the family is off)",
+    "file": "src/sync/dfx/history-store.ts",
+    "find": "    const sparkWritten = this.spark\n",
+    "replace": "    const sparkWritten = true\n"
+  },
+  {
+    "id": "Y07",
+    "rule": "store (payments of methods the payment list does not answer taken)",
+    "file": "src/sync/dfx/history-store.ts",
+    "find": "WHERE p.\"wallet_account_id\" = $1 AND p.\"method\" = ANY($2::text[])",
+    "replace": "WHERE p.\"wallet_account_id\" = $1 AND $2::text[] IS NOT NULL"
+  },
+  {
+    "id": "Y08",
+    "rule": "store (another account's payments read)",
+    "file": "src/sync/dfx/history-store.ts",
+    "find": "WHERE p.\"wallet_account_id\" = $1 AND p.\"method\" = ANY($2::text[])",
+    "replace": "WHERE $1::uuid IS NOT NULL AND p.\"method\" = ANY($2::text[])"
+  },
+  {
+    "id": "Y09",
+    "rule": "store (the invoice of the account's send not named)",
+    "file": "src/sync/dfx/history-store.ts",
+    "find": "invoice: row.invoice ?? (sentToInvoice ? destination : null),",
+    "replace": "invoice: row.invoice ?? null,"
+  },
+  {
+    "id": "Y10",
+    "rule": "store (an invoice named as the Spark address)",
+    "file": "src/sync/dfx/history-store.ts",
+    "find": "address: destination !== null && !sentToInvoice ? destination : null,",
+    "replace": "address: destination,"
+  },
+  {
+    "id": "Y11",
+    "rule": "entry (a failed payment shows an amount and a fee)",
+    "file": "src/sync/dfx/history-matcher.ts",
+    "find": "  const moved = state !== 'failed';",
+    "replace": "  const moved = true;"
+  },
+  {
+    "id": "Y12",
+    "rule": "entry (a receive carries a fee)",
+    "file": "src/sync/dfx/history-matcher.ts",
+    "find": "moved && kind === 'send' && payment.feeSats > 0n",
+    "replace": "moved && payment.feeSats > 0n"
+  },
+  {
+    "id": "Y13",
+    "rule": "entry (a send counted as coming in)",
+    "file": "src/sync/dfx/history-matcher.ts",
+    "find": "direction: kind === 'send' ? 'out' : 'in' }]",
+    "replace": "direction: 'in' }]"
+  },
+  {
+    "id": "Y14",
+    "rule": "entry (another asset than BTC on Spark)",
+    "file": "src/sync/dfx/history-matcher.ts",
+    "find": "export const SPARK_ASSET_ID = assetId('Spark', NATIVE_SYMBOL);",
+    "replace": "export const SPARK_ASSET_ID = assetId('Lightning', NATIVE_SYMBOL);"
+  },
+  {
+    "id": "Y15",
+    "rule": "entry (a pending payment named completed)",
+    "file": "src/sync/dfx/history-matcher.ts",
+    "find": "completed: state === 'completed' ? time : null,",
+    "replace": "completed: time,"
+  },
+  {
+    "id": "Y16",
+    "rule": "entry (a pending payment named processing)",
+    "file": "src/sync/dfx/history-matcher.ts",
+    "find": "  pending: 'pending',\n  completed: 'completed',\n  failed: 'failed',\n};",
+    "replace": "  pending: 'processing',\n  completed: 'completed',\n  failed: 'failed',\n};"
+  },
+  {
+    "id": "Y17",
+    "rule": "list (a payment left out)",
+    "file": "src/sync/dfx/history-matcher.ts",
+    "find": "  for (const payment of sparkPayments) {",
+    "replace": "  for (const payment of sparkPayments.slice(1)) {"
+  },
+  {
+    "id": "Y18",
+    "rule": "entry (a leg of zero sats)",
+    "file": "src/sync/dfx/history-matcher.ts",
+    "find": "moved && payment.amountSats > 0n",
+    "replace": "moved && payment.amountSats >= 0n"
+  },
+  {
+    "id": "Y19",
+    "rule": "entry (the payment id used as it is)",
+    "file": "src/sync/dfx/history-matcher.ts",
+    "find": "return `s-${createHash('sha256').update(paymentId).digest('base64url')}`;",
+    "replace": "return `s-${paymentId}`;"
+  },
+  {
+    "id": "Y20",
+    "rule": "module (the spark family not followed)",
+    "file": "src/sync/dfx/dfx-module.ts",
+    "find": "      spark: sparkOn(config.environment),",
+    "replace": "      spark: true,"
+  },
+  {
+    "id": "Y21",
+    "rule": "module (another family read for Spark)",
+    "file": "src/sync/dfx/dfx-module.ts",
+    "find": "(name) => readWalletFamilies(name).spark,",
+    "replace": "(name) => readWalletFamilies(name).bitcoin,"
+  }
+]

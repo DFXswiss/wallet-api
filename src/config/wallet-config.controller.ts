@@ -60,6 +60,12 @@ class WalletFeaturesDto {
   customFeeRate: boolean;
 
   @ApiProperty({
+    description: 'What a scanned or pasted destination is and which family pays it (POST /v1/wallet/destination)',
+    example: false,
+  })
+  destinationCheck: boolean;
+
+  @ApiProperty({
     description: 'DFX account link and merged history (/v1/wallet/dfx-link, /v1/wallet/history)',
     example: false,
   })
