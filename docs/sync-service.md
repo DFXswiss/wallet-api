@@ -878,8 +878,9 @@ again.
 
 The live regtest path of the Waystone experiment (README.md, "Live regtest path") has one job, `waystone.regtest`
 (every 10 s, `src/sync/waystone/`). It exists only while the feature `waystoneRegtest` of the environment is on, the
-environment answers `BitcoinRegtest` (never `prd`), and `WAYSTONE_REGTEST_NODE_RPC_PORT` and
-`WAYSTONE_REGTEST_NODE_COOKIE_PATH` are set; with the feature on and either missing, the module warns and has no job.
+environment answers `BitcoinRegtest` (never `prd`), the mode is `isolated` (`WAYSTONE_REGTEST_MODE=isolated`, or unset
+on `loc`), and `WAYSTONE_REGTEST_NODE_RPC_PORT` and `WAYSTONE_REGTEST_NODE_COOKIE_PATH` are set; with the feature on and
+either missing, the module warns and has no job.
 
 - **The node.** A patched, isolated regtest node on `127.0.0.1` (no host or URL variable), reached only through
   `src/sync/waystone/waystone-node-client.ts`: JSON-RPC over HTTP with the node's cookie file, read again for every
@@ -907,6 +908,68 @@ transaction>])` (`confirmed`, or `rejected` with the node's reason), replaces `w
   routes answer 503 `WaystoneNodeUnavailable` once the last `ok` is older than a minute.
 - **Rows.** The sync role reads only the scripts of `waystone_live_address`, the queued faucet requests and payments,
   and writes their results, `waystone_utxo` and `waystone_node_state` (migration `1799240000000-WaystoneRegtest`).
+
+### Shared mode
+
+Outside `loc`, `WAYSTONE_REGTEST_MODE` must name the mode (`isolated` or `shared`); unset, the module warns and has no
+job. With `WAYSTONE_REGTEST_MODE=shared` (README.md, "Live regtest path", "Shared mode"; only on `dev` and `loc`) the module
+registers the job `waystone.shared` (every 10 s, `src/sync/waystone/waystone-shared-job.ts`) instead, and only while
+`WAYSTONE_SHARED_NODE_RPC_PORT`, `WAYSTONE_SHARED_NODE_COOKIE_PATH`, `WAYSTONE_SHARED_SUBMIT_PORT` and
+`WAYSTONE_SHARED_SUBMIT_TOKEN_PATH` are set; otherwise it warns and has no job (also on `stg`).
+
+- **The node, read only.** The node of the shared Waystone DEV network, on `127.0.0.1` (the loopback end of the private
+  tunnel), with the sync service's own login from its file, read for every call. The client refuses every method but
+  `getblockchaininfo`, `getblockcount`, `getblockhash`, `getblock` (verbosity 2) and `scantxoutset` (only `start` with
+  `raw(<stored script>)`) before it calls the node: no `generatetoaddress`, no `generateblock`, no
+  `sendrawtransaction`. The node's `rpcwhitelist` of that login should name the same methods.
+- **The submission queue.** The block producer's private queue on `127.0.0.1`, with the bearer token of its file
+  (`src/sync/waystone/waystone-submit-client.ts`, 30 s per call; the interface of the producer's queue in
+  DFXswiss/packages, `packages/waystone/harness/site`, "Private submission queue"): `POST /v1/submit` with `{ hex }`
+  (202 `{ txid, wtxid, status }`, 200 with its record for a txid it knows; 400 or 413 refuse the transaction itself)
+  and `GET /v1/submit/<txid>` (200 `{ status: queued | mined | rejected, blockhash, height, reason }`, 404 for an
+  unknown txid). A 429 (`queue-full`, `rate-limited`) stops the run's submissions, and no call goes to the queue
+  before its `Retry-After` has passed (whole seconds, 1 to 600; 30 without a usable value). An answer for another txid
+  or with another status, 401, 503 and every other HTTP status are treated as an unreachable queue.
+- **Each run.** `getblockchaininfo` must answer `chain` `regtest` and `waystone_experimental` `true`, else the node is
+  unavailable and nothing else happens. The rest runs in one database transaction under the advisory lock
+  `7249000002` (`pg_try_advisory_xact_lock`); a second process that finds it held skips the run. It fails queued faucet
+  requests (`the shared network has no faucet`), then:
+  1. **Best chain.** The scanned blocks are stored in `waystone_chain_block` (height, hash). When the highest one is no
+     longer the node's block of its height (or above the node's tip), the run walks down the stored blocks to the
+     highest one the node still has, removes the blocks above it and sets every payment confirmed in them back to
+     `queued` (block hash and height cleared). When none is left, everything scanned is removed and the scan starts
+     again 1000 blocks below the lowest removed one.
+  2. **Bounded catch-up.** It reads at most 50 new blocks (`getblockhash`, `getblock`), each checked against the hash
+     of its parent (a block on another parent ends the run's scan; the next run follows the chain), stores each and
+     confirms every queued payment whose txid is in it. Blocks more than 1000 below the scanned tip are forgotten. The
+     first scan starts at the node's tip, or right after the earliest recorded submission of a queued payment.
+  3. **Submissions.** For up to 10 queued payments, those the queue never answered for first, then the least recently
+     answered (`queue_checked_at`), oldest first among equals; every answer of the queue moves the payment to the back,
+     so payments stuck in one answer take turns with newer ones and never hold them back. A payment never submitted is
+     posted; a submitted one is looked up, and posted again, always the identical stored hex, when the queue does not
+     know it (404: a queue that lost its state, or a finished record it dropped after its 1000 newest). `queued` and
+     `mined` answers change nothing: only a block of the node confirms. A `rejected`
+     answer makes the payment `rejected` with the queue's reason (or `rejected by the block producer`), and a refused
+     submission (400 or 413) with `submission refused: <code> (<reason>)`, but only when step 2 reached the node's
+     tip, so a payment in a block not read yet is never rejected. The queue's `rejected` is final (its node refused
+     the transaction alone with a consensus reason). A `mined` at a height the scan has read, of a payment still
+     queued, is logged as a warning: its block left the best chain, and the queue does not mine a finished txid again
+     (a submission of it answers its `mined` record), so such a payment stays `queued` until the operator acts; it is
+     looked up again in its turn, and a reorg is no reason to post it again. Each submission records
+     `submitted_at`, `submit_count` and, the first time, the node's height (`attempt_height`). An unreachable queue
+     leaves the payments queued and is logged; the node stays `ok`.
+  4. **UTXOs.** `scantxoutset` of the stored live scripts replaces `waystone_utxo`, so the UTXO view always follows the
+     node's best chain, also after a reorg.
+     Then the node is recorded as `ok` with its tip.
+- **Errors.** An unreachable node or an error answer anywhere in the run rolls the transaction back and records the
+  node as unavailable; the next run does the same work again (a submission again is the identical hex). Any other error
+  fails the run.
+- **Limits.** The calls to the node and the queue run inside the run's locked transaction, each bounded by its 30 s
+  timeout. The wait of a `Retry-After` is kept in the memory of the sync process: a restarted process, or a second one,
+  asks again after its own first 429.
+- **Rows.** Besides the rows of the isolated mode, the sync role reads and writes `waystone_chain_block` and the
+  columns `submitted_at`, `submit_count` and `queue_checked_at` of `waystone_payment`, and reads its `block_hash` and
+  `height` (migrations `1799250000000-WaystoneSharedMode` and `1799260000000-WaystoneQueueCheck`).
 
 ## Health and metrics
 
@@ -992,3 +1055,15 @@ answers each connection in order; with `serial` it serves all connections in one
   within 5 s), the confirmation, a reorg that takes it out of its block and back, a double spend (422
   `BroadcastRejected`), a payment queued while electrs is down, and one queued while the sync service is stopped.
   `npm run regtest:down` removes the chain.
+- `waystone-shared.regtest-spec.ts` (same command; skipped unless `WAYSTONE_BITCOIND` and `WAYSTONE_WALLET_BUNDLE`
+  are set, its header says how to make them) runs the shared Waystone mode against a real patched node it starts
+  itself, with a sync login limited by `rpcwhitelist`, and plays the operator and the block producer outside
+  wallet-api: one coinbase funds a `WaystoneLiveWallet` of `@dfx.swiss/wallet`, whose spend the node's mempool refuses
+  (`bad-txns-nonstandard-inputs`, recorded), goes to a stand-in of the submission queue, is mined with
+  `generateblock` by the producer and confirmed by its block; then a reorg with `invalidateblock` (queued again,
+  identical hex submitted again, confirmed in the new block), a bounded catch-up over 120 blocks, and the refusal of a
+  node without `-waystoneexperimental`. With `WAYSTONE_SITE` (the `bin/site.mjs` of the producer of
+  `packages/waystone/harness/site` in DFXswiss/packages, with `@noble/hashes` and `@noble/curves` next to it) it also
+  runs the real producer with its own limited login and its private queue at one block per second: funding with
+  `site.mjs fund`, the wallet's spend submitted, mined and confirmed by its block, a spend with a forged signature
+  rejected for good with the node's reason, and the warning after a reorg that takes a mined payment's block away.

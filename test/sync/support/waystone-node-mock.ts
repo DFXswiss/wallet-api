@@ -41,6 +41,7 @@ export class WaystoneNodeMock {
     getblock: ([hash]) => ({
       hash,
       height: Number(String(hash).slice(-8)),
+      previousblockhash: this.blockHash(Number(String(hash).slice(-8)) - 1),
       tx: [
         // A coinbase pays the subsidy to the address it was mined to, and the witness commitment (0 sats).
         {
@@ -58,7 +59,7 @@ export class WaystoneNodeMock {
     }),
     generatetoaddress: ([blocks, address]) =>
       Array.from({ length: blocks as number }, () => {
-        const hash = this.blockHash(++this.height);
+        const hash = this.extend();
         this.coinbaseTo.set(hash, address as string);
         return hash;
       }),
@@ -81,9 +82,33 @@ export class WaystoneNodeMock {
 
   /** Mines one block with the raw transaction and answers its hash. */
   mine(raw: string): string {
-    const hash = this.blockHash(++this.height);
-    this.blocks.set(hash, [this.txids.get(raw) ?? `txid-of-${raw}`]);
+    return this.mineTxids([this.txids.get(raw) ?? `txid-of-${raw}`]);
+  }
+
+  /** Mines one block with these transactions (besides the coinbase) and answers its hash. */
+  mineTxids(txids: string[]): string {
+    const hash = this.extend();
+    this.blocks.set(hash, txids);
     return hash;
+  }
+
+  /**
+   * A reorg, as `invalidateblock` of the block at `height`: the chain ends below it, and blocks mined afterwards are
+   * other blocks (other hashes) at the same heights.
+   */
+  invalidate(height: number): void {
+    this.height = height - 1;
+    this.currentBranch++;
+  }
+
+  private currentBranch = 0;
+  /** The branch of the block at each height (0 unless a reorg replaced it). */
+  private readonly branches = new Map<number, number>();
+
+  private extend(): string {
+    this.height++;
+    this.branches.set(this.height, this.currentBranch);
+    return this.blockHash(this.height);
   }
 
   constructor() {
@@ -119,9 +144,13 @@ export class WaystoneNodeMock {
     });
   }
 
-  /** A block hash that ends in its height (8 digits), so `getblock` can answer the height. */
+  /**
+   * A block hash that ends in its height (8 digits), so `getblock` can answer the height, and starts with the branch of
+   * the block (8 digits, 0 unless a reorg replaced it).
+   */
   blockHash(height: number): string {
-    return `${'0'.repeat(56)}${String(height).padStart(8, '0')}`;
+    const branch = String(this.branches.get(height) ?? 0).padStart(8, '0');
+    return `${branch}${'0'.repeat(48)}${String(height).padStart(8, '0')}`;
   }
 
   methods(): string[] {

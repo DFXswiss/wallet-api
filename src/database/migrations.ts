@@ -44,6 +44,8 @@ import { BitcoinSale1799230000000 } from '../migrations/1799230000000-BitcoinSal
 import { EmailLogin1799231000000 } from '../migrations/1799231000000-EmailLogin';
 import { SparkLightningAddress1799240000000 } from '../migrations/1799240000000-SparkLightningAddress';
 import { WaystoneRegtest1799240000000 } from '../migrations/1799240000000-WaystoneRegtest';
+import { WaystoneSharedMode1799250000000 } from '../migrations/1799250000000-WaystoneSharedMode';
+import { WaystoneQueueCheck1799260000000 } from '../migrations/1799260000000-WaystoneQueueCheck';
 
 /** Every migration, in order. The data source of the migration CLI and the tests use this list. */
 export const WALLET_MIGRATIONS = [
@@ -93,4 +95,6 @@ export const WALLET_MIGRATIONS = [
   EmailLogin1799231000000,
   WaystoneRegtest1799240000000,
   SparkLightningAddress1799240000000,
+  WaystoneSharedMode1799250000000,
+  WaystoneQueueCheck1799260000000,
 ];
