@@ -48,30 +48,38 @@ describe('Spark codec (wire format shared with the device)', () => {
 
 describe('Spark sync configuration', () => {
   const on = () => true;
+  // Production runs the SDK with its key; every other environment only the simulator, without a key (spark-backend.ts).
   const required = { SPARK_BREEZ_API_KEY: 'key', SPARK_STORAGE: 'postgres://spark@db/spark' };
+  const simulated = { SPARK_BACKEND: 'simulator', SPARK_STORAGE: 'postgres://spark@db/spark' };
+  const envOf = (environment: string) => (environment === 'prd' ? required : simulated);
 
   // By default it reads the switch spark of the environment file; the test sets it itself (CONTRIBUTING.md, "Switch
   // changes").
   it('is off while the spark family of the environment is off', () => {
     for (const environment of ['loc', 'dev', 'stg', 'prd'] as const) {
       withSwitches(environment, { walletFamilies: { spark: false } }, () => {
-        expect(readSparkSyncConfig(required, environment)).toEqual({ enabled: false });
+        expect(readSparkSyncConfig(envOf(environment), environment)).toEqual({ enabled: false });
+        // Off, nothing of the backend is read: not even a refused one stops the sync service.
+        expect(readSparkSyncConfig({ SPARK_BACKEND: 'sdk' }, environment)).toEqual({ enabled: false });
       });
     }
   });
 
-  it('is on while the spark family of the environment is on', () => {
+  it('is on while the spark family of the environment is on: the SDK in prd, the simulator everywhere else', () => {
     for (const environment of ['loc', 'dev', 'stg', 'prd'] as const) {
       withSwitches(environment, { walletFamilies: { spark: true } }, () => {
-        expect(readSparkSyncConfig(required, environment)).toMatchObject({ enabled: true, apiKey: 'key' });
+        expect(readSparkSyncConfig(envOf(environment), environment)).toMatchObject({
+          enabled: true,
+          backend: { kind: environment === 'prd' ? 'sdk' : 'simulator' },
+        });
       });
     }
   });
 
   it('reads the defaults once the family is on', () => {
-    expect(readSparkSyncConfig(required, 'stg', on)).toEqual({
+    expect(readSparkSyncConfig(simulated, 'stg', on)).toEqual({
       enabled: true,
-      apiKey: 'key',
+      backend: { kind: 'simulator', faucet: { maxSats: 100_000, dailySats: 1_000_000 } },
       storage: { kind: 'postgres', url: 'postgres://spark@db/spark' },
       sessionLiveSeconds: 60,
       sessionIntervalMs: 5000,
@@ -89,7 +97,7 @@ describe('Spark sync configuration', () => {
   it('takes a directory as storage and every limit from the environment; the session liveness is the shared one', () => {
     const config = readSparkSyncConfig(
       {
-        ...required,
+        ...simulated,
         SPARK_STORAGE: '/var/lib/spark',
         SPARK_LOGIN_SIGN_TIMEOUT_SECONDS: '50',
         SPARK_SIGN_TIMEOUT_SECONDS: '90',
@@ -137,6 +145,19 @@ describe('Spark sync configuration', () => {
     expect(
       readSparkSyncConfig({ ...required, SYNC_DATABASE_URL: 'not a url', DATABASE_URL: 'mysql://db/spark' }, 'prd', on),
     ).toMatchObject({ enabled: true });
+  });
+
+  it('keeps the key of the SDK in prd, which may name the backend sdk itself', () => {
+    expect(readSparkSyncConfig({ ...required, SPARK_BACKEND: ' sdk ' }, 'prd', on)).toMatchObject({
+      backend: { kind: 'sdk', apiKey: 'key' },
+      apiKey: 'key',
+    });
+  });
+
+  it('refuses a simulator storage in the database of wallet-api or the sync service as well', () => {
+    expect(() => readSparkSyncConfig({ ...simulated, DATABASE_URL: 'postgres://api@db/spark' }, 'dev', on)).toThrow(
+      'SPARK_STORAGE must be a database of its own, not the one of DATABASE_URL',
+    );
   });
 
   it('compares Postgres databases by host, port and name', () => {

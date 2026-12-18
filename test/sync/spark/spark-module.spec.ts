@@ -5,11 +5,16 @@ import { SyncMetrics } from '../../../src/sync/metrics';
 import { withSwitchesAsync } from '../../environment-switches.fixtures';
 import { FakeListenClient, MemoryLogger, RecordingDb } from '../support/fakes';
 
-function context(db = new RecordingDb(), triggered: string[] = []): SyncContext {
+function context(
+  db = new RecordingDb(),
+  triggered: string[] = [],
+  environment: SyncContext['config']['environment'] = 'stg',
+  env: SyncContext['env'] = { SPARK_BACKEND: 'simulator', SPARK_STORAGE: '/var/lib/spark' },
+): SyncContext {
   return {
-    env: { SPARK_BREEZ_API_KEY: 'k', SPARK_STORAGE: '/var/lib/spark' },
+    env,
     config: {
-      environment: 'stg',
+      environment,
       databaseUrl: 'postgres://x',
       health: { host: '127.0.0.1', port: 0 },
       staleAfterMs: 120000,
@@ -62,6 +67,30 @@ describe('Spark module of the sync service', () => {
     ]);
     await module.stop?.();
     expect(loader.load).not.toHaveBeenCalled();
+  });
+
+  it('builds the wallets on the simulator outside prd and never calls the SDK loader', async () => {
+    const loader = { load: jest.fn() };
+    const factory = sparkModule({ loader: loader as unknown as SparkSdkLoader, sparkEnabled: () => true });
+    const module = await factory(context(new RecordingDb(() => []), [], 'dev'));
+    await module.stop?.();
+    expect(loader.load).not.toHaveBeenCalled();
+    // Refused at boot: the factory throws, so the sync service does not start.
+    expect(() => factory(context(new RecordingDb(), [], 'dev', { SPARK_STORAGE: '/var/lib/spark' }))).toThrow(
+      'SPARK_BACKEND must be simulator outside prd',
+    );
+    expect(() =>
+      factory(context(new RecordingDb(), [], 'prd', { SPARK_BACKEND: 'simulator', SPARK_STORAGE: '/var/lib/spark' })),
+    ).toThrow('SPARK_BACKEND simulator is refused in prd');
+  });
+
+  it('runs on the SDK in prd', async () => {
+    const module = await sparkModule({
+      loader: { load: jest.fn() } as unknown as SparkSdkLoader,
+      sparkEnabled: () => true,
+    })(context(new RecordingDb(() => []), [], 'prd', { SPARK_BREEZ_API_KEY: 'k', SPARK_STORAGE: '/var/lib/spark' }));
+    expect(module.jobs).toHaveLength(4);
+    await module.stop?.();
   });
 
   it('wakes the jobs and the waiting signer calls on the notifications of wallet-api', async () => {
