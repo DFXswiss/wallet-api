@@ -62,6 +62,7 @@ export class WaystoneSharedStore {
    */
   async rollbackAbove(height: number): Promise<string[]> {
     await this.tx.query(`DELETE FROM "waystone_chain_block" WHERE "height" > $1`, [height]);
+    await this.tx.query(`DELETE FROM "waystone_incoming" WHERE "height" > $1`, [height]);
     const rows = await this.tx.query<{ id: string }>(
       `UPDATE "waystone_payment" SET "status" = 'queued', "block_hash" = NULL, "height" = NULL, "updated_at" = now()
         WHERE "status" = 'confirmed' AND "height" > $1 RETURNING "id"`,
@@ -137,6 +138,22 @@ export class WaystoneSharedStore {
       `UPDATE "waystone_faucet_request" SET "status" = 'failed', "reason" = $1, "updated_at" = now()
         WHERE "status" = 'queued'`,
       [reason],
+    );
+  }
+
+  /** Records an output to a live address in a scanned block of the best chain (once per outpoint). */
+  async addIncoming(output: {
+    txid: string;
+    vout: number;
+    scriptPubKey: string;
+    amountSats: number;
+    blockHash: string;
+    height: number;
+  }): Promise<void> {
+    await this.tx.query(
+      `INSERT INTO "waystone_incoming" ("txid", "vout", "script_pubkey", "amount_sats", "block_hash", "height")
+       VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT ("txid", "vout") DO NOTHING`,
+      [output.txid, output.vout, output.scriptPubKey, output.amountSats, output.blockHash, output.height],
     );
   }
 

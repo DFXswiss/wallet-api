@@ -2,7 +2,9 @@ import { REGTEST_ENVIRONMENTS } from '../../bitcoin/chain/chain-networks';
 import type { WalletEnvironment } from '../../config/environment';
 import { readWalletFeatures } from '../../config/wallet-features';
 import { SHARED_ENVIRONMENTS, readWaystoneLiveConfig } from '../../waystone/live/live-config';
+import type { SyncLogger } from '../logger';
 import type { SyncModuleFactory } from '../sync-app';
+import { GRANT_RESERVE_KEY_VARIABLE, GrantReserve, ReserveKeyInvalid } from './waystone-grant-reserve';
 import { waystoneJob } from './waystone-job';
 import { NODE_TIMEOUT_MS, PostJson, WAYSTONE_SHARED_NODE_METHODS, WaystoneNodeClient } from './waystone-node-client';
 import { waystoneSharedJob } from './waystone-shared-job';
@@ -17,7 +19,31 @@ export type WaystoneModuleDependencies = {
   /** The submission queue of the shared mode. */
   call?: HttpCall;
   readToken?: (path: string) => Promise<string>;
+  /** `waystoneWelcomeGrant` of the environment; tests pass their own, production reads the config. */
+  grantEnabled?: (environment: WalletEnvironment) => boolean;
 };
+
+/**
+ * The operator reserve of the welcome grant from `WAYSTONE_GRANT_RESERVE_KEY`, or null (grants stay pending). Read only
+ * in the shared mode on `dev` or `loc` with `waystoneWelcomeGrant` on; the log names the variable and the reserve's
+ * address, never the key.
+ */
+function readReserve(raw: string | undefined, log: SyncLogger): GrantReserve | null {
+  if (raw === undefined || raw.trim() === '') {
+    log.warn(`waystone welcome grant not signed: ${GRANT_RESERVE_KEY_VARIABLE} is unset, grants stay pending`);
+    return null;
+  }
+  try {
+    const reserve = GrantReserve.fromHex(raw);
+    log.info('waystone welcome grant reserve', { address: reserve.address });
+    return reserve;
+  } catch (error) {
+    // `fromHex` checks the value before any library sees it, so it throws only `ReserveKeyInvalid`, whose message
+    // names the variable and never its value.
+    log.warn(`waystone welcome grant not signed: ${(error as ReserveKeyInvalid).message}, grants stay pending`);
+    return null;
+  }
+}
 
 /**
  * The Waystone regtest part of the sync service (docs/sync-service.md, "Waystone regtest node"). Its job is registered
@@ -32,6 +58,8 @@ export type WaystoneModuleDependencies = {
  */
 export function waystoneModule(deps: WaystoneModuleDependencies = {}): SyncModuleFactory {
   const enabled = deps.enabled ?? ((environment: WalletEnvironment) => readWalletFeatures(environment).waystoneRegtest);
+  const grantEnabled =
+    deps.grantEnabled ?? ((environment: WalletEnvironment) => readWalletFeatures(environment).waystoneWelcomeGrant);
   return ({ env, config, db, log }) => {
     if (!enabled(config.environment)) {
       return { jobs: [] };
@@ -69,7 +97,8 @@ export function waystoneModule(deps: WaystoneModuleDependencies = {}): SyncModul
         WAYSTONE_SHARED_NODE_METHODS,
       );
       const queue = new WaystoneSubmitClient(live.submit.port, live.submit.tokenPath, deps.call, deps.readToken);
-      return { jobs: [waystoneSharedJob(db, node, queue, log)] };
+      const reserve = grantEnabled(config.environment) ? readReserve(env[GRANT_RESERVE_KEY_VARIABLE], log) : null;
+      return { jobs: [waystoneSharedJob(db, node, queue, log, Date.now, reserve)] };
     }
     if (!live.node) {
       log.warn(
