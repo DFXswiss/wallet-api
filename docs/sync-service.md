@@ -657,7 +657,10 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
   is the sync service's own (`src/sync/spark/spark-chain-service.ts`): tip and fee rates from `btc_chain_tip` and
   `btc_fee_estimate` of `Bitcoin`, every other chain lookup refused, so Spark's on-chain deposits and withdrawals stay
   off. The fiat service and the LNURL client refuse every call, and the SDK's external input parsers are off: wallet-api
-  accepts only Spark addresses and BOLT11 invoices as send destinations. Before Spark is switched on, fiat rates for
+  accepts only Spark addresses and BOLT11 invoices as send destinations. The SDK's LNURL domain is cleared
+  (`lnurlDomain`, `breez.tips` by default on mainnet), so it builds no LNURL server client: a sync neither reads payment
+  metadata from an LNURL server nor asks the device to sign for it (Lightning address off, step L0 of the design of
+  the Lightning address; `test/sync/spark/spark-sdk-lnurl.spec.ts`). Before Spark is switched on, fiat rates for
   Spark (from the sync service's own price rows) are still open.
 - **Storage.** `SPARK_STORAGE` holds the SDK's state, among it the preimages of Lightning payments and its session
   tokens. It must be a database of its own: the sync service refuses to start when it names the database of
@@ -669,7 +672,10 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
 - **Signers.** The SDK gets proxy signers. Every call becomes a row of `spark_sign_request` with the job that caused it
   (`session`, `claim`, `receive`, `send`); the device answers through wallet-api. Each wallet runs one piece of work at
   a time, and the label is the job that runs; the operator login is always `session`. The identity public key comes
-  from the session, leaf public keys are cached; nothing else is signed here. `supportsAdaptorV2` answers `false`, so
+  from the session, leaf public keys are cached; nothing else is signed here. The proxy forwards no `signMessage` (no
+  job may have free text or an LNURL server message signed; refused as `lnurl-message` or `sign-message`), and refuses
+  an operator challenge or a `userStatement` whose bytes are an LNURL server message (`breez-lnurl:` or a form from
+  before `v2`, `lnurl-message`); neither writes a sign request. `supportsAdaptorV2` answers `false`, so
   FROST jobs keep the form the device signer of SDK `0.27.2` knows. The operator login waits at most
   `SPARK_LOGIN_SIGN_TIMEOUT_SECONDS` (operators refuse after one minute), every other call `SPARK_SIGN_TIMEOUT_SECONDS`.
   A waiting call learns of the answer from the notification `spark_sign_answer` (and polls once a second as a
@@ -867,6 +873,40 @@ again.
 - **What the DFX API receives.** The credential of one account and nothing else of the account; the requests follow no
   redirect and have a time limit (30 s) and a size limit (16 MiB). The fiat balance requests send the same credential
   and, for the history, the currency, the start time, and the page size (15 s, 1 MiB; section "Fiat balances").
+
+## Waystone regtest node
+
+The live regtest path of the Waystone experiment (README.md, "Live regtest path") has one job, `waystone.regtest`
+(every 10 s, `src/sync/waystone/`). It exists only while the feature `waystoneRegtest` of the environment is on, the
+environment answers `BitcoinRegtest` (never `prd`), and `WAYSTONE_REGTEST_NODE_RPC_PORT` and
+`WAYSTONE_REGTEST_NODE_COOKIE_PATH` are set; with the feature on and either missing, the module warns and has no job.
+
+- **The node.** A patched, isolated regtest node on `127.0.0.1` (no host or URL variable), reached only through
+  `src/sync/waystone/waystone-node-client.ts`: JSON-RPC over HTTP with the node's cookie file, read again for every
+  call, 30 s per call. Only `getblockchaininfo`, `getblockcount`, `getblockhash`, `getblock` (verbosity 2),
+  `generatetoaddress`, `generateblock`, `scantxoutset` (only `start` with `raw(<stored script>)`) and
+  `getrawtransaction` can be called.
+- **Each run.** `getblockchaininfo` must answer `chain` `regtest` and `waystone_experimental` `true`; otherwise the job
+  records the node as unavailable with the reason and does nothing else. Then it pays the queued faucet requests
+  (`generatetoaddress(1, address)`, then 100 blocks to the burn address so the coinbase output matures; `paid`, or
+  `failed` with the node's reason when it refused to mine, or with `subsidy exhausted, reset the regtest chain` when
+  the coinbase pays nothing), mines each queued payment alone with `generateblock(<burn address>, [<signed
+transaction>])` (`confirmed`, or `rejected` with the node's reason), replaces `waystone_utxo` with `scantxoutset` of
+  the stored live scripts, and records the node as `ok` with its height.
+- **Retries.** A faucet request records the height of the node before its payout is mined and the block of the payout
+  as soon as `generatetoaddress` answered; a later run reads that block (`getblock`), or, when the run stopped before
+  the block was written, looks for the coinbase that pays the request's address in the blocks after that height
+  (`getblockhash`, `getblock`; never a block another request recorded), and mines only when there is none, so a
+  request is never paid twice. A payment records the
+  height of the node before its first attempt; a later run, and a refusal of `generateblock`, first look for its txid
+  in the blocks after that height (`getblockhash`, `getblock`), and a payment found there is `confirmed`. An error
+  answer of the node after a request or payment may have been mined, also during that lookup, leaves it `queued` for
+  the next run; nothing is recorded as `failed` or `rejected` then.
+- **An unreachable node.** No cookie, no connection, a timeout or an answer that is no JSON-RPC answer: the run records
+  the node as unavailable (keeping the last height), and requests and payments stay queued for the next run. The
+  routes answer 503 `WaystoneNodeUnavailable` once the last `ok` is older than a minute.
+- **Rows.** The sync role reads only the scripts of `waystone_live_address`, the queued faucet requests and payments,
+  and writes their results, `waystone_utxo` and `waystone_node_state` (migration `1799240000000-WaystoneRegtest`).
 
 ## Health and metrics
 

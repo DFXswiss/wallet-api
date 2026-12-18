@@ -1,9 +1,11 @@
 import { HttpException } from '@nestjs/common';
 import { decodeSparkAddress } from '../../src/addresses/spark-address';
+import { WalletFeatures } from '../../src/config/wallet-features';
 import { SPARK_LIMITS, SparkService } from '../../src/spark/spark.service';
 import type { SparkStore } from '../../src/spark/spark.store';
 import { VALID_SPARK_ADDRESS } from '../spark-address.fixtures';
 import { signSparkMessage } from '../spark-identity-proof.fixtures';
+import { featuresWith } from '../wallet-features.fixtures';
 import { BOLT11_INVOICE } from './bolt11.fixtures';
 
 const ACCOUNT = '00000000-0000-4000-8000-000000000001';
@@ -51,11 +53,15 @@ function fakeStore(): FakeStore {
   };
 }
 
-function setup(clock: { now: number } = { now: NOW }) {
+// The Spark send while `transactionPasskeyConfirmation` is off; every other feature on, so only that switch decides.
+const CONFIRMATION_OFF = featuresWith({ transactionPasskeyConfirmation: false });
+
+function setup(clock: { now: number } = { now: NOW }, features: WalletFeatures = CONFIRMATION_OFF) {
   const store = fakeStore();
   const sleeps: number[] = [];
   const service = new SparkService(
     store as unknown as SparkStore,
+    features,
     () => clock.now,
     async (ms) => {
       sleeps.push(ms);
@@ -580,7 +586,61 @@ describe('SparkService defaults', () => {
   it('uses the real clock and pause when none is given', async () => {
     const store = fakeStore();
     store.pendingSignRequests.mockResolvedValueOnce([]).mockResolvedValue([signRequest]);
-    const service = new SparkService(store as unknown as SparkStore);
+    const service = new SparkService(store as unknown as SparkStore, CONFIRMATION_OFF);
     await expect(service.signRequests(ACCOUNT, 1)).resolves.toMatchObject({ requests: [{ id: ID }] });
+  });
+});
+
+// Feature `transactionPasskeyConfirmation` (README.md, "Transaction confirmation"): a Spark send takes no passkey
+// confirmation yet, so while the feature is on it fails closed. Every other feature is on in both positions.
+describe('SparkService send while transactionPasskeyConfirmation is on', () => {
+  const ON = featuresWith({ transactionPasskeyConfirmation: true });
+
+  it('refuses a new send with 403 TransactionConfirmationRequired and stores nothing', async () => {
+    const { service, store } = setup(undefined, ON);
+    for (const request of [
+      { destination: BOLT11_INVOICE },
+      { destination: VALID_SPARK_ADDRESS, amountSats: 5 },
+      // Refused before the destination is read: also a send that would be refused for its destination.
+      { destination: 'alice@lightning.example' },
+    ]) {
+      expect(await code(service.createSend(ACCOUNT, request))).toEqual({
+        status: 403,
+        code: 'TransactionConfirmationRequired',
+      });
+    }
+    expect(store.createSend).not.toHaveBeenCalled();
+    expect(store.hasUnsettledSendTo).not.toHaveBeenCalled();
+  });
+
+  it('refuses the signature of a prepared package with 403 TransactionConfirmationRequired and signs nothing', async () => {
+    const { service, store } = setup(undefined, ON);
+    store.send.mockResolvedValue(sendRow);
+    for (const signature of [{ type: 'transfer' }, 'x'.repeat(SPARK_LIMITS.maxAnswerBytes)]) {
+      expect(await code(service.signSend(ACCOUNT, ID, signature))).toEqual({
+        status: 403,
+        code: 'TransactionConfirmationRequired',
+      });
+    }
+    // Nothing is set to `signed`, so the sync service has nothing to publish; nothing is read either.
+    expect(store.signSend).not.toHaveBeenCalled();
+    expect(store.send).not.toHaveBeenCalled();
+  });
+
+  it('still lets the device refuse a prepared package and read its sends', async () => {
+    const { service, store } = setup(undefined, ON);
+    store.send.mockResolvedValue({ ...sendRow, status: 'refused', errorCode: 'user-declined' });
+    await expect(service.refuseSend(ACCOUNT, ID, 'user-declined')).resolves.toMatchObject({ status: 'refused' });
+    expect(store.refuseSend).toHaveBeenCalledWith(ACCOUNT, ID, 'user-declined');
+    await expect(service.send(ACCOUNT, ID)).resolves.toMatchObject({ status: 'refused' });
+  });
+
+  it('sends as before while the feature is off', async () => {
+    const { service, store } = setup(undefined, CONFIRMATION_OFF);
+    store.createSend.mockResolvedValue(sendRow);
+    await expect(service.createSend(ACCOUNT, { destination: BOLT11_INVOICE })).resolves.toMatchObject({ id: ID });
+    store.send.mockResolvedValue({ ...sendRow, status: 'signed', signedAt: AT });
+    await expect(service.signSend(ACCOUNT, ID, { type: 'transfer' })).resolves.toMatchObject({ status: 'signed' });
+    expect(store.signSend).toHaveBeenCalledWith(ACCOUNT, ID, { type: 'transfer' });
   });
 });

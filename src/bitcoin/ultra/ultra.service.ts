@@ -389,7 +389,12 @@ export class UltraService {
    * otherwise) and queues the transaction in the outbox for the broadcaster of the sync service; answers like
    * `POST /v1/wallet/bitcoin/:blockchain/submit`.
    */
-  async submit(walletAccountId: string, blockchain: string, dto: UltraSubmitRequestDto): Promise<SubmitResult> {
+  async submit(
+    walletAccountId: string,
+    blockchain: string,
+    dto: UltraSubmitRequestDto,
+    sessionKey?: string,
+  ): Promise<SubmitResult> {
     chainNetwork(this.environment, blockchain);
     const record = await this.findPrepared(walletAccountId, blockchain, dto.preparedId);
     const combined = combineMultisigPsbts(record.psbt, record.txid, [dto.psbt]);
@@ -401,6 +406,20 @@ export class UltraService {
     if (await this.send.outgoingOfPrepare(blockchain, record.id, walletAccountId)) {
       return this.sendService.answer(blockchain, prepared, true);
     }
+    // Feature `transactionPasskeyConfirmation`, as on the submit of the Bitcoin routes: checked after the answer of an
+    // already queued payment, used up below in the transaction that queues it; a retry whose earlier attempt queued it
+    // meanwhile is answered like a repeat.
+    const checked = await this.sendService.confirmationOrQueued(
+      walletAccountId,
+      sessionKey,
+      { blockchain, prepareId: record.id, txid: record.txid },
+      dto.confirmation,
+    );
+    // `=== true`: without strictNullChecks a truthiness test does not narrow the union.
+    if (checked.queued === true) {
+      return this.sendService.answer(blockchain, prepared, true);
+    }
+    const confirmed = checked.confirmed;
     // Expiry is checked under the locks only, as on the submit of the Bitcoin routes: a parallel submit of the same
     // payment that is still queuing it must be answered with its row, never with 410.
     const queued = await this.send.underSpendLock(blockchain, walletAccountId, async (spend) => {
@@ -427,6 +446,7 @@ export class UltraService {
         walletAccountId,
         locked.inputs.map((input) => input.address),
       );
+      await spend.useConfirmation(confirmed);
       const destination = locked.outputs.find((output) => output.kind === 'destination') as BitcoinPreparedOutput;
       return spend.queue({
         blockchain,

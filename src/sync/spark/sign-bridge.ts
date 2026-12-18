@@ -313,6 +313,60 @@ export function isIdentityProofMessage(message: unknown): boolean {
   return bytes !== undefined && bytes.toString('utf8').includes(SPARK_IDENTITY_PROOF_TITLE);
 }
 
+/** The refusal code of a request whose bytes to sign are a message an LNURL server verifies (`isLnurlServerMessage`). */
+export const LNURL_MESSAGE_REFUSAL = 'lnurl-message';
+
+/** The refusal code of any other `signMessage`: no job of the sync service may have free text signed. */
+export const SIGN_MESSAGE_REFUSAL = 'sign-message';
+
+/** The namespace of the LNURL server's messages (`breez-lnurl:v2`, …); the SDK's public `signMessage` refuses it too. */
+const LNURL_PREFIX = Buffer.from('breez-lnurl:', 'utf8');
+
+/**
+ * The forms from before `v2` that the LNURL server still verifies (Breez SDK 0.28.3, `breez-sdk/lnurl/src/routes.rs`):
+ * `<name>-<timestamp>` (register, unregister), `unregister:<name>-<timestamp>`, `<identity>-<timestamp>` (recover,
+ * metadata) and `transfer:<name>-<to identity>`, the identity as the path segment verbatim. A name has no whitespace
+ * (an unquoted e-mail local part), and a timestamp is digits. Broader than the server on purpose: any text without
+ * whitespace that ends in `-` and digits, and any `transfer:` text with a `-`, so no spelling of these forms passes.
+ */
+const LEGACY_TIMESTAMPED = /^\S+-[0-9]+$/u;
+const LEGACY_TRANSFER = /^transfer:\S*-\S*$/u;
+
+/** Strict UTF-8 that keeps a BOM, so a BOM in front is part of the text and the forms above do not match it. */
+const UTF8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+/**
+ * True when `bytes` are a message an LNURL server verifies with the identity key (docs/lightning-address.md, section
+ * 4): they start with `breez-lnurl:` (every `v2` message: register, unregister, recover, transfer-from, transfer-to,
+ * available, metadata, and any later one), or they are valid UTF-8 in one of the forms from before `v2`. The server
+ * verifies ECDSA over SHA-256 of these bytes, the scheme of every call in `IDENTITY_ECDSA_BYTES`, so a signature of
+ * such bytes on any of those calls would authorize the LNURL request.
+ */
+export function isLnurlServerMessage(bytes: Buffer): boolean {
+  if (bytes.subarray(0, LNURL_PREFIX.length).equals(LNURL_PREFIX)) {
+    return true;
+  }
+  let text: string;
+  try {
+    text = UTF8.decode(bytes);
+  } catch {
+    return false;
+  }
+  return LEGACY_TIMESTAMPED.test(text) || LEGACY_TRANSFER.test(text);
+}
+
+/**
+ * Why the proxy does not forward a `signMessage` (docs/lightning-address.md, section 4). The design allows exactly
+ * one: the register message of the wallet's own name as a sign request of the job `address`, checked against that
+ * job's row. That job, its row and the check bound to the row come with build steps L1 and L2; until then no job of
+ * the sync service is `address`, so every `signMessage` is refused: an LNURL server message (also a register outside
+ * that job) as `lnurl-message`, anything else as `sign-message`. With `lnurlDomain` unset (spark-sdk-build.ts) the SDK
+ * asks for none.
+ */
+export function signMessageRefusal(bytes: Buffer): string {
+  return isLnurlServerMessage(bytes) ? LNURL_MESSAGE_REFUSAL : SIGN_MESSAGE_REFUSAL;
+}
+
 /** The `userStatement` of a request object (the first argument). */
 const userStatement = (args: unknown[]) => (Object(args[0]) as { userStatement?: unknown }).userStatement;
 
@@ -424,6 +478,11 @@ export function proxySigners(
   // applies the same refusals itself (docs/spark-spike.md, section 9).
   // Every call is checked and forwarded as one plain-data copy of its arguments (`plainSignerArgs`), never as the
   // caller's objects, which could answer the encoding of the sign request differently than the check.
+  // The same five calls sign in the scheme the LNURL server verifies (docs/lightning-address.md, section 4). After the
+  // checks above, `signMessage` is refused whatever it carries (`signMessageRefusal`: `lnurl-message` or
+  // `sign-message`), and the other four are refused when their bytes are an LNURL server message (`lnurl-message`,
+  // `isLnurlServerMessage`), so no operator challenge or user statement can carry a register, transfer or any other
+  // such message to the device. None of them writes a sign request.
   for (const method of SPARK_SIGNER_METHODS) {
     const proofBytes = IDENTITY_ECDSA_BYTES[method];
     spark[method] = async (...callerArgs: unknown[]) => {
@@ -435,6 +494,12 @@ export function proxySigners(
         }
         if (isIdentityProofMessage(bytes)) {
           throw new SignRefusedError(IDENTITY_PROOF_REFUSAL);
+        }
+        if (method === 'signMessage') {
+          throw new SignRefusedError(signMessageRefusal(bytes));
+        }
+        if (isLnurlServerMessage(bytes)) {
+          throw new SignRefusedError(LNURL_MESSAGE_REFUSAL);
         }
       }
       return bridge.call(accountId, jobOf(method), 'spark', method, args);

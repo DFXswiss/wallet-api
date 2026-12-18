@@ -212,4 +212,43 @@ describe('wallet exception filter', () => {
     expect(respond({ type: 'entity.parse.failed', status: 400, statusCode: 413 })).toEqual({ status: 500, body });
     expect(respond({ type: 'entity.too.large', status: 413, statusCode: 400 })).toEqual({ status: 500, body });
   });
+  it('passes on whole seconds of retryAfter in the body and as the Retry-After header, and nothing else', () => {
+    const answer = (exception: unknown) => {
+      const headers: Record<string, string> = {};
+      let body: unknown;
+      const host = {
+        switchToHttp: () => ({
+          getResponse: () => ({
+            setHeader: (name: string, value: string) => {
+              headers[name.toLowerCase()] = value;
+            },
+            status: () => ({
+              json: (payload: unknown) => {
+                body = payload;
+              },
+            }),
+          }),
+        }),
+      };
+      new WalletExceptionFilter().catch(exception, host as any);
+      return { headers, body };
+    };
+    expect(answer(walletError(429, 'EmailLoginRateLimited', { retryAfter: 840 }))).toEqual({
+      headers: { 'cache-control': 'no-store', 'retry-after': '840' },
+      body: {
+        statusCode: 429,
+        code: 'EmailLoginRateLimited',
+        message: 'EmailLoginRateLimited',
+        userMessage: 'Too many attempts. Please try again in a few minutes.',
+        retryable: true,
+        retryAfter: 840,
+      },
+    });
+    for (const retryAfter of [0, -1, 1.5, Number.NaN, '60', null]) {
+      expect(answer(new HttpException({ code: 'ChallengeRateLimited', retryAfter }, 429))).toEqual({
+        headers: { 'cache-control': 'no-store' },
+        body: { statusCode: 429, code: 'ChallengeRateLimited', message: 'ChallengeRateLimited' },
+      });
+    }
+  });
 });

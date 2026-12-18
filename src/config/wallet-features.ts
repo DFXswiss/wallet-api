@@ -22,6 +22,10 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 //   the feature (BitcoinSendService.prepare, ChainService.fees).
 // - `dfxHistory`: the DFX account link and the merged history of chain and DFX business transactions
 //   (`/v1/wallet/dfx-link`, `/v1/wallet/history`; README.md, "DFX history"), and its sync jobs.
+// - `emailPasswordLogin`: `POST /v1/wallet/email/prelogin`, `register`, `login` and `password`, a wallet account that
+//   signs in with an e-mail address and a login proof the device derives from the password, instead of a passkey
+//   (README.md, "E-mail login"). Its routes also need `passwordWallet`; while either is off they answer 403
+//   `WalletFeatureDisabled` before any other work.
 // - `fiatBalances`: `GET /v1/wallet/fiat`, the EUR and CHF balances of the linked DFX account, and the sync job that
 //   reads them from the DFX API (`dfx.fiat-balances`; README.md, "Fiat balances"); with `dfxHistory` also whether the
 //   merged history, its receipts, and its export contain their movements (README.md, "DFX history").
@@ -40,6 +44,9 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 // - `lastPasskeyConfirmation`: `POST /v1/wallet/revoke/finish` refuses the last active passkey of an account without
 //   `confirmLast: true` (409 `LastCredential`, measure M-05). It has no route of its own: while it is off, the
 //   revocation behaves as without the feature.
+// - `lightningAddress`: `GET /v1/wallet/spark/lightning-address`, the wallet's own Lightning address from its row in
+//   `spark_lightning_address` (README.md, "Spark"; docs/lightning-address.md, section 7). It needs the `spark` family,
+//   which the route checks first.
 // - `liveUpdates`: `GET /v1/wallet/events`, a Server-Sent Events stream of the account's changes (`ready`, then
 //   `changed` with the kinds `chain`, `history`, `fiat`, `portfolio`), fed by the database notifications of the
 //   triggers of the migration `1799210000000-LiveAccountEvents` through one `LISTEN` connection of the process
@@ -58,6 +65,12 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 // - `sessionReloadSecret`: `POST /v1/wallet/session/reload-secret`, the per-session secret the passkey wallet keeps
 //   its page-reload entry under, handed out only while the session is live (README.md, "Reload secret"). The activity
 //   signal `POST /v1/wallet/session/activity` belongs to no switch.
+// - `transactionPasskeyConfirmation`: `POST /v1/wallet/bitcoin/:blockchain/prepare/:prepareId/confirm/begin`, the
+//   passkey ceremony bound to one prepared payment, and the field `confirmation` that `POST submit` of the Bitcoin and
+//   Ultra routes then require before they queue a signed payment (README.md, "Transaction confirmation"); while on,
+//   the Spark send (`POST /v1/wallet/spark/send` and its `signature`), which takes no confirmation yet, answers 403
+//   `TransactionConfirmationRequired`; while off, the begin route answers 403 `WalletFeatureDisabled`, submit ignores
+//   `confirmation` and the Spark send works, exactly as before the feature.
 // - `ultra`: the DFX Ultra 2-of-3 multisig account, the routes `/v1/wallet/ultra/:blockchain/*` (README.md, "DFX
 //   Ultra").
 // - `walletManagement`: the `/v1/wallet/wallets` routes, the wallet list of the account, watch-only wallets from
@@ -70,10 +83,19 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 //   ignored, as before the feature.
 // - `walletSettings`: `GET` and `POST /v1/wallet/settings`, the settings of the account (its display currency), stored
 //   here instead of on the device (README.md, "Wallet settings").
+// - `waystoneRegtest`: `POST /v1/wallet/waystone/regtest/prepare` and `POST /v1/wallet/waystone/regtest/verify`, a
+//   regtest-only P2MR (BIP-360) experiment for the Waystone proposal (README.md, "Waystone regtest experiment"): a
+//   two-leaf P2MR output for a disposable key of the device with a synthetic spend that is never broadcast, and the
+//   check of a P2MR script-path witness, computed in the process; and the live regtest path
+//   (`/v1/wallet/waystone/regtest/live/*`, README.md "Live regtest path") with the sync job of the patched regtest
+//   node, which runs only while the node variables are set. Where this service does not answer `BitcoinRegtest`
+//   (`prd`), every route answers 403 `WaystoneRegtestUnavailable` and the sync service has no job for the node.
 //
 // Every environment file sets every switch to `true` or `false`; a missing switch, another value, or an unknown key
 // stops boot. While a feature is off, its routes answer 403 `WalletFeatureDisabled` before any other work
-// (WalletFeatureGuard). `GET /v1/wallet/config` answers every switch under `features`.
+// (WalletFeatureGuard). `GET /v1/wallet/config` answers every switch under `features`, `emailPasswordLogin` as its
+// effective state (`effectiveWalletFeatures`: `true` only while it and `passwordWallet` are on and the two secrets of
+// the e-mail login are set).
 export const WALLET_FEATURES = [
   'assetList',
   'bitcoinCancel',
@@ -82,20 +104,24 @@ export const WALLET_FEATURES = [
   'chainReceipts',
   'customFeeRate',
   'dfxHistory',
+  'emailPasswordLogin',
   'fiatBalances',
   'fiatValues',
   'hardwareWallets',
   'lastPasskeyConfirmation',
+  'lightningAddress',
   'liveUpdates',
   'nextBlockFee',
   'opaqueHistoryIds',
   'passwordWallet',
   'portfolioHistory',
   'sessionReloadSecret',
+  'transactionPasskeyConfirmation',
   'ultra',
   'walletManagement',
   'walletNames',
   'walletSettings',
+  'waystoneRegtest',
 ] as const;
 
 export type WalletFeature = (typeof WALLET_FEATURES)[number];
@@ -135,6 +161,24 @@ export function readWalletFeatures(environment: WalletEnvironment): WalletFeatur
     throw new Error(`No environment configuration for ${environment}`);
   }
   return parseWalletFeatureSwitches(config.walletFeatures, `src/config/environments/${environment}.ts`);
+}
+
+/**
+ * `features` of GET /v1/wallet/config: every switch as it is, except `emailPasswordLogin`, which is reported as its
+ * effective state, so a client that reads only this answer (the app; a wallet feature has no switch of its own there,
+ * absent counts as off) never offers an e-mail login the routes refuse. Other features that need a further switch
+ * (`walletNames`, `businessReceipts`) are reported as their own switch. `emailPasswordLogin` is true only while its routes
+ * work: its switch and `passwordWallet` are on and the two secrets of the e-mail login are set
+ * (`emailLoginConfigured`); otherwise they answer 403 `WalletFeatureDisabled` or 503 `EmailLoginNotConfigured`.
+ */
+export function effectiveWalletFeatures(
+  switches: Record<WalletFeature, boolean>,
+  emailLoginConfigured: boolean,
+): Record<WalletFeature, boolean> {
+  return {
+    ...switches,
+    emailPasswordLogin: switches.emailPasswordLogin && switches.passwordWallet && emailLoginConfigured,
+  };
 }
 
 // The feature switches of the running process, read once when the application starts (WalletConfigModule).
