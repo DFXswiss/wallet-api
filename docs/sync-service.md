@@ -718,8 +718,8 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
 ## Spark simulator
 
 Outside `prd` the Spark part never reaches mainnet Spark: the wallets run on an in-process simulator
-(`src/sync/spark/simulator/`) that stands in for the SDK behind the same port (`sdk-port.ts`). Develop can then run the
-Spark family, Lightning addresses and scan to pay with play money. The choice is fail closed (`spark-backend.ts`):
+(`src/sync/spark/simulator/`) that stands in for the SDK behind the same port (`sdk-port.ts`), with play money. The
+choice is fail closed (`spark-backend.ts`):
 
 - `prd`: only `SPARK_BACKEND=sdk` (the default there), with `SPARK_BREEZ_API_KEY`; `simulator` stops the sync service.
 - `dev`, `stg`, `loc`: only `SPARK_BACKEND=simulator`; `sdk`, a missing value and a set `SPARK_BREEZ_API_KEY` stop the
@@ -749,12 +749,13 @@ What it does:
   `SPARK_SIMULATOR_FAUCET_MAX_SATS` is paid by a simulated external payer at the wallet's next sync, while the identity's
   faucet sats of the UTC day stay within `SPARK_SIMULATOR_FAUCET_DAILY_SATS`; an invoice over the cap stays unpaid.
 - **LNURL server.** `SparkSimulator.lnurl` (`simulator-lnurl.ts`) keeps Lightning addresses `<name>@<domain>` in the
-  ledger, without DNS or HTTP. `registerLightningAddress` of a simulated instance has the device sign the register
-  message (`breez-lnurl:v2`) and fails with the texts the SDK reports for the real server, so the codes of the register
-  job stay `registered`, `name-taken` (409), `rate-limited` (429, more than 5 registers per identity and day) and
-  `sign-refused` (the device's or the proxy's refusal). `payRequest` and `requestInvoice` answer LNURL-pay (LUD-06/16)
-  for a registered address with an invoice of its wallet (`not-found`, `invalid-amount` otherwise). Step L2 and scan to
-  pay wire these; in simulator mode they need no LNURL DNS entry and no LNURL server.
+  ledger, without DNS or HTTP. Its `register` (behind `registerLightningAddress` of a simulated instance) has the
+  signer sign the register message (`breez-lnurl:v2`) and fails with the texts the SDK reports for the real server:
+  `name-taken` (409), `rate-limited` (429, more than 5 registers per identity and day) and the signer's refusal
+  (`sign-refused`); success is `registered`. `payRequest` and `requestInvoice` answer LNURL-pay (LUD-06/16) for a
+  registered address with an invoice of its wallet (`not-found`, `invalid-amount` otherwise). No job of the sync
+  service calls it: the SDK gets no LNURL domain and the proxy signer forwards no `signMessage`, so a register through
+  a simulated instance fails before any signature, and the Lightning address and Lightning-address payments stay off.
 - **Fail closed.** A simulator whose storage is unreachable fails the open with `simulator-unavailable`, one whose
   stored state is no ledger with `simulator-state-invalid`; neither falls back to the SDK. A login whose signature does
   not verify fails with `simulator-login-refused`, a package it did not build (or built for another wallet, changed, or
@@ -764,7 +765,9 @@ What it does not cover: real Spark leaves, FROST signing rounds and leaf swaps (
 `signFrost` or `signLeafRefundSpend` request reaches the device); the cryptographic check of the device's transfer
 signature (only its shape: a 64-byte user signature and one package per operator); on-chain deposits and withdrawals;
 token payments and Spark invoices; LNURL description hashes (simulated invoices carry the description itself);
-`unknown` publish outcomes (every simulated publish is final). It runs in one process per environment; the Postgres
+pending or failed sends. A publish either books the send as `completed` at once or is refused without booking
+anything; a refused publish of a claimed send ends `unknown` (section "Publishing once" above), and since the
+simulator holds no payment for it, the next syncs leave it `unknown`. It runs in one process per environment; the Postgres
 ledger is safe for more, the directory ledger is not.
 
 ## Fiat balances

@@ -1505,8 +1505,8 @@ request that added this section changed no behaviour):
   only `SPARK_BACKEND=simulator` and refuses the SDK, a missing value and a Breez API key, and a second guard refuses
   any SDK instance on mainnet; `prd` refuses the simulator. The simulator covers the Spark wallet flow with the real
   device signatures (login, Lightning receive, claims, signed send packages), sends between simulated wallets and to a
-  simulated external sink, a play-money faucet and a simulated LNURL server (Lightning-address register and LNURL-pay),
-  with mainnet formats only and no network. It does not cover real leaves, FROST rounds and leaf swaps, the
+  simulated external sink and a play-money faucet, with mainnet formats only and no network. It also holds a simulated
+  LNURL server (Lightning-address register and LNURL-pay) that no job of the sync service calls yet. It does not cover real leaves, FROST rounds and leaf swaps, the
   cryptographic check of the device's transfer signature, on-chain deposits and withdrawals, tokens and Spark invoices.
   Remaining deviation: the formats are those of mainnet (addresses `spark1…`, invoices `lnbc…`, the mainnet SSP key),
   because the device accepts no others; a pasted address or invoice of the real network is paid only inside the

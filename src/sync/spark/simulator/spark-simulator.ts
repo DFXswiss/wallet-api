@@ -27,8 +27,8 @@ import { PostgresPoolFactory, ledgerStore } from './simulator-store';
 
 /**
  * The Spark simulator of the sync service (docs/sync-service.md, "Spark simulator"): an `SdkModule` that stands in for
- * Breez SDK Spark outside `prd`, so Develop runs the Spark family, Lightning addresses and scan to pay without ever
- * reaching mainnet Spark. It imports nothing of the SDK and opens no connection but the one to its own storage.
+ * Breez SDK Spark outside `prd`, so the Spark wallets of an environment outside production never reach mainnet Spark.
+ * It imports nothing of the SDK and opens no connection but the one to its own storage.
  *
  * It keeps the device flow real: every step at which the SDK would ask the device's signer, it asks the proxy signer
  * as well, with arguments of the SDK's shapes, so the device checks and signs as against mainnet: the operator login

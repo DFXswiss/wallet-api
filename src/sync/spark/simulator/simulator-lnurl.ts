@@ -5,19 +5,18 @@ import { LedgerStore, readLedger } from './simulator-ledger';
 
 /**
  * The simulated LNURL server (docs/sync-service.md, "Spark simulator"): Lightning addresses `<name>@<domain>` of
- * simulated wallets, in the simulator's ledger, without DNS, HTTP or any other network. It answers what the sync service
- * needs from an LNURL server:
+ * simulated wallets, in the simulator's ledger, without DNS, HTTP or any other network. Its interface:
  *
- * - `register`: what the SDK's `registerLightningAddress` does against Breez's LNURL server (docs/lightning-address.md):
- *   it has the device sign the register message (`signMessage` of the wallet's proxy signer), checks the signature
- *   with the identity key and stores the name. Its failures carry the texts the SDK reports for the server's answers,
- *   so the codes of the register job are the same as against the real server: `name-taken` (409 `name already taken`),
- *   `rate-limited` (429), and `sign-refused` (the device's refusal, passed on unchanged); success is `registered`.
+ * - `register`: what the SDK's `registerLightningAddress` does against Breez's LNURL server: it has the device sign the
+ *   register message (`signMessage` of the wallet's signer), checks the signature with the identity key and stores the
+ *   name. Its failures carry the texts the SDK reports for the server's answers: `name-taken` (409 `name already
+ *   taken`), `rate-limited` (429), and the signer's refusal passed on unchanged (`sign-refused`); success is
+ *   `registered`.
  * - `payRequest` and `requestInvoice`: LNURL-pay (LUD-06, LUD-16) of a registered address; the invoice is a simulated
  *   BOLT11 invoice of the address's wallet, paid like any other invoice of the simulator.
  *
- * Step L2 (the job `spark.address`) and scan to pay wire these: the register runs through the simulated SDK instance
- * (`registerLightningAddress`), the pay lookups through `SparkSimulator.lnurl`.
+ * No job of the sync service calls it yet: the SDK gets no LNURL domain (`spark-sdk-build.ts`) and the proxy signer
+ * forwards no `signMessage`, so a register through a simulated instance fails before any signature.
  */
 
 /** Registers the server accepts per identity and UTC day; more answer 429. */
