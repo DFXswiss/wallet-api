@@ -194,7 +194,9 @@ The heavy suites need a Postgres database. They are no required check and start 
   the migration `1799170000000-WalletSettingsNames`), of the opaque ids of the history (the migration
   `1799172400000-OpaqueHistoryId`), of the live account events (the stream, its listener, and the triggers of the
   migration `1799210000000-LiveAccountEvents`), of the e-mail login (its routes, keys, throttle and secrets, and the
-  migration `1799231000000-EmailLogin`), among them the grants of the two database roles, and 100 % coverage of their
+  migration `1799231000000-EmailLogin`), of the Waystone regtest experiment (its routes, the live path, the sync job of
+  its node, and the migration `1799240000000-WaystoneRegtest`), among them the grants of the two database roles, and
+  100 % coverage of their
   modules; it also runs the passkey database tests (`test/passkey/`), which are not counted in its coverage.
 - `npm run test:spark` (Spark tests; needs `SYNC_TEST_DATABASE_URL` as well): the Spark endpoints, their tables and
   grants, and 100 % coverage of `src/spark/` and the Spark migration.
@@ -734,6 +736,16 @@ platform review session titles it `First review with Review session <ID>`, a loc
 `First review with <model>`. When the JSON block lists its lanes, they are exactly the first run (`conformity-a` with
 `logic-a`). A second-run comment (`Second review with ...`, lanes `conformity-b` with `logic-b`) or a comment with both
 runs is none.
+
+### Default CI budget
+
+All automatic CI triggered by one push to a branch or one pull request update must use **at most 10 runner-minutes in
+total**. Sum the running time of all jobs across workflows, including parallel jobs and automatic follow-ups. Queue
+time does not count.
+
+Choose automatic checks by the risk of the change, the value of early feedback and the runner time they cost.
+Prioritize fast checks that catch consequential failures and avoid duplicate work. Move all work beyond the budget to
+manually triggered workflows. Required checks remain required even when run manually.
 
 ### The gate
 

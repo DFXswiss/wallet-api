@@ -83,6 +83,13 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 //   ignored, as before the feature.
 // - `walletSettings`: `GET` and `POST /v1/wallet/settings`, the settings of the account (its display currency), stored
 //   here instead of on the device (README.md, "Wallet settings").
+// - `waystoneRegtest`: `POST /v1/wallet/waystone/regtest/prepare` and `POST /v1/wallet/waystone/regtest/verify`, a
+//   regtest-only P2MR (BIP-360) experiment for the Waystone proposal (README.md, "Waystone regtest experiment"): a
+//   two-leaf P2MR output for a disposable key of the device with a synthetic spend that is never broadcast, and the
+//   check of a P2MR script-path witness, computed in the process; and the live regtest path
+//   (`/v1/wallet/waystone/regtest/live/*`, README.md "Live regtest path") with the sync job of the patched regtest
+//   node, which runs only while the node variables are set. Where this service does not answer `BitcoinRegtest`
+//   (`prd`), every route answers 403 `WaystoneRegtestUnavailable` and the sync service has no job for the node.
 //
 // Every environment file sets every switch to `true` or `false`; a missing switch, another value, or an unknown key
 // stops boot. While a feature is off, its routes answer 403 `WalletFeatureDisabled` before any other work
@@ -114,6 +121,7 @@ export const WALLET_FEATURES = [
   'walletManagement',
   'walletNames',
   'walletSettings',
+  'waystoneRegtest',
 ] as const;
 
 export type WalletFeature = (typeof WALLET_FEATURES)[number];

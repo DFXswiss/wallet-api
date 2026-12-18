@@ -34,6 +34,7 @@ import { SparkModule } from './spark/spark.module';
 import { WalletModule } from './wallet/wallet.module';
 import { WalletSettingsModule } from './wallet-settings/wallet-settings.module';
 import { WalletsModule } from './wallets/wallets.module';
+import { WaystoneRegtestModule } from './waystone/waystone-regtest.module';
 
 @Module({
   imports: [
@@ -85,6 +86,7 @@ import { WalletsModule } from './wallets/wallets.module';
     SessionReloadModule,
     WalletSettingsModule,
     LiveEventsModule,
+    WaystoneRegtestModule,
   ],
 })
 export class AppModule {}
