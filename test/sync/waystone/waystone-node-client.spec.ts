@@ -5,8 +5,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   NodeRpcError,
+  NODE_TIMEOUT_MS,
   NodeUnreachableError,
   WAYSTONE_NODE_METHODS,
+  WAYSTONE_SHARED_NODE_METHODS,
   WaystoneNodeClient,
   postJson,
 } from '../../../src/sync/waystone/waystone-node-client';
@@ -60,6 +62,7 @@ describe('the client of the Waystone regtest node', () => {
     expect(await client.getBlock(hash)).toEqual({
       hash,
       height: 101,
+      previousblockhash: node.blockHash(100),
       tx: [
         {
           txid: `coinbase-of-${hash}`,
@@ -111,6 +114,27 @@ describe('the client of the Waystone regtest node', () => {
       'scantxoutset takes only raw(<hex script>) descriptors',
     );
     expect(node.calls).toEqual([]);
+  });
+
+  it('allows only the read methods in the shared mode: no generate*, no relay', async () => {
+    expect([...WAYSTONE_SHARED_NODE_METHODS]).toEqual([
+      'getblockchaininfo',
+      'getblockcount',
+      'getblockhash',
+      'getblock',
+      'scantxoutset',
+    ]);
+    const shared = new WaystoneNodeClient(port, '/c', undefined, cookie, NODE_TIMEOUT_MS, WAYSTONE_SHARED_NODE_METHODS);
+    for (const [method, call] of [
+      ['generatetoaddress', () => shared.generateToAddress(1, 'bcrt1z')],
+      ['generateblock', () => shared.generateBlock('bcrt1z', ['00'])],
+      ['getrawtransaction', () => (shared as any).call('getrawtransaction', ['aa'])],
+      ['sendrawtransaction', () => (shared as any).call('sendrawtransaction', ['00'])],
+    ] as const) {
+      expect((await failure(call())).message).toBe(`the node method ${method} is not allowed`);
+    }
+    expect(node.calls).toEqual([]);
+    expect(await shared.getBlockCount()).toBe(100);
   });
 
   it('reports a scan that did not finish as NodeRpcError', async () => {

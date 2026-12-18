@@ -1,7 +1,12 @@
 import { bech32m } from '@scure/base';
 import { fromHex, leafHash, p2mrAddress, toHex } from '../../../src/waystone/p2mr';
 import { parseTransaction } from '../../../src/waystone/p2mr-transaction';
-import { readWaystoneLiveConfig } from '../../../src/waystone/live/live-config';
+import {
+  SHARED_ENVIRONMENTS,
+  SHARED_EXPLORER_URL,
+  liveAvailable,
+  readWaystoneLiveConfig,
+} from '../../../src/waystone/live/live-config';
 import {
   BURN_ADDRESS,
   DEMO_LEAF_VERSION,
@@ -96,10 +101,18 @@ describe('the keys and scripts of the live regtest path', () => {
 });
 
 describe('the settings of the live regtest path', () => {
-  const read = (env: Record<string, string>) => readWaystoneLiveConfig((name) => env[name]);
+  const read = (env: Record<string, string>) =>
+    readWaystoneLiveConfig((name) => ({ ENVIRONMENT: 'loc', ...env })[name]);
 
   it('has no node and no explorer without the variables', () => {
-    expect(read({})).toEqual({ node: null, explorerUrl: null, explorerIgnored: false });
+    expect(read({})).toEqual({
+      mode: 'isolated',
+      modeUnset: true,
+      node: null,
+      submit: null,
+      explorerUrl: null,
+      explorerIgnored: false,
+    });
   });
 
   it('takes the port and the cookie path, trimmed', () => {
@@ -128,5 +141,107 @@ describe('the settings of the live regtest path', () => {
     ['http://explorer.example/', null, true],
   ])('answers the explorer URL %j as %j (ignored: %j)', (url, explorerUrl, explorerIgnored) => {
     expect(read({ WAYSTONE_REGTEST_EXPLORER_URL: url })).toMatchObject({ explorerUrl, explorerIgnored });
+  });
+});
+
+describe('the modes of the live regtest path', () => {
+  const read = (env: Record<string, string>) =>
+    readWaystoneLiveConfig((name) => ({ ENVIRONMENT: 'loc', ...env })[name]);
+  const ISOLATED = { WAYSTONE_REGTEST_NODE_RPC_PORT: '18443', WAYSTONE_REGTEST_NODE_COOKIE_PATH: '/node/.cookie' };
+  const SHARED = {
+    WAYSTONE_REGTEST_MODE: 'shared',
+    WAYSTONE_SHARED_NODE_RPC_PORT: ' 28443 ',
+    WAYSTONE_SHARED_NODE_COOKIE_PATH: ' /run/waystone/rpc.login ',
+    WAYSTONE_SHARED_SUBMIT_PORT: '28480',
+    WAYSTONE_SHARED_SUBMIT_TOKEN_PATH: '/run/waystone/submit.token',
+  };
+
+  it.each([[''], [' isolated '], ['isolated']])('reads %j as the isolated mode, with its own variables', (mode) => {
+    expect(read({ ...ISOLATED, ...SHARED, WAYSTONE_REGTEST_MODE: mode })).toEqual({
+      mode: 'isolated',
+      modeUnset: mode === '',
+      node: { port: 18443, cookiePath: '/node/.cookie' },
+      submit: null,
+      explorerUrl: null,
+      explorerIgnored: false,
+    });
+  });
+
+  it('reads the shared mode with its own node and queue variables, never the isolated ones', () => {
+    expect(read({ ...ISOLATED, ...SHARED })).toEqual({
+      mode: 'shared',
+      modeUnset: false,
+      node: { port: 28443, cookiePath: '/run/waystone/rpc.login' },
+      submit: { port: 28480, tokenPath: '/run/waystone/submit.token' },
+      explorerUrl: null,
+      explorerIgnored: false,
+    });
+    expect(read({ ...ISOLATED, WAYSTONE_REGTEST_MODE: 'shared' })).toMatchObject({ node: null, submit: null });
+  });
+
+  it.each([
+    ['WAYSTONE_SHARED_NODE_RPC_PORT', '0', 'node'],
+    ['WAYSTONE_SHARED_NODE_COOKIE_PATH', '', 'node'],
+    ['WAYSTONE_SHARED_SUBMIT_PORT', '65536', 'submit'],
+    ['WAYSTONE_SHARED_SUBMIT_TOKEN_PATH', ' ', 'submit'],
+  ])('has no %s endpoint with %s = %j', (name, value, field) => {
+    expect(read({ ...SHARED, [name]: value })[field as 'node' | 'submit']).toBeNull();
+  });
+
+  it.each([['Shared'], ['prd'], ['on']])('turns the path off for the unknown mode %j', (mode) => {
+    expect(
+      read({ ...ISOLATED, ...SHARED, WAYSTONE_REGTEST_MODE: mode, WAYSTONE_REGTEST_EXPLORER_URL: SHARED_EXPLORER_URL }),
+    ).toEqual({ mode: null, modeUnset: false, node: null, submit: null, explorerUrl: null, explorerIgnored: true });
+  });
+
+  it.each(['dev', 'stg', 'prd', undefined])(
+    'needs the mode named on %s: unset is no mode, so the switch alone connects no node',
+    (environment) => {
+      const env: Record<string, string> = { ...ISOLATED, WAYSTONE_REGTEST_MODE: ' ' };
+      const config = readWaystoneLiveConfig((name) => (name === 'ENVIRONMENT' ? environment : env[name]));
+      expect(config).toEqual({
+        mode: null,
+        modeUnset: true,
+        node: null,
+        submit: null,
+        explorerUrl: null,
+        explorerIgnored: false,
+      });
+      expect(liveAvailable(config, environment)).toBe(false);
+      const named = readWaystoneLiveConfig((name) =>
+        name === 'ENVIRONMENT' ? environment : { ...env, WAYSTONE_REGTEST_MODE: 'isolated' }[name],
+      );
+      expect(named).toMatchObject({ mode: 'isolated', node: { port: 18443 } });
+    },
+  );
+
+  it.each([
+    ['https://waystone.info/', 'https://waystone.info/', false],
+    ['https://waystone.info', null, true],
+    ['http://waystone.info/', null, true],
+    ['https://waystone.info/tx/', null, true],
+    ['https://www.waystone.info/', null, true],
+    ['http://127.0.0.1:3002/', null, true],
+  ])('answers the explorer URL %j in the shared mode as %j (ignored: %j)', (url, explorerUrl, explorerIgnored) => {
+    expect(read({ ...SHARED, WAYSTONE_REGTEST_EXPLORER_URL: url })).toMatchObject({ explorerUrl, explorerIgnored });
+  });
+
+  it('ignores the shared explorer URL in the isolated mode', () => {
+    expect(read({ WAYSTONE_REGTEST_EXPLORER_URL: SHARED_EXPLORER_URL })).toMatchObject({
+      explorerUrl: null,
+      explorerIgnored: true,
+    });
+  });
+
+  it('runs the isolated mode with its node only, and the shared mode only on dev and loc', () => {
+    expect(liveAvailable(read(ISOLATED), 'stg')).toBe(true);
+    expect(liveAvailable(read({}), 'dev')).toBe(false);
+    expect(SHARED_ENVIRONMENTS).toEqual(['dev', 'loc']);
+    expect(liveAvailable(read({ WAYSTONE_REGTEST_MODE: 'shared' }), 'dev')).toBe(true);
+    expect(liveAvailable(read(SHARED), 'loc')).toBe(true);
+    expect(liveAvailable(read(SHARED), 'stg')).toBe(false);
+    expect(liveAvailable(read(SHARED), 'prd')).toBe(false);
+    expect(liveAvailable(read(SHARED), undefined)).toBe(false);
+    expect(liveAvailable(read({ ...ISOLATED, WAYSTONE_REGTEST_MODE: 'x' }), 'dev')).toBe(false);
   });
 });

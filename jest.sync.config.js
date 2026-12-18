@@ -10,9 +10,9 @@
 // account and the names of its watch-only wallets (routes, migration `1799170000000-WalletSettingsNames`), of the live
 // account events (stream, listener, migration `1799210000000-LiveAccountEvents`), of the speed-up of an unconfirmed
 // transaction (routes, migration `1799220000000-BitcoinSpeedUp`), of the e-mail login (routes, migration
-// `1799231000000-EmailLogin`), of the Waystone regtest experiment (routes, live path, sync job of its node, migration
-// `1799240000000-WaystoneRegtest`), and of the feature switches and
-// `1799240000000-WaystoneRegtest`), of the destination check (test/destination/), and of the feature switches and
+// `1799231000000-EmailLogin`), of the Waystone regtest experiment (routes, live path, sync job of its node, migrations
+// `1799240000000-WaystoneRegtest` and `1799250000000-WaystoneSharedMode`), of the destination check (test/destination/), and of the
+// feature switches and
 // their guard (`test/wallet-features.spec.ts`), with 100 % coverage of these modules: `npm run test:sync`. It also runs
 // the passkey database tests (`test/passkey/`), which are not counted in its coverage. The `*.db-spec.ts` tests need a
 // Postgres database that they wipe, named by SYNC_TEST_DATABASE_URL (docs/sync-service.md). `npm test` runs the
@@ -201,6 +201,9 @@ module.exports = {
     // The Waystone regtest experiment: its routes, the live path, and its tables (the sync job is under src/sync/).
     'src/waystone/**/*.ts',
     'src/migrations/1799240000000-WaystoneRegtest.ts',
+    // Its shared DEV mode: the scanned blocks and the submissions of the payments.
+    'src/migrations/1799250000000-WaystoneSharedMode.ts',
+    'src/migrations/1799260000000-WaystoneQueueCheck.ts',
   ],
   // The regtest integration tests run on their own: `npm run test:sync:regtest`.
   testPathIgnorePatterns: ['/node_modules/', '<rootDir>/test/sync/regtest/'],

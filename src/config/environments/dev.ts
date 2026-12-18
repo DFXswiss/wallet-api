@@ -44,7 +44,8 @@ export const DevEnvironment: EnvironmentConfig = {
     walletNames: true, // names of watch-only wallets stored here (POST /v1/wallet/wallets/:id/name, name of the list)
     walletSettings: true, // GET and POST /v1/wallet/settings: the display currency of the account
     // waystoneRegtest: the regtest prepare and verify routes and the live regtest path (POST live/*, GET live/account),
-    // which mines only on the isolated regtest node and never broadcasts elsewhere.
+    // which also needs WAYSTONE_REGTEST_MODE (isolated: the harness node; shared: the shared DEV network, read only,
+    // payments through the producer's queue, no faucet); the switch alone connects no node (README.md).
     waystoneRegtest: false,
   },
 };

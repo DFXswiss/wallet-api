@@ -44,6 +44,8 @@ import { BitcoinSale1799230000000 } from '../migrations/1799230000000-BitcoinSal
 import { EmailLogin1799231000000 } from '../migrations/1799231000000-EmailLogin';
 import { SparkLightningAddress1799240000000 } from '../migrations/1799240000000-SparkLightningAddress';
 import { WaystoneRegtest1799240000000 } from '../migrations/1799240000000-WaystoneRegtest';
+import { WaystoneSharedMode1799250000000 } from '../migrations/1799250000000-WaystoneSharedMode';
+import { WaystoneQueueCheck1799260000000 } from '../migrations/1799260000000-WaystoneQueueCheck';
 import { SparkSendRenew1799250000000 } from '../migrations/1799250000000-SparkSendRenew';
 import { SparkSendSignContext1799260000000 } from '../migrations/1799260000000-SparkSendSignContext';
 import { LnurlLookup1799270000000 } from '../migrations/1799270000000-LnurlLookup';
@@ -100,6 +102,8 @@ export const WALLET_MIGRATIONS = [
   EmailLogin1799231000000,
   WaystoneRegtest1799240000000,
   SparkLightningAddress1799240000000,
+  WaystoneSharedMode1799250000000,
+  WaystoneQueueCheck1799260000000,
   SparkSendRenew1799250000000,
   SparkSendSignContext1799260000000,
   LnurlLookup1799270000000,

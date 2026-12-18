@@ -1,6 +1,7 @@
 import { readSyncConfig } from '../../../src/sync/config';
 import type { SyncContext } from '../../../src/sync/sync-app';
 import { WAYSTONE_INTERVAL_MS, WAYSTONE_JOB } from '../../../src/sync/waystone/waystone-job';
+import { WAYSTONE_SHARED_JOB } from '../../../src/sync/waystone/waystone-shared-job';
 import { waystoneModule } from '../../../src/sync/waystone/waystone.module';
 import { withSwitchesAsync } from '../../environment-switches.fixtures';
 import { MemoryLogger, RecordingDb } from '../support/fakes';
@@ -62,9 +63,81 @@ describe('Waystone regtest module of the sync service', () => {
   });
 
   it.each(['loc', 'dev', 'stg'])('registers the job on %s with a configured node', async (environment) => {
-    const { ctx, log } = context(NODE, environment);
+    // Unset means isolated only on loc; elsewhere the mode is named.
+    const mode = environment === 'loc' ? {} : { WAYSTONE_REGTEST_MODE: 'isolated' };
+    const { ctx, log } = context({ ...NODE, ...mode }, environment);
     const module = await waystoneModule({ enabled: () => true, readCookie: async () => 'x:y' })(ctx);
     expect(module.jobs.map((job) => [job.name, job.intervalMs])).toEqual([[WAYSTONE_JOB, WAYSTONE_INTERVAL_MS]]);
     expect(log.entries).toEqual([]);
+  });
+
+  it.each(['dev', 'stg'])(
+    'has no job on %s while the mode is not set, also with a node configured',
+    async (environment) => {
+      const { ctx, log } = context(NODE, environment);
+      expect((await waystoneModule({ enabled: () => true })(ctx)).jobs).toEqual([]);
+      expect(log.messages('warn')).toEqual([
+        'waystone regtest node not synced: WAYSTONE_REGTEST_MODE is not set (outside loc it must be isolated or shared)',
+      ]);
+    },
+  );
+
+  it('has no job for an unknown mode, and says why', async () => {
+    const { ctx, log } = context({ ...NODE, WAYSTONE_REGTEST_MODE: 'public' });
+    expect((await waystoneModule({ enabled: () => true })(ctx)).jobs).toEqual([]);
+    expect(log.messages('warn')).toEqual([
+      'waystone regtest node not synced: WAYSTONE_REGTEST_MODE is neither isolated nor shared',
+    ]);
+  });
+});
+
+describe('Waystone shared mode of the sync service (WAYSTONE_REGTEST_MODE=shared)', () => {
+  const SHARED = {
+    WAYSTONE_REGTEST_MODE: 'shared',
+    WAYSTONE_SHARED_NODE_RPC_PORT: '28443',
+    WAYSTONE_SHARED_NODE_COOKIE_PATH: '/run/waystone/rpc.login',
+    WAYSTONE_SHARED_SUBMIT_PORT: '28480',
+    WAYSTONE_SHARED_SUBMIT_TOKEN_PATH: '/run/waystone/submit.token',
+  };
+  const MISSING =
+    'waystone shared network not configured: WAYSTONE_SHARED_NODE_RPC_PORT, WAYSTONE_SHARED_NODE_COOKIE_PATH, WAYSTONE_SHARED_SUBMIT_PORT and WAYSTONE_SHARED_SUBMIT_TOKEN_PATH are needed';
+
+  it.each(['loc', 'dev'])('registers the shared job on %s, reading the shared node only', async (environment) => {
+    const { ctx, log } = context({ ...NODE, ...SHARED }, environment);
+    const post = jest.fn(async (_port: number, _auth: string, _body: string) => ({
+      status: 200,
+      body: JSON.stringify({ result: { chain: 'main', blocks: 1 }, error: null }),
+    }));
+    const readCookie = jest.fn(async () => 'shared:login');
+    const module = await waystoneModule({ enabled: () => true, post, readCookie })(ctx);
+    expect(module.jobs.map((job) => [job.name, job.intervalMs])).toEqual([[WAYSTONE_SHARED_JOB, WAYSTONE_INTERVAL_MS]]);
+    expect(log.entries).toEqual([]);
+    await module.jobs[0].run();
+    expect(readCookie).toHaveBeenCalledWith('/run/waystone/rpc.login');
+    expect(post.mock.calls.map(([port, auth, body]) => [port, auth, JSON.parse(body).method])).toEqual([
+      [28443, 'shared:login', 'getblockchaininfo'],
+    ]);
+    expect(log.messages('warn')).toEqual(['waystone shared node unavailable']);
+  });
+
+  it.each(['stg', 'prd'])('has no shared job on %s, and says why', async (environment) => {
+    const { ctx, log } = context(SHARED, environment);
+    expect((await waystoneModule({ enabled: () => true })(ctx)).jobs).toEqual([]);
+    expect(log.messages('warn')).toEqual([
+      environment === 'prd'
+        ? 'waystone regtest node not synced: this environment does not answer BitcoinRegtest'
+        : 'waystone shared network not synced: the shared mode runs only on dev and loc',
+    ]);
+  });
+
+  it.each([
+    ['without the node port', 'WAYSTONE_SHARED_NODE_RPC_PORT'],
+    ['without the node login', 'WAYSTONE_SHARED_NODE_COOKIE_PATH'],
+    ['without the queue port', 'WAYSTONE_SHARED_SUBMIT_PORT'],
+    ['without the queue token', 'WAYSTONE_SHARED_SUBMIT_TOKEN_PATH'],
+  ])('has no shared job %s, also with the isolated node configured, and says why', async (_case, name) => {
+    const { ctx, log } = context({ ...NODE, ...SHARED, [name]: '' }, 'dev');
+    expect((await waystoneModule({ enabled: () => true })(ctx)).jobs).toEqual([]);
+    expect(log.messages('warn')).toEqual([MISSING]);
   });
 });
