@@ -59,12 +59,20 @@ export class WaystoneGrantStore {
    * Records the signed transaction of a pending grant and the reserve outputs it spends; from now on the grant pays
    * exactly this transaction. Answers false (and records nothing) when the grant is no longer pending to that script.
    */
-  async signed(id: string, scriptPubKey: string, grant: SignedGrant, inputs: readonly ReserveOutput[]): Promise<boolean> {
+  async signed(
+    id: string,
+    scriptPubKey: string,
+    grant: SignedGrant,
+    inputs: readonly ReserveOutput[],
+    nodeHeight: number,
+  ): Promise<boolean> {
+    // `attempt_height`: the node's height when it was signed, so the scan looks for it from there on, also after a
+    // restart without scanned blocks; it can be in no block below.
     const rows = await this.tx.query<{ id: string }>(
       `UPDATE "waystone_grant" SET "status" = 'queued', "txid" = $3, "signed_tx" = $4, "fee_sats" = $5,
-         "signed_at" = now(), "updated_at" = now()
+         "attempt_height" = $6, "signed_at" = now(), "updated_at" = now()
         WHERE "id" = $1 AND "status" = 'pending' AND "script_pubkey" = $2 RETURNING "id"`,
-      [id, scriptPubKey, grant.txid, grant.hex, grant.feeSats],
+      [id, scriptPubKey, grant.txid, grant.hex, grant.feeSats, nodeHeight],
     );
     if (rows.length === 0) {
       return false;
@@ -94,11 +102,18 @@ export class WaystoneGrantStore {
     return row.earliest;
   }
 
-  /** The queued grants of the run's submission slots, in the order of the payments' slots. */
+  /**
+   * The queued grants of the run's submission slots, in the order of the payments' slots: only grants whose signature
+   * an earlier transaction committed (`signed_at` before the start of this one; `now()` is the start of the
+   * transaction, and a grant signed in it has exactly that time). So only bytes that are stored for good ever reach the
+   * producer: when this run rolls back after a submission, the grant is still `queued` with the identical
+   * transaction, never signed again with other inputs (which could pay the account twice).
+   */
   queued(): Promise<SharedPayment[]> {
     return this.tx.query<SharedPayment>(
       `SELECT "id", "txid", "signed_tx", "attempt_height", "submitted_at", "submit_count" FROM "waystone_grant"
-        WHERE "status" = 'queued' ORDER BY "queue_checked_at" NULLS FIRST, "created_at", "id" LIMIT $1`,
+        WHERE "status" = 'queued' AND "signed_at" < now()
+        ORDER BY "queue_checked_at" NULLS FIRST, "created_at", "id" LIMIT $1`,
       [SHARED_SUBMIT_BATCH],
     );
   }

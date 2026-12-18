@@ -686,7 +686,13 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
       await stableRegister();
       await stableRegister();
       expect(await grants()).toEqual([
-        { wallet_account_id: ACCOUNT, address: OWN.address, script_pubkey: SCRIPT, amount_sats: '10000', status: 'pending' },
+        {
+          wallet_account_id: ACCOUNT,
+          address: OWN.address,
+          script_pubkey: SCRIPT,
+          amount_sats: '10000',
+          status: 'pending',
+        },
       ]);
       expect(await owner.query(`SELECT "stable" FROM "waystone_live_address"`)).toEqual([{ stable: true }]);
     });
@@ -734,7 +740,12 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
           await failure(
             service.registerAddress(
               ACCOUNT,
-              { keyType: 'secp256k1+secp521r1', publicKey: `${K1_KEY}${P521_KEY}`, address: HYBRID.address, stableAddress: true },
+              {
+                keyType: 'secp256k1+secp521r1',
+                publicKey: `${K1_KEY}${P521_KEY}`,
+                address: HYBRID.address,
+                stableAddress: true,
+              },
               gate,
             ),
           ),
@@ -751,7 +762,13 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
       await stableRegister();
       await owner.query(`DELETE FROM "wallet_account" WHERE "id" = $1`, [ACCOUNT]);
       expect(await grants()).toEqual([
-        { wallet_account_id: null, address: OWN.address, script_pubkey: SCRIPT, amount_sats: '10000', status: 'pending' },
+        {
+          wallet_account_id: null,
+          address: OWN.address,
+          script_pubkey: SCRIPT,
+          amount_sats: '10000',
+          status: 'pending',
+        },
       ]);
     });
 
@@ -809,7 +826,11 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
         const prepared = await svc.prepare(ACCOUNT, { destination: DESTINATION, amountSats: 10_000 });
         return {
           prepared,
-          signedTx: signed(prepared.unsignedTx, () => [SIG, prepared.inputs[0].leafScript, prepared.inputs[0].controlBlock]),
+          signedTx: signed(prepared.unsignedTx, () => [
+            SIG,
+            prepared.inputs[0].leafScript,
+            prepared.inputs[0].controlBlock,
+          ]),
         };
       };
 
@@ -837,14 +858,16 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
           { any: 1 },
         );
         // A repeat is answered before the check.
-        expect(await failure(withCheck.submit(ACCOUNT, { prepareId: prepared.prepareId, signedTx }, 'session-key'))).toBe(
-          '409 WaystonePrepareUsed',
-        );
+        expect(
+          await failure(withCheck.submit(ACCOUNT, { prepareId: prepared.prepareId, signedTx }, 'session-key')),
+        ).toBe('409 WaystonePrepareUsed');
         expect(check).toHaveBeenCalledTimes(1);
       });
 
       it('answers a refused check as a repeat when an earlier attempt queued the payment meanwhile', async () => {
-        const passing = new WaystoneLiveService(api, { check: async () => null } as unknown as TransactionConfirmations);
+        const passing = new WaystoneLiveService(api, {
+          check: async () => null,
+        } as unknown as TransactionConfirmations);
         const { prepared, signedTx } = await prepareStable(passing);
         const racing = new WaystoneLiveService(api, {
           check: async () => {
@@ -866,7 +889,9 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
               throw error;
             },
           } as unknown as TransactionConfirmations);
-          expect(await failure(refusing.submit(ACCOUNT, { prepareId: prepared.prepareId, signedTx }, 'k'))).toBe(answer);
+          expect(await failure(refusing.submit(ACCOUNT, { prepareId: prepared.prepareId, signedTx }, 'k'))).toBe(
+            answer,
+          );
         }
         await expect(
           new WaystoneLiveService(api, {
@@ -935,9 +960,9 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
       expect(await runAs(API_ROLE, `UPDATE "waystone_grant" SET "status" = 'confirmed'`)).toContain(denied);
       expect(await runAs(API_ROLE, `UPDATE "waystone_grant" SET "address" = 'b'`)).toContain(denied);
       expect(await runAs(API_ROLE, `UPDATE "waystone_prepare" SET "stable" = false`)).toContain(denied);
-      expect(await runAs(API_ROLE, `INSERT INTO "waystone_grant_input" VALUES (gen_random_uuid(), 't', 0, 1)`)).toContain(
-        denied,
-      );
+      expect(
+        await runAs(API_ROLE, `INSERT INTO "waystone_grant_input" VALUES (gen_random_uuid(), 't', 0, 1)`),
+      ).toContain(denied);
       expect(await runAs(API_ROLE, `DELETE FROM "waystone_incoming"`)).toContain(denied);
       expect(await runAs(SYNC_ROLE, insertGrant())).toContain(denied);
       expect(await runAs(SYNC_ROLE, `UPDATE "waystone_grant" SET "address" = 'b'`)).toContain(denied);
@@ -959,7 +984,9 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
         await new WaystoneWelcomeGrant1799270000000().down(runner);
         expect(await owner.query(`SELECT to_regclass('waystone_grant') AS "t"`)).toEqual([{ t: null }]);
         await new WaystoneWelcomeGrant1799270000000().up(runner);
-        expect(await owner.query(`SELECT to_regclass('waystone_grant')::text AS "t"`)).toEqual([{ t: 'waystone_grant' }]);
+        expect(await owner.query(`SELECT to_regclass('waystone_grant')::text AS "t"`)).toEqual([
+          { t: 'waystone_grant' },
+        ]);
         expect(await owner.query(`SELECT count(*)::int AS "n" FROM "waystone_grant_state"`)).toEqual([{ n: 1 }]);
       } finally {
         await runner.release();

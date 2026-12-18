@@ -183,7 +183,10 @@ describe('the transaction confirmation of a stable Waystone payment in the share
       expect(Buffer.from(begun.body.challenge, 'base64url').subarray(32)).toEqual(
         confirmationDigest({ blockchain: 'BitcoinRegtest', prepareId: prepared.body.prepareId, txid }),
       );
-      const confirmation = { challengeId: begun.body.challengeId, response: passkey.authenticate(begun.body.challenge) };
+      const confirmation = {
+        challengeId: begun.body.challengeId,
+        response: passkey.authenticate(begun.body.challenge),
+      };
       expect(await submit(token, prepared, confirmation)).toMatchObject({
         status: 200,
         body: { txid, status: 'queued' },
@@ -300,7 +303,12 @@ describe('the transaction confirmation of a stable Waystone payment in the share
     expect(first.body.welcomeGrant).toMatchObject({ status: 'pending', amountSats: 10_000, address: STABLE.address });
     const locked = { status: 409, body: { code: 'WaystoneStableAddressLocked' } };
     const register = (body: object) =>
-      call('POST', `${LIVE}/address`, { keyType: 'secp521r1', publicKey: P521_KEY, address: STABLE.address, ...body }, token);
+      call(
+        'POST',
+        `${LIVE}/address`,
+        { keyType: 'secp521r1', publicKey: P521_KEY, address: STABLE.address, ...body },
+        token,
+      );
     // A legacy registration of the same key, without or with a false opt-in.
     expect(await register({})).toMatchObject(locked);
     expect(await register({ stableAddress: false })).toMatchObject(locked);
@@ -309,7 +317,12 @@ describe('the transaction confirmation of a stable Waystone payment in the share
       await call(
         'POST',
         `${LIVE}/address`,
-        { keyType: 'secp256k1+secp521r1', publicKey: `${K1_KEY}${P521_KEY}`, address: HYBRID.address, stableAddress: true },
+        {
+          keyType: 'secp256k1+secp521r1',
+          publicKey: `${K1_KEY}${P521_KEY}`,
+          address: HYBRID.address,
+          stableAddress: true,
+        },
         token,
       ),
     ).toMatchObject(locked);

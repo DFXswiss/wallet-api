@@ -1,7 +1,13 @@
 import type { SyncDatabase } from '../database';
 import type { SyncJob } from '../job-runner';
 import type { SyncLogger } from '../logger';
-import { GRANT_AMOUNT_SATS, GRANT_FEE_SATS, GRANT_MAX_INPUTS, GrantReserve, ReserveOutput } from './waystone-grant-reserve';
+import {
+  GRANT_AMOUNT_SATS,
+  GRANT_FEE_SATS,
+  GRANT_MAX_INPUTS,
+  GrantReserve,
+  ReserveOutput,
+} from './waystone-grant-reserve';
 import { WaystoneGrantStore } from './waystone-grant-store';
 import { WAYSTONE_INTERVAL_MS, nodeMismatch, satsOf } from './waystone-job';
 import { NodeRpcError, NodeUnreachableError, WaystoneNodeClient } from './waystone-node-client';
@@ -57,10 +63,12 @@ class NodeGone extends Error {}
  *    new blocks, each checked against its parent, confirms every queued payment and grant whose txid is in one of
  *    them and records every output to a live address (`waystone_incoming`). Nothing else confirms, not the queue's
  *    `mined`;
- * 5. with the operator reserve (`reserve`, only while the welcome grant is on) and once the scan has caught up, signs
- *    pending grants (README.md, "Welcome grant"): at most `GRANT_SIGN_BATCH` per run and `GRANTS_PER_HOUR` per hour,
- *    each from mature reserve outputs no other grant holds; a reserve too small leaves them pending (logged);
- * 6. hands each queued payment and grant to the queue: a first submission, or the identical hex again when the queue
+ * 5. chooses the payments and grants of step 6, then, with the operator reserve (`reserve`, only while the welcome
+ *    grant is on) and once the scan has caught up, signs pending grants (README.md, "Welcome grant"): at most
+ *    `GRANT_SIGN_BATCH` per run and `GRANTS_PER_HOUR` per hour, each from mature reserve outputs no other grant holds;
+ *    a reserve too small leaves them pending (logged). A grant signed in a run is handed out only by a later run, after
+ *    its bytes and its reserve inputs were committed: a rollback can never sign one grant twice with other inputs;
+ * 6. hands each chosen payment and grant to the queue: a first submission, or the identical hex again when the queue
  *    does not know it (any more), at most 10 of each per run, never asked first and then least recently answered first
  *    (a row stuck in one answer goes to the back); after a 429 of the queue no call before its `Retry-After` has
  *    passed (`queue-full`, `rate-limited`). A payment the queue rejected (final: the node refused it alone with a
@@ -70,8 +78,10 @@ class NodeGone extends Error {}
  * 7. replaces the UTXOs of the live addresses with `scantxoutset` (the node's best chain, so a reorg rebuilds them).
  *
  * An unreachable node or an error answer ends the run with the node unavailable and rolls its transaction back; the
- * next run does the same work again (a submission again is the identical hex, which the queue takes once; a grant
- * signed in a rolled-back run was never handed out and is signed again). An unreachable queue leaves the payments and
+ * next run does the same work again (a submission again is the identical hex, which the queue takes once, and a grant
+ * mined after a rolled-back submission is confirmed by the scan: it stays queued, and its `attempt_height` from the
+ * signing starts the scan low enough also after a restart; a grant signed in a rolled-back run was never handed out
+ * and is signed again). An unreachable queue leaves the payments and
  * grants queued and is logged; the node stays available.
  */
 export function waystoneSharedJob(
@@ -167,7 +177,9 @@ export function waystoneSharedJob(
       for (const tx of block.tx) {
         const row = queued.get(tx.txid);
         if (row !== undefined) {
-          await (row.kind === 'payment' ? store.confirmed(row.id, hash, height) : grants.confirmed(row.id, hash, height));
+          await (row.kind === 'payment'
+            ? store.confirmed(row.id, hash, height)
+            : grants.confirmed(row.id, hash, height));
           queued.delete(tx.txid);
         }
         for (const [vout, output] of tx.vout.entries()) {
@@ -235,7 +247,7 @@ export function waystoneSharedJob(
       }
       const signed = signer.sign(chosen, grant.script_pubkey);
       // The row is locked for the run, so it cannot have changed; if it did, nothing of the run is kept.
-      if (!(await grants.signed(grant.id, grant.script_pubkey, signed, chosen))) {
+      if (!(await grants.signed(grant.id, grant.script_pubkey, signed, chosen, nodeTip))) {
         throw new Error('a pending grant changed while it was signed');
       }
       log.info('waystone grant signed', { grant: grant.id, txid: signed.txid });
@@ -333,6 +345,10 @@ export function waystoneSharedJob(
       const nodeTip = await node.getBlockCount();
       const scanned = await scanChain(store, grants, nodeTip);
       const caughtUp = scanned >= nodeTip;
+      // What goes to the producer is chosen before anything is signed: a grant signed in this run waits for the next
+      // run, so only a transaction whose bytes an earlier run committed is ever handed out (the store's query says the
+      // same). When this run rolls back after a submission, the grant stays queued with the identical bytes.
+      const items = await submittables(store, grants);
       if (reserve && caughtUp) {
         await signGrants(grants, reserve, nodeTip);
       }
@@ -342,7 +358,7 @@ export function waystoneSharedJob(
         });
       } else {
         try {
-          for (const item of await submittables(store, grants)) {
+          for (const item of items) {
             await submit(item, nodeTip, caughtUp);
             // Answered: to the back of the slots, so a row stuck in one answer never holds back newer ones.
             await item.checked();
