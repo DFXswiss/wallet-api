@@ -10,8 +10,16 @@ export type WaystoneUtxo = {
   coinbase: boolean;
 };
 
-/** A queued faucet request; `block_hash` is the block of its payout once it was mined. */
-export type QueuedFaucetRequest = { id: string; address: string; block_hash: string | null };
+/**
+ * A queued faucet request; `attempt_height` is the height of the node before its payout was mined, `block_hash` the
+ * block of the payout once it is known.
+ */
+export type QueuedFaucetRequest = {
+  id: string;
+  address: string;
+  block_hash: string | null;
+  attempt_height: number | null;
+};
 
 /** A queued payment; `attempt_height` is the height of the node before its first mining attempt. */
 export type QueuedPayment = { id: string; txid: string; signed_tx: string; attempt_height: number | null };
@@ -33,10 +41,27 @@ export class WaystoneSyncStore {
 
   queuedFaucetRequests(): Promise<QueuedFaucetRequest[]> {
     return this.db.query(
-      `SELECT "id", "address", "block_hash" FROM "waystone_faucet_request" WHERE "status" = 'queued'
+      `SELECT "id", "address", "block_hash", "attempt_height" FROM "waystone_faucet_request" WHERE "status" = 'queued'
         ORDER BY "created_at", "id" LIMIT $1`,
       [WAYSTONE_BATCH],
     );
+  }
+
+  /** Records the height of the node right before the payout of a request is mined. */
+  async faucetAttempt(id: string, height: number): Promise<void> {
+    await this.db.query(
+      `UPDATE "waystone_faucet_request" SET "attempt_height" = $2, "updated_at" = now()
+        WHERE "id" = $1 AND "status" = 'queued' AND "attempt_height" IS NULL`,
+      [id, height],
+    );
+  }
+
+  /** The payout blocks recorded for any request: a retry never takes a block of another request. */
+  async faucetBlocks(): Promise<Set<string>> {
+    const rows = await this.db.query<{ block_hash: string }>(
+      `SELECT "block_hash" FROM "waystone_faucet_request" WHERE "block_hash" IS NOT NULL`,
+    );
+    return new Set(rows.map((row) => row.block_hash));
   }
 
   /** Records the block of a payout right after it was mined, before anything else can fail. */

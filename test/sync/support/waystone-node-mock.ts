@@ -1,5 +1,6 @@
 import { AddressInfo } from 'node:net';
 import { Server, createServer } from 'node:http';
+import { p2mrScriptOfAddress } from '../../../src/waystone/live/live-keys';
 
 type Handler = (params: unknown[]) => unknown;
 
@@ -31,6 +32,8 @@ export class WaystoneNodeMock {
   readonly blocks = new Map<string, string[]>();
   /** The subsidy of a coinbase in BTC (0 once regtest halved it away). */
   subsidy = 50;
+  /** The address the coinbase of each block `generatetoaddress` mined pays. */
+  readonly coinbaseTo = new Map<string, string>();
   handlers: Record<string, Handler> = {
     getblockchaininfo: () => ({ chain: this.chain, blocks: this.height, waystone_experimental: this.patched }),
     getblockcount: () => this.height,
@@ -39,12 +42,26 @@ export class WaystoneNodeMock {
       hash,
       height: Number(String(hash).slice(-8)),
       tx: [
-        // A coinbase pays the subsidy and the witness commitment (0 sats).
-        { txid: `coinbase-of-${String(hash)}`, vout: [{ value: this.subsidy }, { value: 0 }] },
-        ...(this.blocks.get(String(hash)) ?? []).map((txid) => ({ txid, vout: [{ value: 0.0001 }] })),
+        // A coinbase pays the subsidy to the address it was mined to, and the witness commitment (0 sats).
+        {
+          txid: `coinbase-of-${String(hash)}`,
+          vout: [
+            { value: this.subsidy, scriptPubKey: { hex: this.scriptOf(this.coinbaseTo.get(String(hash))) } },
+            { value: 0, scriptPubKey: { hex: '6a24aa21a9ed' } },
+          ],
+        },
+        ...(this.blocks.get(String(hash)) ?? []).map((txid) => ({
+          txid,
+          vout: [{ value: 0.0001, scriptPubKey: { hex: '51' } }],
+        })),
       ],
     }),
-    generatetoaddress: ([blocks]) => Array.from({ length: blocks as number }, () => this.blockHash(++this.height)),
+    generatetoaddress: ([blocks, address]) =>
+      Array.from({ length: blocks as number }, () => {
+        const hash = this.blockHash(++this.height);
+        this.coinbaseTo.set(hash, address as string);
+        return hash;
+      }),
     generateblock: ([, transactions]) => {
       const raw = (transactions as string[])[0];
       const reason = this.rejects.get(raw);
@@ -55,6 +72,12 @@ export class WaystoneNodeMock {
     },
     scantxoutset: () => ({ success: true, unspents: this.unspents }),
   };
+
+  /** The scriptPubKey of a P2MR address as hex; empty for anything else (a block of `generateblock`, for example). */
+  scriptOf(address: string | undefined): string {
+    const script = address === undefined ? undefined : p2mrScriptOfAddress(address);
+    return script ? Buffer.from(script).toString('hex') : '';
+  }
 
   /** Mines one block with the raw transaction and answers its hash. */
   mine(raw: string): string {

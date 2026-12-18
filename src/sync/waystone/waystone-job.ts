@@ -1,4 +1,5 @@
-import { BURN_ADDRESS } from '../../waystone/live/live-keys';
+import { BURN_ADDRESS, p2mrScriptOfAddress } from '../../waystone/live/live-keys';
+import { toHex } from '../../waystone/p2mr';
 import type { SyncJob } from '../job-runner';
 import type { SyncLogger } from '../logger';
 import { NodeRpcError, NodeUnreachableError, WaystoneNodeClient } from './waystone-node-client';
@@ -32,9 +33,11 @@ export function satsOf(btc: number): number {
  * `scantxoutset`, and records the state of the node. While the node cannot be reached, requests and payments stay
  * queued and the next run goes on where this one stopped:
  *
- * - A faucet request records the block of its payout as soon as `generatetoaddress` answered it; a later run reads
- *   that block instead of mining again, so a request is never paid twice. A coinbase that pays nothing fails the
- *   request (`SUBSIDY_EXHAUSTED`).
+ * - A faucet request records the height of the node before its payout is mined, then the block of the payout as soon
+ *   as `generatetoaddress` answered it; a later run reads that block, or, when the run stopped before the block was
+ *   written, finds the coinbase that pays the request's address in the blocks after that height (not a block of another
+ *   request). It mines only when there is none, so a request is never paid twice. A coinbase that pays nothing fails
+ *   the request (`SUBSIDY_EXHAUSTED`).
  * - A payment records the height of the node before its first attempt. A later run, and a refusal of `generateblock`,
  *   first look for its txid in the blocks after that height: a payment found there is confirmed, never rejected. An
  *   error answer of the node after the payment may have been mined leaves it queued.
@@ -70,9 +73,39 @@ export function waystoneJob(store: WaystoneSyncStore, node: WaystoneNodeClient, 
     }
   };
 
+  /**
+   * The block after `afterHeight` whose coinbase pays the request's address and that no other request recorded as its
+   * payout, or null: a payout mined before its block hash could be written.
+   */
+  const findPayout = async (request: QueuedFaucetRequest, afterHeight: number): Promise<string | null> => {
+    const script = toHex(p2mrScriptOfAddress(request.address) as Uint8Array);
+    const taken = await store.faucetBlocks();
+    const tip = await node.getBlockCount();
+    for (let height = afterHeight + 1; height <= tip; height++) {
+      const hash = await node.getBlockHash(height);
+      if (taken.has(hash)) {
+        continue;
+      }
+      const block = await node.getBlock(hash);
+      if (block.tx[0].vout.some((output) => output.scriptPubKey.hex === script)) {
+        return hash;
+      }
+    }
+    return null;
+  };
+
   const payFaucet = async (request: QueuedFaucetRequest) => {
     let hash = request.block_hash;
+    if (hash === null && request.attempt_height !== null) {
+      hash = await findPayout(request, request.attempt_height);
+      if (hash !== null) {
+        await store.faucetMined(request.id, hash);
+      }
+    }
     if (hash === null) {
+      if (request.attempt_height === null) {
+        await store.faucetAttempt(request.id, await node.getBlockCount());
+      }
       try {
         [hash] = await node.generateToAddress(1, request.address);
       } catch (error) {

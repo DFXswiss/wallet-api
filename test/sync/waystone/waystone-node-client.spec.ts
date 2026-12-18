@@ -60,7 +60,15 @@ describe('the client of the Waystone regtest node', () => {
     expect(await client.getBlock(hash)).toEqual({
       hash,
       height: 101,
-      tx: [{ txid: `coinbase-of-${hash}`, vout: [{ value: 50 }, { value: 0 }] }],
+      tx: [
+        {
+          txid: `coinbase-of-${hash}`,
+          vout: [
+            { value: 50, scriptPubKey: { hex: '' } },
+            { value: 0, scriptPubKey: { hex: '6a24aa21a9ed' } },
+          ],
+        },
+      ],
     });
     expect(await client.generateBlock('bcrt1zburn', ['00'])).toEqual({ hash: node.blockHash(102) });
     node.unspents = [{ txid: 'aa', vout: 0, scriptPubKey: '5220', amount: 1, height: 101, coinbase: true }];

@@ -887,13 +887,15 @@ environment answers `BitcoinRegtest` (never `prd`), and `WAYSTONE_REGTEST_NODE_R
   the coinbase pays nothing), mines each queued payment alone with `generateblock(<burn address>, [<signed
 transaction>])` (`confirmed`, or `rejected` with the node's reason), replaces `waystone_utxo` with `scantxoutset` of
   the stored live scripts, and records the node as `ok` with its height.
-- **Retries.** A faucet request records the block of its payout as soon as `generatetoaddress` answered; a later run
-  reads that block (`getblock`) instead of mining again, so a request is never paid twice. A payment records the
+- **Retries.** A faucet request records the height of the node before its payout is mined and the block of the payout
+  as soon as `generatetoaddress` answered; a later run reads that block (`getblock`), or, when the run stopped before
+  the block was written, looks for the coinbase that pays the request's address in the blocks after that height
+  (`getblockhash`, `getblock`; never a block another request recorded), and mines only when there is none, so a
+  request is never paid twice. A payment records the
   height of the node before its first attempt; a later run, and a refusal of `generateblock`, first look for its txid
   in the blocks after that height (`getblockhash`, `getblock`), and a payment found there is `confirmed`. An error
   answer of the node after a request or payment may have been mined, also during that lookup, leaves it `queued` for
-  the next run; nothing is recorded as `failed` or `rejected` then. Left open: when the sync service ends between the
-  answer of `generatetoaddress` and the write of its block, the next run pays the request once more (regtest coins).
+  the next run; nothing is recorded as `failed` or `rejected` then.
 - **An unreachable node.** No cookie, no connection, a timeout or an answer that is no JSON-RPC answer: the run records
   the node as unavailable (keeping the last height), and requests and payments stay queued for the next run. The
   routes answer 503 `WaystoneNodeUnavailable` once the last `ok` is older than a minute.

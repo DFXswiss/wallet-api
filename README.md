@@ -2895,8 +2895,9 @@ patched node); the sync service checks it before every run. The answers carry `C
   sync service pays it with `generatetoaddress(1, address)` and then mines 100 blocks to a burn address (one OP_TRUE
   leaf of version 0xc0), so the coinbase output can be spent; the request becomes `paid` (txid, block hash, height) or
   `failed` with the node's reason, or with `subsidy exhausted, reset the regtest chain` once regtest has halved the
-  coinbase subsidy to nothing (every 150 blocks, and each payout mines 101). A request is never paid twice: the block
-  of its payout is recorded first, and a retry reads it (docs/sync-service.md, "Waystone regtest node").
+  coinbase subsidy to nothing (every 150 blocks, and each payout mines 101). A request is never paid twice: the height
+  before its payout and the block of the payout are recorded, and a retry reads that block or finds the payout in the
+  blocks after that height before it mines (docs/sync-service.md, "Waystone regtest node").
 - `GET /v1/wallet/waystone/regtest/live/account`: 200 `{ address, keyType, balanceSats, utxos: [{ txid, vout,
 amountSats, height, confirmations }], faucet: { remaining, nextAt, requests: [...] }, payments: [...], node: { status,
 height }, explorerUrl }` from the database: the UTXOs of the live address as the sync service last scanned them
