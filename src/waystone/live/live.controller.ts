@@ -1,7 +1,7 @@
 import { Body, Controller, Get, Header, HttpCode, Logger, Post, Req, Res, UseGuards } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { ApiBearerAuth, ApiOkResponse, ApiProperty, ApiTags } from '@nestjs/swagger';
-import { IsBoolean, IsInt, IsOptional, IsString } from 'class-validator';
+import { Allow, IsBoolean, IsInt, IsOptional, IsString } from 'class-validator';
 import { Response } from 'express';
 import { AuthenticatedRequest, SessionGuard } from '../../auth/session.guard';
 import { walletError } from '../../common/wallet-error';
@@ -17,13 +17,7 @@ import {
   readWaystoneLiveConfig,
 } from './live-config';
 import { LIVE_KEY_TYPES } from './live-keys';
-import {
-  LiveAccountAnswer,
-  LiveAddressAnswer,
-  LivePrepareAnswer,
-  WaystoneLiveService,
-  WelcomeGrantGate,
-} from './live.service';
+import { LiveAccountAnswer, LiveAddressAnswer, LivePrepareAnswer, LiveGate, WaystoneLiveService } from './live.service';
 
 // The decorators check only the JSON types (400 `BadRequest`); the values are checked by the service.
 export class LiveAddressRequestDto {
@@ -71,6 +65,21 @@ export class LiveSubmitRequestDto {
   })
   @IsString()
   signedTx: string;
+
+  @ApiProperty({
+    required: false,
+    description:
+      'Feature `transactionPasskeyConfirmation`, for a payment of a stable address (README.md, "Welcome grant"): the ' +
+      'answer to the challenge of POST /v1/wallet/bitcoin/BitcoinRegtest/prepare/:prepareId/confirm/begin, in the ' +
+      'form of the Bitcoin submit (a passkey assertion, or `{ challengeId, signature }` of an e-mail account). 403 ' +
+      '`TransactionConfirmationRequired` without it, 400 `TransactionConfirmationInvalid` for one that is not valid for ' +
+      'exactly this payment, account and session, or is used or expired. Ignored for a disposable address and while ' +
+      'the feature is off.',
+  })
+  // Kept by the whitelist but not validated here, as `confirmation` of the Bitcoin submit: the service answers every
+  // malformed value with 400 `TransactionConfirmationInvalid` while it is needed, and ignores it otherwise.
+  @Allow()
+  confirmation?: unknown;
 }
 
 /**
@@ -93,10 +102,11 @@ export class WaystoneLiveController {
   private readonly live: WaystoneLiveConfig;
   private readonly available: boolean;
   /**
-   * The welcome grant acts only with its switch, in the shared mode, on an environment of the shared mode (`dev`,
-   * `loc`; `available` says so in the shared mode): never on `stg` or `prd` (README.md, "Welcome grant").
+   * The stable address and the welcome grant act only in the shared mode on an environment of the shared mode (`dev`,
+   * `loc`; `available` says so in the shared mode), the grant only with its switch besides: never on `stg` or `prd`
+   * (README.md, "Welcome grant").
    */
-  private readonly grant: WelcomeGrantGate;
+  private readonly gate: LiveGate;
 
   constructor(
     private readonly service: WaystoneLiveService,
@@ -106,9 +116,8 @@ export class WaystoneLiveController {
   ) {
     this.live = readWaystoneLiveConfig((name) => config.get<string>(name));
     this.available = liveAvailable(this.live, config.get<string>('ENVIRONMENT'));
-    this.grant = {
-      enabled: features.isEnabled('waystoneWelcomeGrant') && this.live.mode === 'shared' && this.available,
-    };
+    const stable = this.live.mode === 'shared' && this.available;
+    this.gate = { stable, grant: stable && features.isEnabled('waystoneWelcomeGrant') };
     const logger = new Logger(WaystoneLiveController.name);
     if (this.live.mode === null) {
       logger.warn(
@@ -151,7 +160,7 @@ export class WaystoneLiveController {
     @Body() dto: LiveAddressRequestDto,
     @Res({ passthrough: true }) response: Response,
   ): Promise<LiveAddressAnswer> {
-    return this.service.registerAddress(await this.admit('liveWrite', request, response, true), dto, this.grant);
+    return this.service.registerAddress(await this.admit('liveWrite', request, response, true), dto, this.gate);
   }
 
   @Post('faucet')
@@ -184,7 +193,7 @@ export class WaystoneLiveController {
       await this.admit('liveRead', request, response, false),
       this.live.explorerUrl,
       this.live.mode as WaystoneMode,
-      this.grant,
+      this.gate,
     );
   }
 
@@ -209,6 +218,11 @@ export class WaystoneLiveController {
     @Body() dto: LiveSubmitRequestDto,
     @Res({ passthrough: true }) response: Response,
   ): Promise<{ paymentId: string; txid: string; status: 'queued' }> {
-    return this.service.submit(await this.admit('liveWrite', request, response, true), dto);
+    // The session key binds the transaction confirmation of a stable address's payment to this session.
+    return this.service.submit(
+      await this.admit('liveWrite', request, response, true),
+      dto,
+      request.walletSessionKey as string,
+    );
   }
 }

@@ -8,9 +8,16 @@ import {
   FAUCET_PER_ACCOUNT_PER_HOUR,
   FAUCET_TOTAL_PER_HOUR,
   LIVE_FEE_SATS,
+  LIVE_GATE_OFF,
   MAX_LIVE_SIGNATURE_BYTES,
+  WELCOME_GRANT_SATS,
   WaystoneLiveService,
 } from '../../../src/waystone/live/live.service';
+import { TransactionConfirmations } from '../../../src/bitcoin/transaction-confirmations';
+import { walletError } from '../../../src/common/wallet-error';
+import { WaystoneWelcomeGrant1799270000000 } from '../../../src/migrations/1799270000000-WaystoneWelcomeGrant';
+import { WaystoneConfirmationTargets, waystoneTxid } from '../../../src/waystone/live/live-confirmation';
+import { featuresWith } from '../../wallet-features.fixtures';
 import { freshSchema, testDatabaseUrl } from '../../sync/support/database';
 import { K1_KEY, P521_KEY } from './live.fixtures';
 
@@ -69,7 +76,7 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
   });
 
   beforeEach(async () => {
-    await owner.query(`TRUNCATE "wallet_account", "waystone_utxo", "waystone_node_state" CASCADE`);
+    await owner.query(`TRUNCATE "wallet_account", "waystone_utxo", "waystone_node_state", "waystone_incoming" CASCADE`);
     await owner.query(`INSERT INTO "wallet_account" ("id") VALUES ($1), ($2)`, [ACCOUNT, OTHER]);
   });
 
@@ -641,6 +648,322 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
       expect(await failure(service.submit(ACCOUNT, { prepareId: prepared.prepareId, signedTx: good }))).toBe(
         '410 WaystonePrepareExpired',
       );
+    });
+  });
+
+  describe('the stable address and the welcome grant (README, "Welcome grant")', () => {
+    const SHARED = { stable: true, grant: true };
+    const stableRegister = (account = ACCOUNT, gate = SHARED, stableAddress: boolean | undefined = true) =>
+      service.registerAddress(
+        account,
+        { keyType: 'secp521r1', publicKey: P521_KEY, address: OWN.address, stableAddress },
+        gate,
+      );
+    const grants = () =>
+      owner.query(
+        `SELECT "wallet_account_id", "address", "script_pubkey", "amount_sats", "status" FROM "waystone_grant"
+          ORDER BY "wallet_account_id"`,
+      );
+
+    it('creates the grant of a new account once, on its first stable registration, with exactly 10000 sats', async () => {
+      await setNode('ok', 50);
+      const answer = await stableRegister();
+      expect(answer).toEqual({
+        address: OWN.address,
+        scriptPubKey: SCRIPT,
+        keyType: 'secp521r1',
+        welcomeGrant: {
+          status: 'pending',
+          amountSats: WELCOME_GRANT_SATS,
+          address: OWN.address,
+          txid: null,
+          height: null,
+          confirmations: 0,
+          reason: null,
+        },
+      });
+      // Opened again, unlocked again: the same grant, never a second one.
+      await stableRegister();
+      await stableRegister();
+      expect(await grants()).toEqual([
+        { wallet_account_id: ACCOUNT, address: OWN.address, script_pubkey: SCRIPT, amount_sats: '10000', status: 'pending' },
+      ]);
+      expect(await owner.query(`SELECT "stable" FROM "waystone_live_address"`)).toEqual([{ stable: true }]);
+    });
+
+    it('makes no grant without the opt-in, without the grant switch, outside the shared mode, or for an old account', async () => {
+      // No opt-in, or a false one: a disposable address.
+      await stableRegister(ACCOUNT, SHARED, undefined);
+      await stableRegister(ACCOUNT, SHARED, false);
+      // The shared mode without the grant: stable, but no grant (and no welcomeGrant in the answer).
+      expect((await stableRegister(OTHER, { stable: true, grant: false })).welcomeGrant).toBeNull();
+      expect(await owner.query(`SELECT "stable" FROM "waystone_live_address" ORDER BY "wallet_account_id"`)).toEqual([
+        { stable: false },
+        { stable: true },
+      ]);
+      // Outside the shared mode the opt-in is ignored: the address stays disposable.
+      const third = '00000000-0000-4000-8000-00000000b003';
+      await owner.query(`INSERT INTO "wallet_account" ("id") VALUES ($1)`, [third]);
+      expect((await stableRegister(third, LIVE_GATE_OFF)).welcomeGrant).toBeNull();
+      expect(
+        await owner.query(`SELECT "stable" FROM "waystone_live_address" WHERE "wallet_account_id" = $1`, [third]),
+      ).toEqual([{ stable: false }]);
+      // An account registered before the grant started: stable, but never a grant.
+      const old = '00000000-0000-4000-8000-00000000b004';
+      await owner.query(
+        `INSERT INTO "wallet_account" ("id", "created_at")
+         SELECT $1, "accounts_since" - interval '1 second' FROM "waystone_grant_state"`,
+        [old],
+      );
+      expect((await stableRegister(old)).welcomeGrant).toBeNull();
+      expect(await grants()).toEqual([]);
+    });
+
+    it('makes exactly one grant of many concurrent stable registrations of an account', async () => {
+      const answers = await Promise.all(Array.from({ length: 8 }, () => stableRegister()));
+      expect(answers.every((answer) => answer.welcomeGrant?.status === 'pending')).toBe(true);
+      expect(await grants()).toHaveLength(1);
+    });
+
+    it('locks a stable address: no legacy registration and no other key replaces it, in any mode', async () => {
+      await stableRegister();
+      for (const gate of [SHARED, LIVE_GATE_OFF]) {
+        expect(await failure(stableRegister(ACCOUNT, gate, undefined))).toBe('409 WaystoneStableAddressLocked');
+        expect(await failure(stableRegister(ACCOUNT, gate, false))).toBe('409 WaystoneStableAddressLocked');
+        expect(
+          await failure(
+            service.registerAddress(
+              ACCOUNT,
+              { keyType: 'secp256k1+secp521r1', publicKey: `${K1_KEY}${P521_KEY}`, address: HYBRID.address, stableAddress: true },
+              gate,
+            ),
+          ),
+        ).toBe('409 WaystoneStableAddressLocked');
+      }
+      // The same stable address again, also outside the shared mode, stays stable.
+      await stableRegister(ACCOUNT, LIVE_GATE_OFF);
+      expect(await owner.query(`SELECT "address", "stable" FROM "waystone_live_address"`)).toEqual([
+        { address: OWN.address, stable: true },
+      ]);
+    });
+
+    it('keeps a grant whose account is deleted, without the account', async () => {
+      await stableRegister();
+      await owner.query(`DELETE FROM "wallet_account" WHERE "id" = $1`, [ACCOUNT]);
+      expect(await grants()).toEqual([
+        { wallet_account_id: null, address: OWN.address, script_pubkey: SCRIPT, amount_sats: '10000', status: 'pending' },
+      ]);
+    });
+
+    it('answers the grant, the incoming outputs and the amounts, fees and confirmations of the payments', async () => {
+      await stableRegister();
+      await setNode('ok', 210);
+      await owner.query(
+        `UPDATE "waystone_grant" SET "status" = 'confirmed', "txid" = 'g1', "signed_tx" = '02', "block_hash" = 'h',
+           "height" = 201`,
+      );
+      const prepared = '00000000-0000-4000-8000-00000000e001';
+      await owner.query(
+        `INSERT INTO "waystone_prepare" ("id", "wallet_account_id", "unsigned_tx", "leaf_script", "control_block",
+           "amount_sats", "fee_sats", "change_sats", "expires_at") VALUES ($1, $2, '00', 'l', 'c', 4000, 1000, 5000, now())`,
+        [prepared, ACCOUNT],
+      );
+      await owner.query(
+        `INSERT INTO "waystone_payment" ("id", "prepare_id", "wallet_account_id", "txid", "signed_tx", "status",
+           "block_hash", "height") VALUES ($1, $1, $2, 'p1', '02', 'confirmed', 'h2', 205)`,
+        [prepared, ACCOUNT],
+      );
+      await owner.query(
+        `INSERT INTO "waystone_incoming" ("txid", "vout", "script_pubkey", "amount_sats", "block_hash", "height") VALUES
+           ('g1', 0, $1, 10000, 'h', 201), ('p1', 1, $1, 5000, 'h2', 205), ('r1', 3, $1, 7000, 'h3', 207),
+           ('x1', 0, '5220', 1, 'h3', 207)`,
+        [SCRIPT],
+      );
+      const answer = await service.account(ACCOUNT, 'https://waystone.info/', 'shared', SHARED);
+      expect(answer.welcomeGrant).toEqual({
+        status: 'confirmed',
+        amountSats: 10_000,
+        address: OWN.address,
+        txid: 'g1',
+        height: 201,
+        confirmations: 10,
+        reason: null,
+      });
+      expect(answer.incoming).toEqual([
+        { txid: 'r1', vout: 3, amountSats: 7000, height: 207, confirmations: 4, kind: 'received' },
+        { txid: 'p1', vout: 1, amountSats: 5000, height: 205, confirmations: 6, kind: 'change' },
+        { txid: 'g1', vout: 0, amountSats: 10_000, height: 201, confirmations: 10, kind: 'welcomeGrant' },
+      ]);
+      expect(answer.payments).toEqual([
+        expect.objectContaining({ txid: 'p1', amountSats: 4000, feeSats: 1000, height: 205, confirmations: 6 }),
+      ]);
+      // Without the grant switch the account answers no grant.
+      expect((await service.account(ACCOUNT, null, 'shared', { stable: true, grant: false })).welcomeGrant).toBeNull();
+    });
+
+    describe('the transaction confirmation of a stable payment (service level)', () => {
+      const prepareStable = async (svc: WaystoneLiveService) => {
+        await stableRegister();
+        await setNode('ok', 200);
+        await addUtxo('aa'.repeat(32), 50_000, 100);
+        const prepared = await svc.prepare(ACCOUNT, { destination: DESTINATION, amountSats: 10_000 });
+        return {
+          prepared,
+          signedTx: signed(prepared.unsignedTx, () => [SIG, prepared.inputs[0].leafScript, prepared.inputs[0].controlBlock]),
+        };
+      };
+
+      it('refuses a stable payment without the confirmation service (fail closed)', async () => {
+        const { prepared, signedTx } = await prepareStable(service);
+        expect(await failure(service.submit(ACCOUNT, { prepareId: prepared.prepareId, signedTx }, 'key'))).toBe(
+          '403 TransactionConfirmationRequired',
+        );
+      });
+
+      it('checks exactly the target of the payment and queues it while the feature is off (check answers null)', async () => {
+        const check = jest.fn(async () => null);
+        const withCheck = new WaystoneLiveService(api, { check } as unknown as TransactionConfirmations);
+        const { prepared, signedTx } = await prepareStable(withCheck);
+        const answer = await withCheck.submit(
+          ACCOUNT,
+          { prepareId: prepared.prepareId, signedTx, confirmation: { any: 1 } },
+          'session-key',
+        );
+        expect(answer).toMatchObject({ status: 'queued', txid: waystoneTxid(prepared.unsignedTx) });
+        expect(check).toHaveBeenCalledWith(
+          ACCOUNT,
+          'session-key',
+          { blockchain: 'BitcoinRegtest', prepareId: prepared.prepareId, txid: waystoneTxid(prepared.unsignedTx) },
+          { any: 1 },
+        );
+        // A repeat is answered before the check.
+        expect(await failure(withCheck.submit(ACCOUNT, { prepareId: prepared.prepareId, signedTx }, 'session-key'))).toBe(
+          '409 WaystonePrepareUsed',
+        );
+        expect(check).toHaveBeenCalledTimes(1);
+      });
+
+      it('answers a refused check as a repeat when an earlier attempt queued the payment meanwhile', async () => {
+        const passing = new WaystoneLiveService(api, { check: async () => null } as unknown as TransactionConfirmations);
+        const { prepared, signedTx } = await prepareStable(passing);
+        const racing = new WaystoneLiveService(api, {
+          check: async () => {
+            await passing.submit(ACCOUNT, { prepareId: prepared.prepareId, signedTx }, 'k');
+            throw walletError(400, 'TransactionConfirmationInvalid');
+          },
+        } as unknown as TransactionConfirmations);
+        expect(await failure(racing.submit(ACCOUNT, { prepareId: prepared.prepareId, signedTx }, 'k'))).toBe(
+          '409 WaystonePrepareUsed',
+        );
+        // Without such a payment the refusal stands, and other errors pass unchanged.
+        await owner.query(`TRUNCATE "waystone_payment"`);
+        for (const [error, answer] of [
+          [walletError(403, 'TransactionConfirmationRequired'), '403 TransactionConfirmationRequired'],
+          [walletError(429, 'EmailLoginRateLimited'), '429 EmailLoginRateLimited'],
+        ] as const) {
+          const refusing = new WaystoneLiveService(api, {
+            check: async () => {
+              throw error;
+            },
+          } as unknown as TransactionConfirmations);
+          expect(await failure(refusing.submit(ACCOUNT, { prepareId: prepared.prepareId, signedTx }, 'k'))).toBe(answer);
+        }
+        await expect(
+          new WaystoneLiveService(api, {
+            check: async () => {
+              throw new Error('broken');
+            },
+          } as unknown as TransactionConfirmations).submit(ACCOUNT, { prepareId: prepared.prepareId, signedTx }, 'k'),
+        ).rejects.toThrow('broken');
+        expect(await owner.query(`SELECT count(*)::int AS "n" FROM "waystone_payment"`)).toEqual([{ n: 0 }]);
+      });
+
+      it('finds the confirmation target only for a stable prepare of the account in the shared mode', async () => {
+        const config = (mode: string, environment = 'loc') =>
+          ({ get: (key: string) => ({ WAYSTONE_REGTEST_MODE: mode, ENVIRONMENT: environment })[key] }) as never;
+        const targets = new WaystoneConfirmationTargets(api, config('shared'), featuresWith({}));
+        const { prepared } = await prepareStable(service);
+        const txid = waystoneTxid(prepared.unsignedTx);
+        expect(await targets.find(ACCOUNT, 'BitcoinRegtest', prepared.prepareId)).toEqual({
+          blockchain: 'BitcoinRegtest',
+          prepareId: prepared.prepareId,
+          txid,
+        });
+        // Another label, another account, no UUID, an unknown id: no target.
+        expect(await targets.find(ACCOUNT, 'BitcoinTestnet4', prepared.prepareId)).toBeNull();
+        expect(await targets.find(OTHER, 'BitcoinRegtest', prepared.prepareId)).toBeNull();
+        expect(await targets.find(ACCOUNT, 'BitcoinRegtest', 'p')).toBeNull();
+        expect(await targets.find(ACCOUNT, 'BitcoinRegtest', '00000000-0000-4000-8000-00000000eeee')).toBeNull();
+        // Outside the shared DEV mode, or with the switch off: never a target.
+        for (const off of [
+          new WaystoneConfirmationTargets(api, config('isolated'), featuresWith({})),
+          new WaystoneConfirmationTargets(api, config('shared', 'stg'), featuresWith({})),
+          new WaystoneConfirmationTargets(api, config('shared', 'prd'), featuresWith({})),
+          new WaystoneConfirmationTargets(api, config('shared'), featuresWith({ waystoneRegtest: false })),
+        ]) {
+          expect(await off.find(ACCOUNT, 'BitcoinRegtest', prepared.prepareId)).toBeNull();
+        }
+        // A disposable prepare is no target.
+        await owner.query(`UPDATE "waystone_prepare" SET "stable" = false`);
+        expect(await targets.find(ACCOUNT, 'BitcoinRegtest', prepared.prepareId)).toBeNull();
+      });
+    });
+  });
+
+  describe('the grants of the welcome grant migration', () => {
+    it('keeps the grants of the welcome grant to their sides, and the amount to exactly 10000 sats', async () => {
+      const denied = 'permission denied';
+      const insertGrant = (amount = '') =>
+        `INSERT INTO "waystone_grant" ("id", "wallet_account_id", "address", "script_pubkey"${amount ? ', "amount_sats"' : ''})
+         VALUES (gen_random_uuid(), '${ACCOUNT}', 'a', 's'${amount ? `, ${amount}` : ''})`;
+      const runAs = async (role: string, sql: string) => {
+        const runner = owner.createQueryRunner();
+        await runner.startTransaction();
+        try {
+          await runner.query(`SET LOCAL ROLE "${role}"`);
+          await runner.query(sql);
+          return 'ok';
+        } catch (error) {
+          return (error as Error).message;
+        } finally {
+          await runner.rollbackTransaction();
+          await runner.release();
+        }
+      };
+      expect(await runAs(API_ROLE, insertGrant())).toBe('ok');
+      expect(await runAs(API_ROLE, insertGrant('10000'))).toContain(denied);
+      expect(await runAs(API_ROLE, `UPDATE "waystone_grant" SET "status" = 'confirmed'`)).toContain(denied);
+      expect(await runAs(API_ROLE, `UPDATE "waystone_grant" SET "address" = 'b'`)).toContain(denied);
+      expect(await runAs(API_ROLE, `UPDATE "waystone_prepare" SET "stable" = false`)).toContain(denied);
+      expect(await runAs(API_ROLE, `INSERT INTO "waystone_grant_input" VALUES (gen_random_uuid(), 't', 0, 1)`)).toContain(
+        denied,
+      );
+      expect(await runAs(API_ROLE, `DELETE FROM "waystone_incoming"`)).toContain(denied);
+      expect(await runAs(SYNC_ROLE, insertGrant())).toContain(denied);
+      expect(await runAs(SYNC_ROLE, `UPDATE "waystone_grant" SET "address" = 'b'`)).toContain(denied);
+      expect(await runAs(SYNC_ROLE, `SELECT * FROM "waystone_grant_state"`)).toContain(denied);
+      expect(await runAs(SYNC_ROLE, `DELETE FROM "waystone_incoming"`)).toBe('ok');
+      // The database allows no other amount and no signed row without its transaction.
+      await expect(owner.query(insertGrant('9999'))).rejects.toThrow('CHK_waystone_grant_amount');
+      await expect(
+        owner.query(
+          `INSERT INTO "waystone_grant" ("id", "wallet_account_id", "address", "script_pubkey", "status")
+           VALUES (gen_random_uuid(), '${ACCOUNT}', 'a', 's', 'queued')`,
+        ),
+      ).rejects.toThrow('CHK_waystone_grant_signed');
+    });
+
+    it('drops the tables of the welcome grant on the way down and creates them again', async () => {
+      const runner = owner.createQueryRunner();
+      try {
+        await new WaystoneWelcomeGrant1799270000000().down(runner);
+        expect(await owner.query(`SELECT to_regclass('waystone_grant') AS "t"`)).toEqual([{ t: null }]);
+        await new WaystoneWelcomeGrant1799270000000().up(runner);
+        expect(await owner.query(`SELECT to_regclass('waystone_grant')::text AS "t"`)).toEqual([{ t: 'waystone_grant' }]);
+        expect(await owner.query(`SELECT count(*)::int AS "n" FROM "waystone_grant_state"`)).toEqual([{ n: 1 }]);
+      } finally {
+        await runner.release();
+      }
     });
   });
 

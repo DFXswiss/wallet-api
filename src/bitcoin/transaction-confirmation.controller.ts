@@ -1,4 +1,4 @@
-import { Controller, HttpCode, Param, Post, Req, Res, UseGuards } from '@nestjs/common';
+import { Controller, HttpCode, HttpException, Param, Post, Req, Res, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiExtraModels, ApiOkResponse, ApiParam, ApiTags, getSchemaPath } from '@nestjs/swagger';
 import { Response } from 'express';
 import { AuthenticatedRequest, SessionGuard } from '../auth/session.guard';
@@ -11,6 +11,16 @@ import { BitcoinSendService } from './bitcoin-send.service';
 import { PasswordConfirmationBeginResponseDto, TransactionConfirmationBeginResponseDto } from './bitcoin-submit.dto';
 import { ConfirmationBeginLimiter } from './confirmation-begin-limiter';
 import { TransactionConfirmations } from './transaction-confirmations';
+import { WaystoneConfirmationTargets } from '../waystone/live/live-confirmation';
+
+/** 404 `PrepareNotFound` of the Bitcoin prepared payments. */
+function isPrepareNotFound(error: unknown): boolean {
+  return (
+    error instanceof HttpException &&
+    error.getStatus() === 404 &&
+    (error.getResponse() as { code?: unknown }).code === 'PrepareNotFound'
+  );
+}
 
 // The begin of a transaction confirmation (feature `transactionPasskeyConfirmation`, README.md "Transaction
 // confirmation"). Guard order: BitcoinFamilyGuard (403 WalletFamilyDisabled), WalletFeatureGuard (403
@@ -27,6 +37,7 @@ export class TransactionConfirmationController {
     private readonly confirmations: TransactionConfirmations,
     private readonly clients: ClientKeyService,
     private readonly begins: ConfirmationBeginLimiter,
+    private readonly waystone: WaystoneConfirmationTargets,
   ) {}
 
   @Post(':prepareId/confirm/begin')
@@ -77,7 +88,13 @@ export class TransactionConfirmationController {
     try {
       target = await this.send.confirmationTarget(walletAccountId, blockchain, prepareId);
     } catch (error) {
-      retryLater(response, error);
+      // Only when no Bitcoin prepared payment of the account has this id: a payment of a stable Waystone live address
+      // of the account (shared DEV mode, `BitcoinRegtest` only; README.md "Welcome grant"). It never replaces a Bitcoin
+      // target, and anything else keeps the Bitcoin refusal.
+      target = isPrepareNotFound(error) ? await this.waystone.find(walletAccountId, blockchain, prepareId) : null;
+      if (!target) {
+        retryLater(response, error);
+      }
     }
     const result = await retryWhenBusy(response, () =>
       this.confirmations.begin(

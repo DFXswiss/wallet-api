@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { INestApplication, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Test } from '@nestjs/testing';
@@ -24,8 +25,8 @@ const ACCOUNTS: Record<string, string> = {
 const NODE_ENV = { WAYSTONE_REGTEST_NODE_RPC_PORT: '18443', WAYSTONE_REGTEST_NODE_COOKIE_PATH: '/node/.cookie' };
 const BASE = '/v1/wallet/waystone/regtest/live';
 // The gate of the welcome grant the controller hands to the service (README.md, "Welcome grant").
-const GRANT_ON = { enabled: true };
-const GRANT_OFF = { enabled: false };
+const GRANT_ON = { stable: true, grant: true };
+const GRANT_OFF = { stable: false, grant: false };
 
 type Route = { name: string; method: 'GET' | 'POST'; path: string; body?: unknown; needsNode: boolean };
 const ROUTES: Route[] = [
@@ -88,10 +89,13 @@ async function start(options: {
   const moduleRef = await Test.createTestingModule({
     controllers: [WaystoneLiveController],
     providers: [
-      { provide: WalletFeatures, useValue: featuresWith({
+      {
+        provide: WalletFeatures,
+        useValue: featuresWith({
           waystoneRegtest: options.enabled ?? true,
           waystoneWelcomeGrant: options.grant ?? true,
-        }) },
+        }),
+      },
       { provide: SessionAccountService, useValue: accounts },
       { provide: ConfigService, useValue: { get: (key: string) => env[key] } },
       { provide: WaystoneLiveService, useValue: service },
@@ -291,7 +295,12 @@ describe('/v1/wallet/waystone/regtest/live (feature waystoneRegtest)', () => {
       expect(service.requestFaucet).toHaveBeenCalledWith(account);
       expect(service.account).toHaveBeenCalledWith(account, 'http://127.0.0.1:3002/', 'isolated', GRANT_OFF);
       expect(service.prepare).toHaveBeenCalledWith(account, ROUTES[3].body);
-      expect(service.submit).toHaveBeenCalledWith(account, ROUTES[4].body);
+      // The session key (SHA-256 of the token) binds the transaction confirmation of a stable payment to the session.
+      expect(service.submit).toHaveBeenCalledWith(
+        account,
+        ROUTES[4].body,
+        createHash('sha256').update(token).digest('hex'),
+      );
     } finally {
       await app.close();
     }
@@ -351,21 +360,25 @@ describe('/v1/wallet/waystone/regtest/live in the shared mode (WAYSTONE_REGTEST_
   );
 
   it('opens the gate of the welcome grant only with its switch, in the shared mode, on dev and loc', async () => {
-    const cases: [string, { grant?: boolean; environment: string; env: Record<string, string> }, boolean][] = [
-      ['dev, shared, switch on', { environment: 'dev', env: SHARED_ENV }, true],
-      ['loc, shared, switch on', { environment: 'loc', env: SHARED_ENV }, true],
-      ['dev, shared, switch off', { grant: false, environment: 'dev', env: SHARED_ENV }, false],
-      ['loc, isolated, switch on', { environment: 'loc', env: NODE_ENV }, false],
-      ['dev, isolated, switch on', { environment: 'dev', env: { ...NODE_ENV, WAYSTONE_REGTEST_MODE: 'isolated' } }, false],
+    const cases: [string, { grant?: boolean; environment: string; env: Record<string, string> }, object][] = [
+      ['dev, shared, switch on', { environment: 'dev', env: SHARED_ENV }, GRANT_ON],
+      ['loc, shared, switch on', { environment: 'loc', env: SHARED_ENV }, GRANT_ON],
+      [
+        'dev, shared, switch off',
+        { grant: false, environment: 'dev', env: SHARED_ENV },
+        { stable: true, grant: false },
+      ],
+      ['loc, isolated, switch on', { environment: 'loc', env: NODE_ENV }, GRANT_OFF],
+      ['dev, isolated', { environment: 'dev', env: { ...NODE_ENV, WAYSTONE_REGTEST_MODE: 'isolated' } }, GRANT_OFF],
     ];
-    for (const [name, options, enabled] of cases) {
+    for (const [name, options, gate] of cases) {
       const { app, baseUrl, service } = await start(options);
       try {
         const body = { ...(ROUTES[0].body as object), stableAddress: true };
         expect([name, (await call(baseUrl, ROUTES[0], 'password-token', body)).status]).toEqual([name, 200]);
-        expect(service.registerAddress).toHaveBeenCalledWith(ACCOUNTS['password-token'], body, { enabled });
+        expect(service.registerAddress).toHaveBeenCalledWith(ACCOUNTS['password-token'], body, gate);
         await call(baseUrl, ROUTES[2]);
-        expect(service.account.mock.calls[0][3]).toEqual({ enabled });
+        expect((service.account.mock.calls[0] as unknown[])[3]).toEqual(gate);
       } finally {
         await app.close();
       }

@@ -1,0 +1,87 @@
+import { Injectable } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { DataSource, EntityManager } from 'typeorm';
+import { walletError } from '../../common/wallet-error';
+import { WalletFeatures } from '../../config/wallet-features';
+import type { ConfirmationTarget } from '../../passkey/transaction-confirmation';
+import { fromHex } from '../p2mr';
+import { parseTransaction } from '../p2mr-transaction';
+import { liveAvailable, readWaystoneLiveConfig } from './live-config';
+import { txidOf } from './live-keys';
+
+/**
+ * The confirmation target label of a Waystone payment: the chain under it (the shared Waystone DEV network is a regtest
+ * chain), the label the existing clients already sign for (`WalletBitcoinBlockchain`).
+ */
+export const WAYSTONE_CONFIRMATION_BLOCKCHAIN = 'BitcoinRegtest';
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/** The txid of a stored unsigned Waystone transaction (it carries no witness data). */
+export function waystoneTxid(unsignedTx: string): string {
+  return txidOf(parseTransaction(fromHex(unsignedTx)));
+}
+
+/** Whether the shared mode of the live path runs here: the switch `waystoneRegtest`, mode `shared`, `dev` or `loc`. */
+export function sharedLiveMode(config: ConfigService, features: WalletFeatures): boolean {
+  const live = readWaystoneLiveConfig((name) => config.get<string>(name));
+  return (
+    features.isEnabled('waystoneRegtest') &&
+    live.mode === 'shared' &&
+    liveAvailable(live, config.get<string>('ENVIRONMENT'))
+  );
+}
+
+/**
+ * The prepared payment of a stable Waystone live address as the target of the established transaction confirmation
+ * (feature `transactionPasskeyConfirmation`, README.md "Transaction confirmation" and "Welcome grant"):
+ * `POST /v1/wallet/bitcoin/BitcoinRegtest/prepare/:prepareId/confirm/begin` asks it only after the Bitcoin prepared
+ * payments of the account answered 404 `PrepareNotFound`, so it never overrides or shadows a Bitcoin target. It answers
+ * only in the shared mode (`dev`, `loc`), only for `BitcoinRegtest`, and only for a prepare of this account made from
+ * its stable address; anything else is no target (the caller keeps its 404). Same refusals as a Bitcoin target: 409
+ * `PrepareAlreadySubmitted`, 410 `PrepareExpired`.
+ */
+@Injectable()
+export class WaystoneConfirmationTargets {
+  private readonly enabled: boolean;
+
+  constructor(
+    private readonly dataSource: DataSource,
+    config: ConfigService,
+    features: WalletFeatures,
+  ) {
+    this.enabled = sharedLiveMode(config, features);
+  }
+
+  async find(walletAccountId: string, blockchain: string, prepareId: string): Promise<ConfirmationTarget | null> {
+    if (!this.enabled || blockchain !== WAYSTONE_CONFIRMATION_BLOCKCHAIN || !UUID.test(prepareId)) {
+      return null;
+    }
+    const prepare = await stablePrepare(this.dataSource.manager, walletAccountId, prepareId);
+    if (!prepare) {
+      return null;
+    }
+    if (prepare.used) {
+      throw walletError(409, 'PrepareAlreadySubmitted');
+    }
+    if (prepare.expired) {
+      throw walletError(410, 'PrepareExpired');
+    }
+    return { blockchain, prepareId, txid: waystoneTxid(prepare.unsigned_tx) };
+  }
+}
+
+/** A prepare of the account made from its stable live address, or undefined. */
+export async function stablePrepare(
+  manager: Pick<EntityManager, 'query'>,
+  walletAccountId: string,
+  prepareId: string,
+): Promise<{ unsigned_tx: string; used: boolean; expired: boolean } | undefined> {
+  const [row] = (await manager.query(
+    `SELECT p."unsigned_tx", EXISTS (SELECT 1 FROM "waystone_payment" pay WHERE pay."prepare_id" = p."id") AS "used",
+       p."expires_at" <= clock_timestamp() AS "expired"
+       FROM "waystone_prepare" p WHERE p."id" = $1 AND p."wallet_account_id" = $2 AND p."stable"`,
+    [prepareId, walletAccountId],
+  )) as { unsigned_tx: string; used: boolean; expired: boolean }[];
+  return row;
+}

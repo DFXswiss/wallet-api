@@ -7,9 +7,11 @@ import { API_ROLE, SYNC_ROLE, requireRoleSql } from '../database/database-roles'
  *
  * - `waystone_grant_state`: one row; `accounts_since` is the time this migration ran. Only an account created at or
  *   after it gets a grant (a newly registered wallet).
+ * - `waystone_live_address.stable`, `waystone_prepare.stable`: the stable live address of the shared mode (opt-in
+ *   `stableAddress`); it never changes again, and the payments prepared from it need the transaction confirmation.
  * - `waystone_grant`: at most one grant per account (`UQ_waystone_grant_account`), always exactly 10000 sats
- *   (`CHK_waystone_grant_amount`). wallet-api inserts it (`pending`) with the stable live address of the account and may
- *   move a `pending` one to a new stable address; the sync service signs it from the operator reserve (`queued`, with
+ *   (`CHK_waystone_grant_amount`). wallet-api inserts it (`pending`) with the stable live address of the account (which
+ *   never changes, so neither does the grant's); the sync service signs it from the operator reserve (`queued`, with
  *   `txid` and `signed_tx`, from then on fixed), hands it to the producer's queue, and records `confirmed` (block of
  *   the node's best chain), back to `queued` after a reorg, or `failed` (terminal). A grant outlives its account
  *   (`ON DELETE SET NULL`), so its reserve inputs stay locked while its transaction can still be mined.
@@ -24,6 +26,11 @@ export class WaystoneWelcomeGrant1799270000000 implements MigrationInterface {
   async up(queryRunner: QueryRunner): Promise<void> {
     await queryRunner.query(requireRoleSql(API_ROLE));
     await queryRunner.query(requireRoleSql(SYNC_ROLE));
+
+    // The stable live address of the shared mode: once stable, the account's live address never changes again and its
+    // prepared payments need the transaction confirmation (`stable` of the prepare, copied when it is prepared).
+    await queryRunner.query(`ALTER TABLE "waystone_live_address" ADD COLUMN "stable" boolean NOT NULL DEFAULT false`);
+    await queryRunner.query(`ALTER TABLE "waystone_prepare" ADD COLUMN "stable" boolean NOT NULL DEFAULT false`);
 
     await queryRunner.query(`CREATE TABLE "waystone_grant_state" (
       "id" smallint NOT NULL DEFAULT 1,
@@ -70,9 +77,6 @@ export class WaystoneWelcomeGrant1799270000000 implements MigrationInterface {
     await queryRunner.query(
       `GRANT INSERT ("id", "wallet_account_id", "address", "script_pubkey") ON "waystone_grant" TO "${API_ROLE}"`,
     );
-    await queryRunner.query(
-      `GRANT UPDATE ("address", "script_pubkey", "updated_at") ON "waystone_grant" TO "${API_ROLE}"`,
-    );
     await queryRunner.query(`GRANT SELECT ON "waystone_grant" TO "${SYNC_ROLE}"`);
     await queryRunner.query(
       `GRANT UPDATE ("status", "txid", "signed_tx", "fee_sats", "block_hash", "height", "reason", "attempt_height",
@@ -113,5 +117,7 @@ export class WaystoneWelcomeGrant1799270000000 implements MigrationInterface {
     for (const table of ['waystone_incoming', 'waystone_grant_input', 'waystone_grant', 'waystone_grant_state']) {
       await queryRunner.query(`DROP TABLE IF EXISTS "${table}"`);
     }
+    await queryRunner.query(`ALTER TABLE "waystone_prepare" DROP COLUMN IF EXISTS "stable"`);
+    await queryRunner.query(`ALTER TABLE "waystone_live_address" DROP COLUMN IF EXISTS "stable"`);
   }
 }
