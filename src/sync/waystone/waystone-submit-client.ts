@@ -10,10 +10,10 @@ import { WAYSTONE_NODE_HOST } from '../../waystone/live/live-config';
  *
  * - `POST /v1/submit` with `{ hex }` hands a signed transaction to the queue; idempotent by txid, so the same hex may be
  *   sent again any time. 202 `{ txid, wtxid, status }` (200 with its record for a txid it knows); 400 or 413 refuse the
- *   transaction itself (`SubmitRefusedError`); 401, 429 (`queue-full`, `rate-limited`), 503 and anything else mean the
- *   queue cannot take it now (`SubmitUnreachableError`).
+ *   transaction itself (`SubmitRefusedError`); 429 (`queue-full`, `rate-limited`) asks to wait `Retry-After` seconds
+ *   (`SubmitBusyError`); 401, 503 and anything else mean the queue cannot take it now (`SubmitUnreachableError`).
  * - `GET /v1/submit/<txid>`: `{ status: queued | mined | rejected, blockhash, height, reason }`, 404 when the queue
- *   does not know the txid.
+ *   does not know the txid (a record it dropped, or never had), 429 as above.
  *
  * The interface is the one of the producer's queue in DFXswiss/packages (`packages/waystone/harness/site`, "Private
  * submission queue").
@@ -30,9 +30,39 @@ export class SubmitUnreachableError extends Error {}
  */
 export class SubmitRefusedError extends Error {}
 
+/** The queue asks to wait (429 `queue-full` or `rate-limited`): no call before `retryAfterSeconds` have passed. */
+export class SubmitBusyError extends Error {
+  constructor(
+    message: string,
+    readonly retryAfterSeconds: number,
+  ) {
+    super(message);
+  }
+}
+
+/** The wait of a 429 without a usable `Retry-After` (the queue's own value for a full queue). */
+export const DEFAULT_RETRY_AFTER_SECONDS = 30;
+/** The longest wait the client takes from a `Retry-After`. */
+export const MAX_RETRY_AFTER_SECONDS = 600;
+
+/** The seconds of a `Retry-After` of whole seconds, bounded; the default for anything else. */
+export function retryAfterSeconds(header: string | undefined): number {
+  const value = header?.trim() ?? '';
+  return /^[0-9]{1,6}$/.test(value)
+    ? Math.min(Math.max(Number(value), 1), MAX_RETRY_AFTER_SECONDS)
+    : DEFAULT_RETRY_AFTER_SECONDS;
+}
+
 export type SubmitStatus = 'queued' | 'mined' | 'rejected';
 
-export type SubmitAnswer = { txid: string; status: SubmitStatus; reason: string | null };
+export type SubmitAnswer = {
+  txid: string;
+  status: SubmitStatus;
+  reason: string | null;
+  /** The block the queue's producer mined it in, as the queue says (a hint, never a confirmation). */
+  blockhash: string | null;
+  height: number | null;
+};
 
 /** The HTTP call of the client, replaceable in tests: answers the status and the body, or throws. */
 export type HttpCall = (
@@ -42,7 +72,7 @@ export type HttpCall = (
   token: string,
   body: string | null,
   timeoutMs: number,
-) => Promise<{ status: number; body: string }>;
+) => Promise<{ status: number; body: string; retryAfter?: string }>;
 
 export const SUBMIT_TIMEOUT_MS = 30_000;
 
@@ -81,7 +111,13 @@ export const httpCall: HttpCall = (port, method, path, token, body, timeoutMs) =
         let text = '';
         response.setEncoding('utf8');
         response.on('data', (chunk: string) => (text += chunk));
-        response.on('end', () => resolve({ status: response.statusCode as number, body: text }));
+        response.on('end', () =>
+          resolve({
+            status: response.statusCode as number,
+            body: text,
+            retryAfter: response.headers['retry-after'],
+          }),
+        );
       },
     );
     call.on('timeout', () => call.destroy(new Error('the submission queue did not answer in time')));
@@ -101,6 +137,7 @@ export class WaystoneSubmitClient {
   /** Hands the signed transaction to the queue; its answer must name `txid`. */
   async submit(txid: string, hex: string): Promise<SubmitAnswer> {
     const answer = await this.request('POST', '/v1/submit', JSON.stringify({ hex }));
+    this.busy(answer);
     if (answer.status === 400 || answer.status === 413) {
       throw new SubmitRefusedError(refusal(answer.status, answer.body));
     }
@@ -116,6 +153,7 @@ export class WaystoneSubmitClient {
       throw new Error('the submission queue takes only a txid of 64 lower-case hex digits');
     }
     const answer = await this.request('GET', `/v1/submit/${txid}`, null);
+    this.busy(answer);
     if (answer.status === 404) {
       return null;
     }
@@ -123,6 +161,17 @@ export class WaystoneSubmitClient {
       throw new SubmitUnreachableError(`submission queue answered HTTP ${answer.status}`);
     }
     return this.parse(txid, answer.body);
+  }
+
+  /** A 429 as `SubmitBusyError` with the wait of its `Retry-After`. */
+  private busy(answer: { status: number; body: string; retryAfter?: string }): void {
+    if (answer.status === 429) {
+      const seconds = retryAfterSeconds(answer.retryAfter);
+      throw new SubmitBusyError(
+        `${refusal(429, answer.body).replace('submission refused', 'submission queue busy')}`,
+        seconds,
+      );
+    }
   }
 
   private async request(method: 'GET' | 'POST', path: string, body: string | null) {
@@ -138,7 +187,7 @@ export class WaystoneSubmitClient {
   }
 
   private parse(txid: string, body: string): SubmitAnswer {
-    let parsed: { txid?: unknown; status?: unknown; reason?: unknown };
+    let parsed: { txid?: unknown; status?: unknown; reason?: unknown; blockhash?: unknown; height?: unknown };
     try {
       parsed = JSON.parse(body);
     } catch {
@@ -151,6 +200,8 @@ export class WaystoneSubmitClient {
       txid,
       status: parsed.status as SubmitStatus,
       reason: typeof parsed.reason === 'string' ? parsed.reason : null,
+      blockhash: typeof parsed.blockhash === 'string' ? parsed.blockhash : null,
+      height: Number.isSafeInteger(parsed.height) ? (parsed.height as number) : null,
     };
   }
 }

@@ -4,8 +4,12 @@ import { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  DEFAULT_RETRY_AFTER_SECONDS,
+  MAX_RETRY_AFTER_SECONDS,
+  SubmitBusyError,
   SubmitRefusedError,
   SubmitUnreachableError,
+  retryAfterSeconds,
   WaystoneSubmitClient,
   httpCall,
 } from '../../../src/sync/waystone/waystone-submit-client';
@@ -40,11 +44,29 @@ describe('the client of the submission queue of the shared Waystone network', ()
       return token();
     });
     const txid = WaystoneQueueMock.txid('02aa');
-    expect(await client.submit(txid, '02aa')).toEqual({ txid, status: 'queued', reason: null });
-    expect(await client.submit(txid, '02aa')).toEqual({ txid, status: 'queued', reason: null });
-    expect(await client.status(txid)).toEqual({ txid, status: 'queued', reason: null });
-    queue.entries.get(txid)!.status = 'mined';
-    expect(await client.status(txid)).toEqual({ txid, status: 'mined', reason: null });
+    expect(await client.submit(txid, '02aa')).toEqual({
+      txid,
+      status: 'queued',
+      reason: null,
+      blockhash: null,
+      height: null,
+    });
+    expect(await client.submit(txid, '02aa')).toEqual({
+      txid,
+      status: 'queued',
+      reason: null,
+      blockhash: null,
+      height: null,
+    });
+    expect(await client.status(txid)).toEqual({ txid, status: 'queued', reason: null, blockhash: null, height: null });
+    Object.assign(queue.entries.get(txid)!, { status: 'mined', blockhash: 'cd'.repeat(32), height: 7 });
+    expect(await client.status(txid)).toEqual({
+      txid,
+      status: 'mined',
+      reason: null,
+      blockhash: 'cd'.repeat(32),
+      height: 7,
+    });
     expect(await client.status('ab'.repeat(32))).toBeNull();
     expect(queue.requests).toEqual([
       { method: 'POST', path: '/v1/submit', body: '{"hex":"02aa"}' },
@@ -64,6 +86,8 @@ describe('the client of the submission queue of the shared Waystone network', ()
       txid,
       status: 'rejected',
       reason: 'bad-txns-inputs-missingorspent',
+      blockhash: null,
+      height: null,
     });
   });
 
@@ -138,25 +162,62 @@ describe('the client of the submission queue of the shared Waystone network', ()
     expect([error instanceof SubmitRefusedError, error.message]).toEqual([true, message]);
   });
 
-  it.each([429, 503])('reports %i to a submission as an unreachable queue, not as a refusal', async (status) => {
-    queue.answer = () => ({ status, body: JSON.stringify({ error: 'queue-full' }) });
+  it('reports 503 to a submission as an unreachable queue, not as a refusal', async () => {
+    queue.answer = () => ({ status: 503, body: JSON.stringify({ error: 'node-unavailable' }) });
     const error = await failure(new WaystoneSubmitClient(port, '/t', undefined, token).submit('ab'.repeat(32), '02'));
     expect([error instanceof SubmitUnreachableError, error.message]).toEqual([
       true,
-      `submission queue answered HTTP ${status}`,
+      'submission queue answered HTTP 503',
     ]);
   });
 
-  it('takes 200 for a submission as well, and ignores a reason that is no text', async () => {
+  it.each([
+    ['queue-full', '30', 30],
+    ['rate-limited', '7', 7],
+    ['rate-limited', undefined, DEFAULT_RETRY_AFTER_SECONDS],
+    ['rate-limited', '0', 1],
+    ['rate-limited', '999999', MAX_RETRY_AFTER_SECONDS],
+    ['rate-limited', 'Wed, 21 Oct 2026 07:28:00 GMT', DEFAULT_RETRY_AFTER_SECONDS],
+  ])(
+    'reports 429 %s with Retry-After %j as SubmitBusyError of %i s, to a submission and a lookup',
+    async (code, header, seconds) => {
+      queue.answer = () => ({
+        status: 429,
+        body: JSON.stringify({ error: code }),
+        headers: header === undefined ? {} : { 'retry-after': header },
+      });
+      const client = new WaystoneSubmitClient(port, '/t', undefined, token);
+      for (const call of [() => client.submit('ab'.repeat(32), '02'), () => client.status('ab'.repeat(32))]) {
+        const error = (await failure(call())) as SubmitBusyError;
+        expect([error instanceof SubmitBusyError, error.message, error.retryAfterSeconds]).toEqual([
+          true,
+          `submission queue busy: ${code}`,
+          seconds,
+        ]);
+      }
+    },
+  );
+
+  it('reads Retry-After of whole seconds only', () => {
+    expect([retryAfterSeconds(' 12 '), retryAfterSeconds(''), retryAfterSeconds('1.5')]).toEqual([
+      12,
+      DEFAULT_RETRY_AFTER_SECONDS,
+      DEFAULT_RETRY_AFTER_SECONDS,
+    ]);
+  });
+
+  it('takes 200 for a submission as well, and ignores a reason, block hash and height of the wrong type', async () => {
     queue.answer = () => ({
       status: 200,
-      body: JSON.stringify({ txid: 'ab'.repeat(32), status: 'rejected', reason: 5 }),
+      body: JSON.stringify({ txid: 'ab'.repeat(32), status: 'rejected', reason: 5, blockhash: 1, height: 'x' }),
     });
     const client = new WaystoneSubmitClient(port, '/t', undefined, token);
     expect(await client.submit('ab'.repeat(32), '02')).toEqual({
       txid: 'ab'.repeat(32),
       status: 'rejected',
       reason: null,
+      blockhash: null,
+      height: null,
     });
   });
 

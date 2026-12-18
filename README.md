@@ -2991,7 +2991,8 @@ sync job), and `prd` answers 403 `WaystoneRegtestUnavailable` as in every mode. 
   txid; `GET /v1/submit/<txid>`). A payment becomes `confirmed` only when its txid is in a block of the node's best
   chain that the sync service read; the queue's `mined` is never taken as a confirmation. It becomes `rejected` with
   the queue's reason (or `submission refused: <code>` when the queue refuses the transaction itself with 400 or 413)
-  only after the sync service has read every block up to the node's tip. Details:
+  only after the sync service has read every block up to the node's tip. A 429 of the queue is honoured with its
+  `Retry-After`. Details:
   docs/sync-service.md, "Waystone regtest node".
 
 The error codes of the live path, each with a sentence and a retry hint in the error catalog

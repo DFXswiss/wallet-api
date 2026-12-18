@@ -5,7 +5,12 @@ import { WAYSTONE_INTERVAL_MS, nodeMismatch, satsOf } from './waystone-job';
 import { NodeRpcError, NodeUnreachableError, WaystoneNodeClient } from './waystone-node-client';
 import { SharedPayment, StoredBlock, WaystoneSharedStore } from './waystone-shared-store';
 import { WaystoneSyncStore } from './waystone-store';
-import { SubmitRefusedError, SubmitUnreachableError, WaystoneSubmitClient } from './waystone-submit-client';
+import {
+  SubmitBusyError,
+  SubmitRefusedError,
+  SubmitUnreachableError,
+  WaystoneSubmitClient,
+} from './waystone-submit-client';
 
 export const WAYSTONE_SHARED_JOB = 'waystone.shared';
 /** Blocks one run reads at most (bounded catch-up); the rest follows in the next runs. */
@@ -32,9 +37,10 @@ class NodeGone extends Error {}
  *    them again; then it reads at most `MAX_BLOCKS_PER_RUN` new blocks, each checked against its parent, and confirms
  *    every queued payment whose txid is in one of them. Nothing else confirms a payment, not the queue's `mined`;
  * 5. hands each queued payment to the queue: a first submission, or the identical hex again when the queue does not
- *    know it (any more). A payment the queue rejected, or whose submission it refused (400 or 413), becomes `rejected`
- *    with its reason, but only once the scan has caught up with the node, so a payment that is in a block not yet read
- *    is never rejected;
+ *    know it (any more), at most 10 per run; after a 429 of the queue no call before its `Retry-After` has passed
+ *    (`queue-full`, `rate-limited`). A payment the queue rejected (final: the node refused it alone with a consensus
+ *    reason) or whose submission it refused (400 or 413) becomes `rejected` with its reason, but only once the scan
+ *    has caught up with the node, so a payment that is in a block not yet read is never rejected;
  * 6. replaces the UTXOs of the live addresses with `scantxoutset` (the node's best chain, so a reorg rebuilds them).
  *
  * An unreachable node or an error answer ends the run with the node unavailable and rolls its transaction back; the
@@ -46,8 +52,11 @@ export function waystoneSharedJob(
   node: WaystoneNodeClient,
   queue: WaystoneSubmitClient,
   log: SyncLogger,
+  now: () => number = Date.now,
 ): SyncJob {
   const state = new WaystoneSyncStore(db);
+  /** No call to the queue before this time (ms): the `Retry-After` of its last 429. */
+  let queueNotBefore = 0;
 
   const unavailable = async (reason: string) => {
     log.warn('waystone shared node unavailable', { reason });
@@ -131,7 +140,15 @@ export function waystoneSharedJob(
         return;
       }
       if (known !== null) {
-        // Queued or mined: only a block of the node confirms it.
+        // Queued or mined: only a block of the node confirms it. A `mined` the scan cannot see: the queue's block left
+        // the best chain (a reorg); the queue does not mine a finished txid again, so the operator must act.
+        if (known.status === 'mined' && caughtUp && known.height !== null && known.height <= nodeTip) {
+          log.warn('waystone queue reports a payment mined in a block outside the best chain', {
+            txid: payment.txid,
+            blockhash: known.blockhash,
+            height: known.height,
+          });
+        }
         return;
       }
     }
@@ -179,15 +196,28 @@ export function waystoneSharedJob(
       await store.failQueuedFaucetRequests(NO_SHARED_FAUCET);
       const nodeTip = await node.getBlockCount();
       const scanned = await scanChain(store, nodeTip);
-      try {
-        for (const payment of await store.queuedPayments()) {
-          await submit(store, payment, nodeTip, scanned >= nodeTip);
+      if (now() < queueNotBefore) {
+        log.info('waystone submission queue asked to wait: payments stay queued', {
+          until: new Date(queueNotBefore).toISOString(),
+        });
+      } else {
+        try {
+          for (const payment of await store.queuedPayments()) {
+            await submit(store, payment, nodeTip, scanned >= nodeTip);
+          }
+        } catch (error) {
+          if (error instanceof SubmitBusyError) {
+            queueNotBefore = now() + error.retryAfterSeconds * 1000;
+            log.warn('waystone submission queue busy: payments stay queued', {
+              reason: error.message,
+              retryAfterSeconds: error.retryAfterSeconds,
+            });
+          } else if (error instanceof SubmitUnreachableError) {
+            log.warn('waystone submission queue unavailable: payments stay queued', { reason: error.message });
+          } else {
+            throw error;
+          }
         }
-      } catch (error) {
-        if (!(error instanceof SubmitUnreachableError)) {
-          throw error;
-        }
-        log.warn('waystone submission queue unavailable: payments stay queued', { reason: error.message });
       }
       await scanUtxos(store);
       return nodeTip;

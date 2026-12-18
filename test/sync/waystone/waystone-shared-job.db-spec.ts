@@ -45,6 +45,7 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
   let node: WaystoneNodeMock;
   let queue: WaystoneQueueMock;
   let queuePort: number;
+  let nodePort: number;
   let log: MemoryLogger;
   let run: () => Promise<unknown>;
 
@@ -64,7 +65,7 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
     );
     await owner.query(`INSERT INTO "wallet_account" ("id") VALUES ($1)`, [ACCOUNT]);
     node = new WaystoneNodeMock();
-    const nodePort = await node.listen();
+    nodePort = await node.listen();
     queue = new WaystoneQueueMock();
     queuePort = await queue.listen();
     log = new MemoryLogger();
@@ -206,6 +207,24 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
     expect(queue.requests.length).toBe(asked);
   });
 
+  it('warns when the queue says mined in a block the best chain does not hold, and keeps the payment queued', async () => {
+    await run();
+    await storePayment(1);
+    await run();
+    node.mineTxids([]);
+    // The queue says mined at 101, but block 101 of the best chain does not hold it (its block left the chain).
+    Object.assign(queue.entries.get(txidOf(1))!, { status: 'mined', blockhash: 'ee'.repeat(32), height: 101 });
+    await run();
+    expect((await payments())[0]).toMatchObject({ status: 'queued', submit_count: 1 });
+    expect(log.messages('warn')).toEqual(['waystone queue reports a payment mined in a block outside the best chain']);
+    // Mined at a height the scan has not reached yet: no warning (the next run reads it).
+    queue.entries.get(txidOf(1))!.height = 102;
+    await run();
+    queue.entries.get(txidOf(1))!.height = undefined;
+    await run();
+    expect(log.messages('warn')).toHaveLength(1);
+  });
+
   it('submits the identical hex again when the queue forgot it, and keeps payments queued while it is down', async () => {
     await run();
     await storePayment(1);
@@ -267,17 +286,40 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
     });
   });
 
-  it('keeps a payment queued, not submitted, while the queue is full', async () => {
-    await run();
+  it('honours Retry-After of a full queue: no call to the queue before it has passed', async () => {
+    let clock = Date.parse('2026-12-18T12:00:00Z');
+    const job = waystoneSharedJob(
+      db,
+      new WaystoneNodeClient(nodePort, '/c', undefined, async () => MOCK_COOKIE),
+      new WaystoneSubmitClient(queuePort, '/t', undefined, async () => MOCK_TOKEN),
+      log,
+      () => clock,
+    );
+    await job.run();
     await storePayment(1);
+    await storePayment(2, '2026-12-18T10:00:01Z');
     queue.answer = (method) =>
-      method === 'POST' ? { status: 429, body: JSON.stringify({ error: 'queue-full' }) } : undefined;
-    await run();
-    expect((await payments())[0]).toMatchObject({ status: 'queued', submit_count: 0 });
-    expect(log.messages('warn')).toEqual(['waystone submission queue unavailable: payments stay queued']);
+      method === 'POST'
+        ? { status: 429, body: JSON.stringify({ error: 'queue-full' }), headers: { 'retry-after': '30' } }
+        : undefined;
+    await job.run();
+    // The first submission was answered 429: the second payment is not tried in the same run.
+    expect(queue.requests.filter((request) => request.method === 'POST')).toHaveLength(1);
+    expect((await payments()).map((row: any) => [row.status, row.submit_count])).toEqual([
+      ['queued', 0],
+      ['queued', 0],
+    ]);
+    expect(log.messages('warn')).toEqual(['waystone submission queue busy: payments stay queued']);
     queue.answer = undefined;
-    await run();
-    expect((await payments())[0]).toMatchObject({ status: 'queued', submit_count: 1 });
+    clock += 29_000;
+    await job.run();
+    expect(queue.requests.filter((request) => request.method === 'POST')).toHaveLength(1);
+    expect(log.messages('info')).toEqual(['waystone submission queue asked to wait: payments stay queued']);
+    expect(await nodeState()).toEqual([{ status: 'ok', height: 100, reason: null }]);
+    clock += 1_000;
+    await job.run();
+    expect(queue.submitted()).toEqual([hexOf(1), hexOf(1), hexOf(2)]);
+    expect((await payments()).map((row: any) => row.submit_count)).toEqual([1, 1]);
   });
 
   it('answers a submission rejected without a reason with a reason of its own', async () => {

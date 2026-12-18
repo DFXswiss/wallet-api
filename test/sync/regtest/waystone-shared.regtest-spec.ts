@@ -9,7 +9,9 @@
  *   npx esbuild entry.mjs --bundle --platform=node --format=cjs --outfile=wallet.cjs` after
  *   `npm install @dfx.swiss/wallet@1.2.0-beta.1 esbuild` in a directory of its own (the package is published for
  *   bundlers);
- * - `SYNC_TEST_DATABASE_URL`: a Postgres database the test wipes.
+ * - `SYNC_TEST_DATABASE_URL`: a Postgres database the test wipes;
+ * - optionally `WAYSTONE_SITE`: `bin/site.mjs` of `packages/waystone/harness/site` in DFXswiss/packages (copied with
+ *   `@noble/hashes` and `@noble/curves` installed next to it) for the second part, against the real producer queue.
  *
  * The node plays the shared network: one regtest node with `-waystoneexperimental=1` and, as on the shared network, a
  * login of its own for the sync service, limited by `rpcwhitelist` to the read methods of the shared mode. The test
@@ -18,7 +20,7 @@
  * mines what it was handed with `generateblock`. wallet-api's sync job only reads the node and talks to the queue.
  */
 import { createHmac, randomBytes } from 'node:crypto';
-import { ChildProcess, spawn } from 'node:child_process';
+import { ChildProcess, spawn, spawnSync } from 'node:child_process';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { Server, createServer } from 'node:http';
 import { AddressInfo, createServer as createNetServer } from 'node:net';
@@ -35,6 +37,8 @@ import {
 import { MAX_BLOCKS_PER_RUN, waystoneSharedJob } from '../../../src/sync/waystone/waystone-shared-job';
 import { WaystoneSubmitClient } from '../../../src/sync/waystone/waystone-submit-client';
 import { BURN_ADDRESS } from '../../../src/waystone/live/live-keys';
+import { compactSize, concatBytes, fromHex, toHex } from '../../../src/waystone/p2mr';
+import { parseTransaction } from '../../../src/waystone/p2mr-transaction';
 import { WaystoneLiveService } from '../../../src/waystone/live/live.service';
 import { freshSchema, testDatabaseUrl } from '../support/database';
 import { MemoryLogger } from '../support/fakes';
@@ -67,7 +71,10 @@ class Node {
   port = 0;
   syncLoginPath = '';
 
-  constructor(private readonly experimental: 0 | 1) {}
+  constructor(
+    private readonly experimental: 0 | 1,
+    private readonly extra: string[] = [],
+  ) {}
 
   async start(): Promise<void> {
     this.dir = await mkdtemp(join(tmpdir(), 'waystone-shared-node-'));
@@ -96,6 +103,7 @@ class Node {
         `-rpcauth=sync:${salt}$${hmac}`,
         `-rpcwhitelist=sync:${WAYSTONE_SHARED_NODE_METHODS.join(',')}`,
         '-rpcwhitelistdefault=0',
+        ...this.extra,
       ],
       { stdio: 'ignore' },
     );
@@ -429,5 +437,213 @@ describeWithNode('the shared Waystone mode against a patched regtest node', () =
     }
     await run();
     expect(await owner.query(`SELECT "status" FROM "waystone_node_state"`)).toEqual([{ status: 'ok' }]);
+  });
+});
+
+/** The prepared transaction with one witness per input, serialized with the segwit marker. */
+function withWitnesses(unsignedTx: string, witness: (index: number) => string[]): string {
+  const raw = fromHex(unsignedTx);
+  const tx = parseTransaction(raw);
+  const witnesses = tx.inputs.map((_, index) => {
+    const items = witness(index).map(fromHex);
+    return concatBytes(compactSize(items.length), ...items.flatMap((item) => [compactSize(item.length), item]));
+  });
+  return toHex(
+    concatBytes(raw.slice(0, 4), new Uint8Array([0x00, 0x01]), raw.slice(4, -4), ...witnesses, raw.slice(-4)),
+  );
+}
+
+const describeWithProducer =
+  process.env.WAYSTONE_BITCOIND && process.env.WAYSTONE_WALLET_BUNDLE && process.env.WAYSTONE_SITE
+    ? describe
+    : describe.skip;
+
+/**
+ * The same against the approved producer of DFXswiss/packages#377 (`WAYSTONE_SITE`: its `bin/site.mjs`, with
+ * `@noble/hashes` and `@noble/curves` installed next to it): its own login limited to its four methods, its private
+ * submission queue with a bearer token from `site.mjs submit-token`, one block per second, and the operator's funding
+ * with `site.mjs fund`.
+ */
+describeWithProducer('the shared Waystone mode against the producer queue of DFXswiss/packages', () => {
+  const site = process.env.WAYSTONE_SITE as string;
+  let node: Node;
+  let producerProcess: ChildProcess;
+  let producerDir: string;
+  let tokenPath: string;
+  let submitPort: number;
+  let owner: DataSource;
+  let api: DataSource;
+  let db: SyncDatabase;
+  let service: WaystoneLiveService;
+  let log: MemoryLogger;
+  let run: () => Promise<unknown>;
+  const evidence: Record<string, unknown> = {};
+
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const { WaystoneLiveWallet } = require(process.env.WAYSTONE_WALLET_BUNDLE as string);
+  const wallet = () =>
+    new WaystoneLiveWallet({
+      api: {
+        waystoneLiveAddress: (request: any) => service.registerAddress(ACCOUNT, request),
+        waystoneLiveFaucet: () => service.requestFaucet(ACCOUNT),
+        waystoneLiveAccount: () => service.account(ACCOUNT, EXPLORER, 'shared'),
+        waystoneLivePrepare: (request: any) => service.prepare(ACCOUNT, request),
+        waystoneLiveSubmit: (request: any) => service.submit(ACCOUNT, request),
+      },
+      env: 'dev',
+      regtestEnvs: ['dev'],
+      config: { features: { waystoneRegtest: true } },
+      keyType: 'secp521r1',
+    });
+  const siteCommand = (args: string[], env: Record<string, string> = {}) =>
+    spawnSync(process.execPath, [site, ...args], { encoding: 'utf8', env: { ...process.env, ...env } });
+  const payment = async (txid: string) =>
+    (
+      (await owner.query(
+        `SELECT "status", "block_hash", "height", "reason" FROM "waystone_payment" WHERE "txid" = $1`,
+        [txid],
+      )) as { status: string; block_hash: string | null; height: number | null; reason: string | null }[]
+    )[0];
+  /** Runs the job once a second until `done` holds. */
+  const runUntil = async (what: string, done: () => Promise<boolean>, seconds = 60) => {
+    for (let n = 0; n < seconds; n++) {
+      await run();
+      if (await done()) {
+        return;
+      }
+      await sleep(1000);
+    }
+    throw new Error(`timed out waiting for ${what}`);
+  };
+  const queueRecord = async (txid: string) => {
+    const response = await fetch(`http://127.0.0.1:${submitPort}/v1/submit/${txid}`, {
+      headers: { authorization: `Bearer ${(await readFile(tokenPath, 'utf8')).trim()}` },
+    });
+    return response.json();
+  };
+
+  beforeAll(async () => {
+    producerDir = await mkdtemp(join(tmpdir(), 'waystone-producer-'));
+    const auth = siteCommand(['rpcauth', 'producer', join(producerDir, 'rpc.json')]).stdout.trim();
+    node = new Node(1, [
+      `-rpcauth=${auth}`,
+      '-rpcwhitelist=producer:getblockchaininfo,generatetoaddress,generateblock,decoderawtransaction',
+    ]);
+    await node.start();
+    tokenPath = join(producerDir, 'submit.token');
+    siteCommand(['submit-token', tokenPath]);
+    submitPort = await freePort();
+    producerProcess = spawn(process.execPath, [site, 'producer'], {
+      env: {
+        ...process.env,
+        PRODUCER_DIR: producerDir,
+        PRODUCER_PORT: String(await freePort()),
+        WAYSTONE_RPC_PORT: String(node.port),
+        WAYSTONE_SUBMIT_TOKEN_FILE: tokenPath,
+        WAYSTONE_SUBMIT_PORT: String(submitPort),
+        WAYSTONE_BLOCK_INTERVAL_S: '1',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    await new Promise<void>((resolve) =>
+      producerProcess.stdout?.on('data', (data) => /producer on/.test(String(data)) && resolve()),
+    );
+    owner = await freshSchema();
+    await owner.query(`INSERT INTO "wallet_account" ("id") VALUES ($1)`, [ACCOUNT]);
+    api = new DataSource({ type: 'postgres', url: roleUrl(API_ROLE) });
+    await api.initialize();
+    service = new WaystoneLiveService(api);
+    db = SyncDatabase.connect(roleUrl(SYNC_ROLE), new MemoryLogger());
+    log = new MemoryLogger();
+    const job = waystoneSharedJob(
+      db,
+      new WaystoneNodeClient(
+        node.port,
+        node.syncLoginPath,
+        undefined,
+        undefined,
+        NODE_TIMEOUT_MS,
+        WAYSTONE_SHARED_NODE_METHODS,
+      ),
+      new WaystoneSubmitClient(submitPort, tokenPath),
+      log,
+    );
+    run = () => job.run();
+  });
+
+  afterAll(async () => {
+    if (producerProcess) {
+      producerProcess.kill('SIGTERM');
+      await new Promise((resolve) => producerProcess.once('exit', resolve));
+    }
+    await node?.stop();
+    await rm(producerDir, { recursive: true, force: true });
+    await db?.close();
+    await api?.destroy();
+    await owner?.destroy();
+    // eslint-disable-next-line no-console
+    console.log(`waystone producer evidence ${JSON.stringify(evidence, null, 2)}`);
+  });
+
+  it('funds by the operator, submits the wallet spend to the queue, confirms it by its block, and takes a rejection as final', async () => {
+    const own = wallet();
+    await runUntil('the node', async () => (await node.rpc<number>('getblockcount')) > 0);
+    await own.address();
+    // The operator funds the address with one producer coinbase; the operator's harness matures it.
+    expect(siteCommand(['fund', own.ownAddress], { PRODUCER_DIR: producerDir }).status).toBe(0);
+    let funding: { blockhash: string; height: number } | undefined;
+    for (let n = 0; n < 30 && !funding; n++) {
+      await sleep(1000);
+      funding = await readFile(join(producerDir, 'fund-last.json'), 'utf8')
+        .then((text) => JSON.parse(text))
+        .catch(() => undefined);
+    }
+    evidence.funding = funding;
+    await node.rpc('generatetoaddress', 100, BURN_ADDRESS);
+    await runUntil('the matured coinbase', async () => {
+      const account = await own.account();
+      return account.utxos.some((utxo: any) => utxo.confirmations >= 100);
+    });
+
+    // The published wallet's spend, through wallet-api's prepare and submit; the sync job hands it to the queue.
+    const sent = await own.send({ destination: BURN_ADDRESS, amountSats: 100_000 });
+    await runUntil('the confirmation', async () => (await payment(sent.txid)).status === 'confirmed');
+    const confirmed = await payment(sent.txid);
+    const record = await queueRecord(sent.txid);
+    expect(record).toMatchObject({ txid: sent.txid, status: 'mined', blockhash: confirmed.block_hash });
+    expect(await node.rpc('getblockhash', confirmed.height)).toBe(confirmed.block_hash);
+    evidence.confirmed = { txid: sent.txid, block: confirmed.block_hash, height: confirmed.height, queue: record };
+
+    // A payment with a signature that does not verify: the queue's node refuses it alone, and the queue rejects it
+    // for good; wallet-api records the reason.
+    const prepared = await service.prepare(ACCOUNT, { destination: BURN_ADDRESS, amountSats: 5000 });
+    const forged = withWitnesses(prepared.unsignedTx, (index) => [
+      'ab'.repeat(132),
+      prepared.inputs[index].leafScript,
+      prepared.inputs[index].controlBlock,
+    ]);
+    const bad = await service.submit(ACCOUNT, { prepareId: prepared.prepareId, signedTx: forged });
+    await runUntil('the rejection', async () => (await payment(bad.txid)).status === 'rejected');
+    const rejected = await payment(bad.txid);
+    expect(rejected.reason).toMatch(/script-verify|Invalid|signature/i);
+    expect((await queueRecord(bad.txid)).status).toBe('rejected');
+    evidence.rejected = rejected;
+  });
+
+  it('shows the gap of a reorg: the queue keeps its record mined, so the payment stays queued and is reported', async () => {
+    const [row] = (await owner.query(
+      `SELECT "txid", "block_hash" FROM "waystone_payment" WHERE "status" = 'confirmed'`,
+    )) as { txid: string; block_hash: string }[];
+    await node.rpc('invalidateblock', row.block_hash);
+    await runUntil('the payment queued again', async () => (await payment(row.txid)).status === 'queued');
+    await runUntil(
+      'the report',
+      async () =>
+        log.messages('warn').includes('waystone queue reports a payment mined in a block outside the best chain'),
+      20,
+    );
+    expect((await payment(row.txid)).status).toBe('queued');
+    expect((await queueRecord(row.txid)).status).toBe('mined');
+    evidence.reorg = { txid: row.txid, invalidated: row.block_hash, queue: 'mined', payment: 'queued' };
   });
 });

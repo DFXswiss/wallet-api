@@ -927,8 +927,9 @@ registers the job `waystone.shared` (every 10 s, `src/sync/waystone/waystone-sha
   DFXswiss/packages, `packages/waystone/harness/site`, "Private submission queue"): `POST /v1/submit` with `{ hex }`
   (202 `{ txid, wtxid, status }`, 200 with its record for a txid it knows; 400 or 413 refuse the transaction itself)
   and `GET /v1/submit/<txid>` (200 `{ status: queued | mined | rejected, blockhash, height, reason }`, 404 for an
-  unknown txid). An answer for another txid or with another status, 401, 429 (`queue-full`, `rate-limited`), 503 and
-  every other HTTP status are treated as an unreachable queue.
+  unknown txid). A 429 (`queue-full`, `rate-limited`) stops the run's submissions, and no call goes to the queue
+  before its `Retry-After` has passed (whole seconds, 1 to 600; 30 without a usable value). An answer for another txid
+  or with another status, 401, 503 and every other HTTP status are treated as an unreachable queue.
 - **Each run.** `getblockchaininfo` must answer `chain` `regtest` and `waystone_experimental` `true`, else the node is
   unavailable and nothing else happens. The rest runs in one database transaction under the advisory lock
   `7249000002` (`pg_try_advisory_xact_lock`); a second process that finds it held skips the run. It fails queued faucet
@@ -947,7 +948,10 @@ registers the job `waystone.shared` (every 10 s, `src/sync/waystone/waystone-sha
      queue, a reorg). `queued` and `mined` answers change nothing: only a block of the node confirms. A `rejected`
      answer makes the payment `rejected` with the queue's reason (or `rejected by the block producer`), and a refused
      submission (400 or 413) with `submission refused: <code> (<reason>)`, but only when step 2 reached the node's
-     tip, so a payment in a block not read yet is never rejected. Each submission records
+     tip, so a payment in a block not read yet is never rejected. The queue's `rejected` is final (its node refused
+     the transaction alone with a consensus reason). A `mined` at a height the scan has read, of a payment still
+     queued, is logged as a warning: its block left the best chain, and the queue does not mine a finished txid again
+     (a submission of it answers its `mined` record), so such a payment stays `queued` until the operator acts. Each submission records
      `submitted_at`, `submit_count` and, the first time, the node's height (`attempt_height`). An unreachable queue
      leaves the payments queued and is logged; the node stays `ok`.
   4. **UTXOs.** `scantxoutset` of the stored live scripts replaces `waystone_utxo`, so the UTXO view always follows the
@@ -1051,4 +1055,8 @@ answers each connection in order; with `serial` it serves all connections in one
   (`bad-txns-nonstandard-inputs`, recorded), goes to a stand-in of the submission queue, is mined with
   `generateblock` by the producer and confirmed by its block; then a reorg with `invalidateblock` (queued again,
   identical hex submitted again, confirmed in the new block), a bounded catch-up over 120 blocks, and the refusal of a
-  node without `-waystoneexperimental`.
+  node without `-waystoneexperimental`. With `WAYSTONE_SITE` (the `bin/site.mjs` of the producer of
+  `packages/waystone/harness/site` in DFXswiss/packages, with `@noble/hashes` and `@noble/curves` next to it) it also
+  runs the real producer with its own limited login and its private queue at one block per second: funding with
+  `site.mjs fund`, the wallet's spend submitted, mined and confirmed by its block, a spend with a forged signature
+  rejected for good with the node's reason, and the warning after a reorg that takes a mined payment's block away.

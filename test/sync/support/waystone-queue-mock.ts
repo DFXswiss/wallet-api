@@ -5,7 +5,14 @@ import { Server, createServer } from 'node:http';
 /** The token the mock accepts. */
 export const MOCK_TOKEN = 'mock-submit-token';
 
-type Entry = { txid: string; hex: string; status: 'queued' | 'mined' | 'rejected'; reason: string | null };
+type Entry = {
+  txid: string;
+  hex: string;
+  status: 'queued' | 'mined' | 'rejected';
+  reason: string | null;
+  blockhash?: string;
+  height?: number;
+};
 
 /**
  * The private submission queue of the shared Waystone network's block producer, for tests: `POST /v1/submit` with
@@ -19,7 +26,9 @@ export class WaystoneQueueMock {
   readonly entries = new Map<string, Entry>();
   readonly txids = new Map<string, string>();
   readonly reject = new Map<string, string>();
-  answer: ((method: string, path: string) => { status: number; body: string } | undefined) | undefined;
+  answer:
+    | ((method: string, path: string) => { status: number; body: string; headers?: Record<string, string> } | undefined)
+    | undefined;
 
   /** A stand-in txid of a hex (64 lower-case hex digits). */
   static txid(hex: string): string {
@@ -40,7 +49,9 @@ export class WaystoneQueueMock {
         this.requests.push({ method, path, body });
         const replaced = this.answer?.(method, path);
         if (replaced) {
-          response.writeHead(replaced.status, { 'content-type': 'application/json' }).end(replaced.body);
+          response
+            .writeHead(replaced.status, { 'content-type': 'application/json', ...replaced.headers })
+            .end(replaced.body);
           return;
         }
         if (method === 'POST' && path === '/v1/submit') {
@@ -77,7 +88,14 @@ export class WaystoneQueueMock {
 
   private view(txid: string) {
     const entry = this.entries.get(txid) as Entry;
-    return { txid, wtxid: txid, status: entry.status, blockhash: null, height: null, reason: entry.reason };
+    return {
+      txid,
+      wtxid: txid,
+      status: entry.status,
+      blockhash: entry.blockhash ?? null,
+      height: entry.height ?? null,
+      reason: entry.reason,
+    };
   }
 
   async listen(): Promise<number> {
