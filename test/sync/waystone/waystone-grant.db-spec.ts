@@ -174,6 +174,45 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
     expect(await new WaystoneGrantStore(owner.manager).lockedOutpoints()).toEqual(new Set([`${'aa'.repeat(32)}:0`]));
   });
 
+  it('with the switch off signs and hands out no grant, but follows a grant already handed out to its block', async () => {
+    const second = '00000000-0000-4000-8000-00000000d002';
+    await addGrant();
+    node.unspents = [reserveOutput('aa'.repeat(32), 50, 1), reserveOutput('bb'.repeat(32), 50, 1)];
+    await run();
+    const signed = await grant();
+    knowTxid(signed);
+    await run();
+    expect(queue.submitted()).toEqual([signed.signed_tx]);
+    // The switch goes off: a new pending grant is not signed, the handed-out one is not handed out again.
+    await addGrant(second, '00000000-0000-4000-8000-0000000000d2');
+    const off = waystoneSharedJob(
+      db,
+      new WaystoneNodeClient(
+        nodePort,
+        '/c',
+        undefined,
+        async () => MOCK_COOKIE,
+        NODE_TIMEOUT_MS,
+        WAYSTONE_SHARED_NODE_METHODS,
+      ),
+      new WaystoneSubmitClient(queuePort, '/t', undefined, async () => MOCK_TOKEN),
+      log,
+      Date.now,
+      RESERVE,
+      false,
+    );
+    queue.forget();
+    await off.run();
+    expect(await grant(second)).toMatchObject({ status: 'pending', txid: null });
+    expect(queue.requests.filter((request) => request.method === 'POST')).toHaveLength(1);
+    expect(queue.requests.filter((request) => request.method === 'GET')).toEqual([]);
+    // Its block still confirms it, and a reorg would queue it again: the reserve output stays held.
+    const hash = node.mineTxids([signed.txid]);
+    await off.run();
+    expect(await grant()).toMatchObject({ status: 'confirmed', block_hash: hash, txid: signed.txid });
+    expect(await grant(second)).toMatchObject({ status: 'pending' });
+  });
+
   it('regression: an accepted submission in a rolled-back run, then a block and the next run pay exactly once', async () => {
     await addGrant();
     // The recipient's live address, so the run's UTXO scan can fail after the submission.

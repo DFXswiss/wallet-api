@@ -94,8 +94,10 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 //   "Welcome grant"): `stableAddress: true` of `POST /v1/wallet/waystone/regtest/live/address` creates the grant of a
 //   new account once, `welcomeGrant` of that answer and of `GET live/account` shows it, and the sync service signs it
 //   from the operator reserve (`WAYSTONE_GRANT_RESERVE_KEY`) and hands it to the producer's queue. It has no route of
-//   its own and acts only with `waystoneRegtest`, in the shared mode and on `dev` or `loc`; while off, the field is
-//   ignored, no grant is created or signed, and `welcomeGrant` is null.
+//   its own and acts only with `waystoneRegtest`, in the shared mode and on `dev` or `loc`; while off, no grant is
+//   created, signed or handed to the producer, and `welcomeGrant` is null. Exception: a grant handed to the producer
+//   while it was on is still followed to its block, so its reserve outputs stay held (README.md, "Features"). The
+//   stable address (`stableAddress`) and the confirmation of its payments belong to the shared mode, not to this switch.
 //
 // Every environment file sets every switch to `true` or `false`; a missing switch, another value, or an unknown key
 // stops boot. While a feature is off, its routes answer 403 `WalletFeatureDisabled` before any other work

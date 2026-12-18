@@ -376,8 +376,12 @@ field or value of a route that stays on refuses it while off as named below, wit
 - `waystoneWelcomeGrant`: the once-only welcome grant of 10000 sats on the shared Waystone DEV network to the stable
   live address of a new account (section "Welcome grant"). It has no route of its own and acts only with
   `waystoneRegtest`, in the shared mode, on `dev` and `loc`. While it is off, `stableAddress: true` of
-  `POST live/address` creates no grant, `welcomeGrant` is null, and the sync service reads no reserve key and signs no
-  grant; grants signed while it was on are still followed to their block.
+  `POST live/address` creates no grant, `welcomeGrant` is null, and the sync service reads no reserve key, signs no
+  grant and hands none to the producer. Exception: a grant whose transaction was handed to the producer while the switch
+  was on is still followed to its block (confirmation, and back to `queued` after a reorg), because that transaction may
+  still be mined and its reserve outputs must stay held; recommendation: keep it so. The stable address and the
+  confirmation of its payments belong to the shared mode (`waystoneRegtest`), not to this switch, so they stay while it
+  is off.
 
 ## Assets
 
@@ -3036,15 +3040,19 @@ and everything works as before. A stable address is fixed for good:
 - any other registration of the account, a disposable one or another key, answers 409 `WaystoneStableAddressLocked`,
   in every mode, so no legacy registration ever replaces a funded stable address or the confirmation its payments
   need;
-- its payments need the transaction confirmation (below).
+- the coins belong to the address, not to an account: while any account holds an address as stable, no account
+  registers it as disposable (409 `WaystoneStableAddressLocked`; two accounts of one seed may both hold it as stable,
+  as one wallet), and every payment that spends it needs the transaction confirmation (below), whichever account
+  prepared it and also when it was prepared before the address became stable.
 
 The grant. A stable registration of an account that has no grant yet creates it in the same database transaction (and answers
 it as `welcomeGrant`) when all of these hold: the switches `waystoneRegtest` and `waystoneWelcomeGrant` are on, the
 mode is `shared` on `dev` or `loc`, the request has a session of the account, and the account was created at or after
 the grant started (`waystone_grant_state.accounts_since`, the time the migration `1799270000000-WaystoneWelcomeGrant`
 ran): only newly registered wallets. A registration that does not qualify still succeeds, without a grant. An account
-has at most one grant (a unique constraint, also between concurrent calls), always of exactly 10000 sats (a check of
-the database), to its stable address. Historic disposable registrations are never paid.
+has at most one grant and an address too (unique constraints, also between concurrent calls: two accounts of one seed
+are one wallet), always of exactly 10000 sats (a check of the database), to its stable address. Historic disposable
+registrations are never paid.
 
 `welcomeGrant` of `POST live/address` and `GET live/account` is null without a grant (and while the switch is off), else
 `{ status, amountSats, address, txid, height, confirmations, reason }`:

@@ -97,8 +97,9 @@ export function waystoneModule(deps: WaystoneModuleDependencies = {}): SyncModul
         WAYSTONE_SHARED_NODE_METHODS,
       );
       const queue = new WaystoneSubmitClient(live.submit.port, live.submit.tokenPath, deps.call, deps.readToken);
-      const reserve = grantEnabled(config.environment) ? readReserve(env[GRANT_RESERVE_KEY_VARIABLE], log) : null;
-      return { jobs: [waystoneSharedJob(db, node, queue, log, Date.now, reserve)] };
+      const grantsOn = grantEnabled(config.environment);
+      const reserve = grantsOn ? readReserve(env[GRANT_RESERVE_KEY_VARIABLE], log) : null;
+      return { jobs: [waystoneSharedJob(db, node, queue, log, Date.now, reserve, grantsOn)] };
     }
     if (!live.node) {
       log.warn(

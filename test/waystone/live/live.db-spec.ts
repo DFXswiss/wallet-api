@@ -855,6 +855,55 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
         };
       };
 
+      it('needs the confirmation for every spend of a stable address, also by another account of the same key', async () => {
+        // Account A holds the address as stable; account B (the same key) can no longer register it as disposable.
+        await stableRegister(ACCOUNT);
+        expect(await failure(stableRegister(OTHER, SHARED, null))).toBe('409 WaystoneStableAddressLocked');
+        expect(await failure(stableRegister(OTHER, SHARED, false))).toBe('409 WaystoneStableAddressLocked');
+        expect(await failure(stableRegister(OTHER, LIVE_GATE_OFF))).toBe('409 WaystoneStableAddressLocked');
+        // As stable it may (the same wallet), and its prepares need the confirmation like A's.
+        await stableRegister(OTHER);
+        await setNode('ok', 200);
+        await addUtxo('aa'.repeat(32), 50_000, 100);
+        const prepared = await service.prepare(OTHER, { destination: DESTINATION, amountSats: 10_000 });
+        const signedTx = signed(prepared.unsignedTx, () => [
+          SIG,
+          prepared.inputs[0].leafScript,
+          prepared.inputs[0].controlBlock,
+        ]);
+        expect(await failure(service.submit(OTHER, { prepareId: prepared.prepareId, signedTx }, 'key'))).toBe(
+          '403 TransactionConfirmationRequired',
+        );
+      });
+
+      it('needs the confirmation for a prepare made while the address was still disposable', async () => {
+        // Account B registered the key as disposable first and prepared a payment; then A makes the address stable.
+        await stableRegister(OTHER, SHARED, null);
+        await setNode('ok', 200);
+        await addUtxo('aa'.repeat(32), 50_000, 100);
+        const prepared = await service.prepare(OTHER, { destination: DESTINATION, amountSats: 10_000 });
+        expect(await owner.query(`SELECT "stable" FROM "waystone_prepare"`)).toEqual([{ stable: false }]);
+        await stableRegister(ACCOUNT);
+        const signedTx = signed(prepared.unsignedTx, () => [
+          SIG,
+          prepared.inputs[0].leafScript,
+          prepared.inputs[0].controlBlock,
+        ]);
+        expect(await failure(service.submit(OTHER, { prepareId: prepared.prepareId, signedTx }, 'key'))).toBe(
+          '403 TransactionConfirmationRequired',
+        );
+        // The begin of the confirmation finds it as well (shared mode).
+        const config = {
+          get: (key: string) => ({ WAYSTONE_REGTEST_MODE: 'shared', ENVIRONMENT: 'loc' })[key],
+        } as never;
+        const targets = new WaystoneConfirmationTargets(api, config, featuresWith({}));
+        expect(await targets.find(OTHER, 'BitcoinRegtest', prepared.prepareId)).toMatchObject({
+          prepareId: prepared.prepareId,
+        });
+        // B's later disposable registration is refused; the address stays stable.
+        expect(await failure(stableRegister(OTHER, SHARED, null))).toBe('409 WaystoneStableAddressLocked');
+      });
+
       it('refuses a stable payment without the confirmation service (fail closed)', async () => {
         const { prepared, signedTx } = await prepareStable(service);
         expect(await failure(service.submit(ACCOUNT, { prepareId: prepared.prepareId, signedTx }, 'key'))).toBe(

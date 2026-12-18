@@ -37,7 +37,11 @@ describe('the operator reserve of the welcome grant (WAYSTONE_GRANT_RESERVE_KEY)
     ['upper-case hex', 'AB'.repeat(32), 'must be 64 lower-case hex digits'],
     ['a short value', 'ab'.repeat(31), 'must be 64 lower-case hex digits'],
     ['zero', '00'.repeat(32), 'is not a secp256k1 private key'],
-    ['the curve order', 'fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141', 'is not a secp256k1 private key'],
+    [
+      'the curve order',
+      'fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141',
+      'is not a secp256k1 private key',
+    ],
   ])('refuses %s and names only the variable', (_case, value, reason) => {
     let error: unknown;
     try {

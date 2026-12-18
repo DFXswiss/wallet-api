@@ -83,6 +83,11 @@ class NodeGone extends Error {}
  * signing starts the scan low enough also after a restart; a grant signed in a rolled-back run was never handed out
  * and is signed again). An unreachable queue leaves the payments and
  * grants queued and is logged; the node stays available.
+ *
+ * `grantsEnabled` is the switch `waystoneWelcomeGrant`. While it is off the job signs no grant and hands none to the
+ * producer (steps 5 and 6 leave the grants out). It still follows a grant whose transaction an earlier run handed out
+ * to its block (step 4: confirmation and reorg), so the reserve outputs of a transaction that may still be mined stay
+ * held and its status stays true (README.md, "Welcome grant", the declared exception of the switch).
  */
 export function waystoneSharedJob(
   db: SyncDatabase,
@@ -91,6 +96,7 @@ export function waystoneSharedJob(
   log: SyncLogger,
   now: () => number = Date.now,
   reserve: GrantReserve | null = null,
+  grantsEnabled = reserve !== null,
 ): SyncJob {
   const state = new WaystoneSyncStore(db);
   /** No call to the queue before this time (ms): the `Retry-After` of its last 429. */
@@ -297,7 +303,7 @@ export function waystoneSharedJob(
     }
   };
 
-  /** The queued payments, then the queued grants, each with the writes of its table. */
+  /** The queued payments, then (while the grant is on) the queued grants, each with the writes of its table. */
   const submittables = async (store: WaystoneSharedStore, grants: WaystoneGrantStore): Promise<Submittable[]> => [
     ...(await store.queuedPayments()).map((row) => ({
       row,
@@ -305,7 +311,7 @@ export function waystoneSharedJob(
       rejected: (reason: string) => store.rejected(row.id, reason),
       checked: () => store.queueChecked(row.id),
     })),
-    ...(await grants.queued()).map((row) => ({
+    ...(grantsEnabled ? await grants.queued() : []).map((row) => ({
       row,
       submitted: (height: number) => grants.submitted(row.id, height),
       rejected: async (reason: string) => {
@@ -349,7 +355,7 @@ export function waystoneSharedJob(
       // run, so only a transaction whose bytes an earlier run committed is ever handed out (the store's query says the
       // same). When this run rolls back after a submission, the grant stays queued with the identical bytes.
       const items = await submittables(store, grants);
-      if (reserve && caughtUp) {
+      if (grantsEnabled && reserve && caughtUp) {
         await signGrants(grants, reserve, nodeTip);
       }
       if (now() < queueNotBefore) {

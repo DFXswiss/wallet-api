@@ -282,7 +282,7 @@ export const WORKFLOWS: Record<string, WorkflowEntry> = {
     digest: 'f2b77ec652b0dd34',
   },
   'wallet-api-dev.yml': { ...cells(NONE, NONE, 'push'), digest: '4938d21d3f35bde5' },
-  'wallet-api-heavy.yml': { ...OFF, digest: 'e5731cf138b6db96' },
+  'wallet-api-heavy.yml': { ...OFF, digest: '47590c2dc02b5b62' },
   'wallet-api-prd.yml': { ...cells('push', NONE, NONE), digest: 'be428219addebee5' },
   'wallet-api-stg.yml': { ...cells(NONE, 'push', NONE), digest: 'f829d7b9bb94f0f8' },
 };
