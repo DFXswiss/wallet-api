@@ -474,8 +474,8 @@ configuration all run the whole light suite. Limit: the `*.db-spec.ts` tests and
 and are heavy (section "CI start rule"). A touched database test runs only by hand (`gh workflow run
 wallet-api-heavy.yml --ref <branch>`), and at the latest in stage 3, where the gate requires all three heavy jobs.
 
-Stage 2, release pull request `develop` -> `staging`: its own light checks only, as before. No review comment, no
-heavy suite.
+Stage 2, release pull request `develop` -> `staging`: the light checks only, from the push run of its head commit (the
+tip of `develop`; section "Default CI budget"). No review comment, no heavy suite.
 
 Stage 3, release pull request `staging` -> `main`: before every merge, on exactly its head,
 
@@ -779,8 +779,8 @@ platform App (`dfx-agent[bot]` with `user.type` `Bot`); for every other comment 
 checks out nothing and runs no code of the pull request. With `gh api` it reads the pull request and the comment and
 checks that the comment has a first-run title line naming a reviewer, that its JSON names the current head with zero
 defects (and, when it lists lanes, exactly `conformity-a` with `logic-a`), that the pull request is open, that its head
-branch is in this repository, that its base is exactly `develop` (a release pull request runs its own light checks, any
-other base gets none), that its head branch is none of `develop`, `staging` and `main` in any letter case (a back-merge into
+branch is in this repository, that its base is exactly `develop` (a release pull request takes the push run of its head
+commit, any other base gets none), that its head branch is none of `develop`, `staging` and `main` in any letter case (a back-merge into
 `develop`: its close is keyed by its number and would not cancel a dispatch run of that branch, and a case variant such
 as `Develop` would join the push group of `develop`, so the gate stops with a notice),
 and for a draft that it carries the label `ci` (any letter case). Then it checks the
@@ -916,8 +916,9 @@ an issue) takes no runner.
 ### What runs when
 
 Light checks (`.github/workflows/wallet-api-ci.yml`): Format, Lint, Build and Test, the required checks. They need no
-service, database, browser or Docker build and take well under a minute each (Format 27 s, Lint 32 s, Build 24 s, Test
-53 s on average). They start on `workflow_dispatch` (by the gate or a person, inputs `pr`
+service, database, browser or Docker build. In the changes recorded in `test/ci-budget.fixtures.ts` one light run
+took 218 to 296 runner-seconds for its four jobs, Test alone 130 to 201 s; Format, Lint and Build stay under a minute
+each. They start on `workflow_dispatch` (by the gate or a person, inputs `pr`
 and `head`) and on a push to `develop`, `staging` or `main`. They have no `pull_request` trigger: a release pull
 request takes the push run of its head commit, which puts the four checks on exactly that commit (section "Default CI
 budget"). There is no `labeled` and
@@ -928,7 +929,7 @@ the job condition as a guard, and no trigger of the light workflow uses it.
 
 Before Review 1 no CI runs on a pull request; only the review-process runs on the A38 comments above. What still
 runs then is no pull request run: the pushes to `develop`,
-`staging` and `main` (light checks, deploys, release automation; light checks about 1 minute, a deploy within 9
+`staging` and `main` (light checks, deploys, release automation; light checks 2 to 7 minutes of wall time in the recent push runs, a deploy within 9
 minutes, the release automation within 8), the guard's sweep at minutes 17 and 47 (up to 45 minutes), the status
 sweep every 10 minutes (up to 3 minutes), and the release gate of `main` (job `judge`, up to 3 minutes) on its sweep
 every 10 minutes, on the completion of a run on `staging` that was not skipped (`workflow_run`) and on a release record
