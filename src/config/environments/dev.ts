@@ -44,6 +44,6 @@ export const DevEnvironment: EnvironmentConfig = {
     walletSettings: true, // GET and POST /v1/wallet/settings: the display currency of the account
     // waystoneRegtest: the regtest prepare and verify routes and the live regtest path (POST live/*, GET live/account),
     // which mines only on the isolated regtest node and never broadcasts elsewhere.
-    waystoneRegtest: false,
+    waystoneRegtest: true,
   },
 };
