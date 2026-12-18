@@ -747,6 +747,28 @@ Choose automatic checks by the risk of the change, the value of early feedback a
 Prioritize fast checks that catch consequential failures and avoid duplicate work. Move all work beyond the budget to
 manually triggered workflows. Required checks remain required even when run manually.
 
+What one change starts by default (manual-only: the heavy suites and every `workflow_dispatch` start by a person;
+the sweeps on `schedule` and the runs on review comments belong to no change):
+
+- Push to `develop`: the light checks, the DEV deploy, `auto-release-pr.yaml`; on the release pull request into
+  `staging` its three signals (`a38 pr event`, `Release PR author`, `Release source branch`), and as follow-ups
+  `release-pr-status.yml` and the guard.
+- Push to `staging`: the light checks, the STG deploy, `auto-release-pr.yaml`; on the release pull request into
+  `main` its three signals and the verdict run of `release-gate-main.yml`, and as follow-ups `release-pr-status.yml`,
+  the guard and the release gate's `judge`.
+- Push to `main`: the light checks, the PRD deploy, `ensure-branches.yml` (the guard and the release gate skip their
+  jobs for it).
+- A pull request into `develop`: nothing before Review 1 (the cancellers skip their jobs); per reviewed head the gate,
+  the dispatched light checks and the guard on the comment and on the completion.
+
+A release pull request takes the push run of its head commit as its light checks; the light workflow has no
+`pull_request` trigger. Before that, every release head ran the four light jobs twice on the same tree, and the
+recorded changes of `develop` (611 to 717 runner-seconds) and `staging` (677 and 857) broke the budget. Measured with
+the current workflows the same changes use `develop` 368 to 437, `staging` 433 and 534, `main` 338 and a reviewed
+head of a feature branch 395 runner-seconds (`test/ci-budget.fixtures.ts` names every run, the method and what was not
+read per run; `test/ci-budget.spec.ts` checks the budget, the boundary and that the workflows still match). These are
+measurements of single runs, no hard maximum: the light job Test alone took 130 to 201 s in them.
+
 ### The gate
 
 `.github/workflows/ci-after-review-1.yml` ("ci after review 1") runs on every new issue comment, but its only job runs
