@@ -34,6 +34,11 @@ export async function buildSparkSdk(module: SdkModule, build: SparkSdkBuild): Pr
   // ask a third-party server about an input.
   config.useDefaultExternalInputParsers = false;
   config.externalInputParsers = [];
+  // The Lightning address is off (docs/lightning-address.md, section 12, step L0): no LNURL server. The SDK's mainnet
+  // default names Breez's hosted server (`breez.tips`); with it, every `syncWallet` would read the payment metadata
+  // from that server and ask the device to sign a `metadata` message for it. Without a domain the SDK builds no LNURL
+  // server client, so it neither asks for that signature nor calls such a server (test/sync/spark/spark-sdk-lnurl.spec.ts).
+  config.lnurlDomain = undefined;
   let builder = module.SdkBuilder.newWithSigner(config, build.signers.breez, build.signers.spark)
     .withChainService(build.chain)
     .withFiatService(sparkFiatService)
