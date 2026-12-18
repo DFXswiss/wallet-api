@@ -1,11 +1,13 @@
 import { SyncDatabase } from '../../src/sync/database';
 import {
+  SYNC_MODULE_NAMES,
   SyncDependencies,
   SyncModuleFactory,
   coreModule,
   databaseJob,
   defaultDependencies,
   runFromProcess,
+  selectedModules,
   startSync,
 } from '../../src/sync/sync-app';
 import { portfolioModule } from '../../src/sync/portfolio/portfolio.module';
@@ -134,6 +136,47 @@ describe('startSync', () => {
     expect(defaults.modules[4]).toBe(portfolioModule);
     const connected = defaults.connect('postgres://nobody@127.0.0.1:1/none', new MemoryLogger());
     await connected.close();
+  });
+});
+
+describe('SYNC_MODULES: the parts a dedicated worker runs', () => {
+  it('runs every part while it is unset or empty', () => {
+    for (const value of [undefined, '', '  ']) {
+      expect(selectedModules({ SYNC_MODULES: value })).toBeNull();
+      expect(defaultDependencies({ SYNC_MODULES: value }).modules).toHaveLength(8);
+    }
+  });
+
+  it('runs the core part and only the named parts', () => {
+    const only = defaultDependencies({ SYNC_MODULES: 'waystone' }).modules;
+    expect(only).toHaveLength(2);
+    expect(only[0]).toBe(coreModule);
+    const two = defaultDependencies({ SYNC_MODULES: ' prices , portfolio ' }).modules;
+    expect(two).toEqual([coreModule, pricesModule, portfolioModule]);
+    expect([...(selectedModules({ SYNC_MODULES: [...SYNC_MODULE_NAMES].join(',') }) ?? [])]).toEqual([
+      ...SYNC_MODULE_NAMES,
+    ]);
+  });
+
+  it.each(['waystone,', 'Waystone', 'waystone,unknown', ','])('refuses %j and names only the variable', (value) => {
+    expect(() => selectedModules({ SYNC_MODULES: value })).toThrow(
+      `SYNC_MODULES may name only ${SYNC_MODULE_NAMES.join(', ')}`,
+    );
+  });
+
+  it('fails the start of the process for a wrong value, before it opens anything', async () => {
+    const write = jest.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    const proc: { env: Record<string, string>; exitCode?: number | string; once: jest.Mock } = {
+      env: { ...env, SYNC_MODULES: 'nothing' },
+      once: jest.fn(),
+    };
+    try {
+      await expect(runFromProcess(proc)).resolves.toBeUndefined();
+      expect(proc.exitCode).toBe(1);
+      expect(proc.once).not.toHaveBeenCalled();
+    } finally {
+      write.mockRestore();
+    }
   });
 });
 

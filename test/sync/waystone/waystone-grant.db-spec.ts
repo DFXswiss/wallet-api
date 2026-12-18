@@ -16,6 +16,8 @@ import {
 } from '../../../src/sync/waystone/waystone-node-client';
 import { GRANTS_PER_HOUR, GRANT_SIGN_BATCH, waystoneSharedJob } from '../../../src/sync/waystone/waystone-shared-job';
 import { WaystoneSubmitClient } from '../../../src/sync/waystone/waystone-submit-client';
+import { waystoneWorkerGrants } from '../../../src/sync/waystone/waystone-worker-grants';
+import { JobStateStore } from '../../../src/sync/job-state.store';
 import { liveOutput } from '../../../src/waystone/live/live-keys';
 import { fromHex, toHex } from '../../../src/waystone/p2mr';
 import { freshSchema, testDatabaseUrl } from '../support/database';
@@ -387,6 +389,96 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
     expect(await grant()).toMatchObject({ status: 'confirmed', block_hash: again, height: 102 });
     expect(await incoming()).toEqual([{ txid: signed.txid, vout: 0, amount_sats: '10000', height: 102 }]);
     expect(await inputs()).toHaveLength(1);
+  });
+
+  it('runs the job, its grants and its job state under a dedicated role with exactly the documented rights', async () => {
+    const role = 'waystone_sync_narrow_test';
+    await owner.query(
+      `DO $$ BEGIN
+         IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${role}') THEN
+           EXECUTE 'DROP OWNED BY ${role}';
+           EXECUTE 'DROP ROLE ${role}';
+         END IF;
+       END $$`,
+    );
+    await owner.query(`CREATE ROLE "${role}" NOLOGIN`);
+    for (const statement of waystoneWorkerGrants(role)) {
+      await owner.query(statement);
+    }
+    // No membership in any role: only the rights above.
+    expect(
+      await owner.query(
+        `SELECT count(*)::int AS "n" FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.member WHERE r.rolname = $1`,
+        [role],
+      ),
+    ).toEqual([{ n: 0 }]);
+    const narrow = SyncDatabase.connect(roleUrl(role), new MemoryLogger());
+    try {
+      await addGrant();
+      await owner.query(
+        `INSERT INTO "waystone_live_address" ("wallet_account_id", "key_type", "public_key", "address", "script_pubkey",
+           "leaf_script", "control_block", "key_version") VALUES ($1, 'secp521r1', 'aa', $2, $3, 'bb', 'cc', 161)`,
+        [ACCOUNT, LIVE.address, SCRIPT],
+      );
+      await owner.query(
+        `INSERT INTO "waystone_faucet_request" ("id", "wallet_account_id", "address")
+         VALUES ('00000000-0000-4000-8000-00000000f001', $1, 'x')`,
+        [ACCOUNT],
+      );
+      node.unspents = [reserveOutput('aa'.repeat(32), 50, 1)];
+      const job = waystoneSharedJob(
+        narrow,
+        new WaystoneNodeClient(
+          nodePort,
+          '/c',
+          undefined,
+          async () => MOCK_COOKIE,
+          NODE_TIMEOUT_MS,
+          WAYSTONE_SHARED_NODE_METHODS,
+        ),
+        new WaystoneSubmitClient(queuePort, '/t', undefined, async () => MOCK_TOKEN),
+        log,
+        Date.now,
+        RESERVE,
+      );
+      await job.run();
+      const signed = await grant();
+      expect(signed).toMatchObject({ status: 'queued' });
+      knowTxid(signed);
+      await job.run();
+      node.mineTxids([signed.txid]);
+      await job.run();
+      expect(await grant()).toMatchObject({ status: 'confirmed', txid: signed.txid });
+      expect(await owner.query(`SELECT "status" FROM "waystone_faucet_request"`)).toEqual([{ status: 'failed' }]);
+      expect(await owner.query(`SELECT "status" FROM "waystone_node_state"`)).toEqual([{ status: 'ok' }]);
+      // The job runner's state.
+      const state = new JobStateStore(narrow);
+      await state.recordRun('waystone.shared');
+      await state.recordSuccess('waystone.shared', 0);
+      await state.recordFailure('waystone.shared', new Error('x'));
+      // Nothing else: no account, no Bitcoin, Spark or portfolio table, no write of wallet-api's columns.
+      for (const sql of [
+        `SELECT 1 FROM "wallet_account"`,
+        `SELECT 1 FROM "btc_utxo"`,
+        `SELECT 1 FROM "spark_wallet_state"`,
+        `SELECT 1 FROM "portfolio_point"`,
+        `SELECT "public_key" FROM "waystone_live_address"`,
+        `SELECT 1 FROM "waystone_prepare"`,
+        `INSERT INTO "waystone_grant" ("id", "address", "script_pubkey") VALUES (gen_random_uuid(), 'a', 's')`,
+        `UPDATE "waystone_grant" SET "address" = 'b'`,
+        `UPDATE "waystone_payment" SET "signed_tx" = '00'`,
+        `DELETE FROM "waystone_grant_input"`,
+      ]) {
+        await expect(narrow.query(sql)).rejects.toThrow(/permission denied/);
+      }
+    } finally {
+      await narrow.close();
+      await owner.query(`DROP OWNED BY "${role}"`);
+      await owner.query(`DROP ROLE "${role}"`);
+    }
+    expect(() => waystoneWorkerGrants('Bad-Role')).toThrow(
+      'the role of the Waystone worker must be a lower-case SQL identifier',
+    );
   });
 
   it('fails the run when a pending grant changed while it was signed (it never does under the row lock)', async () => {
