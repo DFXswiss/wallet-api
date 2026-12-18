@@ -1,0 +1,95 @@
+import type { Queryable, SyncDatabase } from '../database';
+
+/** The rows of the Waystone regtest path the sync service reads and writes, through its own role. */
+export type WaystoneUtxo = {
+  txid: string;
+  vout: number;
+  scriptPubKey: string;
+  amountSats: number;
+  height: number;
+  coinbase: boolean;
+};
+
+/** Requests and payments one run works off at most. */
+export const WAYSTONE_BATCH = 10;
+
+export class WaystoneSyncStore {
+  constructor(private readonly db: SyncDatabase) {}
+
+  async writeNodeState(status: 'ok' | 'unavailable', height: number | null, reason: string | null): Promise<void> {
+    await this.db.query(
+      `INSERT INTO "waystone_node_state" ("id", "status", "height", "reason", "checked_at") VALUES (1, $1, $2, $3, now())
+       ON CONFLICT ("id") DO UPDATE SET "status" = $1, "height" = COALESCE($2, "waystone_node_state"."height"),
+         "reason" = $3, "checked_at" = now()`,
+      [status, height, reason],
+    );
+  }
+
+  queuedFaucetRequests(): Promise<{ id: string; address: string }[]> {
+    return this.db.query(
+      `SELECT "id", "address" FROM "waystone_faucet_request" WHERE "status" = 'queued'
+        ORDER BY "created_at", "id" LIMIT $1`,
+      [WAYSTONE_BATCH],
+    );
+  }
+
+  async faucetPaid(id: string, txid: string, blockHash: string, height: number): Promise<void> {
+    await this.db.query(
+      `UPDATE "waystone_faucet_request" SET "status" = 'paid', "txid" = $2, "block_hash" = $3, "height" = $4,
+         "updated_at" = now() WHERE "id" = $1 AND "status" = 'queued'`,
+      [id, txid, blockHash, height],
+    );
+  }
+
+  async faucetFailed(id: string, reason: string): Promise<void> {
+    await this.db.query(
+      `UPDATE "waystone_faucet_request" SET "status" = 'failed', "reason" = $2, "updated_at" = now()
+        WHERE "id" = $1 AND "status" = 'queued'`,
+      [id, reason],
+    );
+  }
+
+  queuedPayments(): Promise<{ id: string; signed_tx: string }[]> {
+    return this.db.query(
+      `SELECT "id", "signed_tx" FROM "waystone_payment" WHERE "status" = 'queued' ORDER BY "created_at", "id" LIMIT $1`,
+      [WAYSTONE_BATCH],
+    );
+  }
+
+  async paymentConfirmed(id: string, blockHash: string, height: number): Promise<void> {
+    await this.db.query(
+      `UPDATE "waystone_payment" SET "status" = 'confirmed', "block_hash" = $2, "height" = $3, "updated_at" = now()
+        WHERE "id" = $1 AND "status" = 'queued'`,
+      [id, blockHash, height],
+    );
+  }
+
+  async paymentRejected(id: string, reason: string): Promise<void> {
+    await this.db.query(
+      `UPDATE "waystone_payment" SET "status" = 'rejected', "reason" = $2, "updated_at" = now()
+        WHERE "id" = $1 AND "status" = 'queued'`,
+      [id, reason],
+    );
+  }
+
+  async liveScripts(): Promise<string[]> {
+    const rows = await this.db.query<{ script_pubkey: string }>(
+      `SELECT DISTINCT "script_pubkey" FROM "waystone_live_address" ORDER BY "script_pubkey"`,
+    );
+    return rows.map((row) => row.script_pubkey);
+  }
+
+  /** Replaces the stored UTXOs with the ones of the last scan, in one transaction. */
+  async replaceUtxos(utxos: readonly WaystoneUtxo[]): Promise<void> {
+    await this.db.transaction(async (tx: Queryable) => {
+      await tx.query(`DELETE FROM "waystone_utxo"`);
+      for (const utxo of utxos) {
+        await tx.query(
+          `INSERT INTO "waystone_utxo" ("txid", "vout", "script_pubkey", "amount_sats", "height", "coinbase")
+           VALUES ($1, $2, $3, $4, $5, $6)`,
+          [utxo.txid, utxo.vout, utxo.scriptPubKey, utxo.amountSats, utxo.height, utxo.coinbase],
+        );
+      }
+    });
+  }
+}

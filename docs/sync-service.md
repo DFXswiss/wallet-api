@@ -868,6 +868,30 @@ again.
   redirect and have a time limit (30 s) and a size limit (16 MiB). The fiat balance requests send the same credential
   and, for the history, the currency, the start time, and the page size (15 s, 1 MiB; section "Fiat balances").
 
+## Waystone regtest node
+
+The live regtest path of the Waystone experiment (README.md, "Live regtest path") has one job, `waystone.regtest`
+(every 10 s, `src/sync/waystone/`). It exists only while the feature `waystoneRegtest` of the environment is on, the
+environment answers `BitcoinRegtest` (never `prd`), and `WAYSTONE_REGTEST_NODE_RPC_PORT` and
+`WAYSTONE_REGTEST_NODE_COOKIE_PATH` are set; with the feature on and either missing, the module warns and has no job.
+
+- **The node.** A patched, isolated regtest node on `127.0.0.1` (no host or URL variable), reached only through
+  `src/sync/waystone/waystone-node-client.ts`: JSON-RPC over HTTP with the node's cookie file, read again for every
+  call, 30 s per call. Only `getblockchaininfo`, `getblockcount`, `getblockhash`, `getblock` (verbosity 2),
+  `generatetoaddress`, `generateblock`, `scantxoutset` (only `start` with `raw(<stored script>)`) and
+  `getrawtransaction` can be called.
+- **Each run.** `getblockchaininfo` must answer `chain` `regtest` and `waystone_experimental` `true`; otherwise the job
+  records the node as unavailable with the reason and does nothing else. Then it pays the queued faucet requests
+  (`generatetoaddress(1, address)`, then 100 blocks to the burn address so the coinbase output matures; `paid` or, on
+  an error answer of the node, `failed` with its reason), mines each queued payment alone with
+  `generateblock(<burn address>, [<signed transaction>])` (`confirmed`, or `rejected` with the node's reason), replaces
+  `waystone_utxo` with `scantxoutset` of the stored live scripts, and records the node as `ok` with its height.
+- **An unreachable node.** No cookie, no connection, a timeout or an answer that is no JSON-RPC answer: the run records
+  the node as unavailable (keeping the last height), and requests and payments stay queued for the next run. The
+  routes answer 503 `WaystoneNodeUnavailable` once the last `ok` is older than a minute.
+- **Rows.** The sync role reads only the scripts of `waystone_live_address`, the queued faucet requests and payments,
+  and writes their results, `waystone_utxo` and `waystone_node_state` (migration `1799240000000-WaystoneRegtest`).
+
 ## Health and metrics
 
 - `GET /health`, body `{"status":...,"jobs":[...],"checks":[...]}`:

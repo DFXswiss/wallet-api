@@ -11,6 +11,7 @@ import { SyncMetrics } from './metrics';
 import { portfolioModule } from './portfolio/portfolio.module';
 import { pricesModule } from './prices/prices.module';
 import { sparkModule } from './spark/spark-module';
+import { waystoneModule } from './waystone/waystone.module';
 
 /** What a part of the sync service (Bitcoin, prices, Spark, later lookups, ...) gets when it is built. */
 export type SyncContext = {
@@ -58,7 +59,16 @@ export type SyncDependencies = {
 export const defaultDependencies = (): SyncDependencies => ({
   connect: (url, log) => SyncDatabase.connect(url, log),
   log: new JsonLogger(),
-  modules: [coreModule, pricesModule, bitcoinModule(), sparkModule(), portfolioModule, dfxModule(), dfxFiatModule()],
+  modules: [
+    coreModule,
+    pricesModule,
+    bitcoinModule(),
+    sparkModule(),
+    portfolioModule,
+    dfxModule(),
+    dfxFiatModule(),
+    waystoneModule(),
+  ],
 });
 
 export type RunningSync = {

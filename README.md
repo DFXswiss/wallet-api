@@ -348,10 +348,12 @@ field or value of a route that stays on refuses it while off as named below, wit
 - `walletSettings`: `GET` and `POST /v1/wallet/settings`, the settings of the account (its display currency), stored by
   this service instead of on the device (section "Wallet settings").
 - `waystoneRegtest`: `POST /v1/wallet/waystone/regtest/prepare` and `POST /v1/wallet/waystone/regtest/verify`, a
-  regtest-only P2MR (BIP-360) experiment for the Waystone proposal (section "Waystone regtest experiment"). While it
-  is off, both answer 403 `WalletFeatureDisabled` before the session check. While it is on, both answer 403
-  `WaystoneRegtestUnavailable` where this service does not answer `BitcoinRegtest` (on `prd`), whatever the switch
-  says.
+  regtest-only P2MR (BIP-360) experiment for the Waystone proposal, and the five routes of its live regtest path
+  (`/v1/wallet/waystone/regtest/live/*`) with the sync job of the patched regtest node (section "Waystone regtest
+  experiment"). While it is off, every route answers 403 `WalletFeatureDisabled` before the session check and the
+  sync service has no job for the node. While it is on, every route answers 403 `WaystoneRegtestUnavailable` where
+  this service does not answer `BitcoinRegtest` (on `prd`), and the live routes need the node variables of section
+  "Live regtest path" (503 `WaystoneNodeUnavailable` without them).
 
 ## Assets
 
@@ -2797,8 +2799,9 @@ which reads and writes only the database of this service. The answers carry `Cac
 ## Waystone regtest experiment
 
 An experiment for the passkey wallet with P2MR (Pay to Merkle Root, BIP-360) outputs, the output type the Waystone
-proposal for a post-quantum upgrade builds on. It is regtest only and nothing of it reaches a network: the spend is
-synthetic and never broadcast, and nothing is stored. The device makes a disposable key for each run; the routes need no
+proposal for a post-quantum upgrade builds on. It is regtest only and nothing of it reaches a network. `prepare` and
+`verify` compute in the process: their spend is synthetic and never broadcast, and they store nothing. The live path
+(below) uses an isolated regtest node through the sync service. The device makes a disposable key for each run; the routes need no
 key of the account and no secret, so a password account gets exactly what a PRF account gets.
 
 The routes belong to the feature `waystoneRegtest` (section "Features"; its switch is in
@@ -2853,6 +2856,68 @@ merkleRoot? }`, the last two once the control block has a valid size and control
   byte, one of 0x01, 0x02, 0x03, 0x81, 0x82, 0x83 (`invalid-hash-type`, also for `SIGHASH_SINGLE` without an output at
   the input's index); any other length is `invalid-signature`, and so is a signature that does not verify (BIP-340
   over the BIP-341/342 signature hash, the annex included when there is one).
+
+### Live regtest path
+
+The live path lets the device fund a demo address on a patched, isolated regtest node that knows the Waystone demo
+leaf, and spend from it. It is regtest play money only: the node mines every block itself, nothing reaches another
+node or network, and nothing here is consensus, relay or broadcast support. The routes read and write only the
+database of this service; only the sync service talks to the node (docs/sync-service.md, "Waystone regtest node";
+docs/architecture-rule.md). The routes need no key of the account and no secret, so a password account gets exactly
+what a PRF account gets.
+
+It is on only while the feature `waystoneRegtest` is on and both of these variables are set, for wallet-api and the
+sync service alike; the node is always on `127.0.0.1` (there is no host or URL variable):
+
+- `WAYSTONE_REGTEST_NODE_RPC_PORT`: the RPC port of the node, an integer from 1 to 65535.
+- `WAYSTONE_REGTEST_NODE_COOKIE_PATH`: the cookie file of the node, read by the sync service for every call.
+- `WAYSTONE_REGTEST_EXPLORER_URL` (optional): answered as `explorerUrl` only when it is exactly
+  `http://127.0.0.1:<port>/`; any other value is ignored and logged.
+
+The checks run in this order: the feature (403 `WalletFeatureDisabled`), the session (401), the JSON types (400
+`BadRequest`), the budget of the account (120 writes and 600 reads of the live routes per hour and instance; 429
+`WaystoneRateLimited` with `Retry-After`), the network (403 `WaystoneRegtestUnavailable` where `BitcoinRegtest` is not
+answered, so always on `prd`), the node (503 `WaystoneNodeUnavailable` without the two variables, and, on every route
+but `account`, while the sync service has not seen the node usable within the last minute), then the route. The node
+is usable while `getblockchaininfo` answers `chain` `regtest` and `waystone_experimental` `true` (the field of the
+patched node); the sync service checks it before every run. The answers carry `Cache-Control: no-store`.
+
+- `POST /v1/wallet/waystone/regtest/live/address`: `{ keyType, publicKey, address }` stores the one live address of
+  the account (a new one replaces it) and answers 200 `{ address, scriptPubKey }`. `keyType` is `secp521r1` (a 66-byte
+  coordinate below p, flag 0xa1) or `secp256k1+secp521r1` (a BIP-340 x-only key that lifts, then such a coordinate:
+  98 bytes, flag 0xa3), `publicKey` lower-case hex, else 400 `WaystonePublicKeyInvalid`. The service computes the tree
+  itself: leaf 0 is one push of `flag || key` (direct up to 75 bytes, else `OP_PUSHDATA1`) and `OP_CHECKSIG`, leaf 1
+  `029000b275` and leaf 0, both of the demo leaf version 0xc2, the P2MR root and its `bcrt1z` address; another
+  `address` is 400 `WaystoneAddressMismatch`. Whether a signature of the key is valid is judged by the node.
+- `POST /v1/wallet/waystone/regtest/live/faucet`: `{}` queues a request for coins to the live address (409
+  `WaystoneAddressMissing` without one) and answers 200 `{ requestId, status: 'queued' }`. At most 2 requests per
+  account and 20 of all accounts per hour, else 429 `WaystoneFaucetLimited` with `Retry-After` (and `retryAfter`). The
+  sync service pays it with `generatetoaddress(1, address)` and then mines 100 blocks to a burn address (one OP_TRUE
+  leaf of version 0xc0), so the coinbase output can be spent; the request becomes `paid` (txid, block hash, height) or
+  `failed` with the node's reason.
+- `GET /v1/wallet/waystone/regtest/live/account`: 200 `{ address, keyType, balanceSats, utxos: [{ txid, vout,
+amountSats, height, confirmations }], faucet: { remaining, nextAt, requests: [...] }, payments: [...], node: { status,
+height }, explorerUrl }` from the database: the UTXOs of the live address as the sync service last scanned them
+  (`scantxoutset` of the stored scripts), the last 20 faucet requests and payments, and the state of the node.
+- `POST /v1/wallet/waystone/regtest/live/prepare`: `{ destination, amountSats }`, a `bcrt1z` address with a 32-byte
+  program (else 400 `WaystoneDestinationInvalid`) and at least 1000 sats (else 400 `WaystoneAmountInvalid`). It spends
+  the confirmed UTXOs of the live address, largest first, at most 8, without coinbase outputs of fewer than 100
+  confirmations, pays a fee of 1000 sats and the change back to the live address, and answers 200 `{ prepareId,
+unsignedTx, prevouts, inputs: [{ index, leafScript, controlBlock }], hashType: 1, keyVersion, feeSats, changeSats,
+expiresAt }` (`keyVersion` is the flag of the key). Its UTXOs are held for 10 minutes or, once submitted, until the
+  payment is rejected. 409 `WaystoneAddressMissing` without a live address, 409 `WaystoneUtxoLocked` when only held
+  UTXOs would be enough, 422 `WaystoneInsufficientFunds` otherwise.
+- `POST /v1/wallet/waystone/regtest/live/submit`: `{ prepareId, signedTx }` queues the signed payment once and answers
+  200 `{ paymentId, txid, status: 'queued' }`. 404 `WaystonePrepareNotFound` for a prepare of another account or none,
+  409 `WaystonePrepareUsed` for a second submit, 410 `WaystonePrepareExpired` after 10 minutes, 400
+  `WaystoneRequestInvalid` for a transaction that cannot be read, 400 `WaystoneTransactionMismatch` when the
+  transaction without its witnesses is not the prepared one, 400 `WaystoneWitnessInvalid` unless every witness is
+  exactly `[signature, leafScript, controlBlock]` of the prepared leaf. The signatures are judged by the node: the
+  sync service mines the transaction alone into a block with `generateblock` (no mempool), and the payment becomes
+  `confirmed` (block hash, height) or `rejected` with the node's reason, for example
+  `block-script-verify-flag-failed (Invalid Schnorr signature)`; while the node cannot be reached it stays `queued`.
+
+The tables are those of the migration `1799240000000-WaystoneRegtest`; they go with their account.
 
 ## DFX history
 

@@ -8,7 +8,7 @@ import { REGTEST_ENVIRONMENTS } from '../bitcoin/chain/chain-networks';
 import { walletError } from '../common/wallet-error';
 import { RequireWalletFeature, WalletFeatureGuard } from '../config/wallet-feature.guard';
 import { P2MR_VERIFY_ERRORS, P2mrVerifyResult } from './p2mr-verify';
-import { WaystoneRegtestLimiter } from './waystone-regtest.limiter';
+import { WaystoneBudget, WaystoneRegtestLimiter } from './waystone-regtest.limiter';
 import { PrepareAnswer, VerifyRequest, WaystoneRegtestService } from './waystone-regtest.service';
 
 // The decorators check only the JSON types (400 `BadRequest`); the values are checked by the service (400
@@ -59,6 +59,30 @@ export class WaystoneVerifyAnswerDto implements P2mrVerifyResult {
 }
 
 /**
+ * The checks of every Waystone route after the guards and the JSON types: the per-account budget (429
+ * `WaystoneRateLimited` with `Retry-After`), then the regtest check (403 `WaystoneRegtestUnavailable` where this
+ * service does not answer `BitcoinRegtest`, also without an `ENVIRONMENT`).
+ */
+export function admitWaystone(
+  limiter: WaystoneRegtestLimiter,
+  config: ConfigService,
+  kind: WaystoneBudget,
+  request: AuthenticatedRequest,
+  response: Response,
+): string {
+  const walletAccountId = request.walletAccountId as string;
+  const retryAfter = limiter.take(kind, walletAccountId);
+  if (retryAfter !== undefined) {
+    response.setHeader('Retry-After', String(retryAfter));
+    throw walletError(429, 'WaystoneRateLimited');
+  }
+  if (!REGTEST_ENVIRONMENTS.includes(config.get<string>('ENVIRONMENT') ?? '')) {
+    throw walletError(403, 'WaystoneRegtestUnavailable');
+  }
+  return walletAccountId;
+}
+
+/**
  * `/v1/wallet/waystone/regtest` (feature `waystoneRegtest`, README.md "Waystone regtest experiment"): a regtest-only
  * P2MR (BIP-360) experiment, computed in the process. Order: WalletFeatureGuard (403 `WalletFeatureDisabled` while the
  * feature is off), SessionGuard (401), the ValidationPipe (JSON types only), the per-account budget (429
@@ -78,15 +102,8 @@ export class WaystoneRegtestController {
     private readonly config: ConfigService,
   ) {}
 
-  private admit(kind: 'prepare' | 'verify', request: AuthenticatedRequest, response: Response): void {
-    const retryAfter = this.limiter.take(kind, request.walletAccountId as string);
-    if (retryAfter !== undefined) {
-      response.setHeader('Retry-After', String(retryAfter));
-      throw walletError(429, 'WaystoneRateLimited');
-    }
-    if (!REGTEST_ENVIRONMENTS.includes(this.config.get<string>('ENVIRONMENT') ?? '')) {
-      throw walletError(403, 'WaystoneRegtestUnavailable');
-    }
+  private admit(kind: WaystoneBudget, request: AuthenticatedRequest, response: Response): void {
+    admitWaystone(this.limiter, this.config, kind, request, response);
   }
 
   @Post('prepare')
