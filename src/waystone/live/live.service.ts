@@ -4,6 +4,7 @@ import { DataSource, EntityManager } from 'typeorm';
 import { walletError } from '../../common/wallet-error';
 import { Bytes, fromHex, toHex } from '../p2mr';
 import { Transaction, parseTransaction, serializeTransaction } from '../p2mr-transaction';
+import type { WaystoneMode } from './live-config';
 import { LiveKeyType, isLiveKey, isLiveKeyType, liveOutput, p2mrScriptOfAddress, txidOf } from './live-keys';
 
 /** Faucet requests per account and per hour, and of all accounts together. */
@@ -47,6 +48,8 @@ export type LiveAccountAnswer = {
   balanceSats: number;
   utxos: { txid: string; vout: number; amountSats: number; height: number; confirmations: number }[];
   faucet: {
+    /** Whether the faucet is offered at all: true in the isolated mode, false in the shared mode. */
+    available: boolean;
     remaining: number;
     nextAt: string | null;
     requests: {
@@ -70,6 +73,8 @@ export type LiveAccountAnswer = {
   }[];
   node: LiveNodeState;
   explorerUrl: string | null;
+  /** `isolated` (the harness node) or `shared` (the shared DEV network: no faucet). */
+  mode: WaystoneMode;
 };
 
 export type LivePrepareAnswer = {
@@ -190,12 +195,18 @@ export class WaystoneLiveService {
   }
 
   /** The live account from the database: address, UTXOs, faucet, payments, and the node. */
-  async account(walletAccountId: string, explorerUrl: string | null): Promise<LiveAccountAnswer> {
+  async account(
+    walletAccountId: string,
+    explorerUrl: string | null,
+    mode: WaystoneMode = 'isolated',
+  ): Promise<LiveAccountAnswer> {
     const manager = this.dataSource.manager;
     const node = await this.nodeState(manager);
     const address = await this.address(manager, walletAccountId);
     const utxos = address ? await this.utxos(manager, address.script_pubkey) : [];
-    const window = await this.faucetWindow(manager, walletAccountId);
+    // The shared network has no faucet: nothing remains and nothing frees.
+    const window: FaucetWindow =
+      mode === 'shared' ? { remaining: 0, nextAt: null } : await this.faucetWindow(manager, walletAccountId);
     const requests = (await manager.query(
       `SELECT "id", "status", "txid", "block_hash", "height", "reason", "created_at" FROM "waystone_faucet_request"
         WHERE "wallet_account_id" = $1 ORDER BY "created_at" DESC, "id" LIMIT $2`,
@@ -234,6 +245,7 @@ export class WaystoneLiveService {
         confirmations: node.height === null ? 0 : Math.max(0, node.height - utxo.height + 1),
       })),
       faucet: {
+        available: mode !== 'shared',
         remaining: window.remaining,
         nextAt: iso(window.nextAt),
         requests: requests.map((row) => ({
@@ -257,6 +269,7 @@ export class WaystoneLiveService {
       })),
       node,
       explorerUrl,
+      mode,
     };
   }
 

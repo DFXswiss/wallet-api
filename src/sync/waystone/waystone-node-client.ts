@@ -20,6 +20,18 @@ export const WAYSTONE_NODE_METHODS = [
   'getrawtransaction',
 ] as const;
 
+/**
+ * The methods of the shared mode (live-config.ts): read only. No `generate*`, no `sendrawtransaction`: payments go to
+ * the producer's submission queue, and the node is only read to see them in its blocks.
+ */
+export const WAYSTONE_SHARED_NODE_METHODS = [
+  'getblockchaininfo',
+  'getblockcount',
+  'getblockhash',
+  'getblock',
+  'scantxoutset',
+] as const;
+
 export type WaystoneNodeMethod = (typeof WAYSTONE_NODE_METHODS)[number];
 
 /** The node answered the call with an error: its message is the node's reason. */
@@ -31,6 +43,8 @@ export class NodeUnreachableError extends Error {}
 export type NodeBlock = {
   hash: string;
   height: number;
+  /** The parent block; absent only for the genesis block. */
+  previousblockhash?: string;
   tx: { txid: string; vout: { value: number; scriptPubKey: { hex: string } }[] }[];
 };
 export type NodeUnspent = {
@@ -86,6 +100,7 @@ export class WaystoneNodeClient {
     private readonly post: PostJson = postJson,
     private readonly readCookie: (path: string) => Promise<string> = (path) => readFile(path, 'utf8'),
     private readonly timeoutMs = NODE_TIMEOUT_MS,
+    private readonly methods: readonly WaystoneNodeMethod[] = WAYSTONE_NODE_METHODS,
   ) {}
 
   getBlockchainInfo(): Promise<{ chain: string; blocks: number; waystone_experimental?: unknown }> {
@@ -130,7 +145,7 @@ export class WaystoneNodeClient {
   }
 
   private async call<T>(method: WaystoneNodeMethod, params: unknown[]): Promise<T> {
-    if (!(WAYSTONE_NODE_METHODS as readonly string[]).includes(method)) {
+    if (!this.methods.includes(method)) {
       throw new Error(`the node method ${method} is not allowed`);
     }
     let answer: { status: number; body: string };
