@@ -194,9 +194,11 @@ The heavy suites need a Postgres database. They are no required check and start 
   the migration `1799170000000-WalletSettingsNames`), of the opaque ids of the history (the migration
   `1799172400000-OpaqueHistoryId`), of the live account events (the stream, its listener, and the triggers of the
   migration `1799210000000-LiveAccountEvents`), of the e-mail login (its routes, keys, throttle and secrets, and the
-  migration `1799231000000-EmailLogin`), of the registration of the wallets' Lightning addresses against Breez's LNURL
-  server on regtest (the job "Sync tests" builds and starts the server of docker-compose.yml, profile `lnurl`;
-  docs/sync-service.md, "Tests"), among them the grants of the two database roles, and 100 % coverage of their
+  migration `1799231000000-EmailLogin`), of the Waystone regtest experiment (its routes, the live path, the sync job of
+  its node, and the migration `1799240000000-WaystoneRegtest`), of the registration of the wallets' Lightning addresses
+  against Breez's LNURL server on regtest (the job "Sync tests" builds and starts the server of docker-compose.yml,
+  profile `lnurl`; docs/sync-service.md, "Tests"), among them the grants of the two database roles, and 100 % coverage
+  of their
   modules; it also runs the passkey database tests (`test/passkey/`), which are not counted in its coverage.
 - `npm run test:spark` (Spark tests; needs `SYNC_TEST_DATABASE_URL` as well): the Spark endpoints, their tables and
   grants, and 100 % coverage of `src/spark/` and the Spark migration.
@@ -736,6 +738,16 @@ platform review session titles it `First review with Review session <ID>`, a loc
 `First review with <model>`. When the JSON block lists its lanes, they are exactly the first run (`conformity-a` with
 `logic-a`). A second-run comment (`Second review with ...`, lanes `conformity-b` with `logic-b`) or a comment with both
 runs is none.
+
+### Default CI budget
+
+All automatic CI triggered by one push to a branch or one pull request update must use **at most 10 runner-minutes in
+total**. Sum the running time of all jobs across workflows, including parallel jobs and automatic follow-ups. Queue
+time does not count.
+
+Choose automatic checks by the risk of the change, the value of early feedback and the runner time they cost.
+Prioritize fast checks that catch consequential failures and avoid duplicate work. Move all work beyond the budget to
+manually triggered workflows. Required checks remain required even when run manually.
 
 ### The gate
 
@@ -1288,8 +1300,10 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    `test/dfx-history/history-ids.spec.ts`, `test/dfx-history/dfx-history.spec.ts`,
    `test/bitcoin-account-answer.spec.ts`, `test/send/bitcoin-send.controller.spec.ts`,
    `test/send/ultra.controller.spec.ts` and `test/business-receipts/business-receipt-http.spec.ts` for
-   `opaqueHistoryIds`, `test/email-login/email-login.controller.spec.ts` for `emailPasswordLogin` with `passwordWallet`,
-   which its routes need as well, `test/spark/spark-lightning-address-http.spec.ts` for `lightningAddress`). Deviation: an e-mail account (`emailPasswordLogin`) created while the feature was on
+   `opaqueHistoryIds`, `test/send/transaction-confirmation.spec.ts` for `transactionPasskeyConfirmation`,
+   `test/email-login/email-login.controller.spec.ts` for `emailPasswordLogin` with `passwordWallet`, which its routes
+   need as well, `test/spark/spark-lightning-address-http.spec.ts` for `lightningAddress`). Deviation: an e-mail account
+   (`emailPasswordLogin`) created while the feature was on
    keeps, while `emailPasswordLogin` is off, its sessions, its seed routes (`GET/POST /v1/wallet/seed`), every other
    account route and its payment confirmation (`EmailConfirmations`, which reads neither `emailPasswordLogin` nor
    `passwordWallet`); only its sign-in (`login`) and its password change are refused. While `passwordWallet` is off,
@@ -1297,6 +1311,14 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    and reaches its coins only with its recovery words. Recommendation: keep it so; switching `emailPasswordLogin` off
    must not strand the coins of such an account. Exempting e-mail accounts from `passwordWallet` would be an owner
    decision.
+   `transactionPasskeyConfirmation` is also the field `confirmation` of `POST submit` of the Bitcoin and Ultra routes,
+   which stay on: while it is off, submit ignores the field whatever it holds, and while it is on it refuses a signed
+   submit without a valid one after the family check, the session check, the JSON type check, the submit budget and
+   the service's checks of the signed transaction and of an already queued payment (README.md, "Transaction
+   confirmation"). It is also a refusal of the Spark send, which takes no confirmation yet: while it is on,
+   `POST /v1/wallet/spark/send` and its `signature` answer 403 `TransactionConfirmationRequired` after the family
+   check, the session check and the validation of the body (`test/spark/spark-service.spec.ts`,
+   `test/spark/spark-http.spec.ts`).
    `fiatValues` is also the response field `fiat` of `POST prepare`, a route that stays on: while it is off, prepare
    reads no price and answers without it (README.md, "Features"). Deviation: the broadcaster of the sync service follows a cancelling replacement (status
    `replaced`, no new broadcast of the payment while its replacement is out) whatever `bitcoinCancel` says; while it is
@@ -1373,7 +1395,8 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    against this point, by the owner decision of 2026-11-27, and for Spark by the architecture rule
    ([docs/architecture-rule.md](docs/architecture-rule.md), the section "Where the logic lives" above, and REVIEW.md),
    which comes first; the lookups cannot be on before their sync exists. The feature `lightningAddress` needs `spark`
-   and may stay off in `dev` while `spark` is off there, as part of this Spark exception. Where they are on is stated only in
+   and may stay off in `dev` while `spark` is off there, as part of this Spark exception, by the owner decision of
+   2026-12-16 given for step L1 of the Lightning address (pull request #174: every switch of the step stays off). Where they are on is stated only in
    `src/config/environments/<env>.ts`. Recommendation: record them as explicit exceptions for Develop, or switch them
    on in `dev` by an isolated configuration pull request on a person's order once the architecture rule allows it. `loc.ts` is the configuration of local runs; its switches are set per switch
    on a person's order (for example one the app's full-stack E2E needs against this service). No test depends on the

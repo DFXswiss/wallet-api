@@ -248,7 +248,8 @@ describe('speeding up a transaction against regtest (wallet-api, sync service, e
       { get: (name: string) => (name === 'ENVIRONMENT' ? 'loc' : undefined) } as unknown as ConfigService,
       new BitcoinSendStore(api),
       undefined,
-      featuresWith(switches),
+      // No confirmation check here: with transactionPasskeyConfirmation on, every signed submit would be refused.
+      featuresWith({ transactionPasskeyConfirmation: false, ...switches }),
     );
 
   beforeAll(async () => {

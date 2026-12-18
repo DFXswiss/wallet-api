@@ -169,6 +169,16 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     userMessage: 'The signature of the payment is not valid. Nothing was sent.',
     retryable: false,
   },
+  // The confirmation of the payment (feature `transactionPasskeyConfirmation`): with the passkey, or with the wallet
+  // password for an e-mail account, so the text names neither.
+  TransactionConfirmationRequired: {
+    userMessage: 'Please confirm this payment. Nothing was sent.',
+    retryable: false,
+  },
+  TransactionConfirmationInvalid: {
+    userMessage: 'The confirmation of this payment is not valid. Nothing was sent.',
+    retryable: false,
+  },
   // The request cannot succeed as it is.
   AddressesOfSeveralWallets: {
     userMessage: 'A payment can only spend the coins of one wallet. Please send from one wallet at a time.',
@@ -292,6 +302,12 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     userMessage: 'Too many requests were sent for your payments. Please try again in a minute.',
     retryable: true,
   },
+  // The failure throttle of the e-mail login (README.md, "E-mail login"): its sign-in and password change, and the
+  // payment confirmation of an e-mail account at `submit`, so the text names none of them. `retryAfter` travels with it.
+  EmailLoginRateLimited: {
+    userMessage: 'Too many attempts. Please try again in a few minutes.',
+    retryable: true,
+  },
   // The transaction confirmation of an e-mail account (README.md, "E-mail login", "Transaction confirmation"): an
   // account registered before its confirmation key existed signs in again with `confirmPublicKey`.
   ConfirmationKeyMissing: {
@@ -301,5 +317,75 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
   AccountRateLimited: {
     userMessage: 'Your wallet was refreshed too often. Please try again in a minute.',
     retryable: true,
+  },
+  // The Waystone regtest experiment (feature `waystoneRegtest`, README.md "Waystone regtest experiment"): regtest play
+  // money of an isolated test node, never any network.
+  WaystoneRateLimited: {
+    userMessage: 'Too many requests for the regtest experiment. Please try again later.',
+    retryable: true,
+  },
+  WaystoneRegtestUnavailable: {
+    userMessage: 'The regtest experiment is not available here.',
+    retryable: false,
+  },
+  WaystoneNodeUnavailable: {
+    userMessage: 'The regtest node of the experiment is not available right now. Please try again later.',
+    retryable: true,
+  },
+  WaystonePublicKeyInvalid: {
+    userMessage: 'This key cannot be used for the regtest experiment.',
+    retryable: false,
+  },
+  WaystoneRequestInvalid: {
+    userMessage: 'This request of the regtest experiment could not be read.',
+    retryable: false,
+  },
+  WaystoneAddressMismatch: {
+    userMessage: 'The address does not belong to this key.',
+    retryable: false,
+  },
+  WaystoneAddressMissing: {
+    userMessage: 'Please create the regtest address first.',
+    retryable: false,
+  },
+  WaystoneFaucetLimited: {
+    userMessage: 'The faucet has paid out enough for now. Please try again later.',
+    retryable: true,
+  },
+  WaystoneDestinationInvalid: {
+    userMessage: 'This is not a regtest P2MR address.',
+    retryable: false,
+  },
+  WaystoneAmountInvalid: {
+    userMessage: 'Please send an amount between 1000 sats and 21 million BTC.',
+    retryable: false,
+  },
+  WaystoneInsufficientFunds: {
+    userMessage: 'Your regtest balance is not enough for this amount and the fee.',
+    retryable: false,
+  },
+  WaystoneUtxoLocked: {
+    userMessage: 'Your coins are held by another payment. Please wait until it is sent or has expired.',
+    retryable: true,
+  },
+  WaystonePrepareNotFound: {
+    userMessage: 'This payment is not known. Please start a new payment.',
+    retryable: false,
+  },
+  WaystonePrepareExpired: {
+    userMessage: 'This payment expired before it was sent. Please start a new payment.',
+    retryable: false,
+  },
+  WaystonePrepareUsed: {
+    userMessage: 'This payment was already sent.',
+    retryable: false,
+  },
+  WaystoneTransactionMismatch: {
+    userMessage: 'The signed payment differs from the prepared one. Nothing was sent.',
+    retryable: false,
+  },
+  WaystoneWitnessInvalid: {
+    userMessage: 'The signed payment is not signed as prepared. Nothing was sent.',
+    retryable: false,
   },
 };

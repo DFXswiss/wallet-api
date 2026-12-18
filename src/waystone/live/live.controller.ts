@@ -1,0 +1,151 @@
+import { Body, Controller, Get, Header, HttpCode, Logger, Post, Req, Res, UseGuards } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { ApiBearerAuth, ApiOkResponse, ApiProperty, ApiTags } from '@nestjs/swagger';
+import { IsInt, IsString } from 'class-validator';
+import { Response } from 'express';
+import { AuthenticatedRequest, SessionGuard } from '../../auth/session.guard';
+import { walletError } from '../../common/wallet-error';
+import { RequireWalletFeature, WalletFeatureGuard } from '../../config/wallet-feature.guard';
+import { admitWaystone } from '../waystone-regtest.controller';
+import { WaystoneRegtestLimiter } from '../waystone-regtest.limiter';
+import { WaystoneLiveConfig, readWaystoneLiveConfig } from './live-config';
+import { LIVE_KEY_TYPES } from './live-keys';
+import { LiveAccountAnswer, LiveAddressAnswer, LivePrepareAnswer, WaystoneLiveService } from './live.service';
+
+// The decorators check only the JSON types (400 `BadRequest`); the values are checked by the service.
+export class LiveAddressRequestDto {
+  @ApiProperty({ enum: Object.keys(LIVE_KEY_TYPES) })
+  @IsString()
+  keyType: string;
+
+  @ApiProperty({ description: 'The key of the demo leaf, lower-case hex: 66 bytes (secp521r1) or 98 bytes (hybrid).' })
+  @IsString()
+  publicKey: string;
+
+  @ApiProperty({ description: 'The `bcrt1z` address the device computed; it must be the one of the key.' })
+  @IsString()
+  address: string;
+}
+
+export class LivePrepareRequestDto {
+  @ApiProperty({ description: 'A `bcrt1z` P2MR address with a 32-byte program.' })
+  @IsString()
+  destination: string;
+
+  @ApiProperty({ description: 'Sats to send, at least 1000.' })
+  @IsInt()
+  amountSats: number;
+}
+
+export class LiveSubmitRequestDto {
+  @ApiProperty()
+  @IsString()
+  prepareId: string;
+
+  @ApiProperty({
+    description: 'The prepared transaction with a witness [signature, leaf script, control block] per input.',
+  })
+  @IsString()
+  signedTx: string;
+}
+
+/**
+ * `/v1/wallet/waystone/regtest/live` (feature `waystoneRegtest`, README.md "Live regtest path"): the live regtest path
+ * of the Waystone experiment, answered from the database of this service only; the sync service alone talks to the
+ * patched regtest node. Order: WalletFeatureGuard (403 `WalletFeatureDisabled`), SessionGuard (401), the JSON types
+ * (400 `BadRequest`), the budget (429 `WaystoneRateLimited`), the regtest check (403 `WaystoneRegtestUnavailable`),
+ * the node (503 `WaystoneNodeUnavailable` without a configured node, and on every route but `account` while the sync
+ * service has not seen the node usable within the last minute), then the service. The answers are never cached.
+ */
+@ApiTags('waystone')
+@ApiBearerAuth()
+@RequireWalletFeature('waystoneRegtest')
+@UseGuards(WalletFeatureGuard, SessionGuard)
+@Controller('wallet/waystone/regtest/live')
+export class WaystoneLiveController {
+  private readonly live: WaystoneLiveConfig;
+
+  constructor(
+    private readonly service: WaystoneLiveService,
+    private readonly limiter: WaystoneRegtestLimiter,
+    private readonly config: ConfigService,
+  ) {
+    this.live = readWaystoneLiveConfig((name) => config.get<string>(name));
+    if (this.live.explorerIgnored) {
+      new Logger(WaystoneLiveController.name).warn(
+        'WAYSTONE_REGTEST_EXPLORER_URL ignored: only http://127.0.0.1:<port>/ is accepted',
+      );
+    }
+  }
+
+  /** The common checks; with `needsNode`, also a node the sync service saw usable within the last minute. */
+  private async admit(
+    kind: 'liveRead' | 'liveWrite',
+    request: AuthenticatedRequest,
+    response: Response,
+    needsNode: boolean,
+  ): Promise<string> {
+    const walletAccountId = admitWaystone(this.limiter, this.config, kind, request, response);
+    if (!this.live.node || (needsNode && (await this.service.nodeState()).status !== 'ok')) {
+      throw walletError(503, 'WaystoneNodeUnavailable');
+    }
+    return walletAccountId;
+  }
+
+  @Post('address')
+  @HttpCode(200)
+  @Header('Cache-Control', 'no-store')
+  @ApiOkResponse({ description: 'The stored live address of the account and its scriptPubKey.' })
+  async address(
+    @Req() request: AuthenticatedRequest,
+    @Body() dto: LiveAddressRequestDto,
+    @Res({ passthrough: true }) response: Response,
+  ): Promise<LiveAddressAnswer> {
+    return this.service.registerAddress(await this.admit('liveWrite', request, response, true), dto);
+  }
+
+  @Post('faucet')
+  @HttpCode(200)
+  @Header('Cache-Control', 'no-store')
+  @ApiOkResponse({ description: 'The queued faucet request; the sync service pays it on the regtest node.' })
+  async faucet(
+    @Req() request: AuthenticatedRequest,
+    @Res({ passthrough: true }) response: Response,
+  ): Promise<{ requestId: string; status: 'queued' }> {
+    return this.service.requestFaucet(await this.admit('liveWrite', request, response, true));
+  }
+
+  @Get('account')
+  @Header('Cache-Control', 'no-store')
+  @ApiOkResponse({ description: 'The live account from the database, with the state of the node.' })
+  async account(
+    @Req() request: AuthenticatedRequest,
+    @Res({ passthrough: true }) response: Response,
+  ): Promise<LiveAccountAnswer> {
+    return this.service.account(await this.admit('liveRead', request, response, false), this.live.explorerUrl);
+  }
+
+  @Post('prepare')
+  @HttpCode(200)
+  @Header('Cache-Control', 'no-store')
+  @ApiOkResponse({ description: 'An unsigned payment of the live address; its UTXOs are locked for ten minutes.' })
+  async prepare(
+    @Req() request: AuthenticatedRequest,
+    @Body() dto: LivePrepareRequestDto,
+    @Res({ passthrough: true }) response: Response,
+  ): Promise<LivePrepareAnswer> {
+    return this.service.prepare(await this.admit('liveWrite', request, response, true), dto);
+  }
+
+  @Post('submit')
+  @HttpCode(200)
+  @Header('Cache-Control', 'no-store')
+  @ApiOkResponse({ description: 'The queued payment; the sync service mines it on the regtest node.' })
+  async submit(
+    @Req() request: AuthenticatedRequest,
+    @Body() dto: LiveSubmitRequestDto,
+    @Res({ passthrough: true }) response: Response,
+  ): Promise<{ paymentId: string; txid: string; status: 'queued' }> {
+    return this.service.submit(await this.admit('liveWrite', request, response, true), dto);
+  }
+}

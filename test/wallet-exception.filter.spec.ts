@@ -235,7 +235,14 @@ describe('wallet exception filter', () => {
     };
     expect(answer(walletError(429, 'EmailLoginRateLimited', { retryAfter: 840 }))).toEqual({
       headers: { 'cache-control': 'no-store', 'retry-after': '840' },
-      body: { statusCode: 429, code: 'EmailLoginRateLimited', message: 'EmailLoginRateLimited', retryAfter: 840 },
+      body: {
+        statusCode: 429,
+        code: 'EmailLoginRateLimited',
+        message: 'EmailLoginRateLimited',
+        userMessage: 'Too many attempts. Please try again in a few minutes.',
+        retryable: true,
+        retryAfter: 840,
+      },
     });
     for (const retryAfter of [0, -1, 1.5, Number.NaN, '60', null]) {
       expect(answer(new HttpException({ code: 'ChallengeRateLimited', retryAfter }, 429))).toEqual({

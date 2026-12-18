@@ -69,6 +69,12 @@ const ALLOWED_PACKAGES = new Set([
   '@nestjs/jwt',
   '@nestjs/swagger',
   '@nestjs/typeorm',
+  // BIP-340 Schnorr verification and lift_x (pure computation, depends only on @noble/hashes): the Waystone regtest
+  // experiment (src/waystone/p2mr.ts). Already a dependency of @scure/btc-signer and @scure/bip32.
+  '@noble/curves',
+  // Bech32m encoding (pure computation, no dependency): the P2MR address of the Waystone regtest experiment
+  // (src/waystone/p2mr.ts). Already a dependency of @scure/btc-signer and @scure/bip32.
+  '@scure/base',
   // BIP-32 key derivation (pure computation, depends only on @noble/curves, @noble/hashes, @scure/base): the
   // descriptor check of `POST descriptor` (src/bitcoin/chain/wallet-descriptor.ts, step 3).
   '@scure/bip32',

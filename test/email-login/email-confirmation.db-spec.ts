@@ -1,6 +1,6 @@
 import { JwtService } from '@nestjs/jwt';
 import { Test } from '@nestjs/testing';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { Client } from 'pg';
 import { DataSource } from 'typeorm';
 import { SessionService } from '../../src/auth/session.service';
@@ -15,7 +15,7 @@ import {
   emailConfirmationMessage,
   verifyEmailConfirmationSignature,
 } from '../../src/email-login/email-confirmation';
-import type { VerifiedPasswordConfirmation } from '../../src/email-login/password-confirmations.mirror';
+import type { VerifiedPasswordConfirmation } from '../../src/bitcoin/transaction-confirmations';
 
 /** What `verifyConfirmation` answers here beyond #176's type: the challenge and the key, for the use. */
 type VerifiedEmailConfirmation = VerifiedPasswordConfirmation & { challenge: string; confirmPublicKey: Buffer };
@@ -153,6 +153,20 @@ describe('the transaction confirmation of an e-mail account', () => {
   const inTransaction = (value: VerifiedPasswordConfirmation) =>
     api.transaction((manager) => confirmations.useConfirmation(manager, value));
   const rows = () => owner.query(`SELECT "id" FROM "passkey_challenge" WHERE "purpose" = 'password-confirm'`);
+  /**
+   * A challenge row of another purpose (`confirm`, `step-up`) of this account and session that carries the digest of the
+   * payment, as the provider's own challenge does.
+   */
+  const foreignRow = async (purpose: string): Promise<{ id: string; challenge: string }> => {
+    const challenge = Buffer.concat([randomBytes(32), DIGEST]).toString('base64url');
+    const id = randomUUID();
+    await owner.query(
+      `INSERT INTO "passkey_challenge" ("id", "wallet_account_id", "challenge", "purpose", "session_key", "expires_at")
+       VALUES ($1, $2, $3, $4, $5, now() + interval '5 minutes')`,
+      [id, account, challenge, purpose, SESSION],
+    );
+    return { id, challenge };
+  };
   const withoutKey = () =>
     owner.query(`UPDATE "email_login" SET "confirm_public_key" = NULL, "confirm_key_version" = NULL`);
 
@@ -466,6 +480,24 @@ describe('the transaction confirmation of an e-mail account', () => {
       expect((await verify(challengeId, sign(challenge))).challengeId).toBe(challengeId);
     });
 
+    it('refuses a challenge of another purpose with the payment digest, signed with the right key, uncounted', async () => {
+      for (const purpose of ['confirm', 'step-up']) {
+        const other = await foreignRow(purpose);
+        expect(await failure(verify(other.id, sign(other.challenge)))).toBe('400 TransactionConfirmationInvalid');
+      }
+      expect(limiter.sessions.size).toBe(0);
+    });
+
+    it('holds the session before it reads the challenge, also for an unknown one', async () => {
+      const { challengeId, challenge } = await begin();
+      for (let n = 0; n < EMAIL_SESSION_FAILURES_PER_SESSION; n++) {
+        await failure(verify(challengeId, sign(challenge, 2)));
+      }
+      expect(await failure(verify('00000000-0000-4000-8000-0000000000ff', sign(challenge)))).toBe(
+        '429 EmailLoginRateLimited',
+      );
+    });
+
     it('shares the bucket of its session with the step-up of the password change', async () => {
       const { challengeId, challenge } = await begin();
       const wrongStepUp = () =>
@@ -530,6 +562,48 @@ describe('the transaction confirmation of an e-mail account', () => {
         '400 TransactionConfirmationInvalid',
       );
       expect(await rows()).toHaveLength(1);
+    });
+
+    it('uses only a password-confirm challenge: a confirm or step-up row with the digest is refused and kept', async () => {
+      for (const purpose of ['confirm', 'step-up']) {
+        const other = await foreignRow(purpose);
+        const value = {
+          kind: 'password',
+          challengeId: other.id,
+          walletAccountId: account,
+          sessionKey: SESSION,
+          challenge: other.challenge,
+          confirmPublicKey: Buffer.from(confirmPublicKey(1), 'base64url'),
+        } as VerifiedPasswordConfirmation;
+        expect(await failure(inTransaction(value))).toBe('400 TransactionConfirmationInvalid');
+      }
+      expect(await owner.query(`SELECT "purpose" FROM "passkey_challenge" ORDER BY "purpose"`)).toEqual([
+        { purpose: 'confirm' },
+        { purpose: 'step-up' },
+      ]);
+    });
+
+    it('uses it only for its own session and account, and only while it is unexpired', async () => {
+      const value = (await confirmed()) as VerifiedEmailConfirmation;
+      // Another account with the same confirmation key, so only the account of the challenge row decides.
+      const bob = await logins.register({
+        email: 'bob@example.com',
+        kdf: kdf(),
+        loginProof: proof(3),
+        confirmPublicKey: confirmPublicKey(1),
+      });
+      for (const other of [
+        { ...value, sessionKey: 'session-key-b' },
+        { ...value, walletAccountId: bob.accountId },
+      ]) {
+        expect(await failure(inTransaction(other))).toBe('400 TransactionConfirmationInvalid');
+      }
+      expect(await rows()).toHaveLength(1);
+      // It expires between the check and the use.
+      await owner.query(`UPDATE "passkey_challenge" SET "expires_at" = now() - interval '1 second' WHERE "id" = $1`, [
+        value.challengeId,
+      ]);
+      expect(await failure(inTransaction(value))).toBe('400 TransactionConfirmationInvalid');
     });
 
     it('refuses once the password (its public key) changed, also while the change is still running', async () => {

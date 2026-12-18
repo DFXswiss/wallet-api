@@ -65,6 +65,12 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 // - `sessionReloadSecret`: `POST /v1/wallet/session/reload-secret`, the per-session secret the passkey wallet keeps
 //   its page-reload entry under, handed out only while the session is live (README.md, "Reload secret"). The activity
 //   signal `POST /v1/wallet/session/activity` belongs to no switch.
+// - `transactionPasskeyConfirmation`: `POST /v1/wallet/bitcoin/:blockchain/prepare/:prepareId/confirm/begin`, the
+//   passkey ceremony bound to one prepared payment, and the field `confirmation` that `POST submit` of the Bitcoin and
+//   Ultra routes then require before they queue a signed payment (README.md, "Transaction confirmation"); while on,
+//   the Spark send (`POST /v1/wallet/spark/send` and its `signature`), which takes no confirmation yet, answers 403
+//   `TransactionConfirmationRequired`; while off, the begin route answers 403 `WalletFeatureDisabled`, submit ignores
+//   `confirmation` and the Spark send works, exactly as before the feature.
 // - `ultra`: the DFX Ultra 2-of-3 multisig account, the routes `/v1/wallet/ultra/:blockchain/*` (README.md, "DFX
 //   Ultra").
 // - `walletManagement`: the `/v1/wallet/wallets` routes, the wallet list of the account, watch-only wallets from
@@ -77,6 +83,13 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 //   ignored, as before the feature.
 // - `walletSettings`: `GET` and `POST /v1/wallet/settings`, the settings of the account (its display currency), stored
 //   here instead of on the device (README.md, "Wallet settings").
+// - `waystoneRegtest`: `POST /v1/wallet/waystone/regtest/prepare` and `POST /v1/wallet/waystone/regtest/verify`, a
+//   regtest-only P2MR (BIP-360) experiment for the Waystone proposal (README.md, "Waystone regtest experiment"): a
+//   two-leaf P2MR output for a disposable key of the device with a synthetic spend that is never broadcast, and the
+//   check of a P2MR script-path witness, computed in the process; and the live regtest path
+//   (`/v1/wallet/waystone/regtest/live/*`, README.md "Live regtest path") with the sync job of the patched regtest
+//   node, which runs only while the node variables are set. Where this service does not answer `BitcoinRegtest`
+//   (`prd`), every route answers 403 `WaystoneRegtestUnavailable` and the sync service has no job for the node.
 //
 // Every environment file sets every switch to `true` or `false`; a missing switch, another value, or an unknown key
 // stops boot. While a feature is off, its routes answer 403 `WalletFeatureDisabled` before any other work
@@ -103,10 +116,12 @@ export const WALLET_FEATURES = [
   'passwordWallet',
   'portfolioHistory',
   'sessionReloadSecret',
+  'transactionPasskeyConfirmation',
   'ultra',
   'walletManagement',
   'walletNames',
   'walletSettings',
+  'waystoneRegtest',
 ] as const;
 
 export type WalletFeature = (typeof WALLET_FEATURES)[number];

@@ -67,10 +67,20 @@ export class TestAuthenticator {
     };
   }
 
-  /** The answer to `authenticate/begin` or `revoke/begin` options (`challenge` as the service sent it). */
-  authenticate(challenge: string): Record<string, unknown> {
-    const clientDataJSON = this.clientData('webauthn.get', challenge);
-    const authenticatorData = this.authenticatorData(0x05); // user present, user verified
+  /**
+   * The answer to `authenticate/begin` or `revoke/begin` options (`challenge` as the service sent it). With
+   * `userVerified: false` the authenticator signs flags that say user present only (0x01), as one without user
+   * verification would; by default user present and user verified (0x05). `origin` and `rpId` make an assertion for
+   * another origin (in the client data) or another relying party (its hash in the authenticator data); by default the
+   * ones the authenticator was made for.
+   */
+  authenticate(
+    challenge: string,
+    options: { userVerified?: boolean; origin?: string; rpId?: string } = {},
+  ): Record<string, unknown> {
+    const clientDataJSON = this.clientData('webauthn.get', challenge, options.origin);
+    // user present, user verified; or user present only
+    const authenticatorData = this.authenticatorData(options.userVerified === false ? 0x01 : 0x05, options.rpId);
     const signature = sign(
       'sha256',
       Buffer.concat([authenticatorData, createHash('sha256').update(clientDataJSON).digest()]),
@@ -90,12 +100,12 @@ export class TestAuthenticator {
     };
   }
 
-  private clientData(type: string, challenge: string): Buffer {
-    return Buffer.from(JSON.stringify({ type, challenge, origin: this.origin, crossOrigin: false }), 'utf8');
+  private clientData(type: string, challenge: string, origin = this.origin): Buffer {
+    return Buffer.from(JSON.stringify({ type, challenge, origin, crossOrigin: false }), 'utf8');
   }
 
-  private authenticatorData(flags: number): Buffer {
-    const rpIdHash = createHash('sha256').update(this.rpId).digest();
+  private authenticatorData(flags: number, rpId = this.rpId): Buffer {
+    const rpIdHash = createHash('sha256').update(rpId).digest();
     return Buffer.concat([rpIdHash, Buffer.from([flags]), Buffer.alloc(4)]);
   }
 }
