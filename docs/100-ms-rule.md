@@ -40,9 +40,15 @@ Not allowed: raising the bound for a route, a client or an environment; a list o
 owner fills; measuring something narrower than section 2; dropping data or cutting an answer below what the wallet
 needs.
 
-The live account events (`text/event-stream`) and a wait route hold their request on purpose: the opening of the
-stream, the preparation of every event, and the answer of a wait route once the awaited event is there hold the bound;
-the time the stream stays open or the route waits does not count. No other call is exempt, and only the owner adds one.
+This decision grants no exemption. Two kinds of call of this service do not end with an answer within 100 ms by their
+nature: the live account events (`text/event-stream`), a channel that stays open, and a route that waits on purpose
+for another actor. Only the owner decides an exemption for them; until then each is open, and the proposal is that the
+opening, the preparation of every event and the answer once the awaited event is there hold the bound, while the time
+the channel stays open or the route waits does not count.
+
+A pull request that adds or changes a call, or a statement behind it, shows that it holds the bound at a volume like
+production's (the rows of the tables it reads, as production has them); a measurement on an empty or small database is
+no proof.
 
 ### 4. A violation is a product defect
 
@@ -50,14 +56,27 @@ A call or a statement over the bound is a product defect. It is repaired in a pu
 figures before and after, measured as section 2 says. It is never explained with the noise of a CI runner and never
 answered with a higher bound: the calls are made fast enough to stay far under 100 ms on the runners the CI uses.
 
-### 5. Enforcement
+### 5. What the rule requires of its enforcement
 
-A timing test in the light CI checks fails when a single request of a covered call, or a statement behind it, takes
-longer than 100 ms, measured as section 2 says.
+The rule requires the following; this decision states them as requirements, not as things that exist:
 
-## Measured
+- A timing test in the normal CI, on the runners the CI uses, that fails when a single request of a call, or a
+  statement behind it, takes longer than 100 ms, measured as section 2 says, at a volume like production's.
+- The service records the duration of every request, per route, as section 2 measures it, and of every statement,
+  without bodies, parameters or secrets; a metric of these durations and an alarm for every single request and
+  statement over the bound; a view of the routes and statements that broke it recently.
+- A statement timeout and pool settings that fit the rule, a bound on every wait for a lock inside a request, and a
+  bound on identical work that runs at the same time.
+- The inventory below lists every call with its measured figures, every known violation with the pull request that
+  repairs it, and the open calls, until it lists none.
+
+## Inventory
 
 Measured 2026-12-17 on `develop` (b1b46a3) in the full-stack harness of DFXswiss/app, while a signed-in customer and a
 staff member opened every page of the app: the app called only `GET /v1/wallet/config`, which answered in 6.1 to
-6.7 ms in the browser through front-api. The calls of the passkey wallet need a passkey ceremony and were not measured;
-production's figures were not measured either.
+6.7 ms in the browser through front-api.
+
+- Known violations: none measured.
+- Open calls: the live account events and the wait routes (section 3).
+- Not measured: the calls of the passkey wallet, which need a passkey ceremony, production's figures, and a volume like
+  production's.
