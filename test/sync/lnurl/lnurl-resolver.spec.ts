@@ -296,7 +296,7 @@ describe('a plain LNURL-pay and a Lightning address', () => {
 
   it('keeps the kind and the address of a Lightning address', async () => {
     const url = new URL('https://api.dfx.swiss/.well-known/lnurlp/alice');
-    const net = network(plainPayRequest({ callback: 'https://api.dfx.swiss/lnurl/cb/alice' }));
+    const net = network(plainPayRequest({ callback: 'https://api.dfx.swiss/v1/lnurlp/cb/alice' }));
     const result = await resolveLnurl(net.getJson, {
       target: { kind: 'lightningAddress', url, address: 'alice@api.dfx.swiss' },
       now: NOW,
@@ -305,7 +305,8 @@ describe('a plain LNURL-pay and a Lightning address', () => {
       status: 'amountRequired',
       offer: { kind: 'lightningAddress', address: 'alice@api.dfx.swiss', link: url.toString() },
     });
-    expect(result.status === 'amountRequired' && 'linkId' in result.offer).toBe(false);
+    // The resolver keeps what the target says; that a Lightning address of a DFX host never reaches it (the DFX API has
+    // no such route) is the host list's (test/lnurl/lnurl-hosts.spec.ts).
   });
 });
 
@@ -335,6 +336,20 @@ describe('the pay request', () => {
       42,
     ]) {
       expect(await code(ocpPayRequest({ callback }))).toBe('malformedAnswer');
+    }
+  });
+
+  it('refuses a callback on the origin of the link outside the public lnurlp routes, and asks nothing more', async () => {
+    for (const callback of [
+      'https://api.dfx.swiss/lnurl/cb/alice',
+      'https://api.dfx.swiss/v1/auth',
+      'https://api.dfx.swiss/v1/user?amount=1',
+      'https://api.dfx.swiss/v1/lnurlp/wait/pl_1',
+      'https://api.dfx.swiss/v1/lnurlp/cb/pl_1/x',
+    ]) {
+      const { result, urls } = await resolve(ocpPayRequest({ callback }));
+      expect([callback, result]).toEqual([callback, { status: 'failed', code: 'malformedAnswer' }]);
+      expect(urls).toHaveLength(1);
     }
   });
 

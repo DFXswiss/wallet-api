@@ -1,3 +1,4 @@
+import { dfxLnurlpPath } from '../lnurl/lnurl-target';
 import type { WalletEnvironment } from './environment';
 
 /**
@@ -90,8 +91,9 @@ export function parseLocalOrigins(raw: string | undefined, environment: WalletEn
 }
 
 /**
- * The host list of one process. `listed` answers the URL to connect to for a URL of a listed host, and undefined for
- * every other URL: another host, another scheme or port than the list's (`https`, port 443), user info. Both the
+ * The host list of one process. `listed` answers the URL to connect to for a URL of a listed host on a public `lnurlp`
+ * route (`dfxLnurlpPath`: a pay request or its callback), and undefined for every other URL: another host, another
+ * scheme or port than the list's (`https`, port 443), user info, or any other path of a listed host. Both the
  * endpoints (to refuse a destination before a lookup is written) and the sync service (before every request) ask it.
  */
 export class LnurlHostList {
@@ -112,6 +114,9 @@ export class LnurlHostList {
     if (url.username || url.password) {
       return undefined;
     }
+    if (!dfxLnurlpPath(url.pathname)) {
+      return undefined;
+    }
     const local = this.localOrigins.get(url.origin);
     if (local) {
       return { link: url, connect: new URL(`${url.pathname}${url.search}`, local) };
@@ -122,10 +127,17 @@ export class LnurlHostList {
     return { link: url, connect: url };
   }
 
+  /** True for a URL on a listed host or a local origin, whatever its path, scheme or port. */
+  private onListedHost(url: URL): boolean {
+    return this.hosts.has(url.hostname) || this.localOrigins.has(url.origin);
+  }
+
   /**
    * A URL the wallet resolves (owner decision D2): a listed one (`dfx`), else one of a third-party LNURL server over
    * https on the default port without user info whose host is a public name (`publicLnurlHost`). Undefined for every
-   * other URL; the endpoints refuse it with the reason `hostNotAllowed` before a row is written.
+   * other URL, also every URL of a listed DFX host that `listed` refuses (another path than a public `lnurlp` route):
+   * such a host is never a third-party server. The endpoints refuse it with the reason `hostNotAllowed` before a row is
+   * written.
    */
   reachable(url: URL): ReachableLnurl | undefined {
     const listed = this.listed(url);
@@ -133,6 +145,7 @@ export class LnurlHostList {
       return { ...listed, dfx: true };
     }
     if (
+      this.onListedHost(url) ||
       url.username ||
       url.password ||
       url.protocol !== 'https:' ||

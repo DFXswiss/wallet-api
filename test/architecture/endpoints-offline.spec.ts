@@ -1062,7 +1062,8 @@ function cases(context: Context): Case[] {
       session: true,
       json: { input: 'alice@printer.local' },
     },
-    // The same route with the `destinationCheck` feature switched off (stg and prd): refused before the session.
+    // The same route with the `destinationCheck` feature switched off (its value per environment is in
+    // src/config/environments/<env>.ts): refused before the session.
     {
       route: 'POST /v1/wallet/destination',
       label: 'destination check while the destinationCheck feature is off',

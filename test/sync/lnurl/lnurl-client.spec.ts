@@ -59,6 +59,20 @@ describe('the LNURL client of the sync service', () => {
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
+  it('sends nothing to a listed host outside its public lnurlp routes', async () => {
+    const { client: lnurl, fetchImpl } = client(() => json({}));
+    for (const url of [
+      'https://api.dfx.swiss/x',
+      'https://api.dfx.swiss/v1/auth',
+      'https://api.dfx.swiss/v1/user?x=1',
+      'https://api.dfx.swiss/v1/lnurlp/wait/pl_1',
+      'https://api.dfx.swiss/.well-known/lnurlp/bob',
+    ]) {
+      expect([url, await reason(lnurl.getJson(new URL(url)))]).toEqual([url, { reason: 'hostNotAllowed' }]);
+    }
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
   it('connects to the mapped origin of a local link', async () => {
     const hosts = LnurlHostList.forEnvironment('loc', 'http://localhost:3000=http://api:3000');
     const { client: lnurl, calls } = client(() => json({ ok: true }), hosts);
@@ -67,7 +81,7 @@ describe('the LNURL client of the sync service', () => {
   });
 
   it('keeps the status of a 4xx answer and calls everything else unreachable', async () => {
-    const url = new URL('https://api.dfx.swiss/x');
+    const url = new URL('https://api.dfx.swiss/v1/lnurlp/pl_1');
     expect(await reason(client(() => json({}, 404)).client.getJson(url))).toEqual({ reason: 'status', status: 404 });
     expect(await reason(client(() => json({}, 499)).client.getJson(url))).toEqual({ reason: 'status', status: 499 });
     expect(await reason(client(() => json({}, 500)).client.getJson(url))).toEqual({
@@ -127,7 +141,7 @@ describe('the LNURL client of the sync service', () => {
   });
 
   it('reads at most its size limit', async () => {
-    const url = new URL('https://api.dfx.swiss/x');
+    const url = new URL('https://api.dfx.swiss/v1/lnurlp/pl_1');
     const big = JSON.stringify({ pad: 'x'.repeat(LNURL_MAX_BYTES) });
     expect(await reason(client(() => new Response(big)).client.getJson(url))).toEqual({ reason: 'unreachable' });
     const fits = JSON.stringify({ pad: 'x'.repeat(LNURL_MAX_BYTES - 10) });

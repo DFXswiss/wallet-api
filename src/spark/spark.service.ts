@@ -203,7 +203,7 @@ function sendView(row: SendRow) {
     // A send of a scanned LNURL-pay or OpenCryptoPay link: the lookup and its offer as it was when the send was made
     // (docs/spark-scan-to-pay.md). The device reads from it what it checks before it signs: the invoice (also the
     // destination), the metadata and its hash, merchant, fiat, quote and expiry, and the link, host, link id and
-    // callback with which it can ask the DFX API for the same invoice itself (section 3, open decision D1).
+    // callback with which it asks the DFX API for the same invoice itself (section 3, owner decision D1 of 2026-12-17).
     lnurl: lnurl ? { lookupId: lnurl.lookupId, offer: lnurl.offer } : null,
     ...fiatView(fiat),
     createdAt: iso(row.createdAt),
@@ -729,8 +729,13 @@ export class SparkService {
       throw walletError(403, 'TransactionConfirmationRequired');
     }
     const checked = await this.confirmations.check(accountId, sessionKey, target, confirmation);
+    // Null means the check's own switch was off when it ran: it checked nothing, so nothing is marked confirmed (the
+    // switch may change between the read above and the check). Fails closed.
+    if (checked === null) {
+      throw walletError(403, 'TransactionConfirmationRequired');
+    }
     await this.store.confirmSendWith(accountId, id, target, (tx) =>
-      useTransactionConfirmation(tx, checked as UsableConfirmation | null),
+      useTransactionConfirmation(tx, checked as UsableConfirmation),
     );
     return this.send(accountId, id);
   }

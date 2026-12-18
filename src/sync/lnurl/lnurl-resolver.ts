@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { LnurlFailure, LnurlResolution, ScanToPayOffer } from '../../lnurl/lnurl-offer';
-import { LnurlTarget, lnurlpId } from '../../lnurl/lnurl-target';
+import { LnurlTarget, dfxLnurlpPath, lnurlpId } from '../../lnurl/lnurl-target';
 import { bolt11ExpiresAt } from '../../spark/bolt11';
 import { readSparkInput } from '../../spark/spark-destination';
 import { sparkNetwork } from '../../spark/spark-network';
@@ -124,8 +124,9 @@ function readPayRequest(target: LnurlTarget, answer: unknown, now: number): Scan
   } catch {
     callbackUrl = undefined;
   }
-  // The callback stays on the server of the link: another origin could be anyone's.
-  if (!callbackUrl || callbackUrl.origin !== target.url.origin) {
+  // The callback stays on the server of the link, on its public lnurlp callback route: another origin could be anyone's,
+  // and another path of the DFX API is never requested (the host list refuses it before a request as well).
+  if (!callbackUrl || callbackUrl.origin !== target.url.origin || !dfxLnurlpPath(callbackUrl.pathname)) {
     fail('malformedAnswer');
   }
   const metadata = typeof answer.metadata === 'string' ? answer.metadata : fail('malformedAnswer');

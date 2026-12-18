@@ -51,9 +51,12 @@ describe('a password account gets every new Spark route exactly as a prf account
       begun.push(args);
       return { kind: 'passkey', options: { challenge: 'challenge' }, challengeId: 'challenge-id' } as never;
     },
+    // A checked confirmation whose use changes nothing here (no credential is stored for either account); the real
+    // check and use of both kinds: test/spark/spark-confirmation.http.db-spec.ts. Never null: with the feature on, a
+    // check that answers null confirms nothing (403 TransactionConfirmationRequired).
     check: async (...args: unknown[]) => {
       checked.push(args);
-      return null;
+      return { kind: 'password', walletAccountId: args[0] as string, use: async () => undefined } as never;
     },
   };
 
@@ -131,7 +134,10 @@ describe('a password account gets every new Spark route exactly as a prf account
     const lookups = new LnurlLookupService(new LnurlLookupStore(api), LnurlHostList.forEnvironment('prd', undefined));
     const answers: Record<string, unknown[]> = {};
     for (const account of [PRF, PASSWORD]) {
-      const created = (await lookups.create(account, { input: 'Bob@api.dfx.swiss', amountSats: 1000 })) as {
+      const created = (await lookups.create(account, {
+        input: 'https://api.dfx.swiss/v1/lnurlp/pl_1',
+        amountSats: 1000,
+      })) as {
         id: string;
       };
       answers[account] = [created, await lookups.lookup(account, created.id), await lookups.renew(account, created.id)];

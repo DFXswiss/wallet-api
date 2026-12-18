@@ -4,8 +4,10 @@
 module.exports = {
   preset: 'ts-jest',
   testEnvironment: 'node',
-  roots: ['<rootDir>/test/spark'],
-  testMatch: ['**/*.spec.ts', '**/*.db-spec.ts'],
+  // src/spark and the migrations are roots as well, so the coverage report names every file of collectCoverageFrom,
+  // also one no test loads (Jest finds unloaded files only below its roots); the tests are only those of test/spark.
+  roots: ['<rootDir>/test/spark', '<rootDir>/src/spark', '<rootDir>/src/migrations'],
+  testMatch: ['<rootDir>/test/spark/**/*.spec.ts', '<rootDir>/test/spark/**/*.db-spec.ts'],
   moduleFileExtensions: ['ts', 'js', 'json'],
   clearMocks: true,
   collectCoverage: true,

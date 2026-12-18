@@ -1,4 +1,3 @@
-import { ConfigService } from '@nestjs/config';
 import { createWalletLookups } from '../src/config/config.module';
 import { WALLET_ENVIRONMENTS, readWalletRuntimeConfig, validateEnvironment } from '../src/config/environment';
 import { ENVIRONMENT_CONFIGS } from '../src/config/environments';
@@ -11,6 +10,7 @@ import {
 } from '../src/config/wallet-lookups';
 import { EnsService } from '../src/ens/ens.service';
 import { LnurlService } from '../src/lnurl/lnurl.service';
+import { isolatedConfig } from './bitcoin-fixtures';
 import { allFamiliesOn, launchFamilies } from './wallet-families.fixtures';
 
 const BASE_ENV = {
@@ -37,10 +37,11 @@ describe('wallet lookup configuration', () => {
     // Structural: the value of lnurl is the file's (CONTRIBUTING.md, "Switch changes"), ens is always off.
     expect(switches).toEqual({ lnurl: ENVIRONMENT_CONFIGS[environment].walletLookups.lnurl, ens: false });
     expect(typeof switches.lnurl).toBe('boolean');
-    expect(createWalletLookups(new ConfigService({ ENVIRONMENT: environment })).isEnabled('lnurl')).toBe(
-      switches.lnurl,
-    );
-    expect(createWalletLookups(new ConfigService({ ENVIRONMENT: environment })).isEnabled('ens')).toBe(false);
+    // Each environment's own file, whatever ENVIRONMENT the test runner has (CI runs with loc): `new ConfigService()`
+    // would read process.env first.
+    const config = isolatedConfig({ ENVIRONMENT: environment });
+    expect(createWalletLookups(config).isEnabled('lnurl')).toBe(switches.lnurl);
+    expect(createWalletLookups(config).isEnabled('ens')).toBe(false);
   });
 
   it('knows exactly lnurl and ens', () => {
@@ -73,9 +74,9 @@ describe('wallet lookup configuration', () => {
     expect(() => new WalletLookups(value as never)).toThrow(message);
   });
 
-  it('refuses a lookup that is off with 403 LookupDisabled, and lets one that is on through', () => {
+  it('refuses a lookup that is off with 403 LookupDisabled, and lets one that is on through', async () => {
     expect(() => new WalletLookups({ lnurl: true, ens: false }).assertEnabled('lnurl')).not.toThrow();
-    expect(code(Promise.resolve().then(() => new WalletLookups(OFF).assertEnabled('lnurl')))).resolves.toEqual({
+    await expect(code(Promise.resolve().then(() => new WalletLookups(OFF).assertEnabled('lnurl')))).resolves.toEqual({
       status: 403,
       code: 'LookupDisabled',
     });

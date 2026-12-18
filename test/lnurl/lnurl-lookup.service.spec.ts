@@ -69,14 +69,15 @@ describe('the LNURL lookup service', () => {
         maxPending: LNURL_LOOKUP_LIMITS.maxPending,
       },
     ]);
-    await service.create(ACCOUNT, { input: 'Bob@api.dfx.swiss' });
-    expect(creates[1].lookup).toEqual({
-      kind: 'lightningAddress',
-      target: 'https://api.dfx.swiss/.well-known/lnurlp/bob',
-      address: 'bob@api.dfx.swiss',
-      amountSats: null,
-      seenAmountSats: null,
-    });
+    // A Lightning address of a listed DFX host is no lookup: the DFX API has no such route, and the sync service requests
+    // a listed host only on its public lnurlp routes (src/config/lnurl-hosts.ts). Nothing is written.
+    for (const input of ['Bob@api.dfx.swiss', encodeLnurl('https://api.dfx.swiss/v1/auth')]) {
+      expect([input, await refusal(service.create(ACCOUNT, { input }))]).toEqual([
+        input,
+        { status: 400, code: 'DestinationUnsupported' },
+      ]);
+    }
+    expect(creates).toHaveLength(1);
   });
 
   // Owner decision D2, reversed flow: a third-party server is no lookup, the device fetches its invoice itself and this
@@ -147,17 +148,9 @@ describe('the LNURL lookup service', () => {
     const service = new LnurlLookupService(store, PRD);
     const address = 'bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq';
     await service.create(ACCOUNT, { input: ` bitcoin:${address}?amount=0.0001&lightning=${encodeLnurl(LINK)} ` });
-    await service.create(ACCOUNT, { input: `BITCOIN:${address.toUpperCase()}?LIGHTNING=Bob%40api.dfx.swiss` });
     await service.create(ACCOUNT, { input: `bitcoin:?lightning=${encodeLnurl(LINK)}`, amountSats: 7 });
     expect(creates.map((create) => create.lookup)).toEqual([
       { kind: 'lnurlPay', target: LINK, address: null, amountSats: null, seenAmountSats: null },
-      {
-        kind: 'lightningAddress',
-        target: 'https://api.dfx.swiss/.well-known/lnurlp/bob',
-        address: 'bob@api.dfx.swiss',
-        amountSats: null,
-        seenAmountSats: null,
-      },
       { kind: 'lnurlPay', target: LINK, address: null, amountSats: 7, seenAmountSats: null },
     ]);
   });

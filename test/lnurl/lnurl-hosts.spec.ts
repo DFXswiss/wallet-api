@@ -22,25 +22,69 @@ describe('the LNURL host list', () => {
     const url = 'https://api.dfx.swiss/v1/lnurlp/pl_1?x=1';
     expect(prd.listed(new URL(url))).toEqual({ link: new URL(url), connect: new URL(url) });
     expect(connect(prd, 'https://API.DFX.SWISS/v1/lnurlp/pl_1')).toBe('https://api.dfx.swiss/v1/lnurlp/pl_1');
-    expect(connect(prd, 'https://api.dfx.swiss:443/x')).toBe('https://api.dfx.swiss/x');
+    expect(connect(prd, 'https://api.dfx.swiss:443/v1/lnurlp/pl_1')).toBe('https://api.dfx.swiss/v1/lnurlp/pl_1');
     for (const refused of [
-      'http://api.dfx.swiss/x',
-      'https://api.dfx.swiss:8443/x',
-      'https://user:pw@api.dfx.swiss/x',
-      'https://user@api.dfx.swiss/x',
-      'https://dev.api.dfx.swiss/x',
-      'https://evil-api.dfx.swiss/x',
-      'https://api.dfx.swiss.evil.example/x',
-      'https://api.dfx.swiss./x',
-      'https://dfx.swiss/x',
+      'http://api.dfx.swiss/v1/lnurlp/pl_1',
+      'https://api.dfx.swiss:8443/v1/lnurlp/pl_1',
+      'https://user:pw@api.dfx.swiss/v1/lnurlp/pl_1',
+      'https://user@api.dfx.swiss/v1/lnurlp/pl_1',
+      'https://dev.api.dfx.swiss/v1/lnurlp/pl_1',
+      'https://evil-api.dfx.swiss/v1/lnurlp/pl_1',
+      'https://api.dfx.swiss.evil.example/v1/lnurlp/pl_1',
+      'https://api.dfx.swiss./v1/lnurlp/pl_1',
+      'https://dfx.swiss/v1/lnurlp/pl_1',
     ]) {
       expect(connect(prd, refused)).toBeUndefined();
     }
-    expect(connect(LnurlHostList.forEnvironment('dev', undefined), 'https://dev.api.dfx.swiss/x')).toBe(
-      'https://dev.api.dfx.swiss/x',
+    expect(connect(LnurlHostList.forEnvironment('dev', undefined), 'https://dev.api.dfx.swiss/v1/lnurlp/pl_1')).toBe(
+      'https://dev.api.dfx.swiss/v1/lnurlp/pl_1',
     );
-    expect(connect(LnurlHostList.forEnvironment('stg', ''), 'https://api.dfx.swiss/x')).toBeUndefined();
-    expect(connect(LnurlHostList.forEnvironment('loc', undefined), 'https://api.dfx.swiss/x')).toBeUndefined();
+    expect(connect(LnurlHostList.forEnvironment('stg', ''), 'https://api.dfx.swiss/v1/lnurlp/pl_1')).toBeUndefined();
+    expect(
+      connect(LnurlHostList.forEnvironment('loc', undefined), 'https://api.dfx.swiss/v1/lnurlp/pl_1'),
+    ).toBeUndefined();
+  });
+
+  it('requests a listed host only on its public lnurlp routes: a pay request and its callback', () => {
+    const prd = LnurlHostList.forEnvironment('prd', undefined);
+    for (const path of [
+      '/v1/lnurlp/pl_1',
+      '/v1/lnurlp/plp_2?timeout=0',
+      '/v1/lnurlp/cb/pl_1?amount=1000&quote=q',
+      '/v1/plp?lightning=x',
+      '/v1/paymentLink/payment?routeId=1&externalId=a',
+    ]) {
+      expect([path, connect(prd, `https://api.dfx.swiss${path}`)]).toEqual([path, `https://api.dfx.swiss${path}`]);
+    }
+    // Every other path of the same host is neither requested nor handed to the device as a third-party server: no API
+    // route (with or without a login), no Lightning address (the DFX API has none), no wait route, no lookalike.
+    for (const path of [
+      '/',
+      '/x',
+      '/v1/auth',
+      '/v1/user',
+      '/v1/lnurlp/wait/pl_1',
+      '/v1/lnurlp/cb/pl_1/x',
+      '/v1/lnurlp/pl_1/x',
+      '/v1/lnurlp/',
+      '/v2/lnurlp/pl_1',
+      '/v1/LNURLP/pl_1',
+      '/v1/lnurlp/pl%2F1',
+      '/.well-known/lnurlp/bob',
+      '/v1/lnurlp/../auth',
+    ]) {
+      const url = new URL(`https://api.dfx.swiss${path}`);
+      expect([path, prd.listed(url), prd.reachable(url)]).toEqual([path, undefined, undefined]);
+    }
+    // The same on a local origin of loc.
+    const loc = LnurlHostList.forEnvironment('loc', 'http://localhost:3000=http://api:3000');
+    expect(connect(loc, 'http://localhost:3000/v1/lnurlp/cb/pl_1?amount=1')).toBe(
+      'http://api:3000/v1/lnurlp/cb/pl_1?amount=1',
+    );
+    for (const path of ['/v1/auth', '/.well-known/lnurlp/bob']) {
+      const url = new URL(`http://localhost:3000${path}`);
+      expect([path, loc.listed(url), loc.reachable(url)]).toEqual([path, undefined, undefined]);
+    }
   });
 
   // Owner decision D2: third-party LNURL servers are reached as well, by public name over https on the default port.
@@ -120,12 +164,12 @@ describe('the LNURL host list', () => {
       link: new URL('http://localhost:3000/v1/lnurlp/pl_1?timeout=0'),
       connect: new URL('http://api:3000/v1/lnurlp/pl_1?timeout=0'),
     });
-    expect(connect(loc, 'https://a.test/x')).toBe('http://b/x');
+    expect(connect(loc, 'https://a.test/v1/lnurlp/pl_1')).toBe('http://b/v1/lnurlp/pl_1');
     for (const refused of [
-      'http://localhost:3001/x',
-      'https://localhost:3000/x',
-      'http://localhost/x',
-      'http://u@localhost:3000/x',
+      'http://localhost:3001/v1/lnurlp/pl_1',
+      'https://localhost:3000/v1/lnurlp/pl_1',
+      'http://localhost/v1/lnurlp/pl_1',
+      'http://u@localhost:3000/v1/lnurlp/pl_1',
     ]) {
       expect(connect(loc, refused)).toBeUndefined();
     }
@@ -150,7 +194,9 @@ describe('the LNURL host list', () => {
       expect(() => parseLocalOrigins(raw, 'loc')).toThrow('LNURL_LOCAL_ORIGINS must be pairs');
     }
     expect(parseLocalOrigins('   ', 'prd').size).toBe(0);
-    expect(connect(new LnurlHostList(['pay.example']), 'https://pay.example/x')).toBe('https://pay.example/x');
+    expect(connect(new LnurlHostList(['pay.example']), 'https://pay.example/v1/lnurlp/pl_1')).toBe(
+      'https://pay.example/v1/lnurlp/pl_1',
+    );
     expect(parseLocalOrigins('http://a/=http://b/', 'loc').get('http://a')?.toString()).toBe('http://b/');
   });
 });

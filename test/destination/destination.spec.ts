@@ -405,13 +405,20 @@ describe('LNURL targets while the lookup is on (docs/spark-scan-to-pay.md)', () 
     ]) {
       expect(classifyDestination(input, on())).toEqual(expected);
     }
-    expect(classifyDestination('Bob@API.dfx.swiss', on())).toEqual({
-      kind: 'lightningAddress',
-      family: 'spark',
-      normalized: 'https://api.dfx.swiss/.well-known/lnurlp/bob',
-      resolver: 'service',
-      address: 'bob@api.dfx.swiss',
-    });
+  });
+
+  // The sync service requests a listed DFX host only on its public lnurlp routes (src/config/lnurl-hosts.ts): the DFX
+  // API has no Lightning-address route, so a Lightning address or a link to another path of a listed host is refused,
+  // neither looked up nor handed to the device as a third-party server.
+  it('refuses a Lightning address and every other path of a listed host', () => {
+    for (const input of [
+      'Bob@API.dfx.swiss',
+      encodeLnurl('https://api.dfx.swiss/v1/auth'),
+      'lnurlp://api.dfx.swiss/v1/user',
+      encodeLnurl('https://api.dfx.swiss/.well-known/lnurlp/bob'),
+    ]) {
+      expect([input, refusal(input, on())]).toEqual([input, UNSUPPORTED]);
+    }
   });
 
   // Owner decision D2, reversed flow: a Lightning address or an LNURL-pay of a third-party host is answered for the
@@ -485,7 +492,7 @@ describe('LNURL targets while the lookup is on (docs/spark-scan-to-pay.md)', () 
       ...(amountSats ? { amountSats, amountSource: 'uri' } : {}),
     });
 
-    it('answers the lookup of an LNURL-pay or a Lightning address of a listed host, with the URI amount', () => {
+    it('answers the lookup of an LNURL-pay of a listed host, with the URI amount', () => {
       const lnurl = encodeLnurl(link);
       expect(classifyDestination(`bitcoin:${ADDRESS}?lightning=${lnurl}`, on())).toEqual({
         kind: 'lnurlPay',
@@ -501,12 +508,10 @@ describe('LNURL targets while the lookup is on (docs/spark-scan-to-pay.md)', () 
         amountSats: 10_000,
         amountSource: 'uri',
       });
+      // A Lightning address of a listed DFX host is refused (no such route): the address of the URI is paid.
       expect(classifyDestination(`BITCOIN:${ADDRESS.toUpperCase()}?LIGHTNING=bob%40api.dfx.swiss`, on())).toEqual({
-        kind: 'lightningAddress',
-        family: 'spark',
-        normalized: 'https://api.dfx.swiss/.well-known/lnurlp/bob',
-        resolver: 'service',
-        address: 'bob@api.dfx.swiss',
+        ...onChain(),
+        fallback: { from: 'lightning', reason: 'hostNotAllowed' },
       });
     });
 

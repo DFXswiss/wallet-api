@@ -382,6 +382,27 @@ describe('SparkService passkey confirmation of a send (transactionPasskeyConfirm
       code: expected,
     });
   });
+
+  it('refuses with 403 and marks nothing when the check answers no confirmation while the feature is on', async () => {
+    // The check answers null only while its own switch is off (TransactionConfirmations.check); the switch can change
+    // between the service's read and the check's. A send this service holds to a confirmation is never confirmed
+    // without one.
+    const { service, store, confirmations } = setup();
+    const confirmation = await assertion(service);
+    confirmations.check.mockResolvedValueOnce(null as never);
+    expect(await code(service.confirmSend(ACCOUNT, ID, SESSION, confirmation))).toEqual({
+      status: 403,
+      code: 'TransactionConfirmationRequired',
+    });
+    expect(store.confirmSendWith).not.toHaveBeenCalled();
+    expect(await code(service.signSend(ACCOUNT, ID, { signature: 'x' }))).toEqual({
+      status: 403,
+      code: 'TransactionConfirmationRequired',
+    });
+    // The real confirmation still confirms the send afterwards.
+    await service.confirmSend(ACCOUNT, ID, SESSION, confirmation);
+    expect(store.confirmSendWith).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('SparkService confirmation while transactionPasskeyConfirmation is off', () => {

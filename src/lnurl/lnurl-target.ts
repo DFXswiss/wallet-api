@@ -31,6 +31,8 @@ const LIGHTNING_ADDRESS = /^([a-z0-9._+-]+)@([a-z0-9-]+(?:\.[a-z0-9-]+)+)$/;
 /** The `tag` query values of LNURLs that are no pay request (LUD-04 login, LUD-08 fast withdraw, LUD-07 channel). */
 const NOT_PAY_TAGS = new Set(['withdrawRequest', 'login', 'channelRequest']);
 const DFX_PAY_PATH = /^\/v1\/(?:lnurlp\/[A-Za-z0-9_-]+|plp|paymentLink\/payment)$/;
+/** The callback of a DFX pay request, `/v1/lnurlp/cb/<id>` (createPayRequest of the DFX API's payment links). */
+const DFX_CALLBACK_PATH = /^\/v1\/lnurlp\/cb\/[A-Za-z0-9_-]+$/;
 /** The id of a DFX pay request URL `…/lnurlp/<id>` or its callback `…/lnurlp/cb/<id>` (a link `pl_…`, a payment `plp_…`). */
 const LNURLP_ID = /\/lnurlp\/(?:cb\/)?([A-Za-z0-9_-]+)$/;
 
@@ -112,6 +114,16 @@ export function readLnurlTarget(raw: string): LnurlRead {
     return BECH32_LNURL.test(embedded.toLowerCase()) ? bech32Target(embedded) : { refused: 'malformed' };
   }
   return DFX_PAY_PATH.test(url.pathname) ? urlTarget(url) : undefined;
+}
+
+/**
+ * True for a path of the public `lnurlp` routes of the DFX API, the only paths the sync service requests on a listed DFX
+ * host (src/config/lnurl-hosts.ts): a pay request (`/v1/lnurlp/<id>`, `/v1/plp`, `/v1/paymentLink/payment`, the forms a
+ * DFX payment link names) and its callback (`/v1/lnurlp/cb/<id>`). Any other path of the same host, an API route with a
+ * login included, is never requested.
+ */
+export function dfxLnurlpPath(pathname: string): boolean {
+  return DFX_PAY_PATH.test(pathname) || DFX_CALLBACK_PATH.test(pathname);
 }
 
 /** The id of a DFX pay request URL `…/lnurlp/<id>` or `…/lnurlp/cb/<id>`; undefined for every other URL. */

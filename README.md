@@ -606,7 +606,8 @@ send/:id/signature` stores nothing then) and at a renewal of the send: the way o
 `lnurl_offer`, migration `1799300000000-SparkSendLookup`) and answers them as `lnurl: { lookupId, offer }` (null for
 every other send); `invoiceExpiresAt` is the earlier of the invoice's and the offer's expiry. The offer carries what the
 device checks before it signs, and the link, host, link id, callback and quote with which it can ask the DFX API for
-the same invoice itself (open decision D1), so that check can be added without a change of this answer.
+the same invoice itself (owner decision D1 of 2026-12-17: the device fetches that invoice from the DFX API and signs
+only on an exact match; docs/spark-scan-to-pay.md, section 3).
 
 **Amount in fiat.** The service converts `amountFiat` to sats itself, once, with the current price of one bitcoin in
 that currency from `price_quote`, and rounds up to the next sat, so the send never falls short of the amount entered
@@ -833,17 +834,9 @@ or a manual entry. The app sends the text as it is and shows what the answer say
 service and reads no table besides the session: an LNURL or a Lightning address needs a lookup at another server, which
 only the sync service makes; this route never looks one up ([docs/architecture-rule.md](docs/architecture-rule.md)).
 
-The route is behind the feature switch `destinationCheck` of `walletFeatures` (`src/config/environments/<env>.ts`;
-`GET /v1/wallet/config` answers it under `features`):
-
-| Environment (`ENVIRONMENT`) | `destinationCheck` |
-| --------------------------- | ------------------ |
-| `prd`                       | `false`            |
-| `stg`                       | `false`            |
-| `dev`                       | `true`             |
-| `loc`                       | `false`            |
-
-`loc` follows Production (section "Features"); the tests of the feature switch it on themselves.
+The route is behind the feature switch `destinationCheck` of `walletFeatures` (`GET /v1/wallet/config` answers it
+under `features`). Its value per environment is stated only in `src/config/environments/<env>.ts` (section "Features");
+the tests of the feature switch it on and off themselves.
 
 **Guard order:** the feature switch first (403 `WalletFeatureDisabled` while it is off, before the session check), then
 the session (401 `SessionRequired` without one, 401 `SessionInvalid` for one that is not live), then the JSON type

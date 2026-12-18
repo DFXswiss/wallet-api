@@ -105,6 +105,12 @@ outside `loc`:
 
 `LNURL_LOCAL_ORIGINS` set on any other environment stops the start.
 
+On a listed host (and a local origin) only the public `lnurlp` routes are requested: a pay request (`/v1/lnurlp/<id>`,
+`/v1/plp`, `/v1/paymentLink/payment`) and its callback (`/v1/lnurlp/cb/<id>`; `dfxLnurlpPath`, `LnurlHostList.listed`).
+Any other path of the host, a Lightning address of it included (the DFX API has none), is refused as
+`DestinationUnsupported` (reason `hostNotAllowed`) before a lookup is written, is never handed to the device as a
+third-party server, and a callback outside that route is a `malformedAnswer`: no request leaves for it.
+
 **Third-party LNURL servers (owner decision D2 of 17.12., reversed flow).** A Lightning address or an LNURL-pay of
 any other host can be paid, like other Lightning wallets do, when its URL is `https` on the default port without user
 info and its host is a public name: two labels at least, no number as the top label, no IP literal, not `localhost`
