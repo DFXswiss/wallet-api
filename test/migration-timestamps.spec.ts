@@ -1,5 +1,6 @@
 import { readdirSync } from 'fs';
 import { join } from 'path';
+import { MigrationInterface } from 'typeorm';
 import { WALLET_MIGRATIONS } from '../src/database/migrations';
 
 // TypeORM orders migrations by the timestamp at the end of their name, so two migrations with one timestamp have no
@@ -35,19 +36,38 @@ function shared(migrations: Migration[]): string[] {
     .sort();
 }
 
-const registered = WALLET_MIGRATIONS.map((migration) =>
-  parse(migration.name, /^(?<title>[A-Za-z0-9]+?)(?<timestamp>\d{13})$/),
-);
+type MigrationClass = new () => MigrationInterface;
+
+/** The name TypeORM 0.3 orders and records a migration by: the `name` of its instance, else the name of its class. */
+function typeormName(migration: MigrationClass): string {
+  return new migration().name || migration.name;
+}
+
+/** The migrations whose TypeORM name is not the name of their class. */
+function renamed(migrations: readonly MigrationClass[]): string[] {
+  return migrations
+    .filter((migration) => typeormName(migration) !== migration.name)
+    .map((migration) => `${migration.name}: ${typeormName(migration)}`);
+}
+
+/** A migration's name: its title, then its 13-digit timestamp. */
+const CLASS_NAME = /^(?<title>[A-Za-z0-9]+?)(?<timestamp>\d{13})$/;
+
+const registered = WALLET_MIGRATIONS.map((migration) => parse(typeormName(migration), CLASS_NAME));
 const files = readdirSync(join(__dirname, '..', 'src', 'migrations'))
   .filter((file) => file.endsWith('.ts'))
   .map((file) => parse(file, /^(?<timestamp>\d{13})-(?<title>[A-Za-z0-9]+)\.ts$/));
 
 describe('migration timestamps', () => {
-  it('gives every registered migration its own timestamp', () => {
+  it('gives every registered migration the name of its class', () => {
+    expect(renamed(WALLET_MIGRATIONS)).toEqual([]);
+  });
+
+  it('gives every registered migration its own timestamp, apart from the deployed pairs', () => {
     expect(shared(registered)).toEqual([]);
   });
 
-  it('gives every file in src/migrations its own timestamp', () => {
+  it('gives every file in src/migrations its own timestamp, apart from the deployed pairs', () => {
     expect(shared(files)).toEqual([]);
   });
 
@@ -71,5 +91,20 @@ describe('migration timestamps', () => {
       { timestamp: '1799240000000', title: 'Other' },
     ];
     expect(shared(third)).toEqual(['1799240000000: Other, SparkLightningAddress, WaystoneRegtest']);
+  });
+
+  it('finds a migration whose instance name carries another timestamp than its class', () => {
+    class Other1799999999999 implements MigrationInterface {
+      name = 'Other1799240000000';
+      async up(): Promise<void> {
+        // never run
+      }
+      async down(): Promise<void> {
+        // never run
+      }
+    }
+    expect(renamed([Other1799999999999])).toEqual(['Other1799999999999: Other1799240000000']);
+    const withOther = [...registered, parse(typeormName(Other1799999999999), CLASS_NAME)];
+    expect(shared(withOther)).toEqual(['1799240000000: Other, SparkLightningAddress, WaystoneRegtest']);
   });
 });
