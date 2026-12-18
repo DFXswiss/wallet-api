@@ -5,10 +5,11 @@
  * - `WAYSTONE_BITCOIND`: `bitcoind` of Bitcoin Core 31.3 with `waystone-experimental-v31.3.patch` of DFXswiss/packages
  *   (`WAYSTONE_HARNESS=1 bash packages/waystone/harness/regtest-node/run.sh build`);
  * - `WAYSTONE_WALLET_BUNDLE`: `@dfx.swiss/wallet` as one CommonJS file, for example
- *   `echo "export { WaystoneLiveWallet } from '@dfx.swiss/wallet';" > entry.mjs &&
- *   npx esbuild entry.mjs --bundle --platform=node --format=cjs --outfile=wallet.cjs` after
- *   `npm install @dfx.swiss/wallet@1.2.0-beta.1 esbuild` in a directory of its own (the package is published for
- *   bundlers);
+ *   `echo "export { WaystoneLiveWallet, WaystoneSharedWallet, KeyRing } from '@dfx.swiss/wallet';" > entry.mjs &&
+ *   npx esbuild entry.mjs --bundle --platform=node --format=cjs --outfile=wallet.cjs` in a directory of its own, with
+ *   `@dfx.swiss/wallet` installed there from a release, or built from DFXswiss/packages (`npm ci && npm run build` of
+ *   the workspace, then `npm install <packages>/packages/wallet esbuild` in that directory, never in this repository);
+ *   the welcome grant part needs a version with `WaystoneSharedWallet` (DFXswiss/packages#387);
  * - `SYNC_TEST_DATABASE_URL`: a Postgres database the test wipes;
  * - optionally `WAYSTONE_SITE`: `bin/site.mjs` of `packages/waystone/harness/site` in DFXswiss/packages (copied with
  *   `@noble/hashes` and `@noble/curves` installed next to it) for the second part, against the real producer queue.
@@ -19,6 +20,10 @@
  * coinbase, mines blocks to the burn address, and runs a stand-in of the producer's private submission queue that
  * mines what it was handed with `generateblock`. wallet-api's sync job only reads the node and talks to the queue.
  */
+import { secp256k1 } from '@noble/curves/secp256k1';
+import { INestApplication } from '@nestjs/common';
+import { Test } from '@nestjs/testing';
+import * as btc from '@scure/btc-signer';
 import { createHmac, randomBytes } from 'node:crypto';
 import { ChildProcess, spawn, spawnSync } from 'node:child_process';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -27,8 +32,12 @@ import { AddressInfo, createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DataSource } from 'typeorm';
+import { REGTEST_PARAMS } from '../../../src/bitcoin/bitcoin-network';
+import { WalletFamilies } from '../../../src/config/wallet-families';
+import { WalletFeatures } from '../../../src/config/wallet-features';
 import { API_ROLE, SYNC_ROLE } from '../../../src/database/database-roles';
 import { SyncDatabase } from '../../../src/sync/database';
+import { GrantReserve } from '../../../src/sync/waystone/waystone-grant-reserve';
 import {
   NODE_TIMEOUT_MS,
   WAYSTONE_SHARED_NODE_METHODS,
@@ -40,6 +49,9 @@ import { BURN_ADDRESS } from '../../../src/waystone/live/live-keys';
 import { compactSize, concatBytes, fromHex, toHex } from '../../../src/waystone/p2mr';
 import { parseTransaction } from '../../../src/waystone/p2mr-transaction';
 import { WaystoneLiveService } from '../../../src/waystone/live/live.service';
+import { TestAuthenticator } from '../../architecture/test-authenticator';
+import { allFamiliesOn } from '../../wallet-families.fixtures';
+import { featuresWith } from '../../wallet-features.fixtures';
 import { freshSchema, testDatabaseUrl } from '../support/database';
 import { MemoryLogger } from '../support/fakes';
 
@@ -437,6 +449,302 @@ describeWithNode('the shared Waystone mode against a patched regtest node', () =
     }
     await run();
     expect(await owner.query(`SELECT "status" FROM "waystone_node_state"`)).toEqual([{ status: 'ok' }]);
+  });
+});
+
+/**
+ * The welcome grant and a transfer between two stable wallets (README.md, "Welcome grant"), with the published
+ * `WaystoneSharedWallet` and `KeyRing` of `@dfx.swiss/wallet` from `WAYSTONE_WALLET_BUNDLE` (built from DFXswiss/packages
+ * with `export { WaystoneLiveWallet, WaystoneSharedWallet, KeyRing } from '@dfx.swiss/wallet';`, see the header), against
+ * the patched node, the stand-in of the producer's queue, and wallet-api over HTTP (AppModule with a software passkey,
+ * the real `TransactionConfirmations` and the shared mode). The operator's reserve is a test key of this test only,
+ * funded by one confirmed transaction of the producer, as on the shared network; the sync job signs the grants from it.
+ * Every number comes from the node: balances, confirmations and the blocks that hold each transaction.
+ */
+describeWithNode('the welcome grant and a transfer between two stable wallets on a patched regtest node', () => {
+  const ORIGIN = 'http://localhost:3000';
+  // Test keys of this test only: the operator's reserve and the key of the producer coinbase that funds it.
+  const RESERVE = GrantReserve.fromHex('03'.repeat(32));
+  const FUNDER_KEY = Uint8Array.from(Buffer.from('04'.repeat(32), 'hex'));
+  const FUNDER = btc.p2wpkh(secp256k1.getPublicKey(FUNDER_KEY, true), REGTEST_PARAMS);
+  // Two wallets of their own seeds (BIP-39 test vectors), opened as the app opens them.
+  const MNEMONICS = {
+    a: 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about',
+    b: 'legal winner thank year wave sausage worth useful legal winner thank yellow',
+  };
+  let node: Node;
+  let producer: Producer;
+  let owner: DataSource;
+  let db: SyncDatabase;
+  let app: INestApplication;
+  let baseUrl: string;
+  let log: MemoryLogger;
+  let run: () => Promise<unknown>;
+  const evidence: Record<string, unknown> = {};
+
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const { WaystoneSharedWallet, KeyRing } = require(process.env.WAYSTONE_WALLET_BUNDLE as string);
+
+  async function http(token: string, method: string, path: string, body?: unknown): Promise<any> {
+    const response = await fetch(`${baseUrl}/v1/${path}`, {
+      method,
+      headers: {
+        authorization: `Bearer ${token}`,
+        ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const text = await response.text();
+    const json = text ? JSON.parse(text) : undefined;
+    if (!response.ok) {
+      throw Object.assign(new Error(`${response.status} ${json?.code}`), { code: json?.code, status: response.status });
+    }
+    return json;
+  }
+
+  /** A registered passkey account and its stable wallet; the payment gate is the established confirmation. */
+  async function stableWallet(mnemonic: string) {
+    const passkey = new TestAuthenticator('localhost', ORIGIN);
+    const begin = await fetch(`${baseUrl}/v1/wallet/register/begin`, { method: 'POST' }).then((r) => r.json());
+    const finish = await fetch(`${baseUrl}/v1/wallet/register/finish`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ challengeId: begin.challengeId, response: passkey.register(begin.challenge) }),
+    }).then((r) => r.json());
+    const token = finish.token as string;
+    const live = 'wallet/waystone/regtest/live';
+    const begins: { prepareId: string; txid: string }[] = [];
+    const wallet = new WaystoneSharedWallet({
+      api: {
+        waystoneLiveAddress: (request: unknown) => http(token, 'POST', `${live}/address`, request),
+        waystoneLiveAccount: () => http(token, 'GET', `${live}/account`),
+        waystoneLivePrepare: (request: unknown) => http(token, 'POST', `${live}/prepare`, request),
+        waystoneLiveSubmit: (request: unknown) => http(token, 'POST', `${live}/submit`, request),
+      },
+      keys: KeyRing.fromMnemonic(mnemonic, { bitcoinNetwork: 'testnet4' }),
+      env: 'dev',
+      regtestEnvs: ['dev'],
+      config: { features: { waystoneRegtest: true, transactionPasskeyConfirmation: true } },
+      // The established gate: begin at the Bitcoin route with the device's payment, answer with the passkey.
+      confirmPayment: async (payment: { blockchain: string; prepareId: string; txid: string }) => {
+        const begun = await http(
+          token,
+          'POST',
+          `wallet/bitcoin/${payment.blockchain}/prepare/${payment.prepareId}/confirm/begin`,
+        );
+        expect([begun.kind, begun.prepareId, begun.txid]).toEqual(['passkey', payment.prepareId, payment.txid]);
+        begins.push({ prepareId: begun.prepareId, txid: begun.txid });
+        return { challengeId: begun.challengeId, response: passkey.authenticate(begun.challenge) };
+      },
+    });
+    return { wallet, token, accountId: finish.accountId as string, begins };
+  }
+
+  const grants = () =>
+    owner.query(
+      `SELECT g."wallet_account_id", g."status", g."txid", g."amount_sats", g."block_hash", g."height", g."submit_count"
+         FROM "waystone_grant" g ORDER BY g."created_at"`,
+    ) as Promise<
+      {
+        wallet_account_id: string;
+        status: string;
+        txid: string | null;
+        amount_sats: string;
+        block_hash: string | null;
+        height: number | null;
+        submit_count: number;
+      }[]
+    >;
+
+  /** One round of the network: the sync job, one block of the producer, the sync job again. */
+  async function round(): Promise<void> {
+    await run();
+    await producer.tick();
+    await run();
+  }
+
+  /** Rounds until `done` holds (at most 12). */
+  async function until(what: string, done: () => Promise<boolean>): Promise<void> {
+    for (let n = 0; n < 12; n++) {
+      if (await done()) {
+        return;
+      }
+      await round();
+    }
+    throw new Error(`timed out waiting for ${what}`);
+  }
+
+  /** The block of the best chain that holds `txid`, with the output of `sats` to `scriptPubKey` in it. */
+  async function blockProof(txid: string, blockHash: string, sats: number, scriptPubKey: string) {
+    const block = await node.rpc<{ height: number; confirmations: number; tx: any[] }>('getblock', blockHash, 2);
+    expect(await node.rpc('getblockhash', block.height)).toBe(blockHash);
+    const tx = block.tx.find((entry) => entry.txid === txid);
+    expect(tx).toBeDefined();
+    expect(
+      tx.vout.some((out: any) => Math.round(out.value * 1e8) === sats && out.scriptPubKey.hex === scriptPubKey),
+    ).toBe(true);
+    expect(block.confirmations).toBeGreaterThanOrEqual(1);
+    return { txid, block: blockHash, height: block.height, confirmations: block.confirmations };
+  }
+
+  beforeAll(async () => {
+    node = new Node(1);
+    await node.start();
+    producer = new Producer(node);
+    await producer.start(node.dir);
+    owner = await freshSchema();
+    Object.assign(process.env, {
+      ENVIRONMENT: 'loc',
+      DATABASE_URL: testDatabaseUrl(),
+      WALLET_SESSION_SECRET: 'waystone-shared-regtest-session-secret-32',
+      PASSKEY_RP_ID: 'localhost',
+      PASSKEY_ORIGIN: ORIGIN,
+      WAYSTONE_REGTEST_MODE: 'shared',
+    });
+    const { AppModule } = await import('../../../src/app.module');
+    const { configureWalletApp } = await import('../../../src/app-setup');
+    const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
+      .overrideProvider(WalletFamilies)
+      .useValue(allFamiliesOn())
+      // The test sets the switches itself: every feature on (waystoneRegtest, waystoneWelcomeGrant,
+      // transactionPasskeyConfirmation among them); customFeeRate off, the test seeds no fee estimate.
+      .overrideProvider(WalletFeatures)
+      .useValue(featuresWith({ customFeeRate: false }))
+      .compile();
+    app = moduleRef.createNestApplication({ bodyParser: false, logger: false });
+    configureWalletApp(app, 'loc', ORIGIN);
+    await app.listen(0, '127.0.0.1');
+    baseUrl = (await app.getUrl()).replace('[::1]', '127.0.0.1');
+    db = SyncDatabase.connect(roleUrl(SYNC_ROLE), new MemoryLogger());
+    log = new MemoryLogger();
+    const job = waystoneSharedJob(
+      db,
+      new WaystoneNodeClient(
+        node.port,
+        node.syncLoginPath,
+        undefined,
+        undefined,
+        NODE_TIMEOUT_MS,
+        WAYSTONE_SHARED_NODE_METHODS,
+      ),
+      new WaystoneSubmitClient(producer.port, producer.tokenPath),
+      log,
+      Date.now,
+      RESERVE,
+    );
+    run = () => job.run();
+  }, 120_000);
+
+  afterAll(async () => {
+    await app?.close();
+    await producer?.stop();
+    await node?.stop();
+    await db?.close();
+    await owner?.destroy();
+    delete process.env.WAYSTONE_REGTEST_MODE;
+    // eslint-disable-next-line no-console
+    console.log(`waystone welcome grant evidence ${JSON.stringify(evidence, null, 2)}`);
+  });
+
+  it('funds the reserve once, pays each new wallet exactly 10000 once, and moves 3000 and 2000 between them', async () => {
+    // The operator: one producer coinbase to a funding key, matured, then one producer transaction to the reserve.
+    const [coinbaseBlock] = await node.rpc<string[]>('generatetoaddress', 1, FUNDER.address);
+    const coinbase = (await node.rpc<{ tx: { txid: string }[] }>('getblock', coinbaseBlock, 2)).tx[0].txid;
+    await node.rpc('generatetoaddress', 100, BURN_ADDRESS);
+    const funding = new btc.Transaction();
+    funding.addInput({ txid: coinbase, index: 0, witnessUtxo: { script: FUNDER.script, amount: 5_000_000_000n } });
+    funding.addOutputAddress(RESERVE.address, 100_000n, REGTEST_PARAMS);
+    funding.addOutputAddress(FUNDER.address as string, 5_000_000_000n - 100_000n - 10_000n, REGTEST_PARAMS);
+    funding.sign(FUNDER_KEY);
+    funding.finalize();
+    const fundingBlock = (await node.rpc<{ hash: string }>('generateblock', BURN_ADDRESS, [funding.hex])).hash;
+    evidence.reserve = { address: RESERVE.address, funding: funding.id, block: fundingBlock };
+    await run();
+
+    // Two new wallets register their stable address; the same registration again makes no second grant.
+    const a = await stableWallet(MNEMONICS.a);
+    const b = await stableWallet(MNEMONICS.b);
+    const first = await a.wallet.address();
+    const again = await a.wallet.address();
+    await b.wallet.address();
+    expect(first.welcomeGrant).toMatchObject({ status: 'pending', amountSats: 10_000, address: a.wallet.ownAddress });
+    expect(again.welcomeGrant).toEqual(first.welcomeGrant);
+    expect(a.wallet.ownAddress).not.toBe(b.wallet.ownAddress);
+    expect((await grants()).map((grant) => grant.wallet_account_id).sort()).toEqual([a.accountId, b.accountId].sort());
+
+    // The one reserve output pays one grant; the second follows once the change of the first is in a block.
+    await until('both grants confirmed', async () => (await grants()).every((grant) => grant.status === 'confirmed'));
+    const paid = await grants();
+    expect(paid.map((grant) => grant.amount_sats)).toEqual(['10000', '10000']);
+    expect(new Set(paid.map((grant) => grant.txid)).size).toBe(2);
+    const scriptOf = async (accountId: string) =>
+      (
+        await owner.query(`SELECT "script_pubkey" FROM "waystone_live_address" WHERE "wallet_account_id" = $1`, [
+          accountId,
+        ])
+      )[0].script_pubkey as string;
+    evidence.grants = [];
+    for (const grant of paid) {
+      (evidence.grants as unknown[]).push(
+        await blockProof(
+          grant.txid as string,
+          grant.block_hash as string,
+          10_000,
+          await scriptOf(grant.wallet_account_id),
+        ),
+      );
+    }
+    // Exactly once: more rounds and another registration pay nothing more, and each grant was handed out as one hex.
+    await round();
+    expect((await a.wallet.address()).welcomeGrant).toMatchObject({ status: 'confirmed', amountSats: 10_000 });
+    expect(await grants()).toHaveLength(2);
+    const grantHexes = (await owner.query(`SELECT "signed_tx" FROM "waystone_grant"`)).map((row: any) => row.signed_tx);
+    expect(producer.posts.filter((hex) => grantHexes.includes(hex)).sort()).toEqual([...grantHexes].sort());
+    expect((await a.wallet.account()).balanceSats).toBe(10_000);
+    expect((await b.wallet.account()).balanceSats).toBe(10_000);
+
+    // A pays B 3000 (fee 1000), confirmed with the passkey of A; then B pays A 2000 (fee 1000).
+    const ab = await a.wallet.send({ destination: b.wallet.ownAddress, amountSats: 3000 });
+    expect(a.begins).toEqual([{ prepareId: expect.any(String), txid: ab.txid }]);
+    await until('A to B confirmed', async () => (await a.wallet.account()).payments[0]?.status === 'confirmed');
+    const ba = await b.wallet.send({ destination: a.wallet.ownAddress, amountSats: 2000 });
+    expect(b.begins).toEqual([{ prepareId: expect.any(String), txid: ba.txid }]);
+    await until('B to A confirmed', async () => (await b.wallet.account()).payments[0]?.status === 'confirmed');
+
+    const accountA = await a.wallet.account();
+    const accountB = await b.wallet.account();
+    // 10000 - 3000 - 1000 + 2000 and 10000 + 3000 - 2000 - 1000, every output in a block.
+    expect(accountA.balanceSats).toBe(8000);
+    expect(accountB.balanceSats).toBe(10_000);
+    for (const account of [accountA, accountB]) {
+      expect(account.utxos.every((utxo: any) => utxo.confirmations >= 1)).toBe(true);
+    }
+    expect(accountA.payments).toEqual([
+      expect.objectContaining({ txid: ab.txid, status: 'confirmed', amountSats: 3000, feeSats: 1000 }),
+    ]);
+    expect(accountB.payments).toEqual([
+      expect.objectContaining({ txid: ba.txid, status: 'confirmed', amountSats: 2000, feeSats: 1000 }),
+    ]);
+    const kinds = (account: any) =>
+      account.incoming.map((entry: any) => [entry.kind, entry.amountSats]).sort((x: any, y: any) => x[1] - y[1]);
+    expect(kinds(accountA)).toEqual([
+      ['received', 2000],
+      ['change', 6000],
+      ['welcomeGrant', 10_000],
+    ]);
+    expect(kinds(accountB)).toEqual([
+      ['received', 3000],
+      ['change', 7000],
+      ['welcomeGrant', 10_000],
+    ]);
+    expect([...accountA.incoming, ...accountB.incoming].every((entry: any) => entry.confirmations >= 1)).toBe(true);
+    const block = async (txid: string) =>
+      (await owner.query(`SELECT "block_hash" FROM "waystone_payment" WHERE "txid" = $1`, [txid]))[0].block_hash;
+    evidence.transfers = [
+      await blockProof(ab.txid, await block(ab.txid), 3000, await scriptOf(b.accountId)),
+      await blockProof(ba.txid, await block(ba.txid), 2000, await scriptOf(a.accountId)),
+    ];
+    evidence.balances = { a: accountA.balanceSats, b: accountB.balanceSats };
   });
 });
 

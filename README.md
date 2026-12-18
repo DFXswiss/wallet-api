@@ -2921,8 +2921,12 @@ but `account`, while the sync service has not seen the node usable within the la
 is usable while `getblockchaininfo` answers `chain` `regtest` and `waystone_experimental` `true` (the field of the
 patched node); the sync service checks it before every run. The answers carry `Cache-Control: no-store`.
 
-- `POST /v1/wallet/waystone/regtest/live/address`: `{ keyType, publicKey, address }` stores the one live address of
-  the account (a new one replaces it) and answers 200 `{ address, scriptPubKey, keyType }`. `keyType` is `secp521r1` (a 66-byte
+- `POST /v1/wallet/waystone/regtest/live/address`: `{ keyType, publicKey, address, stableAddress? }` stores the one live
+  address of the account (a new one replaces a disposable one) and answers 200
+  `{ address, scriptPubKey, keyType, welcomeGrant }`. `stableAddress` and `welcomeGrant` belong to the shared mode
+  (section "Welcome grant"): a stable address is never replaced (409 `WaystoneStableAddressLocked` for any other
+  registration of the account, in every mode), and `welcomeGrant` is null outside the shared mode and while the grant is
+  off. `keyType` is `secp521r1` (a 66-byte
   coordinate below p, flag 0xa1) or `secp256k1+secp521r1` (a BIP-340 x-only key that lifts, then such a coordinate:
   98 bytes, flag 0xa3), `publicKey` lower-case hex, else 400 `WaystonePublicKeyInvalid`. The service computes the tree
   itself: leaf 0 is one push of `flag || key` (direct up to 75 bytes, else `OP_PUSHDATA1`) and `OP_CHECKSIG`, leaf 1
@@ -2938,10 +2942,12 @@ patched node); the sync service checks it before every run. The answers carry `C
   before its payout and the block of the payout are recorded, and a retry reads that block or finds the payout in the
   blocks after that height before it mines (docs/sync-service.md, "Waystone regtest node").
 - `GET /v1/wallet/waystone/regtest/live/account`: 200 `{ address, keyType, balanceSats, utxos: [{ txid, vout,
-amountSats, height, confirmations }], faucet: { available, remaining, nextAt, requests: [...] }, payments: [...],
+amountSats, height, confirmations }], faucet: { available, remaining, nextAt, requests: [...] }, payments: [{ id, txid,
+status, amountSats, feeSats, blockHash, height, confirmations, reason, createdAt }], incoming: [...], welcomeGrant,
 node: { status, height }, explorerUrl, mode }` from the database: the UTXOs of the live address as the sync service
   last scanned them (`scantxoutset` of the stored scripts), the last 20 faucet requests and payments, and the state of
-  the node. `faucet.available` is true and `mode` is `isolated` here (shared mode below).
+  the node. `faucet.available` is true and `mode` is `isolated` here, `incoming` is empty (the isolated mode records
+  none) and `welcomeGrant` null (shared mode below).
 - `POST /v1/wallet/waystone/regtest/live/prepare`: `{ destination, amountSats }`, a `bcrt1z` address with a 32-byte
   program (else 400 `WaystoneDestinationInvalid`) and a whole number of sats between 1000 sats and 21 million BTC
   (else 400 `WaystoneAmountInvalid`). It spends
@@ -2951,8 +2957,11 @@ unsignedTx, prevouts, inputs: [{ index, leafScript, controlBlock }], hashType: 1
 expiresAt }` (`keyVersion` is the flag of the key). Its UTXOs are held for 10 minutes or, once submitted, until the
   payment is rejected. 409 `WaystoneAddressMissing` without a live address, 409 `WaystoneUtxoLocked` when only held
   UTXOs would be enough, 422 `WaystoneInsufficientFunds` otherwise.
-- `POST /v1/wallet/waystone/regtest/live/submit`: `{ prepareId, signedTx }` queues the signed payment once and answers
-  200 `{ paymentId, txid, status: 'queued' }`. 404 `WaystonePrepareNotFound` for a prepare of another account or none,
+- `POST /v1/wallet/waystone/regtest/live/submit`: `{ prepareId, signedTx, confirmation? }` queues the signed payment
+  once and answers 200 `{ paymentId, txid, status: 'queued' }`. `confirmation` is needed only for a payment of a stable
+  address while `transactionPasskeyConfirmation` is on (section "Welcome grant": 403
+  `TransactionConfirmationRequired`, 400 `TransactionConfirmationInvalid`, checked after the 409 of a second submit),
+  and ignored otherwise. 404 `WaystonePrepareNotFound` for a prepare of another account or none,
   409 `WaystonePrepareUsed` for a second submit, 410 `WaystonePrepareExpired` after 10 minutes, 400
   `WaystoneRequestInvalid` for a transaction that cannot be read, 400 `WaystoneTransactionMismatch` when the
   transaction without its witnesses is not the prepared one, 400 `WaystoneWitnessInvalid` unless every witness is
@@ -3029,7 +3038,7 @@ and everything works as before. A stable address is fixed for good:
   need;
 - its payments need the transaction confirmation (below).
 
-The grant. The first stable registration of an account creates its grant in the same database transaction (and answers
+The grant. A stable registration of an account that has no grant yet creates it in the same database transaction (and answers
 it as `welcomeGrant`) when all of these hold: the switches `waystoneRegtest` and `waystoneWelcomeGrant` are on, the
 mode is `shared` on `dev` or `loc`, the request has a session of the account, and the account was created at or after
 the grant started (`waystone_grant_state.accounts_since`, the time the migration `1799270000000-WaystoneWelcomeGrant`
@@ -3075,7 +3084,9 @@ protocol, the same answers and the same use as a Bitcoin payment:
   account confirms with its passkey exactly as a PRF account does.
 
 A disposable address and the isolated mode need no confirmation, as before; while the feature is off, `confirmation`
-is ignored.
+is ignored. The begin route belongs to the Bitcoin routes and needs the family `bitcoin` (section "Wallet families"):
+while that family is off and `transactionPasskeyConfirmation` is on, a payment of a stable address cannot be
+confirmed and is not queued.
 
 The error codes of the live path, each with a sentence and a retry hint in the error catalog
 (`src/common/wallet-error-catalog.ts`):

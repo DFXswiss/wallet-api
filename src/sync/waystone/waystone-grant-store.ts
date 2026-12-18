@@ -26,8 +26,9 @@ export class WaystoneGrantStore {
   }
 
   /**
-   * The oldest pending grants, locked for the run, so wallet-api cannot move one to another address while it is signed
-   * (it waits, then finds it no longer pending).
+   * The oldest pending grants, locked for the run's transaction. wallet-api never changes a grant (it may only insert
+   * one; a stable address never changes), so the lock only keeps two processes from signing the same row, besides the
+   * run's advisory lock.
    */
   pending(limit: number): Promise<PendingGrant[]> {
     return this.tx.query<PendingGrant>(
