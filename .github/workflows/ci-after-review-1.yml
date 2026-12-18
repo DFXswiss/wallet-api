@@ -92,7 +92,7 @@ jobs:
             echo "::notice::#${PR} comes from ${head_repo:-a deleted repository}; a fork's branch cannot be dispatched, a person starts its CI (CONTRIBUTING.md, \"CI start rule\")."
             exit 0
           fi
-          # Only pull requests into develop: a release pull request runs its own light checks, any other base gets none.
+          # Only pull requests into develop: a release pull request takes the push run of its head commit, any other base gets none.
           if [ "${base_ref}" != "develop" ]; then
             echo "::notice::#${PR} targets ${base_ref:-no branch}, not develop; the gate starts nothing for it (CONTRIBUTING.md, \"CI start rule\")."
             exit 0

@@ -826,7 +826,8 @@ export function workflowHash(workflow: unknown): string {
 // The stable control workflows, pinned as whole files: any change of their content (a trigger, a permission, a
 // condition, a line of a script) fails here and is made on purpose, with a new hash, in the same reviewed change.
 export const STABLE_CONTROL_HASHES: Record<string, string> = {
-  'ci-after-review-1.yml': 'c9cb517af1637c38d9978f8e70718ca4d2595986fc8ebf4838447a4d6b892280',
+  // the script comment on the base check names the push run of a release pull request (default CI budget)
+  'ci-after-review-1.yml': '02596a5a7224f8de0d8d42b537a39c3f52f8d42cf45f9231530f475a05ad4490',
   'cancel-light-wallet-api-ci.yml': 'd7e2f8b92482c1deb6394fa2975e4908313b87c81473eee40d3ac6945c31e515',
   'cancel-heavy-wallet-api-heavy.yml': '1bd9a4c99d0e779e6af4a156c1a4fea2ced20a19d63dd5cdd48bd43a4b51a5f0',
   'a38-guard.yml': '80dd9dd07dc006847f54d3b89a249064e1b129401f942cfa101e45b8d2ce8807',
@@ -837,7 +838,7 @@ export const STABLE_CONTROL_HASHES: Record<string, string> = {
   'release-gate-main.yml': 'd3281e1fb692f2870be726c2906e544b9bb1a3593fde1e8f0c3962a4b6e08f1e',
 };
 // The gate's script alone, pinned exactly (also covered by the hash of its file).
-export const GATE_SCRIPT_SHA256 = '7c8c92402ba28f53153423b9b90bf5ba55636fd2ba48db92a9377705de104353';
+export const GATE_SCRIPT_SHA256 = '1608f16dd0f0c401124af9bd8f0568fd708ec0540e917cdf5ff1d1767bb3e7ba';
 
 const lightWorkflow = (): Mapping => ({
   on: {
