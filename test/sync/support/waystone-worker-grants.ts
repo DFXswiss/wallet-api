@@ -4,29 +4,83 @@
  * that is no member of `wallet_sync` or of any other role, running only `waystoneModule()`. The infrastructure grants
  * them to its role outside this repository; nothing here grants anything to a role in production.
  *
- * Every right is one the job uses: the columns of the job state its runner writes, the node state, the scripts of the
- * live addresses, the faucet requests it fails, the payments and grants it submits, confirms or rejects, the scanned
- * blocks, the UTXOs and incoming outputs of the live addresses, and the reserve inputs of the grants.
+ * Every right is one a statement of the job uses, column by column where Postgres allows it (`src/sync/job-state.store.ts`,
+ * `src/sync/waystone/waystone-store.ts` `writeNodeState`, `waystone-shared-store.ts`, `waystone-grant-store.ts`): the
+ * schema, the job state its runner writes, the node state, the scripts of the live addresses, the faucet requests it
+ * fails, the payments and grants it submits, confirms or rejects, the scanned blocks, the UTXOs and incoming outputs of
+ * the live addresses, and the reserve inputs of the grants. `SELECT` of a column is there because a statement reads it
+ * (a `WHERE`, `ORDER BY`, `RETURNING`, `SET x = x + 1`, `COALESCE` with the old value or a conflict target).
  */
 export function waystoneWorkerGrants(role: string): string[] {
   const to = `TO "${role}"`;
   const jobState = `"job", "lag_seconds", "last_error", "last_error_at", "last_run_at", "last_success_at"`;
+  const columns = (...names: string[]) => names.map((name) => `"${name}"`).join(', ');
   return [
+    `GRANT USAGE ON SCHEMA public ${to}`,
     `GRANT SELECT (${jobState}), INSERT (${jobState}), UPDATE (${jobState}) ON "sync_job_state" ${to}`,
-    `GRANT SELECT, INSERT, UPDATE ON "waystone_node_state" ${to}`,
-    `GRANT SELECT ("script_pubkey") ON "waystone_live_address" ${to}`,
-    `GRANT SELECT ("id", "address", "status", "block_hash", "attempt_height", "created_at") ON "waystone_faucet_request" ${to}`,
-    `GRANT UPDATE ("status", "reason", "updated_at") ON "waystone_faucet_request" ${to}`,
-    `GRANT SELECT ("id", "txid", "signed_tx", "status", "attempt_height", "created_at", "block_hash", "height", ` +
-      `"submitted_at", "submit_count", "queue_checked_at") ON "waystone_payment" ${to}`,
-    `GRANT UPDATE ("status", "block_hash", "height", "reason", "attempt_height", "updated_at", "submitted_at", ` +
-      `"submit_count", "queue_checked_at") ON "waystone_payment" ${to}`,
-    `GRANT SELECT, INSERT, DELETE ON "waystone_utxo" ${to}`,
-    `GRANT SELECT, INSERT, DELETE ON "waystone_chain_block" ${to}`,
-    `GRANT SELECT, INSERT, DELETE ON "waystone_incoming" ${to}`,
-    `GRANT SELECT ON "waystone_grant" ${to}`,
-    `GRANT UPDATE ("status", "txid", "signed_tx", "fee_sats", "block_hash", "height", "reason", "attempt_height", ` +
-      `"submitted_at", "submit_count", "queue_checked_at", "signed_at", "updated_at") ON "waystone_grant" ${to}`,
-    `GRANT SELECT, INSERT ON "waystone_grant_input" ${to}`,
+    `GRANT SELECT (${columns('id', 'height')}), INSERT (${columns('id', 'status', 'height', 'reason', 'checked_at')}), ` +
+      `UPDATE (${columns('status', 'height', 'reason', 'checked_at')}) ON "waystone_node_state" ${to}`,
+    `GRANT SELECT (${columns('script_pubkey')}) ON "waystone_live_address" ${to}`,
+    `GRANT SELECT (${columns('status')}), UPDATE (${columns('status', 'reason', 'updated_at')}) ` +
+      `ON "waystone_faucet_request" ${to}`,
+    `GRANT SELECT (${columns(
+      'id',
+      'txid',
+      'signed_tx',
+      'status',
+      'height',
+      'attempt_height',
+      'submitted_at',
+      'submit_count',
+      'queue_checked_at',
+      'created_at',
+    )}), UPDATE (${columns(
+      'status',
+      'block_hash',
+      'height',
+      'reason',
+      'attempt_height',
+      'submitted_at',
+      'submit_count',
+      'queue_checked_at',
+      'updated_at',
+    )}) ON "waystone_payment" ${to}`,
+    `GRANT INSERT, DELETE ON "waystone_utxo" ${to}`,
+    `GRANT SELECT (${columns('height', 'hash')}), INSERT (${columns('height', 'hash')}), DELETE ` +
+      `ON "waystone_chain_block" ${to}`,
+    `GRANT SELECT (${columns('txid', 'vout', 'height')}), ` +
+      `INSERT (${columns('txid', 'vout', 'script_pubkey', 'amount_sats', 'block_hash', 'height')}), DELETE ` +
+      `ON "waystone_incoming" ${to}`,
+    `GRANT SELECT (${columns(
+      'id',
+      'wallet_account_id',
+      'script_pubkey',
+      'status',
+      'txid',
+      'signed_tx',
+      'height',
+      'attempt_height',
+      'submitted_at',
+      'submit_count',
+      'queue_checked_at',
+      'signed_at',
+      'created_at',
+    )}), UPDATE (${columns(
+      'status',
+      'txid',
+      'signed_tx',
+      'fee_sats',
+      'block_hash',
+      'height',
+      'reason',
+      'attempt_height',
+      'submitted_at',
+      'submit_count',
+      'queue_checked_at',
+      'signed_at',
+      'updated_at',
+    )}) ON "waystone_grant" ${to}`,
+    `GRANT SELECT (${columns('grant_id', 'txid', 'vout')}), INSERT (${columns('grant_id', 'txid', 'vout', 'amount_sats')}) ` +
+      `ON "waystone_grant_input" ${to}`,
   ];
 }

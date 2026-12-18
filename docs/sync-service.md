@@ -1036,9 +1036,10 @@ The once-only grant of 10000 sats to the stable live address of a new account (R
   `1799270000000-WaystoneWelcomeGrant`). wallet-api inserts a grant and reads it; it cannot change it.
 - **Isolated worker.** The shared mode may run in a worker process of its own that runs only `waystoneModule()` with
   `startSync`, connected as a database role of its own that is no member of `wallet_sync` or of any other role. That
-  role needs only the rights the job uses (the infrastructure grants them, no migration does): the columns of the job
-  state, the node state, the scripts of the live addresses, the faucet requests it fails, the payments and grants it
-  submits and confirms, the scanned blocks, the UTXOs, the incoming outputs and the reserve inputs of the grants;
+  role needs only the rights the job's statements use, column by column where Postgres allows it (the infrastructure
+  grants them, no migration does): `USAGE` on the schema `public`, and the columns of the job state, the node state,
+  the scripts of the live addresses, the faucet requests it fails, the payments and grants it submits and confirms, the
+  scanned blocks, the UTXOs (insert and delete only), the incoming outputs and the reserve inputs of the grants;
   nothing of the accounts, of Bitcoin, Spark, the portfolio or the DFX history. `test/sync/waystone/waystone-grant.db-spec.ts`
   runs the job under a role with exactly these rights (`test/sync/support/waystone-worker-grants.ts`) and checks that
   everything else is refused. Only one process of an environment runs the shared mode; its advisory lock keeps two
