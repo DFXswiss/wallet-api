@@ -2894,7 +2894,9 @@ patched node); the sync service checks it before every run. The answers carry `C
   account and 20 of all accounts per hour, else 429 `WaystoneFaucetLimited` with `Retry-After` (and `retryAfter`). The
   sync service pays it with `generatetoaddress(1, address)` and then mines 100 blocks to a burn address (one OP_TRUE
   leaf of version 0xc0), so the coinbase output can be spent; the request becomes `paid` (txid, block hash, height) or
-  `failed` with the node's reason.
+  `failed` with the node's reason, or with `subsidy exhausted, reset the regtest chain` once regtest has halved the
+  coinbase subsidy to nothing (every 150 blocks, and each payout mines 101). A request is never paid twice: the block
+  of its payout is recorded first, and a retry reads it (docs/sync-service.md, "Waystone regtest node").
 - `GET /v1/wallet/waystone/regtest/live/account`: 200 `{ address, keyType, balanceSats, utxos: [{ txid, vout,
 amountSats, height, confirmations }], faucet: { remaining, nextAt, requests: [...] }, payments: [...], node: { status,
 height }, explorerUrl }` from the database: the UTXOs of the live address as the sync service last scanned them
@@ -2915,7 +2917,10 @@ expiresAt }` (`keyVersion` is the flag of the key). Its UTXOs are held for 10 mi
   exactly `[signature, leafScript, controlBlock]` of the prepared leaf. The signatures are judged by the node: the
   sync service mines the transaction alone into a block with `generateblock` (no mempool), and the payment becomes
   `confirmed` (block hash, height) or `rejected` with the node's reason, for example
-  `block-script-verify-flag-failed (Invalid Schnorr signature)`; while the node cannot be reached it stays `queued`.
+  `block-script-verify-flag-failed (Invalid Schnorr signature)`; while the node cannot be reached, or its answer
+  leaves open whether the payment was mined, it stays `queued`, and a payment found in a block is never `rejected`.
+  A submit and a prepare of an account run one after the other, and the expiry is judged at the time of the check, so
+  a submit at the expiry and a prepare of the same UTXOs never both succeed.
 
 The tables are those of the migration `1799240000000-WaystoneRegtest`; they go with their account.
 

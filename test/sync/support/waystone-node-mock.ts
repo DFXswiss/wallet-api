@@ -25,24 +25,43 @@ export class WaystoneNodeMock {
     [];
   /** Raw transactions `generateblock` refuses, with the node's reason. */
   readonly rejects = new Map<string, string>();
+  /** The txid of each raw transaction `generateblock` may get (the mock does not compute txids). */
+  readonly txids = new Map<string, string>();
+  /** The transactions besides the coinbase of each block `generateblock` mined, by block hash. */
+  readonly blocks = new Map<string, string[]>();
+  /** The subsidy of a coinbase in BTC (0 once regtest halved it away). */
+  subsidy = 50;
   handlers: Record<string, Handler> = {
     getblockchaininfo: () => ({ chain: this.chain, blocks: this.height, waystone_experimental: this.patched }),
     getblockcount: () => this.height,
+    getblockhash: ([height]) => this.blockHash(height as number),
     getblock: ([hash]) => ({
       hash,
       height: Number(String(hash).slice(-8)),
-      tx: [{ txid: `coinbase-of-${String(hash)}` }],
+      tx: [
+        // A coinbase pays the subsidy and the witness commitment (0 sats).
+        { txid: `coinbase-of-${String(hash)}`, vout: [{ value: this.subsidy }, { value: 0 }] },
+        ...(this.blocks.get(String(hash)) ?? []).map((txid) => ({ txid, vout: [{ value: 0.0001 }] })),
+      ],
     }),
     generatetoaddress: ([blocks]) => Array.from({ length: blocks as number }, () => this.blockHash(++this.height)),
     generateblock: ([, transactions]) => {
-      const reason = this.rejects.get((transactions as string[])[0]);
+      const raw = (transactions as string[])[0];
+      const reason = this.rejects.get(raw);
       if (reason) {
         throw new MockRpcError(reason);
       }
-      return { hash: this.blockHash(++this.height) };
+      return { hash: this.mine(raw) };
     },
     scantxoutset: () => ({ success: true, unspents: this.unspents }),
   };
+
+  /** Mines one block with the raw transaction and answers its hash. */
+  mine(raw: string): string {
+    const hash = this.blockHash(++this.height);
+    this.blocks.set(hash, [this.txids.get(raw) ?? `txid-of-${raw}`]);
+    return hash;
+  }
 
   constructor() {
     this.server = createServer((request, response) => {

@@ -8,11 +8,13 @@ import { API_ROLE, SYNC_ROLE, requireRoleSql } from '../database/database-roles'
  *
  * - `waystone_live_address`: the one live address of an account, with its demo leaf and control block. wallet-api
  *   writes it; the sync service reads only its scriptPubKey (the UTXO scan).
- * - `waystone_faucet_request`: a request for regtest coins. wallet-api inserts it (queued); the sync service pays it
- *   and records `paid` or `failed`.
+ * - `waystone_faucet_request`: a request for regtest coins. wallet-api inserts it (queued); the sync service pays it,
+ *   records the block of the payout first (`block_hash` while still queued, so a retry never pays twice), then `paid`
+ *   or `failed`.
  * - `waystone_prepare` and `waystone_prepare_input`: a prepared payment and the UTXOs it locks. wallet-api only.
  * - `waystone_payment`: a signed payment of a prepare, at most one per prepare. wallet-api inserts it (queued); the
- *   sync service mines it and records `confirmed` or `rejected`.
+ *   sync service records the height of the node before its first attempt (`attempt_height`), mines it and records
+ *   `confirmed` or `rejected`; a later run finds a payment mined before in the blocks after that height.
  * - `waystone_utxo`: the unspent outputs of the live addresses, as the sync service last scanned them.
  * - `waystone_node_state`: one row, the state of the node at the last check of the sync service.
  *
@@ -65,7 +67,7 @@ export class WaystoneRegtest1799240000000 implements MigrationInterface {
       `GRANT INSERT ("id", "wallet_account_id", "address") ON "waystone_faucet_request" TO "${API_ROLE}"`,
     );
     await queryRunner.query(
-      `GRANT SELECT ("id", "address", "status", "created_at") ON "waystone_faucet_request" TO "${SYNC_ROLE}"`,
+      `GRANT SELECT ("id", "address", "status", "block_hash", "created_at") ON "waystone_faucet_request" TO "${SYNC_ROLE}"`,
     );
     await queryRunner.query(
       `GRANT UPDATE ("status", "txid", "block_hash", "height", "reason", "updated_at") ON "waystone_faucet_request" TO "${SYNC_ROLE}"`,
@@ -108,6 +110,7 @@ export class WaystoneRegtest1799240000000 implements MigrationInterface {
       "block_hash" text NULL,
       "height" integer NULL,
       "reason" text NULL,
+      "attempt_height" integer NULL,
       "created_at" timestamptz NOT NULL DEFAULT now(),
       "updated_at" timestamptz NOT NULL DEFAULT now(),
       CONSTRAINT "PK_waystone_payment" PRIMARY KEY ("id"),
@@ -119,10 +122,10 @@ export class WaystoneRegtest1799240000000 implements MigrationInterface {
       `GRANT INSERT ("id", "prepare_id", "wallet_account_id", "txid", "signed_tx") ON "waystone_payment" TO "${API_ROLE}"`,
     );
     await queryRunner.query(
-      `GRANT SELECT ("id", "signed_tx", "status", "created_at") ON "waystone_payment" TO "${SYNC_ROLE}"`,
+      `GRANT SELECT ("id", "txid", "signed_tx", "status", "attempt_height", "created_at") ON "waystone_payment" TO "${SYNC_ROLE}"`,
     );
     await queryRunner.query(
-      `GRANT UPDATE ("status", "block_hash", "height", "reason", "updated_at") ON "waystone_payment" TO "${SYNC_ROLE}"`,
+      `GRANT UPDATE ("status", "block_hash", "height", "reason", "attempt_height", "updated_at") ON "waystone_payment" TO "${SYNC_ROLE}"`,
     );
 
     await queryRunner.query(`CREATE TABLE "waystone_utxo" (

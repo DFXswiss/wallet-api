@@ -519,6 +519,68 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
       expect(await owner.query(`SELECT count(*)::int AS "n" FROM "waystone_payment"`)).toEqual([{ n: 1 }]);
     });
 
+    /** Runs `work` while another transaction holds the account's lock, released after `holdMs`. */
+    async function whileLocked<T>(holdMs: number, before: () => Promise<void>, work: () => Promise<T>): Promise<T> {
+      const holder = owner.createQueryRunner();
+      await holder.startTransaction();
+      try {
+        await holder.query(`SELECT 1 FROM "waystone_live_address" WHERE "wallet_account_id" = $1 FOR UPDATE`, [
+          ACCOUNT,
+        ]);
+        await before();
+        const running = work();
+        await new Promise((resolve) => setTimeout(resolve, holdMs));
+        await holder.rollbackTransaction();
+        return await running;
+      } finally {
+        await holder.release();
+      }
+    }
+
+    const outcome = (promise: Promise<unknown>) =>
+      promise.then(
+        () => 'ok',
+        (error) => `${error.getStatus()} ${error.getResponse().code}`,
+      );
+
+    it('decides a submit that waits past the expiry and a prepare of its UTXO in one order: the submit expires', async () => {
+      await register();
+      await addUtxo('22'.repeat(32), 5000);
+      const prepared = await service.prepare(ACCOUNT, { destination: DESTINATION, amountSats: 1000 });
+      const good = signed(prepared.unsignedTx, () => [SIG, toHex(OWN.leafScript), toHex(OWN.controlBlock)]);
+      const [submitted, again] = await whileLocked(
+        1500,
+        async () => {
+          await owner.query(`UPDATE "waystone_prepare" SET "expires_at" = clock_timestamp() + interval '1 second'`);
+        },
+        () =>
+          Promise.all([
+            outcome(service.submit(ACCOUNT, { prepareId: prepared.prepareId, signedTx: good })),
+            outcome(service.prepare(ACCOUNT, { destination: DESTINATION, amountSats: 1000 })),
+          ]),
+      );
+      expect([submitted, again]).toEqual(['410 WaystonePrepareExpired', 'ok']);
+      expect(await owner.query(`SELECT count(*)::int AS "n" FROM "waystone_payment"`)).toEqual([{ n: 0 }]);
+    });
+
+    it('decides a submit before the expiry and a prepare of its UTXO in one order: the prepare finds it held', async () => {
+      await register();
+      await addUtxo('22'.repeat(32), 5000);
+      const prepared = await service.prepare(ACCOUNT, { destination: DESTINATION, amountSats: 1000 });
+      const good = signed(prepared.unsignedTx, () => [SIG, toHex(OWN.leafScript), toHex(OWN.controlBlock)]);
+      const [submitted, again] = await whileLocked(
+        200,
+        async () => undefined,
+        () =>
+          Promise.all([
+            outcome(service.submit(ACCOUNT, { prepareId: prepared.prepareId, signedTx: good })),
+            outcome(service.prepare(ACCOUNT, { destination: DESTINATION, amountSats: 1000 })),
+          ]),
+      );
+      expect([submitted, again]).toEqual(['ok', '409 WaystoneUtxoLocked']);
+      expect(await owner.query(`SELECT count(*)::int AS "n" FROM "waystone_payment"`)).toEqual([{ n: 1 }]);
+    });
+
     it('never gives the same UTXO to two concurrent prepares of an account', async () => {
       await register();
       await addUtxo('22'.repeat(32), 5000);

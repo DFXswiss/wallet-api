@@ -56,7 +56,12 @@ describe('the client of the Waystone regtest node', () => {
     expect(await client.getBlockchainInfo()).toEqual({ chain: 'regtest', blocks: 100, waystone_experimental: true });
     expect(await client.getBlockCount()).toBe(100);
     const [hash] = await client.generateToAddress(1, 'bcrt1zexample');
-    expect(await client.getBlock(hash)).toEqual({ hash, height: 101, tx: [{ txid: `coinbase-of-${hash}` }] });
+    expect(await client.getBlockHash(101)).toBe(hash);
+    expect(await client.getBlock(hash)).toEqual({
+      hash,
+      height: 101,
+      tx: [{ txid: `coinbase-of-${hash}`, vout: [{ value: 50 }, { value: 0 }] }],
+    });
     expect(await client.generateBlock('bcrt1zburn', ['00'])).toEqual({ hash: node.blockHash(102) });
     node.unspents = [{ txid: 'aa', vout: 0, scriptPubKey: '5220', amount: 1, height: 101, coinbase: true }];
     expect(await client.scanScripts(['5220aa'])).toEqual(node.unspents);
@@ -64,11 +69,12 @@ describe('the client of the Waystone regtest node', () => {
       { method: 'getblockchaininfo', params: [] },
       { method: 'getblockcount', params: [] },
       { method: 'generatetoaddress', params: [1, 'bcrt1zexample'] },
+      { method: 'getblockhash', params: [101] },
       { method: 'getblock', params: [hash, 2] },
       { method: 'generateblock', params: ['bcrt1zburn', ['00']] },
       { method: 'scantxoutset', params: ['start', [{ desc: 'raw(5220aa)' }]] },
     ]);
-    expect(reads).toEqual(Array(6).fill('/cookie'));
+    expect(reads).toEqual(Array(7).fill('/cookie'));
   });
 
   it('reads the cookie file of the node by default', async () => {

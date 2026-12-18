@@ -28,7 +28,7 @@ export class NodeRpcError extends Error {}
 /** The node could not be asked: no cookie, no connection, a timeout, or an answer that is no JSON-RPC answer. */
 export class NodeUnreachableError extends Error {}
 
-export type NodeBlock = { hash: string; height: number; tx: { txid: string }[] };
+export type NodeBlock = { hash: string; height: number; tx: { txid: string; vout: { value: number }[] }[] };
 export type NodeUnspent = {
   txid: string;
   vout: number;
@@ -90,6 +90,10 @@ export class WaystoneNodeClient {
 
   getBlockCount(): Promise<number> {
     return this.call('getblockcount', []);
+  }
+
+  getBlockHash(height: number): Promise<string> {
+    return this.call('getblockhash', [height]);
   }
 
   /** A block with its transactions (verbosity 2, the only one used). */

@@ -324,7 +324,7 @@ export class WaystoneLiveService {
       const [{ expires_at: expiresAt }] = (await manager.query(
         `INSERT INTO "waystone_prepare" ("id", "wallet_account_id", "unsigned_tx", "leaf_script", "control_block",
            "amount_sats", "fee_sats", "change_sats", "expires_at")
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now() + make_interval(secs => $9)) RETURNING "expires_at"`,
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, clock_timestamp() + make_interval(secs => $9)) RETURNING "expires_at"`,
         [
           prepareId,
           walletAccountId,
@@ -375,11 +375,12 @@ export class WaystoneLiveService {
       throw walletError(404, 'WaystonePrepareNotFound');
     }
     return this.dataSource.transaction(async (manager) => {
-      // Serializes the submits of one prepare (wallet-api may not lock its rows: it has no UPDATE on the table); the
-      // unique prepare of a payment refuses a second one in any case.
-      await manager.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [request.prepareId]);
+      // The lock of the account's prepares (`prepare` takes the same row): a submit and a prepare of the account never
+      // overlap, so a prepare at the expiry either sees the payment or the submit sees the expiry. The expiry is judged
+      // with the time after the lock, not the start of the transaction.
+      await this.address(manager, walletAccountId, true);
       const [prepare] = (await manager.query(
-        `SELECT "unsigned_tx", "leaf_script", "control_block", "expires_at" <= now() AS "expired"
+        `SELECT "unsigned_tx", "leaf_script", "control_block", "expires_at" <= clock_timestamp() AS "expired"
            FROM "waystone_prepare" WHERE "id" = $1 AND "wallet_account_id" = $2`,
         [request.prepareId, walletAccountId],
       )) as { unsigned_tx: string; leaf_script: string; control_block: string; expired: boolean }[];
@@ -468,7 +469,7 @@ export class WaystoneLiveService {
              JOIN "waystone_prepare" p ON p."id" = i."prepare_id"
              LEFT JOIN "waystone_payment" pay ON pay."prepare_id" = p."id"
             WHERE i."txid" = u."txid" AND i."vout" = u."vout"
-              AND ((pay."id" IS NULL AND p."expires_at" > now()) OR pay."status" IN ('queued', 'confirmed'))
+              AND ((pay."id" IS NULL AND p."expires_at" > clock_timestamp()) OR pay."status" IN ('queued', 'confirmed'))
          ) AS "locked"
          FROM "waystone_utxo" u WHERE u."script_pubkey" = $1
         ORDER BY u."amount_sats" DESC, u."txid", u."vout"`,

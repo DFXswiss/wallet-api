@@ -3,6 +3,7 @@ import { SYNC_ROLE } from '../../../src/database/database-roles';
 import { SyncDatabase } from '../../../src/sync/database';
 import {
   FAUCET_MATURING_BLOCKS,
+  SUBSIDY_EXHAUSTED,
   WAYSTONE_JOB,
   nodeMismatch,
   satsOf,
@@ -33,6 +34,7 @@ describe('the Waystone regtest job of the sync service (README, "Live regtest pa
   let log: MemoryLogger;
   let cookie: () => Promise<string>;
   let run: () => Promise<unknown>;
+  let store: WaystoneSyncStore;
 
   beforeAll(async () => {
     owner = await freshSchema();
@@ -51,11 +53,8 @@ describe('the Waystone regtest job of the sync service (README, "Live regtest pa
     port = await node.listen();
     log = new MemoryLogger();
     cookie = async () => MOCK_COOKIE;
-    const job = waystoneJob(
-      new WaystoneSyncStore(db),
-      new WaystoneNodeClient(port, '/c', undefined, () => cookie()),
-      log,
-    );
+    store = new WaystoneSyncStore(db);
+    const job = waystoneJob(store, new WaystoneNodeClient(port, '/c', undefined, () => cookie()), log);
     expect(job.name).toBe(WAYSTONE_JOB);
     run = () => job.run();
   });
@@ -86,12 +85,23 @@ describe('the Waystone regtest job of the sync service (README, "Live regtest pa
          "amount_sats", "fee_sats", "change_sats", "expires_at") VALUES ($1, $2, '00', 'bb', 'cc', 1000, 1000, 0, now())`,
       [id, ACCOUNT],
     );
+    // The mock names the transaction of a raw `<raw>` `txid-of-<raw>`.
     await owner.query(
       `INSERT INTO "waystone_payment" ("id", "prepare_id", "wallet_account_id", "txid", "signed_tx")
-       VALUES ($1, $1, $2, 'tx', $3)`,
-      [id, ACCOUNT, signedTx],
+       VALUES ($1, $1, $2, $3, $4)`,
+      [id, ACCOUNT, `txid-of-${signedTx}`, signedTx],
     );
   }
+
+  const payments = () =>
+    owner.query(
+      `SELECT "id", "status", "block_hash", "height", "reason", "attempt_height" FROM "waystone_payment" ORDER BY "id"`,
+    );
+  const faucets = () =>
+    owner.query(
+      `SELECT "id", "status", "txid", "block_hash", "height", "reason" FROM "waystone_faucet_request" ORDER BY "id"`,
+    );
+  const calls = (method: string) => node.calls.filter((call) => call.method === method).map((call) => call.params);
 
   it('checks the node: regtest and patched, else unavailable with the reason and nothing else; then recovers', async () => {
     node.chain = 'main';
@@ -179,22 +189,81 @@ describe('the Waystone regtest job of the sync service (README, "Live regtest pa
     expect(await nodeState()).toEqual([{ status: 'ok', height: 201, reason: null }]);
   });
 
+  it('keeps a mined faucet payout when a later step fails, and never pays a request twice', async () => {
+    await storeAddress();
+    const id = '00000000-0000-4000-8000-00000000f001';
+    await storeFaucet(id, '2026-01-18T10:00:00Z');
+    const payout = node.blockHash(101);
+
+    // 1. Reading the mined block fails: the block of the payout is recorded, the request stays queued.
+    const getblock = node.handlers.getblock;
+    node.handlers.getblock = () => {
+      throw new MockRpcError('Block not available');
+    };
+    await run();
+    expect(await faucets()).toEqual([
+      { id, status: 'queued', txid: null, block_hash: payout, height: null, reason: null },
+    ]);
+    node.handlers.getblock = getblock;
+
+    // 2. The maturing blocks fail: still queued, still no second payout.
+    const generate = node.handlers.generatetoaddress;
+    node.handlers.generatetoaddress = (params) => {
+      if (params[0] === FAUCET_MATURING_BLOCKS) {
+        throw new MockRpcError('maturing refused');
+      }
+      return generate(params);
+    };
+    await run();
+    expect((await faucets())[0]).toMatchObject({ status: 'queued', block_hash: payout });
+    node.handlers.generatetoaddress = generate;
+
+    // 3. Writing `paid` fails once: the next run reads the recorded block instead of paying again.
+    jest.spyOn(store, 'faucetPaid').mockRejectedValueOnce(new Error('write refused'));
+    await expect(run()).rejects.toThrow('write refused');
+    await run();
+    expect(await faucets()).toEqual([
+      { id, status: 'paid', txid: `coinbase-of-${payout}`, block_hash: payout, height: 101, reason: null },
+    ]);
+    expect(calls('generatetoaddress').filter(([blocks]) => blocks === 1)).toEqual([[1, ADDRESS]]);
+    expect(log.messages('warn')).toEqual([
+      'waystone faucet request stays queued',
+      'waystone faucet request stays queued',
+    ]);
+  });
+
+  it('fails a faucet request whose coinbase pays nothing: the regtest chain needs a reset', async () => {
+    await storeAddress();
+    await storeFaucet('00000000-0000-4000-8000-00000000f001', '2026-01-18T10:00:00Z');
+    node.subsidy = 0;
+    await run();
+    expect(await faucets()).toEqual([
+      {
+        id: '00000000-0000-4000-8000-00000000f001',
+        status: 'failed',
+        txid: null,
+        block_hash: node.blockHash(101),
+        height: null,
+        reason: SUBSIDY_EXHAUSTED,
+      },
+    ]);
+    expect(SUBSIDY_EXHAUSTED).toBe('subsidy exhausted, reset the regtest chain');
+    expect(calls('generatetoaddress')).toEqual([[1, ADDRESS]]);
+  });
+
   it('mines each queued payment alone into a block, or rejects it with the reason of the node', async () => {
     await storePayment('00000000-0000-4000-8000-00000000a001', '02aa');
     await storePayment('00000000-0000-4000-8000-00000000a002', '02bb');
     node.rejects.set('02bb', 'block-script-verify-flag-failed (Invalid Schnorr signature)');
     await run();
-    expect(
-      await owner.query(
-        `SELECT "id", "status", "block_hash", "height", "reason" FROM "waystone_payment" ORDER BY "id"`,
-      ),
-    ).toEqual([
+    expect(await payments()).toEqual([
       {
         id: '00000000-0000-4000-8000-00000000a001',
         status: 'confirmed',
         block_hash: node.blockHash(101),
         height: 101,
         reason: null,
+        attempt_height: 100,
       },
       {
         id: '00000000-0000-4000-8000-00000000a002',
@@ -202,11 +271,82 @@ describe('the Waystone regtest job of the sync service (README, "Live regtest pa
         block_hash: null,
         height: null,
         reason: 'block-script-verify-flag-failed (Invalid Schnorr signature)',
+        attempt_height: 101,
       },
     ]);
-    expect(node.calls.filter((call) => call.method === 'generateblock').map((call) => call.params)).toEqual([
+    expect(calls('generateblock')).toEqual([
       [BURN_ADDRESS, ['02aa']],
       [BURN_ADDRESS, ['02bb']],
+    ]);
+  });
+
+  it('confirms a payment on the next run when writing the confirmation failed, without mining it again', async () => {
+    const id = '00000000-0000-4000-8000-00000000a001';
+    await storePayment(id, '02aa');
+    jest.spyOn(store, 'paymentConfirmed').mockRejectedValueOnce(new Error('write refused'));
+    await expect(run()).rejects.toThrow('write refused');
+    expect((await payments())[0]).toMatchObject({ status: 'queued', attempt_height: 100 });
+    // Blocks of others come after it; the lookup walks the blocks after the attempt height.
+    node.mine('02cc');
+    await run();
+    expect((await payments())[0]).toMatchObject({ status: 'confirmed', block_hash: node.blockHash(101), height: 101 });
+    expect(calls('generateblock')).toEqual([[BURN_ADDRESS, ['02aa']]]);
+    expect(calls('getblockhash')).toEqual([[101]]);
+  });
+
+  it('never rejects a payment that may be mined: an error answer after mining or during the lookup keeps it queued', async () => {
+    const id = '00000000-0000-4000-8000-00000000a001';
+    await storePayment(id, '02aa');
+    // The block was mined, but reading it fails: queued, not rejected.
+    const getblock = node.handlers.getblock;
+    node.handlers.getblock = () => {
+      throw new MockRpcError('Block not available');
+    };
+    await run();
+    expect((await payments())[0]).toMatchObject({ status: 'queued', reason: null });
+    // The next run finds it after the attempt height.
+    node.handlers.getblock = getblock;
+    await run();
+    expect((await payments())[0]).toMatchObject({ status: 'confirmed', height: 101 });
+    expect(calls('generateblock')).toHaveLength(1);
+    expect(log.messages('warn')).toEqual(['waystone payment stays queued']);
+  });
+
+  it('keeps a payment queued when the node cannot be reached while mining it', async () => {
+    await storePayment('00000000-0000-4000-8000-00000000a001', '02aa');
+    node.handlers.generateblock = () => {
+      throw new Error('crash');
+    };
+    await run();
+    expect((await payments())[0]).toMatchObject({ status: 'queued', reason: null, attempt_height: 100 });
+    expect(await nodeState()).toEqual([
+      { status: 'unavailable', height: 100, reason: 'node answered HTTP 500 without JSON' },
+    ]);
+  });
+
+  it('confirms a refused payment that is already in a block, and keeps it queued while the lookup fails', async () => {
+    const mined = '00000000-0000-4000-8000-00000000a001';
+    const unknown = '00000000-0000-4000-8000-00000000a002';
+    await storePayment(mined, '02aa');
+    await storePayment(unknown, '02bb');
+    // The node mined 02aa but answered with an error (an answer lost on the way); it refuses 02bb, while a block of
+    // another transaction came in, which the lookup of 02bb cannot read.
+    node.handlers.generateblock = ([, transactions]) => {
+      const raw = (transactions as string[])[0];
+      node.mine(raw === '02aa' ? raw : '02ff');
+      throw new MockRpcError('bad-txns-inputs-missingorspent');
+    };
+    const getblockhash = node.handlers.getblockhash;
+    node.handlers.getblockhash = (params) => {
+      if (node.calls.filter((call) => call.method === 'generateblock').length > 1) {
+        throw new MockRpcError('Block height out of range');
+      }
+      return getblockhash(params);
+    };
+    await run();
+    expect((await payments()).map((row: any) => [row.status, row.height, row.reason])).toEqual([
+      ['confirmed', 101, null],
+      ['queued', null, null],
     ]);
   });
 
@@ -250,13 +390,19 @@ describe('the Waystone regtest job of the sync service (README, "Live regtest pa
     const job = waystoneJob(store, new WaystoneNodeClient(port, '/c', undefined, async () => MOCK_COOKIE), log);
     await expect(job.run()).rejects.toThrow('database gone');
     const failing = new WaystoneSyncStore(db);
-    jest.spyOn(failing, 'queuedPayments').mockResolvedValue([{ id: 'x', signed_tx: '00' }]);
+    jest
+      .spyOn(failing, 'queuedPayments')
+      .mockResolvedValue([
+        { id: '00000000-0000-4000-8000-00000000a0ff', txid: 'x', signed_tx: '00', attempt_height: null },
+      ]);
     jest.spyOn(failing, 'paymentConfirmed').mockRejectedValue(new Error('write refused'));
     await expect(
       waystoneJob(failing, new WaystoneNodeClient(port, '/c', undefined, async () => MOCK_COOKIE), log).run(),
     ).rejects.toThrow('write refused');
     const faucet = new WaystoneSyncStore(db);
-    jest.spyOn(faucet, 'queuedFaucetRequests').mockResolvedValue([{ id: 'y', address: ADDRESS }]);
+    jest
+      .spyOn(faucet, 'queuedFaucetRequests')
+      .mockResolvedValue([{ id: '00000000-0000-4000-8000-00000000f0ff', address: ADDRESS, block_hash: null }]);
     jest.spyOn(faucet, 'faucetPaid').mockRejectedValue(new Error('faucet write refused'));
     await expect(
       waystoneJob(faucet, new WaystoneNodeClient(port, '/c', undefined, async () => MOCK_COOKIE), log).run(),
