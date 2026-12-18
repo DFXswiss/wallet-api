@@ -111,7 +111,7 @@ describe('Spark simulator: no SDK, no network', () => {
     /** The device behind wallet-api: every argument and answer goes through the wire format of the tables. */
     const wire = <T>(value: T): T => decodeSparkValue(JSON.parse(JSON.stringify(encodeSparkValue(value)))) as T;
 
-    it('opens wallets, receives, funds, claims, sends and registers without any connection', async () => {
+    it('opens wallets, receives, funds, claims and sends without any connection, and refuses a register while lightningAddress is off', async () => {
       const importSdk = jest.fn();
       const simulator = createSparkSimulator({
         storage: { kind: 'directory', path: dir },

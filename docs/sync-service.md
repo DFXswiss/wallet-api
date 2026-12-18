@@ -717,24 +717,24 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
 - **Wire format** of SDK values in the tables: a `Uint8Array` is `{"$bytes":"<hex>"}`, a `bigint` is
   `{"$bigint":"<decimal>"}` (`src/sync/spark/spark-codec.ts`; the device uses the same).
 
-| Variable                            | Required                        | Meaning                                                                                                                                                            |
-| ----------------------------------- | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `SPARK_BACKEND`                     | outside `prd`, when spark is on | `simulator` outside `prd` (the only value accepted there); `sdk` (the default) in `prd`, where `simulator` is refused                                              |
-| `SPARK_BREEZ_API_KEY`               | in `prd`, when spark is on      | Breez API key; only the sync service reads it; refused outside `prd`                                                                                               |
-| `SPARK_STORAGE`                     | when spark is on                | `postgres://` URL of a database of its own (the SDK's, or the simulator's ledger), or a directory                                                                  |
-| `SPARK_SIMULATOR_FAUCET_MAX_SATS`   | no                              | simulator only: the most sats of one faucet invoice, 100000 (0 to 1000000; 0 switches the faucet off)                                                              |
-| `SPARK_SIMULATOR_FAUCET_DAILY_SATS` | no                              | simulator only: the most faucet sats per identity and UTC day, 1000000 (0 to 100000000)                                                                            |
-| `SPARK_MAX_PARALLEL_OPENS`          | no                              | wallets that may build their instance at the same time, 4 (1 to 32)                                                                                                |
-| `SPARK_MAX_OPEN_WALLETS`            | no                              | SDK instances that may exist at the same time, 200 (1 to 10000)                                                                                                    |
-| `SPARK_SESSION_INTERVAL_SECONDS`    | no                              | interval of `spark.sessions`, 5                                                                                                                                    |
-| `SPARK_SYNC_INTERVAL_SECONDS`       | no                              | interval of `spark.sync`, 30                                                                                                                                       |
-| `SPARK_REQUEST_INTERVAL_SECONDS`    | no                              | interval of `spark.requests`, 2                                                                                                                                    |
-| `SPARK_SIGN_TIMEOUT_SECONDS`        | no                              | wait for the device's answer to a sign request, 60                                                                                                                 |
-| `SPARK_LOGIN_SIGN_TIMEOUT_SECONDS`  | no                              | the same for the operator login, 30 (at most 50)                                                                                                                   |
-| `SPARK_PACKAGE_LIFETIME_SECONDS`    | no                              | how long a prepared send package may be signed and published, 300                                                                                                  |
-| `SPARK_REQUEST_TIMEOUT_SECONDS`     | no                              | a receive or send request not taken up by an open wallet fails after this (`no-session`), also while its session is live and its wallet waits for an instance, 600 |
-| `SPARK_LIGHTNING_ADDRESS_DOMAIN`   | when spark and `lightningAddress` are on | the address domain of the environment's Lightning addresses, a lower-case host name                                                                                |
-| `SPARK_LNURL_SERVER_ADDRESS`       | when spark and `lightningAddress` are on | the LNURL server's private IP address, which the address domain must resolve to in the sync service's container                                                    |
+| Variable                            | Required                                 | Meaning                                                                                                                                                            |
+| ----------------------------------- | ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `SPARK_BACKEND`                     | outside `prd`, when spark is on          | `simulator` outside `prd` (the only value accepted there); `sdk` (the default) in `prd`, where `simulator` is refused                                              |
+| `SPARK_BREEZ_API_KEY`               | in `prd`, when spark is on               | Breez API key; only the sync service reads it; refused outside `prd`                                                                                               |
+| `SPARK_STORAGE`                     | when spark is on                         | `postgres://` URL of a database of its own (the SDK's, or the simulator's ledger), or a directory                                                                  |
+| `SPARK_SIMULATOR_FAUCET_MAX_SATS`   | no                                       | simulator only: the most sats of one faucet invoice, 100000 (0 to 1000000; 0 switches the faucet off)                                                              |
+| `SPARK_SIMULATOR_FAUCET_DAILY_SATS` | no                                       | simulator only: the most faucet sats per identity and UTC day, 1000000 (0 to 100000000)                                                                            |
+| `SPARK_MAX_PARALLEL_OPENS`          | no                                       | wallets that may build their instance at the same time, 4 (1 to 32)                                                                                                |
+| `SPARK_MAX_OPEN_WALLETS`            | no                                       | SDK instances that may exist at the same time, 200 (1 to 10000)                                                                                                    |
+| `SPARK_SESSION_INTERVAL_SECONDS`    | no                                       | interval of `spark.sessions`, 5                                                                                                                                    |
+| `SPARK_SYNC_INTERVAL_SECONDS`       | no                                       | interval of `spark.sync`, 30                                                                                                                                       |
+| `SPARK_REQUEST_INTERVAL_SECONDS`    | no                                       | interval of `spark.requests`, 2                                                                                                                                    |
+| `SPARK_SIGN_TIMEOUT_SECONDS`        | no                                       | wait for the device's answer to a sign request, 60                                                                                                                 |
+| `SPARK_LOGIN_SIGN_TIMEOUT_SECONDS`  | no                                       | the same for the operator login, 30 (at most 50)                                                                                                                   |
+| `SPARK_PACKAGE_LIFETIME_SECONDS`    | no                                       | how long a prepared send package may be signed and published, 300                                                                                                  |
+| `SPARK_REQUEST_TIMEOUT_SECONDS`     | no                                       | a receive or send request not taken up by an open wallet fails after this (`no-session`), also while its session is live and its wallet waits for an instance, 600 |
+| `SPARK_LIGHTNING_ADDRESS_DOMAIN`    | when spark and `lightningAddress` are on | the address domain of the environment's Lightning addresses, a lower-case host name                                                                                |
+| `SPARK_LNURL_SERVER_ADDRESS`        | when spark and `lightningAddress` are on | the LNURL server's private IP address, which the address domain must resolve to in the sync service's container                                                    |
 
 ## Spark simulator
 
@@ -775,10 +775,14 @@ What it does:
   `name-taken` (409), `rate-limited` (429, more than 5 registers per identity and day) and the signer's refusal
   (`sign-refused`); success is `registered`. `payRequest` and `requestInvoice` answer LNURL-pay (LUD-06/16) for a
   registered address with an invoice of its wallet (`not-found`, `invalid-amount` otherwise). Only the job
-  `spark.address` reaches `register`, and only while `lightningAddress` is on (off in every environment): only then
-  does a simulated instance get an LNURL domain (`lnurlDomainOf`), and the proxy signer forwards a `signMessage` only
-  in that job, as the register message of the job's row (`lnurlSignRefusal`). While it is off a register through a
-  simulated instance fails before any signature. Nothing of the sync service calls `payRequest` or `requestInvoice`.
+  `spark.address` reaches `register`, and only while the wallet feature `lightningAddress` is on
+  (`src/config/environments/<env>.ts`): only then does a simulated instance get an LNURL domain (`lnurlDomainOf`), and
+  the proxy signer forwards a `signMessage` only in that job, as the register message of the job's row
+  (`lnurlSignRefusal`). While it is off a register through a simulated instance fails before any signature. Nothing of
+  the sync service calls `payRequest` or `requestInvoice`. With `lightningAddress` on, the job `spark.address` still
+  needs `SPARK_LIGHTNING_ADDRESS_DOMAIN` and `SPARK_LNURL_SERVER_ADDRESS` in simulator mode and looks the address
+  domain up in DNS before each register (its route check); it registers nothing unless the domain resolves to exactly
+  that address.
 - **Fail closed.** A simulator whose storage is unreachable fails the open with `simulator-unavailable`, one whose
   stored state is no ledger with `simulator-state-invalid`; neither falls back to the SDK. A login whose signature does
   not verify fails with `simulator-login-refused`, a package it did not build (or built for another wallet, changed, or
