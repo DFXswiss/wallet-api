@@ -5,7 +5,7 @@ export const DevEnvironment: EnvironmentConfig = {
   // The chain families the wallet offers (README.md, "Wallet families").
   walletFamilies: {
     bitcoin: true, // Bitcoin on-chain: Esplora paths from the database, bitcoin addresses, /v1/wallet/bitcoin/* routes
-    spark: false, // Spark and Lightning: spark addresses, LNURL and Lightning-address lookup (403 while off)
+    spark: true, // Spark and Lightning: spark addresses, LNURL and Lightning-address lookup (403 while off)
     evm: false, // EVM: ENS lookup, ethereum addresses (403 while off)
   },
   // Off until the sync service resolves them (sync migration plan, step 7b): 403 LookupDisabled.
@@ -30,7 +30,7 @@ export const DevEnvironment: EnvironmentConfig = {
     fiatValues: true, // GET /v1/wallet/prices/btc/value and fiat of prepare: values in CHF, EUR, USD
     hardwareWallets: true, // BIP-32 derivation in prepared payments for Ledger, Trezor, and BitBox (403 while off)
     lastPasskeyConfirmation: true, // revoke/finish refuses the last passkey without confirmLast (M-05)
-    lightningAddress: false, // GET /v1/wallet/spark/lightning-address; needs spark (403 while off)
+    lightningAddress: true, // GET /v1/wallet/spark/lightning-address; needs spark (403 while off)
     liveUpdates: true, // GET /v1/wallet/events: live account events (Server-Sent Events) from database notifications
     nextBlockFee: true, // nextBlock rate in GET .../fees and the custom fee bound up to 1000 sat/vB
     opaqueHistoryIds: true, // random history entry ids that do not reveal the txid, historyId of the Bitcoin rows
