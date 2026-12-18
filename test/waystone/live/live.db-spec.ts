@@ -271,7 +271,25 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
         payments: [],
         node: { status: 'unavailable', height: null },
         explorerUrl: 'http://127.0.0.1:3002/',
+        mode: 'isolated',
       });
+    });
+
+    it('answers no faucet in the shared mode, with the payments and the shared explorer', async () => {
+      await register();
+      await owner.query(
+        `INSERT INTO "waystone_faucet_request" ("id", "wallet_account_id", "address", "status", "reason", "created_at")
+         VALUES ('00000000-0000-4000-8000-00000000f001', $1, 'x', 'failed', 'the shared network has no faucet', now())`,
+        [ACCOUNT],
+      );
+      const answer = await service.account(ACCOUNT, 'https://waystone.info/', 'shared');
+      expect(answer).toMatchObject({
+        address: OWN.address,
+        mode: 'shared',
+        explorerUrl: 'https://waystone.info/',
+        faucet: { remaining: 0, nextAt: null },
+      });
+      expect(answer.faucet.requests.map((request) => request.reason)).toEqual(['the shared network has no faucet']);
     });
 
     it('answers the UTXOs with their confirmations, the faucet requests and the payments, newest first', async () => {
@@ -344,6 +362,7 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
         ],
         node: { status: 'ok', height: 150 },
         explorerUrl: null,
+        mode: 'isolated',
       });
       // Without a known height of the node, no UTXO has a confirmation count.
       await owner.query(`DELETE FROM "waystone_node_state"`);

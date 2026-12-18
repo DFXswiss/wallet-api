@@ -112,6 +112,10 @@ Optional variables:
   routes answering 503 `WaystoneNodeUnavailable` and the sync service having no job for the node, until both node
   variables are set; the node is always on `127.0.0.1`. The explorer URL is answered only in the form
   `http://127.0.0.1:<port>/` and ignored (and logged) otherwise. Section "Live regtest path".
+- `WAYSTONE_REGTEST_MODE`, `WAYSTONE_SHARED_NODE_RPC_PORT`, `WAYSTONE_SHARED_NODE_COOKIE_PATH`,
+  `WAYSTONE_SHARED_SUBMIT_PORT` and `WAYSTONE_SHARED_SUBMIT_TOKEN_PATH`: the shared mode of the live regtest path, only
+  on `dev` and `loc` (section "Live regtest path", "Shared mode"). wallet-api reads only the mode; the sync service
+  reads all of them.
 
 wallet-api does not read `WALLET_PRICE_URL`, `WALLET_PRICE_HOSTS`, `WALLET_PRICE_PROXY_ORIGIN`, or
 `WALLET_PRICE_HISTORY_URL`: since step 4 of the sync migration the sync service reads them and fills `price_quote` and
@@ -2884,8 +2888,9 @@ merkleRoot? }`, the last two once the control block has a valid size and control
 ### Live regtest path
 
 The live path lets the device fund a demo address on a patched, isolated regtest node that knows the Waystone demo
-leaf, and spend from it. It is regtest play money only: the node mines every block itself, nothing reaches another
-node or network, and nothing here is consensus, relay or broadcast support. The routes read and write only the
+leaf, and spend from it. It is regtest play money only. In the isolated mode the node mines every block itself,
+nothing reaches another node or network, and nothing here is consensus, relay or broadcast support; the shared mode
+(below) reads a shared regtest DEV network and hands payments to its block producer. The routes read and write only the
 database of this service; only the sync service talks to the node (docs/sync-service.md, "Waystone regtest node";
 docs/architecture-rule.md). The routes need no key of the account and no secret, so a password account gets exactly
 what a PRF account gets.
@@ -2948,16 +2953,52 @@ expiresAt }` (`keyVersion` is the flag of the key). Its UTXOs are held for 10 mi
   A submit and a prepare of an account run one after the other, and the expiry is judged at the time of the check, so
   a submit at the expiry and a prepare of the same UTXOs never both succeed.
 
+#### Shared mode
+
+Everything above is the isolated mode (`WAYSTONE_REGTEST_MODE` unset, empty or `isolated`), unchanged. The shared mode
+(`WAYSTONE_REGTEST_MODE=shared`) connects the same routes to the shared Waystone DEV network (a patched Bitcoin Core
+31.3 regtest chain with `-waystoneexperimental=1`, one block producer, explorer `https://waystone.info/`). It is an
+explicit opt-in for `dev` and `loc` only: on `stg` it is off (logged, every route 503 `WaystoneNodeUnavailable`, no
+sync job), and `prd` answers 403 `WaystoneRegtestUnavailable` as in every mode. Any other value of
+`WAYSTONE_REGTEST_MODE` turns the live path off (logged, 503 `WaystoneNodeUnavailable`, no sync job).
+
+- wallet-api needs only `WAYSTONE_REGTEST_MODE=shared` (and the feature `waystoneRegtest`): it never talks to the node
+  or the producer; whether a route may go on is decided by the node state the sync service writes, as above.
+- The sync service needs four more variables; the node and the queue are always on `127.0.0.1`, the loopback end of an
+  authenticated private tunnel (there is no host or URL variable):
+  - `WAYSTONE_SHARED_NODE_RPC_PORT` (1 to 65535) and `WAYSTONE_SHARED_NODE_COOKIE_PATH`: the node's RPC and a file
+    with the sync service's own login, `user:password` (the form of a cookie file), read for every call. The login is
+    meant to be limited by the node's `rpcwhitelist` to the methods below.
+  - `WAYSTONE_SHARED_SUBMIT_PORT` (1 to 65535) and `WAYSTONE_SHARED_SUBMIT_TOKEN_PATH`: the private submission queue
+    of the block producer and a file (0600) with its bearer token, read for every call.
+  The isolated variables are never read in the shared mode, and the shared ones never in the isolated mode.
+- `WAYSTONE_REGTEST_EXPLORER_URL` is answered only when it is exactly `https://waystone.info/`; any other value is
+  ignored and logged.
+- No faucet: `POST live/faucet` answers 403 `WaystoneFaucetUnavailable` (after the budget and the regtest check, without
+  looking at the node), the account answers `faucet.remaining` 0, and the sync service fails a queued request with
+  `the shared network has no faucet`. The operator funds a test address privately (one producer coinbase to it); the
+  account shows the UTXO, and `prepare` spends it once it has 100 confirmations.
+- The account answer carries `mode` (`isolated` or `shared`) in both modes.
+- Payments: `submit` queues the signed payment as in the isolated mode. The sync service never mines and never relays
+  through the node's mempool (the patched node keeps Core's policy, so a P2MR spend is `bad-txns-nonstandard-inputs`
+  there): it hands the signed transaction to the producer's queue (`POST /v1/submit` with `{ hex }`, idempotent by
+  txid; `GET /v1/submit/<txid>`). A payment becomes `confirmed` only when its txid is in a block of the node's best
+  chain that the sync service read; the queue's `mined` is never taken as a confirmation. It becomes `rejected` with
+  the queue's reason only after the sync service has read every block up to the node's tip. Details:
+  docs/sync-service.md, "Waystone regtest node".
+
 The error codes of the live path, each with a sentence and a retry hint in the error catalog
 (`src/common/wallet-error-catalog.ts`):
 
 - 400 `WaystonePublicKeyInvalid`, `WaystoneAddressMismatch`, `WaystoneDestinationInvalid`, `WaystoneAmountInvalid`,
   `WaystoneRequestInvalid`, `WaystoneTransactionMismatch`, `WaystoneWitnessInvalid`.
-- 403 `WaystoneRegtestUnavailable`; 404 `WaystonePrepareNotFound`; 409 `WaystoneAddressMissing`, `WaystoneUtxoLocked`,
-  `WaystonePrepareUsed`; 410 `WaystonePrepareExpired`; 422 `WaystoneInsufficientFunds`.
+- 403 `WaystoneRegtestUnavailable`, `WaystoneFaucetUnavailable` (shared mode); 404 `WaystonePrepareNotFound`; 409
+  `WaystoneAddressMissing`, `WaystoneUtxoLocked`, `WaystonePrepareUsed`; 410 `WaystonePrepareExpired`; 422
+  `WaystoneInsufficientFunds`.
 - 429 `WaystoneRateLimited`, `WaystoneFaucetLimited` (both with `Retry-After`); 503 `WaystoneNodeUnavailable`.
 
-The tables are those of the migration `1799240000000-WaystoneRegtest`; they go with their account.
+The tables are those of the migrations `1799240000000-WaystoneRegtest` and `1799250000000-WaystoneSharedMode`; they go
+with their account.
 
 ## DFX history
 

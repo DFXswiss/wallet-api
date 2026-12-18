@@ -348,6 +348,10 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     userMessage: 'Please create the regtest address first.',
     retryable: false,
   },
+  WaystoneFaucetUnavailable: {
+    userMessage: 'The shared regtest network has no faucet. Test coins are given out by the operator.',
+    retryable: false,
+  },
   WaystoneFaucetLimited: {
     userMessage: 'The faucet has paid out enough for now. Please try again later.',
     retryable: true,

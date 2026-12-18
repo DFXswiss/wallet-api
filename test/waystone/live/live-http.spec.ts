@@ -255,7 +255,7 @@ describe('/v1/wallet/waystone/regtest/live (feature waystoneRegtest)', () => {
       expect(service.requestFaucet).not.toHaveBeenCalled();
       expect(service.prepare).not.toHaveBeenCalled();
       expect(service.submit).not.toHaveBeenCalled();
-      expect(service.account).toHaveBeenCalledWith(ACCOUNTS['prf-token'], null);
+      expect(service.account).toHaveBeenCalledWith(ACCOUNTS['prf-token'], null, 'isolated');
     } finally {
       await app.close();
     }
@@ -282,7 +282,7 @@ describe('/v1/wallet/waystone/regtest/live (feature waystoneRegtest)', () => {
       ]);
       expect(service.registerAddress).toHaveBeenCalledWith(account, ROUTES[0].body);
       expect(service.requestFaucet).toHaveBeenCalledWith(account);
-      expect(service.account).toHaveBeenCalledWith(account, 'http://127.0.0.1:3002/');
+      expect(service.account).toHaveBeenCalledWith(account, 'http://127.0.0.1:3002/', 'isolated');
       expect(service.prepare).toHaveBeenCalledWith(account, ROUTES[3].body);
       expect(service.submit).toHaveBeenCalledWith(account, ROUTES[4].body);
     } finally {
@@ -300,9 +300,112 @@ describe('/v1/wallet/waystone/regtest/live (feature waystoneRegtest)', () => {
         'WAYSTONE_REGTEST_EXPLORER_URL ignored: only http://127.0.0.1:<port>/ is accepted',
       );
       expect((await call(baseUrl, ROUTES[2])).body).toEqual({ address: null, explorerUrl: null });
-      expect(service.account).toHaveBeenCalledWith(ACCOUNTS['prf-token'], null);
+      expect(service.account).toHaveBeenCalledWith(ACCOUNTS['prf-token'], null, 'isolated');
     } finally {
       await app.close();
+    }
+  });
+});
+
+describe('/v1/wallet/waystone/regtest/live in the shared mode (WAYSTONE_REGTEST_MODE=shared)', () => {
+  // wallet-api needs only the mode: it never talks to the node or the submission queue.
+  const SHARED_ENV = { WAYSTONE_REGTEST_MODE: 'shared', WAYSTONE_REGTEST_EXPLORER_URL: 'https://waystone.info/' };
+
+  afterEach(() => {
+    expect(guard.take()).toEqual([]);
+    jest.restoreAllMocks();
+  });
+
+  it.each(Object.keys(ACCOUNTS))(
+    'hands every route but the faucet of a %s account to the service, with the shared explorer',
+    async (token) => {
+      const { app, baseUrl, service } = await start({ environment: 'dev', env: SHARED_ENV });
+      const account = ACCOUNTS[token];
+      try {
+        const statuses = [];
+        for (const route of ROUTES) {
+          const answer = await call(baseUrl, route, token);
+          statuses.push([route.name, answer.status, answer.body.code, answer.cache]);
+        }
+        expect(statuses).toEqual([
+          ['address', 200, undefined, 'no-store'],
+          ['faucet', 403, 'WaystoneFaucetUnavailable', 'no-store'],
+          ['account', 200, undefined, 'no-store'],
+          ['prepare', 200, undefined, 'no-store'],
+          ['submit', 200, undefined, 'no-store'],
+        ]);
+        expect(service.requestFaucet).not.toHaveBeenCalled();
+        expect(service.account).toHaveBeenCalledWith(account, 'https://waystone.info/', 'shared');
+      } finally {
+        await app.close();
+      }
+    },
+  );
+
+  it('refuses the faucet without looking at the node, after the budget and the regtest check', async () => {
+    const { app, baseUrl, service, limiter } = await start({
+      environment: 'loc',
+      env: SHARED_ENV,
+      node: 'unavailable',
+    });
+    try {
+      const answer = await call(baseUrl, ROUTES[1]);
+      expect([answer.status, answer.body.code]).toEqual([403, 'WaystoneFaucetUnavailable']);
+      expect(service.nodeState).not.toHaveBeenCalled();
+      for (let n = 0; n < WAYSTONE_LIVE_WRITES_PER_HOUR; n++) {
+        limiter.take('liveWrite', ACCOUNTS['prf-token']);
+      }
+      expect((await call(baseUrl, ROUTES[1])).body.code).toBe('WaystoneRateLimited');
+    } finally {
+      await app.close();
+    }
+    const prd = await start({ environment: 'prd', env: SHARED_ENV });
+    try {
+      expect((await call(prd.baseUrl, ROUTES[1])).body.code).toBe('WaystoneRegtestUnavailable');
+    } finally {
+      await prd.app.close();
+    }
+  });
+
+  it('is off on stg, logged, with 503 WaystoneNodeUnavailable on every route', async () => {
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    const { app, baseUrl, service } = await start({ environment: 'stg', env: SHARED_ENV });
+    try {
+      expect(warn).toHaveBeenCalledWith('the shared Waystone mode runs only on dev and loc; the live path is off');
+      for (const route of ROUTES) {
+        expect((await call(baseUrl, route)).body.code).toBe('WaystoneNodeUnavailable');
+      }
+      expect(service.nodeState).not.toHaveBeenCalled();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('turns the path off for an unknown mode, and logs a wrong explorer URL of the shared mode', async () => {
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    const unknown = await start({ env: { ...NODE_ENV, WAYSTONE_REGTEST_MODE: 'public' } });
+    try {
+      expect(warn).toHaveBeenCalledWith(
+        'WAYSTONE_REGTEST_MODE ignored: only isolated or shared is accepted; the live path is off',
+      );
+      for (const route of ROUTES) {
+        expect((await call(unknown.baseUrl, route)).body.code).toBe('WaystoneNodeUnavailable');
+      }
+    } finally {
+      await unknown.app.close();
+    }
+    const wrong = await start({
+      environment: 'dev',
+      env: { WAYSTONE_REGTEST_MODE: 'shared', WAYSTONE_REGTEST_EXPLORER_URL: 'http://127.0.0.1:3002/' },
+    });
+    try {
+      expect(warn).toHaveBeenCalledWith(
+        'WAYSTONE_REGTEST_EXPLORER_URL ignored: only https://waystone.info/ is accepted in the shared mode',
+      );
+      await call(wrong.baseUrl, ROUTES[2]);
+      expect(wrong.service.account).toHaveBeenCalledWith(ACCOUNTS['prf-token'], null, 'shared');
+    } finally {
+      await wrong.app.close();
     }
   });
 });

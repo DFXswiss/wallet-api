@@ -8,7 +8,13 @@ import { walletError } from '../../common/wallet-error';
 import { RequireWalletFeature, WalletFeatureGuard } from '../../config/wallet-feature.guard';
 import { admitWaystone } from '../waystone-regtest.controller';
 import { WaystoneRegtestLimiter } from '../waystone-regtest.limiter';
-import { WaystoneLiveConfig, readWaystoneLiveConfig } from './live-config';
+import {
+  SHARED_EXPLORER_URL,
+  WaystoneLiveConfig,
+  WaystoneMode,
+  liveAvailable,
+  readWaystoneLiveConfig,
+} from './live-config';
 import { LIVE_KEY_TYPES } from './live-keys';
 import { LiveAccountAnswer, LiveAddressAnswer, LivePrepareAnswer, WaystoneLiveService } from './live.service';
 
@@ -54,8 +60,11 @@ export class LiveSubmitRequestDto {
  * of the Waystone experiment, answered from the database of this service only; the sync service alone talks to the
  * patched regtest node. Order: WalletFeatureGuard (403 `WalletFeatureDisabled`), SessionGuard (401), the JSON types
  * (400 `BadRequest`), the budget (429 `WaystoneRateLimited`), the regtest check (403 `WaystoneRegtestUnavailable`),
- * the node (503 `WaystoneNodeUnavailable` without a configured node, and on every route but `account` while the sync
- * service has not seen the node usable within the last minute), then the service. The answers are never cached.
+ * the node (503 `WaystoneNodeUnavailable` while the path is off - the isolated mode without its node variables, the
+ * shared mode outside `dev` and `loc`, an unknown `WAYSTONE_REGTEST_MODE` - and on every route but `account` while the
+ * sync service has not seen the node usable within the last minute), then the service. In the shared mode the faucet
+ * answers 403 `WaystoneFaucetUnavailable` after the regtest check, without looking at the node (live-config.ts). The
+ * answers are never cached.
  */
 @ApiTags('waystone')
 @ApiBearerAuth()
@@ -64,6 +73,7 @@ export class LiveSubmitRequestDto {
 @Controller('wallet/waystone/regtest/live')
 export class WaystoneLiveController {
   private readonly live: WaystoneLiveConfig;
+  private readonly available: boolean;
 
   constructor(
     private readonly service: WaystoneLiveService,
@@ -71,9 +81,18 @@ export class WaystoneLiveController {
     private readonly config: ConfigService,
   ) {
     this.live = readWaystoneLiveConfig((name) => config.get<string>(name));
+    this.available = liveAvailable(this.live, config.get<string>('ENVIRONMENT'));
+    const logger = new Logger(WaystoneLiveController.name);
+    if (this.live.mode === null) {
+      logger.warn('WAYSTONE_REGTEST_MODE ignored: only isolated or shared is accepted; the live path is off');
+    } else if (this.live.mode === 'shared' && !this.available) {
+      logger.warn('the shared Waystone mode runs only on dev and loc; the live path is off');
+    }
     if (this.live.explorerIgnored) {
-      new Logger(WaystoneLiveController.name).warn(
-        'WAYSTONE_REGTEST_EXPLORER_URL ignored: only http://127.0.0.1:<port>/ is accepted',
+      logger.warn(
+        this.live.mode === 'shared'
+          ? `WAYSTONE_REGTEST_EXPLORER_URL ignored: only ${SHARED_EXPLORER_URL} is accepted in the shared mode`
+          : 'WAYSTONE_REGTEST_EXPLORER_URL ignored: only http://127.0.0.1:<port>/ is accepted',
       );
     }
   }
@@ -86,7 +105,7 @@ export class WaystoneLiveController {
     needsNode: boolean,
   ): Promise<string> {
     const walletAccountId = admitWaystone(this.limiter, this.config, kind, request, response);
-    if (!this.live.node || (needsNode && (await this.service.nodeState()).status !== 'ok')) {
+    if (!this.available || (needsNode && (await this.service.nodeState()).status !== 'ok')) {
       throw walletError(503, 'WaystoneNodeUnavailable');
     }
     return walletAccountId;
@@ -112,6 +131,14 @@ export class WaystoneLiveController {
     @Req() request: AuthenticatedRequest,
     @Res({ passthrough: true }) response: Response,
   ): Promise<{ requestId: string; status: 'queued' }> {
+    if (this.live.mode === 'shared') {
+      // The shared network has no faucet: the operator funds test addresses privately.
+      admitWaystone(this.limiter, this.config, 'liveWrite', request, response);
+      if (!this.available) {
+        throw walletError(503, 'WaystoneNodeUnavailable');
+      }
+      throw walletError(403, 'WaystoneFaucetUnavailable');
+    }
     return this.service.requestFaucet(await this.admit('liveWrite', request, response, true));
   }
 
@@ -122,7 +149,11 @@ export class WaystoneLiveController {
     @Req() request: AuthenticatedRequest,
     @Res({ passthrough: true }) response: Response,
   ): Promise<LiveAccountAnswer> {
-    return this.service.account(await this.admit('liveRead', request, response, false), this.live.explorerUrl);
+    return this.service.account(
+      await this.admit('liveRead', request, response, false),
+      this.live.explorerUrl,
+      this.live.mode as WaystoneMode,
+    );
   }
 
   @Post('prepare')
