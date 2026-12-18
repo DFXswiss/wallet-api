@@ -1,0 +1,128 @@
+[
+  {
+    "id": "W01",
+    "rule": "job (the Spark wallet not valued while the family is on)",
+    "file": "src/sync/portfolio/portfolio.module.ts",
+    "find": "  const spark = config.spark === true;",
+    "replace": "  const spark = false;"
+  },
+  {
+    "id": "W02",
+    "rule": "job (the Spark wallet valued while the family is off)",
+    "file": "src/sync/portfolio/portfolio.module.ts",
+    "find": "          if (spark) {\n            inputs.push(...(await sparkHoldings(tx, account)));",
+    "replace": "          if (true) {\n            inputs.push(...(await sparkHoldings(tx, account)));"
+  },
+  {
+    "id": "W03",
+    "rule": "wallets (the Spark wallet is no wallet of the account)",
+    "file": "src/portfolio/portfolio-model.ts",
+    "find": "  SELECT k.\"wallet_account_id\" AS \"account\", 'k' AS \"part\"\n  FROM \"spark_wallet_state\" k WHERE k.\"wallet_account_id\" ${filter}`",
+    "replace": "  SELECT k.\"wallet_account_id\" AS \"account\", 'k' AS \"part\"\n  FROM \"spark_wallet_state\" k WHERE false AND k.\"wallet_account_id\" ${filter}`"
+  },
+  {
+    "id": "W04",
+    "rule": "key (the Spark inputs not in the key)",
+    "file": "src/sync/portfolio/portfolio-store.ts",
+    "find": "    UNION ALL${sparkKeyPartsSql(filter)}`",
+    "replace": "    `"
+  },
+  {
+    "id": "W05",
+    "rule": "key (the balance not in the key)",
+    "file": "src/sync/spark/spark-portfolio-source.ts",
+    "find": "concat_ws(',', 'kb', k.\"balance_sats\")",
+    "replace": "concat_ws(',', 'kb')"
+  },
+  {
+    "id": "W06",
+    "rule": "key (the payments not in the key)",
+    "file": "src/sync/spark/spark-portfolio-source.ts",
+    "find": "FROM \"spark_payment\" p WHERE p.\"wallet_account_id\" ${filter}`",
+    "replace": "FROM \"spark_payment\" p WHERE false AND p.\"wallet_account_id\" ${filter}`"
+  },
+  {
+    "id": "W07",
+    "rule": "key (the status of a payment not in the key)",
+    "file": "src/sync/spark/spark-portfolio-source.ts",
+    "find": "p.\"direction\", p.\"status\", p.\"amount_sats\"",
+    "replace": "p.\"direction\", p.\"amount_sats\""
+  },
+  {
+    "id": "W08",
+    "rule": "key (the sync time in the key: every sync makes the account due)",
+    "file": "src/sync/spark/spark-portfolio-source.ts",
+    "find": "concat_ws(',', 'kb', k.\"balance_sats\")",
+    "replace": "concat_ws(',', 'kb', k.\"balance_sats\", k.\"synced_at\")"
+  },
+  {
+    "id": "W09",
+    "rule": "ledger (the fee of a send not taken)",
+    "file": "src/sync/spark/spark-portfolio-source.ts",
+    "find": "-(BigInt(row.amount) + BigInt(row.fee))",
+    "replace": "-BigInt(row.amount)"
+  },
+  {
+    "id": "W10",
+    "rule": "ledger (pending payments counted)",
+    "file": "src/sync/spark/spark-portfolio-source.ts",
+    "find": "WHERE \"wallet_account_id\" = $1 AND \"status\" = 'completed'",
+    "replace": "WHERE \"wallet_account_id\" = $1 AND \"status\" <> 'failed'"
+  },
+  {
+    "id": "W11",
+    "rule": "ledger (another account's payments)",
+    "file": "src/sync/spark/spark-portfolio-source.ts",
+    "find": "WHERE \"wallet_account_id\" = $1 AND \"status\" = 'completed'",
+    "replace": "WHERE $1::uuid IS NOT NULL AND \"status\" = 'completed'"
+  },
+  {
+    "id": "W12",
+    "rule": "ledger (the opening at the newest payment)",
+    "file": "src/sync/spark/spark-portfolio-source.ts",
+    "find": "ledger.length > 0 ? ledger[0].time",
+    "replace": "ledger.length > 0 ? ledger[ledger.length - 1].time"
+  },
+  {
+    "id": "W13",
+    "rule": "ledger (no opening entry)",
+    "file": "src/sync/spark/spark-portfolio-source.ts",
+    "find": "  if (opening !== 0n) {",
+    "replace": "  if (opening !== 0n && false) {"
+  },
+  {
+    "id": "W14",
+    "rule": "holding (an unknown balance answered as 0)",
+    "file": "src/sync/spark/spark-portfolio-source.ts",
+    "find": "  if (state.balance === null) {\n    return [{ ...holding, data: null }];\n  }",
+    "replace": "  if (state.balance === null) {\n    return [{ ...holding, data: { balance: 0n, ledger: [], complete: true } }];\n  }"
+  },
+  {
+    "id": "W15",
+    "rule": "holding (a test value on mainnet)",
+    "file": "src/sync/spark/spark-portfolio-source.ts",
+    "find": "testValue: sparkNetwork().name !== 'mainnet',",
+    "replace": "testValue: true,"
+  },
+  {
+    "id": "W16",
+    "rule": "route (the Spark wallet never among the wallets)",
+    "file": "src/portfolio/portfolio.service.ts",
+    "find": "return this.families.isEnabled('spark');",
+    "replace": "return false;"
+  },
+  {
+    "id": "W17",
+    "rule": "route (the Spark wallet among the wallets while the family is off)",
+    "file": "src/portfolio/portfolio.service.ts",
+    "find": "return this.families.isEnabled('spark');",
+    "replace": "return true;"
+  },
+  {
+    "id": "W18",
+    "rule": "config (another family read for Spark)",
+    "file": "src/sync/portfolio/portfolio.module.ts",
+    "find": "(name) => readWalletFamilies(name).spark,",
+    "replace": "(name) => readWalletFamilies(name).bitcoin,"
+  }
+]

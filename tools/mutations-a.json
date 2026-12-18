@@ -1,0 +1,248 @@
+[
+  {
+    "id": "A01",
+    "rule": "username (upper case taken)",
+    "file": "src/lightning-address/lightning-address-defaults.ts",
+    "find": "  username: /^[a-z0-9]{3,32}$/,",
+    "replace": "  username: /^[a-zA-Z0-9]{3,32}$/,"
+  },
+  {
+    "id": "A02",
+    "rule": "username (too short taken)",
+    "file": "src/lightning-address/lightning-address-defaults.ts",
+    "find": "  username: /^[a-z0-9]{3,32}$/,",
+    "replace": "  username: /^[a-z0-9]{2,32}$/,"
+  },
+  {
+    "id": "A03",
+    "rule": "username (not anchored)",
+    "file": "src/lightning-address/lightning-address-defaults.ts",
+    "find": "  username: /^[a-z0-9]{3,32}$/,",
+    "replace": "  username: /[a-z0-9]{3,32}/,"
+  },
+  {
+    "id": "A04",
+    "rule": "username (reserved names taken)",
+    "file": "src/lightning-address/lightning-address.service.ts",
+    "find": " || RESERVED_USERNAMES.includes(username)) {",
+    "replace": ") {"
+  },
+  {
+    "id": "A05",
+    "rule": "username (no string taken)",
+    "file": "src/lightning-address/lightning-address.service.ts",
+    "edits": [
+      {
+        "find": "if (typeof username !== 'string' || !LIGHTNING_USERNAME.test(username) || RESERVED_USERNAMES.includes(username)) {",
+        "replace": "if (!LIGHTNING_USERNAME.test(String(username)) || RESERVED_USERNAMES.includes(String(username))) {"
+      },
+      {
+        "find": "this.store.claim(accountId, username, spark.identityPublicKey)",
+        "replace": "this.store.claim(accountId, String(username), spark.identityPublicKey)"
+      }
+    ]
+  },
+  {
+    "id": "A06",
+    "rule": "binding (claimed without a stored Spark address)",
+    "file": "src/lightning-address/lightning-address.service.ts",
+    "find": "    if (!spark) {\n      throw WalletErrors.sparkAddressMissing();\n    }\n",
+    "replace": ""
+  },
+  {
+    "id": "A07",
+    "rule": "binding (another identity stored than the Spark address's)",
+    "file": "src/lightning-address/lightning-address.service.ts",
+    "find": "this.store.claim(accountId, username, spark.identityPublicKey)",
+    "replace": "this.store.claim(accountId, username, `03${'11'.repeat(32)}`)"
+  },
+  {
+    "id": "A08",
+    "rule": "one address (a second claimed while one is active)",
+    "file": "src/lightning-address/lightning-address.service.ts",
+    "find": "    if (await this.store.active(accountId)) {\n      throw walletError(409, 'LightningAddressExists');\n    }\n",
+    "replace": ""
+  },
+  {
+    "id": "A09",
+    "rule": "one address (a race answered as taken)",
+    "file": "src/lightning-address/lightning-address.service.ts",
+    "find": "      if (isActiveAddressConflict(error)) {\n        throw walletError(409, 'LightningAddressExists');\n      }\n",
+    "replace": "      if (isActiveAddressConflict(error)) {\n        throw walletError(409, 'LightningAddressTaken');\n      }\n"
+  },
+  {
+    "id": "A10",
+    "rule": "store (a released username taken by another account)",
+    "file": "src/lightning-address/lightning-address.store.ts",
+    "find": "         WHERE \"lightning_address\".\"wallet_account_id\" = EXCLUDED.\"wallet_account_id\"\n           AND \"lightning_address\".\"released_at\" IS NOT NULL",
+    "replace": "         WHERE \"lightning_address\".\"released_at\" IS NOT NULL"
+  },
+  {
+    "id": "A11",
+    "rule": "store (the identity of a claim again not renewed)",
+    "file": "src/lightning-address/lightning-address.store.ts",
+    "find": "SET \"released_at\" = NULL, \"identity_public_key\" = EXCLUDED.\"identity_public_key\", \"claimed_at\" = now()",
+    "replace": "SET \"released_at\" = NULL, \"claimed_at\" = now()"
+  },
+  {
+    "id": "A12",
+    "rule": "store (a released address read as active)",
+    "file": "src/lightning-address/lightning-address.store.ts",
+    "find": "       WHERE \"wallet_account_id\" = $1 AND \"released_at\" IS NULL`,\n      [accountId],\n    );\n    return row ? toRow(row) : undefined;",
+    "replace": "       WHERE \"wallet_account_id\" = $1`,\n      [accountId],\n    );\n    return row ? toRow(row) : undefined;"
+  },
+  {
+    "id": "A13",
+    "rule": "store (the release deletes the username)",
+    "file": "src/lightning-address/lightning-address.store.ts",
+    "find": "         UPDATE \"lightning_address\" SET \"released_at\" = now()\n         WHERE \"wallet_account_id\" = $1 AND \"released_at\" IS NULL RETURNING \"username\"",
+    "replace": "         DELETE FROM \"lightning_address\"\n         WHERE \"wallet_account_id\" = $1 AND \"released_at\" IS NULL RETURNING \"username\""
+  },
+  {
+    "id": "A14",
+    "rule": "store (another account's Spark address read)",
+    "file": "src/lightning-address/lightning-address.store.ts",
+    "find": "WHERE \"wallet_account_id\" = $1 AND \"chain\" = 'spark'`,",
+    "replace": "WHERE $1::uuid IS NOT NULL AND \"chain\" = 'spark'`,"
+  },
+  {
+    "id": "A15",
+    "rule": "table (more than one active address per account)",
+    "file": "src/migrations/1799220000000-LightningAddress.ts",
+    "find": "       WHERE \"released_at\" IS NULL`,",
+    "replace": "       WHERE false`,"
+  },
+  {
+    "id": "A16",
+    "rule": "grants (the endpoints may delete a username)",
+    "file": "src/migrations/1799220000000-LightningAddress.ts",
+    "find": "ON \"lightning_address\" TO \"${API_ROLE}\"`,",
+    "replace": "ON \"lightning_address\" TO \"${API_ROLE}\"; GRANT DELETE ON \"lightning_address\" TO \"${API_ROLE}\"`,"
+  },
+  {
+    "id": "A17",
+    "rule": "grants (the endpoints may move a username to another account)",
+    "file": "src/migrations/1799220000000-LightningAddress.ts",
+    "find": "UPDATE (\"identity_public_key\", \"claimed_at\", \"released_at\")",
+    "replace": "UPDATE (\"identity_public_key\", \"claimed_at\", \"released_at\", \"wallet_account_id\")"
+  },
+  {
+    "id": "A18",
+    "rule": "grants (the sync service may write)",
+    "file": "src/migrations/1799220000000-LightningAddress.ts",
+    "find": "GRANT SELECT ON \"lightning_address\" TO \"${SYNC_ROLE}\"",
+    "replace": "GRANT SELECT, UPDATE ON \"lightning_address\" TO \"${SYNC_ROLE}\""
+  },
+  {
+    "id": "A19",
+    "rule": "route (the feature switch not checked)",
+    "file": "src/lightning-address/lightning-address.controller.ts",
+    "find": "@UseGuards(SparkFamilyGuard, WalletFeatureGuard, SessionGuard)",
+    "replace": "@UseGuards(SparkFamilyGuard, SessionGuard)"
+  },
+  {
+    "id": "A20",
+    "rule": "route (the spark family not checked)",
+    "file": "src/lightning-address/lightning-address.controller.ts",
+    "find": "@UseGuards(SparkFamilyGuard, WalletFeatureGuard, SessionGuard)",
+    "replace": "@UseGuards(WalletFeatureGuard, SessionGuard)"
+  },
+  {
+    "id": "A21",
+    "rule": "route (the session checked before the switches)",
+    "file": "src/lightning-address/lightning-address.controller.ts",
+    "find": "@UseGuards(SparkFamilyGuard, WalletFeatureGuard, SessionGuard)",
+    "replace": "@UseGuards(SessionGuard, SparkFamilyGuard, WalletFeatureGuard)"
+  },
+  {
+    "id": "A22",
+    "rule": "L2 address (the domain of the deployment not answered)",
+    "file": "src/lightning-address/lightning-address.service.ts",
+    "find": "      address: domain ? `${row.username}@${domain}` : null,",
+    "replace": "      address: null,"
+  },
+  {
+    "id": "A23",
+    "rule": "L2 domain (not in lower case)",
+    "file": "src/lightning-address/lightning-address.service.ts",
+    "find": "?.trim().toLowerCase();",
+    "replace": "?.trim();"
+  },
+  {
+    "id": "A24",
+    "rule": "L2 store (a released address answered to payers)",
+    "file": "src/lightning-address/lightning-address.store.ts",
+    "find": "       WHERE \"username\" = $1 AND \"released_at\" IS NULL`,",
+    "replace": "       WHERE \"username\" = $1`,"
+  },
+  {
+    "id": "A25",
+    "rule": "L2 metadata (no identifier)",
+    "file": "src/lightning-address/lightning-address.service.ts",
+    "find": "      ['text/identifier', address],\n",
+    "replace": ""
+  },
+  {
+    "id": "A26",
+    "rule": "L2 callback (not over https)",
+    "file": "src/lightning-address/lightning-address.service.ts",
+    "find": "callback: `https://${domain}/v1/wallet/lnurlp/${row.username}/invoice`,",
+    "replace": "callback: `http://${domain}/v1/wallet/lnurlp/${row.username}/invoice`,"
+  },
+  {
+    "id": "A27",
+    "rule": "L2 amount (a fraction of a sat taken)",
+    "file": "src/lightning-address/lightning-address.service.ts",
+    "find": "msat === undefined || msat % 1000 !== 0 || ",
+    "replace": "msat === undefined || "
+  },
+  {
+    "id": "A28",
+    "rule": "L2 amount (the maximum not checked)",
+    "file": "src/lightning-address/lightning-address.service.ts",
+    "find": "msat > DEFAULTS.maxSendableMsat",
+    "replace": "false"
+  },
+  {
+    "id": "A29",
+    "rule": "L2 offline (the session not checked)",
+    "file": "src/lightning-address/lightning-address.service.ts",
+    "find": "    if (!(await this.store.sessionLive(row.accountId, SPARK_SESSION_LIVE_SECONDS))) {",
+    "replace": "    if (false) {"
+  },
+  {
+    "id": "A30",
+    "rule": "L2 store (an ended session taken as live)",
+    "file": "src/lightning-address/lightning-address.store.ts",
+    "find": "WHERE \"wallet_account_id\" = $1 AND \"ended_at\" IS NULL\n",
+    "replace": "WHERE \"wallet_account_id\" = $1\n"
+  },
+  {
+    "id": "A31",
+    "rule": "L2 store (a session not seen for long taken as live)",
+    "file": "src/lightning-address/lightning-address.store.ts",
+    "find": "         AND \"last_seen_at\" >= now() - make_interval(secs => $2)`,",
+    "replace": "         AND $2::int IS NOT NULL`,"
+  },
+  {
+    "id": "A32",
+    "rule": "L2 username (the rule not applied before the lookup)",
+    "file": "src/lightning-address/lightning-address.service.ts",
+    "find": "typeof username === 'string' && DEFAULTS.username.test(username) ? username : undefined;",
+    "replace": "typeof username === 'string' ? username : undefined;"
+  },
+  {
+    "id": "A33",
+    "rule": "L2 route (the feature switch not checked on the public routes)",
+    "file": "src/lightning-address/lnurl-pay.controller.ts",
+    "find": "@UseGuards(SparkFamilyGuard, WalletFeatureGuard)",
+    "replace": "@UseGuards(SparkFamilyGuard)"
+  },
+  {
+    "id": "A34",
+    "rule": "L2 route (the answer cached)",
+    "file": "src/lightning-address/lnurl-pay.controller.ts",
+    "find": "  @Get(':username')\n  @Header('Cache-Control', 'no-store')",
+    "replace": "  @Get(':username')"
+  }
+]

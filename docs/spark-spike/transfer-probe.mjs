@@ -1,11 +1,14 @@
 // Spike measurement (docs/spark-spike.md, sections 4 and 6.1): a Spark transfer and its claim over delayed signer
 // proxies, with the send signed as a client-signed package.
 //
-//   npm i @breeztech/breez-sdk-spark@0.27.2 bip39
+//   npm i @breeztech/breez-sdk-spark@0.28.3 bip39   # the sync service's pin
 //   node transfer-probe.mjs address A      # prints the regtest Spark address of wallet A (creates it on first use)
 //   node transfer-probe.mjs address B
-//   # a person funds A with the Lightspark regtest faucet (it refuses automated use)
-//   DELAY_MS=2000 node transfer-probe.mjs run
+//   # a person funds A's address with the Lightspark regtest faucet (it refuses automated use): at least 1000 sats,
+//   # the amount the run sends
+//   DELAY_MS=2000 node transfer-probe.mjs run   # in the same directory; waits up to about five minutes for the funding
+// With SDK 0.28.3 an unfunded run ends with "insufficient funds" after that wait; the transfer itself is not measured
+// yet (docs/spark-spike.md, sections 7 and 8).
 // Regtest only; the two mnemonics are written next to the script (play money) and must never be used elsewhere.
 import { createRequire } from 'module';
 import fs from 'fs';
