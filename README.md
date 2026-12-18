@@ -3005,8 +3005,8 @@ The error codes of the live path, each with a sentence and a retry hint in the e
   `WaystoneInsufficientFunds`.
 - 429 `WaystoneRateLimited`, `WaystoneFaucetLimited` (both with `Retry-After`); 503 `WaystoneNodeUnavailable`.
 
-The tables are those of the migrations `1799240000000-WaystoneRegtest` and `1799250000000-WaystoneSharedMode`; they go
-with their account.
+The tables are those of the migrations `1799240000000-WaystoneRegtest`, `1799250000000-WaystoneSharedMode` and
+`1799260000000-WaystoneQueueCheck`; they go with their account.
 
 ## DFX history
 

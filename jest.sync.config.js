@@ -191,6 +191,7 @@ module.exports = {
     'src/migrations/1799240000000-WaystoneRegtest.ts',
     // Its shared DEV mode: the scanned blocks and the submissions of the payments.
     'src/migrations/1799250000000-WaystoneSharedMode.ts',
+    'src/migrations/1799260000000-WaystoneQueueCheck.ts',
   ],
   // The regtest integration tests run on their own: `npm run test:sync:regtest`.
   testPathIgnorePatterns: ['/node_modules/', '<rootDir>/test/sync/regtest/'],

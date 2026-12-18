@@ -86,12 +86,22 @@ export class WaystoneSharedStore {
     return row.earliest;
   }
 
+  /**
+   * The queued payments of the run's submission slots: never asked first, then the least recently answered by the
+   * queue, oldest first among equals. A payment the queue keeps answering the same way (for example `mined` in a block
+   * that left the best chain) goes to the back after each answer, so it never holds back newer payments.
+   */
   queuedPayments(): Promise<SharedPayment[]> {
     return this.tx.query<SharedPayment>(
       `SELECT "id", "txid", "signed_tx", "attempt_height", "submitted_at", "submit_count" FROM "waystone_payment"
-        WHERE "status" = 'queued' ORDER BY "created_at", "id" LIMIT $1`,
+        WHERE "status" = 'queued' ORDER BY "queue_checked_at" NULLS FIRST, "created_at", "id" LIMIT $1`,
       [SHARED_SUBMIT_BATCH],
     );
+  }
+
+  /** Records that the queue answered for the payment (a submission, a lookup or a refusal) in this run. */
+  async queueChecked(id: string): Promise<void> {
+    await this.tx.query(`UPDATE "waystone_payment" SET "queue_checked_at" = now() WHERE "id" = $1`, [id]);
   }
 
   /** Confirms a queued payment by the block that holds it. */

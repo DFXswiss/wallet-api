@@ -943,15 +943,19 @@ registers the job `waystone.shared` (every 10 s, `src/sync/waystone/waystone-sha
      of its parent (a block on another parent ends the run's scan; the next run follows the chain), stores each and
      confirms every queued payment whose txid is in it. Blocks more than 1000 below the scanned tip are forgotten. The
      first scan starts at the node's tip, or right after the earliest recorded submission of a queued payment.
-  3. **Submissions.** For up to 10 queued payments, oldest first: a payment never submitted is posted; a submitted one is
-     looked up, and posted again, always the identical stored hex, when the queue does not know it (a restarted
-     queue, a reorg). `queued` and `mined` answers change nothing: only a block of the node confirms. A `rejected`
+  3. **Submissions.** For up to 10 queued payments, those the queue never answered for first, then the least recently
+     answered (`queue_checked_at`), oldest first among equals; every answer of the queue moves the payment to the back,
+     so payments stuck in one answer take turns with newer ones and never hold them back. A payment never submitted is
+     posted; a submitted one is looked up, and posted again, always the identical stored hex, when the queue does not
+     know it (404: a queue that lost its state, or a finished record it dropped after its 1000 newest). `queued` and
+     `mined` answers change nothing: only a block of the node confirms. A `rejected`
      answer makes the payment `rejected` with the queue's reason (or `rejected by the block producer`), and a refused
      submission (400 or 413) with `submission refused: <code> (<reason>)`, but only when step 2 reached the node's
      tip, so a payment in a block not read yet is never rejected. The queue's `rejected` is final (its node refused
      the transaction alone with a consensus reason). A `mined` at a height the scan has read, of a payment still
      queued, is logged as a warning: its block left the best chain, and the queue does not mine a finished txid again
-     (a submission of it answers its `mined` record), so such a payment stays `queued` until the operator acts. Each submission records
+     (a submission of it answers its `mined` record), so such a payment stays `queued` until the operator acts; it is
+     looked up again in its turn, and a reorg is no reason to post it again. Each submission records
      `submitted_at`, `submit_count` and, the first time, the node's height (`attempt_height`). An unreachable queue
      leaves the payments queued and is logged; the node stays `ok`.
   4. **UTXOs.** `scantxoutset` of the stored live scripts replaces `waystone_utxo`, so the UTXO view always follows the
@@ -960,9 +964,12 @@ registers the job `waystone.shared` (every 10 s, `src/sync/waystone/waystone-sha
 - **Errors.** An unreachable node or an error answer anywhere in the run rolls the transaction back and records the
   node as unavailable; the next run does the same work again (a submission again is the identical hex). Any other error
   fails the run.
+- **Limits.** The calls to the node and the queue run inside the run's locked transaction, each bounded by its 30 s
+  timeout. The wait of a `Retry-After` is kept in the memory of the sync process: a restarted process, or a second one,
+  asks again after its own first 429.
 - **Rows.** Besides the rows of the isolated mode, the sync role reads and writes `waystone_chain_block` and the
-  columns `submitted_at` and `submit_count` of `waystone_payment`, and reads its `block_hash` and `height` (migration
-  `1799250000000-WaystoneSharedMode`).
+  columns `submitted_at`, `submit_count` and `queue_checked_at` of `waystone_payment`, and reads its `block_hash` and
+  `height` (migrations `1799250000000-WaystoneSharedMode` and `1799260000000-WaystoneQueueCheck`).
 
 ## Health and metrics
 

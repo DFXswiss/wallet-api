@@ -37,7 +37,8 @@ class NodeGone extends Error {}
  *    them again; then it reads at most `MAX_BLOCKS_PER_RUN` new blocks, each checked against its parent, and confirms
  *    every queued payment whose txid is in one of them. Nothing else confirms a payment, not the queue's `mined`;
  * 5. hands each queued payment to the queue: a first submission, or the identical hex again when the queue does not
- *    know it (any more), at most 10 per run; after a 429 of the queue no call before its `Retry-After` has passed
+ *    know it (any more), at most 10 per run, never asked first and then least recently answered first (a payment
+ *    stuck in one answer goes to the back); after a 429 of the queue no call before its `Retry-After` has passed
  *    (`queue-full`, `rate-limited`). A payment the queue rejected (final: the node refused it alone with a consensus
  *    reason) or whose submission it refused (400 or 413) becomes `rejected` with its reason, but only once the scan
  *    has caught up with the node, so a payment that is in a block not yet read is never rejected;
@@ -204,6 +205,8 @@ export function waystoneSharedJob(
         try {
           for (const payment of await store.queuedPayments()) {
             await submit(store, payment, nodeTip, scanned >= nodeTip);
+            // Answered: to the back of the slots, so a payment stuck in one answer never holds back newer ones.
+            await store.queueChecked(payment.id);
           }
         } catch (error) {
           if (error instanceof SubmitBusyError) {

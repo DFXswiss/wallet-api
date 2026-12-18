@@ -18,6 +18,7 @@ import {
 import { SHARED_SUBMIT_BATCH, WAYSTONE_SHARED_LOCK } from '../../../src/sync/waystone/waystone-shared-store';
 import { WaystoneSubmitClient } from '../../../src/sync/waystone/waystone-submit-client';
 import { WaystoneSharedMode1799250000000 } from '../../../src/migrations/1799250000000-WaystoneSharedMode';
+import { WaystoneQueueCheck1799260000000 } from '../../../src/migrations/1799260000000-WaystoneQueueCheck';
 import { liveOutput } from '../../../src/waystone/live/live-keys';
 import { fromHex, toHex } from '../../../src/waystone/p2mr';
 import { freshSchema, testDatabaseUrl } from '../support/database';
@@ -509,6 +510,48 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
     expect(queue.submitted()).toEqual(Array.from({ length: SHARED_SUBMIT_BATCH }, (_, i) => hexOf(i + 1)));
   });
 
+  it('never lets payments stuck as mined outside the best chain hold back a newer payment', async () => {
+    await run();
+    const stuck = SHARED_SUBMIT_BATCH + 2;
+    for (let n = 1; n <= stuck; n++) {
+      await storePayment(n, `2026-12-18T10:00:${String(n).padStart(2, '0')}Z`);
+    }
+    await run();
+    await run();
+    expect(new Set(queue.submitted()).size).toBe(stuck);
+    // The queue says every one of them is mined at 101, in a block the best chain does not hold.
+    node.mineTxids([]);
+    for (let n = 1; n <= stuck; n++) {
+      Object.assign(queue.entries.get(txidOf(n))!, { status: 'mined', blockhash: 'ee'.repeat(32), height: 101 });
+    }
+    await run();
+    // A newer payment gets a slot in the very next run, although twelve older ones stay queued.
+    await storePayment(99, '2026-12-18T11:00:00Z');
+    const posts = queue.submitted().length;
+    await run();
+    expect(queue.submitted().slice(posts)).toEqual([hexOf(99)]);
+    expect((await payments()).filter((row: any) => row.status === 'queued')).toHaveLength(stuck + 1);
+    // The stuck ones take turns: after a few runs every one of them was looked up again, none was posted again.
+    const lookups = () =>
+      new Set(queue.requests.filter((request) => request.method === 'GET').map((request) => request.path));
+    for (let n = 0; n < 3; n++) {
+      await run();
+    }
+    expect([...lookups()].sort()).toEqual(
+      [...Array.from({ length: stuck }, (_, i) => txidOf(i + 1)), txidOf(99)]
+        .map((txid) => `/v1/submit/${txid}`)
+        .sort(),
+    );
+    expect(queue.submitted().slice(posts)).toEqual([hexOf(99)]);
+    // Still confirmed only by a block: the producer mines the newer one.
+    const hash = node.mineTxids([txidOf(99)]);
+    await run();
+    expect((await payments()).find((row: any) => row.id === payment(99))).toMatchObject({
+      status: 'confirmed',
+      block_hash: hash,
+    });
+  });
+
   it('fails the run on an error that is neither the node nor the queue, so the job state shows it', async () => {
     await run();
     await storePayment(1);
@@ -541,12 +584,21 @@ describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_
   it('migrates down and up again', async () => {
     const runner = owner.createQueryRunner();
     try {
+      await new WaystoneQueueCheck1799260000000().down(runner);
+      const column = `SELECT count(*)::int AS "n" FROM information_schema.columns
+        WHERE table_name = 'waystone_payment' AND column_name = 'queue_checked_at'`;
+      expect(await owner.query(column)).toEqual([{ n: 0 }]);
+      await new WaystoneQueueCheck1799260000000().up(runner);
+      expect(await owner.query(column)).toEqual([{ n: 1 }]);
+      await new WaystoneQueueCheck1799260000000().down(runner);
       await new WaystoneSharedMode1799250000000().down(runner);
       expect(await owner.query(`SELECT to_regclass('waystone_chain_block') AS "table"`)).toEqual([{ table: null }]);
       await new WaystoneSharedMode1799250000000().up(runner);
+      await new WaystoneQueueCheck1799260000000().up(runner);
       expect(await owner.query(`SELECT to_regclass('waystone_chain_block')::text AS "table"`)).toEqual([
         { table: 'waystone_chain_block' },
       ]);
+      expect(await owner.query(column)).toEqual([{ n: 1 }]);
     } finally {
       await runner.release();
     }
