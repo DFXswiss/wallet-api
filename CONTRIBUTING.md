@@ -763,9 +763,11 @@ the sweeps on `schedule` and the runs on review comments belong to no change):
 
 A release pull request takes the push run of its head commit as its light checks; the light workflow has no
 `pull_request` trigger. Before that, every release head ran the four light jobs twice on the same tree, and the
-recorded changes of `develop` (611 to 717 runner-seconds) and `staging` (677 and 857) broke the budget. Measured with
-the current workflows the same changes use `develop` 368 to 437, `staging` 433 and 534, `main` 338 and a reviewed
-head of a feature branch 395 runner-seconds (`test/ci-budget.fixtures.ts` names every run, the method and what was not
+recorded changes of `develop` (611 to 717 runner-seconds) and `staging` (677 and 857) broke the budget. Without the runs this change removes
+(the second light run and the follow-ups its completion started), the recorded runs of the same changes add up to
+`develop` 368 to 437, `staging` 433 and 534 and `main` 338 runner-seconds; no change has run with the current
+workflows yet. A reviewed head of a feature branch adds up to 395, its light run measured on that head and its gate
+and guard runs taken as the largest recorded run of each kind (`test/ci-budget.fixtures.ts` names every run, the method and what was not
 read per run; `test/ci-budget.spec.ts` checks the budget, the boundary and that the workflows still match). These are
 measurements of single runs, no hard maximum: the light job Test alone took 130 to 201 s in them.
 
@@ -946,8 +948,9 @@ GitHub cancels the run of the older commit, or every light and heavy run of a cl
 once. A closed pull request is keyed by its head branch only when the gate could have dispatched for it: head in this
 repository, base `develop`, head none of `develop`, `staging` and `main`. Every other closed pull request (a release
 pull request, a fork's, one whose head is a long-lived branch, one into another base) is keyed by its number,
-`release-pr:<number>`, with a `:` separator that no branch name can hold: that is the group of its own `pull_request`
-runs, so its close cancels them, and it never cancels a push run of a long-lived branch or a dispatch run of a branch.
+`release-pr:<number>`, with a `:` separator that no branch name can hold: the light workflow keeps that key for a `pull_request` event as
+a guard, but no trigger of it starts such a run, so such a close cancels nothing, and it never cancels a push run of a
+long-lived branch or a dispatch run of a branch.
 Their only job is skipped by `if: false` and takes no runner. Their job names are no required check names: a skipped
 job reports success, and under a required name it would count as a passed check.
 

@@ -243,7 +243,8 @@ export const LIGHT_GROUP =
 // The key of a canceller run: the pushed branch; for a closed pull request its head branch only when the gate could have
 // dispatched for it (head in this repository, base develop, head no long-lived branch); every other closed pull request
 // (a release pull request, a fork's, one with a long-lived head or another base) is keyed by its number,
-// `release-pr:<number>`, the group of its own pull_request runs (a colon no branch name can hold).
+// `release-pr:<number>` (a colon no branch name can hold), the light workflow's key for a pull_request event, which no
+// trigger of it starts any more, so such a close cancels nothing.
 export const CANCEL_KEY =
   "${{ github.event_name != 'pull_request' && github.ref_name || " +
   "(github.event.pull_request.head.repo.full_name == github.repository && github.base_ref == 'develop' && " +
