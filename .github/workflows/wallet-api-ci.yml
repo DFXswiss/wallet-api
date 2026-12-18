@@ -42,7 +42,7 @@ concurrency:
   # workflow uses it any more). The canceller
   # cancel-light-wallet-api-ci.yml joins the group of a branch on every push to it, so a newer commit cancels the run
   # of the older one at once, without a runner.
-  # A release pull request's key `release-pr:<number>` holds a colon, which no branch name can (git check-ref-format),
+  # The unused pull_request key `release-pr:<number>` holds a colon, which no branch name can (git check-ref-format),
   # so it never shares a group with a branch.
   group: light-wallet-api-ci-${{ github.event_name == 'pull_request' && format('release-pr:{0}', github.event.pull_request.number) || github.ref_name }}
   cancel-in-progress: true
@@ -50,8 +50,9 @@ concurrency:
 jobs:
   format:
     name: Format
-    # CI start rule (CONTRIBUTING.md): a push to develop, staging or main, a release pull request, or a dispatch (whose
-    # first step fails when its head is no longer the head of the branch).
+    # CI start rule (CONTRIBUTING.md): a push to develop, staging or main, or a dispatch (whose first step fails when
+    # its head is no longer the head of the branch). The release pull request branch of the condition is a fail-closed
+    # guard only: no trigger of this workflow starts a pull_request run.
     if: (github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/main')) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'github-actions[bot]' && ((github.event.pull_request.head.ref == 'develop' && github.event.pull_request.base.ref == 'staging') || (github.event.pull_request.head.ref == 'staging' && github.event.pull_request.base.ref == 'main'))) || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 8

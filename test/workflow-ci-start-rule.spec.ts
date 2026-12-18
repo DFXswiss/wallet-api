@@ -2191,8 +2191,9 @@ describe('CI start rule', () => {
         expect({ file, branch, pushed }).toEqual({ file, branch, pushed: dispatched });
       }
     }
-    // a release pull request's run has a group of its own, keyed by its number with a colon, which no branch name can
-    // hold (git check-ref-format), so no branch's dispatch, push or canceller run ever shares it
+    // the key for a pull_request event, kept as a guard (no trigger of the light workflow starts such a run): a group of
+    // its own, keyed by the number with a colon, which no branch name can hold (git check-ref-format), so no branch's
+    // dispatch, push or canceller run ever shares it
     const release = interpolate(LIGHT_GROUP, pullRequestContext({ number: 5 }));
     expect(release).toBe('light-wallet-api-ci-release-pr:5');
     const key = release.slice('light-wallet-api-ci-'.length);
@@ -2265,12 +2266,14 @@ describe('CI start rule', () => {
       expect({ why, real: real.endsWith(`release-pr:${pr.number}`) }).toEqual({ why, real: true });
       expect({ why, mutated: mutated.endsWith(`release-pr:${pr.number}`) }).toEqual({ why, mutated: false });
     }
-    // the release pull request's own light run is cancelled by its close
+    // the close of a release pull request keys the light workflow's pull_request group, which no trigger starts any
+    // more: it cancels nothing there, and never the push run of its head branch
     expect(interpolate(LIGHT_CANCEL_GROUP, closedContext({ number: 5, head: 'develop', base: 'staging' }))).toBe(
       interpolate(LIGHT_GROUP, pullRequestContext({ number: 5 })),
     );
-    // any pull request into staging or main (a release, a stray branch, a fork) cancels its own runs through its
-    // number group, and never the dispatch runs of its head branch or the push runs of a long-lived branch
+    // any pull request into staging or main (a release, a stray branch, a fork) is keyed by its number group, which
+    // holds no light run (no pull_request trigger), and never the dispatch runs of its head branch or the push runs of
+    // a long-lived branch
     for (const base of ['staging', 'main']) {
       for (const [head, headRepo] of [
         ['develop', REPO],
@@ -2365,7 +2368,7 @@ describe('CI start rule: what the conditions do', () => {
     expect(stepFails(pullRequestContext({}))).toBe(false);
   });
 
-  it('runs the light jobs and signals of a pull request only for the release pull requests', () => {
+  it('lets the job condition of the light jobs (kept as a guard, no pull_request trigger) and the signals pass only release pull requests', () => {
     const release = [
       { head: 'develop', base: 'staging' },
       { head: 'staging', base: 'main' },
