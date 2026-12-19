@@ -46,8 +46,8 @@ async function start(
     ENVIRONMENT: options.environment ?? 'loc',
     ...(options.localOrigins ? { [LNURL_LOCAL_ORIGINS_VARIABLE]: options.localOrigins } : {}),
   });
-  // The lookup accepts only `false` until its lookup table exists (src/config/wallet-lookups.ts), so the position `on`
-  // is a stand-in with the same method.
+  // The position `on` is a stand-in with the same method that answers `true` for `lnurl` alone; `ens` accepts only
+  // `false` until its sync exists (src/config/wallet-lookups.ts).
   const lookups = options.lnurl
     ? ({ isEnabled: (lookup: string) => lookup === 'lnurl' } as unknown as WalletLookups)
     : new WalletLookups({ lnurl: false, ens: false });

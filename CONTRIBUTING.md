@@ -1350,7 +1350,8 @@ A missing configuration does not pass:
 - an environment without its file, or a file without a key of `EnvironmentConfig` or of one of its sections, does not
   compile (`npm run build`, `npm test`);
 - a missing, unknown, or non-boolean switch of `walletFamilies` or `walletFeatures`, and a missing or unknown switch of
-  `walletLookups` or one that is not `false`, stops boot;
+  `walletLookups`, a `walletLookups.lnurl` that is not a boolean, or a `walletLookups.ens` that is not `false`, stops
+  boot;
 - `test/environment-configs.spec.ts` (part of `npm test`) fails for an optional key of `EnvironmentConfig` or of one of
   its sections, for a section that a file does not set, for a value that is not a boolean, for a key or type that
   differs from `prd.ts`, and for a value of `stg.ts` that differs from `prd.ts`.
@@ -1452,9 +1453,8 @@ request that added this section changed no behaviour):
   lives in `test/support/spark-simulator/`, which the default build never compiles, and is reached only by the tests,
   the hermetic entrypoint `test/support/sync-hermetic-main.ts` and the Docker stage `e2e` (`docker build --target e2e`,
   start command `sync-hermetic`), which no release workflow builds.
-- Deviation: the lookups (`walletLookups.lnurl`, `ens`) accept only `false` until their sync exists
-  (docs/sync-migration-plan.md, step 7b), and no LNURL or ENS mock exists yet. Recommendation: their mocks come with
-  their sync.
+- Deviation: the lookup `walletLookups.ens` accepts only `false` until its sync exists (docs/sync-migration-plan.md,
+  step 7b), and no LNURL or ENS mock exists yet. Recommendation: their mocks come with their sync.
 - Deviation: while `dfxHistory` is on, the DFX link job runs only while `SYNC_DFX_API_URL` and `SYNC_DFX_CREDENTIAL_KEY`
   are both set (with neither, the sync service only warns; with one of them, it does not start), and any `https` origin
   is accepted in every environment (`src/sync/dfx/dfx-config.ts`), so nothing refuses the production origin on Develop
