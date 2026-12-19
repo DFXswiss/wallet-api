@@ -1,6 +1,7 @@
 import { readSyncConfig } from '../../../src/sync/config';
 import type { SyncContext } from '../../../src/sync/sync-app';
 import { WAYSTONE_INTERVAL_MS, WAYSTONE_JOB } from '../../../src/sync/waystone/waystone-job';
+import { GrantReserve } from '../../../src/sync/waystone/waystone-grant-reserve';
 import { WAYSTONE_SHARED_JOB } from '../../../src/sync/waystone/waystone-shared-job';
 import { waystoneModule } from '../../../src/sync/waystone/waystone.module';
 import { withSwitchesAsync } from '../../environment-switches.fixtures';
@@ -109,7 +110,7 @@ describe('Waystone shared mode of the sync service (WAYSTONE_REGTEST_MODE=shared
       body: JSON.stringify({ result: { chain: 'main', blocks: 1 }, error: null }),
     }));
     const readCookie = jest.fn(async () => 'shared:login');
-    const module = await waystoneModule({ enabled: () => true, post, readCookie })(ctx);
+    const module = await waystoneModule({ enabled: () => true, grantEnabled: () => false, post, readCookie })(ctx);
     expect(module.jobs.map((job) => [job.name, job.intervalMs])).toEqual([[WAYSTONE_SHARED_JOB, WAYSTONE_INTERVAL_MS]]);
     expect(log.entries).toEqual([]);
     await module.jobs[0].run();
@@ -118,6 +119,85 @@ describe('Waystone shared mode of the sync service (WAYSTONE_REGTEST_MODE=shared
       [28443, 'shared:login', 'getblockchaininfo'],
     ]);
     expect(log.messages('warn')).toEqual(['waystone shared node unavailable']);
+  });
+
+  describe('the reserve of the welcome grant (WAYSTONE_GRANT_RESERVE_KEY)', () => {
+    // A test scalar only, never an operator key.
+    const TEST_KEY = '01'.repeat(32);
+    const logged = (log: MemoryLogger) => JSON.stringify(log.entries);
+
+    it('reads the key only with the grant on, logs only the reserve address, never the key', async () => {
+      const { ctx, log } = context({ ...SHARED, WAYSTONE_GRANT_RESERVE_KEY: TEST_KEY }, 'dev');
+      const module = await waystoneModule({ enabled: () => true, grantEnabled: () => true })(ctx);
+      expect(module.jobs.map((job) => job.name)).toEqual([WAYSTONE_SHARED_JOB]);
+      expect(log.messages('info')).toEqual(['waystone welcome grant reserve']);
+      expect(log.entries[0].fields).toEqual({ address: GrantReserve.fromHex(TEST_KEY).address });
+      expect(logged(log)).not.toContain(TEST_KEY);
+      // With the grant off the variable is not read at all, and nothing is logged.
+      const off = context({ ...SHARED, WAYSTONE_GRANT_RESERVE_KEY: 'not a key' }, 'dev');
+      await waystoneModule({ enabled: () => true, grantEnabled: () => false })(off.ctx);
+      expect(off.log.entries).toEqual([]);
+    });
+
+    it.each([
+      [
+        'unset',
+        undefined,
+        'waystone welcome grant not signed: WAYSTONE_GRANT_RESERVE_KEY is unset, grants stay pending',
+      ],
+      ['empty', '  ', 'waystone welcome grant not signed: WAYSTONE_GRANT_RESERVE_KEY is unset, grants stay pending'],
+      [
+        'upper-case hex',
+        'AB'.repeat(32),
+        'waystone welcome grant not signed: WAYSTONE_GRANT_RESERVE_KEY must be 64 lower-case hex digits, grants stay pending',
+      ],
+      [
+        'zero',
+        '00'.repeat(32),
+        'waystone welcome grant not signed: WAYSTONE_GRANT_RESERVE_KEY is not a secp256k1 private key, grants stay pending',
+      ],
+      [
+        'the curve order',
+        'fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141',
+        'waystone welcome grant not signed: WAYSTONE_GRANT_RESERVE_KEY is not a secp256k1 private key, grants stay pending',
+      ],
+    ])(
+      'keeps the shared job without a reserve for a key %s, and names only the variable',
+      async (_case, key, message) => {
+        const env: Record<string, string> = { ...SHARED };
+        if (key !== undefined) {
+          env.WAYSTONE_GRANT_RESERVE_KEY = key;
+        }
+        const { ctx, log } = context(env, 'loc');
+        const module = await waystoneModule({ enabled: () => true, grantEnabled: () => true })(ctx);
+        expect(module.jobs.map((job) => job.name)).toEqual([WAYSTONE_SHARED_JOB]);
+        expect(log.messages('warn')).toEqual([message]);
+        if (key?.trim()) {
+          expect(logged(log)).not.toContain(key);
+        }
+      },
+    );
+
+    it('reads the switch waystoneWelcomeGrant of the environment by default (set by the test)', async () => {
+      for (const waystoneWelcomeGrant of [false, true]) {
+        const { ctx, log } = context({ ...SHARED }, 'loc');
+        await withSwitchesAsync('loc', { walletFeatures: { waystoneRegtest: true, waystoneWelcomeGrant } }, () =>
+          waystoneModule()(ctx),
+        );
+        expect(log.messages('warn')).toEqual(
+          waystoneWelcomeGrant
+            ? ['waystone welcome grant not signed: WAYSTONE_GRANT_RESERVE_KEY is unset, grants stay pending']
+            : [],
+        );
+      }
+    });
+
+    it.each(['stg', 'prd'])('never reads the key on %s', async (environment) => {
+      const { ctx, log } = context({ ...SHARED, WAYSTONE_GRANT_RESERVE_KEY: TEST_KEY }, environment);
+      await waystoneModule({ enabled: () => true, grantEnabled: () => true })(ctx);
+      expect(log.messages('info')).toEqual([]);
+      expect(logged(log)).not.toContain(TEST_KEY);
+    });
   });
 
   it.each(['stg', 'prd'])('has no shared job on %s, and says why', async (environment) => {
