@@ -29,6 +29,8 @@ import {
   ultraDescriptor,
 } from '../ultra.fixtures';
 import { allFeaturesOn } from '../wallet-features.fixtures';
+import { WaystoneRegtestService } from '../../src/waystone/waystone-regtest.service';
+import { liveOutput } from '../../src/waystone/live/live-keys';
 import { KNOWN_ENDPOINT_VIOLATIONS } from './known-violations';
 import { NetworkGuard } from './network-guard';
 import { TestAuthenticator } from './test-authenticator';
@@ -70,8 +72,35 @@ const SPARK_RECEIVE = '00000000-0000-4000-8000-0000000005b1';
 const SPARK_SEND = '00000000-0000-4000-8000-0000000005c1';
 const SPARK_REFUSED_SEND = '00000000-0000-4000-8000-0000000005c2';
 
+/** A login proof (32 bytes, base64url) and its Argon2id parameters, as a device derives them, for the e-mail cases. */
+const EMAIL_LOGIN_PROOF = 'AQ'.repeat(21) + 'A';
+/** The public key of a confirmation key (Ed25519, 32 bytes, base64url). */
+const EMAIL_CONFIRM_PUBLIC_KEY = 'Aw'.repeat(21) + 'A';
+const EMAIL_LOGIN_KDF = {
+  name: 'argon2id',
+  version: 19,
+  memoryKiB: 65536,
+  iterations: 3,
+  parallelism: 1,
+  salt: 'A'.repeat(22),
+};
+
 /** The transaction the receipt case renders: the stored previous transaction of storeSyncedChain, paying RECEIVE. */
 const RECEIPT_TXID = spendableUtxo(100_000, 'f').txid;
+
+/** A BIP-340 x-only key (the generator's x) for the Waystone cases, and a verify body from its synthetic spend. */
+const WAYSTONE_KEY = '79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798';
+const WAYSTONE_SPEND = new WaystoneRegtestService().prepare(WAYSTONE_KEY).spend;
+const WAYSTONE_VERIFY_BODY = {
+  unsignedTx: WAYSTONE_SPEND.unsignedTx,
+  prevouts: WAYSTONE_SPEND.prevouts,
+  inputIndex: 0,
+  witness: [],
+};
+
+/** A secp521r1 key of the demo leaf of the live Waystone path and its address. */
+const WAYSTONE_LIVE_KEY = `01${'23'.repeat(65)}`;
+const WAYSTONE_LIVE_ADDRESS = liveOutput('secp521r1', Buffer.from(WAYSTONE_LIVE_KEY, 'hex')).address;
 
 /** A regtest account key (tpub) for the descriptor case, from a fixed seed. */
 const DESCRIPTOR_KEY = HDKey.fromMasterSeed(Buffer.alloc(32, 1), { private: 0x04358394, public: 0x043587cf }).derive(
@@ -115,7 +144,7 @@ type Case = {
    * test account of its own that the sign-out case ends, or of the account whose passkey signs the step-up of a
    * password change.
    */
-  session?: boolean | 'revoker' | 'signOut' | 'stepUp';
+  session?: boolean | 'revoker' | 'signOut' | 'stepUp' | 'email';
   /** The body, or a function that builds it right before the request (a passkey ceremony needs a fresh challenge). */
   json?: unknown | (() => Promise<unknown>);
   text?: string;
@@ -245,6 +274,14 @@ function cases(context: Context): Case[] {
       path: '/v1/wallet/session/reload-secret',
       session: true,
     },
+    {
+      route: 'POST /v1/wallet/session/activity',
+      label: 'activity signal of the session',
+      status: 204,
+      method: 'POST',
+      path: '/v1/wallet/session/activity',
+      session: true,
+    },
 
     // Settings of the account (feature walletSettings, switched on for this test): the database of this service only.
     {
@@ -263,6 +300,87 @@ function cases(context: Context): Case[] {
       path: '/v1/wallet/settings',
       session: true,
       json: { currency: 'EUR' },
+    },
+
+    // The Waystone regtest experiment (feature waystoneRegtest, switched on for this test; ENVIRONMENT loc answers
+    // BitcoinRegtest): computed in the process, no table, no other service.
+    {
+      route: 'POST /v1/wallet/waystone/regtest/prepare',
+      label: 'P2MR output and synthetic spend of the Waystone regtest experiment',
+      status: 200,
+      method: 'POST',
+      path: '/v1/wallet/waystone/regtest/prepare',
+      session: true,
+      json: { publicKey: WAYSTONE_KEY },
+    },
+    {
+      route: 'POST /v1/wallet/waystone/regtest/verify',
+      label: 'check of a P2MR witness of the Waystone regtest experiment',
+      status: 200,
+      method: 'POST',
+      path: '/v1/wallet/waystone/regtest/verify',
+      session: true,
+      json: WAYSTONE_VERIFY_BODY,
+    },
+    {
+      route: 'POST /v1/wallet/waystone/regtest/prepare',
+      label: 'Waystone prepare while the waystoneRegtest feature is off',
+      status: 403,
+      code: 'WalletFeatureDisabled',
+      method: 'POST',
+      path: '/v1/wallet/waystone/regtest/prepare',
+      session: true,
+      json: { publicKey: WAYSTONE_KEY },
+      featureOff: 'waystoneRegtest',
+    },
+    // The live regtest path: the database of this service only (the node state is stored before the cases run); only
+    // the sync service talks to the node.
+    {
+      route: 'POST /v1/wallet/waystone/regtest/live/address',
+      label: 'register the live address of the Waystone regtest path',
+      status: 200,
+      method: 'POST',
+      path: '/v1/wallet/waystone/regtest/live/address',
+      session: true,
+      json: { keyType: 'secp521r1', publicKey: WAYSTONE_LIVE_KEY, address: WAYSTONE_LIVE_ADDRESS },
+    },
+    {
+      route: 'POST /v1/wallet/waystone/regtest/live/faucet',
+      label: 'queue a faucet request of the Waystone regtest path',
+      status: 200,
+      method: 'POST',
+      path: '/v1/wallet/waystone/regtest/live/faucet',
+      session: true,
+      json: {},
+    },
+    {
+      route: 'GET /v1/wallet/waystone/regtest/live/account',
+      label: 'live account of the Waystone regtest path',
+      status: 200,
+      method: 'GET',
+      path: '/v1/wallet/waystone/regtest/live/account',
+      session: true,
+    },
+    {
+      route: 'POST /v1/wallet/waystone/regtest/live/prepare',
+      label: 'prepare a payment of the Waystone regtest path',
+      // No UTXO is stored for the address: the logic ran and found none.
+      status: 422,
+      code: 'WaystoneInsufficientFunds',
+      method: 'POST',
+      path: '/v1/wallet/waystone/regtest/live/prepare',
+      session: true,
+      json: { destination: WAYSTONE_LIVE_ADDRESS, amountSats: 1000 },
+    },
+    {
+      route: 'POST /v1/wallet/waystone/regtest/live/submit',
+      label: 'submit a payment of the Waystone regtest path',
+      status: 404,
+      code: 'WaystonePrepareNotFound',
+      method: 'POST',
+      path: '/v1/wallet/waystone/regtest/live/submit',
+      session: true,
+      json: { prepareId: '00000000-0000-4000-8000-00000000ab01', signedTx: '02' },
     },
 
     {
@@ -381,12 +499,25 @@ function cases(context: Context): Case[] {
     {
       route: `POST ${bitcoinRoute}/submit`,
       label: 'submit a signed payment (send)',
-      // Queued in the outbox; the broadcaster of the sync service does not run here, so submit answers `queued`.
+      // Queued in the outbox; the broadcaster of the sync service does not run here, so submit answers `queued`. The
+      // stored signed payment carries no passkey confirmation, so its feature is off for this case.
       status: 202,
+      featureOff: 'transactionPasskeyConfirmation',
       method: 'POST',
       path: `${bitcoin}/submit`,
       session: true,
       json: context.submitBody(),
+    },
+    {
+      route: `POST ${bitcoinRoute}/prepare/:prepareId/confirm/begin`,
+      label: 'begin the passkey confirmation of a prepared payment',
+      // A prepared payment this account never made: the feature switch and the session let it through, the logic ran
+      // and found none.
+      status: 404,
+      code: 'PrepareNotFound',
+      method: 'POST',
+      path: `${bitcoin}/prepare/00000000-0000-4000-8000-00000000c0de/confirm/begin`,
+      session: true,
     },
     {
       route: `POST ${bitcoinRoute}/prepare/:prepareId/cancel`,
@@ -482,8 +613,10 @@ function cases(context: Context): Case[] {
     {
       route: `POST ${ultraRoute}/submit`,
       label: 'submit an Ultra payment',
-      // Queued in the outbox; the broadcaster of the sync service does not run here.
+      // Queued in the outbox; the broadcaster of the sync service does not run here. The PSBT carries no passkey
+      // confirmation, so its feature is off for this case, as on the submit of the Bitcoin routes.
       status: 202,
+      featureOff: 'transactionPasskeyConfirmation',
       method: 'POST',
       path: `${ultra}/submit`,
       session: true,
@@ -636,6 +769,9 @@ function cases(context: Context): Case[] {
       route: 'POST /v1/wallet/spark/send',
       label: 'Spark send request',
       status: 201,
+      // The Spark send refuses while transactionPasskeyConfirmation is on (it takes no confirmation yet), so its
+      // feature is off for this case: the request must reach the route's logic.
+      featureOff: 'transactionPasskeyConfirmation',
       method: 'POST',
       path: '/v1/wallet/spark/send',
       session: true,
@@ -653,6 +789,8 @@ function cases(context: Context): Case[] {
       route: 'POST /v1/wallet/spark/send/:id/signature',
       label: 'Spark send signature',
       status: 201,
+      // As the send request: refused while transactionPasskeyConfirmation is on.
+      featureOff: 'transactionPasskeyConfirmation',
       method: 'POST',
       path: `/v1/wallet/spark/send/${SPARK_SEND}/signature`,
       session: true,
@@ -666,6 +804,16 @@ function cases(context: Context): Case[] {
       path: `/v1/wallet/spark/send/${SPARK_REFUSED_SEND}/refusal`,
       session: true,
       json: { code: 'user-declined' },
+    },
+    // The wallet's own Lightning address (feature lightningAddress, switched on for this test): the registered row of
+    // the account's identity (storeSparkRows).
+    {
+      route: 'GET /v1/wallet/spark/lightning-address',
+      label: 'Spark Lightning address',
+      status: 200,
+      method: 'GET',
+      path: '/v1/wallet/spark/lightning-address',
+      session: true,
     },
     {
       route: 'DELETE /v1/wallet/spark/session',
@@ -891,6 +1039,77 @@ function cases(context: Context): Case[] {
       path: '/v1/wallet/seed/password',
       session: 'stepUp',
       json: () => context.passwordChangeBody(),
+    },
+
+    // The e-mail login (features emailPasswordLogin and passwordWallet, switched on for this test): the database of
+    // this service only. The cases run in this order: the registration creates the account the login signs in to.
+    {
+      route: 'POST /v1/wallet/email/prelogin',
+      label: 'parameters of the login proof',
+      status: 200,
+      method: 'POST',
+      path: '/v1/wallet/email/prelogin',
+      json: { email: 'architecture@example.com' },
+    },
+    {
+      route: 'POST /v1/wallet/email/prelogin',
+      label: 'parameters of the login proof while the emailPasswordLogin feature is off',
+      status: 403,
+      code: 'WalletFeatureDisabled',
+      method: 'POST',
+      path: '/v1/wallet/email/prelogin',
+      json: { email: 'architecture@example.com' },
+      featureOff: 'emailPasswordLogin',
+    },
+    {
+      route: 'POST /v1/wallet/email/register',
+      label: 'register an e-mail account',
+      status: 200,
+      method: 'POST',
+      path: '/v1/wallet/email/register',
+      json: {
+        email: 'architecture@example.com',
+        kdf: EMAIL_LOGIN_KDF,
+        loginProof: EMAIL_LOGIN_PROOF,
+        confirmPublicKey: EMAIL_CONFIRM_PUBLIC_KEY,
+      },
+    },
+    {
+      route: 'POST /v1/wallet/email/login',
+      label: 'sign in with e-mail and password',
+      status: 200,
+      method: 'POST',
+      path: '/v1/wallet/email/login',
+      json: { email: 'architecture@example.com', loginProof: EMAIL_LOGIN_PROOF },
+    },
+    {
+      // The right current proof reaches the replacement of the slots, which the account (no stored seed yet) refuses.
+      route: 'POST /v1/wallet/email/password',
+      label: 'change the password of an e-mail account',
+      status: 409,
+      code: 'PassphraseSlotsMismatch',
+      method: 'POST',
+      path: '/v1/wallet/email/password',
+      session: 'email',
+      json: {
+        loginProof: EMAIL_LOGIN_PROOF,
+        kdf: EMAIL_LOGIN_KDF,
+        newLoginProof: 'Ag'.repeat(21) + 'A',
+        newConfirmPublicKey: EMAIL_CONFIRM_PUBLIC_KEY,
+        slots: [
+          {
+            secretId: '00000000-0000-4000-8000-00000000d002',
+            slot: {
+              v: 1,
+              id: '00000000-0000-4000-8000-00000000e003',
+              kind: 'passphrase',
+              kdf: EMAIL_LOGIN_KDF,
+              nonce: 'AAAAAAAAAAAAAAAA',
+              wrappedKey: 'Q'.repeat(64),
+            },
+          },
+        ],
+      },
     },
 
     // Wallets (feature walletManagement, switched on for this test): the database of this service only.
@@ -1119,6 +1338,8 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
   let revokerToken: string;
   let signOutToken: string;
   let stepUpToken: string;
+  /** The session of an e-mail account of its own (the password change case). */
+  let emailToken: string;
   let submitBody: unknown;
   // Three software passkeys: one signs the authenticate case, one belongs to the account the revoke cases revoke, and
   // one signs the step-up of the password change (the revoke cases revoke the second one).
@@ -1219,6 +1440,12 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
       WALLET_SESSION_SECRET: process.env.WALLET_SESSION_SECRET ?? 'architecture-test-session-secret-32-chars',
       PASSKEY_RP_ID: 'localhost',
       PASSKEY_ORIGIN: 'http://localhost:3000',
+      // The two secrets of the e-mail login, so its routes run their whole logic.
+      WALLET_EMAIL_LOOKUP_SECRET: 'architecture-test-email-lookup-secret-32',
+      WALLET_EMAIL_VERIFIER_SECRET: 'architecture-test-email-verifier-secret',
+      // The node of the live Waystone path: only the sync service would reach it; wallet-api must not.
+      WAYSTONE_REGTEST_NODE_RPC_PORT: '18443',
+      WAYSTONE_REGTEST_NODE_COOKIE_PATH: '/nonexistent/.cookie',
     });
     guard.install();
 
@@ -1247,6 +1474,8 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
 
     const dataSource = app.get(DataSource);
     await dataSource.query('INSERT INTO wallet_account (id) VALUES ($1)', [ACCOUNT_ID]);
+    // The node state as the sync service writes it, so the live Waystone routes reach their logic.
+    await dataSource.query(`INSERT INTO waystone_node_state (id, status, height) VALUES (1, 'ok', 100)`);
     // Prices as the sync service writes them, so the price routes and balance-history get past the price read.
     await dataSource.query(`INSERT INTO price_quote VALUES ('btc', 'chf', 72000, now(), now())`);
     await dataSource.query(
@@ -1263,6 +1492,14 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     await registerPasskey(signer);
     revokerToken = await registerPasskey(revoked);
     stepUpToken = await registerPasskey(stepper);
+    emailToken = (
+      await post('/v1/wallet/email/register', {
+        email: 'password-change@example.com',
+        kdf: EMAIL_LOGIN_KDF,
+        loginProof: EMAIL_LOGIN_PROOF,
+        confirmPublicKey: EMAIL_CONFIRM_PUBLIC_KEY,
+      })
+    ).token;
     guard.take();
   }, 60_000);
 
@@ -1333,7 +1570,7 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     const headers: Record<string, string> = {};
     let body: string | undefined;
     if (entry.session) {
-      const sessions = { revoker: revokerToken, signOut: signOutToken, stepUp: stepUpToken };
+      const sessions = { revoker: revokerToken, signOut: signOutToken, stepUp: stepUpToken, email: emailToken };
       headers.authorization = `Bearer ${entry.session === true ? token : sessions[entry.session]}`;
     }
     if (json !== undefined) {
@@ -1422,7 +1659,8 @@ export function registeredRoutes(app: INestApplication): string[] {
 
 /**
  * Stores what the Spark cases act on: the account's Spark address, a live session, two pending sign requests, a
- * receive request, and a send whose package the sync service has prepared.
+ * receive request, a send whose package the sync service has prepared, and the registered Lightning address of the
+ * identity.
  */
 async function storeSparkRows(dataSource: DataSource): Promise<void> {
   await dataSource.query(`INSERT INTO passkey_address (wallet_account_id, chain, address) VALUES ($1, 'spark', $2)`, [
@@ -1451,6 +1689,11 @@ async function storeSparkRows(dataSource: DataSource): Promise<void> {
       [id, ACCOUNT_ID, VALID_SPARK_ADDRESS],
     );
   }
+  await dataSource.query(
+    `INSERT INTO spark_lightning_address (wallet_account_id, identity_public_key, domain, name, status, registered_at)
+     VALUES ($1, $2, 'example.com', '0123456789abcdef', 'registered', now())`,
+    [ACCOUNT_ID, SPARK_IDENTITY],
+  );
 }
 
 /**

@@ -25,7 +25,11 @@ export type HistoryState = (typeof HISTORY_STATES)[number];
 export type Direction = 'in' | 'out';
 
 export type AssetLeg = { assetId: string; amount: string; direction: Direction };
-export type FiatLeg = { currency: string; amount: string; direction: Direction };
+/**
+ * `estimated`: only on the proceeds of a sale the wallet paid that DFX has not processed yet (README.md "Sales"): the
+ * amount DFX quoted, not the final one. Absent on every other leg.
+ */
+export type FiatLeg = { currency: string; amount: string; direction: Direction; estimated?: true };
 export type ChainTxRef = { networkId: string; txId: string };
 
 /** The list view of an entry. */
@@ -93,6 +97,11 @@ export type HistoryDetail = {
    * business transaction that moved the balance), oldest first. Absent on every other entry.
    */
   fiatMovements?: HistoryFiatMovement[];
+  /**
+   * The payout account of a sale the wallet paid (README.md "Sales"), masked to its country code and last four
+   * characters (`CH…2957`), or null when the wallet did not name it. Absent on every other entry.
+   */
+  payoutAccount?: string | null;
 };
 
 export type HistoryEntryDetail = HistoryEntry & HistoryDetail;

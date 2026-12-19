@@ -3,6 +3,7 @@ import { AuthModule } from '../auth/auth.module';
 import { WalletConfigModule } from '../config/config.module';
 import { WalletFeatureGuard } from '../config/wallet-feature.guard';
 import { HistoryIdModule } from '../dfx-history/history-id.module';
+import { EmailLoginModule } from '../email-login/email-login.module';
 import { PricesModule } from '../prices/prices.module';
 import { AccountLimiter } from './account-limiter';
 import { BalanceHistoryLimiter } from './balance-history-limiter';
@@ -21,9 +22,26 @@ import { UltraController } from './ultra/ultra.controller';
 import { UltraService } from './ultra/ultra.service';
 import { UltraStore } from './ultra/ultra.store';
 import { UltraSignatureLimiter } from './ultra/ultra-signature-limiter';
+import { ClientKeyService } from '../common/client-key.service';
+import { PasskeyModule } from '../passkey/passkey.module';
+import { ConfirmationBeginLimiter } from './confirmation-begin-limiter';
+import { TransactionConfirmationController } from './transaction-confirmation.controller';
+import { TransactionConfirmationsModule } from './transaction-confirmations.module';
+import { WaystoneConfirmationTargets } from '../waystone/live/live-confirmation';
 
+// EmailLoginModule: the provider of PASSWORD_CONFIRMATIONS, the transaction confirmation of an e-mail account.
 @Module({
-  imports: [AuthModule, WalletConfigModule, ChainModule, PricesModule, HistoryIdModule],
+  imports: [
+    AuthModule,
+    WalletConfigModule,
+    ChainModule,
+    PricesModule,
+    HistoryIdModule,
+    PasskeyModule,
+    EmailLoginModule,
+    // The application's one TransactionConfirmations (shared with WaystoneRegtestModule).
+    TransactionConfirmationsModule,
+  ],
   controllers: [
     BitcoinController,
     BitcoinSendController,
@@ -31,9 +49,11 @@ import { UltraSignatureLimiter } from './ultra/ultra-signature-limiter';
     BitcoinSpeedUpController,
     BitcoinBalanceHistoryController,
     UltraController,
+    TransactionConfirmationController,
   ],
   providers: [
     BitcoinSendService,
+    ClientKeyService,
     BitcoinSendStore,
     UltraService,
     UltraStore,
@@ -42,8 +62,11 @@ import { UltraSignatureLimiter } from './ultra/ultra-signature-limiter';
     AccountLimiter,
     BalanceHistoryLimiter,
     PrepareLimiter,
+    ConfirmationBeginLimiter,
     SubmitLimiter,
     BitcoinFamilyGuard,
+    // The prepared payments of a stable Waystone live address as confirmation targets (shared DEV mode only).
+    WaystoneConfirmationTargets,
   ],
 })
 export class BitcoinModule {}

@@ -2,6 +2,7 @@ import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/commo
 import { DataSource, EntityManager, QueryFailedError } from 'typeorm';
 import { walletError } from '../common/wallet-error';
 import { BitcoinPreparedInput, BitcoinPreparedOutput } from '../entities/bitcoin-prepared-payment.entity';
+import { BitcoinSale, storedSale } from './bitcoin-sale';
 import {
   MAX_PAYMENT_VERSIONS,
   PREPARE_RETENTION_MS,
@@ -91,6 +92,8 @@ export type NewPrepared = {
   replacementKind?: ReplacementKind;
   /** The unconfirmed incoming transaction this prepared child pays for; absent otherwise. */
   parentTxid?: string;
+  /** The DFX sale this payment pays (README.md "Sales"); absent for an ordinary payment. */
+  sale?: BitcoinSale;
 };
 
 export type PreparedRecord = { id: string; expiresAt: Date };
@@ -158,6 +161,8 @@ export type OutgoingRow = {
    * `bitcoinSpeedUp`), at most {@link MAX_PAYMENT_VERSIONS} + 1; null otherwise.
    */
   versionCount?: number | null;
+  /** The stored `sale` of the row (README.md "Sales"), read with {@link storedSale}; absent where not read (Ultra). */
+  sale?: unknown;
 };
 
 /**
@@ -374,7 +379,8 @@ const OUTGOING_COLUMNS = `o."txid", o."prepare_id" AS "prepareId", o."status", o
     AS "preparedDescendant",
   b."txid" AS "replacedByTxid", b."kind" AS "replacedByKind",
   CASE WHEN o."replaces_txid" IS NULL AND o."status" = 'broadcast' THEN o."raw_hex" END AS "signalHex",
-  CASE WHEN o."replaces_txid" IS NULL AND o."status" = 'broadcast' THEN ${versionCountSql('o')} END AS "versionCount"`;
+  CASE WHEN o."replaces_txid" IS NULL AND o."status" = 'broadcast' THEN ${versionCountSql('o')} END AS "versionCount",
+  o."sale"`;
 
 // `live` at the moment of the read (`clock_timestamp()`), not at the start of the transaction (`now()`): a submit that
 // waited for its locks must not queue a payment that expired meanwhile (a delete of its import may have run then), and
@@ -388,6 +394,67 @@ const PREPARED_COLUMNS = `"id", "wallet_account_id" AS "walletAccountId", "block
 
 /** Anything that runs SQL: the data source or the manager of one transaction. */
 type Runner = Pick<EntityManager, 'query'>;
+
+/** A checked transaction confirmation as the queueing transaction uses it up, or null while the feature is off. */
+export type UsableConfirmation =
+  | {
+      challengeId: string;
+      challenge: string;
+      walletAccountId: string;
+      sessionKey: string;
+      credentialId: string;
+    }
+  | { kind: 'password'; walletAccountId: string; use(runner: Runner): Promise<void> }
+  | null;
+
+/**
+ * Uses up a checked transaction confirmation (feature `transactionPasskeyConfirmation`, `TransactionConfirmations`) in
+ * the caller's transaction, right before it queues the payment (`SpendTransaction.useConfirmation`, and the Waystone
+ * live submit of a stable address, README.md "Welcome grant"): deletes its `confirm` challenge of the same account and
+ * session while it is unused and unexpired by the database clock and the passkey that answered it is still an active
+ * passkey of the account. 400 `TransactionConfirmationInvalid` when no such row is left; the error rolls the transaction
+ * back, so nothing is queued. An e-mail account's confirmation is used up by its provider in the same transaction, only
+ * while the account has no passkey credential at all. Null changes nothing.
+ */
+export async function useTransactionConfirmation(runner: Runner, confirmation: UsableConfirmation): Promise<void> {
+  if (confirmation === null) {
+    return;
+  }
+  if ('use' in confirmation) {
+    const [passkey] = await runner.query(`SELECT 1 FROM "passkey_credential" WHERE "wallet_account_id" = $1`, [
+      confirmation.walletAccountId,
+    ]);
+    if (passkey) {
+      throw walletError(400, 'TransactionConfirmationInvalid');
+    }
+    await confirmation.use(runner);
+    return;
+  }
+  const [row] = await runner.query(
+    `WITH "active" AS (
+       SELECT 1 FROM "passkey_credential"
+       WHERE "credential_id" = $5 AND "wallet_account_id" = $3 AND "revoked_at" IS NULL
+       FOR SHARE
+     ), "used" AS (
+       DELETE FROM "passkey_challenge"
+       WHERE "id" = $1 AND "purpose" = 'confirm' AND "challenge" = $2 AND "wallet_account_id" = $3
+         AND "session_key" = $4 AND "used_at" IS NULL AND "expires_at" > clock_timestamp()
+         AND EXISTS (SELECT 1 FROM "active")
+       RETURNING "id"
+     )
+     SELECT count(*)::int AS "count" FROM "used"`,
+    [
+      confirmation.challengeId,
+      confirmation.challenge,
+      confirmation.walletAccountId,
+      confirmation.sessionKey,
+      confirmation.credentialId,
+    ],
+  );
+  if (!row || row.count !== 1) {
+    throw walletError(400, 'TransactionConfirmationInvalid');
+  }
+}
 
 /**
  * Deletes every unsubmitted prepared payment (of any account) that expired more than {@link PREPARE_RETENTION_MS} ago.
@@ -690,9 +757,9 @@ export class SpendTransaction {
          FROM jsonb_array_elements($5::jsonb) AS "input")
        INSERT INTO "bitcoin_prepared_payment" ("wallet_account_id", "blockchain", "txid", "psbt", "inputs", "outputs",
          "amount", "fee", "fee_rate", "expires_at", "encrypted_secret_id", "replaces_txid", "replacement_kind",
-         "parent_txid")
+         "parent_txid", "sale")
        SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, now() + make_interval(secs => $10::double precision / 1000),
-         (SELECT NULLIF("id", '')::uuid FROM "wallets" LIMIT 1), $11, $12, $13
+         (SELECT NULLIF("id", '')::uuid FROM "wallets" LIMIT 1), $11, $12, $13, $14::jsonb
        WHERE (SELECT count(*) FROM "wallets") <= 1
        RETURNING "id", "expires_at" AS "expiresAt"`,
       [
@@ -709,6 +776,7 @@ export class SpendTransaction {
         payment.replacesTxid ?? null,
         payment.replacementKind ?? null,
         payment.parentTxid ?? null,
+        payment.sale ? JSON.stringify(payment.sale) : null,
       ],
     );
     if (!row) {
@@ -976,6 +1044,23 @@ export class SpendTransaction {
   }
 
   /**
+   * Uses up a checked transaction confirmation (feature `transactionPasskeyConfirmation`, `TransactionConfirmations`)
+   * in this transaction, right before {@link queue}: deletes its `confirm` challenge of the same account and session
+   * while it is unused and unexpired by the database clock and the passkey that answered it is still an active passkey
+   * of the account (not revoked), as `verifyConfirmation` demanded before the spend lock. The passkey's row is read
+   * `FOR SHARE`: a revocation holds it `FOR UPDATE`, so a passkey revoked between the check and this statement queues
+   * nothing, and one revoked later is revoked after the payment was queued. 400 `TransactionConfirmationInvalid` when
+   * no such row is left (a parallel submit used it, it expired meanwhile, or its passkey was revoked); the error rolls
+   * the transaction back, so nothing is queued. Null (the feature is off) changes nothing.
+   *
+   * The confirmation of an e-mail account (`use`) is used up by its provider in this same transaction (this runner),
+   * and only while the account still has no passkey credential at all, so it never stands in for a passkey.
+   */
+  async useConfirmation(confirmation: UsableConfirmation): Promise<void> {
+    await useTransactionConfirmation(this.runner, confirmation);
+  }
+
+  /**
    * Queues the signed transaction, marks the prepared payment submitted, and wakes the broadcaster: the notification
    * is delivered when this transaction commits. A row of another prepared payment with the same txid does not stop it.
    * Answers false, and changes nothing, when the prepared payment has a row already.
@@ -986,13 +1071,21 @@ export class SpendTransaction {
     const inserted = await this.runner.query(
       `INSERT INTO "btc_outgoing_transaction" ("blockchain", "txid", "prepare_id", "wallet_account_id", "raw_hex",
          "inputs", "amount", "fee", "destination", "encrypted_secret_id", "multisig_descriptor_id", "replaces_txid",
-         "replacement_kind", "parent_txid")
+         "replacement_kind", "parent_txid", "sale")
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9,
          (SELECT "encrypted_secret_id" FROM "bitcoin_prepared_payment" WHERE "id" = $3),
          (SELECT "multisig_descriptor_id" FROM "bitcoin_prepared_payment" WHERE "id" = $3),
          (SELECT "replaces_txid" FROM "bitcoin_prepared_payment" WHERE "id" = $3),
          (SELECT "replacement_kind" FROM "bitcoin_prepared_payment" WHERE "id" = $3),
-         (SELECT "parent_txid" FROM "bitcoin_prepared_payment" WHERE "id" = $3))
+         (SELECT "parent_txid" FROM "bitcoin_prepared_payment" WHERE "id" = $3),
+         -- The sale of the payment (README.md "Sales"): its own, or for a speed-up the sale of the payment it speeds up
+         -- (every version of a payment names the payment as \`replaces_txid\`). A cancellation is no sale.
+         (SELECT COALESCE(p."sale", CASE WHEN p."replacement_kind" = 'speedUp' THEN (
+            SELECT r."sale" FROM "btc_outgoing_transaction" r
+            WHERE r."blockchain" = p."blockchain" AND r."wallet_account_id" = p."wallet_account_id"
+              AND r."txid" = p."replaces_txid"
+            ORDER BY r."created_at" LIMIT 1) END)
+          FROM "bitcoin_prepared_payment" p WHERE p."id" = $3))
        ON CONFLICT DO NOTHING RETURNING "id"`,
       [
         outgoing.blockchain,
@@ -1126,6 +1219,24 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
     return row;
   }
 
+  /**
+   * The account's prepared payment of either kind, single-key (a payment or a cancelling replacement) or DFX Ultra, as
+   * the begin of a transaction confirmation needs it: its txid, whether it was submitted, and whether it is live.
+   */
+  async findConfirmable(
+    id: string,
+    walletAccountId: string,
+    blockchain: string,
+  ): Promise<{ id: string; txid: string; submittedAt: Date | null; live: boolean } | undefined> {
+    const [row] = await this.dataSource.query(
+      `SELECT "id", "txid", "submitted_at" AS "submittedAt", "expires_at" > clock_timestamp() AS "live"
+       FROM "bitcoin_prepared_payment"
+       WHERE "id" = $1 AND "wallet_account_id" = $2 AND "blockchain" = $3`,
+      [id, walletAccountId, blockchain],
+    );
+    return row;
+  }
+
   /** How long the transaction of {@link underSpendLock} waits for a lock; tests shorten it. */
   lockTimeoutMs = SPEND_LOCK_TIMEOUT_MS;
 
@@ -1245,6 +1356,33 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
        ORDER BY o."created_at" DESC, o."txid" LIMIT $4`,
       [walletAccountId, blockchain, recentMs, limit, importId],
     );
+  }
+
+  /**
+   * The sales of the account's sent transactions of the blockchain (README.md "Sales"), by txid: every outbox row with a
+   * `sale` (a payment of a sale and its speed-ups), newest first, at most `limit`. A row whose stored sale does not read
+   * back ({@link storedSale}) is left out.
+   */
+  async salesOfAccount(
+    walletAccountId: string,
+    blockchain: string,
+    limit: number,
+    runner: Runner = this.dataSource,
+  ): Promise<Map<string, BitcoinSale>> {
+    const rows: { txid: string; sale: unknown }[] = await runner.query(
+      `SELECT o."txid", o."sale" FROM "btc_outgoing_transaction" o
+       WHERE o."wallet_account_id" = $1 AND o."blockchain" = $2 AND o."sale" IS NOT NULL
+       ORDER BY o."created_at" DESC, o."txid" LIMIT $3`,
+      [walletAccountId, blockchain, limit],
+    );
+    const sales = new Map<string, BitcoinSale>();
+    for (const row of rows) {
+      const sale = storedSale(row.sale);
+      if (sale) {
+        sales.set(row.txid, sale);
+      }
+    }
+    return sales;
   }
 
   /**

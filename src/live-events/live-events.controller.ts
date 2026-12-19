@@ -39,6 +39,8 @@ export class LiveEventsController {
     this.hub.assertRoom(accountId);
     const stream = new LiveStream(
       response,
+      // The timed check of every heartbeat: the session check, which records no use (SEC-260), so an open stream alone
+      // never keeps the reload secret within its idle limit (README.md "What counts as use").
       async () => (await this.accounts.requireAccountId(token)) === accountId,
       this.timing,
     );

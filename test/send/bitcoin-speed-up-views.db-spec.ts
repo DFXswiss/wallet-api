@@ -445,6 +445,47 @@ describe('history, balance, portfolio, receipts and export after a speed-up (dat
     );
   }
 
+  // README.md "Sales": a payment the wallet named as a DFX sale is a sale in every view from the first second.
+  it('shows a payment of a sale as a sale in the account answer and the merged history, unconfirmed and confirmed', async () => {
+    const sale = { currency: 'EUR', amount: '10.53', payoutAccount: 'CH…2957' };
+    const funding = receive([{ address: R0, value: 100_000n }]);
+    tip = 99;
+    mine(funding);
+    const payment = spend(
+      [{ txid: funding.txid, vout: 0 }],
+      [
+        { address: DESTINATION, value: 40_000n },
+        { address: C0, value: 59_718n },
+      ],
+    );
+    await queue(payment, 40_000n, DESTINATION, { sale: JSON.stringify(sale) });
+    broadcast(payment);
+    await syncPass();
+    let now = await views();
+    expect(now.account.history.find((entry) => entry.txid === payment.txid)).toMatchObject({ sale });
+    expect(now.account.history.find((entry) => entry.txid === funding.txid)).not.toHaveProperty('sale');
+    expect(now.account.outgoing.find((row) => row.txid === payment.txid)).toMatchObject({ sale });
+    expect(now.merged).toEqual(
+      [
+        [entryId(payment), 'sell', 'pending'],
+        [entryId(funding), 'receive', 'completed'],
+      ].sort(),
+    );
+    // A sale DFX has not processed is not exported yet; the receive is.
+    expect(now.csv).toHaveLength(1);
+
+    mine(payment);
+    await syncPass();
+    now = await views();
+    expect(now.merged).toEqual(
+      [
+        [entryId(payment), 'sell', 'processing'],
+        [entryId(funding), 'receive', 'completed'],
+      ].sort(),
+    );
+    expect(now.account.history.find((entry) => entry.txid === payment.txid)).toMatchObject({ sale });
+  });
+
   it('counts a payment sped up once as one entry, unconfirmed and after the speed-up confirmed', async () => {
     const { funding, payment } = await paymentSent();
     let now = await views();
@@ -911,9 +952,17 @@ describe('history, balance, portfolio, receipts and export after a speed-up (dat
 
   const fees = () =>
     source.query(`INSERT INTO "btc_fee_estimate" VALUES ($1, '{"1": 3, "6": 2, "144": 1}', now())`, [REGTEST]);
-  /** The service of the routes; a submit answers at once (no broadcaster runs here). */
+  /**
+   * The service of the routes; a submit answers at once (no broadcaster runs here). It has no confirmation check, so
+   * transactionPasskeyConfirmation is off (on, it would refuse every signed submit; tested in transaction-confirmation).
+   */
   const sendService = () =>
-    new BitcoinSendService(config, new BitcoinSendStore(api), { waitMs: 0, pollMs: 1 }, featuresWith({}));
+    new BitcoinSendService(
+      config,
+      new BitcoinSendStore(api),
+      { waitMs: 0, pollMs: 1 },
+      featuresWith({ transactionPasskeyConfirmation: false }),
+    );
 
   it('prepares a speed-up again at another rate with the coin the one it supersedes added, at the cap (F2)', async () => {
     const funding = receive([{ address: R0, value: 100_000n }]);

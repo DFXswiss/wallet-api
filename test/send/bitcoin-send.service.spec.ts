@@ -1199,6 +1199,8 @@ describe('outgoing transactions in the account view', () => {
       replacesTxid: null,
       cancellable: false,
       cancellation: null,
+      // README.md "Sales": an ordinary payment pays no sale.
+      sale: null,
     });
     const confirmed = row({
       status: 'confirmed',

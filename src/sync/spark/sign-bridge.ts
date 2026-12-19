@@ -1,6 +1,7 @@
 import { types } from 'node:util';
 import { SPARK_IDENTITY_PROOF_TITLE } from '../../spark/spark-session';
 import type { Queryable } from '../database';
+import { isLightningAddressRegisterMessage } from './lightning-address-name';
 import { decodeSparkValue, encodeSparkValue } from './spark-codec';
 import type { SdkSignerObject } from './sdk-port';
 
@@ -15,8 +16,13 @@ import type { SdkSignerObject } from './sdk-port';
  * whatever job made the SDK log in again.
  */
 
-export type SparkJob = 'session' | 'claim' | 'receive' | 'send';
-export type SignJob = { job: SparkJob; jobRef: string | null };
+export type SparkJob = 'session' | 'claim' | 'receive' | 'send' | 'address';
+/**
+ * The job of a sign request. The job `address` (docs/lightning-address.md, section 7) names in `jobRef` the id of the
+ * account's `spark_lightning_address` row and carries that row's domain and name in `register`: the proxy forwards a
+ * `signMessage` of this job only as the register message of exactly that name on exactly that domain.
+ */
+export type SignJob = { job: SparkJob; jobRef: string | null; register?: { domain: string; name: string } };
 
 export const SESSION_JOB: SignJob = { job: 'session', jobRef: null };
 
@@ -216,6 +222,27 @@ export const NOT_BYTES_REFUSAL = 'not-bytes';
 /** The refusal code of a request whose arguments are no plain data the proxy can copy (`plainSignerArgs`). */
 export const NOT_PLAIN_REFUSAL = 'not-plain';
 
+/**
+ * The refusal code of a `signMessage` of the job `address` that is not exactly the register message of the job's row
+ * (docs/lightning-address.md, section 4).
+ */
+export const LNURL_REGISTER_REFUSAL = 'lnurl-register';
+
+/**
+ * Why the proxy refuses `signMessage` with `bytes` in `job`, or `undefined` when it forwards it: in the job `address`
+ * only the register message of the row the job names (`register`: its domain and name), checked as section 4 says,
+ * and anything else as `lnurl-register`; in every other job every `signMessage` (`signMessageRefusal`: an LNURL server
+ * message as `lnurl-message`, anything else as `sign-message`).
+ */
+export function lnurlSignRefusal(bytes: Buffer, job: SignJob, nowMs: number): string | undefined {
+  if (job.job === 'address') {
+    return job.register && isLightningAddressRegisterMessage(bytes, job.register, nowMs)
+      ? undefined
+      : LNURL_REGISTER_REFUSAL;
+  }
+  return signMessageRefusal(bytes);
+}
+
 const notPlain = () => new SignRefusedError(NOT_PLAIN_REFUSAL);
 
 function plainValue(value: unknown, ancestors: readonly object[]): unknown {
@@ -313,6 +340,59 @@ export function isIdentityProofMessage(message: unknown): boolean {
   return bytes !== undefined && bytes.toString('utf8').includes(SPARK_IDENTITY_PROOF_TITLE);
 }
 
+/** The refusal code of a request whose bytes to sign are a message an LNURL server verifies (`isLnurlServerMessage`). */
+export const LNURL_MESSAGE_REFUSAL = 'lnurl-message';
+
+/** The refusal code of any other `signMessage`: no job of the sync service may have free text signed. */
+export const SIGN_MESSAGE_REFUSAL = 'sign-message';
+
+/** The namespace of the LNURL server's messages (`breez-lnurl:v2`, …); the SDK's public `signMessage` refuses it too. */
+const LNURL_PREFIX = Buffer.from('breez-lnurl:', 'utf8');
+
+/**
+ * The forms from before `v2` that the LNURL server still verifies (Breez SDK 0.28.3, `breez-sdk/lnurl/src/routes.rs`):
+ * `<name>-<timestamp>` (register, unregister), `unregister:<name>-<timestamp>`, `<identity>-<timestamp>` (recover,
+ * metadata) and `transfer:<name>-<to identity>`, the identity as the path segment verbatim. A name has no whitespace
+ * (an unquoted e-mail local part), and a timestamp is digits. Broader than the server on purpose: any text without
+ * whitespace that ends in `-` and digits, and any `transfer:` text with a `-`, so no spelling of these forms passes.
+ */
+const LEGACY_TIMESTAMPED = /^\S+-[0-9]+$/u;
+const LEGACY_TRANSFER = /^transfer:\S*-\S*$/u;
+
+/** Strict UTF-8 that keeps a BOM, so a BOM in front is part of the text and the forms above do not match it. */
+const UTF8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+/**
+ * True when `bytes` are a message an LNURL server verifies with the identity key (docs/lightning-address.md, section
+ * 4): they start with `breez-lnurl:` (every `v2` message: register, unregister, recover, transfer-from, transfer-to,
+ * available, metadata, and any later one), or they are valid UTF-8 in one of the forms from before `v2`. The server
+ * verifies ECDSA over SHA-256 of these bytes, the scheme of every call in `IDENTITY_ECDSA_BYTES`, so a signature of
+ * such bytes on any of those calls would authorize the LNURL request.
+ */
+export function isLnurlServerMessage(bytes: Buffer): boolean {
+  if (bytes.subarray(0, LNURL_PREFIX.length).equals(LNURL_PREFIX)) {
+    return true;
+  }
+  let text: string;
+  try {
+    text = UTF8.decode(bytes);
+  } catch {
+    return false;
+  }
+  return LEGACY_TIMESTAMPED.test(text) || LEGACY_TRANSFER.test(text);
+}
+
+/**
+ * Why the proxy does not forward a `signMessage` in a job other than `address` (docs/lightning-address.md, section 4):
+ * there every `signMessage` is refused, an LNURL server message (also the register of a row) as `lnurl-message`,
+ * anything else as `sign-message`. The job `address` is decided by `lnurlSignRefusal`, which forwards only the
+ * register message of the job's row. While `lightningAddress` is off, `lnurlDomain` is unset (spark-sdk-build.ts) and
+ * the SDK asks for no LNURL signature at all.
+ */
+export function signMessageRefusal(bytes: Buffer): string {
+  return isLnurlServerMessage(bytes) ? LNURL_MESSAGE_REFUSAL : SIGN_MESSAGE_REFUSAL;
+}
+
 /** The `userStatement` of a request object (the first argument). */
 const userStatement = (args: unknown[]) => (Object(args[0]) as { userStatement?: unknown }).userStatement;
 
@@ -393,6 +473,7 @@ export function proxySigners(
   accountId: string,
   identityPublicKey: string,
   job: () => SignJob,
+  now: () => number = Date.now,
 ): { breez: SdkSignerObject; spark: SdkSignerObject } {
   const leafKeys = new Map<unknown, unknown>();
   const jobOf = (method: string) => (method === LOGIN_METHOD ? SESSION_JOB : job());
@@ -424,10 +505,17 @@ export function proxySigners(
   // applies the same refusals itself (docs/spark-spike.md, section 9).
   // Every call is checked and forwarded as one plain-data copy of its arguments (`plainSignerArgs`), never as the
   // caller's objects, which could answer the encoding of the sign request differently than the check.
+  // The same five calls sign in the scheme the LNURL server verifies (docs/lightning-address.md, section 4). After the
+  // checks above, `signMessage` is forwarded only in the job `address`, and there only as the register message of the
+  // job's row (`lnurlSignRefusal`: any other bytes in that job as `lnurl-register`; in every other job whatever it
+  // carries, as `lnurl-message` or `sign-message`). The other four are refused in every job when their bytes are an
+  // LNURL server message (`lnurl-message`, `isLnurlServerMessage`), so no operator challenge or user statement can
+  // carry a register, transfer or any other such message to the device. None of the refusals writes a sign request.
   for (const method of SPARK_SIGNER_METHODS) {
     const proofBytes = IDENTITY_ECDSA_BYTES[method];
     spark[method] = async (...callerArgs: unknown[]) => {
       const args = plainSignerArgs(callerArgs);
+      const current = jobOf(method);
       if (proofBytes) {
         const bytes = signerBytes(proofBytes(args));
         if (bytes === undefined) {
@@ -436,8 +524,17 @@ export function proxySigners(
         if (isIdentityProofMessage(bytes)) {
           throw new SignRefusedError(IDENTITY_PROOF_REFUSAL);
         }
+        const lnurlRefusal =
+          method === 'signMessage'
+            ? lnurlSignRefusal(bytes, current, now())
+            : isLnurlServerMessage(bytes)
+              ? LNURL_MESSAGE_REFUSAL
+              : undefined;
+        if (lnurlRefusal) {
+          throw new SignRefusedError(lnurlRefusal);
+        }
       }
-      return bridge.call(accountId, jobOf(method), 'spark', method, args);
+      return bridge.call(accountId, current, 'spark', method, args);
     };
   }
   spark.getPublicKeyForLeaf = async (...callerArgs: unknown[]) => {

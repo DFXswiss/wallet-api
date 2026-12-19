@@ -22,22 +22,45 @@ export type WalletErrorBody = {
    * requested txid is a speed-up that is out of date).
    */
   replacedBy?: string;
+  /**
+   * For `FeeExceedsAmount`: the sats of the fee that pay for unconfirmed parents of the spent outputs (child pays for
+   * parent); 0 when the fee pays for the payment alone.
+   */
+  packageFee?: number;
+  /**
+   * On the refusals of the e-mail routes that ask to wait (429, and 503 `ChallengeLockBusy`): the whole seconds of the
+   * `Retry-After` header, for a client that cannot read response headers.
+   */
+  retryAfter?: number;
 };
 
 /**
  * Fields an error may carry besides its code: `prepareId`, `min` and `max` of `FeeRateOutOfRange` (`min` also of
- * `FeeRateTooLow`), and `replacedBy` of `PaymentSpedUp` (submit: the speed-up in a block; cancel: the live version).
+ * `FeeRateTooLow`), `replacedBy` of `PaymentSpedUp` (submit: the speed-up in a block; cancel: the live version),
+ * `packageFee` of `FeeExceedsAmount`, and `retryAfter`.
  */
-export type WalletErrorDetails = { prepareId?: string; min?: number; max?: number; replacedBy?: string };
+export type WalletErrorDetails = {
+  prepareId?: string;
+  min?: number;
+  max?: number;
+  replacedBy?: string;
+  packageFee?: number;
+  retryAfter?: number;
+};
 
 export function walletError(status: number, code: string, details: WalletErrorDetails = {}): HttpException {
   const entry = WALLET_ERROR_CATALOG[code];
+  // An entry may name another sentence for a fee that also pays for unconfirmed parents (`packageFee` above 0).
+  const userMessage =
+    entry?.packageFeeMessage !== undefined && (details.packageFee ?? 0) > 0
+      ? entry.packageFeeMessage
+      : entry?.userMessage;
   const body: WalletErrorBody = entry
     ? {
         statusCode: status,
         code,
         message: code,
-        userMessage: entry.userMessage,
+        userMessage,
         retryable: entry.retryable,
         ...details,
       }

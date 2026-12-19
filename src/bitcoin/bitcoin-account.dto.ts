@@ -3,6 +3,7 @@ import { IsArray, IsNumber, IsString } from 'class-validator';
 import { IsAbsentOr } from '../common/is-absent-or.decorator';
 import { DEFAULT_HISTORY_LIMIT, MAX_HISTORY_LIMIT } from './account-view';
 import { MAX_WALLET_ADDRESSES } from './bitcoin-limits';
+import { BitcoinSaleDto } from './bitcoin-prepare.dto';
 import { BitcoinSpeedUpStateDto } from './bitcoin-speed-up.dto';
 import { BitcoinOutgoingDto, HISTORY_ID_DESCRIPTION } from './bitcoin-submit.dto';
 
@@ -164,6 +165,14 @@ export class BitcoinHistoryEntryDto {
       'it cancelled or sped up its payment; else null.',
   })
   replacementKind?: 'cancel' | 'speedUp' | null;
+
+  @ApiPropertyOptional({
+    type: BitcoinSaleDto,
+    description:
+      'Only on a transaction the account sent for a DFX sale (README.md "Sales"): the sale its `prepare` named. Show ' +
+      'it as a sale, never as a payment to a recipient. Absent on every other row.',
+  })
+  sale?: BitcoinSaleDto;
 }
 
 export class BitcoinAccountResponseDto {

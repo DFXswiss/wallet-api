@@ -1,0 +1,10 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "outDir": "./dist-e2e",
+    "rootDir": "./",
+    "incremental": false,
+    "sourceMap": false
+  },
+  "files": ["test/support/sync-hermetic-main.ts"]
+}

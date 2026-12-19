@@ -6,14 +6,17 @@
 // CoinTracking export, of the wallets
 // of an account (routes, migration `1799010000000-WalletManagement`), of the fiat balances (endpoint side in
 // test/fiat/, sync side in test/sync/dfx/, migration `1799100000000-FiatBalance`), of the reload secret of a session
-// (route, migration `1799140000000-SessionReloadSecret`), of the settings of an account and the names of its watch-only
-// wallets (routes, migration `1799170000000-WalletSettingsNames`), of the live account events (stream, listener,
-// migration `1799210000000-LiveAccountEvents`), of the speed-up of an unconfirmed transaction (routes, migration
-// `1799220000000-BitcoinSpeedUp`), and of the feature switches and
+// (route, migrations `1799140000000-SessionReloadSecret` and `1799226000000-SessionLastUse`), of the settings of an
+// account and the names of its watch-only wallets (routes, migration `1799170000000-WalletSettingsNames`), of the live
+// account events (stream, listener, migration `1799210000000-LiveAccountEvents`), of the speed-up of an unconfirmed
+// transaction (routes, migration `1799220000000-BitcoinSpeedUp`), of the e-mail login (routes, migration
+// `1799231000000-EmailLogin`), of the Waystone regtest experiment (routes, live path, sync job of its node, migrations
+// `1799240000000-WaystoneRegtest` and `1799250000000-WaystoneSharedMode`), and of the feature switches and
 // their guard (`test/wallet-features.spec.ts`), with 100 % coverage of these modules: `npm run test:sync`. It also runs
 // the passkey database tests (`test/passkey/`), which are not counted in its coverage. The `*.db-spec.ts` tests need a
-// Postgres database that they wipe, named by SYNC_TEST_DATABASE_URL (docs/sync-service.md). `npm test` runs the
-// `*.spec.ts` tests as well, without the database.
+// Postgres database that they wipe, named by SYNC_TEST_DATABASE_URL (docs/sync-service.md). The register test of the
+// Lightning address also needs Breez's LNURL server (SPARK_LNURL_TEST_ADDRESS, `npm run lnurl:up`, docs/sync-service.md,
+// "Tests"). `npm test` runs the `*.spec.ts` tests as well, without the database.
 module.exports = {
   preset: 'ts-jest',
   testEnvironment: 'node',
@@ -69,12 +72,23 @@ module.exports = {
     // The live account events (README, "Live events"): the stream, its listener, and the triggers.
     '<rootDir>/test/live-events/**/*.spec.ts',
     '<rootDir>/test/live-events/**/*.db-spec.ts',
+    // The e-mail login (README, "E-mail login"): its routes, keys, throttle, and table.
+    '<rootDir>/test/email-login/**/*.spec.ts',
+    '<rootDir>/test/email-login/**/*.db-spec.ts',
+    // The Waystone regtest experiment (README, "Waystone regtest experiment"): its routes, the live path and its table;
+    // the sync job of its node is under test/sync/waystone/.
+    '<rootDir>/test/waystone/**/*.spec.ts',
+    '<rootDir>/test/waystone/**/*.db-spec.ts',
   ],
   moduleFileExtensions: ['ts', 'js', 'json'],
   clearMocks: true,
   collectCoverage: true,
   collectCoverageFrom: [
     'src/sync/**/*.ts',
+    // The Spark simulator and the hermetic sync service: test code the default build never compiles (only the Docker
+    // stage `e2e` ships it), held to the same coverage as the sync service.
+    'test/support/spark-simulator/**/*.ts',
+    'test/support/sync-hermetic.ts',
     'src/database/**/*.ts',
     // Steps 3 and 5: the Bitcoin read routes from the database.
     'src/bitcoin/chain/**/*.ts',
@@ -112,6 +126,10 @@ module.exports = {
     'src/bitcoin/bitcoin-send.controller.ts',
     'src/bitcoin/bitcoin-send.service.ts',
     'src/bitcoin/bitcoin-send.store.ts',
+    // The confirmation of each signed payment (feature transactionPasskeyConfirmation).
+    'src/bitcoin/transaction-confirmations.ts',
+    'src/bitcoin/transaction-confirmation.controller.ts',
+    'src/bitcoin/confirmation-begin-limiter.ts',
     // Cancelling a payment with a replacement (feature bitcoinCancel).
     'src/bitcoin/bitcoin-cancel.ts',
     'src/bitcoin/bitcoin-cancel.controller.ts',
@@ -120,6 +138,9 @@ module.exports = {
     'src/bitcoin/bitcoin-speed-up.ts',
     'src/bitcoin/bitcoin-speed-up.controller.ts',
     'src/migrations/1799220000000-BitcoinSpeedUp.ts',
+    // A payment that pays a DFX sale: its sale with the payment, in the account answer and the merged history.
+    'src/bitcoin/bitcoin-sale.ts',
+    'src/migrations/1799230000000-BitcoinSale.ts',
     // Fee rates in 0.1 sat/vB steps in the prepared payments.
     'src/migrations/1799170000000-FractionalFeeRate.ts',
     // The mempool fee histogram of the next-block rate (feature nextBlockFee).
@@ -156,6 +177,8 @@ module.exports = {
     // The reload secret of a wallet session.
     'src/session-reload/**/*.ts',
     'src/migrations/1799140000000-SessionReloadSecret.ts',
+    // The last use of a session: the idle limit of its reload secret.
+    'src/migrations/1799226000000-SessionLastUse.ts',
     // The settings of a wallet account and the names of its watch-only wallets.
     'src/wallet-settings/**/*.ts',
     'src/migrations/1799170000000-WalletSettingsNames.ts',
@@ -164,6 +187,18 @@ module.exports = {
     // The live account events: the stream, its listener, and the triggers that notify.
     'src/live-events/**/*.ts',
     'src/migrations/1799210000000-LiveAccountEvents.ts',
+    // The e-mail login: its routes, keys, throttle, secrets, and table.
+    'src/email-login/**/*.ts',
+    'src/config/email-login-secrets.ts',
+    'src/migrations/1799231000000-EmailLogin.ts',
+    // The Waystone regtest experiment: its routes, the live path, and its tables (the sync job is under src/sync/).
+    'src/waystone/**/*.ts',
+    'src/migrations/1799240000000-WaystoneRegtest.ts',
+    // Its shared DEV mode: the scanned blocks and the submissions of the payments.
+    'src/migrations/1799250000000-WaystoneSharedMode.ts',
+    'src/migrations/1799260000000-WaystoneQueueCheck.ts',
+    // The welcome grant of the shared DEV mode, the stable live address and the incoming outputs.
+    'src/migrations/1799270000000-WaystoneWelcomeGrant.ts',
   ],
   // The regtest integration tests run on their own: `npm run test:sync:regtest`.
   testPathIgnorePatterns: ['/node_modules/', '<rootDir>/test/sync/regtest/'],
