@@ -735,6 +735,9 @@ Choose automatic checks by the risk of the change, the value of early feedback a
 Prioritize fast checks that catch consequential failures and avoid duplicate work. Move all work beyond the budget to
 manually triggered workflows. Required checks remain required even when run manually.
 
+How to count a change, job by job, and the measured pushes of `develop`, `staging` and `main`:
+[docs/ci-runner-budget.md](docs/ci-runner-budget.md).
+
 What one change starts by default (manual-only: the heavy suites and every `workflow_dispatch` start by a person;
 the sweeps on `schedule` and the runs on review comments belong to no change):
 
