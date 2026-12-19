@@ -34,6 +34,8 @@ import { JsonLogger } from '../../../src/sync/logger';
 import { SyncMetrics } from '../../../src/sync/metrics';
 import { NetworkGuard } from '../../architecture/network-guard';
 import { withSwitchesAsync } from '../../environment-switches.fixtures';
+import { sparkErrorCode } from '../../../src/sync/spark/spark-wallets';
+import type { SparkSimulatorError } from '../../support/spark-simulator/simulator-error';
 import type { SimulatedWallet } from '../../support/spark-simulator/spark-simulator';
 import {
   HERMETIC_BREEZ_KEY_PLACEHOLDER,
@@ -345,6 +347,14 @@ describe('the hermetic sync service (test/support/sync-hermetic.ts)', () => {
         const unsigned = wire(await a.buildUnsignedTransferPackage({ prepareResponse }));
         const signature = wire(devices.get('account-a')?.signTransfer(unsigned as SdkUnsignedPackage));
         await a.publishSignedTransferPackage({ signedPackage: { unsigned, signature } });
+        // A second publish is a simulator failure (`simulator-package-unknown`); the sync service stores it as unknown.
+        const again = await a
+          .publishSignedTransferPackage({ signedPackage: { unsigned, signature } })
+          .catch((error: SparkSimulatorError) => error);
+        expect([(again as SparkSimulatorError).code, sparkErrorCode(again)]).toEqual([
+          'simulator-package-unknown',
+          'unknown',
+        ]);
         job = { job: 'claim', jobRef: null };
         await b.syncWallet({});
         expect((await b.getInfo({})).balanceSats).toBe(5_000);

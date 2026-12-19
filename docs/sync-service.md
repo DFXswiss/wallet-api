@@ -803,10 +803,14 @@ What it does:
   `payRequest` and `requestInvoice` answer LNURL-pay (LUD-06/16) for a registered address. A simulated instance gets an
   LNURL domain only while the Lightning address is on (`lnurlDomainOf`), and the proxy signer forwards a `signMessage`
   only in the job `spark.address`, as the register message of the job's row (`lnurlSignRefusal`).
-- **Fail closed.** A simulator whose storage is unreachable fails the open with `simulator-unavailable`, one whose
-  stored state is no ledger with `simulator-state-invalid`. A login whose signature does not verify fails with
-  `simulator-login-refused`, a package it did not build (or built for another wallet, changed, or published before)
-  with `simulator-package-unknown`.
+- **Fail closed.** A simulator whose storage is unreachable fails with `simulator-unavailable`, one whose stored state
+  is no ledger with `simulator-state-damaged`; a login whose signature does not verify with `simulator-login-refused`;
+  a package it did not build (or built for another wallet, changed, or published before) with
+  `simulator-package-unknown`; a device answer without the shape of a signed transfer with
+  `simulator-signature-malformed`; a call after `disconnect` with `simulator-closed`. These codes stay on the error
+  (`SparkSimulatorError.code`) for the tests; the sync service stores none of them. It stores `sparkErrorCode` of the
+  error (`src/sync/spark/spark-wallets.ts`), which knows no simulator and reads only the message, so each of these
+  failures is stored as `unknown` (test/sync/spark/simulator/spark-simulator.spec.ts pins it per failure).
 
 What it does not cover: real Spark leaves, FROST signing rounds and leaf swaps; the cryptographic check of the device's
 transfer signature (only its shape); on-chain deposits and withdrawals; token payments and Spark invoices; LNURL
