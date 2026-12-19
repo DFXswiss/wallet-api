@@ -242,16 +242,35 @@ describe('/v1/wallet/waystone/regtest (feature waystoneRegtest)', () => {
       jest.setSystemTime(1_000_000 + 60_000);
       const refused = await call(baseUrl, PREPARE, { publicKey: PUBLIC_KEY });
       expect([refused.status, refused.body.code, refused.cache]).toEqual([429, 'WaystoneRateLimited', 'no-store']);
-      expect(refused.retryAfter).toBe(String((WAYSTONE_WINDOW_MS - 60_000) / 1000));
-      // The other account and the other route have budgets of their own.
-      expect((await call(baseUrl, PREPARE, { publicKey: PUBLIC_KEY }, 'password-token')).status).toBe(200);
+      // The limiter's delay, in whole seconds, in the header and in the wallet error body alike.
+      const seconds = (WAYSTONE_WINDOW_MS - 60_000) / 1000;
+      expect(refused.retryAfter).toBe(String(seconds));
+      expect(refused.body).toEqual({
+        statusCode: 429,
+        code: 'WaystoneRateLimited',
+        message: 'WaystoneRateLimited',
+        userMessage: 'Too many requests for the regtest experiment. Please try again later.',
+        retryable: true,
+        retryAfter: seconds,
+      });
+      // The other account and the other route have budgets of their own; an answer within the budget carries no wait.
+      const unthrottled = await call(baseUrl, PREPARE, { publicKey: PUBLIC_KEY }, 'password-token');
+      expect([unthrottled.status, unthrottled.retryAfter, 'retryAfter' in unthrottled.body]).toEqual([
+        200,
+        null,
+        false,
+      ]);
       const prepared = (await call(baseUrl, PREPARE, { publicKey: PUBLIC_KEY }, 'password-token')).body;
-      expect((await call(baseUrl, VERIFY, verifyBody(prepared))).status).toBe(200);
+      const verified = await call(baseUrl, VERIFY, verifyBody(prepared));
+      expect([verified.status, verified.retryAfter, 'retryAfter' in verified.body]).toEqual([200, null, false]);
       for (let n = 1; n < WAYSTONE_VERIFIES_PER_HOUR; n++) {
         limiter.take('verify', account);
       }
+      jest.setSystemTime(1_000_000 + 90_500);
       const verify = await call(baseUrl, VERIFY, verifyBody(prepared));
       expect([verify.status, verify.body.code]).toEqual([429, 'WaystoneRateLimited']);
+      // The oldest counted verify was at 1_060_000 ms: 3600 s - 30.5 s, rounded up to whole seconds.
+      expect([verify.retryAfter, verify.body.retryAfter]).toEqual(['3570', 3570]);
     } finally {
       await app.close();
       jest.useRealTimers();
