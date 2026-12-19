@@ -7,7 +7,7 @@ import type {
   SdkPayment,
   SdkSignerObject,
   SdkUnsignedPackage,
-} from '../sdk-port';
+} from '../../../src/sync/spark/sdk-port';
 import { SIMULATOR_ERRORS, SparkSimulatorError } from './simulator-error';
 import {
   MAINNET_SSP_IDENTITY_PUBLIC_KEY,
@@ -26,9 +26,12 @@ import { SimulatedLnurlServer } from './simulator-lnurl';
 import { PostgresPoolFactory, ledgerStore } from './simulator-store';
 
 /**
- * The Spark simulator of the sync service (docs/sync-service.md, "Spark simulator"): an `SdkModule` that stands in for
- * Breez SDK Spark outside `prd`, so the Spark wallets of an environment outside production never reach mainnet Spark.
- * It imports nothing of the SDK and opens no connection but the one to its own storage.
+ * The Spark simulator (docs/sync-service.md, "Spark simulator: a test double only"): an `SdkModule` that stands in for
+ * Breez SDK Spark in isolated offline automated tests only. It lives under `test/support/`, which the default build
+ * (`npm run build`, `tsconfig.build.json`) never compiles, so no deployed server can load it: every deployed server runs
+ * the SDK on mainnet while Spark is on. Tests inject it through the loader of `sparkModule` (`SparkSdkLoader`); the
+ * hermetic entrypoint `test/support/sync-hermetic-main.ts` does the same. It imports nothing of the SDK and opens no
+ * connection but the one to its own storage.
  *
  * It keeps the device flow real: every step at which the SDK would ask the device's signer, it asks the proxy signer
  * as well, with arguments of the SDK's shapes, so the device checks and signs as against mainnet: the operator login

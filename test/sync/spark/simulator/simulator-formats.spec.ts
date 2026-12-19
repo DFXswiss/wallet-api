@@ -12,7 +12,7 @@ import {
   sparkAddressIdentity,
   sparkAddressOf,
   verifyCompact,
-} from '../../../../src/sync/spark/simulator/simulator-formats';
+} from '../../../support/spark-simulator/simulator-formats';
 import { importSparkSdk } from '../../../../src/sync/spark/sdk-port';
 import { classifySparkDestination } from '../../../../src/spark/spark-destination';
 import { KEY_G, VALID_SPARK_ADDRESS } from '../../../spark-address.fixtures';

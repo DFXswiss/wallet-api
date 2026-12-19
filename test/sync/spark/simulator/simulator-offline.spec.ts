@@ -16,11 +16,11 @@ import { SPARK_NETWORK, SdkInstance, SdkUnsignedPackage, SparkSdkLoader } from '
 import { SignBridge, SignJob, SignRefusedError, proxySigners } from '../../../../src/sync/spark/sign-bridge';
 import { decodeSparkValue, encodeSparkValue } from '../../../../src/sync/spark/spark-codec';
 import { buildSparkSdk } from '../../../../src/sync/spark/spark-sdk-build';
-import { SimulatedWallet, createSparkSimulator } from '../../../../src/sync/spark/simulator/spark-simulator';
+import { SimulatedWallet, createSparkSimulator } from '../../../support/spark-simulator/spark-simulator';
 import { NetworkGuard } from '../../../architecture/network-guard';
 import { FakeDevice } from './fake-device';
 
-const SIMULATOR_DIR = resolve(__dirname, '../../../../src/sync/spark/simulator');
+const SIMULATOR_DIR = resolve(__dirname, '../../../support/spark-simulator');
 
 /**
  * Every module the simulator loads at run time, from its entry, following relative imports that are not type-only;
