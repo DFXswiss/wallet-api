@@ -1,15 +1,20 @@
 import type { SparkSdkLoader } from '../../../src/sync/spark/sdk-port';
 import { SPARK_JOBS, SPARK_PURGE_INTERVAL_MS, sparkModule } from '../../../src/sync/spark/spark-module';
-import type { SyncContext } from '../../../src/sync/sync-app';
+import { type SyncContext, runFromProcess } from '../../../src/sync/sync-app';
 import { SyncMetrics } from '../../../src/sync/metrics';
 import { withSwitchesAsync } from '../../environment-switches.fixtures';
 import { FakeListenClient, MemoryLogger, RecordingDb } from '../support/fakes';
 
-function context(db = new RecordingDb(), triggered: string[] = []): SyncContext {
+function context(
+  db = new RecordingDb(),
+  triggered: string[] = [],
+  environment: SyncContext['config']['environment'] = 'stg',
+  env: SyncContext['env'] = { SPARK_BREEZ_API_KEY: 'k', SPARK_STORAGE: '/var/lib/spark' },
+): SyncContext {
   return {
-    env: { SPARK_BREEZ_API_KEY: 'k', SPARK_STORAGE: '/var/lib/spark' },
+    env,
     config: {
-      environment: 'stg',
+      environment,
       databaseUrl: 'postgres://x',
       health: { host: '127.0.0.1', port: 0 },
       staleAfterMs: 120000,
@@ -38,9 +43,12 @@ describe('Spark module of the sync service', () => {
   it('runs sessions, sync, requests and purge once the family is on', async () => {
     const db = new RecordingDb(() => []);
     const loader = { load: jest.fn() };
-    const module = await sparkModule({ loader: loader as unknown as SparkSdkLoader, sparkEnabled: () => true })(
-      context(db),
-    );
+    // The Lightning address stays off here whatever the environment file says (REVIEW.md, "Switch changes").
+    const module = await sparkModule({
+      loader: loader as unknown as SparkSdkLoader,
+      sparkEnabled: () => true,
+      lightningAddressEnabled: () => false,
+    })(context(db));
     expect(module.jobs.map((job) => [job.name, job.intervalMs])).toEqual([
       ['spark.sessions', 5000],
       ['spark.sync', 30000],
@@ -64,6 +72,102 @@ describe('Spark module of the sync service', () => {
     expect(loader.load).not.toHaveBeenCalled();
   });
 
+  // Every deployed server (Develop, Staging, Production) runs the Breez SDK on mainnet while the spark family is on: the
+  // same path everywhere, no other backend and no switch. Without the Breez API key the Spark part refuses to start.
+  it.each(['dev', 'stg', 'prd'] as const)(
+    'refuses to start without SPARK_BREEZ_API_KEY in %s and never loads the SDK',
+    async (environment) => {
+      const loader = { load: jest.fn() };
+      const factory = sparkModule({
+        loader: loader as unknown as SparkSdkLoader,
+        sparkEnabled: () => true,
+        lightningAddressEnabled: () => false,
+      });
+      for (const env of [
+        { SPARK_STORAGE: '/var/lib/spark' },
+        { SPARK_BREEZ_API_KEY: '  ', SPARK_STORAGE: '/var/lib/spark' },
+        // A variable of the removed simulator switch changes nothing: the key is still required.
+        { SPARK_BACKEND: 'simulator', SPARK_STORAGE: '/var/lib/spark' },
+      ]) {
+        expect(() => factory(context(new RecordingDb(), [], environment, env))).toThrow(
+          'SPARK_BREEZ_API_KEY is required',
+        );
+      }
+      expect(loader.load).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['dev', 'stg', 'prd'] as const)(
+    'builds the wallets on the SDK loader in %s, with the key, whatever SPARK_BACKEND says',
+    async (environment) => {
+      const loader = { load: jest.fn() };
+      const module = await sparkModule({
+        loader: loader as unknown as SparkSdkLoader,
+        sparkEnabled: () => true,
+        lightningAddressEnabled: () => false,
+      })(
+        context(new RecordingDb(() => []), [], environment, {
+          SPARK_BREEZ_API_KEY: 'k',
+          SPARK_STORAGE: '/var/lib/spark',
+          SPARK_BACKEND: 'simulator',
+        }),
+      );
+      expect(module.jobs.map((job) => job.name)).toEqual([
+        SPARK_JOBS.sessions,
+        SPARK_JOBS.sync,
+        SPARK_JOBS.requests,
+        SPARK_JOBS.purge,
+      ]);
+      await module.stop?.();
+    },
+  );
+
+  it('stops the sync service at boot when the Spark part refuses to start', async () => {
+    const log = new MemoryLogger();
+    const proc = {
+      env: { ENVIRONMENT: 'dev', SYNC_DATABASE_URL: 'postgres://x', SPARK_STORAGE: '/var/lib/spark' },
+      once: jest.fn(),
+    };
+    const closed = jest.fn(async () => undefined);
+    const running = await runFromProcess(proc as never, {
+      connect: () => ({ close: closed }) as unknown as SyncContext['db'],
+      log,
+      modules: [
+        sparkModule({
+          loader: { load: jest.fn() } as unknown as SparkSdkLoader,
+          sparkEnabled: () => true,
+          lightningAddressEnabled: () => false,
+        }),
+      ],
+    });
+    expect(running).toBeUndefined();
+    expect((proc as { exitCode?: number }).exitCode).toBe(1);
+    expect(closed).toHaveBeenCalled();
+  });
+
+  it('has the job spark.address only while the Lightning address is on (docs/lightning-address.md, section 7)', async () => {
+    const loader = { load: jest.fn() } as unknown as SparkSdkLoader;
+    // Off by the environment file (set by the test) and by the injected switch: no job, no variable read.
+    await withSwitchesAsync('stg', { walletFeatures: { lightningAddress: false } }, async () => {
+      const module = await sparkModule({ loader, sparkEnabled: () => true })(context());
+      expect(module.jobs.map((job) => job.name)).not.toContain(SPARK_JOBS.address);
+    });
+    const off = await sparkModule({ loader, sparkEnabled: () => true, lightningAddressEnabled: () => false })(
+      context(),
+    );
+    expect(off.jobs.map((job) => job.name)).not.toContain(SPARK_JOBS.address);
+
+    const on = context();
+    on.env = { ...on.env, SPARK_LIGHTNING_ADDRESS_DOMAIN: 'dfx.swiss', SPARK_LNURL_SERVER_ADDRESS: '10.0.3.7' };
+    const module = await sparkModule({ loader, sparkEnabled: () => true, lightningAddressEnabled: () => true })(on);
+    const job = module.jobs.find((candidate) => candidate.name === SPARK_JOBS.address);
+    expect(job?.intervalMs).toBe(5000);
+    // No wallet is open, so it reads nothing.
+    await job?.run();
+    expect((on.db as unknown as RecordingDb).calls).toEqual([]);
+    await module.stop?.();
+  });
+
   it('wakes the jobs and the waiting signer calls on the notifications of wallet-api', async () => {
     const listen = new FakeListenClient();
     const urls: string[] = [];
@@ -72,6 +176,7 @@ describe('Spark module of the sync service', () => {
     const module = await sparkModule({
       loader: { load: jest.fn() } as unknown as SparkSdkLoader,
       sparkEnabled: () => true,
+      lightningAddressEnabled: () => false,
       listenClient: (url) => {
         urls.push(url);
         return listen;

@@ -11,6 +11,8 @@ export type SdkConfig = {
   network: string;
   useDefaultExternalInputParsers?: boolean;
   externalInputParsers?: unknown[];
+  /** The domain of the SDK's LNURL server client; without one the SDK builds none (`breez.tips` on mainnet by default). */
+  lnurlDomain?: string;
   [key: string]: unknown;
 };
 
@@ -79,6 +81,11 @@ export interface SdkInstance {
     signedPackage: { unsigned: SdkUnsignedPackage; signature: unknown };
   }): Promise<{ type: string; payment?: SdkPayment; payments?: SdkPayment[] }>;
   updateUserSettings(request: { sparkPrivateModeEnabled?: boolean }): Promise<void>;
+  /**
+   * Registers `username` with the LNURL server of `Config.lnurlDomain` (docs/lightning-address.md, section 3): one
+   * `signMessage` of the register message, then `POST /lnurlpay/<identity>`.
+   */
+  registerLightningAddress(request: { username: string; description?: string }): Promise<{ lightningAddress: string }>;
   disconnect(): Promise<void>;
 }
 

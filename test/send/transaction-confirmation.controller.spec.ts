@@ -20,7 +20,9 @@ import { TransactionConfirmationController } from '../../src/bitcoin/transaction
 import { walletError } from '../../src/common/wallet-error';
 import { WalletFeatureGuard } from '../../src/config/wallet-feature.guard';
 
-function setup(overrides: { target?: jest.Mock; begin?: jest.Mock; begins?: ConfirmationBeginLimiter } = {}) {
+function setup(
+  overrides: { target?: jest.Mock; begin?: jest.Mock; begins?: ConfirmationBeginLimiter; waystone?: jest.Mock } = {},
+) {
   const target = { blockchain: 'BitcoinRegtest', prepareId: 'p', txid: 't' };
   const send = { confirmationTarget: overrides.target ?? jest.fn(async () => target) };
   // TransactionConfirmations.begin, here for a passkey account.
@@ -36,11 +38,14 @@ function setup(overrides: { target?: jest.Mock; begin?: jest.Mock; begins?: Conf
   Object.assign(passkeys, { begin: passkeys.beginConfirmation });
   const begins = overrides.begins ?? { take: jest.fn() };
   const clients = { keysOf: jest.fn(() => ({ key: 'k', networkKey: 'n' })) };
+  // WaystoneConfirmationTargets: no stable Waystone prepare unless a test names one.
+  const waystone = { find: overrides.waystone ?? jest.fn(async () => null) };
   const controller = new TransactionConfirmationController(
     send as never,
     passkeys as never,
     clients as never,
     begins as never,
+    waystone as never,
   );
   const headers: Record<string, string> = {};
   const response = { setHeader: (name: string, value: string) => (headers[name] = value) } as unknown as Response;
@@ -49,8 +54,85 @@ function setup(overrides: { target?: jest.Mock; begin?: jest.Mock; begins?: Conf
     walletSessionKey: 'session-key',
     headers: { origin: 'http://localhost:3001' },
   } as unknown as AuthenticatedRequest;
-  return { controller, send, passkeys, begins: begins as { take: jest.Mock }, headers, response, request, target };
+  return {
+    controller,
+    send,
+    passkeys,
+    waystone,
+    begins: begins as { take: jest.Mock },
+    headers,
+    response,
+    request,
+    target,
+  };
 }
+
+describe('POST prepare/:prepareId/confirm/begin of a stable Waystone payment (README.md, "Welcome grant")', () => {
+  const waystoneTarget = { blockchain: 'BitcoinRegtest', prepareId: 'w', txid: 'wt' };
+
+  it('asks the Waystone targets only after the Bitcoin prepares answered 404 PrepareNotFound, same answer', async () => {
+    const { controller, send, waystone, passkeys, response, request } = setup({
+      target: jest.fn(async () => {
+        throw walletError(404, 'PrepareNotFound');
+      }),
+      waystone: jest.fn(async () => waystoneTarget),
+    });
+    await expect(controller.begin(request, 'BitcoinRegtest', 'w', response)).resolves.toEqual({
+      kind: 'passkey',
+      challenge: 'c',
+      rpId: 'localhost',
+      challengeId: 'challenge-id',
+      prepareId: 'w',
+      txid: 'wt',
+    });
+    expect(send.confirmationTarget).toHaveBeenCalledWith('acc', 'BitcoinRegtest', 'w');
+    expect(waystone.find).toHaveBeenCalledWith('acc', 'BitcoinRegtest', 'w');
+    expect(passkeys.beginConfirmation).toHaveBeenCalledWith(
+      'acc',
+      'session-key',
+      { key: 'k', networkKey: 'n' },
+      waystoneTarget,
+      'http://localhost:3001',
+    );
+  });
+
+  it('never asks the Waystone targets when a Bitcoin prepare answers, or refuses otherwise than 404', async () => {
+    const found = setup({ waystone: jest.fn(async () => waystoneTarget) });
+    await expect(found.controller.begin(found.request, 'BitcoinRegtest', 'p', found.response)).resolves.toMatchObject({
+      txid: 't',
+    });
+    expect(found.waystone.find).not.toHaveBeenCalled();
+    for (const [status, code] of [
+      [409, 'PrepareAlreadySubmitted'],
+      [410, 'PrepareExpired'],
+      [404, 'BlockchainNotSupported'],
+    ] as const) {
+      const refused = setup({
+        target: jest.fn(async () => {
+          throw walletError(status, code);
+        }),
+        waystone: jest.fn(async () => waystoneTarget),
+      });
+      await expect(
+        refused.controller.begin(refused.request, 'BitcoinRegtest', 'p', refused.response),
+      ).rejects.toMatchObject({ response: expect.objectContaining({ code }) });
+      expect(refused.waystone.find).not.toHaveBeenCalled();
+    }
+  });
+
+  it('keeps the 404 PrepareNotFound of the Bitcoin prepares when there is no stable Waystone prepare either', async () => {
+    const { controller, waystone, passkeys, response, request } = setup({
+      target: jest.fn(async () => {
+        throw walletError(404, 'PrepareNotFound');
+      }),
+    });
+    await expect(controller.begin(request, 'BitcoinRegtest', 'x', response)).rejects.toMatchObject({
+      response: expect.objectContaining({ code: 'PrepareNotFound' }),
+    });
+    expect(waystone.find).toHaveBeenCalledWith('acc', 'BitcoinRegtest', 'x');
+    expect(passkeys.beginConfirmation).not.toHaveBeenCalled();
+  });
+});
 
 describe('POST prepare/:prepareId/confirm/begin', () => {
   it('checks the family, then the feature, then the session', () => {

@@ -92,6 +92,12 @@ class WalletFeaturesDto {
   lastPasskeyConfirmation: boolean;
 
   @ApiProperty({
+    description: "The wallet's own Lightning address (GET /v1/wallet/spark/lightning-address); needs the spark family",
+    example: false,
+  })
+  lightningAddress: boolean;
+
+  @ApiProperty({
     description: 'Live account events as Server-Sent Events (GET /v1/wallet/events)',
     example: false,
   })
@@ -156,6 +162,24 @@ class WalletFeaturesDto {
     example: false,
   })
   walletSettings: boolean;
+
+  @ApiProperty({
+    description:
+      'Regtest-only P2MR (BIP-360) experiment of the Waystone proposal: the prepare and verify routes and the live ' +
+      'regtest path (POST /v1/wallet/waystone/regtest/live/*, GET .../live/account), which mines only on the isolated ' +
+      'regtest node and never broadcasts elsewhere',
+    example: false,
+  })
+  waystoneRegtest: boolean;
+
+  @ApiProperty({
+    description:
+      'Once-only 10000 sat welcome grant of the shared Waystone DEV network to the stable live address of a new account ' +
+      '(stableAddress of POST /v1/wallet/waystone/regtest/live/address), paid by the sync service from an operator ' +
+      'test reserve; never on stg or prd',
+    example: false,
+  })
+  waystoneWelcomeGrant: boolean;
 }
 
 export type WalletConfigAnswer = WalletConfigResponse & { features: Record<WalletFeature, boolean> };

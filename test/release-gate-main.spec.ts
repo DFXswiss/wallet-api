@@ -71,9 +71,15 @@ function scriptArray(name: string): string[] {
   return [...match[1].matchAll(/'([^']*)'/g)].map((m) => m[1]);
 }
 
+/**
+ * The names of the jobs of a workflow that run on every start. The opt-in jobs of the heavy workflow (the Waystone
+ * acceptance, `if: inputs.waystone`, input default false) are no release item: the gate never waits for them.
+ */
 function jobNames(file: string): string[] {
   const jobs = readYaml(join(root, '.github', 'workflows', file)).jobs as Record<string, Mapping>;
-  return Object.values(jobs).map((job) => String(job.name));
+  return Object.values(jobs)
+    .filter((job) => job.if !== 'inputs.waystone')
+    .map((job) => String(job.name));
 }
 
 describe('release gate of main: the workflow', () => {

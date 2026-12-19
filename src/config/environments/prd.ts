@@ -28,6 +28,7 @@ export const PrdEnvironment: EnvironmentConfig = {
     fiatValues: true, // GET /v1/wallet/prices/btc/value and fiat of prepare: values in CHF, EUR, USD
     hardwareWallets: false, // BIP-32 derivation in prepared payments for Ledger, Trezor, and BitBox (403 while off)
     lastPasskeyConfirmation: true, // revoke/finish refuses the last passkey without confirmLast (M-05)
+    lightningAddress: false, // GET /v1/wallet/spark/lightning-address; needs spark (403 while off)
     liveUpdates: true, // GET /v1/wallet/events: live account events (Server-Sent Events) from database notifications
     nextBlockFee: true, // nextBlock rate in GET .../fees and the custom fee bound up to 1000 sat/vB
     opaqueHistoryIds: false, // random history entry ids that do not reveal the txid, historyId of the Bitcoin rows
@@ -39,5 +40,13 @@ export const PrdEnvironment: EnvironmentConfig = {
     walletManagement: false, // /v1/wallet/wallets: wallet list, watch-only and private-key wallets
     walletNames: false, // names of watch-only wallets stored here (POST /v1/wallet/wallets/:id/name, name of the list)
     walletSettings: false, // GET and POST /v1/wallet/settings: the display currency of the account
+    // waystoneRegtest: the regtest prepare and verify routes and the live regtest path (POST live/*, GET live/account),
+    // which also needs WAYSTONE_REGTEST_MODE (isolated: the harness node; shared: the shared DEV network, read only,
+    // payments through the producer's queue, no faucet); the switch alone connects no node (README.md).
+    waystoneRegtest: false,
+    // waystoneWelcomeGrant: the once-only 10000 sat grant of the shared Waystone DEV network to the stable live address
+    // of a new account (stableAddress of POST live/address); only with waystoneRegtest, WAYSTONE_REGTEST_MODE=shared on
+    // dev or loc, and paid only while the sync service has WAYSTONE_GRANT_RESERVE_KEY (README.md, "Welcome grant").
+    waystoneWelcomeGrant: false,
   },
 };

@@ -44,6 +44,9 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 // - `lastPasskeyConfirmation`: `POST /v1/wallet/revoke/finish` refuses the last active passkey of an account without
 //   `confirmLast: true` (409 `LastCredential`, measure M-05). It has no route of its own: while it is off, the
 //   revocation behaves as without the feature.
+// - `lightningAddress`: `GET /v1/wallet/spark/lightning-address`, the wallet's own Lightning address from its row in
+//   `spark_lightning_address` (README.md, "Spark"; docs/lightning-address.md, section 7). It needs the `spark` family,
+//   which the route checks first.
 // - `liveUpdates`: `GET /v1/wallet/events`, a Server-Sent Events stream of the account's changes (`ready`, then
 //   `changed` with the kinds `chain`, `history`, `fiat`, `portfolio`), fed by the database notifications of the
 //   triggers of the migration `1799210000000-LiveAccountEvents` through one `LISTEN` connection of the process
@@ -80,6 +83,21 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 //   ignored, as before the feature.
 // - `walletSettings`: `GET` and `POST /v1/wallet/settings`, the settings of the account (its display currency), stored
 //   here instead of on the device (README.md, "Wallet settings").
+// - `waystoneRegtest`: `POST /v1/wallet/waystone/regtest/prepare` and `POST /v1/wallet/waystone/regtest/verify`, a
+//   regtest-only P2MR (BIP-360) experiment for the Waystone proposal (README.md, "Waystone regtest experiment"): a
+//   two-leaf P2MR output for a disposable key of the device with a synthetic spend that is never broadcast, and the
+//   check of a P2MR script-path witness, computed in the process; and the live regtest path
+//   (`/v1/wallet/waystone/regtest/live/*`, README.md "Live regtest path") with the sync job of the patched regtest
+//   node, which runs only while the node variables are set. Where this service does not answer `BitcoinRegtest`
+//   (`prd`), every route answers 403 `WaystoneRegtestUnavailable` and the sync service has no job for the node.
+// - `waystoneWelcomeGrant`: the once-only welcome grant of 10000 sats on the shared Waystone DEV network (README.md,
+//   "Welcome grant"): `stableAddress: true` of `POST /v1/wallet/waystone/regtest/live/address` creates the grant of a
+//   new account once, `welcomeGrant` of that answer and of `GET live/account` shows it, and the sync service signs it
+//   from the operator reserve (`WAYSTONE_GRANT_RESERVE_KEY`) and hands it to the producer's queue. It has no route of
+//   its own and acts only with `waystoneRegtest`, in the shared mode and on `dev` or `loc`; while off, no grant is
+//   created, signed or handed to the producer, and `welcomeGrant` is null. Exception: a grant handed to the producer
+//   while it was on is still followed to its block, so its reserve outputs stay held (README.md, "Features"). The
+//   stable address (`stableAddress`) and the confirmation of its payments belong to the shared mode, not to this switch.
 //
 // Every environment file sets every switch to `true` or `false`; a missing switch, another value, or an unknown key
 // stops boot. While a feature is off, its routes answer 403 `WalletFeatureDisabled` before any other work
@@ -99,6 +117,7 @@ export const WALLET_FEATURES = [
   'fiatValues',
   'hardwareWallets',
   'lastPasskeyConfirmation',
+  'lightningAddress',
   'liveUpdates',
   'nextBlockFee',
   'opaqueHistoryIds',
@@ -110,6 +129,8 @@ export const WALLET_FEATURES = [
   'walletManagement',
   'walletNames',
   'walletSettings',
+  'waystoneRegtest',
+  'waystoneWelcomeGrant',
 ] as const;
 
 export type WalletFeature = (typeof WALLET_FEATURES)[number];
