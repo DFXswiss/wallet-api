@@ -20,7 +20,7 @@ import {
 } from '../../../support/spark-simulator/simulator-store';
 
 const unavailable = new SparkSimulatorError('simulator-unavailable');
-const invalid = new SparkSimulatorError('simulator-state-invalid');
+const invalid = new SparkSimulatorError('simulator-state-damaged');
 
 const keep = (state: LedgerState) => ({ state, result: state.payments.length });
 

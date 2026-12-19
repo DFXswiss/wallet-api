@@ -4,7 +4,7 @@ import { issueInvoice } from './simulator-invoices';
 import { LedgerStore, readLedger } from './simulator-ledger';
 
 /**
- * The simulated LNURL server (docs/sync-service.md, "Spark simulator"): Lightning addresses `<name>@<domain>` of
+ * The simulated LNURL server (docs/sync-service.md, "Spark simulator: a test double only"): Lightning addresses `<name>@<domain>` of
  * simulated wallets, in the simulator's ledger, without DNS, HTTP or any other network. Its interface:
  *
  * - `register`: what the SDK's `registerLightningAddress` does against Breez's LNURL server: it has the device sign the

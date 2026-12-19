@@ -41,7 +41,7 @@ function parseDocument(text: string): LedgerState {
   try {
     value = JSON.parse(text);
   } catch {
-    throw new SparkSimulatorError(SIMULATOR_ERRORS.stateInvalid);
+    throw new SparkSimulatorError(SIMULATOR_ERRORS.stateDamaged);
   }
   return parseLedger(value);
 }

@@ -751,8 +751,12 @@ last Dockerfile stage and the release workflows).
   (`importSparkSdk`) is then never called.
 - **Hermetic sync service.** `test/support/sync-hermetic.ts` builds the sync service of `src/sync/` with the simulator
   injected that way (`hermeticSpark`, `hermeticDependencies`, `runHermetic`); `test/support/sync-hermetic-main.ts` is
-  its process. It runs only the core module (the database check) and the Spark module with the spark family on, and no
-  module that opens a connection to a chain, price or DFX server. It refuses `ENVIRONMENT=prd` and a set
+  its process. It runs exactly the module list of the deployed sync service (`defaultDependencies().modules` of
+  `src/sync/sync-app.ts`, in its order: core, prices, Bitcoin, Spark, portfolio, DFX history, DFX fiat balances,
+  Waystone, and any module added to that list), each read from its own variables and environment switches as deployed;
+  only the Spark module is replaced (`hermeticModules`): the spark family is on and its loader is the simulator's. What
+  the other modules reach is what their variables name; a harness points them at its own mocks or leaves them unset,
+  and then they stay off as on a deployed server. It refuses `ENVIRONMENT=prd` and a set
   `SPARK_BREEZ_API_KEY` before any connection and then exits with code 1; its Spark module refuses the same once more.
   `readSparkSyncConfig` keeps requiring the key: the harness itself supplies `HERMETIC_BREEZ_KEY_PLACEHOLDER`, which
   names no key and which the simulator ignores.
@@ -761,15 +765,15 @@ last Dockerfile stage and the release workflows).
   `node dist-e2e/test/support/sync-hermetic-main.js` for the command `sync-hermetic` and hands every other command to
   `/entrypoint.sh`. The release workflows build the last stage, the released image, which is unchanged.
 
-| Variable                            | Required | Meaning                                                                                             |
-| ----------------------------------- | -------- | --------------------------------------------------------------------------------------------------- |
-| `ENVIRONMENT`                       | yes      | `loc`, `dev` or `stg`; `prd` is refused                                                             |
-| `SYNC_DATABASE_URL`                 | yes      | as for the sync service                                                                             |
-| `SPARK_STORAGE`                     | yes      | the simulator's ledger: a `postgres://` URL of a database of its own, or a directory                |
-| `SPARK_BREEZ_API_KEY`               | no       | must be unset or empty: a set key is refused                                                        |
-| `SPARK_SIMULATOR_FAUCET_MAX_SATS`   | no       | the most sats of one faucet invoice, 100000 (0 to 1000000; 0 switches the faucet off)               |
-| `SPARK_SIMULATOR_FAUCET_DAILY_SATS` | no       | the most faucet sats per identity and UTC day, 1000000 (0 to 100000000)                             |
-| other `SPARK_*` and `SYNC_*`        | no       | as for the sync service; the Lightning address follows the environment file, as in the sync service |
+| Variable                            | Required | Meaning                                                                                                                                                             |
+| ----------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ENVIRONMENT`                       | yes      | `loc`, `dev` or `stg`; `prd` is refused                                                                                                                             |
+| `SYNC_DATABASE_URL`                 | yes      | as for the sync service                                                                                                                                             |
+| `SPARK_STORAGE`                     | yes      | the simulator's ledger: a `postgres://` URL of a database of its own, or a directory                                                                                |
+| `SPARK_BREEZ_API_KEY`               | no       | must be unset or empty: a set key is refused                                                                                                                        |
+| `SPARK_SIMULATOR_FAUCET_MAX_SATS`   | no       | the most sats of one faucet invoice, 100000 (0 to 1000000; 0 switches the faucet off)                                                                               |
+| `SPARK_SIMULATOR_FAUCET_DAILY_SATS` | no       | the most faucet sats per identity and UTC day, 1000000 (0 to 100000000)                                                                                             |
+| every other variable                | no       | as for the sync service: `SYNC_BITCOIN_*`, `WALLET_PRICE_*`, `SYNC_DFX_*`, `WAYSTONE_*` and the other `SPARK_*`; the Lightning address follows the environment file |
 
 What it does:
 
@@ -799,10 +803,14 @@ What it does:
   `payRequest` and `requestInvoice` answer LNURL-pay (LUD-06/16) for a registered address. A simulated instance gets an
   LNURL domain only while the Lightning address is on (`lnurlDomainOf`), and the proxy signer forwards a `signMessage`
   only in the job `spark.address`, as the register message of the job's row (`lnurlSignRefusal`).
-- **Fail closed.** A simulator whose storage is unreachable fails the open with `simulator-unavailable`, one whose
-  stored state is no ledger with `simulator-state-invalid`. A login whose signature does not verify fails with
-  `simulator-login-refused`, a package it did not build (or built for another wallet, changed, or published before)
-  with `simulator-package-unknown`.
+- **Fail closed.** A simulator whose storage is unreachable fails with `simulator-unavailable`, one whose stored state
+  is no ledger with `simulator-state-damaged`; a login whose signature does not verify with `simulator-login-refused`;
+  a package it did not build (or built for another wallet, changed, or published before) with
+  `simulator-package-unknown`; a device answer without the shape of a signed transfer with
+  `simulator-signature-malformed`; a call after `disconnect` with `simulator-closed`. These codes stay on the error
+  (`SparkSimulatorError.code`) for the tests; the sync service stores none of them. It stores `sparkErrorCode` of the
+  error (`src/sync/spark/spark-wallets.ts`), which knows no simulator and reads only the message, so each of these
+  failures is stored as `unknown` (test/sync/spark/simulator/spark-simulator.spec.ts pins it per failure).
 
 What it does not cover: real Spark leaves, FROST signing rounds and leaf swaps; the cryptographic check of the device's
 transfer signature (only its shape); on-chain deposits and withdrawals; token payments and Spark invoices; LNURL
