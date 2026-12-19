@@ -237,8 +237,12 @@ fetches its invoice itself and sends it as a BOLT11 destination; `GET
   optional `amountSats` (the amount the user chose for a pay request without a fixed amount, whole sats) and
   `seenAmountSats` (the amount the user saw before, for a renewal). 400 `DestinationUnrecognized` for text in no LNURL
   form or a broken LNURL, 400 `DestinationUnsupported` for LNURL-withdraw, -auth, -channel and, with `reason`
-  `hostNotAllowed` and its own `userMessage`, for a host that is not reachable (neither listed nor a public name over
-  https on the default port), 429 `LnurlLookupTooMany` while the account has 5 pending lookups. 201 with the lookup, `status` `pending`.
+  `hostNotAllowed` and its own `userMessage`, for every target that is no public `lnurlp` route of a listed DFX API
+  host (`LnurlHostList.listed`): a host that is not listed (also a third-party server the destination check answers
+  with `resolver` `device`), a Lightning address (`/.well-known/lnurlp/…`) and any other path of a listed host (the
+  DFX API has no Lightning-address route; only a pay request `/v1/lnurlp/<id>`, `/v1/plp`, `/v1/paymentLink/payment`
+  is looked up), and another scheme, port or user info; nothing is written then. 429 `LnurlLookupTooMany` while the
+  account has 5 pending lookups. 201 with the lookup, `status` `pending`.
 - `POST …/:id/renew` (no body): a new lookup of the same target and chosen amount with the amount the user saw (the old
   invoice's, else the old `seenAmountSats`), for a send whose quote or invoice ran out; a pending lookup is answered as
   it is. Counted against the same budget; 404 and 429 as above.
@@ -831,8 +835,10 @@ Response 200, `sends` always present (empty when there is none), each entry exac
 `POST /v1/wallet/destination` tells the wallet's one send field what it was given: the raw text of a QR code, a paste
 or a manual entry. The app sends the text as it is and shows what the answer says; it decodes nothing itself
 (section "Where the logic lives"). The route decodes its input and reads the family switches. It reaches no other
-service and reads no table besides the session: an LNURL or a Lightning address needs a lookup at another server, which
-only the sync service makes; this route never looks one up ([docs/architecture-rule.md](docs/architecture-rule.md)).
+service and reads no table besides the session: an LNURL or a Lightning address needs a lookup at another server, and
+this route never looks one up ([docs/architecture-rule.md](docs/architecture-rule.md)). The sync service looks up a
+target of a listed DFX API host (`resolver` `service`); a third-party LNURL server is asked by the device itself (owner
+decision D2, `resolver` `device`), never by this service.
 
 The route is behind the feature switch `destinationCheck` of `walletFeatures` (`GET /v1/wallet/config` answers it
 under `features`). Its value per environment is stated only in `src/config/environments/<env>.ts` (section "Features");
@@ -908,7 +914,10 @@ What the input can be:
   server: a public name over https on the default port without user info (`resolver` `device`: the device fetches the
   pay request and the invoice itself and sends that invoice as a BOLT11 destination; this service asks nothing there;
   `src/config/lnurl-hosts.ts`, [docs/spark-scan-to-pay.md](docs/spark-scan-to-pay.md), section 4; OpenCryptoPay only
-  on the fixed list); every other host answers `DestinationUnsupported` with `reason` `hostNotAllowed` and the sentence of that
+  on the fixed list). A listed DFX API host is never a third-party server: only its public `lnurlp` routes (a pay
+  request `/v1/lnurlp/<id>`, `/v1/plp`, `/v1/paymentLink/payment`) are resolved, so a Lightning address of such a host
+  (`name@api.dfx.swiss`, `/.well-known/lnurlp/…`; the DFX API has no such route) and every other path of it answer
+  `DestinationUnsupported` with `reason` `hostNotAllowed` as well (`LnurlHostList.reachable`); every other host answers `DestinationUnsupported` with `reason` `hostNotAllowed` and the sentence of that
   reason as `userMessage` ("This payment request leads to a server the wallet does not pay. …",
   `WALLET_ERROR_REASONS`), and LNURL-withdraw, -auth and -channel answer `DestinationUnsupported` as well. While the
   lookup is off every LNURL and Lightning address answers `DestinationUnsupported` as below.

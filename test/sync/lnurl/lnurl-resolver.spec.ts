@@ -308,6 +308,18 @@ describe('a plain LNURL-pay and a Lightning address', () => {
     // The resolver keeps what the target says; that a Lightning address of a DFX host never reaches it (the DFX API has
     // no such route) is the host list's (test/lnurl/lnurl-hosts.spec.ts).
   });
+
+  it('gives the offer no linkId for a callback on a public lnurlp route without an lnurlp id', async () => {
+    for (const callback of ['https://api.dfx.swiss/v1/plp?id=pl_1', 'https://api.dfx.swiss/v1/paymentLink/payment']) {
+      const { result, urls } = await resolve(plainPayRequest({ callback }));
+      expect([callback, result]).toMatchObject([callback, { status: 'amountRequired', offer: { callback } }]);
+      expect(result.status === 'amountRequired' && 'linkId' in result.offer).toBe(false);
+      expect(urls).toHaveLength(1);
+    }
+    // With an lnurlp id in the callback the offer names it.
+    const { result } = await resolve(plainPayRequest({ callback: CALLBACK }));
+    expect(result).toMatchObject({ status: 'amountRequired', offer: { linkId: LINK_ID } });
+  });
 });
 
 describe('the pay request', () => {
