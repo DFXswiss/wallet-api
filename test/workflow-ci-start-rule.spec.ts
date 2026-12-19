@@ -1651,6 +1651,15 @@ describe('CI start rule', () => {
     const required = guard.lifecycle.required_checks as Record<string, string[]>;
     expect(required).toEqual({ '.github/workflows/wallet-api-ci.yml': REQUIRED_CHECK_NAMES });
     expect(guard.lifecycle.required_workflows).toEqual(['.github/workflows/wallet-api-ci.yml']);
+    // The Hub of agent.dfx.swiss dispatches exactly lifecycle.light_workflows after a defect-free Review 1 (the job of
+    // the retired gate), with the inputs each declares among pr, head and base: the light workflow and no other
+    expect(guard.lifecycle.light_workflows).toEqual(['.github/workflows/wallet-api-ci.yml']);
+    const dispatch = triggersOf(ci).workflow_dispatch;
+    const dispatchInputs = isMapping(dispatch) && isMapping(dispatch.inputs) ? Object.keys(dispatch.inputs) : [];
+    expect(dispatchInputs.filter((name) => ['pr', 'head', 'base'].includes(name)).sort()).toEqual(['head', 'pr']);
+    expect(readFileSync(join(root, 'CONTRIBUTING.md'), 'utf8').replace(/\s+/g, ' ')).toContain(
+      'The Hub dispatches exactly the workflows that `lifecycle.light_workflows` of `.github/pr-guard.json` lists, `.github/workflows/wallet-api-ci.yml` and no other, and passes exactly the inputs each declares among `pr`, `head` and `base`.',
+    );
     // Draft and Ready are the author's (ADR-871 phase 3, ADR-1298): no auto-ready, and no workflow approval with it
     expect(guard.lifecycle.enabled).toBe(true);
     expect(guard.lifecycle.auto_ready).toBe(false);
