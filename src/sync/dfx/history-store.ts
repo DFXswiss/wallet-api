@@ -7,7 +7,7 @@ import { FiatCurrency, FiatMovementType, toCents } from '../../fiat/fiat-model';
 import type { Queryable } from '../database';
 import type { TransactionalDb } from '../prices/price-writer';
 import type { DfxRow } from './dfx-parser';
-import type { ChainTx, MatchedEntry } from './history-matcher';
+import type { ChainTx, MatchedEntry, StoredSparkPayment } from './history-matcher';
 
 /** An account is matched again at least this often, also without a change the due query sees (a reorg, for one). */
 export const REMATCH_AFTER_MINUTES = 10;
@@ -95,6 +95,26 @@ const ACCOUNTS = `SELECT DISTINCT "wallet_account_id" AS "id" FROM "btc_wallet_d
   UNION SELECT "wallet_account_id" FROM "dfx_link"
   UNION SELECT "wallet_account_id" FROM "wallet_history_entry"`;
 
+/** With the Spark payments in the history: an account with a payment of its Spark wallet has a history as well. */
+const SPARK_ACCOUNTS = `UNION SELECT "wallet_account_id" FROM "spark_payment"`;
+
+/** The payment methods of the Spark wallet the history lists, as `GET /v1/wallet/spark/payments` does. */
+const SPARK_METHODS = ['lightning', 'spark'];
+
+type SparkPaymentRow = {
+  id: string;
+  direction: StoredSparkPayment['direction'];
+  method: StoredSparkPayment['method'];
+  status: StoredSparkPayment['status'];
+  amount_sats: string;
+  fee_sats: string;
+  paid_at: Date;
+  updated_at: Date;
+  invoice: string | null;
+  description: string | null;
+  send_destination: string | null;
+};
+
 /**
  * The sync service's side of the merged history: what the matching job reads (the account's chain transactions and its
  * DFX rows) and writes (`wallet_history_entry`, `wallet_history_state`). The chain transactions of an account are those
@@ -113,8 +133,17 @@ export class HistoryStore {
    */
   constructor(
     private readonly db: TransactionalDb,
-    private readonly options: { fiatBalances: boolean } = { fiatBalances: false },
+    private readonly options: { fiatBalances: boolean; spark?: boolean } = { fiatBalances: false },
   ) {}
+
+  /**
+   * `spark`: the spark family is on (`walletFamilies.spark`), so a match takes the payments of the account's Spark
+   * wallet in (`spark_payment`), an account with such a payment has a history, and a payment stored or changed after
+   * the last match makes the account due. While it is false `spark_payment` is not read and nothing changes.
+   */
+  private get spark(): boolean {
+    return this.options.spark === true;
+  }
 
   /**
    * Accounts with a history ({@link ACCOUNTS}) whose history is due: never matched, its DFX rows or the movements of
@@ -133,8 +162,12 @@ export class HistoryStore {
       `(${column} > s."matched_at"
         OR (${column} > s."matched_at" - ${margin} AND ${column} <= now() - ${margin}))`;
     const addresses = accountAddressesSql({ account: 'a."id"', windowDays: '$4', activeWindowDays: '$5' });
+    const sparkWritten = this.spark
+      ? `OR EXISTS (
+              SELECT 1 FROM "spark_payment" p WHERE p."wallet_account_id" = a."id" AND ${written('p."updated_at"')})`
+      : '';
     const rows = await this.db.query<{ id: string }>(
-      `WITH "accounts" AS (${ACCOUNTS}),
+      `WITH "accounts" AS (${ACCOUNTS} ${this.spark ? SPARK_ACCOUNTS : ''}),
        "candidates" AS (
          SELECT a."id", s."matched_at",
            (s."wallet_account_id" IS NULL
@@ -147,6 +180,7 @@ export class HistoryStore {
               WHERE ${written('t."synced_at"')})
             OR EXISTS (
               SELECT 1 FROM "dfx_link" l WHERE l."wallet_account_id" = a."id" AND ${written('l."updated_at"')})
+            ${sparkWritten}
            ) AS "changed"
          FROM "accounts" a
          LEFT JOIN "wallet_history_state" s ON s."wallet_account_id" = a."id"
@@ -187,6 +221,7 @@ export class HistoryStore {
       dfx: DfxRow[],
       fiat: StoredFiatMovement[],
       addresses: string[],
+      spark: StoredSparkPayment[],
     ) => { entries: MatchedEntry[]; fingerprint: string },
   ): Promise<boolean> {
     return this.db.transaction(async (tx) => {
@@ -196,7 +231,8 @@ export class HistoryStore {
       const dfx = await this.dfxRows(tx, walletAccountId);
       const fiat = this.options.fiatBalances ? await this.fiatMovements(tx, walletAccountId) : [];
       const addresses = await this.addresses(tx, walletAccountId);
-      const result = match(chain, dfx, fiat, addresses);
+      const spark = this.spark ? await this.sparkPayments(tx, walletAccountId) : [];
+      const result = match(chain, dfx, fiat, addresses, spark);
       return this.replace(tx, walletAccountId, result.entries, result.fingerprint);
     });
   }
@@ -210,6 +246,44 @@ export class HistoryStore {
       [walletAccountId, ...REQUEST_WINDOWS],
     );
     return rows.map((row) => row.address);
+  }
+
+  /**
+   * The payments of the account's Spark wallet of the methods `GET /v1/wallet/spark/payments` lists, with the invoice
+   * the SDK reports, else the one the account's send named, and the Spark address a send went to (the rule of that
+   * route, README.md "Spark payments").
+   */
+  private async sparkPayments(tx: Queryable, walletAccountId: string): Promise<StoredSparkPayment[]> {
+    const rows = await tx.query<SparkPaymentRow>(
+      `SELECT p."id", p."direction", p."method", p."status", p."amount_sats"::text AS "amount_sats",
+         p."fee_sats"::text AS "fee_sats", p."paid_at", p."updated_at",
+         p."details" ->> 'invoice' AS "invoice", p."details" ->> 'description' AS "description",
+         (SELECT s."destination" FROM "spark_send_request" AS s
+          WHERE s."wallet_account_id" = p."wallet_account_id" AND s."payment_id" = p."id"
+          ORDER BY s."created_at" DESC, s."id" LIMIT 1) AS "send_destination"
+       FROM "spark_payment" AS p
+       WHERE p."wallet_account_id" = $1 AND p."method" = ANY($2::text[])
+       ORDER BY p."paid_at", p."id"`,
+      [walletAccountId, SPARK_METHODS],
+    );
+    return rows.map((row) => {
+      const destination = row.send_destination;
+      // A send stores its destination normalized: an invoice in lower case, `ln…` (as `paymentView` of the route reads it).
+      const sentToInvoice = destination !== null && destination.startsWith('ln');
+      return {
+        id: row.id,
+        direction: row.direction,
+        method: row.method,
+        status: row.status,
+        amountSats: BigInt(row.amount_sats),
+        feeSats: BigInt(row.fee_sats),
+        paidAt: new Date(row.paid_at),
+        updatedAt: new Date(row.updated_at),
+        invoice: row.invoice ?? (sentToInvoice ? destination : null),
+        address: destination !== null && !sentToInvoice ? destination : null,
+        description: row.description ?? null,
+      };
+    });
   }
 
   /** The movements of the account's fiat balances while its link is active, oldest first; none otherwise. */

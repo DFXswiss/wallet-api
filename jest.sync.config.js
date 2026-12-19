@@ -11,7 +11,10 @@
 // account events (stream, listener, migration `1799210000000-LiveAccountEvents`), of the speed-up of an unconfirmed
 // transaction (routes, migration `1799220000000-BitcoinSpeedUp`), of the e-mail login (routes, migration
 // `1799231000000-EmailLogin`), of the Waystone regtest experiment (routes, live path, sync job of its node, migrations
-// `1799240000000-WaystoneRegtest` and `1799250000000-WaystoneSharedMode`), and of the feature switches and
+// `1799240000000-WaystoneRegtest` and `1799250000000-WaystoneSharedMode`), of the destination check (test/destination/),
+// of the LNURL lookups of scan to pay (routes in test/lnurl/, resolver in test/sync/lnurl/, migration
+// `1799300000000-LnurlLookup`), and of the
+// feature switches and
 // their guard (`test/wallet-features.spec.ts`), with 100 % coverage of these modules: `npm run test:sync`. It also runs
 // the passkey database tests (`test/passkey/`), which are not counted in its coverage. The `*.db-spec.ts` tests need a
 // Postgres database that they wipe, named by SYNC_TEST_DATABASE_URL (docs/sync-service.md). The register test of the
@@ -51,7 +54,14 @@ module.exports = {
     '<rootDir>/test/wallet-features.spec.ts',
     // The fiat balances of the linked DFX account (endpoint side; the sync side is in test/sync/dfx/).
     '<rootDir>/test/fiat/**/*.spec.ts',
+    // The own Lightning address (step L1 of docs/lightning-address.md).
+    '<rootDir>/test/lightning-address/**/*.spec.ts',
+    '<rootDir>/test/lightning-address/**/*.db-spec.ts',
     '<rootDir>/test/fiat/**/*.db-spec.ts',
+    // The destination check of the send field.
+    '<rootDir>/test/destination/**/*.spec.ts',
+    // The LNURL lookups of scan to pay (endpoint side; the sync side is under test/sync/lnurl/).
+    '<rootDir>/test/lnurl/**/*.spec.ts',
     // The DFX account link and the merged history (endpoint side; the sync side is under test/sync/dfx/).
     '<rootDir>/test/dfx-history/**/*.spec.ts',
     // The pre-computed portfolio (sync job and routes).
@@ -149,9 +159,11 @@ module.exports = {
     'src/bitcoin/hardware-wallet.ts',
     // Step 4: the price routes (endpoint side).
     'src/prices/**/*.ts',
-    // Step 7: the lookups that wait for their sync.
+    // Step 7: the lookups; the LNURL lookups of scan to pay are answered from `lnurl_lookup`.
     'src/config/wallet-lookups.ts',
-    'src/lnurl/lnurl.service.ts',
+    'src/config/lnurl-hosts.ts',
+    'src/lnurl/**/*.ts',
+    'src/migrations/1799300000000-LnurlLookup.ts',
     'src/ens/ens.service.ts',
     // The central asset registry and the feature switches.
     'src/assets/**/*.ts',
@@ -164,6 +176,8 @@ module.exports = {
     // The fiat balances: the tables on the DFX link of the DFX history, and the route.
     'src/migrations/1799100000000-FiatBalance.ts',
     'src/fiat/**/*.ts',
+    // The destination check of the send field (its BOLT11 decoder is covered by `npm run test:spark`).
+    'src/destination/**/*.ts',
     // The pre-computed portfolio (endpoint side; the sync job is under src/sync/).
     'src/portfolio/**/*.ts',
     'src/migrations/1798800000000-PortfolioHistory.ts',

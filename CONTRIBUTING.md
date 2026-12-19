@@ -8,7 +8,10 @@ Changes to Wallet API come through a draft pull request against `develop`. Pull 
 Every endpoint reads and writes only the database of this service; only the separate sync service reaches providers
 and other programs; the passkey wallet talks to this service only, except the DFX login for buy, sell, the banking
 orders of the fiat balance, and granting the read-only DFX history credential, which the rule names (wallet data,
-balances and history included, never comes through it). The rule is
+balances and history included, never comes through it), and the device's own requests of scan to pay (owner decisions
+D1 and D2 of 2026-12-17: "after the user's yes the device fetches the invoice from the DFX API itself, host from its
+own fixed list, host and link id from the scanned text, signs only on exact match"; "Lightning addresses/LNURL-pay of
+any host: the device fetches pay request and invoice from the scanned host and pays exactly that invoice"). The rule is
 [docs/architecture-rule.md](docs/architecture-rule.md). It is binding and comes before every other section here. A pull
 request that adds an outbound call (HTTP, RPC, websocket, forwarding) to an endpoint, imports a network client outside
 `src/sync/`, or lets endpoint code call the sync service is rejected.
@@ -31,12 +34,14 @@ For Bitcoin and EVM, balances, prices, fees, input selection, destination checks
 submission belong in this service. The device holds the seed, derives an address from that seed, signs the WebAuthn
 challenge, and signs the unsigned payment. It returns the signed payment.
 
-Spark is merged and stays switched off by its switch `walletFamilies.spark` (`src/config/environments/<env>.ts`) until
-it follows the architecture rule; it is completed rule-conforming, with its network traffic through
-this service and the sync service, not from the device (there is no exception for Spark). This service may store the
-Spark address and return destination checks and prices from its database. LNURL and Lightning-address lookups go
-through this service, which answers from its database; only the sync service contacts the LNURL servers (until step
-7b of docs/sync-migration-plan.md they are switched off). A pull
+Spark stays switched off by its switch `walletFamilies.spark` (`src/config/environments/<env>.ts`) until it follows
+the architecture rule, and it is switched on only when it does; a pull request that switches it on before that is
+rejected (D1 and D2 do not change that). Its network traffic runs through this service and the sync service, not from the device; the only
+requests of the device to another host are the two of scan to pay that the architecture rule names (D1 and D2). This
+service stores the Spark address and returns destination checks and prices from its database. A lookup of a DFX
+payment link goes through this service, which answers from its database; only the sync service contacts the DFX API
+for it, and the device checks the invoice once more itself (D1). A Lightning address or an LNURL-pay of another host
+is fetched by the device itself (D2); this service makes no request to such a host and stores no lookup of it. A pull
 request that moves the seed or the private key into this service in plaintext is incomplete; a seed or an imported
 private key reaches it only as device-made ciphertext, section "Seeds: device-encrypted ciphertext only".
 
@@ -195,13 +200,18 @@ The heavy suites need a Postgres database. They are no required check and start 
   `1799172400000-OpaqueHistoryId`), of the live account events (the stream, its listener, and the triggers of the
   migration `1799210000000-LiveAccountEvents`), of the e-mail login (its routes, keys, throttle and secrets, and the
   migration `1799231000000-EmailLogin`), of the Waystone regtest experiment (its routes, the live path, the sync job of
-  its node, and the migration `1799240000000-WaystoneRegtest`), of the registration of the wallets' Lightning addresses
+  its node, and the migration `1799240000000-WaystoneRegtest`), of the destination check
+  (`POST /v1/wallet/destination`, `src/destination/`), of the LNURL lookups of scan to pay (the routes, the resolver
+  of the sync service, and the migration `1799300000000-LnurlLookup`), of the registration of the wallets' Lightning addresses
   against Breez's LNURL server on regtest (the job "Sync tests" builds and starts the server of docker-compose.yml,
   profile `lnurl`; docs/sync-service.md, "Tests"), among them the grants of the two database roles, and 100 % coverage
   of their
   modules; it also runs the passkey database tests (`test/passkey/`), which are not counted in its coverage.
 - `npm run test:spark` (Spark tests; needs `SYNC_TEST_DATABASE_URL` as well): the Spark endpoints, their tables and
-  grants, and 100 % coverage of `src/spark/` and the Spark migration.
+  grants, and 100 % coverage of `src/spark/` (the BOLT11 decoder of the destination check included) and the Spark
+  migrations (`1798200000000-SparkWallet`, `1798360000000-SparkIdentityProof`, `1799280000000-SparkSendRenew`,
+  `1799290000000-SparkSendSignContext`, `1799310000000-SparkSendLookup`, `1799320000000-SparkReceiveFiat`,
+  `1799330000000-SparkSwapPackage`, `1799340000000-SparkSendConfirmation`).
 
 The A38 job inventory (`.github/a38.json`) and the required checks of `.github/pr-guard.json` cover only the four light
 checks; the three heavy suites are listed as exclusions there. The rule that decides which checks start when is the
@@ -1161,7 +1171,7 @@ The feature configuration of this repository is in `src/config/environments/`: `
 (`environment-config.ts`) and listed in `index.ts`. Today it has three sections: `walletFamilies` (`bitcoin`, `spark`,
 `evm`, each `true` or `false`), `walletFeatures` (one switch per feature that is deployed before it is released, the
 list `WALLET_FEATURES` of `src/config/wallet-features.ts`, each `true` or `false`; README.md, "Features"), and
-`walletLookups` (`lnurl`, `ens`, each only `false` until step 7b of
+`walletLookups` (`lnurl`, `true` or `false`; `ens`, only `false` until step 7b of
 [docs/sync-migration-plan.md](docs/sync-migration-plan.md)). Feature switches live only in these files; no environment
 variable sets one (README.md, "Wallet families"; the Bitcoin sync is the exception named in point 5 below). Secrets
 and connection settings stay in environment variables. A new switch is a key of `EnvironmentConfig` or of one of its
@@ -1217,7 +1227,8 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    (`test/dfx-history/dfx-history-http.spec.ts`, `test/sync/dfx/dfx-config.spec.ts`, `test/sync/dfx/dfx-module.spec.ts`
    for `dfxHistory`, `test/ultra-feature-guard.spec.ts` for `ultra`, `test/business-receipts/business-receipt-http.spec.ts`
    for `businessReceipts`, `test/send/bitcoin-cancel.controller.spec.ts` and `test/send/bitcoin-cancel.spec.ts` for
-   `bitcoinCancel`, `test/send/bitcoin-speed-up.controller.spec.ts` and `test/send/bitcoin-speed-up.spec.ts` for
+   `bitcoinCancel`, `test/destination/destination-http.spec.ts` for `destinationCheck`, which has no sync job,
+   `test/send/bitcoin-speed-up.controller.spec.ts` and `test/send/bitcoin-speed-up.spec.ts` for
    `bitcoinSpeedUp`, `test/price-value.spec.ts` and `test/send/bitcoin-send-fiat.spec.ts` for `fiatValues`,
    `test/dfx-history/history-ids.spec.ts`, `test/dfx-history/dfx-history.spec.ts`,
    `test/bitcoin-account-answer.spec.ts`, `test/send/bitcoin-send.controller.spec.ts`,
@@ -1237,10 +1248,14 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    which stay on: while it is off, submit ignores the field whatever it holds, and while it is on it refuses a signed
    submit without a valid one after the family check, the session check, the JSON type check, the submit budget and
    the service's checks of the signed transaction and of an already queued payment (README.md, "Transaction
-   confirmation"). It is also a refusal of the Spark send, which takes no confirmation yet: while it is on,
-   `POST /v1/wallet/spark/send` and its `signature` answer 403 `TransactionConfirmationRequired` after the family
-   check, the session check and the validation of the body (`test/spark/spark-service.spec.ts`,
-   `test/spark/spark-http.spec.ts`).
+   confirmation"). It is also the confirmation of a Spark send: while it is on,
+   `POST /v1/wallet/spark/send/:id/confirm/begin` answers the challenge of a prepared send, `POST
+/v1/wallet/spark/send/:id/confirm` refuses a send without a valid `confirmation` (403
+   `TransactionConfirmationRequired`, 400 `TransactionConfirmationInvalid`), and `POST /v1/wallet/spark/send/:id/signature`
+   refuses the signature of a package whose amount and fee were not confirmed that way (403
+   `TransactionConfirmationRequired`), each after the family check, the session check and the validation of the body
+   (`test/spark/spark-confirmation.spec.ts`, `test/spark/spark-http.spec.ts`); while it is off the begin answers 403
+   `WalletFeatureDisabled` and the other two ignore it.
    `fiatValues` is also the response field `fiat` of `POST prepare`, a route that stays on: while it is off, prepare
    reads no price and answers without it (README.md, "Features"). Deviation: the broadcaster of the sync service follows a cancelling replacement (status
    `replaced`, no new broadcast of the payment while its replacement is out) whatever `bitcoinCancel` says; while it is
@@ -1318,7 +1333,10 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    ([docs/architecture-rule.md](docs/architecture-rule.md), the section "Where the logic lives" above, and REVIEW.md),
    which comes first; the lookups cannot be on before their sync exists. The feature `lightningAddress` needs `spark`
    and may stay off in `dev` while `spark` is off there, as part of this Spark exception, by the owner decision of
-   2026-12-16 given for step L1 of the Lightning address (pull request #174: every switch of the step stays off). Where they are on is stated only in
+   2026-12-16 given for step L1 of the Lightning address (pull request #174: every switch of the step stays off). The
+   feature `destinationCheck` (the destination check of scan to pay) may stay off in `dev` against this point as well,
+   a recorded exception by the owner decision of 2026-12-19: it leads to Spark payments, and Spark runs on mainnet on
+   every deployed server (docs/sync-service.md), so no payment is made on Develop. Where they are on is stated only in
    `src/config/environments/<env>.ts`. Recommendation: record them as explicit exceptions for Develop, or switch them
    on in `dev` by an isolated configuration pull request on a person's order once the architecture rule allows it. `loc.ts` is the configuration of local runs; its switches are set per switch
    on a person's order (for example one the app's full-stack E2E needs against this service). No test depends on the
@@ -1448,8 +1466,8 @@ request that added this section changed no behaviour):
 
 Switching a feature on or off is a one-line change. This applies to every per-environment on/off value of this
 repository: `walletFamilies` and `walletFeatures` in `src/config/environments/<env>.ts`, and any comparable
-per-environment switch added later. `walletLookups` is no switch yet: it accepts only `false` until its sync exists
-(README.md, "Lookups"), so switching a lookup on is a code change of its own.
+per-environment switch added later, among them `walletLookups.lnurl`. `walletLookups.ens` is no switch yet: it
+accepts only `false` until its sync exists (README.md, "Lookups"), so switching it on is a code change of its own.
 
 - Switching a feature on or off in an environment is a change of exactly one line of code: the line of that switch for
   that environment in its versioned configuration file (`src/config/environments/<env>.ts`).

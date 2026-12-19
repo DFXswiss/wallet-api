@@ -19,6 +19,7 @@ import { AuthenticatedRequest, SessionGuard } from '../auth/session.guard';
 import { SparkFamilyGuard } from './spark-family.guard';
 import {
   AnswerSignRequestDto,
+  ConfirmSparkSendDto,
   CreateSparkReceiveDto,
   CreateSparkSendDto,
   RefuseSignRequestDto,
@@ -26,6 +27,7 @@ import {
   SignSparkSendDto,
   SparkIdentityChallengeDto,
   SparkPaymentsQueryDto,
+  SparkSendsQueryDto,
   StartSparkSessionDto,
   queryNumber,
 } from './spark.dto';
@@ -124,6 +126,11 @@ export class SparkController {
     return this.spark.createSend(request.walletAccountId as string, dto);
   }
 
+  @Get('sends')
+  sends(@Req() request: AuthenticatedRequest, @Query() query: SparkSendsQueryDto) {
+    return this.spark.sends(request.walletAccountId as string, query.open === 'true');
+  }
+
   @Get('send/:id')
   send(@Req() request: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) {
     return this.spark.send(request.walletAccountId as string, id);
@@ -136,6 +143,25 @@ export class SparkController {
     @Body() dto: SignSparkSendDto,
   ) {
     return this.spark.signSend(request.walletAccountId as string, id, dto.signature);
+  }
+
+  /** No body: the send goes back to be prepared again as it was requested. */
+  @Post('send/:id/renew')
+  renewSend(@Req() request: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) {
+    return this.spark.renewSend(request.walletAccountId as string, id);
+  }
+
+  /**
+   * The user confirmed the prepared send: while `transactionPasskeyConfirmation` is on with its `confirmation`, which is
+   * checked and used up before the device signs anything; a send that needs a leaf swap is then swapped once.
+   */
+  @Post('send/:id/confirm')
+  confirmSend(
+    @Req() request: AuthenticatedRequest,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: ConfirmSparkSendDto,
+  ) {
+    return this.spark.confirmSend(request.walletAccountId as string, id, request.walletSessionKey, dto.confirmation);
   }
 
   @Post('send/:id/refusal')

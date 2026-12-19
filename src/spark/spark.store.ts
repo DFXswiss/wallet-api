@@ -1,11 +1,19 @@
 /**
  * The SQL of the Spark endpoints (docs/spark-spike.md, step S1). Every statement reads or writes only the Spark tables
- * of migrations 1798200000000-SparkWallet and 1798360000000-SparkIdentityProof and the account's stored Spark address;
- * nothing here reaches Spark, Breez or the SSP. Writes name only the columns the `wallet_api` role may write.
+ * of migrations 1798200000000-SparkWallet, 1798360000000-SparkIdentityProof, 1799280000000-SparkSendRenew,
+ * 1799310000000-SparkSendLookup and 1799340000000-SparkSendConfirmation, the account's stored Spark address and its LNURL
+ * lookups (`lnurl_lookup`), reads the current price the sync service keeps (`price_quote`), and uses up the passkey
+ * challenge of a confirmation (`confirmSendWith`, `useTransactionConfirmation`); nothing here reaches Spark, Breez or
+ * the SSP. Writes name only the columns the `wallet_api` role may write.
  */
+import { walletError } from '../common/wallet-error';
 import { SPARK_OPEN_INVOICE_PREDICATE } from '../migrations/1798200000000-SparkWallet';
 import { SPARK_OPEN_IDENTITY_INDEX } from '../migrations/1798360000000-SparkIdentityProof';
+import { PRICE_ASSET } from '../prices/price-periods';
+import { LnurlLookupRow, toLookup } from '../lnurl/lnurl-lookup.store';
+import type { ScanToPayOffer } from '../lnurl/lnurl-offer';
 import type { SparkIdentityPurpose } from './spark-identity-proof';
+import type { BalanceQuote } from './spark-balance-fiat';
 
 /** True for the error of a session on an identity that another account's open session holds already. */
 export function isOpenIdentityConflict(error: unknown): boolean {
@@ -62,15 +70,34 @@ export type SignRequestRow = {
 
 export type SignRequestStatusRow = { status: string; expired: boolean };
 
+/**
+ * The code of a refusal for size: the device's answer or signature was not stored because it was too large (413
+ * `SparkAnswerTooLarge`). The device refuses the sign request, or closes the send, with it instead of sending the
+ * same bytes again; either way the send ends `failed` with this error code.
+ */
+export const SPARK_ANSWER_TOO_LARGE_CODE = 'answer-too-large';
+
+/** The payment methods of the SDK that the payment list answers; a payment of another method is not listed. */
+export const LISTED_PAYMENT_METHODS = ['lightning', 'spark'] as const;
+
+/**
+ * A payment of the list, as stored by the sync service. `direction` and `status` are closed sets of the table (its
+ * CHECK constraints), `method` is one of `LISTED_PAYMENT_METHODS` (the query lists no other).
+ */
 export type PaymentRow = {
   id: string;
-  direction: string;
-  method: string;
-  status: string;
+  direction: 'send' | 'receive';
+  method: (typeof LISTED_PAYMENT_METHODS)[number];
+  status: 'pending' | 'completed' | 'failed';
   amountSats: number;
   feeSats: number;
   paidAt: Date;
-  details: unknown;
+  /** The BOLT11 invoice the SDK reports with a Lightning payment, or null. */
+  invoice: string | null;
+  /** The description the SDK reports with a Lightning payment, or null. */
+  description: string | null;
+  /** The destination of the account's send that made this payment (`spark_send_request.payment_id`), or null. */
+  sendDestination: string | null;
 };
 
 export type ReceiveRow = {
@@ -78,19 +105,63 @@ export type ReceiveRow = {
   method: string;
   amountSats: number | null;
   description: string | null;
+  /**
+   * For an invoice asked for in fiat (migration 1799320000000-SparkReceiveFiat): the amount the user entered and the
+   * price it was converted with, once, into `amountSats`; null for one asked for in sats or without an amount.
+   */
+  fiat: SendFiat | null;
   status: string;
   paymentRequest: string | null;
   errorCode: string | null;
+  /** The time of the completed payment of the request's invoice, as the sync service stored it; null without one. */
+  paidAt: Date | null;
+  /** The id of that payment in `spark_payment`; null without one. */
+  paymentId: string | null;
   createdAt: Date;
   updatedAt: Date;
+};
+
+/** The fiat amount of a send and the price it was converted with (`price_quote`), as the endpoints store them. */
+export type SendFiat = { amount: string; currency: string; price: number; priceTime: Date };
+
+export type SendQuoteRow = { price: number; sourceTime: Date; syncedAt: Date };
+
+/** The lookup a send of a scanned LNURL-pay or OpenCryptoPay link was made from, with its offer as it was then. */
+export type SendLnurl = { lookupId: string; offer: ScanToPayOffer };
+
+export type NewSend = {
+  destination: string;
+  amountSats: number | null;
+  clientRequestId: string | null;
+  fiat: SendFiat | null;
+  /** For a send of a lookup (migration 1799310000000-SparkSendLookup); absent or null otherwise. */
+  lnurl?: SendLnurl | null;
 };
 
 export type SendRow = {
   id: string;
   destination: string;
   amountSats: number | null;
+  /** The request id of the device, or null for a send without one. */
+  clientRequestId: string | null;
+  /** Set when the amount was entered in fiat: `amountSats` is its conversion at `price`. */
+  fiat: SendFiat | null;
+  /** Set for a send of a lookup: its id and its offer, whose invoice is `destination`. */
+  lnurl: SendLnurl | null;
   status: string;
   package: unknown;
+  /** With `package`: the sign context of the leaves it gives away, as the sync service stored it; else null. */
+  signContext: unknown;
+  /** Set while the send is prepared without a package: the value of the leaves a swap gives away first. */
+  swapSats: number | null;
+  /** When the device said the user confirmed the send with its swap, or null. */
+  confirmedAt: Date | null;
+  /**
+   * The passkey confirmation of the send (feature `transactionPasskeyConfirmation`, migration
+   * 1799340000000-SparkSendConfirmation): when wallet-api took it and the amount and fee it was bound to; all null
+   * without one.
+   */
+  passkeyConfirmation: { at: Date; amountSat: number; feeSat: number } | null;
   amountSat: number | null;
   feeSat: number | null;
   target: unknown;
@@ -110,10 +181,17 @@ function sats(value: unknown): number | null {
 }
 
 const SIGN_REQUEST_COLUMNS = `"id", "job", "job_ref", "signer", "method", "request", "created_at", "expires_at"`;
-const RECEIVE_COLUMNS = `"id", "method", "amount_sats", "description", "status", "payment_request", "error_code",
-  "created_at", "updated_at"`;
-const SEND_COLUMNS = `"id", "destination", "amount_sats", "status", "package", "amount_sat", "fee_sat", "target",
+const RECEIVE_COLUMNS = `"id", "method", "amount_sats", "description", "fiat_amount", "fiat_currency", "fiat_price",
+  "fiat_price_time", "status", "payment_request", "error_code", "created_at", "updated_at"`;
+const SEND_COLUMNS = `"id", "destination", "amount_sats", "client_request_id", "fiat_amount", "fiat_currency",
+  "fiat_price", "fiat_price_time", "status", "package", "sign_context", "swap_sats", "confirmed_at",
+  "passkey_confirmed_at", "confirmed_amount_sat", "confirmed_fee_sat", "amount_sat",
+  "fee_sat", "target", "lnurl_lookup_id", "lnurl_offer",
   "payment_id", "error_code", "created_at", "prepared_at", "signed_at", "published_at", "expires_at", "updated_at"`;
+/** The sends that count against the open cap of an account. */
+const OPEN_SEND_STATUSES = `('requested', 'prepared', 'signed', 'publishing')`;
+/** The sends that are not final: the open ones, and those whose publish has no certain outcome yet. */
+const UNFINISHED_SEND_STATUSES = `('requested', 'prepared', 'signed', 'publishing', 'unknown')`;
 
 function toSignRequest(row: any): SignRequestRow {
   return {
@@ -128,15 +206,31 @@ function toSignRequest(row: any): SignRequestRow {
   };
 }
 
+/** The four fiat columns of a send or a receive request: all four are set or none (the checks of the migrations). */
+function toFiat(row: any): SendFiat | null {
+  return row.fiat_amount === null
+    ? null
+    : {
+        amount: row.fiat_amount,
+        currency: row.fiat_currency,
+        price: Number(row.fiat_price),
+        priceTime: row.fiat_price_time,
+      };
+}
+
 function toReceive(row: any): ReceiveRow {
   return {
     id: row.id,
     method: row.method,
     amountSats: sats(row.amount_sats),
     description: row.description,
+    fiat: toFiat(row),
     status: row.status,
     paymentRequest: row.payment_request,
     errorCode: row.error_code,
+    // A request that was just inserted has no payment columns.
+    paidAt: row.paid_at ?? null,
+    paymentId: row.paid_payment_id ?? null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -147,8 +241,24 @@ function toSend(row: any): SendRow {
     id: row.id,
     destination: row.destination,
     amountSats: sats(row.amount_sats),
+    clientRequestId: row.client_request_id,
+    fiat: toFiat(row),
+    // Both lookup columns are set or none (the check of migration 1799310000000-SparkSendLookup).
+    lnurl: row.lnurl_lookup_id === null ? null : { lookupId: row.lnurl_lookup_id, offer: row.lnurl_offer },
     status: row.status,
     package: row.package,
+    signContext: row.sign_context,
+    swapSats: sats(row.swap_sats),
+    confirmedAt: row.confirmed_at,
+    // All three are set or none (the check of migration 1799340000000-SparkSendConfirmation).
+    passkeyConfirmation:
+      row.passkey_confirmed_at === null || row.passkey_confirmed_at === undefined
+        ? null
+        : {
+            at: row.passkey_confirmed_at,
+            amountSat: sats(row.confirmed_amount_sat) as number,
+            feeSat: sats(row.confirmed_fee_sat) as number,
+          },
     amountSat: sats(row.amount_sat),
     feeSat: sats(row.fee_sat),
     target: row.target,
@@ -334,6 +444,20 @@ export class SparkStore {
       : undefined;
   }
 
+  /** The current prices of one bitcoin as the sync service keeps them (`price_quote`), one per currency it has. */
+  async priceQuotes(): Promise<BalanceQuote[]> {
+    const rows = await this.db.query(
+      `SELECT "currency", "price", "source_time", "synced_at" FROM "price_quote" WHERE "asset" = $1 ORDER BY "currency"`,
+      [PRICE_ASSET],
+    );
+    return rows.map((row) => ({
+      currency: row.currency,
+      price: Number(row.price),
+      sourceTime: new Date(row.source_time),
+      syncedAt: new Date(row.synced_at),
+    }));
+  }
+
   /** The pending, unexpired sign requests of the account, oldest first. */
   async pendingSignRequests(accountId: string, limit: number): Promise<SignRequestRow[]> {
     const rows = await this.db.query(
@@ -385,12 +509,23 @@ export class SparkStore {
     return row ? { status: row.status, expired: row.expired === true } : undefined;
   }
 
+  /**
+   * The Lightning and Spark payments of the account, newest first; `offset` and `limit` count these payments only.
+   * A payment of another method of the SDK (a token, an on-chain deposit or withdrawal) is not listed: its amount is
+   * no amount in sats of this wallet's balance history, and this service starts none. With each payment the
+   * destination of the account's send that made it, the newest when several name it.
+   */
   async payments(accountId: string, offset: number, limit: number): Promise<PaymentRow[]> {
     const rows = await this.db.query(
-      `SELECT "id", "direction", "method", "status", "amount_sats", "fee_sats", "paid_at", "details"
-       FROM "spark_payment" WHERE "wallet_account_id" = $1
-       ORDER BY "paid_at" DESC, "id" OFFSET $2 LIMIT $3`,
-      [accountId, offset, limit],
+      `SELECT p."id", p."direction", p."method", p."status", p."amount_sats", p."fee_sats", p."paid_at",
+              p."details" ->> 'invoice' AS "invoice", p."details" ->> 'description' AS "description",
+              (SELECT s."destination" FROM "spark_send_request" AS s
+               WHERE s."wallet_account_id" = p."wallet_account_id" AND s."payment_id" = p."id"
+               ORDER BY s."created_at" DESC, s."id" LIMIT 1) AS "send_destination"
+       FROM "spark_payment" AS p
+       WHERE p."wallet_account_id" = $1 AND p."method" = ANY($4::text[])
+       ORDER BY p."paid_at" DESC, p."id" OFFSET $2 LIMIT $3`,
+      [accountId, offset, limit, [...LISTED_PAYMENT_METHODS]],
     );
     return rows.map((row) => ({
       id: row.id,
@@ -400,7 +535,9 @@ export class SparkStore {
       amountSats: sats(row.amount_sats) as number,
       feeSats: sats(row.fee_sats) as number,
       paidAt: row.paid_at,
-      details: row.details,
+      invoice: row.invoice ?? null,
+      description: row.description ?? null,
+      sendDestination: row.send_destination ?? null,
     }));
   }
 
@@ -422,68 +559,213 @@ export class SparkStore {
   /** Inserts a receive request unless the account already has `maxOpen` open ones; undefined when refused. */
   async createReceive(
     accountId: string,
-    request: { method: string; amountSats: number | null; description: string | null },
+    request: { method: string; amountSats: number | null; description: string | null; fiat: SendFiat | null },
     maxOpen: number,
   ): Promise<ReceiveRow | undefined> {
+    const { fiat } = request;
     const [row] = await this.underRequestLock(accountId, (tx) =>
       tx.query(
         `WITH created AS (
-           INSERT INTO "spark_receive_request" ("wallet_account_id", "method", "amount_sats", "description")
-           SELECT $1::uuid, $2::text, $3::bigint, $4::text
+           INSERT INTO "spark_receive_request" ("wallet_account_id", "method", "amount_sats", "description",
+             "fiat_amount", "fiat_currency", "fiat_price", "fiat_price_time")
+           SELECT $1::uuid, $2::text, $3::bigint, $4::text, $7::numeric, $8::text, $9::double precision,
+             $10::timestamptz
            WHERE (SELECT count(*) FROM "spark_receive_request"
                   WHERE "wallet_account_id" = $1 AND "status" = 'requested') < $5
            RETURNING ${RECEIVE_COLUMNS}
          )
          SELECT created.*, pg_notify($6, created."id"::text) IS NULL AS "notified" FROM created`,
-        [accountId, request.method, request.amountSats, request.description, maxOpen, SPARK_CHANNELS.receive],
+        [
+          accountId,
+          request.method,
+          request.amountSats,
+          request.description,
+          maxOpen,
+          SPARK_CHANNELS.receive,
+          fiat?.amount ?? null,
+          fiat?.currency ?? null,
+          fiat?.price ?? null,
+          fiat?.priceTime ?? null,
+        ],
       ),
     );
     return row ? toReceive(row) : undefined;
   }
 
+  /**
+   * A receive request of the account, with the payment of its invoice when the sync service has stored one: the
+   * earliest completed incoming payment of the account whose invoice (`details.invoice`, which the sync service keeps
+   * of every Lightning payment) is the request's. Only a `bolt11` request is matched: a Spark address is not paid once.
+   */
   async receive(accountId: string, id: string): Promise<ReceiveRow | undefined> {
     const [row] = await this.db.query(
-      `SELECT ${RECEIVE_COLUMNS} FROM "spark_receive_request" WHERE "id" = $1 AND "wallet_account_id" = $2`,
+      `SELECT request.*, payment."id" AS "paid_payment_id", payment."paid_at" AS "paid_at"
+       FROM (SELECT ${RECEIVE_COLUMNS}, "wallet_account_id" FROM "spark_receive_request"
+             WHERE "id" = $1 AND "wallet_account_id" = $2) AS request
+       LEFT JOIN LATERAL (
+         SELECT "id", "paid_at" FROM "spark_payment"
+         WHERE "wallet_account_id" = request."wallet_account_id" AND "direction" = 'receive'
+           AND "status" = 'completed' AND request."method" = 'bolt11'
+           AND lower("details" ->> 'invoice') = lower(request."payment_request")
+         ORDER BY "paid_at", "id" LIMIT 1
+       ) AS payment ON true`,
       [id, accountId],
     );
     return row ? toReceive(row) : undefined;
   }
 
   /**
-   * Inserts a send request unless the account already has `maxOpen` open ones or, for an invoice, a send to the same
-   * invoice that is open or whose outcome is not known yet (the unique index of the migration decides that, also for
-   * two requests at the same time); undefined when refused.
+   * Inserts a send request and answers it with `created` true. A request id the account used before answers the send
+   * of that id instead, with `created` false: the lock of the account makes the second of two requests with one id see
+   * the first. Undefined when refused: the account already has `maxOpen` open sends or, for an invoice, a send to the
+   * same invoice that is open or whose outcome is not known yet (the unique index of the migration decides that).
    */
   async createSend(
     accountId: string,
-    request: { destination: string; amountSats: number | null },
+    request: NewSend,
     maxOpen: number,
-  ): Promise<SendRow | undefined> {
-    const [row] = await this.underRequestLock(accountId, (tx) =>
-      tx.query(
+  ): Promise<{ row: SendRow; created: boolean } | undefined> {
+    return this.underRequestLock(accountId, async (tx) => {
+      if (request.clientRequestId !== null) {
+        const [existing] = await tx.query(
+          `SELECT ${SEND_COLUMNS} FROM "spark_send_request" WHERE "wallet_account_id" = $1 AND "client_request_id" = $2`,
+          [accountId, request.clientRequestId],
+        );
+        if (existing) {
+          return { row: toSend(existing), created: false };
+        }
+      }
+      const [row] = await tx.query(
         `WITH created AS (
-           INSERT INTO "spark_send_request" ("wallet_account_id", "destination", "amount_sats")
-           SELECT $1::uuid, $2::text, $3::bigint
+           INSERT INTO "spark_send_request" ("wallet_account_id", "destination", "amount_sats", "client_request_id",
+             "fiat_amount", "fiat_currency", "fiat_price", "fiat_price_time", "lnurl_lookup_id", "lnurl_offer")
+           SELECT $1::uuid, $2::text, $3::bigint, $6::uuid, $7::numeric, $8::text, $9::double precision, $10::timestamptz,
+             $11::uuid, $12::jsonb
            WHERE (SELECT count(*) FROM "spark_send_request"
-                  WHERE "wallet_account_id" = $1 AND "status" IN ('requested', 'prepared', 'signed', 'publishing')) < $4
+                  WHERE "wallet_account_id" = $1 AND "status" IN ${OPEN_SEND_STATUSES}) < $4
            ON CONFLICT ("wallet_account_id", "destination") WHERE ${SPARK_OPEN_INVOICE_PREDICATE} DO NOTHING
            RETURNING ${SEND_COLUMNS}
          )
          SELECT created.*, pg_notify($5, created."id"::text) IS NULL AS "notified" FROM created`,
-        [accountId, request.destination, request.amountSats, maxOpen, SPARK_CHANNELS.send],
-      ),
+        [
+          accountId,
+          request.destination,
+          request.amountSats,
+          maxOpen,
+          SPARK_CHANNELS.send,
+          request.clientRequestId,
+          request.fiat?.amount ?? null,
+          request.fiat?.currency ?? null,
+          request.fiat?.price ?? null,
+          request.fiat?.priceTime ?? null,
+          request.lnurl?.lookupId ?? null,
+          request.lnurl ? JSON.stringify(request.lnurl.offer) : null,
+        ],
+      );
+      return row ? { row: toSend(row), created: true } : undefined;
+    });
+  }
+
+  /** The LNURL lookup of the account (table `lnurl_lookup`), or undefined for an unknown id or another account's. */
+  async lnurlLookup(accountId: string, id: string): Promise<LnurlLookupRow | undefined> {
+    const [row] = await this.db.query(
+      `SELECT "id", "kind", "target", "address", "amount_sats", "seen_amount_sats", "status", "error_code", "offer",
+         "requested_at", "resolved_at"
+       FROM "lnurl_lookup" WHERE "id" = $1 AND "wallet_account_id" = $2`,
+      [id, accountId],
+    );
+    return row ? toLookup(row) : undefined;
+  }
+
+  /** The send of the account with the device's request id, or undefined. */
+  async sendByClientRequest(accountId: string, clientRequestId: string): Promise<SendRow | undefined> {
+    const [row] = await this.db.query(
+      `SELECT ${SEND_COLUMNS} FROM "spark_send_request" WHERE "wallet_account_id" = $1 AND "client_request_id" = $2`,
+      [accountId, clientRequestId],
     );
     return row ? toSend(row) : undefined;
   }
 
-  /** True when the account has a send to the invoice `destination` that is open or whose outcome is not known yet. */
-  async hasUnsettledSendTo(accountId: string, destination: string): Promise<boolean> {
-    const rows = await this.db.query(
-      `SELECT 1 FROM "spark_send_request"
+  /**
+   * The id of the account's send to the invoice `destination` that is open or whose outcome is not known yet, or
+   * undefined when it has none.
+   */
+  async unsettledSendTo(accountId: string, destination: string): Promise<string | undefined> {
+    const [row] = await this.db.query(
+      `SELECT "id" FROM "spark_send_request"
        WHERE "wallet_account_id" = $1 AND "destination" = $2 AND ${SPARK_OPEN_INVOICE_PREDICATE} LIMIT 1`,
       [accountId, destination],
     );
+    return row?.id;
+  }
+
+  /** The current price of one bitcoin in `currency` as the sync service keeps it, or undefined when it has none. */
+  async quote(currency: string): Promise<SendQuoteRow | undefined> {
+    const [row] = await this.db.query(
+      `SELECT "price", "source_time", "synced_at" FROM "price_quote" WHERE "asset" = $1 AND "currency" = $2`,
+      [PRICE_ASSET, currency],
+    );
+    return row
+      ? { price: Number(row.price), sourceTime: new Date(row.source_time), syncedAt: new Date(row.synced_at) }
+      : undefined;
+  }
+
+  /**
+   * Sends a send back to be prepared again (`requested`) and notifies the sync service: one that is `prepared`
+   * (whether its package has expired or not), or one the sync service set `expired`, in both cases only when the
+   * device never signed it. The trigger of migration 1799280000000-SparkSendRenew clears the old package and restarts
+   * the request timeout. An `expired` send is open again afterwards, so it is renewed only while the account has fewer
+   * than `maxOpen` open sends and, for an invoice, no other send that is open or not settled; the lock of the account
+   * makes both counts see every send committed before. Returns false when nothing was renewed.
+   */
+  async renewSend(accountId: string, id: string, maxOpen: number): Promise<boolean> {
+    const rows = await this.underRequestLock(accountId, (tx) =>
+      tx.query(
+        `WITH renewed AS (
+           UPDATE "spark_send_request" AS renewing SET "status" = 'requested', "updated_at" = now()
+           WHERE renewing."id" = $1 AND renewing."wallet_account_id" = $2
+             AND renewing."signed_at" IS NULL AND renewing."signature" IS NULL
+             AND (renewing."status" = 'prepared' OR (renewing."status" = 'expired'
+               AND (SELECT count(*) FROM "spark_send_request"
+                    WHERE "wallet_account_id" = $2 AND "status" IN ${OPEN_SEND_STATUSES}) < $3
+               AND NOT EXISTS (SELECT 1 FROM "spark_send_request"
+                               WHERE "wallet_account_id" = $2 AND "id" <> $1
+                                 AND "destination" = renewing."destination" AND ${SPARK_OPEN_INVOICE_PREDICATE})))
+           RETURNING renewing."id"
+         )
+         SELECT pg_notify($4, "id"::text) FROM renewed`,
+        [id, accountId, maxOpen, SPARK_CHANNELS.send],
+      ),
+    );
     return rows.length > 0;
+  }
+
+  /**
+   * The sends of the account a device has to know about, newest first: those that are not final (`requested`,
+   * `prepared`, `signed`, `publishing`, `unknown`), at most `limits.unfinished` of them, and, unless `unfinishedOnly`,
+   * those that became final within the last `limits.finalSeconds`, at most `limits.final` of them (the ones that ended
+   * last). A final send no longer changes, so `updated_at` is when it became final.
+   */
+  async listSends(
+    accountId: string,
+    unfinishedOnly: boolean,
+    limits: { unfinished: number; final: number; finalSeconds: number },
+  ): Promise<SendRow[]> {
+    const rows = await this.db.query(
+      `SELECT ${SEND_COLUMNS} FROM (
+         (SELECT * FROM "spark_send_request"
+          WHERE "wallet_account_id" = $1 AND "status" IN ${UNFINISHED_SEND_STATUSES}
+          ORDER BY "created_at" DESC, "id" LIMIT $2)
+         UNION ALL
+         (SELECT * FROM "spark_send_request"
+          WHERE "wallet_account_id" = $1 AND "status" NOT IN ${UNFINISHED_SEND_STATUSES}
+            AND NOT $5::boolean AND "updated_at" > now() - make_interval(secs => $4)
+          ORDER BY "updated_at" DESC, "id" LIMIT $3)
+       ) AS listed
+       ORDER BY "created_at" DESC, "id"`,
+      [accountId, limits.unfinished, limits.final, limits.finalSeconds, unfinishedOnly],
+    );
+    return rows.map(toSend);
   }
 
   async send(accountId: string, id: string): Promise<SendRow | undefined> {
@@ -496,36 +778,102 @@ export class SparkStore {
 
   /**
    * Stores the device's signature of a prepared, unexpired package and notifies the sync service. Returns false when
-   * the send is not prepared (or has expired).
+   * the send is not prepared (or has expired), or is prepared without a package (it waits for its leaf swap).
    */
-  async signSend(accountId: string, id: string, signature: unknown): Promise<boolean> {
+  async signSend(accountId: string, id: string, signature: unknown, confirmed = false): Promise<boolean> {
+    // With `confirmed` (feature `transactionPasskeyConfirmation` on): only a package whose amount and fee are exactly
+    // those of the send's passkey confirmation, checked in this statement, so a package prepared anew in between is not
+    // signed under an older confirmation.
     const rows = await this.db.query(
       `WITH signed AS (
          UPDATE "spark_send_request" SET
            "status" = 'signed', "signature" = $3::jsonb, "signed_at" = now(), "updated_at" = now()
-         WHERE "id" = $1 AND "wallet_account_id" = $2 AND "status" = 'prepared'
+         WHERE "id" = $1 AND "wallet_account_id" = $2 AND "status" = 'prepared' AND "package" IS NOT NULL
            AND ("expires_at" IS NULL OR "expires_at" > now())
+           AND (NOT $5::boolean OR ("passkey_confirmed_at" IS NOT NULL
+             AND "confirmed_amount_sat" = "amount_sat" AND "confirmed_fee_sat" = "fee_sat"))
          RETURNING "id"
        )
        SELECT pg_notify($4, "id"::text) FROM signed`,
-      [id, accountId, JSON.stringify(signature), SPARK_CHANNELS.send],
+      [id, accountId, JSON.stringify(signature), SPARK_CHANNELS.send, confirmed],
     );
     return rows.length > 0;
   }
 
   /**
+   * Stores that the user confirmed a prepared send that waits for a leaf swap (no package yet, `swap_sats` set), and
+   * notifies the sync service, which then carries out that one swap. Once per prepared send: returns false when the
+   * send is confirmed already, is not prepared, has a package, or has expired.
+   */
+  async confirmSend(accountId: string, id: string): Promise<boolean> {
+    const rows = await this.db.query(
+      `WITH confirmed AS (
+         UPDATE "spark_send_request" SET "confirmed_at" = now(), "updated_at" = now()
+         WHERE "id" = $1 AND "wallet_account_id" = $2 AND "status" = 'prepared' AND "package" IS NULL
+           AND "swap_sats" IS NOT NULL AND "confirmed_at" IS NULL AND "expires_at" > now()
+         RETURNING "id"
+       )
+       SELECT pg_notify($3, "id"::text) FROM confirmed`,
+      [id, accountId, SPARK_CHANNELS.send],
+    );
+    return rows.length > 0;
+  }
+
+  /**
+   * Stores the passkey confirmation of a prepared send (feature `transactionPasskeyConfirmation`) in one transaction:
+   * `use` uses the checked confirmation up (`useTransactionConfirmation`), then the send is marked confirmed with the
+   * amount and fee of `target`, only while it is still prepared, unexpired, unconfirmed and has exactly the amount,
+   * fee and swap the confirmation was bound to. A send that waits for its leaf swap is confirmed for the swap in the
+   * same statement (`confirmed_at`), and the sync service is notified. Throws 400 `TransactionConfirmationInvalid`
+   * when the send changed meanwhile, which rolls the use of the confirmation back.
+   */
+  async confirmSendWith(
+    accountId: string,
+    id: string,
+    target: { amountSat: number; feeSat: number; swapSats: number | null },
+    use: (tx: Pick<SparkDb, 'query'>) => Promise<void>,
+  ): Promise<void> {
+    await this.db.transaction(async (tx) => {
+      await use(tx);
+      const rows = await tx.query(
+        `WITH confirmed AS (
+           UPDATE "spark_send_request" SET
+             "passkey_confirmed_at" = now(), "confirmed_amount_sat" = "amount_sat", "confirmed_fee_sat" = "fee_sat",
+             "confirmed_at" = CASE WHEN "package" IS NULL AND "swap_sats" IS NOT NULL
+               THEN coalesce("confirmed_at", now()) ELSE "confirmed_at" END,
+             "updated_at" = now()
+           WHERE "id" = $1 AND "wallet_account_id" = $2 AND "status" = 'prepared' AND "passkey_confirmed_at" IS NULL
+             AND "amount_sat" = $3 AND "fee_sat" = $4 AND "swap_sats" IS NOT DISTINCT FROM $5::bigint
+             AND ("expires_at" IS NULL OR "expires_at" > now())
+           RETURNING "id"
+         )
+         SELECT pg_notify($6, "id"::text) FROM confirmed`,
+        [id, accountId, target.amountSat, target.feeSat, target.swapSats, SPARK_CHANNELS.send],
+      );
+      if (rows.length === 0) {
+        throw walletError(400, 'TransactionConfirmationInvalid');
+      }
+    });
+  }
+
+  /**
    * Closes a prepared send the device will not sign (the user declined, or the package did not match what the user
    * confirmed) with the device's code, and notifies the sync service. Returns false when the send is not prepared.
+   * The send ends `refused`, with one exception: the code `answer-too-large` (`SPARK_ANSWER_TOO_LARGE_CODE`) ends it
+   * `failed`. With it the device closes a send whose signature this service did not store because it was too large
+   * (413 `SparkAnswerTooLarge`): nobody declined that payment, it could not be made, and a sign request the device
+   * refuses with the same code ends its send the same way (the sync service, `failed` with `answer-too-large`).
    */
   async refuseSend(accountId: string, id: string, code: string): Promise<boolean> {
     const rows = await this.db.query(
       `WITH refused AS (
-         UPDATE "spark_send_request" SET "status" = 'refused', "error_code" = $3, "updated_at" = now()
+         UPDATE "spark_send_request"
+         SET "status" = CASE WHEN $3 = $5 THEN 'failed' ELSE 'refused' END, "error_code" = $3, "updated_at" = now()
          WHERE "id" = $1 AND "wallet_account_id" = $2 AND "status" = 'prepared'
          RETURNING "id"
        )
        SELECT pg_notify($4, "id"::text) FROM refused`,
-      [id, accountId, code, SPARK_CHANNELS.send],
+      [id, accountId, code, SPARK_CHANNELS.send, SPARK_ANSWER_TOO_LARGE_CODE],
     );
     return rows.length > 0;
   }

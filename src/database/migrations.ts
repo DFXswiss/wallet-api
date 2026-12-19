@@ -47,6 +47,13 @@ import { WaystoneRegtest1799240000000 } from '../migrations/1799240000000-Waysto
 import { WaystoneSharedMode1799250000000 } from '../migrations/1799250000000-WaystoneSharedMode';
 import { WaystoneQueueCheck1799260000000 } from '../migrations/1799260000000-WaystoneQueueCheck';
 import { WaystoneWelcomeGrant1799270000000 } from '../migrations/1799270000000-WaystoneWelcomeGrant';
+import { SparkSendRenew1799280000000 } from '../migrations/1799280000000-SparkSendRenew';
+import { SparkSendSignContext1799290000000 } from '../migrations/1799290000000-SparkSendSignContext';
+import { LnurlLookup1799300000000 } from '../migrations/1799300000000-LnurlLookup';
+import { SparkSendLookup1799310000000 } from '../migrations/1799310000000-SparkSendLookup';
+import { SparkReceiveFiat1799320000000 } from '../migrations/1799320000000-SparkReceiveFiat';
+import { SparkSwapPackage1799330000000 } from '../migrations/1799330000000-SparkSwapPackage';
+import { SparkSendConfirmation1799340000000 } from '../migrations/1799340000000-SparkSendConfirmation';
 
 /** Every migration, in order. The data source of the migration CLI and the tests use this list. */
 export const WALLET_MIGRATIONS = [
@@ -99,4 +106,11 @@ export const WALLET_MIGRATIONS = [
   WaystoneSharedMode1799250000000,
   WaystoneQueueCheck1799260000000,
   WaystoneWelcomeGrant1799270000000,
+  SparkSendRenew1799280000000,
+  SparkSendSignContext1799290000000,
+  LnurlLookup1799300000000,
+  SparkSendLookup1799310000000,
+  SparkReceiveFiat1799320000000,
+  SparkSwapPackage1799330000000,
+  SparkSendConfirmation1799340000000,
 ];

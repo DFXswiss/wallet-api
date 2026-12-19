@@ -1,0 +1,161 @@
+import { WalletErrors, walletError } from '../common/wallet-error';
+import { LnurlHostList } from '../config/lnurl-hosts';
+import { isBip21, parseBip21 } from '../destination/bip21';
+import { LnurlLookupRow, LnurlLookupStore } from './lnurl-lookup.store';
+import { readLnurlTarget } from './lnurl-target';
+
+export const LNURL_LOOKUP_LIMITS = {
+  /** Pending lookups per account; a scan makes one, a renewal one more. */
+  maxPending: 5,
+  /** Longest wait of `GET lookups/:id` for the sync service's answer. */
+  maxWaitSeconds: 20,
+  /** How often a waiting request reads the row again. */
+  pollIntervalMs: 250,
+} as const;
+
+export type LnurlLookupRequest = { input: string; amountSats?: number; seenAmountSats?: number };
+
+/**
+ * The text a lookup reads. For a BIP-21 URI that is its `lightning` value: the destination check answers the lookup of
+ * that value (`lnurlPay` or `lightningAddress`), with or without an address next to it, and the client sends what was
+ * scanned. Every other text is read as it is. Undefined for a URI the destination check refuses as well: a malformed
+ * one, one without `lightning` (refused as unrecognized), and one with a `req-` parameter (refused as unsupported).
+ */
+function lookupText(input: string): string | 'unsupported' | undefined {
+  const text = input.trim();
+  if (!isBip21(text)) {
+    return text;
+  }
+  const uri = parseBip21(text);
+  if (uri?.unknownRequired) {
+    return 'unsupported';
+  }
+  return uri?.lightning ?? undefined;
+}
+
+function iso(date: Date | null): string | null {
+  return date ? new Date(date).toISOString() : null;
+}
+
+/** A lookup as the routes answer it: the request, its status and, once resolved, the offer or the failure. */
+export function lookupView(row: LnurlLookupRow) {
+  return {
+    id: row.id,
+    kind: row.kind,
+    target: row.target,
+    address: row.address,
+    amountSats: row.amountSats,
+    seenAmountSats: row.seenAmountSats,
+    status: row.status,
+    errorCode: row.errorCode,
+    offer: row.offer,
+    requestedAt: iso(row.requestedAt),
+    resolvedAt: iso(row.resolvedAt),
+  };
+}
+
+/**
+ * The LNURL lookups of scan to pay (docs/spark-scan-to-pay.md): the routes check what was scanned, write it, and answer
+ * what the sync service wrote back. They reach nothing but the database (docs/architecture-rule.md); the host list is
+ * the one the sync service asks before every request (src/config/lnurl-hosts.ts).
+ */
+export class LnurlLookupService {
+  constructor(
+    private readonly store: LnurlLookupStore,
+    private readonly hosts: LnurlHostList,
+    private readonly now: () => number = Date.now,
+    private readonly sleep: (ms: number) => Promise<void> = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  ) {}
+
+  /**
+   * Stores a lookup of an LNURL-pay or a Lightning address of a listed DFX API host. A third-party server is no lookup
+   * (owner decision D2, reversed flow): the device fetches its invoice itself, and this service fetches nothing of it.
+   * The codes of the destination check answer what cannot be looked up: 400 `DestinationUnrecognized` for text in no
+   * LNURL form or a broken LNURL, 400 `DestinationUnsupported` for LNURL-withdraw, -auth, -channel, and with the reason
+   * `hostNotAllowed` for a host that is not listed (also a third-party server the destination check answers with
+   * `resolver` `device`). 429 `LnurlLookupTooMany` while the account has its maximum of pending lookups. A BIP-21 URI
+   * is looked up by its `lightning` value (`lookupText`).
+   */
+  async create(accountId: string, request: LnurlLookupRequest) {
+    const text = lookupText(request.input);
+    if (text === 'unsupported') {
+      throw WalletErrors.destinationUnsupported();
+    }
+    // A target whose stored form (the percent-encoded URL) is longer than the table holds is `malformed` here
+    // (`lnurlTargetFits`), so it is refused with 400 before the insert.
+    const read = text === undefined ? undefined : readLnurlTarget(text);
+    if (!read || ('refused' in read && read.refused === 'malformed')) {
+      throw WalletErrors.destinationUnrecognized();
+    }
+    if ('refused' in read) {
+      throw WalletErrors.destinationUnsupported();
+    }
+    if (!this.hosts.listed(read.target.url)) {
+      throw WalletErrors.destinationHostNotAllowed();
+    }
+    const row = await this.store.create(
+      accountId,
+      {
+        kind: read.target.kind,
+        target: read.target.url.toString(),
+        address: read.target.address ?? null,
+        amountSats: request.amountSats ?? null,
+        seenAmountSats: request.seenAmountSats ?? null,
+      },
+      LNURL_LOOKUP_LIMITS.maxPending,
+    );
+    if (!row) {
+      throw walletError(429, 'LnurlLookupTooMany');
+    }
+    return lookupView(row);
+  }
+
+  /**
+   * Looks a resolved lookup up again (the invoice or the quote ran out before the payment was signed): a new lookup of
+   * the same target and chosen amount, with the amount the user saw (the old invoice's, else the old amount the user
+   * saw), so a merchant who changed the amount meanwhile ends the new lookup `amountChanged`, never a silent new amount.
+   * A pending lookup is answered as it is. 404 `LnurlLookupNotFound`, 429 `LnurlLookupTooMany` as for a new lookup.
+   */
+  async renew(accountId: string, id: string) {
+    const old = await this.store.lookup(accountId, id);
+    if (!old) {
+      throw walletError(404, 'LnurlLookupNotFound');
+    }
+    if (old.status === 'pending') {
+      return lookupView(old);
+    }
+    const row = await this.store.create(
+      accountId,
+      {
+        kind: old.kind,
+        target: old.target,
+        address: old.address,
+        amountSats: old.amountSats,
+        seenAmountSats: old.offer?.invoice?.amountSats ?? old.seenAmountSats,
+      },
+      LNURL_LOOKUP_LIMITS.maxPending,
+    );
+    if (!row) {
+      throw walletError(429, 'LnurlLookupTooMany');
+    }
+    return lookupView(row);
+  }
+
+  /**
+   * The lookup of the account; with `waitSeconds` (at most `maxWaitSeconds`), waits on the database while it is pending,
+   * until the time is up or the client has gone. 404 `LnurlLookupNotFound` for an unknown id or another account's.
+   */
+  async lookup(accountId: string, id: string, waitSeconds = 0, signal?: { aborted: boolean }) {
+    const deadline = this.now() + Math.min(waitSeconds, LNURL_LOOKUP_LIMITS.maxWaitSeconds) * 1000;
+    for (;;) {
+      const row = await this.store.lookup(accountId, id);
+      if (!row) {
+        throw walletError(404, 'LnurlLookupNotFound');
+      }
+      if (row.status !== 'pending' || this.now() >= deadline || signal?.aborted) {
+        return lookupView(row);
+      }
+      await this.sleep(LNURL_LOOKUP_LIMITS.pollIntervalMs);
+    }
+  }
+}

@@ -1,4 +1,5 @@
 import type { WalletEnvironment } from '../../config/environment';
+import { readWalletFamilies } from '../../config/wallet-families';
 import type { SyncJob } from '../job-runner';
 import type { SyncLogger } from '../logger';
 import type { SyncModuleFactory } from '../sync-app';
@@ -190,8 +191,8 @@ export function matchJob(
       const due = await matches.dueAccounts(batch + 1);
       for (const account of due.slice(0, batch)) {
         try {
-          await matches.rematch(account, (chain, dfx, fiat, addresses) => {
-            const entries = matchHistory(chain, dfx, fiat, addresses);
+          await matches.rematch(account, (chain, dfx, fiat, addresses, spark) => {
+            const entries = matchHistory(chain, dfx, fiat, addresses, spark);
             return { entries, fingerprint: fingerprint(entries) };
           });
           matched += 1;
@@ -220,19 +221,25 @@ export function matchJob(
  * The DFX history part of the sync service. It has no jobs while the feature `dfxHistory` is off; while it is on, the
  * matching job runs, and the link job too when the DFX API and the credential key are configured. The matching takes
  * the movements of the fiat balances in only while `fiatBalances` is on as well (`fiatOn`, the switch of the fiat
- * balance part, src/sync/dfx/dfx-fiat-config.ts); otherwise the history is the same as without the fiat balances.
+ * balance part, src/sync/dfx/dfx-fiat-config.ts); otherwise the history is the same as without the fiat balances. It
+ * takes the payments of the Spark wallet in only while the spark family is on (`sparkOn`, `walletFamilies.spark`).
  */
 export const dfxModule =
   (
     featureOn?: (environment: WalletEnvironment) => boolean,
     fiatOn: (environment: WalletEnvironment) => boolean = fiatBalancesEnabled,
+    sparkOn: (environment: WalletEnvironment) => boolean = (name) => readWalletFamilies(name).spark,
   ): SyncModuleFactory =>
   ({ env, config, db, log, trigger }) => {
     const dfx = readDfxSyncConfig(env, config.environment, featureOn);
     if (!dfx.enabled) {
       return { jobs: [] };
     }
-    const jobs = [matchJob(new HistoryStore(db, { fiatBalances: fiatOn(config.environment) }), log, trigger)];
+    const store = new HistoryStore(db, {
+      fiatBalances: fiatOn(config.environment),
+      spark: sparkOn(config.environment),
+    });
+    const jobs = [matchJob(store, log, trigger)];
     if (dfx.link === null) {
       log.warn('DFX link sync not configured: SYNC_DFX_API_URL and SYNC_DFX_CREDENTIAL_KEY are unset');
     } else {

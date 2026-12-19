@@ -20,6 +20,8 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 //   check of `feeRateSatPerVb` in `POST /v1/wallet/bitcoin/:blockchain/prepare` (422 `FeeRateOutOfRange`, and
 //   `feeRateLimits` in its answer; README.md, "GET fees" and "POST prepare"); while off, both routes answer as before
 //   the feature (BitcoinSendService.prepare, ChainService.fees).
+// - `destinationCheck`: `POST /v1/wallet/destination`, what the text of a QR code, a paste or a manual entry is and
+//   which family pays it (README.md, "Destination").
 // - `dfxHistory`: the DFX account link and the merged history of chain and DFX business transactions
 //   (`/v1/wallet/dfx-link`, `/v1/wallet/history`; README.md, "DFX history"), and its sync jobs.
 // - `emailPasswordLogin`: `POST /v1/wallet/email/prelogin`, `register`, `login` and `password`, a wallet account that
@@ -67,9 +69,10 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 //   signal `POST /v1/wallet/session/activity` belongs to no switch.
 // - `transactionPasskeyConfirmation`: `POST /v1/wallet/bitcoin/:blockchain/prepare/:prepareId/confirm/begin`, the
 //   passkey ceremony bound to one prepared payment, and the field `confirmation` that `POST submit` of the Bitcoin and
-//   Ultra routes then require before they queue a signed payment (README.md, "Transaction confirmation"); while on,
-//   the Spark send (`POST /v1/wallet/spark/send` and its `signature`), which takes no confirmation yet, answers 403
-//   `TransactionConfirmationRequired`; while off, the begin route answers 403 `WalletFeatureDisabled`, submit ignores
+//   Ultra routes then require before they queue a signed payment (README.md, "Transaction confirmation"), and for a
+//   Spark send `POST /v1/wallet/spark/send/:id/confirm/begin` and the field `confirmation` that
+//   `POST /v1/wallet/spark/send/:id/confirm` then requires before the device signs anything (README.md, "Spark
+//   sends"); while off, both begin routes answer 403 `WalletFeatureDisabled`, submit and the Spark confirmation ignore
 //   `confirmation` and the Spark send works, exactly as before the feature.
 // - `ultra`: the DFX Ultra 2-of-3 multisig account, the routes `/v1/wallet/ultra/:blockchain/*` (README.md, "DFX
 //   Ultra").
@@ -111,6 +114,7 @@ export const WALLET_FEATURES = [
   'businessReceipts',
   'chainReceipts',
   'customFeeRate',
+  'destinationCheck',
   'dfxHistory',
   'emailPasswordLogin',
   'fiatBalances',

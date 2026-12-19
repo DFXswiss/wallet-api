@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { HttpException, Injectable, Optional } from '@nestjs/common';
 import { DataSource, EntityManager } from 'typeorm';
-import { useTransactionConfirmation } from '../../bitcoin/bitcoin-send.store';
+import { useTransactionConfirmation } from '../../passkey/transaction-confirmation-use';
 import { CheckedConfirmation, TransactionConfirmations } from '../../bitcoin/transaction-confirmations';
 import { walletError } from '../../common/wallet-error';
 import { WAYSTONE_CONFIRMATION_BLOCKCHAIN, stablePrepare, waystoneTxid } from './live-confirmation';

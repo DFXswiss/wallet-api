@@ -115,17 +115,30 @@ export function decodeWalletAddresses(network: BitcoinNetwork, raw: unknown): De
 }
 
 /**
- * A destination is any standard address on the route's network: P2PKH, P2SH, P2WPKH, P2WSH, or P2TR. An address that
- * is valid on another Bitcoin network answers 400 `DestinationWrongNetwork`; anything else 400 `DestinationInvalid`.
+ * Reads a destination: any standard address on `network` (P2PKH, P2SH, P2WPKH, P2WSH, or P2TR). `wrongNetwork` for an
+ * address that is valid on another Bitcoin network, undefined for anything else. Never throws; `decodeDestination` of
+ * the payment routes and `POST /v1/wallet/destination` both decide with it.
  */
-export function decodeDestination(network: BitcoinNetwork, raw: string): DecodedAddress {
+export function readDestination(network: BitcoinNetwork, raw: string): DecodedAddress | 'wrongNetwork' | undefined {
   const decoded = decodeFor(network.params, raw);
   if (decoded) {
     return decoded;
   }
   const others = [MAINNET_PARAMS, TESTNET_PARAMS, REGTEST_PARAMS].filter((params) => params !== network.params);
-  if (others.some((params) => decodeFor(params, raw))) {
+  return others.some((params) => decodeFor(params, raw)) ? 'wrongNetwork' : undefined;
+}
+
+/**
+ * A destination is any standard address on the route's network: P2PKH, P2SH, P2WPKH, P2WSH, or P2TR. An address that
+ * is valid on another Bitcoin network answers 400 `DestinationWrongNetwork`; anything else 400 `DestinationInvalid`.
+ */
+export function decodeDestination(network: BitcoinNetwork, raw: string): DecodedAddress {
+  const decoded = readDestination(network, raw);
+  if (decoded === 'wrongNetwork') {
     throw walletError(400, 'DestinationWrongNetwork');
   }
-  throw walletError(400, 'DestinationInvalid');
+  if (!decoded) {
+    throw walletError(400, 'DestinationInvalid');
+  }
+  return decoded;
 }
