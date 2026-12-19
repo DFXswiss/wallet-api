@@ -8,7 +8,7 @@ export const PrdEnvironment: EnvironmentConfig = {
     spark: false, // Spark and Lightning: spark addresses, LNURL and Lightning-address lookup (403 while off)
     evm: false, // EVM: ENS lookup, ethereum addresses (403 while off)
   },
-  // The lookups (README.md, "Lookups"): 403 LookupDisabled while off. ens stays off until its sync exists.
+  // The lookups (README.md, "Lookups"): 403 LookupDisabled while off.
   walletLookups: {
     lnurl: false, // LNURL-pay and Lightning-address lookup through the sync service (docs/spark-scan-to-pay.md)
     ens: false, // ENS name and reverse lookup

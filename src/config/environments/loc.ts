@@ -9,9 +9,9 @@ export const LocEnvironment: EnvironmentConfig = {
     spark: false, // Spark and Lightning: spark addresses, LNURL and Lightning-address lookup (403 while off)
     evm: false, // EVM: ENS lookup, ethereum addresses (403 while off)
   },
-  // The lookups (README.md, "Lookups"): 403 LookupDisabled while off. ens stays off until its sync exists.
+  // The lookups (README.md, "Lookups"): 403 LookupDisabled while off.
   walletLookups: {
-    lnurl: true, // LNURL-pay and Lightning-address lookup through the sync service (docs/spark-scan-to-pay.md)
+    lnurl: false, // LNURL-pay and Lightning-address lookup through the sync service (docs/spark-scan-to-pay.md)
     ens: false, // ENS name and reverse lookup
   },
   // Features deployed switched off until they are released: 403 WalletFeatureDisabled while off. A test that needs a
