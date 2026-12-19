@@ -1425,19 +1425,14 @@ request that added this section changed no behaviour):
   `WALLET_PRICE_HISTORY_URL` is set, the sync service writes no prices, and while no price is stored the price routes,
   `fiatValues` and the portfolio answer 503 `PricesNotSynced`. Recommendation: a price simulator for Develop and
   Staging.
-- Partly met: Spark has a simulator (docs/sync-service.md, "Spark simulator"). Outside `prd` the sync service accepts
-  only `SPARK_BACKEND=simulator` and refuses the SDK, a missing value and a Breez API key, and a second guard refuses
-  any SDK instance on mainnet; `prd` refuses the simulator. The simulator covers the Spark wallet flow with the real
-  device signatures (login, Lightning receive, claims, signed send packages), sends between simulated wallets and to a
-  simulated external sink and a play-money faucet, with mainnet formats only and no network. It also holds a simulated
-  LNURL server (Lightning-address register and LNURL-pay); only the job `spark.address` reaches its register, and only
-  while the wallet feature `lightningAddress` is on (`src/config/environments/<env>.ts`), with the DNS lookup of that
-  job's route check. It does not cover real leaves, FROST rounds and leaf swaps, the
-  cryptographic check of the device's transfer signature, on-chain deposits and withdrawals, tokens and Spark invoices.
-  Remaining deviation: the formats are those of mainnet (addresses `spark1…`, invoices `lnbc…`, the mainnet SSP key),
-  because the device accepts no others; a pasted address or invoice of the real network is paid only inside the
-  simulator's ledger. Recommendation: switch `walletFamilies.spark` on outside `prd` only with `SPARK_BACKEND=simulator`
-  deployed (a configuration pull request of its own).
+- Deviation by the owner's decision: Spark runs on mainnet on every deployed server (README.md, "Spark addresses";
+  docs/sync-service.md, "Spark"). While `walletFamilies.spark` is on, the sync service of Develop, Staging and
+  Production alike runs the Breez SDK on mainnet with `SPARK_BREEZ_API_KEY`, and refuses to start its Spark part
+  without that key; a deployed server has no other Spark backend and no switch for one. The Spark simulator is a test
+  double for isolated offline automated tests only (docs/sync-service.md, "Spark simulator: a test double only"): it
+  lives in `test/support/spark-simulator/`, which the default build never compiles, and is reached only by the tests,
+  the hermetic entrypoint `test/support/sync-hermetic-main.ts` and the Docker stage `e2e` (`docker build --target e2e`,
+  start command `sync-hermetic`), which no release workflow builds.
 - Deviation: the lookups (`walletLookups.lnurl`, `ens`) accept only `false` until their sync exists
   (docs/sync-migration-plan.md, step 7b), and no LNURL or ENS mock exists yet. Recommendation: their mocks come with
   their sync.
