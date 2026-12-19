@@ -220,6 +220,13 @@ describe('a Spark send of an LNURL lookup', () => {
       { ...offer, invoice: { ...invoice, bolt11: dfxInvoice({ sats: SATS + 1 }) } },
       { ...offer, invoice: { ...invoice, amountMsat: SATS * 1000 + 1 } },
       { ...offer, invoice: { ...invoice, amountSats: SATS + 1 } },
+      // An invoice of 1500 msat as a resolver before the whole-sats rule stored it: 1.5 sats.
+      {
+        ...offer,
+        minSendableMsat: 1500,
+        maxSendableMsat: 1500,
+        invoice: { ...invoice, bolt11: dfxInvoice({ hrp: 'lnbc15n' }), amountMsat: 1500, amountSats: 1.5 },
+      },
       { ...offer, metadata: '[["text/plain","Evil - CHF 4.5"]]' },
       { ...offer, invoice: { ...invoice, bolt11: dfxInvoice({ hrp: `lntb${SATS * 10}n` }) } },
       { ...offer, invoice: { ...invoice, bolt11: 'spark1nothing' } },

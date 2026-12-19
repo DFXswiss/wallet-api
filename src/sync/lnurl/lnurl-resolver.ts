@@ -206,6 +206,10 @@ function readOpenCryptoPay(
 function chooseAmount(offer: ScanToPayOffer, request: LnurlResolveRequest): number | undefined {
   if (offer.minSendableMsat === offer.maxSendableMsat) {
     const fixed = offer.minSendableMsat;
+    // A fixed amount that is no whole number of sats cannot be paid: the wallet stores, shows and confirms sats.
+    if (fixed % MSAT_PER_SAT !== 0) {
+      fail('malformedAnswer');
+    }
     if (request.seenAmountSats !== undefined && request.seenAmountSats * MSAT_PER_SAT !== fixed) {
       fail('amountChanged', offer);
     }

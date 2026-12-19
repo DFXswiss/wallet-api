@@ -534,6 +534,8 @@ export class SparkService {
     if (
       destination?.kind !== 'bolt11' ||
       destination.invoice.amountMsat !== BigInt(offer.invoice.amountMsat) ||
+      // Whole sats only: a send stores, shows and confirms sats, never a part of one.
+      !Number.isSafeInteger(offer.invoice.amountSats) ||
       offer.invoice.amountSats * 1000 !== offer.invoice.amountMsat ||
       destination.invoice.descriptionHash !== sha256Hex(offer.metadata)
     ) {

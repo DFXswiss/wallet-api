@@ -294,6 +294,18 @@ describe('a plain LNURL-pay and a Lightning address', () => {
     expect(urls).toHaveLength(1);
   });
 
+  it('refuses a fixed amount that is no whole number of sats as malformedAnswer, before the callback', async () => {
+    for (const msat of [1500, 1, SATS * 1000 + 1]) {
+      const fixed = plainPayRequest({ minSendable: msat, maxSendable: msat });
+      const { result, urls } = await resolve(fixed, { pr: dfxInvoice({ hrp: 'lnbc15n' }) });
+      expect([msat, result]).toEqual([msat, { status: 'failed', code: 'malformedAnswer' }]);
+      expect(urls).toHaveLength(1);
+    }
+    // A range whose bounds are no whole sats still takes a whole chosen amount within them.
+    const range = plainPayRequest({ minSendable: 1500, maxSendable: SATS * 1000 + 500 });
+    expect(await code(range, undefined, { amountSats: SATS })).toBe('invoice');
+  });
+
   it('keeps the kind and the address of a Lightning address', async () => {
     const url = new URL('https://api.dfx.swiss/.well-known/lnurlp/alice');
     const net = network(plainPayRequest({ callback: 'https://api.dfx.swiss/v1/lnurlp/cb/alice' }));

@@ -17,7 +17,16 @@ import { lnurlModule } from '../../../src/sync/lnurl/lnurl-module';
 import { LnurlSyncStore } from '../../../src/sync/lnurl/lnurl-store';
 import { SyncMetrics } from '../../../src/sync/metrics';
 import type { SyncContext } from '../../../src/sync/sync-app';
-import { CALLBACK, LINK, NOW, SATS, dfxInvoice, encodeLnurl, ocpPayRequest } from '../../lnurl/lnurl.fixtures';
+import {
+  CALLBACK,
+  LINK,
+  NOW,
+  SATS,
+  dfxInvoice,
+  encodeLnurl,
+  ocpPayRequest,
+  plainPayRequest,
+} from '../../lnurl/lnurl.fixtures';
 import { MemoryLogger } from '../support/fakes';
 import { freshSchema, syncDatabase, testDatabaseUrl } from '../support/database';
 
@@ -305,6 +314,41 @@ describe('lnurl_lookup: table, grants, the store of the endpoints and of the syn
       },
       resolvedAt: expect.any(String),
     });
+  });
+
+  it('ends a fixed amount that is no whole number of sats as malformedAnswer, and renews such a lookup', async () => {
+    const service = new LnurlLookupService(store, PRD, () => NOW);
+    const created = await service.create(ACCOUNT, { input: LINK });
+    // A plain pay request of the listed host with a fixed amount of 1500 msat, and its invoice of 1500 msat.
+    const fetch = jest.fn(async (url: string) =>
+      url.startsWith(CALLBACK)
+        ? json({ pr: dfxInvoice({ hrp: 'lnbc15n' }) })
+        : json(plainPayRequest({ minSendable: 1500, maxSendable: 1500 })),
+    );
+    const context: SyncContext = {
+      env: {},
+      config: {
+        environment: 'prd',
+        databaseUrl: testDatabaseUrl(),
+        health: { host: '127.0.0.1', port: 0 },
+        staleAfterMs: 1,
+      },
+      db: sync,
+      metrics: new SyncMetrics(),
+      log: new MemoryLogger(),
+      trigger: () => undefined,
+    };
+    const module = await lnurlModule({ enabled: () => true, fetch, now: () => NOW })(context);
+    await module.jobs[0].run();
+    // The renewal stores a new lookup with no amount the user saw: nothing of 1.5 sats reaches the bigint column.
+    const renewed = await service.renew(ACCOUNT, created.id);
+    expect(renewed).toMatchObject({ status: 'pending', target: LINK, seenAmountSats: null });
+    expect(await service.lookup(ACCOUNT, created.id)).toMatchObject({
+      status: 'failed',
+      errorCode: 'malformedAnswer',
+      offer: null,
+    });
+    expect(fetch.mock.calls.map(([url]) => url)).toEqual([LINK]);
   });
 
   it('migrates down and up again', async () => {
