@@ -36,6 +36,8 @@ those means is no budget evidence.
 | Schedule: Release pull request status        | 50450345324: Post release pull request statuses                                                                                                                            |        12 s | pass                   |
 | Schedule: release gate                       | 50450063031: Judge pull requests into main (the verdict job skipped)                                                                                                       |        52 s | pass                   |
 
+`main` has had no push since #219 (2026-12-19); no event of `main` is measured here.
+
 A verdict is `pass` only when every run of the chain has completed and the total keeps 600 s, `fail` when the counted
 jobs already exceed it, and `blocked` while a run is pending or data is missing. The held runs of #229 add runner time
 only once a maintainer approves them; what such runs took before (about 54 s) is an observed estimate, no bound and no

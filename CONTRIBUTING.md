@@ -757,8 +757,7 @@ runs that no workflow starts any more (the second light run and the follow-ups i
 of the gate, the guard and `a38 pr event`, which the Hub replaced), the recorded runs of the same changes add up to
 `develop` 353 to 419, `staging` 508 and 362 and `main` 338 runner-seconds, and a reviewed head of a feature branch to 279 (`test/ci-budget.fixtures.ts` names every run, the method and
 what was not read per run; `test/ci-budget.spec.ts` checks the budget, the boundary and that the workflows still
-match). The first pushes with the current workflows are measured job by job in
-[docs/ci-runner-budget.md](docs/ci-runner-budget.md): `develop` 229ada7 357 s, `staging` 7dbbb2e 584 s. These are
+match). [docs/ci-runner-budget.md](docs/ci-runner-budget.md) measures job by job the first push with the current workflows, `develop` 229ada7 (357 s counted, blocked while the runs of #229 are held), and `staging` 7dbbb2e (584 s), a push from before #219 reached `staging` whose chain adds up to 365 s without its rollout-only light run. These are
 measurements of single runs, no hard maximum: the light job Test alone took 130 to 212 s in them.
 
 ### The Hub starts the light checks
