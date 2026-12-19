@@ -1,7 +1,7 @@
 import { Client } from 'pg';
-import { emptyLedger, readLedger } from '../../../../src/sync/spark/simulator/simulator-ledger';
-import { LEDGER_TABLE, PostgresLedgerStore } from '../../../../src/sync/spark/simulator/simulator-store';
-import { SparkSimulatorError } from '../../../../src/sync/spark/simulator/simulator-error';
+import { emptyLedger, readLedger } from '../../../support/spark-simulator/simulator-ledger';
+import { LEDGER_TABLE, PostgresLedgerStore } from '../../../support/spark-simulator/simulator-store';
+import { SparkSimulatorError } from '../../../support/spark-simulator/simulator-error';
 import { testDatabaseUrl } from '../../support/database';
 
 /** The simulator's own database next to the test database: `<name>_spark_simulator`, made afresh. */

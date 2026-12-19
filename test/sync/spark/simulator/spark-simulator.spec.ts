@@ -2,22 +2,22 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { SdkPayment, SdkUnsignedPackage } from '../../../../src/sync/spark/sdk-port';
-import { SparkSimulatorError } from '../../../../src/sync/spark/simulator/simulator-error';
+import { SparkSimulatorError } from '../../../support/spark-simulator/simulator-error';
 import {
   MAINNET_SSP_IDENTITY_PUBLIC_KEY,
   SIMULATED_OPERATORS,
   encodeInvoice,
   sparkAddressIdentity,
   sparkAddressOf,
-} from '../../../../src/sync/spark/simulator/simulator-formats';
-import { INVOICE_EXPIRY_SECONDS } from '../../../../src/sync/spark/simulator/simulator-invoices';
-import { LNURL_REGISTERS_PER_DAY } from '../../../../src/sync/spark/simulator/simulator-lnurl';
-import { LEDGER_FILE } from '../../../../src/sync/spark/simulator/simulator-store';
+} from '../../../support/spark-simulator/simulator-formats';
+import { INVOICE_EXPIRY_SECONDS } from '../../../support/spark-simulator/simulator-invoices';
+import { LNURL_REGISTERS_PER_DAY } from '../../../support/spark-simulator/simulator-lnurl';
+import { LEDGER_FILE } from '../../../support/spark-simulator/simulator-store';
 import {
   SimulatedWallet,
   SparkSimulator,
   createSparkSimulator,
-} from '../../../../src/sync/spark/simulator/spark-simulator';
+} from '../../../support/spark-simulator/spark-simulator';
 import { classifySparkDestination } from '../../../../src/spark/spark-destination';
 import { FakeDevice } from './fake-device';
 

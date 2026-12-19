@@ -1,8 +1,8 @@
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { SparkSimulatorError } from '../../../../src/sync/spark/simulator/simulator-error';
-import { lightningFeeSats } from '../../../../src/sync/spark/simulator/simulator-invoices';
+import { SparkSimulatorError } from '../../../support/spark-simulator/simulator-error';
+import { lightningFeeSats } from '../../../support/spark-simulator/simulator-invoices';
 import {
   LedgerState,
   Mutex,
@@ -10,14 +10,14 @@ import {
   emptyLedger,
   parseLedger,
   readLedger,
-} from '../../../../src/sync/spark/simulator/simulator-ledger';
+} from '../../../support/spark-simulator/simulator-ledger';
 import {
   DirectoryLedgerStore,
   LEDGER_FILE,
   LEDGER_TABLE,
   PostgresLedgerStore,
   ledgerStore,
-} from '../../../../src/sync/spark/simulator/simulator-store';
+} from '../../../support/spark-simulator/simulator-store';
 
 const unavailable = new SparkSimulatorError('simulator-unavailable');
 const invalid = new SparkSimulatorError('simulator-state-invalid');

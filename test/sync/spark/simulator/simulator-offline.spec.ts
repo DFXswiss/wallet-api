@@ -14,14 +14,13 @@ import { dirname, join, resolve } from 'node:path';
 import * as ts from 'typescript';
 import { SPARK_NETWORK, SdkInstance, SdkUnsignedPackage, SparkSdkLoader } from '../../../../src/sync/spark/sdk-port';
 import { SignBridge, SignJob, SignRefusedError, proxySigners } from '../../../../src/sync/spark/sign-bridge';
-import { sparkBackendLoader } from '../../../../src/sync/spark/spark-backend';
 import { decodeSparkValue, encodeSparkValue } from '../../../../src/sync/spark/spark-codec';
 import { buildSparkSdk } from '../../../../src/sync/spark/spark-sdk-build';
-import { SimulatedWallet, createSparkSimulator } from '../../../../src/sync/spark/simulator/spark-simulator';
+import { SimulatedWallet, createSparkSimulator } from '../../../support/spark-simulator/spark-simulator';
 import { NetworkGuard } from '../../../architecture/network-guard';
 import { FakeDevice } from './fake-device';
 
-const SIMULATOR_DIR = resolve(__dirname, '../../../../src/sync/spark/simulator');
+const SIMULATOR_DIR = resolve(__dirname, '../../../support/spark-simulator');
 
 /**
  * Every module the simulator loads at run time, from its entry, following relative imports that are not type-only;
@@ -112,17 +111,12 @@ describe('Spark simulator: no SDK, no network', () => {
     const wire = <T>(value: T): T => decodeSparkValue(JSON.parse(JSON.stringify(encodeSparkValue(value)))) as T;
 
     it('opens wallets, receives, funds, claims and sends without any connection, and refuses a register while lightningAddress is off', async () => {
-      const importSdk = jest.fn();
       const simulator = createSparkSimulator({
         storage: { kind: 'directory', path: dir },
         faucet: { maxSats: 100_000, dailySats: 100_000 },
       });
-      const loader = sparkBackendLoader(
-        { kind: 'simulator', faucet: { maxSats: 100_000, dailySats: 100_000 } },
-        'dev',
-        new SparkSdkLoader(importSdk),
-        simulator,
-      );
+      // Injected through the loader port, as a test injects any fake module; the SDK's import is never reached.
+      const loader = new SparkSdkLoader(async () => simulator.module);
       const requests: { account: string; job: string; signer: string; method: string }[] = [];
       const devices = new Map([
         ['account-a', new FakeDevice(1)],
@@ -191,7 +185,6 @@ describe('Spark simulator: no SDK, no network', () => {
         { account: 'account-a', job: 'claim', signer: 'spark', method: 'prepareClaim' },
         { account: 'account-b', job: 'claim', signer: 'spark', method: 'prepareClaim' },
       ]);
-      expect(importSdk).not.toHaveBeenCalled();
       expect(guard.take()).toEqual([]);
       for (const spy of spies) {
         expect(spy).not.toHaveBeenCalled();

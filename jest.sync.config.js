@@ -85,6 +85,10 @@ module.exports = {
   collectCoverage: true,
   collectCoverageFrom: [
     'src/sync/**/*.ts',
+    // The Spark simulator and the hermetic sync service: test code the default build never compiles (only the Docker
+    // stage `e2e` ships it), held to the same coverage as the sync service.
+    'test/support/spark-simulator/**/*.ts',
+    'test/support/sync-hermetic.ts',
     'src/database/**/*.ts',
     // Steps 3 and 5: the Bitcoin read routes from the database.
     'src/bitcoin/chain/**/*.ts',

@@ -9,11 +9,9 @@ import {
 } from '../database-listener';
 import type { SyncModuleFactory } from '../sync-app';
 import { SparkSdkLoader } from './sdk-port';
-import { createSparkSimulator } from './simulator/spark-simulator';
 import { SignBridge, SignRequestStore } from './sign-bridge';
 import { SparkAddressStore } from './spark-address-store';
 import { SparkAddresses } from './spark-addresses';
-import { sparkBackendLoader } from './spark-backend';
 import { SparkChainService } from './spark-chain-service';
 import { readSparkSyncConfig } from './spark-config';
 import { SparkSyncStore } from './spark-store';
@@ -43,9 +41,8 @@ export type SparkModuleDependencies = {
 
 /**
  * The Spark part of the sync service (docs/spark-spike.md, step S2): the Breez SDK in server mode, one instance per live
- * device session, with signers that forward every call to the device through `spark_sign_request`; outside `prd` the
- * Spark simulator stands in for the SDK (`spark-backend.ts`, `simulator/`). Off (no jobs, the SDK never loaded) while the
- * spark family of the environment is off (`src/config/environments/<env>.ts`).
+ * device session, with signers that forward every call to the device through `spark_sign_request`. Off (no jobs, the
+ * SDK never loaded) while the spark family of the environment is off (`src/config/environments/<env>.ts`).
  *
  * The jobs poll; a database listener wakes them when wallet-api writes: a session started or ended (`spark.sessions`),
  * a receive or send request or a signature (`spark.requests`), and a sign answer (the waiting signer call).
@@ -56,11 +53,6 @@ export function sparkModule(deps: SparkModuleDependencies = { loader: new SparkS
     if (!spark.enabled) {
       return { jobs: [] };
     }
-    // Outside `prd` the wallets run on the simulator (spark-backend.ts); the SDK's loader is then never called.
-    const simulator =
-      spark.backend.kind === 'simulator'
-        ? createSparkSimulator({ storage: spark.storage, faucet: spark.backend.faucet })
-        : undefined;
     const signRequests = new SignRequestStore(db);
     const store = new SparkSyncStore(db);
     const bridge = new SignBridge(signRequests, {
@@ -73,7 +65,7 @@ export function sparkModule(deps: SparkModuleDependencies = { loader: new SparkS
       : undefined;
     const wallets = new SparkWallets({
       config: spark,
-      loader: sparkBackendLoader(spark.backend, config.environment, deps.loader, simulator),
+      loader: deps.loader,
       bridge,
       store,
       chain: new SparkChainService(db),
@@ -116,7 +108,6 @@ export function sparkModule(deps: SparkModuleDependencies = { loader: new SparkS
         await listener.stop();
         bridge.stop();
         await wallets.closeAll();
-        await simulator?.close();
       },
     };
   };

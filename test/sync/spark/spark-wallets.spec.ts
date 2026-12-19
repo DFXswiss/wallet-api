@@ -22,7 +22,6 @@ import {
   sparkReopenDelayMs,
   toStoredPayment,
 } from '../../../src/sync/spark/spark-wallets';
-import { SparkSimulatorError } from '../../../src/sync/spark/simulator/simulator-error';
 import type { AddressWallet, SparkAddresses } from '../../../src/sync/spark/spark-addresses';
 import { MemoryLogger } from '../support/fakes';
 
@@ -34,7 +33,6 @@ const NOW = 1_800_000_000_000;
 
 const CONFIG: Extract<SparkSyncConfig, { enabled: true }> = {
   enabled: true,
-  backend: { kind: 'sdk', apiKey: 'breez-key' },
   apiKey: 'breez-key',
   storage: { kind: 'postgres', url: 'postgres://spark@db/spark' },
   sessionLiveSeconds: 60,
@@ -230,9 +228,6 @@ describe('sparkErrorCode and toStoredPayment', () => {
     [new SignRefusedError('policy'), 'signer-refused'],
     [new SignTimeoutError(), 'signer-timeout'],
     [new SignStoppedError(), 'stopped'],
-    // The simulator's own codes pass unchanged (an unavailable or invalid simulator fails the open with its code).
-    [new SparkSimulatorError('simulator-unavailable'), 'simulator-unavailable'],
-    [new SparkSimulatorError('simulator-state-invalid'), 'simulator-state-invalid'],
     [new Error('Insufficient funds'), 'insufficient-funds'],
     [new Error('Amount is below the minimum of 330 sats'), 'below-minimum'],
     [new Error('quote expired'), 'expired'],
