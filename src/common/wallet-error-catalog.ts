@@ -82,6 +82,8 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     retryable: false,
   },
   // Speeding up a transaction (`outgoing/:txid/speed-up`, `incoming/:txid/speed-up`, feature `bitcoinSpeedUp`).
+  // For the rate of a speed-up only when no rate from the floor up to the maximum of a custom fee rate passes its rate
+  // guards; when a lower rate does, the answer is FeeRateOutOfRange with that range.
   SpeedUpNotPossible: {
     userMessage: 'This transaction cannot be sped up.',
     retryable: false,
@@ -90,17 +92,22 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     userMessage: 'This payment is already confirmed. It needs no speed-up.',
     retryable: false,
   },
+  // Answered when a queued or sent payment of the outbox or a stored mempool transaction spends an output of the live
+  // version, and when a payment of the account prepared on one and not submitted yet would spend it (it may still be
+  // released or expire), so the text says "spends or is about to spend" and does not ask to wait for a confirmation.
   PaymentSpentOnward: {
-    userMessage:
-      'Another payment already spends an output of this payment, so it cannot be sped up now. Please wait until it is confirmed.',
+    userMessage: 'Another payment spends or is about to spend an output of this payment, so it cannot be sped up now.',
     retryable: false,
   },
   PaymentNotReplaceable: {
     userMessage: 'This payment was sent without the option to replace it, so it cannot be sped up.',
     retryable: false,
   },
+  // Only the outgoing speed-up answers it, always with `min` (README.md "Speed up a transaction"): the rate may be
+  // refused because it is not above `currentFeeRate`, or because the replacement pays no higher own rate than the live
+  // version, so the text names neither cause.
   FeeRateTooLow: {
-    userMessage: 'This fee rate is not higher than the current one. Please choose a higher fee rate.',
+    userMessage: 'This fee rate is too low for this speed-up. Please choose at least the rate named.',
     retryable: false,
   },
   SpeedUpSendsEverything: {
@@ -120,8 +127,12 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     userMessage: 'This transaction is already confirmed. It needs no speed-up.',
     retryable: false,
   },
+  // Answered when the transaction left the mempool (dropped), and when its sender in this service queued, sent or got
+  // into a block another version of it (a speed-up or cancellation), or another version of it is in a block: a queued
+  // version may still be refused by the node, so the text offers "is replacing it" beside "it left the mempool".
   ParentReplaced: {
-    userMessage: 'This transaction is no longer waiting for a block: it was replaced or dropped.',
+    userMessage:
+      'This transaction cannot be sped up: it left the mempool, or its sender replaced it or is replacing it with another version.',
     retryable: false,
   },
   ParentIsOutgoingPayment: {
@@ -140,12 +151,19 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     userMessage: 'What this transaction pays to your wallet is too small to pay for the speed-up.',
     retryable: false,
   },
+  // Answered while the fee of the transaction itself (incoming) or of one of its unconfirmed ancestors is not stored,
+  // or the chain of one of them may go on beyond what is stored (its unconfirmed parents, and so their fees, unknown).
   AncestryUnknown: {
-    userMessage: 'This transaction depends on transactions that are not known yet. Please try again in a few minutes.',
+    userMessage:
+      'The fees of this transaction and of the unconfirmed transactions it depends on are not all known yet. Please try again in a few minutes.',
     retryable: true,
   },
+  // Answered when the requested rate is not above the transaction's current fee rate as the incoming answer shows it
+  // (`currentFeeRate`, its package rate rounded UP). The transaction itself may pay a little less, so the text speaks of
+  // that current fee rate, not of what the transaction pays.
   ParentFeeSufficient: {
-    userMessage: 'This transaction already pays this fee rate. Please choose a higher fee rate.',
+    userMessage:
+      "This fee rate is not higher than the transaction's current fee rate. Please choose a higher fee rate.",
     retryable: false,
   },
   // The signed payment does not fit the prepared one.
@@ -252,7 +270,9 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     retryable: false,
   },
   // A fixed sentence like every entry: the passkey app uses it as its translation key. The bounds travel as the fields
-  // `min` and `max` of the answer, and `GET fees` answers them as `custom` before the user types.
+  // `min` and `max` of the answer, and `GET fees` answers them as `custom` before the user types. The outgoing speed-up
+  // also answers it with the range of the rates it can take now, below the requested one (README.md "Speed up a
+  // transaction").
   FeeRateOutOfRange: {
     userMessage: 'This fee rate is not possible right now. Please enter a fee rate within the limits shown.',
     retryable: false,

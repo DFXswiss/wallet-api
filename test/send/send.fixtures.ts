@@ -294,15 +294,26 @@ export class MemorySendStore {
     return new Map(rows.map((row) => [row.txid, row.sale as BitcoinSale]));
   }
 
-  async outgoingOfAccount(walletAccountId: string, blockchain: string): Promise<OutgoingRow[]> {
+  async outgoingOfAccount(
+    walletAccountId: string,
+    blockchain: string,
+    _recentMs?: number,
+    _limit?: number,
+    _importId?: string | null,
+    _runner?: unknown,
+    speedUp = false,
+  ): Promise<OutgoingRow[]> {
     return [...this.outbox.values()]
       .filter((row) => row.walletAccountId === walletAccountId && row.blockchain === blockchain)
       .reverse()
-      .map((row) => this.withCancel(row));
+      .map((row) => this.withCancel(row, speedUp));
   }
 
-  /** Like the SQL of `OUTGOING_COLUMNS`: the newest replacement of the row and whether a payment spends its outputs. */
-  withCancel(row: MemoryOutgoing): MemoryOutgoing {
+  /**
+   * Like the SQL of `OUTGOING_COLUMNS`: the newest replacement of the row and whether a payment spends its outputs;
+   * with `withSpentOnward` also `spentOnward`, as `outgoingOfAccount` with `speedUp` reads it.
+   */
+  withCancel(row: MemoryOutgoing, withSpentOnward = false): MemoryOutgoing {
     const rows = [...this.outbox.values()];
     const kindOf = (entry: MemoryOutgoing) => (entry.replacesTxid ? (entry.replacementKind ?? 'cancel') : null);
     // Like the SQL: the replacements of the row of the same account, oldest first (the insertion order).
@@ -353,6 +364,11 @@ export class MemorySendStore {
       currentStatus: speedUp?.status ?? row.status,
       // Like the SQL: read for a broadcast payment only.
       preparedDescendant: !row.replacesTxid && row.status === 'broadcast' && this.preparedDescendant(row),
+      ...(withSpentOnward
+        ? {
+            spentOnward: !row.replacesTxid && row.status === 'broadcast' && this.spentOnward(speedUp?.txid ?? row.txid),
+          }
+        : {}),
       replacedByTxid: replacedBy?.txid ?? null,
       replacedByKind: replacedBy ? kindOf(replacedBy) : null,
       signalHex: !row.replacesTxid && row.status === 'broadcast' ? row.rawHex : null,
@@ -374,6 +390,29 @@ export class MemorySendStore {
             )
           : null,
     };
+  }
+
+  /** Like `spentOnwardSql`: a stored mempool transaction spends an output of the live version `txid`. */
+  spentOnward(txid: string): boolean {
+    return this.outputs.some((output) => output.txid === txid && output.spentBy !== undefined);
+  }
+
+  /**
+   * Like the SQL of `speedUpParents`: of `txids`, the out-of-date versions of a payment, and the unconfirmed ancestors
+   * of each, itself included.
+   */
+  async speedUpParents(
+    blockchain: string,
+    txids: readonly string[],
+    limit: number,
+  ): Promise<{ stale: string[]; ancestors: Map<string, Map<string, MempoolAncestor>> }> {
+    const read = new MemorySpendTransaction(this, blockchain);
+    const distinct = [...new Set(txids)].sort();
+    const ancestors = new Map<string, Map<string, MempoolAncestor>>();
+    for (const txid of distinct) {
+      ancestors.set(txid, await read.mempoolAncestors([txid], limit));
+    }
+    return { stale: await read.staleInputs(distinct), ancestors };
   }
 
   /**
@@ -696,6 +735,7 @@ class MemorySpendTransaction {
     txid: string,
     walletAccountId: string,
     exceptPrepareId: string | null = null,
+    speedUp = false,
   ): Promise<CancelCandidate | undefined> {
     // Like the SQL: the broadcast row of the txid decides, else the newest.
     const rows = [...this.store.outbox.values()].filter(
@@ -727,6 +767,8 @@ class MemorySpendTransaction {
       hasDescendant: facts.hasDescendant as boolean,
       // Like the SQL of `lockOutgoing`: whatever the row's status.
       preparedDescendant: this.store.preparedDescendant(row),
+      // Like the SQL: read for a speed-up only.
+      ...(speedUp ? { spentOnward: this.store.spentOnward(live.txid) } : {}),
       cancelPrepared: [...this.store.prepared.values()].some(
         (prepared) =>
           prepared.replacesTxid === txid &&

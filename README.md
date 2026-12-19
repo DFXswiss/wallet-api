@@ -251,13 +251,15 @@ field or value of a route that stays on refuses it while off as named below, wit
   `POST /v1/wallet/bitcoin/:blockchain/incoming/:txid/speed-up` (section "Speed up a transaction"). While it is off,
   the outgoing and history rows of `POST account` carry none of its fields (`speedUp`, `replacementKind`,
   `currentTxid`, `parentTxid`), `POST submit` queues no speed-up and no child (403 `WalletFeatureDisabled`), and
-  cancel, prepare, submit and the history answer as before the feature, with two exceptions that hold whatever the
+  cancel, prepare, submit and the history answer as before the feature, with three exceptions that hold whatever the
   switch says: `POST prepare` does not offer an unconfirmed output of an out-of-date version of a payment and
-  `POST submit` refuses a payment that spends one (410 `PrepareExpired`); and a cancellation prepared again ends the
+  `POST submit` refuses a payment that spends one (410 `PrepareExpired`); a cancellation prepared again ends the
   one prepared before and not submitted, which no longer counts toward the cap of live prepares (section "Speed up a
-  transaction", [docs/payment-lifecycle.md](docs/payment-lifecycle.md)). The sync service follows a speed-up queued
-  while it was on whatever the switch says, and ends a replacement (also a cancellation) queued after a version of its
-  payment that is in a block `rejected` at once, instead of when the node refuses it.
+  transaction", [docs/payment-lifecycle.md](docs/payment-lifecycle.md)); and a payment with a speed-up queued while it
+  was on answers 409 `PaymentSpedUp` with `replacedBy`, on `outgoing/:txid/cancel` for a version that is out of date,
+  and on `POST submit` once its speed-up is in a block. The sync service follows a speed-up queued while it was on
+  whatever the switch says, and ends a replacement (also a cancellation) queued after a version of its payment that is
+  in a block `rejected` at once, instead of when the node refuses it.
 - `businessReceipts`: `GET /v1/wallet/history/:id/receipt` and `GET /v1/wallet/history/export/cointracking`, the PDF
   receipt of a history entry and the CoinTracking export (section "Business receipts"). Both also need `dfxHistory`.
 - `chainReceipts`: `GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt`, the PDF receipt of a chain
@@ -938,7 +940,14 @@ Errors have the shape `{ statusCode, code, message }`. For the codes listed belo
 raises one of them the answer adds `userMessage` (a sentence meant for the user) and `retryable` (whether the same
 request can succeed when it is sent again); `userMessage` is always a fixed sentence (the passkey app uses it as its
 translation key), and what varies comes as fields of its own (`prepareId` of `PaymentUnresolved`, `min` and `max` of
-`FeeRateOutOfRange`). `BadRequest`, `PayloadTooLarge`, the session codes,
+`FeeRateOutOfRange`, `min` of `FeeRateTooLow`, `replacedBy` of `PaymentSpedUp`, a txid, `packageFee` of
+`FeeExceedsAmount`, and `retryAfter`, the whole seconds to wait, also sent as the `Retry-After` header, only on
+these refusals: those of the e-mail routes (section "E-mail login": 429 `ChallengeRateLimited` and 503
+`ChallengeLockBusy` of `prelogin`, 429 `RegistrationRateLimited` of `register`, 429 `EmailLoginRateLimited` of
+`login` and `password`, 429 `WalletSeedRateLimited` of `password`), 429 `EmailLoginRateLimited` of `submit` and 503
+`ChallengeLockBusy` of `prepare/:prepareId/confirm/begin`, both for the password confirmation of an e-mail account;
+the passkey routes and the `/v1/wallet/seed` routes send none in the body, and no other refusal does; the fields are
+those of `WalletErrorResponseDto`, `src/common/wallet-error.dto.ts`). `BadRequest`, `PayloadTooLarge`, the session codes,
 `WalletFamilyDisabled` and `WalletFeatureDisabled` are not in the catalog. The life cycle of a payment is
 [docs/payment-lifecycle.md](docs/payment-lifecycle.md). The
 request body is checked in two steps. First, the JSON types: a missing required field, or a field of the wrong JSON
@@ -2001,16 +2010,78 @@ account (its outbox row with `replacesTxid: null`), body `{ feeRateSatPerVb, add
   transaction does not fit the rest is skipped, and when the coins that fit do not pay the fee the answer is 422
   `PsbtTooLarge` instead of `InsufficientFunds`.
 - **Fee.** `feeRateSatPerVb` within the bounds of a custom fee rate (`custom` of `GET fees`, from the stored estimates,
-  whatever `customFeeRate` says; 422 `FeeRateOutOfRange` with `min` and `max`), and at least the live version's rate
-  (its fee over the vsize of its signed transaction, rounded up to 0.1) plus 0.1 sat/vB (422 `FeeRateTooLow` with
-  `min`). The fee is the higher of the rate for the replacement's size and the live version's fee plus 0.1 sat/vB for
-  the replacement's size (BIP 125 rules 3 and 4), plus what unconfirmed ancestors of its inputs lack for the rate
-  (`packageFee`, as on `POST prepare`).
+  whatever `customFeeRate` says; 422 `FeeRateOutOfRange` with `min` and `max`), and at least the rate of the live
+  version's package plus 0.1 sat/vB. That rate, `currentFeeRate` of the answer, is the score at which a miner takes
+  the live version, rounded up to 0.1. Bitcoin Core (v29.0, `BlockAssembler::addPackageTxs`) takes, of the
+  transactions not taken yet, the one with the highest score together with its ancestors not taken yet, and scores the
+  rest again; the score (`CompareTxMemPoolEntryByAncestorFee`) is the LOWER of a transaction's own rate and its rate
+  with its ancestors not taken yet. Of two transactions whose scores tie, Core takes first the one whose txid sorts
+  first, its 32 bytes compared in their internal order (the reverse of the hex a txid is shown in); the service orders
+  ties among the ancestors the same way, from their txids, so no answer depends on the order in which it read the
+  ancestors. Over the live version and its unconfirmed ancestors, ancestors that score higher
+  are taken first (with their own ancestors), and the live version is taken at its score then. So it is never above
+  its own rate; without such ancestors, and with ancestors that pay at least its own rate, it is its own rate (its fee
+  over the vsize of its signed transaction, rounded up to 0.1), and ancestors it pays for make it lower. On a tie of
+  the live version itself with a set of ancestors it is counted as taken first, which gives the higher rate. The
+  replacement has the same ancestors, so the fee is the higher of two. EXACT in this model: the least fee at which
+  Bitcoin Core's block assembly with the chosen rate as its minimum takes the replacement at a score of that rate or
+  more (Core itself stops at the first package whose fee with its ancestors left is below that rate, not at a score
+  below it: the score is the model's criterion, stricter than Core's stop), a tie of the replacement itself with a set of ancestors counted against
+  it (Core breaks it by the replacement's txid, unknown before signing): `packageFee` is that fee less the rate for
+  the replacement's size (never below 0), `ancestorVsize` the vsize of the ancestors a miner takes together with it at
+  that fee while `packageFee.fee` is above 0, and 0 when it is 0 (the rate for the replacement's own size already
+  makes a miner take it, also where it takes ancestors with it then); `ancestorCount` is the number of all its
+  unconfirmed ancestors. The device checks only bounds on them (at most 24 ancestors and 101,000 vB, nothing without
+  an ancestor, `fee` at most the rate times `ancestorVsize`, rounded up). The ancestors are taken in an order
+  the replacement does not change, so the replacement is taken after the first j sets that score at least the rate
+  (j from 0), when its score with the ancestors left is at least the rate and above the next set's; each such score
+  only rises with the fee, so the least fee is the least of one bound per take-point, and it never
+  falls as the rate rises. A FLOOR: the live version's fee plus 0.1 sat/vB for the replacement's size (BIP 125 rules
+  3 and 4; 0.1 sat/vB is `INCREMENTAL_RELAY_SAT_PER_VB`, the constant the cancellation uses, the default incremental
+  relay fee of Bitcoin Core since 29.1, where v29.0's default is 1 sat/vB), when it is higher; and a remainder below the dust limit goes to the fee. The ancestors are paid for once,
+  and the replacement scores at least the rate (`packageFeeRate`). `POST prepare` keeps its own model of what unconfirmed ancestors lack. A replacement larger than the live version (a further
+  coin) must also pay a higher rate of its own than the live version, or a node refuses it. Own rates are compared
+  in whole sat/kvB, each cut off, as Bitcoin Core v29.0 compares them (`CFeeRate`, `PaysMoreThanConflicts`); a rate
+  that is higher cut off is also higher as an exact fraction (a replacement that is higher only as an exact fraction
+  is refused here). What this route and the incoming one take from Bitcoin Core
+  v29.0 is its block assembly by ancestor score and its comparison of own rates in whole sat/kvB; the increment of
+  rule 4 and of the floor of `currentFeeRate` is 0.1 sat/vB, the default since 29.1 (above). Other versions of Bitcoin
+  Core order and judge by other rules, and whether they accept and take the same replacements at the same rates is not
+  claimed here. Unconfirmed ancestors beyond the limits
+  of `POST prepare` (more than 24, or 101,000 vB with the replacement) answer 422 `TooManyUnconfirmedAncestors` first,
+  before `AncestryUnknown` and before any rate is computed from them, checked with the smallest replacement (the live
+  version's inputs, the destination and a change output), so at every rate; a plan with further coins checks its own
+  size. A rate below `currentFeeRate` plus 0.1,
+  or one whose replacement pays no higher own rate, answers 422 `FeeRateTooLow` with `min`: the lowest 0.1 step from
+  the requested rate (and from `currentFeeRate` plus 0.1) up to `max` of `feeRateLimits` that neither of these two
+  guards refuses. A prepare at `min` answers the speed-up, or one of the refusals of the plan at that rate: 422
+  `InsufficientFunds`, `SpeedUpSendsEverything`, `PsbtTooLarge`, `TooManyUnconfirmedAncestors`, so a client that shows
+  such a refusal names `min` as its rate, not the rate it requested first. Every step between the requested rate and
+  `min` answers the same `min`. The accepted rates need not be one range: a lower rate with fewer coins, or one whose
+  remainder below the dust limit goes to the fee, may be accepted where a higher one is refused. So when the guards
+  refuse the requested rate and every rate above it up to `max` of `feeRateLimits` (a payment whose own rate is far
+  above its package rate and whose speed-up needs further coins above some rate), but accept a lower step from
+  `currentFeeRate` plus 0.1 up, the answer is 422 `FeeRateOutOfRange` with `min` and `max` the lowest and the highest
+  such step below the requested rate: the rates this speed-up can take now lie within them (a step between them that
+  the guards refuse answers `FeeRateTooLow` with its `min`, which is at most that `max`), and a prepare at either
+  answers the speed-up or one of the refusals of the plan at that rate. Only when the guards refuse every step from
+  `currentFeeRate` plus 0.1 up to `max` of `feeRateLimits` the answer is 409 `SpeedUpNotPossible`: no rate a prepare
+  accepts speeds it up. The searches plan only the steps at which the plan may change (where the coins worth more than
+  their own fee, the number of coins or the change of the plan change, or the own rate first holds; the least fee,
+  which includes what the ancestors need, never falls as the rate rises, so the ancestors add no such step; every
+  step between is refused the same way), so
+  their cost is bounded by the coins alone: the searches make at most `3 × (coins + 1)²` plans upward from the
+  requested rate, at most `(coins + 1)²` downward below it and at most `3 × (coins + 1)²` upward from `currentFeeRate`
+  plus 0.1, so a prepare makes at most `7 × (coins + 1)² + 1` plans with the one at the requested rate. While an unconfirmed ancestor of its inputs has no stored fee, or its chain may go beyond what
+  is stored, the package cannot be priced: 422 `AncestryUnknown` (retryable).
 - **Which payments.** A payment of a single-key wallet of the account in the status `broadcast` that signals BIP 125
   (409 `PaymentNotReplaceable` for one prepared with `rbf: false`), none of whose versions is queued (409
   `PaymentNotBroadcast`, retryable) or in a block (409 `PaymentAlreadyConfirmed`), without a cancellation that is
   pending (409 `CancelPending`) or in a block (409 `PaymentCancelled`), and whose live version's outputs no other
-  payment spends (409 `PaymentSpentOnward`). A payment of the account that is prepared and not submitted yet and
+  payment spends (409 `PaymentSpentOnward`): no queued or broadcast payment of the outbox, and no mempool transaction
+  the sync service stored as spending any stored output of the live version (`spent_by_txid` of `btc_utxo`: its
+  change, or its destination when that is an address the sync service watches, for example of another account or of
+  another app of the same seed), which the speed-up would evict. A payment of the account that is prepared and not submitted yet and
   spends an output of any version of the payment (its change, prepared with `includeUnconfirmed`) counts as such a
   payment: the speed-up would take its input away, so it is refused until that payment is submitted, released or
   expired; `POST submit` of the speed-up checks it again. A replacement itself, or a rejected or failed payment,
@@ -2028,7 +2099,9 @@ account (its outbox row with `replacesTxid: null`), body `{ feeRateSatPerVb, add
   (409 `PaymentUnresolved`); `POST submit` checks the same again under the locks, with the payment's prepared row
   locked. After a speed-up the payment can be cancelled and sped up again; after a cancellation a speed-up is refused.
 - **Cancel after a speed-up.** `POST outgoing/:txid/cancel` is called with the txid of the live version (`currentTxid`
-  of the outgoing row; the payment's own txid while it has no speed-up). The cancellation spends every input of that
+  of the outgoing row; the payment's own txid while it has no speed-up). While `bitcoinSpeedUp` is off the rows carry
+  no `currentTxid`: a request with the payment's own txid then answers 409 `PaymentSpedUp`, and its `replacedBy` is
+  the txid to cancel. The cancellation spends every input of that
   version and is priced against its fee; its answer names that version: `replacesTxid` is the requested txid (the
   live version), `originalTransaction` the signed live version as it was submitted (with witnesses; its txid is
   `replacesTxid`) and `originalFee` its fee, so the device proves what it replaces, and its fee (inputs minus outputs),
@@ -2063,27 +2136,58 @@ service sent is sped up on the outgoing route (409 `ParentIsOutgoingPayment` her
 unspent output of the parent at `addresses` (checked like the addresses of `POST prepare`) that no payment spends or
 reserves, to the address of the first of them. The PSBT carries the parent once per input, so the child spends at most
 as many of them as copies of the parent fit 600,000 bytes (`MAX_PREVIOUS_TRANSACTIONS_BYTES`, the bound of
-`POST prepare`) and at most 200, the largest first (a standard parent has at most 100,000 bytes without witness, so
-at least six); a parent larger than the bound answers 422 `PsbtTooLarge`. Its fee is the rate for its own size plus what the parent and its
-unconfirmed ancestors lack for the rate (`packageFee`), so child, parent and ancestors together pay the chosen rate.
+`POST prepare`) and at most 200, the largest first; a parent larger than the bound answers 422 `PsbtTooLarge`. Its fee is EXACT in the model of the
+outgoing route (Bitcoin Core v29.0, ties among the ancestors ordered by their txids as Core orders them): the least
+fee at which Bitcoin Core's block assembly with the chosen rate as its minimum takes the child, with the parent, at
+that rate or more, a tie of the child itself with a set of ancestors counted against it; `packageFee` is that fee less the rate for the
+child's own size. The one exception: when the child alone at the rate for its own size is already taken at the rate
+(the ancestors a miner takes with it pay at least the rate together although the parent's package rate is below
+it), it still carries 1 sat in `packageFee`, because a child that pays nothing for its parent is refused by the device;
+its `ancestorVsize` then names the ancestors a miner takes with it at the fee it pays, that 1 sat included (with it a
+miner may take the child at an earlier point, with more ancestors). `ancestorCount` counts all its unconfirmed
+ancestors.
 A new child of the same parent ends the account's child that was prepared before and not submitted (its submit
 answers 410 `PrepareExpired`), so a child can be prepared again at another rate; for the history such a child reserves
 nothing of its parent. 404 `ParentNotFound` when no stored transaction with this txid pays one of `addresses` (or is a
 payment of the account): a transaction of another account answers exactly as an unknown txid, whatever its state;
-409 `ParentConfirmed`, `ParentReplaced` (it left the mempool), `ParentIsOutgoingPayment` (a payment
+409 `ParentConfirmed`, `ParentReplaced` (it left the mempool, or it is an out-of-date version of a payment that its
+sender in this service sped up or cancelled: its outputs leave with it, `POST prepare` does not offer them and `POST
+submit` would not queue a child of them), `ParentIsOutgoingPayment` (a payment
 of the account: use the outgoing route), `OutputNotSpendable` (no output at `addresses`), `OutputAlreadySpent`; 422
-`OutputBelowCost` (less than 294 sat would remain), `TooManyUnconfirmedAncestors` (the limits of `POST prepare`),
-`AncestryUnknown` (an unconfirmed ancestor is not stored yet; retryable), `ParentFeeSufficient` (the package already
-pays the rate).
+`OutputBelowCost` (less than 294 sat would remain), `TooManyUnconfirmedAncestors` (the limits of `POST prepare`,
+checked before `AncestryUnknown` and before any rate is computed from the ancestors, as on the outgoing route),
+`AncestryUnknown` (the fee of the transaction or of an unconfirmed ancestor is not stored yet, or an ancestor's chain
+may go beyond what is stored: the child cannot know what it pays for; retryable), `ParentFeeSufficient` (the requested
+rate is not above the transaction's current fee rate as the answer shows it, `currentFeeRate`, its package rate rounded
+up to 0.1; the transaction itself may pay up to 0.1 less: a child needs at least `currentFeeRate` plus 0.1, as a
+replacement does, so the answer never shows a new rate equal to the current one).
 
 Both answer 201 with `prepareId`, `expiresAt`, `blockchain`, `kind` (`speedUp` or `childPaysForParent`), `psbt`,
 `txid`, `destination`, `amount`, `currentFee` and `currentFeeRate` (what is paid now), `fee` and `feeRate` (the new
-transaction; for a child the rate of the whole package), `additionalFee`, `remaining` (what stays in the wallet),
+transaction), `additionalFee`, `remaining` (what stays in the wallet),
 `vsize`, `totalInput`, `inputs`, `outputs`, `feeRateLimits`, `originalTransactionHex` (the signed transaction that is
 replaced, or the parent, so the device can check recipient, amount and the current fee itself), `packageFee` when
 ancestors are paid for (always for a child), and `fiat` as on `POST prepare` (only while `fiatValues` is on). The
 outgoing route adds `replacesTxid`, `currentTxid`, `versionTransactionsHex`, `change`, `changeAddress`,
-`changeAddedToFee` and `addedInputs`; the incoming route adds `parentTxid`. `versionTransactionsHex` (array of hex
+`changeAddedToFee`, `addedInputs` and `packageFeeRate`; the incoming route adds `parentTxid`. Outgoing, `feeRate` is
+the replacement's own rate (its fee, which also pays for unconfirmed ancestors, over its vsize; the device checks it
+against the PSBT), and `packageFeeRate` the rate at which a miner takes the replacement with its unconfirmed
+ancestors, defined as `currentFeeRate` is for the live version (without such ancestors its own rate):
+`currentFeeRate` and `packageFeeRate` are the pair to show as the current and the new rate. Incoming,
+`currentFeeRate` is the parent's package rate (the score at which a miner takes it with its unconfirmed ancestors now,
+defined as for the live version of a payment, not the sum of their fees over the sum of their sizes) and `feeRate` the
+child's, with the parent and those ancestors, at least the chosen rate and above `currentFeeRate`: the pair to show;
+the incoming answer has no `packageFeeRate`. Ties among the ancestors are ordered by their txids, as Core orders
+them. A tie of the transaction itself with a set of ancestors (Core breaks it by txid) counts
+FOR the live version or the parent in `currentFeeRate`, the higher of the two scores it may get, so a rate
+above it outscores the version whichever way that tie goes; it counts AGAINST the new transaction in the new rate to
+show, the lower score, as it does in the fee (its txid is not known before signing). Rounding to 0.1 sat/vB:
+`currentFeeRate` is rounded UP (it may be up to 0.1 above what is paid now, and a speed-up needs at least that figure
+plus 0.1), the new rate to show (`packageFeeRate`, and the incoming `feeRate`) is rounded DOWN, so in the
+model it is always a rate the new transaction reaches, whichever way its own tie is broken, and still at least the
+chosen rate; the outgoing `feeRate` is rounded UP, as the device checks it against the PSBT (it may be
+up to 0.1 above the replacement's own rate, and it is not the rate to show). `currentFee` stays the sum of the
+fees of the parent and its unconfirmed ancestors. `versionTransactionsHex` (array of hex
 strings) holds the signed transactions of every version of the payment, in order, from the payment itself (txid
 `replacesTxid`) to the version that is replaced (txid `currentTxid`), both included, so the device can prove that the
 version it replaces belongs to the payment the customer named: one element for a first speed-up, and the last element
@@ -2106,8 +2210,14 @@ queued or broadcast speed-up; else the payment; on a replacement row its own txi
 `possible` covers what is known without a fee rate; the route may still refuse for the rate or the funds. Both read
 what the route reads: a payment with more than 25 versions (`MAX_PAYMENT_VERSIONS`, counted as for
 `versionTransactionsHex`) makes the outgoing row `SpeedUpNotPossible`, a prepared payment on an output of the payment
-makes it `PaymentSpentOnward`, and an
-incoming row whose unconfirmed outputs are all spent or reserved by a live prepared payment says `OutputAlreadySpent`.
+or a stored mempool spend of an output of its live version makes it `PaymentSpentOnward`; the outgoing row does not
+read the unconfirmed ancestors of the inputs (the route answers `AncestryUnknown`). An unconfirmed incoming or `self`
+row says, in the order of the route, `ParentReplaced` when it is an out-of-date version of a payment, then
+`OutputAlreadySpent` when its unconfirmed outputs are all spent or reserved by a live prepared payment, then
+`TooManyUnconfirmedAncestors` when it and its unconfirmed ancestors exceed the ancestor limits even with the smallest
+child (one input, one output, 110 vB; the route answers that at every rate; a child of more inputs is larger, and the
+route checks its size), then `AncestryUnknown` while its fee or that of an unconfirmed ancestor is not stored or an
+ancestor's chain may go beyond what is stored.
 A history row of a transaction the account sent answers what its outgoing row answers, confirmed or not (a confirmed
 replacement: `SpeedUpNotPossible`); a confirmed incoming or `self` row without an outgoing row says `ParentConfirmed`.
 One exception: a confirmed outgoing history row without an outgoing row says `PaymentAlreadyConfirmed`, where the

@@ -1,0 +1,82 @@
+import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+
+/**
+ * The body of an error answer with a code, as `WalletExceptionFilter` (src/common/wallet-exception.filter.ts) writes
+ * it: the fields after `retryable` come only with the codes named at each.
+ */
+export class WalletErrorResponseDto {
+  @ApiProperty({ description: 'The HTTP status of the answer.' })
+  statusCode: number;
+
+  @ApiProperty({ description: 'The error code, for example `PaymentSpedUp`.' })
+  code: string;
+
+  @ApiProperty({ description: 'The code again; released clients compare it.' })
+  message: string;
+
+  @ApiPropertyOptional({
+    description:
+      'For a code of the error catalogue (src/common/wallet-error-catalog.ts), on whichever route answers it, for ' +
+      'example `PaymentSpedUp` or `EmailLoginRateLimited`: a sentence meant for the user.',
+  })
+  userMessage?: string;
+
+  @ApiPropertyOptional({
+    description:
+      'For a code of the error catalogue, with `userMessage`: whether the same request can succeed when it is sent ' +
+      'again.',
+  })
+  retryable?: boolean;
+
+  @ApiPropertyOptional({
+    description: 'For `PaymentUnresolved`: the prepared payment that is still being sent, when it has one.',
+  })
+  prepareId?: string;
+
+  @ApiPropertyOptional({
+    description:
+      'For `FeeRateOutOfRange`: the lowest fee rate in sat/vB a custom fee rate may have; from the outgoing speed-up ' +
+      'also the lowest 0.1 step from `currentFeeRate` plus 0.1 up that its rate guards do not refuse, when they ' +
+      'refuse every rate from the requested one up to `max` of `feeRateLimits`. For `FeeRateTooLow` (the outgoing ' +
+      'speed-up): the lowest 0.1 step from the requested rate (and from `currentFeeRate` plus 0.1) up to `max` of ' +
+      '`feeRateLimits` that the rate guards of the speed-up do not refuse. A prepare at either answers the speed-up or ' +
+      'another refusal at that rate. The `min` of `FeeRateTooLow` is no lower bound of the accepted rates: a rate ' +
+      'below the requested one may be accepted where a higher one is refused.',
+  })
+  min?: number;
+
+  @ApiPropertyOptional({
+    description:
+      'For `FeeRateOutOfRange`: the highest fee rate in sat/vB a custom fee rate may have; from the outgoing speed-up ' +
+      'also the highest 0.1 step below the requested rate that its rate guards do not refuse (with `min` above).',
+  })
+  max?: number;
+
+  @ApiPropertyOptional({
+    pattern: '^[0-9a-f]{64}$',
+    description:
+      'For `PaymentSpedUp`: on submit, the txid of the speed-up of the payment that is in a block (the payment reached ' +
+      'its destination as that one); on cancel, the txid of the payment’s live version to cancel instead. It comes in ' +
+      'both positions of the feature `bitcoinSpeedUp` (src/config/environments/<env>.ts); while it is off the outgoing ' +
+      'row carries no `currentTxid`, and this field is the way to the live version.',
+  })
+  replacedBy?: string;
+
+  @ApiPropertyOptional({
+    description:
+      'For `FeeExceedsAmount`: the whole sats of the fee that pay for unconfirmed parents of the spent outputs; 0 ' +
+      'when the fee pays for the payment alone.',
+  })
+  packageFee?: number;
+
+  @ApiPropertyOptional({
+    description:
+      'The whole seconds to wait, also sent as the `Retry-After` header, only on these refusals: of the e-mail ' +
+      'routes, 429 `ChallengeRateLimited` and 503 `ChallengeLockBusy` of `prelogin`, 429 `RegistrationRateLimited` ' +
+      'of `register`, 429 `EmailLoginRateLimited` of `login` and `password`, 429 `WalletSeedRateLimited` of ' +
+      '`password`; for the password confirmation of an e-mail account, 429 `EmailLoginRateLimited` of `submit` and ' +
+      '503 `ChallengeLockBusy` of `prepare/:prepareId/confirm/begin`. The passkey routes and the `/v1/wallet/seed` ' +
+      'routes send none in the body.',
+  })
+  retryAfter?: number;
+}

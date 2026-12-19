@@ -21,7 +21,17 @@ const FEE_RATE_PROPERTY = {
   type: 'number',
   description:
     'sat/vB in steps of 0.1, within `custom` of `GET fees` (422 `FeeRateOutOfRange` with `min` and `max` otherwise). ' +
-    'A replacement needs at least the rate of the version it replaces plus 0.1 (422 `FeeRateTooLow` with `min`).',
+    'A replacement needs at least the package rate of the version it replaces plus 0.1 (`currentFeeRate` of the ' +
+    'answer), and a replacement a higher own rate than that version (in whole sat/kvB). A rate refused for either ' +
+    'answers 422 `FeeRateTooLow` with `min`, the lowest 0.1 step from the requested rate up to `max` of the bounds ' +
+    'that neither refuses: a prepare at `min` answers the speed-up, or at that rate 422 `InsufficientFunds`, ' +
+    '`SpeedUpSendsEverything`, `PsbtTooLarge` or `TooManyUnconfirmedAncestors`. The accepted rates need not be one ' +
+    'range: when they refuse every rate from the requested one up to that `max` but pass a lower step from ' +
+    '`currentFeeRate` plus 0.1 up, 422 `FeeRateOutOfRange` with `min` and `max` the lowest and the highest such step ' +
+    'below the requested rate; only when they refuse every step from `currentFeeRate` plus 0.1 up to that `max`, 409 ' +
+    '`SpeedUpNotPossible`. A child (incoming) needs at least `currentFeeRate` plus 0.1 (422 ' +
+    '`ParentFeeSufficient` otherwise). Unconfirmed ancestors beyond the limits of prepare answer 422 ' +
+    '`TooManyUnconfirmedAncestors` on both routes before any rate is checked against them.',
 } as const;
 
 const BIP32_PROPERTY = {
@@ -105,11 +115,24 @@ export class BitcoinSpeedUpPrepareBaseDto {
   @ApiProperty({
     description:
       'Sats; what is paid now: the fee of the version that is replaced (outgoing), or the fees of the parent and its ' +
-      'unconfirmed ancestors (incoming, an unknown fee counted as 0).',
+      'unconfirmed ancestors (incoming; while one of them is not stored the route answers 422 `AncestryUnknown`).',
   })
   currentFee: number;
 
-  @ApiProperty({ description: 'sat/vB of `currentFee`, rounded up to 0.1.' })
+  @ApiProperty({
+    description:
+      'sat/vB rounded UP to 0.1 (so up to 0.1 above what is paid now): the score at which a miner takes the version ' +
+      'that is replaced, the lower of its own ' +
+      'rate and its rate with its unconfirmed ancestors not taken before it (outgoing; never above its own rate, and ' +
+      'its own rate without such ancestors or with ancestors that pay at least its own rate), from which a speed-up ' +
+      'counts (a replacement needs at least this plus 0.1); incoming, the same score of the parent with its ' +
+      'unconfirmed ancestors (a child needs at least this plus 0.1, else 422 `ParentFeeSufficient`), not the sum of ' +
+      'their fees over the sum of their sizes. The model is Bitcoin Core v29.0’s block assembly by ancestor score; ' +
+      'ancestors whose scores tie are ordered by their txids as Core orders them. A tie of the version itself with an ' +
+      'ancestor set counts for the version (Core breaks it by txid): the higher score, so a rate above this outscores ' +
+      'the version whichever way that tie is broken. Shown next to ' +
+      '`packageFeeRate` (outgoing) or `feeRate` (incoming).',
+  })
   currentFeeRate: number;
 
   @ApiProperty({ description: 'Sats; the fee of the new transaction.' })
@@ -117,8 +140,13 @@ export class BitcoinSpeedUpPrepareBaseDto {
 
   @ApiProperty({
     description:
-      'sat/vB: the rate of the replacement (outgoing), or of child, parent and its ancestors together (incoming), ' +
-      'rounded up to 0.1; at least the chosen rate.',
+      'sat/vB, at least the chosen rate: outgoing, the own rate of the replacement (its fee, which also pays for ' +
+      'unconfirmed ancestors, over its vsize) rounded UP to 0.1, which the device checks against the PSBT; incoming, ' +
+      'the score at which a miner takes the child with the parent and its unconfirmed ancestors (as `currentFeeRate`, ' +
+      'but a tie of the child itself with an ancestor set counted against it, the lower score) rounded DOWN to 0.1, a ' +
+      'rate the child reaches whichever way that tie is broken (its txid is not known before signing), above ' +
+      '`currentFeeRate`. The rate to show next to ' +
+      '`currentFeeRate` is `packageFeeRate` outgoing, this one incoming.',
   })
   feeRate: number;
 
@@ -140,7 +168,16 @@ export class BitcoinSpeedUpPrepareBaseDto {
   @ApiProperty({ type: [BitcoinPreparedOutputDto] })
   outputs: BitcoinPreparedOutputDto[];
 
-  @ApiProperty({ type: FeeRateLimitsDto, description: 'The bounds the rate was checked against.' })
+  @ApiProperty({
+    type: FeeRateLimitsDto,
+    description:
+      'The bounds of a custom fee rate the rate was checked against (`custom` of `GET fees`). A replacement ' +
+      '(outgoing) also needs at least `currentFeeRate` plus 0.1 and a higher own rate than the version it replaces; a ' +
+      'rate refused for either answers 422 `FeeRateTooLow` with `min`, the lowest step from the requested one up to ' +
+      'this `max` that neither refuses, else 422 `FeeRateOutOfRange` with the lowest and highest such step below the ' +
+      'requested rate, or 409 `SpeedUpNotPossible` when no step from `currentFeeRate` plus 0.1 up to this `max` passes ' +
+      '(see `feeRateSatPerVb` of the request).',
+  })
   feeRateLimits: FeeRateLimitsDto;
 
   @ApiProperty({
@@ -152,7 +189,21 @@ export class BitcoinSpeedUpPrepareBaseDto {
 
   @ApiPropertyOptional({
     type: BitcoinPackageFeeDto,
-    description: 'Sats of `fee` for unconfirmed ancestors, as on prepare; always present for incoming.',
+    description:
+      'Sats of `fee` for unconfirmed ancestors, as on prepare; always present for incoming. Exact in the model of ' +
+      'Bitcoin Core v29.0: the least fee at which Core takes the transaction at the chosen rate or more (its block ' +
+      'assembly with that rate as its minimum; ties among the ancestors ordered by their txids as Core orders them, ' +
+      'a tie of the transaction itself with an ancestor set counted against it, as its txid is not known before ' +
+      'signing), less the rate for its own size, never below 0. `ancestorVsize` is the size ' +
+      'of the ancestors a miner takes together with it at that fee while `fee` is above 0; it is 0 when `fee` is 0 ' +
+      '(the rate for its own size already makes a miner take it), also where a miner takes ancestors with it then. ' +
+      '`ancestorCount` is the number of all its unconfirmed ancestors, not only those taken with it. A child carries 1 ' +
+      'sat when it alone would be taken, as the device needs some fee for the parent, with `ancestorVsize` the ' +
+      'ancestors a miner takes with it at the fee it pays (that 1 sat may let it be taken earlier, with more of ' +
+      'them); outgoing, the live fee plus 0.1 sat/vB for the new size may be the higher fee (BIP ' +
+      '125). The device checks only bounds on these fields: whole numbers, at most 24 ancestors and 101,000 vB, ' +
+      'nothing without an ancestor, `fee` at most the chosen rate times `ancestorVsize` rounded up, and above 0 for a ' +
+      'child.',
   })
   packageFee?: BitcoinPackageFeeDto;
 
@@ -170,6 +221,18 @@ export class BitcoinSpeedUpPrepareResponseDto extends BitcoinSpeedUpPrepareBaseD
 
   @ApiProperty({ description: 'The version it replaces: the payment or its live speed-up.' })
   currentTxid: string;
+
+  @ApiProperty({
+    description:
+      'sat/vB rounded DOWN to 0.1, a rate the replacement reaches whichever way its own tie is broken: the score at ' +
+      'which a miner takes the replacement with its unconfirmed ancestors, defined as `currentFeeRate` is for the ' +
+      'version it replaces but with a tie of the replacement itself with an ancestor set counted against it (the ' +
+      'lower score; at least the ' +
+      'chosen rate); without such ancestors its own rate. `currentFeeRate` and `packageFeeRate` are the pair to compare (what ' +
+      'is paid now, what the speed-up pays); `feeRate` is the transaction’s own rate rounded up, which the device ' +
+      'verifies. Only in this answer.',
+  })
+  packageFeeRate: number;
 
   @ApiProperty({
     type: [String],
@@ -213,7 +276,13 @@ export class BitcoinChildPaysForParentResponseDto extends BitcoinSpeedUpPrepareB
 
 /** `speedUp` of an outgoing or history row (feature `bitcoinSpeedUp`). */
 export class BitcoinSpeedUpStateDto {
-  @ApiProperty({ description: 'True when the route would prepare a speed-up now (the rate and funds aside).' })
+  @ApiProperty({
+    description:
+      'True when the route would prepare a speed-up now, as far as it is known without a fee rate: the rate and the ' +
+      'funds aside; on an outgoing row also the unconfirmed ancestors of its inputs, which the row does not read (the ' +
+      'route answers `AncestryUnknown` or `TooManyUnconfirmedAncestors` for them); on an incoming row the ancestor ' +
+      'limits are checked for the smallest child, so a child of more inputs may still exceed them.',
+  })
   possible: boolean;
 
   @ApiPropertyOptional({ description: 'The code the route answers instead, while `possible` is false.' })

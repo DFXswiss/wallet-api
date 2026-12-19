@@ -141,6 +141,12 @@ export type OutgoingRow = {
    * output of a version of it ({@link preparedDescendantSql}; feature `bitcoinSpeedUp`).
    */
   preparedDescendant?: boolean;
+  /**
+   * A mempool transaction the sync service stored spends an output of its live version ({@link spentOnwardSql}; feature
+   * `bitcoinSpeedUp`): read by `outgoingOfAccount` with `speedUp`, true only for a broadcast payment (not a
+   * replacement); absent otherwise.
+   */
+  spentOnward?: boolean;
   /** With `replacesTxid`: `cancel` or `speedUp`; null for a payment (feature `bitcoinSpeedUp`). */
   replacementKind?: ReplacementKind | null;
   /** A child that pays for this unconfirmed incoming transaction (feature `bitcoinSpeedUp`), or null. */
@@ -185,6 +191,11 @@ export type CancelCandidate = {
    * ({@link preparedDescendantSql}): a speed-up would leave that payment without its inputs.
    */
   preparedDescendant: boolean;
+  /**
+   * A mempool transaction the sync service stored spends an output of its live version ({@link spentOnwardSql}): a
+   * speed-up would evict it. Read by `lockOutgoing` with `speedUp`, absent otherwise.
+   */
+  spentOnward?: boolean;
   /** A live, unsubmitted prepared replacement of it exists (other than the one named to `lockOutgoing`). */
   cancelPrepared: boolean;
   /** The change address of its prepared payment, when it had change. */
@@ -244,6 +255,17 @@ const hasDescendantSql = (alias: string) => `EXISTS (
   SELECT 1 FROM "btc_outgoing_transaction" d, jsonb_array_elements(d."inputs") di
   WHERE d."blockchain" = ${alias}."blockchain" AND d."status" IN ('queued', 'broadcast')
     AND di->>'txid' IN (${alias}."txid", s."txid"))`;
+
+/**
+ * SQL: whether an output of the live version of the outbox row `alias` (its live speed-up `s`, else the row itself)
+ * that the sync service stores (`btc_utxo`) has `spent_by_txid`: a stored mempool transaction spends it, also one sent
+ * outside this service, which {@link hasDescendantSql} does not see. A speed-up would evict that transaction (feature
+ * `bitcoinSpeedUp`).
+ */
+const spentOnwardSql = (alias: string) => `EXISTS (
+  SELECT 1 FROM "btc_utxo" su
+  WHERE su."blockchain" = ${alias}."blockchain" AND su."txid" = COALESCE(s."txid", ${alias}."txid")
+    AND su."spent_by_txid" IS NOT NULL)`;
 
 /**
  * SQL: whether a live prepared payment of the account of the outbox row `alias`, not submitted yet, spends an output of
@@ -381,6 +403,13 @@ const OUTGOING_COLUMNS = `o."txid", o."prepare_id" AS "prepareId", o."status", o
   CASE WHEN o."replaces_txid" IS NULL AND o."status" = 'broadcast' THEN o."raw_hex" END AS "signalHex",
   CASE WHEN o."replaces_txid" IS NULL AND o."status" = 'broadcast' THEN ${versionCountSql('o')} END AS "versionCount",
   o."sale"`;
+
+/**
+ * Feature `bitcoinSpeedUp`: the column `spentOnward` ({@link spentOnwardSql}) for the rows where `condition` holds
+ * (false for the others), added to a read only with `speedUp`; without it the read is the one without the column.
+ */
+const spentOnwardColumn = (speedUp: boolean, condition: string) =>
+  speedUp ? `, CASE WHEN ${condition} THEN ${spentOnwardSql('o')} ELSE false END AS "spentOnward"` : '';
 
 // `live` at the moment of the read (`clock_timestamp()`), not at the start of the transaction (`now()`): a submit that
 // waited for its locks must not queue a payment that expired meanwhile (a delete of its import may have run then), and
@@ -839,12 +868,13 @@ export class SpendTransaction {
    * (wallet-api may not update the outbox): every queue of the blockchain holds the spend lock, so no replacement or
    * payment is queued meanwhile, and the caller locks the payment's prepared row ({@link lockPrepared}); the sync
    * service may confirm the payment meanwhile, which is the race a replacement always runs (the node refuses it, and
-   * the account shows `confirmedFirst`).
+   * the account shows `confirmedFirst`). With `speedUp` (feature `bitcoinSpeedUp`) it also reads `spentOnward`.
    */
   async lockOutgoing(
     txid: string,
     walletAccountId: string,
     exceptPrepareId: string | null = null,
+    speedUp = false,
   ): Promise<CancelCandidate | undefined> {
     const [row] = await this.runner.query(
       `SELECT o."txid", o."status", COALESCE(s."raw_hex", o."raw_hex") AS "rawHex",
@@ -859,7 +889,7 @@ export class SpendTransaction {
                    AND lp."replaces_txid" = o."txid" AND lp."submitted_at" IS NULL
                    AND lp."expires_at" > clock_timestamp() AND lp."id" IS DISTINCT FROM $4::uuid) AS "cancelPrepared",
          (SELECT po->>'address' FROM "bitcoin_prepared_payment" p, jsonb_array_elements(p."outputs") po
-          WHERE p."id" = COALESCE(s."prepare_id", o."prepare_id") AND po->>'kind' = 'change' LIMIT 1) AS "changeAddress"
+          WHERE p."id" = COALESCE(s."prepare_id", o."prepare_id") AND po->>'kind' = 'change' LIMIT 1) AS "changeAddress"${spentOnwardColumn(speedUp, 'true')}
        FROM ${OUTGOING_FROM}
        WHERE o."blockchain" = $1 AND o."txid" = $2 AND o."wallet_account_id" = $3
          AND o."multisig_descriptor_id" IS NULL
@@ -1325,6 +1355,28 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
     return rows.map((row) => `${row.txid}:${row.vout}`);
   }
 
+  /**
+   * Feature `bitcoinSpeedUp`: what the incoming route reads of the unconfirmed transactions `txids` (parents a child may
+   * pay for), for `speedUp` of the history: those that are out-of-date versions of a payment (`stale`, as
+   * {@link SpendTransaction.staleInputs}), and the unconfirmed ancestors of each, itself included (`ancestors`, as
+   * {@link SpendTransaction.mempoolAncestors} with `limit`). Read on `runner` when given (the read snapshot of
+   * `account`).
+   */
+  async speedUpParents(
+    blockchain: string,
+    txids: readonly string[],
+    limit: number,
+    runner: Runner = this.dataSource,
+  ): Promise<{ stale: string[]; ancestors: Map<string, Map<string, MempoolAncestor>> }> {
+    const read = new SpendTransaction(runner, blockchain);
+    const distinct = [...new Set(txids)].sort();
+    const ancestors = new Map<string, Map<string, MempoolAncestor>>();
+    for (const txid of distinct) {
+      ancestors.set(txid, await read.mempoolAncestors([txid], limit));
+    }
+    return { stale: distinct.length === 0 ? [] : await read.staleInputs(distinct), ancestors };
+  }
+
   /** The account's unresolved payment of the blockchain (its oldest `queued` outbox row), read on `runner` when given. */
   unresolvedOfAccount(
     walletAccountId: string,
@@ -1346,9 +1398,11 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
     limit: number,
     importId: string | null,
     runner: Runner = this.dataSource,
+    speedUp = false,
   ): Promise<OutgoingRow[]> {
+    const spentOnward = spentOnwardColumn(speedUp, `o."replaces_txid" IS NULL AND o."status" = 'broadcast'`);
     return runner.query(
-      `SELECT ${OUTGOING_COLUMNS} FROM ${OUTGOING_FROM}
+      `SELECT ${OUTGOING_COLUMNS}${spentOnward} FROM ${OUTGOING_FROM}
        WHERE o."wallet_account_id" = $1 AND o."blockchain" = $2
          AND (o."status" IN ('queued', 'broadcast')
               OR o."updated_at" > now() - make_interval(secs => $3::double precision / 1000))

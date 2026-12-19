@@ -626,8 +626,8 @@ describe('history, balance, portfolio, receipts and export after a speed-up (dat
     const { funding, payment } = await paymentSent();
     const faster = speedUpOf(funding, 58_590n);
     await queue(faster, 40_000n, DESTINATION, { replaces_txid: payment.txid, replacement_kind: 'speedUp' });
-    // A miner takes the payment before the broadcaster sends the speed-up: the sync service ends the speed-up at once
-    // (Review 2, F1), without sending it to the node.
+    // A miner takes the payment before the broadcaster sends the speed-up: the sync service ends the speed-up at once,
+    // without sending it to the node.
     mine(payment);
     await syncPass();
     expect(
@@ -664,7 +664,7 @@ describe('history, balance, portfolio, receipts and export after a speed-up (dat
     });
   });
 
-  // Review 2, F1: a miner takes the older of two speed-ups while the newer one is out.
+  // A miner takes the older of two speed-ups while the newer one is out.
   it('counts the older speed-up once when a miner takes it while a newer one is out, and says so everywhere', async () => {
     const { funding, payment } = await paymentSent();
     const first = speedUpOf(funding, 58_590n);
@@ -928,7 +928,7 @@ describe('history, balance, portfolio, receipts and export after a speed-up (dat
     expect(child.packageFee.fee).toBe(10 * transfer.vsize - 100);
   });
 
-  // --- preparing again at another rate (Review 2, F2 to F4) --------------------------------------------------------
+  // --- preparing again at another rate, and transactions of another account --------------------------------------
 
   /** What the device does: signs every input of a prepared payment with the key of its address. */
   function signedHex(prepared: { psbt: string; inputs: Array<{ address: string }> }): string {
@@ -964,7 +964,7 @@ describe('history, balance, portfolio, receipts and export after a speed-up (dat
       featuresWith({ transactionPasskeyConfirmation: false }),
     );
 
-  it('prepares a speed-up again at another rate with the coin the one it supersedes added, at the cap (F2)', async () => {
+  it('prepares a speed-up again at another rate with the coin the one it supersedes added, at the cap', async () => {
     const funding = receive([{ address: R0, value: 100_000n }]);
     const coin = receive([{ address: R1, value: 50_000n }]);
     tip = 99;
@@ -1001,7 +1001,7 @@ describe('history, balance, portfolio, receipts and export after a speed-up (dat
     ).resolves.toMatchObject({ body: { txid: second.txid } });
   });
 
-  it('prepares a child again at another rate, at the cap, and its parent shows it can be sped up (F3)', async () => {
+  it('prepares a child again at another rate, at the cap, and its parent shows it can be sped up', async () => {
     const incoming = receive([{ address: R1, value: 50_000n }]);
     broadcast(incoming);
     await syncPass();
@@ -1009,6 +1009,14 @@ describe('history, balance, portfolio, receipts and export after a speed-up (dat
     const send = sendService();
     const child = (feeRateSatPerVb: number) =>
       send.prepareChildPaysForParent(ACCOUNT, REGTEST, incoming.txid, { addresses: [R1], feeRateSatPerVb });
+    // Before the sync service stored the parent's fee, neither the route nor the history row can price the package.
+    expect(await walletCodeAsync(() => child(10))).toEqual({ status: 422, code: 'AncestryUnknown' });
+    expect((await accountAnswer()).history.find((row) => row.txid === incoming.txid)).toMatchObject({
+      speedUp: { possible: false, reason: 'AncestryUnknown' },
+    });
+    // The sync service stores the parent's fee.
+    incoming.fee = 200n;
+    await syncPass();
     const first = await child(10);
     // The account's own child does not take the parent's output from the history: the route would supersede it.
     expect((await accountAnswer()).history.find((row) => row.txid === incoming.txid)).toMatchObject({
@@ -1076,7 +1084,7 @@ describe('history, balance, portfolio, receipts and export after a speed-up (dat
     });
   });
 
-  it('answers a stored transaction of another account exactly as an unknown txid (F4)', async () => {
+  it('answers a stored transaction of another account exactly as an unknown txid', async () => {
     await syncPass();
     await fees();
     const send = sendService();

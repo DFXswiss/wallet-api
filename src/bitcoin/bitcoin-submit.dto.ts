@@ -279,7 +279,8 @@ export class BitcoinOutgoingDto {
       'a replacement and while the feature is off. After a speed-up (feature `bitcoinSpeedUp`) it is false while the ' +
       'speed-up is `queued` (the route answers 409 `PaymentNotBroadcast`) and true again once it is broadcast; the ' +
       'request then names the live version, `currentTxid`, and the payment’s own txid answers 409 `PaymentSpedUp` ' +
-      'with `replacedBy`.',
+      'with `replacedBy`, the live version. While `bitcoinSpeedUp` is off the row carries no `currentTxid`: ' +
+      '`replacedBy` of that refusal is then the way to the live version.',
   })
   cancellable: boolean;
 
@@ -293,7 +294,9 @@ export class BitcoinOutgoingDto {
     type: BitcoinSpeedUpStateDto,
     description:
       'Feature `bitcoinSpeedUp` (only while it is on): whether `POST outgoing/:txid/speed-up` would prepare a ' +
-      'speed-up of this row now, else the code it answers (`reason`). Always false on a replacement.',
+      'speed-up of this row now, else the code it answers (`reason`; `PaymentSpentOnward` also while a stored ' +
+      'mempool transaction spends an output of its live version). Always false on a replacement. What needs the ' +
+      'rate, the funds or the unconfirmed ancestors of the inputs is decided by the route.',
   })
   speedUp?: BitcoinSpeedUpStateDto;
 
