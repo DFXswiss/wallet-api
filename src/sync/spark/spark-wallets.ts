@@ -16,6 +16,7 @@ import {
   SignTimeoutError,
   proxySigners,
 } from './sign-bridge';
+import { SparkSimulatorError } from './simulator/simulator-error';
 import type { SparkAddresses } from './spark-addresses';
 import { decodeSparkValue, encodeSparkValue } from './spark-codec';
 import { type SparkSyncConfig, lnurlDomainOf } from './spark-config';
@@ -65,6 +66,9 @@ export function sparkErrorCode(error: unknown): string {
   }
   if (error instanceof SignStoppedError) {
     return 'stopped';
+  }
+  if (error instanceof SparkSimulatorError) {
+    return error.code;
   }
   const message = (error instanceof Error ? error.message : String(error)).toLowerCase();
   if (message.includes('insufficient')) {

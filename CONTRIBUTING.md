@@ -1425,10 +1425,19 @@ request that added this section changed no behaviour):
   `WALLET_PRICE_HISTORY_URL` is set, the sync service writes no prices, and while no price is stored the price routes,
   `fiatValues` and the portfolio answer 503 `PricesNotSynced`. Recommendation: a price simulator for Develop and
   Staging.
-- Deviation: Spark runs on mainnet in every environment by design (README.md, "Spark addresses"; docs/sync-service.md,
-  "Spark"): while `walletFamilies.spark` is on in an environment outside `prd`, that environment reaches mainnet Spark.
-  No Spark simulator exists. Recommendation: a simulator, or the owner's decision on a test network, before
-  `walletFamilies.spark` is switched on outside `prd`.
+- Partly met: Spark has a simulator (docs/sync-service.md, "Spark simulator"). Outside `prd` the sync service accepts
+  only `SPARK_BACKEND=simulator` and refuses the SDK, a missing value and a Breez API key, and a second guard refuses
+  any SDK instance on mainnet; `prd` refuses the simulator. The simulator covers the Spark wallet flow with the real
+  device signatures (login, Lightning receive, claims, signed send packages), sends between simulated wallets and to a
+  simulated external sink and a play-money faucet, with mainnet formats only and no network. It also holds a simulated
+  LNURL server (Lightning-address register and LNURL-pay); only the job `spark.address` reaches its register, and only
+  while the wallet feature `lightningAddress` is on (`src/config/environments/<env>.ts`), with the DNS lookup of that
+  job's route check. It does not cover real leaves, FROST rounds and leaf swaps, the
+  cryptographic check of the device's transfer signature, on-chain deposits and withdrawals, tokens and Spark invoices.
+  Remaining deviation: the formats are those of mainnet (addresses `spark1…`, invoices `lnbc…`, the mainnet SSP key),
+  because the device accepts no others; a pasted address or invoice of the real network is paid only inside the
+  simulator's ledger. Recommendation: switch `walletFamilies.spark` on outside `prd` only with `SPARK_BACKEND=simulator`
+  deployed (a configuration pull request of its own).
 - Deviation: the lookups (`walletLookups.lnurl`, `ens`) accept only `false` until their sync exists
   (docs/sync-migration-plan.md, step 7b), and no LNURL or ENS mock exists yet. Recommendation: their mocks come with
   their sync.

@@ -4,18 +4,22 @@ import { readWalletFamilies } from '../../config/wallet-families';
 import { readWalletFeatures } from '../../config/wallet-features';
 import { SPARK_SESSION_LIVE_SECONDS } from '../../spark/spark-session';
 import { Env, integerVariable, requireVariable } from '../config';
+import { SparkBackend, readSparkBackend } from './spark-backend';
 
 /**
  * Configuration of the Spark part of the sync service (docs/spark-spike.md, step S2). It runs only while the spark
- * family of the environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`); then the Breez API key and
- * the SDK storage are required. Nothing has a default that points at a server.
+ * family of the environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`); then the backend
+ * (`spark-backend.ts`: the SDK with its Breez API key in `prd`, the simulator everywhere else) and the storage are
+ * required. Nothing has a default that points at a server.
  */
 export type SparkSyncConfig =
   | { enabled: false }
   | {
       enabled: true;
-      /** Breez API key; read only by the sync service, never by wallet-api or a client. */
-      apiKey: string;
+      /** What the wallets run on: the SDK (`prd` only) or the simulator (`spark-backend.ts`). */
+      backend: SparkBackend;
+      /** Breez API key of the backend `sdk`; read only by the sync service, never by wallet-api or a client. */
+      apiKey?: string;
       /**
        * Where the SDK keeps its state: a `postgres://` URL (SDK's Postgres storage) or a directory. The SDK stores the
        * preimages of Lightning payments there, so it must be a database of its own (see `readSparkSyncConfig`).
@@ -123,14 +127,15 @@ export function readSparkSyncConfig(
   if (!sparkEnabled(environment)) {
     return { enabled: false };
   }
-  const apiKey = requireVariable(env, 'SPARK_BREEZ_API_KEY');
+  const backend = readSparkBackend(env, environment);
   const storage = requireVariable(env, 'SPARK_STORAGE');
   assertOwnStorage(env, storage);
   // Operators refuse a login answer after one minute (docs/spark-spike.md, section 4): the device gets at most 50 s.
   const loginSignTimeoutMs = integerVariable(env, 'SPARK_LOGIN_SIGN_TIMEOUT_SECONDS', 30, 5, 50) * 1000;
   return {
     enabled: true,
-    apiKey,
+    backend,
+    ...(backend.kind === 'sdk' ? { apiKey: backend.apiKey } : {}),
     storage: /^postgres(ql)?:\/\//.test(storage)
       ? { kind: 'postgres', url: storage }
       : { kind: 'directory', path: storage },

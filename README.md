@@ -448,6 +448,19 @@ routes connect the two through the database of wallet-api only: they read and wr
 `1798200000000-SparkWallet` and `1798360000000-SparkIdentityProof`, read the Lightning-address table of
 `1799240000000-SparkLightningAddress`, and reach nothing else.
 
+Outside `prd` the sync service runs a Spark simulator instead of the SDK and never reaches mainnet Spark
+([docs/sync-service.md](docs/sync-service.md), "Spark simulator"). Its variables, read only while `walletFamilies.spark`
+is on:
+
+| Variable                            | Environment         | Meaning                                                                                  |
+| ----------------------------------- | ------------------- | ---------------------------------------------------------------------------------------- |
+| `SPARK_BACKEND`                     | `dev`, `stg`, `loc` | `simulator`, required; `sdk` or no value stops the sync service                          |
+| `SPARK_BACKEND`                     | `prd`               | `sdk` or unset; `simulator` stops the sync service                                       |
+| `SPARK_BREEZ_API_KEY`               | `prd` only          | required in `prd`; set anywhere else, it stops the sync service                          |
+| `SPARK_STORAGE`                     | all                 | a database of its own (`postgres://`) or a directory: the SDK's or the simulator's state |
+| `SPARK_SIMULATOR_FAUCET_MAX_SATS`   | simulator           | most sats of one faucet invoice (play money), 100000; 0 switches the faucet off          |
+| `SPARK_SIMULATOR_FAUCET_DAILY_SATS` | simulator           | most faucet sats per identity and UTC day, 1000000                                       |
+
 A Spark identity is bound to an account only when the device proves that it holds the identity key: storing the Spark
 address (`PUT /v1/wallet/addresses`) and starting a session each need a signature of a challenge of
 `POST /v1/wallet/spark/identity-challenge` (the client contract is section 9 of
@@ -2420,8 +2433,9 @@ session, the budget, `currency`, `period`, then the stored price. Errors:
 ## Spark addresses
 
 `PUT /v1/wallet/addresses` with chain `spark` stores only a Spark address that the device can have derived. The rules
-are those of `decodeSparkAddress` in DFXswiss/packages. Spark runs on mainnet in every environment (a known deviation
-from the rule of CONTRIBUTING.md, "External providers: mocks on Develop and Staging"), so:
+are those of `decodeSparkAddress` in DFXswiss/packages. Spark addresses have the mainnet format in every environment
+(outside `prd` the Spark simulator hands out the same format and reaches no network; CONTRIBUTING.md, "External
+providers: mocks on Develop and Staging"), so:
 
 - The address is bech32m with the prefix `spark1`, in lower case only, and exactly 68 characters long.
 - The payload is exactly the protobuf field 1 (`identity_public_key`) with a 33-byte compressed secp256k1 key (prefix

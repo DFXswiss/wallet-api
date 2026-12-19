@@ -77,6 +77,7 @@ function fakeSdkModule() {
 
 const CONFIG: Extract<SparkSyncConfig, { enabled: true }> = {
   enabled: true,
+  backend: { kind: 'sdk', apiKey: 'breez-key' },
   apiKey: 'breez-key',
   storage: { kind: 'directory', path: '/var/lib/spark' },
   sessionLiveSeconds: 60,
