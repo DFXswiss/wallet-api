@@ -20,7 +20,8 @@ export type UsableConfirmation =
 /**
  * Uses up a checked transaction confirmation (feature `transactionPasskeyConfirmation`, `TransactionConfirmations`)
  * in the caller's database transaction `runner`, right before the payment it confirms is queued (Bitcoin and Ultra:
- * `SpendTransaction.useConfirmation`) or the Spark send it confirms is marked confirmed (`SparkStore.confirmSendWith`):
+ * `SpendTransaction.useConfirmation`; the Waystone live submit of a stable address, README.md "Welcome grant") or the
+ * Spark send it confirms is marked confirmed (`SparkStore.confirmSendWith`):
  * deletes its `confirm` challenge of the same account and session while it is unused and unexpired by the database
  * clock and the passkey that answered it is still an active passkey of the account (not revoked). The passkey's row is
  * read `FOR SHARE`: a revocation holds it `FOR UPDATE`, so a passkey revoked between the check and this statement

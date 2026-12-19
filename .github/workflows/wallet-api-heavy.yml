@@ -1,15 +1,27 @@
 # The heavy suites of this repository: the database checks of CONTRIBUTING.md. Each job starts a Postgres server of
 # its own that the tests wipe. CI start rule (CONTRIBUTING.md): they never start automatically (no push, pull request,
-# label, ready for review, workflow_run, schedule or guard), only by hand, by a person or on a person's explicit order:
+# label, ready for review, workflow_run or schedule), only by hand, by a person or on a person's explicit order:
 #   gh workflow run wallet-api-heavy.yml --ref <branch>
 # or Actions -> Wallet API heavy suites -> Run workflow. None of them is a required check.
 # test/workflow-ci-start-rule.spec.ts (part of npm test) fails when this workflow gets an automatic trigger.
 # Runs on GitHub-hosted runners only and reads no secret.
+#
+# The input `waystone` (default false) adds the opt-in Waystone acceptance (jobs waystone-node, waystone-wallet,
+# waystone): the welcome grant and a transfer between two stable wallets against a real patched Bitcoin Core 31.3 and
+# the real producer of DFXswiss/packages, both from the pinned commit WAYSTONE_PACKAGES_REF (README.md, "Welcome
+# grant"; docs/sync-service.md, "Tests"). Local regtest only: fresh keys of the run, no secret, no live network. It is
+# no release item (scripts/release-gate-main.sh judges Architecture, Sync tests and Spark tests only):
+#   gh workflow run wallet-api-heavy.yml --ref <branch> -f waystone=true
 
 name: Wallet API heavy suites
 
 on:
   workflow_dispatch:
+    inputs:
+      waystone:
+        description: Also run the opt-in Waystone acceptance (patched regtest node and producer of DFXswiss/packages)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -19,6 +31,10 @@ concurrency:
   # cancel-heavy-wallet-api-heavy.yml joins this group on every push to any branch.
   group: heavy-wallet-api-heavy-${{ github.ref_name }}
   cancel-in-progress: true
+
+env:
+  # The reviewed source of the Waystone acceptance: DFXswiss/packages#387 (its patched node, wallet and producer).
+  WAYSTONE_PACKAGES_REF: ca9f29f6a5efef3240bba999d243ac287268db74
 
 jobs:
   architecture:
@@ -139,3 +155,156 @@ jobs:
           cache: npm
       - run: npm ci --no-audit --no-fund
       - run: npm run test:spark
+
+  # The opt-in Waystone acceptance (input `waystone`). Two preparing jobs in parallel, each cached by its pinned source,
+  # then the test; each job within the 8 minutes of this workflow. Deviation from "the jobs run in parallel"
+  # (CONTRIBUTING.md, time limits): the job `waystone` waits for the two preparing jobs (`needs`), because it runs on
+  # what they built; with both caches cold one run takes at most 8 + 8 minutes plus the wait for a runner, with warm
+  # caches the preparing jobs end within seconds. It runs only on the opt-in input, never on a default start, and the
+  # three suites keep running in parallel. The node: the existing harness build of
+  # DFXswiss/packages (`run.sh build`, patched Bitcoin Core 31.3 from its pinned tarball and patch), compiled without
+  # optimisation (CMAKE_BUILD_TYPE=Debug, read by CMake from the environment) so a cache miss fits the budget.
+  waystone-node:
+    name: Waystone node
+    if: inputs.waystone
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: DFXswiss/packages
+          ref: ${{ env.WAYSTONE_PACKAGES_REF }}
+          path: waystone-packages
+          persist-credentials: false
+      - id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/waystone-bin
+          key: waystone-bitcoind-31.3-debug-${{ hashFiles('waystone-packages/packages/waystone/harness/regtest-node/run.sh', 'waystone-packages/packages/waystone/harness/regtest-node/waystone-experimental-v31.3.patch') }}
+      - name: Build the patched node
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          WAYSTONE_HARNESS: '1'
+          WAYSTONE_CORE_DIR: /home/runner/waystone-core
+          CMAKE_BUILD_TYPE: Debug
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential cmake pkgconf python3 libevent-dev libboost-dev libssl-dev
+          bash waystone-packages/packages/waystone/harness/regtest-node/run.sh build
+          mkdir -p ~/waystone-bin
+          cp "${WAYSTONE_CORE_DIR}/bitcoin-31.3/build/bin/bitcoind" ~/waystone-bin/bitcoind
+      - if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/waystone-bin
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+  # The published wallet (`WaystoneSharedWallet`, `KeyRing`, a BIP-39 generator for fresh test seeds) and the producer
+  # site (`bin/site.mjs`), each bundled into one file from the pinned commit.
+  waystone-wallet:
+    name: Waystone wallet and producer
+    if: inputs.waystone
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: DFXswiss/packages
+          ref: ${{ env.WAYSTONE_PACKAGES_REF }}
+          path: waystone-packages
+          persist-credentials: false
+      - id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/waystone-js
+          key: waystone-js-${{ env.WAYSTONE_PACKAGES_REF }}
+      - if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.24.0
+          cache: npm
+          cache-dependency-path: waystone-packages/package-lock.json
+      - name: Bundle the wallet and the producer
+        if: steps.cache.outputs.cache-hit != 'true'
+        working-directory: waystone-packages
+        run: |
+          npm ci --no-audit --no-fund
+          npx lerna run build --scope @dfx.swiss/core --scope @dfx.swiss/waystone --scope @dfx.swiss/wallet
+          printf '%s\n' \
+            "export { WaystoneLiveWallet, WaystoneSharedWallet, KeyRing } from '@dfx.swiss/wallet';" \
+            "export { generateMnemonic } from '@scure/bip39';" \
+            "export { wordlist } from '@scure/bip39/wordlists/english';" > waystone-entry.mjs
+          mkdir -p ~/waystone-js
+          npx --yes esbuild@0.25.0 waystone-entry.mjs --bundle --platform=node --format=cjs --outfile="${HOME}/waystone-js/wallet.cjs"
+          npx --yes esbuild@0.25.0 packages/waystone/harness/site/bin/site.mjs --bundle --platform=node --format=esm \
+            --outfile="${HOME}/waystone-js/site.mjs"
+      - if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/waystone-js
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+  # The acceptance itself: test/sync/regtest/waystone-shared.regtest-spec.ts in its required mode (a missing input fails
+  # the suite), then the result file: no test pending or failed, and the scenario tests passed by name.
+  waystone:
+    name: Waystone acceptance
+    if: inputs.waystone
+    needs: [waystone-node, waystone-wallet]
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: wallet
+          POSTGRES_PASSWORD: wallet
+          POSTGRES_DB: wallet_sync_test
+        ports:
+          - 55432:5432
+        options: >-
+          --health-cmd "pg_isready -U wallet"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      ENVIRONMENT: loc
+      WALLET_SESSION_SECRET: wallet-api-ci-test-secret-32-characters
+      SYNC_TEST_DATABASE_URL: postgres://wallet:wallet@127.0.0.1:55432/wallet_sync_test
+      WAYSTONE_REGTEST_REQUIRED: '1'
+      WAYSTONE_BITCOIND: /home/runner/waystone-bin/bitcoind
+      WAYSTONE_WALLET_BUNDLE: /home/runner/waystone-js/wallet.cjs
+      WAYSTONE_SITE: /home/runner/waystone-js/site.mjs
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: DFXswiss/packages
+          ref: ${{ env.WAYSTONE_PACKAGES_REF }}
+          path: waystone-packages
+          persist-credentials: false
+          sparse-checkout: packages/waystone/harness/regtest-node
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/waystone-bin
+          key: waystone-bitcoind-31.3-debug-${{ hashFiles('waystone-packages/packages/waystone/harness/regtest-node/run.sh', 'waystone-packages/packages/waystone/harness/regtest-node/waystone-experimental-v31.3.patch') }}
+          fail-on-cache-miss: true
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/waystone-js
+          key: waystone-js-${{ env.WAYSTONE_PACKAGES_REF }}
+          fail-on-cache-miss: true
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.24.0
+          cache: npm
+      - name: Install the node's runtime libraries
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libevent-dev
+      - run: npm ci --no-audit --no-fund
+      - name: Run the Waystone acceptance
+        run: >-
+          npx jest -c jest.regtest.config.js --runInBand --ci test/sync/regtest/waystone-shared.regtest-spec.ts
+          --json --outputFile="${RUNNER_TEMP}/waystone-acceptance.json"
+      - name: Check that nothing was skipped
+        run: node scripts/waystone-acceptance-check.mjs "${RUNNER_TEMP}/waystone-acceptance.json"

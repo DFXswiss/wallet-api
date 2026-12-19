@@ -46,6 +46,7 @@ import { SparkLightningAddress1799240000000 } from '../migrations/1799240000000-
 import { WaystoneRegtest1799240000000 } from '../migrations/1799240000000-WaystoneRegtest';
 import { WaystoneSharedMode1799250000000 } from '../migrations/1799250000000-WaystoneSharedMode';
 import { WaystoneQueueCheck1799260000000 } from '../migrations/1799260000000-WaystoneQueueCheck';
+import { WaystoneWelcomeGrant1799270000000 } from '../migrations/1799270000000-WaystoneWelcomeGrant';
 import { SparkSendRenew1799270000000 } from '../migrations/1799270000000-SparkSendRenew';
 import { SparkSendSignContext1799280000000 } from '../migrations/1799280000000-SparkSendSignContext';
 import { LnurlLookup1799290000000 } from '../migrations/1799290000000-LnurlLookup';
@@ -104,6 +105,7 @@ export const WALLET_MIGRATIONS = [
   SparkLightningAddress1799240000000,
   WaystoneSharedMode1799250000000,
   WaystoneQueueCheck1799260000000,
+  WaystoneWelcomeGrant1799270000000,
   SparkSendRenew1799270000000,
   SparkSendSignContext1799280000000,
   LnurlLookup1799290000000,

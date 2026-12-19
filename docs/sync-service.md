@@ -607,9 +607,12 @@ accounts works through them in batches of 100 per run, the job running again at 
 The Spark part (`src/sync/spark/`, [spark-spike.md](spark-spike.md), step S2) runs only while the spark family of the
 environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`). Then:
 
-- **SDK.** Breez SDK Spark `0.28.3` (Node build) in server mode (`defaultServerConfig`, no background work), mainnet in
-  every environment (a known deviation from the rule of CONTRIBUTING.md, "External providers: mocks on Develop and
-  Staging"). One instance per wallet whose device holds a live session (`spark_session`, seen within the 60 s
+- **SDK.** Breez SDK Spark `0.28.3` (Node build) in server mode (`defaultServerConfig`, no background work), on mainnet
+  on every deployed server, Develop, Staging and Production alike (a deviation by the owner's decision from the rule of
+  CONTRIBUTING.md, "External providers: mocks on Develop and Staging"). It is the only Spark backend of a deployed
+  server: no simulator, no fallback and no switch for another backend; without `SPARK_BREEZ_API_KEY` the Spark part
+  refuses to start and the sync service does not start. The Spark simulator exists for automated tests only (section
+  "Spark simulator: a test double only" below). One instance per wallet whose device holds a live session (`spark_session`, seen within the 60 s
   that the endpoints use as well, `src/spark/spark-session.ts`); it is closed when the session ends, once its current
   work is done. At most `SPARK_MAX_PARALLEL_OPENS` wallets build their instance at the same time; the steps of an open
   that wait for the device (the operator login when private mode is turned on, at every open) run on the wallet's own
@@ -882,6 +885,79 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
 | `SPARK_LIGHTNING_ADDRESS_DOMAIN`   | when spark and `lightningAddress` are on | the address domain of the environment's Lightning addresses, a lower-case host name                                                                                |
 | `SPARK_LNURL_SERVER_ADDRESS`       | when spark and `lightningAddress` are on | the LNURL server's private IP address, which the address domain must resolve to in the sync service's container                                                    |
 
+## Spark simulator: a test double only
+
+The Spark simulator stands in for the Breez SDK in isolated offline automated tests only. No deployed server runs it:
+the default build (`npm run build`, `tsconfig.build.json`) compiles `src/` only, and nothing in `src/` imports it, so
+the released image holds none of it (test/sync/spark/spark-production-build.spec.ts checks the build files, `src/`, the
+last Dockerfile stage and the release workflows).
+
+- **Code.** `test/support/spark-simulator/` (entry `spark-simulator.ts`, `createSparkSimulator`): an `SdkModule` behind
+  the port of `src/sync/spark/sdk-port.ts`. It imports nothing of the SDK and opens no connection but the one to its own
+  storage. Its tests are in `test/sync/spark/simulator/`; `npm run test:sync` counts its coverage.
+- **Injection.** A test hands its module to the wallets through the loader dependency of `sparkModule`
+  (`new SparkSdkLoader(async () => simulator.module)`), as it hands any fake module; the SDK's import
+  (`importSparkSdk`) is then never called.
+- **Hermetic sync service.** `test/support/sync-hermetic.ts` builds the sync service of `src/sync/` with the simulator
+  injected that way (`hermeticSpark`, `hermeticDependencies`, `runHermetic`); `test/support/sync-hermetic-main.ts` is
+  its process. It runs only the core module (the database check) and the Spark module with the spark family on, and no
+  module that opens a connection to a chain, price or DFX server. It refuses `ENVIRONMENT=prd` and a set
+  `SPARK_BREEZ_API_KEY` before any connection and then exits with code 1; its Spark module refuses the same once more.
+  `readSparkSyncConfig` keeps requiring the key: the harness itself supplies `HERMETIC_BREEZ_KEY_PLACEHOLDER`, which
+  names no key and which the simulator ignores.
+- **Docker.** Only the stage `e2e` ships it (`docker build --target e2e`): `tsconfig.e2e.json` compiles the entrypoint
+  and what it imports into `dist-e2e/`, next to the `dist/` of the released image, and `docker/e2e-entrypoint.sh` starts
+  `node dist-e2e/test/support/sync-hermetic-main.js` for the command `sync-hermetic` and hands every other command to
+  `/entrypoint.sh`. The release workflows build the last stage, the released image, which is unchanged.
+
+| Variable                            | Required | Meaning                                                                                             |
+| ----------------------------------- | -------- | --------------------------------------------------------------------------------------------------- |
+| `ENVIRONMENT`                       | yes      | `loc`, `dev` or `stg`; `prd` is refused                                                             |
+| `SYNC_DATABASE_URL`                 | yes      | as for the sync service                                                                             |
+| `SPARK_STORAGE`                     | yes      | the simulator's ledger: a `postgres://` URL of a database of its own, or a directory                |
+| `SPARK_BREEZ_API_KEY`               | no       | must be unset or empty: a set key is refused                                                        |
+| `SPARK_SIMULATOR_FAUCET_MAX_SATS`   | no       | the most sats of one faucet invoice, 100000 (0 to 1000000; 0 switches the faucet off)               |
+| `SPARK_SIMULATOR_FAUCET_DAILY_SATS` | no       | the most faucet sats per identity and UTC day, 1000000 (0 to 100000000)                             |
+| other `SPARK_*` and `SYNC_*`        | no       | as for the sync service; the Lightning address follows the environment file, as in the sync service |
+
+What it does:
+
+- **The device flow stays real.** Wherever the SDK would ask the signer, the simulator asks the proxy signer, with the
+  SDK's argument shapes, so the device checks and signs as against mainnet: the operator login
+  (`signAuthenticationChallenge`, once per instance, verified with the identity key), the Lightning receive
+  (`prepareLightningReceive`; the invoice carries the payment hash the device answers), the claim of each incoming
+  transfer (`prepareClaim`, in a sync), and the signed package of a send (published once).
+- **Mainnet shapes.** Plain mainnet Spark addresses (`spark1…`), BOLT11 invoices on Bitcoin mainnet (`lnbc…`, signed by
+  a simulated Lightning node), and transfer packages to the receiver's identity (Spark) or to the pinned mainnet SSP
+  identity (Lightning), with three simulated operators (threshold 2, keys of the simulator) and no leaves. Nothing of
+  them reaches a network; a pasted address or invoice of the real network is paid only inside the simulator's ledger.
+- **Ledger.** One document in `SPARK_STORAGE`: the table `spark_simulator_ledger` of its Postgres database (created on
+  first use, one row locked per transaction), or the file `spark-simulator-ledger.json` of its directory. It must be a
+  database of its own, never the one of wallet-api or of the sync service.
+- **Payments.** Spark address to Spark address between simulated wallets; a BOLT11 invoice of a simulated wallet (paid
+  once, before it expires after 24 h, never by its own wallet); any other BOLT11 invoice is paid at once to a simulated
+  external sink. A send completes when it is published; the receiver's payment is pending until its wallet's next sync
+  claims it on its device. Fees: none for Spark, 0.1 % (at least 1 sat) for Lightning.
+- **Faucet (play money).** A BOLT11 invoice described `faucet` with an amount of at most
+  `SPARK_SIMULATOR_FAUCET_MAX_SATS` is paid by a simulated external payer at the wallet's next sync, while the identity's
+  faucet sats of the UTC day stay within `SPARK_SIMULATOR_FAUCET_DAILY_SATS`; an invoice over the cap stays unpaid.
+- **LNURL server.** `SparkSimulator.lnurl` (`simulator-lnurl.ts`) keeps Lightning addresses `<name>@<domain>` in the
+  ledger, without DNS or HTTP. Its `register` (behind `registerLightningAddress` of a simulated instance) has the signer
+  sign the register message (`breez-lnurl:v2`) and fails with the texts the SDK reports for the real server: `name-taken`
+  (409), `rate-limited` (429, more than 5 registers per identity and day) and the signer's refusal (`sign-refused`).
+  `payRequest` and `requestInvoice` answer LNURL-pay (LUD-06/16) for a registered address. A simulated instance gets an
+  LNURL domain only while the Lightning address is on (`lnurlDomainOf`), and the proxy signer forwards a `signMessage`
+  only in the job `spark.address`, as the register message of the job's row (`lnurlSignRefusal`).
+- **Fail closed.** A simulator whose storage is unreachable fails the open with `simulator-unavailable`, one whose
+  stored state is no ledger with `simulator-state-invalid`. A login whose signature does not verify fails with
+  `simulator-login-refused`, a package it did not build (or built for another wallet, changed, or published before)
+  with `simulator-package-unknown`.
+
+What it does not cover: real Spark leaves, FROST signing rounds and leaf swaps; the cryptographic check of the device's
+transfer signature (only its shape); on-chain deposits and withdrawals; token payments and Spark invoices; LNURL
+description hashes; pending or failed sends. The directory ledger is safe for one process only, the Postgres ledger for
+more.
+
 ## Fiat balances
 
 The fiat balance part (`src/sync/dfx/`) runs only while the features `fiatBalances` and `dfxHistory` of the
@@ -1113,7 +1189,8 @@ registers the job `waystone.shared` (every 10 s, `src/sync/waystone/waystone-sha
      of its parent (a block on another parent ends the run's scan; the next run follows the chain), stores each and
      confirms every queued payment whose txid is in it. Blocks more than 1000 below the scanned tip are forgotten. The
      first scan starts at the node's tip, or right after the earliest recorded submission of a queued payment.
-  3. **Submissions.** For up to 10 queued payments, those the queue never answered for first, then the least recently
+  3. **Submissions.** Chosen before any grant of the run is signed (section "Welcome grant"). For up to 10 queued
+     payments (and up to 10 queued grants after them), those the queue never answered for first, then the least recently
      answered (`queue_checked_at`), oldest first among equals; every answer of the queue moves the payment to the back,
      so payments stuck in one answer take turns with newer ones and never hold them back. A payment never submitted is
      posted; a submitted one is looked up, and posted again, always the identical stored hex, when the queue does not
@@ -1139,7 +1216,61 @@ registers the job `waystone.shared` (every 10 s, `src/sync/waystone/waystone-sha
   asks again after its own first 429.
 - **Rows.** Besides the rows of the isolated mode, the sync role reads and writes `waystone_chain_block` and the
   columns `submitted_at`, `submit_count` and `queue_checked_at` of `waystone_payment`, and reads its `block_hash` and
-  `height` (migrations `1799250000000-WaystoneSharedMode` and `1799260000000-WaystoneQueueCheck`).
+  `height` (migrations `1799250000000-WaystoneSharedMode` and `1799260000000-WaystoneQueueCheck`), and the rows of the
+  welcome grant below.
+- **Incoming outputs.** Step 2 also records every output to a live address in a block it reads (`waystone_incoming`:
+  txid, vout, script, sats, block, height); a reorg removes the ones above the fork with their blocks.
+
+### Welcome grant
+
+The once-only grant of 10000 sats to the stable live address of a new account (README.md, "Welcome grant"; feature
+`waystoneWelcomeGrant`), paid by the shared job from the operator's test reserve.
+
+- **The reserve.** `WAYSTONE_GRANT_RESERVE_KEY`: a dedicated secp256k1 scalar, 64 lower-case hex digits, delivered to
+  the sync process by the device's secret process (as `SYNC_DFX_CREDENTIAL_KEY`). The module reads it only while
+  `waystoneWelcomeGrant` is on, the mode is `shared` and the environment is `dev` or `loc`; never on `stg` or `prd`,
+  and wallet-api never reads it. Its compressed public key gives the native P2WPKH address of the regtest chain
+  (`bcrt1q...`, script `0014 <hash160>`), with no seed and no derivation (`src/sync/waystone/waystone-grant-reserve.ts`,
+  `@noble/curves` and `@scure/btc-signer` only). At start the module logs `waystone welcome grant reserve` with that
+  address; the key is kept in a private field and is never logged, answered or stored. Unset or malformed: a warning
+  that names only the variable, no signing, grants stay `pending`; the rest of the job runs unchanged.
+- **Funding.** The operator funds the reserve address through the producer's private operator path. Only mature outputs
+  are spent: a coinbase output with at least 100 confirmations (consensus of the regtest chain), any other output once
+  it is in a block (`scantxoutset raw(0014...)` answers only those).
+- **Signing.** In the run's locked transaction, once the scan has caught up with the node, after the job has chosen
+  what it submits in this run (step 3 of the shared mode): pending grants of a deleted account fail; then at most 5
+  pending grants per run, and none while 30 were signed within the hour, are signed oldest first, each from reserve
+  outputs no `queued` or `confirmed` grant holds (`waystone_grant_input`), largest first, at most 8: exactly 10000 sats
+  to the stable address as output 0, the change to the reserve unless it is below 546 sats (then it goes to the fee), a
+  fee of 1000 sats. The grant becomes `queued` with its txid, its bytes, its inputs and the node's height
+  (`attempt_height`). Too little: `waystone grant reserve low: grants stay pending`, with the reserve address and the
+  spendable sats; the hourly bound: `waystone grant hourly budget used: grants stay pending`.
+- **Handing out.** A grant goes to the producer only in a run after the one that signed it: the job chooses its
+  submissions before it signs, and the store hands out only grants signed in an earlier transaction (`signed_at`
+  before the start of the run's transaction). So only bytes stored for good ever reach the producer; a run that rolls
+  back after a submission leaves the grant `queued` with the identical bytes and its inputs held, the next run submits
+  exactly those again, and a grant is never signed twice with other inputs. Then submissions, confirmation by a block,
+  reorgs and the queue's answers work as for a payment (step 3), at most 10 grants per run besides the payments; a
+  final refusal of the producer makes the grant `failed` (logged, never signed again, its inputs free again).
+- **After a rollback or a restart.** A grant mined while the run that submitted it rolled back is still `queued`, so
+  the next scan confirms it by its block; its `attempt_height` from the signing starts the scan low enough also when
+  no scanned block is left.
+- **Rows.** The sync role reads `waystone_grant` and updates its status, transaction, block, submissions and times,
+  reads and inserts `waystone_grant_input`, and reads, inserts and deletes `waystone_incoming`; it cannot insert a
+  grant or change its address or amount, and the database allows no amount but 10000 (migration
+  `1799270000000-WaystoneWelcomeGrant`). wallet-api inserts a grant and reads it; it cannot change it.
+- **Isolated worker.** The shared mode may run in a worker process of its own that runs only `waystoneModule()` with
+  `startSync`, connected as a database role of its own that is no member of `wallet_sync` or of any other role. That
+  role needs only the rights the job's statements use, column by column where Postgres allows it (the infrastructure
+  grants them, no migration does): `USAGE` on the schema `public`, and the columns of the job state, the node state,
+  the scripts of the live addresses, the faucet requests it fails, the payments and grants it submits and confirms, the
+  scanned blocks, the UTXOs (insert and delete only), the incoming outputs and the reserve inputs of the grants;
+  nothing of the accounts, of Bitcoin, Spark, the portfolio or the DFX history. The one exception is the job state:
+  its statements need only `SELECT` of `job`, but the worker's existing role holds `SELECT`, `INSERT` and `UPDATE` of
+  its six columns, and the test grants exactly that. `test/sync/waystone/waystone-grant.db-spec.ts`
+  runs the job under a role with exactly these rights (`test/sync/support/waystone-worker-grants.ts`) and checks that
+  everything else is refused. Only one process of an environment runs the shared mode; its advisory lock keeps two
+  from working at the same time in any case.
 
 ## Health and metrics
 
@@ -1248,3 +1379,15 @@ answers each connection in order; with `serial` it serves all connections in one
   runs the real producer with its own limited login and its private queue at one block per second: funding with
   `site.mjs fund`, the wallet's spend submitted, mined and confirmed by its block, a spend with a forged signature
   rejected for good with the node's reason, and the warning after a reorg that takes a mined payment's block away.
+  The welcome grant (README.md, "Welcome grant") runs in both parts with two published `WaystoneSharedWallet`s over
+  wallet-api's HTTP routes and the real passkey confirmation: the operator reserve funded once (with the real producer
+  a fresh key of the run, funded by `site.mjs fund`), 10000 sats exactly once per wallet, also when it registers twice,
+  3000 from A to B and 2000 back with fees of 1000 sats, balances 8000 and 10000, each transaction read from its block,
+  and replays of a registration, of a submit with its confirmation (409) and of a transaction to the producer's queue
+  that change nothing. It prints only public test values: heights, txids, fees and balances.
+- The opt-in Waystone acceptance of `.github/workflows/wallet-api-heavy.yml` (input `waystone`, by hand only, no
+  release item) runs this file on a GitHub-hosted runner with `WAYSTONE_REGTEST_REQUIRED=1`: a missing input fails the
+  suite instead of skipping it, and `scripts/waystone-acceptance-check.mjs` fails the job unless nothing was pending,
+  skipped or failed and both scenario tests passed. The patched node (the harness build of DFXswiss/packages, without
+  optimisation), the wallet bundle and the producer site come from the pinned commit `WAYSTONE_PACKAGES_REF`, each
+  cached by its source; no secret, no token beyond read access, no live network.

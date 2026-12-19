@@ -395,6 +395,12 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     userMessage: 'Please create the regtest address first.',
     retryable: false,
   },
+  // A stable live address of the shared DEV network never changes and never becomes disposable (README.md, "Welcome
+  // grant").
+  WaystoneStableAddressLocked: {
+    userMessage: 'This wallet already has its fixed address on the test network. It cannot be replaced.',
+    retryable: false,
+  },
   WaystoneFaucetUnavailable: {
     userMessage: 'The shared regtest network has no faucet. Test coins are given out by the operator.',
     retryable: false,

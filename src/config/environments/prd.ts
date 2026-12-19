@@ -45,5 +45,9 @@ export const PrdEnvironment: EnvironmentConfig = {
     // which also needs WAYSTONE_REGTEST_MODE (isolated: the harness node; shared: the shared DEV network, read only,
     // payments through the producer's queue, no faucet); the switch alone connects no node (README.md).
     waystoneRegtest: false,
+    // waystoneWelcomeGrant: the once-only 10000 sat grant of the shared Waystone DEV network to the stable live address
+    // of a new account (stableAddress of POST live/address); only with waystoneRegtest, WAYSTONE_REGTEST_MODE=shared on
+    // dev or loc, and paid only while the sync service has WAYSTONE_GRANT_RESERVE_KEY (README.md, "Welcome grant").
+    waystoneWelcomeGrant: false,
   },
 };

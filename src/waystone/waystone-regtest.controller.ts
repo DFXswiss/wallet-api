@@ -60,8 +60,9 @@ export class WaystoneVerifyAnswerDto implements P2mrVerifyResult {
 
 /**
  * The checks of every Waystone route after the guards and the JSON types: the per-account budget (429
- * `WaystoneRateLimited` with `Retry-After`), then the regtest check (403 `WaystoneRegtestUnavailable` where this
- * service does not answer `BitcoinRegtest`, also without an `ENVIRONMENT`).
+ * `WaystoneRateLimited` with the limiter's whole seconds as `retryAfter` in the body and as `Retry-After`), then the
+ * regtest check (403 `WaystoneRegtestUnavailable` where this service does not answer `BitcoinRegtest`, also without an
+ * `ENVIRONMENT`).
  */
 export function admitWaystone(
   limiter: WaystoneRegtestLimiter,
@@ -73,8 +74,9 @@ export function admitWaystone(
   const walletAccountId = request.walletAccountId as string;
   const retryAfter = limiter.take(kind, walletAccountId);
   if (retryAfter !== undefined) {
+    // The same seconds in the header and the body: clients that cannot read response headers use `retryAfter`.
     response.setHeader('Retry-After', String(retryAfter));
-    throw walletError(429, 'WaystoneRateLimited');
+    throw walletError(429, 'WaystoneRateLimited', { retryAfter });
   }
   if (!REGTEST_ENVIRONMENTS.includes(config.get<string>('ENVIRONMENT') ?? '')) {
     throw walletError(403, 'WaystoneRegtestUnavailable');

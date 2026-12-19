@@ -93,6 +93,14 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 //   (`/v1/wallet/waystone/regtest/live/*`, README.md "Live regtest path") with the sync job of the patched regtest
 //   node, which runs only while the node variables are set. Where this service does not answer `BitcoinRegtest`
 //   (`prd`), every route answers 403 `WaystoneRegtestUnavailable` and the sync service has no job for the node.
+// - `waystoneWelcomeGrant`: the once-only welcome grant of 10000 sats on the shared Waystone DEV network (README.md,
+//   "Welcome grant"): `stableAddress: true` of `POST /v1/wallet/waystone/regtest/live/address` creates the grant of a
+//   new account once, `welcomeGrant` of that answer and of `GET live/account` shows it, and the sync service signs it
+//   from the operator reserve (`WAYSTONE_GRANT_RESERVE_KEY`) and hands it to the producer's queue. It has no route of
+//   its own and acts only with `waystoneRegtest`, in the shared mode and on `dev` or `loc`; while off, no grant is
+//   created, signed or handed to the producer, and `welcomeGrant` is null. Exception: a grant handed to the producer
+//   while it was on is still followed to its block, so its reserve outputs stay held (README.md, "Features"). The
+//   stable address (`stableAddress`) and the confirmation of its payments belong to the shared mode, not to this switch.
 //
 // Every environment file sets every switch to `true` or `false`; a missing switch, another value, or an unknown key
 // stops boot. While a feature is off, its routes answer 403 `WalletFeatureDisabled` before any other work
@@ -126,6 +134,7 @@ export const WALLET_FEATURES = [
   'walletNames',
   'walletSettings',
   'waystoneRegtest',
+  'waystoneWelcomeGrant',
 ] as const;
 
 export type WalletFeature = (typeof WALLET_FEATURES)[number];

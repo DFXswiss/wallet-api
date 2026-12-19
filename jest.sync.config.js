@@ -93,6 +93,10 @@ module.exports = {
   collectCoverage: true,
   collectCoverageFrom: [
     'src/sync/**/*.ts',
+    // The Spark simulator and the hermetic sync service: test code the default build never compiles (only the Docker
+    // stage `e2e` ships it), held to the same coverage as the sync service.
+    'test/support/spark-simulator/**/*.ts',
+    'test/support/sync-hermetic.ts',
     'src/database/**/*.ts',
     // Steps 3 and 5: the Bitcoin read routes from the database.
     'src/bitcoin/chain/**/*.ts',
@@ -205,6 +209,8 @@ module.exports = {
     // Its shared DEV mode: the scanned blocks and the submissions of the payments.
     'src/migrations/1799250000000-WaystoneSharedMode.ts',
     'src/migrations/1799260000000-WaystoneQueueCheck.ts',
+    // The welcome grant of the shared DEV mode, the stable live address and the incoming outputs.
+    'src/migrations/1799270000000-WaystoneWelcomeGrant.ts',
   ],
   // The regtest integration tests run on their own: `npm run test:sync:regtest`.
   testPathIgnorePatterns: ['/node_modules/', '<rootDir>/test/sync/regtest/'],
