@@ -31,7 +31,7 @@ describe('the LNURL host list', () => {
       'https://dev.api.dfx.swiss/v1/lnurlp/pl_1',
       'https://evil-api.dfx.swiss/v1/lnurlp/pl_1',
       'https://api.dfx.swiss.evil.example/v1/lnurlp/pl_1',
-      'https://api.dfx.swiss./v1/lnurlp/pl_1',
+      'https://api.dfx.swiss../v1/lnurlp/pl_1',
       'https://dfx.swiss/v1/lnurlp/pl_1',
     ]) {
       expect(connect(prd, refused)).toBeUndefined();
@@ -43,6 +43,23 @@ describe('the LNURL host list', () => {
     expect(
       connect(LnurlHostList.forEnvironment('loc', undefined), 'https://api.dfx.swiss/v1/lnurlp/pl_1'),
     ).toBeUndefined();
+  });
+
+  it('takes a listed host named with one trailing dot as the listed host, reached by its listed name', () => {
+    const prd = LnurlHostList.forEnvironment('prd', undefined);
+    const dotted = new URL('https://api.dfx.swiss./v1/lnurlp/pl_1?x=1');
+    expect(prd.listed(dotted)).toEqual({ link: dotted, connect: new URL('https://api.dfx.swiss/v1/lnurlp/pl_1?x=1') });
+    expect(prd.reachable(dotted)).toMatchObject({ dfx: true });
+    expect(connect(prd, 'https://API.DFX.SWISS./v1/lnurlp/cb/pl_1')).toBe('https://api.dfx.swiss/v1/lnurlp/cb/pl_1');
+    // Any other path of the dotted host is refused like that of the host itself: never a third-party server.
+    for (const other of ['https://api.dfx.swiss./v1/auth', 'https://api.dfx.swiss./.well-known/lnurlp/alice']) {
+      expect(prd.listed(new URL(other))).toBeUndefined();
+      expect(prd.reachable(new URL(other))).toBeUndefined();
+    }
+    // A local origin named with the dot is the local origin (loc only).
+    const loc = LnurlHostList.forEnvironment('loc', 'http://localhost:3000=http://api:3000');
+    expect(connect(loc, 'http://localhost.:3000/v1/lnurlp/pl_1')).toBe('http://api:3000/v1/lnurlp/pl_1');
+    expect(loc.reachable(new URL('https://localhost.:3000/v1/auth'))).toBeUndefined();
   });
 
   it('requests a listed host only on its public lnurlp routes: a pay request and its callback', () => {

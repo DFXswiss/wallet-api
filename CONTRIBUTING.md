@@ -1334,9 +1334,9 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    which comes first; the lookups cannot be on before their sync exists. The feature `lightningAddress` needs `spark`
    and may stay off in `dev` while `spark` is off there, as part of this Spark exception, by the owner decision of
    2026-12-16 given for step L1 of the Lightning address (pull request #174: every switch of the step stays off). The
-   feature `destinationCheck` (the destination check of scan to pay) is an exception as well: it stays off on Develop
-   until the owner decides on live Spark payments on Develop, because Spark runs on mainnet on every deployed server
-   (docs/sync-service.md). Where they are on is stated only in
+   feature `destinationCheck` (the destination check of scan to pay) may stay off in `dev` against this point as well,
+   a recorded exception by the owner decision of 2026-12-19: it leads to Spark payments, and Spark runs on mainnet on
+   every deployed server (docs/sync-service.md), so no payment is made on Develop. Where they are on is stated only in
    `src/config/environments/<env>.ts`. Recommendation: record them as explicit exceptions for Develop, or switch them
    on in `dev` by an isolated configuration pull request on a person's order once the architecture rule allows it. `loc.ts` is the configuration of local runs; its switches are set per switch
    on a person's order (for example one the app's full-stack E2E needs against this service). No test depends on the

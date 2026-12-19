@@ -87,8 +87,31 @@ function bech32Target(text: string): LnurlRead {
   return url ? urlTarget(url) : { refused: 'malformed' };
 }
 
-/** Reads `raw` (surrounding white space and a `lightning:` prefix are dropped). */
+/**
+ * The longest target (the URL of the pay request as stored, `URL.toString()`, percent-encoded) and the longest Lightning
+ * address a lookup holds: the limit of the columns `target` and `address` of the table `lnurl_lookup`
+ * (`LNURL_LOOKUP_MAX_TARGET` of its migration).
+ */
+export const LNURL_TARGET_MAX_LENGTH = 2048;
+
+/** True when the target fits a lookup: its normalised URL and its address are no longer than the table holds. */
+export function lnurlTargetFits(target: LnurlTarget): boolean {
+  return (
+    target.url.toString().length <= LNURL_TARGET_MAX_LENGTH &&
+    (target.address === undefined || target.address.length <= LNURL_TARGET_MAX_LENGTH)
+  );
+}
+
+/**
+ * Reads `raw` (surrounding white space and a `lightning:` prefix are dropped). A target whose normalised form is longer
+ * than a lookup holds ({@link lnurlTargetFits}) is `malformed`: it is refused before anything is stored.
+ */
 export function readLnurlTarget(raw: string): LnurlRead {
+  const read = readLnurlText(raw);
+  return read && 'target' in read && !lnurlTargetFits(read.target) ? { refused: 'malformed' } : read;
+}
+
+function readLnurlText(raw: string): LnurlRead {
   const text = raw.trim().replace(/^lightning:/i, '');
   if (BECH32_LNURL.test(text.toLowerCase())) {
     return bech32Target(text);
@@ -102,8 +125,10 @@ export function readLnurlTarget(raw: string): LnurlRead {
   }
   const address = LIGHTNING_ADDRESS.exec(text.toLowerCase());
   if (address) {
-    const url = new URL(`https://${address[2]}/.well-known/lnurlp/${address[1]}`);
-    return { target: { kind: 'lightningAddress', url, address: address[0] } };
+    // A domain the URL parser refuses (its last label a number, as `a@b.7` or `x@y.0x1`) names no server: such an
+    // address is malformed, never an uncaught error.
+    const url = parseHttpUrl(`https://${address[2]}/.well-known/lnurlp/${address[1]}`);
+    return url ? { target: { kind: 'lightningAddress', url, address: address[0] } } : { refused: 'malformed' };
   }
   const url = /^https?:\/\//i.test(text) ? parseHttpUrl(text) : undefined;
   if (!url) {

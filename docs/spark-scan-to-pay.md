@@ -41,8 +41,8 @@ L1-L6).
    (`payment-link.service.ts`, `createPayRequest`). Exactly that answer is read as `noLightning` as well (owner decision
    D3); every other `404` of the pay request stays `nothingToPay`, and a `404` of the callback stays `refused`.
 4. Callback with `quote` and `amount`; the answer's `pr` must be a BOLT11 of this service's Spark network with exactly
-   `amount` msat, `description_hash = sha256(metadata)`, not expired, and expiring no later than one hour after the
-   quote's `expiration` (a margin of the quote clock, `docs/payment-links.md` §8.3).
+   `amount` msat, `description_hash = sha256(metadata)` and not expired. The offer then runs out with the earlier of
+   the invoice's expiry and the quote's `expiration`.
 5. On a renewal (the user waited, the invoice ran out) the amount the user saw is sent along; a pay request with
    another amount ends as `amountChanged` and the user sees the new amount before anything is signed.
 
@@ -109,7 +109,12 @@ On a listed host (and a local origin) only the public `lnurlp` routes are reques
 `/v1/plp`, `/v1/paymentLink/payment`) and its callback (`/v1/lnurlp/cb/<id>`; `dfxLnurlpPath`, `LnurlHostList.listed`).
 Any other path of the host, a Lightning address of it included (the DFX API has none), is refused as
 `DestinationUnsupported` (reason `hostNotAllowed`) before a lookup is written, is never handed to the device as a
-third-party server, and a callback outside that route is a `malformedAnswer`: no request leaves for it.
+third-party server, and a callback outside that route is a `malformedAnswer`: no request leaves for it. A host is
+compared without one trailing dot (`lnurlHostName`): `api.dfx.swiss.` is the listed host, reached as `api.dfx.swiss`.
+
+A Lightning address whose last label is a number (`a@b.7`) and a target whose stored form, the percent-encoded URL, is
+longer than a lookup holds (2048 characters, `lnurlTargetFits`) are malformed: 400 `DestinationUnrecognized` before
+anything is written, and beside an address in a BIP-21 URI the address is answered instead.
 
 **Third-party LNURL servers (owner decision D2 of 17.12., reversed flow).** A Lightning address or an LNURL-pay of
 any other host can be paid, like other Lightning wallets do, when its URL is `https` on the default port without user

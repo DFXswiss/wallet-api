@@ -81,6 +81,8 @@ export class LnurlLookupService {
     if (text === 'unsupported') {
       throw WalletErrors.destinationUnsupported();
     }
+    // A target whose stored form (the percent-encoded URL) is longer than the table holds is `malformed` here
+    // (`lnurlTargetFits`), so it is refused with 400 before the insert.
     const read = text === undefined ? undefined : readLnurlTarget(text);
     if (!read || ('refused' in read && read.refused === 'malformed')) {
       throw WalletErrors.destinationUnrecognized();

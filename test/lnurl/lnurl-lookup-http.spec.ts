@@ -163,6 +163,38 @@ describe('POST and GET /v1/wallet/lnurl/lookups', () => {
     }
   });
 
+  it('answers 400 DestinationUnrecognized, never 500, for a Lightning address whose last label is a number', async () => {
+    const { app, call, store } = await start();
+    try {
+      for (const input of ['a@b.7', 'user@example.999', 'lightning:x@y.0x1', 'bitcoin:?lightning=a%40b.7']) {
+        expect([input, await codeOf(await call('POST', '', { input }))]).toEqual([
+          input,
+          { status: 400, code: 'DestinationUnrecognized' },
+        ]);
+      }
+      expect(store.create).not.toHaveBeenCalled();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('refuses with 400 a target whose stored form is longer than a lookup holds, before anything is written', async () => {
+    const { app, call, store } = await start();
+    try {
+      // 700 characters that the stored URL percent-encodes to 4200.
+      const input = `${LINK}?x=${'ä'.repeat(700)}`;
+      expect(input.length).toBeLessThanOrEqual(2048);
+      expect(await codeOf(await call('POST', '', { input }))).toEqual({ status: 400, code: 'DestinationUnrecognized' });
+      expect(store.create).not.toHaveBeenCalled();
+      // A target of exactly the limit is written.
+      const fits = `${LINK}?x=${'a'.repeat(2048 - LINK.length - 3)}`;
+      expect((await call('POST', '', { input: fits })).status).toBe(201);
+      expect(store.create).toHaveBeenCalledWith(ACCOUNT, expect.objectContaining({ target: fits }), expect.any(Number));
+    } finally {
+      await app.close();
+    }
+  });
+
   it('stops waiting once the client has gone', async () => {
     const { app, call, store } = await start();
     try {

@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { lnurlOrigin } from '../../config/lnurl-hosts';
 import { LnurlFailure, LnurlResolution, ScanToPayOffer } from '../../lnurl/lnurl-offer';
 import { LnurlTarget, dfxLnurlpPath, lnurlpId } from '../../lnurl/lnurl-target';
 import { bolt11ExpiresAt } from '../../spark/bolt11';
@@ -126,7 +127,9 @@ function readPayRequest(target: LnurlTarget, answer: unknown, now: number): Scan
   }
   // The callback stays on the server of the link, on its public lnurlp callback route: another origin could be anyone's,
   // and another path of the DFX API is never requested (the host list refuses it before a request as well).
-  if (!callbackUrl || callbackUrl.origin !== target.url.origin || !dfxLnurlpPath(callbackUrl.pathname)) {
+  // The origins are compared as the host list compares hosts (`lnurlOrigin`): a link that names the listed host with its
+  // trailing dot keeps the callback the DFX API names without it.
+  if (!callbackUrl || lnurlOrigin(callbackUrl) !== lnurlOrigin(target.url) || !dfxLnurlpPath(callbackUrl.pathname)) {
     fail('malformedAnswer');
   }
   const metadata = typeof answer.metadata === 'string' ? answer.metadata : fail('malformedAnswer');

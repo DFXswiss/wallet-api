@@ -351,6 +351,23 @@ describe('the pay request', () => {
     }
   });
 
+  it('takes the callback of a link that names the listed host with its trailing dot', async () => {
+    const dotted = new URL(LINK.replace('api.dfx.swiss', 'api.dfx.swiss.'));
+    const { result, urls } = await resolve(ocpPayRequest(), undefined, { target: { kind: 'lnurlPay', url: dotted } });
+    expect(result.status).toBe('invoice');
+    expect(urls).toEqual([dotted.toString(), `${CALLBACK}?amount=${SATS * 1000}&quote=${QUOTE_ID}`]);
+    // Another host than the link's stays refused, with or without the dot.
+    for (const callback of [
+      'https://api.dfx.swiss.evil.example/v1/lnurlp/cb/pl_1',
+      'https://dfx.swiss./v1/lnurlp/cb/pl_1',
+    ]) {
+      const refused = await resolve(ocpPayRequest({ callback }), undefined, {
+        target: { kind: 'lnurlPay', url: dotted },
+      });
+      expect([callback, refused.result]).toEqual([callback, { status: 'failed', code: 'malformedAnswer' }]);
+    }
+  });
+
   it('refuses a callback on the origin of the link outside the public lnurlp routes, and asks nothing more', async () => {
     for (const callback of [
       'https://api.dfx.swiss/lnurl/cb/alice',

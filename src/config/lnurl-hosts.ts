@@ -50,6 +50,19 @@ export function publicLnurlHost(hostname: string): boolean {
   );
 }
 
+/**
+ * The host name of `url` as the host list compares it: in lower case (as `URL` answers it) without one trailing dot, so
+ * the fully qualified form `api.dfx.swiss.` is the listed host `api.dfx.swiss`, never a third-party server.
+ */
+export function lnurlHostName(url: URL): string {
+  return url.hostname.replace(/\.$/, '');
+}
+
+/** The origin of `url` with its host name as the host list compares it ({@link lnurlHostName}). */
+export function lnurlOrigin(url: URL): string {
+  return `${url.protocol}//${lnurlHostName(url)}${url.port ? `:${url.port}` : ''}`;
+}
+
 const LOCAL_RULE = `${LNURL_LOCAL_ORIGINS_VARIABLE} must be pairs <origin>=<origin> of http or https origins, separated by commas`;
 
 function parseOrigin(raw: string): URL {
@@ -117,19 +130,22 @@ export class LnurlHostList {
     if (!dfxLnurlpPath(url.pathname)) {
       return undefined;
     }
-    const local = this.localOrigins.get(url.origin);
+    const local = this.localOrigins.get(lnurlOrigin(url));
     if (local) {
       return { link: url, connect: new URL(`${url.pathname}${url.search}`, local) };
     }
-    if (url.protocol !== 'https:' || url.port !== '' || !this.hosts.has(url.hostname)) {
+    if (url.protocol !== 'https:' || url.port !== '' || !this.hosts.has(lnurlHostName(url))) {
       return undefined;
     }
-    return { link: url, connect: url };
+    // A listed host named with its trailing dot (`api.dfx.swiss.`) is the listed host: it is reached by its listed name.
+    const connect = new URL(url.toString());
+    connect.hostname = lnurlHostName(url);
+    return { link: url, connect };
   }
 
   /** True for a URL on a listed host or a local origin, whatever its path, scheme or port. */
   private onListedHost(url: URL): boolean {
-    return this.hosts.has(url.hostname) || this.localOrigins.has(url.origin);
+    return this.hosts.has(lnurlHostName(url)) || this.localOrigins.has(lnurlOrigin(url));
   }
 
   /**

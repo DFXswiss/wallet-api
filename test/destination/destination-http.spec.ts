@@ -331,6 +331,49 @@ describe('POST /v1/wallet/destination', () => {
     }
   });
 
+  it('answers 400 DestinationUnrecognized for a Lightning address whose last label is a number, never 500', async () => {
+    const { app, post } = await start({ environment: 'prd', lnurl: true });
+    try {
+      for (const input of ['a@b.7', 'user@example.999', 'lightning:x@y.0x1', 'shop@merchant.0x10']) {
+        const response = await post({ input });
+        expect({ input, status: response.status }).toEqual({ input, status: 400 });
+        expect(await response.json()).toMatchObject({ code: 'DestinationUnrecognized' });
+      }
+      // Beside an address in a BIP-21 URI it is no lookup: the URI's address is answered instead, as the fallback of an
+      // unrecognised Lightning value.
+      const plain = await (await post({ input: `bitcoin:${ADDRESS}` })).json();
+      const beside = await post({ input: `bitcoin:${ADDRESS}?lightning=a%40b.7` });
+      expect(beside.status).toBe(200);
+      expect(await beside.json()).toEqual({ ...plain, fallback: { from: 'lightning', reason: 'unrecognized' } });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('answers a listed host named with its trailing dot as the listed host, never as a third-party server', async () => {
+    const { app, post } = await start({ environment: 'prd', lnurl: true });
+    try {
+      const link = 'https://api.dfx.swiss./v1/lnurlp/pl_abc';
+      const response = await post({ input: link });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({
+        kind: 'lnurlPay',
+        family: 'spark',
+        normalized: link,
+        resolver: 'service',
+      });
+      // Another path of the listed host stays refused with its trailing dot as well: it is no third-party server.
+      for (const input of [encodeLnurl('https://api.dfx.swiss./v1/auth'), 'lnurlp://api.dfx.swiss./v1/auth']) {
+        expect(await (await post({ input })).json()).toMatchObject({
+          code: 'DestinationUnsupported',
+          reason: 'hostNotAllowed',
+        });
+      }
+    } finally {
+      await app.close();
+    }
+  });
+
   it('takes an input of 2048 characters', async () => {
     const { app, post } = await start();
     try {

@@ -1,3 +1,4 @@
+import { HttpException } from '@nestjs/common';
 import { Client } from 'pg';
 import { DataSource } from 'typeorm';
 import { LnurlHostList } from '../../../src/config/lnurl-hosts';
@@ -7,9 +8,11 @@ import { LnurlLookupStore } from '../../../src/lnurl/lnurl-lookup.store';
 import {
   LNURL_LOOKUP_API_INSERT,
   LNURL_LOOKUP_CHANNEL,
+  LNURL_LOOKUP_MAX_TARGET,
   LNURL_LOOKUP_SYNC_UPDATE,
   LnurlLookup1799300000000,
 } from '../../../src/migrations/1799300000000-LnurlLookup';
+import { LNURL_TARGET_MAX_LENGTH } from '../../../src/lnurl/lnurl-target';
 import { lnurlModule } from '../../../src/sync/lnurl/lnurl-module';
 import { LnurlSyncStore } from '../../../src/sync/lnurl/lnurl-store';
 import { SyncMetrics } from '../../../src/sync/metrics';
@@ -200,6 +203,25 @@ describe('lnurl_lookup: table, grants, the store of the endpoints and of the syn
       [first!.id],
     );
     expect(await store.create(ACCOUNT, lookup, 2)).toBeDefined();
+  });
+
+  it('refuses with 400 a scan whose stored target would be longer than the table holds, and writes it up to the limit', async () => {
+    const service = new LnurlLookupService(store, PRD);
+    expect(LNURL_TARGET_MAX_LENGTH).toBe(LNURL_LOOKUP_MAX_TARGET);
+    // The text fits the route (at most 2048 characters); its stored form, the percent-encoded URL, does not.
+    const long = `${LINK}?x=${'ä'.repeat(700)}`;
+    expect(new URL(long).toString().length).toBeGreaterThan(LNURL_LOOKUP_MAX_TARGET);
+    const refused = (await service.create(ACCOUNT, { input: long }).catch((error: unknown) => error)) as HttpException;
+    expect(refused).toBeInstanceOf(HttpException);
+    expect([refused.getStatus(), (refused.getResponse() as { code?: string }).code]).toEqual([
+      400,
+      'DestinationUnrecognized',
+    ]);
+    expect(await owner.query('SELECT count(*)::int AS n FROM lnurl_lookup')).toEqual([{ n: 0 }]);
+    // Exactly the limit is written: the check of the table and the one of the service agree.
+    const fits = `${LINK}?x=${'a'.repeat(LNURL_LOOKUP_MAX_TARGET - LINK.length - 3)}`;
+    expect(await service.create(ACCOUNT, { input: fits })).toMatchObject({ status: 'pending', target: fits });
+    expect(await owner.query('SELECT length(target) AS n FROM lnurl_lookup')).toEqual([{ n: LNURL_LOOKUP_MAX_TARGET }]);
   });
 
   it('keeps the cap when many lookups of one account arrive at the same time', async () => {
