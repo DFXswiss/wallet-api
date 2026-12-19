@@ -207,15 +207,44 @@ describe('/v1/wallet/waystone/regtest/live (feature waystoneRegtest)', () => {
       for (const route of ROUTES.filter((entry) => entry.method === 'POST')) {
         const answer = await call(baseUrl, route);
         expect([answer.status, answer.body.code]).toEqual([429, 'WaystoneRateLimited']);
-        expect(Number(answer.retryAfter)).toBeGreaterThan(0);
+        // The same whole seconds in the wallet error body and the header.
+        expect(Number.isSafeInteger(answer.body.retryAfter) && answer.body.retryAfter > 0).toBe(true);
+        expect(answer.retryAfter).toBe(String(answer.body.retryAfter));
       }
-      expect((await call(baseUrl, ROUTES[2])).status).toBe(200);
-      expect((await call(baseUrl, ROUTES[1], 'password-token')).status).toBe(200);
+      // Answers within the budget carry no wait, in neither place.
+      for (const unthrottled of [await call(baseUrl, ROUTES[2]), await call(baseUrl, ROUTES[1], 'password-token')]) {
+        expect([unthrottled.status, unthrottled.retryAfter, 'retryAfter' in unthrottled.body]).toEqual([
+          200,
+          null,
+          false,
+        ]);
+      }
       expect(service.requestFaucet).toHaveBeenCalledTimes(1);
     } finally {
       await app.close();
     }
   });
+
+  it.each(Object.keys(ACCOUNTS))(
+    'gives a %s account without write budget the same retryAfter in the body and the header on every write',
+    async (token) => {
+      const { app, baseUrl, limiter, service } = await start({});
+      try {
+        for (let n = 0; n < WAYSTONE_LIVE_WRITES_PER_HOUR; n++) {
+          limiter.take('liveWrite', ACCOUNTS[token]);
+        }
+        for (const route of ROUTES.filter((entry) => entry.method === 'POST')) {
+          const answer = await call(baseUrl, route, token);
+          expect([route.name, answer.status, answer.body.code]).toEqual([route.name, 429, 'WaystoneRateLimited']);
+          expect(Number.isSafeInteger(answer.body.retryAfter) && answer.body.retryAfter > 0).toBe(true);
+          expect(answer.retryAfter).toBe(String(answer.body.retryAfter));
+        }
+        expect(service.requestFaucet).not.toHaveBeenCalled();
+      } finally {
+        await app.close();
+      }
+    },
+  );
 
   it('answers 403 WaystoneRegtestUnavailable on prd, after the budget, without looking at the node', async () => {
     const { app, baseUrl, limiter, service } = await start({ environment: 'prd' });
