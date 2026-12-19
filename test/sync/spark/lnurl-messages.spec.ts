@@ -16,10 +16,15 @@ import {
 import { SPARK_IDENTITY_PROOF_TITLE } from '../../../src/spark/spark-session';
 
 /**
- * Build step L0 of the Lightning address (docs/lightning-address.md, sections 4 and 12): the proxy signer forwards no
- * `signMessage` (no job is `address` before step L2), and refuses an LNURL server message on every other call that
- * signs caller-chosen bytes with the identity key, without writing a sign request. Operator challenges and deposit,
- * refund and exit statements still pass.
+ * The LNURL server messages at the proxy signer outside the job `address` (Lightning address,
+ * docs/lightning-address.md, sections 4 and 12), in the jobs `session`, `claim`, `receive` and `send`: every
+ * `signMessage` is refused without a sign request: an LNURL server message (every `v2` message and the forms from
+ * before `v2`, the register included) as `lnurl-message`, the identity proof's title with its own code, and anything
+ * else as `sign-message`. The four other calls that sign caller-chosen bytes with the identity key (the operator login
+ * and the deposit, refund and exit statements) refuse every LNURL server message as `lnurl-message` and still forward
+ * operator challenges and statements, and `isLnurlServerMessage` recognises the messages by their bytes. The job
+ * `address`, which forwards only the exact register message of its row and refuses any other `signMessage` as
+ * `lnurl-register`, is tested in test/sync/spark/sign-bridge.spec.ts.
  */
 
 const ACCOUNT = '00000000-0000-4000-8000-0000000000a1';
