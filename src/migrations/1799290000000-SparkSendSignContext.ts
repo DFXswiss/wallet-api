@@ -1,6 +1,6 @@
 import { MigrationInterface, QueryRunner } from 'typeorm';
 import { API_ROLE, SYNC_ROLE } from '../database/database-roles';
-import { SPARK_RENEW_TRIGGER } from './1799270000000-SparkSendRenew';
+import { SPARK_RENEW_TRIGGER } from './1799280000000-SparkSendRenew';
 
 /**
  * A Spark send carries the sign context of its package, and a leaf swap with the service provider runs only after the
@@ -34,7 +34,7 @@ export const SPARK_CONFIRM_CHECK = 'CHK_spark_send_request_confirmed_swap';
 
 const quoted = (columns: readonly string[]) => columns.map((column) => `"${column}"`).join(', ');
 
-/** What a renewal clears: the columns of migration 1799270000000-SparkSendRenew, and with `context` the new ones. */
+/** What a renewal clears: the columns of migration 1799280000000-SparkSendRenew, and with `context` the new ones. */
 function renewFunction(context: boolean): string {
   const cleared = [
     'package',
@@ -60,8 +60,8 @@ function renewFunction(context: boolean): string {
     $$`;
 }
 
-export class SparkSendSignContext1799280000000 implements MigrationInterface {
-  name = 'SparkSendSignContext1799280000000';
+export class SparkSendSignContext1799290000000 implements MigrationInterface {
+  name = 'SparkSendSignContext1799290000000';
 
   async up(queryRunner: QueryRunner): Promise<void> {
     await queryRunner.query(`ALTER TABLE "spark_send_request"

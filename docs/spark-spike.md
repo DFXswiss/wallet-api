@@ -394,7 +394,7 @@ Where it travels, and where the leaf data comes from:
 A `signFrost` request carries no context, but for a renewal (6.6): the device signs a FROST job only when its hash is
 one it computed from the context of the `prepareTransfer`, `prepareClaim` or package of the same job, or from the
 renewal context of that `signFrost` itself. The endpoints hand the context through
-unchanged: `sign_context` of `spark_send_request` (migration `1799280000000-SparkSendSignContext`; only the sync
+unchanged: `sign_context` of `spark_send_request` (migration `1799290000000-SparkSendSignContext`; only the sync
 service writes it) and `request` of `spark_sign_request`.
 
 **The SDK's leaf store.** SDK `0.28.3` gives a leaf's transactions to nobody: its signer interface names leaves by id
@@ -717,7 +717,7 @@ measured) and ends with `insufficient funds`.
 
 **After S2: request ids and renewals.** A send takes a request id of the device, so a request that is sent again
 answers the same send, and a prepared send the device has not signed can be renewed when its package ran out
-(`POST /v1/wallet/spark/send/:id/renew`); migration `1799270000000-SparkSendRenew` lets only an unsigned send go back
+(`POST /v1/wallet/spark/send/:id/renew`); migration `1799280000000-SparkSendRenew` lets only an unsigned send go back
 to `requested`, so a renewal never leads to a second publish (README.md, "Spark sends";
 [sync-service.md](sync-service.md), "Renewed sends").
 

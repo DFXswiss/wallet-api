@@ -1,6 +1,6 @@
 import { MigrationInterface, QueryRunner } from 'typeorm';
 import { SYNC_ROLE } from '../database/database-roles';
-import { SPARK_RENEW_TRIGGER } from './1799270000000-SparkSendRenew';
+import { SPARK_RENEW_TRIGGER } from './1799280000000-SparkSendRenew';
 
 /**
  * A prepared send that needs a leaf swap keeps the swap the user is shown (docs/spark-spike.md, section 6.4). New
@@ -23,7 +23,7 @@ export const SPARK_SWAP_PACKAGE_COLUMN = 'swap_package';
 /** What the sync service may update besides the columns of the earlier Spark migrations. */
 export const SPARK_SWAP_PACKAGE_SYNC_UPDATE = [SPARK_SWAP_PACKAGE_COLUMN] as const;
 
-/** What a renewal clears: the columns of migrations `1799270000000-SparkSendRenew` and `1799280000000-SparkSendSignContext`, and with `swap` the new one. */
+/** What a renewal clears: the columns of migrations `1799280000000-SparkSendRenew` and `1799290000000-SparkSendSignContext`, and with `swap` the new one. */
 const RENEW_CLEARED = [
   'package',
   'amount_sat',
@@ -39,7 +39,7 @@ const RENEW_CLEARED = [
   'swap_started_at',
 ];
 
-/** The renewal function of migration `1799280000000-SparkSendSignContext`, and with `swap` the one that clears `swap_package` as well. */
+/** The renewal function of migration `1799290000000-SparkSendSignContext`, and with `swap` the one that clears `swap_package` as well. */
 export function sparkSwapRenewFunction(swap: boolean): string {
   const cleared = swap ? [...RENEW_CLEARED, SPARK_SWAP_PACKAGE_COLUMN] : RENEW_CLEARED;
   return `CREATE OR REPLACE FUNCTION "${SPARK_RENEW_TRIGGER}"() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -55,8 +55,8 @@ export function sparkSwapRenewFunction(swap: boolean): string {
     $$`;
 }
 
-export class SparkSwapPackage1799320000000 implements MigrationInterface {
-  name = 'SparkSwapPackage1799320000000';
+export class SparkSwapPackage1799330000000 implements MigrationInterface {
+  name = 'SparkSwapPackage1799330000000';
 
   async up(queryRunner: QueryRunner): Promise<void> {
     await queryRunner.query(`ALTER TABLE "spark_send_request"

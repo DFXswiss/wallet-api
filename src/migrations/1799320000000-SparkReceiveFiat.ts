@@ -3,7 +3,7 @@ import { API_ROLE } from '../database/database-roles';
 
 /**
  * A Lightning invoice can be asked for in fiat (`amountFiat` of `POST /v1/wallet/spark/receive`, README.md "Spark"). New
- * columns of `spark_receive_request`, as those of a send (migration 1799270000000-SparkSendRenew):
+ * columns of `spark_receive_request`, as those of a send (migration 1799280000000-SparkSendRenew):
  *
  * - `fiat_amount`, `fiat_currency`, `fiat_price`, `fiat_price_time`: the amount the user entered in fiat and the price
  *   of `price_quote` it was converted with, once, into `amount_sats`. All four or none, and only for a `bolt11` request
@@ -17,8 +17,8 @@ export const SPARK_RECEIVE_FIAT_CHECK = 'CHK_spark_receive_request_fiat';
 /** The currencies of `price_quote` (src/prices/price-periods.ts); a migration names its values itself. */
 const FIAT_CURRENCIES = ['chf', 'eur', 'usd'];
 
-export class SparkReceiveFiat1799310000000 implements MigrationInterface {
-  name = 'SparkReceiveFiat1799310000000';
+export class SparkReceiveFiat1799320000000 implements MigrationInterface {
+  name = 'SparkReceiveFiat1799320000000';
 
   async up(queryRunner: QueryRunner): Promise<void> {
     const currencies = FIAT_CURRENCIES.map((currency) => `'${currency}'`).join(', ');
