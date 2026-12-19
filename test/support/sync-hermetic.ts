@@ -12,7 +12,7 @@ import {
   SyncDependencies,
   SyncModule,
   SyncModuleFactory,
-  coreModule,
+  defaultDependencies,
   startSync,
 } from '../../src/sync/sync-app';
 import { PostgresPoolFactory } from './spark-simulator/simulator-store';
@@ -28,8 +28,10 @@ import { SparkSimulator, createSparkSimulator } from './spark-simulator/spark-si
  *   never holds a real key.
  * - It never loads the SDK: the loader of `sparkModule` returns the simulator's module, so `importSparkSdk` is never
  *   called.
- * - It runs only the core module (the database check) and the Spark module, with the spark family on: no module that
- *   opens a connection to a chain, price or DFX server.
+ * - It runs exactly the modules of the deployed sync service (`hermeticModules`): prices, Bitcoin, portfolio, the DFX
+ *   history and fiat balances, Waystone and every module added to that list later, each with its own variables and
+ *   switches, as deployed. Only the Spark module differs: the spark family is on and its loader is the simulator's.
+ *   What the other modules reach is what their variables name (in the full-stack harness its own mocks).
  * - `readSparkSyncConfig` keeps requiring `SPARK_BREEZ_API_KEY`; the harness supplies `HERMETIC_BREEZ_KEY_PLACEHOLDER`
  *   itself, a value that names no key and that the simulator ignores.
  */
@@ -124,9 +126,33 @@ export function defaultHermeticBase(): HermeticBase {
   return { connect: (url: string, log: SyncLogger) => SyncDatabase.connect(url, log), log: new JsonLogger() };
 }
 
-/** The dependencies of `startSync` for the hermetic sync service: the core module and the hermetic Spark module. */
-export function hermeticDependencies(base: HermeticBase, spark: HermeticSpark = hermeticSpark()): SyncDependencies {
-  return { ...base, modules: [coreModule, spark.factory] };
+/**
+ * The module list of the hermetic sync service: the deployed list (`defaultDependencies().modules` of
+ * `src/sync/sync-app.ts`, in its order) with its one Spark module replaced by the hermetic one. The Spark module of the
+ * deployed list is the factory whose source is that of `sparkModule`'s factory (every `sparkModule(...)` call returns
+ * the same function, closed over other dependencies). Every other module stays the deployed factory itself, so a module
+ * added to the deployed list runs here as well; a list without exactly one Spark module refuses to start.
+ */
+export function hermeticModules(
+  spark: HermeticSpark,
+  deployed: readonly SyncModuleFactory[] = defaultDependencies().modules,
+): SyncModuleFactory[] {
+  // Building a factory loads nothing: the SDK's loader would import only when a wallet opens, and this one never runs.
+  const sparkSource = String(sparkModule());
+  const found = deployed.filter((factory) => String(factory) === sparkSource).length;
+  if (found !== 1) {
+    throw new Error(`the deployed module list must hold exactly one Spark module, found ${found}`);
+  }
+  return deployed.map((factory) => (String(factory) === sparkSource ? spark.factory : factory));
+}
+
+/** The dependencies of `startSync` for the hermetic sync service: the deployed modules, Spark on the simulator. */
+export function hermeticDependencies(
+  base: HermeticBase,
+  spark: HermeticSpark = hermeticSpark(),
+  deployed?: readonly SyncModuleFactory[],
+): SyncDependencies {
+  return { ...base, modules: hermeticModules(spark, deployed) };
 }
 
 type ProcessLike = {
