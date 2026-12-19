@@ -277,6 +277,37 @@ describe('/v1/wallet/waystone/regtest (feature waystoneRegtest)', () => {
     }
   });
 
+  it.each(Object.keys(ACCOUNTS))(
+    'gives a %s account without budget the same retryAfter in the body and the header on both routes',
+    async (token) => {
+      jest.useFakeTimers({ now: 2_000_000, doNotFake: ['nextTick', 'setImmediate', 'setTimeout', 'setInterval'] });
+      const { app, baseUrl, limiter } = await start(true);
+      try {
+        const account = ACCOUNTS[token].id;
+        for (let n = 0; n < WAYSTONE_PREPARES_PER_HOUR; n++) {
+          limiter.take('prepare', account);
+        }
+        for (let n = 0; n < WAYSTONE_VERIFIES_PER_HOUR; n++) {
+          limiter.take('verify', account);
+        }
+        jest.setSystemTime(2_000_000 + 1_500);
+        const prepared = new WaystoneRegtestService().prepare(PUBLIC_KEY);
+        for (const [path, body] of [
+          [PREPARE, { publicKey: PUBLIC_KEY }],
+          [VERIFY, verifyBody(prepared)],
+        ] as const) {
+          const refused = await call(baseUrl, path, body, token);
+          expect([refused.status, refused.body.code, refused.cache]).toEqual([429, 'WaystoneRateLimited', 'no-store']);
+          // 3600 s - 1.5 s, rounded up to whole seconds.
+          expect([refused.retryAfter, refused.body.retryAfter]).toEqual(['3599', 3599]);
+        }
+      } finally {
+        await app.close();
+        jest.useRealTimers();
+      }
+    },
+  );
+
   it('answers 403 WaystoneRegtestUnavailable where BitcoinRegtest is not served, after the budget', async () => {
     const { app, accounts, baseUrl, limiter } = await start(true, 'prd');
     const take = jest.spyOn(limiter, 'take');

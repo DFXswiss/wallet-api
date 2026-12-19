@@ -28,8 +28,8 @@ export type WalletErrorBody = {
    */
   packageFee?: number;
   /**
-   * On the refusals of the e-mail routes that ask to wait (429, and 503 `ChallengeLockBusy`): the whole seconds of the
-   * `Retry-After` header, for a client that cannot read response headers.
+   * On refusals that ask to wait (429, and 503 `ChallengeLockBusy`): the whole seconds of the `Retry-After` header, for
+   * a client that cannot read response headers.
    */
   retryAfter?: number;
 };

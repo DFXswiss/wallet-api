@@ -2849,9 +2849,10 @@ The routes belong to the feature `waystoneRegtest` (section "Features"; its swit
 `src/config/environments/<env>.ts`). While it is off, both answer 403 `WalletFeatureDisabled` before the session check
 and any other work. While it is on, the checks run in this order: session (401), JSON types (400 `BadRequest`), the
 budget of the account (60 `prepare` and 600 `verify` per hour and instance; 429 `WaystoneRateLimited` with
-`retryAfter`, the same whole seconds in the body and as `Retry-After`), the network (403 `WaystoneRegtestUnavailable` where this service does not answer `BitcoinRegtest`, so
-always on `prd`), then the computation in the process: no table is read or written and no other service is reached
-(docs/architecture-rule.md). The answers carry `Cache-Control: no-store`.
+`retryAfter`, the same whole seconds in the body and as `Retry-After`), the network (403 `WaystoneRegtestUnavailable`
+where this service does not answer `BitcoinRegtest`, so always on `prd`), then the computation in the process: no table
+is read or written and no other service is reached (docs/architecture-rule.md). The answers carry
+`Cache-Control: no-store`.
 
 It follows BIP-360 0.13.0 (bitcoin/bips@01b72c1d9261c9c8fef2708387824180c217ee4f) and is tested against its reference
 vectors, pinned unchanged in `test/waystone/vectors/` with their source and hashes.
@@ -2923,7 +2924,8 @@ The checks run in this order: the feature (403 `WalletFeatureDisabled`), the ses
 `WaystoneRegtestUnavailable` where `BitcoinRegtest` is not answered, so always on `prd`), the node (503
 `WaystoneNodeUnavailable` without the two variables, and, on every route but `account`, while the sync service has not
 seen the node usable within the last minute), then the route. The node is usable while `getblockchaininfo` answers
-`chain` `regtest` and `waystone_experimental` `true` (the field of the patched node); the sync service checks it before every run. The answers carry `Cache-Control: no-store`.
+`chain` `regtest` and `waystone_experimental` `true` (the field of the patched node); the sync service checks it before
+every run. The answers carry `Cache-Control: no-store`.
 
 - `POST /v1/wallet/waystone/regtest/live/address`: `{ keyType, publicKey, address, stableAddress? }` stores the one live
   address of the account (a new one replaces a disposable one) and answers 200
@@ -3105,7 +3107,8 @@ The error codes of the live path, each with a sentence and a retry hint in the e
 - 403 `WaystoneRegtestUnavailable`, `WaystoneFaucetUnavailable` (shared mode), `TransactionConfirmationRequired`
   (stable payment); 404 `WaystonePrepareNotFound`; 409 `WaystoneAddressMissing`, `WaystoneUtxoLocked`,
   `WaystonePrepareUsed`, `WaystoneStableAddressLocked`; 410 `WaystonePrepareExpired`; 422 `WaystoneInsufficientFunds`.
-- 429 `WaystoneRateLimited`, `WaystoneFaucetLimited` (both with `retryAfter` in the body and as `Retry-After`); 503 `WaystoneNodeUnavailable`.
+- 429 `WaystoneRateLimited`, `WaystoneFaucetLimited` (both with `retryAfter` in the body and as `Retry-After`); 503
+  `WaystoneNodeUnavailable`.
 
 The tables are those of the migrations `1799240000000-WaystoneRegtest`, `1799250000000-WaystoneSharedMode`,
 `1799260000000-WaystoneQueueCheck` and `1799270000000-WaystoneWelcomeGrant`; they go with their account, except a
