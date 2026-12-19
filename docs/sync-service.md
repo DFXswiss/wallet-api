@@ -761,14 +761,14 @@ last Dockerfile stage and the release workflows).
   `node dist-e2e/test/support/sync-hermetic-main.js` for the command `sync-hermetic` and hands every other command to
   `/entrypoint.sh`. The release workflows build the last stage, the released image, which is unchanged.
 
-| Variable                            | Required | Meaning                                                                                              |
-| ----------------------------------- | -------- | ---------------------------------------------------------------------------------------------------- |
-| `ENVIRONMENT`                       | yes      | `loc`, `dev` or `stg`; `prd` is refused                                                              |
-| `SYNC_DATABASE_URL`                 | yes      | as for the sync service                                                                              |
-| `SPARK_STORAGE`                     | yes      | the simulator's ledger: a `postgres://` URL of a database of its own, or a directory                 |
-| `SPARK_BREEZ_API_KEY`               | no       | must be unset or empty: a set key is refused                                                         |
-| `SPARK_SIMULATOR_FAUCET_MAX_SATS`   | no       | the most sats of one faucet invoice, 100000 (0 to 1000000; 0 switches the faucet off)                |
-| `SPARK_SIMULATOR_FAUCET_DAILY_SATS` | no       | the most faucet sats per identity and UTC day, 1000000 (0 to 100000000)                              |
+| Variable                            | Required | Meaning                                                                                             |
+| ----------------------------------- | -------- | --------------------------------------------------------------------------------------------------- |
+| `ENVIRONMENT`                       | yes      | `loc`, `dev` or `stg`; `prd` is refused                                                             |
+| `SYNC_DATABASE_URL`                 | yes      | as for the sync service                                                                             |
+| `SPARK_STORAGE`                     | yes      | the simulator's ledger: a `postgres://` URL of a database of its own, or a directory                |
+| `SPARK_BREEZ_API_KEY`               | no       | must be unset or empty: a set key is refused                                                        |
+| `SPARK_SIMULATOR_FAUCET_MAX_SATS`   | no       | the most sats of one faucet invoice, 100000 (0 to 1000000; 0 switches the faucet off)               |
+| `SPARK_SIMULATOR_FAUCET_DAILY_SATS` | no       | the most faucet sats per identity and UTC day, 1000000 (0 to 100000000)                             |
 | other `SPARK_*` and `SYNC_*`        | no       | as for the sync service; the Lightning address follows the environment file, as in the sync service |
 
 What it does:
