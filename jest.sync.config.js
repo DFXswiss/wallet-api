@@ -11,7 +11,9 @@
 // account events (stream, listener, migration `1799210000000-LiveAccountEvents`), of the speed-up of an unconfirmed
 // transaction (routes, migration `1799220000000-BitcoinSpeedUp`), of the e-mail login (routes, migration
 // `1799231000000-EmailLogin`), of the Waystone regtest experiment (routes, live path, sync job of its node, migrations
-// `1799240000000-WaystoneRegtest` and `1799250000000-WaystoneSharedMode`), of the destination check (test/destination/), and of the
+// `1799240000000-WaystoneRegtest` and `1799250000000-WaystoneSharedMode`), of the destination check (test/destination/),
+// of the LNURL lookups of scan to pay (routes in test/lnurl/, resolver in test/sync/lnurl/, migration
+// `1799300000000-LnurlLookup`), and of the
 // feature switches and
 // their guard (`test/wallet-features.spec.ts`), with 100 % coverage of these modules: `npm run test:sync`. It also runs
 // the passkey database tests (`test/passkey/`), which are not counted in its coverage. The `*.db-spec.ts` tests need a

@@ -615,7 +615,8 @@ export function proxySigners(
   // that renews leaves (docs/spark-spike.md, 6.6; `renew-context` without one). Without a source the calls go out as
   // they are.
   contextOf?: SignContextSource,
-  // The clock of the time check of the register message of the job `address` (`lnurlSignRefusal`).
+  // The clock of the time checks: the timestamp of a login challenge (`loginChallengeRefusal`) and of the register
+  // message of the job `address` (`lnurlSignRefusal`).
   now: () => number = Date.now,
 ): { breez: SdkSignerObject; spark: SdkSignerObject; namePackage: (leafIds: readonly string[]) => void } {
   const leafKeys = new Map<unknown, unknown>();
@@ -731,7 +732,7 @@ export function proxySigners(
       // one of the two messages SDK 0.28.3 signs there, in its one encoding, issued to this wallet's identity, with a
       // timestamp of now (`login-challenge.ts`, docs/spark-spike.md, 6.2). Checked above: the bytes are bytes.
       if (method === LOGIN_METHOD) {
-        const refusal = loginChallengeRefusal(signerBytes(args[0]) as Buffer, identityPublicKey, Date.now());
+        const refusal = loginChallengeRefusal(signerBytes(args[0]) as Buffer, identityPublicKey, now());
         if (refusal) {
           throw new SignRefusedError(refusal);
         }

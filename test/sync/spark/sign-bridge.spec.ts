@@ -1212,7 +1212,8 @@ describe('proxy signers: the register check of the job address', () => {
       code: LOGIN_CHALLENGE_REFUSAL,
     });
     expect(bridge.call).not.toHaveBeenCalled();
-    const challenge = operatorLoginChallenge(IDENTITY);
+    // Issued at the time of the clock the proxy signer is given.
+    const challenge = operatorLoginChallenge(IDENTITY, { timestamp: Math.floor(NOW / 1000) });
     await login(challenge);
     expect(bridge.call).toHaveBeenLastCalledWith(ACCOUNT, SESSION_JOB, 'spark', LOGIN_METHOD, [challenge]);
     // A deposit statement is never signed, also in the job `address`.

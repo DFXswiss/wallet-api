@@ -441,8 +441,8 @@ describe('SparkWallets sessions', () => {
   it('labels the operator login during an open as the session', async () => {
     const { wallets, builder, labels } = setup();
     builder.build.mockImplementationOnce(async () => {
-      // The SDK passes the operators' challenge as bytes.
-      await builder.signers[0].spark[LOGIN_METHOD](operatorLoginChallenge(ID_A));
+      // The SDK passes the operators' challenge as bytes, issued at the time of the sync service's clock.
+      await builder.signers[0].spark[LOGIN_METHOD](operatorLoginChallenge(ID_A, { timestamp: Math.floor(NOW / 1000) }));
       await builder.signers[0].spark.signFrost('x');
       const sdk = fakeSdk(ID_A);
       sdk.signers = builder.signers[0];

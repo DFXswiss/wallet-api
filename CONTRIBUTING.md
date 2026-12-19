@@ -201,7 +201,8 @@ The heavy suites need a Postgres database. They are no required check and start 
   migration `1799210000000-LiveAccountEvents`), of the e-mail login (its routes, keys, throttle and secrets, and the
   migration `1799231000000-EmailLogin`), of the Waystone regtest experiment (its routes, the live path, the sync job of
   its node, and the migration `1799240000000-WaystoneRegtest`), of the destination check
-  (`POST /v1/wallet/destination`, `src/destination/`), of the registration of the wallets' Lightning addresses
+  (`POST /v1/wallet/destination`, `src/destination/`), of the LNURL lookups of scan to pay (the routes, the resolver
+  of the sync service, and the migration `1799300000000-LnurlLookup`), of the registration of the wallets' Lightning addresses
   against Breez's LNURL server on regtest (the job "Sync tests" builds and starts the server of docker-compose.yml,
   profile `lnurl`; docs/sync-service.md, "Tests"), among them the grants of the two database roles, and 100 % coverage
   of their
@@ -1332,7 +1333,10 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    ([docs/architecture-rule.md](docs/architecture-rule.md), the section "Where the logic lives" above, and REVIEW.md),
    which comes first; the lookups cannot be on before their sync exists. The feature `lightningAddress` needs `spark`
    and may stay off in `dev` while `spark` is off there, as part of this Spark exception, by the owner decision of
-   2026-12-16 given for step L1 of the Lightning address (pull request #174: every switch of the step stays off). Where they are on is stated only in
+   2026-12-16 given for step L1 of the Lightning address (pull request #174: every switch of the step stays off). The
+   feature `destinationCheck` (the destination check of scan to pay) is an exception as well: it stays off on Develop
+   until the owner decides on live Spark payments on Develop, because Spark runs on mainnet on every deployed server
+   (docs/sync-service.md). Where they are on is stated only in
    `src/config/environments/<env>.ts`. Recommendation: record them as explicit exceptions for Develop, or switch them
    on in `dev` by an isolated configuration pull request on a person's order once the architecture rule allows it. `loc.ts` is the configuration of local runs; its switches are set per switch
    on a person's order (for example one the app's full-stack E2E needs against this service). No test depends on the

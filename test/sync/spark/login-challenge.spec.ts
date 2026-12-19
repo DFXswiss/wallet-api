@@ -344,4 +344,33 @@ describe('signAuthenticationChallenge through the proxy signer', () => {
     jest.spyOn(Date, 'now').mockReturnValue(NOW_AT + 121_000);
     expect(await login(challenge)).toBe(LOGIN_STALE_REFUSAL);
   });
+
+  it('judges the time by the clock the proxy signer is given, not by the clock of the process', async () => {
+    const db = new RecordingDb((sql) =>
+      sql.startsWith('INSERT')
+        ? [{ id: 'id-1' }]
+        : [{ status: 'answered', answer: { bytes: [9] }, refusal_code: null }],
+    );
+    const bridge = new SignBridge(new SignRequestStore(db), { signTimeoutMs: 1000, loginSignTimeoutMs: 1000 });
+    let clock = NOW_AT + 3_600_000;
+    const signers = proxySigners(
+      bridge,
+      ACCOUNT,
+      IDENTITY,
+      () => SESSION_JOB,
+      undefined,
+      undefined,
+      () => clock,
+    );
+    const login = (challenge: unknown) =>
+      (signers.spark[LOGIN_METHOD] as (value: unknown) => Promise<unknown>)(challenge).then(
+        () => 'forwarded',
+        (error: unknown) => (error as SignRefusedError).code,
+      );
+    // Issued now by the process clock, but an hour before the given clock: stale.
+    const challenge = operatorLoginChallenge(IDENTITY);
+    expect(await login(challenge)).toBe(LOGIN_STALE_REFUSAL);
+    clock = NOW_AT;
+    expect(await login(challenge)).toBe('forwarded');
+  });
 });
