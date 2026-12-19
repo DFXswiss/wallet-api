@@ -1,6 +1,7 @@
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { loginChallengeRefusal, parseLoginChallenge } from '../../../../src/sync/spark/login-challenge';
 import type { SdkPayment, SdkUnsignedPackage } from '../../../../src/sync/spark/sdk-port';
 import { SparkSimulatorError } from '../../../support/spark-simulator/simulator-error';
 import {
@@ -134,11 +135,13 @@ describe('Spark simulator: wallets, receives and the faucet', () => {
     await wallet.syncWallet({});
     const logins = device.calls.filter((call) => call.method === 'signAuthenticationChallenge');
     expect(logins).toHaveLength(1);
-    // Binary, as an operator challenge: never a text the proxy or the device could take for an LNURL message.
+    // A `spark_authn.Challenge` issued to this identity now, the only bytes the proxy signer forwards to
+    // `signAuthenticationChallenge`: binary, never a text the proxy or the device could take for an LNURL message.
     const challenge = logins[0].args[0] as Uint8Array;
     expect(challenge).toBeInstanceOf(Uint8Array);
-    expect([...challenge.subarray(0, 2)]).toEqual([0x0a, 0x20]);
-    expect(challenge).toHaveLength(34);
+    expect(challenge).toHaveLength(77);
+    expect(parseLoginChallenge(Buffer.from(challenge))).toMatchObject({ issuer: 'operator' });
+    expect(loginChallengeRefusal(Buffer.from(challenge), device.identity, Date.now())).toBeUndefined();
   });
 
   it('refuses a login whose signature does not verify, and a device without bytes', async () => {

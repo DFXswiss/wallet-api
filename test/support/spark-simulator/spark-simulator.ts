@@ -123,14 +123,16 @@ export class SimulatedWallet implements SdkInstance {
 
   /**
    * The simulated operator login, once per instance (the SDK caches its operator session): the device signs a
-   * challenge in the binary form of an operator challenge, and the signature must verify with the identity key.
+   * `spark_authn.Challenge` issued to this wallet's identity now (the only bytes the proxy signer forwards to
+   * `signAuthenticationChallenge`, src/sync/spark/login-challenge.ts), and the signature must verify with the identity
+   * key.
    */
   private async login(): Promise<void> {
     this.open();
     if (this.loggedIn) {
       return;
     }
-    const challenge = Buffer.concat([Buffer.from([0x0a, 0x20]), randomBytes(32)]);
+    const challenge = operatorChallenge(this.identity, Math.floor(Date.now() / 1000));
     const answer = await this.sign('signAuthenticationChallenge', new Uint8Array(challenge));
     const signature = bytesOf(Object(answer).bytes);
     if (!signature || !verifyCompact(signature, challenge, this.identity)) {
@@ -547,4 +549,31 @@ export function createSparkSimulator(options: SparkSimulatorOptions): SparkSimul
     },
   };
   return { module, lnurl, close: () => store.close() };
+}
+
+/** A number as a protobuf varint in its shortest form. */
+function varint(value: number): Buffer {
+  const out: number[] = [];
+  let rest = value;
+  do {
+    const group = rest % 128;
+    rest = Math.floor(rest / 128);
+    out.push(rest > 0 ? group | 0x80 : group);
+  } while (rest > 0);
+  return Buffer.from(out);
+}
+
+/**
+ * `spark_authn.Challenge` (fields 1 version 1, 2 timestamp, 3 a random nonce, 4 the public key) for `identity` (hex) at
+ * `timestamp` (Unix seconds), as a Spark operator issues it.
+ */
+function operatorChallenge(identity: string, timestamp: number): Buffer {
+  return Buffer.concat([
+    Buffer.from([0x08, 0x01, 0x10]),
+    varint(timestamp),
+    Buffer.from([0x1a, 0x20]),
+    randomBytes(32),
+    Buffer.from([0x22, 0x21]),
+    Buffer.from(identity, 'hex'),
+  ]);
 }
