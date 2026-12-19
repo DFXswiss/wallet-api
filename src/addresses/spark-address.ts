@@ -1,9 +1,8 @@
 import { walletError } from '../common/wallet-error';
 
 /**
- * Spark addresses follow the rules of `decodeSparkAddress` in DFXswiss/packages (`@dfx.swiss/wallet`): Spark addresses
- * have the mainnet format in every DFX environment (outside `prd` the sync service's simulator hands out the same
- * format), so only the lower-case bech32m prefix `spark1` is accepted. The payload must be
+ * Spark addresses follow the rules of `decodeSparkAddress` in DFXswiss/packages (`@dfx.swiss/wallet`): Spark runs on
+ * mainnet in every DFX environment, so only the lower-case bech32m prefix `spark1` is accepted. The payload must be
  * exactly the protobuf `SparkAddress { identity_public_key = 1 }` with a 33-byte compressed secp256k1 key and no
  * other field: invoice fields and signatures are refused, as are the test prefixes (`sparkt`, `sparkrt`, `sparks`,
  * `sparkl`) and the legacy `sp1` form.

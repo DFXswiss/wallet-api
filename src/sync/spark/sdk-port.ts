@@ -107,10 +107,7 @@ export interface SdkModule {
   };
 }
 
-/**
- * The network every SDK build names: Spark formats are those of mainnet in every DFX environment (D28; there is no Spark
- * testnet). The real SDK runs in `prd` only; outside it the simulator stands in and reaches no network (spark-backend.ts).
- */
+/** Spark runs on mainnet in every DFX environment (D28); there is no Spark testnet. */
 export const SPARK_NETWORK = 'mainnet';
 
 export type SdkImport = () => Promise<unknown>;
