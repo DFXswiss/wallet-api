@@ -755,9 +755,11 @@ A release pull request takes the push run of its head commit as its light checks
 recorded changes of `develop` (611 to 717 runner-seconds) and `staging` (677 and 857) broke the budget. Without the
 runs that no workflow starts any more (the second light run and the follow-ups its completion started, and the runs
 of the gate, the guard and `a38 pr event`, which the Hub replaced), the recorded runs of the same changes add up to
-`develop` 353 to 419, `staging` 508 and 362 and `main` 338 runner-seconds, and a reviewed head of a feature branch to 279; no change has run with the current workflows yet (`test/ci-budget.fixtures.ts` names every run, the method and
+`develop` 353 to 419, `staging` 508 and 362 and `main` 338 runner-seconds, and a reviewed head of a feature branch to 279 (`test/ci-budget.fixtures.ts` names every run, the method and
 what was not read per run; `test/ci-budget.spec.ts` checks the budget, the boundary and that the workflows still
-match). These are measurements of single runs, no hard maximum: the light job Test alone took 130 to 201 s in them.
+match). The first pushes with the current workflows are measured job by job in
+[docs/ci-runner-budget.md](docs/ci-runner-budget.md): `develop` 229ada7 357 s, `staging` 7dbbb2e 584 s. These are
+measurements of single runs, no hard maximum: the light job Test alone took 130 to 212 s in them.
 
 ### The Hub starts the light checks
 
@@ -863,7 +865,7 @@ no runner.
 
 Light checks (`.github/workflows/wallet-api-ci.yml`): Format, Lint, Build and Test, the required checks. They need no
 service, database, browser or Docker build. In the changes recorded in `test/ci-budget.fixtures.ts` one light run
-took 218 to 296 runner-seconds for its four jobs, Test alone 130 to 201 s; Format, Lint and Build stay under a minute
+took 218 to 296 runner-seconds for its four jobs, Test alone 130 to 201 s (212 s in the push of develop 229ada7); Format, Lint and Build stay under a minute
 each. They start on `workflow_dispatch` (by the Hub of agent.dfx.swiss or a person, inputs `pr`
 and `head`) and on a push to `develop`, `staging` or `main`. They have no `pull_request` trigger: a release pull
 request takes the push run of its head commit, which puts the four checks on exactly that commit (section "Default CI

@@ -38,8 +38,12 @@ const seconds = (iso: string) => Date.parse(iso) / 1000;
 function measured(job: Job): number | null {
   if (job.conclusion === 'skipped') return null;
   if (job.source === 'usage') {
-    if (job.usageSeconds === undefined || job.usageSeconds === null) return null;
-    if (!Number.isInteger(job.usageSeconds) || job.usageSeconds < 0) {
+    if (
+      job.usageSeconds === undefined ||
+      job.usageSeconds === null ||
+      !Number.isInteger(job.usageSeconds) ||
+      job.usageSeconds < 0
+    ) {
       throw new Error(`job ${job.id} has no measured runner time`);
     }
     return job.usageSeconds;

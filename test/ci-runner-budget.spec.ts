@@ -115,6 +115,8 @@ describe('rules of the count', () => {
     expect(() => runnerSeconds([job(1, 10, { completedAt: null })])).toThrow('no measured runner time');
     expect(() => runnerSeconds([job(1, 10, { startedAt: null })])).toThrow('no measured runner time');
     expect(() => runnerSeconds([job(1, 0, { source: 'usage', usageSeconds: 1.5 })])).toThrow('no measured');
+    expect(() => runnerSeconds([job(1, 0, { source: 'usage', usageSeconds: null })])).toThrow('no measured');
+    expect(() => runnerSeconds([job(1, 0, { source: 'usage', usageSeconds: undefined })])).toThrow('no measured');
     expect(verdictOf(event([job(1, 100)]), ['#9: no light run']).verdict).toBe('blocked');
   });
 
