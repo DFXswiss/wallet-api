@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { INestApplication, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Test } from '@nestjs/testing';
@@ -23,6 +24,9 @@ const ACCOUNTS: Record<string, string> = {
 };
 const NODE_ENV = { WAYSTONE_REGTEST_NODE_RPC_PORT: '18443', WAYSTONE_REGTEST_NODE_COOKIE_PATH: '/node/.cookie' };
 const BASE = '/v1/wallet/waystone/regtest/live';
+// The gate of the welcome grant the controller hands to the service (README.md, "Welcome grant").
+const GRANT_ON = { stable: true, grant: true };
+const GRANT_OFF = { stable: false, grant: false };
 
 type Route = { name: string; method: 'GET' | 'POST'; path: string; body?: unknown; needsNode: boolean };
 const ROUTES: Route[] = [
@@ -67,6 +71,7 @@ function serviceMock(node: 'ok' | 'unavailable') {
 
 async function start(options: {
   enabled?: boolean;
+  grant?: boolean;
   environment?: string;
   env?: Record<string, string>;
   node?: 'ok' | 'unavailable';
@@ -84,7 +89,13 @@ async function start(options: {
   const moduleRef = await Test.createTestingModule({
     controllers: [WaystoneLiveController],
     providers: [
-      { provide: WalletFeatures, useValue: featuresWith({ waystoneRegtest: options.enabled ?? true }) },
+      {
+        provide: WalletFeatures,
+        useValue: featuresWith({
+          waystoneRegtest: options.enabled ?? true,
+          waystoneWelcomeGrant: options.grant ?? true,
+        }),
+      },
       { provide: SessionAccountService, useValue: accounts },
       { provide: ConfigService, useValue: { get: (key: string) => env[key] } },
       { provide: WaystoneLiveService, useValue: service },
@@ -255,7 +266,7 @@ describe('/v1/wallet/waystone/regtest/live (feature waystoneRegtest)', () => {
       expect(service.requestFaucet).not.toHaveBeenCalled();
       expect(service.prepare).not.toHaveBeenCalled();
       expect(service.submit).not.toHaveBeenCalled();
-      expect(service.account).toHaveBeenCalledWith(ACCOUNTS['prf-token'], null, 'isolated');
+      expect(service.account).toHaveBeenCalledWith(ACCOUNTS['prf-token'], null, 'isolated', GRANT_OFF);
     } finally {
       await app.close();
     }
@@ -280,11 +291,16 @@ describe('/v1/wallet/waystone/regtest/live (feature waystoneRegtest)', () => {
         { prepareId: 'p1' },
         { paymentId: 'pay1', txid: 'tx', status: 'queued' },
       ]);
-      expect(service.registerAddress).toHaveBeenCalledWith(account, ROUTES[0].body);
+      expect(service.registerAddress).toHaveBeenCalledWith(account, ROUTES[0].body, GRANT_OFF);
       expect(service.requestFaucet).toHaveBeenCalledWith(account);
-      expect(service.account).toHaveBeenCalledWith(account, 'http://127.0.0.1:3002/', 'isolated');
+      expect(service.account).toHaveBeenCalledWith(account, 'http://127.0.0.1:3002/', 'isolated', GRANT_OFF);
       expect(service.prepare).toHaveBeenCalledWith(account, ROUTES[3].body);
-      expect(service.submit).toHaveBeenCalledWith(account, ROUTES[4].body);
+      // The session key (SHA-256 of the token) binds the transaction confirmation of a stable payment to the session.
+      expect(service.submit).toHaveBeenCalledWith(
+        account,
+        ROUTES[4].body,
+        createHash('sha256').update(token).digest('hex'),
+      );
     } finally {
       await app.close();
     }
@@ -300,7 +316,7 @@ describe('/v1/wallet/waystone/regtest/live (feature waystoneRegtest)', () => {
         'WAYSTONE_REGTEST_EXPLORER_URL ignored: only http://127.0.0.1:<port>/ is accepted',
       );
       expect((await call(baseUrl, ROUTES[2])).body).toEqual({ address: null, explorerUrl: null });
-      expect(service.account).toHaveBeenCalledWith(ACCOUNTS['prf-token'], null, 'isolated');
+      expect(service.account).toHaveBeenCalledWith(ACCOUNTS['prf-token'], null, 'isolated', GRANT_OFF);
     } finally {
       await app.close();
     }
@@ -335,7 +351,50 @@ describe('/v1/wallet/waystone/regtest/live in the shared mode (WAYSTONE_REGTEST_
           ['submit', 200, undefined, 'no-store'],
         ]);
         expect(service.requestFaucet).not.toHaveBeenCalled();
-        expect(service.account).toHaveBeenCalledWith(account, 'https://waystone.info/', 'shared');
+        expect(service.account).toHaveBeenCalledWith(account, 'https://waystone.info/', 'shared', GRANT_ON);
+        expect(service.registerAddress).toHaveBeenCalledWith(account, ROUTES[0].body, GRANT_ON);
+      } finally {
+        await app.close();
+      }
+    },
+  );
+
+  it('opens the gate of the welcome grant only with its switch, in the shared mode, on dev and loc', async () => {
+    const cases: [string, { grant?: boolean; environment: string; env: Record<string, string> }, object][] = [
+      ['dev, shared, switch on', { environment: 'dev', env: SHARED_ENV }, GRANT_ON],
+      ['loc, shared, switch on', { environment: 'loc', env: SHARED_ENV }, GRANT_ON],
+      [
+        'dev, shared, switch off',
+        { grant: false, environment: 'dev', env: SHARED_ENV },
+        { stable: true, grant: false },
+      ],
+      ['loc, isolated, switch on', { environment: 'loc', env: NODE_ENV }, GRANT_OFF],
+      ['dev, isolated', { environment: 'dev', env: { ...NODE_ENV, WAYSTONE_REGTEST_MODE: 'isolated' } }, GRANT_OFF],
+    ];
+    for (const [name, options, gate] of cases) {
+      const { app, baseUrl, service } = await start(options);
+      try {
+        const body = { ...(ROUTES[0].body as object), stableAddress: true };
+        expect([name, (await call(baseUrl, ROUTES[0], 'password-token', body)).status]).toEqual([name, 200]);
+        expect(service.registerAddress).toHaveBeenCalledWith(ACCOUNTS['password-token'], body, gate);
+        await call(baseUrl, ROUTES[2]);
+        expect((service.account.mock.calls[0] as unknown[])[3]).toEqual(gate);
+      } finally {
+        await app.close();
+      }
+    }
+  });
+
+  it.each([['yes'], [1], ['true']])(
+    'answers 400 BadRequest for a stableAddress that is no boolean (%j), before the budget',
+    async (stableAddress) => {
+      const { app, baseUrl, limiter, service } = await start({ environment: 'dev', env: SHARED_ENV });
+      const take = jest.spyOn(limiter, 'take');
+      try {
+        const answer = await call(baseUrl, ROUTES[0], 'prf-token', { ...(ROUTES[0].body as object), stableAddress });
+        expect([answer.status, answer.body.code]).toEqual([400, 'BadRequest']);
+        expect(take).not.toHaveBeenCalled();
+        expect(service.registerAddress).not.toHaveBeenCalled();
       } finally {
         await app.close();
       }
@@ -419,7 +478,7 @@ describe('/v1/wallet/waystone/regtest/live in the shared mode (WAYSTONE_REGTEST_
         'WAYSTONE_REGTEST_EXPLORER_URL ignored: only https://waystone.info/ is accepted in the shared mode',
       );
       await call(wrong.baseUrl, ROUTES[2]);
-      expect(wrong.service.account).toHaveBeenCalledWith(ACCOUNTS['prf-token'], null, 'shared');
+      expect(wrong.service.account).toHaveBeenCalledWith(ACCOUNTS['prf-token'], null, 'shared', GRANT_ON);
     } finally {
       await wrong.app.close();
     }

@@ -964,7 +964,8 @@ registers the job `waystone.shared` (every 10 s, `src/sync/waystone/waystone-sha
      of its parent (a block on another parent ends the run's scan; the next run follows the chain), stores each and
      confirms every queued payment whose txid is in it. Blocks more than 1000 below the scanned tip are forgotten. The
      first scan starts at the node's tip, or right after the earliest recorded submission of a queued payment.
-  3. **Submissions.** For up to 10 queued payments, those the queue never answered for first, then the least recently
+  3. **Submissions.** Chosen before any grant of the run is signed (section "Welcome grant"). For up to 10 queued
+     payments (and up to 10 queued grants after them), those the queue never answered for first, then the least recently
      answered (`queue_checked_at`), oldest first among equals; every answer of the queue moves the payment to the back,
      so payments stuck in one answer take turns with newer ones and never hold them back. A payment never submitted is
      posted; a submitted one is looked up, and posted again, always the identical stored hex, when the queue does not
@@ -990,7 +991,61 @@ registers the job `waystone.shared` (every 10 s, `src/sync/waystone/waystone-sha
   asks again after its own first 429.
 - **Rows.** Besides the rows of the isolated mode, the sync role reads and writes `waystone_chain_block` and the
   columns `submitted_at`, `submit_count` and `queue_checked_at` of `waystone_payment`, and reads its `block_hash` and
-  `height` (migrations `1799250000000-WaystoneSharedMode` and `1799260000000-WaystoneQueueCheck`).
+  `height` (migrations `1799250000000-WaystoneSharedMode` and `1799260000000-WaystoneQueueCheck`), and the rows of the
+  welcome grant below.
+- **Incoming outputs.** Step 2 also records every output to a live address in a block it reads (`waystone_incoming`:
+  txid, vout, script, sats, block, height); a reorg removes the ones above the fork with their blocks.
+
+### Welcome grant
+
+The once-only grant of 10000 sats to the stable live address of a new account (README.md, "Welcome grant"; feature
+`waystoneWelcomeGrant`), paid by the shared job from the operator's test reserve.
+
+- **The reserve.** `WAYSTONE_GRANT_RESERVE_KEY`: a dedicated secp256k1 scalar, 64 lower-case hex digits, delivered to
+  the sync process by the device's secret process (as `SYNC_DFX_CREDENTIAL_KEY`). The module reads it only while
+  `waystoneWelcomeGrant` is on, the mode is `shared` and the environment is `dev` or `loc`; never on `stg` or `prd`,
+  and wallet-api never reads it. Its compressed public key gives the native P2WPKH address of the regtest chain
+  (`bcrt1q...`, script `0014 <hash160>`), with no seed and no derivation (`src/sync/waystone/waystone-grant-reserve.ts`,
+  `@noble/curves` and `@scure/btc-signer` only). At start the module logs `waystone welcome grant reserve` with that
+  address; the key is kept in a private field and is never logged, answered or stored. Unset or malformed: a warning
+  that names only the variable, no signing, grants stay `pending`; the rest of the job runs unchanged.
+- **Funding.** The operator funds the reserve address through the producer's private operator path. Only mature outputs
+  are spent: a coinbase output with at least 100 confirmations (consensus of the regtest chain), any other output once
+  it is in a block (`scantxoutset raw(0014...)` answers only those).
+- **Signing.** In the run's locked transaction, once the scan has caught up with the node, after the job has chosen
+  what it submits in this run (step 3 of the shared mode): pending grants of a deleted account fail; then at most 5
+  pending grants per run, and none while 30 were signed within the hour, are signed oldest first, each from reserve
+  outputs no `queued` or `confirmed` grant holds (`waystone_grant_input`), largest first, at most 8: exactly 10000 sats
+  to the stable address as output 0, the change to the reserve unless it is below 546 sats (then it goes to the fee), a
+  fee of 1000 sats. The grant becomes `queued` with its txid, its bytes, its inputs and the node's height
+  (`attempt_height`). Too little: `waystone grant reserve low: grants stay pending`, with the reserve address and the
+  spendable sats; the hourly bound: `waystone grant hourly budget used: grants stay pending`.
+- **Handing out.** A grant goes to the producer only in a run after the one that signed it: the job chooses its
+  submissions before it signs, and the store hands out only grants signed in an earlier transaction (`signed_at`
+  before the start of the run's transaction). So only bytes stored for good ever reach the producer; a run that rolls
+  back after a submission leaves the grant `queued` with the identical bytes and its inputs held, the next run submits
+  exactly those again, and a grant is never signed twice with other inputs. Then submissions, confirmation by a block,
+  reorgs and the queue's answers work as for a payment (step 3), at most 10 grants per run besides the payments; a
+  final refusal of the producer makes the grant `failed` (logged, never signed again, its inputs free again).
+- **After a rollback or a restart.** A grant mined while the run that submitted it rolled back is still `queued`, so
+  the next scan confirms it by its block; its `attempt_height` from the signing starts the scan low enough also when
+  no scanned block is left.
+- **Rows.** The sync role reads `waystone_grant` and updates its status, transaction, block, submissions and times,
+  reads and inserts `waystone_grant_input`, and reads, inserts and deletes `waystone_incoming`; it cannot insert a
+  grant or change its address or amount, and the database allows no amount but 10000 (migration
+  `1799270000000-WaystoneWelcomeGrant`). wallet-api inserts a grant and reads it; it cannot change it.
+- **Isolated worker.** The shared mode may run in a worker process of its own that runs only `waystoneModule()` with
+  `startSync`, connected as a database role of its own that is no member of `wallet_sync` or of any other role. That
+  role needs only the rights the job's statements use, column by column where Postgres allows it (the infrastructure
+  grants them, no migration does): `USAGE` on the schema `public`, and the columns of the job state, the node state,
+  the scripts of the live addresses, the faucet requests it fails, the payments and grants it submits and confirms, the
+  scanned blocks, the UTXOs (insert and delete only), the incoming outputs and the reserve inputs of the grants;
+  nothing of the accounts, of Bitcoin, Spark, the portfolio or the DFX history. The one exception is the job state:
+  its statements need only `SELECT` of `job`, but the worker's existing role holds `SELECT`, `INSERT` and `UPDATE` of
+  its six columns, and the test grants exactly that. `test/sync/waystone/waystone-grant.db-spec.ts`
+  runs the job under a role with exactly these rights (`test/sync/support/waystone-worker-grants.ts`) and checks that
+  everything else is refused. Only one process of an environment runs the shared mode; its advisory lock keeps two
+  from working at the same time in any case.
 
 ## Health and metrics
 
@@ -1099,3 +1154,15 @@ answers each connection in order; with `serial` it serves all connections in one
   runs the real producer with its own limited login and its private queue at one block per second: funding with
   `site.mjs fund`, the wallet's spend submitted, mined and confirmed by its block, a spend with a forged signature
   rejected for good with the node's reason, and the warning after a reorg that takes a mined payment's block away.
+  The welcome grant (README.md, "Welcome grant") runs in both parts with two published `WaystoneSharedWallet`s over
+  wallet-api's HTTP routes and the real passkey confirmation: the operator reserve funded once (with the real producer
+  a fresh key of the run, funded by `site.mjs fund`), 10000 sats exactly once per wallet, also when it registers twice,
+  3000 from A to B and 2000 back with fees of 1000 sats, balances 8000 and 10000, each transaction read from its block,
+  and replays of a registration, of a submit with its confirmation (409) and of a transaction to the producer's queue
+  that change nothing. It prints only public test values: heights, txids, fees and balances.
+- The opt-in Waystone acceptance of `.github/workflows/wallet-api-heavy.yml` (input `waystone`, by hand only, no
+  release item) runs this file on a GitHub-hosted runner with `WAYSTONE_REGTEST_REQUIRED=1`: a missing input fails the
+  suite instead of skipping it, and `scripts/waystone-acceptance-check.mjs` fails the job unless nothing was pending,
+  skipped or failed and both scenario tests passed. The patched node (the harness build of DFXswiss/packages, without
+  optimisation), the wallet bundle and the producer site come from the pinned commit `WAYSTONE_PACKAGES_REF`, each
+  cached by its source; no secret, no token beyond read access, no live network.

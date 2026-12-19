@@ -695,7 +695,8 @@ export const TRIGGER_PINS: Record<string, Mapping> = {
   },
   'cancel-light-wallet-api-ci.yml': { push: { 'branches-ignore': LONG_LIVED }, pull_request: { types: ['closed'] } },
   'cancel-heavy-wallet-api-heavy.yml': { push: { branches: ['**'] }, pull_request: { types: ['closed'] } },
-  'wallet-api-heavy.yml': { workflow_dispatch: null },
+  // by hand only; the input `waystone` adds the opt-in Waystone acceptance (no release item)
+  'wallet-api-heavy.yml': { workflow_dispatch: { inputs: { waystone: { type: 'boolean', default: false } } } },
   'release-source-branch.yml': {
     pull_request: {
       ...PR_BASES,
@@ -1322,8 +1323,44 @@ describe('CI start rule', () => {
   it('starts the heavy suites only by hand', () => {
     const heavy = readWorkflow(HEAVY_FILE);
     expect(Object.keys(triggersOf(heavy))).toEqual(['workflow_dispatch']);
-    expect(jobsOf(heavy).map(([id]) => id)).toEqual(['architecture', 'sync', 'spark']);
+    expect(jobsOf(heavy).map(([id]) => id)).toEqual([
+      'architecture',
+      'sync',
+      'spark',
+      'waystone-node',
+      'waystone-wallet',
+      'waystone',
+    ]);
     expect(heavy.concurrency).toEqual({ group: HEAVY_GROUP, 'cancel-in-progress': true });
+  });
+
+  it('runs the Waystone acceptance only on its opt-in input, never on a default start, with no secret and no token', () => {
+    const heavy = readWorkflow(HEAVY_FILE);
+    const jobs = Object.fromEntries(jobsOf(heavy)) as Record<string, Mapping>;
+    // the three suites run on every start, the three Waystone jobs only with `waystone` true (default false)
+    for (const id of ['architecture', 'sync', 'spark']) expect(jobs[id].if).toBeUndefined();
+    for (const id of ['waystone-node', 'waystone-wallet', 'waystone']) {
+      expect(jobs[id].if).toBe('inputs.waystone');
+      expect(jobs[id]['timeout-minutes']).toBe(8);
+      expect(jobs[id]['runs-on']).toBe('ubuntu-latest');
+    }
+    expect(jobs.waystone.needs).toEqual(['waystone-node', 'waystone-wallet']);
+    // the pinned source of DFXswiss/packages, a full commit; every checkout keeps no credentials
+    expect((heavy.env as Mapping).WAYSTONE_PACKAGES_REF).toMatch(/^[0-9a-f]{40}$/);
+    const text = readFileSync(join(__dirname, '..', '.github', 'workflows', HEAVY_FILE), 'utf8');
+    expect(text).not.toMatch(/secrets\.|GITHUB_TOKEN|github\.token|token:/);
+    for (const id of ['waystone-node', 'waystone-wallet', 'waystone']) {
+      for (const step of jobs[id].steps as Mapping[]) {
+        if (String(step.uses ?? '').startsWith('actions/checkout@')) {
+          expect((step.with as Mapping)['persist-credentials']).toBe(false);
+        }
+      }
+    }
+    // the acceptance runs in its required mode and checks its result file
+    expect((jobs.waystone.env as Mapping).WAYSTONE_REGTEST_REQUIRED).toBe('1');
+    const runs = (jobs.waystone.steps as Mapping[]).map((step) => String(step.run ?? '')).join('\n');
+    expect(runs).toContain('test/sync/regtest/waystone-shared.regtest-spec.ts');
+    expect(runs).toContain('node scripts/waystone-acceptance-check.mjs');
   });
 
   it('states the order for a draft and the fallback for old branches in CONTRIBUTING.md', () => {

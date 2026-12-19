@@ -26,7 +26,8 @@ import { ClientKeyService } from '../common/client-key.service';
 import { PasskeyModule } from '../passkey/passkey.module';
 import { ConfirmationBeginLimiter } from './confirmation-begin-limiter';
 import { TransactionConfirmationController } from './transaction-confirmation.controller';
-import { TransactionConfirmations } from './transaction-confirmations';
+import { TransactionConfirmationsModule } from './transaction-confirmations.module';
+import { WaystoneConfirmationTargets } from '../waystone/live/live-confirmation';
 
 // EmailLoginModule: the provider of PASSWORD_CONFIRMATIONS, the transaction confirmation of an e-mail account.
 @Module({
@@ -38,6 +39,8 @@ import { TransactionConfirmations } from './transaction-confirmations';
     HistoryIdModule,
     PasskeyModule,
     EmailLoginModule,
+    // The application's one TransactionConfirmations (shared with WaystoneRegtestModule).
+    TransactionConfirmationsModule,
   ],
   controllers: [
     BitcoinController,
@@ -50,7 +53,6 @@ import { TransactionConfirmations } from './transaction-confirmations';
   ],
   providers: [
     BitcoinSendService,
-    TransactionConfirmations,
     ClientKeyService,
     BitcoinSendStore,
     UltraService,
@@ -63,6 +65,8 @@ import { TransactionConfirmations } from './transaction-confirmations';
     ConfirmationBeginLimiter,
     SubmitLimiter,
     BitcoinFamilyGuard,
+    // The prepared payments of a stable Waystone live address as confirmation targets (shared DEV mode only).
+    WaystoneConfirmationTargets,
   ],
 })
 export class BitcoinModule {}

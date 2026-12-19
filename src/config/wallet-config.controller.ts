@@ -171,6 +171,15 @@ class WalletFeaturesDto {
     example: false,
   })
   waystoneRegtest: boolean;
+
+  @ApiProperty({
+    description:
+      'Once-only 10000 sat welcome grant of the shared Waystone DEV network to the stable live address of a new account ' +
+      '(stableAddress of POST /v1/wallet/waystone/regtest/live/address), paid by the sync service from an operator ' +
+      'test reserve; never on stg or prd',
+    example: false,
+  })
+  waystoneWelcomeGrant: boolean;
 }
 
 export type WalletConfigAnswer = WalletConfigResponse & { features: Record<WalletFeature, boolean> };
