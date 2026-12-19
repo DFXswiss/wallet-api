@@ -64,13 +64,39 @@ describe('the default build holds no Spark simulator', () => {
         }
       }
       const text = readFileSync(file, 'utf8');
-      for (const word of ['SPARK_BACKEND', 'readSparkBackend', 'sparkBackendLoader', 'guardMainnet', 'SPARK_SIMULATOR']) {
+      for (const word of [
+        'SPARK_BACKEND',
+        'readSparkBackend',
+        'sparkBackendLoader',
+        'guardMainnet',
+        'SPARK_SIMULATOR',
+      ]) {
         if (text.includes(word)) {
           offending.push(`${name}: names ${word}`);
         }
       }
     }
     expect(offending).toEqual([]);
+  });
+
+  it('releases the last Dockerfile stage, which holds nothing of the test stage e2e', () => {
+    const dockerfile = readFileSync(join(ROOT, 'Dockerfile'), 'utf8');
+    const stages = dockerfile.split(/^(?=FROM )/m).filter((stage) => stage.startsWith('FROM '));
+    const released = stages[stages.length - 1];
+    // The production image: unnamed, dist/ and the production dependencies, the entrypoint of wallet-api and `sync`.
+    expect(released.split('\n')[0]).toBe('FROM arm64v8/node:24.24.0-alpine');
+    expect(released).toContain('RUN npm ci --omit=dev\nCOPY --from=build /app/dist ./dist\n');
+    expect(released).toContain('ENTRYPOINT ["/entrypoint.sh"]');
+    expect(released).not.toMatch(/e2e|hermetic|simulator|test\//i);
+    // The test image is a named stage before it, reached only by `docker build --target e2e`.
+    expect(stages.map((stage) => stage.split('\n')[0])).toContain('FROM arm64v8/node:24.24.0-alpine AS e2e');
+    expect(readFileSync(join(ROOT, 'docker/entrypoint.sh'), 'utf8')).not.toMatch(/hermetic|simulator|e2e/i);
+    for (const workflow of ['wallet-api-dev.yml', 'wallet-api-stg.yml', 'wallet-api-prd.yml']) {
+      const text = readFileSync(join(ROOT, '.github/workflows', workflow), 'utf8');
+      expect(text).toContain('docker/build-push-action@');
+      expect(text).not.toMatch(/^\s*target:/m);
+      expect(text).not.toMatch(/e2e|hermetic|simulator/i);
+    }
   });
 
   it('keeps the build configuration on src/: nest-cli.json and tsconfig.json reach nothing of test/', () => {

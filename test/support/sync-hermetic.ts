@@ -99,7 +99,12 @@ export function hermeticSpark(options: HermeticOptions = {}): HermeticSpark {
       listenClient: options.listenClient,
     })(context);
     // Nothing above opens a connection; the simulator reads its storage only when the first wallet opens.
-    const built = createSparkSimulator({ storage: spark.storage, faucet, now: options.now, poolFactory: options.poolFactory });
+    const built = createSparkSimulator({
+      storage: spark.storage,
+      faucet,
+      now: options.now,
+      poolFactory: options.poolFactory,
+    });
     simulator = built;
     return {
       ...module,
@@ -120,10 +125,7 @@ export function defaultHermeticBase(): HermeticBase {
 }
 
 /** The dependencies of `startSync` for the hermetic sync service: the core module and the hermetic Spark module. */
-export function hermeticDependencies(
-  base: HermeticBase,
-  spark: HermeticSpark = hermeticSpark(),
-): SyncDependencies {
+export function hermeticDependencies(base: HermeticBase, spark: HermeticSpark = hermeticSpark()): SyncDependencies {
   return { ...base, modules: [coreModule, spark.factory] };
 }
 

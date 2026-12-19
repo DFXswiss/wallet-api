@@ -116,7 +116,12 @@ describe('the hermetic sync service (test/support/sync-hermetic.ts)', () => {
       const spark = hermeticSpark({ lightningAddressEnabled: () => false });
       const context = (environment: 'prd' | 'dev', env: Record<string, string>): SyncContext => ({
         env,
-        config: { environment, databaseUrl: 'postgres://x', health: { host: '127.0.0.1', port: 0 }, staleAfterMs: 120000 },
+        config: {
+          environment,
+          databaseUrl: 'postgres://x',
+          health: { host: '127.0.0.1', port: 0 },
+          staleAfterMs: 120000,
+        },
         db: new RecordingDb() as unknown as SyncContext['db'],
         metrics: new SyncMetrics(),
         log: new MemoryLogger(),
@@ -266,7 +271,10 @@ describe('the hermetic sync service (test/support/sync-hermetic.ts)', () => {
       expect((await a.getInfo({})).balanceSats).toBe(50_000);
 
       job = { job: 'send', jobRef: 's1' };
-      const prepareResponse = await a.prepareSendPayment({ paymentRequest: { type: 'input', input: address }, amount: 5_000n });
+      const prepareResponse = await a.prepareSendPayment({
+        paymentRequest: { type: 'input', input: address },
+        amount: 5_000n,
+      });
       const unsigned = wire(await a.buildUnsignedTransferPackage({ prepareResponse }));
       const signature = wire(devices.get('account-a')?.signTransfer(unsigned as SdkUnsignedPackage));
       await a.publishSignedTransferPackage({ signedPackage: { unsigned, signature } });
@@ -275,7 +283,8 @@ describe('the hermetic sync service (test/support/sync-hermetic.ts)', () => {
       expect((await b.getInfo({})).balanceSats).toBe(5_000);
 
       job = { job: 'address', jobRef: 'row-1', register: { domain: 'dfx.example', name: 'alice' } };
-      await expect((a as SimulatedWallet).registerLightningAddress({
+      await expect(
+        (a as SimulatedWallet).registerLightningAddress({
           username: 'alice',
           // The description the register job sends (spark-addresses.ts); the proxy forwards only this message.
           description: lightningAddressDescription('alice', 'dfx.example'),
