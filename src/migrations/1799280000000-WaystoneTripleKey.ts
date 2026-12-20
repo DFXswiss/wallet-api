@@ -1,6 +1,10 @@
 import { MigrationInterface, QueryRunner } from 'typeorm';
 import { API_ROLE, SYNC_ROLE, requireRoleSql } from '../database/database-roles';
 
+/** The key type of the triple key and the reason of a superseded grant, as this migration writes them (frozen). */
+const TRIPLE = 'secp256k1+secp521r1+shrincs';
+const SUPERSEDED_REASON = 'superseded by the triple key of the DFX test network v2 before it was signed';
+
 /**
  * The triple key of the DFX test network v2 in the shared mode (README.md, "Triple key"): the hard cut from the older
  * key types to `secp256k1+secp521r1+shrincs`. Forward only; it deletes nothing and rewrites no block, payment, prepare
@@ -52,11 +56,12 @@ export class WaystoneTripleKey1799280000000 implements MigrationInterface {
     await queryRunner.query(`GRANT SELECT, INSERT ON "waystone_retired_address" TO "${API_ROLE}"`);
 
     await queryRunner.query(`ALTER TABLE "waystone_grant" ADD COLUMN "superseded" boolean NOT NULL DEFAULT false`);
+    // A grant that an earlier run of this migration superseded (and a `down` left as a failed row with this reason) is
+    // superseded again, so a `down` and a later `up` keep it out of the one grant of its account.
     await queryRunner.query(
-      `UPDATE "waystone_grant" SET "status" = 'failed',
-         "reason" = 'superseded by the triple key of the DFX test network v2 before it was signed',
-         "superseded" = true, "updated_at" = now()
-        WHERE "status" = 'pending' AND "txid" IS NULL AND "signed_tx" IS NULL`,
+      `UPDATE "waystone_grant" SET "status" = 'failed', "reason" = $1, "superseded" = true, "updated_at" = now()
+        WHERE "txid" IS NULL AND "signed_tx" IS NULL AND ("status" = 'pending' OR ("status" = 'failed' AND "reason" = $1))`,
+      [SUPERSEDED_REASON],
     );
     await queryRunner.query(`ALTER TABLE "waystone_grant" ADD CONSTRAINT "CHK_waystone_grant_superseded"
       CHECK (NOT "superseded" OR ("status" = 'failed' AND "txid" IS NULL AND "signed_tx" IS NULL))`);
@@ -67,7 +72,17 @@ export class WaystoneTripleKey1799280000000 implements MigrationInterface {
   }
 
   async down(queryRunner: QueryRunner): Promise<void> {
-    // Structure only: it fails while an account holds a triple key or a second grant, and it deletes no row.
+    // Structure only, and it deletes no row: before anything changes it refuses while an account holds a triple key or
+    // a second grant. A superseded grant stays a failed row with its reason, which a later `up` supersedes again.
+    await queryRunner.query(`DO $$ BEGIN
+      IF EXISTS (SELECT 1 FROM "waystone_live_address" WHERE "key_type" = '${TRIPLE}') THEN
+        RAISE EXCEPTION 'CHK_waystone_live_address_key_type: an account holds a triple key; down would refuse it';
+      END IF;
+      IF EXISTS (SELECT 1 FROM "waystone_grant" WHERE "wallet_account_id" IS NOT NULL
+                  GROUP BY "wallet_account_id" HAVING count(*) > 1) THEN
+        RAISE EXCEPTION 'UQ_waystone_grant_account: an account has a second grant; down would refuse it';
+      END IF;
+    END $$`);
     await queryRunner.query(`DROP INDEX "UQ_waystone_grant_account"`);
     await queryRunner.query(
       `ALTER TABLE "waystone_grant" ADD CONSTRAINT "UQ_waystone_grant_account" UNIQUE ("wallet_account_id")`,

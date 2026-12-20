@@ -3154,6 +3154,13 @@ In the shared mode (`stableAddress` honoured, on `dev` and `loc`):
 
 The isolated mode keeps the older key types and also takes the triple key, with the same witness rule.
 
+Rollout: the node that enforces the triple key (`waystone_triple`) comes first, then this service, then the app. Every
+wallet-api container of the earlier image is stopped before the migration `1799280000000-WaystoneTripleKey` runs:
+an earlier container would still register an older key type as stable and create a pending grant to it, which the
+migration no longer supersedes. The migration's `down` refuses, before it changes anything, while an account holds a
+triple key or a second grant; a superseded grant stays a failed row with its reason, and a later `up` supersedes it
+again.
+
 The error codes of the live path, each with a sentence and a retry hint in the error catalog
 (`src/common/wallet-error-catalog.ts`):
 

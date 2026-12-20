@@ -716,25 +716,59 @@ describe('the triple key and the hard cut of the shared mode in the database (RE
     it.each([
       ['an account holds a triple key', 'CHK_waystone_live_address_key_type'],
       ['an account has a second grant', 'UQ_waystone_grant_account'],
-    ])('refuses to go down while %s, and deletes nothing', async (_case, constraint) => {
-      await registerLegacy();
-      await owner.query(`UPDATE "waystone_grant" SET "status" = 'failed', "superseded" = true`);
-      await registerTriple();
+    ])('refuses to go down while %s, before it changes anything', async (_case, constraint) => {
       if (constraint === 'CHK_waystone_live_address_key_type') {
-        // Without the second grant, so only the triple key stands in the way.
-        await owner.query(`DELETE FROM "waystone_grant" WHERE "superseded"`);
+        await registerTriple();
+      } else {
+        // A superseded grant and a second one of the same account, without a triple key.
+        await registerLegacy();
+        await owner.query(`UPDATE "waystone_grant" SET "status" = 'failed', "superseded" = true`);
+        await owner.query(
+          `INSERT INTO "waystone_grant" ("id", "wallet_account_id", "address", "script_pubkey")
+           VALUES (gen_random_uuid(), $1, 'a2', 's2')`,
+          [ACCOUNT],
+        );
       }
+      // Without a wrapping transaction: the refusal comes first, so nothing is changed even statement by statement.
       const runner = owner.createQueryRunner();
-      await runner.startTransaction();
       try {
         await expect(migration.down(runner)).rejects.toThrow(constraint);
       } finally {
-        await runner.rollbackTransaction();
         await runner.release();
       }
-      expect(await owner.query(`SELECT "key_type" FROM "waystone_live_address"`)).toEqual([
-        { key_type: TRIPLE_KEY_TYPE },
+      expect(await owner.query(`SELECT to_regclass('waystone_retired_address')::text AS "t"`)).toEqual([
+        { t: 'waystone_retired_address' },
       ]);
+      expect(
+        await owner.query(
+          `SELECT count(*)::int AS "n" FROM information_schema.columns
+            WHERE table_name = 'waystone_grant' AND column_name = 'superseded'`,
+        ),
+      ).toEqual([{ n: 1 }]);
+    });
+
+    it('keeps a superseded grant superseded through down and up again', async () => {
+      const runner = owner.createQueryRunner();
+      try {
+        await migration.down(runner);
+        await registerLegacy(ACCOUNT, { stable: true, grant: false, tripleOnly: false });
+        await owner.query(
+          `INSERT INTO "waystone_grant" ("id", "wallet_account_id", "address", "script_pubkey")
+           VALUES (gen_random_uuid(), $1, $2, $3)`,
+          [ACCOUNT, LEGACY.address, LEGACY_SCRIPT],
+        );
+        await migration.up(runner);
+        await migration.down(runner);
+        expect(await owner.query(`SELECT "status" FROM "waystone_grant"`)).toEqual([{ status: 'failed' }]);
+        await migration.up(runner);
+        expect(await grants()).toEqual([
+          { account: ACCOUNT, script: LEGACY_SCRIPT, status: 'failed', superseded: true },
+        ]);
+        // So the unfunded account still gets its one grant to its triple key.
+        expect((await registerTriple()).welcomeGrant).toMatchObject({ status: 'pending', retired: false });
+      } finally {
+        await runner.release();
+      }
     });
 
     it('goes down when no row needs it and up again', async () => {
