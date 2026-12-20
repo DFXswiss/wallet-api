@@ -1241,10 +1241,12 @@ answers each connection in order; with `serial` it serves all connections in one
   runs the real producer with its own limited login and its private queue at one block per second: funding with
   `site.mjs fund`, the wallet's spend submitted, mined and confirmed by its block, a spend with a forged signature
   rejected for good with the node's reason, and the warning after a reorg that takes a mined payment's block away.
-  The welcome grant (README.md, "Welcome grant") runs in both parts with two published `WaystoneSharedWallet`s over
-  wallet-api's HTTP routes and the real passkey confirmation: the operator reserve funded once (with the real producer
-  a fresh key of the run, funded by `site.mjs fund`), 10000 sats exactly once per wallet, also when it registers twice,
-  3000 from A to B and 2000 back with fees of 1000 sats, balances 8000 and 10000, each transaction read from its block,
+  The welcome grant (README.md, "Welcome grant") runs in both parts with two `WaystoneTripleWallet`s of the triple key
+  (README.md, "Triple key"; DFXswiss/packages#392, with the node that enforces it) over wallet-api's HTTP routes and the
+  real passkey confirmation: the operator reserve funded once (with the real producer a fresh key of the run, funded by
+  `site.mjs fund`), 10000 sats exactly once per wallet, also when it registers twice, 3000 from A to B and 2000 back
+  with the fee of one triple input each (1670 sats), balances 5330 + 2000 and 3000 + 6330, each transaction read from
+  its block,
   and replays of a registration, of a submit with its confirmation (409) and of a transaction to the producer's queue
   that change nothing. It prints only public test values: heights, txids, fees and balances.
 - The opt-in Waystone acceptance of `.github/workflows/wallet-api-heavy.yml` (input `waystone`, by hand only, no

@@ -228,12 +228,15 @@ export class WaystoneLiveService {
    * stable address of the shared DEV mode (README.md, "Welcome grant"):
    *
    * - With `stableAddress: true` and `gate.stable`, the address is the account's stable address. Once stable it never
-   *   changes again and never becomes disposable: a later registration of another address, or one without
-   *   `stableAddress: true`, answers 409 `WaystoneStableAddressLocked` (also in another mode), so no legacy registration
+   *   becomes disposable and is not replaced: a later registration of another address, or one without
+   *   `stableAddress: true`, answers 409 `WaystoneStableAddressLocked` (also in another mode), so no registration
    *   replaces a funded stable address or the confirmation its payments need. The same stable address again changes
-   *   nothing (a wallet opened again, another unlock).
+   *   nothing (a wallet opened again, another unlock). The one exception is the hard cut of `gate.tripleOnly`
+   *   (README.md, "Triple key"): a stable address of an older key type is replaced once by the triple key, which is
+   *   then never replaced.
    * - With `gate.grant` too, the same transaction creates the account's welcome grant once: only for an account created
-   *   since the grant started, at most one per account (the unique constraint also decides between concurrent calls).
+   *   since the grant started, at most one that counts per account (the unique index also decides between concurrent
+   *   calls), and none for an account whose retired address was funded.
    *
    * The registrations of one account run one after the other (advisory lock `LIVE_ADDRESS_LOCK`).
    */
@@ -278,12 +281,16 @@ export class WaystoneLiveService {
       }
       if (cut) {
         // `funded` is decided here, once: the sync service scans only live scripts, so the rows of a retired one may go.
+        // A grant to the address that is signed but not mined yet (of any account: two accounts of one seed are one
+        // wallet) counts as funding as well, so the outcome never depends on when its block comes.
         await manager.query(
           `INSERT INTO "waystone_retired_address" ("wallet_account_id", "key_type", "public_key", "address",
              "script_pubkey", "stable", "funded", "bound_at")
            SELECT a."wallet_account_id", a."key_type", a."public_key", a."address", a."script_pubkey", a."stable",
              EXISTS (SELECT 1 FROM "waystone_incoming" i WHERE i."script_pubkey" = a."script_pubkey")
-               OR EXISTS (SELECT 1 FROM "waystone_utxo" u WHERE u."script_pubkey" = a."script_pubkey"),
+               OR EXISTS (SELECT 1 FROM "waystone_utxo" u WHERE u."script_pubkey" = a."script_pubkey")
+               OR EXISTS (SELECT 1 FROM "waystone_grant" g WHERE g."script_pubkey" = a."script_pubkey"
+                 AND g."status" IN ('queued', 'confirmed')),
              a."updated_at"
              FROM "waystone_live_address" a WHERE a."wallet_account_id" = $1`,
           [walletAccountId],
@@ -317,15 +324,15 @@ export class WaystoneLiveService {
         ],
       );
       if (stable && gate.grant) {
-        // Eligible only when the account was created since the grant started; the unique constraints keep one grant per
-        // account and one per address (two accounts of one seed are one wallet), also between concurrent calls. The
-        // stable address never changes, so neither does the grant's.
+        // Eligible only when the account was created since the grant started; the unique constraints keep one grant that
+        // counts per account and one per address (two accounts of one seed are one wallet), also between concurrent
+        // calls. A grant goes to the stable address of its registration; a triple stable address is never replaced, so
+        // a grant is never moved to another address.
         //
         // After the hard cut (README.md, "Triple key") the account keeps its one grant: a grant that was signed (queued,
         // confirmed, or failed at the producer) stays the account's grant, and the unique index refuses a second one.
-        // Only a grant the migration superseded before it was signed does not count, and an account whose earlier
-        // address ever received coins (an incoming output or a UTXO the sync service recorded, of any account) is a
-        // funded wallet and gets no grant on re-registration.
+        // Only a grant the migration superseded before it was signed does not count, and an account whose retired
+        // address was funded at the cut (`funded`) gets no grant on re-registration.
         await manager.query(
           `INSERT INTO "waystone_grant" ("id", "wallet_account_id", "address", "script_pubkey")
            SELECT $1, a."id", $3, $4 FROM "wallet_account" a, "waystone_grant_state" s
@@ -570,13 +577,19 @@ export class WaystoneLiveService {
       const fee = feeOf(Math.max(chosen.length, 1));
       const need = amount + fee;
       if (total < need) {
-        // Whether the coins held by other payments would be enough: for the triple key with the fee of the inputs it
-        // could spend at most.
-        const counted = triple ? spendable.slice(0, MAX_LIVE_INPUTS) : spendable;
-        const all = counted.reduce((sum, utxo) => sum + Number(utxo.amount_sats), 0);
-        throw all >= amount + feeOf(Math.max(counted.length, 1)) && spendable.some((utxo) => utxo.locked)
-          ? walletError(409, 'WaystoneUtxoLocked')
-          : walletError(422, 'WaystoneInsufficientFunds');
+        // Whether the payment would go through once the coins held by other payments are free: the selection then
+        // takes the spendable outputs largest first, at most eight, so some such prefix pays the amount and the fee of
+        // its inputs. That prefix holds a held coin, or the selection above would have found it.
+        let sum = 0;
+        let wouldPay = false;
+        for (const [index, utxo] of spendable.slice(0, MAX_LIVE_INPUTS).entries()) {
+          sum += Number(utxo.amount_sats);
+          if (sum >= amount + feeOf(index + 1)) {
+            wouldPay = true;
+            break;
+          }
+        }
+        throw wouldPay ? walletError(409, 'WaystoneUtxoLocked') : walletError(422, 'WaystoneInsufficientFunds');
       }
       const changeSats = total - need;
       const ownScript = fromHex(address.script_pubkey);

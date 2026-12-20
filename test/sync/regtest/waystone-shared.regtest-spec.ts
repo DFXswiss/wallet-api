@@ -3,14 +3,16 @@
  * `shared`). Run by hand, like the other regtest tests (`npm run test:sync:regtest`), with:
  *
  * - `WAYSTONE_BITCOIND`: `bitcoind` of Bitcoin Core 31.3 with `waystone-experimental-v31.3.patch` of DFXswiss/packages
- *   (`WAYSTONE_HARNESS=1 bash packages/waystone/harness/regtest-node/run.sh build`);
+ *   (`WAYSTONE_HARNESS=1 bash packages/waystone/harness/regtest-node/run.sh build`); the parts with stable wallets need
+ *   the patch that enforces the triple key (DFXswiss/packages#392, `waystone_triple`);
  * - `WAYSTONE_WALLET_BUNDLE`: `@dfx.swiss/wallet` as one CommonJS file, for example
- *   `echo "export { WaystoneLiveWallet, WaystoneSharedWallet, KeyRing } from '@dfx.swiss/wallet'; export {
+ *   `echo "export { WaystoneLiveWallet, WaystoneTripleWallet, KeyRing } from '@dfx.swiss/wallet'; export {
  *   generateMnemonic } from '@scure/bip39'; export { wordlist } from '@scure/bip39/wordlists/english';" > entry.mjs &&
  *   npx esbuild entry.mjs --bundle --platform=node --format=cjs --outfile=wallet.cjs` in a directory of its own, with
  *   `@dfx.swiss/wallet` installed there from a release, or built from DFXswiss/packages (`npm ci && npm run build` of
  *   the workspace, then `npm install <packages>/packages/wallet esbuild` in that directory, never in this repository);
- *   the welcome grant part needs a version with `WaystoneSharedWallet` (DFXswiss/packages#387);
+ *   the parts with stable wallets need a version with `WaystoneTripleWallet` (DFXswiss/packages#392): the shared mode
+ *   takes only the triple key (README.md, "Triple key");
  * - `SYNC_TEST_DATABASE_URL`: a Postgres database the test wipes;
  * - optionally `WAYSTONE_SITE`: `bin/site.mjs` of `packages/waystone/harness/site` in DFXswiss/packages (copied with
  *   `@noble/hashes` and `@noble/curves` installed next to it) for the second part, against the real producer queue.
@@ -46,7 +48,7 @@ import {
 } from '../../../src/sync/waystone/waystone-node-client';
 import { MAX_BLOCKS_PER_RUN, waystoneSharedJob } from '../../../src/sync/waystone/waystone-shared-job';
 import { WaystoneSubmitClient } from '../../../src/sync/waystone/waystone-submit-client';
-import { BURN_ADDRESS } from '../../../src/waystone/live/live-keys';
+import { BURN_ADDRESS, TRIPLE_KEY_TYPE, tripleVsize } from '../../../src/waystone/live/live-keys';
 import { compactSize, concatBytes, fromHex, toHex } from '../../../src/waystone/p2mr';
 import { parseTransaction } from '../../../src/waystone/p2mr-transaction';
 import { WaystoneLiveService } from '../../../src/waystone/live/live.service';
@@ -467,9 +469,10 @@ describeWithNode('the shared Waystone mode against a patched regtest node', () =
 });
 
 /**
- * The welcome grant and a transfer between two stable wallets (README.md, "Welcome grant"), with the published
- * `WaystoneSharedWallet` and `KeyRing` of `@dfx.swiss/wallet` from `WAYSTONE_WALLET_BUNDLE` (built from DFXswiss/packages
- * with `export { WaystoneLiveWallet, WaystoneSharedWallet, KeyRing } from '@dfx.swiss/wallet';`, see the header), against
+ * The welcome grant and a transfer between two stable wallets of the triple key (README.md, "Welcome grant" and "Triple
+ * key"), with `WaystoneTripleWallet` and `KeyRing` of `@dfx.swiss/wallet` from `WAYSTONE_WALLET_BUNDLE` (built from
+ * DFXswiss/packages with `export { WaystoneLiveWallet, WaystoneTripleWallet, KeyRing } from '@dfx.swiss/wallet';`, see
+ * the header), against
  * the patched node, the stand-in of the producer's queue, and wallet-api over HTTP (AppModule with a software passkey,
  * the real `TransactionConfirmations` and the shared mode). The operator's reserve is a test key of this test only,
  * funded by one confirmed transaction of the producer, as on the shared network; the sync job signs the grants from it.
@@ -497,7 +500,9 @@ describeWithNode('the welcome grant and a transfer between two stable wallets on
   const evidence: Record<string, unknown> = {};
 
   // eslint-disable-next-line @typescript-eslint/no-require-imports
-  const { WaystoneSharedWallet, KeyRing } = require(process.env.WAYSTONE_WALLET_BUNDLE as string);
+  const { WaystoneTripleWallet, KeyRing } = require(process.env.WAYSTONE_WALLET_BUNDLE as string);
+  // The fee wallet-api prepares for one triple input with change (README.md, "Triple key").
+  const FEE = tripleVsize(1, 2);
 
   async function http(token: string, method: string, path: string, body?: unknown): Promise<any> {
     const response = await fetch(`${baseUrl}/v1/${path}`, {
@@ -528,7 +533,7 @@ describeWithNode('the welcome grant and a transfer between two stable wallets on
     const token = finish.token as string;
     const live = 'wallet/waystone/regtest/live';
     const begins: { prepareId: string; txid: string }[] = [];
-    const wallet = new WaystoneSharedWallet({
+    const wallet = await WaystoneTripleWallet.open({
       api: {
         waystoneLiveAddress: (request: unknown) => http(token, 'POST', `${live}/address`, request),
         waystoneLiveAccount: () => http(token, 'GET', `${live}/account`),
@@ -684,9 +689,18 @@ describeWithNode('the welcome grant and a transfer between two stable wallets on
     const first = await a.wallet.address();
     const again = await a.wallet.address();
     await b.wallet.address();
-    expect(first.welcomeGrant).toMatchObject({ status: 'pending', amountSats: 10_000, address: a.wallet.ownAddress });
+    expect(first.welcomeGrant).toMatchObject({
+      status: 'pending',
+      amountSats: 10_000,
+      address: a.wallet.ownAddress,
+      retired: false,
+    });
     expect(again.welcomeGrant).toEqual(first.welcomeGrant);
     expect(a.wallet.ownAddress).not.toBe(b.wallet.ownAddress);
+    expect(a.wallet.keyType).toBe(TRIPLE_KEY_TYPE);
+    expect(await owner.query(`SELECT DISTINCT "key_type", "control_block" FROM "waystone_live_address"`)).toEqual([
+      { key_type: TRIPLE_KEY_TYPE, control_block: 'c3' },
+    ]);
     expect((await grants()).map((grant) => grant.wallet_account_id).sort()).toEqual([a.accountId, b.accountId].sort());
 
     // The one reserve output pays one grant; the second follows once the change of the first is in a block.
@@ -720,7 +734,8 @@ describeWithNode('the welcome grant and a transfer between two stable wallets on
     expect((await a.wallet.account()).balanceSats).toBe(10_000);
     expect((await b.wallet.account()).balanceSats).toBe(10_000);
 
-    // A pays B 3000 (fee 1000), confirmed with the passkey of A; then B pays A 2000 (fee 1000).
+    // A pays B 3000 (fee FEE, the exact size of one triple input), confirmed with the passkey of A; then B pays A 2000
+    // (fee FEE): the node judged all three signatures of each input.
     const ab = await a.wallet.send({ destination: b.wallet.ownAddress, amountSats: 3000 });
     expect(a.begins).toEqual([{ prepareId: expect.any(String), txid: ab.txid }]);
     await until('A to B confirmed', async () => (await a.wallet.account()).payments[0]?.status === 'confirmed');
@@ -730,28 +745,28 @@ describeWithNode('the welcome grant and a transfer between two stable wallets on
 
     const accountA = await a.wallet.account();
     const accountB = await b.wallet.account();
-    // 10000 - 3000 - 1000 + 2000 and 10000 + 3000 - 2000 - 1000, every output in a block.
-    expect(accountA.balanceSats).toBe(8000);
-    expect(accountB.balanceSats).toBe(10_000);
+    // 10000 - 3000 - FEE + 2000 and 10000 + 3000 - 2000 - FEE (B spends its grant output alone), every output in a block.
+    expect(accountA.balanceSats).toBe(10_000 - 3000 - FEE + 2000);
+    expect(accountB.balanceSats).toBe(10_000 + 3000 - 2000 - FEE);
     for (const account of [accountA, accountB]) {
       expect(account.utxos.every((utxo: any) => utxo.confirmations >= 1)).toBe(true);
     }
     expect(accountA.payments).toEqual([
-      expect.objectContaining({ txid: ab.txid, status: 'confirmed', amountSats: 3000, feeSats: 1000 }),
+      expect.objectContaining({ txid: ab.txid, status: 'confirmed', amountSats: 3000, feeSats: FEE }),
     ]);
     expect(accountB.payments).toEqual([
-      expect.objectContaining({ txid: ba.txid, status: 'confirmed', amountSats: 2000, feeSats: 1000 }),
+      expect.objectContaining({ txid: ba.txid, status: 'confirmed', amountSats: 2000, feeSats: FEE }),
     ]);
     const kinds = (account: any) =>
       account.incoming.map((entry: any) => [entry.kind, entry.amountSats]).sort((x: any, y: any) => x[1] - y[1]);
     expect(kinds(accountA)).toEqual([
       ['received', 2000],
-      ['change', 6000],
+      ['change', 10_000 - 3000 - FEE],
       ['welcomeGrant', 10_000],
     ]);
     expect(kinds(accountB)).toEqual([
       ['received', 3000],
-      ['change', 7000],
+      ['change', 10_000 - 2000 - FEE],
       ['welcomeGrant', 10_000],
     ]);
     expect([...accountA.incoming, ...accountB.incoming].every((entry: any) => entry.confirmations >= 1)).toBe(true);
@@ -977,12 +992,13 @@ describeWithProducer('the shared Waystone mode against the producer queue of DFX
  * The acceptance of the welcome grant against the real producer of DFXswiss/packages (`WAYSTONE_SITE`, its
  * `bin/site.mjs`: its own node login limited to its four methods, its private submission queue with a bearer token from
  * `site.mjs submit-token`, one block per second, and the operator's funding with `site.mjs fund`), with two published
- * `WaystoneSharedWallet`s over wallet-api's HTTP routes and the real passkey confirmation:
+ * `WaystoneTripleWallet`s (the triple key, README.md "Triple key") over wallet-api's HTTP routes and the real passkey
+ * confirmation:
  *
  * - the operator reserve is a fresh key of this run, funded once by the producer (`site.mjs fund`, one coinbase),
  *   matured by the harness; the sync job signs the grants from it, the producer's queue takes them;
  * - two new wallets of fresh seeds register their stable address, one of them twice: 10000 sats exactly once each;
- * - A pays B 3000, B pays A 2000, each with a fee of 1000 sats and the established confirmation: 8000 and 10000;
+ * - A pays B 3000, B pays A 2000, each with the fee of one triple input (1670 sats) and the established confirmation;
  * - replays change nothing: the same registration, the same submit with the same confirmation (409), the identical hex
  *   to the producer's queue again (its record, no second transaction);
  * - every amount is read from the node's blocks of the best chain. Only public test values are printed: heights,
@@ -995,7 +1011,8 @@ describeWithProducer(
     const ORIGIN = 'http://localhost:3000';
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const bundle = require(process.env.WAYSTONE_WALLET_BUNDLE as string);
-    const { WaystoneSharedWallet, KeyRing, generateMnemonic, wordlist } = bundle;
+    const { WaystoneTripleWallet, KeyRing, generateMnemonic, wordlist } = bundle;
+    const FEE = tripleVsize(1, 2);
     let node: Node;
     let producerProcess: ChildProcess;
     let producerDir: string;
@@ -1070,7 +1087,7 @@ describeWithProducer(
       const token = finish.token as string;
       const live = 'wallet/waystone/regtest/live';
       const submits: unknown[] = [];
-      const wallet = new WaystoneSharedWallet({
+      const wallet = await WaystoneTripleWallet.open({
         api: {
           waystoneLiveAddress: (request: unknown) => http(token, 'POST', `${live}/address`, request),
           waystoneLiveAccount: () => http(token, 'GET', `${live}/account`),
@@ -1296,17 +1313,17 @@ describeWithProducer(
       ] as const) {
         const row = (await paymentOf(sent.txid)) as { height: number };
         await inBlock(sent.txid, row.height, amountSats, await scriptOf(to.accountId));
-        transfers.push({ txid: sent.txid, height: row.height, amountSats, feeSats: 1000 });
+        transfers.push({ txid: sent.txid, height: row.height, amountSats, feeSats: FEE });
       }
       const accountA = await a.wallet.account();
       const accountB = await b.wallet.account();
-      expect(accountA.balanceSats).toBe(8000);
-      expect(accountB.balanceSats).toBe(10_000);
+      expect(accountA.balanceSats).toBe(10_000 - 3000 - FEE + 2000);
+      expect(accountB.balanceSats).toBe(10_000 + 3000 - 2000 - FEE);
       expect(accountA.payments).toEqual([
-        expect.objectContaining({ txid: ab.txid, status: 'confirmed', amountSats: 3000, feeSats: 1000 }),
+        expect.objectContaining({ txid: ab.txid, status: 'confirmed', amountSats: 3000, feeSats: FEE }),
       ]);
       expect(accountB.payments).toEqual([
-        expect.objectContaining({ txid: ba.txid, status: 'confirmed', amountSats: 2000, feeSats: 1000 }),
+        expect.objectContaining({ txid: ba.txid, status: 'confirmed', amountSats: 2000, feeSats: FEE }),
       ]);
       for (const account of [accountA, accountB]) {
         expect(account.utxos.every((utxo: any) => utxo.confirmations >= 1)).toBe(true);

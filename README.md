@@ -2931,9 +2931,9 @@ every run. The answers carry `Cache-Control: no-store`.
 - `POST /v1/wallet/waystone/regtest/live/address`: `{ keyType, publicKey, address, stableAddress? }` stores the one live
   address of the account (a new one replaces a disposable one) and answers 200
   `{ address, scriptPubKey, keyType, welcomeGrant }`. `stableAddress` and `welcomeGrant` belong to the shared mode
-  (section "Welcome grant"): a stable address is never replaced (409 `WaystoneStableAddressLocked` for any other
-  registration of the account, in every mode), and `welcomeGrant` is null outside the shared mode and while the grant is
-  off. `keyType` is `secp521r1` (a 66-byte
+  (section "Welcome grant"): a stable address is not replaced (409 `WaystoneStableAddressLocked` for any other
+  registration of the account, in every mode), except once by the triple key in the shared mode (section "Triple
+  key"), and `welcomeGrant` is null outside the shared mode and while the grant is off. `keyType` is `secp521r1` (a 66-byte
   coordinate below p, flag 0xa1), `secp256k1+secp521r1` (a BIP-340 x-only key that lifts, then such a coordinate:
   98 bytes, flag 0xa3) or `secp256k1+secp521r1+shrincs` (the triple key, section "Triple key"; the only type of the
   shared mode), `publicKey` lower-case hex, else 400 `WaystonePublicKeyInvalid`. The service computes the tree
@@ -3038,14 +3038,17 @@ only: there is no grant on `stg` or `prd`, in the isolated mode, or with the swi
 
 The stable address. `POST live/address` takes the optional `stableAddress` (boolean): `true` says that the key is the
 wallet's stable live key (the same on every unlock and device), not a disposable key of one run. It is honoured only
-in the shared mode on `dev` and `loc`; elsewhere it is ignored. Without it, or with `false`, the address is disposable
-and everything works as before. A stable address is fixed for good:
+in the shared mode on `dev` and `loc`; elsewhere it is ignored. The shared mode takes only a stable triple key (400
+`WaystoneStableAddressRequired` without `stableAddress: true`, 400 `WaystoneKeyTypeRetired` for an older key type;
+section "Triple key"); in the isolated mode, where the opt-in is ignored, every address is disposable. A stable
+address is fixed:
 
 - a later registration of the same stable address (`stableAddress: true`, the same key) changes nothing (the wallet
   opened again, another unlock, another device);
 - any other registration of the account, a disposable one or another key, answers 409 `WaystoneStableAddressLocked`,
-  in every mode, so no legacy registration ever replaces a funded stable address or the confirmation its payments
-  need;
+  in every mode, so no registration replaces a funded stable address or the confirmation its payments need. The one
+  exception is the hard cut of section "Triple key": in the shared mode a stable address of an older key type is
+  replaced once by the account's triple key, which is then fixed for good;
 - the coins belong to the address, not to an account: while any account holds an address as stable, no account
   registers it as disposable (409 `WaystoneStableAddressLocked`; two accounts of one seed may both hold it as stable,
   as one wallet), and every payment that spends it needs the transaction confirmation (below), whichever account
@@ -3056,9 +3059,10 @@ it as `welcomeGrant`) when all of these hold: the switches `waystoneRegtest` and
 mode is `shared` on `dev` or `loc`, the request has a session of the account, and the account was created at or after
 the grant started (`waystone_grant_state.accounts_since`, the time the migration `1799270000000-WaystoneWelcomeGrant`
 ran): only newly registered wallets. A registration that does not qualify still succeeds, without a grant. An account
-has at most one grant and an address too (unique constraints, also between concurrent calls: two accounts of one seed
-are one wallet), always of exactly 10000 sats (a check of the database), to its stable address. Historic disposable
-registrations are never paid.
+has at most one grant that counts, and an address at most one grant (unique constraints, also between concurrent
+calls: two accounts of one seed are one wallet), always of exactly 10000 sats (a check of the database), to its stable
+address; a grant superseded by the hard cut before it was signed (section "Triple key") stays as a failed record and
+does not count. Historic disposable registrations are never paid.
 
 `welcomeGrant` of `POST live/address` and `GET live/account` is null without a grant (and while the switch is off), else
 `{ status, amountSats, address, txid, height, confirmations, reason, retired }` (`retired`: the grant is not to the
@@ -3143,9 +3147,9 @@ In the shared mode (`stableAddress` honoured, on `dev` and `loc`):
   producer) stays the account's one grant and is answered with `retired` true after the cut. A grant still `pending`
   when the migration `1799280000000-WaystoneTripleKey` ran was failed with the reason
   `superseded by the triple key of the DFX test network v2 before it was signed` and never paid; such an account gets
-  its grant once to its triple address, unless any of its retired addresses ever received coins (an incoming output or
-  a UTXO the sync service had recorded when the address was retired, stored as `funded` with the archived address): a
-  funded wallet gets no grant on re-registration. Grants are never paid to a
+  its grant once to its triple address, unless any of its retired addresses was funded when it was retired (an incoming
+  output or a UTXO the sync service had recorded, or a grant to it of any account that was signed, mined or not;
+  stored as `funded` with the archived address): a funded wallet gets no grant on re-registration. Grants are never paid to a
   retired address.
 
 The isolated mode keeps the older key types and also takes the triple key, with the same witness rule.

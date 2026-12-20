@@ -314,6 +314,20 @@ describe('the triple key and the hard cut of the shared mode in the database (RE
       expect(await grants()).toEqual([]);
     });
 
+    it('counts a grant to the retired address that is signed but not mined yet as funding, of any account', async () => {
+      // Two accounts of one seed hold the legacy address as stable; A's grant is signed (queued), not in a block yet.
+      await registerLegacy(ACCOUNT);
+      await registerLegacy(OTHER);
+      await owner.query(`UPDATE "waystone_grant" SET "status" = 'queued', "txid" = 'q9', "signed_tx" = '02'`);
+      expect(await grants()).toEqual([
+        { account: ACCOUNT, script: LEGACY_SCRIPT, status: 'queued', superseded: false },
+      ]);
+      // B registers its triple key: its retired address is funded by that grant, so B gets none.
+      expect((await registerTriple(OTHER)).welcomeGrant).toBeNull();
+      expect(await owner.query(`SELECT "funded" FROM "waystone_retired_address"`)).toEqual([{ funded: true }]);
+      expect(await grants()).toHaveLength(1);
+    });
+
     it('keeps a signed legacy grant as the one grant (queued or failed at the producer)', async () => {
       for (const status of ['queued', 'failed']) {
         await owner.query(`TRUNCATE "waystone_live_address", "waystone_grant", "waystone_retired_address" CASCADE`);
@@ -387,6 +401,48 @@ describe('the triple key and the hard cut of the shared mode in the database (RE
       expect(await failure(service.prepare(ACCOUNT, { destination: HYBRID.address, amountSats: 10_000 }, SHARED))).toBe(
         '409 WaystoneUtxoLocked',
       );
+    });
+
+    it('answers 409 when a held coin alone would pay, with the fee of the inputs actually needed', async () => {
+      await registerTriple();
+      await addUtxo('70'.repeat(32), 12_000);
+      for (let n = 1; n <= 7; n++) {
+        await addUtxo(`7${n}`.repeat(32), 500);
+      }
+      // The first payment holds the coin of 12000 (10000 + 1670 fit).
+      const first = await service.prepare(ACCOUNT, { destination: HYBRID.address, amountSats: 10_000 }, SHARED);
+      expect(first.inputs).toHaveLength(1);
+      // The seven free coins cannot pay; the held coin alone could, with the fee of one input (not of eight).
+      expect(await failure(service.prepare(ACCOUNT, { destination: HYBRID.address, amountSats: 10_000 }, SHARED))).toBe(
+        '409 WaystoneUtxoLocked',
+      );
+    });
+
+    it('answers 422 for the older key types when even freed coins could not pay within eight inputs', async () => {
+      await registerLegacy(ACCOUNT, LIVE_GATE_OFF, false);
+      for (let n = 0; n < 10; n++) {
+        await addUtxo(`8${n}`.repeat(32), 1000, LEGACY_SCRIPT);
+      }
+      // A payment of 1000 (fee 1000) holds two coins; eight coins at most give 8000, below 9000 + 1000.
+      await service.prepare(ACCOUNT, { destination: HYBRID.address, amountSats: 1000 });
+      expect(await failure(service.prepare(ACCOUNT, { destination: HYBRID.address, amountSats: 9000 }))).toBe(
+        '422 WaystoneInsufficientFunds',
+      );
+    });
+
+    it('runs the triple key in the isolated mode too, with the same witness rule', async () => {
+      await registerTriple(ACCOUNT, TRIPLE_KEY, TRIPLE, { stableAddress: false }, LIVE_GATE_OFF);
+      await addUtxo('22'.repeat(32), 50_000);
+      const prepared = await service.prepare(ACCOUNT, { destination: HYBRID.address, amountSats: 10_000 });
+      expect(prepared).toMatchObject({ keyVersion: 0xa7, feeSats: 1670 });
+      const bad = signed(prepared.unsignedTx, () => [LEGACY_SIG, `4c93a7${TRIPLE_KEY}ac`, 'c3']);
+      expect(await failure(service.submit(ACCOUNT, { prepareId: prepared.prepareId, signedTx: bad }))).toBe(
+        '400 WaystoneWitnessInvalid',
+      );
+      const signedTx = signed(prepared.unsignedTx, tripleWitness(prepared));
+      expect(await service.submit(ACCOUNT, { prepareId: prepared.prepareId, signedTx })).toMatchObject({
+        status: 'queued',
+      });
     });
 
     it.each([
@@ -655,6 +711,30 @@ describe('the triple key and the hard cut of the shared mode in the database (RE
       } finally {
         await runner.release();
       }
+    });
+
+    it.each([
+      ['an account holds a triple key', 'CHK_waystone_live_address_key_type'],
+      ['an account has a second grant', 'UQ_waystone_grant_account'],
+    ])('refuses to go down while %s, and deletes nothing', async (_case, constraint) => {
+      await registerLegacy();
+      await owner.query(`UPDATE "waystone_grant" SET "status" = 'failed', "superseded" = true`);
+      await registerTriple();
+      if (constraint === 'CHK_waystone_live_address_key_type') {
+        // Without the second grant, so only the triple key stands in the way.
+        await owner.query(`DELETE FROM "waystone_grant" WHERE "superseded"`);
+      }
+      const runner = owner.createQueryRunner();
+      await runner.startTransaction();
+      try {
+        await expect(migration.down(runner)).rejects.toThrow(constraint);
+      } finally {
+        await runner.rollbackTransaction();
+        await runner.release();
+      }
+      expect(await owner.query(`SELECT "key_type" FROM "waystone_live_address"`)).toEqual([
+        { key_type: TRIPLE_KEY_TYPE },
+      ]);
     });
 
     it('goes down when no row needs it and up again', async () => {
