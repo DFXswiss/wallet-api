@@ -1,3 +1,5 @@
+import { CHECKPOINTS, ChainIdentity, GENESIS_HASHES } from '../../../src/sync/bitcoin/bitcoin-config';
+import { parseHeader } from '../../../src/sync/bitcoin/chain-data';
 import { socketConnector } from '../../../src/sync/bitcoin/electrum-client';
 import {
   DEFAULT_ELECTRUM_OPTIONS,
@@ -11,6 +13,13 @@ import { MemoryLogger } from '../support/fakes';
 type MockHandler = ElectrumMock['handlers'][string];
 
 const FAST = { requestTimeoutMs: 300, pingIntervalMs: 30, minBackoffMs: 10, maxBackoffMs: 40 };
+
+/** The genesis header of every signet (BIP-325), as https://mutinynet.com/api/block/<hash>/header answers it. */
+const SIGNET_GENESIS_HEX =
+  '0100000000000000000000000000000000000000000000000000000000000000000000003ba3edfd7a7b12b27ac72c3e67768f617fc81bc3888a51323a9fb8aa4b1e5e4a008f4d5fae77031e8ad22203';
+/** The header of block 2000000 of Mutinynet, from the same source. */
+const MUTINYNET_2000000_HEX =
+  '0000002003bf3f4a8fe0457121ba6bd69026cd47322d39dd5362c262b691ec0f03030000cd1b236461447ff66eeafb81f7416f89cc57fe2961edfcdb0068cb79f730c6afab1df367ae77031ebb152900';
 
 async function until(check: () => boolean, timeoutMs = 3000): Promise<void> {
   const started = Date.now();
@@ -31,7 +40,7 @@ describe('ElectrumConnection (Electrum mock)', () => {
   const metrics = new SyncMetrics();
   const log = new MemoryLogger();
 
-  const build = (options = FAST, connector = socketConnector, genesis = MOCK_GENESIS_HASH) =>
+  const build = (options = FAST, connector = socketConnector, genesis: string | ChainIdentity = MOCK_GENESIS_HASH) =>
     new ElectrumConnection(
       'BitcoinRegtest',
       { host: '127.0.0.1', port: mock.port },
@@ -297,6 +306,120 @@ describe('ElectrumConnection (Electrum mock)', () => {
     } finally {
       await wrong.stop();
     }
+  });
+
+  describe('a chain with a checkpoint (Mutinynet)', () => {
+    const mutinynet = { genesisHash: GENESIS_HASHES.BitcoinMutinynet, checkpoint: CHECKPOINTS.BitcoinMutinynet };
+    const serveHeaders = (answers: Record<number, () => unknown>) => {
+      mock.handlers['blockchain.block.header'] = ([height]) => {
+        const answer = answers[height as number];
+        if (!answer) {
+          throw new Error(`height ${height} out of range`);
+        }
+        return answer();
+      };
+    };
+    const refusals = () =>
+      log.entries
+        .filter((entry) => entry.message === 'Electrum connect failed')
+        .map((entry) => String(entry.fields.error));
+
+    it('pins the headers of the primary source: the signet genesis block and block 2000000 of Mutinynet', () => {
+      expect(parseHeader(SIGNET_GENESIS_HEX).hash).toBe(GENESIS_HASHES.BitcoinMutinynet);
+      expect(parseHeader(MUTINYNET_2000000_HEX).hash).toBe(CHECKPOINTS.BitcoinMutinynet.hash);
+      expect(CHECKPOINTS.BitcoinMutinynet.height).toBe(2_000_000);
+    });
+
+    it('uses a server whose block at the checkpoint has the checkpoint hash', async () => {
+      serveHeaders({ 0: () => SIGNET_GENESIS_HEX, 2_000_000: () => MUTINYNET_2000000_HEX });
+      const own = build(FAST, socketConnector, mutinynet);
+      try {
+        own.start();
+        await until(() => own.connected);
+        expect(mock.calls.slice(0, 4)).toEqual([
+          { method: 'server.version', params: ['wallet-sync', '1.4'] },
+          { method: 'blockchain.block.header', params: [0] },
+          { method: 'blockchain.block.header', params: [2_000_000] },
+          { method: 'blockchain.headers.subscribe', params: [] },
+        ]);
+      } finally {
+        await own.stop();
+      }
+    });
+
+    it('never uses a signet with another block at the checkpoint, also after a reconnect', async () => {
+      // The same genesis block (every signet has it), another chain after it.
+      serveHeaders({ 0: () => SIGNET_GENESIS_HEX, 2_000_000: () => '22'.repeat(80) });
+      const before = refusals().length;
+      const other = build(FAST, socketConnector, mutinynet);
+      try {
+        other.start();
+        await until(() => mock.connections >= 2);
+        expect(other.connected).toBe(false);
+        expect(mock.calls.map((call) => call.method)).not.toContain('blockchain.headers.subscribe');
+        expect(refusals().slice(before)[0]).toContain(
+          `Electrum serves another chain than BitcoinRegtest (block 2000000 ${parseHeader('22'.repeat(80)).hash})`,
+        );
+        await expect(other.request('server.ping')).rejects.toThrow('not connected');
+      } finally {
+        await other.stop();
+      }
+    });
+
+    it('never uses a signet that has no block at the checkpoint (the default signet is shorter)', async () => {
+      serveHeaders({ 0: () => SIGNET_GENESIS_HEX });
+      const before = refusals().length;
+      const short = build(FAST, socketConnector, mutinynet);
+      try {
+        short.start();
+        await until(() => mock.connections >= 2);
+        expect(short.connected).toBe(false);
+        expect(mock.calls.map((call) => call.method)).not.toContain('blockchain.headers.subscribe');
+        expect(refusals().slice(before)[0]).toContain(
+          'Electrum cannot show block 2000000 of BitcoinRegtest: height 2000000 out of range',
+        );
+      } finally {
+        await short.stop();
+      }
+    });
+
+    it('never uses a server that does not answer the checkpoint in time, and connects once it does', async () => {
+      let answer = false;
+      serveHeaders({
+        0: () => SIGNET_GENESIS_HEX,
+        2_000_000: () =>
+          answer
+            ? MUTINYNET_2000000_HEX
+            : new Promise((resolve) => setTimeout(() => resolve(MUTINYNET_2000000_HEX), 2 * FAST.requestTimeoutMs)),
+      });
+      const before = refusals().length;
+      const slow = build(FAST, socketConnector, mutinynet);
+      try {
+        slow.start();
+        await until(() => refusals().length > before);
+        expect(slow.connected).toBe(false);
+        expect(refusals()[before]).toContain('Electrum cannot show block 2000000 of BitcoinRegtest');
+        answer = true;
+        await until(() => slow.connected);
+      } finally {
+        await slow.stop();
+      }
+    });
+
+    it('never uses a server of another genesis block, without asking for the checkpoint', async () => {
+      // A testnet or mainnet server: refused at its genesis block.
+      const before = refusals().length;
+      const wrong = build(FAST, socketConnector, mutinynet);
+      try {
+        wrong.start();
+        await until(() => refusals().length > before);
+        expect(wrong.connected).toBe(false);
+        expect(refusals()[before]).toContain(`(genesis ${MOCK_GENESIS_HASH})`);
+        expect(mock.calls).not.toContainEqual({ method: 'blockchain.block.header', params: [2_000_000] });
+      } finally {
+        await wrong.stop();
+      }
+    });
   });
 
   it('counts a scripthash as subscribed only when the server confirmed it, and reports the refused one', async () => {

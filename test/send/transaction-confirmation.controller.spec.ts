@@ -120,6 +120,43 @@ describe('POST prepare/:prepareId/confirm/begin of a stable Waystone payment (RE
     }
   });
 
+  it('asks the Waystone targets where the Bitcoin routes do not answer regtest (404 EsploraNotConfigured)', async () => {
+    // On dev the Bitcoin routes answer only mainnet and Mutinynet, so the Bitcoin prepares refuse BitcoinRegtest; the
+    // stable Waystone payment of the shared DEV network still gets its confirmation, as before.
+    const shared = setup({
+      target: jest.fn(async () => {
+        throw walletError(404, 'EsploraNotConfigured');
+      }),
+      waystone: jest.fn(async () => waystoneTarget),
+    });
+    await expect(
+      shared.controller.begin(shared.request, 'BitcoinRegtest', 'w', shared.response),
+    ).resolves.toMatchObject({ kind: 'passkey', prepareId: 'w', txid: 'wt' });
+    expect(shared.waystone.find).toHaveBeenCalledWith('acc', 'BitcoinRegtest', 'w');
+    // Without a Waystone target (any other blockchain, or no shared mode) the Bitcoin refusal stays.
+    const none = setup({
+      target: jest.fn(async () => {
+        throw walletError(404, 'EsploraNotConfigured');
+      }),
+    });
+    await expect(none.controller.begin(none.request, 'BitcoinTestnet4', 'w', none.response)).rejects.toMatchObject({
+      response: expect.objectContaining({ code: 'EsploraNotConfigured' }),
+    });
+    expect(none.waystone.find).toHaveBeenCalledWith('acc', 'BitcoinTestnet4', 'w');
+    expect(none.passkeys.beginConfirmation).not.toHaveBeenCalled();
+    // A refusal that is no HTTP error is never read as one.
+    const broken = setup({
+      target: jest.fn(async () => {
+        throw new Error('database down');
+      }),
+      waystone: jest.fn(async () => waystoneTarget),
+    });
+    await expect(broken.controller.begin(broken.request, 'BitcoinRegtest', 'w', broken.response)).rejects.toThrow(
+      'database down',
+    );
+    expect(broken.waystone.find).not.toHaveBeenCalled();
+  });
+
   it('keeps the 404 PrepareNotFound of the Bitcoin prepares when there is no stable Waystone prepare either', async () => {
     const { controller, waystone, passkeys, response, request } = setup({
       target: jest.fn(async () => {

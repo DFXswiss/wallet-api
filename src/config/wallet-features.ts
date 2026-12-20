@@ -88,7 +88,7 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 //   two-leaf P2MR output for a disposable key of the device with a synthetic spend that is never broadcast, and the
 //   check of a P2MR script-path witness, computed in the process; and the live regtest path
 //   (`/v1/wallet/waystone/regtest/live/*`, README.md "Live regtest path") with the sync job of the patched regtest
-//   node, which runs only while the node variables are set. Where this service does not answer `BitcoinRegtest`
+//   node, which runs only while the node variables are set. Outside the environments of the experiment
 //   (`prd`), every route answers 403 `WaystoneRegtestUnavailable` and the sync service has no job for the node.
 // - `waystoneWelcomeGrant`: the once-only welcome grant of 10000 sats on the shared Waystone DEV network (README.md,
 //   "Welcome grant"): `stableAddress: true` of `POST /v1/wallet/waystone/regtest/live/address` creates the grant of a

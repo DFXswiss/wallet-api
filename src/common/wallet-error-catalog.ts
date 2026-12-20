@@ -318,6 +318,24 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     userMessage: 'Your wallet was refreshed too often. Please try again in a minute.',
     retryable: true,
   },
+  // A change of the settings of a wallet account (`POST /v1/wallet/settings`, feature `walletSettings`, README.md
+  // "Wallet settings").
+  SettingsEmpty: {
+    userMessage: 'Please choose a setting to change.',
+    retryable: false,
+  },
+  ExpertModeInvalid: {
+    userMessage: 'The expert mode can only be switched on or off.',
+    retryable: false,
+  },
+  NetworkModeInvalid: {
+    userMessage: 'Please choose mainnet or testnet.',
+    retryable: false,
+  },
+  NetworkModeRequiresExpertMode: {
+    userMessage: 'Testnet is available only in the expert mode. Please switch the expert mode on first.',
+    retryable: false,
+  },
   // The Waystone regtest experiment (feature `waystoneRegtest`, README.md "Waystone regtest experiment"): regtest play
   // money of an isolated test node, never any network.
   WaystoneRateLimited: {

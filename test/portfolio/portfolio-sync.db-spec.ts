@@ -1123,9 +1123,9 @@ describe('portfolio job (sync service)', () => {
         () => true,
       ),
     ).toEqual({ enabled: false });
-    // It values the blockchains the sync service syncs, with the rules of the chain sync (only Bitcoin on prd).
+    // It values the blockchains the sync service syncs, with the rules of the chain sync (testnet4 only on loc).
     expect(
-      readPortfolioSyncConfig({ SYNC_BITCOIN_BLOCKCHAINS: ' Bitcoin, BitcoinTestnet4 ' }, 'dev', () => true),
+      readPortfolioSyncConfig({ SYNC_BITCOIN_BLOCKCHAINS: ' Bitcoin, BitcoinTestnet4 ' }, 'loc', () => true),
     ).toMatchObject({
       blockchains: ['Bitcoin', 'BitcoinTestnet4'],
     });
@@ -1149,7 +1149,7 @@ describe('portfolio job (sync service)', () => {
     );
 
     const triggers: string[] = [];
-    const context = (environment: 'prd' | 'loc' | 'dev'): SyncContext => ({
+    const context = (environment: 'prd' | 'loc'): SyncContext => ({
       env: { SYNC_BITCOIN_BLOCKCHAINS: environment === 'prd' ? 'Bitcoin' : CHAIN },
       config: { environment, databaseUrl: testDatabaseUrl(), health: { host: '127.0.0.1', port: 0 }, staleAfterMs: 1 },
       db,
@@ -1169,8 +1169,8 @@ describe('portfolio job (sync service)', () => {
       portfolioModule(context('loc')),
     );
     expect(switchedOff.jobs).toEqual([]);
-    const { jobs } = await withSwitchesAsync('dev', { walletFeatures: withFiat }, () =>
-      portfolioModule(context('dev')),
+    const { jobs } = await withSwitchesAsync('loc', { walletFeatures: withFiat }, () =>
+      portfolioModule(context('loc')),
     );
     // With the fiat balances part of the portfolio (dev), the fiat rate job runs next to it.
     expect(jobs.map((job) => [job.name, job.intervalMs])).toEqual([
@@ -1196,11 +1196,11 @@ describe('portfolio job (sync service)', () => {
 
   it("starts the module's job again at once while more accounts are due than one run computes", async () => {
     const triggers: string[] = [];
-    const { jobs } = await withSwitchesAsync('dev', { walletFeatures: { portfolioHistory: true } }, () =>
+    const { jobs } = await withSwitchesAsync('loc', { walletFeatures: { portfolioHistory: true } }, () =>
       portfolioModule({
         env: { SYNC_BITCOIN_BLOCKCHAINS: CHAIN },
         config: {
-          environment: 'dev',
+          environment: 'loc',
           databaseUrl: testDatabaseUrl(),
           health: { host: '127.0.0.1', port: 0 },
           staleAfterMs: 1,

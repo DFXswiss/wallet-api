@@ -13,13 +13,18 @@ import { ConfirmationBeginLimiter } from './confirmation-begin-limiter';
 import { TransactionConfirmations } from './transaction-confirmations';
 import { WaystoneConfirmationTargets } from '../waystone/live/live-confirmation';
 
-/** 404 `PrepareNotFound` of the Bitcoin prepared payments. */
+/**
+ * 404 `PrepareNotFound` of the Bitcoin prepared payments, or 404 `EsploraNotConfigured` of a blockchain the Bitcoin
+ * routes do not answer here (`BitcoinRegtest` outside `loc`, src/bitcoin/chain/chain-networks.ts): either way no
+ * Bitcoin prepared payment can have this id, so the Waystone target may answer (it answers only for `BitcoinRegtest` in
+ * its shared mode, else the Bitcoin refusal stays).
+ */
 function isPrepareNotFound(error: unknown): boolean {
-  return (
-    error instanceof HttpException &&
-    error.getStatus() === 404 &&
-    (error.getResponse() as { code?: unknown }).code === 'PrepareNotFound'
-  );
+  if (!(error instanceof HttpException) || error.getStatus() !== 404) {
+    return false;
+  }
+  const code = (error.getResponse() as { code?: unknown }).code;
+  return code === 'PrepareNotFound' || code === 'EsploraNotConfigured';
 }
 
 // The begin of a transaction confirmation (feature `transactionPasskeyConfirmation`, README.md "Transaction

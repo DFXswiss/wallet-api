@@ -751,7 +751,7 @@ describe('a send service without the check', () => {
   it('refuses every signed submit while the feature is on, so the check cannot be left out', async () => {
     const store = new MemorySendStore();
     const service = new BitcoinSendService(
-      isolatedConfig({ ENVIRONMENT: 'stg' }),
+      isolatedConfig({ ENVIRONMENT: 'loc' }),
       store as unknown as BitcoinSendStore,
       { waitMs: 50, pollMs: 5 },
       featuresWith({ transactionPasskeyConfirmation: true }),
@@ -1070,7 +1070,7 @@ describe('the check of a confirmation after a refusal', () => {
     const store = { outgoingOfPrepare: jest.fn(async () => (queued ? { status: 'queued' } : undefined)) };
     const check = { check: jest.fn(async () => Promise.reject(failure)) };
     const service = new BitcoinSendService(
-      isolatedConfig({ ENVIRONMENT: 'stg' }),
+      isolatedConfig({ ENVIRONMENT: 'loc' }),
       store as unknown as BitcoinSendStore,
       { waitMs: 50, pollMs: 5 },
       featuresWith({ transactionPasskeyConfirmation: true }),
