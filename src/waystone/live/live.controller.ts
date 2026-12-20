@@ -25,7 +25,11 @@ export class LiveAddressRequestDto {
   @IsString()
   keyType: string;
 
-  @ApiProperty({ description: 'The key of the demo leaf, lower-case hex: 66 bytes (secp521r1) or 98 bytes (hybrid).' })
+  @ApiProperty({
+    description:
+      'The key of the demo leaf, lower-case hex: 66 bytes (secp521r1), 98 bytes (hybrid) or 146 bytes (triple key ' +
+      'secp256k1 || secp521r1 || SHRINCS, the only type of the shared mode).',
+  })
   @IsString()
   publicKey: string;
 
@@ -38,7 +42,7 @@ export class LiveAddressRequestDto {
     description:
       'True when the key is the stable live key of the wallet (the same on every unlock), not a disposable one: the ' +
       'opt-in of the once-only welcome grant of the shared DEV network (feature waystoneWelcomeGrant). Absent or ' +
-      'false: no grant.',
+      'false: no grant. Required in the shared mode (400 WaystoneStableAddressRequired).',
   })
   @IsOptional()
   @IsBoolean()
@@ -117,7 +121,8 @@ export class WaystoneLiveController {
     this.live = readWaystoneLiveConfig((name) => config.get<string>(name));
     this.available = liveAvailable(this.live, config.get<string>('ENVIRONMENT'));
     const stable = this.live.mode === 'shared' && this.available;
-    this.gate = { stable, grant: stable && features.isEnabled('waystoneWelcomeGrant') };
+    // The shared mode runs only the triple key of the DFX test network v2 (README.md, "Triple key").
+    this.gate = { stable, grant: stable && features.isEnabled('waystoneWelcomeGrant'), tripleOnly: stable };
     const logger = new Logger(WaystoneLiveController.name);
     if (this.live.mode === null) {
       logger.warn(
@@ -206,7 +211,7 @@ export class WaystoneLiveController {
     @Body() dto: LivePrepareRequestDto,
     @Res({ passthrough: true }) response: Response,
   ): Promise<LivePrepareAnswer> {
-    return this.service.prepare(await this.admit('liveWrite', request, response, true), dto);
+    return this.service.prepare(await this.admit('liveWrite', request, response, true), dto, this.gate);
   }
 
   @Post('submit')
@@ -223,6 +228,7 @@ export class WaystoneLiveController {
       await this.admit('liveWrite', request, response, true),
       dto,
       request.walletSessionKey as string,
+      this.gate,
     );
   }
 }

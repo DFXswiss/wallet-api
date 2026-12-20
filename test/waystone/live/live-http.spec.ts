@@ -24,9 +24,10 @@ const ACCOUNTS: Record<string, string> = {
 };
 const NODE_ENV = { WAYSTONE_REGTEST_NODE_RPC_PORT: '18443', WAYSTONE_REGTEST_NODE_COOKIE_PATH: '/node/.cookie' };
 const BASE = '/v1/wallet/waystone/regtest/live';
-// The gate of the welcome grant the controller hands to the service (README.md, "Welcome grant").
-const GRANT_ON = { stable: true, grant: true };
-const GRANT_OFF = { stable: false, grant: false };
+// The gate of the welcome grant the controller hands to the service (README.md, "Welcome grant"); the shared mode runs
+// only the triple key (README.md, "Triple key").
+const GRANT_ON = { stable: true, grant: true, tripleOnly: true };
+const GRANT_OFF = { stable: false, grant: false, tripleOnly: false };
 
 type Route = { name: string; method: 'GET' | 'POST'; path: string; body?: unknown; needsNode: boolean };
 const ROUTES: Route[] = [
@@ -323,12 +324,13 @@ describe('/v1/wallet/waystone/regtest/live (feature waystoneRegtest)', () => {
       expect(service.registerAddress).toHaveBeenCalledWith(account, ROUTES[0].body, GRANT_OFF);
       expect(service.requestFaucet).toHaveBeenCalledWith(account);
       expect(service.account).toHaveBeenCalledWith(account, 'http://127.0.0.1:3002/', 'isolated', GRANT_OFF);
-      expect(service.prepare).toHaveBeenCalledWith(account, ROUTES[3].body);
+      expect(service.prepare).toHaveBeenCalledWith(account, ROUTES[3].body, GRANT_OFF);
       // The session key (SHA-256 of the token) binds the transaction confirmation of a stable payment to the session.
       expect(service.submit).toHaveBeenCalledWith(
         account,
         ROUTES[4].body,
         createHash('sha256').update(token).digest('hex'),
+        GRANT_OFF,
       );
     } finally {
       await app.close();
@@ -382,6 +384,9 @@ describe('/v1/wallet/waystone/regtest/live in the shared mode (WAYSTONE_REGTEST_
         expect(service.requestFaucet).not.toHaveBeenCalled();
         expect(service.account).toHaveBeenCalledWith(account, 'https://waystone.info/', 'shared', GRANT_ON);
         expect(service.registerAddress).toHaveBeenCalledWith(account, ROUTES[0].body, GRANT_ON);
+        // Prepare and submit get the gate of the triple key as well (README.md, "Triple key").
+        expect(service.prepare).toHaveBeenCalledWith(account, ROUTES[3].body, GRANT_ON);
+        expect((service.submit.mock.calls[0] as unknown[])[3]).toEqual(GRANT_ON);
       } finally {
         await app.close();
       }
@@ -395,7 +400,7 @@ describe('/v1/wallet/waystone/regtest/live in the shared mode (WAYSTONE_REGTEST_
       [
         'dev, shared, switch off',
         { grant: false, environment: 'dev', env: SHARED_ENV },
-        { stable: true, grant: false },
+        { stable: true, grant: false, tripleOnly: true },
       ],
       ['loc, isolated, switch on', { environment: 'loc', env: NODE_ENV }, GRANT_OFF],
       ['dev, isolated', { environment: 'dev', env: { ...NODE_ENV, WAYSTONE_REGTEST_MODE: 'isolated' } }, GRANT_OFF],

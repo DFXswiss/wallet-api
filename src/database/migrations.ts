@@ -47,6 +47,7 @@ import { WaystoneRegtest1799240000000 } from '../migrations/1799240000000-Waysto
 import { WaystoneSharedMode1799250000000 } from '../migrations/1799250000000-WaystoneSharedMode';
 import { WaystoneQueueCheck1799260000000 } from '../migrations/1799260000000-WaystoneQueueCheck';
 import { WaystoneWelcomeGrant1799270000000 } from '../migrations/1799270000000-WaystoneWelcomeGrant';
+import { WaystoneTripleKey1799280000000 } from '../migrations/1799280000000-WaystoneTripleKey';
 import { BitcoinMutinynet1799283000000 } from '../migrations/1799283000000-BitcoinMutinynet';
 import { WalletExpertNetworkMode1799284000000 } from '../migrations/1799284000000-WalletExpertNetworkMode';
 
@@ -101,6 +102,7 @@ export const WALLET_MIGRATIONS = [
   WaystoneSharedMode1799250000000,
   WaystoneQueueCheck1799260000000,
   WaystoneWelcomeGrant1799270000000,
+  WaystoneTripleKey1799280000000,
   BitcoinMutinynet1799283000000,
   WalletExpertNetworkMode1799284000000,
 ];

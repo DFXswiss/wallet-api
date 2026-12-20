@@ -1159,7 +1159,10 @@ The once-only grant of 10000 sats to the stable live address of a new account (R
 - **Rows.** The sync role reads `waystone_grant` and updates its status, transaction, block, submissions and times,
   reads and inserts `waystone_grant_input`, and reads, inserts and deletes `waystone_incoming`; it cannot insert a
   grant or change its address or amount, and the database allows no amount but 10000 (migration
-  `1799270000000-WaystoneWelcomeGrant`). wallet-api inserts a grant and reads it; it cannot change it.
+  `1799270000000-WaystoneWelcomeGrant`). wallet-api inserts a grant and reads it; it cannot change it. A grant the
+  migration `1799280000000-WaystoneTripleKey` superseded is `failed` and never signed (README.md, "Triple key"); the
+  sync service reads no column of that migration, and in the shared mode new grants go only to triple stable addresses,
+  which never change.
 - **Isolated worker.** The shared mode may run in a worker process of its own that runs only `waystoneModule()` with
   `startSync`, connected as a database role of its own that is no member of `wallet_sync` or of any other role. That
   role needs only the rights the job's statements use, column by column where Postgres allows it (the infrastructure
@@ -1280,10 +1283,12 @@ answers each connection in order; with `serial` it serves all connections in one
   runs the real producer with its own limited login and its private queue at one block per second: funding with
   `site.mjs fund`, the wallet's spend submitted, mined and confirmed by its block, a spend with a forged signature
   rejected for good with the node's reason, and the warning after a reorg that takes a mined payment's block away.
-  The welcome grant (README.md, "Welcome grant") runs in both parts with two published `WaystoneSharedWallet`s over
-  wallet-api's HTTP routes and the real passkey confirmation: the operator reserve funded once (with the real producer
-  a fresh key of the run, funded by `site.mjs fund`), 10000 sats exactly once per wallet, also when it registers twice,
-  3000 from A to B and 2000 back with fees of 1000 sats, balances 8000 and 10000, each transaction read from its block,
+  The welcome grant (README.md, "Welcome grant") runs in both parts with two `WaystoneTripleWallet`s of the triple key
+  (README.md, "Triple key"; DFXswiss/packages#392, with the node that enforces it) over wallet-api's HTTP routes and the
+  real passkey confirmation: the operator reserve funded once (with the real producer a fresh key of the run, funded by
+  `site.mjs fund`), 10000 sats exactly once per wallet, also when it registers twice, 3000 from A to B and 2000 back
+  with the fee of one triple input each (1670 sats), balances 5330 + 2000 and 3000 + 6330, each transaction read from
+  its block,
   and replays of a registration, of a submit with its confirmation (409) and of a transaction to the producer's queue
   that change nothing. It prints only public test values: heights, txids, fees and balances.
 - The opt-in Waystone acceptance of `.github/workflows/wallet-api-heavy.yml` (input `waystone`, by hand only, no
