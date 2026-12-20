@@ -202,7 +202,8 @@ jobs:
           path: ~/waystone-bin
           key: ${{ steps.cache.outputs.cache-primary-key }}
 
-  # The published wallet (`WaystoneLiveWallet`, `WaystoneTripleWallet`, `KeyRing`, a BIP-39 generator for fresh test seeds) and the producer
+  # The published wallet (`WaystoneLiveWallet`, `WaystoneTripleWallet`, `KeyRing`, a BIP-39 generator for fresh test
+  # seeds) and the producer
   # site (`bin/site.mjs`), each bundled into one file from the pinned commit.
   waystone-wallet:
     name: Waystone wallet and producer

@@ -11,8 +11,8 @@
  *   npx esbuild entry.mjs --bundle --platform=node --format=cjs --outfile=wallet.cjs` in a directory of its own, with
  *   `@dfx.swiss/wallet` installed there from a release, or built from DFXswiss/packages (`npm ci && npm run build` of
  *   the workspace, then `npm install <packages>/packages/wallet esbuild` in that directory, never in this repository);
- *   the parts with stable wallets need `WaystoneTripleWallet` (DFXswiss/packages#392, release 1.2.0-beta.8): the shared mode
- *   takes only the triple key (README.md, "Triple key");
+ *   the parts with stable wallets need `WaystoneTripleWallet` (DFXswiss/packages#392, release 1.2.0-beta.8): the
+ *   shared mode takes only the triple key (README.md, "Triple key");
  * - `SYNC_TEST_DATABASE_URL`: a Postgres database the test wipes;
  * - optionally `WAYSTONE_SITE`: `bin/site.mjs` of `packages/waystone/harness/site` in DFXswiss/packages (copied with
  *   `@noble/hashes` and `@noble/curves` installed next to it) for the second part, against the real producer queue.
@@ -799,7 +799,7 @@ const describeWithProducer =
     : describe.skip;
 
 /**
- * The same against the approved producer of DFXswiss/packages#377 (`WAYSTONE_SITE`: its `bin/site.mjs`, with
+ * The same against the producer of DFXswiss/packages (`WAYSTONE_SITE`: its `bin/site.mjs` at the pinned release, with
  * `@noble/hashes` and `@noble/curves` installed next to it): its own login limited to its four methods, its private
  * submission queue with a bearer token from `site.mjs submit-token`, one block per second, and the operator's funding
  * with `site.mjs fund`.
