@@ -81,8 +81,8 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 //   `POST /v1/wallet/wallets/descriptor` (README.md, "Wallets"); the routes also need `walletManagement`. While off,
 //   the route answers 403 `WalletFeatureDisabled`, the wallets carry no `name`, and a `name` of a create request is
 //   ignored, as before the feature.
-// - `walletSettings`: `GET` and `POST /v1/wallet/settings`, the settings of the account (its display currency), stored
-//   here instead of on the device (README.md, "Wallet settings").
+// - `walletSettings`: `GET` and `POST /v1/wallet/settings`, the settings of the account (its display currency, its
+//   expert mode and its network mode), stored here instead of on the device (README.md, "Wallet settings").
 // - `waystoneRegtest`: `POST /v1/wallet/waystone/regtest/prepare` and `POST /v1/wallet/waystone/regtest/verify`, a
 //   regtest-only P2MR (BIP-360) experiment for the Waystone proposal (README.md, "Waystone regtest experiment"): a
 //   two-leaf P2MR output for a disposable key of the device with a synthetic spend that is never broadcast, and the

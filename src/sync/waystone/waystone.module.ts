@@ -47,8 +47,8 @@ function readReserve(raw: string | undefined, log: SyncLogger): GrantReserve | n
 
 /**
  * The Waystone regtest part of the sync service (docs/sync-service.md, "Waystone regtest node"). Its job is registered
- * only while the feature `waystoneRegtest` of the environment is on and the environment answers `BitcoinRegtest`
- * (never `prd`); otherwise it has no job (with the feature on, it says why). `WAYSTONE_REGTEST_MODE` chooses the job:
+ * only while the feature `waystoneRegtest` of the environment is on and the environment is one of the experiment
+ * (`REGTEST_ENVIRONMENTS`, never `prd`); otherwise it has no job (with the feature on, it says why). `WAYSTONE_REGTEST_MODE` chooses the job:
  *
  * - `isolated` (unset means `isolated` only on `loc`; elsewhere unset is no job): the job of the harness node, with
  *   `WAYSTONE_REGTEST_NODE_RPC_PORT` and `WAYSTONE_REGTEST_NODE_COOKIE_PATH`.

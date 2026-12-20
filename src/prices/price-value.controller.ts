@@ -24,8 +24,9 @@ export class BtcValueDto {
 
   @ApiProperty({
     description:
-      'True when `blockchain` names a test network (`BitcoinMutinynet`, `BitcoinTestnet4`, `BitcoinRegtest`): its coins have no market ' +
-      'value and are valued at the BTC mainnet price, as in `balance-history`. False for `Bitcoin` or without it.',
+      'True when `blockchain` names a test network (`BitcoinMutinynet`, `BitcoinTestnet4`, `BitcoinRegtest`): its ' +
+      'coins have no market value and are valued at the BTC mainnet price, as in `balance-history`. False for ' +
+      '`Bitcoin` or without it.',
   })
   testValue: boolean;
 }

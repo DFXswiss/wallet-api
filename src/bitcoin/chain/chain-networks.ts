@@ -14,13 +14,13 @@ export const REGTEST_ENVIRONMENTS: readonly string[] = ['stg', 'dev', 'loc'];
  */
 export const HOSTED_BITCOIN_BLOCKCHAINS: readonly string[] = ['Bitcoin', 'BitcoinMutinynet'];
 
-/** The environment of local development and the isolated tests: it alone also has `BitcoinTestnet4` and `BitcoinRegtest`. */
+/** The environment of local development and the isolated tests; it alone also has testnet4 and regtest. */
 export const LOCAL_ENVIRONMENT = 'loc';
 
 /**
- * The Bitcoin blockchains of an environment: every known network on `loc`, the hosted ones (`HOSTED_BITCOIN_BLOCKCHAINS`)
- * everywhere else, also without a known environment. The routes (`chainNetwork`), the asset list, and the sync service
- * (src/sync/bitcoin/bitcoin-config.ts) take this one list.
+ * The Bitcoin blockchains of an environment: every known network on `loc`, the hosted ones
+ * (`HOSTED_BITCOIN_BLOCKCHAINS`) everywhere else, also without a known environment. The routes (`chainNetwork`), the
+ * asset list, and the sync service (src/sync/bitcoin/bitcoin-config.ts) take this one list.
  */
 export function bitcoinBlockchainsOf(environment: string | undefined): readonly string[] {
   return environment === LOCAL_ENVIRONMENT ? Object.keys(BITCOIN_NETWORKS) : HOSTED_BITCOIN_BLOCKCHAINS;

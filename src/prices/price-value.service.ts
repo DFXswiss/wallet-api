@@ -13,8 +13,8 @@ export const MAINNET_BLOCKCHAIN = 'Bitcoin';
 
 /**
  * Whether values of coins of `blockchain` are test values: coins of a test network (`BitcoinMutinynet`,
- * `BitcoinTestnet4`, `BitcoinRegtest`) have no market value and are valued at the BTC mainnet price, as in `balance-history` and the
- * portfolio.
+ * `BitcoinTestnet4`, `BitcoinRegtest`) have no market value and are valued at the BTC mainnet price, as in
+ * `balance-history` and the portfolio.
  */
 export function isTestValue(blockchain: string): boolean {
   return blockchain !== MAINNET_BLOCKCHAIN;

@@ -1014,7 +1014,7 @@ again.
 
 The live regtest path of the Waystone experiment (README.md, "Live regtest path") has one job, `waystone.regtest`
 (every 10 s, `src/sync/waystone/`). It exists only while the feature `waystoneRegtest` of the environment is on, the
-environment answers `BitcoinRegtest` (never `prd`), the mode is `isolated` (`WAYSTONE_REGTEST_MODE=isolated`, or unset
+environment is one of the experiment (`REGTEST_ENVIRONMENTS`: `stg`, `dev`, `loc`; never `prd`), the mode is `isolated` (`WAYSTONE_REGTEST_MODE=isolated`, or unset
 on `loc`), and `WAYSTONE_REGTEST_NODE_RPC_PORT` and `WAYSTONE_REGTEST_NODE_COOKIE_PATH` are set; with the feature on and
 either missing, the module warns and has no job.
 
