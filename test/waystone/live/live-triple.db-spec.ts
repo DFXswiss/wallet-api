@@ -643,7 +643,7 @@ describe('the triple key and the hard cut of the shared mode in the database (RE
         });
         // The database keeps a superseded grant unsigned and failed.
         await expect(
-          owner.query(`UPDATE "waystone_grant" SET "superseded" = true WHERE "status" = 'pending'`),
+          owner.query(`UPDATE "waystone_grant" SET "superseded" = true WHERE "status" = 'queued'`),
         ).rejects.toThrow('CHK_waystone_grant_superseded');
       } finally {
         await runner.release();
