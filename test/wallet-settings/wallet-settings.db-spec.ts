@@ -52,7 +52,12 @@ describe('the settings of a wallet account in the database (README, "Wallet sett
 
   beforeEach(async () => {
     await owner.query(`TRUNCATE "wallet_account" CASCADE`);
-    await owner.query(`INSERT INTO "wallet_account" ("id") VALUES ($1), ($2)`, [ACCOUNT, OTHER]);
+    // CONTRIBUTING.md "Password accounts are equal to PRF accounts": the settings need no key, so ACCOUNT is a PRF
+    // account and OTHER a password account, and the test below runs the settings for both.
+    await owner.query(`INSERT INTO "wallet_account" ("id", "seed_protection") VALUES ($1, 'prf'), ($2, 'password')`, [
+      ACCOUNT,
+      OTHER,
+    ]);
   });
 
   const rows = () =>
@@ -164,6 +169,38 @@ describe('the settings of a wallet account in the database (README, "Wallet sett
       '400 NetworkModeRequiresExpertMode',
     );
     expect(await service.get(ACCOUNT)).toEqual({ ...DEFAULTS, currency: 'EUR', expertMode: true });
+  });
+
+  it('gives a PRF account and a password account the same settings, answers and rows', async () => {
+    const steps: [Record<string, unknown>, string | object][] = [
+      [{ networkMode: 'testnet' }, '400 NetworkModeRequiresExpertMode'],
+      [
+        { currency: 'EUR', expertMode: true },
+        { currency: 'EUR', expertMode: true, networkMode: 'mainnet' },
+      ],
+      [{ networkMode: 'testnet' }, { currency: 'EUR', expertMode: true, networkMode: 'testnet' }],
+      [{ expertMode: false }, { currency: 'EUR', expertMode: false, networkMode: 'mainnet' }],
+      [{ networkMode: 'testnet' }, '400 NetworkModeRequiresExpertMode'],
+    ];
+    for (const account of [ACCOUNT, OTHER]) {
+      expect(await service.get(account)).toEqual(DEFAULTS);
+      for (const [change, expected] of steps) {
+        const answer =
+          typeof expected === 'string'
+            ? await failure(service.update(account, change))
+            : await service.update(account, change);
+        expect(answer).toEqual(expected);
+      }
+      expect(await service.get(account)).toEqual({ ...DEFAULTS, currency: 'EUR' });
+    }
+    expect(await owner.query(`SELECT "seed_protection" AS "p" FROM "wallet_account" ORDER BY "id"`)).toEqual([
+      { p: 'prf' },
+      { p: 'password' },
+    ]);
+    expect(await rows()).toEqual([
+      { account: ACCOUNT, currency: 'EUR', expert_mode: false, network_mode: 'mainnet' },
+      { account: OTHER, currency: 'EUR', expert_mode: false, network_mode: 'mainnet' },
+    ]);
   });
 
   it('refuses an unknown expert or network mode before the database', async () => {
