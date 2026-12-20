@@ -1117,7 +1117,10 @@ The once-only grant of 10000 sats to the stable live address of a new account (R
 - **Rows.** The sync role reads `waystone_grant` and updates its status, transaction, block, submissions and times,
   reads and inserts `waystone_grant_input`, and reads, inserts and deletes `waystone_incoming`; it cannot insert a
   grant or change its address or amount, and the database allows no amount but 10000 (migration
-  `1799270000000-WaystoneWelcomeGrant`). wallet-api inserts a grant and reads it; it cannot change it.
+  `1799270000000-WaystoneWelcomeGrant`). wallet-api inserts a grant and reads it; it cannot change it. A grant the
+  migration `1799280000000-WaystoneTripleKey` superseded is `failed` and never signed (README.md, "Triple key"); the
+  sync service reads no column of that migration, and in the shared mode new grants go only to triple stable addresses,
+  which never change.
 - **Isolated worker.** The shared mode may run in a worker process of its own that runs only `waystoneModule()` with
   `startSync`, connected as a database role of its own that is no member of `wallet_sync` or of any other role. That
   role needs only the rights the job's statements use, column by column where Postgres allows it (the infrastructure
