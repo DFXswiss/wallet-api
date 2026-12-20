@@ -277,11 +277,15 @@ export class WaystoneLiveService {
         throw walletError(409, 'WaystoneStableAddressLocked');
       }
       if (cut) {
+        // `funded` is decided here, once: the sync service scans only live scripts, so the rows of a retired one may go.
         await manager.query(
           `INSERT INTO "waystone_retired_address" ("wallet_account_id", "key_type", "public_key", "address",
-             "script_pubkey", "stable", "bound_at")
-           SELECT "wallet_account_id", "key_type", "public_key", "address", "script_pubkey", "stable", "updated_at"
-             FROM "waystone_live_address" WHERE "wallet_account_id" = $1`,
+             "script_pubkey", "stable", "funded", "bound_at")
+           SELECT a."wallet_account_id", a."key_type", a."public_key", a."address", a."script_pubkey", a."stable",
+             EXISTS (SELECT 1 FROM "waystone_incoming" i WHERE i."script_pubkey" = a."script_pubkey")
+               OR EXISTS (SELECT 1 FROM "waystone_utxo" u WHERE u."script_pubkey" = a."script_pubkey"),
+             a."updated_at"
+             FROM "waystone_live_address" a WHERE a."wallet_account_id" = $1`,
           [walletAccountId],
         );
       }
@@ -327,10 +331,7 @@ export class WaystoneLiveService {
            SELECT $1, a."id", $3, $4 FROM "wallet_account" a, "waystone_grant_state" s
             WHERE a."id" = $2 AND a."created_at" >= s."accounts_since"
               AND NOT EXISTS (
-                SELECT 1 FROM "waystone_retired_address" r
-                 WHERE r."wallet_account_id" = a."id"
-                   AND (EXISTS (SELECT 1 FROM "waystone_incoming" i WHERE i."script_pubkey" = r."script_pubkey")
-                     OR EXISTS (SELECT 1 FROM "waystone_utxo" u WHERE u."script_pubkey" = r."script_pubkey")))
+                SELECT 1 FROM "waystone_retired_address" r WHERE r."wallet_account_id" = a."id" AND r."funded")
            ON CONFLICT DO NOTHING`,
           [randomUUID(), walletAccountId, output.address, scriptPubKey],
         );

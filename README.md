@@ -3144,7 +3144,8 @@ In the shared mode (`stableAddress` honoured, on `dev` and `loc`):
   when the migration `1799280000000-WaystoneTripleKey` ran was failed with the reason
   `superseded by the triple key of the DFX test network v2 before it was signed` and never paid; such an account gets
   its grant once to its triple address, unless any of its retired addresses ever received coins (an incoming output or
-  a UTXO the sync service recorded): a funded wallet gets no grant on re-registration. Grants are never paid to a
+  a UTXO the sync service had recorded when the address was retired, stored as `funded` with the archived address): a
+  funded wallet gets no grant on re-registration. Grants are never paid to a
   retired address.
 
 The isolated mode keeps the older key types and also takes the triple key, with the same witness rule.

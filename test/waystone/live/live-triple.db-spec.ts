@@ -305,6 +305,13 @@ describe('the triple key and the hard cut of the shared mode in the database (RE
       const answer = await registerTriple();
       expect(answer.welcomeGrant).toBeNull();
       expect(await grants()).toEqual([]);
+      expect(await owner.query(`SELECT "funded" FROM "waystone_retired_address"`)).toEqual([{ funded: true }]);
+      // The sync service scans only live scripts: once the rows of the retired script are gone, a later registration
+      // still gives no grant (decided at the cut).
+      await owner.query(`DELETE FROM "waystone_incoming"`);
+      await owner.query(`DELETE FROM "waystone_utxo"`);
+      expect((await registerTriple()).welcomeGrant).toBeNull();
+      expect(await grants()).toEqual([]);
     });
 
     it('keeps a signed legacy grant as the one grant (queued or failed at the producer)', async () => {
@@ -681,7 +688,8 @@ describe('the triple key and the hard cut of the shared mode in the database (RE
         }
       };
       const insert = `INSERT INTO "waystone_retired_address" ("wallet_account_id", "key_type", "public_key", "address",
-        "script_pubkey", "stable", "bound_at") VALUES ('${ACCOUNT}', 'secp521r1', 'k', 'a', 's', true, now())`;
+        "script_pubkey", "stable", "funded", "bound_at") VALUES ('${ACCOUNT}', 'secp521r1', 'k', 'a', 's', true, false,
+        now())`;
       expect(await runAs(API_ROLE, insert)).toBe('ok');
       expect(await runAs(API_ROLE, `UPDATE "waystone_retired_address" SET "stable" = false`)).toContain(
         'permission denied',

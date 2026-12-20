@@ -9,8 +9,9 @@ import { API_ROLE, SYNC_ROLE, requireRoleSql } from '../database/database-roles'
  * - `waystone_live_address.key_type` also takes `secp256k1+secp521r1+shrincs` (`CHK_waystone_live_address_key_type`).
  * - `waystone_retired_address`: the stable address of an older key type that an account replaced, once, by its triple
  *   key in the shared mode (wallet-api inserts it in the transaction of the new registration). Its coins stay at that
- *   address and are never counted again; the row keeps the record and tells a funded wallet (no grant on
- *   re-registration).
+ *   address and are never counted again; the row keeps the record, and `funded` says, as decided at the cut, whether
+ *   the address had ever received coins the sync service recorded (a funded wallet: no grant on re-registration, also
+ *   after the sync service no longer scans that address).
  * - `waystone_grant.superseded`: a grant that was still `pending` (never signed, so never paid) when this migration ran
  *   is failed with a reason and marked superseded: it is not paid to the retired address of the older key. It no longer
  *   counts for the one grant per account (`UQ_waystone_grant_account` becomes a unique index over the grants that are
@@ -36,6 +37,7 @@ export class WaystoneTripleKey1799280000000 implements MigrationInterface {
       "address" text NOT NULL,
       "script_pubkey" text NOT NULL,
       "stable" boolean NOT NULL,
+      "funded" boolean NOT NULL,
       "bound_at" timestamptz NOT NULL,
       "retired_at" timestamptz NOT NULL DEFAULT now(),
       CONSTRAINT "PK_waystone_retired_address" PRIMARY KEY ("id"),
