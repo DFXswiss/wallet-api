@@ -153,8 +153,18 @@ signetblocktime=30
 ```
 
 `signetblocktime` is read by the Mutinynet build of Bitcoin Core (the image the Mutinynet project publishes), not by
-upstream Bitcoin Core; the node runs that build. electrs runs with `--network signet` against that node. Every
-signet shares one genesis block (BIP-325), so the genesis check alone cannot tell Mutinynet from the default signet:
+upstream Bitcoin Core; the node runs that build. electrs runs with `--network signet` against that node, and how it
+reaches the node depends on its release:
+
+- electrs 0.12 (romanz/electrs `bindex`) reads the node over RPC and REST only (`-rest=1` on the node) and needs no
+  network magic, but it requires Bitcoin Core 31 or newer, so the Mutinynet build must be based on 31 or newer.
+- Up to electrs 0.11 the index talks P2P to the node, and a custom signet has its own message start (network magic),
+  derived from its challenge: for Mutinynet `a5df2dcb`, the value the node logs at start as "Signet derived magic
+  (message start)". electrs 0.11.1 takes it as `--magic a5df2dcb`, releases 0.9.10 to 0.11.0 as
+  `--signet-magic a5df2dcb`. With `--network signet` alone it uses the magic of the default signet and never indexes
+  Mutinynet.
+
+Every signet shares one genesis block (BIP-325), so the genesis check alone cannot tell Mutinynet from the default signet:
 the sync service also checks a checkpoint, the hash of block 2000000
 (`0000033ea7f4cb1016a27257ceb32a7900f92436dbd3080873a6344508c7a9b9`, as
 <https://mutinynet.com/api/block-height/2000000> answers it; `CHECKPOINTS` of `src/sync/bitcoin/bitcoin-config.ts`).

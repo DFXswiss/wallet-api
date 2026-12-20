@@ -3,6 +3,7 @@ import { requestLapsed } from '../../bitcoin/chain/address-request';
 import { FIAT_STALE_AFTER_MS } from '../../fiat/fiat-model';
 import { FIAT_KNOWN_SINCE_SQL } from '../dfx/fiat-portfolio-source';
 import {
+  COUNTED_HOLDING_SQL,
   PORTFOLIO_CURRENCIES,
   PORTFOLIO_PERIODS,
   PortfolioCurrency,
@@ -161,7 +162,8 @@ export class PortfolioStore {
 
   /**
    * Revalues, for every account at once and in one transaction, what depends on the current prices alone: the value
-   * of each holding (its balance at the price of its `price_asset`, null without a price or balance), the totals, and
+   * of each holding (its balance at the price of its `price_asset`, null without a price or balance), the totals (of
+   * the holdings each counts, `COUNTED_HOLDING_SQL`: never real money and test coins together), and
    * the current points (those at `computed_at`) of the holdings and of the totals. The arithmetic is that of
    * `fiatValue` and `roundCents` in double precision, so the values equal those a computation stores. Only rows whose
    * values change are written; every other point stays as it is.
@@ -192,7 +194,7 @@ export class PortfolioStore {
       await tx.query(
         `UPDATE "portfolio_account" a SET ${assign('total', 't', '')}
          FROM (SELECT h."wallet_account_id", ${PORTFOLIO_CURRENCIES.map(total).join(', ')}
-               FROM "portfolio_holding" h GROUP BY h."wallet_account_id") t
+               FROM "portfolio_holding" h WHERE ${COUNTED_HOLDING_SQL} GROUP BY h."wallet_account_id") t
          WHERE a."wallet_account_id" = t."wallet_account_id" AND ${row('a', 'total_')} IS DISTINCT FROM ${row('t', '')}`,
       );
       await tx.query(

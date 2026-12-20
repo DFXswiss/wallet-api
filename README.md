@@ -2349,13 +2349,17 @@ switch is off, the link is no wallet of the portfolio and nothing of this paragr
 
 - `balance` is in the smallest unit of the asset (sats for BTC) as a decimal string: confirmed plus unconfirmed, like
   `balance.total` of `account`. `value` is that balance at the current price of `currency`, rounded to 2 decimals.
-- `total` is the sum of the values of all assets. It is `null` while the value of one of them is not known (a wallet
-  that syncs, an asset without price), never a sum that leaves an asset out. An account without any wallet answers
-  `total` 0 and no assets.
+- `total` is the sum of the values of the assets it counts: never real money and test coins together. It counts the
+  assets that are no test value (Bitcoin mainnet, the fiat balances) while the account holds one, and the assets of
+  test networks only while it holds nothing else; every asset is still listed with its own value. It is `null` while
+  a wallet syncs or the value of a counted asset is not known (an asset without price), never a sum that leaves a
+  counted asset out. An account without any wallet answers `total` 0 and no assets. The points of `portfolio/history`
+  follow the same rule.
 - `pricesSyncedAt` is when the sync service wrote the current price of `currency`; `pricesStale` is `true` once it is
   older than 60 seconds (as `GET prices`). The values are still answered.
-- `testValue` (per asset, and at the top when any asset has it) marks a test network (`BitcoinMutinynet`,
-  `BitcoinTestnet4`, `BitcoinRegtest`): its coins are valued with the BTC mainnet price, as in `balance-history`.
+- `testValue` of an asset marks a test network (`BitcoinMutinynet`, `BitcoinTestnet4`, `BitcoinRegtest`): its coins
+  are valued with the BTC mainnet price, as in `balance-history`. At the top it is `true` when the total is such a
+  value, that is when the account holds assets of test networks only.
 
 ### `GET portfolio/history`
 
@@ -2374,7 +2378,8 @@ switch is off, the link is no wallet of the portfolio and nothing of this paragr
 }
 ```
 
-- `points[]`: at most 120, oldest first. `time` is Unix seconds, `value` the total of all assets at that time, valued
+- `points[]`: at most 120, oldest first. `time` is Unix seconds, `value` the total of the counted assets (as `total`
+  of `GET portfolio`) at that time, valued
   at the price of that time from the price series of the same currency and period (as `balance-history`), rounded to 2
   decimals, or `null` while it is not known. The points lie on a fixed grid: every 15 minutes for `1d`, 2 hours for
   `1w`, 8 hours for `1m`, 4 days for `1y`, and for `all` from the oldest transaction of the account on, every day or a
