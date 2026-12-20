@@ -163,14 +163,13 @@ electrs runs with `--network signet` against that node, and how it reaches the n
   Mutinynet.
 - Up to electrs 0.11 the index talks P2P to the node, and a custom signet has its own message start (network magic),
   derived from its challenge: for Mutinynet `a5df2dcb`, the value the node logs at start as "Signet derived magic
-  (message start)". electrs 0.11.1 takes it as `--magic a5df2dcb`, releases 0.9.13 to 0.11.0 as
-  `--signet-magic a5df2dcb`. Releases 0.9.10 to 0.9.12 read `--signet-magic` as a number (`u32::from_str_radix` in
-  `src/config.rs`) and need the bytes reversed, `--signet-magic cb2ddfa5`. With `--network signet` alone electrs uses
-  the magic of the default signet and never indexes Mutinynet.
+  (message start)". electrs 0.11.1 takes it as `--magic a5df2dcb`, releases 0.9.10 to 0.11.0 as
+  `--signet-magic a5df2dcb` (0.9.10 to 0.9.12 parse the hex as a number and swap its bytes, `src/config.rs`, so the
+  form as the node logs it is right there too). With `--network signet` alone electrs uses the magic of the default
+  signet and never indexes Mutinynet.
 
 The supported Electrum server for `BitcoinMutinynet` is therefore romanz/electrs v0.11.1 over P2P with
-`--network signet --magic a5df2dcb`, until a Mutinynet build on Bitcoin Core 31 or newer exists. `Bitcoin` keeps
-electrs 0.12.1, as on dfxnode.
+`--network signet --magic a5df2dcb`. `Bitcoin` keeps electrs 0.12.1, as on dfxnode.
 
 Every signet shares one genesis block (BIP-325), so the genesis check alone cannot tell Mutinynet from the default signet:
 the sync service also checks a checkpoint, the hash of block 2000000
@@ -252,18 +251,18 @@ the broadcasts, and the control request of the address work; the connection `add
 reads of the confirmed addresses; the connection `probe` reads the addresses on probation, without subscriptions.
 electrs answers the requests of a connection in order, and a request that times out closes its connection, so a
 timed-out address read never closes the connection of the tip, the fees, and the broadcasts, or that of the confirmed
-addresses. The connections do not isolate the server's work: electrs (0.12, and 0.11.1 for Mutinynet) serves all its connections one request
-after the other, so a slow lookup of an address delays the requests of every other connection and can make them time
-out. Each address read therefore costs the server one lookup before the history bound decides (see "Requested
-addresses are bounded"); a timed-out request on probation puts its address into quarantine at once (a requested
-address whose own history lookup timed out is refused instead, see there), and one of a
+addresses. The connections do not isolate the server's work: electrs (0.12, and 0.11.1 for Mutinynet) serves all
+its connections one request after the other, so a slow lookup of an address delays the requests of every other
+connection and can make them time out. Each address read therefore costs the server one lookup before the history
+bound decides (see "Requested addresses are bounded"); a timed-out request on probation puts its address into
+quarantine at once (a requested address whose own history lookup timed out is refused instead, see there), and one of a
 confirmed address waits for a decision once the server is idle again (see "Quarantine"). The subscriptions of one
 batch subscription and of a resubscription after a reconnect, and the unsubscriptions of an expiry, go out one at a
-time (`SUBSCRIPTIONS_AT_ONCE` in `src/sync/bitcoin/electrum-connection.ts`): electrs (0.12 and 0.11.1) takes every request that has
-reached it so far, from all connections, as one batch and answers all of them before it returns to its main loop,
-where it indexes new blocks, syncs its mempool, and handles a stop signal. A subscription reads the whole history of
-its address, so many sent at once would block electrs for all of them together. While the address connection
-resubscribes, a run sends no batch subscription and no expiry, so no second series runs beside it; a single
+time (`SUBSCRIPTIONS_AT_ONCE` in `src/sync/bitcoin/electrum-connection.ts`): electrs (0.12 and 0.11.1) takes every
+request that has reached it so far, from all connections, as one batch and answers all of them before it returns to
+its main loop, where it indexes new blocks, syncs its mempool, and handles a stop signal. A subscription reads the
+whole history of its address, so many sent at once would block electrs for all of them together. While the address
+connection resubscribes, a run sends no batch subscription and no expiry, so no second series runs beside it; a single
 subscription or unsubscription of one address (confirming, a decision, a history over the bound) still may. Full
 isolation needs a separate Electrum server for the addresses on probation; that is infrastructure outside this
 repository and not in place. **Electrum is the only chain source** (owner decision of 2026-12-01): the sync service has no RPC access
