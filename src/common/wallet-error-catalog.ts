@@ -354,6 +354,18 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     userMessage: 'This wallet already has its fixed address on the test network. It cannot be replaced.',
     retryable: false,
   },
+  WaystoneKeyTypeRetired: {
+    userMessage: 'This key type is no longer used on the shared test network. Please update the app.',
+    retryable: false,
+  },
+  WaystoneStableAddressRequired: {
+    userMessage: 'The shared test network takes only the fixed address of the wallet. Please update the app.',
+    retryable: false,
+  },
+  WaystonePrepareStale: {
+    userMessage: 'This payment was prepared for an earlier address of the wallet. Please start a new payment.',
+    retryable: false,
+  },
   WaystoneFaucetUnavailable: {
     userMessage: 'The shared regtest network has no faucet. Test coins are given out by the operator.',
     retryable: false,
