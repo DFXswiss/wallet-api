@@ -48,6 +48,8 @@ import { WaystoneSharedMode1799250000000 } from '../migrations/1799250000000-Way
 import { WaystoneQueueCheck1799260000000 } from '../migrations/1799260000000-WaystoneQueueCheck';
 import { WaystoneWelcomeGrant1799270000000 } from '../migrations/1799270000000-WaystoneWelcomeGrant';
 import { WaystoneTripleKey1799280000000 } from '../migrations/1799280000000-WaystoneTripleKey';
+import { BitcoinMutinynet1799283000000 } from '../migrations/1799283000000-BitcoinMutinynet';
+import { WalletExpertNetworkMode1799284000000 } from '../migrations/1799284000000-WalletExpertNetworkMode';
 
 /** Every migration, in order. The data source of the migration CLI and the tests use this list. */
 export const WALLET_MIGRATIONS = [
@@ -101,4 +103,6 @@ export const WALLET_MIGRATIONS = [
   WaystoneQueueCheck1799260000000,
   WaystoneWelcomeGrant1799270000000,
   WaystoneTripleKey1799280000000,
+  BitcoinMutinynet1799283000000,
+  WalletExpertNetworkMode1799284000000,
 ];

@@ -1199,11 +1199,11 @@ and connection settings stay in environment variables. A new switch is a key of 
 sections, and all four files set it.
 
 Equal feature configuration does not make Staging equal to Production in every respect: networks and connections
-differ outside these files, for example the test networks: the sync service may sync `BitcoinTestnet4` and
-`BitcoinRegtest` on every environment but `prd` (the list `ALLOWED` in `src/sync/bitcoin/bitcoin-config.ts`; which
-blockchains it syncs is set by `SYNC_BITCOIN_BLOCKCHAINS`), and wallet-api answers
-`BitcoinRegtest` only on `stg`, `dev`, and `loc` (`src/bitcoin/chain/chain-networks.ts`, README.md "Optional
-variables"). A test on Staging covers the feature configuration of Production, not its networks.
+differ outside these files, for example the Electrum servers. The Bitcoin networks themselves are the same on every
+hosted environment: wallet-api answers and the sync service may sync `Bitcoin` and `BitcoinMutinynet` on `dev`, `stg`,
+and `prd` alike, and `BitcoinTestnet4` and `BitcoinRegtest` only on `loc` (`bitcoinBlockchainsOf` in
+`src/bitcoin/chain/chain-networks.ts`, README.md "Bitcoin networks"; which of them the sync service syncs is set by
+`SYNC_BITCOIN_BLOCKCHAINS`). A test on Staging covers the feature configuration of Production, not its servers.
 
 The DFX feature configuration model of the DFX team rule set, and where this repository stands:
 
@@ -1215,7 +1215,10 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    `Record<WalletLookup, false>` over `WALLET_LOOKUPS`; `test/environment-configs.spec.ts`,
    `test/wallet-families.spec.ts`, `test/wallet-features.spec.ts`, and `test/wallet-lookups.spec.ts`.
 3. The environment is selected once at boot by `ENVIRONMENT`; a missing or unknown value stops boot and never falls
-   back to a default. Met (`src/config/environment.ts`).
+   back to a default. Met (`src/config/environment.ts`). A local run (`ENVIRONMENT=loc`) may select the file of `dev`
+   or `stg` instead with `WALLET_LOC_PROFILE` (README.md, "Configuration"), for a local or isolated stack that needs
+   the relying parties and switches of that environment with the networks of `loc`; it selects a whole file, never one
+   switch, and on `dev`, `stg`, and `prd` any value stops boot, so no hosted environment ever runs with it.
 4. Code reads a switch only through one accessor, never the file directly. Partly met: the files are read only by one
    module per section, `src/config/wallet-families.ts` (`readWalletFamilies`, `WalletFamilies`),
    `src/config/wallet-features.ts` (`readWalletFeatures`, `WalletFeatures`), and `src/config/wallet-lookups.ts`
@@ -1441,16 +1444,15 @@ Interpretation (by the session that wrote this rule, for the owner to correct):
 Where this repository still differs from this rule (each deviation is fixed in a pull request of its own; the pull
 request that added this section changed no behaviour):
 
-- Deviation: mainnet Bitcoin is allowed outside Production by design. `ALLOWED` in `src/sync/bitcoin/bitcoin-config.ts`
-  lets `stg`, `dev` and `loc` sync `Bitcoin` beside `BitcoinTestnet4` and `BitcoinRegtest`, and where the family
-  `bitcoin` is on, wallet-api serves the `Bitcoin` routes. Which blockchains Develop and Staging sync is set outside
-  this repository (`SYNC_BITCOIN_BLOCKCHAINS`, `SYNC_<BLOCKCHAIN>_ELECTRUM_URL`), and no check stops a non-production
-  host from naming a mainnet Electrum server. Recommendation: allow outside `prd` only the networks that count as
-  simulators, once the owner has decided on the test networks (above).
+- Deviation by the owner's decision (the mainnet and testnet modes of the wallet the same on Develop, Staging and
+  Production): every hosted environment answers and may sync mainnet `Bitcoin` and the public test network
+  `BitcoinMutinynet` (`bitcoinBlockchainsOf` in `src/bitcoin/chain/chain-networks.ts`), so Develop and Staging reach a
+  mainnet and Production reaches a test network where their Electrum servers are set
+  (`SYNC_BITCOIN_BLOCKCHAINS`, `SYNC_<BLOCKCHAIN>_ELECTRUM_URL`). The simulators `BitcoinRegtest` and
+  `BitcoinTestnet4` are only for `loc` (local development and the isolated tests).
 - Deviation: while `SYNC_BITCOIN_BLOCKCHAINS` is empty the sync service syncs no blockchain, so where the family
-  `bitcoin` is on, the Bitcoin routes have no chain data for want of a configured index. Recommendation: Develop and
-  Staging each sync a chain that a simulator covers, for example the regtest chain of Staging
-  (docs/sync-migration-plan.md).
+  `bitcoin` is on, the Bitcoin routes have no chain data for want of a configured index. Recommendation: every hosted
+  environment syncs `Bitcoin` and `BitcoinMutinynet` (docs/sync-service.md, "Mutinynet").
 - Deviation: the sync service reads prices from the real price source through the price proxy (DFXswiss/pricing-proxy,
   docs/sync-service.md), and there is no price mock for a deployed environment. While neither `WALLET_PRICE_URL` nor
   `WALLET_PRICE_HISTORY_URL` is set, the sync service writes no prices, and while no price is stored the price routes,

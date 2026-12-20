@@ -3,7 +3,7 @@ import type { WalletEnvironment } from '../../config/environment';
 import { readWalletFeatures } from '../../config/wallet-features';
 import { PORTFOLIO_STALE_AFTER_MS } from '../../portfolio/portfolio-model';
 import { syncedBitcoinBlockchains } from '../bitcoin/bitcoin-config';
-import { Env, integerVariable } from '../config';
+import { Env, integerVariable, switchesOf } from '../config';
 import { fiatRateJob } from '../dfx/dfx-fiat-jobs';
 import { fiatHoldings } from '../dfx/fiat-portfolio-source';
 import type { SyncJob } from '../job-runner';
@@ -54,14 +54,16 @@ export function readPortfolioSyncConfig(
   environment: WalletEnvironment,
   enabled: (environment: WalletEnvironment) => boolean = (name) => readWalletFeatures(name).portfolioHistory,
   fiat: (environment: WalletEnvironment) => boolean = fiatOf,
+  /** The environment of the switch file (`switchesOf`); `environment` keeps deciding the blockchains. */
+  switches: WalletEnvironment = environment,
 ): PortfolioSyncConfig {
-  if (!enabled(environment)) {
+  if (!enabled(switches)) {
     return { enabled: false };
   }
   const intervalMs =
     integerVariable(env, 'SYNC_PORTFOLIO_INTERVAL_SECONDS', 30, 5, PORTFOLIO_MAX_INTERVAL_SECONDS) * 1000;
   const blockchains = syncedBitcoinBlockchains(env, environment);
-  return { enabled: true, intervalMs, batch: PORTFOLIO_BATCH, blockchains, fiat: fiat(environment) };
+  return { enabled: true, intervalMs, batch: PORTFOLIO_BATCH, blockchains, fiat: fiat(switches) };
 }
 
 /** What the job reads per account of the chain: the Bitcoin on-chain holdings (the fiat ones come with `fiat`). */
@@ -188,7 +190,7 @@ export function portfolioJob(
  * make every account due, so it does not run then.
  */
 export const portfolioModule: SyncModuleFactory = ({ env, config, db, log, trigger }) => {
-  const portfolio = readPortfolioSyncConfig(env, config.environment);
+  const portfolio = readPortfolioSyncConfig(env, config.environment, undefined, undefined, switchesOf(config));
   if (!portfolio.enabled) {
     return { jobs: [] };
   }

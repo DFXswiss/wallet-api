@@ -49,6 +49,8 @@ module.exports = {
     '<rootDir>/test/receipts/**/*.spec.ts',
     '<rootDir>/test/receipts/**/*.db-spec.ts',
     '<rootDir>/test/wallet-features.spec.ts',
+    // The test profile of a local run (WALLET_LOC_PROFILE): the switches of the sync modules.
+    '<rootDir>/test/loc-profile.spec.ts',
     // The fiat balances of the linked DFX account (endpoint side; the sync side is in test/sync/dfx/).
     '<rootDir>/test/fiat/**/*.spec.ts',
     '<rootDir>/test/fiat/**/*.db-spec.ts',
@@ -156,6 +158,8 @@ module.exports = {
     // The central asset registry and the feature switches.
     'src/assets/**/*.ts',
     'src/migrations/1798741200000-AssetRegistry.ts',
+    // Mutinynet, the test network of the hosted environments, in the registry.
+    'src/migrations/1799283000000-BitcoinMutinynet.ts',
     // The PDF receipts of chain transactions (from the database).
     'src/receipts/**/*.ts',
     'src/bitcoin/receipt/**/*.ts',
@@ -182,6 +186,8 @@ module.exports = {
     // The settings of a wallet account and the names of its watch-only wallets.
     'src/wallet-settings/**/*.ts',
     'src/migrations/1799170000000-WalletSettingsNames.ts',
+    // The expert mode and the network mode of a wallet account.
+    'src/migrations/1799284000000-WalletExpertNetworkMode.ts',
     // The opaque ids of the merged history (feature opaqueHistoryIds; the module is under src/dfx-history/).
     'src/migrations/1799172400000-OpaqueHistoryId.ts',
     // The live account events: the stream, its listener, and the triggers that notify.

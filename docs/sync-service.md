@@ -105,6 +105,7 @@ that points at a server. Error messages name the variable, never its value.
 | Variable                    | Required | Meaning                                                                   |
 | --------------------------- | -------- | ------------------------------------------------------------------------- |
 | `ENVIRONMENT`               | yes      | `prd`, `stg`, `dev`, or `loc`                                             |
+| `WALLET_LOC_PROFILE`        | no       | `loc` only: `dev` or `stg`, the switch file of the jobs (README.md)       |
 | `SYNC_DATABASE_URL`         | yes      | `postgres://` URL of a login in the role `wallet_sync`                    |
 | `SYNC_HEALTH_HOST`          | no       | listen address of health and metrics, default `0.0.0.0`                   |
 | `SYNC_HEALTH_PORT`          | no       | port of health and metrics, default `3001`                                |
@@ -117,21 +118,67 @@ that points at a server. Error messages name the variable, never its value.
 Bitcoin (step 2). `SYNC_BITCOIN_BLOCKCHAINS` lists the blockchains to sync; per blockchain the variables are named
 `SYNC_<BLOCKCHAIN>_...` in upper case, for example `SYNC_BITCOINREGTEST_ELECTRUM_URL`.
 
-| Variable                                  | Required       | Meaning                                                                          |
-| ----------------------------------------- | -------------- | -------------------------------------------------------------------------------- |
-| `SYNC_BITCOIN_BLOCKCHAINS`                | no             | comma-separated: `Bitcoin`, `BitcoinTestnet4`, `BitcoinRegtest` (not on `prd`)   |
-| `SYNC_<BLOCKCHAIN>_ELECTRUM_URL`          | per blockchain | `tcp://host:port` of the Electrum server (romanz/electrs), the only chain source |
-| `SYNC_BITCOIN_GAP_LIMIT`                  | no             | unused addresses after the last used one, per chain, default 20                  |
-| `SYNC_BITCOIN_REORG_DEPTH`                | no             | newest blocks compared for a reorg on every tip run, default 100                 |
-| `SYNC_BITCOIN_MAX_INDEX_LAG_BLOCKS`       | no             | `/health` is `degraded` while the index is more blocks behind its node, 2        |
-| `SYNC_BITCOIN_TIP_INTERVAL_SECONDS`       | no             | tip and reorg check, default 5                                                   |
-| `SYNC_BITCOIN_FEE_INTERVAL_SECONDS`       | no             | fee estimates, default 60                                                        |
-| `SYNC_BITCOIN_ADDRESS_INTERVAL_SECONDS`   | no             | address work besides notifications, default 5                                    |
-| `SYNC_BITCOIN_BROADCAST_INTERVAL_SECONDS` | no             | broadcaster run besides the `NOTIFY` of wallet-api, default 5                    |
+| Variable                                  | Required       | Meaning                                                                                           |
+| ----------------------------------------- | -------------- | ------------------------------------------------------------------------------------------------- |
+| `SYNC_BITCOIN_BLOCKCHAINS`                | no             | comma-separated: `Bitcoin`, `BitcoinMutinynet`; `BitcoinTestnet4`, `BitcoinRegtest` only on `loc` |
+| `SYNC_<BLOCKCHAIN>_ELECTRUM_URL`          | per blockchain | `tcp://host:port` of the Electrum server (romanz/electrs), the only chain source                  |
+| `SYNC_BITCOIN_GAP_LIMIT`                  | no             | unused addresses after the last used one, per chain, default 20                                   |
+| `SYNC_BITCOIN_REORG_DEPTH`                | no             | newest blocks compared for a reorg on every tip run, default 100                                  |
+| `SYNC_BITCOIN_MAX_INDEX_LAG_BLOCKS`       | no             | `/health` is `degraded` while the index is more blocks behind its node, 2                         |
+| `SYNC_BITCOIN_TIP_INTERVAL_SECONDS`       | no             | tip and reorg check, default 5                                                                    |
+| `SYNC_BITCOIN_FEE_INTERVAL_SECONDS`       | no             | fee estimates, default 60                                                                         |
+| `SYNC_BITCOIN_ADDRESS_INTERVAL_SECONDS`   | no             | address work besides notifications, default 5                                                     |
+| `SYNC_BITCOIN_BROADCAST_INTERVAL_SECONDS` | no             | broadcaster run besides the `NOTIFY` of wallet-api, default 5                                     |
+
+The blockchains an environment may name are those the routes of wallet-api answer there (`bitcoinBlockchainsOf` of
+`src/bitcoin/chain/chain-networks.ts`, README.md "Bitcoin networks"): `Bitcoin` and `BitcoinMutinynet` on `dev`,
+`stg`, and `prd` alike, and also `BitcoinTestnet4` and `BitcoinRegtest` on `loc` (local development and the isolated
+tests). Any other name stops the start (`SYNC_BITCOIN_BLOCKCHAINS: <blockchain> is not synced when ENVIRONMENT is
+<env>`).
 
 On `prd` the sync service refuses to start when the Electrum host is, or resolves to, a public internet address
 (`src/sync/bitcoin/endpoint-guard.ts`): it talks only to DFX's own index (a private address or a local tunnel
-endpoint) and has no list of public servers.
+endpoint) and has no list of public servers. That holds for Mutinynet as well: its electrs on `prd` is DFX's own.
+
+### Mutinynet
+
+`BitcoinMutinynet` is Mutinynet (<https://mutinynet.com>), a custom signet of 30-second blocks and the test network of
+the wallet's testnet mode on every hosted environment. Its Electrum server is a romanz/electrs in front of a Bitcoin
+Core node started as a signet with exactly the parameters of Mutinynet
+(<https://blog.mutinywallet.com/mutinynet/>):
+
+```text
+signet=1
+signetchallenge=512102f7561d208dd9ae99bf497273e16f389bdbd6c4742ddb8e6b216e64fa2928ad8f51ae
+signetblocktime=30
+```
+
+`signetblocktime` is read by the Mutinynet build of Bitcoin Core, not by upstream Bitcoin Core; the node runs that
+build. Today it is the release `mutinynet-inq-nonstd-policy` of <https://github.com/benthecarman/bitcoin> (commit
+`0f51d5a8`, version 29.2), the binary the Dockerfile of <https://github.com/MutinyWallet/mutiny-net> installs.
+electrs runs with `--network signet` against that node, and how it reaches the node depends on its release:
+
+- electrs 0.12 (romanz/electrs `bindex`) reads the node over RPC and REST only (`-rest=1` on the node) and needs no
+  network magic, but it requires Bitcoin Core 31 or newer. The Mutinynet build is 29.2, so electrs 0.12 cannot index
+  Mutinynet.
+- Up to electrs 0.11 the index talks P2P to the node, and a custom signet has its own message start (network magic),
+  derived from its challenge: for Mutinynet `a5df2dcb`, the value the node logs at start as "Signet derived magic
+  (message start)". electrs 0.11.1 takes it as `--magic a5df2dcb`, releases 0.9.10 to 0.11.0 as
+  `--signet-magic a5df2dcb` (0.9.10 to 0.9.12 parse the hex as a number and swap its bytes, `src/config.rs`, so the
+  form as the node logs it is right there too). With `--network signet` alone electrs uses the magic of the default
+  signet and never indexes Mutinynet.
+
+The supported Electrum server for `BitcoinMutinynet` is therefore romanz/electrs v0.11.1 over P2P with
+`--network signet --magic a5df2dcb`. `Bitcoin` keeps electrs 0.12.1, as on dfxnode.
+
+Every signet shares one genesis block (BIP-325), so the genesis check alone cannot tell Mutinynet from the default signet:
+the sync service also checks a checkpoint, the hash of block 2000000
+(`0000033ea7f4cb1016a27257ceb32a7900f92436dbd3080873a6344508c7a9b9`, as
+<https://mutinynet.com/api/block-height/2000000> answers it; `CHECKPOINTS` of `src/sync/bitcoin/bitcoin-config.ts`).
+A server whose block 2000000 has another hash, or that has no such block yet (the default signet, a node still
+syncing), is refused like a server of another chain. Testnet3, testnet4, regtest and mainnet are refused at their
+genesis block already. The sync service needs no faucet, no key and no secret for it; test coins come from the
+Mutinynet faucet, which nothing in this repository calls.
 
 ## Prices (step 4)
 
@@ -204,18 +251,18 @@ the broadcasts, and the control request of the address work; the connection `add
 reads of the confirmed addresses; the connection `probe` reads the addresses on probation, without subscriptions.
 electrs answers the requests of a connection in order, and a request that times out closes its connection, so a
 timed-out address read never closes the connection of the tip, the fees, and the broadcasts, or that of the confirmed
-addresses. The connections do not isolate the server's work: electrs 0.12 serves all its connections one request
-after the other, so a slow lookup of an address delays the requests of every other connection and can make them time
-out. Each address read therefore costs the server one lookup before the history bound decides (see "Requested
-addresses are bounded"); a timed-out request on probation puts its address into quarantine at once (a requested
-address whose own history lookup timed out is refused instead, see there), and one of a
+addresses. The connections do not isolate the server's work: electrs (0.12, and 0.11.1 for Mutinynet) serves all
+its connections one request after the other, so a slow lookup of an address delays the requests of every other
+connection and can make them time out. Each address read therefore costs the server one lookup before the history
+bound decides (see "Requested addresses are bounded"); a timed-out request on probation puts its address into
+quarantine at once (a requested address whose own history lookup timed out is refused instead, see there), and one of a
 confirmed address waits for a decision once the server is idle again (see "Quarantine"). The subscriptions of one
 batch subscription and of a resubscription after a reconnect, and the unsubscriptions of an expiry, go out one at a
-time (`SUBSCRIPTIONS_AT_ONCE` in `src/sync/bitcoin/electrum-connection.ts`): electrs 0.12 takes every request that has
-reached it so far, from all connections, as one batch and answers all of them before it returns to its main loop,
-where it indexes new blocks, syncs its mempool, and handles a stop signal. A subscription reads the whole history of
-its address, so many sent at once would block electrs for all of them together. While the address connection
-resubscribes, a run sends no batch subscription and no expiry, so no second series runs beside it; a single
+time (`SUBSCRIPTIONS_AT_ONCE` in `src/sync/bitcoin/electrum-connection.ts`): electrs (0.12 and 0.11.1) takes every
+request that has reached it so far, from all connections, as one batch and answers all of them before it returns to
+its main loop, where it indexes new blocks, syncs its mempool, and handles a stop signal. A subscription reads the
+whole history of its address, so many sent at once would block electrs for all of them together. While the address
+connection resubscribes, a run sends no batch subscription and no expiry, so no second series runs beside it; a single
 subscription or unsubscription of one address (confirming, a decision, a history over the bound) still may. Full
 isolation needs a separate Electrum server for the addresses on probation; that is infrastructure outside this
 repository and not in place. **Electrum is the only chain source** (owner decision of 2026-12-01): the sync service has no RPC access
@@ -224,8 +271,9 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
 (`src/sync/bitcoin/bitcoin-chain-sync.ts`).
 
 - **Electrum**, per connection one TCP connection: `server.version`, then the genesis header (`blockchain.block.header`
-  at height 0) must be the configured network's, on every connect; a server of another chain is never used, so no job
-  writes anything from it. Then `blockchain.headers.subscribe` and `server.ping` as keep-alive. A lost connection is
+  at height 0) must be the configured network's, and for a chain that shares its genesis block (Mutinynet) also the
+  header at its checkpoint (section "Mutinynet"), on every connect; a server of another chain, or one that cannot show
+  the checkpoint, is never used, so no job writes anything from it. Then `blockchain.headers.subscribe` and `server.ping` as keep-alive. A lost connection is
   opened again with exponential backoff; every wanted scripthash is subscribed again, and each status hash is compared
   with the stored one (`btc_watched_address.electrum_status`). Only addresses whose status changed are read again. A
   scripthash counts as subscribed only once the server confirmed it on the current connection. A subscription that the
@@ -983,7 +1031,7 @@ again.
 
 The live regtest path of the Waystone experiment (README.md, "Live regtest path") has one job, `waystone.regtest`
 (every 10 s, `src/sync/waystone/`). It exists only while the feature `waystoneRegtest` of the environment is on, the
-environment answers `BitcoinRegtest` (never `prd`), the mode is `isolated` (`WAYSTONE_REGTEST_MODE=isolated`, or unset
+environment is one of the experiment (`REGTEST_ENVIRONMENTS`: `stg`, `dev`, `loc`; never `prd`), the mode is `isolated` (`WAYSTONE_REGTEST_MODE=isolated`, or unset
 on `loc`), and `WAYSTONE_REGTEST_NODE_RPC_PORT` and `WAYSTONE_REGTEST_NODE_COOKIE_PATH` are set; with the feature on and
 either missing, the module warns and has no job.
 
