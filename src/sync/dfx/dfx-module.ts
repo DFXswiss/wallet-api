@@ -1,4 +1,5 @@
 import type { WalletEnvironment } from '../../config/environment';
+import { switchesOf } from '../config';
 import type { SyncJob } from '../job-runner';
 import type { SyncLogger } from '../logger';
 import type { SyncModuleFactory } from '../sync-app';
@@ -228,11 +229,12 @@ export const dfxModule =
     fiatOn: (environment: WalletEnvironment) => boolean = fiatBalancesEnabled,
   ): SyncModuleFactory =>
   ({ env, config, db, log, trigger }) => {
-    const dfx = readDfxSyncConfig(env, config.environment, featureOn);
+    const switches = switchesOf(config);
+    const dfx = readDfxSyncConfig(env, config.environment, featureOn, switches);
     if (!dfx.enabled) {
       return { jobs: [] };
     }
-    const jobs = [matchJob(new HistoryStore(db, { fiatBalances: fiatOn(config.environment) }), log, trigger)];
+    const jobs = [matchJob(new HistoryStore(db, { fiatBalances: fiatOn(switches) }), log, trigger)];
     if (dfx.link === null) {
       log.warn('DFX link sync not configured: SYNC_DFX_API_URL and SYNC_DFX_CREDENTIAL_KEY are unset');
     } else {

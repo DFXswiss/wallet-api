@@ -49,6 +49,8 @@ module.exports = {
     '<rootDir>/test/receipts/**/*.spec.ts',
     '<rootDir>/test/receipts/**/*.db-spec.ts',
     '<rootDir>/test/wallet-features.spec.ts',
+    // The test profile of a local run (WALLET_LOC_PROFILE): the switches of the sync modules.
+    '<rootDir>/test/loc-profile.spec.ts',
     // The fiat balances of the linked DFX account (endpoint side; the sync side is in test/sync/dfx/).
     '<rootDir>/test/fiat/**/*.spec.ts',
     '<rootDir>/test/fiat/**/*.db-spec.ts',

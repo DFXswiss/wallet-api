@@ -87,6 +87,15 @@ Required variables:
 
 Optional variables:
 
+- `WALLET_LOC_PROFILE` (`loc` only): `dev` or `stg`, the test profile of a local or isolated run such as the full-stack
+  harness of DFXswiss/app. With it, a `loc` run takes the relying parties (`PASSKEY_RP_ID`, `PASSKEY_ORIGIN`,
+  `PASSKEY_LOCAL_ORIGIN` as that environment accepts them), the CORS origins, and the switch file
+  (`src/config/environments/<profile>.ts`: families, lookups, features) of that environment, in wallet-api and in the
+  sync service alike. Everything else stays `loc`: the Bitcoin networks (section "Bitcoin networks", so `BitcoinRegtest`
+  and `BitcoinTestnet4` stay answered and synced), the Waystone environments, and every other rule that names `loc`.
+  Unset or empty: no profile. Any other value stops boot (`WALLET_LOC_PROFILE must be dev or stg`), and so does any
+  value on `dev`, `stg`, or `prd` (`WALLET_LOC_PROFILE is allowed only when ENVIRONMENT is loc`): a hosted environment
+  never runs with a profile.
 - `PORT`: listening port, default `3000`.
 - `PASSKEY_RP_ID` and `PASSKEY_ORIGIN`: the WebAuthn relying party pair. Passkey routes return 503 until it is valid.
 - `PASSKEY_LOCAL_ORIGIN` (`stg` and `dev` only): a second relying party for the app run on a developer's machine

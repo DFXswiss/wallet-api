@@ -105,6 +105,7 @@ that points at a server. Error messages name the variable, never its value.
 | Variable                    | Required | Meaning                                                                   |
 | --------------------------- | -------- | ------------------------------------------------------------------------- |
 | `ENVIRONMENT`               | yes      | `prd`, `stg`, `dev`, or `loc`                                             |
+| `WALLET_LOC_PROFILE`        | no       | `loc` only: `dev` or `stg`, the switch file of the jobs (README.md)       |
 | `SYNC_DATABASE_URL`         | yes      | `postgres://` URL of a login in the role `wallet_sync`                    |
 | `SYNC_HEALTH_HOST`          | no       | listen address of health and metrics, default `0.0.0.0`                   |
 | `SYNC_HEALTH_PORT`          | no       | port of health and metrics, default `3001`                                |
