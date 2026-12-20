@@ -199,6 +199,8 @@ module.exports = {
     'src/migrations/1799260000000-WaystoneQueueCheck.ts',
     // The welcome grant of the shared DEV mode, the stable live address and the incoming outputs.
     'src/migrations/1799270000000-WaystoneWelcomeGrant.ts',
+    // The triple key of the DFX test network v2: the hard cut of the shared mode.
+    'src/migrations/1799280000000-WaystoneTripleKey.ts',
   ],
   // The regtest integration tests run on their own: `npm run test:sync:regtest`.
   testPathIgnorePatterns: ['/node_modules/', '<rootDir>/test/sync/regtest/'],

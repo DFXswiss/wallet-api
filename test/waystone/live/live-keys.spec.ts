@@ -22,11 +22,13 @@ import { WaystoneRegtestService } from '../../../src/waystone/waystone-regtest.s
 import { K1_KEY, P521_KEY } from './live.fixtures';
 
 describe('the keys and scripts of the live regtest path', () => {
-  it('knows the two key types with their flags and lengths', () => {
+  it('knows the three key types with their flags and lengths', () => {
     expect(LIVE_KEY_TYPES).toEqual({
       secp521r1: { flag: 0xa1, length: 66 },
       'secp256k1+secp521r1': { flag: 0xa3, length: 98 },
+      'secp256k1+secp521r1+shrincs': { flag: 0xa7, length: 146 },
     });
+    expect(isLiveKeyType('secp256k1+secp521r1+shrincs')).toBe(true);
     expect(isLiveKeyType('secp521r1')).toBe(true);
     expect(isLiveKeyType('secp256k1+secp521r1')).toBe(true);
     expect(isLiveKeyType('secp256k1')).toBe(false);
