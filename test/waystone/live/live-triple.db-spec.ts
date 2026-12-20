@@ -729,13 +729,18 @@ describe('the triple key and the hard cut of the shared mode in the database (RE
           [ACCOUNT],
         );
       }
-      // Without a wrapping transaction: the refusal comes first, so nothing is changed even statement by statement.
+      // Without a wrapping transaction: the refusal of the check comes first, so nothing is changed even statement by
+      // statement (a later DDL statement would fail with the same constraint name, after the earlier ones ran).
       const runner = owner.createQueryRunner();
       try {
-        await expect(migration.down(runner)).rejects.toThrow(constraint);
+        await expect(migration.down(runner)).rejects.toThrow(`${constraint}: `);
+        await expect(migration.down(runner)).rejects.toThrow('down would refuse it');
       } finally {
         await runner.release();
       }
+      expect(
+        await owner.query(`SELECT "indexdef" FROM pg_indexes WHERE "indexname" = 'UQ_waystone_grant_account'`),
+      ).toEqual([{ indexdef: expect.stringContaining('WHERE (NOT superseded)') }]);
       expect(await owner.query(`SELECT to_regclass('waystone_retired_address')::text AS "t"`)).toEqual([
         { t: 'waystone_retired_address' },
       ]);
