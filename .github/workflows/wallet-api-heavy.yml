@@ -33,8 +33,11 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # The reviewed source of the Waystone acceptance: DFXswiss/packages#387 (its patched node, wallet and producer).
-  WAYSTONE_PACKAGES_REF: ca9f29f6a5efef3240bba999d243ac287268db74
+  # The reviewed source of the Waystone acceptance: the release commit of DFXswiss/packages#392 on its develop (its
+  # triple-key node patch, wallet and producer), the gitHead of the published @dfx.swiss/wallet 1.2.0-beta.8,
+  # @dfx.swiss/core 1.2.0-beta.6 and @dfx.swiss/waystone 0.2.0-beta.2; a direct child of the merge commit 4c0cea84
+  # that changes only versions and changelogs.
+  WAYSTONE_PACKAGES_REF: d13cfca693b9ba01c41ce532ce6d0ec42f066166
 
 jobs:
   architecture:
@@ -199,7 +202,7 @@ jobs:
           path: ~/waystone-bin
           key: ${{ steps.cache.outputs.cache-primary-key }}
 
-  # The published wallet (`WaystoneSharedWallet`, `KeyRing`, a BIP-39 generator for fresh test seeds) and the producer
+  # The published wallet (`WaystoneLiveWallet`, `WaystoneTripleWallet`, `KeyRing`, a BIP-39 generator for fresh test seeds) and the producer
   # site (`bin/site.mjs`), each bundled into one file from the pinned commit.
   waystone-wallet:
     name: Waystone wallet and producer
@@ -231,7 +234,7 @@ jobs:
           npm ci --no-audit --no-fund
           npx lerna run build --scope @dfx.swiss/core --scope @dfx.swiss/waystone --scope @dfx.swiss/wallet
           printf '%s\n' \
-            "export { WaystoneLiveWallet, WaystoneSharedWallet, KeyRing } from '@dfx.swiss/wallet';" \
+            "export { WaystoneLiveWallet, WaystoneTripleWallet, KeyRing } from '@dfx.swiss/wallet';" \
             "export { generateMnemonic } from '@scure/bip39';" \
             "export { wordlist } from '@scure/bip39/wordlists/english';" > waystone-entry.mjs
           mkdir -p ~/waystone-js

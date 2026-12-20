@@ -11,7 +11,7 @@
  *   npx esbuild entry.mjs --bundle --platform=node --format=cjs --outfile=wallet.cjs` in a directory of its own, with
  *   `@dfx.swiss/wallet` installed there from a release, or built from DFXswiss/packages (`npm ci && npm run build` of
  *   the workspace, then `npm install <packages>/packages/wallet esbuild` in that directory, never in this repository);
- *   the parts with stable wallets need a version with `WaystoneTripleWallet` (DFXswiss/packages#392): the shared mode
+ *   the parts with stable wallets need `WaystoneTripleWallet` (DFXswiss/packages#392, release 1.2.0-beta.8): the shared mode
  *   takes only the triple key (README.md, "Triple key");
  * - `SYNC_TEST_DATABASE_URL`: a Postgres database the test wipes;
  * - optionally `WAYSTONE_SITE`: `bin/site.mjs` of `packages/waystone/harness/site` in DFXswiss/packages (copied with
