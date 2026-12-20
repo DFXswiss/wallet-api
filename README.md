@@ -371,8 +371,8 @@ field or value of a route that stays on refuses it while off as named below, wit
   (`/v1/wallet/waystone/regtest/live/*`) with the sync job of the patched regtest node (section "Waystone regtest
   experiment"). While it is off, every route answers 403 `WalletFeatureDisabled` before the session check and the
   sync service has no job for the node. While it is on, every route answers 403 `WaystoneRegtestUnavailable` outside
-  the environments of the experiment (`stg`, `dev`, `loc`: on `prd`), and the live routes need the node variables of section
-  "Live regtest path" (503 `WaystoneNodeUnavailable` without them).
+  the environments of the experiment (`stg`, `dev`, `loc`), so on `prd`, and the live routes need the node variables
+  of section "Live regtest path" (503 `WaystoneNodeUnavailable` without them).
 - `waystoneWelcomeGrant`: the once-only welcome grant of 10000 sats on the shared Waystone DEV network to the stable
   live address of a new account (section "Welcome grant"). It has no route of its own and acts only with
   `waystoneRegtest`, in the shared mode, on `dev` and `loc`. While it is off, `stableAddress: true` of
@@ -1344,8 +1344,8 @@ electrs 0.12 answers one pair per power-of-two band of whole sat/vB, labelled wi
 `nextBlock` is one above the label of the band at which the vsize from the top reaches 10,000 vB, so less than
 10,000 vB of the mempool pays as much or more; at least `fast`, at most 1000; `fast` when the mempool is smaller.
 Without a stored histogram (a server that refuses the method, or before the first fee run) there is no `nextBlock`.
-Outside `prd`, an answer with the fallback rates (`source: "fallback"`) still takes `nextBlock` from a stored
-histogram, without checking its age (`stale` is false there).
+An answer with the fallback rates (`source: "fallback"`, a test network, in every environment alike) still takes
+`nextBlock` from a stored histogram, without checking its age (`stale` is false there).
 
 How the depth was chosen, and what it does not promise (DFXswiss/wallet-api#167): on 5,081 mempool states of
 mempool.space between 2026-11-06 and 2026-12-14 (its statistics of one day, one week and one month), the rate this
