@@ -968,5 +968,38 @@ describe('answersEntry', () => {
     // A movement of the fiat balance names no network of the wallet.
     expect(networks.answersEntry({ chainTxIds: [], legs: [], fees: [{ currency: 'CHF' }] })).toBe(true);
     expect(networks.answersEntry({ chainTxIds: [], legs: [{ assetId: 'fiat:EUR' }] })).toBe(true);
+    // An open buy with no output amount yet names its payout network only through a rate of its detail.
+    expect(networks.answersEntry({ chainTxIds: [], legs: [], rates: [{ from: 'EUR', to: 'Lightning:BTC' }] })).toBe(
+      false,
+    );
+    expect(networks.answersEntry({ chainTxIds: [], legs: [], rates: [{ from: 'EUR', to: 'Bitcoin:BTC' }] })).toBe(true);
+  });
+});
+
+describe('the detail of an open DFX entry by network', () => {
+  // A buy that is still processing: no output amount, so no asset leg and no chain transaction, but its rate names the
+  // payout asset on Lightning.
+  const OPEN_BUY = {
+    id: 'd-7',
+    time: '2026-12-21T10:00:00.000Z',
+    legs: [],
+    fiatLegs: [{ currency: 'EUR', amount: '100.00', direction: 'out' }],
+    chainTxIds: [],
+    fees: [{ kind: 'dfx', amount: '1.00', currency: 'EUR' }],
+    rates: [{ from: 'EUR', to: 'Lightning:BTC', rate: '0.00001', kind: 'exchange' }],
+    chainTransactions: [],
+  };
+
+  function service(networks: WalletNetworks) {
+    const store = { entry: async () => OPEN_BUY, page: async () => ({ entries: [], matchedAt: null }) };
+    const config = { get: () => undefined };
+    return new DfxHistoryService(store as unknown as DfxHistoryStore, config as unknown as ConfigService, networks);
+  }
+
+  it('answers 403 WalletNetworkDisabled while its payout network is off, and the detail while it is on', async () => {
+    await expect(codeAsync(() => service(networksWith({ Lightning: false })).entry('a', 'd-7'))).resolves.toEqual(
+      NETWORK_OFF,
+    );
+    await expect(service(networksWith()).entry('a', 'd-7')).resolves.toMatchObject({ id: 'd-7' });
   });
 });

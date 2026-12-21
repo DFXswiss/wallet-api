@@ -286,7 +286,7 @@ again once their network is effective. Sign-in, registration, recovery and the s
 are never refused by these switches.
 
 A history entry that names a network that is not effective is withheld whole: by a chain transaction, or by the asset
-(`<network id>:<symbol>`) of a leg, a fee or a chain transaction of its detail, also when the rest of it is on effective
+(`<network id>:<symbol>`) of a leg, a fee, a rate or a chain transaction of its detail, also when the rest of it is on effective
 networks, and also an open business transaction of DFX that has no chain transaction yet but pays out on such a
 network. It is left out of `GET /v1/wallet/history` (the cursor still goes on after it) and of the CoinTracking export,
 and `GET /v1/wallet/history/:id` and its receipt answer 403 `WalletNetworkDisabled`. An entry that names no network of
