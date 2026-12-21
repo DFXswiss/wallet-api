@@ -109,9 +109,6 @@ Optional variables:
   (finish) is exactly this value runs against `localhost`, every other ceremony against `PASSKEY_RP_ID`. Passkeys made
   on localhost are separate passkeys with their own wallets; they never reach a passkey of the environment's app host.
   The origin is also allowed by CORS. Any value on `prd` or `loc`, and any other value, turns passkeys off (503).
-- `WALLET_LIGHTNING_ADDRESS_DOMAIN`: the domain of the own Lightning addresses (`name@<domain>`, section "Lightning
-  address"); a connection setting, not a switch. Without it no address and no public LNURL answer is given. For a local
-  run and the Full-Stack harness, the harness's own host name.
 - `WALLET_DFX_CREDENTIAL_PUBLIC_KEY`: the public X25519 key (32 bytes, base64url) of the sync service that the DFX
   history credentials are sealed to (section "DFX history"); its private key is `SYNC_DFX_CREDENTIAL_KEY` of the sync
   service. Without it `PUT /v1/wallet/dfx-link` answers 503 `DfxLinkNotConfigured`; a malformed value stops boot.

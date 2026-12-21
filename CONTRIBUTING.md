@@ -1222,7 +1222,8 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
 2. The key set is a type over one list of features, so a missing or extra key fails the build; a test checks that every
    file has exactly the keys and only booleans, and that an unknown environment name is refused. Met:
    `Record<WalletFamily, boolean>` over `WALLET_FAMILIES`, `Record<WalletFeature, boolean>` over `WALLET_FEATURES`, and
-   `Record<WalletLookup, false>` over `WALLET_LOOKUPS`; `test/environment-configs.spec.ts`,
+   `WalletLookupSwitches` over `WALLET_LOOKUPS` (`lnurl` a boolean, `ens` only `false`, `src/config/wallet-lookups.ts`);
+   `test/environment-configs.spec.ts`,
    `test/wallet-families.spec.ts`, `test/wallet-features.spec.ts`, and `test/wallet-lookups.spec.ts`.
 3. The environment is selected once at boot by `ENVIRONMENT`; a missing or unknown value stops boot and never falls
    back to a default. Met (`src/config/environment.ts`). A local run (`ENVIRONMENT=loc`) may select the file of `dev`
@@ -1252,8 +1253,10 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    Deviation: the Bitcoin sync jobs start from `SYNC_BITCOIN_BLOCKCHAINS` (`src/sync/bitcoin/bitcoin-config.ts`) and
    do not read the `bitcoin` switch, so they would keep running with `bitcoin` off; so would the timer of wallet-api
    that removes expired prepared Bitcoin payments from its database (`src/bitcoin/bitcoin-send.store.ts`).
-   Recommendation: a follow-up that starts both only while `bitcoin` is on, with tests of both positions. The lookups
-   have only the off position until their sync exists, so only that position is tested. Met for the wallet features:
+   Recommendation: a follow-up that starts both only while `bitcoin` is on, with tests of both positions. The lookup
+   `lnurl` is tested in both positions (`test/wallet-lookups.spec.ts`, `test/lnurl/lnurl-lookup-http.spec.ts`,
+   `test/sync/lnurl/lnurl-module.spec.ts`); `ens` has only the off position until its sync exists, so only that
+   position is tested. Met for the wallet features:
    while a feature is off, its routes answer 403 `WalletFeatureDisabled` before the session check, validation, and
    database access (`WalletFeatureGuard`, which
    fails closed for a guarded route without a feature), a sync job of a feature is registered only while its switch is
