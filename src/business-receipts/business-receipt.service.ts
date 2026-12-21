@@ -74,7 +74,7 @@ export class BusinessReceiptService {
     if (tx && !isBusinessKind(entry.kind)) {
       this.families.assertEnabled(BITCOIN_ROUTE_FAMILY);
     }
-    // An entry whose chain transactions are all on networks that are not effective is not answered (as in the history).
+    // An entry with any chain transaction on a network that is not effective is not answered (as in the history).
     if (!this.answered(entry.chainTxIds)) {
       throw walletError(403, 'WalletNetworkDisabled');
     }

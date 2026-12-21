@@ -821,6 +821,8 @@ describe('GET /v1/wallet/assets and GET /v1/wallet/config agree', () => {
 });
 
 describe('the wallet list by network', () => {
+  const W_MAIN = '00000000-0000-4000-8000-0000000000a1';
+  const W_TEST = '00000000-0000-4000-8000-0000000000a2';
   const CREATED = new Date('2026-12-01T00:00:00Z');
   const descriptor = (id: string, blockchain: string) => ({
     id,
@@ -849,9 +851,9 @@ describe('the wallet list by network', () => {
       topUpXpubWallets: async () => new Set<string>(),
       accountCreatedAt: async () => CREATED,
       wallets: async () => [
-        { id: 'w-main', kind: 'address', blockchain: 'Bitcoin', descriptor: null, createdAt: CREATED, name: null },
+        { id: W_MAIN, kind: 'address', blockchain: 'Bitcoin', descriptor: null, createdAt: CREATED, name: null },
         {
-          id: 'w-test',
+          id: W_TEST,
           kind: 'address',
           blockchain: 'BitcoinMutinynet',
           descriptor: null,
@@ -860,7 +862,8 @@ describe('the wallet list by network', () => {
         },
       ],
       descriptors: async () => [descriptor('d1', 'Bitcoin'), descriptor('d2', 'BitcoinMutinynet')],
-      addresses: async () => [address('w-main', 'Bitcoin', BC1), address('w-test', 'BitcoinMutinynet', TB1)],
+      rename: async () => true,
+      addresses: async () => [address(W_MAIN, 'Bitcoin', BC1), address(W_TEST, 'BitcoinMutinynet', TB1)],
     };
     const secrets = { list: async () => [] };
     const config = { get: (key: string) => (key === 'ENVIRONMENT' ? 'loc' : undefined) };
@@ -878,20 +881,29 @@ describe('the wallet list by network', () => {
     const { items } = await wallets(networksWith()).list('a');
     expect(items.map((item) => [item.id, item.blockchains])).toEqual([
       ['passkey', ['Bitcoin', 'BitcoinMutinynet']],
-      ['w-main', ['Bitcoin']],
-      ['w-test', ['BitcoinMutinynet']],
+      [W_MAIN, ['Bitcoin']],
+      [W_TEST, ['BitcoinMutinynet']],
     ]);
   });
 
   // The wallets stay (a device still opens their keys), but nothing they hold on a network that is off is answered.
   it('leaves out the blockchains, descriptors and addresses of a network that is not effective', async () => {
     const { items } = await wallets(networksWith({ BitcoinMutinynet: false })).list('a');
-    expect(items.map((item) => item.id)).toEqual(['passkey', 'w-main', 'w-test']);
+    expect(items.map((item) => item.id)).toEqual(['passkey', W_MAIN, W_TEST]);
     const shown = JSON.stringify(items);
     expect(shown).not.toContain('BitcoinMutinynet');
     expect(shown).not.toContain(TB1);
     expect(items[0].descriptors.map((row) => row.blockchain)).toEqual(['Bitcoin']);
     expect(items[1].addresses.map((row) => row.address)).toEqual([BC1]);
     expect(items[2]).toMatchObject({ blockchains: [], descriptors: [], addresses: [] });
+  });
+
+  // POST /v1/wallet/wallets/:id/name names no blockchain, so the guard cannot refuse it; its answer follows the list.
+  it('answers a renamed wallet as the list shows it, without what it holds on a network that is off', async () => {
+    const renamed = await wallets(networksWith({ BitcoinMutinynet: false })).rename('a', W_TEST, { name: 'Test' });
+    expect(renamed).toMatchObject({ id: W_TEST, blockchains: [], descriptors: [], addresses: [] });
+    expect(JSON.stringify(renamed)).not.toContain(TB1);
+    const shown = await wallets(networksWith()).rename('a', W_TEST, { name: 'Test' });
+    expect(shown.addresses.map((row) => row.address)).toEqual([TB1]);
   });
 });

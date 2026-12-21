@@ -409,10 +409,10 @@ export class WalletsService {
     return parseWalletName(value);
   }
 
-  /** The view of one wallet of the account, right after it was stored. */
+  /** The view of one wallet of the account, right after it was stored, as the list shows it (`effectiveView`). */
   private async one(walletAccountId: string, id: string): Promise<WalletView> {
     const { items } = await this.all(walletAccountId);
-    return items.find((item) => item.id === id) as WalletView;
+    return this.effectiveView(items.find((item) => item.id === id) as WalletView);
   }
 
   /**

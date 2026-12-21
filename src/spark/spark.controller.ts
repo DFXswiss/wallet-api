@@ -20,7 +20,7 @@ import { RequireWalletNetwork, WalletNetworkGuard } from '../config/wallet-netwo
 import { WalletNetwork, WalletNetworks } from '../config/wallet-networks';
 import { SparkFamilyGuard } from './spark-family.guard';
 import { SparkReceiveNetworkGuard, SparkSendNetworkGuard } from './spark-network.guard';
-import { SPARK_WALLET_NETWORKS, sparkReceiveNetwork, sparkSendNetwork } from './spark-networks';
+import { SPARK_WALLET_NETWORKS, sparkPaymentNetworks, sparkReceiveNetwork, sparkSendNetwork } from './spark-networks';
 import {
   AnswerSignRequestDto,
   CreateSparkReceiveDto,
@@ -122,9 +122,21 @@ export class SparkController {
     await this.spark.refuseSignRequest(request.walletAccountId as string, id, dto.code);
   }
 
+  // Only the payments of networks that are switched on (`sparkPaymentNetworks`); `offset` and `limit` still count the
+  // stored rows, so a page may hold fewer entries and the next page goes on after the rows left out.
   @Get('payments')
-  payments(@Req() request: AuthenticatedRequest, @Query() query: SparkPaymentsQueryDto) {
-    return this.spark.payments(request.walletAccountId as string, queryNumber(query.offset), queryNumber(query.limit));
+  async payments(@Req() request: AuthenticatedRequest, @Query() query: SparkPaymentsQueryDto) {
+    const answer = await this.spark.payments(
+      request.walletAccountId as string,
+      queryNumber(query.offset),
+      queryNumber(query.limit),
+    );
+    return {
+      ...answer,
+      payments: answer.payments.filter((payment) =>
+        sparkPaymentNetworks(payment.method).every((network) => this.networks.isSwitchedOn(network)),
+      ),
+    };
   }
 
   @Post('receive')

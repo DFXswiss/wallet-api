@@ -24,5 +24,20 @@ export function sparkSendNetwork(destination: unknown): WalletNetwork | undefine
   return classified.kind === 'sparkAddress' ? 'Spark' : 'Lightning';
 }
 
+/**
+ * The networks a stored payment of `spark_payment` belongs to, by the method the Breez SDK reported: `lightning` is
+ * Lightning; `spark` (a transfer), `token`, `deposit` and `withdraw` (on-chain in and out of the Spark wallet) are
+ * Spark. A method this service does not know belongs to both, so it is answered only while both are on (fail closed).
+ */
+export function sparkPaymentNetworks(method: unknown): readonly WalletNetwork[] {
+  if (method === 'lightning') {
+    return ['Lightning'];
+  }
+  if (method === 'spark' || method === 'token' || method === 'deposit' || method === 'withdraw') {
+    return ['Spark'];
+  }
+  return ['Spark', 'Lightning'];
+}
+
 /** The networks the shared Spark routes serve (session, state, sign requests, payments): open while either is on. */
 export const SPARK_WALLET_NETWORKS: readonly [WalletNetwork, ...WalletNetwork[]] = ['Spark', 'Lightning'];

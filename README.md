@@ -267,10 +267,14 @@ While the switch of a network is off, its routes answer 403 `WalletNetworkDisabl
   requests and payments) answer while either is on; `POST receive` and `POST send` are refused after the session check
   for the network of their payment (`method` `sparkAddress` or a Spark address: `Spark`; `bolt11` or a BOLT11 invoice:
   `Lightning`), and so are reading a stored receive or send and signing a prepared send of that network (the device can
-  still refuse it). `GET /v1/wallet/spark/lightning-address`, `GET /v1/wallet/lnurl` and
+  still refuse it). `GET payments` answers only the payments whose network is switched on (method `lightning`:
+  `Lightning`; `spark`, `token`, `deposit`, `withdraw`: `Spark`; any other method only while both are on); its `offset`
+  and `limit` still count the stored payments. `GET /v1/wallet/spark/lightning-address`, `GET /v1/wallet/lnurl` and
   `GET /v1/wallet/lightning-address/:address` belong to `Lightning`.
 - `Ethereum`: `GET /v1/wallet/ens/address` and `GET /v1/wallet/ens/name`.
-- `Waystone`: every `/v1/wallet/waystone/regtest/*` route, after the feature check.
+- `Waystone`: every `/v1/wallet/waystone/regtest/*` route, after the feature check, the stable address and the welcome
+  grant included. The sync service then has no Waystone job either (it logs why): no node is read, no queued payment
+  is handed on and no welcome grant is signed; nothing stored changes, and it goes on once the switch is on again.
 
 `PUT /v1/wallet/addresses` answers 403 `WalletNetworkDisabled` after the session and family checks unless one of the
 networks of the address is effective, and `GET /v1/wallet/addresses` lists an address only then: a `bitcoin` address by
@@ -290,7 +294,8 @@ total of the assets it shows. The points of `GET /v1/wallet/portfolio/history` a
 every held asset, which cannot be split at request time: while the account holds an asset of a network that is not
 effective, every point is answered with its time and `value` null. `GET /v1/wallet/wallets` keeps every wallet and its
 ciphertext, so a device still opens its key and a password change still finds its slots, but leaves out the
-blockchains, descriptors and addresses it has on such a network.
+blockchains, descriptors and addresses it has on such a network; so does the wallet answered by
+`POST /v1/wallet/wallets/:id/name`.
 
 ### Lookups
 

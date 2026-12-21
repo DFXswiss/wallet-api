@@ -504,3 +504,39 @@ describe.each([
     }
   });
 });
+
+// The stored payments of the one Spark wallet: each answered only while its own network is switched on.
+describe.each<[string, Record<string, boolean>, string[]]>([
+  ['nothing', {}, ['l1', 's1', 't1', 'd1', 'u1']],
+  ['Lightning', { Lightning: false }, ['s1', 't1', 'd1']],
+  ['Spark', { Spark: false }, ['l1']],
+])('GET /v1/wallet/spark/payments while %s is switched off', (_name, off, shown) => {
+  let app: INestApplication;
+  let baseUrl: string;
+  const service = fakeService();
+
+  beforeAll(async () => {
+    service.payments.mockResolvedValue({
+      payments: [
+        { id: 'l1', method: 'lightning' },
+        { id: 's1', method: 'spark' },
+        { id: 't1', method: 'token' },
+        { id: 'd1', method: 'deposit' },
+        // A method this service does not know is answered only while both networks are on.
+        { id: 'u1', method: 'somethingNew' },
+      ],
+    });
+    ({ app, baseUrl } = await start(allFamiliesOn(), service, undefined, networksWith(off)));
+  });
+
+  afterAll(async () => {
+    await app?.close();
+  });
+
+  it('answers only the payments of the networks that are on', async () => {
+    const response = await request(baseUrl, 'GET', '/v1/wallet/spark/payments');
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as { payments: { id: string }[] };
+    expect(body.payments.map((payment) => payment.id)).toEqual(shown);
+  });
+});
