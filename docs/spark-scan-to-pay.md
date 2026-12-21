@@ -30,9 +30,12 @@ L1-L6).
 1. The URL of the scanned text is on the fixed host list of the environment (section 4), no redirect followed;
    anything else is refused before a request leaves. A third-party LNURL server is never asked by this service (owner
    decision D2, reversed flow, section 4): the device fetches its invoice itself.
-2. Pay request: `tag` is `payRequest` (a `withdrawRequest`, LNURL-auth or channel request is refused as
-   `DestinationUnsupported`), `callback` on the same host, `metadata` a JSON array with one `text/plain` entry,
-   `minSendable <= maxSendable`, both whole msat.
+2. Pay request: `tag` is `payRequest` (an answer with the tag `withdrawRequest`, `login` or `channelRequest` ends the
+   lookup as `notPayRequest`, any other tag as `malformedAnswer`; an LNURL whose own `tag` query names one of those
+   three is refused as `DestinationUnsupported` before a lookup is written), `callback` on the same origin and on the
+   public callback route `/v1/lnurlp/cb/<id>`, `metadata` a JSON array with one `text/plain` entry,
+   `minSendable <= maxSendable`, both whole msat; a fixed amount (`minSendable = maxSendable`) that is no whole number
+   of sats ends as `malformedAnswer`.
 3. OpenCryptoPay (a pay request with `quote` and `transferAmounts`): the `Lightning` entry with asset `BTC` and
    `available: true` is chosen; without one the answer is `noLightning`, nothing else is requested. Its amount in sats
    must equal `minSendable / 1000`, and `minSendable` must equal `maxSendable`; the fiat amount is `requestedAmount`.

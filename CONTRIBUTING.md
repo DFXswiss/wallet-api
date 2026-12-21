@@ -209,7 +209,8 @@ The heavy suites need a Postgres database. They are no required check and start 
   modules; it also runs the passkey database tests (`test/passkey/`), which are not counted in its coverage.
 - `npm run test:spark` (Spark tests; needs `SYNC_TEST_DATABASE_URL` as well): the Spark endpoints, their tables and
   grants, and 100 % coverage of `src/spark/` (the BOLT11 decoder of the destination check included) and the Spark
-  migrations (`1798200000000-SparkWallet`, `1798360000000-SparkIdentityProof`, `1799380000000-SparkSendRenew`,
+  migrations (`1798200000000-SparkWallet`, `1798360000000-SparkIdentityProof`, `1799240000000-SparkLightningAddress`,
+  `1799380000000-SparkSendRenew`,
   `1799390000000-SparkSendSignContext`, `1799410000000-SparkSendLookup`, `1799420000000-SparkReceiveFiat`,
   `1799430000000-SparkSwapPackage`, `1799440000000-SparkSendConfirmation`).
 
