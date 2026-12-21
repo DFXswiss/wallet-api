@@ -18,6 +18,9 @@ import { errorBody } from './wallet-error.fixtures';
 
 // POST /v1/wallet/bitcoin/:blockchain/prepare: the per-account budget applies after the guards and the
 // ValidationPipe and before the service, so a refused request reads nothing from the database.
+import { WalletNetworks } from '../src/config/wallet-networks';
+import { allNetworksOn } from './wallet-networks.fixtures';
+
 describe('POST /v1/wallet/bitcoin/:blockchain/prepare per-account limit', () => {
   let app: INestApplication;
   const service = {
@@ -30,6 +33,7 @@ describe('POST /v1/wallet/bitcoin/:blockchain/prepare per-account limit', () => 
       controllers: [BitcoinSendController],
       providers: [
         { provide: WalletFamilies, useValue: allFamiliesOn() },
+        { provide: WalletNetworks, useValue: allNetworksOn(allFamiliesOn()) },
         { provide: SessionAccountService, useValue: { requireAccountId: async (token: string) => token } },
         { provide: BitcoinSendService, useValue: service },
         PrepareLimiter,

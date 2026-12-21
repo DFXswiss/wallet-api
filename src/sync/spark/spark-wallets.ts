@@ -38,6 +38,7 @@ import {
   swapRefusal,
   transferLeafIds,
 } from './sign-context';
+import { sparkDestinationKind } from '../../spark/spark-destination';
 import type { SparkAddresses } from './spark-addresses';
 import { decodeSparkValue, encodeSparkValue } from './spark-codec';
 import { type SparkSyncConfig, lnurlDomainOf } from './spark-config';
@@ -295,6 +296,12 @@ export type SparkWalletsDependencies = {
   claimLeaves?: (sdkConfig: unknown) => ClaimLeafSource | undefined;
   /** The job `spark.address` (docs/lightning-address.md, section 7); only while the Lightning address is on. */
   addresses?: SparkAddresses;
+  /**
+   * The switches of the networks Spark and Lightning of the environment (README.md, "Wallet networks"): an open receive
+   * or send of a network that is off is left as it is, not run, until its switch is on again. The session, the sync and
+   * the claims of a wallet serve both networks and run while the spark family is on. Absent: both networks run.
+   */
+  networks?: { spark: boolean; lightning: boolean };
   now?: () => number;
 };
 
@@ -843,7 +850,12 @@ export class SparkWallets {
         }
       }
     }
+    const on = this.deps.networks ?? { spark: true, lightning: true };
     for (const request of await this.deps.store.openReceives(accounts)) {
+      // A receive of a network that is switched off asks the provider for nothing; it stays open until it is on again.
+      if (!(request.method === 'bolt11' ? on.lightning : on.spark)) {
+        continue;
+      }
       this.enqueue(
         wallets.get(request.accountId) as Wallet,
         `receive:${request.id}`,
@@ -853,6 +865,10 @@ export class SparkWallets {
       );
     }
     for (const request of await this.deps.store.openSends(accounts)) {
+      // A send of a network that is switched off is neither prepared, swapped nor published; it stays as it is.
+      if (!(sparkDestinationKind(request.destination) === 'bolt11' ? on.lightning : on.spark)) {
+        continue;
+      }
       const wallet = wallets.get(request.accountId) as Wallet;
       this.enqueue(
         wallet,

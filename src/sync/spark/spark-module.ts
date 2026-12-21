@@ -1,4 +1,5 @@
 import type { WalletEnvironment } from '../../config/environment';
+import { readWalletNetworks } from '../../config/wallet-networks';
 import { SPARK_CHANNELS } from '../../spark/spark.store';
 import {
   DEFAULT_LISTEN_OPTIONS,
@@ -39,6 +40,11 @@ export type SparkModuleDependencies = {
   sparkEnabled?: (environment: WalletEnvironment) => boolean;
   /** The wallet feature `lightningAddress`; tests pass their own, production reads the environment config. */
   lightningAddressEnabled?: (environment: WalletEnvironment) => boolean;
+  /**
+   * The switches of the networks Spark and Lightning (README.md, "Wallet networks") of the environment's own file, as
+   * wallet-api reads them (`createWalletNetworks`); tests pass their own, production reads the environment config.
+   */
+  networks?: (environment: WalletEnvironment) => { spark: boolean; lightning: boolean };
   /** The `LISTEN` connection that wakes the jobs and the signer bridge; `pg` by default. */
   listenClient?: ListenClientFactory;
   listenOptions?: ListenOptions;
@@ -94,10 +100,24 @@ export function sparkModule(deps: SparkModuleDependencies = { loader: new SparkS
       spark.storage.kind === 'postgres'
         ? (deps.connectStorage ?? SyncDatabase.connect)(spark.storage.url, log)
         : undefined;
-    // The Lightning address (docs/lightning-address.md): its job exists only while the feature is on.
-    const addresses = spark.lightningAddress
-      ? new SparkAddresses({ config: spark.lightningAddress, store: new SparkAddressStore(db), log })
-      : undefined;
+    // The networks Spark and Lightning are switched apart: the session, the sync and the claims of a wallet serve both
+    // and run while the spark family is on; what belongs to one network runs only while its switch is on.
+    const networks = (
+      deps.networks ??
+      ((environment: WalletEnvironment) => {
+        const switches = readWalletNetworks(environment);
+        return { spark: switches.Spark, lightning: switches.Lightning };
+      })
+    )(config.environment);
+    // The Lightning address (docs/lightning-address.md): its job exists only while the feature is on and the network
+    // Lightning is switched on; no address is registered and no signature asked for while Lightning is off.
+    if (spark.lightningAddress && !networks.lightning) {
+      log.warn('spark lightning address not registered: the network Lightning is switched off');
+    }
+    const addresses =
+      spark.lightningAddress && networks.lightning
+        ? new SparkAddresses({ config: spark.lightningAddress, store: new SparkAddressStore(db), log })
+        : undefined;
     const wallets = new SparkWallets({
       config: spark,
       loader: deps.loader,
@@ -110,6 +130,7 @@ export function sparkModule(deps: SparkModuleDependencies = { loader: new SparkS
       // the operator session each instance keeps in the same storage.
       claimLeaves: storage && claimLeafSources(storage, deps.claimFetch),
       addresses,
+      networks,
     });
     const listener = new DatabaseListener(
       config.databaseUrl,

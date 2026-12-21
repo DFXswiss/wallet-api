@@ -291,6 +291,15 @@ While the switch of a network is off, its routes answer 403 `WalletNetworkDisabl
   grant included. The sync service then has no Waystone job either (it logs why): no node is read, no queued payment
   is handed on and no welcome grant is signed; nothing stored changes, and it goes on once the switch is on again.
 
+What the sync service does under the switches. The Spark part keeps the session, the sync and the claims of each wallet
+while `walletFamilies.spark` is on, because Spark transfers and Lightning share that one wallet. While `Lightning` is
+switched off it registers no Lightning address and asks the device for no signature for one, and it runs no open receive
+or send of an invoice: no invoice is requested, no send to an invoice is prepared, swapped or published. While `Spark`
+is switched off the same holds for receives at and sends to a Spark address. Such requests stay as they are and go on
+once the switch is on again. The Bitcoin sync keeps syncing the blockchains of `SYNC_BITCOIN_BLOCKCHAINS` whatever their
+switches say; that list belongs to the deployment. Nothing of a switched-off Bitcoin network reaches a client then,
+because every route and list of wallet-api withholds it as described above.
+
 `PUT /v1/wallet/addresses` answers 403 `WalletNetworkDisabled` after the session and family checks unless one of the
 networks of the address is effective, and `GET /v1/wallet/addresses` lists an address only then: a `bitcoin` address by
 its own encoding (`bc1`, `1`, `3`: `Bitcoin`; `bcrt1`: `BitcoinRegtest`; `tb1`: `BitcoinMutinynet` or
@@ -1606,7 +1615,8 @@ a body of any other content type, form bodies included, is not read and is not c
 and any other work. While it is on, every route requires a wallet session (`Authorization: Bearer <token>`).
 `:blockchain` is a blockchain of the environment (section "Bitcoin networks" below): `Bitcoin` or `BitcoinMutinynet`
 on `dev`, `stg`, and `prd` alike, and also `BitcoinTestnet4` or `BitcoinRegtest` on `loc`; any other id answers 404
-`EsploraNotConfigured`. For `prepare` and `submit` a known id the sync service does not sync
+`EsploraNotConfigured`. A blockchain of the environment whose switch in `walletNetworks` is off answers 403
+`WalletNetworkDisabled` (section "Wallet networks"). For `prepare` and `submit` a known id the sync service does not sync
 answers 503 `ChainSyncStale`. Wallet addresses must be P2WPKH on that
 network (`bc1q`, `tb1q`, `bcrt1q`); bech32 addresses are accepted in all lower or all upper case and are returned in
 lower case. All amounts are integer sats.
@@ -1625,8 +1635,11 @@ list (section "Assets") and the sync service (docs/sync-service.md, `SYNC_BITCOI
 | `BitcoinTestnet4`  | testnet4                                                     | `tb1q`, coin 1'   | `loc` only                 |
 | `BitcoinRegtest`   | regtest                                                      | `bcrt1q`, coin 1' | `loc` only                 |
 
-The hosted environments `dev`, `stg`, and `prd` answer the same two blockchains, so the wallet's mainnet and testnet
-modes (`networkMode` of section "Wallet settings") work the same on each. Testnet4 and regtest are for local
+The hosted environments `dev`, `stg`, and `prd` can answer the same two blockchains. Which of them wallet-api answers is
+decided by the switch of each in `walletNetworks` of `src/config/environments/<env>.ts` (section "Wallet networks"):
+a blockchain whose switch is off answers 403 `WalletNetworkDisabled`, is not in the asset list and is `false` in
+`networks` of `GET /v1/wallet/config`, so the testnet mode (`networkMode` of section "Wallet settings") works only
+where `BitcoinMutinynet` is `true` there. Testnet4 and regtest are for local
 development and the isolated tests: everywhere else their routes answer 404 `EsploraNotConfigured`, they are not in
 the asset list, and the sync service refuses to start with them. The Waystone regtest experiment has its own node,
 routes and environments (section "Waystone regtest experiment") and does not depend on this list.
@@ -3669,8 +3682,10 @@ service. The answers carry `Cache-Control: no-store`. A change is a `POST`, as e
     field (for example `{ currency: 1 }` 400 `CurrencyInvalid`).
 
 `networkMode` is what the wallet shows: on `testnet` it uses the test network of section "Bitcoin networks"
-(`BitcoinMutinynet`), on `mainnet` Bitcoin mainnet. Both blockchains are answered on `dev`, `stg`, and `prd` alike,
-so the setting changes no route of this service; it is the account's choice that every device of the account reads.
+(`BitcoinMutinynet`), on `mainnet` Bitcoin mainnet. The setting changes no route of this service; it is the account's
+choice that every device of the account reads. The testnet mode can be used only while `BitcoinMutinynet` is `true` in
+`networks` of `GET /v1/wallet/config` (section "Wallet networks"); otherwise its routes answer 403
+`WalletNetworkDisabled`, and the setting itself is still stored.
 A password account gets these settings exactly as a PRF account does: they need no key.
 
 ## Waystone regtest experiment
