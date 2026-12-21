@@ -705,7 +705,7 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
   second, and so on. The endpoints check that cap under a lock per account, so requests that arrive at the same time
   cannot pass it together.
 - **What the SDK reaches.** The Spark operators, the SSP and Breez (with the API key), and, while `lightningAddress` is
-  on, the environment's LNURL server for the register of the job `spark.address` (below); nothing else. While it is
+  on and the network `Lightning` is switched on (README.md, "Wallet networks"), the environment's LNURL server for the register of the job `spark.address` (below); nothing else. While it is
   off, the SDK is built without an LNURL server (`lnurlDomain` unset): the SDK's mainnet preset names Breez's hosted
   one, and with a domain every `syncWallet` would read the wallet's Lightning address there with a request the
   identity key signs, on a client of the SDK's own that `withLnurlClient` does not replace
@@ -715,7 +715,8 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
   `btc_fee_estimate` of `Bitcoin`, every other chain lookup refused, so Spark's on-chain deposits and withdrawals stay
   off. The fiat service and the LNURL client refuse every call, and the SDK's external input parsers are off: wallet-api
   accepts only Spark addresses and BOLT11 invoices as send destinations. The SDK's LNURL domain is never its default
-  (`lnurlDomain`, `breez.tips` by default on mainnet): while `lightningAddress` is off it is cleared, so the SDK builds
+  (`lnurlDomain`, `breez.tips` by default on mainnet): while `lightningAddress` or the network `Lightning` is off it is
+  cleared, so the SDK builds
   no LNURL server client and a sync neither reads payment metadata from an LNURL server nor asks the device to sign for
   it (step L0 of the design of the Lightning address; `test/sync/spark/spark-sdk-lnurl.spec.ts`); while it is on, it is
   the environment's own LNURL server (below). A send amount in fiat never reaches the SDK:
@@ -733,7 +734,8 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
   (before, every wallet with a remote signer shared one tenant and saw the others' payments;
   `test/sync/spark/spark-sdk-tenant.db-spec.ts` checks it with the pinned SDK). A directory keeps each identity in a
   directory of its own.
-- **Lightning address.** While the wallet feature `lightningAddress` is on as well
+- **Lightning address.** While the wallet feature `lightningAddress` is on and the network `Lightning` is switched on as
+  well (README.md, "Wallet networks")
   ([lightning-address.md](lightning-address.md), sections 3 to 7), the job `spark.address` registers each open
   wallet's own Lightning address with the environment's LNURL server, once: the SDK's `lnurlDomain` is
   `http://<SPARK_LIGHTNING_ADDRESS_DOMAIN>`, and that domain resolves to the LNURL server's private address only in the
@@ -790,8 +792,8 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
   stopped (from the newest page again after each open; at most 20 pages of 50 per sync); `spark.requests`
   expires overdue sign requests, packages and requests without a session, creates invoices and addresses, prepares send
   packages (`buildUnsignedTransferPackage`) and publishes the ones the device signed (`publishSignedTransferPackage`);
-  `spark.purge` removes closed sign requests after a day; `spark.address` (only while `lightningAddress` is on, at the
-  interval of `spark.sessions`) registers the Lightning addresses. Errors are stored as short codes, never as SDK text. The
+  `spark.purge` removes closed sign requests after a day; `spark.address` (only while `lightningAddress` is on and the network
+  `Lightning` is switched on, at the interval of `spark.sessions`) registers the Lightning addresses. Errors are stored as short codes, never as SDK text. The
   database listener runs `spark.sessions` on `spark_session` and `spark.requests` on `spark_receive` and `spark_send`.
 - **Sign context.** The device signs a FROST share only for a refund transaction it built itself, from the data of
   the leaves it signs for, and checks that data again ([spark-spike.md](spark-spike.md), section 6.3). This service

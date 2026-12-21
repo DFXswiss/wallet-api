@@ -1473,6 +1473,8 @@ describe('SparkWallets jobs', () => {
       store.openReceives.mockResolvedValue([
         { id: 'r1', accountId: A, method: 'bolt11', amountSats: 1000, description: null },
         { id: 'r3', accountId: A, method: 'sparkAddress', amountSats: null, description: null },
+        // A method the endpoints name no network for never runs, whatever the switches say.
+        { id: 'r9', accountId: A, method: 'somethingNew', amountSats: null, description: null },
       ]);
       store.openSends.mockResolvedValue([requested('s1', 'spark1x', 1000), requested('s2', 'lnbc1', null)]);
       sdk.receivePayment.mockResolvedValue({ paymentRequest: 'x' });

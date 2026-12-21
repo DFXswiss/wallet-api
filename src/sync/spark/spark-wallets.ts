@@ -38,7 +38,7 @@ import {
   swapRefusal,
   transferLeafIds,
 } from './sign-context';
-import { sparkDestinationKind } from '../../spark/spark-destination';
+import { sparkReceiveNetwork, storedSendNetwork } from '../../spark/spark-networks';
 import type { SparkAddresses } from './spark-addresses';
 import { decodeSparkValue, encodeSparkValue } from './spark-codec';
 import { type SparkSyncConfig, lnurlDomainOf } from './spark-config';
@@ -298,8 +298,10 @@ export type SparkWalletsDependencies = {
   addresses?: SparkAddresses;
   /**
    * The switches of the networks Spark and Lightning of the environment (README.md, "Wallet networks"): an open receive
-   * or send of a network that is off is left as it is, not run, until its switch is on again. The session, the sync and
-   * the claims of a wallet serve both networks and run while the spark family is on. Absent: both networks run.
+   * or send of a network that is off is not run. It is then treated like any request no wallet takes up: the requests
+   * job fails it with `no-session` after `SPARK_REQUEST_TIMEOUT_SECONDS`, and a prepared or signed package expires at
+   * its `expires_at` (`SparkSyncStore.expireRequests`). The session, the sync and the claims of a wallet serve both
+   * networks and run while the spark family is on. Absent: both networks run.
    */
   networks?: { spark: boolean; lightning: boolean };
   now?: () => number;
@@ -850,10 +852,13 @@ export class SparkWallets {
         }
       }
     }
-    const on = this.deps.networks ?? { spark: true, lightning: true };
+    const networks = this.deps.networks ?? { spark: true, lightning: true };
+    // The network of a request by the endpoints' own classification; one it names no network for never runs.
+    const switchedOn = (network: 'Spark' | 'Lightning' | undefined): boolean =>
+      network === 'Lightning' ? networks.lightning : network === 'Spark' ? networks.spark : false;
     for (const request of await this.deps.store.openReceives(accounts)) {
-      // A receive of a network that is switched off asks the provider for nothing; it stays open until it is on again.
-      if (!(request.method === 'bolt11' ? on.lightning : on.spark)) {
+      // A receive of a network that is switched off asks the provider for nothing (it fails after the request timeout).
+      if (!switchedOn(sparkReceiveNetwork(request.method) as 'Spark' | 'Lightning' | undefined)) {
         continue;
       }
       this.enqueue(
@@ -865,8 +870,8 @@ export class SparkWallets {
       );
     }
     for (const request of await this.deps.store.openSends(accounts)) {
-      // A send of a network that is switched off is neither prepared, swapped nor published; it stays as it is.
-      if (!(sparkDestinationKind(request.destination) === 'bolt11' ? on.lightning : on.spark)) {
+      // A send of a network that is switched off is neither prepared, swapped nor published (it fails or expires).
+      if (!switchedOn(storedSendNetwork(request.destination) as 'Spark' | 'Lightning' | undefined)) {
         continue;
       }
       const wallet = wallets.get(request.accountId) as Wallet;

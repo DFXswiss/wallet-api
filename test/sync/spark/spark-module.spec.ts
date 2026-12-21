@@ -4,7 +4,9 @@ import {
   SPARK_PURGE_INTERVAL_MS,
   claimLeafSources,
   sparkModule,
+  walletsConfig,
 } from '../../../src/sync/spark/spark-module';
+import { lnurlDomainOf } from '../../../src/sync/spark/spark-config';
 import { type SyncContext, runFromProcess } from '../../../src/sync/sync-app';
 import { SyncMetrics } from '../../../src/sync/metrics';
 import { withSwitchesAsync } from '../../environment-switches.fixtures';
@@ -264,6 +266,22 @@ describe('Spark module of the sync service', () => {
     );
     await module.stop?.();
   });
+
+  // Lightning off: the wallets are built without the Lightning address, so no SDK instance gets its domain (step L0).
+  it.each([
+    ['both on', { spark: true, lightning: true }, 'http://dfx.swiss'],
+    ['Lightning off', { spark: true, lightning: false }, undefined],
+    ['Spark off', { spark: false, lightning: true }, 'http://dfx.swiss'],
+    ['both off', { spark: false, lightning: false }, undefined],
+  ])(
+    'builds the wallets with the Lightning-address domain with %s only while Lightning is on',
+    (_name, networks, domain) => {
+      const lightningAddress = { domain: 'dfx.swiss', serverAddress: '10.0.3.7' };
+      const config = walletsConfig({ enabled: true, lightningAddress }, networks);
+      expect(lnurlDomainOf(config.lightningAddress as never)).toBe(domain);
+      expect(config.enabled).toBe(true);
+    },
+  );
 
   it('reads the network switches of the environment file by default (set by the test)', async () => {
     const loader = { load: jest.fn() } as unknown as SparkSdkLoader;

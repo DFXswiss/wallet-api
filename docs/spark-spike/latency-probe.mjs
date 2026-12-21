@@ -13,24 +13,52 @@ const DELAY = Number(process.env.DELAY_MS || 0);
 const SERVER = Boolean(process.env.SERVER);
 
 const SPARK_METHODS = [
-  'getIdentityPublicKey', 'getPublicKeyForLeaf', 'getStaticDepositPublicKey', 'signAuthenticationChallenge',
-  'signMessage', 'signLeafRefundSpend', 'signFrost', 'prepareTransfer', 'prepareClaim', 'prepareLightningReceive',
-  'prepareStaticDeposit', 'startStaticDepositRefund', 'signStaticDepositRefund', 'startWatchtowerExitRecovery',
-  'signWatchtowerExitRecovery', 'signSparkInvoice', 'prepareTokenTransaction', 'prepareStaticDepositClaim',
+  'getIdentityPublicKey',
+  'getPublicKeyForLeaf',
+  'getStaticDepositPublicKey',
+  'signAuthenticationChallenge',
+  'signMessage',
+  'signLeafRefundSpend',
+  'signFrost',
+  'prepareTransfer',
+  'prepareClaim',
+  'prepareLightningReceive',
+  'prepareStaticDeposit',
+  'startStaticDepositRefund',
+  'signStaticDepositRefund',
+  'startWatchtowerExitRecovery',
+  'signWatchtowerExitRecovery',
+  'signSparkInvoice',
+  'prepareTokenTransaction',
+  'prepareStaticDepositClaim',
 ];
 const BREEZ_METHODS = [
-  'derivePublicKey', 'signEcdsa', 'signEcdsaRecoverable', 'encryptEcies', 'decryptEcies', 'signHashSchnorr', 'hmacSha256',
+  'derivePublicKey',
+  'signEcdsa',
+  'signEcdsaRecoverable',
+  'encryptEcies',
+  'decryptEcies',
+  'signHashSchnorr',
+  'hmacSha256',
 ];
 
 const encode = (value) =>
   JSON.stringify(value, (_key, x) =>
-    typeof x === 'bigint' ? { $big: x.toString() } : x instanceof Uint8Array ? { $u8: Buffer.from(x).toString('hex') } : x,
+    typeof x === 'bigint'
+      ? { $big: x.toString() }
+      : x instanceof Uint8Array
+        ? { $u8: Buffer.from(x).toString('hex') }
+        : x,
   );
 const decode = (text) =>
   text === undefined
     ? undefined
     : JSON.parse(text, (_key, x) =>
-        x && x.$big !== undefined ? BigInt(x.$big) : x && x.$u8 !== undefined ? new Uint8Array(Buffer.from(x.$u8, 'hex')) : x,
+        x && x.$big !== undefined
+          ? BigInt(x.$big)
+          : x && x.$u8 !== undefined
+            ? new Uint8Array(Buffer.from(x.$u8, 'hex'))
+            : x,
       );
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 

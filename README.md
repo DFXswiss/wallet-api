@@ -295,8 +295,9 @@ What the sync service does under the switches. The Spark part keeps the session,
 while `walletFamilies.spark` is on, because Spark transfers and Lightning share that one wallet. While `Lightning` is
 switched off it registers no Lightning address and asks the device for no signature for one, and it runs no open receive
 or send of an invoice: no invoice is requested, no send to an invoice is prepared, swapped or published. While `Spark`
-is switched off the same holds for receives at and sends to a Spark address. Such requests stay as they are and go on
-once the switch is on again. The Bitcoin sync keeps syncing the blockchains of `SYNC_BITCOIN_BLOCKCHAINS` whatever their
+is switched off the same holds for receives at and sends to a Spark address. Such a request is treated like any request
+no wallet takes up: it fails with `no-session` after `SPARK_REQUEST_TIMEOUT_SECONDS`, and a prepared or signed send
+expires at its `expires_at`; the device starts a new one once the switch is on again. The Bitcoin sync keeps syncing the blockchains of `SYNC_BITCOIN_BLOCKCHAINS` whatever their
 switches say; that list belongs to the deployment. Nothing of a switched-off Bitcoin network reaches a client then,
 because every route and list of wallet-api withholds it as described above.
 

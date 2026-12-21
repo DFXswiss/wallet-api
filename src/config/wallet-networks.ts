@@ -214,7 +214,7 @@ export class WalletNetworks {
     switches: WalletNetworkSwitches,
     private readonly families: WalletFamilies,
     features: WalletFeatures,
-    environment: string | undefined,
+    private readonly environment: string | undefined,
   ) {
     this.switches = parseWalletNetworkSwitches(switches, 'WalletNetworks');
     this.effective = Object.freeze(
@@ -261,10 +261,18 @@ export class WalletNetworks {
   // Refuses a value that names a known network of the family whose switch is off. Anything else passes: an unknown id,
   // or the id of a network of another family, keeps the answer its route gave before the switches (for example 404
   // `EsploraNotConfigured` on a Bitcoin route).
+  //
+  // A Bitcoin network the environment does not answer at all (`bitcoinBlockchainsOf`, testnet4 and regtest outside
+  // `loc`) passes as well: its route keeps the 404 `EsploraNotConfigured` it answered before the switches, whatever its
+  // switch says.
   assertNotSwitchedOff(value: unknown, family: WalletFamily): void {
-    if (isWalletNetwork(value) && NETWORK_FAMILIES[value] === family) {
-      this.assertSwitchedOn(value);
+    if (!isWalletNetwork(value) || NETWORK_FAMILIES[value] !== family) {
+      return;
     }
+    if (family === 'bitcoin' && !bitcoinBlockchainsOf(this.environment).includes(value)) {
+      return;
+    }
+    this.assertSwitchedOn(value);
   }
 
   isEffective(network: WalletNetwork): boolean {

@@ -55,6 +55,15 @@ export type SparkModuleDependencies = {
 };
 
 /**
+ * The configuration the wallets are built with: while the network Lightning is switched off, without the Lightning
+ * address, so the SDK instances are built without its domain (step L0 of docs/lightning-address.md) and no sync asks for
+ * a metadata signature of the LNURL server; otherwise as read.
+ */
+export function walletsConfig<T extends { lightningAddress?: unknown }>(spark: T, networks: { lightning: boolean }): T {
+  return networks.lightning ? spark : { ...spark, lightningAddress: undefined };
+}
+
+/**
  * Makes, for the configuration the SDK instances are built with, the source of the leaves of pending transfers over
  * `storage` (the SDK's Postgres storage, for the operator session) and the operators of that configuration;
  * undefined for a configuration that names no coordinator it can ask.
@@ -119,7 +128,7 @@ export function sparkModule(deps: SparkModuleDependencies = { loader: new SparkS
         ? new SparkAddresses({ config: spark.lightningAddress, store: new SparkAddressStore(db), log })
         : undefined;
     const wallets = new SparkWallets({
-      config: spark,
+      config: walletsConfig(spark, networks),
       loader: deps.loader,
       bridge,
       store,
