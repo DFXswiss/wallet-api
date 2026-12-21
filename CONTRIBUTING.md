@@ -770,6 +770,10 @@ and a case variant such as `Develop` would join the push group of `develop`), an
 gh workflow run wallet-api-ci.yml --ref <head branch> -f pr=<number> -f head=<head SHA>
 ```
 
+The Hub dispatches exactly the workflows that `lifecycle.light_workflows` of `.github/pr-guard.json` lists,
+`.github/workflows/wallet-api-ci.yml` and no other, and passes exactly the inputs each declares among `pr`, `head` and
+`base`. A person with write access may still start them by hand with the `gh workflow run` command above.
+
 Every light job starts with the step "Check the dispatched head", before any checkout. On a dispatch, when `head` is no
 longer the head of the branch (`inputs.head != github.sha`, a commit pushed between the Hub's check and the dispatch),
 it fails with "The branch moved after the gate's check; post Review 1 for the new head." On a `pull_request` run it
