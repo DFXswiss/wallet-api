@@ -120,7 +120,10 @@ export class DfxHistoryService {
       }
       cursor = { time: decoded.time, id };
     }
-    const { entries, matchedAt } = await this.store.page(walletAccountId, cursor, limit + 1);
+    const { entries, networkParts, matchedAt } = await this.store.page(walletAccountId, cursor, limit + 1);
+    // Judged like the detail (`answersEntry`), with the parts of the detail that name assets: an open buy that names
+    // its payout network only through a rate is left out of the list as well.
+    const answered = entries.map((entry, i) => this.networks.answersEntry({ ...entry, ...networkParts[i] }));
     let page = entries.slice(0, limit);
     if (opaque) {
       const ids = await opaque.ids(
@@ -131,7 +134,7 @@ export class DfxHistoryService {
     }
     // The cursor names the last entry read, also when it is left out below, so the next page goes on after it.
     return {
-      entries: page.filter((entry) => this.answered(entry)),
+      entries: page.filter((_entry, i) => answered[i]),
       nextCursor: entries.length > limit ? encodeCursor(page[page.length - 1]) : null,
       matchedAt,
     };

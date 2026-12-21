@@ -14,6 +14,9 @@ export type LinkView = {
 
 export type HistoryCursor = { time: string; id: string };
 
+/** The parts of an entry's detail that name assets, read with each entry of a page for the network policy. */
+export type HistoryNetworkParts = Pick<HistoryDetail, 'rates' | 'fees' | 'chainTransactions'>;
+
 type LinkRow = { state: LinkState; linked_at: Date; last_sync_at: Date | null; last_error: string | null };
 
 const view = (row: LinkRow | undefined): LinkView =>
@@ -71,14 +74,25 @@ export class DfxHistoryStore {
     );
   }
 
-  /** One page of the account's history, newest first, after the cursor; `limit + 1` rows tell whether more follow. */
+  /**
+   * One page of the account's history, newest first, after the cursor; `limit + 1` rows tell whether more follow. Each
+   * entry comes with the parts of its detail that name assets (`networkParts`, same index), which the network policy
+   * of the list needs (README.md, "Wallet networks") and the list itself does not answer.
+   */
   async page(
     walletAccountId: string,
     cursor: HistoryCursor | null,
     limit: number,
-  ): Promise<{ entries: HistoryEntry[]; matchedAt: string | null }> {
-    const rows: { entry: HistoryEntry }[] = await this.db.query(
-      `SELECT "entry" FROM "wallet_history_entry"
+  ): Promise<{ entries: HistoryEntry[]; networkParts: HistoryNetworkParts[]; matchedAt: string | null }> {
+    const rows: {
+      entry: HistoryEntry;
+      rates: HistoryNetworkParts['rates'] | null;
+      fees: HistoryNetworkParts['fees'] | null;
+      chainTransactions: HistoryNetworkParts['chainTransactions'] | null;
+    }[] = await this.db.query(
+      `SELECT "entry", "detail"->'rates' AS "rates", "detail"->'fees' AS "fees",
+              "detail"->'chainTransactions' AS "chainTransactions"
+       FROM "wallet_history_entry"
        WHERE "wallet_account_id" = $1 AND ($2::timestamptz IS NULL OR ("time", "id") < ($2::timestamptz, $3::text))
        ORDER BY "time" DESC, "id" DESC LIMIT $4`,
       [walletAccountId, cursor?.time ?? null, cursor?.id ?? null, limit],
@@ -89,11 +103,17 @@ export class DfxHistoryStore {
     );
     return {
       entries: rows.map((row) => row.entry),
+      networkParts: rows.map((row) => ({
+        rates: Array.isArray(row.rates) ? row.rates : [],
+        fees: Array.isArray(row.fees) ? row.fees : [],
+        chainTransactions: Array.isArray(row.chainTransactions) ? row.chainTransactions : [],
+      })),
       matchedAt: state?.matched_at?.toISOString() ?? null,
     };
   }
 
   async entry(walletAccountId: string, id: string): Promise<(HistoryEntry & HistoryDetail) | undefined> {
+    // (The list reads only the parts of the detail its network policy needs, `page`; this route answers all of it.)
     const [row] = await this.db.query(
       `SELECT "entry", "detail" FROM "wallet_history_entry" WHERE "wallet_account_id" = $1 AND "id" = $2`,
       [walletAccountId, id],

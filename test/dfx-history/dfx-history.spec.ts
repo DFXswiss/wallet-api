@@ -45,6 +45,9 @@ function fakeStore() {
     unlink: async (...args: unknown[]) => void calls.push(['unlink', ...args]),
     page: jest.fn(async (_account: string, _cursor: HistoryCursor | null, limit: number) => ({
       entries: [entry(3), entry(2), entry(1)].slice(0, limit),
+      networkParts: [entry(3), entry(2), entry(1)]
+        .slice(0, limit)
+        .map(() => ({ rates: [], fees: [], chainTransactions: [] })),
       matchedAt: '2026-12-08T10:00:00.000Z',
     })),
     entry: jest.fn(async (_account: string, id: string) => (id === 'd-B1' ? { ...entry(1), id } : undefined)),

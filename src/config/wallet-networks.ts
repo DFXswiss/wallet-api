@@ -280,10 +280,10 @@ export class WalletNetworks {
   }
 
   // Whether a history entry may be answered: only when nothing of it names a network that is not effective, neither a
-  // chain transaction nor an asset of a leg, a fee, a rate or a chain transaction of its detail (`<network id>:<symbol>`). So an
-  // open business transaction of DFX, which has no chain transaction yet but whose payout asset is on such a network, is
-  // withheld as well, also when only a rate of its detail names that asset (no output amount yet). An entry that names no network of the wallet (a movement of the fiat balance, a fiat-only leg)
-  // answers as before.
+  // chain transaction nor the asset (`<network id>:<symbol>`) of a leg, a fee, a rate or a chain transaction of its
+  // detail. So an open business transaction of DFX, which has no chain transaction yet but pays out on such a network,
+  // is withheld as well, also when only a rate names its payout asset (no output amount yet). An entry that names no
+  // network of the wallet (a movement of the fiat balance, a fiat-only leg) answers as before.
   answersEntry(entry: {
     chainTxIds: readonly { networkId: string }[];
     legs?: readonly { assetId: string }[];

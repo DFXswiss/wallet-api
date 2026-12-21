@@ -700,7 +700,11 @@ describe('portfolio and history by network', () => {
       entry('d-5', [], ['Lightning:BTC']),
     ];
     const store = {
-      page: async () => ({ entries, matchedAt: null }),
+      page: async () => ({
+        entries,
+        networkParts: entries.map(() => ({ rates: [], fees: [], chainTransactions: [] })),
+        matchedAt: null,
+      }),
       entry: async (_account: string, id: string) => entries.find((candidate) => candidate.id === id),
     };
     const config = { get: () => undefined };
@@ -991,7 +995,11 @@ describe('the detail of an open DFX entry by network', () => {
   };
 
   function service(networks: WalletNetworks) {
-    const store = { entry: async () => OPEN_BUY, page: async () => ({ entries: [], matchedAt: null }) };
+    const { rates, fees, chainTransactions, ...listView } = OPEN_BUY;
+    const store = {
+      entry: async () => OPEN_BUY,
+      page: async () => ({ entries: [listView], networkParts: [{ rates, fees, chainTransactions }], matchedAt: null }),
+    };
     const config = { get: () => undefined };
     return new DfxHistoryService(store as unknown as DfxHistoryStore, config as unknown as ConfigService, networks);
   }
@@ -1001,5 +1009,15 @@ describe('the detail of an open DFX entry by network', () => {
       NETWORK_OFF,
     );
     await expect(service(networksWith()).entry('a', 'd-7')).resolves.toMatchObject({ id: 'd-7' });
+  });
+
+  // The list view has no rates: the store reads them from the detail for the policy, so list and detail agree.
+  it('leaves it out of the history list while its payout network is off, and lists it while it is on', async () => {
+    const off = await service(networksWith({ Lightning: false })).page('a', '10', undefined);
+    expect(off.entries).toEqual([]);
+    const on = await service(networksWith()).page('a', '10', undefined);
+    expect(on.entries.map((entry) => entry.id)).toEqual(['d-7']);
+    // The list answers only the fields of the list view, never the parts of the detail read for the policy.
+    expect(Object.keys(on.entries[0])).not.toContain('rates');
   });
 });
