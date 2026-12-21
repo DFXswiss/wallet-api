@@ -10,7 +10,7 @@ import type { WalletNetwork } from '../wallet-networks';
 // lists every family, so a new family does not compile until every environment file says whether it is on.
 // Changing a value needs a reviewed pull request and a deploy; no environment variable can switch a family on.
 //
-// `walletLookups`: the LNURL (with Lightning-address) and ENS lookups (src/config/wallet-lookups.ts). `lnurl` is a switch
+// `walletLookups`: the LNURL-pay (DFX hosts only) and ENS lookups (src/config/wallet-lookups.ts). `lnurl` is a switch
 // (`true` or `false`); `ens` is `false` until the sync service resolves it (docs/sync-migration-plan.md, step 7b), and
 // the type allows nothing else.
 //
