@@ -24,7 +24,7 @@ export const LocEnvironment: EnvironmentConfig = {
   },
   // The lookups (README.md, "Lookups"): 403 LookupDisabled while off.
   walletLookups: {
-    lnurl: false, // LNURL-pay and Lightning-address destinations; sync lookup for DFX hosts, device for others
+    lnurl: false, // LNURL-pay/Lightning address: DFX pay link by sync, public third-party host by device, else refused
     ens: false, // ENS name and reverse lookup
   },
   // Features deployed switched off until they are released: 403 WalletFeatureDisabled while off. A test that needs a
