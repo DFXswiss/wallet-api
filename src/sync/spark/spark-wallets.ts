@@ -114,7 +114,8 @@ export const SWAP_INTERRUPTED_CODE = 'swap-interrupted';
  * and `sign-context`:
  * - `package-value`: the leaves of the package are not worth exactly amount plus fee, which is the only package a
  *   device signs;
- * - `swap-cap`, `swap-not-minimal`: the leaf swap the send needs is one the device refuses (`swapRefusal`);
+ * - `swap-cap`, `swap-not-minimal`: the leaf swap the send needs is one the device refuses (`swapRefusal`), at the
+ *   prepare; at the confirmation a swap built anew that the device would refuse is offered anew instead;
  * - `swap-changed`: after the confirmed swap, the package is not the payment the user confirmed (another amount or
  *   fee). Before the swap such a send is offered anew instead (`reofferSwap`): nothing is signed and it does not end;
  * - `swap-incomplete`: after its one swap the wallet's leaves still do not add up to the amount;
@@ -1093,7 +1094,9 @@ export class SparkWallets {
    * The swap kept from the prepare comes first: it is carried out as long as amount and fee are still the confirmed
    * ones and its leaves are still held, worth exactly the confirmed value to swap, and still a swap the device takes.
    * Without a kept swap (a send prepared before it was kept) or with a kept one that no longer holds, the swap built
-   * now is carried out when it is exactly the confirmed one. SDK 0.28.3 picks the leaves of a swap in the order its
+   * now (with the leaves the total does not need taken out) is carried out when it gives away exactly the confirmed
+   * value. A swap built now that is worth another value (`leaves`), or that cannot be asked for (`sign-context`,
+   * `leaf-limit`, or a swap the device refuses such as `swap-cap`), is no plan: the reason is that code. SDK 0.28.3 picks the leaves of a swap in the order its
    * tree store returns them (`SLIM_LEAF_CANDIDATES_SQL` has no ORDER BY), which a refresh of the leaves changes: the
    * swap built at the confirmation can name other leaves of another value with nothing changed by the user.
    */
@@ -1110,7 +1113,17 @@ export class SparkWallets {
     if (kept) {
       return { plan: kept, reason: 'kept' };
     }
-    const built = await this.swapPlan(wallet, unsigned);
+    let built: SwapPlan;
+    try {
+      built = await this.swapPlan(wallet, unsigned);
+    } catch (error) {
+      // A swap built now that cannot be asked for (no leaf data, over the leaf limit, one the device refuses) is no
+      // swap to carry out for this confirmation: nothing is signed, and the send is offered anew with that reason.
+      if (error instanceof SendEndError || error instanceof LeafLimitError) {
+        return { reason: sparkErrorCode(error) };
+      }
+      throw error;
+    }
     return built.swapSats === confirmed.swapSats ? { plan: built, reason: 'built' } : { reason: 'leaves' };
   }
 
@@ -1136,9 +1149,11 @@ export class SparkWallets {
   /**
    * Carries out the leaf swap of a send the user confirmed, once, and stores the package the device then signs. The
    * confirmation is taken first (`claimSwap`): whatever happens after that, this confirmation is never swapped again.
-   * The swap is the one kept from the prepare, or one built now that is exactly the confirmed one (`confirmedPlan`).
-   * When neither is (amount or fee changed, or the confirmed leaves are gone), nothing is signed and the swap is
-   * offered anew (`reofferSwap`): the send is prepared again and the user confirms what it shows then. The device
+   * The swap is the one kept from the prepare, or one built now that gives away exactly the confirmed value
+   * (`confirmedPlan`). When neither is (amount or fee changed, the kept swap no longer holds and the one built now is
+   * worth another value, or the one built now is one the device would refuse or that cannot be asked for: `swap-cap`,
+   * `leaf-limit`, `sign-context`), nothing is signed and the swap is offered anew (`reofferSwap`): the send is
+   * prepared again and the user confirms what it shows then. The device
    * signs the swap as a sign request of this send (`prepareTransfer`, with its sign context), the SDK publishes it and
    * claims the leaves that come back, and the package is built again: it must be the `transfer` package now, with the
    * confirmed amount and fee (`swap-incomplete`, `swap-changed`). Any failure ends the send `failed` with its code; a

@@ -797,8 +797,10 @@ out that one, as long as amount and fee are unchanged and its leaves are still h
 could differ with nothing changed). Without a kept package (a send prepared before it was kept) or when the kept one no
 longer holds, the swap is built anew and carried out only when it gives away exactly the confirmed value (its leaves may
 be others of that value). When neither can be carried out (amount or fee changed, or the swap built anew is worth
-something else), nothing is signed and the send is offered anew: it is `requested` again and prepared with the swap of
-then, which the user confirms again (`swap.confirmedAt` is null again).
+something else, is over the cap, covers more leaves than the limit or has no leaf data), nothing is signed and the send
+is offered anew: it is `requested` again and prepared with the swap of then, which the user confirms again
+(`swap.confirmedAt` is null again); a prepare that cannot offer a swap ends the send with its code before the user is
+asked.
 
 One confirmation, one swap: the confirmation is stored once, and the sync service takes it once. `POST
 send/:id/signature` for a send without a package answers 409 `SparkRequestClosed`. A renewal clears `signContext`

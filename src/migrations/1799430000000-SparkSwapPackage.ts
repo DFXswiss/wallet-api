@@ -7,10 +7,11 @@ import { SPARK_RENEW_TRIGGER } from './1799380000000-SparkSendRenew';
  * column of `spark_send_request`:
  *
  * - `swap_package`: the SDK's unsigned `swap` package of the prepare, with exactly the leaves whose value is
- *   `swap_sats`. At the confirmation the sync service carries out this package, as long as its leaves are still held
- *   with the same value; it does not build the swap anew, because SDK 0.28.3 picks the leaves of a swap in the order
- *   its tree store returns them, which a refresh of the leaves changes (`swap-changed` with nothing changed by the
- *   user). The sync service writes it, together with `swap_sats`.
+ *   `swap_sats`. At the confirmation the sync service carries out this package while its leaves are still held with
+ *   the same value; otherwise it builds the swap anew and carries that out only when it gives away exactly the
+ *   confirmed value; otherwise the send is renewed. The package is kept because SDK 0.28.3 picks the leaves of a swap
+ *   in the order its tree store returns them, which a refresh of the leaves changes, so a swap built anew can differ
+ *   with nothing changed by the user. The sync service writes it, together with `swap_sats`.
  *
  * The trigger function of a renewal (`SPARK_RENEW_TRIGGER`) is replaced by one that clears this column as well: a send
  * that is `requested` again is prepared anew, with a new swap the user confirms again. The sync service renews a

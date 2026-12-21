@@ -1728,9 +1728,16 @@ describe('SparkWallets jobs', () => {
       context.sdk.buildUnsignedTransferPackage.mockResolvedValueOnce(swap());
       await context.wallets.requests();
       await context.wallets.idle();
-      // Without leaves nothing can be checked: the swap built now has no sign context either, and the send ends.
+      // Without leaves nothing can be checked: the swap built now has no sign context either, so nothing is signed and
+      // the send is offered anew (its prepare then ends it as `sign-context`, before the user is asked).
       expect(context.sdk.publishSignedTransferPackage).not.toHaveBeenCalled();
-      expect(context.store.failSend.mock.calls).toEqual([['s1', 'sign-context']]);
+      expect(context.store.failSend).not.toHaveBeenCalled();
+      expect(context.store.reofferSwap.mock.calls).toEqual([['s1']]);
+      expect(context.log.entries.find((entry) => entry.message === 'spark swap offered again')?.fields).toEqual({
+        send: 's1',
+        reason: 'sign-context',
+        reoffered: true,
+      });
     });
 
     it.each([
@@ -1768,6 +1775,59 @@ describe('SparkWallets jobs', () => {
       await wallets.requests();
       await wallets.idle();
       expect(store.reofferSwap.mock.calls).toEqual([['s1']]);
+      expect(sdk.publishSignedTransferPackage).not.toHaveBeenCalled();
+    });
+
+    // README.md, "Leaf swap after the confirmation": a confirmed swap that can no longer be carried out as shown is
+    // offered anew, also when the swap built now is one the device would refuse or that cannot be asked for.
+    it('offers the swap anew, and ends nothing, when the kept leaves are gone and the swap built now is over the cap', async () => {
+      const { wallets, store, sdk, labels, leafValues, unavailableLeaves, log } = await confirmed();
+      unavailableLeaves.add('mid');
+      leafValues.set('large', 1_000_001);
+      sdk.buildUnsignedTransferPackage.mockResolvedValueOnce(swap('swap-2', ['large']));
+      await wallets.requests();
+      await wallets.idle();
+      expect(store.reofferSwap.mock.calls).toEqual([['s1']]);
+      expect(store.failSend).not.toHaveBeenCalled();
+      expect(labels.map((label) => label.method)).not.toContain('prepareTransfer');
+      expect(sdk.publishSignedTransferPackage).not.toHaveBeenCalled();
+      expect(log.entries.filter((entry) => entry.message === 'spark swap offered again').map((e) => e.fields)).toEqual([
+        { send: 's1', reason: 'swap-cap', reoffered: true },
+      ]);
+      expect(log.entries.filter((entry) => entry.message === 'spark send ended')).toEqual([]);
+    });
+
+    it('offers the swap anew when the kept leaves are gone and the swap built now covers more leaves than the cap', async () => {
+      const { wallets, store, sdk, labels, leafValues, unavailableLeaves, log } = await confirmed({
+        ...CONFIRMED,
+        amountSat: 1020,
+      });
+      unavailableLeaves.add('mid');
+      // 49 leaves of 21 sats: 48 of them do not reach amount plus fee (1,023), so none can be taken out.
+      const many = Array.from({ length: MAX_SIGN_LEAVES + 1 }, (_, index) => `many-${index}`);
+      many.forEach((id) => leafValues.set(id, 21));
+      sdk.buildUnsignedTransferPackage.mockResolvedValueOnce({ ...swap('swap-2', many), amountSat: 1020 });
+      await wallets.requests();
+      await wallets.idle();
+      expect(store.reofferSwap.mock.calls).toEqual([['s1']]);
+      expect(store.failSend).not.toHaveBeenCalled();
+      expect(labels.map((label) => label.method)).not.toContain('prepareTransfer');
+      expect(log.entries.find((entry) => entry.message === 'spark swap offered again')?.fields).toEqual({
+        send: 's1',
+        reason: 'leaf-limit',
+        reoffered: true,
+      });
+    });
+
+    it('ends the send, and offers nothing anew, when reading the leaves of the swap built now fails', async () => {
+      const { wallets, store, sdk, leaves, unavailableLeaves } = await confirmed();
+      unavailableLeaves.add('mid');
+      jest.spyOn(leaves, 'nodes').mockRejectedValueOnce(new Error('database unavailable'));
+      sdk.buildUnsignedTransferPackage.mockResolvedValueOnce(swap());
+      await wallets.requests();
+      await wallets.idle();
+      expect(store.reofferSwap).not.toHaveBeenCalled();
+      expect(store.failSend).toHaveBeenCalledTimes(1);
       expect(sdk.publishSignedTransferPackage).not.toHaveBeenCalled();
     });
 

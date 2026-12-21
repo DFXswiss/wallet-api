@@ -888,8 +888,10 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
   the Full-Stack test). Without a kept swap (a send prepared before the swap was kept) or with one that no longer holds,
   the swap is built anew (with the leaves the total does not need taken out) and carried out only when, with the
   confirmed amount and fee, it gives away exactly the confirmed value; its leaves may be others of that value
-  (`spark swap carried out` logs `plan` `kept` or `built`). When neither holds, or amount or fee changed, or the leaves
-  add up by now to another payment, nothing is signed: the send is renewed (`requested` again; the renewal trigger
+  (`spark swap carried out` logs `plan` `kept` or `built`). When neither holds (also when the swap built now cannot be
+  asked for: `swap-cap`, `leaf-limit`, `sign-context`, logged as the reason; the prepare that follows ends such a send
+  before the user is asked), or amount or fee changed, or the leaves add up by now to another payment, nothing is
+  signed: the send is renewed (`requested` again; the renewal trigger
   clears package, swap, kept swap and confirmation), prepared with the swap of then, and the device asks the user
   again. Every end and every offer anew is logged with the send id and its code or reason (`spark send ended` with
   the step `prepare` or `swap`, `spark swap offered again`). The ends, each `failed` with its code and none swapped a

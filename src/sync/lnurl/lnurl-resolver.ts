@@ -146,7 +146,8 @@ function readPayRequest(target: LnurlTarget, answer: unknown, now: number): Scan
     ...(target.address ? { address: target.address } : {}),
     link: target.url.toString(),
     host: target.url.host,
-    ...(lnurlpId(callbackUrl) ? { linkId: lnurlpId(callbackUrl) } : {}),
+    // `dfxCallbackPath` above holds only for `/v1/lnurlp/cb/<id>`, so the callback always names the id.
+    linkId: lnurlpId(callbackUrl) as string,
     callback: callbackUrl.toString(),
     metadata,
     description: plainDescription(metadata),

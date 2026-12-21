@@ -91,8 +91,8 @@ harness). It is on by default for an OpenCryptoPay link: without `get` such a pa
 created, and a request that gets no answer (offline, CORS, a 4xx) refuses it after the user's yes; nothing is signed
 in either case. A dishonest sync service's own invoice with the genuine amount and metadata is caught here (red on the
 heads before D1; tests "the direct check (D1)" of `spark-dishonest-server-lnurl.test.ts`). wallet-api needs no change
-for it: it hands over host, link id, quote id and callback as before, and the device does not use them for its
-request.
+for it: it hands over host, link id, quote id and callback as before; for its request the device uses only the quote
+id of them (point 2 above), and takes host and link id from the scanned text and its own host list.
 
 ## 4. Host list
 

@@ -202,8 +202,10 @@ function sendView(row: SendRow) {
     invoiceExpiresAt: iso(sendExpiresAt(row)),
     // A send of a scanned LNURL-pay or OpenCryptoPay link: the lookup and its offer as it was when the send was made
     // (docs/spark-scan-to-pay.md). The device reads from it what it checks before it signs: the invoice (also the
-    // destination), the metadata and its hash, merchant, fiat, quote and expiry, and the link, host, link id and
-    // callback with which it asks the DFX API for the same invoice itself (section 3, owner decision D1 of 2026-12-17).
+    // destination), the metadata and its hash, merchant, fiat, quote and expiry. For its own request of the same
+    // invoice at the DFX API (section 3, owner decision D1 of 2026-12-17) it takes host and link id from the scanned
+    // text and its own host list, and from the offer only the quote id; link, host, link id and callback of the offer
+    // are not used for that request.
     lnurl: lnurl ? { lookupId: lnurl.lookupId, offer: lnurl.offer } : null,
     ...fiatView(fiat),
     createdAt: iso(row.createdAt),

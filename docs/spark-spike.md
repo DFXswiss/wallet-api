@@ -494,8 +494,9 @@ swap cannot run while a send is prepared; it follows the user's yes:
    the confirmed value to swap and still a swap the device takes (logged as `plan` `kept`). Without a kept package (a
    send prepared before it was kept) or with one that no longer holds, it builds the swap anew, with the leaves the
    total does not need taken out, and carries it out only when it gives away exactly the confirmed value (`built`; its
-   leaves may be others of that value). Otherwise (amount or fee changed, or the swap built anew is worth another
-   value; logged reasons `amount`, `fee`, `leaves`) nothing is signed and the send is offered anew (README.md, "Leaf
+   leaves may be others of that value). Otherwise (amount or fee changed, the swap built anew is worth another value,
+   or it cannot be asked for; logged reasons `amount`, `fee`, `leaves`, `swap-cap`, `leaf-limit`, `sign-context`)
+   nothing is signed and the send is offered anew (README.md, "Leaf
    swap after the confirmation"). The device signs the swap as a sign request of the send
    (`prepareTransfer`, job `send`, with the `swap` context); the SDK publishes it and claims the leaves that come
    back (`prepareClaim` with the `claim` context, `signFrost`, `signMessage`, all in the job of the send).
