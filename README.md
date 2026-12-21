@@ -91,6 +91,15 @@ Required variables:
 
 Optional variables:
 
+- `WALLET_LOC_PROFILE` (`loc` only): `dev` or `stg`, the test profile of a local or isolated run such as the full-stack
+  harness of DFXswiss/app. With it, a `loc` run takes the relying parties (`PASSKEY_RP_ID`, `PASSKEY_ORIGIN`,
+  `PASSKEY_LOCAL_ORIGIN` as that environment accepts them), the CORS origins, and the switch file
+  (`src/config/environments/<profile>.ts`: families, lookups, features) of that environment, in wallet-api and in the
+  sync service alike. Everything else stays `loc`: the Bitcoin networks (section "Bitcoin networks", so `BitcoinRegtest`
+  and `BitcoinTestnet4` stay answered and synced), the Waystone environments, and every other rule that names `loc`.
+  Unset or empty: no profile. Any other value stops boot (`WALLET_LOC_PROFILE must be dev or stg`), and so does any
+  value on `dev`, `stg`, or `prd` (`WALLET_LOC_PROFILE is allowed only when ENVIRONMENT is loc`): a hosted environment
+  never runs with a profile.
 - `PORT`: listening port, default `3000`.
 - `PASSKEY_RP_ID` and `PASSKEY_ORIGIN`: the WebAuthn relying party pair. Passkey routes return 503 until it is valid.
 - `PASSKEY_LOCAL_ORIGIN` (`stg` and `dev` only): a second relying party for the app run on a developer's machine
@@ -112,8 +121,8 @@ Optional variables:
   login proof (`verifier`). Changing either one makes every existing e-mail account unreachable (only its recovery
   words still open its funds): set them once per environment and keep them; there is no rotation.
 - `ESPLORA_BASE_URLS` and `ESPLORA_REGTEST_URL` are no longer read: no route forwards to Esplora (steps 3, 5, and 6
-  of docs/sync-migration-plan.md). `BitcoinRegtest` is answered on `stg`, `dev`, and `loc` and answers 404
-  `EsploraNotConfigured` on `prd`; the sync service reads the chain over Electrum (docs/sync-service.md).
+  of docs/sync-migration-plan.md). Which blockchains the Bitcoin routes answer is section "Bitcoin networks"; the sync
+  service reads the chain over Electrum (docs/sync-service.md).
 - `WAYSTONE_REGTEST_NODE_RPC_PORT`, `WAYSTONE_REGTEST_NODE_COOKIE_PATH` and `WAYSTONE_REGTEST_EXPLORER_URL`: the
   patched regtest node of the Waystone experiment (feature `waystoneRegtest`). The live regtest path stays off, its
   routes answering 503 `WaystoneNodeUnavailable` and the sync service having no job for the node, until both node
@@ -206,7 +215,7 @@ The routes per family:
   `balance-history`, `descriptor`, `fees`, `prepare`, `prepare/:prepareId/cancel`, `prepare/:prepareId/confirm/begin`,
   `submit`, `outgoing/:txid/cancel`, `transactions/:txid/receipt`), and every `/v1/wallet/ultra/:blockchain/*` route (`descriptor`, `account`, `prepare`,
   `combine`, `submit`). The Esplora, Bitcoin and Ultra routes belong to this family for every blockchain id
-  (`Bitcoin`, `BitcoinTestnet4`, `BitcoinRegtest`, and any other id); the family check comes before
+  (`Bitcoin`, `BitcoinMutinynet`, `BitcoinTestnet4`, `BitcoinRegtest`, and any other id); the family check comes before
   the blockchain lookup, so an unknown id answers 403 rather than 404 while the family is off.
   `GET /v1/wallet/esplora/:blockchain/*` needs no session and answers only the paths in "Esplora proxy" below, from the
   database.
@@ -228,7 +237,7 @@ The lookups reach no other service. `walletLookups` of `src/config/environments/
 [docs/sync-migration-plan.md](docs/sync-migration-plan.md)); any other value stops boot.
 
 **LNURL lookups** (scan to pay, [docs/spark-scan-to-pay.md](docs/spark-scan-to-pay.md)). `POST /v1/wallet/lnurl/lookups`
-writes what the user scanned to `lnurl_lookup` (migration `1799300000000-LnurlLookup`); the sync service resolves it at
+writes what the user scanned to `lnurl_lookup` (migration `1799400000000-LnurlLookup`); the sync service resolves it at
 the listed DFX API host (`src/config/lnurl-hosts.ts`, without a login) and writes the result. A third-party server is
 no lookup (owner decision D2, reversed flow): the destination check answers it with `resolver` `device`, the device
 fetches its invoice itself and sends it as a BOLT11 destination; `GET
@@ -409,15 +418,15 @@ field or value of a route that stays on refuses it while off as named below, wit
   `POST /v1/wallet/wallets/descriptor`. Its route also needs `walletManagement`. While it is off, the route answers 403
   `WalletFeatureDisabled` before the session check, a `Wallet` has no field `name`, and a `name` of a create request is
   ignored, as every unknown field was before the feature. Names stored while it was on stay in the database.
-- `walletSettings`: `GET` and `POST /v1/wallet/settings`, the settings of the account (its display currency), stored by
-  this service instead of on the device (section "Wallet settings").
+- `walletSettings`: `GET` and `POST /v1/wallet/settings`, the settings of the account (its display currency, its
+  expert mode and its network mode), stored by this service instead of on the device (section "Wallet settings").
 - `waystoneRegtest`: `POST /v1/wallet/waystone/regtest/prepare` and `POST /v1/wallet/waystone/regtest/verify`, a
   regtest-only P2MR (BIP-360) experiment for the Waystone proposal, and the five routes of its live regtest path
   (`/v1/wallet/waystone/regtest/live/*`) with the sync job of the patched regtest node (section "Waystone regtest
   experiment"). While it is off, every route answers 403 `WalletFeatureDisabled` before the session check and the
-  sync service has no job for the node. While it is on, every route answers 403 `WaystoneRegtestUnavailable` where
-  this service does not answer `BitcoinRegtest` (on `prd`), and the live routes need the node variables of section
-  "Live regtest path" (503 `WaystoneNodeUnavailable` without them).
+  sync service has no job for the node. While it is on, every route answers 403 `WaystoneRegtestUnavailable` outside
+  the environments of the experiment (`stg`, `dev`, `loc`), so on `prd`, and the live routes need the node variables
+  of section "Live regtest path" (503 `WaystoneNodeUnavailable` without them).
 - `waystoneWelcomeGrant`: the once-only welcome grant of 10000 sats on the shared Waystone DEV network to the stable
   live address of a new account (section "Welcome grant"). It has no route of its own and acts only with
   `waystoneRegtest`, in the shared mode, on `dev` and `loc`. While it is off, `stableAddress: true` of
@@ -461,8 +470,8 @@ wallet.
 }
 ```
 
-- `networks[].id` is the blockchain id of the Bitcoin routes (`Bitcoin`, `BitcoinTestnet4`, `BitcoinRegtest`);
-  `family` is the wallet family of "Wallet families"; `testnet` marks a test network.
+- `networks[].id` is the blockchain id of the Bitcoin routes (`Bitcoin`, `BitcoinMutinynet`, `BitcoinTestnet4`,
+  `BitcoinRegtest`); `family` is the wallet family of "Wallet families"; `testnet` marks a test network.
 - `assets[].id` is the stable key `<network id>:<symbol>`, for example `Bitcoin:BTC`. Other tables and clients store
   exactly this text to name an asset.
 - `type` is `native` (the coin of the network, `contractAddress` null; at most one per network) or `token` (with its
@@ -474,11 +483,14 @@ wallet.
   list reads it again at every start instead of relying on `updatedAt` alone.
 
 Left out of the answer: every network and asset of a family that is off (they stay stored and are returned once the
-family is switched on), and the test networks with their assets on `prd`, where the sync service syncs Bitcoin mainnet
-only. There is no route that adds, changes, or removes an entry. While the feature `assetList` is off (section
-"Features"), the route answers 403 `WalletFeatureDisabled`.
+family is switched on), and every test network with its assets that the Bitcoin routes do not answer in the
+environment (section "Bitcoin networks"): on `dev`, `stg`, and `prd` alike the answer has `Bitcoin` and
+`BitcoinMutinynet`, and only `loc` adds `BitcoinTestnet4` and `BitcoinRegtest`. There is no route that adds, changes,
+or removes an entry. While the feature `assetList` is off (section "Features"), the route answers 403
+`WalletFeatureDisabled`.
 
-The list today: BTC on `Bitcoin`, `BitcoinTestnet4`, and `BitcoinRegtest`, with send and receive. Stored
+The list today: BTC on `Bitcoin`, `BitcoinMutinynet` (migration `1799283000000-BitcoinMutinynet`), `BitcoinTestnet4`,
+and `BitcoinRegtest`, with send and receive. Stored
 without send and receive until the service supports them: ETH on `Ethereum` (family `evm`) and BTC on `Spark` (family
 `spark`).
 
@@ -490,8 +502,8 @@ backed by a mainnet network of the registry with the same name and family.
 
 The Breez SDK runs in the sync service; the device only signs ([docs/spark-spike.md](docs/spark-spike.md)). These
 routes connect the two through the database of wallet-api only: they read and write the Spark tables of migrations
-`1798200000000-SparkWallet`, `1798360000000-SparkIdentityProof`, `1799280000000-SparkSendRenew`,
-`1799290000000-SparkSendSignContext`, `1799320000000-SparkReceiveFiat` and `1799340000000-SparkSendConfirmation`,
+`1798200000000-SparkWallet`, `1798360000000-SparkIdentityProof`, `1799380000000-SparkSendRenew`,
+`1799390000000-SparkSendSignContext`, `1799420000000-SparkReceiveFiat` and `1799440000000-SparkSendConfirmation`,
 read the Lightning-address table of `1799240000000-SparkLightningAddress` and the current price the sync service
 keeps (`price_quote`, for a send amount in fiat), and reach nothing else.
 
@@ -620,7 +632,7 @@ whose quote or invoice has run out answers 410 `SparkInvoiceExpired`, at the sen
 send/:id/signature` stores nothing then) and at a renewal of the send: the way on is `POST
 /v1/wallet/lnurl/lookups/:id/renew`, a new lookup with the amount the user saw (a changed amount ends it
 `amountChanged`), and a new send. The send keeps the lookup and its offer as they were (`spark_send_request.lnurl_lookup_id`,
-`lnurl_offer`, migration `1799310000000-SparkSendLookup`) and answers them as `lnurl: { lookupId, offer }` (null for
+`lnurl_offer`, migration `1799410000000-SparkSendLookup`) and answers them as `lnurl: { lookupId, offer }` (null for
 every other send); `invoiceExpiresAt` is the earlier of the invoice's and the offer's expiry. The offer carries what the
 device checks before it signs, and the link, host, link id, callback and quote with which it can ask the DFX API for
 the same invoice itself (owner decision D1 of 2026-12-17: the device fetches that invoice from the DFX API and signs
@@ -807,12 +819,12 @@ A renewed send keeps its `id`, `destination`, `amountSats`, `amountFiat`, `rate`
 Its `package`, `amountSat`, `feeSat`, `target`, `paymentId`, `errorCode`, `preparedAt`, and `expiresAt` are `null`
 again until the sync service has prepared a new package, and the time the sync service waits for a device session
 (`SPARK_REQUEST_TIMEOUT_SECONDS`) starts again. The database carries the renewal out itself (a trigger of migration
-`1799280000000-SparkSendRenew`): only a send that is `prepared` or `expired` and has no signature can go back to
+`1799380000000-SparkSendRenew`): only a send that is `prepared` or `expired` and has no signature can go back to
 `requested`, for the endpoints and the sync service alike, and its old package is cleared in the same step. A send
 with a signature is therefore never prepared again, and nothing is published twice: the sync service publishes only a
 `signed` send, once (docs/sync-service.md, "Publishing once"). The endpoints need no new right for it: they may still
 write only `status`, `signature`, `signed_at`, `error_code`, and `updated_at` of a send, and may newly insert
-`client_request_id` and the four fiat columns. Migration `1799290000000-SparkSendSignContext` adds `sign_context`,
+`client_request_id` and the four fiat columns. Migration `1799390000000-SparkSendSignContext` adds `sign_context`,
 `swap_sats`, `confirmed_at`, and `swap_started_at`: the endpoints may update `confirmed_at` and none of the others,
 the sync service the other three and never `confirmed_at`, so the sync service cannot confirm a swap for the user.
 
@@ -1057,7 +1069,7 @@ confirmed with the passkey before the device signs anything:
    `TransactionConfirmationInvalid` for one that is not a fresh confirmation of this account and session for exactly
    this send as it is prepared now: another passkey, another send, another fee, a used challenge), then used up in the
    transaction that stores `passkey_confirmed_at`, `confirmed_amount_sat` and `confirmed_fee_sat` (migration
-   `1799340000000-SparkSendConfirmation`), only while the send still has exactly that amount, fee and swap. A send that
+   `1799440000000-SparkSendConfirmation`), only while the send still has exactly that amount, fee and swap. A send that
    waits for its leaf swap is confirmed for the swap in the same statement. A repeat for a send confirmed with its
    current amount and fee answers the send and checks nothing again.
 3. `POST /v1/wallet/spark/send/:id/signature` stores only the signature of a package whose `amountSat` and `feeSat` are
@@ -1079,7 +1091,7 @@ answer carries `Cache-Control: no-cache` and `Last-Modified`, the time the sync 
 Esplora's format, so a client reads the age there (the tip row is rewritten every few seconds while the sync service
 runs, the fee row every minute). The only client is `WalletApi.esplora` of @dfx.swiss/core, documented with
 `blocks/tip/height`; neither the app nor @dfx.swiss/wallet calls it. The checks run in this order: family (403
-`WalletFamilyDisabled`), blockchain (404 `EsploraNotConfigured`: unknown, or `BitcoinRegtest` on `prd`), path and query
+`WalletFamilyDisabled`), blockchain (404 `EsploraNotConfigured`: unknown, or not answered in the environment, section "Bitcoin networks"), path and query
 shape (400 `EsploraPathInvalid`), allowlist (403 `EsploraPathNotAllowed`); an allowlisted path with a query answers
 400 `EsploraPathInvalid`. There is no raw broadcast route: a signed transaction goes out only through
 `POST /v1/wallet/bitcoin/:blockchain/submit` and the sync service (step 6 of docs/sync-migration-plan.md).
@@ -1134,7 +1146,7 @@ the currency, and `stale` is `true` once that price was synced more than 60 seco
 passkey app shows it next to the amount a user types in.
 
 `blockchain` (optional) names the Bitcoin blockchain of the sats, as the `:blockchain` of the Bitcoin routes does.
-`testValue` is `true` for `BitcoinTestnet4` and `BitcoinRegtest`: their coins have no market value, and `value` uses
+`testValue` is `true` for a test network (`BitcoinMutinynet`, `BitcoinTestnet4`, `BitcoinRegtest`): their coins have no market value, and `value` uses
 the BTC mainnet price, as `balance-history` and the portfolio mark it. It is `false` for `Bitcoin` and without
 `blockchain`.
 
@@ -1150,8 +1162,8 @@ Checks, in this order:
 - 400 `CurrencyInvalid`: `currency` missing, repeated, or not exactly `chf`, `eur`, or `usd`.
 - 400 `SatsInvalid`: `sats` missing, repeated, or not an integer from 0 to 2,100,000,000,000,000 (21 million BTC)
   without leading zeros or signs (for example `""`, `"01"`, `"1.5"`, `"-1"`).
-- 404 `EsploraNotConfigured`: `blockchain` given but empty, repeated, unknown, or `BitcoinRegtest` on `prd` (the rule
-  of the `:blockchain` of the Bitcoin routes).
+- 404 `EsploraNotConfigured`: `blockchain` given but empty, repeated, unknown, or not answered in the environment (the
+  rule of the `:blockchain` of the Bitcoin routes, section "Bitcoin networks").
 - 503 `PricesNotSynced`: no price of `currency` is stored.
 
 ## Prices
@@ -1476,11 +1488,38 @@ Every route is `/v1/wallet/bitcoin/:blockchain/...` and belongs to the `bitcoin`
 JSON body parser (a JSON body that cannot be parsed answers 400, one over 1 MB answers 413 `PayloadTooLarge`;
 a body of any other content type, form bodies included, is not read and is not checked for size), every route answers 403 `WalletFamilyDisabled` before the session check, validation, the blockchain lookup, database access,
 and any other work. While it is on, every route requires a wallet session (`Authorization: Bearer <token>`).
-`:blockchain` is `Bitcoin`, `BitcoinTestnet4`, or `BitcoinRegtest`, `BitcoinRegtest` only on `stg`, `dev`, and `loc`;
-any other id answers 404 `EsploraNotConfigured`. For `prepare` and `submit` a known id the sync service does not sync
+`:blockchain` is a blockchain of the environment (section "Bitcoin networks" below): `Bitcoin` or `BitcoinMutinynet`
+on `dev`, `stg`, and `prd` alike, and also `BitcoinTestnet4` or `BitcoinRegtest` on `loc`; any other id answers 404
+`EsploraNotConfigured`. For `prepare` and `submit` a known id the sync service does not sync
 answers 503 `ChainSyncStale`. Wallet addresses must be P2WPKH on that
 network (`bc1q`, `tb1q`, `bcrt1q`); bech32 addresses are accepted in all lower or all upper case and are returned in
 lower case. All amounts are integer sats.
+
+### Bitcoin networks
+
+One list decides, per environment, which blockchains the Bitcoin routes (`/v1/wallet/bitcoin/:blockchain/*`, the Ultra
+and Esplora routes, `balance-history`, the receipts, `blockchain` of the price value and of the wallets), the asset
+list (section "Assets") and the sync service (docs/sync-service.md, `SYNC_BITCOIN_BLOCKCHAINS`) know:
+`bitcoinBlockchainsOf` of `src/bitcoin/chain/chain-networks.ts`.
+
+| Blockchain         | Network                                                      | Addresses         | Environments               |
+| ------------------ | ------------------------------------------------------------ | ----------------- | -------------------------- |
+| `Bitcoin`          | mainnet                                                      | `bc1q`, coin 0'   | `dev`, `stg`, `prd`, `loc` |
+| `BitcoinMutinynet` | Mutinynet (<https://mutinynet.com>), a signet of 30-s blocks | `tb1q`, coin 1'   | `dev`, `stg`, `prd`, `loc` |
+| `BitcoinTestnet4`  | testnet4                                                     | `tb1q`, coin 1'   | `loc` only                 |
+| `BitcoinRegtest`   | regtest                                                      | `bcrt1q`, coin 1' | `loc` only                 |
+
+The hosted environments `dev`, `stg`, and `prd` answer the same two blockchains, so the wallet's mainnet and testnet
+modes (`networkMode` of section "Wallet settings") work the same on each. Testnet4 and regtest are for local
+development and the isolated tests: everywhere else their routes answer 404 `EsploraNotConfigured`, they are not in
+the asset list, and the sync service refuses to start with them. The Waystone regtest experiment has its own node,
+routes and environments (section "Waystone regtest experiment") and does not depend on this list.
+
+Mutinynet and testnet4 share the address format (`tb`), so an address of one is accepted as a destination on the
+other: nothing in an address tells two test networks apart. A `bc1` or a `bcrt1` address on Mutinynet, and a `tb1`
+address on mainnet, answer 400 `DestinationWrongNetwork`. A test network without a stored fee estimate uses the fallback
+rates (fast 3, normal 2, slow 1 sat/vB) in every environment alike; mainnet never has one. Its coins have no market
+value (`testValue: true`).
 
 Errors have the shape `{ statusCode, code, message }`. For the codes listed below, `message` repeats `code`. The codes that `account`,
 `prepare`, `prepare/:prepareId/cancel`, `submit` and `outgoing/:txid/cancel` raise themselves are in the catalog `src/common/wallet-error-catalog.ts`; on every route that
@@ -1512,7 +1551,7 @@ Request: `{ "descriptor": string, "importId"?: string }`. Without `importId` it 
 account descriptor for receive and change (with `importId` see the paragraph on imported seeds below):
 `wpkh([fingerprint/84h/coin h/account h]xpub/<0;1>/*)` (`tpub` on testnet and regtest), checksum optional and checked
 when given. The origin is required and is the BIP-84 account path of the network (coin type 0 on `Bitcoin`, 1 on
-`BitcoinTestnet4` and `BitcoinRegtest`), and the key is at its depth (3). Never a private key. Response 201:
+`BitcoinMutinynet`, `BitcoinTestnet4` and `BitcoinRegtest`), and the key is at its depth (3). Never a private key. Response 201:
 `{ descriptorId, descriptor, scannedAt }`; `descriptor` is the stored form (hardened steps written `h`, the fingerprint
 in lower case, with its checksum), and `scannedAt` is null until the sync service has scanned the gap limit. The sync
 service derives the addresses and keeps 20 unused ones after the last used one per chain. A descriptor is identified
@@ -1651,7 +1690,7 @@ Errors:
 - 404 `DescriptorNotRegistered`: no `addresses`, no `receiveAddresses` and no registered descriptor of the wallet (also
   for an `importId` that is not the account's), or, for a wallet of section "Wallets", no fixed address of it on the
   blockchain or of the `scriptType`.
-- 404 `EsploraNotConfigured`: unknown `:blockchain`, or `BitcoinRegtest` on `prd`.
+- 404 `EsploraNotConfigured`: unknown `:blockchain`, or one the environment does not answer (section "Bitcoin networks").
 - 409 `TooManyAddresses`: the addresses new to the wallet account would take it over 1000 addresses of the
   blockchain it requested within the last 30 days (the kept requests of fixed wallet addresses included), or would take the requests of all accounts waiting for their first
   sync over 1000 and one of them is the wallet account's (ask again once its addresses stopped `syncing`, or 24 hours after their request at the latest).
@@ -1702,7 +1741,7 @@ Response 200:
   from the source counts at its own time), and `pricesStale` is `true` once that series is older than its limit for the
   period (the same limits and values as `freshness` of "BTC price history"). A stale series is still used for `fiat`;
   `complete` is about the chain only.
-- `testValue` is `true` on `BitcoinTestnet4` and `BitcoinRegtest`: their coins have no market value, and `fiat` uses
+- `testValue` is `true` on a test network (`BitcoinMutinynet`, `BitcoinTestnet4`, `BitcoinRegtest`): their coins have no market value, and `fiat` uses
   the BTC mainnet price. It is `false` on `Bitcoin`.
 - The answer carries `Cache-Control: no-store`.
 
@@ -1726,7 +1765,7 @@ Errors:
 - 400 `PeriodInvalid`: `period` is not exactly `1d`, `1w`, `1m`, `1y`, or `all`.
 - 400 `ImportIdInvalid`, 400 `WalletSelectorInvalid`: as for `account`.
 - 404 `DescriptorNotRegistered`: no `addresses` and no registered descriptor of the wallet.
-- 404 `EsploraNotConfigured`: unknown `:blockchain`, or `BitcoinRegtest` on `prd`.
+- 404 `EsploraNotConfigured`: unknown `:blockchain`, or one the environment does not answer (section "Bitcoin networks").
 - 409 `TooManyAddresses`: as for `account`.
 - 429 `BalanceHistoryRateLimited`: the account sent 10 requests in the last minute to this instance.
 - 503 `PricesNotSynced`: the price series is not in the database yet.
@@ -1774,7 +1813,7 @@ It states:
   series of `price_point` that has one within the tolerance of that series (10 minutes, two steps, for `1d`, an hour for
   `1w` and `1m`, a day for `1y` and `all`). Without such a price the receipt states no fiat value and says why; it never
   estimates one. A pending transaction, a confirmed one whose block time is not known yet, and a transaction on
-  `BitcoinTestnet4` or `BitcoinRegtest` (no market value) get no fiat value either, each with its reason. The rate is
+  a test network (no market value) get no fiat value either, each with its reason. The rate is
   the stored price rounded half up to six significant digits but at least to cents (the price of BTC to cents), and fiat
   values are the amounts times exactly that rate, rounded half up to cents;
 - the chain transaction: its id, block, block hash, and confirmations.
@@ -1807,7 +1846,7 @@ Errors:
 - 400 `LanguageInvalid`: `language` given twice or not exactly `de`, `en`, `fr`, or `it`.
 - 400 `ImportIdInvalid`: `importId` given twice or not a lower-case UUID.
 - 403 `WalletFeatureDisabled`: the feature `chainReceipts` is off in this environment.
-- 404 `EsploraNotConfigured`: unknown `:blockchain`, or `BitcoinRegtest` on `prd`.
+- 404 `EsploraNotConfigured`: unknown `:blockchain`, or one the environment does not answer (section "Bitcoin networks").
 - 404 `TransactionNotFound`: no transaction of the chosen wallet with this id on this blockchain.
 - 409 `TransactionDropped`: the transaction left the mempool without a block; there is nothing to give a receipt for.
 - 429 `ReceiptRateLimited`: the account asked for 10 receipts in the last minute to this instance.
@@ -1829,9 +1868,10 @@ subtracting 0.005 sat/vB (no further rounding: 0.2 and 0.2049 give 0.2, 0.2051 g
 0.1 (the minimum relay fee rate of Bitcoin Core since 29.1), and with `fast >= normal >= slow`. `source` is `sync`; `syncedAt` is when they were stored, and `stale` is true when that is
 more than 2 minutes ago.
 
-When there is no estimate (regtest usually has none), `BitcoinTestnet4` and `BitcoinRegtest` use the fallback
-`{ fast: 3, normal: 2, slow: 1 }` with `source: "fallback"`, outside `prd` only. `Bitcoin` has no fallback in any
-environment and nothing has one on `prd`: those answer 503 `FeeEstimatesUnavailable`.
+When there is no estimate (a signet or regtest often has none), the test networks (`BitcoinMutinynet`, `BitcoinTestnet4`,
+`BitcoinRegtest`) use the fallback `{ fast: 3, normal: 2, slow: 1 }` with `source: "fallback"`, in every environment
+alike. `Bitcoin` has no fallback in any
+environment: it answers 503 `FeeEstimatesUnavailable`.
 
 While the feature `customFeeRate` is on (section "Features"), the answer adds `custom: { min, max }`, the bounds
 in sat/vB (multiples of 0.1) of a custom rate (`feeRateSatPerVb` of `POST prepare`), both included, from the same
@@ -1862,8 +1902,8 @@ electrs 0.12 answers one pair per power-of-two band of whole sat/vB, labelled wi
 `nextBlock` is one above the label of the band at which the vsize from the top reaches 10,000 vB, so less than
 10,000 vB of the mempool pays as much or more; at least `fast`, at most 1000; `fast` when the mempool is smaller.
 Without a stored histogram (a server that refuses the method, or before the first fee run) there is no `nextBlock`.
-Outside `prd`, an answer with the fallback rates (`source: "fallback"`) still takes `nextBlock` from a stored
-histogram, without checking its age (`stale` is false there).
+An answer with the fallback rates (`source: "fallback"`, a test network, in every environment alike) still takes
+`nextBlock` from a stored histogram, without checking its age (`stale` is false there).
 
 How the depth was chosen, and what it does not promise (DFXswiss/wallet-api#167): on 5,081 mempool states of
 mempool.space between 2026-11-06 and 2026-12-14 (its statistics of one day, one week and one month), the rate this
@@ -1887,7 +1927,7 @@ DFX's node, whose policy and view of unconfirmed transactions can differ. The st
 month overlap in time; the scripts of the backtest are not kept, so whether overlapping states were counted once can
 no longer be verified, and the figures above may count some states twice.
 
-Errors: 404 `EsploraNotConfigured` (unknown `:blockchain`, or `BitcoinRegtest` on `prd`); 503
+Errors: 404 `EsploraNotConfigured` (unknown `:blockchain`, or one the environment does not answer); 503
 `FeeEstimatesUnavailable`.
 
 ### `POST prepare`
@@ -2069,7 +2109,7 @@ prices, as the passkey app shows them on its review and confirmation of the paym
 
 Each value is computed like `GET /v1/wallet/prices/btc/value` (section "BTC value") from the sats of the prepared
 payment. A currency without a stored price is left out; `sourceTime` and `stale` are those of the oldest of the prices,
-as `GET /v1/wallet/prices` names them. `testValue` is `true` on `BitcoinTestnet4` and `BitcoinRegtest`: their coins
+as `GET /v1/wallet/prices` names them. `testValue` is `true` on a test network (`BitcoinMutinynet`, `BitcoinTestnet4`, `BitcoinRegtest`): their coins
 have no market value and are valued at the BTC mainnet price, as in `balance-history`; it is `false` on `Bitcoin`.
 Without any stored price, or when the prices cannot be read, `fiat` is left out:
 a payment never fails because of prices. The prices are read after the payment is stored and the spend lock is
@@ -2101,7 +2141,7 @@ Errors:
   belongs to that import, a fixed address of a private-key wallet of the account to that wallet, any other to the
   passkey wallet, also one another account's descriptor derives). A payment spends one wallet; its outgoing row records
   which.
-- 404 `EsploraNotConfigured`: unknown `:blockchain`, or `BitcoinRegtest` on `prd`.
+- 404 `EsploraNotConfigured`: unknown `:blockchain`, or one the environment does not answer (section "Bitcoin networks").
 - 409 `AccountSyncPending` (with `Retry-After`): a spending address is not synced yet or the wallet account may not
   spend from it (see above; prepare no longer answers 403 `AddressNotOwned`), or a stored previous transaction does
   not match its output.
@@ -2132,8 +2172,8 @@ Errors:
   `customFeeRate` is on, and the stored estimates are missing or older than 2 minutes.
 - 503 `SpendLockBusy` (with `Retry-After`): the spend lock of the blockchain was not free within 5 seconds.
 - 503 `FeeEstimatesUnavailable`: `feeRate` was chosen, or `feeRateSatPerVb` while the feature `customFeeRate` is on,
-  and the stored estimates have none; `BitcoinTestnet4` and `BitcoinRegtest` use the fallback rates of `GET fees`
-  outside `prd`.
+  and the stored estimates have none; a test network uses the fallback rates of `GET fees`
+  in every environment alike.
 
 ### `POST submit`
 
@@ -2214,7 +2254,7 @@ Errors:
   session holds the limit of wrong signatures of the e-mail login (10 in 15 minutes per account and session, section
   "E-mail login"). In the catalog: "Too many attempts. Please try again in a few minutes.", `retryable: true` (the
   same request succeeds after `retryAfter`). Nothing is queued.
-- 404 `EsploraNotConfigured`: unknown `:blockchain`, or `BitcoinRegtest` on `prd`.
+- 404 `EsploraNotConfigured`: unknown `:blockchain`, or one the environment does not answer (section "Bitcoin networks").
 - 404 `PrepareNotFound`: `prepareId` is not a UUID, unknown, deleted, or another wallet's or another blockchain's id,
   or the id of a DFX Ultra prepared payment (submitted or not; section "DFX Ultra").
 - 409 `PaymentNotSubmitted`: without a signed transaction, for a payment whose signed transaction never arrived.
@@ -2259,7 +2299,7 @@ prepare, and it is the only way to free a DFX Ultra prepared payment before it e
 
 Errors:
 
-- 404 `EsploraNotConfigured`: unknown `:blockchain`, or `BitcoinRegtest` on `prd`.
+- 404 `EsploraNotConfigured`: unknown `:blockchain`, or one the environment does not answer (section "Bitcoin networks").
 - 404 `PrepareNotFound`: `prepareId` is not a UUID, unknown, deleted, or another wallet's or another blockchain's id.
 - 409 `PrepareAlreadySubmitted`: the payment was submitted; a submitted payment is never released.
 - 503 `SpendLockBusy` (with `Retry-After: 5`): the locks were not free within 5 seconds; nothing was released.
@@ -2512,7 +2552,7 @@ live version to cancel instead; "Speed up a transaction", "Cancel after a speed-
 `PaymentNotBroadcast` (still `queued`; retryable), `PaymentNotCancellable` (rejected, failed, replaced, or a
 cancellation itself), `CancelPending`, `PaymentHasDescendants`,
 `PaymentUnresolved`, 422 `CancelNotAffordable`, 503 `ChainSyncStale`, `FeeEstimatesStale`, `FeeEstimatesUnavailable`
-(the stored estimates hold none; outside `prd` the fallback rates of regtest and testnet4 apply), `SpendLockBusy` (with
+(the stored estimates hold none; the fallback rates of a test network apply), `SpendLockBusy` (with
 `Retry-After: 5`). `test/sync/regtest/bitcoin-cancel.regtest-spec.ts` proves it against Bitcoin Core and electrs:
 the replacement evicts the payment from the mempool and is mined instead of it, and when the payment is mined first,
 the replacement is refused and the account shows `confirmedFirst`.
@@ -2874,13 +2914,17 @@ neither the balance nor a payment makes no account due. While the family is off,
 
 - `balance` is in the smallest unit of the asset (sats for BTC) as a decimal string: confirmed plus unconfirmed, like
   `balance.total` of `account`. `value` is that balance at the current price of `currency`, rounded to 2 decimals.
-- `total` is the sum of the values of all assets. It is `null` while the value of one of them is not known (a wallet
-  that syncs, an asset without price), never a sum that leaves an asset out. An account without any wallet answers
-  `total` 0 and no assets.
+- `total` is the sum of the values of the assets it counts: never real money and test coins together. It counts the
+  assets that are no test value (Bitcoin mainnet, the fiat balances) while the account holds one, and the assets of
+  test networks only while it holds nothing else; every asset is still listed with its own value. It is `null` while
+  a wallet syncs or the value of a counted asset is not known (an asset without price), never a sum that leaves a
+  counted asset out. An account without any wallet answers `total` 0 and no assets. The points of `portfolio/history`
+  follow the same rule.
 - `pricesSyncedAt` is when the sync service wrote the current price of `currency`; `pricesStale` is `true` once it is
   older than 60 seconds (as `GET prices`). The values are still answered.
-- `testValue` (per asset, and at the top when any asset has it) marks a test network (`BitcoinTestnet4`,
-  `BitcoinRegtest`): its coins are valued with the BTC mainnet price, as in `balance-history`.
+- `testValue` of an asset marks a test network (`BitcoinMutinynet`, `BitcoinTestnet4`, `BitcoinRegtest`): its coins
+  are valued with the BTC mainnet price, as in `balance-history`. At the top it is `true` when the total is such a
+  value, that is when the account holds assets of test networks only.
 
 ### `GET portfolio/history`
 
@@ -2899,7 +2943,8 @@ neither the balance nor a payment makes no account due. While the family is off,
 }
 ```
 
-- `points[]`: at most 120, oldest first. `time` is Unix seconds, `value` the total of all assets at that time, valued
+- `points[]`: at most 120, oldest first. `time` is Unix seconds, `value` the total of the counted assets (as `total`
+  of `GET portfolio`) at that time, valued
   at the price of that time from the price series of the same currency and period (as `balance-history`), rounded to 2
   decimals, or `null` while it is not known. The points lie on a fixed grid: every 15 minutes for `1d`, 2 hours for
   `1w`, 8 hours for `1m`, 4 days for `1y`, and for `all` from the oldest transaction of the account on, every day or a
@@ -3042,7 +3087,7 @@ stored as; no floating-point arithmetic).
 both (400 `SparkAmountConflict`). An amount in fiat is converted to sats here, once, with the current price of
 `price_quote` (rounded up to the next sat, as for a send; 503 `PricesNotSynced` without a price of the last 60
 seconds), and the invoice the sync service makes asks for exactly those sats. The request keeps the amount and the price
-(migration `1799320000000-SparkReceiveFiat`; the endpoints insert them and nobody changes them) and answers them as
+(migration `1799420000000-SparkReceiveFiat`; the endpoints insert them and nobody changes them) and answers them as
 `amountFiat` (`{ amount, currency }`, two decimal places) and `rate` (`{ currency, price, time }`, the price of one
 bitcoin and its source time), both `null` for a request in sats or without an amount. A malformed `amountFiat`, one
 worth more than all bitcoin, and any `amountFiat` with `method` `sparkAddress` (an address is no request for one
@@ -3472,21 +3517,45 @@ Errors:
 
 ## Wallet settings
 
-The settings of a wallet account, today its display currency, are stored here, not on the device (owner decision of
-2026-12-12: the device keeps no wallet data). An account that never changed them has the default `CHF`. The table is
-`wallet_account_setting` (migration `1799170000000-WalletSettingsNames`), one row per account, written on the first
-change and deleted with its account.
+The settings of a wallet account are stored here, not on the device (owner decision of 2026-12-12: the device keeps no
+wallet data): its display currency, its expert mode, and its network mode. They belong to the account of the session
+(`walletAccountId`), never to a device or a session. An account that never changed them, and a row stored before a
+field existed, has the defaults: `CHF`, no expert mode, `mainnet`. The table is `wallet_account_setting` (migrations
+`1799170000000-WalletSettingsNames` and `1799284000000-WalletExpertNetworkMode`), one row per account, written on the
+first change and deleted with its account. Its check `CHK_wallet_account_setting_network_mode_expert` holds `testnet`
+to the expert mode: no row is ever in the testnet mode without the expert mode.
 
 The routes belong to the feature `walletSettings` (section "Features"; its switch is in
 `src/config/environments/<env>.ts`). While it is off, both answer 403 `WalletFeatureDisabled` before the session check
-and any other work. While it is on, the checks run in this order: session (401), JSON types (400 `BadRequest`), the budget of the account (60
-changes and 600 reads per hour and instance; 429 `WalletSettingsRateLimited` with `Retry-After`), then the service,
-which reads and writes only the database of this service. The answers carry `Cache-Control: no-store`.
+and any other work. While it is on, the checks run in this order: session (401), the fields of a change (400
+`BadRequest`), the budget of the account (60 changes and 600 reads per hour and instance; 429
+`WalletSettingsRateLimited` with `Retry-After`), then the service, which reads and writes only the database of this
+service. The answers carry `Cache-Control: no-store`. A change is a `POST`, as every change of this service.
 
-- `GET /v1/wallet/settings`: 200 `{ currency: 'CHF' | 'EUR' | 'USD' }`, `CHF` while nothing is stored.
-- `POST /v1/wallet/settings`: `{ currency: 'CHF' | 'EUR' | 'USD' }` (a string, else 400 `BadRequest`); stores it for
-  the account and answers 200 with the same shape as `GET`. Exactly these three values in capitals, else 400
-  `CurrencyInvalid`. A change is a `POST`, as every change of this service.
+- `GET /v1/wallet/settings`: 200 `{ currency: 'CHF' | 'EUR' | 'USD', expertMode: boolean, networkMode: 'mainnet' |
+'testnet' }`.
+- `POST /v1/wallet/settings`: any non-empty subset of `{ currency, expertMode, networkMode }`; answers 200 with all
+  settings after the change, in the shape of `GET`.
+  - Only the fields the change names change; the others keep their stored value (their default for an account without
+    a row). One SQL statement writes the change: it reads no value beforehand and changes the fields of the row it
+    locks, so two concurrent changes of different fields (the currency on one device, the expert mode on another) both
+    stay.
+  - `expertMode: false` also puts the network mode back to `mainnet` in the same statement (unless the change names
+    `networkMode` itself): leaving the expert mode always leaves testnet.
+  - `networkMode: 'testnet'` needs the expert mode: on already, or turned on in the same change. Otherwise 400
+    `NetworkModeRequiresExpertMode` and nothing is stored; the check of the table decides it in the same statement,
+    also against a concurrent change that turns the expert mode off.
+  - The service answers 400, in this order: `BadRequest` for a field that is no setting (any other field, also next to
+    valid ones; `message` names it, never its value) or a body that is no JSON object; `SettingsEmpty` for a change
+    without any of the three fields; `CurrencyInvalid` unless `currency` is exactly `CHF`, `EUR`, or `USD`;
+    `ExpertModeInvalid` unless `expertMode` is `true` or `false`; `NetworkModeInvalid` unless `networkMode` is exactly
+    `mainnet` or `testnet`; then `NetworkModeRequiresExpertMode`. A wrong JSON type or `null` gets the code of its
+    field (for example `{ currency: 1 }` 400 `CurrencyInvalid`).
+
+`networkMode` is what the wallet shows: on `testnet` it uses the test network of section "Bitcoin networks"
+(`BitcoinMutinynet`), on `mainnet` Bitcoin mainnet. Both blockchains are answered on `dev`, `stg`, and `prd` alike,
+so the setting changes no route of this service; it is the account's choice that every device of the account reads.
+A password account gets these settings exactly as a PRF account does: they need no key.
 
 ## Waystone regtest experiment
 
@@ -3501,7 +3570,7 @@ The routes belong to the feature `waystoneRegtest` (section "Features"; its swit
 and any other work. While it is on, the checks run in this order: session (401), JSON types (400 `BadRequest`), the
 budget of the account (60 `prepare` and 600 `verify` per hour and instance; 429 `WaystoneRateLimited` with
 `retryAfter`, the same whole seconds in the body and as `Retry-After`), the network (403 `WaystoneRegtestUnavailable`
-where this service does not answer `BitcoinRegtest`, so always on `prd`), then the computation in the process: no table
+outside the environments of the experiment, `stg`, `dev` and `loc`, so always on `prd`), then the computation in the process: no table
 is read or written and no other service is reached (docs/architecture-rule.md). The answers carry
 `Cache-Control: no-store`.
 
@@ -3572,7 +3641,7 @@ In the isolated mode it is on only while the feature `waystoneRegtest` is on, th
 The checks run in this order: the feature (403 `WalletFeatureDisabled`), the session (401), the JSON types (400
 `BadRequest`), the budget of the account (120 writes and 600 reads of the live routes per hour and instance; 429
 `WaystoneRateLimited` with `retryAfter`, the same whole seconds in the body and as `Retry-After`), the network (403
-`WaystoneRegtestUnavailable` where `BitcoinRegtest` is not answered, so always on `prd`), the node (503
+`WaystoneRegtestUnavailable` outside the environments of the experiment, so always on `prd`), the node (503
 `WaystoneNodeUnavailable` without the two variables, and, on every route but `account`, while the sync service has not
 seen the node usable within the last minute), then the route. The node is usable while `getblockchaininfo` answers
 `chain` `regtest` and `waystone_experimental` `true` (the field of the patched node); the sync service checks it before
@@ -3581,14 +3650,16 @@ every run. The answers carry `Cache-Control: no-store`.
 - `POST /v1/wallet/waystone/regtest/live/address`: `{ keyType, publicKey, address, stableAddress? }` stores the one live
   address of the account (a new one replaces a disposable one) and answers 200
   `{ address, scriptPubKey, keyType, welcomeGrant }`. `stableAddress` and `welcomeGrant` belong to the shared mode
-  (section "Welcome grant"): a stable address is never replaced (409 `WaystoneStableAddressLocked` for any other
-  registration of the account, in every mode), and `welcomeGrant` is null outside the shared mode and while the grant is
-  off. `keyType` is `secp521r1` (a 66-byte
-  coordinate below p, flag 0xa1) or `secp256k1+secp521r1` (a BIP-340 x-only key that lifts, then such a coordinate:
-  98 bytes, flag 0xa3), `publicKey` lower-case hex, else 400 `WaystonePublicKeyInvalid`. The service computes the tree
+  (section "Welcome grant"): a stable address is not replaced (409 `WaystoneStableAddressLocked` for any other
+  registration of the account, in every mode), except once by the triple key in the shared mode (section "Triple
+  key"), and `welcomeGrant` is null outside the shared mode and while the grant is off. `keyType` is `secp521r1` (a 66-byte
+  coordinate below p, flag 0xa1), `secp256k1+secp521r1` (a BIP-340 x-only key that lifts, then such a coordinate:
+  98 bytes, flag 0xa3) or `secp256k1+secp521r1+shrincs` (the triple key, section "Triple key"; the only type of the
+  shared mode), `publicKey` lower-case hex, else 400 `WaystonePublicKeyInvalid`. The service computes the tree
   itself: leaf 0 is one push of `flag || key` (direct up to 75 bytes, else `OP_PUSHDATA1`) and `OP_CHECKSIG`, leaf 1
-  `029000b275` and leaf 0, both of the demo leaf version 0xc2, the P2MR root and its `bcrt1z` address; another
-  `address` is 400 `WaystoneAddressMismatch`. Whether a signature of the key is valid is judged by the node.
+  `029000b275` and leaf 0, both of the demo leaf version 0xc2, the P2MR root and its `bcrt1z` address (the triple key
+  has leaf 0 alone); another `address` is 400 `WaystoneAddressMismatch`. Whether a signature of the key is valid is
+  judged by the node.
 - `POST /v1/wallet/waystone/regtest/live/faucet`: `{}` queues a request for coins to the live address (409
   `WaystoneAddressMissing` without one) and answers 200 `{ requestId, status: 'queued' }`. At most 2 requests per
   account and 20 of all accounts per hour, else 429 `WaystoneFaucetLimited` with `Retry-After` (and `retryAfter`). The
@@ -3609,7 +3680,8 @@ node: { status, height }, explorerUrl, mode }` from the database: the UTXOs of t
   program (else 400 `WaystoneDestinationInvalid`) and a whole number of sats between 1000 sats and 21 million BTC
   (else 400 `WaystoneAmountInvalid`). It spends
   the confirmed UTXOs of the live address, largest first, at most 8, without coinbase outputs of fewer than 100
-  confirmations, pays a fee of 1000 sats and the change back to the live address, and answers 200 `{ prepareId,
+  confirmations, pays a fee of 1000 sats (the triple key: section "Triple key") and the change back to the live
+  address, and answers 200 `{ prepareId,
 unsignedTx, prevouts, inputs: [{ index, leafScript, controlBlock }], hashType: 1, keyVersion, feeSats, changeSats,
 expiresAt }` (`keyVersion` is the flag of the key). Its UTXOs are held for 10 minutes or, once submitted, until the
   payment is rejected. 409 `WaystoneAddressMissing` without a live address, 409 `WaystoneUtxoLocked` when only held
@@ -3685,14 +3757,17 @@ only: there is no grant on `stg` or `prd`, in the isolated mode, or with the swi
 
 The stable address. `POST live/address` takes the optional `stableAddress` (boolean): `true` says that the key is the
 wallet's stable live key (the same on every unlock and device), not a disposable key of one run. It is honoured only
-in the shared mode on `dev` and `loc`; elsewhere it is ignored. Without it, or with `false`, the address is disposable
-and everything works as before. A stable address is fixed for good:
+in the shared mode on `dev` and `loc`; elsewhere it is ignored. The shared mode takes only a stable triple key (400
+`WaystoneStableAddressRequired` without `stableAddress: true`, 400 `WaystoneKeyTypeRetired` for an older key type;
+section "Triple key"); in the isolated mode, where the opt-in is ignored, every address is disposable. A stable
+address is fixed:
 
 - a later registration of the same stable address (`stableAddress: true`, the same key) changes nothing (the wallet
   opened again, another unlock, another device);
 - any other registration of the account, a disposable one or another key, answers 409 `WaystoneStableAddressLocked`,
-  in every mode, so no legacy registration ever replaces a funded stable address or the confirmation its payments
-  need;
+  in every mode, so no registration replaces a funded stable address or the confirmation its payments need. The one
+  exception is the hard cut of section "Triple key": in the shared mode a stable address of an older key type is
+  replaced once by the account's triple key, which is then fixed for good;
 - the coins belong to the address, not to an account: while any account holds an address as stable, no account
   registers it as disposable (409 `WaystoneStableAddressLocked`; two accounts of one seed may both hold it as stable,
   as one wallet), and every payment that spends it needs the transaction confirmation (below), whichever account
@@ -3703,12 +3778,14 @@ it as `welcomeGrant`) when all of these hold: the switches `waystoneRegtest` and
 mode is `shared` on `dev` or `loc`, the request has a session of the account, and the account was created at or after
 the grant started (`waystone_grant_state.accounts_since`, the time the migration `1799270000000-WaystoneWelcomeGrant`
 ran): only newly registered wallets. A registration that does not qualify still succeeds, without a grant. An account
-has at most one grant and an address too (unique constraints, also between concurrent calls: two accounts of one seed
-are one wallet), always of exactly 10000 sats (a check of the database), to its stable address. Historic disposable
-registrations are never paid.
+has at most one grant that counts, and an address at most one grant (unique constraints, also between concurrent
+calls: two accounts of one seed are one wallet), always of exactly 10000 sats (a check of the database), to its stable
+address; a grant superseded by the hard cut before it was signed (section "Triple key") stays as a failed record and
+does not count. Historic disposable registrations are never paid.
 
 `welcomeGrant` of `POST live/address` and `GET live/account` is null without a grant (and while the switch is off), else
-`{ status, amountSats, address, txid, height, confirmations, reason }`:
+`{ status, amountSats, address, txid, height, confirmations, reason, retired }` (`retired`: the grant is not to the
+account's current live address, section "Triple key"; its coins are no receipt of that address):
 
 - `pending`: not signed yet (the reserve is low or not configured, or the sync service has not run yet);
 - `queued`: signed and handed to the block producer; `txid` is final from here on;
@@ -3732,7 +3809,8 @@ protocol, the same answers and the same use as a Bitcoin payment:
 
 - begin: `POST /v1/wallet/bitcoin/BitcoinRegtest/prepare/:prepareId/confirm/begin` with the `prepareId` of
   `live/prepare`. The route first looks for a Bitcoin prepared payment of the account; only when there is none (404
-  `PrepareNotFound`) it looks for a prepare of the account's stable address, and only in the shared mode on `dev` and
+  `PrepareNotFound`, or 404 `EsploraNotConfigured` where the Bitcoin routes do not answer `BitcoinRegtest`, section
+  "Bitcoin networks") it looks for a prepare of the account's stable address, and only in the shared mode on `dev` and
   `loc` and only for `BitcoinRegtest`, the chain below the shared network and the label the clients already confirm
   with. It never answers for a disposable prepare, and never shadows a Bitcoin payment. The answer is the Bitcoin one
   (`kind` `passkey` or `password`, `challengeId`, `prepareId`, `txid`; 409 `PrepareAlreadySubmitted`, 410
@@ -3744,26 +3822,82 @@ protocol, the same answers and the same use as a Bitcoin payment:
   expires. A repeated submit of a queued payment answers 409 `WaystonePrepareUsed` before any check. A password
   account confirms with its passkey exactly as a PRF account does.
 
-A disposable address and the isolated mode need no confirmation, as before; while the feature is off, `confirmation`
-is ignored. The begin route belongs to the Bitcoin routes and needs the family `bitcoin` (section "Wallet families"):
+A disposable address (isolated mode) needs no confirmation; while the feature is off, `confirmation` is ignored. The begin route belongs to the Bitcoin routes and needs the family `bitcoin` (section "Wallet families"):
 while that family is off and `transactionPasskeyConfirmation` is on, a payment of a stable address cannot be
 confirmed and is not queued.
+
+#### Triple key
+
+The shared mode runs only the triple key of the DFX test network v2: `secp256k1+secp521r1+shrincs`, an experimental
+encoding of the patched node, not Bitcoin consensus. The contract with the signer and the node (DFXswiss/packages):
+
+- the key: a BIP-340 x-only secp256k1 key that lifts (32 bytes), an x-only secp521r1 coordinate below p (66 bytes) and
+  a SHRINCS public key (48 bytes, not all zero), 146 bytes; flag and key version 0xa7;
+- the output: P2MR (`bcrt1z`) with exactly one leaf of version 0xc2, `4c93a7 || k1 || P521 || SHRINCS || ac` (150
+  bytes), the root its leaf hash, the control block `c3`; there is no other leaf and no other path;
+- the witness of every input: exactly `[signature, leaf script, c3]`, the signature BIP-340 (64) || the secp521r1
+  Schnorr signature (131) || the stateless SHRINCS signature of BIP-363 (5777) || SIGHASH_ALL `01`, 5973 bytes. The
+  first two sign the spend's signature hash with key version 0xa7; SHRINCS signs that hash with both signatures under
+  the context `DFX/Waystone/v2`. All three are required. This service checks the form (lengths, the hash type, the
+  leaf, the control block, no annex; else 400 `WaystoneWitnessInvalid`); whether the signatures are valid is judged
+  by the node alone, and a payment is confirmed only by a block of the node's best chain, as before.
+
+In the shared mode (`stableAddress` honoured, on `dev` and `loc`):
+
+- `POST live/address` answers 400 `WaystoneKeyTypeRetired` for `secp521r1` and `secp256k1+secp521r1` (before the key
+  is read), and 400 `WaystoneStableAddressRequired` for a triple key without `stableAddress: true`. There is no
+  version negotiation and no fallback to an older key.
+- The hard cut: an account whose stable address is of an older key type registers its triple key once. That stable
+  address is replaced and archived (`waystone_retired_address`), its coins stay where they are and are never counted
+  or moved, and a triple stable address is never replaced again (409 `WaystoneStableAddressLocked`). Outside the
+  shared mode a stable address stays locked as before. Until it registers, the account answers no live address
+  (`address` null, no balance, no incoming outputs), and `prepare` answers 409 `WaystoneAddressMissing`.
+- The payments of the account stay in `payments`; only the outputs of the current address count in `balanceSats`,
+  `utxos` and `incoming`, and `kind` `welcomeGrant` marks only a grant output to that address.
+- A prepare is usable only while it was made from the account's current triple key: `submit` answers 409
+  `WaystonePrepareStale` for any other prepare without a payment (checked before the confirmation and again under the
+  locks of the account), and the begin of the transaction confirmation does not find it (404 `PrepareNotFound`). A
+  repeated submit of a queued payment still answers 409 `WaystonePrepareUsed`; a queued legacy payment is judged by
+  the node as before.
+- The fee of a payment of the triple key is its exact virtual size at 1 sat/vB with a change output counted, at least
+  1000 sats: 1670 sats for one input, 12685 sats for eight. Every witness has the same size, so the size is known
+  before it is signed; the largest payment (eight inputs) is about 49.5 kB, below the 100000 bytes `submit` takes and
+  the 1 MB of the body parser.
+- The welcome grant stays once per account. A grant that was signed (`queued`, `confirmed`, or `failed` at the
+  producer) stays the account's one grant and is answered with `retired` true after the cut. A grant still `pending`
+  when the migration `1799280000000-WaystoneTripleKey` ran was failed with the reason
+  `superseded by the triple key of the DFX test network v2 before it was signed` and never paid; such an account gets
+  its grant once to its triple address, unless any of its retired addresses was funded when it was retired (an incoming
+  output or a UTXO the sync service had recorded, or a grant to it of any account that was signed, mined or not;
+  stored as `funded` with the archived address): a funded wallet gets no grant on re-registration. Grants are never paid to a
+  retired address.
+
+The isolated mode keeps the older key types and also takes the triple key, with the same witness rule.
+
+Rollout: the node that enforces the triple key (`waystone_triple`) comes first, then this service, then the app. Every
+wallet-api container of the earlier image is stopped before the migration `1799280000000-WaystoneTripleKey` runs:
+an earlier container would still register an older key type as stable and create a pending grant to it, which the
+migration no longer supersedes. The migration's `down` refuses, before it changes anything, while an account holds a
+triple key or a second grant; a superseded grant stays a failed row with its reason, and a later `up` supersedes it
+again.
 
 The error codes of the live path, each with a sentence and a retry hint in the error catalog
 (`src/common/wallet-error-catalog.ts`):
 
-- 400 `WaystonePublicKeyInvalid`, `WaystoneAddressMismatch`, `WaystoneDestinationInvalid`, `WaystoneAmountInvalid`,
-  `WaystoneRequestInvalid`, `WaystoneTransactionMismatch`, `WaystoneWitnessInvalid`, `TransactionConfirmationInvalid`
-  (stable payment).
+- 400 `WaystonePublicKeyInvalid`, `WaystoneAddressMismatch`, `WaystoneKeyTypeRetired`, `WaystoneStableAddressRequired`
+  (shared mode), `WaystoneDestinationInvalid`, `WaystoneAmountInvalid`, `WaystoneRequestInvalid`,
+  `WaystoneTransactionMismatch`, `WaystoneWitnessInvalid`, `TransactionConfirmationInvalid` (stable payment).
 - 403 `WaystoneRegtestUnavailable`, `WaystoneFaucetUnavailable` (shared mode), `TransactionConfirmationRequired`
   (stable payment); 404 `WaystonePrepareNotFound`; 409 `WaystoneAddressMissing`, `WaystoneUtxoLocked`,
-  `WaystonePrepareUsed`, `WaystoneStableAddressLocked`; 410 `WaystonePrepareExpired`; 422 `WaystoneInsufficientFunds`.
+  `WaystonePrepareUsed`, `WaystonePrepareStale` (shared mode), `WaystoneStableAddressLocked`; 410
+  `WaystonePrepareExpired`; 422 `WaystoneInsufficientFunds`.
 - 429 `WaystoneRateLimited`, `WaystoneFaucetLimited` (both with `retryAfter` in the body and as `Retry-After`); 503
   `WaystoneNodeUnavailable`.
 
 The tables are those of the migrations `1799240000000-WaystoneRegtest`, `1799250000000-WaystoneSharedMode`,
-`1799260000000-WaystoneQueueCheck` and `1799270000000-WaystoneWelcomeGrant`; they go with their account, except a
-grant, which keeps its row without the account (its reserve outputs stay held while its transaction may be mined).
+`1799260000000-WaystoneQueueCheck`, `1799270000000-WaystoneWelcomeGrant` and `1799280000000-WaystoneTripleKey`; they go
+with their account, except a grant, which keeps its row without the account (its reserve outputs stay held while its
+transaction may be mined).
 
 ## DFX history
 

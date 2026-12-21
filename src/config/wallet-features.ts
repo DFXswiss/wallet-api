@@ -84,14 +84,14 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 //   `POST /v1/wallet/wallets/descriptor` (README.md, "Wallets"); the routes also need `walletManagement`. While off,
 //   the route answers 403 `WalletFeatureDisabled`, the wallets carry no `name`, and a `name` of a create request is
 //   ignored, as before the feature.
-// - `walletSettings`: `GET` and `POST /v1/wallet/settings`, the settings of the account (its display currency), stored
-//   here instead of on the device (README.md, "Wallet settings").
+// - `walletSettings`: `GET` and `POST /v1/wallet/settings`, the settings of the account (its display currency, its
+//   expert mode and its network mode), stored here instead of on the device (README.md, "Wallet settings").
 // - `waystoneRegtest`: `POST /v1/wallet/waystone/regtest/prepare` and `POST /v1/wallet/waystone/regtest/verify`, a
 //   regtest-only P2MR (BIP-360) experiment for the Waystone proposal (README.md, "Waystone regtest experiment"): a
 //   two-leaf P2MR output for a disposable key of the device with a synthetic spend that is never broadcast, and the
 //   check of a P2MR script-path witness, computed in the process; and the live regtest path
 //   (`/v1/wallet/waystone/regtest/live/*`, README.md "Live regtest path") with the sync job of the patched regtest
-//   node, which runs only while the node variables are set. Where this service does not answer `BitcoinRegtest`
+//   node, which runs only while the node variables are set. Outside the environments of the experiment
 //   (`prd`), every route answers 403 `WaystoneRegtestUnavailable` and the sync service has no job for the node.
 // - `waystoneWelcomeGrant`: the once-only welcome grant of 10000 sats on the shared Waystone DEV network (README.md,
 //   "Welcome grant"): `stableAddress: true` of `POST /v1/wallet/waystone/regtest/live/address` creates the grant of a

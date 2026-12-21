@@ -45,6 +45,25 @@ export const ALL_MIN_STEP_SECONDS = 24 * 60 * 60;
  */
 export const PORTFOLIO_STALE_AFTER_MS = 2 * 60 * 1000;
 
+/**
+ * The holdings a total counts, so that a total never adds test coins to real money: the holdings that are no test
+ * value (Bitcoin mainnet, the fiat balances) while the account has one, and the holdings of test networks
+ * (`BitcoinMutinynet`, and `BitcoinTestnet4` and `BitcoinRegtest` on `loc`) only while it has nothing else.
+ */
+export function countedHoldings<T extends { testValue: boolean }>(holdings: readonly T[]): readonly T[] {
+  const real = holdings.filter((holding) => !holding.testValue);
+  return real.length > 0 ? real : holdings;
+}
+
+/** Whether a total of these holdings is a test value: it counts test-network holdings only (`countedHoldings`). */
+export function totalIsTestValue(holdings: readonly { testValue: boolean }[]): boolean {
+  return holdings.length > 0 && holdings.every((holding) => holding.testValue);
+}
+
+/** SQL: whether the holding `h` of `portfolio_holding` counts toward the total of its account (`countedHoldings`). */
+export const COUNTED_HOLDING_SQL = `(NOT h."test_value" OR NOT EXISTS (
+  SELECT 1 FROM "portfolio_holding" r WHERE r."wallet_account_id" = h."wallet_account_id" AND NOT r."test_value"))`;
+
 /** The source of the on-chain balances that the sync service keeps (descriptors and watched addresses). */
 export const CHAIN_SOURCE = 'chain';
 

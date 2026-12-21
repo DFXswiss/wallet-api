@@ -15,18 +15,34 @@ import { SPARK_NETWORK, SdkInstance, SdkUnsignedPackage } from '../../../src/syn
 import { SignBridge, SignJob, proxySigners } from '../../../src/sync/spark/sign-bridge';
 import { decodeSparkValue, encodeSparkValue } from '../../../src/sync/spark/spark-codec';
 import { buildSparkSdk } from '../../../src/sync/spark/spark-sdk-build';
-import { SPARK_JOBS } from '../../../src/sync/spark/spark-module';
-import type { RunningSync, SyncContext } from '../../../src/sync/sync-app';
+import { SPARK_JOBS, sparkModule } from '../../../src/sync/spark/spark-module';
+import { bitcoinModule } from '../../../src/sync/bitcoin/bitcoin-module';
+import { dfxFiatModule } from '../../../src/sync/dfx/dfx-fiat.module';
+import { dfxModule } from '../../../src/sync/dfx/dfx-module';
+import { portfolioModule } from '../../../src/sync/portfolio/portfolio.module';
+import { pricesModule } from '../../../src/sync/prices/prices.module';
+import {
+  type RunningSync,
+  type SyncContext,
+  type SyncModuleFactory,
+  coreModule,
+  defaultDependencies,
+} from '../../../src/sync/sync-app';
+import { waystoneModule } from '../../../src/sync/waystone/waystone.module';
 import { SyncDatabase } from '../../../src/sync/database';
 import { JsonLogger } from '../../../src/sync/logger';
 import { SyncMetrics } from '../../../src/sync/metrics';
 import { NetworkGuard } from '../../architecture/network-guard';
+import { withSwitchesAsync } from '../../environment-switches.fixtures';
+import { sparkErrorCode } from '../../../src/sync/spark/spark-wallets';
+import type { SparkSimulatorError } from '../../support/spark-simulator/simulator-error';
 import type { SimulatedWallet } from '../../support/spark-simulator/spark-simulator';
 import {
   HERMETIC_BREEZ_KEY_PLACEHOLDER,
   defaultHermeticBase,
   hermeticDependencies,
   hermeticEnv,
+  hermeticModules,
   hermeticSpark,
   readHermeticFaucet,
   runHermetic,
@@ -158,13 +174,44 @@ describe('the hermetic sync service (test/support/sync-hermetic.ts)', () => {
       connectSpy.mockRestore();
     });
 
-    it('builds only the core module and its Spark module', () => {
+    // Parity: the hermetic sync service runs the deployed module list of src/sync/sync-app.ts, in its order, with only
+    // the Spark module replaced. A module added to the deployed list without reaching the hermetic one fails here.
+    it('runs exactly the deployed module list, only its Spark module replaced', () => {
       const { connect } = fakeDb();
       const spark = hermeticSpark();
-      const deps = hermeticDependencies({ connect, log: new MemoryLogger() }, spark);
-      expect(deps.modules).toHaveLength(2);
-      expect(deps.modules[1]).toBe(spark.factory);
-      expect(hermeticDependencies({ connect, log: new MemoryLogger() }).modules).toHaveLength(2);
+      const deployed = defaultDependencies().modules;
+      const hermetic = hermeticDependencies({ connect, log: new MemoryLogger() }, spark).modules;
+      const sparkSource = String(sparkModule());
+      expect(deployed.filter((factory) => String(factory) === sparkSource)).toHaveLength(1);
+      expect(hermetic).toHaveLength(deployed.length);
+      expect(hermetic.filter((factory) => factory === spark.factory)).toHaveLength(1);
+      hermetic.forEach((factory, index) => {
+        if (String(deployed[index]) === sparkSource) {
+          expect(factory).toBe(spark.factory);
+        } else {
+          expect(String(factory)).toBe(String(deployed[index]));
+        }
+      });
+      // The module constants of the deployed list are the same objects; the module functions build the same factories.
+      for (const constant of [coreModule, pricesModule, portfolioModule]) {
+        expect(hermetic).toContain(constant);
+      }
+      for (const built of [bitcoinModule(), dfxModule(), dfxFiatModule(), waystoneModule()]) {
+        expect(hermetic.map(String)).toContain(String(built));
+      }
+      expect(hermeticDependencies({ connect, log: new MemoryLogger() }).modules).toHaveLength(deployed.length);
+    });
+
+    it('takes every module of the deployed list, also one added later, and needs exactly one Spark module', () => {
+      const spark = hermeticSpark();
+      const added: SyncModuleFactory = () => ({ jobs: [] });
+      const modules = hermeticModules(spark, [...defaultDependencies().modules, added]);
+      expect(modules[modules.length - 1]).toBe(added);
+      expect(modules).toContain(spark.factory);
+      expect(() => hermeticModules(spark, [coreModule, pricesModule])).toThrow(
+        'the deployed module list must hold exactly one Spark module, found 0',
+      );
+      expect(() => hermeticModules(spark, [coreModule, sparkModule(), sparkModule()])).toThrow('found 2');
     });
   });
 
@@ -207,102 +254,132 @@ describe('the hermetic sync service (test/support/sync-hermetic.ts)', () => {
     /** The device behind wallet-api: every argument and answer goes through the wire format of the tables. */
     const wire = <T>(value: T): T => decodeSparkValue(JSON.parse(JSON.stringify(encodeSparkValue(value)))) as T;
 
-    it('starts the sync service on the simulator and moves play money without any connection', async () => {
-      const { db, close, connect } = fakeDb();
-      const log = new MemoryLogger();
-      const listen = new FakeListenClient();
-      const spark = hermeticSpark({ lightningAddressEnabled: () => true, listenClient: () => listen });
-      const proc = processOf({
-        ...BASE_ENV,
-        SPARK_STORAGE: dir,
-        SPARK_LIGHTNING_ADDRESS_DOMAIN: 'dfx.example',
-        SPARK_LNURL_SERVER_ADDRESS: '10.0.3.7',
-      });
-      const running = await runHermetic(proc, { connect, log }, spark);
-      // Stopped in afterAll as well, should an expectation fail (stop is idempotent).
-      started.push(running);
-      expect(log.entries.filter((entry) => entry.level !== 'info')).toEqual([]);
-      expect(proc.exitCode).toBeUndefined();
-      expect(running?.runner.health().map((job) => job.job)).toEqual([
-        'database',
-        SPARK_JOBS.sessions,
-        SPARK_JOBS.sync,
-        SPARK_JOBS.requests,
-        SPARK_JOBS.purge,
-        SPARK_JOBS.address,
-      ]);
-      expect(proc.once.mock.calls.map(([signal]) => signal)).toEqual(['SIGTERM', 'SIGINT']);
-      expect(spark.simulator()).toBeDefined();
-      expect(guard.take()).toEqual([]);
-      stubNetwork();
+    // The switches the expected jobs depend on, set by the test itself (CONTRIBUTING.md, "Switch changes").
+    const DEV_SWITCHES = {
+      walletFeatures: {
+        portfolioHistory: true,
+        dfxHistory: true,
+        fiatBalances: false,
+        waystoneRegtest: true,
+        waystoneWelcomeGrant: false,
+      },
+    };
 
-      // The wallets of the module load exactly this loader; the flow runs through it as the sync service's would.
-      const devices = new Map([
-        ['account-a', new FakeDevice(1)],
-        ['account-b', new FakeDevice(2)],
-      ]);
-      const bridge = {
-        call: async (account: string, _job: SignJob, _signer: 'spark' | 'breez', method: string, args: unknown[]) => {
-          const device = devices.get(account) as FakeDevice;
-          return wire(await (device.signer()[method] as (...rest: unknown[]) => Promise<unknown>)(...wire(args)));
-        },
-      } as unknown as SignBridge;
-      let job: SignJob = { job: 'session', jobRef: null };
-      const open = async (account: string): Promise<SdkInstance> => {
-        const device = devices.get(account) as FakeDevice;
-        return buildSparkSdk(await spark.loader.load(), {
-          network: SPARK_NETWORK,
-          apiKey: HERMETIC_BREEZ_KEY_PLACEHOLDER,
-          storage: { kind: 'directory', path: dir },
-          chain: {} as never,
-          identityPublicKey: device.identity,
-          signers: proxySigners(bridge, account, device.identity, () => job),
-          lnurlDomain: 'http://dfx.example',
+    it('starts the sync service on the simulator and moves play money without any connection', () =>
+      withSwitchesAsync('dev', DEV_SWITCHES, async () => {
+        const { db, close, connect } = fakeDb();
+        const log = new MemoryLogger();
+        const listen = new FakeListenClient();
+        const spark = hermeticSpark({ lightningAddressEnabled: () => true, listenClient: () => listen });
+        const proc = processOf({
+          ...BASE_ENV,
+          SPARK_STORAGE: dir,
+          SPARK_LIGHTNING_ADDRESS_DOMAIN: 'dfx.example',
+          SPARK_LNURL_SERVER_ADDRESS: '10.0.3.7',
         });
-      };
-      const a = await open('account-a');
-      const b = await open('account-b');
+        const running = await runHermetic(proc, { connect, log }, spark);
+        // Stopped in afterAll as well, should an expectation fail (stop is idempotent).
+        started.push(running);
+        expect(log.entries.filter((entry) => entry.level === 'error')).toEqual([]);
+        expect(proc.exitCode).toBeUndefined();
+        // Every deployed module is built, in the deployed order, with the switches of the dev environment file. Without
+        // their variables, prices, the DFX link and Waystone stay off exactly as on a deployed server, with their warnings;
+        // no module opens a connection (the guard is installed and records none below).
+        expect(running?.runner.health().map((job) => job.job)).toEqual([
+          'database',
+          SPARK_JOBS.sessions,
+          SPARK_JOBS.sync,
+          SPARK_JOBS.requests,
+          SPARK_JOBS.purge,
+          SPARK_JOBS.address,
+          'portfolio',
+          'history.match',
+        ]);
+        expect(log.entries.filter((entry) => entry.level === 'warn').map((entry) => entry.message)).toEqual([
+          'price sync not configured: WALLET_PRICE_URL and WALLET_PRICE_HISTORY_URL are unset',
+          'DFX link sync not configured: SYNC_DFX_API_URL and SYNC_DFX_CREDENTIAL_KEY are unset',
+          'waystone regtest node not synced: WAYSTONE_REGTEST_MODE is not set (outside loc it must be isolated or shared)',
+        ]);
+        expect(proc.once.mock.calls.map(([signal]) => signal)).toEqual(['SIGTERM', 'SIGINT']);
+        expect(spark.simulator()).toBeDefined();
+        expect(guard.take()).toEqual([]);
+        stubNetwork();
 
-      job = { job: 'receive', jobRef: 'r1' };
-      await a.receivePayment({ paymentMethod: { type: 'bolt11Invoice', description: 'faucet', amountSats: 50_000 } });
-      const address = (await b.receivePayment({ paymentMethod: { type: 'sparkAddress' } })).paymentRequest;
-      job = { job: 'claim', jobRef: null };
-      await a.syncWallet({});
-      expect((await a.getInfo({})).balanceSats).toBe(50_000);
+        // The wallets of the module load exactly this loader; the flow runs through it as the sync service's would.
+        const devices = new Map([
+          ['account-a', new FakeDevice(1)],
+          ['account-b', new FakeDevice(2)],
+        ]);
+        const bridge = {
+          call: async (account: string, _job: SignJob, _signer: 'spark' | 'breez', method: string, args: unknown[]) => {
+            const device = devices.get(account) as FakeDevice;
+            return wire(await (device.signer()[method] as (...rest: unknown[]) => Promise<unknown>)(...wire(args)));
+          },
+        } as unknown as SignBridge;
+        let job: SignJob = { job: 'session', jobRef: null };
+        const open = async (account: string): Promise<SdkInstance> => {
+          const device = devices.get(account) as FakeDevice;
+          return buildSparkSdk(await spark.loader.load(), {
+            network: SPARK_NETWORK,
+            apiKey: HERMETIC_BREEZ_KEY_PLACEHOLDER,
+            storage: { kind: 'directory', path: dir },
+            chain: {} as never,
+            identityPublicKey: device.identity,
+            signers: proxySigners(bridge, account, device.identity, () => job),
+            lnurlDomain: 'http://dfx.example',
+          });
+        };
+        const a = await open('account-a');
+        const b = await open('account-b');
 
-      job = { job: 'send', jobRef: 's1' };
-      const prepareResponse = await a.prepareSendPayment({
-        paymentRequest: { type: 'input', input: address },
-        amount: 5_000n,
-      });
-      const unsigned = wire(await a.buildUnsignedTransferPackage({ prepareResponse }));
-      const signature = wire(devices.get('account-a')?.signTransfer(unsigned as SdkUnsignedPackage));
-      await a.publishSignedTransferPackage({ signedPackage: { unsigned, signature } });
-      job = { job: 'claim', jobRef: null };
-      await b.syncWallet({});
-      expect((await b.getInfo({})).balanceSats).toBe(5_000);
+        job = { job: 'receive', jobRef: 'r1' };
+        await a.receivePayment({ paymentMethod: { type: 'bolt11Invoice', description: 'faucet', amountSats: 50_000 } });
+        const address = (await b.receivePayment({ paymentMethod: { type: 'sparkAddress' } })).paymentRequest;
+        job = { job: 'claim', jobRef: null };
+        await a.syncWallet({});
+        expect((await a.getInfo({})).balanceSats).toBe(50_000);
 
-      job = { job: 'address', jobRef: 'row-1', register: { domain: 'dfx.example', name: 'alice' } };
-      await expect(
-        (a as SimulatedWallet).registerLightningAddress({
-          username: 'alice',
-          // The description the register job sends (spark-addresses.ts); the proxy forwards only this message.
-          description: lightningAddressDescription('alice', 'dfx.example'),
-        }),
-      ).resolves.toMatchObject({
-        lightningAddress: 'alice@dfx.example',
-      });
+        job = { job: 'send', jobRef: 's1' };
+        const prepareResponse = await a.prepareSendPayment({
+          paymentRequest: { type: 'input', input: address },
+          amount: 5_000n,
+        });
+        const unsigned = wire(await a.buildUnsignedTransferPackage({ prepareResponse }));
+        const signature = wire(devices.get('account-a')?.signTransfer(unsigned as SdkUnsignedPackage));
+        await a.publishSignedTransferPackage({ signedPackage: { unsigned, signature } });
+        // A second publish is a simulator failure (`simulator-package-unknown`); the sync service stores it as unknown.
+        const again = await a
+          .publishSignedTransferPackage({ signedPackage: { unsigned, signature } })
+          .catch((error: SparkSimulatorError) => error);
+        expect([(again as SparkSimulatorError).code, sparkErrorCode(again)]).toEqual([
+          'simulator-package-unknown',
+          'unknown',
+        ]);
+        job = { job: 'claim', jobRef: null };
+        await b.syncWallet({});
+        expect((await b.getInfo({})).balanceSats).toBe(5_000);
 
-      // SIGTERM stops it; stop answers the same shutdown.
-      (proc.once.mock.calls[0][1] as () => void)();
-      await running?.stop();
-      expect(close).toHaveBeenCalled();
-      expect(listen.ended).toBe(true);
-      expect(db.calls.length).toBeGreaterThan(0);
-      expect(guard.take()).toEqual([]);
-      for (const spy of spies) {
-        expect(spy).not.toHaveBeenCalled();
-      }
-    });
+        job = { job: 'address', jobRef: 'row-1', register: { domain: 'dfx.example', name: 'alice' } };
+        await expect(
+          (a as SimulatedWallet).registerLightningAddress({
+            username: 'alice',
+            // The description the register job sends (spark-addresses.ts); the proxy forwards only this message.
+            description: lightningAddressDescription('alice', 'dfx.example'),
+          }),
+        ).resolves.toMatchObject({
+          lightningAddress: 'alice@dfx.example',
+        });
+
+        // SIGTERM stops it; stop answers the same shutdown.
+        (proc.once.mock.calls[0][1] as () => void)();
+        await running?.stop();
+        expect(close).toHaveBeenCalled();
+        expect(listen.ended).toBe(true);
+        expect(db.calls.length).toBeGreaterThan(0);
+        expect(guard.take()).toEqual([]);
+        for (const spy of spies) {
+          expect(spy).not.toHaveBeenCalled();
+        }
+      }));
   });
 });

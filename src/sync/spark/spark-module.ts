@@ -7,6 +7,7 @@ import {
   ListenOptions,
   pgListenClient,
 } from '../database-listener';
+import { switchesOf } from '../config';
 import { Queryable, SyncDatabase } from '../database';
 import type { SyncLogger } from '../logger';
 import type { SyncModuleFactory } from '../sync-app';
@@ -76,7 +77,8 @@ export function claimLeafSources(
  */
 export function sparkModule(deps: SparkModuleDependencies = { loader: new SparkSdkLoader() }): SyncModuleFactory {
   return ({ env, config, db, metrics, log, trigger }) => {
-    const spark = readSparkSyncConfig(env, config.environment, deps.sparkEnabled, deps.lightningAddressEnabled);
+    // The Spark switches of the switch file (`switchesOf`: the test profile of a local run, else the environment).
+    const spark = readSparkSyncConfig(env, switchesOf(config), deps.sparkEnabled, deps.lightningAddressEnabled);
     if (!spark.enabled) {
       return { jobs: [] };
     }

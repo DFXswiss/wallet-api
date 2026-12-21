@@ -4,8 +4,8 @@ import { LnurlLookupStore } from '../../src/lnurl/lnurl-lookup.store';
 import {
   SPARK_SEND_LOOKUP_CHECK,
   SPARK_SEND_LOOKUP_COLUMNS,
-  SparkSendLookup1799310000000,
-} from '../../src/migrations/1799310000000-SparkSendLookup';
+  SparkSendLookup1799410000000,
+} from '../../src/migrations/1799410000000-SparkSendLookup';
 import { SparkStore } from '../../src/spark/spark.store';
 import { LINK, dfxInvoice } from '../lnurl/lnurl.fixtures';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
@@ -159,9 +159,9 @@ describe('the lookup of a Spark send (migration SparkSendLookup)', () => {
         )
       ).map((row: { column_name: string }) => row.column_name);
     try {
-      await new SparkSendLookup1799310000000().down(runner);
+      await new SparkSendLookup1799410000000().down(runner);
       expect(await columns()).toEqual([]);
-      await new SparkSendLookup1799310000000().up(runner);
+      await new SparkSendLookup1799410000000().up(runner);
       expect(await columns()).toEqual(['lnurl_lookup_id', 'lnurl_offer']);
     } finally {
       await runner.release();

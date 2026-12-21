@@ -1,9 +1,9 @@
 /**
- * The SQL of the LNURL lookup routes: it reads and writes only `lnurl_lookup` (migration 1799300000000-LnurlLookup) and
+ * The SQL of the LNURL lookup routes: it reads and writes only `lnurl_lookup` (migration 1799400000000-LnurlLookup) and
  * notifies the sync service; nothing here reaches an LNURL server. Writes name only the columns the `wallet_api` role
  * may write.
  */
-import { LNURL_LOOKUP_CHANNEL } from '../migrations/1799300000000-LnurlLookup';
+import { LNURL_LOOKUP_CHANNEL } from '../migrations/1799400000000-LnurlLookup';
 import type { LnurlFailure, ScanToPayOffer } from './lnurl-offer';
 
 /** Anything that runs SQL: the TypeORM DataSource in the service, a recording fake in the tests. */

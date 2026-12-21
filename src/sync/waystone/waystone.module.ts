@@ -2,6 +2,7 @@ import { REGTEST_ENVIRONMENTS } from '../../bitcoin/chain/chain-networks';
 import type { WalletEnvironment } from '../../config/environment';
 import { readWalletFeatures } from '../../config/wallet-features';
 import { SHARED_ENVIRONMENTS, readWaystoneLiveConfig } from '../../waystone/live/live-config';
+import { switchesOf } from '../config';
 import type { SyncLogger } from '../logger';
 import type { SyncModuleFactory } from '../sync-app';
 import { GRANT_RESERVE_KEY_VARIABLE, GrantReserve, ReserveKeyInvalid } from './waystone-grant-reserve';
@@ -47,8 +48,8 @@ function readReserve(raw: string | undefined, log: SyncLogger): GrantReserve | n
 
 /**
  * The Waystone regtest part of the sync service (docs/sync-service.md, "Waystone regtest node"). Its job is registered
- * only while the feature `waystoneRegtest` of the environment is on and the environment answers `BitcoinRegtest`
- * (never `prd`); otherwise it has no job (with the feature on, it says why). `WAYSTONE_REGTEST_MODE` chooses the job:
+ * only while the feature `waystoneRegtest` of the environment is on and the environment is one of the experiment
+ * (`REGTEST_ENVIRONMENTS`, never `prd`); otherwise it has no job (with the feature on, it says why). `WAYSTONE_REGTEST_MODE` chooses the job:
  *
  * - `isolated` (unset means `isolated` only on `loc`; elsewhere unset is no job): the job of the harness node, with
  *   `WAYSTONE_REGTEST_NODE_RPC_PORT` and `WAYSTONE_REGTEST_NODE_COOKIE_PATH`.
@@ -61,7 +62,8 @@ export function waystoneModule(deps: WaystoneModuleDependencies = {}): SyncModul
   const grantEnabled =
     deps.grantEnabled ?? ((environment: WalletEnvironment) => readWalletFeatures(environment).waystoneWelcomeGrant);
   return ({ env, config, db, log }) => {
-    if (!enabled(config.environment)) {
+    // The switches of the switch file (`switchesOf`); the environment lists below still read `ENVIRONMENT`.
+    if (!enabled(switchesOf(config))) {
       return { jobs: [] };
     }
     if (!REGTEST_ENVIRONMENTS.includes(config.environment)) {
@@ -97,7 +99,7 @@ export function waystoneModule(deps: WaystoneModuleDependencies = {}): SyncModul
         WAYSTONE_SHARED_NODE_METHODS,
       );
       const queue = new WaystoneSubmitClient(live.submit.port, live.submit.tokenPath, deps.call, deps.readToken);
-      const grantsOn = grantEnabled(config.environment);
+      const grantsOn = grantEnabled(switchesOf(config));
       const reserve = grantsOn ? readReserve(env[GRANT_RESERVE_KEY_VARIABLE], log) : null;
       return { jobs: [waystoneSharedJob(db, node, queue, log, Date.now, reserve, grantsOn)] };
     }

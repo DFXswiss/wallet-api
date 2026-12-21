@@ -7,7 +7,8 @@ import { DataSource } from 'typeorm';
 import { AssetRegistryStore } from '../../src/assets/asset-registry.store';
 import { AssetsController } from '../../src/assets/assets.controller';
 import { AssetsModule } from '../../src/assets/assets.module';
-import { AssetsService, TESTNET_ENVIRONMENTS } from '../../src/assets/assets.service';
+import { AssetsService } from '../../src/assets/assets.service';
+import { HOSTED_BITCOIN_BLOCKCHAINS, bitcoinBlockchainsOf } from '../../src/bitcoin/chain/chain-networks';
 import { WalletExceptionFilter } from '../../src/common/wallet-exception.filter';
 import { WALLET_ENVIRONMENTS } from '../../src/config/environment';
 import { WalletFamilies, WalletFamilySwitches } from '../../src/config/wallet-families';
@@ -15,12 +16,14 @@ import { WalletFeatureGuard } from '../../src/config/wallet-feature.guard';
 import { WalletFeatures } from '../../src/config/wallet-features';
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
 import { AssetRegistry1798741200000 } from '../../src/migrations/1798741200000-AssetRegistry';
+import { BitcoinMutinynet1799283000000 } from '../../src/migrations/1799283000000-BitcoinMutinynet';
 import { chainVariable, readBitcoinSyncConfig } from '../../src/sync/bitcoin/bitcoin-config';
 import { freshSchema } from '../sync/support/database';
 import { featuresWith } from '../wallet-features.fixtures';
 
 const BITCOIN_NETWORKS = [
   { id: 'Bitcoin', name: 'Bitcoin', family: 'bitcoin', testnet: false },
+  { id: 'BitcoinMutinynet', name: 'Bitcoin Mutinynet', family: 'bitcoin', testnet: true },
   { id: 'BitcoinTestnet4', name: 'Bitcoin Testnet4', family: 'bitcoin', testnet: true },
   { id: 'BitcoinRegtest', name: 'Bitcoin Regtest', family: 'bitcoin', testnet: true },
 ];
@@ -39,7 +42,12 @@ const btc = (network: string, sortOrder: number) => ({
   sortOrder,
 });
 
-const BITCOIN_ASSETS = [btc('Bitcoin', 10), btc('BitcoinTestnet4', 20), btc('BitcoinRegtest', 30)];
+const BITCOIN_ASSETS = [
+  btc('Bitcoin', 10),
+  btc('BitcoinMutinynet', 15),
+  btc('BitcoinTestnet4', 20),
+  btc('BitcoinRegtest', 30),
+];
 
 const LAUNCH: WalletFamilySwitches = { bitcoin: true, spark: false, evm: false };
 const ALL_ON: WalletFamilySwitches = { bitcoin: true, spark: true, evm: true };
@@ -121,28 +129,15 @@ describe('the central asset registry', () => {
       });
     });
 
-    it.each(['stg', 'dev'])('answers the test networks on %s', async (environment) => {
-      await start({ environment });
-      const { body } = await request();
-      expect(body.networks.map((network: { id: string }) => network.id)).toEqual([
-        'Bitcoin',
-        'BitcoinTestnet4',
-        'BitcoinRegtest',
-      ]);
-    });
-
-    it('leaves out the test networks and their assets on prd', async () => {
-      await start({ environment: 'prd' });
-      const { body } = await request();
-      expect(body.networks).toEqual([BITCOIN_NETWORKS[0]]);
-      expect(body.assets).toEqual([BITCOIN_ASSETS[0]]);
-    });
-
-    it('leaves out the test networks without a known environment', async () => {
-      await start({ environment: '' });
-      const { body } = await request();
-      expect(body.networks).toEqual([BITCOIN_NETWORKS[0]]);
-    });
+    it.each(['prd', 'stg', 'dev', ''])(
+      'answers mainnet and Mutinynet alike on %j, without testnet4 and regtest and their assets',
+      async (environment) => {
+        await start({ environment });
+        const { body } = await request();
+        expect(body.networks).toEqual(BITCOIN_NETWORKS.slice(0, 2));
+        expect(body.assets).toEqual(BITCOIN_ASSETS.slice(0, 2));
+      },
+    );
 
     it('never returns an entry of a family that is off (spark and evm are stored)', async () => {
       await start();
@@ -160,7 +155,7 @@ describe('the central asset registry', () => {
         { id: 'Ethereum', name: 'Ethereum', family: 'evm', testnet: false },
         { id: 'Spark', name: 'Spark', family: 'spark', testnet: false },
       ]);
-      expect(body.assets.slice(3)).toEqual([
+      expect(body.assets.slice(4)).toEqual([
         {
           id: 'Ethereum:ETH',
           network: 'Ethereum',
@@ -233,13 +228,14 @@ describe('the central asset registry', () => {
         const { body } = await request();
         expect(body.assets.map((asset: { id: string }) => asset.id)).toEqual([
           'Bitcoin:BTC',
+          'BitcoinMutinynet:BTC',
           'BitcoinTestnet4:BTC',
           'BitcoinRegtest:BTC',
           'Ethereum:ETH',
           'Ethereum:TST',
           'Spark:BTC',
         ]);
-        expect(body.assets[4]).toMatchObject({ type: 'token', contractAddress: contract, decimals: 6, family: 'evm' });
+        expect(body.assets[5]).toMatchObject({ type: 'token', contractAddress: contract, decimals: 6, family: 'evm' });
         // A token of a family that is off is not returned either.
         await start({ families: LAUNCH });
         expect(JSON.stringify((await request()).body)).not.toContain('TST');
@@ -441,8 +437,13 @@ describe('the central asset registry', () => {
         const networks: { id: string; testnet: boolean }[] = await source.query(
           `SELECT "id", "testnet" FROM "wallet_network" WHERE "family" = 'bitcoin' ORDER BY "sort_order"`,
         );
-        const offered = networks.filter(({ testnet }) => !testnet || TESTNET_ENVIRONMENTS.includes(environment));
+        const offered = networks.filter(
+          ({ id, testnet }) => !testnet || bitcoinBlockchainsOf(environment).includes(id),
+        );
         expect(offered.length).toBeGreaterThan(0);
+        if (environment !== 'loc') {
+          expect(offered.map(({ id }) => id)).toEqual([...HOSTED_BITCOIN_BLOCKCHAINS]);
+        }
         for (const { id } of networks) {
           const syncs = () =>
             readBitcoinSyncConfig(
@@ -458,10 +459,32 @@ describe('the central asset registry', () => {
       },
     );
 
+    it('has Mutinynet from its own migration, which removes and restores it', async () => {
+      const runner = source.createQueryRunner();
+      const ids = async () =>
+        (
+          await runner.query(
+            `SELECT n."id" AS "network", a."id" AS "asset" FROM "wallet_network" n
+             LEFT JOIN "wallet_asset" a ON a."network_id" = n."id" WHERE n."id" = 'BitcoinMutinynet'`,
+          )
+        ).map((row: { network: string; asset: string }) => [row.network, row.asset]);
+      try {
+        const migration = new BitcoinMutinynet1799283000000();
+        expect(await ids()).toEqual([['BitcoinMutinynet', 'BitcoinMutinynet:BTC']]);
+        await migration.down(runner);
+        expect(await ids()).toEqual([]);
+        await migration.up(runner);
+        expect(await ids()).toEqual([['BitcoinMutinynet', 'BitcoinMutinynet:BTC']]);
+      } finally {
+        await runner.release();
+      }
+    });
+
     it('is removed and restored by its migration', async () => {
       const runner = source.createQueryRunner();
       try {
         const migration = new AssetRegistry1798741200000();
+        await new BitcoinMutinynet1799283000000().down(runner);
         await migration.down(runner);
         expect(
           await runner.query(
@@ -473,6 +496,7 @@ describe('the central asset registry', () => {
         await migration.up(runner);
         const [count] = await runner.query(`SELECT count(*)::int AS n FROM "wallet_asset"`);
         expect(count.n).toBe(5);
+        await new BitcoinMutinynet1799283000000().up(runner);
       } finally {
         await runner.release();
       }

@@ -5,7 +5,7 @@ import { readWalletFeatures } from '../../config/wallet-features';
 import { sparkHoldings } from '../spark/spark-portfolio-source';
 import { PORTFOLIO_STALE_AFTER_MS } from '../../portfolio/portfolio-model';
 import { syncedBitcoinBlockchains } from '../bitcoin/bitcoin-config';
-import { Env, integerVariable } from '../config';
+import { Env, integerVariable, switchesOf } from '../config';
 import { fiatRateJob } from '../dfx/dfx-fiat-jobs';
 import { fiatHoldings } from '../dfx/fiat-portfolio-source';
 import type { SyncJob } from '../job-runner';
@@ -64,9 +64,11 @@ export function readPortfolioSyncConfig(
   environment: WalletEnvironment,
   enabled: (environment: WalletEnvironment) => boolean = (name) => readWalletFeatures(name).portfolioHistory,
   fiat: (environment: WalletEnvironment) => boolean = fiatOf,
+  /** The environment of the switch file (`switchesOf`); `environment` keeps deciding the blockchains. */
+  switches: WalletEnvironment = environment,
   spark: (environment: WalletEnvironment) => boolean = (name) => readWalletFamilies(name).spark,
 ): PortfolioSyncConfig {
-  if (!enabled(environment)) {
+  if (!enabled(switches)) {
     return { enabled: false };
   }
   const intervalMs =
@@ -77,8 +79,8 @@ export function readPortfolioSyncConfig(
     intervalMs,
     batch: PORTFOLIO_BATCH,
     blockchains,
-    fiat: fiat(environment),
-    spark: spark(environment),
+    fiat: fiat(switches),
+    spark: spark(switches),
   };
 }
 
@@ -210,7 +212,7 @@ export function portfolioJob(
  * make every account due, so it does not run then.
  */
 export const portfolioModule: SyncModuleFactory = ({ env, config, db, log, trigger }) => {
-  const portfolio = readPortfolioSyncConfig(env, config.environment);
+  const portfolio = readPortfolioSyncConfig(env, config.environment, undefined, undefined, switchesOf(config));
   if (!portfolio.enabled) {
     return { jobs: [] };
   }

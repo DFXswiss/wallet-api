@@ -6,6 +6,7 @@ describe('sync configuration', () => {
   it('reads the defaults', () => {
     expect(readSyncConfig(base)).toEqual({
       environment: 'loc',
+      switches: 'loc',
       databaseUrl: 'postgres://sync@db:5432/wallet',
       health: { host: '0.0.0.0', port: 3001 },
       staleAfterMs: 120_000,

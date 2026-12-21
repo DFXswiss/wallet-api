@@ -72,7 +72,7 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
 /**
- * The ledger of a stored document, or SparkSimulatorError `simulator-state-invalid` when it is none: another format,
+ * The ledger of a stored document, or SparkSimulatorError `simulator-state-damaged` when it is none: another format,
  * a missing part, or a payment that is not one. The simulator never repairs or replaces a ledger it cannot read.
  */
 export function parseLedger(value: unknown): LedgerState {
@@ -90,7 +90,7 @@ export function parseLedger(value: unknown): LedgerState {
     ) &&
     ['invoices', 'packages', 'faucet', 'addresses', 'registers'].every((key) => isRecord(value[key]));
   if (!valid) {
-    throw new SparkSimulatorError(SIMULATOR_ERRORS.stateInvalid);
+    throw new SparkSimulatorError(SIMULATOR_ERRORS.stateDamaged);
   }
   return value as LedgerState;
 }
@@ -112,7 +112,7 @@ export interface LedgerStore {
   /**
    * Runs `work` on the current ledger and stores what it returns as `state`, all or nothing; `work` must not wait for
    * anything outside (no device call). Fails with SparkSimulatorError `simulator-unavailable` when the storage cannot be
-   * read or written and `simulator-state-invalid` when the stored document is no ledger.
+   * read or written and `simulator-state-damaged` when the stored document is no ledger.
    */
   transaction<T>(work: (state: LedgerState) => { state: LedgerState; result: T }): Promise<T>;
   close(): Promise<void>;

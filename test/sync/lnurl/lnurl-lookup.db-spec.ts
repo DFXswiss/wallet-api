@@ -10,8 +10,8 @@ import {
   LNURL_LOOKUP_CHANNEL,
   LNURL_LOOKUP_MAX_TARGET,
   LNURL_LOOKUP_SYNC_UPDATE,
-  LnurlLookup1799300000000,
-} from '../../../src/migrations/1799300000000-LnurlLookup';
+  LnurlLookup1799400000000,
+} from '../../../src/migrations/1799400000000-LnurlLookup';
 import { LNURL_TARGET_MAX_LENGTH } from '../../../src/lnurl/lnurl-target';
 import { lnurlModule } from '../../../src/sync/lnurl/lnurl-module';
 import { LnurlSyncStore } from '../../../src/sync/lnurl/lnurl-store';
@@ -354,9 +354,9 @@ describe('lnurl_lookup: table, grants, the store of the endpoints and of the syn
   it('migrates down and up again', async () => {
     const runner = owner.createQueryRunner();
     try {
-      await new LnurlLookup1799300000000().down(runner);
+      await new LnurlLookup1799400000000().down(runner);
       expect(await owner.query(`SELECT to_regclass('lnurl_lookup') AS t`)).toEqual([{ t: null }]);
-      await new LnurlLookup1799300000000().up(runner);
+      await new LnurlLookup1799400000000().up(runner);
       expect(await owner.query(`SELECT to_regclass('lnurl_lookup')::text AS t`)).toEqual([{ t: 'lnurl_lookup' }]);
     } finally {
       await runner.release();

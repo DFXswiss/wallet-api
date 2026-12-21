@@ -81,7 +81,7 @@ describe('ownership of the addresses prepare spends from (Postgres, roles wallet
     api = new DataSource({ type: 'postgres', url: roleUrl(API_ROLE) });
     await api.initialize();
     syncDb = SyncDatabase.connect(roleUrl(SYNC_ROLE), new MemoryLogger());
-    service = new BitcoinSendService(isolatedConfig({ ENVIRONMENT: 'stg' }), new BitcoinSendStore(api), {
+    service = new BitcoinSendService(isolatedConfig({ ENVIRONMENT: 'loc' }), new BitcoinSendStore(api), {
       waitMs: 0,
       pollMs: 1,
     });
@@ -283,7 +283,7 @@ describe('ownership of the addresses prepare spends from (Postgres, roles wallet
       `INSERT INTO "price_point" ("asset", "currency", "resolution", "time", "price", "synced_at")
        VALUES ('btc', 'chf', '1w', now() - interval '1 hour', 50000, now())`,
     );
-    const config = isolatedConfig({ ENVIRONMENT: 'stg' });
+    const config = isolatedConfig({ ENVIRONMENT: 'loc' });
     const chain = new ChainService(config, new ChainStore(api), allFamiliesOn());
     const view = await chain.account(INTRUDER, REGTEST, {});
     expect(view.addresses).toEqual([]);

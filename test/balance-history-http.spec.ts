@@ -54,7 +54,7 @@ function databaseService() {
     createQueryRunner: () => runner,
     transaction: (work: (manager: unknown) => Promise<unknown>) => work(db),
   };
-  const config = { get: (key: string) => (key === 'ENVIRONMENT' ? 'stg' : undefined) } as unknown as ConfigService;
+  const config = { get: (key: string) => (key === 'ENVIRONMENT' ? 'loc' : undefined) } as unknown as ConfigService;
   const service = new ChainBalanceHistoryService(config, new ChainStore(db));
   return { service, queries: () => db.query.mock.calls.length + runner.query.mock.calls.length };
 }

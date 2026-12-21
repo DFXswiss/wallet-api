@@ -13,7 +13,7 @@
 // `1799231000000-EmailLogin`), of the Waystone regtest experiment (routes, live path, sync job of its node, migrations
 // `1799240000000-WaystoneRegtest` and `1799250000000-WaystoneSharedMode`), of the destination check (test/destination/),
 // of the LNURL lookups of scan to pay (routes in test/lnurl/, resolver in test/sync/lnurl/, migration
-// `1799300000000-LnurlLookup`), and of the
+// `1799400000000-LnurlLookup`), and of the
 // feature switches and
 // their guard (`test/wallet-features.spec.ts`), with 100 % coverage of these modules: `npm run test:sync`. It also runs
 // the passkey database tests (`test/passkey/`), which are not counted in its coverage. The `*.db-spec.ts` tests need a
@@ -52,6 +52,8 @@ module.exports = {
     '<rootDir>/test/receipts/**/*.spec.ts',
     '<rootDir>/test/receipts/**/*.db-spec.ts',
     '<rootDir>/test/wallet-features.spec.ts',
+    // The test profile of a local run (WALLET_LOC_PROFILE): the switches of the sync modules.
+    '<rootDir>/test/loc-profile.spec.ts',
     // The fiat balances of the linked DFX account (endpoint side; the sync side is in test/sync/dfx/).
     '<rootDir>/test/fiat/**/*.spec.ts',
     // The own Lightning address (step L1 of docs/lightning-address.md).
@@ -163,11 +165,13 @@ module.exports = {
     'src/config/wallet-lookups.ts',
     'src/config/lnurl-hosts.ts',
     'src/lnurl/**/*.ts',
-    'src/migrations/1799300000000-LnurlLookup.ts',
+    'src/migrations/1799400000000-LnurlLookup.ts',
     'src/ens/ens.service.ts',
     // The central asset registry and the feature switches.
     'src/assets/**/*.ts',
     'src/migrations/1798741200000-AssetRegistry.ts',
+    // Mutinynet, the test network of the hosted environments, in the registry.
+    'src/migrations/1799283000000-BitcoinMutinynet.ts',
     // The PDF receipts of chain transactions (from the database).
     'src/receipts/**/*.ts',
     'src/bitcoin/receipt/**/*.ts',
@@ -196,6 +200,8 @@ module.exports = {
     // The settings of a wallet account and the names of its watch-only wallets.
     'src/wallet-settings/**/*.ts',
     'src/migrations/1799170000000-WalletSettingsNames.ts',
+    // The expert mode and the network mode of a wallet account.
+    'src/migrations/1799284000000-WalletExpertNetworkMode.ts',
     // The opaque ids of the merged history (feature opaqueHistoryIds; the module is under src/dfx-history/).
     'src/migrations/1799172400000-OpaqueHistoryId.ts',
     // The live account events: the stream, its listener, and the triggers that notify.
@@ -213,6 +219,8 @@ module.exports = {
     'src/migrations/1799260000000-WaystoneQueueCheck.ts',
     // The welcome grant of the shared DEV mode, the stable live address and the incoming outputs.
     'src/migrations/1799270000000-WaystoneWelcomeGrant.ts',
+    // The triple key of the DFX test network v2: the hard cut of the shared mode.
+    'src/migrations/1799280000000-WaystoneTripleKey.ts',
   ],
   // The regtest integration tests run on their own: `npm run test:sync:regtest`.
   testPathIgnorePatterns: ['/node_modules/', '<rootDir>/test/sync/regtest/'],

@@ -3,7 +3,8 @@ import { LNURL_LOCAL_ORIGINS_VARIABLE, LnurlHostList } from '../../config/lnurl-
 import { readWalletFamilies } from '../../config/wallet-families';
 import { readWalletLookups } from '../../config/wallet-lookups';
 import { LnurlLookupRow } from '../../lnurl/lnurl-lookup.store';
-import { LNURL_LOOKUP_CHANNEL } from '../../migrations/1799300000000-LnurlLookup';
+import { LNURL_LOOKUP_CHANNEL } from '../../migrations/1799400000000-LnurlLookup';
+import { switchesOf } from '../config';
 import {
   DEFAULT_LISTEN_OPTIONS,
   DatabaseListener,
@@ -67,7 +68,8 @@ export function resolveLookup(getJson: LnurlGetJson, row: LnurlLookupRow, now: n
  */
 export function lnurlModule(deps: LnurlModuleDependencies = {}): SyncModuleFactory {
   return ({ env, config, db, metrics, log, trigger }) => {
-    if (!(deps.enabled ?? lnurlLookupEnabled)(config.environment)) {
+    // The switches of the switch file (`switchesOf`); the host list below still reads `ENVIRONMENT`.
+    if (!(deps.enabled ?? lnurlLookupEnabled)(switchesOf(config))) {
       return { jobs: [] };
     }
     const hosts = LnurlHostList.forEnvironment(config.environment, env[LNURL_LOCAL_ORIGINS_VARIABLE]);

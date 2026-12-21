@@ -179,7 +179,7 @@ export class SparkSyncStore {
   /**
    * Sends of the given (open) wallets to prepare (`requested`) and to publish (`signed`, unexpired), a fair share per
    * account (`fairWindow`). A send the device renewed is `requested` again, without a package and without a signature
-   * (the database allows a renewal only before a signature, migration 1799280000000-SparkSendRenew): it is prepared
+   * (the database allows a renewal only before a signature, migration 1799380000000-SparkSendRenew): it is prepared
    * anew like a new one, and published only after the device signed the new package. A prepared send that waits for
    * its leaf swap (no package) is among them, as `confirmed`, only once the user confirmed it and while that
    * confirmation is not taken for its swap (`claimSwap`).
@@ -268,7 +268,7 @@ export class SparkSyncStore {
 
   /**
    * Takes the user's confirmation of a prepared send for its one leaf swap, and answers what was confirmed with the
-   * swap package of its prepare (`swapPackage`, null for a send prepared before migration `1799330000000-SparkSwapPackage`); undefined
+   * swap package of its prepare (`swapPackage`, null for a send prepared before migration `1799430000000-SparkSwapPackage`); undefined
    * when there is none to take (not confirmed, taken before, expired, or the send has its package). A confirmation
    * that was taken is never taken again, whatever happens next: one confirmation, one swap.
    */
@@ -298,7 +298,7 @@ export class SparkSyncStore {
   /**
    * Offers the swap of a confirmed send anew, when the swap the user confirmed can no longer be carried out as it was
    * shown (its leaves are gone or worth something else, or amount or fee changed): the send is renewed (`requested`
-   * again; the trigger of migration `1799330000000-SparkSwapPackage` clears package, swap, swap package and confirmation), so it is
+   * again; the trigger of migration `1799430000000-SparkSwapPackage` clears package, swap, swap package and confirmation), so it is
    * prepared again and the device asks the user to confirm what is prepared then. Only a send whose confirmation was
    * taken for its swap and that has no package (nothing was signed for it) is renewed; false otherwise.
    */
@@ -444,7 +444,7 @@ export class SparkSyncStore {
    * claimed for its publish in time), and receive and send requests that no open wallet took up within
    * `requestTimeoutMs` (`failed`, `no-session`), also while their session is live and the wallet waits for an instance
    * (`maxOpenWallets`). A send counts from when it last became `requested` (`requested_at`): its insert, or its renewal
-   * by the device (migration 1799280000000-SparkSendRenew), so a renewed send gets the whole timeout again.
+   * by the device (migration 1799380000000-SparkSendRenew), so a renewed send gets the whole timeout again.
    */
   async expireRequests(requestTimeoutMs: number): Promise<void> {
     await this.db.query(

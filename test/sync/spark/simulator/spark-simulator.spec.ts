@@ -3,7 +3,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { loginChallengeRefusal, parseLoginChallenge } from '../../../../src/sync/spark/login-challenge';
 import type { SdkPayment, SdkUnsignedPackage } from '../../../../src/sync/spark/sdk-port';
-import { SparkSimulatorError } from '../../../support/spark-simulator/simulator-error';
+import { sparkErrorCode } from '../../../../src/sync/spark/spark-wallets';
+import { SIMULATOR_ERRORS, SparkSimulatorError } from '../../../support/spark-simulator/simulator-error';
 import {
   MAINNET_SSP_IDENTITY_PUBLIC_KEY,
   SIMULATED_OPERATORS,
@@ -199,7 +200,7 @@ describe('Spark simulator: wallets, receives and the faucet', () => {
       prepareLightningReceive: async () => ({ paymentHash: [1, 2, 3] }),
     };
     await expect(receive(wallet, { type: 'bolt11Invoice', description: '' })).rejects.toEqual(
-      new SparkSimulatorError('simulator-signature-invalid'),
+      new SparkSimulatorError('simulator-signature-malformed'),
     );
   });
 
@@ -407,7 +408,7 @@ describe('Spark simulator: sends', () => {
     const signed = signature.signed;
     const publish = (wallet: SimulatedWallet, pkg: unknown, sig: unknown) =>
       wallet.publishSignedTransferPackage({ signedPackage: { unsigned: pkg as SdkUnsignedPackage, signature: sig } });
-    const invalidSignature = new SparkSimulatorError('simulator-signature-invalid');
+    const invalidSignature = new SparkSimulatorError('simulator-signature-malformed');
     await expect(publish(a, unsigned, { ...signature, type: 'token' })).rejects.toEqual(invalidSignature);
     await expect(
       publish(a, unsigned, { ...signature, signed: { ...signed, transferUserSignature: { bytes: [1] } } }),
@@ -609,12 +610,12 @@ describe('Spark simulator: fail closed', () => {
     await rm(dir, { force: true });
   });
 
-  it('fails the open with simulator-state-invalid when its state is no ledger of the simulator', async () => {
+  it('fails the open with simulator-state-damaged when its state is no ledger of the simulator', async () => {
     const { open, dir } = await setup();
     await writeFile(join(dir, LEDGER_FILE), JSON.stringify({ format: 'another' }));
-    await expect(open(new FakeDevice(1))).rejects.toEqual(new SparkSimulatorError('simulator-state-invalid'));
+    await expect(open(new FakeDevice(1))).rejects.toEqual(new SparkSimulatorError('simulator-state-damaged'));
     await writeFile(join(dir, LEDGER_FILE), '{ not json');
-    await expect(open(new FakeDevice(1))).rejects.toEqual(new SparkSimulatorError('simulator-state-invalid'));
+    await expect(open(new FakeDevice(1))).rejects.toEqual(new SparkSimulatorError('simulator-state-damaged'));
   });
 
   it('keeps its ledger in its own file and answers nothing after disconnect', async () => {
@@ -665,5 +666,77 @@ describe('Spark simulator: fail closed', () => {
     await wallet.syncWallet({});
     const [payment] = (await wallet.listPayments({})).payments;
     expect(payment.timestamp).toBeGreaterThanOrEqual(Math.floor(before / 1000));
+  });
+});
+
+/** The error a promise rejects with (a resolved promise fails the test). */
+async function rejection(promise: Promise<unknown>): Promise<SparkSimulatorError> {
+  return promise.then(
+    () => {
+      throw new Error('expected a rejection');
+    },
+    (error: SparkSimulatorError) => error,
+  );
+}
+
+// What the sync service stores for a simulator failure is `sparkErrorCode` of the error (src/sync/spark/spark-wallets.ts:
+// the wallet's open error, a receive's, a send's). It knows no simulator: none of these failures is about the
+// destination or the funds, so each is stored as `unknown`; the simulator's own code stays on the error for the tests.
+describe('Spark simulator: the code the sync service stores for each failure', () => {
+  it('stores unknown for an unavailable ledger, a damaged state, a refused login, an unknown package and a malformed signature', async () => {
+    const storage = await setup();
+    await rm(storage.dir, { recursive: true, force: true });
+    await writeFile(storage.dir, 'not a directory');
+    const unavailable = await rejection(storage.open(new FakeDevice(1)));
+    await rm(storage.dir, { force: true });
+
+    const damaged = await setup();
+    await writeFile(join(damaged.dir, LEDGER_FILE), JSON.stringify({ format: 'another' }));
+    const state = await rejection(damaged.open(new FakeDevice(1)));
+
+    const { open } = await setup();
+    const alice = new FakeDevice(1);
+    const bob = new FakeDevice(2);
+    const a = await open(alice);
+    const b = await open(bob);
+    const signer = alice.signer();
+    (a as unknown as { signer: typeof signer }).signer = {
+      ...signer,
+      signAuthenticationChallenge: async (challenge: Uint8Array) => ({ bytes: bob.sign(challenge) }),
+    };
+    const login = await rejection(a.updateUserSettings({}));
+    (a as unknown as { signer: typeof signer }).signer = signer;
+
+    await fund(a, 10_000);
+    const unsigned = await a.buildUnsignedTransferPackage({
+      prepareResponse: await a.prepareSendPayment({
+        paymentRequest: { type: 'input', input: await receive(b, { type: 'sparkAddress' }) },
+        amount: 10n,
+      }),
+    });
+    const signature = alice.signTransfer(unsigned);
+    const pkg = await rejection(b.publishSignedTransferPackage({ signedPackage: { unsigned, signature } }));
+    const malformed = await rejection(
+      a.publishSignedTransferPackage({ signedPackage: { unsigned, signature: { ...signature, type: 'token' } } }),
+    );
+    await a.disconnect();
+    const closed = await rejection(a.getInfo({}));
+
+    expect(
+      [unavailable, state, login, pkg, malformed, closed].map((error) => [error.code, sparkErrorCode(error)]),
+    ).toEqual([
+      ['simulator-unavailable', 'unknown'],
+      ['simulator-state-damaged', 'unknown'],
+      ['simulator-login-refused', 'unknown'],
+      ['simulator-package-unknown', 'unknown'],
+      ['simulator-signature-malformed', 'unknown'],
+      ['simulator-closed', 'unknown'],
+    ]);
+  });
+
+  it('has no code whose message the sync service would read as another failure', () => {
+    for (const code of Object.values(SIMULATOR_ERRORS)) {
+      expect([code, sparkErrorCode(new SparkSimulatorError(code))]).toEqual([code, 'unknown']);
+    }
   });
 });

@@ -215,7 +215,7 @@ export class SimulatedWallet implements SdkInstance {
     });
     const paymentHash = bytesOf(Object(prepared).paymentHash);
     if (paymentHash?.length !== 32) {
-      throw new SparkSimulatorError(SIMULATOR_ERRORS.signatureInvalid);
+      throw new SparkSimulatorError(SIMULATOR_ERRORS.signatureMalformed);
     }
     const amountSats = typeof method.amountSats === 'number' ? method.amountSats : null;
     const description = typeof method.description === 'string' ? method.description : '';
@@ -375,7 +375,7 @@ export class SimulatedWallet implements SdkInstance {
       !Array.isArray(transfer.operatorPackages) ||
       transfer.operatorPackages.length !== SIMULATED_OPERATORS.length
     ) {
-      throw new SparkSimulatorError(SIMULATOR_ERRORS.signatureInvalid);
+      throw new SparkSimulatorError(SIMULATOR_ERRORS.signatureMalformed);
     }
     const prepared = Object(Object(unsigned).prepareTransfer) as { transferId?: unknown; receiverPublicKey?: unknown };
     const transferId = String(prepared.transferId);

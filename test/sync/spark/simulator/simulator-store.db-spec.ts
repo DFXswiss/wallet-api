@@ -70,7 +70,7 @@ describe('Spark simulator Postgres store (database)', () => {
       await client.end();
     }
     await expect(readLedger(store(), () => undefined)).rejects.toEqual(
-      new SparkSimulatorError('simulator-state-invalid'),
+      new SparkSimulatorError('simulator-state-damaged'),
     );
     const unreachable = new PostgresLedgerStore('postgres://nobody@127.0.0.1:1/none');
     stores.push(unreachable);

@@ -2,7 +2,11 @@ import type { Queryable } from '../database';
 import type { ReserveOutput, SignedGrant } from './waystone-grant-reserve';
 import { SHARED_SUBMIT_BATCH, SharedPayment } from './waystone-shared-store';
 
-/** A pending grant: the account's stable live address, not signed yet. */
+/**
+ * A pending grant: the stable live address of its registration, not signed yet. Since the migration
+ * `1799280000000-WaystoneTripleKey` a pending grant goes only to a triple stable address, which is never replaced; the
+ * grants pending before it were superseded (failed, never signed).
+ */
 export type PendingGrant = { id: string; script_pubkey: string };
 
 /** The reason of a pending grant whose account was deleted before it was signed. */
@@ -27,8 +31,8 @@ export class WaystoneGrantStore {
 
   /**
    * The oldest pending grants, locked for the run's transaction. wallet-api never changes a grant (it may only insert
-   * one; a stable address never changes), so the lock only keeps two processes from signing the same row, besides the
-   * run's advisory lock.
+   * one, to an address it never replaces afterwards), so the lock only keeps two processes from signing the same row,
+   * besides the run's advisory lock.
    */
   pending(limit: number): Promise<PendingGrant[]> {
     return this.tx.query<PendingGrant>(

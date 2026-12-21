@@ -16,8 +16,8 @@ import { API_ROLE } from '../database/database-roles';
 export const SPARK_SEND_LOOKUP_COLUMNS = ['lnurl_lookup_id', 'lnurl_offer'] as const;
 export const SPARK_SEND_LOOKUP_CHECK = 'CHK_spark_send_request_lnurl';
 
-export class SparkSendLookup1799310000000 implements MigrationInterface {
-  name = 'SparkSendLookup1799310000000';
+export class SparkSendLookup1799410000000 implements MigrationInterface {
+  name = 'SparkSendLookup1799410000000';
 
   async up(queryRunner: QueryRunner): Promise<void> {
     await queryRunner.query(

@@ -894,6 +894,41 @@ describe('portfolio job (sync service)', () => {
 
     beforeEach(pricesWithRates);
 
+    it('revalues the totals with a new BTC price without adding test coins to money', async () => {
+      // A: regtest coins and the fiat balances; B: regtest coins only. One job across the runs, as in the sync service.
+      await walletWithFiat(A);
+      const id = await descriptor(B);
+      await watched('b1', id, 100_000_000);
+      await moved('b1', 'btx1', 100_000_000, 0, NOW - 2 * DAY);
+      let clock = NOW;
+      const config = { intervalMs: 30_000, batch: PORTFOLIO_BATCH, blockchains: SYNCED, fiat: true };
+      const job = portfolioJob(db, config, countTrigger, log, bitcoinHoldings, () => clock * 1000);
+      await job.run();
+      expect(await account(A)).toMatchObject({ total_chf: 108 });
+      expect(await account(B)).toMatchObject({ total_chf: 45_000 });
+
+      // A new current BTC price alone: the regtest holdings move; the total of A stays its money, that of B follows.
+      await source.query(
+        `UPDATE "price_quote" SET "price" = 46000, "synced_at" = now() + interval '60 seconds'
+         WHERE "asset" = 'btc' AND "currency" = 'chf'`,
+      );
+      clock = NOW + 60;
+      await job.run();
+      expect(await holdingValues(A)).toContainEqual([
+        'BitcoinRegtest:BTC',
+        'chain',
+        'synced',
+        '100000000',
+        46_000,
+        50_000,
+        55_000,
+      ]);
+      expect(await account(A)).toMatchObject({ total_chf: 108, total_eur: 120 });
+      expect(await account(B)).toMatchObject({ total_chf: 46_000, total_eur: 50_000 });
+      expect((await totals(A, '1w')).at(-1)).toMatchObject({ value_chf: 108 });
+      expect((await totals(B, '1w')).at(-1)).toMatchObject({ value_chf: 46_000 });
+    });
+
     it('counts the EUR and CHF balances in the holdings, the totals, and every point of the history', async () => {
       await walletWithFiat(A);
       await runFiat();
@@ -904,22 +939,24 @@ describe('portfolio job (sync service)', () => {
         // 120.00 EUR at 0.9 CHF and 1.1 USD per EUR.
         ['fiat:EUR', 'fiat', 'synced', '12000', 108, 120, 132],
       ]);
+      // The regtest coins are a test value: never added to the money of the fiat balances (`countedHoldings`).
       expect(await account(A)).toMatchObject({
-        total_chf: 45_108,
-        total_eur: 50_120,
-        total_usd: 55_132,
+        total_chf: 108,
+        total_eur: 120,
+        total_usd: 132,
         computed: String(NOW),
         synced: String(NOW),
       });
       const week = await totals(A, '1w');
       const at = (from: number, to: number) =>
         week.find((row: { time: string }) => Number(row.time) > from && Number(row.time) < to).value_chf;
-      // Before the deposit nothing; after it 150.00 EUR; then the BTC; then the settled buy leaves the fiat balance.
+      // Before the deposit nothing; after it 150.00 EUR; then the regtest BTC, which the total does not count; then the
+      // settled buy leaves the fiat balance.
       expect(week[0].value_chf).toBe(0);
       expect(at(NOW - 3 * DAY, NOW - 2 * DAY)).toBe(135);
-      expect(at(NOW - 2 * DAY, NOW - DAY)).toBe(45_135);
-      expect(at(NOW - DAY, NOW)).toBe(45_108);
-      expect(week.at(-1)).toMatchObject({ time: String(NOW), value_chf: 45_108 });
+      expect(at(NOW - 2 * DAY, NOW - DAY)).toBe(135);
+      expect(at(NOW - DAY, NOW)).toBe(108);
+      expect(week.at(-1)).toMatchObject({ time: String(NOW), value_chf: 108 });
       const eur = await points(A, '1w', 'fiat:EUR');
       expect(eur[0]).toMatchObject({ balance: '0', value_chf: 0 });
       expect(eur.at(-1)).toMatchObject({ balance: '12000', value_chf: 108 });
@@ -1011,7 +1048,7 @@ describe('portfolio job (sync service)', () => {
       // The first fiat sync makes the account due and computes it.
       await fiatSynced(A, NOW, ['10.00', '0.00', '0.00']);
       await runFiat(NOW + 30);
-      expect(await account(A)).toMatchObject({ total_chf: 45_009, computed: String(NOW + 30) });
+      expect(await account(A)).toMatchObject({ total_chf: 9, computed: String(NOW + 30) });
     });
 
     it('marks the fiat holdings stale after five minutes, and computes nothing for an unchanged sync', async () => {
@@ -1032,7 +1069,7 @@ describe('portfolio job (sync service)', () => {
         ['fiat:CHF', 'fiat', 'stale', '0', 0, 0, 0],
         ['fiat:EUR', 'fiat', 'stale', '12000', 108, 120, 132],
       ]);
-      expect(await account(A)).toMatchObject({ total_chf: 45_108, synced: String(NOW + 30) });
+      expect(await account(A)).toMatchObject({ total_chf: 108, synced: String(NOW + 30) });
 
       // A sync again: current.
       await fiatSynced(A, NOW + 400, ['100.00', '20.00', '5.00']);
@@ -1049,7 +1086,7 @@ describe('portfolio job (sync service)', () => {
       await runFiat(NOW + 30);
       expect(await holdingValues(A)).toContainEqual(['fiat:EUR', 'fiat', 'synced', '8000', 72, 80, 88]);
       const week = await totals(A, '1w');
-      expect(week.find((row: { time: string }) => Number(row.time) > NOW - DAY / 2).value_chf).toBe(45_072);
+      expect(week.find((row: { time: string }) => Number(row.time) > NOW - DAY / 2).value_chf).toBe(72);
 
       // The link ends (revoked; the sync service deletes the fiat rows with the credential): no fiat holding is left.
       await source.query(
@@ -1125,9 +1162,9 @@ describe('portfolio job (sync service)', () => {
         () => true,
       ),
     ).toEqual({ enabled: false });
-    // It values the blockchains the sync service syncs, with the rules of the chain sync (only Bitcoin on prd).
+    // It values the blockchains the sync service syncs, with the rules of the chain sync (testnet4 only on loc).
     expect(
-      readPortfolioSyncConfig({ SYNC_BITCOIN_BLOCKCHAINS: ' Bitcoin, BitcoinTestnet4 ' }, 'dev', () => true),
+      readPortfolioSyncConfig({ SYNC_BITCOIN_BLOCKCHAINS: ' Bitcoin, BitcoinTestnet4 ' }, 'loc', () => true),
     ).toMatchObject({
       blockchains: ['Bitcoin', 'BitcoinTestnet4'],
     });
@@ -1151,7 +1188,7 @@ describe('portfolio job (sync service)', () => {
     );
 
     const triggers: string[] = [];
-    const context = (environment: 'prd' | 'loc' | 'dev'): SyncContext => ({
+    const context = (environment: 'prd' | 'loc'): SyncContext => ({
       env: { SYNC_BITCOIN_BLOCKCHAINS: environment === 'prd' ? 'Bitcoin' : CHAIN },
       config: { environment, databaseUrl: testDatabaseUrl(), health: { host: '127.0.0.1', port: 0 }, staleAfterMs: 1 },
       db,
@@ -1171,8 +1208,8 @@ describe('portfolio job (sync service)', () => {
       portfolioModule(context('loc')),
     );
     expect(switchedOff.jobs).toEqual([]);
-    const { jobs } = await withSwitchesAsync('dev', { walletFeatures: withFiat }, () =>
-      portfolioModule(context('dev')),
+    const { jobs } = await withSwitchesAsync('loc', { walletFeatures: withFiat }, () =>
+      portfolioModule(context('loc')),
     );
     // With the fiat balances part of the portfolio (dev), the fiat rate job runs next to it.
     expect(jobs.map((job) => [job.name, job.intervalMs])).toEqual([
@@ -1198,11 +1235,11 @@ describe('portfolio job (sync service)', () => {
 
   it("starts the module's job again at once while more accounts are due than one run computes", async () => {
     const triggers: string[] = [];
-    const { jobs } = await withSwitchesAsync('dev', { walletFeatures: { portfolioHistory: true } }, () =>
+    const { jobs } = await withSwitchesAsync('loc', { walletFeatures: { portfolioHistory: true } }, () =>
       portfolioModule({
         env: { SYNC_BITCOIN_BLOCKCHAINS: CHAIN },
         config: {
-          environment: 'dev',
+          environment: 'loc',
           databaseUrl: testDatabaseUrl(),
           health: { host: '127.0.0.1', port: 0 },
           staleAfterMs: 1,

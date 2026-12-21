@@ -244,8 +244,10 @@ describe('portfolio routes over HTTP', () => {
     await job(Date.now(), true);
     expect((await get('?currency=eur', A)).body).toMatchObject({
       state: 'synced',
-      // 1.5 BTC and EUR 100.00 (available and reserved; the pending 7.00 do not count).
-      total: 75_100,
+      // EUR 100.00 (available and reserved; the pending 7.00 do not count). The 1.5 regtest BTC are a test value,
+      // listed but never added to money (`countedHoldings`), so the total is no test value.
+      total: 100,
+      testValue: false,
       assets: [
         { assetId: 'BitcoinRegtest:BTC', source: 'chain', balance: '150000000', value: 75_000, state: 'synced' },
         { assetId: 'fiat:CHF', source: 'fiat', balance: '0', value: 0, state: 'synced', testValue: false },
@@ -253,7 +255,7 @@ describe('portfolio routes over HTTP', () => {
       ],
     });
     const points = (await get('/history?currency=eur&period=1w', A)).body.points as { value: number }[];
-    expect(points.at(-1)?.value).toBe(75_100);
+    expect(points.at(-1)?.value).toBe(100);
 
     // With either switch off the fiat balances are no part of the portfolio: the link is no wallet of it.
     for (const off of [{ fiatBalances: false }, { dfxHistory: false }]) {

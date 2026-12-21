@@ -7,7 +7,7 @@ import type { ConfirmationTarget } from '../../passkey/transaction-confirmation'
 import { fromHex } from '../p2mr';
 import { parseTransaction } from '../p2mr-transaction';
 import { liveAvailable, readWaystoneLiveConfig } from './live-config';
-import { txidOf } from './live-keys';
+import { TRIPLE_KEY_TYPE, txidOf } from './live-keys';
 
 /**
  * The confirmation target label of a Waystone payment: the chain under it (the shared Waystone DEV network is a regtest
@@ -61,6 +61,11 @@ export class WaystoneConfirmationTargets {
     if (!prepare) {
       return null;
     }
+    // The shared mode runs only the triple key: a prepare of an earlier key is no target (the caller keeps its 404),
+    // so it is never confirmed for a v2 signer. A payment already queued from it is answered as before.
+    if (!prepare.used && (await stalePrepare(this.dataSource.manager, walletAccountId, prepareId))) {
+      return null;
+    }
     if (prepare.used) {
       throw walletError(409, 'PrepareAlreadySubmitted');
     }
@@ -69,6 +74,31 @@ export class WaystoneConfirmationTargets {
     }
     return { blockchain, prepareId, txid: waystoneTxid(prepare.unsigned_tx) };
   }
+}
+
+/**
+ * Whether a prepare of the account is stale in the shared mode (README.md, "Triple key"): it is usable only while it was
+ * made from the account's current live address and that address is a triple key, so a prepare of an earlier key (a
+ * legacy key before the hard cut) never reaches a v2 signer, the confirmation or the queue. True only for a prepare of
+ * the account without a payment (a repeat of a queued payment is answered as one by the caller) whose leaf is not the
+ * leaf of the account's current triple key; false for anything else, also a prepare that is not the account's.
+ */
+export async function stalePrepare(
+  manager: Pick<EntityManager, 'query'>,
+  walletAccountId: string,
+  prepareId: string,
+): Promise<boolean> {
+  const [row] = (await manager.query(
+    `SELECT EXISTS (
+       SELECT 1 FROM "waystone_prepare" p
+         LEFT JOIN "waystone_live_address" a ON a."wallet_account_id" = p."wallet_account_id"
+        WHERE p."id" = $1 AND p."wallet_account_id" = $2
+          AND NOT EXISTS (SELECT 1 FROM "waystone_payment" pay WHERE pay."prepare_id" = p."id")
+          AND (a."key_type" IS DISTINCT FROM $3 OR a."leaf_script" IS DISTINCT FROM p."leaf_script")
+     ) AS "stale"`,
+    [prepareId, walletAccountId, TRIPLE_KEY_TYPE],
+  )) as { stale: boolean }[];
+  return row.stale;
 }
 
 /**

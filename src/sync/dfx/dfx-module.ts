@@ -1,5 +1,6 @@
 import type { WalletEnvironment } from '../../config/environment';
 import { readWalletFamilies } from '../../config/wallet-families';
+import { switchesOf } from '../config';
 import type { SyncJob } from '../job-runner';
 import type { SyncLogger } from '../logger';
 import type { SyncModuleFactory } from '../sync-app';
@@ -231,13 +232,14 @@ export const dfxModule =
     sparkOn: (environment: WalletEnvironment) => boolean = (name) => readWalletFamilies(name).spark,
   ): SyncModuleFactory =>
   ({ env, config, db, log, trigger }) => {
-    const dfx = readDfxSyncConfig(env, config.environment, featureOn);
+    const switches = switchesOf(config);
+    const dfx = readDfxSyncConfig(env, config.environment, featureOn, switches);
     if (!dfx.enabled) {
       return { jobs: [] };
     }
     const store = new HistoryStore(db, {
-      fiatBalances: fiatOn(config.environment),
-      spark: sparkOn(config.environment),
+      fiatBalances: fiatOn(switches),
+      spark: sparkOn(switches),
     });
     const jobs = [matchJob(store, log, trigger)];
     if (dfx.link === null) {

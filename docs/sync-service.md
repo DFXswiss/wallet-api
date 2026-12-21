@@ -105,6 +105,7 @@ that points at a server. Error messages name the variable, never its value.
 | Variable                    | Required | Meaning                                                                   |
 | --------------------------- | -------- | ------------------------------------------------------------------------- |
 | `ENVIRONMENT`               | yes      | `prd`, `stg`, `dev`, or `loc`                                             |
+| `WALLET_LOC_PROFILE`        | no       | `loc` only: `dev` or `stg`, the switch file of the jobs (README.md)       |
 | `SYNC_DATABASE_URL`         | yes      | `postgres://` URL of a login in the role `wallet_sync`                    |
 | `SYNC_HEALTH_HOST`          | no       | listen address of health and metrics, default `0.0.0.0`                   |
 | `SYNC_HEALTH_PORT`          | no       | port of health and metrics, default `3001`                                |
@@ -117,21 +118,67 @@ that points at a server. Error messages name the variable, never its value.
 Bitcoin (step 2). `SYNC_BITCOIN_BLOCKCHAINS` lists the blockchains to sync; per blockchain the variables are named
 `SYNC_<BLOCKCHAIN>_...` in upper case, for example `SYNC_BITCOINREGTEST_ELECTRUM_URL`.
 
-| Variable                                  | Required       | Meaning                                                                          |
-| ----------------------------------------- | -------------- | -------------------------------------------------------------------------------- |
-| `SYNC_BITCOIN_BLOCKCHAINS`                | no             | comma-separated: `Bitcoin`, `BitcoinTestnet4`, `BitcoinRegtest` (not on `prd`)   |
-| `SYNC_<BLOCKCHAIN>_ELECTRUM_URL`          | per blockchain | `tcp://host:port` of the Electrum server (romanz/electrs), the only chain source |
-| `SYNC_BITCOIN_GAP_LIMIT`                  | no             | unused addresses after the last used one, per chain, default 20                  |
-| `SYNC_BITCOIN_REORG_DEPTH`                | no             | newest blocks compared for a reorg on every tip run, default 100                 |
-| `SYNC_BITCOIN_MAX_INDEX_LAG_BLOCKS`       | no             | `/health` is `degraded` while the index is more blocks behind its node, 2        |
-| `SYNC_BITCOIN_TIP_INTERVAL_SECONDS`       | no             | tip and reorg check, default 5                                                   |
-| `SYNC_BITCOIN_FEE_INTERVAL_SECONDS`       | no             | fee estimates, default 60                                                        |
-| `SYNC_BITCOIN_ADDRESS_INTERVAL_SECONDS`   | no             | address work besides notifications, default 5                                    |
-| `SYNC_BITCOIN_BROADCAST_INTERVAL_SECONDS` | no             | broadcaster run besides the `NOTIFY` of wallet-api, default 5                    |
+| Variable                                  | Required       | Meaning                                                                                           |
+| ----------------------------------------- | -------------- | ------------------------------------------------------------------------------------------------- |
+| `SYNC_BITCOIN_BLOCKCHAINS`                | no             | comma-separated: `Bitcoin`, `BitcoinMutinynet`; `BitcoinTestnet4`, `BitcoinRegtest` only on `loc` |
+| `SYNC_<BLOCKCHAIN>_ELECTRUM_URL`          | per blockchain | `tcp://host:port` of the Electrum server (romanz/electrs), the only chain source                  |
+| `SYNC_BITCOIN_GAP_LIMIT`                  | no             | unused addresses after the last used one, per chain, default 20                                   |
+| `SYNC_BITCOIN_REORG_DEPTH`                | no             | newest blocks compared for a reorg on every tip run, default 100                                  |
+| `SYNC_BITCOIN_MAX_INDEX_LAG_BLOCKS`       | no             | `/health` is `degraded` while the index is more blocks behind its node, 2                         |
+| `SYNC_BITCOIN_TIP_INTERVAL_SECONDS`       | no             | tip and reorg check, default 5                                                                    |
+| `SYNC_BITCOIN_FEE_INTERVAL_SECONDS`       | no             | fee estimates, default 60                                                                         |
+| `SYNC_BITCOIN_ADDRESS_INTERVAL_SECONDS`   | no             | address work besides notifications, default 5                                                     |
+| `SYNC_BITCOIN_BROADCAST_INTERVAL_SECONDS` | no             | broadcaster run besides the `NOTIFY` of wallet-api, default 5                                     |
+
+The blockchains an environment may name are those the routes of wallet-api answer there (`bitcoinBlockchainsOf` of
+`src/bitcoin/chain/chain-networks.ts`, README.md "Bitcoin networks"): `Bitcoin` and `BitcoinMutinynet` on `dev`,
+`stg`, and `prd` alike, and also `BitcoinTestnet4` and `BitcoinRegtest` on `loc` (local development and the isolated
+tests). Any other name stops the start (`SYNC_BITCOIN_BLOCKCHAINS: <blockchain> is not synced when ENVIRONMENT is
+<env>`).
 
 On `prd` the sync service refuses to start when the Electrum host is, or resolves to, a public internet address
 (`src/sync/bitcoin/endpoint-guard.ts`): it talks only to DFX's own index (a private address or a local tunnel
-endpoint) and has no list of public servers.
+endpoint) and has no list of public servers. That holds for Mutinynet as well: its electrs on `prd` is DFX's own.
+
+### Mutinynet
+
+`BitcoinMutinynet` is Mutinynet (<https://mutinynet.com>), a custom signet of 30-second blocks and the test network of
+the wallet's testnet mode on every hosted environment. Its Electrum server is a romanz/electrs in front of a Bitcoin
+Core node started as a signet with exactly the parameters of Mutinynet
+(<https://blog.mutinywallet.com/mutinynet/>):
+
+```text
+signet=1
+signetchallenge=512102f7561d208dd9ae99bf497273e16f389bdbd6c4742ddb8e6b216e64fa2928ad8f51ae
+signetblocktime=30
+```
+
+`signetblocktime` is read by the Mutinynet build of Bitcoin Core, not by upstream Bitcoin Core; the node runs that
+build. Today it is the release `mutinynet-inq-nonstd-policy` of <https://github.com/benthecarman/bitcoin> (commit
+`0f51d5a8`, version 29.2), the binary the Dockerfile of <https://github.com/MutinyWallet/mutiny-net> installs.
+electrs runs with `--network signet` against that node, and how it reaches the node depends on its release:
+
+- electrs 0.12 (romanz/electrs `bindex`) reads the node over RPC and REST only (`-rest=1` on the node) and needs no
+  network magic, but it requires Bitcoin Core 31 or newer. The Mutinynet build is 29.2, so electrs 0.12 cannot index
+  Mutinynet.
+- Up to electrs 0.11 the index talks P2P to the node, and a custom signet has its own message start (network magic),
+  derived from its challenge: for Mutinynet `a5df2dcb`, the value the node logs at start as "Signet derived magic
+  (message start)". electrs 0.11.1 takes it as `--magic a5df2dcb`, releases 0.9.10 to 0.11.0 as
+  `--signet-magic a5df2dcb` (0.9.10 to 0.9.12 parse the hex as a number and swap its bytes, `src/config.rs`, so the
+  form as the node logs it is right there too). With `--network signet` alone electrs uses the magic of the default
+  signet and never indexes Mutinynet.
+
+The supported Electrum server for `BitcoinMutinynet` is therefore romanz/electrs v0.11.1 over P2P with
+`--network signet --magic a5df2dcb`. `Bitcoin` keeps electrs 0.12.1, as on dfxnode.
+
+Every signet shares one genesis block (BIP-325), so the genesis check alone cannot tell Mutinynet from the default signet:
+the sync service also checks a checkpoint, the hash of block 2000000
+(`0000033ea7f4cb1016a27257ceb32a7900f92436dbd3080873a6344508c7a9b9`, as
+<https://mutinynet.com/api/block-height/2000000> answers it; `CHECKPOINTS` of `src/sync/bitcoin/bitcoin-config.ts`).
+A server whose block 2000000 has another hash, or that has no such block yet (the default signet, a node still
+syncing), is refused like a server of another chain. Testnet3, testnet4, regtest and mainnet are refused at their
+genesis block already. The sync service needs no faucet, no key and no secret for it; test coins come from the
+Mutinynet faucet, which nothing in this repository calls.
 
 ## Prices (step 4)
 
@@ -204,18 +251,18 @@ the broadcasts, and the control request of the address work; the connection `add
 reads of the confirmed addresses; the connection `probe` reads the addresses on probation, without subscriptions.
 electrs answers the requests of a connection in order, and a request that times out closes its connection, so a
 timed-out address read never closes the connection of the tip, the fees, and the broadcasts, or that of the confirmed
-addresses. The connections do not isolate the server's work: electrs 0.12 serves all its connections one request
-after the other, so a slow lookup of an address delays the requests of every other connection and can make them time
-out. Each address read therefore costs the server one lookup before the history bound decides (see "Requested
-addresses are bounded"); a timed-out request on probation puts its address into quarantine at once (a requested
-address whose own history lookup timed out is refused instead, see there), and one of a
+addresses. The connections do not isolate the server's work: electrs (0.12, and 0.11.1 for Mutinynet) serves all
+its connections one request after the other, so a slow lookup of an address delays the requests of every other
+connection and can make them time out. Each address read therefore costs the server one lookup before the history
+bound decides (see "Requested addresses are bounded"); a timed-out request on probation puts its address into
+quarantine at once (a requested address whose own history lookup timed out is refused instead, see there), and one of a
 confirmed address waits for a decision once the server is idle again (see "Quarantine"). The subscriptions of one
 batch subscription and of a resubscription after a reconnect, and the unsubscriptions of an expiry, go out one at a
-time (`SUBSCRIPTIONS_AT_ONCE` in `src/sync/bitcoin/electrum-connection.ts`): electrs 0.12 takes every request that has
-reached it so far, from all connections, as one batch and answers all of them before it returns to its main loop,
-where it indexes new blocks, syncs its mempool, and handles a stop signal. A subscription reads the whole history of
-its address, so many sent at once would block electrs for all of them together. While the address connection
-resubscribes, a run sends no batch subscription and no expiry, so no second series runs beside it; a single
+time (`SUBSCRIPTIONS_AT_ONCE` in `src/sync/bitcoin/electrum-connection.ts`): electrs (0.12 and 0.11.1) takes every
+request that has reached it so far, from all connections, as one batch and answers all of them before it returns to
+its main loop, where it indexes new blocks, syncs its mempool, and handles a stop signal. A subscription reads the
+whole history of its address, so many sent at once would block electrs for all of them together. While the address
+connection resubscribes, a run sends no batch subscription and no expiry, so no second series runs beside it; a single
 subscription or unsubscription of one address (confirming, a decision, a history over the bound) still may. Full
 isolation needs a separate Electrum server for the addresses on probation; that is infrastructure outside this
 repository and not in place. **Electrum is the only chain source** (owner decision of 2026-12-01): the sync service has no RPC access
@@ -224,8 +271,9 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
 (`src/sync/bitcoin/bitcoin-chain-sync.ts`).
 
 - **Electrum**, per connection one TCP connection: `server.version`, then the genesis header (`blockchain.block.header`
-  at height 0) must be the configured network's, on every connect; a server of another chain is never used, so no job
-  writes anything from it. Then `blockchain.headers.subscribe` and `server.ping` as keep-alive. A lost connection is
+  at height 0) must be the configured network's, and for a chain that shares its genesis block (Mutinynet) also the
+  header at its checkpoint (section "Mutinynet"), on every connect; a server of another chain, or one that cannot show
+  the checkpoint, is never used, so no job writes anything from it. Then `blockchain.headers.subscribe` and `server.ping` as keep-alive. A lost connection is
   opened again with exponential backoff; every wanted scripthash is subscribed again, and each status hash is compared
   with the stored one (`btc_watched_address.electrum_status`). Only addresses whose status changed are read again. A
   scripthash counts as subscribed only once the server confirmed it on the current connection. A subscription that the
@@ -793,7 +841,7 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
   `spark.requests` takes it up like a new one: the wallet stops holding its old package (the send is no longer among
   the pending ones), a new package is prepared, and only a signature of that new package makes the send `signed`. The
   database allows the way back to `requested` only for a send that is `prepared` or `expired` and has no signature (a
-  trigger of migration `1799280000000-SparkSendRenew`, which holds for `wallet_sync` and the owner of the tables as
+  trigger of migration `1799380000000-SparkSendRenew`, which holds for `wallet_sync` and the owner of the tables as
   well, and clears the old package in the same step). So a send that was signed, claimed, published, or left
   `unknown` is never prepared a second time, and "Publishing once" holds across a renewal: what is published is the one
   package the device signed, claimed once. The request timeout (`SPARK_REQUEST_TIMEOUT_SECONDS`) of a send counts from
@@ -832,7 +880,7 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
   a package and `swap: { sats, confirmedAt: null }` waits for the user; `POST send/:id/confirm` stores the yes once; this
   service takes it once and swaps only when amount, fee and value to swap are still the confirmed ones; then it stores
   the package with `swap.confirmedAt`. The swap carried out is the one shown: the SDK's swap package of the prepare is
-  kept with the send (`swap_package`, migration `1799330000000-SparkSwapPackage`) and carried out as it is while its
+  kept with the send (`swap_package`, migration `1799430000000-SparkSwapPackage`) and carried out as it is while its
   leaves are still held (available, not reserved, not missing: `PostgresLeafStore.held`), worth exactly the confirmed
   value and a swap the device takes. SDK 0.28.3 selects the leaves of a swap in the order its tree store returns them
   (`SLIM_LEAF_CANDIDATES_SQL` has no ORDER BY, and a refresh of the leaves rewrites the rows), so a swap built anew at
@@ -900,8 +948,12 @@ last Dockerfile stage and the release workflows).
   (`importSparkSdk`) is then never called.
 - **Hermetic sync service.** `test/support/sync-hermetic.ts` builds the sync service of `src/sync/` with the simulator
   injected that way (`hermeticSpark`, `hermeticDependencies`, `runHermetic`); `test/support/sync-hermetic-main.ts` is
-  its process. It runs only the core module (the database check) and the Spark module with the spark family on, and no
-  module that opens a connection to a chain, price or DFX server. It refuses `ENVIRONMENT=prd` and a set
+  its process. It runs exactly the module list of the deployed sync service (`defaultDependencies().modules` of
+  `src/sync/sync-app.ts`, in its order: core, prices, Bitcoin, Spark, portfolio, DFX history, DFX fiat balances,
+  Waystone, and any module added to that list), each read from its own variables and environment switches as deployed;
+  only the Spark module is replaced (`hermeticModules`): the spark family is on and its loader is the simulator's. What
+  the other modules reach is what their variables name; a harness points them at its own mocks or leaves them unset,
+  and then they stay off as on a deployed server. It refuses `ENVIRONMENT=prd` and a set
   `SPARK_BREEZ_API_KEY` before any connection and then exits with code 1; its Spark module refuses the same once more.
   `readSparkSyncConfig` keeps requiring the key: the harness itself supplies `HERMETIC_BREEZ_KEY_PLACEHOLDER`, which
   names no key and which the simulator ignores.
@@ -910,15 +962,15 @@ last Dockerfile stage and the release workflows).
   `node dist-e2e/test/support/sync-hermetic-main.js` for the command `sync-hermetic` and hands every other command to
   `/entrypoint.sh`. The release workflows build the last stage, the released image, which is unchanged.
 
-| Variable                            | Required | Meaning                                                                                             |
-| ----------------------------------- | -------- | --------------------------------------------------------------------------------------------------- |
-| `ENVIRONMENT`                       | yes      | `loc`, `dev` or `stg`; `prd` is refused                                                             |
-| `SYNC_DATABASE_URL`                 | yes      | as for the sync service                                                                             |
-| `SPARK_STORAGE`                     | yes      | the simulator's ledger: a `postgres://` URL of a database of its own, or a directory                |
-| `SPARK_BREEZ_API_KEY`               | no       | must be unset or empty: a set key is refused                                                        |
-| `SPARK_SIMULATOR_FAUCET_MAX_SATS`   | no       | the most sats of one faucet invoice, 100000 (0 to 1000000; 0 switches the faucet off)               |
-| `SPARK_SIMULATOR_FAUCET_DAILY_SATS` | no       | the most faucet sats per identity and UTC day, 1000000 (0 to 100000000)                             |
-| other `SPARK_*` and `SYNC_*`        | no       | as for the sync service; the Lightning address follows the environment file, as in the sync service |
+| Variable                            | Required | Meaning                                                                                                                                                             |
+| ----------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ENVIRONMENT`                       | yes      | `loc`, `dev` or `stg`; `prd` is refused                                                                                                                             |
+| `SYNC_DATABASE_URL`                 | yes      | as for the sync service                                                                                                                                             |
+| `SPARK_STORAGE`                     | yes      | the simulator's ledger: a `postgres://` URL of a database of its own, or a directory                                                                                |
+| `SPARK_BREEZ_API_KEY`               | no       | must be unset or empty: a set key is refused                                                                                                                        |
+| `SPARK_SIMULATOR_FAUCET_MAX_SATS`   | no       | the most sats of one faucet invoice, 100000 (0 to 1000000; 0 switches the faucet off)                                                                               |
+| `SPARK_SIMULATOR_FAUCET_DAILY_SATS` | no       | the most faucet sats per identity and UTC day, 1000000 (0 to 100000000)                                                                                             |
+| every other variable                | no       | as for the sync service: `SYNC_BITCOIN_*`, `WALLET_PRICE_*`, `SYNC_DFX_*`, `WAYSTONE_*` and the other `SPARK_*`; the Lightning address follows the environment file |
 
 What it does:
 
@@ -948,10 +1000,14 @@ What it does:
   `payRequest` and `requestInvoice` answer LNURL-pay (LUD-06/16) for a registered address. A simulated instance gets an
   LNURL domain only while the Lightning address is on (`lnurlDomainOf`), and the proxy signer forwards a `signMessage`
   only in the job `spark.address`, as the register message of the job's row (`lnurlSignRefusal`).
-- **Fail closed.** A simulator whose storage is unreachable fails the open with `simulator-unavailable`, one whose
-  stored state is no ledger with `simulator-state-invalid`. A login whose signature does not verify fails with
-  `simulator-login-refused`, a package it did not build (or built for another wallet, changed, or published before)
-  with `simulator-package-unknown`.
+- **Fail closed.** A simulator whose storage is unreachable fails with `simulator-unavailable`, one whose stored state
+  is no ledger with `simulator-state-damaged`; a login whose signature does not verify with `simulator-login-refused`;
+  a package it did not build (or built for another wallet, changed, or published before) with
+  `simulator-package-unknown`; a device answer without the shape of a signed transfer with
+  `simulator-signature-malformed`; a call after `disconnect` with `simulator-closed`. These codes stay on the error
+  (`SparkSimulatorError.code`) for the tests; the sync service stores none of them. It stores `sparkErrorCode` of the
+  error (`src/sync/spark/spark-wallets.ts`), which knows no simulator and reads only the message, so each of these
+  failures is stored as `unknown` (test/sync/spark/simulator/spark-simulator.spec.ts pins it per failure).
 
 What it does not cover: real Spark leaves, FROST signing rounds and leaf swaps; the cryptographic check of the device's
 transfer signature (only its shape); on-chain deposits and withdrawals; token payments and Spark invoices; LNURL
@@ -1124,7 +1180,7 @@ again.
 
 The live regtest path of the Waystone experiment (README.md, "Live regtest path") has one job, `waystone.regtest`
 (every 10 s, `src/sync/waystone/`). It exists only while the feature `waystoneRegtest` of the environment is on, the
-environment answers `BitcoinRegtest` (never `prd`), the mode is `isolated` (`WAYSTONE_REGTEST_MODE=isolated`, or unset
+environment is one of the experiment (`REGTEST_ENVIRONMENTS`: `stg`, `dev`, `loc`; never `prd`), the mode is `isolated` (`WAYSTONE_REGTEST_MODE=isolated`, or unset
 on `loc`), and `WAYSTONE_REGTEST_NODE_RPC_PORT` and `WAYSTONE_REGTEST_NODE_COOKIE_PATH` are set; with the feature on and
 either missing, the module warns and has no job.
 
@@ -1258,7 +1314,10 @@ The once-only grant of 10000 sats to the stable live address of a new account (R
 - **Rows.** The sync role reads `waystone_grant` and updates its status, transaction, block, submissions and times,
   reads and inserts `waystone_grant_input`, and reads, inserts and deletes `waystone_incoming`; it cannot insert a
   grant or change its address or amount, and the database allows no amount but 10000 (migration
-  `1799270000000-WaystoneWelcomeGrant`). wallet-api inserts a grant and reads it; it cannot change it.
+  `1799270000000-WaystoneWelcomeGrant`). wallet-api inserts a grant and reads it; it cannot change it. A grant the
+  migration `1799280000000-WaystoneTripleKey` superseded is `failed` and never signed (README.md, "Triple key"); the
+  sync service reads no column of that migration, and in the shared mode new grants go only to triple stable addresses,
+  which never change.
 - **Isolated worker.** The shared mode may run in a worker process of its own that runs only `waystoneModule()` with
   `startSync`, connected as a database role of its own that is no member of `wallet_sync` or of any other role. That
   role needs only the rights the job's statements use, column by column where Postgres allows it (the infrastructure
@@ -1379,10 +1438,12 @@ answers each connection in order; with `serial` it serves all connections in one
   runs the real producer with its own limited login and its private queue at one block per second: funding with
   `site.mjs fund`, the wallet's spend submitted, mined and confirmed by its block, a spend with a forged signature
   rejected for good with the node's reason, and the warning after a reorg that takes a mined payment's block away.
-  The welcome grant (README.md, "Welcome grant") runs in both parts with two published `WaystoneSharedWallet`s over
-  wallet-api's HTTP routes and the real passkey confirmation: the operator reserve funded once (with the real producer
-  a fresh key of the run, funded by `site.mjs fund`), 10000 sats exactly once per wallet, also when it registers twice,
-  3000 from A to B and 2000 back with fees of 1000 sats, balances 8000 and 10000, each transaction read from its block,
+  The welcome grant (README.md, "Welcome grant") runs in both parts with two `WaystoneTripleWallet`s of the triple key
+  (README.md, "Triple key"; DFXswiss/packages#392, with the node that enforces it) over wallet-api's HTTP routes and the
+  real passkey confirmation: the operator reserve funded once (with the real producer a fresh key of the run, funded by
+  `site.mjs fund`), 10000 sats exactly once per wallet, also when it registers twice, 3000 from A to B and 2000 back
+  with the fee of one triple input each (1670 sats), balances 5330 + 2000 and 3000 + 6330, each transaction read from
+  its block,
   and replays of a registration, of a submit with its confirmation (409) and of a transaction to the producer's queue
   that change nothing. It prints only public test values: heights, txids, fees and balances.
 - The opt-in Waystone acceptance of `.github/workflows/wallet-api-heavy.yml` (input `waystone`, by hand only, no

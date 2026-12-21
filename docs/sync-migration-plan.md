@@ -409,8 +409,8 @@ and reads the tables of step 2 as they are. It writes `btc_watched_address` the 
 `BitcoinController` over `ChainService`, `prepare` and `submit` in `BitcoinSendController`. `account` answers
 `outgoing`, the account's transactions of the outbox (`BitcoinSendService.outgoing`), and its `utxos` leave the inputs
 of `queued` and `broadcast` transactions out until the chain sync shows the spend (`btc_utxo.spent_by_txid`); the
-balance stays the chain's. Sending resolves the blockchain with `chainNetwork` of step 3 (a known network,
-`BitcoinRegtest` only on stg, dev, and loc, else 404 `EsploraNotConfigured`) and decodes the spending addresses with
+balance stays the chain's. Sending resolves the blockchain with `chainNetwork` of step 3 (a known network of the
+environment, README.md "Bitcoin networks", else 404 `EsploraNotConfigured`) and decodes the spending addresses with
 `decodeWalletAddresses`; a known network the sync service does not sync has no tip row and answers 503
 `ChainSyncStale`.
 

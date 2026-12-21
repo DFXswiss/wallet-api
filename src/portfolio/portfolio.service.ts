@@ -11,6 +11,7 @@ import {
   PortfolioCurrency,
   PortfolioPeriod,
   PortfolioState,
+  totalIsTestValue,
 } from './portfolio-model';
 import { PortfolioAccountRow, PortfolioHoldingRow, PortfolioStore } from './portfolio.store';
 
@@ -45,12 +46,18 @@ type Header = {
   pricesSyncedAt: string;
   /** True once the prices are older than their limit; the values are still answered. */
   pricesStale: boolean;
-  /** True when an asset of a test network is part of the answer. */
+  /**
+   * True when the total (and the points of the history) are values of test networks: the account holds nothing but
+   * assets of test networks (`totalIsTestValue`). Each asset carries its own `testValue`.
+   */
   testValue: boolean;
 };
 
 export type PortfolioView = Header & {
-  /** The total value of all holdings; null while one of them is not known, never a sum that leaves one out. */
+  /**
+   * The total value of the holdings it counts (`countedHoldings`: mainnet and the fiat balances, the test networks only
+   * when the account holds nothing else); null while a wallet syncs or a counted value is not known.
+   */
   total: number | null;
   assets: PortfolioAsset[];
 };
@@ -121,7 +128,7 @@ export class PortfolioService {
         syncedAt: stored.syncedAt,
         pricesSyncedAt: prices.syncedAt,
         pricesStale: prices.stale,
-        testValue: stored.holdings.some((holding) => holding.testValue),
+        testValue: totalIsTestValue(stored.holdings),
         total,
         assets: stored.holdings.map((holding) => ({
           assetId: holding.assetId,
@@ -162,7 +169,7 @@ export class PortfolioService {
         syncedAt: stored.syncedAt,
         pricesSyncedAt: prices.syncedAt,
         pricesStale: prices.stale,
-        testValue: stored.holdings.some((holding) => holding.testValue),
+        testValue: totalIsTestValue(stored.holdings),
         // While a wallet syncs, no point is a confirmed value: the stored ones leave that wallet out.
         points: stored.state === 'syncing' ? points.map((point) => ({ time: point.time, value: null })) : points,
       };
