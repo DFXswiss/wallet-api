@@ -8,6 +8,8 @@ import { PUBLIC_ESPLORA_PATHS, isPublicEsploraPath } from '../src/proxy/proxy-co
 import { ProxyController } from '../src/proxy/proxy.controller';
 import { isolatedConfig, walletCodeAsync } from './bitcoin-fixtures';
 import { allFamiliesOff, allFamiliesOn } from './wallet-families.fixtures';
+import { WalletNetworks } from '../src/config/wallet-networks';
+import { allNetworksOn } from './wallet-networks.fixtures';
 
 const TIP_SYNCED_AT = new Date('2026-12-02T10:00:05Z');
 const FEES_SYNCED_AT = new Date('2026-12-02T09:59:30Z');
@@ -107,7 +109,11 @@ describe('GET /v1/wallet/esplora/:blockchain/*', () => {
   beforeAll(async () => {
     const moduleRef = await Test.createTestingModule({
       controllers: [ProxyController],
-      providers: [{ provide: ChainService, useValue: context.service }],
+      providers: [
+        { provide: ChainService, useValue: context.service },
+        { provide: WalletFamilies, useValue: allFamiliesOn() },
+        { provide: WalletNetworks, useValue: allNetworksOn() },
+      ],
     }).compile();
     app = moduleRef.createNestApplication();
     app.setGlobalPrefix('v1');

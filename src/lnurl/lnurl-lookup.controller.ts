@@ -20,6 +20,7 @@ import { SlidingWindowLimiter } from '../common/sliding-window-limiter';
 import { walletError } from '../common/wallet-error';
 import { WalletFamilies } from '../config/wallet-families';
 import { WalletLookups } from '../config/wallet-lookups';
+import { WalletNetworks } from '../config/wallet-networks';
 import { MAX_DESTINATION_INPUT_LENGTH } from '../destination/destination.dto';
 import { MAX_SATS } from '../spark/spark.dto';
 import { LnurlLookupService } from './lnurl-lookup.service';
@@ -80,17 +81,20 @@ export class LnurlLookupLimiter {
 
 /**
  * Refuses the lookup routes before the session is checked: 403 `WalletFamilyDisabled` while the spark family is off
- * (Lightning is paid only through Spark), else 403 `LookupDisabled` while the lookup `lnurl` is off.
+ * (Lightning is paid only through Spark), 403 `WalletNetworkDisabled` while the network Lightning is switched off (a
+ * lookup pays an invoice; README.md, "Wallet networks"), else 403 `LookupDisabled` while the lookup `lnurl` is off.
  */
 @Injectable()
 export class LnurlLookupGuard implements CanActivate {
   constructor(
     private readonly families: WalletFamilies,
     private readonly lookups: WalletLookups,
+    private readonly networks: WalletNetworks,
   ) {}
 
   canActivate(): true {
     this.families.assertEnabled('spark');
+    this.networks.assertSwitchedOn('Lightning');
     this.lookups.assertEnabled('lnurl');
     return true;
   }
@@ -103,7 +107,9 @@ export class LnurlLookupGuard implements CanActivate {
 @ApiTags('lnurl')
 @ApiBearerAuth()
 @ApiForbiddenResponse({
-  description: 'WalletFamilyDisabled while spark is off, else LookupDisabled while lnurl is off.',
+  description:
+    'WalletFamilyDisabled while spark is off, WalletNetworkDisabled while Lightning is off, else LookupDisabled while ' +
+    'lnurl is off.',
 })
 @UseGuards(LnurlLookupGuard, SessionGuard)
 @Controller('wallet/lnurl/lookups')

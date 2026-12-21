@@ -2,6 +2,7 @@ import { readEmailLoginSecrets } from './email-login-secrets';
 import { WalletFamilySwitches, readWalletFamilies } from './wallet-families';
 import { readWalletFeatures } from './wallet-features';
 import { readWalletLookups } from './wallet-lookups';
+import { readWalletNetworks } from './wallet-networks';
 
 export const WALLET_ENVIRONMENTS = ['prd', 'stg', 'dev', 'loc'] as const;
 
@@ -18,8 +19,8 @@ export function parseEnvironment(value: unknown): WalletEnvironment {
  * The test profile of a local run (README.md, "Configuration"): with `ENVIRONMENT=loc`, `WALLET_LOC_PROFILE=dev` or
  * `stg` gives a local or isolated stack (the full-stack harness of DFXswiss/app) the relying parties, the CORS origins,
  * and the switch file (`src/config/environments/<profile>.ts`) of that hosted environment, while everything else stays
- * `loc`: above all its Bitcoin networks (`bitcoinBlockchainsOf`, regtest and testnet4 included) and every rule that
- * names `loc`. On any other environment a set value stops boot, so a hosted environment never runs with a profile.
+ * `loc`: above all its Bitcoin networks (`bitcoinBlockchainsOf`, regtest and testnet4 included) with the network
+ * switches of `loc.ts` (`readWalletNetworks`), and every rule that names `loc`. On any other environment a set value stops boot, so a hosted environment never runs with a profile.
  */
 export const LOC_PROFILE_VARIABLE = 'WALLET_LOC_PROFILE';
 export const LOC_PROFILES = ['dev', 'stg'] as const;
@@ -80,6 +81,8 @@ export function readWalletRuntimeConfig(env: NodeJS.ProcessEnv = process.env): W
   const walletFamilies = readWalletFamilies(profile);
   readWalletLookups(profile);
   readWalletFeatures(profile);
+  // The networks of a local run stay those of loc, so their switches come from the file of ENVIRONMENT itself.
+  readWalletNetworks(environment);
   return { environment, profile, databaseUrl, sessionSecret, port: parsedPort, walletFamilies };
 }
 
@@ -92,6 +95,7 @@ export function validateEnvironment(config: Record<string, unknown>): Record<str
   readWalletFamilies(profile);
   readWalletLookups(profile);
   readWalletFeatures(profile);
+  readWalletNetworks(parseEnvironment(config.ENVIRONMENT));
   if (typeof config.DATABASE_URL !== 'string' || config.DATABASE_URL.length === 0) {
     throw new Error('DATABASE_URL is required');
   }

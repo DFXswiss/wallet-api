@@ -19,6 +19,8 @@ import { fixtureAccountKeySql } from '../sync/support/chain-fixtures';
 import { freshSchema, syncDatabase } from '../sync/support/database';
 import { MemoryLogger } from '../sync/support/fakes';
 import { featuresWith } from '../wallet-features.fixtures';
+import { WalletNetworks } from '../../src/config/wallet-networks';
+import { allNetworksOn } from '../wallet-networks.fixtures';
 
 const A = '00000000-0000-4000-8000-0000000000e1';
 const B = '00000000-0000-4000-8000-0000000000e2';
@@ -41,6 +43,7 @@ describe('portfolio routes over HTTP', () => {
     const moduleRef = await Test.createTestingModule({
       controllers: [PortfolioController],
       providers: [
+        { provide: WalletNetworks, useValue: allNetworksOn() },
         PortfolioService,
         PortfolioStore,
         PortfolioLimiter,

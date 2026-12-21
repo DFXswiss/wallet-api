@@ -23,6 +23,8 @@ import { WaystoneRegtestModule } from '../../src/waystone/waystone-regtest.modul
 import { WaystoneRegtestService } from '../../src/waystone/waystone-regtest.service';
 import { NetworkGuard } from '../architecture/network-guard';
 import { featuresWith } from '../wallet-features.fixtures';
+import { WalletNetworks } from '../../src/config/wallet-networks';
+import { allNetworksOn } from '../wallet-networks.fixtures';
 
 // Two accounts that differ only in the factor that unlocks their secrets on the device (CONTRIBUTING.md, "Password
 // accounts are equal to PRF accounts"): the routes need no key on the server, so both get exactly the same.
@@ -57,6 +59,7 @@ async function start(enabled: boolean, environment: string | null = 'loc') {
   const moduleRef = await Test.createTestingModule({
     controllers: [WaystoneRegtestController],
     providers: [
+      { provide: WalletNetworks, useValue: allNetworksOn() },
       { provide: WalletFeatures, useValue: featuresWith({ waystoneRegtest: enabled }) },
       { provide: SessionAccountService, useValue: accounts },
       {

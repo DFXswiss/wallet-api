@@ -6,13 +6,16 @@ import { ConfirmationBeginLimiter } from '../bitcoin/confirmation-begin-limiter'
 import { ClientKeyService } from '../common/client-key.service';
 import { RequireWalletFeature, WalletFeatureGuard } from '../config/wallet-feature.guard';
 import { retryWhenBusy } from '../passkey/passkey.controller';
+import { WalletNetworks } from '../config/wallet-networks';
 import { SparkFamilyGuard } from './spark-family.guard';
+import { storedSendNetwork } from './spark-networks';
 import { SparkService } from './spark.service';
 
 // The begin of the passkey confirmation of a Spark send (feature `transactionPasskeyConfirmation`, README.md
 // "Transaction confirmation", "Spark sends"). Guard order: SparkFamilyGuard (403 WalletFamilyDisabled),
 // WalletFeatureGuard (403 WalletFeatureDisabled while the feature is off, before the session check and any database
-// access), SessionGuard, then the begin budget (the one of the confirmation begins) and the service.
+// access), SessionGuard, the network of the send (403 WalletNetworkDisabled while it is switched off), then the begin
+// budget (the one of the confirmation begins) and the service.
 @ApiTags('spark')
 @ApiBearerAuth()
 @RequireWalletFeature('transactionPasskeyConfirmation')
@@ -23,6 +26,7 @@ export class SparkConfirmationController {
     private readonly spark: SparkService,
     private readonly clients: ClientKeyService,
     private readonly begins: ConfirmationBeginLimiter,
+    private readonly networks: WalletNetworks,
   ) {}
 
   @Post(':id/confirm/begin')
@@ -44,6 +48,11 @@ export class SparkConfirmationController {
     @Res({ passthrough: true }) response: Response,
   ) {
     const walletAccountId = request.walletAccountId as string;
+    // A send of a network that is switched off is not confirmed (README.md, "Wallet networks"); 404 as the send route.
+    const network = storedSendNetwork((await this.spark.send(walletAccountId, id)).destination);
+    if (network) {
+      this.networks.assertSwitchedOn(network);
+    }
     this.begins.take(walletAccountId);
     const result = await retryWhenBusy(response, () =>
       this.spark.beginConfirmation(

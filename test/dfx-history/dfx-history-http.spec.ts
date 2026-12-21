@@ -9,6 +9,8 @@ import { DfxHistoryController, DfxLinkController } from '../../src/dfx-history/d
 import { DfxHistoryLimiter } from '../../src/dfx-history/dfx-history-limiter';
 import { DfxHistoryService } from '../../src/dfx-history/dfx-history.service';
 import { featuresWith } from '../wallet-features.fixtures';
+import { WalletNetworks } from '../../src/config/wallet-networks';
+import { allNetworksOn } from '../wallet-networks.fixtures';
 
 const ACCOUNT = '00000000-0000-4000-8000-0000000000f2';
 const CREDENTIAL = `dfxh_${'C'.repeat(43)}`;
@@ -39,6 +41,7 @@ describe('DFX history routes over HTTP', () => {
     const moduleRef = await Test.createTestingModule({
       controllers: [DfxLinkController, DfxHistoryController],
       providers: [
+        { provide: WalletNetworks, useValue: allNetworksOn() },
         WalletFeatureGuard,
         SessionGuard,
         DfxHistoryLimiter,

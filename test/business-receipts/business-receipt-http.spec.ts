@@ -29,6 +29,8 @@ import { isolatedConfig } from '../bitcoin-fixtures';
 import { allFamiliesOn } from '../wallet-families.fixtures';
 import { allFeaturesOn, featuresWith } from '../wallet-features.fixtures';
 import { BUY, RECEIVE, SEND } from './business-receipt.fixtures';
+import { WalletNetworks } from '../../src/config/wallet-networks';
+import { allNetworksOn } from '../wallet-networks.fixtures';
 
 const VALID_TOKEN = 'valid-session-token';
 const SAME_ACCOUNT_TOKEN = 'same-account-token';
@@ -53,6 +55,7 @@ async function launch(
   const moduleRef = await Test.createTestingModule({
     controllers: [BusinessReceiptController],
     providers: [
+      { provide: WalletNetworks, useValue: allNetworksOn() },
       ...(historyIds ? [{ provide: HistoryIds, useValue: historyIds }] : []),
       { provide: WalletFeatures, useValue: features },
       { provide: WalletFamilies, useValue: families },
@@ -317,6 +320,7 @@ describe('GET /v1/wallet/history/:id/receipt and /v1/wallet/history/export/coint
 @Global()
 @Module({
   providers: [
+    { provide: WalletNetworks, useValue: allNetworksOn() },
     { provide: ConfigService, useValue: isolatedConfig({ ENVIRONMENT: 'dev' }) },
     { provide: DataSource, useValue: {} },
   ],

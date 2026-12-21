@@ -10,6 +10,7 @@ import { SyncDatabase } from '../../../src/sync/database';
 import { MemoryLogger } from '../support/fakes';
 import { freshSchema, testDatabaseUrl } from '../support/database';
 import { testKeys } from './fixtures';
+import { allNetworksOn } from '../../wallet-networks.fixtures';
 
 // The payments of the Spark wallet in the merged history (README.md, "DFX history"): an account whose only source is
 // its Spark wallet has a history while the spark family is on, each payment is one entry, and a payment the sync
@@ -58,7 +59,7 @@ describe('Spark payments in the merged history on the database', () => {
     await api.initialize();
     sync = SyncDatabase.connect(roleUrl(SYNC_ROLE), new MemoryLogger());
     const config = { get: () => testKeys().publicKey } as unknown as ConfigService;
-    service = new DfxHistoryService(new DfxHistoryStore(api), config);
+    service = new DfxHistoryService(new DfxHistoryStore(api), config, allNetworksOn());
 
     await source.query(`INSERT INTO "wallet_account" ("id") VALUES ($1), ($2)`, [S, O]);
     // Another account's payment is never in S's history.

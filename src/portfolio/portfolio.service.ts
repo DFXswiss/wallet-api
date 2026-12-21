@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { walletError } from '../common/wallet-error';
 import { WalletFamilies } from '../config/wallet-families';
 import { WalletFeatures } from '../config/wallet-features';
+import { WalletNetworks } from '../config/wallet-networks';
 import { priceFreshness } from '../prices/price-freshness';
 import { parseCurrency, parsePeriod } from '../prices/price-history';
 import { PERIOD_FRESH_MS, QUOTE_FRESH_MS } from '../prices/price-periods';
@@ -11,6 +12,7 @@ import {
   PortfolioCurrency,
   PortfolioPeriod,
   PortfolioState,
+  countedHoldings,
   totalIsTestValue,
 } from './portfolio-model';
 import { PortfolioAccountRow, PortfolioHoldingRow, PortfolioStore } from './portfolio.store';
@@ -68,6 +70,22 @@ export type PortfolioHistoryView = Header & {
   points: { time: number; value: number | null }[];
 };
 
+/**
+ * The total of the holdings still answered while a holding of a network that is not effective is left out: the sum of
+ * the values `countedHoldings` counts, rounded to 2 decimals, null while one of them is not known. The stored total
+ * would include the left-out holding.
+ */
+function visibleTotal(holdings: readonly PortfolioHoldingRow[]): number | null {
+  let sum = 0;
+  for (const holding of countedHoldings(holdings)) {
+    if (holding.value === null) {
+      return null;
+    }
+    sum += holding.value;
+  }
+  return Math.round(sum * 100) / 100;
+}
+
 type Stored = {
   state: PortfolioState;
   syncedAt: string | null;
@@ -89,7 +107,18 @@ export class PortfolioService {
     private readonly store: PortfolioStore,
     private readonly features: WalletFeatures,
     private readonly families: WalletFamilies,
+    // Required: the network policy decides which holdings are answered (README.md, "Wallet networks").
+    private readonly networks: WalletNetworks,
   ) {}
+
+  /**
+   * Whether a holding is answered (`WalletNetworks.answersAsset`): not when its asset belongs to a network that is not
+   * effective. The Spark wallet (`Spark:BTC`) holds one balance for Spark transfers and Lightning, so it stays while
+   * either is effective.
+   */
+  private answered(assetId: string): boolean {
+    return this.networks.answersAsset(assetId);
+  }
 
   /**
    * Whether the account's Spark wallet (Lightning) is part of the portfolio: while the spark family is on, as the sync
@@ -117,10 +146,18 @@ export class PortfolioService {
       }
       const stored = await this.stored(store, walletAccountId, currency, now);
       const prices = priceFreshness(pricesSyncedAt, QUOTE_FRESH_MS, now);
+      // Only the holdings of networks that are effective (README.md, "Wallet networks"); the fiat balances are of no
+      // network and stay.
+      const holdings = stored.holdings.filter((holding) => this.answered(holding.assetId));
+      const hidden = holdings.length !== stored.holdings.length;
       // An account without any wallet holds nothing; an account whose stored row is missing syncs.
       let total: number | null = 0;
       if (!stored.empty) {
-        total = stored.state === 'syncing' ? null : (stored.account as PortfolioAccountRow).total;
+        if (stored.state === 'syncing') {
+          total = null;
+        } else {
+          total = hidden ? visibleTotal(holdings) : (stored.account as PortfolioAccountRow).total;
+        }
       }
       return {
         currency,
@@ -128,9 +165,9 @@ export class PortfolioService {
         syncedAt: stored.syncedAt,
         pricesSyncedAt: prices.syncedAt,
         pricesStale: prices.stale,
-        testValue: totalIsTestValue(stored.holdings),
+        testValue: totalIsTestValue(holdings),
         total,
-        assets: stored.holdings.map((holding) => ({
+        assets: holdings.map((holding) => ({
           assetId: holding.assetId,
           source: holding.source,
           balance: holding.balance,
@@ -162,6 +199,11 @@ export class PortfolioService {
       const stored = await this.stored(store, walletAccountId, currency, now);
       const prices = priceFreshness(pricesSyncedAt, PERIOD_FRESH_MS[period], now);
       const points = stored.account ? await store.totalPoints(walletAccountId, currency, period) : [];
+      const holdings = stored.holdings.filter((holding) => this.answered(holding.assetId));
+      // The sync service stores one total per point over every held asset; while the account holds an asset of a
+      // network that is not effective, no point can be told apart from that asset's value here, so every value is
+      // withheld (null), never answered with it. The times stay, so the chart keeps its axis.
+      const withheld = holdings.length !== stored.holdings.length;
       return {
         currency,
         period,
@@ -169,9 +211,10 @@ export class PortfolioService {
         syncedAt: stored.syncedAt,
         pricesSyncedAt: prices.syncedAt,
         pricesStale: prices.stale,
-        testValue: totalIsTestValue(stored.holdings),
+        testValue: totalIsTestValue(holdings),
         // While a wallet syncs, no point is a confirmed value: the stored ones leave that wallet out.
-        points: stored.state === 'syncing' ? points.map((point) => ({ time: point.time, value: null })) : points,
+        points:
+          stored.state === 'syncing' || withheld ? points.map((point) => ({ time: point.time, value: null })) : points,
       };
     });
   }

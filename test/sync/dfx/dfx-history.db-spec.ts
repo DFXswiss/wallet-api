@@ -13,6 +13,7 @@ import { MemoryLogger } from '../support/fakes';
 import { freshSchema, testDatabaseUrl } from '../support/database';
 import { ultraAccountKey, ultraAddress, ultraDescriptor } from '../../ultra.fixtures';
 import { CREDENTIAL, TXID, testKeys } from './fixtures';
+import { allNetworksOn } from '../../wallet-networks.fixtures';
 
 const A = '00000000-0000-4000-8000-00000000000a';
 const B = '00000000-0000-4000-8000-00000000000b';
@@ -174,7 +175,7 @@ describe('DFX history on the database', () => {
     sync = SyncDatabase.connect(roleUrl(SYNC_ROLE), new MemoryLogger());
     store = new DfxHistoryStore(api);
     const config = { get: () => keys.publicKey } as unknown as ConfigService;
-    service = new DfxHistoryService(store, config);
+    service = new DfxHistoryService(store, config, allNetworksOn());
 
     await source.query(`INSERT INTO "wallet_account" ("id") VALUES ($1), ($2)`, [A, B]);
     const [descriptor] = await source.query(

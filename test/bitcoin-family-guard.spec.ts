@@ -1,4 +1,4 @@
-import { INestApplication, ValidationPipe } from '@nestjs/common';
+import { ExecutionContext, INestApplication, ValidationPipe } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { SessionAccountService } from '../src/auth/session-account.service';
 import { SessionGuard } from '../src/auth/session.guard';
@@ -13,23 +13,38 @@ import { SubmitLimiter } from '../src/bitcoin/submit-limiter';
 import { walletError } from '../src/common/wallet-error';
 import { WalletExceptionFilter } from '../src/common/wallet-exception.filter';
 import { WalletFamilies } from '../src/config/wallet-families';
+import { WalletNetwork, WalletNetworks } from '../src/config/wallet-networks';
 import { walletCode } from './bitcoin-fixtures';
 import { allFamiliesOff, allFamiliesOn, launchFamilies } from './wallet-families.fixtures';
+import { networksWith } from './wallet-networks.fixtures';
 
 const VALID_TOKEN = 'valid-session-token';
 const FAMILY_DISABLED = { statusCode: 403, code: 'WalletFamilyDisabled', message: 'WalletFamilyDisabled' };
 const BLOCKCHAINS = ['Bitcoin', 'BitcoinTestnet4', 'BitcoinRegtest'];
+
+// A request of the route with the given :blockchain.
+function routeOf(blockchain?: string): ExecutionContext {
+  const request = { params: blockchain === undefined ? {} : { blockchain } };
+  return { switchToHttp: () => ({ getRequest: () => request }) } as unknown as ExecutionContext;
+}
+
+function guard(families: WalletFamilies, switches: Partial<Record<WalletNetwork, boolean>> = {}): BitcoinFamilyGuard {
+  return new BitcoinFamilyGuard(families, networksWith(switches, { families }));
+}
+
+const BITCOIN_NETWORKS = ['Bitcoin', 'BitcoinMutinynet', 'BitcoinTestnet4', 'BitcoinRegtest'] as const;
+const NETWORK_OFF = { status: 403, code: 'WalletNetworkDisabled' };
 
 describe('BitcoinFamilyGuard', () => {
   it.each([
     ['all families on', allFamiliesOn()],
     ['the launch switches', launchFamilies()],
   ])('lets a request through with %s', (_case, families) => {
-    expect(new BitcoinFamilyGuard(families).canActivate()).toBe(true);
+    expect(guard(families).canActivate(routeOf('Bitcoin'))).toBe(true);
   });
 
   it('refuses with 403 WalletFamilyDisabled while bitcoin is off', () => {
-    expect(walletCode(() => new BitcoinFamilyGuard(allFamiliesOff()).canActivate())).toEqual({
+    expect(walletCode(() => guard(allFamiliesOff()).canActivate(routeOf('Bitcoin')))).toEqual({
       status: 403,
       code: 'WalletFamilyDisabled',
     });
@@ -37,10 +52,45 @@ describe('BitcoinFamilyGuard', () => {
 
   it('refuses when only bitcoin is off', () => {
     const families = new WalletFamilies({ bitcoin: false, spark: true, evm: true });
-    expect(walletCode(() => new BitcoinFamilyGuard(families).canActivate())).toEqual({
+    expect(walletCode(() => guard(families).canActivate(routeOf('Bitcoin')))).toEqual({
       status: 403,
       code: 'WalletFamilyDisabled',
     });
+  });
+
+  it('answers the family first while the network is switched off as well', () => {
+    expect(walletCode(() => guard(allFamiliesOff(), { Bitcoin: false }).canActivate(routeOf('Bitcoin')))).toEqual({
+      status: 403,
+      code: 'WalletFamilyDisabled',
+    });
+  });
+
+  // Each network on its own: the one switched off is refused, every other one still passes.
+  it.each(BITCOIN_NETWORKS)('refuses only %s while its switch is off', (off) => {
+    const subject = guard(allFamiliesOn(), { [off]: false });
+    expect(walletCode(() => subject.canActivate(routeOf(off)))).toEqual(NETWORK_OFF);
+    for (const other of BITCOIN_NETWORKS.filter((network) => network !== off)) {
+      expect(subject.canActivate(routeOf(other))).toBe(true);
+    }
+  });
+
+  it('refuses every network that is switched off, and none while all are on', () => {
+    const none = guard(allFamiliesOn(), {
+      Bitcoin: false,
+      BitcoinMutinynet: false,
+      BitcoinTestnet4: false,
+      BitcoinRegtest: false,
+    });
+    for (const network of BITCOIN_NETWORKS) {
+      expect(walletCode(() => none.canActivate(routeOf(network)))).toEqual(NETWORK_OFF);
+      expect(guard(allFamiliesOn()).canActivate(routeOf(network))).toBe(true);
+    }
+  });
+
+  // An unknown id, a network of another family and a route without :blockchain keep the answer of the route itself.
+  it.each([['Litecoin'], ['Waystone'], ['Spark'], ['__proto__'], [undefined]])('lets %p through', (blockchain) => {
+    const subject = guard(allFamiliesOn(), { Waystone: false, Spark: false, Lightning: false });
+    expect(subject.canActivate(routeOf(blockchain))).toBe(true);
   });
 });
 
@@ -51,6 +101,9 @@ describe.each([
   ['off', allFamiliesOff()],
 ])('/v1/wallet/bitcoin/:blockchain with the bitcoin family %s', (state, families) => {
   const enabled = state === 'on';
+  // BitcoinMutinynet is switched off: its routes answer 403 WalletNetworkDisabled while the family is on, and the
+  // other networks still work.
+  const networks = networksWith({ BitcoinMutinynet: false }, { families });
   let app: INestApplication;
   let baseUrl: string;
   const accounts = {
@@ -78,6 +131,7 @@ describe.each([
       controllers: [BitcoinController, BitcoinSendController],
       providers: [
         { provide: WalletFamilies, useValue: families },
+        { provide: WalletNetworks, useValue: networks },
         { provide: SessionAccountService, useValue: accounts },
         { provide: ChainService, useValue: chain },
         AccountLimiter,
@@ -137,6 +191,25 @@ describe.each([
       await expect(response.json()).resolves.toEqual({ blockchain });
       expect(accounts.requireAccountId).toHaveBeenCalledWith(VALID_TOKEN);
       expect(chain.fees).toHaveBeenCalledWith(blockchain);
+    });
+
+    it.each([
+      ['POST', 'BitcoinMutinynet/account', { addresses: ['tb1qexample'] }],
+      ['GET', 'BitcoinMutinynet/fees', undefined],
+      ['POST', 'BitcoinMutinynet/descriptor', { descriptor: 'wpkh(x)' }],
+      ['POST', 'BitcoinMutinynet/prepare', { amount: 'max' }],
+      ['POST', 'BitcoinMutinynet/submit', { prepareId: 'x' }],
+    ])('refuses %s %s of a switched-off network with 403 before the session check', async (method, path, body) => {
+      for (const token of [VALID_TOKEN, null, 'not-a-session']) {
+        const response = await call(method, path, body, token);
+        expect(response.status).toBe(403);
+        await expect(response.json()).resolves.toEqual({
+          statusCode: 403,
+          code: 'WalletNetworkDisabled',
+          message: 'WalletNetworkDisabled',
+        });
+      }
+      expectNothingReached();
     });
 
     it('answers 401 SessionRequired without a session', async () => {

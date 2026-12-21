@@ -20,6 +20,8 @@ import { BitcoinMutinynet1799283000000 } from '../../src/migrations/179928300000
 import { chainVariable, readBitcoinSyncConfig } from '../../src/sync/bitcoin/bitcoin-config';
 import { freshSchema } from '../sync/support/database';
 import { featuresWith } from '../wallet-features.fixtures';
+import { WalletNetworks } from '../../src/config/wallet-networks';
+import { allNetworksOn } from '../wallet-networks.fixtures';
 
 const BITCOIN_NETWORKS = [
   { id: 'Bitcoin', name: 'Bitcoin', family: 'bitcoin', testnet: false },
@@ -78,6 +80,7 @@ describe('the central asset registry', () => {
     const moduleRef = await Test.createTestingModule({
       controllers: [AssetsController],
       providers: [
+        { provide: WalletNetworks, useValue: allNetworksOn() },
         AssetsService,
         AssetRegistryStore,
         WalletFeatureGuard,

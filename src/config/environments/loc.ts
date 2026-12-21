@@ -9,6 +9,19 @@ export const LocEnvironment: EnvironmentConfig = {
     spark: false, // Spark and Lightning: spark addresses, LNURL and Lightning-address lookup (403 while off)
     evm: false, // EVM: ENS lookup, ethereum addresses (403 while off)
   },
+  // One activation switch per network (README.md, "Wallet networks"): 403 WalletNetworkDisabled while off. A network is
+  // offered only while its family, the environment and, for Waystone, waystoneRegtest allow it as well. A local run
+  // takes these switches also with WALLET_LOC_PROFILE, since its networks stay those of loc.
+  walletNetworks: {
+    Bitcoin: true, // Bitcoin mainnet: /v1/wallet/bitcoin/Bitcoin/*, Ultra, Esplora paths, bitcoin addresses
+    BitcoinMutinynet: true, // Mutinynet signet: /v1/wallet/bitcoin/BitcoinMutinynet/*, Ultra, Esplora paths
+    BitcoinTestnet4: true, // testnet4: /v1/wallet/bitcoin/BitcoinTestnet4/*, Ultra, Esplora paths
+    BitcoinRegtest: true, // Bitcoin regtest: /v1/wallet/bitcoin/BitcoinRegtest/*, Ultra, Esplora paths
+    Spark: true, // Spark transfers: sends to and receives at a Spark address
+    Lightning: true, // Lightning through Spark: BOLT11 sends and receives, Lightning address, LNURL lookup
+    Ethereum: true, // Ethereum: ENS lookup, ethereum addresses
+    Waystone: true, // the chain of the Waystone regtest experiment: /v1/wallet/waystone/regtest/*
+  },
   // The lookups (README.md, "Lookups"): 403 LookupDisabled while off.
   walletLookups: {
     lnurl: false, // LNURL-pay and Lightning-address lookup through the sync service (docs/spark-scan-to-pay.md)
