@@ -92,6 +92,24 @@ export function addressNetworks(chain: WalletChainId, address: unknown): readonl
   return chain === 'bitcoin' ? bitcoinAddressNetworks(address) : CHAIN_NETWORKS[chain];
 }
 
+/** The networks the one Spark wallet serves: its balance (`Spark:BTC`) belongs to both. */
+const SPARK_WALLET_SHARED: readonly WalletNetwork[] = ['Spark', 'Lightning'];
+
+/**
+ * The networks of a payment of the Spark wallet by the method the Breez SDK reported (`spark_payment.method`, `spark`
+ * of a history detail): `lightning` is Lightning; `spark` (a transfer), `token`, `deposit` and `withdraw` are Spark; a
+ * method this service does not know belongs to both, so it is answered only while both are effective (fail closed).
+ */
+export function sparkMethodNetworks(method: unknown): readonly WalletNetwork[] {
+  if (method === 'lightning') {
+    return ['Lightning'];
+  }
+  if (method === 'spark' || method === 'token' || method === 'deposit' || method === 'withdraw') {
+    return ['Spark'];
+  }
+  return SPARK_WALLET_SHARED;
+}
+
 /** The network of an asset id of the registry, `<network id>:<symbol>`; undefined for anything else (`fiat:EUR`). */
 export function assetNetwork(assetId: string): WalletNetwork | undefined {
   const network = assetId.split(':', 1)[0];
@@ -284,24 +302,37 @@ export class WalletNetworks {
   // detail. So an open business transaction of DFX, which has no chain transaction yet but pays out on such a network,
   // is withheld as well, also when only a rate names its payout asset (no output amount yet). An entry that names no
   // network of the wallet (a movement of the fiat balance, a fiat-only leg) answers as before.
+  //
+  // A payment of the Spark wallet (detail `spark`) is judged by its method as well: a Lightning payment is withheld while
+  // Lightning is not effective, a Spark transfer while Spark is not, though both move the one Spark wallet's BTC.
   answersEntry(entry: {
     chainTxIds: readonly { networkId: string }[];
     legs?: readonly { assetId: string }[];
     fees?: readonly { assetId?: string; currency?: string }[];
     chainTransactions?: readonly { networkId: string; assetId: string }[];
     rates?: readonly { from: string; to: string }[];
+    spark?: { method?: unknown } | null;
   }): boolean {
-    const assetAnswered = (assetId: string | undefined) => {
-      const network = assetId === undefined ? undefined : assetNetwork(assetId);
-      return network === undefined || this.isEffective(network);
-    };
+    const assetAnswered = (assetId: string | undefined) => assetId === undefined || this.answersAsset(assetId);
     return (
       this.answersChainTxs(entry.chainTxIds) &&
       (entry.legs ?? []).every((leg) => assetAnswered(leg.assetId)) &&
       (entry.fees ?? []).every((fee) => assetAnswered(fee.assetId)) &&
       (entry.chainTransactions ?? []).every((tx) => this.answers(tx.networkId) && assetAnswered(tx.assetId)) &&
-      (entry.rates ?? []).every((rate) => assetAnswered(rate.from) && assetAnswered(rate.to))
+      (entry.rates ?? []).every((rate) => assetAnswered(rate.from) && assetAnswered(rate.to)) &&
+      (entry.spark ? sparkMethodNetworks(entry.spark.method).every((network) => this.isEffective(network)) : true)
     );
+  }
+
+  // Whether data of an asset (`<network id>:<symbol>` of the registry) may be answered: not while its network is not
+  // effective. The asset of the Spark wallet (`Spark:BTC`) is the one balance Spark transfers and Lightning payments
+  // share, so it is answered while either of them is effective. An id that names no network (`fiat:EUR`) is answered.
+  answersAsset(assetId: string): boolean {
+    const network = assetNetwork(assetId);
+    if (network === undefined) {
+      return true;
+    }
+    return network === 'Spark' ? this.anyEffective(SPARK_WALLET_SHARED) : this.isEffective(network);
   }
 
   // The networks a client may use, by id, in the order of `WALLET_NETWORKS`.

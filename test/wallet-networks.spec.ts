@@ -613,7 +613,12 @@ describe('portfolio and history by network', () => {
       totalPoints: async () => POINTS,
     };
     const snapshotStore = { ...store, snapshot: async (work: (s: unknown) => unknown) => work(store) };
-    return new PortfolioService(snapshotStore as unknown as PortfolioStore, featuresWith({}), networks);
+    return new PortfolioService(
+      snapshotStore as unknown as PortfolioStore,
+      featuresWith({}),
+      allFamiliesOn(),
+      networks,
+    );
   }
 
   const HOLDINGS = [

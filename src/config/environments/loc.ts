@@ -22,9 +22,9 @@ export const LocEnvironment: EnvironmentConfig = {
     Ethereum: true, // Ethereum: ENS lookup, ethereum addresses
     Waystone: true, // the chain of the Waystone regtest experiment: /v1/wallet/waystone/regtest/*
   },
-  // Off until the sync service resolves them (sync migration plan, step 7b): 403 LookupDisabled.
+  // The lookups (README.md, "Lookups"): 403 LookupDisabled while off.
   walletLookups: {
-    lnurl: false, // LNURL and Lightning-address lookup
+    lnurl: false, // LNURL-pay and Lightning-address lookup through the sync service (docs/spark-scan-to-pay.md)
     ens: false, // ENS name and reverse lookup
   },
   // Features deployed switched off until they are released: 403 WalletFeatureDisabled while off. A test that needs a
@@ -39,6 +39,7 @@ export const LocEnvironment: EnvironmentConfig = {
     businessReceipts: false, // PDF receipt of a history entry and the CoinTracking export (/v1/wallet/history/...)
     chainReceipts: false, // PDF receipt of a chain transaction (GET .../transactions/:txid/receipt)
     customFeeRate: false, // bounds of a custom fee rate in GET .../fees and their check in POST .../prepare
+    destinationCheck: false, // POST /v1/wallet/destination: what a scanned or pasted destination is
     dfxHistory: false, // DFX account link and merged history (/v1/wallet/dfx-link, /v1/wallet/history) and its sync
     emailPasswordLogin: true, // POST /v1/wallet/email/*: e-mail and password login of a password wallet account
     fiatBalances: false, // EUR and CHF balances of the linked DFX account

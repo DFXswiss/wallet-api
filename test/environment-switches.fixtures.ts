@@ -12,6 +12,7 @@ export interface EnvironmentSwitches {
   walletFamilies?: Partial<Record<WalletFamily, boolean>>;
   walletFeatures?: Partial<Record<WalletFeature, boolean>>;
   walletNetworks?: Partial<Record<WalletNetwork, boolean>>;
+  walletLookups?: { lnurl?: boolean };
 }
 
 function apply(environment: WalletEnvironment, switches: EnvironmentSwitches): () => void {

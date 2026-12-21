@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { parseEnvironment, profileEnvironmentOf } from './environment';
+import { LNURL_LOCAL_ORIGINS_VARIABLE, LnurlHostList } from './lnurl-hosts';
 import { RelyingPartyService } from './relying-party.service';
 import { WalletConfigController } from './wallet-config.controller';
 import { WalletFamilies, readWalletFamilies } from './wallet-families';
@@ -33,6 +34,15 @@ export function createWalletNetworks(
   return new WalletNetworks(readWalletNetworks(environment), families, features, environment);
 }
 
+// The host list belongs to the environment itself (`ENVIRONMENT`), not to the switch file of a test profile: a local
+// run keeps the loc list with its `LNURL_LOCAL_ORIGINS`.
+export function createLnurlHostList(config: ConfigService): LnurlHostList {
+  return LnurlHostList.forEnvironment(
+    parseEnvironment(config.get<string>('ENVIRONMENT')),
+    config.get<string>(LNURL_LOCAL_ORIGINS_VARIABLE),
+  );
+}
+
 @Module({
   controllers: [WalletConfigController],
   providers: [
@@ -45,7 +55,8 @@ export function createWalletNetworks(
       inject: [ConfigService, WalletFamilies, WalletFeatures],
       useFactory: createWalletNetworks,
     },
+    { provide: LnurlHostList, inject: [ConfigService], useFactory: createLnurlHostList },
   ],
-  exports: [RelyingPartyService, WalletFamilies, WalletLookups, WalletFeatures, WalletNetworks],
+  exports: [RelyingPartyService, WalletFamilies, WalletLookups, WalletFeatures, WalletNetworks, LnurlHostList],
 })
 export class WalletConfigModule {}

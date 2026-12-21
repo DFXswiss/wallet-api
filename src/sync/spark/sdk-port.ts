@@ -9,10 +9,10 @@ export type SdkSignerObject = Record<string, unknown>;
 export type SdkConfig = {
   apiKey?: string;
   network: string;
+  /** The domain of the LNURL server that holds the wallet's Lightning address; without it the SDK has no such server. */
+  lnurlDomain?: string;
   useDefaultExternalInputParsers?: boolean;
   externalInputParsers?: unknown[];
-  /** The domain of the SDK's LNURL server client; without one the SDK builds none (`breez.tips` on mainnet by default). */
-  lnurlDomain?: string;
   [key: string]: unknown;
 };
 

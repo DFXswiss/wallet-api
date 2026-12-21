@@ -15,6 +15,7 @@
     "enabled": true,
     "auto_ready": false,
     "required_workflows": [".github/workflows/wallet-api-ci.yml"],
+    "light_workflows": [".github/workflows/wallet-api-ci.yml"],
     "ignored_workflows": [
       ".github/workflows/ensure-branches.yml",
       ".github/workflows/auto-release-pr.yaml",

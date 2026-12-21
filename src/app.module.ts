@@ -9,6 +9,7 @@ import { BitcoinReceiptModule } from './bitcoin/receipt/bitcoin-receipt.module';
 import { BusinessReceiptModule } from './business-receipts/business-receipt.module';
 import { WalletConfigModule } from './config/config.module';
 import { validateEnvironment } from './config/environment';
+import { DestinationModule } from './destination/destination.module';
 import { DfxHistoryModule } from './dfx-history/dfx-history.module';
 import { DiagnosticsModule } from './diagnostics/diagnostics.module';
 import { EmailLoginModule } from './email-login/email-login.module';
@@ -78,6 +79,7 @@ import { WaystoneRegtestModule } from './waystone/waystone-regtest.module';
     EmailLoginModule,
     AssetsModule,
     FiatModule,
+    DestinationModule,
     DfxHistoryModule,
     BitcoinReceiptModule,
     BusinessReceiptModule,

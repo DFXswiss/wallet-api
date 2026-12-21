@@ -6,15 +6,60 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
  * to every input and every output (destination, amount, change, fee), so a confirmation of this payment confirms
  * exactly what the device signs and nothing else.
  */
-export type ConfirmationTarget = { blockchain: string; prepareId: string; txid: string };
+export type BitcoinConfirmationTarget = { blockchain: string; prepareId: string; txid: string };
+
+/**
+ * A prepared Spark send a transaction confirmation is bound to (README.md, "Transaction confirmation", "Spark sends"):
+ * its id, the request id of the device (null without one), the destination as stored, the amount and fee of the
+ * prepared send, and the sats of its leaf swap (null without one). A Spark send has no transaction id the device signs
+ * as a whole, so the confirmation names what the user is shown and the device signs: a confirmation of this send
+ * confirms exactly these values and nothing else, and a send prepared anew with another fee needs a new one.
+ */
+export type SparkConfirmationTarget = {
+  kind: 'spark-send';
+  sendId: string;
+  clientRequestId: string | null;
+  destination: string;
+  amountSat: number;
+  feeSat: number;
+  swapSats: number | null;
+};
+
+export type ConfirmationTarget = BitcoinConfirmationTarget | SparkConfirmationTarget;
 
 /** The domain of the digest, so a confirmation challenge can never be read as the challenge of another ceremony. */
 export const CONFIRMATION_DOMAIN = 'dfx-wallet-transaction-confirmation:v1';
 const NONCE_BYTES = 32;
 const DIGEST_BYTES = 32;
 
-/** SHA-256 of the domain and the target, one field per line. */
+/** The domain of the digest of a Spark send, so it can never be read as the digest of a Bitcoin payment. */
+export const SPARK_CONFIRMATION_DOMAIN = 'dfx-wallet-spark-send-confirmation:v1';
+
+function isSparkTarget(target: ConfirmationTarget): target is SparkConfirmationTarget {
+  return (target as { kind?: unknown }).kind === 'spark-send';
+}
+
+/**
+ * SHA-256 of the domain and the target, one field per line. For a Spark send: the domain
+ * `dfx-wallet-spark-send-confirmation:v1`, the lower-case send id, the lower-case request id (empty without one), the
+ * destination as stored, the amount, the fee and the swap sats (empty without a swap), whole numbers in decimal.
+ */
 export function confirmationDigest(target: ConfirmationTarget): Buffer {
+  if (isSparkTarget(target)) {
+    return createHash('sha256')
+      .update(
+        [
+          SPARK_CONFIRMATION_DOMAIN,
+          target.sendId.toLowerCase(),
+          (target.clientRequestId ?? '').toLowerCase(),
+          target.destination,
+          String(target.amountSat),
+          String(target.feeSat),
+          target.swapSats === null ? '' : String(target.swapSats),
+        ].join('\n'),
+      )
+      .digest();
+  }
   return createHash('sha256')
     .update(
       [CONFIRMATION_DOMAIN, target.blockchain, target.prepareId.toLowerCase(), target.txid.toLowerCase()].join('\n'),

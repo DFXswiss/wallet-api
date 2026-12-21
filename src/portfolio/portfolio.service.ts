@@ -1,7 +1,8 @@
 import { Injectable } from '@nestjs/common';
 import { walletError } from '../common/wallet-error';
+import { WalletFamilies } from '../config/wallet-families';
 import { WalletFeatures } from '../config/wallet-features';
-import { WalletNetworks, assetNetwork } from '../config/wallet-networks';
+import { WalletNetworks } from '../config/wallet-networks';
 import { priceFreshness } from '../prices/price-freshness';
 import { parseCurrency, parsePeriod } from '../prices/price-history';
 import { PERIOD_FRESH_MS, QUOTE_FRESH_MS } from '../prices/price-periods';
@@ -105,14 +106,26 @@ export class PortfolioService {
   constructor(
     private readonly store: PortfolioStore,
     private readonly features: WalletFeatures,
+    private readonly families: WalletFamilies,
     // Required: the network policy decides which holdings are answered (README.md, "Wallet networks").
     private readonly networks: WalletNetworks,
   ) {}
 
-  /** Whether a holding is answered: not when its asset belongs to a network that is not effective. */
+  /**
+   * Whether a holding is answered (`WalletNetworks.answersAsset`): not when its asset belongs to a network that is not
+   * effective. The Spark wallet (`Spark:BTC`) holds one balance for Spark transfers and Lightning, so it stays while
+   * either is effective.
+   */
   private answered(assetId: string): boolean {
-    const network = assetNetwork(assetId);
-    return network === undefined || this.networks.isEffective(network);
+    return this.networks.answersAsset(assetId);
+  }
+
+  /**
+   * Whether the account's Spark wallet (Lightning) is part of the portfolio: while the spark family is on, as the sync
+   * service reads it (src/sync/portfolio/portfolio.module.ts).
+   */
+  private spark(): boolean {
+    return this.families.isEnabled('spark');
   }
 
   /**
@@ -219,7 +232,7 @@ export class PortfolioService {
     currency: PortfolioCurrency,
     now: number,
   ): Promise<Stored> {
-    const walletsKey = await store.walletsKey(walletAccountId, this.fiat());
+    const walletsKey = await store.walletsKey(walletAccountId, this.fiat(), this.spark());
     const account = await store.account(walletAccountId, currency);
     if (!account) {
       const empty = walletsKey === EMPTY_WALLETS_KEY;

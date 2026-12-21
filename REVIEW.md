@@ -34,7 +34,7 @@ Check every pull request for each of these points; each one that is not met is a
 7. Every route has a case in `test/architecture/endpoints-offline.spec.ts`, with the status and error code its endpoint
    answers when the request reaches its logic. A pull request that adds a route adds its case.
 8. Client changes (`@dfx.swiss/core`, `@dfx.swiss/wallet`, the app) address only wallet-api (`<api>/v1/wallet/`), never
-   a provider or another service. The only exception is the one named in rule 1: the DFX login
+   a provider or another service. There are two exceptions. The first is the one named in rule 1: the DFX login
    (`passkey-dfx-account.ts` of the app), the app's existing buy and sell flows, and, through that login, the four
    banking-order routes of the fiat balance (exactly `GET /v1/fiat-balance/deposit` for deposit instructions,
    `POST /v1/fiat-balance/buy` for a buy from the balance, `PUT /v1/fiat-balance/sell` for a sale into the balance, and
@@ -44,8 +44,22 @@ Check every pull request for each of these points; each one that is not met is a
    balances and history, the business transactions, the fiat balances, their history, and the state of an order
    included, come only from wallet-api. DFX API use in the wallet outside that login, those flows, and those four
    routes (a new swap flow, or reading a balance, a history, or an order from the DFX API, for example) is not covered.
-   There is no exception for Spark: it stays off by its switch `walletFamilies.spark` until its traffic runs through wallet-api and the
-   sync service; a change that switches it on before that is a defect.
+   Spark has no exception besides the second one below: its switch `walletFamilies.spark` may be on only where its
+   traffic runs through wallet-api and the sync service; a change that switches it on where it does not is a defect. The
+   second exception does not change that condition.
+   The second exception is the direct check of scan to pay (owner decision D1 of 17.12.,
+   [docs/spark-scan-to-pay.md](docs/spark-scan-to-pay.md), section 3): after the user confirmed a payment of a scanned
+   DFX payment link and before the device signs it, the device sends exactly one `GET` of the link's callback
+   (`/v1/lnurlp/cb/<id>?amount=&quote=`) to the DFX API and signs only if the answer's invoice is the one of the
+   package. Host and link id come from the scanned text, never from a server answer, and the host from the fixed list
+   per environment in `@dfx.swiss/wallet` (`SPARK_LNURL_DIRECT_HOSTS`); the request carries no login, no wallet data
+   and no payer data, and its answer is used for this comparison only. For a Lightning address or an LNURL-pay of a
+   third-party server (owner decision D2, reversed flow) the device itself sends the `GET` of the pay request to the
+   host named in the scanned text and, once the user entered the amount, the `GET` of its callback (with only
+   `amount`, on that same host); the invoice it gets is the one it hands to wallet-api as the destination and the only
+   one it signs. wallet-api makes no request to such a host and stores no lookup of it. Every other DFX API request of
+   the wallet for scan to pay (the pay request of a DFX link, a lookup, a renewal) stays with the sync service; a
+   client change that sends one, or that takes host, link id or callback from a server answer, is a defect.
 9. A document that contradicts the rule is corrected in the same pull request.
 
 ## Switch changes

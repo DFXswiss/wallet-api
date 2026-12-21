@@ -1,7 +1,7 @@
 import { CanActivate, ExecutionContext, Injectable } from '@nestjs/common';
 import { Request } from 'express';
 import { WalletNetwork, WalletNetworks } from '../config/wallet-networks';
-import { sparkReceiveNetwork, sparkSendNetwork } from './spark-networks';
+import { sparkReceiveNetwork, sparkSendRequestNetwork } from './spark-networks';
 
 function bodyField(context: ExecutionContext, name: string): unknown {
   const body: unknown = context.switchToHttp().getRequest<Request>().body;
@@ -31,15 +31,22 @@ export class SparkReceiveNetworkGuard implements CanActivate {
 }
 
 /**
- * Refuses `POST /v1/wallet/spark/send` by its `destination` while that network is switched off (a Spark address:
- * Spark, a BOLT11 invoice: Lightning), 403 `WalletNetworkDisabled`, in the same place as `SparkReceiveNetworkGuard`. A
- * destination that is neither passes and gets the answer it got before (`SparkDestinationUnsupported`).
+ * Refuses `POST /v1/wallet/spark/send` while the network of the send is switched off (a Spark address: Spark, a BOLT11
+ * invoice or the `lookupId` of an LNURL lookup: Lightning), 403 `WalletNetworkDisabled`, in the same place as
+ * `SparkReceiveNetworkGuard`. A destination that is neither passes and gets the answer it got before
+ * (`SparkDestinationUnsupported`).
  */
 @Injectable()
 export class SparkSendNetworkGuard implements CanActivate {
   constructor(private readonly networks: WalletNetworks) {}
 
   canActivate(context: ExecutionContext): true {
-    return refuseSwitchedOff(this.networks, sparkSendNetwork(bodyField(context, 'destination')));
+    return refuseSwitchedOff(
+      this.networks,
+      sparkSendRequestNetwork({
+        destination: bodyField(context, 'destination'),
+        lookupId: bodyField(context, 'lookupId'),
+      }),
+    );
   }
 }

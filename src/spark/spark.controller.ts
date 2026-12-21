@@ -20,9 +20,10 @@ import { RequireWalletNetwork, WalletNetworkGuard } from '../config/wallet-netwo
 import { WalletNetwork, WalletNetworks } from '../config/wallet-networks';
 import { SparkFamilyGuard } from './spark-family.guard';
 import { SparkReceiveNetworkGuard, SparkSendNetworkGuard } from './spark-network.guard';
-import { SPARK_WALLET_NETWORKS, sparkPaymentNetworks, sparkReceiveNetwork, sparkSendNetwork } from './spark-networks';
+import { SPARK_WALLET_NETWORKS, sparkPaymentNetworks, sparkReceiveNetwork, storedSendNetwork } from './spark-networks';
 import {
   AnswerSignRequestDto,
+  ConfirmSparkSendDto,
   CreateSparkReceiveDto,
   CreateSparkSendDto,
   RefuseSignRequestDto,
@@ -30,6 +31,7 @@ import {
   SignSparkSendDto,
   SparkIdentityChallengeDto,
   SparkPaymentsQueryDto,
+  SparkSendsQueryDto,
   StartSparkSessionDto,
   queryNumber,
 } from './spark.dto';
@@ -60,6 +62,11 @@ export class SparkController {
     if (network) {
       this.networks.assertSwitchedOn(network);
     }
+  }
+
+  /** Reads the account's send (404 as `GET send/:id`) and refuses it while its network is switched off. */
+  private async refuseStoredSend(accountId: string, id: string): Promise<void> {
+    this.refuseSwitchedOff(storedSendNetwork((await this.spark.send(accountId, id)).destination));
   }
 
   @Post('identity-challenge')
@@ -134,7 +141,7 @@ export class SparkController {
     return {
       ...answer,
       payments: answer.payments.filter((payment) =>
-        sparkPaymentNetworks(payment.method).every((network) => this.networks.isSwitchedOn(network)),
+        sparkPaymentNetworks(payment.kind).every((network) => this.networks.isSwitchedOn(network)),
       ),
     };
   }
@@ -158,10 +165,23 @@ export class SparkController {
     return this.spark.createSend(request.walletAccountId as string, dto);
   }
 
+  // Only the sends of networks that are switched on, as `GET send/:id` answers them.
+  @Get('sends')
+  async sends(@Req() request: AuthenticatedRequest, @Query() query: SparkSendsQueryDto) {
+    const answer = await this.spark.sends(request.walletAccountId as string, query.open === 'true');
+    return {
+      ...answer,
+      sends: answer.sends.filter((send) => {
+        const network = storedSendNetwork(send.destination);
+        return network === undefined || this.networks.isSwitchedOn(network);
+      }),
+    };
+  }
+
   @Get('send/:id')
   async send(@Req() request: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) {
     const view = await this.spark.send(request.walletAccountId as string, id);
-    this.refuseSwitchedOff(sparkSendNetwork(view.destination));
+    this.refuseSwitchedOff(storedSendNetwork(view.destination));
     return view;
   }
 
@@ -174,10 +194,32 @@ export class SparkController {
     @Body() dto: SignSparkSendDto,
   ) {
     const accountId = request.walletAccountId as string;
-    // The confirmation refusal still comes before any database access, as without the network check.
-    this.spark.assertSignable();
-    this.refuseSwitchedOff(sparkSendNetwork((await this.spark.send(accountId, id)).destination));
+    await this.refuseStoredSend(accountId, id);
     return this.spark.signSend(accountId, id, dto.signature);
+  }
+
+  /** No body: the send goes back to be prepared again as it was requested; not for a network that is switched off. */
+  @Post('send/:id/renew')
+  async renewSend(@Req() request: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) {
+    const accountId = request.walletAccountId as string;
+    await this.refuseStoredSend(accountId, id);
+    return this.spark.renewSend(accountId, id);
+  }
+
+  /**
+   * The user confirmed the prepared send: while `transactionPasskeyConfirmation` is on with its `confirmation`, which is
+   * checked and used up before the device signs anything; a send that needs a leaf swap is then swapped once. A send of
+   * a network that is switched off is refused before its confirmation is used up.
+   */
+  @Post('send/:id/confirm')
+  async confirmSend(
+    @Req() request: AuthenticatedRequest,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: ConfirmSparkSendDto,
+  ) {
+    const accountId = request.walletAccountId as string;
+    await this.refuseStoredSend(accountId, id);
+    return this.spark.confirmSend(accountId, id, request.walletSessionKey, dto.confirmation);
   }
 
   @Post('send/:id/refusal')
