@@ -15,6 +15,8 @@ import { WAYSTONE_LIVE_WRITES_PER_HOUR, WaystoneRegtestLimiter } from '../../../
 import { WaystoneRegtestModule } from '../../../src/waystone/waystone-regtest.module';
 import { NetworkGuard } from '../../architecture/network-guard';
 import { featuresWith } from '../../wallet-features.fixtures';
+import { WalletNetworks } from '../../../src/config/wallet-networks';
+import { allNetworksOn } from '../../wallet-networks.fixtures';
 
 // Two accounts that differ only in the factor that unlocks their secrets on the device: the live routes need no key of
 // the account, so both get exactly the same (CONTRIBUTING.md, "Password accounts are equal to PRF accounts").
@@ -90,6 +92,7 @@ async function start(options: {
   const moduleRef = await Test.createTestingModule({
     controllers: [WaystoneLiveController],
     providers: [
+      { provide: WalletNetworks, useValue: allNetworksOn() },
       {
         provide: WalletFeatures,
         useValue: featuresWith({

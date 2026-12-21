@@ -12,6 +12,9 @@ import type { SparkStore } from '../../src/spark/spark.store';
 import { allFamiliesOn, launchFamilies } from '../wallet-families.fixtures';
 import { featuresWith } from '../wallet-features.fixtures';
 import { BOLT11_INVOICE } from './bolt11.fixtures';
+import { WalletNetworks } from '../../src/config/wallet-networks';
+import { allNetworksOn, networksWith } from '../wallet-networks.fixtures';
+import { VALID_SPARK_ADDRESS } from '../spark-address.fixtures';
 
 const ACCOUNT = 'account-1';
 const ID = '00000000-0000-4000-8000-000000000002';
@@ -37,6 +40,7 @@ function fakeService(): FakeService {
     send: jest.fn(async () => ({ id: ID })),
     signSend: jest.fn(async () => ({ id: ID })),
     refuseSend: jest.fn(async () => ({ id: ID })),
+    assertSignable: jest.fn(() => undefined),
   };
 }
 
@@ -44,10 +48,12 @@ async function start(
   families: WalletFamilies,
   service: FakeService,
   accounts = { requireAccountId: jest.fn(async () => ACCOUNT) },
+  networks: WalletNetworks = allNetworksOn(),
 ) {
   const moduleRef = await Test.createTestingModule({
     controllers: [SparkController],
     providers: [
+      { provide: WalletNetworks, useValue: networks },
       { provide: WalletFamilies, useValue: families },
       { provide: SessionAccountService, useValue: accounts },
       { provide: SparkService, useValue: service },
@@ -414,5 +420,87 @@ describe('Spark routes while the spark family is on', () => {
     expect(service.createSend).not.toHaveBeenCalled();
     expect(service.signSend).not.toHaveBeenCalled();
     expect(service.refuseSend).not.toHaveBeenCalled();
+  });
+});
+
+// The networks Spark and Lightning share the one Spark wallet (README.md, "Wallet networks"): its shared routes answer
+// while either is on, and a receive, a send and a stored payment of one network are refused only while that network is
+// switched off.
+describe.each([
+  ['Spark', { Spark: false }],
+  ['Lightning', { Lightning: false }],
+  ['Spark and Lightning', { Spark: false, Lightning: false }],
+])('Spark routes while %s is switched off', (_name, off) => {
+  const sparkOn = !('Spark' in off);
+  const lightningOn = !('Lightning' in off);
+  let app: INestApplication;
+  let baseUrl: string;
+  const service = fakeService();
+
+  beforeAll(async () => {
+    ({ app, baseUrl } = await start(allFamiliesOn(), service, undefined, networksWith(off)));
+  });
+
+  afterAll(async () => {
+    await app?.close();
+  });
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+  });
+
+  const NETWORK_OFF = { statusCode: 403, code: 'WalletNetworkDisabled', message: 'WalletNetworkDisabled' };
+
+  it('keeps the shared routes while either network is on', async () => {
+    const response = await request(baseUrl, 'GET', '/v1/wallet/spark/state');
+    if (sparkOn || lightningOn) {
+      expect(response.status).toBe(200);
+    } else {
+      expect(response.status).toBe(403);
+      await expect(response.json()).resolves.toEqual(NETWORK_OFF);
+      expect(service.state).not.toHaveBeenCalled();
+    }
+  });
+
+  it.each<[string, unknown, 'Spark' | 'Lightning']>([
+    ['/v1/wallet/spark/receive', { method: 'sparkAddress' }, 'Spark'],
+    ['/v1/wallet/spark/receive', { method: 'bolt11', amountSats: 1000 }, 'Lightning'],
+    ['/v1/wallet/spark/send', { destination: VALID_SPARK_ADDRESS, amountSats: 1000 }, 'Spark'],
+    ['/v1/wallet/spark/send', { destination: BOLT11_INVOICE }, 'Lightning'],
+  ])('POST %s %j belongs to %s', async (path, body, network) => {
+    const on = network === 'Spark' ? sparkOn : lightningOn;
+    const response = await request(baseUrl, 'POST', path, body);
+    const answer = await response.json();
+    if (on) {
+      expect(response.status).toBe(201);
+    } else {
+      expect(response.status).toBe(403);
+      expect(answer).toEqual(NETWORK_OFF);
+      expect(service.createReceive).not.toHaveBeenCalled();
+      expect(service.createSend).not.toHaveBeenCalled();
+    }
+  });
+
+  it.each<['receive' | 'send', Record<string, string>, 'Spark' | 'Lightning']>([
+    ['receive', { method: 'sparkAddress' }, 'Spark'],
+    ['receive', { method: 'bolt11' }, 'Lightning'],
+    ['send', { destination: VALID_SPARK_ADDRESS }, 'Spark'],
+    ['send', { destination: BOLT11_INVOICE }, 'Lightning'],
+  ])('reads and signs a stored %s of %j only while %s is on', async (kind, stored, network) => {
+    const on = network === 'Spark' ? sparkOn : lightningOn;
+    if (!sparkOn && !lightningOn) {
+      return; // the shared guard refuses every route first (above)
+    }
+    service[kind].mockResolvedValue({ id: ID, ...stored });
+    const read = await request(baseUrl, 'GET', `/v1/wallet/spark/${kind}/${ID}`);
+    expect(read.status).toBe(on ? 200 : 403);
+    if (kind === 'send') {
+      const signed = await request(baseUrl, 'POST', `/v1/wallet/spark/send/${ID}/signature`, { signature: {} });
+      expect(signed.status).toBe(on ? 201 : 403);
+      expect(service.signSend).toHaveBeenCalledTimes(on ? 1 : 0);
+      // The device can always refuse a prepared send, which only closes it.
+      const refused = await request(baseUrl, 'POST', `/v1/wallet/spark/send/${ID}/refusal`, { code: 'policy' });
+      expect(refused.status).toBe(201);
+    }
   });
 });

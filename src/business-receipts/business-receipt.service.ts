@@ -39,9 +39,10 @@ export class BusinessReceiptService {
     private readonly chainReceipts: BitcoinReceiptService,
     private readonly features: WalletFeatures,
     private readonly families: WalletFamilies,
-    private readonly networks: WalletNetworks,
     // Provided by the module (HistoryIdModule); a service built without it takes the ids of the sync service.
     @Optional() private readonly historyIds?: HistoryIds,
+    // Provided by WalletConfigModule; a service built without it answers every entry.
+    @Optional() private readonly networks?: WalletNetworks,
   ) {}
 
   /**
@@ -72,7 +73,12 @@ export class BusinessReceiptService {
     const { entry } = rows;
     if (tx && !isBusinessKind(entry.kind)) {
       this.families.assertEnabled(BITCOIN_ROUTE_FAMILY);
-      this.networks.assertNotSwitchedOff(tx.networkId, BITCOIN_ROUTE_FAMILY);
+    }
+    // An entry whose chain transactions are all on networks that are not effective is not answered (as in the history).
+    if (!this.answered(entry.chainTxIds)) {
+      throw walletError(403, 'WalletNetworkDisabled');
+    }
+    if (tx && !isBusinessKind(entry.kind)) {
       this.features.assertEnabled('chainReceipts');
       const file = await this.chainReceipts.receipt(
         walletAccountId,
@@ -105,10 +111,17 @@ export class BusinessReceiptService {
     };
   }
 
+  /** False only for chain transactions that are all on networks of the wallet that are not effective. */
+  private answered(chainTxIds: readonly { networkId: string }[]): boolean {
+    const networks = this.networks;
+    return !networks || chainTxIds.length === 0 || chainTxIds.some((tx) => networks.answers(tx.networkId));
+  }
+
   /** The CoinTracking CSV of the account's completed entries; 400 `ScopeInvalid` for an unknown scope. */
   async cointracking(walletAccountId: string, rawScope: unknown, now: number = Date.now()): Promise<CoinTrackingFile> {
     const scope = parseScope(rawScope);
-    const entries = await this.store.completed(walletAccountId);
+    // Only the entries the history answers (`DfxHistoryService`): none of a network that is not effective.
+    const entries = (await this.store.completed(walletAccountId)).filter((row) => this.answered(row.entry.chainTxIds));
     const day = new Date(now).toISOString().slice(0, 10);
     return {
       fileName: `cointracking-dfx-wallet-${scope}-${day}.csv`,

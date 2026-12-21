@@ -1,6 +1,7 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Optional } from '@nestjs/common';
 import { walletError } from '../common/wallet-error';
 import { WalletFeatures } from '../config/wallet-features';
+import { WalletNetworks, assetNetwork } from '../config/wallet-networks';
 import { priceFreshness } from '../prices/price-freshness';
 import { parseCurrency, parsePeriod } from '../prices/price-history';
 import { PERIOD_FRESH_MS, QUOTE_FRESH_MS } from '../prices/price-periods';
@@ -10,6 +11,7 @@ import {
   PortfolioCurrency,
   PortfolioPeriod,
   PortfolioState,
+  countedHoldings,
   totalIsTestValue,
 } from './portfolio-model';
 import { PortfolioAccountRow, PortfolioHoldingRow, PortfolioStore } from './portfolio.store';
@@ -67,6 +69,22 @@ export type PortfolioHistoryView = Header & {
   points: { time: number; value: number | null }[];
 };
 
+/**
+ * The total of the holdings still answered while a holding of a network that is not effective is left out: the sum of
+ * the values `countedHoldings` counts, rounded to 2 decimals, null while one of them is not known. The stored total
+ * would include the left-out holding.
+ */
+function visibleTotal(holdings: readonly PortfolioHoldingRow[]): number | null {
+  let sum = 0;
+  for (const holding of countedHoldings(holdings)) {
+    if (holding.value === null) {
+      return null;
+    }
+    sum += holding.value;
+  }
+  return Math.round(sum * 100) / 100;
+}
+
 type Stored = {
   state: PortfolioState;
   syncedAt: string | null;
@@ -87,7 +105,15 @@ export class PortfolioService {
   constructor(
     private readonly store: PortfolioStore,
     private readonly features: WalletFeatures,
+    // Provided by WalletConfigModule; a service built without it answers every holding.
+    @Optional() private readonly networks?: WalletNetworks,
   ) {}
+
+  /** Whether a holding is answered: not when its asset belongs to a network that is not effective. */
+  private answered(assetId: string): boolean {
+    const network = assetNetwork(assetId);
+    return !this.networks || network === undefined || this.networks.isEffective(network);
+  }
 
   /**
    * Whether the fiat balances of the linked DFX account are part of the portfolio: while the features `fiatBalances`
@@ -107,10 +133,18 @@ export class PortfolioService {
       }
       const stored = await this.stored(store, walletAccountId, currency, now);
       const prices = priceFreshness(pricesSyncedAt, QUOTE_FRESH_MS, now);
+      // Only the holdings of networks that are effective (README.md, "Wallet networks"); the fiat balances are of no
+      // network and stay.
+      const holdings = stored.holdings.filter((holding) => this.answered(holding.assetId));
+      const hidden = holdings.length !== stored.holdings.length;
       // An account without any wallet holds nothing; an account whose stored row is missing syncs.
       let total: number | null = 0;
       if (!stored.empty) {
-        total = stored.state === 'syncing' ? null : (stored.account as PortfolioAccountRow).total;
+        if (stored.state === 'syncing') {
+          total = null;
+        } else {
+          total = hidden ? visibleTotal(holdings) : (stored.account as PortfolioAccountRow).total;
+        }
       }
       return {
         currency,
@@ -118,9 +152,9 @@ export class PortfolioService {
         syncedAt: stored.syncedAt,
         pricesSyncedAt: prices.syncedAt,
         pricesStale: prices.stale,
-        testValue: totalIsTestValue(stored.holdings),
+        testValue: totalIsTestValue(holdings),
         total,
-        assets: stored.holdings.map((holding) => ({
+        assets: holdings.map((holding) => ({
           assetId: holding.assetId,
           source: holding.source,
           balance: holding.balance,

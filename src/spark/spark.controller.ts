@@ -162,6 +162,8 @@ export class SparkController {
     @Body() dto: SignSparkSendDto,
   ) {
     const accountId = request.walletAccountId as string;
+    // The confirmation refusal still comes before any database access, as without the network check.
+    this.spark.assertSignable();
     this.refuseSwitchedOff(sparkSendNetwork((await this.spark.send(accountId, id)).destination));
     return this.spark.signSend(accountId, id, dto.signature);
   }

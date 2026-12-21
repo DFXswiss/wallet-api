@@ -8,7 +8,8 @@ import { LnurlService } from './lnurl.service';
 // WalletNetworkDisabled while its switch is off), before anything is validated.
 @ApiTags('lnurl')
 @ApiForbiddenResponse({
-  description: 'WalletFamilyDisabled while spark is off, WalletNetworkDisabled while Lightning is off, else LookupDisabled.',
+  description:
+    'WalletFamilyDisabled while spark is off, WalletNetworkDisabled while Lightning is off, else LookupDisabled.',
 })
 @RequireWalletNetwork('Lightning')
 @UseGuards(WalletNetworkGuard)

@@ -42,18 +42,60 @@ export function networkFamily(network: WalletNetwork): WalletFamily | undefined 
   return NETWORK_FAMILIES[network];
 }
 
-// The networks an address chain of `PUT /v1/wallet/addresses` and `GET /v1/wallet/chains` serves: the `bitcoin`
-// address is the mainnet address, the `ethereum` address the Ethereum one, and the `spark` address is the identity of
-// the Spark wallet that Spark transfers and Lightning payments alike run on (a Lightning session needs it), so it is
-// served while either of them is.
+// The networks an address chain of `GET /v1/wallet/chains` can serve: the `bitcoin` chain every Bitcoin network (the
+// device registers the address of the network its key ring is on), the `ethereum` chain Ethereum, and the `spark`
+// chain Spark and Lightning: the Spark address is the identity of the one Spark wallet that Spark transfers and
+// Lightning payments alike run on (a Lightning session needs it). A chain is listed while any of them is effective.
 const CHAIN_NETWORKS: Readonly<Record<WalletChainId, readonly WalletNetwork[]>> = {
-  bitcoin: ['Bitcoin'],
+  bitcoin: ['Bitcoin', 'BitcoinMutinynet', 'BitcoinTestnet4', 'BitcoinRegtest'],
   ethereum: ['Ethereum'],
   spark: ['Spark', 'Lightning'],
 };
 
 export function chainNetworks(chain: WalletChainId): readonly WalletNetwork[] {
   return CHAIN_NETWORKS[chain];
+}
+
+/**
+ * The Bitcoin networks an address can belong to, from its encoding: `bc1` and base58 `1`/`3` are mainnet (`Bitcoin`);
+ * `bcrt1` is `BitcoinRegtest`; `tb1` and base58 `m`/`n`/`2` are valid on every signet and testnet alike, so they name
+ * both `BitcoinMutinynet` and `BitcoinTestnet4` (base58 `m`/`n`/`2` also `BitcoinRegtest`, which shares their version
+ * bytes); the address itself cannot tell them apart, so it is served while either is. The Waystone chain is never
+ * named: its addresses are not registered here. Anything else names no network and grants nothing. Case follows
+ * bech32 (all upper or all lower case); the address is not decoded further, as before.
+ */
+export function bitcoinAddressNetworks(address: unknown): readonly WalletNetwork[] {
+  if (typeof address !== 'string') {
+    return [];
+  }
+  const bech32 = address === address.toLowerCase() || address === address.toUpperCase() ? address.toLowerCase() : '';
+  if (bech32.startsWith('bcrt1')) {
+    return ['BitcoinRegtest'];
+  }
+  if (bech32.startsWith('bc1')) {
+    return ['Bitcoin'];
+  }
+  if (bech32.startsWith('tb1')) {
+    return ['BitcoinMutinynet', 'BitcoinTestnet4'];
+  }
+  if (/^[13][1-9A-HJ-NP-Za-km-z]{24,34}$/.test(address)) {
+    return ['Bitcoin'];
+  }
+  if (/^[mn2][1-9A-HJ-NP-Za-km-z]{24,34}$/.test(address)) {
+    return ['BitcoinMutinynet', 'BitcoinTestnet4', 'BitcoinRegtest'];
+  }
+  return [];
+}
+
+/** The networks one stored or sent address of `PUT` and `GET /v1/wallet/addresses` serves. */
+export function addressNetworks(chain: WalletChainId, address: unknown): readonly WalletNetwork[] {
+  return chain === 'bitcoin' ? bitcoinAddressNetworks(address) : CHAIN_NETWORKS[chain];
+}
+
+/** The network of an asset id of the registry, `<network id>:<symbol>`; undefined for anything else (`fiat:EUR`). */
+export function assetNetwork(assetId: string): WalletNetwork | undefined {
+  const network = assetId.split(':', 1)[0];
+  return isWalletNetwork(network) ? network : undefined;
 }
 
 // True only for a network this service knows, never for an inherited key such as "__proto__".
@@ -192,10 +234,7 @@ export class WalletNetworks {
   // without a family (Waystone) is checked by its switch alone.
   assertServed(networks: readonly WalletNetwork[]): void {
     const families = networks.map((network) => NETWORK_FAMILIES[network]);
-    if (
-      families.length > 0 &&
-      families.every((family) => family !== undefined && !this.families.isEnabled(family))
-    ) {
+    if (families.length > 0 && families.every((family) => family !== undefined && !this.families.isEnabled(family))) {
       throw WalletErrors.walletFamilyDisabled();
     }
     this.assertAnySwitchedOn(networks);
@@ -214,9 +253,22 @@ export class WalletNetworks {
     return this.effective[network] === true;
   }
 
-  // Whether any of the networks is effective (an address chain that serves several networks).
+  // Whether any of the networks is effective (an address chain that serves several networks); false for none.
   anyEffective(networks: readonly WalletNetwork[]): boolean {
     return networks.some((network) => this.isEffective(network));
+  }
+
+  // Refuses with 403 `WalletNetworkDisabled` unless one of the networks is effective; an empty list grants nothing.
+  assertAnyEffective(networks: readonly WalletNetwork[]): void {
+    if (!this.anyEffective(networks)) {
+      throw WalletErrors.walletNetworkDisabled();
+    }
+  }
+
+  // Whether data of the network id may be answered: false only for a known network that is not effective. An id that
+  // is no network of the wallet (the fiat balances, a business entry of DFX) is not this policy's to hide.
+  answers(networkId: string): boolean {
+    return !isWalletNetwork(networkId) || this.isEffective(networkId);
   }
 
   // The networks a client may use, by id, in the order of `WALLET_NETWORKS`.

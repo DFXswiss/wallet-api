@@ -172,12 +172,22 @@ Wallet API decides which chain families the passkey wallet offers. The app shows
     "walletSettings": false,
     "waystoneRegtest": false,
     "waystoneWelcomeGrant": false
+  },
+  "networks": {
+    "Bitcoin": true,
+    "BitcoinMutinynet": false,
+    "BitcoinTestnet4": false,
+    "BitcoinRegtest": false,
+    "Spark": false,
+    "Lightning": false,
+    "Ethereum": false,
+    "Waystone": false
   }
 }
 ```
 
 Every family is always present, as `true` (offered) or `false` (not offered), and so is every feature switch of
-`walletFeatures` (section "Features"). There is no other field.
+`walletFeatures` (section "Features") and every network of section "Wallet networks". There is no other field.
 
 The switches are not environment variables. Each environment has its own file in this repository,
 `src/config/environments/<env>.ts`, selected by `ENVIRONMENT`. The process reads the file at boot. Every file must
@@ -221,6 +231,62 @@ The routes per family:
   `ethereum`. The EVM JSON-RPC passthrough `POST /v1/wallet/evm/:chainId/rpc` is removed (step 8 of the sync
   migration); when EVM is switched on, it gets named endpoints over the database, and `EVM_RPC_URLS` is no longer read.
 
+### Wallet networks
+
+Each network of the wallet has its own activation switch in `walletNetworks` of `src/config/environments/<env>.ts`,
+by the exact id of the asset registry and the Bitcoin routes: `Bitcoin`, `BitcoinMutinynet`, `BitcoinTestnet4`,
+`BitcoinRegtest`, `Spark`, `Lightning`, `Ethereum` and `Waystone` (the chain of the Waystone regtest experiment, which
+is its own chain and not `BitcoinRegtest`). So one network is switched off without its family: switching off
+`Lightning` keeps Spark transfers, switching off `BitcoinMutinynet` keeps mainnet. Every file sets every network to
+`true` or `false`; a missing, unknown or non-boolean switch stops boot, like a family switch. A local run with
+`WALLET_LOC_PROFILE` takes these switches from `loc.ts`, since its networks stay those of `loc`.
+
+This service alone decides which network a client may use. `networks` of `GET /v1/wallet/config` answers every network
+with its effective state: `true` only while its switch is on and the constraints that existed before the switches allow
+it as well, which stay in force:
+
+- a Bitcoin network needs the family `bitcoin` and must be one the Bitcoin routes answer in the environment (section
+  "Bitcoin networks": `Bitcoin` and `BitcoinMutinynet` on every hosted environment, `BitcoinTestnet4` and
+  `BitcoinRegtest` only on `loc`);
+- `Spark` and `Lightning` need the family `spark` (Lightning is paid only through Spark);
+- `Ethereum` needs the family `evm`;
+- `Waystone` needs the feature `waystoneRegtest` and an environment of the experiment (never `prd`).
+
+A client offers a network only while it is `true`; anything else (missing, `false`, an unknown key) grants nothing.
+The same effective state decides `GET /v1/wallet/assets`, `GET /v1/wallet/chains`, `GET /v1/wallet/addresses`, the
+assets of `GET /v1/wallet/portfolio` and the entries of `GET /v1/wallet/history`.
+
+While the switch of a network is off, its routes answer 403 `WalletNetworkDisabled`, after the family check (403
+`WalletFamilyDisabled`) and before the session check, validation, database access and outbound requests:
+
+- `Bitcoin`, `BitcoinMutinynet`, `BitcoinTestnet4`, `BitcoinRegtest`: every `/v1/wallet/bitcoin/:blockchain/*`,
+  `/v1/wallet/ultra/:blockchain/*` and `/v1/wallet/esplora/:blockchain/*` route of that blockchain, and a
+  `/v1/wallet/wallets` request that names it as `blockchain` (after its session and plaintext checks). A blockchain
+  the environment does not answer keeps 404 `EsploraNotConfigured`.
+- `Spark` and `Lightning`: the routes of the one Spark wallet both run on (`/v1/wallet/spark/*` session, state, sign
+  requests and payments) answer while either is on; `POST receive` and `POST send` are refused after the session check
+  for the network of their payment (`method` `sparkAddress` or a Spark address: `Spark`; `bolt11` or a BOLT11 invoice:
+  `Lightning`), and so are reading a stored receive or send and signing a prepared send of that network (the device can
+  still refuse it). `GET /v1/wallet/spark/lightning-address`, `GET /v1/wallet/lnurl` and
+  `GET /v1/wallet/lightning-address/:address` belong to `Lightning`.
+- `Ethereum`: `GET /v1/wallet/ens/address` and `GET /v1/wallet/ens/name`.
+- `Waystone`: every `/v1/wallet/waystone/regtest/*` route, after the feature check.
+
+`PUT /v1/wallet/addresses` answers 403 `WalletNetworkDisabled` after the session and family checks unless one of the
+networks of the address is effective, and `GET /v1/wallet/addresses` lists an address only then: a `bitcoin` address by
+its own encoding (`bc1`, `1`, `3`: `Bitcoin`; `bcrt1`: `BitcoinRegtest`; `tb1`: `BitcoinMutinynet` or
+`BitcoinTestnet4`, which share it, so it is served while either is; `m`, `n`, `2`: those two or `BitcoinRegtest`;
+anything else names no network and is refused), a `spark` address while `Spark` or `Lightning` is (it is the identity
+of the Spark wallet), an `ethereum` address while `Ethereum` is. Stored addresses stay in the database and are listed
+again once their network is effective. Sign-in, registration, recovery and the seed routes belong to no network and
+are never refused by these switches.
+
+A history entry whose chain transactions are all on networks that are not effective is left out of
+`GET /v1/wallet/history` (the cursor still goes on after it), of the CoinTracking export, and answers 403
+`WalletNetworkDisabled` on `GET /v1/wallet/history/:id` and its receipt. The portfolio leaves out the assets of such a
+network and answers the total of the assets it shows. The points of `GET /v1/wallet/portfolio/history` are computed by
+the sync service over every held asset and do not follow the switches.
+
 ### Lookups
 
 The LNURL and Lightning-address lookups (`GET /v1/wallet/lnurl`, `GET /v1/wallet/lightning-address/:address`) and the
@@ -230,8 +296,9 @@ the sync service resolves them through `external_lookup` (step 7b). Until then e
 `walletLookups: { lnurl: false, ens: false }`; any other value stops boot. These routes answer 403
 `WalletFamilyDisabled` while their family is off, and 403 `LookupDisabled` otherwise, before any validation.
 
-`GET /v1/wallet/chains` and `GET /v1/wallet/addresses` leave out the entries of a family that is off. Stored addresses
-stay in the database and are listed again when their family is switched on. `GET /v1/wallet/prices`,
+`GET /v1/wallet/chains` and `GET /v1/wallet/addresses` leave out the entries of a family that is off, and those of no
+effective network (section "Wallet networks"). Stored addresses stay in the database and are listed again when their
+family and network are on. `GET /v1/wallet/prices`,
 `GET /v1/wallet/prices/btc/history`, `GET /v1/wallet/prices/btc/value`, and `GET /v1/wallet/lists/:id` do not belong
 to a family.
 
@@ -437,10 +504,11 @@ wallet.
   returned). A family switched on or off by a deploy changes the lists without moving it, so a client that keeps the
   list reads it again at every start instead of relying on `updatedAt` alone.
 
-Left out of the answer: every network and asset of a family that is off (they stay stored and are returned once the
-family is switched on), and every test network with its assets that the Bitcoin routes do not answer in the
-environment (section "Bitcoin networks"): on `dev`, `stg`, and `prd` alike the answer has `Bitcoin` and
-`BitcoinMutinynet`, and only `loc` adds `BitcoinTestnet4` and `BitcoinRegtest`. There is no route that adds, changes,
+The answer has exactly the networks that are `true` in `networks` of `GET /v1/wallet/config` (section "Wallet
+networks") with their assets: left out are every network and asset of a family that is off or whose switch is off
+(they stay stored and are returned once it is on), and every test network with its assets that the Bitcoin routes do
+not answer in the environment (section "Bitcoin networks": on `dev`, `stg`, and `prd` alike at most `Bitcoin` and
+`BitcoinMutinynet`, only `loc` adds `BitcoinTestnet4` and `BitcoinRegtest`). There is no route that adds, changes,
 or removes an entry. While the feature `assetList` is off (section "Features"), the route answers 403
 `WalletFeatureDisabled`.
 

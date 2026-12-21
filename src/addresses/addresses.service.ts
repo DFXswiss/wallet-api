@@ -3,7 +3,7 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, Repository } from 'typeorm';
 import { walletError } from '../common/wallet-error';
 import { WalletFamilies, chainFamily } from '../config/wallet-families';
-import { WalletNetworks, chainNetworks } from '../config/wallet-networks';
+import { WalletNetworks, addressNetworks } from '../config/wallet-networks';
 import { PasskeyAddress } from '../entities/passkey-address.entity';
 import { SparkIdentityProofs } from '../spark/spark-identity-proof';
 import { UpsertAddressDto } from './addresses.dto';
@@ -22,9 +22,9 @@ export class AddressesService {
 
   async upsert(walletAccountId: string, dto: UpsertAddressDto) {
     // Defence in depth: AddressFamilyGuard already refuses this over HTTP; this keeps any other caller of the
-    // service from writing an address of a family that is off or of networks that are all switched off.
+    // service from writing an address of a family that is off or of no effective network.
     this.families.assertEnabled(chainFamily(dto.chain));
-    this.networks.assertAnySwitchedOn(chainNetworks(dto.chain));
+    this.networks.assertAnyEffective(addressNetworks(dto.chain, dto.address));
     // A Spark address is checked before any database access: only a mainnet `spark1` address with the bare identity
     // key is stored (400 `AddressInvalid` otherwise). Its identity is stored only with a proof that the device holds
     // the key (docs/spark-spike.md, section 9): another user's public address alone is not enough.
@@ -70,13 +70,13 @@ export class AddressesService {
       where: { walletAccountId },
       order: { chain: 'ASC' },
     });
-    // Only rows whose family is on and one of whose networks is effective (`WalletNetworks`); the others stay stored
-    // and are listed again once their network is effective again.
+    // Only rows whose family is on and one of whose networks is effective (`addressNetworks`: a Bitcoin address by its
+    // own network); the others stay stored and are listed again once their network is effective again.
     return records
       .filter(
         (record) =>
           this.families.isEnabled(chainFamily(record.chain)) &&
-          this.networks.anyEffective(chainNetworks(record.chain)),
+          this.networks.anyEffective(addressNetworks(record.chain, record.address)),
       )
       .map((record) => ({ chain: record.chain, address: record.address }));
   }

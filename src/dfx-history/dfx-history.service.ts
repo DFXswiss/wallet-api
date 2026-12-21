@@ -2,6 +2,7 @@ import { Injectable, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import type { KeyObject } from 'node:crypto';
 import { walletError } from '../common/wallet-error';
+import { WalletNetworks } from '../config/wallet-networks';
 import { DFX_CREDENTIAL_PATTERN, credentialKeyId, parseX25519PublicKey, sealCredential } from './credential-seal';
 import { DfxHistoryStore, HistoryCursor, LinkView } from './dfx-history.store';
 import type { HistoryEntry, HistoryEntryDetail } from './history-entry';
@@ -59,6 +60,8 @@ export class DfxHistoryService {
     config: ConfigService,
     // Provided by the module (HistoryIdModule); a service built without it answers the ids of the sync service.
     @Optional() private readonly historyIds?: HistoryIds,
+    // Provided by WalletConfigModule; a service built without it answers every entry.
+    @Optional() private readonly networks?: WalletNetworks,
   ) {
     const encoded = config.get<string>('WALLET_DFX_CREDENTIAL_PUBLIC_KEY')?.trim();
     this.recipient = encoded ? parseX25519PublicKey(encoded, 'WALLET_DFX_CREDENTIAL_PUBLIC_KEY') : undefined;
@@ -126,11 +129,24 @@ export class DfxHistoryService {
       );
       page = page.map((entry) => ({ ...entry, id: ids.get(entry.id) as string }));
     }
+    // The cursor names the last entry read, also when it is left out below, so the next page goes on after it.
     return {
-      entries: page,
+      entries: page.filter((entry) => this.answered(entry)),
       nextCursor: entries.length > limit ? encodeCursor(page[page.length - 1]) : null,
       matchedAt,
     };
+  }
+
+  /**
+   * Whether an entry is answered: not when it has chain transactions and every one of them is on a network of the
+   * wallet that is not effective (README.md, "Wallet networks"). An entry without a chain transaction (a business
+   * transaction still open, a movement of the fiat balance) belongs to no network and stays.
+   */
+  private answered(entry: Pick<HistoryEntry, 'chainTxIds'>): boolean {
+    if (!this.networks || entry.chainTxIds.length === 0) {
+      return true;
+    }
+    return entry.chainTxIds.some((tx) => this.networks?.answers(tx.networkId));
   }
 
   /**
@@ -143,6 +159,9 @@ export class DfxHistoryService {
     const entry = entryId === undefined ? undefined : await this.store.entry(walletAccountId, entryId);
     if (!entry) {
       throw walletError(404, 'HistoryEntryNotFound');
+    }
+    if (!this.answered(entry)) {
+      throw walletError(403, 'WalletNetworkDisabled');
     }
     if (!opaque) {
       return entry;

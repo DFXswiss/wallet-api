@@ -288,6 +288,14 @@ export class SparkService {
    * nothing: a signed send is published by the sync service, and a Spark send takes no passkey confirmation yet. A
    * send prepared before the feature was switched on stays prepared until it expires or the device refuses it.
    */
+  /**
+   * The refusal `signSend` starts with (403 `TransactionConfirmationRequired`), for a caller that must read the send
+   * before it signs (the controller's network check) and must still refuse first, before any database access.
+   */
+  assertSignable(): void {
+    refuseUnconfirmedSend(this.features);
+  }
+
   async signSend(accountId: string, id: string, signature: unknown) {
     refuseUnconfirmedSend(this.features);
     if (!fitsAnswer(signature)) {

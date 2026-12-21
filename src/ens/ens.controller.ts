@@ -8,7 +8,8 @@ import { EnsService } from './ens.service';
 // while its switch is off), before anything is validated.
 @ApiTags('ens')
 @ApiForbiddenResponse({
-  description: 'WalletFamilyDisabled while evm is off, WalletNetworkDisabled while Ethereum is off, else LookupDisabled.',
+  description:
+    'WalletFamilyDisabled while evm is off, WalletNetworkDisabled while Ethereum is off, else LookupDisabled.',
 })
 @RequireWalletNetwork('Ethereum')
 @UseGuards(WalletNetworkGuard)
