@@ -131,9 +131,9 @@ Spark has **no exception besides scan to pay** (owner decision of 2026-12-01, na
 Its traffic runs through wallet-api and the sync service: the Breez SDK runs in the sync service, and the device only
 signs, through wallet-api, and sends the two requests of scan to pay above. The device still imports the SDK module for
 its local signers, which open no connection; that loader stays a known violation in the client check of
-DFXswiss/packages (C7). Spark **stays switched off by its switch** `walletFamilies.spark`
-(`src/config/environments/<env>.ts`) until it follows this rule, and it is switched on only when it follows this rule;
-a change that switches it on before that is a violation. D1 and D2 do not change that condition. Any sentence elsewhere
+DFXswiss/packages (C7). Spark is **behind its switch** `walletFamilies.spark`
+(`src/config/environments/<env>.ts`, which alone says where it is on) and may be switched on only where it follows
+this rule; a change that switches it on where it does not is a violation. D1 and D2 do not change that condition. Any sentence elsewhere
 that keeps other Spark steps on the device is superseded by this one.
 
 ## Why

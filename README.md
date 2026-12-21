@@ -19,8 +19,9 @@ database any more (`test/architecture/known-violations.ts` lists no endpoint); w
 price source, an EVM node, or LNURL servers, it describes what the sync service reads or what is switched off. Step 9
 removes the network client that the API process still loads but no endpoint uses. Spark has no exception besides
 scan to pay: its routes (section "Spark") answer from this database only, the Breez SDK runs in the sync service, and
-Spark stays switched off by its switch `walletFamilies.spark` (`src/config/environments/<env>.ts`) until it follows the
-architecture rule; it is switched on only when it does (the exception of scan to pay does not change that). A lookup of a DFX payment link goes through this service, which answers from its database; only the
+Spark is behind its switch `walletFamilies.spark` (`src/config/environments/<env>.ts`, which alone says where it is
+on); it may be switched on only where it follows the architecture rule (the exception of scan to pay does not change
+that). A lookup of a DFX payment link goes through this service, which answers from its database; only the
 sync service contacts the DFX API for it. A Lightning address or an LNURL-pay of another host is fetched by the device
 itself (D2 of the rule); this service makes no request to such a host.
 `npm run check:architecture` checks the rule; it is a heavy suite that starts only by hand (CONTRIBUTING.md, "CI start
@@ -37,8 +38,8 @@ exist yet is not a reason to put that work in the app.
 The device holds the seed, derives an address from that seed, signs the WebAuthn challenge, and signs the unsigned
 payment. It returns the signed payment. For Bitcoin and EVM, submitting that payment belongs in this service.
 
-Spark is merged and stays switched off by its switch `walletFamilies.spark` (`src/config/environments/<env>.ts`) until
-it follows the architecture rule. This service does not read `WALLET_BREEZ_API_KEY`, and the seed
+Spark is merged behind its switch `walletFamilies.spark` (`src/config/environments/<env>.ts`, which alone says where it
+is on) and may be switched on only where it follows the architecture rule. This service does not read `WALLET_BREEZ_API_KEY`, and the seed
 never reaches this process in plaintext (a seed is stored only as device-made ciphertext, sections "Imported seeds" and
 "Password wallet").
 Spark is completed rule-conforming: the device signs, but its network traffic (preparing,
@@ -360,7 +361,7 @@ field or value of a route that stays on refuses it while off as named below, wit
   (the revocation notes of the passkey routes, measure M-05). It has no route of its own; while it is off, the last
   passkey is revoked as any other. The app's full-stack E2E (DFXswiss/app,
   `e2e-stack/specs/passkey-wallet-block.spec.ts`) tests the refusal against a local run of this service, so it needs
-  the switch on in `loc.ts`. Switching it on in Staging and Production waits for the app that sends `confirmLast`.
+  the switch on in `loc.ts`. An environment needs an app that sends `confirmLast` before the switch is on there.
 - `lightningAddress`: `GET /v1/wallet/spark/lightning-address`, the wallet's own Lightning address (section "Spark";
   [docs/lightning-address.md](docs/lightning-address.md)). The route belongs to the family `spark`, which it checks
   first: while the family is off it answers 403 `WalletFamilyDisabled`, and while the feature is off 403
@@ -992,9 +993,9 @@ on-chain"):
 
 The order of the checks for a Spark destination is: family off (`DestinationUnsupported`), other network
 (`DestinationOtherNetwork`), expired (`DestinationExpired`); for a Bitcoin address: no address at all
-(`DestinationUnrecognized`), family off (`DestinationUnsupported`), other network (`DestinationOtherNetwork`). Spark is
-off in every environment today ("Wallet families"), so an invoice or a Spark address answers `DestinationUnsupported`
-there, and a unified QR code answers its Bitcoin address.
+(`DestinationUnrecognized`), family off (`DestinationUnsupported`), other network (`DestinationOtherNetwork`). In an
+environment where the spark family is off ("Wallet families"), an invoice or a Spark address answers
+`DestinationUnsupported`, and a unified QR code answers its Bitcoin address.
 
 One source of truth: the classifiers are those of the routes that carry the payment out. A `bolt11` or `sparkAddress`
 answer is exactly what `POST /v1/wallet/spark/send` takes as `destination` (`readSparkInput`,

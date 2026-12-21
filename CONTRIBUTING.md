@@ -34,9 +34,9 @@ For Bitcoin and EVM, balances, prices, fees, input selection, destination checks
 submission belong in this service. The device holds the seed, derives an address from that seed, signs the WebAuthn
 challenge, and signs the unsigned payment. It returns the signed payment.
 
-Spark stays switched off by its switch `walletFamilies.spark` (`src/config/environments/<env>.ts`) until it follows
-the architecture rule, and it is switched on only when it does; a pull request that switches it on before that is
-rejected (D1 and D2 do not change that). Its network traffic runs through this service and the sync service, not from the device; the only
+Spark is behind its switch `walletFamilies.spark` (`src/config/environments/<env>.ts`, which alone says where it is
+on) and may be switched on only where it follows the architecture rule; a pull request that switches it on where it
+does not is rejected (D1 and D2 do not change that). Its network traffic runs through this service and the sync service, not from the device; the only
 requests of the device to another host are the two of scan to pay that the architecture rule names (D1 and D2). This
 service stores the Spark address and returns destination checks and prices from its database. A lookup of a DFX
 payment link goes through this service, which answers from its database; only the sync service contacts the DFX API
@@ -1368,12 +1368,13 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    which comes first. The lookup `lnurl` has its sync and is a switch that needs `spark`; `ens` can be on only once its
    sync exists (`src/config/wallet-lookups.ts`). The feature `lightningAddress` needs `spark`
    and may stay off in `dev` while `spark` is off there, as part of this Spark exception, by the owner decision of
-   2026-12-16 given for step L1 of the Lightning address (pull request #174: every switch of the step stays off). The
+   2026-12-16 given for step L1 of the Lightning address (pull request #174 switched nothing on). The
    feature `destinationCheck` (the destination check of scan to pay) may stay off in `dev` against this point as well,
    a recorded exception by the owner decision of 2026-12-19: it leads to Spark payments, and Spark runs on mainnet on
-   every deployed server (docs/sync-service.md), so no payment is made on Develop. Where they are on is stated only in
-   `src/config/environments/<env>.ts`. Recommendation: record them as explicit exceptions for Develop, or switch them
-   on in `dev` by an isolated configuration pull request on a person's order once the architecture rule allows it. `loc.ts` is the configuration of local runs; its switches are set per switch
+   every deployed server (docs/sync-service.md), so while it is off Develop offers no such payment. Where they are on
+   is stated only in `src/config/environments/<env>.ts`. Recommendation: record them as explicit exceptions for
+   Develop, or end an exception by an isolated configuration pull request on a person's order once the architecture
+   rule allows it. `loc.ts` is the configuration of local runs; its switches are set per switch
    on a person's order (for example one the app's full-stack E2E needs against this service). No test depends on the
    values of any file: a test that needs a switch in a position sets it itself (`test/wallet-features.fixtures.ts`,
    `test/environment-switches.fixtures.ts`; section "Switch changes"). Which feature is on in which environment is
