@@ -137,9 +137,9 @@ export class DfxHistoryService {
     };
   }
 
-  /** Whether an entry is answered (`WalletNetworks.answersChainTxs`): none with a chain transaction on a network off. */
-  private answered(entry: Pick<HistoryEntry, 'chainTxIds'>): boolean {
-    return this.networks.answersChainTxs(entry.chainTxIds);
+  /** Whether an entry is answered (`WalletNetworks.answersEntry`): none that names a network that is off. */
+  private answered(entry: HistoryEntry | HistoryEntryDetail): boolean {
+    return this.networks.answersEntry(entry);
   }
 
   /**

@@ -294,36 +294,25 @@ export class WalletsService {
     const filter = this.filter(query);
     const { items } = await this.all(walletAccountId);
     return {
-      items: items
-        .filter(
-          (item) =>
-            (filter.kind === undefined || item.kind === filter.kind) &&
-            (filter.blockchain === undefined || item.blockchains.includes(filter.blockchain)),
-        )
-        .map((item) => this.effectiveView(item)),
+      items: items.filter(
+        (item) =>
+          (filter.kind === undefined || item.kind === filter.kind) &&
+          (filter.blockchain === undefined || item.blockchains.includes(filter.blockchain)),
+      ),
     };
   }
 
   /**
-   * A wallet of the list without what it holds on a network that is not effective (README.md, "Wallet networks"): its
-   * blockchains, descriptors and addresses of such a network are left out. The wallet itself, its kind and its
+   * Every wallet of the account, unfiltered by the query (`list`), without what it holds on a network that is not
+   * effective (README.md, "Wallet networks"): the descriptors and addresses of such a network, and the blockchain and
+   * account descriptor of a watch-only wallet on it, are left out before the view is built, so its sync state, its
+   * read-only reason and its spendable script types come from what is shown. The wallet itself, its kind and its
    * ciphertext stay, so a device can still open its key and a password change still finds its slots; its rows stay
    * stored and are listed again once the network is effective.
    */
-  private effectiveView(item: WalletView): WalletView {
-    const shown = (blockchain: string) => this.networks.answers(blockchain);
-    return {
-      ...item,
-      blockchains: item.blockchains.filter(shown),
-      descriptors: item.descriptors.filter((row) => shown(row.blockchain)),
-      addresses: item.addresses.filter((row) => shown(row.blockchain)),
-    };
-  }
-
-  /** Every wallet of the account, unfiltered (`list`). */
   private async all(walletAccountId: string): Promise<{ items: WalletView[] }> {
     const stopped = await this.store.topUpXpubWallets(walletAccountId, MAX_REQUESTED_ADDRESSES_PER_ACCOUNT);
-    const [createdAt, rows, descriptors, addresses, seeds, keys] = await Promise.all([
+    const [createdAt, rows, allDescriptors, allAddresses, seeds, keys] = await Promise.all([
       this.store.accountCreatedAt(walletAccountId),
       this.store.wallets(walletAccountId),
       this.store.descriptors(walletAccountId),
@@ -331,6 +320,9 @@ export class WalletsService {
       this.secrets.list(walletAccountId, 'imported-seed'),
       this.secrets.list(walletAccountId, 'private-key'),
     ]);
+    const shown = (blockchain: string) => this.networks.answers(blockchain);
+    const descriptors = allDescriptors.filter((row) => shown(row.blockchain));
+    const addresses = allAddresses.filter((row) => shown(row.blockchain));
     const keySecrets = new Map(keys.map((secret) => [secret.id, secret]));
     const names = this.features.isEnabled('walletNames');
     const view = (
@@ -340,6 +332,7 @@ export class WalletsService {
       secret: StoredSecret | undefined,
       row?: WalletRow,
     ): WalletView => {
+      const rowShown = row !== undefined && shown(row.blockchain);
       const ownDescriptors = descriptors.filter((row) => row.wallet === id);
       const ownAddresses = addresses.filter((row) => row.wallet === id);
       const scriptTypes = [
@@ -354,7 +347,7 @@ export class WalletsService {
         createdAt: new Date(created).toISOString(),
         blockchains: [
           ...new Set([
-            ...(row ? [row.blockchain] : []),
+            ...(rowShown ? [row.blockchain] : []),
             ...ownDescriptors.map((row) => row.blockchain),
             ...ownAddresses.map((row) => row.blockchain),
           ]),
@@ -367,8 +360,11 @@ export class WalletsService {
             ? 'ScriptTypeNotSpendable'
             : null,
         // An xpub wallet the account's cap stops from deriving its gap misses coins: never `synced`.
-        syncState: id !== null && stopped.has(id) ? 'error' : syncStateOf(ownDescriptors, ownAddresses),
-        descriptor: row?.descriptor ?? null,
+        syncState:
+          id !== null && stopped.has(id) && (row === undefined || rowShown)
+            ? 'error'
+            : syncStateOf(ownDescriptors, ownAddresses),
+        descriptor: rowShown ? (row.descriptor ?? null) : null,
         descriptors: ownDescriptors.map((row) => ({
           descriptorId: row.id,
           blockchain: row.blockchain,
@@ -409,10 +405,10 @@ export class WalletsService {
     return parseWalletName(value);
   }
 
-  /** The view of one wallet of the account, right after it was stored, as the list shows it (`effectiveView`). */
+  /** The view of one wallet of the account, right after it was stored, as the list shows it. */
   private async one(walletAccountId: string, id: string): Promise<WalletView> {
     const { items } = await this.all(walletAccountId);
-    return this.effectiveView(items.find((item) => item.id === id) as WalletView);
+    return items.find((item) => item.id === id) as WalletView;
   }
 
   /**

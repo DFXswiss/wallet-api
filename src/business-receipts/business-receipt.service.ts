@@ -74,8 +74,8 @@ export class BusinessReceiptService {
     if (tx && !isBusinessKind(entry.kind)) {
       this.families.assertEnabled(BITCOIN_ROUTE_FAMILY);
     }
-    // An entry with any chain transaction on a network that is not effective is not answered (as in the history).
-    if (!this.answered(entry.chainTxIds)) {
+    // An entry that names a network that is not effective is not answered (`answersEntry`, as in the history).
+    if (!this.networks.answersEntry(entry)) {
       throw walletError(403, 'WalletNetworkDisabled');
     }
     if (tx && !isBusinessKind(entry.kind)) {
@@ -111,16 +111,13 @@ export class BusinessReceiptService {
     };
   }
 
-  /** As in the history (`WalletNetworks.answersChainTxs`): false when a chain transaction is on a network that is off. */
-  private answered(chainTxIds: readonly { networkId: string }[]): boolean {
-    return this.networks.answersChainTxs(chainTxIds);
-  }
-
   /** The CoinTracking CSV of the account's completed entries; 400 `ScopeInvalid` for an unknown scope. */
   async cointracking(walletAccountId: string, rawScope: unknown, now: number = Date.now()): Promise<CoinTrackingFile> {
     const scope = parseScope(rawScope);
     // Only the entries the history answers (`DfxHistoryService`): none of a network that is not effective.
-    const entries = (await this.store.completed(walletAccountId)).filter((row) => this.answered(row.entry.chainTxIds));
+    const entries = (await this.store.completed(walletAccountId)).filter((row) =>
+      this.networks.answersEntry(row.entry),
+    );
     const day = new Date(now).toISOString().slice(0, 10);
     return {
       fileName: `cointracking-dfx-wallet-${scope}-${day}.csv`,

@@ -685,16 +685,19 @@ describe('portfolio and history by network', () => {
   });
 
   function history(networks: WalletNetworks) {
-    const entry = (id: string, networkIds: string[]) => ({
+    const entry = (id: string, networkIds: string[], legAssets: string[] = []) => ({
       id,
       time: '2026-12-21T10:00:00.000Z',
       chainTxIds: networkIds.map((networkId) => ({ networkId, txId: 'a'.repeat(64) })),
+      legs: legAssets.map((assetId) => ({ assetId, amount: '0.001', direction: 'in' })),
     });
     const entries = [
       entry('c-1', ['Bitcoin']),
       entry('c-2', ['BitcoinMutinynet']),
       entry('d-3', []),
       entry('d-4', ['BitcoinMutinynet', 'Bitcoin']),
+      // An open buy of DFX: no chain transaction yet, its payout asset on Lightning.
+      entry('d-5', [], ['Lightning:BTC']),
     ];
     const store = {
       page: async () => ({ entries, matchedAt: null }),
@@ -706,11 +709,20 @@ describe('portfolio and history by network', () => {
 
   it('leaves out every history entry with a chain transaction on a network that is not effective', async () => {
     const all = await history(networksWith()).page('a', '10', undefined);
-    expect(all.entries.map((entry) => entry.id)).toEqual(['c-1', 'c-2', 'd-3', 'd-4']);
+    expect(all.entries.map((entry) => entry.id)).toEqual(['c-1', 'c-2', 'd-3', 'd-4', 'd-5']);
     // d-4 mixes Mutinynet with mainnet: it is withheld whole, so no part of it shows the network that is off.
     const mutinyOff = networksWith({ BitcoinMutinynet: false });
     const page = await history(mutinyOff).page('a', '10', undefined);
-    expect(page.entries.map((entry) => entry.id)).toEqual(['c-1', 'd-3']);
+    expect(page.entries.map((entry) => entry.id)).toEqual(['c-1', 'd-3', 'd-5']);
+    // The open buy names Lightning by its payout asset: withheld while Lightning is off, though it has no chain transaction.
+    const lightningOff = networksWith({ Lightning: false });
+    expect((await history(lightningOff).page('a', '10', undefined)).entries.map((entry) => entry.id)).toEqual([
+      'c-1',
+      'c-2',
+      'd-3',
+      'd-4',
+    ]);
+    await expect(codeAsync(() => history(lightningOff).entry('a', 'd-5'))).resolves.toEqual(NETWORK_OFF);
     for (const id of ['c-2', 'd-4']) {
       await expect(codeAsync(() => history(mutinyOff).entry('a', id))).resolves.toEqual(NETWORK_OFF);
     }
@@ -823,6 +835,9 @@ describe('GET /v1/wallet/assets and GET /v1/wallet/config agree', () => {
 describe('the wallet list by network', () => {
   const W_MAIN = '00000000-0000-4000-8000-0000000000a1';
   const W_TEST = '00000000-0000-4000-8000-0000000000a2';
+  const W_XPUB = '00000000-0000-4000-8000-0000000000a3';
+  const XPUB_DESCRIPTOR =
+    'wpkh([0f056943/84h/1h/0h]tpubDC8msFGeGuwnKG9Upg7DM2b4DaRqg3CUZa5g8v2SRQ6K4NSkxUgd7HsL2XVWbVm39yBA4LAxysQAm397zwQSQoQgewGiYZqrA9DsP4zbQ1M/0/*)';
   const CREATED = new Date('2026-12-01T00:00:00Z');
   const descriptor = (id: string, blockchain: string) => ({
     id,
@@ -851,6 +866,14 @@ describe('the wallet list by network', () => {
       topUpXpubWallets: async () => new Set<string>(),
       accountCreatedAt: async () => CREATED,
       wallets: async () => [
+        {
+          id: W_XPUB,
+          kind: 'xpub',
+          blockchain: 'BitcoinMutinynet',
+          descriptor: XPUB_DESCRIPTOR,
+          createdAt: CREATED,
+          name: null,
+        },
         { id: W_MAIN, kind: 'address', blockchain: 'Bitcoin', descriptor: null, createdAt: CREATED, name: null },
         {
           id: W_TEST,
@@ -883,13 +906,14 @@ describe('the wallet list by network', () => {
       ['passkey', ['Bitcoin', 'BitcoinMutinynet']],
       [W_MAIN, ['Bitcoin']],
       [W_TEST, ['BitcoinMutinynet']],
+      [W_XPUB, ['BitcoinMutinynet']],
     ]);
   });
 
   // The wallets stay (a device still opens their keys), but nothing they hold on a network that is off is answered.
   it('leaves out the blockchains, descriptors and addresses of a network that is not effective', async () => {
     const { items } = await wallets(networksWith({ BitcoinMutinynet: false })).list('a');
-    expect(items.map((item) => item.id)).toEqual(['passkey', W_MAIN, W_TEST]);
+    expect(items.map((item) => item.id)).toEqual(['passkey', W_MAIN, W_TEST, W_XPUB]);
     const shown = JSON.stringify(items);
     expect(shown).not.toContain('BitcoinMutinynet');
     expect(shown).not.toContain(TB1);
@@ -905,5 +929,44 @@ describe('the wallet list by network', () => {
     expect(JSON.stringify(renamed)).not.toContain(TB1);
     const shown = await wallets(networksWith()).rename('a', W_TEST, { name: 'Test' });
     expect(shown.addresses.map((row) => row.address)).toEqual([TB1]);
+  });
+
+  it('leaves out the account descriptor of an xpub wallet on a network that is off, also after a rename', async () => {
+    const off = networksWith({ BitcoinMutinynet: false });
+    const { items } = await wallets(off).list('a');
+    const xpub = items.find((item) => item.id === W_XPUB);
+    expect(xpub).toMatchObject({ kind: 'xpub', blockchains: [], descriptor: null, descriptors: [], addresses: [] });
+    // Its state comes from what is shown: nothing, so `none`.
+    expect(xpub?.syncState).toBe('none');
+    expect(JSON.stringify(items)).not.toContain('tpubDC8ms');
+    const renamed = await wallets(off).rename('a', W_XPUB, { name: 'Cold' });
+    expect(renamed.descriptor).toBeNull();
+    const on = await wallets(networksWith()).list('a');
+    expect(on.items.find((item) => item.id === W_XPUB)).toMatchObject({
+      blockchains: ['BitcoinMutinynet'],
+      descriptor: XPUB_DESCRIPTOR,
+    });
+  });
+});
+
+describe('answersEntry', () => {
+  it('withholds an entry that names a network that is off anywhere, and keeps one of fiat only', () => {
+    const networks = networksWith({ Lightning: false, BitcoinMutinynet: false });
+    expect(networks.answersEntry({ chainTxIds: [], legs: [{ assetId: 'Lightning:BTC' }] })).toBe(false);
+    expect(
+      networks.answersEntry({ chainTxIds: [], fees: [{ currency: 'EUR' }, { assetId: 'BitcoinMutinynet:BTC' }] }),
+    ).toBe(false);
+    expect(
+      networks.answersEntry({
+        chainTxIds: [],
+        chainTransactions: [{ networkId: 'Bitcoin', assetId: 'Lightning:BTC' }],
+      }),
+    ).toBe(false);
+    expect(networks.answersEntry({ chainTxIds: [{ networkId: 'Bitcoin' }], legs: [{ assetId: 'Bitcoin:BTC' }] })).toBe(
+      true,
+    );
+    // A movement of the fiat balance names no network of the wallet.
+    expect(networks.answersEntry({ chainTxIds: [], legs: [], fees: [{ currency: 'CHF' }] })).toBe(true);
+    expect(networks.answersEntry({ chainTxIds: [], legs: [{ assetId: 'fiat:EUR' }] })).toBe(true);
   });
 });

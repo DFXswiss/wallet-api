@@ -279,6 +279,29 @@ export class WalletNetworks {
     return chainTxIds.every((tx) => this.answers(tx.networkId));
   }
 
+  // Whether a history entry may be answered: only when nothing of it names a network that is not effective, neither a
+  // chain transaction nor an asset of a leg, a fee or a chain transaction of its detail (`<network id>:<symbol>`). So an
+  // open business transaction of DFX, which has no chain transaction yet but whose payout asset is on such a network, is
+  // withheld as well. An entry that names no network of the wallet (a movement of the fiat balance, a fiat-only leg)
+  // answers as before.
+  answersEntry(entry: {
+    chainTxIds: readonly { networkId: string }[];
+    legs?: readonly { assetId: string }[];
+    fees?: readonly { assetId?: string; currency?: string }[];
+    chainTransactions?: readonly { networkId: string; assetId: string }[];
+  }): boolean {
+    const assetAnswered = (assetId: string | undefined) => {
+      const network = assetId === undefined ? undefined : assetNetwork(assetId);
+      return network === undefined || this.isEffective(network);
+    };
+    return (
+      this.answersChainTxs(entry.chainTxIds) &&
+      (entry.legs ?? []).every((leg) => assetAnswered(leg.assetId)) &&
+      (entry.fees ?? []).every((fee) => assetAnswered(fee.assetId)) &&
+      (entry.chainTransactions ?? []).every((tx) => this.answers(tx.networkId) && assetAnswered(tx.assetId))
+    );
+  }
+
   // The networks a client may use, by id, in the order of `WALLET_NETWORKS`.
   effectiveIds(): WalletNetwork[] {
     return WALLET_NETWORKS.filter((network) => this.isEffective(network));

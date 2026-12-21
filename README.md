@@ -285,17 +285,19 @@ of the Spark wallet), an `ethereum` address while `Ethereum` is. Stored addresse
 again once their network is effective. Sign-in, registration, recovery and the seed routes belong to no network and
 are never refused by these switches.
 
-A history entry with a chain transaction on a network that is not effective is withheld whole, also when its other
-chain transactions are on effective networks: it is left out of `GET /v1/wallet/history` (the cursor still goes on
-after it) and of the CoinTracking export, and `GET /v1/wallet/history/:id` and its receipt answer 403
-`WalletNetworkDisabled`. An entry without a chain transaction (a movement of the fiat balance, an open business
-transaction) answers as before. `GET /v1/wallet/portfolio` leaves out the assets of such a network and answers the
+A history entry that names a network that is not effective is withheld whole: by a chain transaction, or by the asset
+(`<network id>:<symbol>`) of a leg, a fee or a chain transaction of its detail, also when the rest of it is on effective
+networks, and also an open business transaction of DFX that has no chain transaction yet but pays out on such a
+network. It is left out of `GET /v1/wallet/history` (the cursor still goes on after it) and of the CoinTracking export,
+and `GET /v1/wallet/history/:id` and its receipt answer 403 `WalletNetworkDisabled`. An entry that names no network of
+the wallet (a movement of the fiat balance) answers as before. `GET /v1/wallet/portfolio` leaves out the assets of such a network and answers the
 total of the assets it shows. The points of `GET /v1/wallet/portfolio/history` are totals the sync service stores over
 every held asset, which cannot be split at request time: while the account holds an asset of a network that is not
 effective, every point is answered with its time and `value` null. `GET /v1/wallet/wallets` keeps every wallet and its
 ciphertext, so a device still opens its key and a password change still finds its slots, but leaves out the
-blockchains, descriptors and addresses it has on such a network; so does the wallet answered by
-`POST /v1/wallet/wallets/:id/name`.
+blockchains, descriptors and addresses it has on such a network and the account descriptor of a watch-only wallet on
+it (`descriptor` null), and answers its sync state, read-only reason and spendable script types from what it shows; so
+does the wallet answered by `POST /v1/wallet/wallets/:id/name`.
 
 ### Lookups
 
