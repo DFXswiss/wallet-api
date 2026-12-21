@@ -30,6 +30,9 @@ import {
 } from '../../../src/sync/sync-app';
 import { waystoneModule } from '../../../src/sync/waystone/waystone.module';
 import { SyncDatabase } from '../../../src/sync/database';
+// The module object itself, so the stub reaches the default listen client of the deployed LNURL module.
+import * as databaseListener from '../../../src/sync/database-listener';
+import { LNURL_JOBS } from '../../../src/sync/lnurl/lnurl-module';
 import { JsonLogger } from '../../../src/sync/logger';
 import { SyncMetrics } from '../../../src/sync/metrics';
 import { NetworkGuard } from '../../architecture/network-guard';
@@ -223,6 +226,7 @@ describe('the hermetic sync service (test/support/sync-hermetic.ts)', () => {
     let dir: string;
     const spies: jest.SpyInstance[] = [];
     const started: (RunningSync | undefined)[] = [];
+    let listenClientSpy: jest.SpyInstance | undefined;
 
     beforeAll(async () => {
       dir = await mkdtemp(join(tmpdir(), 'sync-hermetic-'));
@@ -247,6 +251,7 @@ describe('the hermetic sync service (test/support/sync-hermetic.ts)', () => {
     afterAll(async () => {
       await Promise.all(started.map((running) => running?.stop()));
       spies.forEach((spy) => spy.mockRestore());
+      listenClientSpy?.mockRestore();
       guard.uninstall();
       await rm(dir, { recursive: true, force: true });
     });
@@ -263,6 +268,8 @@ describe('the hermetic sync service (test/support/sync-hermetic.ts)', () => {
         waystoneRegtest: true,
         waystoneWelcomeGrant: false,
       },
+      // The LNURL module of the deployed list runs as well: its jobs below, its listener on a fake client.
+      walletLookups: { lnurl: true },
     };
 
     it('starts the sync service on the simulator and moves play money without any connection', () =>
@@ -271,6 +278,10 @@ describe('the hermetic sync service (test/support/sync-hermetic.ts)', () => {
         const log = new MemoryLogger();
         const listen = new FakeListenClient();
         const spark = hermeticSpark({ lightningAddressEnabled: () => true, listenClient: () => listen });
+        // The deployed LNURL module takes the default listen client; here it gets a fake one instead of a connection.
+        const lnurlListen = new FakeListenClient();
+        const listenClient = jest.spyOn(databaseListener, 'pgListenClient').mockImplementation(() => lnurlListen);
+        listenClientSpy = listenClient;
         const proc = processOf({
           ...BASE_ENV,
           SPARK_STORAGE: dir,
@@ -292,6 +303,8 @@ describe('the hermetic sync service (test/support/sync-hermetic.ts)', () => {
           SPARK_JOBS.requests,
           SPARK_JOBS.purge,
           SPARK_JOBS.address,
+          LNURL_JOBS.lookups,
+          LNURL_JOBS.purge,
           'portfolio',
           'history.match',
         ]);
@@ -375,6 +388,9 @@ describe('the hermetic sync service (test/support/sync-hermetic.ts)', () => {
         await running?.stop();
         expect(close).toHaveBeenCalled();
         expect(listen.ended).toBe(true);
+        // Only the LNURL listener took the default listen client, on the database of the sync service, and it ended.
+        expect(listenClient.mock.calls).toEqual([[BASE_ENV.SYNC_DATABASE_URL]]);
+        expect(lnurlListen.ended).toBe(true);
         expect(db.calls.length).toBeGreaterThan(0);
         expect(guard.take()).toEqual([]);
         for (const spy of spies) {
