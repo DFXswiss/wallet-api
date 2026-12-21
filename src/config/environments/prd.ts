@@ -22,7 +22,7 @@ export const PrdEnvironment: EnvironmentConfig = {
   },
   // The lookups (README.md, "Lookups"): 403 LookupDisabled while off.
   walletLookups: {
-    lnurl: false, // LNURL-pay/Lightning address: DFX pay link by sync, public third-party host by device, else refused
+    lnurl: false, // LNURL-pay and Lightning-address destinations: sync or device per LnurlHostList.reachable
     ens: false, // ENS name and reverse lookup
   },
   // Features deployed switched off until they are released. While off, the routes of a feature answer 403
