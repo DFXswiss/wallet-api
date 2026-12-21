@@ -3,6 +3,7 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, Repository } from 'typeorm';
 import { walletError } from '../common/wallet-error';
 import { WalletFamilies, chainFamily } from '../config/wallet-families';
+import { WalletNetworks, chainNetworks } from '../config/wallet-networks';
 import { PasskeyAddress } from '../entities/passkey-address.entity';
 import { SparkIdentityProofs } from '../spark/spark-identity-proof';
 import { UpsertAddressDto } from './addresses.dto';
@@ -16,12 +17,14 @@ export class AddressesService {
     private readonly dataSource: DataSource,
     private readonly families: WalletFamilies,
     private readonly sparkProofs: SparkIdentityProofs,
+    private readonly networks: WalletNetworks,
   ) {}
 
   async upsert(walletAccountId: string, dto: UpsertAddressDto) {
     // Defence in depth: AddressFamilyGuard already refuses this over HTTP; this keeps any other caller of the
-    // service from writing an address of a family that is off.
+    // service from writing an address of a family that is off or of networks that are all switched off.
     this.families.assertEnabled(chainFamily(dto.chain));
+    this.networks.assertAnySwitchedOn(chainNetworks(dto.chain));
     // A Spark address is checked before any database access: only a mainnet `spark1` address with the bare identity
     // key is stored (400 `AddressInvalid` otherwise). Its identity is stored only with a proof that the device holds
     // the key (docs/spark-spike.md, section 9): another user's public address alone is not enough.
@@ -67,9 +70,14 @@ export class AddressesService {
       where: { walletAccountId },
       order: { chain: 'ASC' },
     });
-    // Rows of a family that is off stay stored and are listed again once it is on.
+    // Only rows whose family is on and one of whose networks is effective (`WalletNetworks`); the others stay stored
+    // and are listed again once their network is effective again.
     return records
-      .filter((record) => this.families.isEnabled(chainFamily(record.chain)))
+      .filter(
+        (record) =>
+          this.families.isEnabled(chainFamily(record.chain)) &&
+          this.networks.anyEffective(chainNetworks(record.chain)),
+      )
       .map((record) => ({ chain: record.chain, address: record.address }));
   }
 }

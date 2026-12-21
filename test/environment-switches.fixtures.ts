@@ -2,6 +2,7 @@ import type { WalletEnvironment } from '../src/config/environment';
 import { ENVIRONMENT_CONFIGS } from '../src/config/environments';
 import type { WalletFamily } from '../src/config/wallet-families';
 import type { WalletFeature } from '../src/config/wallet-features';
+import type { WalletNetwork } from '../src/config/wallet-networks';
 
 // Switches of an environment file set by a test for the time of one piece of work, then restored: for the code that
 // reads the file itself (the default readers of the sync modules, the configuration module, boot). Tests never depend
@@ -10,6 +11,7 @@ import type { WalletFeature } from '../src/config/wallet-features';
 export interface EnvironmentSwitches {
   walletFamilies?: Partial<Record<WalletFamily, boolean>>;
   walletFeatures?: Partial<Record<WalletFeature, boolean>>;
+  walletNetworks?: Partial<Record<WalletNetwork, boolean>>;
 }
 
 function apply(environment: WalletEnvironment, switches: EnvironmentSwitches): () => void {

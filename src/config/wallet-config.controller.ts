@@ -8,6 +8,7 @@ import {
 } from './email-login-secrets';
 import { WalletConfigResponse, WalletFamilies } from './wallet-families';
 import { WalletFeature, WalletFeatures, effectiveWalletFeatures } from './wallet-features';
+import { WalletNetwork, WalletNetworks } from './wallet-networks';
 
 class WalletFamiliesDto {
   @ApiProperty({ description: 'Bitcoin on-chain', example: true })
@@ -182,7 +183,43 @@ class WalletFeaturesDto {
   waystoneWelcomeGrant: boolean;
 }
 
-export type WalletConfigAnswer = WalletConfigResponse & { features: Record<WalletFeature, boolean> };
+const NETWORK_DESCRIPTION =
+  'Effective: true only while the switch of the network is on and its family, the environment and its feature allow ' +
+  'it. Anything but true grants no access to the network.';
+
+class WalletNetworksDto {
+  @ApiProperty({ description: `Bitcoin mainnet. ${NETWORK_DESCRIPTION}`, example: true })
+  Bitcoin: boolean;
+
+  @ApiProperty({ description: `Bitcoin Mutinynet (signet). ${NETWORK_DESCRIPTION}`, example: false })
+  BitcoinMutinynet: boolean;
+
+  @ApiProperty({ description: `Bitcoin testnet4. ${NETWORK_DESCRIPTION}`, example: false })
+  BitcoinTestnet4: boolean;
+
+  @ApiProperty({ description: `Bitcoin regtest. ${NETWORK_DESCRIPTION}`, example: false })
+  BitcoinRegtest: boolean;
+
+  @ApiProperty({ description: `Spark transfers (family spark). ${NETWORK_DESCRIPTION}`, example: false })
+  Spark: boolean;
+
+  @ApiProperty({ description: `Lightning, paid through Spark (family spark). ${NETWORK_DESCRIPTION}`, example: false })
+  Lightning: boolean;
+
+  @ApiProperty({ description: `Ethereum (family evm). ${NETWORK_DESCRIPTION}`, example: false })
+  Ethereum: boolean;
+
+  @ApiProperty({
+    description: `The chain of the Waystone regtest experiment, not BitcoinRegtest (feature waystoneRegtest). ${NETWORK_DESCRIPTION}`,
+    example: false,
+  })
+  Waystone: boolean;
+}
+
+export type WalletConfigAnswer = WalletConfigResponse & {
+  features: Record<WalletFeature, boolean>;
+  networks: Record<WalletNetwork, boolean>;
+};
 
 class WalletConfigDto implements WalletConfigAnswer {
   @ApiProperty({ type: WalletFamiliesDto })
@@ -190,6 +227,14 @@ class WalletConfigDto implements WalletConfigAnswer {
 
   @ApiProperty({ type: WalletFeaturesDto })
   features: WalletFeaturesDto;
+
+  @ApiProperty({
+    type: WalletNetworksDto,
+    description:
+      'Every network of the wallet by its exact id, each with its effective state, always all of them. The backend ' +
+      'alone decides; a client offers a network only while it is true here.',
+  })
+  networks: WalletNetworksDto;
 }
 
 @ApiTags('config')
@@ -202,6 +247,7 @@ export class WalletConfigController {
     private readonly families: WalletFamilies,
     private readonly features: WalletFeatures,
     config: ConfigService,
+    private readonly networks: WalletNetworks,
   ) {
     this.emailLoginConfigured =
       readEmailLoginSecrets({
@@ -211,14 +257,16 @@ export class WalletConfigController {
       }) !== undefined;
   }
 
-  // Public: the app shows exactly the families and features that are true here. Each feature is its effective state
-  // (`effectiveWalletFeatures`): `emailPasswordLogin` only while its routes work.
+  // Public: the app shows exactly the families, features and networks that are true here. Each feature is its effective
+  // state (`effectiveWalletFeatures`): `emailPasswordLogin` only while its routes work. Each network is its effective
+  // state (`WalletNetworks`), the one policy the routes and `GET /v1/wallet/assets` follow as well.
   @Get()
   @ApiOkResponse({ type: WalletConfigDto })
   get(): WalletConfigAnswer {
     return {
       ...this.families.toResponse(),
       features: effectiveWalletFeatures(this.features.toResponse(), this.emailLoginConfigured),
+      networks: this.networks.toResponse(),
     };
   }
 }

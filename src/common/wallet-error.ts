@@ -89,6 +89,8 @@ export const WalletErrors = {
   walletFamilyDisabled: () => walletError(403, 'WalletFamilyDisabled'),
   // Like `WalletFamilyDisabled`, a code of every route of a switched-off feature, so it is not in the catalog.
   walletFeatureDisabled: () => walletError(403, 'WalletFeatureDisabled'),
+  // Like `WalletFamilyDisabled`, a code of every route of a network whose switch is off (README.md, "Wallet networks").
+  walletNetworkDisabled: () => walletError(403, 'WalletNetworkDisabled'),
   sparkAddressMissing: () => walletError(409, 'SparkAddressMissing'),
   sparkIdentityMismatch: () => walletError(409, 'SparkIdentityMismatch'),
   sparkIdentityProofRequired: () => walletError(400, 'SparkIdentityProofRequired'),

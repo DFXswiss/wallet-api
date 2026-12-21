@@ -13,6 +13,7 @@ import { walletError } from '../common/wallet-error';
 import { RequireWalletFeature, WalletFeatureGuard } from '../config/wallet-feature.guard';
 import { ImportedSeedSlotDto, ImportedSeedSlotRequestDto } from '../encrypted-secret/imported-seed.dto';
 import { PlaintextSecretGuard } from './plaintext-secret.guard';
+import { WalletsNetworkGuard } from './wallets-network.guard';
 import {
   AddressWalletRequestDto,
   DescriptorWalletRequestDto,
@@ -30,14 +31,15 @@ import { WALLET_KINDS, WalletsService } from './wallets.service';
 /**
  * `/v1/wallet/wallets` (README, "Wallets"). Order: WalletFeatureGuard (403 `WalletFeatureDisabled` while
  * `walletManagement` is off, and for `POST :id/name` also while `walletNames` is off), SessionGuard,
- * PlaintextSecretGuard (400 `PlaintextSecretRefused`), the ValidationPipe (JSON types only), the per-account budget,
- * then the service, which reads and writes only this service's database.
+ * PlaintextSecretGuard (400 `PlaintextSecretRefused`), WalletsNetworkGuard (403 `WalletNetworkDisabled` for a named
+ * Bitcoin network whose switch is off), the ValidationPipe (JSON types only), the per-account budget, then the service,
+ * which reads and writes only this service's database.
  * Deletes are POST routes, because CORS allows no DELETE (src/config/cors.ts).
  */
 @ApiTags('wallets')
 @ApiBearerAuth()
 @RequireWalletFeature('walletManagement')
-@UseGuards(WalletFeatureGuard, SessionGuard, PlaintextSecretGuard)
+@UseGuards(WalletFeatureGuard, SessionGuard, PlaintextSecretGuard, WalletsNetworkGuard)
 @Controller('wallet/wallets')
 export class WalletsController {
   constructor(
