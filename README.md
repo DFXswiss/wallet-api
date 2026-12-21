@@ -639,11 +639,14 @@ send/:id/signature` stores nothing then) and at a renewal of the send: the way o
 /v1/wallet/lnurl/lookups/:id/renew`, a new lookup with the amount the user saw (a changed amount ends it
 `amountChanged`), and a new send. The send keeps the lookup and its offer as they were (`spark_send_request.lnurl_lookup_id`,
 `lnurl_offer`, migration `1799410000000-SparkSendLookup`) and answers them as `lnurl: { lookupId, offer }` (null for
-every other send); `invoiceExpiresAt` is the earlier of the invoice's and the offer's expiry. The offer carries what the
-device checks before it signs, and the link, host, link id, callback and quote. For its own request of the same
-invoice (owner decision D1 of 2026-12-17: the device fetches that invoice from the DFX API and signs only on an exact
-match; docs/spark-scan-to-pay.md, section 3) the device takes host and link id from the scanned text and its own host
-list, and from the offer only the quote id.
+every other send); `invoiceExpiresAt` is the earlier of the invoice's and the offer's expiry. The offer carries the
+invoice, metadata, quote and expiry, and the link, host, link id and callback. The device reads from the send only
+the lookup id and the offer's invoice, to bind the send to the lookup it checked (it reads the lookup itself with `GET
+/v1/wallet/lnurl/lookups/:id`); it never reads the offer's merchant, fiat, link, host, link id or callback. For its
+own request of the same invoice (owner decision D1 of 2026-12-17: the device fetches that invoice from the DFX API and
+signs only on an exact match; docs/spark-scan-to-pay.md, section 3) the device takes host and link id from the scanned
+text and its own host list, and from the offer only the quote id; an OpenCryptoPay link scanned in the `/v1/plp` or
+`/v1/paymentLink/payment` form names no link id and is refused there (`lnurl-direct`), unsigned.
 
 **Amount in fiat.** The service converts `amountFiat` to sats itself, once, with the current price of one bitcoin in
 that currency from `price_quote`, and rounds up to the next sat, so the send never falls short of the amount entered

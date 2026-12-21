@@ -54,8 +54,11 @@ L1-L6).
 1. The BOLT11 of the package (`target.lightning.bolt11`) is the invoice of the offer the user saw, and its amount, read
    on the device, is the confirmed amount in sats ([spark-spike.md](spark-spike.md) 6.1, checks 1, 3, 4).
 2. Not expired by the device clock; the payment hash of the refunds is the invoice's (6.1, check 6).
-3. `sha256(metadata) = description_hash` of the invoice, and the merchant and fiat amount shown are read from that
-   metadata text (and only shown next to `displayName`), so what the user saw is bound to the invoice.
+3. `sha256(metadata) = description_hash` of the invoice, so the description shown is the one the invoice commits to.
+   The payee and fiat amount shown (`shown.merchant`, `shown.fiat`) are read from that metadata text, and only when it
+   is the DFX payment-link text `<payee> - <CCY> <amount>` (`DFX_PAYMENT_TEXT`) and the scanned text, read on the
+   device, names a DFX API host of its own list (`sparkLnurlDirectHost`); otherwise both are `null`. The offer's
+   `merchant`, `fiat`, `host`, `link`, `linkId` and `callback` are never read; the host shown is the scanned text's.
 4. `amountSat + feeSat` is what the user confirmed; the fee is the one of the prepared package (6.1, check 4).
 
 **What the device cannot check from wallet-api data alone.** Every value above comes through the sync service. A
@@ -69,30 +72,41 @@ able to redirect") does not hold without one more step.
 ## 3. Closing the gap: the device asks the DFX API once
 
 The callback hands out the open invoice of a quote again. So the device can confirm the invoice itself, after the user
-confirmed and before it signs:
+confirmed, before a confirmed leaf swap and again before it signs the package (`checkSparkLnurlDirect`). For a lookup
+whose offer is `openCryptoPay`:
 
-1. It reads host and `<id>` from the scanned text with its own decoder (the app passes the raw text), never from a
-   server answer, and requires the host to be on its own copy of the fixed host list of its environment.
+1. It reads host and `<id>` from the scanned text with its own decoder (the app passes the raw text: a bare LNURL, a
+   link with an LNURL in `lightning`, or the URL itself), never from a server answer, and requires the host to be on
+   its own copy of the fixed host list of its environment (`sparkLnurlDirectHost`) and the path to be `…/lnurlp/<id>`
+   (`LNURLP_PATH`, `sparkLnurlDirectRequest`).
 2. It sends `GET https://<host>/v1/lnurlp/cb/<id>?quote=<quote id>&amount=<msat>` (quote id from the offer, amount
    from the invoice it decoded) and requires the answer's `pr` to equal the package's invoice, byte for byte.
 3. A wrong quote id gives a 4xx or another invoice, a wrong link is impossible (the id is the scanned one), so a sync
    service that substituted anything is caught and nothing is signed.
 
-The `plp` form (`/v1/plp?r=<route>&…`) carries no `<id>`: there the device compares the pay request's `route` with the
-`r` of the scanned text, and the link id of the callback stays a value of the sync service (a link of another DFX
-merchant with the same route label is the remaining case; DFX route labels are unique per environment, so this needs a
-dishonest DFX API, not only a dishonest sync service).
+The `plp` form (`/v1/plp?r=<route>&…`) and the `/v1/paymentLink/payment` form carry no `<id>`, so an OpenCryptoPay link
+scanned in either form ends with `lnurl-direct` at this check: the device has no link id to ask for, compares no
+`route`, and never takes a link id from a server answer (REVIEW.md, rule 8). Nothing is signed. Such a link is paid
+only when it is scanned as an LNURL or a URL whose path is `…/lnurlp/<id>`.
+
+For a lookup whose offer is not `openCryptoPay` (a pay request of a listed DFX API host without a quote), the device
+sends the `GET` of the pay request to the URL of the scanned text, which must name a host of its own list, then the
+`GET` of the callback that answer names, only on the same origin and with only `amount`, and requires that answer's
+`pr` to equal the invoice (`checkSparkLnurlServer`).
 
 CORS allows the request (section 1). It is the second exception to rule 8 of [REVIEW.md](../REVIEW.md) (clients
 address only wallet-api), granted by the owner with **decision D1 of 17.12.** In `@dfx.swiss/wallet` it is the option
 `lnurlDirectCheck: { get }` of `SparkDeviceSession` with the app's `fetch`; the hosts are the package's own fixed list
 per environment (`SPARK_LNURL_DIRECT_HOSTS`, the same hosts as section 4; `loc` takes only the local hosts of the
-harness). It is on by default for an OpenCryptoPay link: without `get` such a payment is refused before anything is
-created, and a request that gets no answer (offline, CORS, a 4xx) refuses it after the user's yes; nothing is signed
-in either case. A dishonest sync service's own invoice with the genuine amount and metadata is caught here (red on the
-heads before D1; tests "the direct check (D1)" of `spark-dishonest-server-lnurl.test.ts`). wallet-api needs no change
-for it: it hands over host, link id, quote id and callback as before; for its request the device uses only the quote
-id of them (point 2 above), and takes host and link id from the scanned text and its own host list.
+harness). The session requires it for every send of a lookup, whatever the offer's kind: without `get` the send is
+refused with `spark-lnurl-unreachable` before anything is created, asked or signed. After the user's yes, a request
+that gets no answer (offline, CORS, a 4xx) ends the send with `spark-lnurl-unreachable`, and an answer without exactly
+the invoice, or a scanned text the device cannot read as above, with `spark-lnurl-mismatch` (`lnurl-direct`); nothing
+is signed in either case. A dishonest sync service's own invoice with the genuine amount and metadata is caught here
+(red on the heads before D1; tests "the direct check (D1)" of `spark-dishonest-server-lnurl.test.ts`). wallet-api needs
+no change for it: it hands over host, link id, quote id and callback as before; for its request the device uses only
+the quote id of them (point 2 above, OpenCryptoPay only), and takes host and link id from the scanned text and its own
+host list.
 
 ## 4. Host list
 
@@ -151,8 +165,8 @@ paid; the app says so in a clear sentence.
 ## 5. Owner decisions
 
 - **D1** (decided 17.12., yes; section 3): the device sends the one `GET` of the callback to the DFX host of its own
-  list itself and signs only exactly the invoice it gets; on by default for OpenCryptoPay, the second exception to
-  rule 8 of REVIEW.md.
+  list itself and signs only exactly the invoice it gets; required for every send of a lookup, the second exception
+  to rule 8 of REVIEW.md.
 - **D2** (decided 17.12., yes; section 4): Lightning addresses and LNURL-pay of third-party hosts are paid with the
   invoice the device fetched itself from the scanned host and checked exactly; wallet-api only classifies them and
   makes no request to such a host. The fixed list stays for OpenCryptoPay and every lookup.

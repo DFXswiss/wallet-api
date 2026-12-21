@@ -11,7 +11,10 @@ export type ScanToPayOffer = {
   link: string;
   /** Host (and port) of `link`: what the app shows as the receiver's server. */
   host: string;
-  /** The DFX link or payment id of the callback (`…/lnurlp/cb/<id>`); the device compares it with the scanned text. */
+  /**
+   * The DFX link or payment id of the callback (`…/lnurlp/cb/<id>`). The device does not read it: it takes host and
+   * link id from the scanned text and only the quote id from the offer.
+   */
   linkId?: string;
   /** The callback URL of the pay request, as it answered it. */
   callback: string;
