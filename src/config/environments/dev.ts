@@ -22,7 +22,7 @@ export const DevEnvironment: EnvironmentConfig = {
   },
   // The lookups (README.md, "Lookups"): 403 LookupDisabled while off.
   walletLookups: {
-    lnurl: true, // LNURL-pay lookup of listed DFX hosts by the sync service; no Lightning address, no other host
+    lnurl: true, // LNURL-pay and Lightning-address destinations; sync lookup for DFX hosts, device for others
     ens: false, // ENS name and reverse lookup
   },
   // Features deployed switched off until they are released: 403 WalletFeatureDisabled while off. A new feature is on
