@@ -268,7 +268,9 @@ describe('the hermetic sync service (test/support/sync-hermetic.ts)', () => {
         waystoneRegtest: true,
         waystoneWelcomeGrant: false,
       },
-      // The LNURL module of the deployed list runs as well: its jobs below, its listener on a fake client.
+      // The LNURL module of the deployed list runs as well (spark and lnurl on): its jobs below, its listener on a fake
+      // client.
+      walletFamilies: { spark: true },
       walletLookups: { lnurl: true },
     };
 
