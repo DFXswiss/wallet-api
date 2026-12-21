@@ -321,16 +321,9 @@ describe('a plain LNURL-pay and a Lightning address', () => {
     // no such route) is the host list's (test/lnurl/lnurl-hosts.spec.ts).
   });
 
-  it('gives the offer no linkId for a callback on a public lnurlp route without an lnurlp id', async () => {
-    for (const callback of ['https://api.dfx.swiss/v1/plp?id=pl_1', 'https://api.dfx.swiss/v1/paymentLink/payment']) {
-      const { result, urls } = await resolve(plainPayRequest({ callback }));
-      expect([callback, result]).toMatchObject([callback, { status: 'amountRequired', offer: { callback } }]);
-      expect(result.status === 'amountRequired' && 'linkId' in result.offer).toBe(false);
-      expect(urls).toHaveLength(1);
-    }
-    // With an lnurlp id in the callback the offer names it.
+  it('names the lnurlp id of the callback as the linkId of the offer', async () => {
     const { result } = await resolve(plainPayRequest({ callback: CALLBACK }));
-    expect(result).toMatchObject({ status: 'amountRequired', offer: { linkId: LINK_ID } });
+    expect(result).toMatchObject({ status: 'amountRequired', offer: { callback: CALLBACK, linkId: LINK_ID } });
   });
 });
 
@@ -389,6 +382,19 @@ describe('the pay request', () => {
       'https://api.dfx.swiss/v1/lnurlp/cb/pl_1/x',
     ]) {
       const { result, urls } = await resolve(ocpPayRequest({ callback }));
+      expect([callback, result]).toEqual([callback, { status: 'failed', code: 'malformedAnswer' }]);
+      expect(urls).toHaveLength(1);
+    }
+  });
+
+  it.each([
+    ['the pay request route /v1/lnurlp/<id>', `https://api.dfx.swiss/v1/lnurlp/${LINK_ID}`],
+    ['the pay request route /v1/plp', 'https://api.dfx.swiss/v1/plp?id=pl_1'],
+    ['the pay request route /v1/paymentLink/payment', 'https://api.dfx.swiss/v1/paymentLink/payment'],
+  ])('refuses a callback on %s as malformedAnswer, and asks nothing more', async (_route, callback) => {
+    // The DFX API builds a callback only on /v1/lnurlp/cb/<id> (decision of 2026-12-21, docs/spark-scan-to-pay.md).
+    for (const answer of [ocpPayRequest({ callback }), plainPayRequest({ callback })]) {
+      const { result, urls } = await resolve(answer, undefined, { amountSats: SATS });
       expect([callback, result]).toEqual([callback, { status: 'failed', code: 'malformedAnswer' }]);
       expect(urls).toHaveLength(1);
     }

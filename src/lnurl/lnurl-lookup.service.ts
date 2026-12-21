@@ -16,10 +16,11 @@ export const LNURL_LOOKUP_LIMITS = {
 export type LnurlLookupRequest = { input: string; amountSats?: number; seenAmountSats?: number };
 
 /**
- * The text a lookup reads. For a BIP-21 URI that is its `lightning` value: the destination check answers the lookup of
- * that value (`lnurlPay` or `lightningAddress`), with or without an address next to it, and the client sends what was
- * scanned. Every other text is read as it is. Undefined for a URI the destination check refuses as well: a malformed
- * one, one without `lightning` (refused as unrecognized), and one with a `req-` parameter (refused as unsupported).
+ * The text a lookup reads. For a BIP-21 URI that is its `lightning` value, with or without an address next to it: the
+ * client sends what was scanned, and `create` reads that value as it reads any other text (only a pay request of a
+ * listed DFX host is stored). Every other text is read as it is. Undefined for a malformed URI and one without
+ * `lightning`, which `create` refuses as unrecognized; `unsupported` for one with a `req-` parameter, which it refuses
+ * as unsupported.
  */
 function lookupText(input: string): string | 'unsupported' | undefined {
   const text = input.trim();
@@ -68,13 +69,17 @@ export class LnurlLookupService {
   ) {}
 
   /**
-   * Stores a lookup of an LNURL-pay or a Lightning address of a listed DFX API host. A third-party server is no lookup
-   * (owner decision D2, reversed flow): the device fetches its invoice itself, and this service fetches nothing of it.
-   * The codes of the destination check answer what cannot be looked up: 400 `DestinationUnrecognized` for text in no
-   * LNURL form or a broken LNURL, 400 `DestinationUnsupported` for LNURL-withdraw, -auth, -channel, and with the reason
-   * `hostNotAllowed` for a host that is not listed (also a third-party server the destination check answers with
-   * `resolver` `device`). 429 `LnurlLookupTooMany` while the account has its maximum of pending lookups. A BIP-21 URI
-   * is looked up by its `lightning` value (`lookupText`).
+   * Stores a lookup of a pay request on a public `lnurlp` route of a listed DFX API host (`LnurlHostList.listed`). A
+   * Lightning address is never looked up: its route `/.well-known/lnurlp/<name>` is no public `lnurlp` route of the DFX
+   * API, so on a DFX host it is refused with the reason `hostNotAllowed`, and on any other host as well. A third-party
+   * server is no lookup (owner decision D2, reversed flow): the device fetches its invoice itself, and this service
+   * fetches nothing of it. The codes of the destination check (`WalletErrors`) answer what cannot be looked up: 400
+   * `DestinationUnrecognized` for text in no LNURL form, a broken LNURL, one longer than the table holds, a malformed
+   * BIP-21 URI or one without `lightning`; 400 `DestinationUnsupported` for LNURL-withdraw, -auth, -channel and a BIP-21
+   * URI with a `req-` parameter, and with the reason `hostNotAllowed` for every target `listed` refuses (a Lightning
+   * address, another path of a DFX host, and a third-party server the destination check answers with `resolver`
+   * `device`). 429 `LnurlLookupTooMany` while the account has its maximum of pending lookups. A BIP-21 URI is looked up
+   * by its `lightning` value (`lookupText`).
    */
   async create(accountId: string, request: LnurlLookupRequest) {
     const text = lookupText(request.input);

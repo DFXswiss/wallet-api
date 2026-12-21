@@ -885,8 +885,10 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
   value and a swap the device takes. SDK 0.28.3 selects the leaves of a swap in the order its tree store returns them
   (`SLIM_LEAF_CANDIDATES_SQL` has no ORDER BY, and a refresh of the leaves rewrites the rows), so a swap built anew at
   the confirmation could name other leaves of another value with nothing changed (`swap-changed` in 3 of 26 swaps of
-  the Full-Stack test). A swap built anew is carried out only when it is exactly the confirmed one (a send prepared
-  before the swap was kept, or kept leaves that are gone). When neither holds, or amount or fee changed, or the leaves
+  the Full-Stack test). Without a kept swap (a send prepared before the swap was kept) or with one that no longer holds,
+  the swap is built anew (with the leaves the total does not need taken out) and carried out only when, with the
+  confirmed amount and fee, it gives away exactly the confirmed value; its leaves may be others of that value
+  (`spark swap carried out` logs `plan` `kept` or `built`). When neither holds, or amount or fee changed, or the leaves
   add up by now to another payment, nothing is signed: the send is renewed (`requested` again; the renewal trigger
   clears package, swap, kept swap and confirmation), prepared with the swap of then, and the device asks the user
   again. Every end and every offer anew is logged with the send id and its code or reason (`spark send ended` with

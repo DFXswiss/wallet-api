@@ -489,10 +489,14 @@ swap cannot run while a send is prepared; it follows the user's yes:
    is on, README.md, "Spark sends"; else no body). The route only writes the database: `confirmed_at` of the send,
    once (with the passkey confirmation of the send while the feature is on), and a notification for the sync service.
 3. **The swap.** The sync service takes the confirmation (`swap_started_at`; a confirmation is taken once, whatever
-   happens next) and carries out the swap package it kept from the prepare (`swap_package`, migration
-   `1799430000000-SparkSwapPackage`), only while that is still what the user confirmed: the same amount, fee and value
-   to swap, its leaves still held and worth that value; otherwise the send is offered anew (README.md, "Leaf swap after
-   the confirmation"). The device signs it as a sign request of the send
+   happens next) and, while amount and fee are still the confirmed ones, carries out the swap package it kept from the
+   prepare (`swap_package`, migration `1799430000000-SparkSwapPackage`) when its leaves are still held, worth exactly
+   the confirmed value to swap and still a swap the device takes (logged as `plan` `kept`). Without a kept package (a
+   send prepared before it was kept) or with one that no longer holds, it builds the swap anew, with the leaves the
+   total does not need taken out, and carries it out only when it gives away exactly the confirmed value (`built`; its
+   leaves may be others of that value). Otherwise (amount or fee changed, or the swap built anew is worth another
+   value; logged reasons `amount`, `fee`, `leaves`) nothing is signed and the send is offered anew (README.md, "Leaf
+   swap after the confirmation"). The device signs the swap as a sign request of the send
    (`prepareTransfer`, job `send`, with the `swap` context); the SDK publishes it and claims the leaves that come
    back (`prepareClaim` with the `claim` context, `signFrost`, `signMessage`, all in the job of the send).
 4. **The package.** The package is built again and must now be the `transfer` package with the confirmed amount and
@@ -526,7 +530,7 @@ package.
 | `package-value`                                                      | the leaves of the package are not worth exactly amount plus fee                                                                                                                                                                                                                                                                                                                           |
 | `swap-cap`                                                           | the swap would give away more than 1,000,000 sats                                                                                                                                                                                                                                                                                                                                         |
 | `swap-not-minimal`                                                   | the swap names a leaf the total does not need (cannot arise after the leaves were taken out; kept as the device's code)                                                                                                                                                                                                                                                                   |
-| `swap-changed`                                                       | after the confirmed swap, the package has another amount or fee than the user confirmed. Before the swap a send that is no longer the confirmed one is offered anew instead (renewed, nothing signed), and the swap kept from the prepare is carried out                                                                                                                                  |
+| `swap-changed`                                                       | after the confirmed swap, the package has another amount or fee than the user confirmed. Before the swap a send that is no longer the confirmed one is offered anew instead (renewed, nothing signed); the swap carried out is the one kept from the prepare, or one built anew of exactly the confirmed value                                                                            |
 | `swap-incomplete`                                                    | after its one swap the leaves still do not add up; no second swap                                                                                                                                                                                                                                                                                                                         |
 | `swap-interrupted`                                                   | the swap did not run to its end and its outcome is unknown: the publish of the signed swap failed (its error does not tell whether the leaves reached the service provider), or the sync service stopped between taking the confirmation and storing the package (set when the wallet opens again). Leaves that went to the service provider come back as a transfer the next sync claims |
 | `leaf-limit`, `answer-too-large`, `signer-refused`, `signer-timeout` | as before, also for the swap's sign requests                                                                                                                                                                                                                                                                                                                                              |
@@ -706,8 +710,8 @@ above in three points, on purpose:
 - **LNURL and Lightning addresses: done after S2.** The SDK's LNURL client still refuses every call, and the
   `destination` of a send is still a Spark address or a BOLT11 invoice. Scan to pay ([spark-scan-to-pay.md](spark-scan-to-pay.md))
   adds the rest while the lookup `walletLookups.lnurl` is on: the sync service resolves only a pay request of a host
-  of the environment's fixed DFX list, on its public `lnurlp` routes (`src/sync/lnurl/`, no other host or path
-  reachable), and a send takes the resolved invoice by `lookupId`. It never resolves a Lightning address: one of a
+  of the environment's fixed DFX list, on its public `lnurlp` routes, and follows its callback only on
+  `/v1/lnurlp/cb/<id>` of the same origin (`src/sync/lnurl/`, no other host or path reachable), and a send takes the resolved invoice by `lookupId`. It never resolves a Lightning address: one of a
   listed host is refused (`hostNotAllowed`, the DFX API has no Lightning-address route), and a Lightning address or an
   LNURL-pay of any other host is fetched by the device itself (owner decision D2) and paid as the BOLT11 invoice it
   got ([spark-scan-to-pay.md](spark-scan-to-pay.md), section 4).

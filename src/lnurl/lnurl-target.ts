@@ -148,7 +148,16 @@ function readLnurlText(raw: string): LnurlRead {
  * login included, is never requested.
  */
 export function dfxLnurlpPath(pathname: string): boolean {
-  return DFX_PAY_PATH.test(pathname) || DFX_CALLBACK_PATH.test(pathname);
+  return DFX_PAY_PATH.test(pathname) || dfxCallbackPath(pathname);
+}
+
+/**
+ * True only for the callback route of a DFX pay request, `/v1/lnurlp/cb/<id>`: the one path the DFX API builds a
+ * callback on (`${Config.url()}/lnurlp/cb/${id}`), and the only one the resolver follows as a callback. A pay request
+ * path (`/v1/lnurlp/<id>`, `/v1/plp`, `/v1/paymentLink/payment`) is no callback.
+ */
+export function dfxCallbackPath(pathname: string): boolean {
+  return DFX_CALLBACK_PATH.test(pathname);
 }
 
 /** The id of a DFX pay request URL `…/lnurlp/<id>` or `…/lnurlp/cb/<id>`; undefined for every other URL. */

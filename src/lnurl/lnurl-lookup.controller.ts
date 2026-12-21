@@ -25,7 +25,10 @@ import { MAX_SATS } from '../spark/spark.dto';
 import { LnurlLookupService } from './lnurl-lookup.service';
 
 export class CreateLnurlLookupDto {
-  /** What was scanned or pasted: an LNURL, an `lnurlp://` URI, a DFX payment link or a Lightning address. */
+  /**
+   * What was scanned or pasted: an LNURL, an `lnurlp://` URI, a DFX payment link or a BIP-21 URI with one of them; only a
+   * pay request of a listed DFX host is looked up (a Lightning address is refused, `LnurlLookupService.create`).
+   */
   @IsString()
   @Length(1, MAX_DESTINATION_INPUT_LENGTH)
   @Matches(/\S/)

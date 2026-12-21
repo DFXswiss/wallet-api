@@ -514,8 +514,9 @@ address (`PUT /v1/wallet/addresses`) and starting a session each need a signatur
 [docs/spark-spike.md](docs/spark-spike.md)). An identity has at most one open session, across all accounts.
 
 A send goes to a mainnet Spark address (with an amount) or a mainnet BOLT11 invoice only; a Lightning address, an
-LNURL or anything else is refused before a request is stored, because the SDK would have to ask a third-party server
-about it. What counts as an invoice is decided by the decoder of section "Destination" (the bech32 checksum, the
+LNURL or anything else is refused as `destination` before a request is stored, because the SDK would have to ask a
+third-party server about it. A send of an LNURL lookup (`lookupId`) pays the BOLT11 invoice the sync service resolved
+("A send of an LNURL lookup" below). What counts as an invoice is decided by the decoder of section "Destination" (the bech32 checksum, the
 prefix `lnbc`, the amount, and tagged fields that fill the data exactly), so `POST /v1/wallet/destination` and
 `POST /v1/wallet/spark/send` never disagree about one. An invoice has at most one send that is open or whose outcome
 is not known yet. A send runs `requested` → `prepared` (the sync service built the package) → `signed` (the device
@@ -585,6 +586,10 @@ Error codes of these routes, besides `WalletFamilyDisabled`, `SessionRequired`, 
 | `SparkRequestIdConflict`      | 409    | `clientRequestId` belongs to a send of the account with another destination or amount        |
 | `PricesNotSynced`             | 503    | `amountFiat` without a price of the last 60 seconds for its currency (the code of "Prices")  |
 
+A send of an LNURL lookup and the confirmation of a send add the codes of "A send of an LNURL lookup"
+(`SparkLookupConflict`, `LnurlLookupNotFound`, `LnurlLookupNotReady`, `LnurlLookupFailed`) and of the confirmation
+below (`TransactionConfirmationRequired`, `TransactionConfirmationInvalid` and the codes of `confirm/begin`).
+
 The limit of an answer and of a signature is 512 KiB (524,288 bytes) of the value as this service serializes it again
 (compact JSON, UTF-8), `SPARK_LIMITS.maxAnswerBytes`. An answer grows with the number of leaves it covers: the answer
 to `prepareClaim` for a swap of 14 leaves was 74,664 bytes, and under the former limit of 64 KiB every retry was
@@ -635,9 +640,10 @@ send/:id/signature` stores nothing then) and at a renewal of the send: the way o
 `amountChanged`), and a new send. The send keeps the lookup and its offer as they were (`spark_send_request.lnurl_lookup_id`,
 `lnurl_offer`, migration `1799410000000-SparkSendLookup`) and answers them as `lnurl: { lookupId, offer }` (null for
 every other send); `invoiceExpiresAt` is the earlier of the invoice's and the offer's expiry. The offer carries what the
-device checks before it signs, and the link, host, link id, callback and quote with which it can ask the DFX API for
-the same invoice itself (owner decision D1 of 2026-12-17: the device fetches that invoice from the DFX API and signs
-only on an exact match; docs/spark-scan-to-pay.md, section 3).
+device checks before it signs, and the link, host, link id, callback and quote. For its own request of the same
+invoice (owner decision D1 of 2026-12-17: the device fetches that invoice from the DFX API and signs only on an exact
+match; docs/spark-scan-to-pay.md, section 3) the device takes host and link id from the scanned text and its own host
+list, and from the offer only the quote id.
 
 **Amount in fiat.** The service converts `amountFiat` to sats itself, once, with the current price of one bitcoin in
 that currency from `price_quote`, and rounds up to the next sat, so the send never falls short of the amount entered
@@ -786,9 +792,11 @@ other.
 | not a send of the account                                            | 404 `SparkRequestNotFound`                    |
 
 The swap the user confirms is the one shown: the sync service keeps the SDK's swap package of the prepare and carries
-out exactly that one, as long as its leaves are still held and worth the value shown (SDK 0.28.3 picks the leaves of a
-swap in an order that changes between two builds, so a swap built anew at the confirmation could differ with nothing
-changed). When the swap shown can no longer be carried out (amount or fee changed, its leaves are spent or worth
+out that one, as long as amount and fee are unchanged and its leaves are still held and worth the value shown (SDK
+0.28.3 picks the leaves of a swap in an order that changes between two builds, so a swap built anew at the confirmation
+could differ with nothing changed). Without a kept package (a send prepared before it was kept) or when the kept one no
+longer holds, the swap is built anew and carried out only when it gives away exactly the confirmed value (its leaves may
+be others of that value). When neither can be carried out (amount or fee changed, or the swap built anew is worth
 something else), nothing is signed and the send is offered anew: it is `requested` again and prepared with the swap of
 then, which the user confirms again (`swap.confirmedAt` is null again).
 
@@ -1066,13 +1074,14 @@ list answers what the sync service stored last: `GET /v1/wallet/spark/state` say
 While the feature `transactionPasskeyConfirmation` is on (section "Transaction confirmation"), every prepared send is
 confirmed with the passkey before the device signs anything:
 
-1. `POST /v1/wallet/spark/send/:id/confirm/begin` (200; 403 `WalletFeatureDisabled` while the feature is off, before
-   the session check) answers the challenge of `TransactionConfirmations.begin` for the send as it is prepared now, in
+1. `POST /v1/wallet/spark/send/:id/confirm/begin` (200; 403 `WalletFamilyDisabled` while `spark` is off, then 403
+   `WalletFeatureDisabled` while the feature is off, both before the session check) answers the challenge of `TransactionConfirmations.begin` for the send as it is prepared now, in
    the form of the account's kind (`kind` `passkey` with WebAuthn options, or `password` for an e-mail account), with
    `challengeId` and `sendId`. Its last 32 bytes are SHA-256 of `dfx-wallet-spark-send-confirmation:v1`, the lower-case
    send id, the lower-case request id (empty without one), the destination as stored, `amountSat`, `feeSat` and the
-   sats of the leaf swap (empty without one), one per line. 404 `SparkRequestNotFound`; 409 `SparkRequestClosed` (not
-   prepared, or no amount and fee yet); 410 `SparkRequestExpired`; 429 `PrepareRateLimited` (the budget of the
+   sats of the leaf swap (empty without one), one per line. 404 `SparkRequestNotFound`, `PasskeyCredentialNotFound`;
+   409 `SparkRequestClosed` (not prepared, or no amount and fee yet), `ConfirmationKeyMissing` (an e-mail account
+   without a stored confirmation key); 410 `SparkRequestExpired`; 429 `PrepareRateLimited` (the budget of the
    confirmation begins), `ChallengeRateLimited`; 503 `ChallengeLockBusy`.
 2. `POST /v1/wallet/spark/send/:id/confirm` with `confirmation` (`{ challengeId, response }`, or an e-mail account's
    `signature`): checked as on the Bitcoin submit (403 `TransactionConfirmationRequired` without it, 400

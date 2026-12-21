@@ -111,8 +111,10 @@ outside `loc`:
 On a listed host (and a local origin) only the public `lnurlp` routes are requested: a pay request (`/v1/lnurlp/<id>`,
 `/v1/plp`, `/v1/paymentLink/payment`) and its callback (`/v1/lnurlp/cb/<id>`; `dfxLnurlpPath`, `LnurlHostList.listed`).
 Any other path of the host, a Lightning address of it included (the DFX API has none), is refused as
-`DestinationUnsupported` (reason `hostNotAllowed`) before a lookup is written, is never handed to the device as a
-third-party server, and a callback outside that route is a `malformedAnswer`: no request leaves for it. A host is
+`DestinationUnsupported` (reason `hostNotAllowed`) before a lookup is written and is never handed to the device as a
+third-party server. A callback is accepted only on the origin of the link and on `/v1/lnurlp/cb/<id>`, the one route
+the DFX API builds a callback on (`dfxCallbackPath`); a callback on any other path, a pay request route
+(`/v1/lnurlp/<id>`, `/v1/plp`, `/v1/paymentLink/payment`) included, is a `malformedAnswer`: no request leaves for it. A host is
 compared without one trailing dot (`lnurlHostName`): `api.dfx.swiss.` is the listed host, reached as `api.dfx.swiss`.
 
 A Lightning address whose last label is a number (`a@b.7`) and a target whose stored form, the percent-encoded URL, is

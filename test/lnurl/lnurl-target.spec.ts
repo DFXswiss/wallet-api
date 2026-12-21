@@ -1,4 +1,4 @@
-import { decodeLnurl, lnurlpId, readLnurlTarget } from '../../src/lnurl/lnurl-target';
+import { decodeLnurl, dfxCallbackPath, dfxLnurlpPath, lnurlpId, readLnurlTarget } from '../../src/lnurl/lnurl-target';
 import { bech32Encode } from '../spark/bolt11.fixtures';
 import { LINK, LINK_ID, bytesToWords, encodeLnurl } from './lnurl.fixtures';
 
@@ -140,5 +140,23 @@ describe('LNURL targets', () => {
     expect(lnurlpId(new URL('https://api.dfx.swiss/v1/xlnurlp/pl_1'))).toBeUndefined();
     expect(lnurlpId(new URL('https://api.dfx.swiss/v1/plp?r=x'))).toBeUndefined();
     expect(lnurlpId(new URL('https://api.dfx.swiss/v1/lnurlp/a/b/c'))).toBeUndefined();
+  });
+
+  it('takes only /v1/lnurlp/cb/<id> as a callback path, while the public lnurlp routes also hold the pay requests', () => {
+    expect(dfxCallbackPath(`/v1/lnurlp/cb/${LINK_ID}`)).toBe(true);
+    for (const path of [
+      `/v1/lnurlp/${LINK_ID}`,
+      '/v1/plp',
+      '/v1/paymentLink/payment',
+      '/v1/lnurlp/cb/',
+      '/v1/lnurlp/cb/pl_1/x',
+      '/lnurlp/cb/pl_1',
+      '/v1/lnurlp/wait/pl_1',
+    ]) {
+      expect([path, dfxCallbackPath(path)]).toEqual([path, false]);
+    }
+    for (const path of [`/v1/lnurlp/${LINK_ID}`, '/v1/plp', '/v1/paymentLink/payment', `/v1/lnurlp/cb/${LINK_ID}`]) {
+      expect([path, dfxLnurlpPath(path)]).toEqual([path, true]);
+    }
   });
 });
