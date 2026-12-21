@@ -97,7 +97,7 @@ import {
   parseRawTransaction,
   parseTransactionHex,
 } from './raw-transaction';
-import { CheckedConfirmation, ConfirmationTarget, TransactionConfirmations } from './transaction-confirmations';
+import { BitcoinConfirmationTarget, CheckedConfirmation, TransactionConfirmations } from './transaction-confirmations';
 
 // The tip row must be at most MAX_TIP_AGE_MS old and the index at most MAX_INDEX_LAG_BLOCKS behind its node; more,
 // and its outputs may already be spent. The read routes use the same limits for `complete`.
@@ -742,7 +742,7 @@ export class BitcoinSendService {
     walletAccountId: string,
     blockchain: string,
     prepareId: string,
-  ): Promise<ConfirmationTarget> {
+  ): Promise<BitcoinConfirmationTarget> {
     chainNetwork(this.environment, blockchain);
     if (!UUID_PATTERN.test(prepareId)) {
       throw walletError(404, 'PrepareNotFound');
@@ -961,7 +961,7 @@ export class BitcoinSendService {
   async confirmationOf(
     walletAccountId: string,
     sessionKey: string | undefined,
-    target: ConfirmationTarget,
+    target: BitcoinConfirmationTarget,
     confirmation: unknown,
   ): Promise<CheckedConfirmation | null> {
     if (this.confirmationCheck) {
@@ -988,7 +988,7 @@ export class BitcoinSendService {
   async confirmationOrQueued(
     walletAccountId: string,
     sessionKey: string | undefined,
-    target: ConfirmationTarget,
+    target: BitcoinConfirmationTarget,
     confirmation: unknown,
   ): Promise<{ queued: true } | { queued: false; confirmed: CheckedConfirmation | null }> {
     try {

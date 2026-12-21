@@ -49,8 +49,8 @@ export class PortfolioStore {
    * The md5 of the account's wallets as they are now; `EMPTY_WALLETS_KEY` without a wallet. With `fiat` (the fiat
    * balances are part of the portfolio) the account's `active` DFX link is one of them, as the sync service counts it.
    */
-  async walletsKey(walletAccountId: string, fiat: boolean): Promise<string> {
-    const [row] = await this.db.query(walletsKeySql(fiat), [walletAccountId]);
+  async walletsKey(walletAccountId: string, fiat: boolean, spark: boolean): Promise<string> {
+    const [row] = await this.db.query(walletsKeySql(fiat, spark), [walletAccountId]);
     return row.key;
   }
 

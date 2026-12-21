@@ -3,6 +3,7 @@ import {
   SPARK_MAINNET_HRP,
   assertSparkAddress,
   decodeSparkAddress,
+  sparkAddressNetwork,
 } from '../src/addresses/spark-address';
 import { walletCode } from './bitcoin-fixtures';
 import {
@@ -55,6 +56,29 @@ describe('decodeSparkAddress', () => {
     const address = sparkAddress(key);
     expect(decodeSparkAddress(address)).toEqual({ address, identityPublicKey: key });
     expect(assertSparkAddress(address)).toBe(address);
+  });
+
+  it('tells the network of an address, by the same rules for every prefix', () => {
+    expect(sparkAddressNetwork(VALID_SPARK_ADDRESS)?.name).toBe('mainnet');
+    for (const [hrp, name] of [
+      ['sparkt', 'testnet'],
+      ['sparks', 'signet'],
+      ['sparkrt', 'regtest'],
+      ['sparkl', 'regtest'],
+    ]) {
+      const address = encodeSpark(sparkPayload(KEY_2G), hrp);
+      expect(sparkAddressNetwork(address)?.name).toBe(name);
+      // Only the mainnet prefix is an address of this service.
+      expect(decodeSparkAddress(address)).toBeUndefined();
+      expect(sparkAddressNetwork(address.toUpperCase())).toBeUndefined();
+      expect(sparkAddressNetwork(encodeSpark(sparkPayload(KEY_2G), hrp, BECH32_CONST))).toBeUndefined();
+      expect(sparkAddressNetwork(`${address}q`)).toBeUndefined();
+    }
+    // The legacy form, an unknown prefix, the mainnet payload under a changed prefix, and no string at all.
+    expect(sparkAddressNetwork(encodeSpark(sparkPayload(KEY_2G), 'sp'))).toBeUndefined();
+    expect(sparkAddressNetwork(encodeSpark(sparkPayload(KEY_2G), 'sparkx'))).toBeUndefined();
+    expect(sparkAddressNetwork(VALID_SPARK_ADDRESS.replace(/^spark1/, 'sparkt1'))).toBeUndefined();
+    expect(sparkAddressNetwork(42)).toBeUndefined();
   });
 
   it.each([

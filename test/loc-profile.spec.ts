@@ -21,6 +21,7 @@ import { readDfxSyncConfig } from '../src/sync/dfx/dfx-config';
 import { readDfxFiatSyncConfig } from '../src/sync/dfx/dfx-fiat-config';
 import { dfxFiatModule } from '../src/sync/dfx/dfx-fiat.module';
 import { dfxModule } from '../src/sync/dfx/dfx-module';
+import { lnurlModule } from '../src/sync/lnurl/lnurl-module';
 import { portfolioModule, readPortfolioSyncConfig } from '../src/sync/portfolio/portfolio.module';
 import type { SparkSdkLoader } from '../src/sync/spark/sdk-port';
 import { sparkModule } from '../src/sync/spark/spark-module';
@@ -222,7 +223,33 @@ describe(`the test profile of a local run (${LOC_PROFILE_VARIABLE})`, () => {
         ).jobs,
       ).toEqual([]);
       expect((await waystoneModule({ enabled: off('waystone') })(ctx)).jobs).toEqual([]);
-      expect(seen).toEqual(['dfx:stg', 'fiat:stg', 'spark:stg', 'waystone:stg']);
+      expect((await lnurlModule({ enabled: off('lnurl') })(ctx)).jobs).toEqual([]);
+      expect(seen).toEqual(['dfx:stg', 'fiat:stg', 'spark:stg', 'waystone:stg', 'lnurl:stg']);
+    });
+
+    it('starts the LNURL lookup with the switches of the profile, whatever loc says', async () => {
+      const ctx = syncContext({ ENVIRONMENT: 'loc', WALLET_LOC_PROFILE: 'stg' });
+      // The profile's file has the lookup off, loc's has it on: the module follows the profile.
+      await withSwitchesAsync('loc', { walletFamilies: { spark: true }, walletLookups: { lnurl: true } }, () =>
+        withSwitchesAsync('stg', { walletFamilies: { spark: false }, walletLookups: { lnurl: false } }, async () => {
+          expect((await lnurlModule()(ctx)).jobs).toEqual([]);
+        }),
+      );
+    });
+
+    it('runs the matching job with the spark switch of the profile', async () => {
+      const spark: string[] = [];
+      const ctx = syncContext({ ENVIRONMENT: 'loc', WALLET_LOC_PROFILE: 'dev' });
+      const module = await dfxModule(
+        () => true,
+        () => false,
+        (environment) => {
+          spark.push(environment);
+          return false;
+        },
+      )(ctx);
+      expect(module.jobs.length).toBe(1);
+      expect(spark).toEqual(['dev']);
     });
 
     it('runs the matching job with the fiat switch of the profile', async () => {
@@ -246,12 +273,27 @@ describe(`the test profile of a local run (${LOC_PROFILE_VARIABLE})`, () => {
         asked.push(environment);
         return true;
       };
-      expect(readPortfolioSyncConfig(env, 'loc', enabled, enabled, 'dev')).toMatchObject({
+      expect(readPortfolioSyncConfig(env, 'loc', enabled, enabled, 'dev', enabled)).toMatchObject({
         enabled: true,
         blockchains: ['BitcoinRegtest'],
         fiat: true,
+        spark: true,
       });
-      expect(asked).toEqual(['dev', 'dev']);
+      expect(asked).toEqual(['dev', 'dev', 'dev']);
+      // The spark family of the profile's file decides, whatever loc's file says.
+      await withSwitchesAsync('loc', { walletFamilies: { spark: false } }, () =>
+        withSwitchesAsync('dev', { walletFamilies: { spark: true } }, async () => {
+          expect(
+            readPortfolioSyncConfig(
+              env,
+              'loc',
+              () => true,
+              () => false,
+              'dev',
+            ),
+          ).toMatchObject({ spark: true });
+        }),
+      );
       expect(() => readPortfolioSyncConfig(env, 'dev', enabled, enabled, 'dev')).toThrow('is not synced');
       // The module itself: the switch of the profile decides, whatever loc says.
       await withSwitchesAsync('loc', { walletFeatures: { portfolioHistory: true } }, () =>

@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { walletError } from '../common/wallet-error';
+import { WalletFamilies } from '../config/wallet-families';
 import { WalletFeatures } from '../config/wallet-features';
 import { priceFreshness } from '../prices/price-freshness';
 import { parseCurrency, parsePeriod } from '../prices/price-history';
@@ -87,7 +88,16 @@ export class PortfolioService {
   constructor(
     private readonly store: PortfolioStore,
     private readonly features: WalletFeatures,
+    private readonly families: WalletFamilies,
   ) {}
+
+  /**
+   * Whether the account's Spark wallet (Lightning) is part of the portfolio: while the spark family is on, as the sync
+   * service reads it (src/sync/portfolio/portfolio.module.ts).
+   */
+  private spark(): boolean {
+    return this.families.isEnabled('spark');
+  }
 
   /**
    * Whether the fiat balances of the linked DFX account are part of the portfolio: while the features `fiatBalances`
@@ -179,7 +189,7 @@ export class PortfolioService {
     currency: PortfolioCurrency,
     now: number,
   ): Promise<Stored> {
-    const walletsKey = await store.walletsKey(walletAccountId, this.fiat());
+    const walletsKey = await store.walletsKey(walletAccountId, this.fiat(), this.spark());
     const account = await store.account(walletAccountId, currency);
     if (!account) {
       const empty = walletsKey === EMPTY_WALLETS_KEY;

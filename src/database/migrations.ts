@@ -50,6 +50,13 @@ import { WaystoneWelcomeGrant1799270000000 } from '../migrations/1799270000000-W
 import { WaystoneTripleKey1799280000000 } from '../migrations/1799280000000-WaystoneTripleKey';
 import { BitcoinMutinynet1799283000000 } from '../migrations/1799283000000-BitcoinMutinynet';
 import { WalletExpertNetworkMode1799284000000 } from '../migrations/1799284000000-WalletExpertNetworkMode';
+import { SparkSendRenew1799380000000 } from '../migrations/1799380000000-SparkSendRenew';
+import { SparkSendSignContext1799390000000 } from '../migrations/1799390000000-SparkSendSignContext';
+import { LnurlLookup1799400000000 } from '../migrations/1799400000000-LnurlLookup';
+import { SparkSendLookup1799410000000 } from '../migrations/1799410000000-SparkSendLookup';
+import { SparkReceiveFiat1799420000000 } from '../migrations/1799420000000-SparkReceiveFiat';
+import { SparkSwapPackage1799430000000 } from '../migrations/1799430000000-SparkSwapPackage';
+import { SparkSendConfirmation1799440000000 } from '../migrations/1799440000000-SparkSendConfirmation';
 
 /** Every migration, in order. The data source of the migration CLI and the tests use this list. */
 export const WALLET_MIGRATIONS = [
@@ -105,4 +112,11 @@ export const WALLET_MIGRATIONS = [
   WaystoneTripleKey1799280000000,
   BitcoinMutinynet1799283000000,
   WalletExpertNetworkMode1799284000000,
+  SparkSendRenew1799380000000,
+  SparkSendSignContext1799390000000,
+  LnurlLookup1799400000000,
+  SparkSendLookup1799410000000,
+  SparkReceiveFiat1799420000000,
+  SparkSwapPackage1799430000000,
+  SparkSendConfirmation1799440000000,
 ];

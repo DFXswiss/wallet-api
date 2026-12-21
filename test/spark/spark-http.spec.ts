@@ -1,5 +1,6 @@
 import { INestApplication, ValidationPipe } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
+import { configureWalletApp } from '../../src/app-setup';
 import { SessionAccountService } from '../../src/auth/session-account.service';
 import { SessionGuard } from '../../src/auth/session.guard';
 import { WalletExceptionFilter } from '../../src/common/wallet-exception.filter';
@@ -9,9 +10,10 @@ import { SparkIdentityProof, SparkIdentityProofs } from '../../src/spark/spark-i
 import { SparkController } from '../../src/spark/spark.controller';
 import { SparkService } from '../../src/spark/spark.service';
 import type { SparkStore } from '../../src/spark/spark.store';
+import { VALID_SPARK_ADDRESS } from '../spark-address.fixtures';
 import { allFamiliesOn, launchFamilies } from '../wallet-families.fixtures';
 import { featuresWith } from '../wallet-features.fixtures';
-import { BOLT11_INVOICE } from './bolt11.fixtures';
+import { ANSWER_LIMIT_BYTES, LEAF_SWAP_ANSWER_BYTES, answerOfBytes, serializedBytes } from './spark-answer.fixtures';
 
 const ACCOUNT = 'account-1';
 const ID = '00000000-0000-4000-8000-000000000002';
@@ -37,6 +39,10 @@ function fakeService(): FakeService {
     send: jest.fn(async () => ({ id: ID })),
     signSend: jest.fn(async () => ({ id: ID })),
     refuseSend: jest.fn(async () => ({ id: ID })),
+    renewSend: jest.fn(async () => ({ id: ID })),
+    confirmSend: jest.fn(async () => ({ id: ID })),
+    beginConfirmation: jest.fn(async () => ({ kind: 'passkey', sendId: ID })),
+    sends: jest.fn(async () => ({ sends: [{ id: ID }] })),
   };
 }
 
@@ -79,6 +85,9 @@ const ROUTES: [string, string, unknown][] = [
   ['GET', `/v1/wallet/spark/send/${ID}`, undefined],
   ['POST', `/v1/wallet/spark/send/${ID}/signature`, { signature: {} }],
   ['POST', `/v1/wallet/spark/send/${ID}/refusal`, { code: 'policy' }],
+  ['POST', `/v1/wallet/spark/send/${ID}/renew`, undefined],
+  ['POST', `/v1/wallet/spark/send/${ID}/confirm`, undefined],
+  ['GET', '/v1/wallet/spark/sends', undefined],
 ];
 
 function request(baseUrl: string, method: string, path: string, body?: unknown, session = true, signal?: AbortSignal) {
@@ -97,19 +106,45 @@ function request(baseUrl: string, method: string, path: string, body?: unknown, 
   });
 }
 
-// Feature `transactionPasskeyConfirmation` with the real service: the two routes that move value refuse after the
-// family check, the session check and the validation of the body, and store nothing.
+// Feature `transactionPasskeyConfirmation` with the real service: a prepared send is confirmed with the passkey before
+// the device signs anything, after the family check, the session check and the validation of the body.
 describe.each([
   ['on', true],
   ['off', false],
-])('Spark send routes while transactionPasskeyConfirmation is %s', (_state, on) => {
+])('Spark send confirmation and signature while transactionPasskeyConfirmation is %s', (_state, on) => {
   let app: INestApplication;
   let baseUrl: string;
+  const prepared = {
+    id: ID,
+    destination: VALID_SPARK_ADDRESS,
+    amountSats: 1000,
+    clientRequestId: null,
+    fiat: null,
+    lnurl: null,
+    status: 'prepared',
+    package: { type: 'transfer' },
+    signContext: null,
+    swapSats: null,
+    confirmedAt: null,
+    passkeyConfirmation: null,
+    amountSat: 1000,
+    feeSat: 0,
+    target: null,
+    paymentId: null,
+    errorCode: null,
+    createdAt: new Date(),
+    preparedAt: new Date(),
+    signedAt: null,
+    publishedAt: null,
+    expiresAt: new Date(Date.now() + 60_000),
+    updatedAt: new Date(),
+  };
   const store = {
     createSend: jest.fn(async () => undefined),
-    hasUnsettledSendTo: jest.fn(async () => false),
+    confirmSend: jest.fn(async () => false),
+    confirmSendWith: jest.fn(async () => undefined),
     signSend: jest.fn(async () => false),
-    send: jest.fn(async () => undefined),
+    send: jest.fn(async () => prepared),
   };
 
   beforeAll(async () => {
@@ -122,29 +157,40 @@ describe.each([
   afterAll(() => app?.close());
   beforeEach(() => jest.clearAllMocks());
 
-  it.each<[string, unknown, number, string]>([
-    ['/v1/wallet/spark/send', { destination: BOLT11_INVOICE }, 429, 'SparkTooManyOpenRequests'],
-    [`/v1/wallet/spark/send/${ID}/signature`, { signature: { type: 'transfer' } }, 404, 'SparkRequestNotFound'],
-  ])('POST %s', async (path, body, offStatus, offCode) => {
-    const response = await request(baseUrl, 'POST', path, body);
+  it('POST send/:id/confirm', async () => {
+    const response = await request(baseUrl, 'POST', `/v1/wallet/spark/send/${ID}/confirm`, {});
     const answer = await response.json();
     if (on) {
+      // Without a confirmation nothing is confirmed: the device signs nothing.
       expect(response.status).toBe(403);
       expect(answer).toMatchObject({ code: 'TransactionConfirmationRequired', retryable: false });
-      for (const call of Object.values(store)) {
-        expect(call).not.toHaveBeenCalled();
-      }
+      expect(store.confirmSendWith).not.toHaveBeenCalled();
     } else {
-      // The store's answers of the fake: the route reached the store, as before the feature.
-      expect(response.status).toBe(offStatus);
-      expect(answer).toMatchObject({ code: offCode });
+      expect(response.status).toBe(201);
+      expect(answer).toMatchObject({ id: ID, status: 'prepared' });
+    }
+  });
+
+  it('POST send/:id/signature', async () => {
+    const response = await request(baseUrl, 'POST', `/v1/wallet/spark/send/${ID}/signature`, {
+      signature: { type: 'transfer' },
+    });
+    const answer = await response.json();
+    expect(store.signSend).toHaveBeenCalledWith(ACCOUNT, ID, { type: 'transfer' }, on);
+    if (on) {
+      expect(response.status).toBe(403);
+      expect(answer).toMatchObject({ code: 'TransactionConfirmationRequired' });
+    } else {
+      // The store's answer of the fake (not signed) for a package that is still prepared: it ran out.
+      expect(response.status).toBe(410);
+      expect(answer).toMatchObject({ code: 'SparkRequestExpired' });
     }
   });
 
   it('checks the session and the body first', async () => {
-    expect((await request(baseUrl, 'POST', '/v1/wallet/spark/send', { destination: 'x' }, false)).status).toBe(401);
+    expect((await request(baseUrl, 'POST', `/v1/wallet/spark/send/${ID}/confirm`, {}, false)).status).toBe(401);
     expect((await request(baseUrl, 'POST', `/v1/wallet/spark/send/${ID}/signature`, {})).status).toBe(400);
-    expect((await request(baseUrl, 'POST', '/v1/wallet/spark/send', {})).status).toBe(400);
+    expect(store.send).not.toHaveBeenCalled();
   });
 });
 
@@ -369,7 +415,20 @@ describe('Spark routes while the spark family is on', () => {
     expect(service.receive).toHaveBeenCalledWith(ACCOUNT, ID);
   });
 
+  it('hands an amount in fiat of a receive request to the service as it came', async () => {
+    const response = await request(baseUrl, 'POST', '/v1/wallet/spark/receive', {
+      method: 'bolt11',
+      amountFiat: { amount: '10.50', currency: 'chf' },
+    });
+    expect(response.status).toBe(201);
+    expect(service.createReceive).toHaveBeenCalledWith(ACCOUNT, {
+      method: 'bolt11',
+      amountFiat: { amount: '10.50', currency: 'chf' },
+    });
+  });
+
   it.each([
+    ['an amount in fiat that is no object', { method: 'bolt11', amountFiat: '10.50' }],
     ['another method', { method: 'onchain' }],
     ['a zero amount', { method: 'bolt11', amountSats: 0 }],
     ['a fractional amount', { method: 'bolt11', amountSats: 1.5 }],
@@ -398,6 +457,118 @@ describe('Spark routes while the spark family is on', () => {
     expect(service.refuseSend).toHaveBeenCalledWith(ACCOUNT, ID, 'user-declined');
   });
 
+  it('takes a request id and an amount in fiat with a send request', async () => {
+    const REQUEST_ID = '0b9d0b1c-6c1f-4d6e-9d1e-0c5c7b6a5f01';
+    let response = await request(baseUrl, 'POST', '/v1/wallet/spark/send', {
+      destination: 'spark1',
+      amountFiat: { amount: '10.50', currency: 'chf' },
+      clientRequestId: REQUEST_ID,
+      unknown: 'dropped',
+    });
+    expect(response.status).toBe(201);
+    expect(service.createSend).toHaveBeenLastCalledWith(ACCOUNT, {
+      destination: 'spark1',
+      amountFiat: { amount: '10.50', currency: 'chf' },
+      clientRequestId: REQUEST_ID,
+    });
+    // Both amounts pass the body check, so the service answers its own code for them.
+    response = await request(baseUrl, 'POST', '/v1/wallet/spark/send', {
+      destination: 'spark1',
+      amountSats: 5,
+      amountFiat: { amount: '1', currency: 'chf' },
+    });
+    expect(response.status).toBe(201);
+    expect(service.createSend).toHaveBeenLastCalledWith(ACCOUNT, {
+      destination: 'spark1',
+      amountSats: 5,
+      amountFiat: { amount: '1', currency: 'chf' },
+    });
+    // What amountFiat holds is the service's to check: any JSON object passes.
+    response = await request(baseUrl, 'POST', '/v1/wallet/spark/send', { destination: 'spark1', amountFiat: {} });
+    expect(response.status).toBe(201);
+  });
+
+  it('lists the sends of the account, all or only the ones that are not final', async () => {
+    let response = await request(baseUrl, 'GET', '/v1/wallet/spark/sends');
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ sends: [{ id: ID }] });
+    expect(service.sends).toHaveBeenLastCalledWith(ACCOUNT, false);
+    await request(baseUrl, 'GET', '/v1/wallet/spark/sends?open=false');
+    expect(service.sends).toHaveBeenLastCalledWith(ACCOUNT, false);
+    response = await request(baseUrl, 'GET', '/v1/wallet/spark/sends?open=true');
+    expect(response.status).toBe(200);
+    expect(service.sends).toHaveBeenLastCalledWith(ACCOUNT, true);
+    // The list is no send: `sends` is never read as the id of GET send/:id.
+    expect(service.send).not.toHaveBeenCalled();
+  });
+
+  it.each(['open=1', 'open=yes', 'open=TRUE', 'open=', 'open=true&open=false'])(
+    'refuses the send list with %s',
+    async (query) => {
+      const response = await request(baseUrl, 'GET', `/v1/wallet/spark/sends?${query}`);
+      expect(response.status).toBe(400);
+      expect(service.sends).not.toHaveBeenCalled();
+    },
+  );
+
+  it('confirms a send for the account of the session, with or without a body, and answers the send', async () => {
+    service.confirmSend.mockClear();
+    let response = await request(baseUrl, 'POST', `/v1/wallet/spark/send/${ID}/confirm`);
+    expect(response.status).toBe(201);
+    expect(await response.json()).toEqual({ id: ID });
+    // The session key of the request goes with it: a passkey confirmation is checked for this session.
+    expect(service.confirmSend.mock.calls).toEqual([[ACCOUNT, ID, expect.any(String), undefined]]);
+    const confirmation = { challengeId: 'c-1', response: { id: 'cred' } };
+    response = await request(baseUrl, 'POST', `/v1/wallet/spark/send/${ID}/confirm`, { confirmation, amountSat: 1 });
+    expect(response.status).toBe(201);
+    // Of a body only `confirmation` reaches the service: what is confirmed is the send as it is stored.
+    expect(service.confirmSend.mock.calls[1]).toEqual([ACCOUNT, ID, expect.any(String), confirmation]);
+    response = await request(baseUrl, 'POST', '/v1/wallet/spark/send/x/confirm');
+    expect(response.status).toBe(400);
+    expect(service.confirmSend).toHaveBeenCalledTimes(2);
+  });
+
+  it('renews a send, with or without a body', async () => {
+    let response = await request(baseUrl, 'POST', `/v1/wallet/spark/send/${ID}/renew`);
+    expect(response.status).toBe(201);
+    expect(await response.json()).toEqual({ id: ID });
+    expect(service.renewSend).toHaveBeenCalledWith(ACCOUNT, ID);
+    response = await request(baseUrl, 'POST', `/v1/wallet/spark/send/${ID}/renew`, { anything: 1 });
+    expect(response.status).toBe(201);
+    expect(service.renewSend).toHaveBeenCalledTimes(2);
+    response = await request(baseUrl, 'POST', '/v1/wallet/spark/send/x/renew');
+    expect(response.status).toBe(400);
+    expect(service.renewSend).toHaveBeenCalledTimes(2);
+  });
+
+  it('takes the id of a lookup instead of a destination, and a destination with it for the service to refuse', async () => {
+    const lookupId = '00000000-0000-4000-8000-0000000000d7';
+    let response = await request(baseUrl, 'POST', '/v1/wallet/spark/send', { lookupId });
+    expect(response.status).toBe(201);
+    expect(service.createSend).toHaveBeenLastCalledWith(ACCOUNT, { lookupId });
+    response = await request(baseUrl, 'POST', '/v1/wallet/spark/send', { lookupId, destination: 'lnbc1' });
+    expect(response.status).toBe(201);
+    expect(service.createSend).toHaveBeenLastCalledWith(ACCOUNT, { lookupId, destination: 'lnbc1' });
+    for (const body of [{ lookupId: 'not-a-uuid' }, { lookupId: 7 }, { lookupId, destination: '' }]) {
+      response = await request(baseUrl, 'POST', '/v1/wallet/spark/send', body);
+      expect(response.status).toBe(400);
+    }
+    expect(service.createSend).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ['a request id that is no UUID', { destination: 'x', clientRequestId: 'payment-1' }],
+    ['a request id that is a number', { destination: 'x', clientRequestId: 1 }],
+    ['an empty request id', { destination: 'x', clientRequestId: '' }],
+    ['a fiat amount that is a string', { destination: 'x', amountFiat: '10.50 chf' }],
+    ['a fiat amount that is a number', { destination: 'x', amountFiat: 10.5 }],
+    ['a fiat amount that is a list', { destination: 'x', amountFiat: [{ amount: '1', currency: 'chf' }] }],
+  ])('refuses a send with %s', async (_label, body) => {
+    const response = await request(baseUrl, 'POST', '/v1/wallet/spark/send', body);
+    expect(response.status).toBe(400);
+    expect(service.createSend).not.toHaveBeenCalled();
+  });
+
   it.each([
     ['no destination', '/v1/wallet/spark/send', {}],
     ['an empty destination', '/v1/wallet/spark/send', { destination: '' }],
@@ -415,4 +586,83 @@ describe('Spark routes while the spark family is on', () => {
     expect(service.signSend).not.toHaveBeenCalled();
     expect(service.refuseSend).not.toHaveBeenCalled();
   });
+});
+
+// The two routes that take a signer's result, with the real SparkService and the request pipeline of src/app-setup.ts
+// (the 1 MB JSON body limit included): what the service accepts must also get through the body parser.
+describe('Spark answers and signatures over HTTP within the size limit', () => {
+  const JSON_BODY_LIMIT_BYTES = 1024 * 1024;
+  let app: INestApplication;
+  let baseUrl: string;
+  const store = {
+    closeSignRequest: jest.fn(async () => true),
+    signSend: jest.fn(async () => true),
+    send: jest.fn(async () => ({ id: ID, status: 'signed', destination: VALID_SPARK_ADDRESS, fiat: null })),
+  };
+
+  beforeAll(async () => {
+    const moduleRef = await Test.createTestingModule({
+      controllers: [SparkController],
+      providers: [
+        { provide: WalletFamilies, useValue: allFamiliesOn() },
+        { provide: SessionAccountService, useValue: { requireAccountId: async () => ACCOUNT } },
+        { provide: SparkService, useValue: new SparkService(store as unknown as SparkStore, featuresWith({})) },
+        SessionGuard,
+        SparkFamilyGuard,
+      ],
+    }).compile();
+    app = moduleRef.createNestApplication({ bodyParser: false, logger: false });
+    configureWalletApp(app, 'prd', undefined);
+    await app.listen(0, '127.0.0.1');
+    baseUrl = (await app.getUrl()).replace('[::1]', '127.0.0.1');
+  });
+  afterAll(() => app?.close());
+
+  // Route, the field of its body, the status of a stored value, and the bytes the body adds around the value.
+  const SIZED: [string, string, 'answer' | 'signature', number, number][] = [
+    ['an answer', `/v1/wallet/spark/sign-requests/${ID}/answer`, 'answer', 204, 11],
+    ['a signature', `/v1/wallet/spark/send/${ID}/signature`, 'signature', 201, 14],
+  ];
+
+  function expectStored(field: 'answer' | 'signature', value: unknown, times: number) {
+    const call = field === 'answer' ? store.closeSignRequest : store.signSend;
+    expect(call).toHaveBeenCalledTimes(times);
+    expect(call).toHaveBeenLastCalledWith(
+      ...(field === 'answer' ? [ACCOUNT, ID, { answer: value }] : [ACCOUNT, ID, value, expect.any(Boolean)]),
+    );
+  }
+
+  it.each(SIZED)('stores %s of 74,664 bytes, the size of a swap of 14 leaves', async (_label, path, field, status) => {
+    const value = answerOfBytes(LEAF_SWAP_ANSWER_BYTES);
+    const response = await request(baseUrl, 'POST', path, { [field]: value });
+    expect(response.status).toBe(status);
+    expectStored(field, value, 1);
+  });
+
+  it.each(SIZED)(
+    'stores %s of exactly 512 KiB and refuses one byte more with 413 SparkAnswerTooLarge',
+    async (_label, path, field, status, wrapperBytes) => {
+      const largest = answerOfBytes(ANSWER_LIMIT_BYTES);
+      // The body of the largest accepted value is about half of the body limit.
+      expect(serializedBytes({ [field]: largest })).toBe(ANSWER_LIMIT_BYTES + wrapperBytes);
+      expect(ANSWER_LIMIT_BYTES + wrapperBytes).toBeLessThan(JSON_BODY_LIMIT_BYTES);
+      let response = await request(baseUrl, 'POST', path, { [field]: largest });
+      expect(response.status).toBe(status);
+      expectStored(field, largest, 1);
+
+      response = await request(baseUrl, 'POST', path, { [field]: answerOfBytes(ANSWER_LIMIT_BYTES + 1) });
+      expect(response.status).toBe(413);
+      expect(await response.json()).toEqual({
+        statusCode: 413,
+        code: 'SparkAnswerTooLarge',
+        message: 'SparkAnswerTooLarge',
+      });
+
+      // A body over the body limit never reaches the route; the parser answers with its own code.
+      response = await request(baseUrl, 'POST', path, { [field]: answerOfBytes(JSON_BODY_LIMIT_BYTES) });
+      expect(response.status).toBe(413);
+      expect(await response.json()).toEqual({ statusCode: 413, code: 'PayloadTooLarge', message: 'PayloadTooLarge' });
+      expectStored(field, largest, 1);
+    },
+  );
 });

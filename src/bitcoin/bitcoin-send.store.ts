@@ -1,6 +1,7 @@
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { DataSource, EntityManager, QueryFailedError } from 'typeorm';
 import { walletError } from '../common/wallet-error';
+import { UsableConfirmation, useTransactionConfirmation } from '../passkey/transaction-confirmation-use';
 import { BitcoinPreparedInput, BitcoinPreparedOutput } from '../entities/bitcoin-prepared-payment.entity';
 import { BitcoinSale, storedSale } from './bitcoin-sale';
 import {
@@ -394,67 +395,6 @@ const PREPARED_COLUMNS = `"id", "wallet_account_id" AS "walletAccountId", "block
 
 /** Anything that runs SQL: the data source or the manager of one transaction. */
 type Runner = Pick<EntityManager, 'query'>;
-
-/** A checked transaction confirmation as the queueing transaction uses it up, or null while the feature is off. */
-export type UsableConfirmation =
-  | {
-      challengeId: string;
-      challenge: string;
-      walletAccountId: string;
-      sessionKey: string;
-      credentialId: string;
-    }
-  | { kind: 'password'; walletAccountId: string; use(runner: Runner): Promise<void> }
-  | null;
-
-/**
- * Uses up a checked transaction confirmation (feature `transactionPasskeyConfirmation`, `TransactionConfirmations`) in
- * the caller's transaction, right before it queues the payment (`SpendTransaction.useConfirmation`, and the Waystone
- * live submit of a stable address, README.md "Welcome grant"): deletes its `confirm` challenge of the same account and
- * session while it is unused and unexpired by the database clock and the passkey that answered it is still an active
- * passkey of the account. 400 `TransactionConfirmationInvalid` when no such row is left; the error rolls the transaction
- * back, so nothing is queued. An e-mail account's confirmation is used up by its provider in the same transaction, only
- * while the account has no passkey credential at all. Null changes nothing.
- */
-export async function useTransactionConfirmation(runner: Runner, confirmation: UsableConfirmation): Promise<void> {
-  if (confirmation === null) {
-    return;
-  }
-  if ('use' in confirmation) {
-    const [passkey] = await runner.query(`SELECT 1 FROM "passkey_credential" WHERE "wallet_account_id" = $1`, [
-      confirmation.walletAccountId,
-    ]);
-    if (passkey) {
-      throw walletError(400, 'TransactionConfirmationInvalid');
-    }
-    await confirmation.use(runner);
-    return;
-  }
-  const [row] = await runner.query(
-    `WITH "active" AS (
-       SELECT 1 FROM "passkey_credential"
-       WHERE "credential_id" = $5 AND "wallet_account_id" = $3 AND "revoked_at" IS NULL
-       FOR SHARE
-     ), "used" AS (
-       DELETE FROM "passkey_challenge"
-       WHERE "id" = $1 AND "purpose" = 'confirm' AND "challenge" = $2 AND "wallet_account_id" = $3
-         AND "session_key" = $4 AND "used_at" IS NULL AND "expires_at" > clock_timestamp()
-         AND EXISTS (SELECT 1 FROM "active")
-       RETURNING "id"
-     )
-     SELECT count(*)::int AS "count" FROM "used"`,
-    [
-      confirmation.challengeId,
-      confirmation.challenge,
-      confirmation.walletAccountId,
-      confirmation.sessionKey,
-      confirmation.credentialId,
-    ],
-  );
-  if (!row || row.count !== 1) {
-    throw walletError(400, 'TransactionConfirmationInvalid');
-  }
-}
 
 /**
  * Deletes every unsubmitted prepared payment (of any account) that expired more than {@link PREPARE_RETENTION_MS} ago.
@@ -1056,8 +996,8 @@ export class SpendTransaction {
    * The confirmation of an e-mail account (`use`) is used up by its provider in this same transaction (this runner),
    * and only while the account still has no passkey credential at all, so it never stands in for a passkey.
    */
-  async useConfirmation(confirmation: UsableConfirmation): Promise<void> {
-    await useTransactionConfirmation(this.runner, confirmation);
+  async useConfirmation(confirmation: UsableConfirmation | null): Promise<void> {
+    return useTransactionConfirmation(this.runner, confirmation);
   }
 
   /**
