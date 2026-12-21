@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { walletError } from '../common/wallet-error';
 import { WalletFamilies } from '../config/wallet-families';
+import { WalletNetworks } from '../config/wallet-networks';
 import { WalletFeatures } from '../config/wallet-features';
 import { MAX_REQUESTED_ADDRESSES_PER_ACCOUNT, MAX_WALLET_ADDRESSES } from '../bitcoin/bitcoin-limits';
 import { BitcoinNetwork, decodeDestination } from '../bitcoin/bitcoin-network';
@@ -231,6 +232,8 @@ export class WalletsService {
     private readonly store: WalletsStore,
     private readonly secrets: EncryptedSecretStore,
     private readonly features: WalletFeatures,
+    // Required: the network policy decides what the wallet list answers (README.md, "Wallet networks").
+    private readonly networks: WalletNetworks,
   ) {}
 
   /**
@@ -291,11 +294,29 @@ export class WalletsService {
     const filter = this.filter(query);
     const { items } = await this.all(walletAccountId);
     return {
-      items: items.filter(
-        (item) =>
-          (filter.kind === undefined || item.kind === filter.kind) &&
-          (filter.blockchain === undefined || item.blockchains.includes(filter.blockchain)),
-      ),
+      items: items
+        .filter(
+          (item) =>
+            (filter.kind === undefined || item.kind === filter.kind) &&
+            (filter.blockchain === undefined || item.blockchains.includes(filter.blockchain)),
+        )
+        .map((item) => this.effectiveView(item)),
+    };
+  }
+
+  /**
+   * A wallet of the list without what it holds on a network that is not effective (README.md, "Wallet networks"): its
+   * blockchains, descriptors and addresses of such a network are left out. The wallet itself, its kind and its
+   * ciphertext stay, so a device can still open its key and a password change still finds its slots; its rows stay
+   * stored and are listed again once the network is effective.
+   */
+  private effectiveView(item: WalletView): WalletView {
+    const shown = (blockchain: string) => this.networks.answers(blockchain);
+    return {
+      ...item,
+      blockchains: item.blockchains.filter(shown),
+      descriptors: item.descriptors.filter((row) => shown(row.blockchain)),
+      addresses: item.addresses.filter((row) => shown(row.blockchain)),
     };
   }
 

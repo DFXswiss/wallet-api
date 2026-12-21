@@ -39,6 +39,9 @@ import { SparkReceiveNetworkGuard, SparkSendNetworkGuard } from '../src/spark/sp
 import { sparkReceiveNetwork, sparkSendNetwork } from '../src/spark/spark-networks';
 import { WalletDataService } from '../src/wallet/wallet-data.service';
 import { WalletsNetworkGuard } from '../src/wallets/wallets-network.guard';
+import { WalletsService } from '../src/wallets/wallets.service';
+import { WalletsStore } from '../src/wallets/wallets.store';
+import { EncryptedSecretStore } from '../src/encrypted-secret/encrypted-secret.store';
 import { withSwitches } from './environment-switches.fixtures';
 import { VALID_SPARK_ADDRESS } from './spark-address.fixtures';
 import { acceptingSparkProofs } from './spark-identity-proof.fixtures';
@@ -594,13 +597,20 @@ describe('portfolio and history by network', () => {
     value,
   });
 
-  function portfolio(networks: WalletNetworks | undefined, holdings: ReturnType<typeof holding>[], total: number) {
+  const POINTS = [
+    { time: 1, value: 14 },
+    { time: 2, value: 15.25 },
+  ];
+
+  function portfolio(networks: WalletNetworks, holdings: ReturnType<typeof holding>[], total: number) {
     const account = { walletsKey: 'k', checkedAt: new Date(NOW), syncedAt: new Date(NOW), total };
     const store = {
       quoteSyncedAt: async () => new Date(NOW),
+      seriesSyncedAt: async () => new Date(NOW),
       walletsKey: async () => 'k',
       account: async () => account,
       holdings: async () => holdings,
+      totalPoints: async () => POINTS,
     };
     const snapshotStore = { ...store, snapshot: async (work: (s: unknown) => unknown) => work(store) };
     return new PortfolioService(snapshotStore as unknown as PortfolioStore, featuresWith({}), networks);
@@ -632,13 +642,49 @@ describe('portfolio and history by network', () => {
     expect(testOff.total).toBe(15.25);
   });
 
+  // The stored points total every held asset; they cannot be split at request time, so they are withheld whole.
+  it('withholds the points of the portfolio history while a held asset is on a network that is not effective', async () => {
+    const all = await portfolio(networksWith(), HOLDINGS, 15.25).history('a', 'chf', '1d', NOW);
+    expect(all.points).toEqual(POINTS);
+    const off = await portfolio(networksWith({ BitcoinMutinynet: false }), HOLDINGS, 15.25).history(
+      'a',
+      'chf',
+      '1d',
+      NOW,
+    );
+    expect(off.points).toEqual([
+      { time: 1, value: null },
+      { time: 2, value: null },
+    ]);
+    expect(off.testValue).toBe(false);
+    // A network that is off but holds nothing of the account changes nothing.
+    const notHeld = await portfolio(networksWith({ BitcoinRegtest: false, Spark: false }), HOLDINGS, 15.25).history(
+      'a',
+      'chf',
+      '1d',
+      NOW,
+    );
+    expect(notHeld.points).toEqual(POINTS);
+  });
+
+  it('keeps an account of fiat balances only as before, whatever the networks', async () => {
+    const fiat = [holding('fiat:EUR', 5.25, false), holding('fiat:CHF', 4, false)];
+    const none = Object.fromEntries(WALLET_NETWORKS.map((network) => [network, false]));
+    const view = await portfolio(networksWith(none), fiat, 9.25).portfolio('a', 'chf', NOW);
+    expect(view.assets.map((asset) => asset.assetId)).toEqual(['fiat:EUR', 'fiat:CHF']);
+    expect(view.total).toBe(9.25);
+    await expect(portfolio(networksWith(none), fiat, 9.25).history('a', 'chf', '1d', NOW)).resolves.toMatchObject({
+      points: POINTS,
+    });
+  });
+
   it('keeps assetNetwork to the registry ids', () => {
     expect(assetNetwork('BitcoinMutinynet:BTC')).toBe('BitcoinMutinynet');
     expect(assetNetwork('fiat:EUR')).toBeUndefined();
     expect(assetNetwork('Litecoin:LTC')).toBeUndefined();
   });
 
-  function history(networks: WalletNetworks | undefined) {
+  function history(networks: WalletNetworks) {
     const entry = (id: string, networkIds: string[]) => ({
       id,
       time: '2026-12-21T10:00:00.000Z',
@@ -655,25 +701,32 @@ describe('portfolio and history by network', () => {
       entry: async (_account: string, id: string) => entries.find((candidate) => candidate.id === id),
     };
     const config = { get: () => undefined };
-    return new DfxHistoryService(
-      store as unknown as DfxHistoryStore,
-      config as unknown as ConfigService,
-      undefined,
-      networks,
-    );
+    return new DfxHistoryService(store as unknown as DfxHistoryStore, config as unknown as ConfigService, networks);
   }
 
-  it('leaves out the history entries whose chain transactions are all on networks that are not effective', async () => {
+  it('leaves out every history entry with a chain transaction on a network that is not effective', async () => {
     const all = await history(networksWith()).page('a', '10', undefined);
     expect(all.entries.map((entry) => entry.id)).toEqual(['c-1', 'c-2', 'd-3', 'd-4']);
-    const page = await history(networksWith({ BitcoinMutinynet: false })).page('a', '10', undefined);
-    expect(page.entries.map((entry) => entry.id)).toEqual(['c-1', 'd-3', 'd-4']);
-    await expect(
-      codeAsync(() => history(networksWith({ BitcoinMutinynet: false })).entry('a', 'c-2')),
-    ).resolves.toEqual(NETWORK_OFF);
-    await expect(codeAsync(() => history(networksWith({ BitcoinMutinynet: false })).entry('a', 'd-3'))).resolves.toBe(
-      'passed',
-    );
+    // d-4 mixes Mutinynet with mainnet: it is withheld whole, so no part of it shows the network that is off.
+    const mutinyOff = networksWith({ BitcoinMutinynet: false });
+    const page = await history(mutinyOff).page('a', '10', undefined);
+    expect(page.entries.map((entry) => entry.id)).toEqual(['c-1', 'd-3']);
+    for (const id of ['c-2', 'd-4']) {
+      await expect(codeAsync(() => history(mutinyOff).entry('a', id))).resolves.toEqual(NETWORK_OFF);
+    }
+    // An entry of no chain transaction (fiat, an open business transaction) answers as before, whatever is off.
+    const none = networksWith(Object.fromEntries(WALLET_NETWORKS.map((network) => [network, false])));
+    await expect(codeAsync(() => history(none).entry('a', 'd-3'))).resolves.toBe('passed');
+    expect((await history(none).page('a', '10', undefined)).entries.map((entry) => entry.id)).toEqual(['d-3']);
+  });
+
+  it('withholds an entry of a mixed chain transaction list through answersChainTxs', () => {
+    const networks = networksWith({ BitcoinMutinynet: false });
+    expect(networks.answersChainTxs([])).toBe(true);
+    expect(networks.answersChainTxs([{ networkId: 'Bitcoin' }])).toBe(true);
+    expect(networks.answersChainTxs([{ networkId: 'Bitcoin' }, { networkId: 'BitcoinMutinynet' }])).toBe(false);
+    // An id that is no network of the wallet is not this policy's to hide.
+    expect(networks.answersChainTxs([{ networkId: 'Ethereum' }, { networkId: 'Polygon' }])).toBe(true);
   });
 
   it('keeps the cursor on the last entry read when it is left out', async () => {
@@ -764,5 +817,81 @@ describe('GET /v1/wallet/assets and GET /v1/wallet/config agree', () => {
       expect(body.families).toEqual(ALL_ON);
       expect(typeof body.features.assetList).toBe('boolean');
     });
+  });
+});
+
+describe('the wallet list by network', () => {
+  const CREATED = new Date('2026-12-01T00:00:00Z');
+  const descriptor = (id: string, blockchain: string) => ({
+    id,
+    wallet: null,
+    blockchain,
+    descriptor: `wpkh([00000000/84h/1h/0h]tpub${id})`,
+    scannedAt: CREATED,
+    unsynced: 0,
+    errors: 0,
+  });
+  const address = (wallet: string, blockchain: string, value: string) => ({
+    wallet,
+    blockchain,
+    address: value,
+    scriptType: 'wpkh',
+    descriptor: null,
+    chain: null,
+    index: null,
+    status: 'synced' as const,
+    visible: true,
+    refused: false,
+  });
+
+  function wallets(networks: WalletNetworks) {
+    const store = {
+      topUpXpubWallets: async () => new Set<string>(),
+      accountCreatedAt: async () => CREATED,
+      wallets: async () => [
+        { id: 'w-main', kind: 'address', blockchain: 'Bitcoin', descriptor: null, createdAt: CREATED, name: null },
+        {
+          id: 'w-test',
+          kind: 'address',
+          blockchain: 'BitcoinMutinynet',
+          descriptor: null,
+          createdAt: CREATED,
+          name: null,
+        },
+      ],
+      descriptors: async () => [descriptor('d1', 'Bitcoin'), descriptor('d2', 'BitcoinMutinynet')],
+      addresses: async () => [address('w-main', 'Bitcoin', BC1), address('w-test', 'BitcoinMutinynet', TB1)],
+    };
+    const secrets = { list: async () => [] };
+    const config = { get: (key: string) => (key === 'ENVIRONMENT' ? 'loc' : undefined) };
+    return new WalletsService(
+      config as unknown as ConfigService,
+      allFamiliesOn(),
+      store as unknown as WalletsStore,
+      secrets as unknown as EncryptedSecretStore,
+      featuresWith({ walletNames: false }),
+      networks,
+    );
+  }
+
+  it('answers every wallet with all of its networks while every network is effective', async () => {
+    const { items } = await wallets(networksWith()).list('a');
+    expect(items.map((item) => [item.id, item.blockchains])).toEqual([
+      ['passkey', ['Bitcoin', 'BitcoinMutinynet']],
+      ['w-main', ['Bitcoin']],
+      ['w-test', ['BitcoinMutinynet']],
+    ]);
+  });
+
+  // The wallets stay (a device still opens their keys), but nothing they hold on a network that is off is answered.
+  it('leaves out the blockchains, descriptors and addresses of a network that is not effective', async () => {
+    const { items } = await wallets(networksWith({ BitcoinMutinynet: false })).list('a');
+    expect(items.map((item) => item.id)).toEqual(['passkey', 'w-main', 'w-test']);
+    const shown = JSON.stringify(items);
+    expect(shown).not.toContain('BitcoinMutinynet');
+    expect(shown).not.toContain(TB1);
+    expect(items[0].descriptors.map((row) => row.blockchain)).toEqual(['Bitcoin']);
+    expect(items[1].addresses.map((row) => row.address)).toEqual([BC1]);
+    expect(items[2]).toMatchObject({ blockchains: [], descriptors: [], addresses: [] });
   });
 });

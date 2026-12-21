@@ -39,10 +39,10 @@ export class BusinessReceiptService {
     private readonly chainReceipts: BitcoinReceiptService,
     private readonly features: WalletFeatures,
     private readonly families: WalletFamilies,
+    // Required: the network policy decides which entries are answered (README.md, "Wallet networks").
+    private readonly networks: WalletNetworks,
     // Provided by the module (HistoryIdModule); a service built without it takes the ids of the sync service.
     @Optional() private readonly historyIds?: HistoryIds,
-    // Provided by WalletConfigModule; a service built without it answers every entry.
-    @Optional() private readonly networks?: WalletNetworks,
   ) {}
 
   /**
@@ -111,10 +111,9 @@ export class BusinessReceiptService {
     };
   }
 
-  /** False only for chain transactions that are all on networks of the wallet that are not effective. */
+  /** As in the history (`WalletNetworks.answersChainTxs`): false when a chain transaction is on a network that is off. */
   private answered(chainTxIds: readonly { networkId: string }[]): boolean {
-    const networks = this.networks;
-    return !networks || chainTxIds.length === 0 || chainTxIds.some((tx) => networks.answers(tx.networkId));
+    return this.networks.answersChainTxs(chainTxIds);
   }
 
   /** The CoinTracking CSV of the account's completed entries; 400 `ScopeInvalid` for an unknown scope. */

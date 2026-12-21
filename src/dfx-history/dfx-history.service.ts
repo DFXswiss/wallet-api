@@ -58,10 +58,10 @@ export class DfxHistoryService {
   constructor(
     private readonly store: DfxHistoryStore,
     config: ConfigService,
+    // Required: the network policy decides which entries are answered (README.md, "Wallet networks").
+    private readonly networks: WalletNetworks,
     // Provided by the module (HistoryIdModule); a service built without it answers the ids of the sync service.
     @Optional() private readonly historyIds?: HistoryIds,
-    // Provided by WalletConfigModule; a service built without it answers every entry.
-    @Optional() private readonly networks?: WalletNetworks,
   ) {
     const encoded = config.get<string>('WALLET_DFX_CREDENTIAL_PUBLIC_KEY')?.trim();
     this.recipient = encoded ? parseX25519PublicKey(encoded, 'WALLET_DFX_CREDENTIAL_PUBLIC_KEY') : undefined;
@@ -137,16 +137,9 @@ export class DfxHistoryService {
     };
   }
 
-  /**
-   * Whether an entry is answered: not when it has chain transactions and every one of them is on a network of the
-   * wallet that is not effective (README.md, "Wallet networks"). An entry without a chain transaction (a business
-   * transaction still open, a movement of the fiat balance) belongs to no network and stays.
-   */
+  /** Whether an entry is answered (`WalletNetworks.answersChainTxs`): none with a chain transaction on a network off. */
   private answered(entry: Pick<HistoryEntry, 'chainTxIds'>): boolean {
-    if (!this.networks || entry.chainTxIds.length === 0) {
-      return true;
-    }
-    return entry.chainTxIds.some((tx) => this.networks?.answers(tx.networkId));
+    return this.networks.answersChainTxs(entry.chainTxIds);
   }
 
   /**

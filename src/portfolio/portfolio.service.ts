@@ -1,4 +1,4 @@
-import { Injectable, Optional } from '@nestjs/common';
+import { Injectable } from '@nestjs/common';
 import { walletError } from '../common/wallet-error';
 import { WalletFeatures } from '../config/wallet-features';
 import { WalletNetworks, assetNetwork } from '../config/wallet-networks';
@@ -105,14 +105,14 @@ export class PortfolioService {
   constructor(
     private readonly store: PortfolioStore,
     private readonly features: WalletFeatures,
-    // Provided by WalletConfigModule; a service built without it answers every holding.
-    @Optional() private readonly networks?: WalletNetworks,
+    // Required: the network policy decides which holdings are answered (README.md, "Wallet networks").
+    private readonly networks: WalletNetworks,
   ) {}
 
   /** Whether a holding is answered: not when its asset belongs to a network that is not effective. */
   private answered(assetId: string): boolean {
     const network = assetNetwork(assetId);
-    return !this.networks || network === undefined || this.networks.isEffective(network);
+    return network === undefined || this.networks.isEffective(network);
   }
 
   /**
@@ -186,6 +186,11 @@ export class PortfolioService {
       const stored = await this.stored(store, walletAccountId, currency, now);
       const prices = priceFreshness(pricesSyncedAt, PERIOD_FRESH_MS[period], now);
       const points = stored.account ? await store.totalPoints(walletAccountId, currency, period) : [];
+      const holdings = stored.holdings.filter((holding) => this.answered(holding.assetId));
+      // The sync service stores one total per point over every held asset; while the account holds an asset of a
+      // network that is not effective, no point can be told apart from that asset's value here, so every value is
+      // withheld (null), never answered with it. The times stay, so the chart keeps its axis.
+      const withheld = holdings.length !== stored.holdings.length;
       return {
         currency,
         period,
@@ -193,9 +198,10 @@ export class PortfolioService {
         syncedAt: stored.syncedAt,
         pricesSyncedAt: prices.syncedAt,
         pricesStale: prices.stale,
-        testValue: totalIsTestValue(stored.holdings),
+        testValue: totalIsTestValue(holdings),
         // While a wallet syncs, no point is a confirmed value: the stored ones leave that wallet out.
-        points: stored.state === 'syncing' ? points.map((point) => ({ time: point.time, value: null })) : points,
+        points:
+          stored.state === 'syncing' || withheld ? points.map((point) => ({ time: point.time, value: null })) : points,
       };
     });
   }

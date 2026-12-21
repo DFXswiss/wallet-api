@@ -385,6 +385,7 @@ describe('the wallet routes over HTTP: feature switch, session, and plaintext ch
         store as unknown as WalletsStore,
         {} as never,
         featuresWith({}),
+        allNetworksOn(),
       );
       const limiter = new WalletsLimiter();
       return { store, limiter, controller: new WalletsController(wallets, limiter) };

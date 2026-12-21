@@ -254,7 +254,7 @@ it as well, which stay in force:
 
 A client offers a network only while it is `true`; anything else (missing, `false`, an unknown key) grants nothing.
 The same effective state decides `GET /v1/wallet/assets`, `GET /v1/wallet/chains`, `GET /v1/wallet/addresses`, the
-assets of `GET /v1/wallet/portfolio` and the entries of `GET /v1/wallet/history`.
+assets and points of `GET /v1/wallet/portfolio`, the wallet list and the entries of `GET /v1/wallet/history`.
 
 While the switch of a network is off, its routes answer 403 `WalletNetworkDisabled`, after the family check (403
 `WalletFamilyDisabled`) and before the session check, validation, database access and outbound requests:
@@ -281,11 +281,16 @@ of the Spark wallet), an `ethereum` address while `Ethereum` is. Stored addresse
 again once their network is effective. Sign-in, registration, recovery and the seed routes belong to no network and
 are never refused by these switches.
 
-A history entry whose chain transactions are all on networks that are not effective is left out of
-`GET /v1/wallet/history` (the cursor still goes on after it), of the CoinTracking export, and answers 403
-`WalletNetworkDisabled` on `GET /v1/wallet/history/:id` and its receipt. The portfolio leaves out the assets of such a
-network and answers the total of the assets it shows. The points of `GET /v1/wallet/portfolio/history` are computed by
-the sync service over every held asset and do not follow the switches.
+A history entry with a chain transaction on a network that is not effective is withheld whole, also when its other
+chain transactions are on effective networks: it is left out of `GET /v1/wallet/history` (the cursor still goes on
+after it) and of the CoinTracking export, and `GET /v1/wallet/history/:id` and its receipt answer 403
+`WalletNetworkDisabled`. An entry without a chain transaction (a movement of the fiat balance, an open business
+transaction) answers as before. `GET /v1/wallet/portfolio` leaves out the assets of such a network and answers the
+total of the assets it shows. The points of `GET /v1/wallet/portfolio/history` are totals the sync service stores over
+every held asset, which cannot be split at request time: while the account holds an asset of a network that is not
+effective, every point is answered with its time and `value` null. `GET /v1/wallet/wallets` keeps every wallet and its
+ciphertext, so a device still opens its key and a password change still finds its slots, but leaves out the
+blockchains, descriptors and addresses it has on such a network.
 
 ### Lookups
 

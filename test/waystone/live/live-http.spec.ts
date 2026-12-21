@@ -16,7 +16,7 @@ import { WaystoneRegtestModule } from '../../../src/waystone/waystone-regtest.mo
 import { NetworkGuard } from '../../architecture/network-guard';
 import { featuresWith } from '../../wallet-features.fixtures';
 import { WalletNetworks } from '../../../src/config/wallet-networks';
-import { allNetworksOn } from '../../wallet-networks.fixtures';
+import { allNetworksOn, networksWith } from '../../wallet-networks.fixtures';
 
 // Two accounts that differ only in the factor that unlocks their secrets on the device: the live routes need no key of
 // the account, so both get exactly the same (CONTRIBUTING.md, "Password accounts are equal to PRF accounts").
@@ -74,6 +74,7 @@ function serviceMock(node: 'ok' | 'unavailable') {
 
 async function start(options: {
   enabled?: boolean;
+  networks?: WalletNetworks;
   grant?: boolean;
   environment?: string;
   env?: Record<string, string>;
@@ -92,7 +93,7 @@ async function start(options: {
   const moduleRef = await Test.createTestingModule({
     controllers: [WaystoneLiveController],
     providers: [
-      { provide: WalletNetworks, useValue: allNetworksOn() },
+      { provide: WalletNetworks, useValue: options.networks ?? allNetworksOn() },
       {
         provide: WalletFeatures,
         useValue: featuresWith({
@@ -518,6 +519,37 @@ describe('/v1/wallet/waystone/regtest/live in the shared mode (WAYSTONE_REGTEST_
       expect(wrong.service.account).toHaveBeenCalledWith(ACCOUNTS['prf-token'], null, 'shared', GRANT_ON);
     } finally {
       await wrong.app.close();
+    }
+  });
+
+  // The network Waystone (README.md, "Wallet networks"): its own switch, apart from BitcoinRegtest.
+  it('refuses the stable address and every live route while the network Waystone is switched off', async () => {
+    const { app, baseUrl, service } = await start({ networks: networksWith({ Waystone: false }) });
+    try {
+      for (const route of ROUTES) {
+        const body = route === ROUTES[0] ? { ...(route.body as object), stableAddress: true } : route.body;
+        const answer = await call(baseUrl, route, 'prf-token', body);
+        expect([route.path, answer.status, answer.body.code]).toEqual([route.path, 403, 'WalletNetworkDisabled']);
+      }
+      expect(service.registerAddress).not.toHaveBeenCalled();
+      expect(service.account).not.toHaveBeenCalled();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('keeps the stable address of a shared DEV account while BitcoinRegtest is switched off', async () => {
+    const { app, baseUrl, service } = await start({
+      environment: 'dev',
+      env: SHARED_ENV,
+      networks: networksWith({ BitcoinRegtest: false, BitcoinMutinynet: false, BitcoinTestnet4: false }),
+    });
+    try {
+      const body = { ...(ROUTES[0].body as object), stableAddress: true };
+      expect((await call(baseUrl, ROUTES[0], 'prf-token', body)).status).toBe(200);
+      expect(service.registerAddress).toHaveBeenCalledWith(ACCOUNTS['prf-token'], body, GRANT_ON);
+    } finally {
+      await app.close();
     }
   });
 });

@@ -37,6 +37,7 @@ import { ultraAccountKey, ultraAddress, ultraDescriptor } from '../ultra.fixture
 import { allFamiliesOff, allFamiliesOn } from '../wallet-families.fixtures';
 import { allFeaturesOn, featuresWith } from '../wallet-features.fixtures';
 import { COMPRESSED_G, UNCOMPRESSED_G, accountKey, fingerprint, master } from './fixtures';
+import { allNetworksOn } from '../wallet-networks.fixtures';
 
 const ACCOUNT = '00000000-0000-4000-8000-0000000000c1';
 const OTHER = '00000000-0000-4000-8000-0000000000c2';
@@ -88,6 +89,7 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
       store,
       secrets,
       featuresWith({ passwordWallet: false, walletNames: false }),
+      allNetworksOn(),
     );
     chain = new ChainService(config, new ChainStore(api), allFamiliesOn());
   });
@@ -214,7 +216,14 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
     });
 
     it('refuses a blockchain filter while the bitcoin family is off, and lists without one', async () => {
-      const off = new WalletsService(config, allFamiliesOff(), store, secrets, featuresWith({ passwordWallet: false }));
+      const off = new WalletsService(
+        config,
+        allFamiliesOff(),
+        store,
+        secrets,
+        featuresWith({ passwordWallet: false }),
+        allNetworksOn(),
+      );
       expect(await failure(off.list(ACCOUNT, { blockchain: REGTEST }))).toBe('403 WalletFamilyDisabled');
       expect((await off.list(ACCOUNT, { kind: 'passkey' })).items.map((item) => item.id)).toEqual([PASSKEY_WALLET_ID]);
     });
@@ -362,7 +371,14 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
     });
 
     it('refuses while the bitcoin family is off and for an unknown blockchain', async () => {
-      const off = new WalletsService(config, allFamiliesOff(), store, secrets, featuresWith({ passwordWallet: false }));
+      const off = new WalletsService(
+        config,
+        allFamiliesOff(),
+        store,
+        secrets,
+        featuresWith({ passwordWallet: false }),
+        allNetworksOn(),
+      );
       expect(await failure(off.createAddressWallet(ACCOUNT, { blockchain: REGTEST, addresses: [wpkhOf(1)] }))).toBe(
         '403 WalletFamilyDisabled',
       );
@@ -794,7 +810,14 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
       expect(await refusal(`wpkh(${tpub84()}/<0;1>/*)`, 'Nope')).toBe('404 EsploraNotConfigured');
       // A tpub on Bitcoin is no key of that network.
       expect(await refusal(`wpkh(${tpub84()}/<0;1>/*)`, 'Bitcoin')).toBe('400 DescriptorInvalid');
-      const off = new WalletsService(config, allFamiliesOff(), store, secrets, featuresWith({ passwordWallet: false }));
+      const off = new WalletsService(
+        config,
+        allFamiliesOff(),
+        store,
+        secrets,
+        featuresWith({ passwordWallet: false }),
+        allNetworksOn(),
+      );
       expect(
         await failure(
           off.createDescriptorWallet(ACCOUNT, { blockchain: REGTEST, descriptor: `wpkh(${tpub84()}/0/*)` }),
@@ -1007,7 +1030,14 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
         failure(check(svc, ACCOUNT, { blockchain: REGTEST, extendedKey }));
       expect(await refusal('tpub')).toBe('400 ExtendedKeyInvalid');
       expect(await refusal('x'.repeat(201))).toBe('400 ExtendedKeyInvalid');
-      const off = new WalletsService(config, allFamiliesOff(), store, secrets, featuresWith({ passwordWallet: false }));
+      const off = new WalletsService(
+        config,
+        allFamiliesOff(),
+        store,
+        secrets,
+        featuresWith({ passwordWallet: false }),
+        allNetworksOn(),
+      );
       expect(await refusal(tpub84(), off)).toBe('403 WalletFamilyDisabled');
       expect(await requests()).toBe(0);
       await owner.query(
@@ -1059,7 +1089,7 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
       );
 
       // passwordWallet on: a user whose passkey has no PRF keeps the key under the personal password
-      const password = new WalletsService(config, allFamiliesOn(), store, secrets, allFeaturesOn());
+      const password = new WalletsService(config, allFamiliesOn(), store, secrets, allFeaturesOn(), allNetworksOn());
       expect((await password.addSlot(ACCOUNT, prf.id, passphraseSlot({ id: uuid('e', 62) }))).kind).toBe('passphrase');
       await password.remove(ACCOUNT, prf.id);
       const key = await password.createPrivateKeyWallet(ACCOUNT, withPhrase(63));
@@ -1654,7 +1684,14 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
     let named: WalletsService;
 
     beforeAll(() => {
-      named = new WalletsService(config, allFamiliesOn(), store, secrets, featuresWith({ passwordWallet: false }));
+      named = new WalletsService(
+        config,
+        allFamiliesOn(),
+        store,
+        secrets,
+        featuresWith({ passwordWallet: false }),
+        allNetworksOn(),
+      );
     });
 
     const names = async (walletAccountId = ACCOUNT) =>

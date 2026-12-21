@@ -271,6 +271,14 @@ export class WalletNetworks {
     return !isWalletNetwork(networkId) || this.isEffective(networkId);
   }
 
+  // Whether a history entry with these chain transactions may be answered: only when every one of them is answered
+  // (`answers`). An entry with one transaction on a network that is not effective is withheld whole, also when its
+  // other transactions are on effective networks, so no part of it reveals the network that is off. An entry without a
+  // chain transaction (a business transaction still open, a movement of the fiat balance) belongs to no network.
+  answersChainTxs(chainTxIds: readonly { networkId: string }[]): boolean {
+    return chainTxIds.every((tx) => this.answers(tx.networkId));
+  }
+
   // The networks a client may use, by id, in the order of `WALLET_NETWORKS`.
   effectiveIds(): WalletNetwork[] {
     return WALLET_NETWORKS.filter((network) => this.isEffective(network));
