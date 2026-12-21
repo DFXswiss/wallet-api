@@ -69,7 +69,7 @@ wallet-api data alone the device cannot check that the invoice belongs to the sc
 accepted this residual trust; the security goal of scan to pay ("a dishonest sync service must not be
 able to redirect") does not hold without one more step.
 
-## 3. Closing the gap: the device asks the DFX API once
+## 3. Closing the gap: the device asks the DFX API itself
 
 The callback hands out the open invoice of a quote again. So the device can confirm the invoice itself, after the user
 confirmed, before a confirmed leaf swap and again before it signs the package (`checkSparkLnurlDirect`). For a lookup
@@ -80,7 +80,8 @@ whose offer is `openCryptoPay`:
    its own copy of the fixed host list of its environment (`sparkLnurlDirectHost`) and the path to be `…/lnurlp/<id>`
    (`LNURLP_PATH`, `sparkLnurlDirectRequest`).
 2. It sends `GET https://<host>/v1/lnurlp/cb/<id>?quote=<quote id>&amount=<msat>` (quote id from the offer, amount
-   from the invoice it decoded) and requires the answer's `pr` to equal the package's invoice, byte for byte.
+   from the invoice it decoded) and requires the answer's `pr`, trimmed, in lower case and without a `lightning:`
+   prefix, to equal the invoice it checked in lower case, the destination of the send (`callbackInvoice`).
 3. A wrong quote id gives a 4xx or another invoice, a wrong link is impossible (the id is the scanned one), so a sync
    service that substituted anything is caught and nothing is signed.
 
@@ -92,7 +93,7 @@ only when it is scanned as an LNURL or a URL whose path is `…/lnurlp/<id>`.
 For a lookup whose offer is not `openCryptoPay` (a pay request of a listed DFX API host without a quote), the device
 sends the `GET` of the pay request to the URL of the scanned text, which must name a host of its own list, then the
 `GET` of the callback that answer names, only on the same origin and with only `amount`, and requires that answer's
-`pr` to equal the invoice (`checkSparkLnurlServer`).
+`pr`, read as in point 2, to equal the invoice (`checkSparkLnurlServer`): two `GET`s per check.
 
 CORS allows the request (section 1). It is the second exception to rule 8 of [REVIEW.md](../REVIEW.md) (clients
 address only wallet-api), granted by the owner with **decision D1 of 17.12.** In `@dfx.swiss/wallet` it is the option
@@ -164,9 +165,11 @@ paid; the app says so in a clear sentence.
 
 ## 5. Owner decisions
 
-- **D1** (decided 17.12., yes; section 3): the device sends the one `GET` of the callback to the DFX host of its own
-  list itself and signs only exactly the invoice it gets; required for every send of a lookup, the second exception
-  to rule 8 of REVIEW.md.
+- **D1** (decided 17.12., yes; section 3): the device asks the DFX host of its own list itself and signs only exactly
+  the invoice it gets. It checks after the user's yes, before a confirmed leaf swap and again before it signs the
+  package; each check of an OpenCryptoPay lookup sends one `GET` of the callback, each check of another lookup two
+  (the pay request, then its callback). Required for every send of a lookup, the second exception to rule 8 of
+  REVIEW.md.
 - **D2** (decided 17.12., yes; section 4): Lightning addresses and LNURL-pay of third-party hosts are paid with the
   invoice the device fetched itself from the scanned host and checked exactly; wallet-api only classifies them and
   makes no request to such a host. The fixed list stays for OpenCryptoPay and every lookup.

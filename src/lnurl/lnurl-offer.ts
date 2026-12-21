@@ -1,6 +1,8 @@
 /**
  * What a resolved LNURL-pay target hands the app and the device (docs/spark-scan-to-pay.md, sections 2 and 3): the
- * values the app shows and the device checks before it signs. The sync service writes it; the endpoints only read it.
+ * values the device checks before it signs. What the user is shown the device takes from the scanned text and from the
+ * metadata text the invoice binds, not from the offer's `host`, `merchant`, `fiat` or `description` (section 2). The
+ * sync service writes it; the endpoints only read it.
  */
 export type ScanToPayOffer = {
   /** `openCryptoPay` for a DFX payment link (a pay request with a quote and transfer amounts). */
@@ -9,7 +11,7 @@ export type ScanToPayOffer = {
   address?: string;
   /** The URL of the pay request as the scanned text names it. */
   link: string;
-  /** Host (and port) of `link`: what the app shows as the receiver's server. */
+  /** Host (and port) of `link`. The device does not show it: it shows the host of the scanned text. */
   host: string;
   /**
    * The DFX link or payment id of the callback (`…/lnurlp/cb/<id>`). The device does not read it: it takes host and
@@ -22,14 +24,17 @@ export type ScanToPayOffer = {
   metadata: string;
   /** The `text/plain` entry of `metadata`: what the merchant says the payment is for. */
   description: string;
-  /** Names the pay request gives (DFX: `displayName`, `recipient.name`); shown only next to `description`. */
+  /**
+   * Names the pay request gives (DFX: `displayName`, `recipient.name`). The device does not show them: it shows payee
+   * and fiat amount only from the metadata text of a DFX payment link of a host on its own list, and none otherwise.
+   */
   merchant?: { displayName?: string; recipientName?: string };
   /** Smallest and largest amount, millisatoshi; equal for a fixed amount. */
   minSendableMsat: number;
   maxSendableMsat: number;
   /** OpenCryptoPay: the quote the invoice belongs to. */
   quote?: { id: string; expiresAt: string; paymentId?: string };
-  /** OpenCryptoPay: the requested amount in fiat. */
+  /** OpenCryptoPay: the requested amount in fiat. The device does not show it (see `merchant`). */
   fiat?: { asset: string; amount: number };
   /** The invoice of the callback, checked: amount, description hash, network and expiry. */
   invoice?: {
