@@ -20,7 +20,6 @@ import { allNetworksOn } from './wallet-networks.fixtures';
 
 // POST /v1/wallet/bitcoin/:blockchain/account: the per-account budget applies after the guards and the ValidationPipe
 // and before the service, so a refused request reads and writes nothing in the database.
-
 describe('POST /v1/wallet/bitcoin/:blockchain/account per-account limit', () => {
   let app: INestApplication;
   // The shape ChainService.account answers: the history rows and what the route read alongside on the same snapshot

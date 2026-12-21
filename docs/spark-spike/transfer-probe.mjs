@@ -15,52 +15,24 @@ const sdk = createRequire(import.meta.url)('@breeztech/breez-sdk-spark/nodejs');
 const DELAY = Number(process.env.DELAY_MS || 0);
 
 const SPARK_METHODS = [
-  'getIdentityPublicKey',
-  'getPublicKeyForLeaf',
-  'getStaticDepositPublicKey',
-  'signAuthenticationChallenge',
-  'signMessage',
-  'signLeafRefundSpend',
-  'signFrost',
-  'prepareTransfer',
-  'prepareClaim',
-  'prepareLightningReceive',
-  'prepareStaticDeposit',
-  'startStaticDepositRefund',
-  'signStaticDepositRefund',
-  'startWatchtowerExitRecovery',
-  'signWatchtowerExitRecovery',
-  'signSparkInvoice',
-  'prepareTokenTransaction',
-  'prepareStaticDepositClaim',
+  'getIdentityPublicKey', 'getPublicKeyForLeaf', 'getStaticDepositPublicKey', 'signAuthenticationChallenge',
+  'signMessage', 'signLeafRefundSpend', 'signFrost', 'prepareTransfer', 'prepareClaim', 'prepareLightningReceive',
+  'prepareStaticDeposit', 'startStaticDepositRefund', 'signStaticDepositRefund', 'startWatchtowerExitRecovery',
+  'signWatchtowerExitRecovery', 'signSparkInvoice', 'prepareTokenTransaction', 'prepareStaticDepositClaim',
 ];
 const BREEZ_METHODS = [
-  'derivePublicKey',
-  'signEcdsa',
-  'signEcdsaRecoverable',
-  'encryptEcies',
-  'decryptEcies',
-  'signHashSchnorr',
-  'hmacSha256',
+  'derivePublicKey', 'signEcdsa', 'signEcdsaRecoverable', 'encryptEcies', 'decryptEcies', 'signHashSchnorr', 'hmacSha256',
 ];
 
 const encode = (value) =>
   JSON.stringify(value, (_key, x) =>
-    typeof x === 'bigint'
-      ? { $big: x.toString() }
-      : x instanceof Uint8Array
-        ? { $u8: Buffer.from(x).toString('hex') }
-        : x,
+    typeof x === 'bigint' ? { $big: x.toString() } : x instanceof Uint8Array ? { $u8: Buffer.from(x).toString('hex') } : x,
   );
 const decode = (text) =>
   text === undefined
     ? undefined
     : JSON.parse(text, (_key, x) =>
-        x && x.$big !== undefined
-          ? BigInt(x.$big)
-          : x && x.$u8 !== undefined
-            ? new Uint8Array(Buffer.from(x.$u8, 'hex'))
-            : x,
+        x && x.$big !== undefined ? BigInt(x.$big) : x && x.$u8 !== undefined ? new Uint8Array(Buffer.from(x.$u8, 'hex')) : x,
       );
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -90,12 +62,7 @@ async function open(who, delayed = true) {
   const signers = sdk.defaultExternalSigners(mnemonic(who), null, 'regtest', 0);
   const breez = delayed ? proxy(who, 'breez', signers.breezSigner, BREEZ_METHODS) : signers.breezSigner;
   const spark = delayed ? proxy(who, 'spark', signers.sparkSigner, SPARK_METHODS) : signers.sparkSigner;
-  const wallet = await sdk.connectWithSigner(
-    sdk.defaultServerConfig('regtest'),
-    breez,
-    spark,
-    `./probe-${who}-${DELAY}`,
-  );
+  const wallet = await sdk.connectWithSigner(sdk.defaultServerConfig('regtest'), breez, spark, `./probe-${who}-${DELAY}`);
   return { wallet, signers };
 }
 

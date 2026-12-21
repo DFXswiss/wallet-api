@@ -20,7 +20,6 @@ import { allNetworksOn } from './wallet-networks.fixtures';
 
 // POST /v1/wallet/bitcoin/:blockchain/prepare: the per-account budget applies after the guards and the
 // ValidationPipe and before the service, so a refused request reads nothing from the database.
-
 describe('POST /v1/wallet/bitcoin/:blockchain/prepare per-account limit', () => {
   let app: INestApplication;
   const service = {
