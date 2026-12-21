@@ -19,6 +19,7 @@ import { SparkModule } from '../../src/spark/spark.module';
 import { SparkService } from '../../src/spark/spark.service';
 import { SparkStore } from '../../src/spark/spark.store';
 import { featuresWith } from '../wallet-features.fixtures';
+import { allNetworksOn } from '../wallet-networks.fixtures';
 
 // The answer of `POST /v1/wallet/spark/send/:id/confirm/begin` (README.md, "Transaction confirmation", "Spark sends"):
 // the WebAuthn options of a passkey account, or the challenge of the e-mail login of an e-mail account, each with
@@ -30,13 +31,17 @@ const SEND = '00000000-0000-4000-8000-000000000002';
 const CLIENT = { key: 'client', networkKey: 'network' };
 
 function setup(begun: () => Promise<unknown>) {
-  const spark = { beginConfirmation: jest.fn(begun) };
+  const spark = {
+    beginConfirmation: jest.fn(begun),
+    send: jest.fn(async () => ({ id: SEND, destination: 'sp1example' })),
+  };
   const clients = { keysOf: jest.fn(() => CLIENT) };
   const begins = { take: jest.fn() };
   const controller = new SparkConfirmationController(
     spark as unknown as SparkService,
     clients as unknown as ClientKeyService,
     begins as unknown as ConfirmationBeginLimiter,
+    allNetworksOn(),
   );
   const request = {
     walletAccountId: ACCOUNT,

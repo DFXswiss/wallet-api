@@ -27,6 +27,8 @@ import { VALID_SPARK_ADDRESS } from '../spark-address.fixtures';
 import { BOLT11_SPEC, BOLT11_TIMESTAMP, bolt11Invoice } from '../spark/bolt11.fixtures';
 import { allFamiliesOn, launchFamilies } from '../wallet-families.fixtures';
 import { featuresWith } from '../wallet-features.fixtures';
+import { WalletNetworks } from '../../src/config/wallet-networks';
+import { allNetworksOn } from '../wallet-networks.fixtures';
 
 const ACCOUNT = '00000000-0000-4000-8000-0000000000d1';
 const ADDRESS = p2wpkh(1, MAINNET_PARAMS);
@@ -54,6 +56,7 @@ async function start(
   const moduleRef = await Test.createTestingModule({
     controllers: [DestinationController],
     providers: [
+      { provide: WalletNetworks, useValue: allNetworksOn() },
       { provide: WalletFeatures, useValue: featuresWith({ destinationCheck: options.enabled ?? true }) },
       { provide: WalletFamilies, useValue: options.families ?? allFamiliesOn() },
       { provide: WalletLookups, useValue: lookups },

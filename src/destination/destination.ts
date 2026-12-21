@@ -77,6 +77,12 @@ export type DestinationContext = {
   /** The switches of the two families a destination can belong to. */
   families: { bitcoin: boolean; spark: boolean };
   /**
+   * The effective networks of the spark family (README.md, "Wallet networks"): a Spark address needs `spark`, a BOLT11
+   * invoice, an LNURL-pay and a Lightning address need `lightning`. A network that is off is answered like a family
+   * that is off. Absent: both follow the spark family, as before the network switches.
+   */
+  networks?: { spark: boolean; lightning: boolean };
+  /**
    * The LNURL lookup: off (absent or `enabled` false) every LNURL and Lightning address is refused as before stage 2;
    * on, an LNURL-pay or Lightning address of a reachable host is answered with its `resolver`.
    */
@@ -98,6 +104,16 @@ function isLookup(text: string): boolean {
   return LNURL.test(target) || LNURL_SCHEME.test(target) || LIGHTNING_ADDRESS.test(target);
 }
 
+/** Whether the wallet pays Spark transfers here: the spark family and the network Spark. */
+function sparkOn(context: DestinationContext): boolean {
+  return context.families.spark && (context.networks?.spark ?? true);
+}
+
+/** Whether the wallet pays Lightning here (invoices, LNURL-pay, Lightning addresses): the spark family and Lightning. */
+function lightningOn(context: DestinationContext): boolean {
+  return context.families.spark && (context.networks?.lightning ?? true);
+}
+
 /** True for a BOLT11 invoice of this service's Spark network that has not expired: one a send can still pay. */
 function isPayableInvoice(input: SparkInput, now: number): boolean {
   return input.kind === 'bolt11' && input.network === sparkNetwork() && bolt11ExpiresAt(input.invoice).getTime() > now;
@@ -109,6 +125,10 @@ function sparkAnswer(input: SparkInput, context: DestinationContext): Destinatio
   }
   if (input.network !== sparkNetwork()) {
     throw WalletErrors.destinationOtherNetwork();
+  }
+  // Spark and Lightning are switched apart, though both run on the one Spark wallet.
+  if (!(input.kind === 'sparkAddress' ? sparkOn(context) : lightningOn(context))) {
+    throw WalletErrors.destinationUnsupported();
   }
   if (input.kind === 'sparkAddress') {
     return { kind: 'sparkAddress', family: 'spark', normalized: input.destination };
@@ -166,7 +186,7 @@ function lnurlAnswer(
   if ('refused' in read) {
     throw read.refused === 'notPay' ? WalletErrors.destinationUnsupported() : WalletErrors.destinationUnrecognized();
   }
-  if (!context.families.spark) {
+  if (!lightningOn(context)) {
     throw WalletErrors.destinationUnsupported();
   }
   const reachable = lnurl.hosts.reachable(read.target.url);
@@ -188,7 +208,7 @@ function lnurlAnswer(
  * value and for one that would be refused: the URI's address is paid instead.
  */
 function lookupBesideAddress(value: string, context: DestinationContext): DestinationAnswer | undefined {
-  if (!context.families.spark || !context.lnurl?.enabled) {
+  if (!lightningOn(context) || !context.lnurl?.enabled) {
     return undefined;
   }
   const read = readLnurlTarget(value);
@@ -274,7 +294,7 @@ export function classifyDestination(input: string, context: DestinationContext):
     throw WalletErrors.destinationUnsupported();
   }
   const lightning = uri.lightning === null ? undefined : readSparkInput(uri.lightning);
-  if (lightning && context.families.spark && isPayableInvoice(lightning, context.now)) {
+  if (lightning && lightningOn(context) && isPayableInvoice(lightning, context.now)) {
     return withUriAmount(sparkAnswer(lightning, context), uri.amountSats);
   }
   if (uri.lightning !== null) {

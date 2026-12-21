@@ -1,6 +1,7 @@
 import { REGTEST_ENVIRONMENTS } from '../../bitcoin/chain/chain-networks';
 import type { WalletEnvironment } from '../../config/environment';
 import { readWalletFeatures } from '../../config/wallet-features';
+import { readWalletNetworks } from '../../config/wallet-networks';
 import { SHARED_ENVIRONMENTS, readWaystoneLiveConfig } from '../../waystone/live/live-config';
 import { switchesOf } from '../config';
 import type { SyncLogger } from '../logger';
@@ -22,6 +23,11 @@ export type WaystoneModuleDependencies = {
   readToken?: (path: string) => Promise<string>;
   /** `waystoneWelcomeGrant` of the environment; tests pass their own, production reads the config. */
   grantEnabled?: (environment: WalletEnvironment) => boolean;
+  /**
+   * The switch of the network `Waystone` (README.md, "Wallet networks") of the environment's own file, as wallet-api reads
+   * it (`createWalletNetworks`); tests pass their own, production reads the config.
+   */
+  networkEnabled?: (environment: WalletEnvironment) => boolean;
 };
 
 /**
@@ -61,9 +67,18 @@ export function waystoneModule(deps: WaystoneModuleDependencies = {}): SyncModul
   const enabled = deps.enabled ?? ((environment: WalletEnvironment) => readWalletFeatures(environment).waystoneRegtest);
   const grantEnabled =
     deps.grantEnabled ?? ((environment: WalletEnvironment) => readWalletFeatures(environment).waystoneWelcomeGrant);
+  const networkEnabled =
+    deps.networkEnabled ?? ((environment: WalletEnvironment) => readWalletNetworks(environment).Waystone);
   return ({ env, config, db, log }) => {
     // The switches of the switch file (`switchesOf`); the environment lists below still read `ENVIRONMENT`.
     if (!enabled(switchesOf(config))) {
+      return { jobs: [] };
+    }
+    // The network switch fails closed for the sync part as well: no node is read, no queued payment is handed on and no
+    // welcome grant is signed while `Waystone` is off, whatever the feature says. Nothing stored is changed; it goes on
+    // once the switch is on again.
+    if (!networkEnabled(config.environment)) {
+      log.warn('waystone regtest node not synced: the network Waystone is switched off');
       return { jobs: [] };
     }
     if (!REGTEST_ENVIRONMENTS.includes(config.environment)) {

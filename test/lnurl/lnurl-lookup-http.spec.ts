@@ -19,6 +19,8 @@ import { LnurlModule } from '../../src/lnurl/lnurl.module';
 import { LnurlService } from '../../src/lnurl/lnurl.service';
 import { allFamiliesOn, launchFamilies } from '../wallet-families.fixtures';
 import { LINK } from './lnurl.fixtures';
+import { WalletNetworks } from '../../src/config/wallet-networks';
+import { allNetworksOn } from '../wallet-networks.fixtures';
 
 const ACCOUNT = '00000000-0000-4000-8000-0000000000f1';
 const ID = '00000000-0000-4000-8000-0000000000f2';
@@ -48,6 +50,7 @@ async function start(options: { families?: WalletFamilies; lnurl?: boolean; foun
   const moduleRef = await Test.createTestingModule({
     controllers: [LnurlLookupController],
     providers: [
+      { provide: WalletNetworks, useValue: allNetworksOn() },
       { provide: WalletFamilies, useValue: options.families ?? allFamiliesOn() },
       { provide: WalletLookups, useValue: new WalletLookups({ lnurl: options.lnurl ?? true, ens: false }) },
       { provide: SessionAccountService, useValue: accounts },

@@ -12,6 +12,7 @@ import { withSwitches } from '../environment-switches.fixtures';
 import { freshSchema, syncDatabase, testDatabaseUrl } from '../sync/support/database';
 import { MemoryLogger } from '../sync/support/fakes';
 import { featuresWith } from '../wallet-features.fixtures';
+import { allNetworksOn } from '../wallet-networks.fixtures';
 
 // The Spark wallet (Lightning) as a holding of the pre-computed portfolio (README.md, "Portfolio"): while the spark
 // family is on, the account's Spark wallet is one of its wallets, its stored balance is the holding `Spark:BTC` of the
@@ -225,6 +226,7 @@ describe('the Spark wallet in the portfolio', () => {
         new ApiPortfolioStore(api),
         featuresWith({ portfolioHistory: true }) as WalletFeatures,
         new WalletFamilies({ bitcoin: true, spark, evm: false }),
+        allNetworksOn(new WalletFamilies({ bitcoin: true, spark, evm: false })),
       );
     await expect(service(true).portfolio(A, 'chf', NOW * 1000)).resolves.toMatchObject({
       state: 'synced',

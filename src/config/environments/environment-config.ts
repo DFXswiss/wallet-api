@@ -1,6 +1,7 @@
 import type { WalletFamily } from '../wallet-families';
 import type { WalletFeature } from '../wallet-features';
 import type { WalletLookupSwitches } from '../wallet-lookups';
+import type { WalletNetwork } from '../wallet-networks';
 
 // The configuration of one environment that belongs in the repository. Secrets and deployment wiring stay in
 // environment variables (README.md, section "Configuration").
@@ -15,8 +16,14 @@ import type { WalletLookupSwitches } from '../wallet-lookups';
 //
 // `walletFeatures`: one switch per feature that is deployed switched off until it is released
 // (src/config/wallet-features.ts), true = on, false = off. Like the families, every feature must be set.
+//
+// `walletNetworks`: one activation switch per network of the wallet (src/config/wallet-networks.ts), true = on,
+// false = off, so one network can be switched off without its family. A network is offered only while its switch is
+// on and its family, the environment and, for Waystone, the feature `waystoneRegtest` allow it as well. Like the
+// families, every network must be set.
 export interface EnvironmentConfig {
   walletFamilies: Record<WalletFamily, boolean>;
+  walletNetworks: Record<WalletNetwork, boolean>;
   walletLookups: WalletLookupSwitches;
   walletFeatures: Record<WalletFeature, boolean>;
 }
