@@ -134,6 +134,8 @@ function setup(
     claimSource?: false | 'none';
     lightningAddress?: typeof CONFIG.lightningAddress;
     addresses?: SparkAddresses;
+    /** The switches of the networks Spark and Lightning; absent: both run. */
+    networks?: { spark: boolean; lightning: boolean };
   } = {},
 ) {
   // The wallets' own leaves and their values; `leaf-a` is the one leaf of the fake SDK's package (1000 + 3 sats).
@@ -240,6 +242,7 @@ function setup(
       ...(options.lightningAddress ? { lightningAddress: options.lightningAddress } : {}),
     },
     addresses: options.addresses,
+    ...(options.networks ? { networks: options.networks } : {}),
     loader: loader as unknown as SparkSdkLoader,
     bridge: bridge as unknown as SignBridge,
     store: store as unknown as SparkSyncStore,
@@ -1455,6 +1458,41 @@ describe('SparkWallets jobs', () => {
     status: 'requested',
     package: null,
     signature: null,
+  });
+
+  // The networks Spark and Lightning (README.md, "Wallet networks"): an open request of a network that is switched off
+  // is not run, the other network's are; the wallet itself (session, sync, claims) serves both.
+  describe.each([
+    ['nothing', { spark: true, lightning: true }, ['r1', 'r3'], ['s1', 's2']],
+    ['Lightning', { spark: true, lightning: false }, ['r3'], ['s1']],
+    ['Spark', { spark: false, lightning: true }, ['r1'], ['s2']],
+    ['both', { spark: false, lightning: false }, [], []],
+  ])('open requests while %s is switched off', (_name, networks, receives, sends) => {
+    it('runs only the receives and sends of the networks that are on', async () => {
+      const { wallets, store, sdk } = await opened({ networks });
+      store.openReceives.mockResolvedValue([
+        { id: 'r1', accountId: A, method: 'bolt11', amountSats: 1000, description: null },
+        { id: 'r3', accountId: A, method: 'sparkAddress', amountSats: null, description: null },
+        // A method the endpoints name no network for never runs, whatever the switches say.
+        { id: 'r9', accountId: A, method: 'somethingNew', amountSats: null, description: null },
+      ]);
+      store.openSends.mockResolvedValue([requested('s1', 'spark1x', 1000), requested('s2', 'lnbc1', null)]);
+      sdk.receivePayment.mockResolvedValue({ paymentRequest: 'x' });
+      await wallets.requests();
+      await wallets.idle();
+      const asked = sdk.receivePayment.mock.calls.map(
+        ([request]: [{ paymentMethod: { type: string } }]) => request.paymentMethod.type,
+      );
+      expect(asked).toEqual(receives.map((id) => (id === 'r1' ? 'bolt11Invoice' : 'sparkAddress')));
+      const prepared = sdk.prepareSendPayment.mock.calls.map(
+        ([request]: [{ paymentRequest: { input: string } }]) => request.paymentRequest.input,
+      );
+      expect(prepared).toEqual(sends.map((id) => (id === 's1' ? 'spark1x' : 'lnbc1')));
+      // The wallet stays open and is synced whatever the networks say.
+      await wallets.syncAll();
+      await wallets.idle();
+      expect(store.setWalletState).toHaveBeenCalled();
+    });
   });
 
   it('prepares a package as a send job and stores it encoded with its transfer id, with or without an amount', async () => {

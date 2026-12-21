@@ -3,8 +3,11 @@ import {
   SPARK_JOBS,
   SPARK_PURGE_INTERVAL_MS,
   claimLeafSources,
+  readSparkNetworks,
   sparkModule,
+  walletsConfig,
 } from '../../../src/sync/spark/spark-module';
+import { lnurlDomainOf } from '../../../src/sync/spark/spark-config';
 import { type SyncContext, runFromProcess } from '../../../src/sync/sync-app';
 import { SyncMetrics } from '../../../src/sync/metrics';
 import { withSwitchesAsync } from '../../environment-switches.fixtures';
@@ -236,6 +239,72 @@ describe('Spark module of the sync service', () => {
     await job?.run();
     expect((on.db as unknown as RecordingDb).calls).toEqual([]);
     await module.stop?.();
+  });
+
+  // The network Lightning (README.md, "Wallet networks"): no Lightning address is registered while it is off; the
+  // shared jobs of the one Spark wallet stay while either network is on.
+  it.each([
+    ['both on', { spark: true, lightning: true }, true],
+    ['Lightning off', { spark: true, lightning: false }, false],
+    ['Spark off', { spark: false, lightning: true }, true],
+    ['both off', { spark: false, lightning: false }, false],
+  ])('has the job spark.address with %s only while Lightning is on', async (_name, networks, address) => {
+    const loader = { load: jest.fn() } as unknown as SparkSdkLoader;
+    const on = context();
+    on.env = { ...on.env, SPARK_LIGHTNING_ADDRESS_DOMAIN: 'dfx.swiss', SPARK_LNURL_SERVER_ADDRESS: '10.0.3.7' };
+    const module = await sparkModule({
+      loader,
+      sparkEnabled: () => true,
+      lightningAddressEnabled: () => true,
+      networks: () => networks,
+    })(on);
+    const names = module.jobs.map((job) => job.name);
+    expect(names.includes(SPARK_JOBS.address)).toBe(address);
+    expect(names).toEqual(expect.arrayContaining([SPARK_JOBS.sessions, SPARK_JOBS.sync, SPARK_JOBS.requests]));
+    const warnings = (on.log as MemoryLogger).messages('warn');
+    expect(warnings.includes('spark lightning address not registered: the network Lightning is switched off')).toBe(
+      !address,
+    );
+    await module.stop?.();
+  });
+
+  // Lightning off: the wallets are built without the Lightning address, so no SDK instance gets its domain (step L0).
+  it.each([
+    ['both on', { spark: true, lightning: true }, 'http://dfx.swiss'],
+    ['Lightning off', { spark: true, lightning: false }, undefined],
+    ['Spark off', { spark: false, lightning: true }, 'http://dfx.swiss'],
+    ['both off', { spark: false, lightning: false }, undefined],
+  ])(
+    'builds the wallets with the Lightning-address domain with %s only while Lightning is on',
+    (_name, networks, domain) => {
+      const lightningAddress = { domain: 'dfx.swiss', serverAddress: '10.0.3.7' };
+      const config = walletsConfig({ enabled: true, lightningAddress }, networks);
+      expect(lnurlDomainOf(config.lightningAddress as never)).toBe(domain);
+      expect(config.enabled).toBe(true);
+    },
+  );
+
+  // The production wiring without an injected `networks`: the switches of the environment file (set by the test).
+  it.each([
+    [true, true],
+    [true, false],
+    [false, true],
+    [false, false],
+  ])('reads Spark %p and Lightning %p from the environment file by default', async (Spark, Lightning) => {
+    await withSwitchesAsync('stg', { walletNetworks: { Spark, Lightning } }, async () => {
+      expect(readSparkNetworks('stg')).toEqual({ spark: Spark, lightning: Lightning });
+      const on = context();
+      on.env = { ...on.env, SPARK_LIGHTNING_ADDRESS_DOMAIN: 'dfx.swiss', SPARK_LNURL_SERVER_ADDRESS: '10.0.3.7' };
+      const module = await sparkModule({
+        loader: { load: jest.fn() } as unknown as SparkSdkLoader,
+        sparkEnabled: () => true,
+        lightningAddressEnabled: () => true,
+      })(on);
+      const names = module.jobs.map((job) => job.name);
+      expect(names.includes(SPARK_JOBS.address)).toBe(Lightning);
+      expect(names).toEqual(expect.arrayContaining([SPARK_JOBS.sessions, SPARK_JOBS.sync, SPARK_JOBS.requests]));
+      await module.stop?.();
+    });
   });
 
   it('wakes the jobs and the waiting signer calls on the notifications of wallet-api', async () => {
