@@ -3,6 +3,7 @@ import {
   SPARK_JOBS,
   SPARK_PURGE_INTERVAL_MS,
   claimLeafSources,
+  readSparkNetworks,
   sparkModule,
   walletsConfig,
 } from '../../../src/sync/spark/spark-module';
@@ -283,17 +284,27 @@ describe('Spark module of the sync service', () => {
     },
   );
 
-  it('reads the network switches of the environment file by default (set by the test)', async () => {
-    const loader = { load: jest.fn() } as unknown as SparkSdkLoader;
-    for (const Lightning of [true, false]) {
+  // The production wiring without an injected `networks`: the switches of the environment file (set by the test).
+  it.each([
+    [true, true],
+    [true, false],
+    [false, true],
+    [false, false],
+  ])('reads Spark %p and Lightning %p from the environment file by default', async (Spark, Lightning) => {
+    await withSwitchesAsync('stg', { walletNetworks: { Spark, Lightning } }, async () => {
+      expect(readSparkNetworks('stg')).toEqual({ spark: Spark, lightning: Lightning });
       const on = context();
       on.env = { ...on.env, SPARK_LIGHTNING_ADDRESS_DOMAIN: 'dfx.swiss', SPARK_LNURL_SERVER_ADDRESS: '10.0.3.7' };
-      const module = await withSwitchesAsync('stg', { walletNetworks: { Lightning } }, () =>
-        sparkModule({ loader, sparkEnabled: () => true, lightningAddressEnabled: () => true })(on),
-      );
-      expect(module.jobs.map((job) => job.name).includes(SPARK_JOBS.address)).toBe(Lightning);
+      const module = await sparkModule({
+        loader: { load: jest.fn() } as unknown as SparkSdkLoader,
+        sparkEnabled: () => true,
+        lightningAddressEnabled: () => true,
+      })(on);
+      const names = module.jobs.map((job) => job.name);
+      expect(names.includes(SPARK_JOBS.address)).toBe(Lightning);
+      expect(names).toEqual(expect.arrayContaining([SPARK_JOBS.sessions, SPARK_JOBS.sync, SPARK_JOBS.requests]));
       await module.stop?.();
-    }
+    });
   });
 
   it('wakes the jobs and the waiting signer calls on the notifications of wallet-api', async () => {

@@ -55,9 +55,18 @@ export type SparkModuleDependencies = {
 };
 
 /**
+ * The switches of the networks Spark and Lightning of the environment's own file (`walletNetworks.Spark`,
+ * `walletNetworks.Lightning`), as wallet-api reads them (`createWalletNetworks`): the default of `networks`.
+ */
+export function readSparkNetworks(environment: WalletEnvironment): { spark: boolean; lightning: boolean } {
+  const switches = readWalletNetworks(environment);
+  return { spark: switches.Spark, lightning: switches.Lightning };
+}
+
+/**
  * The configuration the wallets are built with: while the network Lightning is switched off, without the Lightning
- * address, so the SDK instances are built without its domain (step L0 of docs/lightning-address.md) and no sync asks for
- * a metadata signature of the LNURL server; otherwise as read.
+ * address, so the SDK instances are built without its domain (step L0 of docs/lightning-address.md) and no sync asks
+ * for a metadata signature of the LNURL server; otherwise as read.
  */
 export function walletsConfig<T extends { lightningAddress?: unknown }>(spark: T, networks: { lightning: boolean }): T {
   return networks.lightning ? spark : { ...spark, lightningAddress: undefined };
@@ -111,13 +120,7 @@ export function sparkModule(deps: SparkModuleDependencies = { loader: new SparkS
         : undefined;
     // The networks Spark and Lightning are switched apart: the session, the sync and the claims of a wallet serve both
     // and run while the spark family is on; what belongs to one network runs only while its switch is on.
-    const networks = (
-      deps.networks ??
-      ((environment: WalletEnvironment) => {
-        const switches = readWalletNetworks(environment);
-        return { spark: switches.Spark, lightning: switches.Lightning };
-      })
-    )(config.environment);
+    const networks = (deps.networks ?? readSparkNetworks)(config.environment);
     // The Lightning address (docs/lightning-address.md): its job exists only while the feature is on and the network
     // Lightning is switched on; no address is registered and no signature asked for while Lightning is off.
     if (spark.lightningAddress && !networks.lightning) {

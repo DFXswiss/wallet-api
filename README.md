@@ -297,9 +297,10 @@ switched off it registers no Lightning address and asks the device for no signat
 or send of an invoice: no invoice is requested, no send to an invoice is prepared, swapped or published. While `Spark`
 is switched off the same holds for receives at and sends to a Spark address. Such a request is treated like any request
 no wallet takes up: it fails with `no-session` after `SPARK_REQUEST_TIMEOUT_SECONDS`, and a prepared or signed send
-expires at its `expires_at`; the device starts a new one once the switch is on again. The Bitcoin sync keeps syncing the blockchains of `SYNC_BITCOIN_BLOCKCHAINS` whatever their
-switches say; that list belongs to the deployment. Nothing of a switched-off Bitcoin network reaches a client then,
-because every route and list of wallet-api withholds it as described above.
+expires at its `expires_at`; the device starts a new one once the switch is on again. The Bitcoin sync keeps syncing the
+blockchains of `SYNC_BITCOIN_BLOCKCHAINS` whatever their switches say; that list belongs to the deployment. Nothing of a
+switched-off Bitcoin network reaches a client then, because every route and list of wallet-api withholds it as described
+above.
 
 `PUT /v1/wallet/addresses` answers 403 `WalletNetworkDisabled` after the session and family checks unless one of the
 networks of the address is effective, and `GET /v1/wallet/addresses` lists an address only then: a `bitcoin` address by
@@ -1617,8 +1618,8 @@ and any other work. While it is on, every route requires a wallet session (`Auth
 `:blockchain` is a blockchain of the environment (section "Bitcoin networks" below): `Bitcoin` or `BitcoinMutinynet`
 on `dev`, `stg`, and `prd` alike, and also `BitcoinTestnet4` or `BitcoinRegtest` on `loc`; any other id answers 404
 `EsploraNotConfigured`. A blockchain of the environment whose switch in `walletNetworks` is off answers 403
-`WalletNetworkDisabled` (section "Wallet networks"). For `prepare` and `submit` a known id the sync service does not sync
-answers 503 `ChainSyncStale`. Wallet addresses must be P2WPKH on that
+`WalletNetworkDisabled` (section "Wallet networks"). For `prepare` and `submit` a known id the sync service does not
+sync answers 503 `ChainSyncStale`. Wallet addresses must be P2WPKH on that
 network (`bc1q`, `tb1q`, `bcrt1q`); bech32 addresses are accepted in all lower or all upper case and are returned in
 lower case. All amounts are integer sats.
 

@@ -87,7 +87,6 @@ describe('BitcoinFamilyGuard', () => {
     }
   });
 
-  // An unknown id, a network of another family and a route without :blockchain keep the answer of the route itself.
   // A network the environment does not answer at all keeps the 404 of its route, also while its switch is off.
   it('lets testnet4 and regtest through on dev to their 404, and refuses a switched-off network dev answers', () => {
     const families = allFamiliesOn();
@@ -99,6 +98,7 @@ describe('BitcoinFamilyGuard', () => {
     expect(subject.canActivate(routeOf('Bitcoin'))).toBe(true);
   });
 
+  // An unknown id, a network of another family and a route without :blockchain keep the answer of the route itself.
   it.each([['Litecoin'], ['Waystone'], ['Spark'], ['__proto__'], [undefined]])('lets %p through', (blockchain) => {
     const subject = guard(allFamiliesOn(), { Waystone: false, Spark: false, Lightning: false });
     expect(subject.canActivate(routeOf(blockchain))).toBe(true);

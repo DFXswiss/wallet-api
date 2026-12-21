@@ -705,8 +705,9 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
   second, and so on. The endpoints check that cap under a lock per account, so requests that arrive at the same time
   cannot pass it together.
 - **What the SDK reaches.** The Spark operators, the SSP and Breez (with the API key), and, while `lightningAddress` is
-  on and the network `Lightning` is switched on (README.md, "Wallet networks"), the environment's LNURL server for the register of the job `spark.address` (below); nothing else. While it is
-  off, the SDK is built without an LNURL server (`lnurlDomain` unset): the SDK's mainnet preset names Breez's hosted
+  on and the network `Lightning` is switched on (README.md, "Wallet networks"), the environment's LNURL server for the
+  register of the job `spark.address` (below); nothing else. While it is off, the SDK is built without an LNURL server
+  (`lnurlDomain` unset): the SDK's mainnet preset names Breez's hosted
   one, and with a domain every `syncWallet` would read the wallet's Lightning address there with a request the
   identity key signs, on a client of the SDK's own that `withLnurlClient` does not replace
   ([spark-spike.md](spark-spike.md), section 7; `test/sync/spark/spark-sdk-lnurl.db-spec.ts` runs such a sync with the
@@ -792,9 +793,10 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
   stopped (from the newest page again after each open; at most 20 pages of 50 per sync); `spark.requests`
   expires overdue sign requests, packages and requests without a session, creates invoices and addresses, prepares send
   packages (`buildUnsignedTransferPackage`) and publishes the ones the device signed (`publishSignedTransferPackage`);
-  `spark.purge` removes closed sign requests after a day; `spark.address` (only while `lightningAddress` is on and the network
-  `Lightning` is switched on, at the interval of `spark.sessions`) registers the Lightning addresses. Errors are stored as short codes, never as SDK text. The
-  database listener runs `spark.sessions` on `spark_session` and `spark.requests` on `spark_receive` and `spark_send`.
+  `spark.purge` removes closed sign requests after a day; `spark.address` (only while `lightningAddress` is on and the
+  network `Lightning` is switched on, at the interval of `spark.sessions`) registers the Lightning addresses. Errors are
+  stored as short codes, never as SDK text. The database listener runs `spark.sessions` on `spark_session` and
+  `spark.requests` on `spark_receive` and `spark_send`.
 - **Sign context.** The device signs a FROST share only for a refund transaction it built itself, from the data of
   the leaves it signs for, and checks that data again ([spark-spike.md](spark-spike.md), section 6.3). This service
   hands it over (`sign-context.ts`): with the package of a send (`sign_context` of the send, purpose `send`), and with
