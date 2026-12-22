@@ -53,7 +53,7 @@ Check every pull request for each of these points; each one that is not met is a
    the package, and goes on only if the answer's invoice is the one of the package. For an OpenCryptoPay link each check
    is one `GET` of the link's callback (`/v1/lnurlp/cb/<id>?amount=&quote=`); for every other lookup it is the `GET` of
    the pay request at the URL of the scanned text, then the `GET` of the callback that answer names, only on the same
-   origin and with only `amount` added. Host and link id come from the scanned text, never from a server answer, and
+   origin, without user info, and with only `amount` added. Host and link id come from the scanned text, never from a server answer, and
    the host from the fixed list per environment in `@dfx.swiss/wallet` (`SPARK_LNURL_DIRECT_HOSTS`); the requests carry
    no login, no wallet data and no payer data, and their answers are used for this check only. For a Lightning address
    or an LNURL-pay of a third-party server (owner decision D2, reversed flow) the device itself sends the `GET` of the
@@ -64,7 +64,8 @@ Check every pull request for each of these points; each one that is not met is a
    one it hands to wallet-api as the destination and the only one it signs. wallet-api makes no request to such a host
    and stores no lookup of it. Every other DFX API request of the wallet for scan to pay (a lookup, a renewal) stays
    with the sync service; a client change that sends one, that takes host or link id from a server answer, or that
-   takes a callback from anything but the pay request the device fetched itself, is a defect.
+   takes a callback from a server answer other than the pay request the device fetched itself, is a defect; the
+   OpenCryptoPay callback is the one the device builds from the scanned link.
 9. A document that contradicts the rule is corrected in the same pull request.
 
 ## Every API call within 100 ms

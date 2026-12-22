@@ -92,7 +92,8 @@ only when it is scanned as an LNURL or a URL whose path is `…/lnurlp/<id>`.
 
 For a lookup whose offer is not `openCryptoPay` (a pay request of a listed DFX API host without a quote), the device
 sends the `GET` of the pay request to the URL of the scanned text, which must name a host of its own list, then the
-`GET` of the callback that answer names, only on the same origin and with only `amount`, and requires that answer's
+`GET` of the callback that answer names, only on the same origin, without user info, and with only `amount`, and
+requires that answer's
 `pr`, read as in point 2, to equal the invoice (`checkSparkLnurlServer`): two `GET`s per check.
 
 CORS allows the request (section 1). It is the second exception to rule 8 of [REVIEW.md](../REVIEW.md) (clients

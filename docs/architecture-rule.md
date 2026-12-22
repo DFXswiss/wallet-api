@@ -117,8 +117,8 @@ item of this list):
     its own fixed list, host and link id from the scanned text, signs only on exact match": for a lookup, after the
     user's yes, before a confirmed leaf swap and again before the package is signed. For an OpenCryptoPay link each
     check is one `GET` of the link's callback (`/v1/lnurlp/cb/<id>?amount=&quote=`); for every other lookup the `GET`
-    of the pay request at the URL of the scanned text, then the `GET` of the callback it names, only on the same origin
-    and with only `amount` added. Host from `SPARK_LNURL_DIRECT_HOSTS` of `@dfx.swiss/wallet` per environment, the
+    of the pay request at the URL of the scanned text, then the `GET` of the callback it names, only on the same origin,
+    without user info, and with only `amount` added. Host from `SPARK_LNURL_DIRECT_HOSTS` of `@dfx.swiss/wallet` per environment, the
     answers used only for the comparison with the package.
   - **D2, Lightning addresses and LNURL-pay of any host:** "the device fetches pay request and invoice from the scanned
     host and pays exactly that invoice": the `GET` of the pay request at the host named in the scanned text and, once
@@ -128,8 +128,9 @@ item of this list):
     wallet-api makes no request to such a host and stores no lookup of it.
 
   Every other request for scan to pay (a lookup, a renewal) stays with the sync service; a client change that sends
-  one, that takes host or link id from a server answer, or that takes a callback from anything but the pay request the
-  device fetched itself, is a violation. Details: [spark-scan-to-pay.md](spark-scan-to-pay.md), section 3, and REVIEW.md, rule 8.
+  one, that takes host or link id from a server answer, or that takes a callback from a server answer other than the
+  pay request the device fetched itself, is a violation; the OpenCryptoPay callback is the one the device builds from
+  the scanned link. Details: [spark-scan-to-pay.md](spark-scan-to-pay.md), section 3, and REVIEW.md, rule 8.
 
 Spark has **no exception besides scan to pay** (owner decision of 2026-12-01, narrowed by D1 and D2 of 2026-12-17).
 Its traffic runs through wallet-api and the sync service: the Breez SDK runs in the sync service, and the device only
