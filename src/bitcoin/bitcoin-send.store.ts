@@ -1,6 +1,7 @@
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { DataSource, EntityManager, QueryFailedError } from 'typeorm';
 import { walletError } from '../common/wallet-error';
+import { UsableConfirmation, useTransactionConfirmation } from '../passkey/transaction-confirmation-use';
 import { BitcoinPreparedInput, BitcoinPreparedOutput } from '../entities/bitcoin-prepared-payment.entity';
 import { BitcoinSale, storedSale } from './bitcoin-sale';
 import {
@@ -1025,55 +1026,8 @@ export class SpendTransaction {
    * The confirmation of an e-mail account (`use`) is used up by its provider in this same transaction (this runner),
    * and only while the account still has no passkey credential at all, so it never stands in for a passkey.
    */
-  async useConfirmation(
-    confirmation:
-      | {
-          challengeId: string;
-          challenge: string;
-          walletAccountId: string;
-          sessionKey: string;
-          credentialId: string;
-        }
-      | { kind: 'password'; walletAccountId: string; use(runner: Runner): Promise<void> }
-      | null,
-  ): Promise<void> {
-    if (confirmation === null) {
-      return;
-    }
-    if ('use' in confirmation) {
-      const [passkey] = await this.runner.query(`SELECT 1 FROM "passkey_credential" WHERE "wallet_account_id" = $1`, [
-        confirmation.walletAccountId,
-      ]);
-      if (passkey) {
-        throw walletError(400, 'TransactionConfirmationInvalid');
-      }
-      await confirmation.use(this.runner);
-      return;
-    }
-    const [row] = await this.runner.query(
-      `WITH "active" AS (
-         SELECT 1 FROM "passkey_credential"
-         WHERE "credential_id" = $5 AND "wallet_account_id" = $3 AND "revoked_at" IS NULL
-         FOR SHARE
-       ), "used" AS (
-         DELETE FROM "passkey_challenge"
-         WHERE "id" = $1 AND "purpose" = 'confirm' AND "challenge" = $2 AND "wallet_account_id" = $3
-           AND "session_key" = $4 AND "used_at" IS NULL AND "expires_at" > clock_timestamp()
-           AND EXISTS (SELECT 1 FROM "active")
-         RETURNING "id"
-       )
-       SELECT count(*)::int AS "count" FROM "used"`,
-      [
-        confirmation.challengeId,
-        confirmation.challenge,
-        confirmation.walletAccountId,
-        confirmation.sessionKey,
-        confirmation.credentialId,
-      ],
-    );
-    if (!row || row.count !== 1) {
-      throw walletError(400, 'TransactionConfirmationInvalid');
-    }
+  async useConfirmation(confirmation: UsableConfirmation | null): Promise<void> {
+    return useTransactionConfirmation(this.runner, confirmation);
   }
 
   /**

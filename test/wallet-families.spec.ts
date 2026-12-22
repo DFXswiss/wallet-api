@@ -28,6 +28,8 @@ import { VALID_SPARK_ADDRESS } from './spark-address.fixtures';
 import { acceptingSparkProofs } from './spark-identity-proof.fixtures';
 import { withSwitches } from './environment-switches.fixtures';
 import { allFamiliesOff, allFamiliesOn, launchFamilies } from './wallet-families.fixtures';
+import { allNetworksOn } from './wallet-networks.fixtures';
+import { WALLET_NETWORKS, effectiveWalletNetworks } from '../src/config/wallet-networks';
 
 const BASE_ENV = {
   DATABASE_URL: 'postgres://wallet:wallet@127.0.0.1:5432/wallet',
@@ -75,7 +77,13 @@ function addressesWith(families: WalletFamilies) {
     ),
   };
   return {
-    service: new AddressesService(repository as any, dataSource as any, families, acceptingSparkProofs()),
+    service: new AddressesService(
+      repository as any,
+      dataSource as any,
+      families,
+      acceptingSparkProofs(),
+      allNetworksOn(families),
+    ),
     repository,
     dataSource,
   };
@@ -208,7 +216,7 @@ describe('wallet families in the launch configuration', () => {
   });
 
   it('lists only the chains of families that are on', async () => {
-    await expect(new WalletDataService(families).chains()).resolves.toEqual([
+    await expect(new WalletDataService(families, allNetworksOn(families)).chains()).resolves.toEqual([
       { id: 'bitcoin', name: 'Bitcoin', family: 'bitcoin' },
     ]);
   });
@@ -245,7 +253,7 @@ describe('wallet families with every family on', () => {
   });
 
   it('lists every chain', async () => {
-    const chains = await new WalletDataService(families).chains();
+    const chains = await new WalletDataService(families, allNetworksOn(families)).chains();
     expect(chains.map((chain) => (chain as { id: string }).id)).toEqual(['bitcoin', 'ethereum', 'spark']);
   });
 });
@@ -266,7 +274,7 @@ describe('wallet families with Bitcoin off', () => {
   it('lists no address and no chain', async () => {
     const { service } = addressesWith(families);
     await expect(service.list('account')).resolves.toEqual([]);
-    await expect(new WalletDataService(families).chains()).resolves.toEqual([]);
+    await expect(new WalletDataService(families, allNetworksOn(families)).chains()).resolves.toEqual([]);
   });
 });
 
@@ -311,9 +319,17 @@ describe('GET /v1/wallet/config', () => {
       families: { ...ENVIRONMENT_CONFIGS.loc.walletFamilies },
       // The effective state of each feature; this module has no secrets of the e-mail login.
       features: effectiveWalletFeatures({ ...ENVIRONMENT_CONFIGS.loc.walletFeatures }, false),
+      // The effective state of each network, from the switches of the file and the constraints of loc.
+      networks: effectiveWalletNetworks({
+        switches: ENVIRONMENT_CONFIGS.loc.walletNetworks,
+        families: ENVIRONMENT_CONFIGS.loc.walletFamilies,
+        features: { waystoneRegtest: ENVIRONMENT_CONFIGS.loc.walletFeatures.waystoneRegtest },
+        environment: 'loc',
+      }),
     });
     expect(Object.keys(body.families).sort()).toEqual([...WALLET_FAMILIES].sort());
     expect(Object.keys(body.features).sort()).toEqual([...WALLET_FEATURES].sort());
+    expect(Object.keys(body.networks).sort()).toEqual([...WALLET_NETWORKS].sort());
   });
 
   it('has no EVM JSON-RPC route any more', async () => {

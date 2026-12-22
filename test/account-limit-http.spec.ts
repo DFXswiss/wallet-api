@@ -15,6 +15,8 @@ import { walletCode } from './bitcoin-fixtures';
 import { RECEIVE } from './bitcoin-service.fixtures';
 import { allFamiliesOn } from './wallet-families.fixtures';
 import { errorBody } from './wallet-error.fixtures';
+import { WalletNetworks } from '../src/config/wallet-networks';
+import { allNetworksOn } from './wallet-networks.fixtures';
 
 // POST /v1/wallet/bitcoin/:blockchain/account: the per-account budget applies after the guards and the ValidationPipe
 // and before the service, so a refused request reads and writes nothing in the database.
@@ -34,6 +36,7 @@ describe('POST /v1/wallet/bitcoin/:blockchain/account per-account limit', () => 
       controllers: [BitcoinController],
       providers: [
         { provide: WalletFamilies, useValue: allFamiliesOn() },
+        { provide: WalletNetworks, useValue: allNetworksOn(allFamiliesOn()) },
         { provide: SessionAccountService, useValue: { requireAccountId: async (token: string) => token } },
         { provide: ChainService, useValue: chain },
         // What `POST account` calls of the send service: the reservations and the history as they are.

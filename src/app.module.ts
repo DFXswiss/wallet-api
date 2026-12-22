@@ -9,6 +9,7 @@ import { BitcoinReceiptModule } from './bitcoin/receipt/bitcoin-receipt.module';
 import { BusinessReceiptModule } from './business-receipts/business-receipt.module';
 import { WalletConfigModule } from './config/config.module';
 import { validateEnvironment } from './config/environment';
+import { DestinationModule } from './destination/destination.module';
 import { DfxHistoryModule } from './dfx-history/dfx-history.module';
 import { DiagnosticsModule } from './diagnostics/diagnostics.module';
 import { EmailLoginModule } from './email-login/email-login.module';
@@ -34,6 +35,7 @@ import { SparkModule } from './spark/spark.module';
 import { WalletModule } from './wallet/wallet.module';
 import { WalletSettingsModule } from './wallet-settings/wallet-settings.module';
 import { WalletsModule } from './wallets/wallets.module';
+import { WaystoneRegtestModule } from './waystone/waystone-regtest.module';
 
 @Module({
   imports: [
@@ -77,6 +79,7 @@ import { WalletsModule } from './wallets/wallets.module';
     EmailLoginModule,
     AssetsModule,
     FiatModule,
+    DestinationModule,
     DfxHistoryModule,
     BitcoinReceiptModule,
     BusinessReceiptModule,
@@ -85,6 +88,7 @@ import { WalletsModule } from './wallets/wallets.module';
     SessionReloadModule,
     WalletSettingsModule,
     LiveEventsModule,
+    WaystoneRegtestModule,
   ],
 })
 export class AppModule {}

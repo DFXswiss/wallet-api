@@ -962,7 +962,7 @@ export type SendSetup = {
  */
 export function sendSetup(options: SendSetup = {}) {
   const store = new MemorySendStore();
-  const config = isolatedConfig({ ENVIRONMENT: options.environment ?? 'stg' });
+  const config = isolatedConfig({ ENVIRONMENT: options.environment ?? 'loc' });
   const service = new BitcoinSendService(
     config,
     store as unknown as BitcoinSendStore,

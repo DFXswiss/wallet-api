@@ -102,6 +102,21 @@ export type HistoryDetail = {
    * characters (`CH…2957`), or null when the wallet did not name it. Absent on every other entry.
    */
   payoutAccount?: string | null;
+  /**
+   * The payment of the Spark wallet an entry is (an entry with the id `s-…`): its id in `GET /v1/wallet/spark/payments`,
+   * `lightning` (a BOLT11 invoice) or `spark` (a transfer between Spark wallets), and what it names: the invoice, the
+   * Spark address a send went to, the description of the invoice; null where it names none. Absent on every other
+   * entry.
+   */
+  spark?: HistorySparkPayment;
+};
+
+export type HistorySparkPayment = {
+  paymentId: string;
+  method: 'lightning' | 'spark';
+  invoice: string | null;
+  address: string | null;
+  description: string | null;
 };
 
 export type HistoryEntryDetail = HistoryEntry & HistoryDetail;

@@ -19,8 +19,19 @@ import { PrepareLimiter } from '../../src/bitcoin/prepare-limiter';
 import { TransactionConfirmationController } from '../../src/bitcoin/transaction-confirmation.controller';
 import { walletError } from '../../src/common/wallet-error';
 import { WalletFeatureGuard } from '../../src/config/wallet-feature.guard';
+import { featuresWith } from '../wallet-features.fixtures';
+import { ConfigService } from '@nestjs/config';
 
-function setup(overrides: { target?: jest.Mock; begin?: jest.Mock; begins?: ConfirmationBeginLimiter } = {}) {
+function setup(
+  overrides: {
+    target?: jest.Mock;
+    begin?: jest.Mock;
+    begins?: ConfirmationBeginLimiter;
+    waystone?: jest.Mock;
+    /** The shared mode of the Waystone live path on dev (default: the isolated mode). */
+    shared?: boolean;
+  } = {},
+) {
   const target = { blockchain: 'BitcoinRegtest', prepareId: 'p', txid: 't' };
   const send = { confirmationTarget: overrides.target ?? jest.fn(async () => target) };
   // TransactionConfirmations.begin, here for a passkey account.
@@ -36,11 +47,21 @@ function setup(overrides: { target?: jest.Mock; begin?: jest.Mock; begins?: Conf
   Object.assign(passkeys, { begin: passkeys.beginConfirmation });
   const begins = overrides.begins ?? { take: jest.fn() };
   const clients = { keysOf: jest.fn(() => ({ key: 'k', networkKey: 'n' })) };
+  // WaystoneConfirmationTargets: no stable Waystone prepare unless a test names one.
+  const waystone = { find: overrides.waystone ?? jest.fn(async () => null) };
+  const variables: Record<string, string> = {
+    ENVIRONMENT: 'dev',
+    WAYSTONE_REGTEST_MODE: overrides.shared ? 'shared' : 'isolated',
+  };
+  const config = { get: (name: string) => variables[name] } as unknown as ConfigService;
   const controller = new TransactionConfirmationController(
     send as never,
     passkeys as never,
     clients as never,
     begins as never,
+    waystone as never,
+    config,
+    featuresWith({ waystoneRegtest: true }),
   );
   const headers: Record<string, string> = {};
   const response = { setHeader: (name: string, value: string) => (headers[name] = value) } as unknown as Response;
@@ -49,8 +70,156 @@ function setup(overrides: { target?: jest.Mock; begin?: jest.Mock; begins?: Conf
     walletSessionKey: 'session-key',
     headers: { origin: 'http://localhost:3001' },
   } as unknown as AuthenticatedRequest;
-  return { controller, send, passkeys, begins: begins as { take: jest.Mock }, headers, response, request, target };
+  return {
+    controller,
+    send,
+    passkeys,
+    waystone,
+    begins: begins as { take: jest.Mock },
+    headers,
+    response,
+    request,
+    target,
+  };
 }
+
+describe('POST prepare/:prepareId/confirm/begin of a stable Waystone payment (README.md, "Welcome grant")', () => {
+  const waystoneTarget = { blockchain: 'BitcoinRegtest', prepareId: 'w', txid: 'wt' };
+
+  it('asks the Waystone targets only after the Bitcoin prepares answered 404 PrepareNotFound, same answer', async () => {
+    const { controller, send, waystone, passkeys, response, request } = setup({
+      target: jest.fn(async () => {
+        throw walletError(404, 'PrepareNotFound');
+      }),
+      waystone: jest.fn(async () => waystoneTarget),
+    });
+    await expect(controller.begin(request, 'BitcoinRegtest', 'w', response)).resolves.toEqual({
+      kind: 'passkey',
+      challenge: 'c',
+      rpId: 'localhost',
+      challengeId: 'challenge-id',
+      prepareId: 'w',
+      txid: 'wt',
+    });
+    expect(send.confirmationTarget).toHaveBeenCalledWith('acc', 'BitcoinRegtest', 'w');
+    expect(waystone.find).toHaveBeenCalledWith('acc', 'BitcoinRegtest', 'w');
+    expect(passkeys.beginConfirmation).toHaveBeenCalledWith(
+      'acc',
+      'session-key',
+      { key: 'k', networkKey: 'n' },
+      waystoneTarget,
+      'http://localhost:3001',
+    );
+  });
+
+  it('never asks the Waystone targets when a Bitcoin prepare answers, or refuses otherwise than 404', async () => {
+    const found = setup({ waystone: jest.fn(async () => waystoneTarget) });
+    await expect(found.controller.begin(found.request, 'BitcoinRegtest', 'p', found.response)).resolves.toMatchObject({
+      txid: 't',
+    });
+    expect(found.waystone.find).not.toHaveBeenCalled();
+    for (const [status, code] of [
+      [409, 'PrepareAlreadySubmitted'],
+      [410, 'PrepareExpired'],
+      [404, 'BlockchainNotSupported'],
+    ] as const) {
+      const refused = setup({
+        target: jest.fn(async () => {
+          throw walletError(status, code);
+        }),
+        waystone: jest.fn(async () => waystoneTarget),
+      });
+      await expect(
+        refused.controller.begin(refused.request, 'BitcoinRegtest', 'p', refused.response),
+      ).rejects.toMatchObject({ response: expect.objectContaining({ code }) });
+      expect(refused.waystone.find).not.toHaveBeenCalled();
+    }
+  });
+
+  it('asks the Waystone targets where the Bitcoin routes do not answer regtest (404 EsploraNotConfigured)', async () => {
+    // On dev the Bitcoin routes answer only mainnet and Mutinynet, so the Bitcoin prepares refuse BitcoinRegtest; the
+    // stable Waystone payment of the shared DEV network still gets its confirmation, as before.
+    const shared = setup({
+      target: jest.fn(async () => {
+        throw walletError(404, 'EsploraNotConfigured');
+      }),
+      waystone: jest.fn(async () => waystoneTarget),
+    });
+    await expect(
+      shared.controller.begin(shared.request, 'BitcoinRegtest', 'w', shared.response),
+    ).resolves.toMatchObject({ kind: 'passkey', prepareId: 'w', txid: 'wt' });
+    expect(shared.waystone.find).toHaveBeenCalledWith('acc', 'BitcoinRegtest', 'w');
+    // Without a Waystone target (any other blockchain, or no shared mode) the Bitcoin refusal stays.
+    const none = setup({
+      target: jest.fn(async () => {
+        throw walletError(404, 'EsploraNotConfigured');
+      }),
+    });
+    await expect(none.controller.begin(none.request, 'BitcoinTestnet4', 'w', none.response)).rejects.toMatchObject({
+      response: expect.objectContaining({ code: 'EsploraNotConfigured' }),
+    });
+    expect(none.waystone.find).toHaveBeenCalledWith('acc', 'BitcoinTestnet4', 'w');
+    expect(none.passkeys.beginConfirmation).not.toHaveBeenCalled();
+    // A refusal that is no HTTP error is never read as one.
+    const broken = setup({
+      target: jest.fn(async () => {
+        throw new Error('database down');
+      }),
+      waystone: jest.fn(async () => waystoneTarget),
+    });
+    await expect(broken.controller.begin(broken.request, 'BitcoinRegtest', 'w', broken.response)).rejects.toThrow(
+      'database down',
+    );
+    expect(broken.waystone.find).not.toHaveBeenCalled();
+  });
+
+  it('answers a miss of both lookups for BitcoinRegtest in the shared mode with 404 PrepareNotFound, as before', async () => {
+    const refusal = () =>
+      jest.fn(async () => {
+        throw walletError(404, 'EsploraNotConfigured');
+      });
+    // The shared mode on dev: BitcoinRegtest names the Waystone payments, so an unknown, foreign, disposable or stale
+    // prepare is not known (it was so while the Bitcoin routes answered BitcoinRegtest on dev).
+    const shared = setup({ target: refusal(), shared: true });
+    await expect(shared.controller.begin(shared.request, 'BitcoinRegtest', 'x', shared.response)).rejects.toMatchObject(
+      { response: expect.objectContaining({ statusCode: 404, code: 'PrepareNotFound' }) },
+    );
+    expect(shared.waystone.find).toHaveBeenCalledWith('acc', 'BitcoinRegtest', 'x');
+    expect(shared.passkeys.beginConfirmation).not.toHaveBeenCalled();
+    // Another blockchain keeps its refusal in the shared mode too, and without the shared mode BitcoinRegtest keeps it.
+    const other = setup({ target: refusal(), shared: true });
+    await expect(other.controller.begin(other.request, 'BitcoinTestnet4', 'x', other.response)).rejects.toMatchObject({
+      response: expect.objectContaining({ code: 'EsploraNotConfigured' }),
+    });
+    const isolated = setup({ target: refusal() });
+    await expect(
+      isolated.controller.begin(isolated.request, 'BitcoinRegtest', 'x', isolated.response),
+    ).rejects.toMatchObject({ response: expect.objectContaining({ code: 'EsploraNotConfigured' }) });
+    // Any other refusal of the Bitcoin prepares stays as it is in the shared mode.
+    const expired = setup({
+      target: jest.fn(async () => {
+        throw walletError(410, 'PrepareExpired');
+      }),
+      shared: true,
+    });
+    await expect(
+      expired.controller.begin(expired.request, 'BitcoinRegtest', 'x', expired.response),
+    ).rejects.toMatchObject({ response: expect.objectContaining({ code: 'PrepareExpired' }) });
+  });
+
+  it('keeps the 404 PrepareNotFound of the Bitcoin prepares when there is no stable Waystone prepare either', async () => {
+    const { controller, waystone, passkeys, response, request } = setup({
+      target: jest.fn(async () => {
+        throw walletError(404, 'PrepareNotFound');
+      }),
+    });
+    await expect(controller.begin(request, 'BitcoinRegtest', 'x', response)).rejects.toMatchObject({
+      response: expect.objectContaining({ code: 'PrepareNotFound' }),
+    });
+    expect(waystone.find).toHaveBeenCalledWith('acc', 'BitcoinRegtest', 'x');
+    expect(passkeys.beginConfirmation).not.toHaveBeenCalled();
+  });
+});
 
 describe('POST prepare/:prepareId/confirm/begin', () => {
   it('checks the family, then the feature, then the session', () => {

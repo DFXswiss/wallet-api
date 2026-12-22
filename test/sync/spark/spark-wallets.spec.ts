@@ -1,6 +1,8 @@
+import { ClaimLeavesError } from '../../../src/sync/spark/claim-leaves';
 import type { SdkInstance, SdkPayment, SparkSdkLoader } from '../../../src/sync/spark/sdk-port';
 import {
   LOGIN_METHOD,
+  MAX_SIGN_LEAVES,
   SignBridge,
   SignJob,
   SignRefusedError,
@@ -8,21 +10,31 @@ import {
   SignTimeoutError,
 } from '../../../src/sync/spark/sign-bridge';
 import { SparkChainService, sparkFiatService, sparkLnurlClient } from '../../../src/sync/spark/spark-chain-service';
+import { encodeSparkValue } from '../../../src/sync/spark/spark-codec';
 import type { SparkSyncConfig } from '../../../src/sync/spark/spark-config';
 import type { SendRequest, SparkSyncStore } from '../../../src/sync/spark/spark-store';
 import {
+  LeafLimitError,
   Limiter,
+  NAMED_REFUSALS,
+  SIZE_REFUSALS,
+  SendEndError,
+  SPARK_FAILURE_MEMORY_MS,
   SPARK_MAX_PAYMENT_PAGES,
   SPARK_PAYMENTS_PER_PAGE,
-  SPARK_FAILURE_MEMORY_MS,
   SPARK_REOPEN_AFTER_MS,
   SPARK_REOPEN_MAX_MS,
   SparkWallets,
+  UnsupportedPackageError,
+  claimRefusalCode,
   sparkErrorCode,
   sparkReopenDelayMs,
   toStoredPayment,
 } from '../../../src/sync/spark/spark-wallets';
+import type { AddressWallet, SparkAddresses } from '../../../src/sync/spark/spark-addresses';
 import { MemoryLogger } from '../support/fakes';
+import { operatorLoginChallenge } from '../support/login-challenge';
+import { contextLeaf, fakeLeaves, rawTx, requestLeaf, storedNode, storedTx } from './sign-context.fixtures';
 
 const A = '00000000-0000-4000-8000-0000000000a1';
 const B = '00000000-0000-4000-8000-0000000000b2';
@@ -75,7 +87,8 @@ function fakeSdk(identity: string): FakeSdk {
     prepareSendPayment: signing({ prepared: true }),
     buildUnsignedTransferPackage: jest.fn(async () => ({
       type: 'transfer',
-      prepareTransfer: { transferId: 't1', receiverPublicKey: [2] },
+      // One leaf worth amount plus fee (`setup`).
+      prepareTransfer: { transferId: 't1', receiverPublicKey: [2], leaves: [requestLeaf('leaf-a')] },
       amountSat: 1000,
       feeSat: 3,
       target: { type: 'spark', address: 'spark1x' },
@@ -115,8 +128,36 @@ function setup(
     storage?: typeof CONFIG.storage;
     maxParallelOpens?: number;
     maxOpenWallets?: number;
+    /** False: the wallets get no store of their own leaves (the SDK keeps its state in a directory). */
+    leafStore?: boolean;
+    /** False: the configuration names no operator to ask; `none`: the wallets are given no source at all. */
+    claimSource?: false | 'none';
+    lightningAddress?: typeof CONFIG.lightningAddress;
+    addresses?: SparkAddresses;
+    /** The switches of the networks Spark and Lightning; absent: both run. */
+    networks?: { spark: boolean; lightning: boolean };
   } = {},
 ) {
+  // The wallets' own leaves and their values; `leaf-a` is the one leaf of the fake SDK's package (1000 + 3 sats).
+  const leafValues = new Map<string, number>([['leaf-a', 1003]]);
+  // Stored nodes and stored parents a test puts into the SDK's leaf store itself, by leaf id.
+  const storedNodes = new Map<string, unknown>();
+  const storedParents = new Map<string, unknown>();
+  // Leaves the store holds that the wallet can no longer spend (reserved or spent since).
+  const unavailableLeaves = new Set<string>();
+  const leaves = fakeLeaves(leafValues, storedNodes, storedParents, unavailableLeaves);
+  // The leaves of pending transfers, as the coordinator would answer them: every leaf a claim names, worth 500 sats.
+  const claimLeaves = jest.fn(
+    async (_identity: string, request: unknown) =>
+      new Map<string, unknown>(
+        (request as { leaves: { nodeId: { id: string } }[] }).leaves.map(({ nodeId }) => [
+          nodeId.id,
+          contextLeaf(nodeId.id, 500),
+        ]),
+      ),
+  );
+  // The source is made from the configuration the SDK instances are built with.
+  const claimSourceFor = jest.fn((_sdkConfig: unknown) => (options.claimSource === false ? undefined : claimLeaves));
   const sdks = new Map<string, FakeSdk>([
     [ID_A, fakeSdk(ID_A)],
     [ID_B, fakeSdk(ID_B)],
@@ -167,6 +208,11 @@ function setup(
     finishReceive: jest.fn(async () => undefined),
     openSends: jest.fn(async () => []),
     prepareSend: jest.fn(async () => undefined),
+    prepareSwap: jest.fn(async () => undefined),
+    claimSwap: jest.fn(async () => undefined),
+    reofferSwap: jest.fn(async () => true),
+    storeSwappedPackage: jest.fn(async () => undefined),
+    interruptedSwaps: jest.fn(async () => undefined),
     claimPublish: jest.fn(async () => true),
     publishedSend: jest.fn(async () => undefined),
     failSend: jest.fn(async () => undefined),
@@ -193,16 +239,28 @@ function setup(
       storage: options.storage ?? CONFIG.storage,
       maxParallelOpens: options.maxParallelOpens ?? CONFIG.maxParallelOpens,
       maxOpenWallets: options.maxOpenWallets ?? CONFIG.maxOpenWallets,
+      ...(options.lightningAddress ? { lightningAddress: options.lightningAddress } : {}),
     },
+    addresses: options.addresses,
+    ...(options.networks ? { networks: options.networks } : {}),
     loader: loader as unknown as SparkSdkLoader,
     bridge: bridge as unknown as SignBridge,
     store: store as unknown as SparkSyncStore,
     chain,
     log,
+    ...(options.leafStore === false ? {} : { leaves }),
+    ...(options.claimSource === 'none' ? {} : { claimLeaves: claimSourceFor }),
     now: () => clock.now,
   });
   return {
     wallets,
+    leafValues,
+    unavailableLeaves,
+    storedNodes,
+    storedParents,
+    leaves,
+    claimLeaves,
+    claimSourceFor,
     store,
     module,
     configs,
@@ -212,6 +270,7 @@ function setup(
     clock,
     log,
     labels,
+    bridge,
     chain,
     /** The identities the next builds answer, in order (ID_A once the list is empty). */
     identities,
@@ -229,6 +288,7 @@ describe('sparkErrorCode and toStoredPayment', () => {
     [new Error('Invalid input'), 'invalid-destination'],
     ['unsupported thing', 'invalid-destination'],
     [new Error('boom at spark1qqq'), 'unknown'],
+    [new UnsupportedPackageError(), 'unsupported-package'],
   ])('classifies %p as %s without keeping its text', (error, code) => {
     expect(sparkErrorCode(error)).toBe(code);
   });
@@ -384,8 +444,8 @@ describe('SparkWallets sessions', () => {
   it('labels the operator login during an open as the session', async () => {
     const { wallets, builder, labels } = setup();
     builder.build.mockImplementationOnce(async () => {
-      // The SDK passes the operators' challenge as bytes.
-      await builder.signers[0].spark[LOGIN_METHOD](new Uint8Array([1, 2, 3]));
+      // The SDK passes the operators' challenge as bytes, issued at the time of the sync service's clock.
+      await builder.signers[0].spark[LOGIN_METHOD](operatorLoginChallenge(ID_A, { timestamp: Math.floor(NOW / 1000) }));
       await builder.signers[0].spark.signFrost('x');
       const sdk = fakeSdk(ID_A);
       sdk.signers = builder.signers[0];
@@ -1400,17 +1460,51 @@ describe('SparkWallets jobs', () => {
     signature: null,
   });
 
+  // The networks Spark and Lightning (README.md, "Wallet networks"): an open request of a network that is switched off
+  // is not run, the other network's are; the wallet itself (session, sync, claims) serves both.
+  describe.each([
+    ['nothing', { spark: true, lightning: true }, ['r1', 'r3'], ['s1', 's2']],
+    ['Lightning', { spark: true, lightning: false }, ['r3'], ['s1']],
+    ['Spark', { spark: false, lightning: true }, ['r1'], ['s2']],
+    ['both', { spark: false, lightning: false }, [], []],
+  ])('open requests while %s is switched off', (_name, networks, receives, sends) => {
+    it('runs only the receives and sends of the networks that are on', async () => {
+      const { wallets, store, sdk } = await opened({ networks });
+      store.openReceives.mockResolvedValue([
+        { id: 'r1', accountId: A, method: 'bolt11', amountSats: 1000, description: null },
+        { id: 'r3', accountId: A, method: 'sparkAddress', amountSats: null, description: null },
+        // A method the endpoints name no network for never runs, whatever the switches say.
+        { id: 'r9', accountId: A, method: 'somethingNew', amountSats: null, description: null },
+      ]);
+      store.openSends.mockResolvedValue([requested('s1', 'spark1x', 1000), requested('s2', 'lnbc1', null)]);
+      sdk.receivePayment.mockResolvedValue({ paymentRequest: 'x' });
+      await wallets.requests();
+      await wallets.idle();
+      const asked = sdk.receivePayment.mock.calls.map(
+        ([request]: [{ paymentMethod: { type: string } }]) => request.paymentMethod.type,
+      );
+      expect(asked).toEqual(receives.map((id) => (id === 'r1' ? 'bolt11Invoice' : 'sparkAddress')));
+      const prepared = sdk.prepareSendPayment.mock.calls.map(
+        ([request]: [{ paymentRequest: { input: string } }]) => request.paymentRequest.input,
+      );
+      expect(prepared).toEqual(sends.map((id) => (id === 's1' ? 'spark1x' : 'lnbc1')));
+      // The wallet stays open and is synced whatever the networks say.
+      await wallets.syncAll();
+      await wallets.idle();
+      expect(store.setWalletState).toHaveBeenCalled();
+    });
+  });
+
   it('prepares a package as a send job and stores it encoded with its transfer id, with or without an amount', async () => {
     const { wallets, store, sdk, labels } = await opened();
     store.openSends.mockResolvedValue([requested('s1', 'spark1x', 1000), requested('s2', 'lnbc1', null)]);
     sdk.buildUnsignedTransferPackage.mockResolvedValueOnce({
       type: 'transfer',
-      prepareTransfer: { transferId: 't1', challenge: new Uint8Array([1]) },
+      prepareTransfer: { transferId: 't1', challenge: new Uint8Array([1]), leaves: [requestLeaf('leaf-a')] },
       amountSat: 1000,
       feeSat: 3,
       target: { type: 'lightning', amount: 5n },
     });
-    sdk.buildUnsignedTransferPackage.mockResolvedValueOnce({ type: 'swap' });
     await wallets.requests();
     await wallets.idle();
     expect(sdk.prepareSendPayment.mock.calls).toEqual([
@@ -1427,11 +1521,13 @@ describe('SparkWallets jobs', () => {
         {
           package: {
             type: 'transfer',
-            prepareTransfer: { transferId: 't1', challenge: { $bytes: '01' } },
+            prepareTransfer: { transferId: 't1', challenge: { $bytes: '01' }, leaves: [requestLeaf('leaf-a')] },
             amountSat: 1000,
             feeSat: 3,
             target: { type: 'lightning', amount: { $bigint: '5' } },
           },
+          // The sign context of exactly the leaves of the package, from the SDK's leaf store.
+          signContext: { purpose: 'send', leaves: [contextLeaf('leaf-a', 1003)] },
           amountSat: 1000,
           feeSat: 3,
           target: { type: 'lightning', amount: { $bigint: '5' } },
@@ -1442,15 +1538,1092 @@ describe('SparkWallets jobs', () => {
       [
         's2',
         {
-          package: { type: 'swap' },
-          amountSat: null,
-          feeSat: null,
-          target: undefined,
-          paymentId: null,
+          package: {
+            type: 'transfer',
+            prepareTransfer: { transferId: 't1', receiverPublicKey: [2], leaves: [requestLeaf('leaf-a')] },
+            amountSat: 1000,
+            feeSat: 3,
+            target: { type: 'spark', address: 'spark1x' },
+          },
+          signContext: { purpose: 'send', leaves: [contextLeaf('leaf-a', 1003)] },
+          amountSat: 1000,
+          feeSat: 3,
+          target: { type: 'spark', address: 'spark1x' },
+          paymentId: 't1',
           expiresAt: new Date(NOW + CONFIG.packageLifetimeMs),
         },
       ],
     ]);
+  });
+
+  describe('a send whose leaves do not add up to the amount', () => {
+    // The SDK names the leaves of a swap in the order of its store until they reach amount plus fee: 2 + 600 + 500
+    // reach 1003, and the 2 is a leaf that total does not need.
+    const swap = (id = 'swap-1', leaves = ['small', 'mid', 'big']) => ({
+      type: 'swap',
+      prepareTransfer: { transferId: id, receiverPublicKey: [3], leaves: leaves.map(requestLeaf) },
+      targetAmounts: [1003],
+      amountSat: 1000,
+      feeSat: 3,
+    });
+    /** The swap the device is asked for: without the leaf the payment does not need. */
+    const trimmed = () => swap('swap-1', ['mid', 'big']);
+    const transfer = {
+      type: 'transfer',
+      prepareTransfer: { transferId: 't9', receiverPublicKey: [2], leaves: [requestLeaf('leaf-a')] },
+      amountSat: 1000,
+      feeSat: 3,
+      target: { type: 'lightning', bolt11: 'lnbc1' },
+    };
+    /** What the user confirmed, with the swap kept from the prepare: the trimmed one, worth 600 + 500. */
+    const CONFIRMED = { amountSat: 1000, feeSat: 3, swapSats: 1100, swapPackage: encodeSparkValue(trimmed()) };
+    const confirmedSend = (id: string): SendRequest => ({ ...requested(id, 'lnbc1', null), status: 'confirmed' });
+
+    async function withSwapLeaves(options: Parameters<typeof setup>[0] = {}) {
+      const context = await opened(options);
+      context.leafValues.set('small', 2).set('mid', 600).set('big', 500);
+      return context;
+    }
+
+    /** A wallet whose send `s1` the user confirmed, with the swap still to carry out. */
+    async function confirmed(taken: typeof CONFIRMED | null = CONFIRMED) {
+      const context = await withSwapLeaves();
+      context.store.openSends.mockResolvedValue([confirmedSend('s1')]);
+      context.store.claimSwap.mockResolvedValue((taken ?? undefined) as never);
+      return context;
+    }
+
+    it('stores the send with amount, fee and the value to swap, and swaps nothing before the confirmation', async () => {
+      const { wallets, store, sdk, labels } = await withSwapLeaves();
+      store.openSends.mockResolvedValue([requested('s1', 'lnbc1', null)]);
+      sdk.buildUnsignedTransferPackage.mockResolvedValueOnce(swap());
+      await wallets.requests();
+      await wallets.idle();
+      expect(store.prepareSwap.mock.calls).toEqual([
+        [
+          's1',
+          {
+            amountSat: 1000,
+            feeSat: 3,
+            swapSats: 1100,
+            // The swap shown is kept: the trimmed package, exactly the leaves worth the value to swap.
+            swapPackage: encodeSparkValue(trimmed()),
+            expiresAt: new Date(NOW + CONFIG.packageLifetimeMs),
+          },
+        ],
+      ]);
+      // No device is asked, nothing is published, and no package is stored.
+      expect(labels.map((label) => label.method)).not.toContain('prepareTransfer');
+      expect(sdk.publishSignedTransferPackage).not.toHaveBeenCalled();
+      expect(sdk.buildUnsignedTransferPackage).toHaveBeenCalledTimes(1);
+      expect(store.prepareSend).not.toHaveBeenCalled();
+      expect(store.claimSwap).not.toHaveBeenCalled();
+      expect(store.failSend).not.toHaveBeenCalled();
+    });
+
+    it('carries out the confirmed swap once, signed by the device with its sign context, and stores the package', async () => {
+      const { wallets, store, sdk, bridge } = await confirmed();
+      sdk.buildUnsignedTransferPackage.mockResolvedValueOnce(swap()).mockResolvedValueOnce(transfer);
+      sdk.publishSignedTransferPackage.mockResolvedValueOnce({ type: 'swapCompleted' });
+      await wallets.requests();
+      await wallets.idle();
+      expect(store.claimSwap.mock.calls).toEqual([['s1']]);
+      // The device is asked through the proxy signer, labelled with the send, for the leaves the payment needs only,
+      // with the data of exactly these leaves.
+      expect(bridge.call.mock.calls.filter((call) => call[3] === 'prepareTransfer')).toEqual([
+        [
+          A,
+          { job: 'send', jobRef: 's1' },
+          'spark',
+          'prepareTransfer',
+          [trimmed().prepareTransfer],
+          { purpose: 'swap', leaves: [contextLeaf('mid', 600), contextLeaf('big', 500)] },
+        ],
+      ]);
+      expect(sdk.publishSignedTransferPackage.mock.calls).toEqual([
+        [{ signedPackage: { unsigned: trimmed(), signature: { type: 'transfer', signed: {} } } }],
+      ]);
+      // The package is built again from the same prepare response.
+      expect(sdk.buildUnsignedTransferPackage.mock.calls).toEqual([
+        [{ prepareResponse: { prepared: true } }],
+        [{ prepareResponse: { prepared: true } }],
+      ]);
+      expect(store.storeSwappedPackage.mock.calls).toEqual([
+        [
+          's1',
+          {
+            package: transfer,
+            signContext: { purpose: 'send', leaves: [contextLeaf('leaf-a', 1003)] },
+            target: { type: 'lightning', bolt11: 'lnbc1' },
+            paymentId: 't9',
+            expiresAt: new Date(NOW + CONFIG.packageLifetimeMs),
+          },
+        ],
+      ]);
+      // The swap is no publish of the send, and no second prepare: nothing is claimed, published or failed.
+      expect(store.prepareSend).not.toHaveBeenCalled();
+      expect(store.prepareSwap).not.toHaveBeenCalled();
+      expect(store.claimPublish).not.toHaveBeenCalled();
+      expect(store.publishedSend).not.toHaveBeenCalled();
+      expect(store.failSend).not.toHaveBeenCalled();
+    });
+
+    it('does nothing for a confirmation that is taken already', async () => {
+      const { wallets, store, sdk, labels } = await confirmed(null);
+      await wallets.requests();
+      await wallets.idle();
+      expect(store.claimSwap.mock.calls).toEqual([['s1']]);
+      expect(sdk.prepareSendPayment).not.toHaveBeenCalled();
+      expect(sdk.publishSignedTransferPackage).not.toHaveBeenCalled();
+      expect(labels).toEqual([]);
+      expect(store.storeSwappedPackage).not.toHaveBeenCalled();
+      expect(store.failSend).not.toHaveBeenCalled();
+    });
+
+    it('stores the package without a swap when the leaves add up by now', async () => {
+      const { wallets, store, sdk, labels } = await confirmed();
+      sdk.buildUnsignedTransferPackage.mockResolvedValueOnce(transfer);
+      await wallets.requests();
+      await wallets.idle();
+      expect(labels.map((label) => label.method)).not.toContain('prepareTransfer');
+      expect(sdk.publishSignedTransferPackage).not.toHaveBeenCalled();
+      expect(store.storeSwappedPackage).toHaveBeenCalledWith('s1', expect.objectContaining({ paymentId: 't9' }));
+      expect(store.failSend).not.toHaveBeenCalled();
+    });
+
+    // SDK 0.28.3 picks the leaves of a swap in the order its tree store returns them, and that order is not fixed (no
+    // ORDER BY; a refresh of the leaves rewrites the rows). The same wallet, unchanged, can be offered one swap at the
+    // prepare and be built another at the confirmation.
+    it('carries out the swap the user was shown when the SDK picks other leaves at the confirmation', async () => {
+      const { wallets, store, sdk, bridge, leafValues, log } = await confirmed();
+      // One leaf of 1,200 sats that the SDK took first this time: the swap built now would give away 1,200, not 1,100.
+      leafValues.set('large', 1200);
+      sdk.buildUnsignedTransferPackage.mockResolvedValueOnce(swap('swap-2', ['large'])).mockResolvedValueOnce(transfer);
+      sdk.publishSignedTransferPackage.mockResolvedValueOnce({ type: 'swapCompleted' });
+      await wallets.requests();
+      await wallets.idle();
+      // Exactly the kept swap is signed and published: its leaves, its transfer id, its value.
+      expect(
+        bridge.call.mock.calls.filter((call) => call[3] === 'prepareTransfer').map((call) => call.slice(4)),
+      ).toEqual([
+        [[trimmed().prepareTransfer], { purpose: 'swap', leaves: [contextLeaf('mid', 600), contextLeaf('big', 500)] }],
+      ]);
+      expect(sdk.publishSignedTransferPackage.mock.calls).toEqual([
+        [{ signedPackage: { unsigned: trimmed(), signature: { type: 'transfer', signed: {} } } }],
+      ]);
+      expect(store.storeSwappedPackage).toHaveBeenCalledWith('s1', expect.objectContaining({ paymentId: 't9' }));
+      expect(store.failSend).not.toHaveBeenCalled();
+      expect(store.reofferSwap).not.toHaveBeenCalled();
+      expect(log.entries.filter((entry) => entry.message === 'spark swap carried out').map((e) => e.fields)).toEqual([
+        { send: 's1', plan: 'kept' },
+      ]);
+    });
+
+    it('carries out the swap built now when the kept leaves are gone but it is exactly the confirmed swap', async () => {
+      const { wallets, store, sdk, bridge, leafValues, unavailableLeaves, log } = await confirmed({
+        ...CONFIRMED,
+        swapPackage: encodeSparkValue(swap('swap-0', ['other'])),
+      });
+      leafValues.set('other', 1100);
+      unavailableLeaves.add('other');
+      sdk.buildUnsignedTransferPackage.mockResolvedValueOnce(swap()).mockResolvedValueOnce(transfer);
+      sdk.publishSignedTransferPackage.mockResolvedValueOnce({ type: 'swapCompleted' });
+      await wallets.requests();
+      await wallets.idle();
+      const asked = bridge.call.mock.calls.filter((call) => call[3] === 'prepareTransfer');
+      expect(asked.map((call) => (call as unknown[])[4])).toEqual([[trimmed().prepareTransfer]]);
+      expect(store.storeSwappedPackage).toHaveBeenCalledTimes(1);
+      expect(log.entries.filter((entry) => entry.message === 'spark swap carried out').map((e) => e.fields)).toEqual([
+        { send: 's1', plan: 'built' },
+      ]);
+    });
+
+    it.each([
+      ['no kept swap (prepared before it was kept)', null],
+      ['a kept package that is no swap', encodeSparkValue(transfer)],
+      ['a kept swap with a leaf it cannot read', encodeSparkValue({ ...trimmed(), prepareTransfer: { leaves: [{}] } })],
+      ['a kept swap without leaves', encodeSparkValue(swap('swap-0', []))],
+    ])('builds the swap anew for %s, and carries it out when it is the confirmed one', async (_label, swapPackage) => {
+      const { wallets, store, sdk, log } = await confirmed({ ...CONFIRMED, swapPackage });
+      sdk.buildUnsignedTransferPackage.mockResolvedValueOnce(swap()).mockResolvedValueOnce(transfer);
+      sdk.publishSignedTransferPackage.mockResolvedValueOnce({ type: 'swapCompleted' });
+      await wallets.requests();
+      await wallets.idle();
+      expect(sdk.publishSignedTransferPackage.mock.calls).toEqual([
+        [{ signedPackage: { unsigned: trimmed(), signature: { type: 'transfer', signed: {} } } }],
+      ]);
+      expect(store.storeSwappedPackage).toHaveBeenCalledTimes(1);
+      expect(log.entries.find((entry) => entry.message === 'spark swap carried out')?.fields).toEqual({
+        send: 's1',
+        plan: 'built',
+      });
+    });
+
+    it('carries out no kept swap without the store of the leaves', async () => {
+      const context = await opened({ leafStore: false });
+      context.store.openSends.mockResolvedValue([confirmedSend('s1')]);
+      context.store.claimSwap.mockResolvedValue(CONFIRMED as never);
+      context.sdk.buildUnsignedTransferPackage.mockResolvedValueOnce(swap());
+      await context.wallets.requests();
+      await context.wallets.idle();
+      // Without leaves nothing can be checked: the swap built now has no sign context either, so nothing is signed and
+      // the send is offered anew (its prepare then ends it as `sign-context`, before the user is asked).
+      expect(context.sdk.publishSignedTransferPackage).not.toHaveBeenCalled();
+      expect(context.store.failSend).not.toHaveBeenCalled();
+      expect(context.store.reofferSwap.mock.calls).toEqual([['s1']]);
+      expect(context.log.entries.find((entry) => entry.message === 'spark swap offered again')?.fields).toEqual({
+        send: 's1',
+        reason: 'sign-context',
+        reoffered: true,
+      });
+    });
+
+    it.each([
+      ['another amount', { ...CONFIRMED, amountSat: 999 }, 'amount'],
+      ['another fee', { ...CONFIRMED, feeSat: 2 }, 'fee'],
+      // The kept leaves are worth 1,100, not 1,102, and the swap built now gives away 1,100 too.
+      ['another value to swap', { ...CONFIRMED, swapSats: 1102 }, 'leaves'],
+      // Worth what was confirmed, but with a leaf the payment does not need: the device would refuse it.
+      [
+        'a kept swap the device refuses',
+        { ...CONFIRMED, swapSats: 1102, swapPackage: encodeSparkValue(swap()) },
+        'leaves',
+      ],
+    ])('signs nothing and offers the swap anew when the user confirmed %s', async (_label, taken, reason) => {
+      const { wallets, store, sdk, labels, log } = await confirmed(taken);
+      sdk.buildUnsignedTransferPackage.mockResolvedValueOnce(swap());
+      await wallets.requests();
+      await wallets.idle();
+      // The send is prepared again, and the device asks the user to confirm what it shows then: no dead end.
+      expect(store.reofferSwap.mock.calls).toEqual([['s1']]);
+      expect(store.failSend).not.toHaveBeenCalled();
+      expect(labels.map((label) => label.method)).not.toContain('prepareTransfer');
+      expect(sdk.publishSignedTransferPackage).not.toHaveBeenCalled();
+      expect(store.storeSwappedPackage).not.toHaveBeenCalled();
+      expect(log.entries.filter((entry) => entry.message === 'spark swap offered again').map((e) => e.fields)).toEqual([
+        { send: 's1', reason, reoffered: true },
+      ]);
+    });
+
+    it('offers the swap anew when the kept leaves are no longer held and the swap built now is another one', async () => {
+      const { wallets, store, sdk, leafValues, unavailableLeaves } = await confirmed();
+      unavailableLeaves.add('mid');
+      leafValues.set('large', 1200);
+      sdk.buildUnsignedTransferPackage.mockResolvedValueOnce(swap('swap-2', ['large']));
+      await wallets.requests();
+      await wallets.idle();
+      expect(store.reofferSwap.mock.calls).toEqual([['s1']]);
+      expect(sdk.publishSignedTransferPackage).not.toHaveBeenCalled();
+    });
+
+    // README.md, "Leaf swap after the confirmation": a confirmed swap that can no longer be carried out as shown is
+    // offered anew, also when the swap built now is one the device would refuse or that cannot be asked for.
+    it('offers the swap anew, and ends nothing, when the kept leaves are gone and the swap built now is over the cap', async () => {
+      const { wallets, store, sdk, labels, leafValues, unavailableLeaves, log } = await confirmed();
+      unavailableLeaves.add('mid');
+      leafValues.set('large', 1_000_001);
+      sdk.buildUnsignedTransferPackage.mockResolvedValueOnce(swap('swap-2', ['large']));
+      await wallets.requests();
+      await wallets.idle();
+      expect(store.reofferSwap.mock.calls).toEqual([['s1']]);
+      expect(store.failSend).not.toHaveBeenCalled();
+      expect(labels.map((label) => label.method)).not.toContain('prepareTransfer');
+      expect(sdk.publishSignedTransferPackage).not.toHaveBeenCalled();
+      expect(log.entries.filter((entry) => entry.message === 'spark swap offered again').map((e) => e.fields)).toEqual([
+        { send: 's1', reason: 'swap-cap', reoffered: true },
+      ]);
+      expect(log.entries.filter((entry) => entry.message === 'spark send ended')).toEqual([]);
+    });
+
+    it('offers the swap anew when the kept leaves are gone and the swap built now covers more leaves than the cap', async () => {
+      const { wallets, store, sdk, labels, leafValues, unavailableLeaves, log } = await confirmed({
+        ...CONFIRMED,
+        amountSat: 1020,
+      });
+      unavailableLeaves.add('mid');
+      // 49 leaves of 21 sats: 48 of them do not reach amount plus fee (1,023), so none can be taken out.
+      const many = Array.from({ length: MAX_SIGN_LEAVES + 1 }, (_, index) => `many-${index}`);
+      many.forEach((id) => leafValues.set(id, 21));
+      sdk.buildUnsignedTransferPackage.mockResolvedValueOnce({ ...swap('swap-2', many), amountSat: 1020 });
+      await wallets.requests();
+      await wallets.idle();
+      expect(store.reofferSwap.mock.calls).toEqual([['s1']]);
+      expect(store.failSend).not.toHaveBeenCalled();
+      expect(labels.map((label) => label.method)).not.toContain('prepareTransfer');
+      expect(log.entries.find((entry) => entry.message === 'spark swap offered again')?.fields).toEqual({
+        send: 's1',
+        reason: 'leaf-limit',
+        reoffered: true,
+      });
+    });
+
+    it('ends the send, and offers nothing anew, when reading the leaves of the swap built now fails', async () => {
+      const { wallets, store, sdk, leaves, unavailableLeaves } = await confirmed();
+      unavailableLeaves.add('mid');
+      jest.spyOn(leaves, 'nodes').mockRejectedValueOnce(new Error('database unavailable'));
+      sdk.buildUnsignedTransferPackage.mockResolvedValueOnce(swap());
+      await wallets.requests();
+      await wallets.idle();
+      expect(store.reofferSwap).not.toHaveBeenCalled();
+      expect(store.failSend).toHaveBeenCalledTimes(1);
+      expect(sdk.publishSignedTransferPackage).not.toHaveBeenCalled();
+    });
+
+    it('offers anew, without a swap, a send whose leaves add up by now to another payment than the confirmed one', async () => {
+      const { wallets, store, sdk, log } = await confirmed();
+      sdk.buildUnsignedTransferPackage.mockResolvedValueOnce({ ...transfer, amountSat: 999, feeSat: 4 });
+      await wallets.requests();
+      await wallets.idle();
+      expect(store.reofferSwap.mock.calls).toEqual([['s1']]);
+      expect(store.storeSwappedPackage).not.toHaveBeenCalled();
+      expect(store.failSend).not.toHaveBeenCalled();
+      expect(log.entries.find((entry) => entry.message === 'spark swap offered again')?.fields).toEqual({
+        send: 's1',
+        reason: 'package',
+        reoffered: true,
+      });
+    });
+
+    it('logs the code and the step of every send that ends, at the prepare and at the swap', async () => {
+      const { wallets, store, sdk, leafValues, log } = await withSwapLeaves();
+      leafValues.set('huge', 1_000_001);
+      store.openSends.mockResolvedValueOnce([requested('s1', 'lnbc1', null)]);
+      sdk.buildUnsignedTransferPackage.mockResolvedValueOnce(swap('swap-1', ['huge']));
+      await wallets.requests();
+      await wallets.idle();
+      store.openSends.mockResolvedValueOnce([confirmedSend('s2')]);
+      store.claimSwap.mockResolvedValueOnce(CONFIRMED as never);
+      sdk.buildUnsignedTransferPackage.mockImplementation(async () => swap());
+      sdk.publishSignedTransferPackage.mockImplementation(async () => ({ type: 'swapCompleted' }));
+      await wallets.requests();
+      await wallets.idle();
+      expect(store.failSend.mock.calls).toEqual([
+        ['s1', 'swap-cap'],
+        ['s2', 'swap-incomplete'],
+      ]);
+      expect(log.entries.filter((entry) => entry.message === 'spark send ended')).toEqual([
+        { level: 'warn', message: 'spark send ended', fields: { send: 's1', step: 'prepare', code: 'swap-cap' } },
+        { level: 'warn', message: 'spark send ended', fields: { send: 's2', step: 'swap', code: 'swap-incomplete' } },
+      ]);
+    });
+
+    it('logs a send that could no longer be offered anew', async () => {
+      const { wallets, store, sdk, log } = await confirmed({ ...CONFIRMED, feeSat: 2 });
+      store.reofferSwap.mockResolvedValueOnce(false);
+      sdk.buildUnsignedTransferPackage.mockResolvedValueOnce(swap());
+      await wallets.requests();
+      await wallets.idle();
+      expect(log.entries.find((entry) => entry.message === 'spark swap offered again')?.fields).toEqual({
+        send: 's1',
+        reason: 'fee',
+        reoffered: false,
+      });
+      expect(store.failSend).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['another amount', { ...transfer, amountSat: 1001, feeSat: 2 }],
+      ['another fee', { ...transfer, amountSat: 999, feeSat: 4 }],
+    ])('stores no package with %s than the user confirmed after the swap', async (_label, changed) => {
+      const { wallets, store, sdk } = await confirmed();
+      sdk.buildUnsignedTransferPackage.mockResolvedValueOnce(swap()).mockResolvedValueOnce(changed);
+      sdk.publishSignedTransferPackage.mockResolvedValueOnce({ type: 'swapCompleted' });
+      await wallets.requests();
+      await wallets.idle();
+      expect(store.failSend.mock.calls).toEqual([['s1', 'swap-changed']]);
+      expect(store.storeSwappedPackage).not.toHaveBeenCalled();
+    });
+
+    // The confirmed fee binds the package after the swap too: a higher fee is never signed, and a lower one is no
+    // longer the payment the user confirmed. The amount stays the confirmed one here, so only the fee differs.
+    it.each([
+      ['a higher fee', { ...transfer, amountSat: 1000, feeSat: 4 }],
+      ['a lower fee', { ...transfer, amountSat: 1000, feeSat: 2 }],
+    ])(
+      'stores no package with %s than the user confirmed after the swap, at the confirmed amount',
+      async (_label, changed) => {
+        const { wallets, store, sdk, leafValues } = await confirmed();
+        leafValues.set('leaf-a', 1000 + changed.feeSat);
+        sdk.buildUnsignedTransferPackage.mockResolvedValueOnce(swap()).mockResolvedValueOnce(changed);
+        sdk.publishSignedTransferPackage.mockResolvedValueOnce({ type: 'swapCompleted' });
+        await wallets.requests();
+        await wallets.idle();
+        expect(store.failSend.mock.calls).toEqual([['s1', 'swap-changed']]);
+        expect(store.storeSwappedPackage).not.toHaveBeenCalled();
+      },
+    );
+
+    it('swaps once per confirmation: a send that still needs a swap afterwards fails', async () => {
+      const { wallets, store, sdk } = await confirmed();
+      sdk.buildUnsignedTransferPackage.mockImplementation(async () => swap());
+      sdk.publishSignedTransferPackage.mockImplementation(async () => ({ type: 'swapCompleted' }));
+      await wallets.requests();
+      await wallets.idle();
+      expect(sdk.publishSignedTransferPackage).toHaveBeenCalledTimes(1);
+      expect(sdk.buildUnsignedTransferPackage).toHaveBeenCalledTimes(2);
+      expect(store.failSend.mock.calls).toEqual([['s1', 'swap-incomplete']]);
+      expect(store.storeSwappedPackage).not.toHaveBeenCalled();
+    });
+
+    it('fails the send when the swap is answered as a payment', async () => {
+      const { wallets, store, sdk } = await confirmed();
+      sdk.buildUnsignedTransferPackage.mockResolvedValueOnce(swap());
+      sdk.publishSignedTransferPackage.mockResolvedValueOnce({ type: 'paymentSent', payment: payment({ id: 'x' }) });
+      await wallets.requests();
+      await wallets.idle();
+      expect(sdk.buildUnsignedTransferPackage).toHaveBeenCalledTimes(1);
+      expect(store.storeSwappedPackage).not.toHaveBeenCalled();
+      expect(store.upsertPayments).not.toHaveBeenCalled();
+      expect(store.failSend.mock.calls).toEqual([['s1', 'unsupported-package']]);
+    });
+
+    // The device signed the swap and the SDK took it; its error does not tell whether the leaves reached the service
+    // provider. Whatever the error's text says, the swap's outcome is unknown: the send ends as an interrupted swap,
+    // and what the swap moved comes back with a later sync.
+    it.each([
+      ['a connection error', new Error('transport error: connection reset')],
+      ['an error that reads like the payment', new Error('insufficient funds')],
+      ['an error that reads like a destination', new Error('invalid response')],
+      ['no error object', 'no error object'],
+    ])('ends the send as swap-interrupted when the publish of the signed swap fails with %s', async (_label, error) => {
+      const { wallets, store, sdk } = await confirmed();
+      sdk.buildUnsignedTransferPackage.mockResolvedValueOnce(swap());
+      sdk.publishSignedTransferPackage.mockRejectedValueOnce(error);
+      await wallets.requests();
+      await wallets.idle();
+      expect(sdk.publishSignedTransferPackage).toHaveBeenCalledTimes(1);
+      // No second build, no package, and no second swap: the confirmation was taken once.
+      expect(sdk.buildUnsignedTransferPackage).toHaveBeenCalledTimes(1);
+      expect(store.storeSwappedPackage).not.toHaveBeenCalled();
+      expect(store.claimSwap).toHaveBeenCalledTimes(1);
+      expect(store.failSend.mock.calls).toEqual([['s1', 'swap-interrupted']]);
+    });
+
+    it('names a refusal of a signer call of the swap rather than an unknown outcome', async () => {
+      const { wallets, store, sdk } = await confirmed();
+      sdk.buildUnsignedTransferPackage.mockResolvedValueOnce(swap());
+      // The claim of the leaves that come back names no leaf the proxy can read: refused before a sign request.
+      sdk.publishSignedTransferPackage.mockImplementationOnce(async () => {
+        await sdk.signers?.spark.prepareClaim({ transferId: 'back', leaves: [{ id: 'x' }] });
+        return { type: 'swapCompleted' };
+      });
+      await wallets.requests();
+      await wallets.idle();
+      expect(store.failSend.mock.calls).toEqual([['s1', 'sign-context']]);
+    });
+
+    it.each([
+      ['for a reason of its own', 'policy', 'signer-refused'],
+      ['because its answer was too large to store', 'answer-too-large', 'answer-too-large'],
+    ])('fails the send when the device refuses the swap %s, and publishes nothing', async (_label, refusal, code) => {
+      const { wallets, store, sdk, bridge } = await confirmed();
+      sdk.buildUnsignedTransferPackage.mockResolvedValueOnce(swap());
+      bridge.call.mockImplementation(async (_account, _job, _signer, method) => {
+        if (method === 'prepareTransfer') {
+          throw new SignRefusedError(refusal);
+        }
+        return {};
+      });
+      await wallets.requests();
+      await wallets.idle();
+      expect(sdk.publishSignedTransferPackage).not.toHaveBeenCalled();
+      expect(store.storeSwappedPackage).not.toHaveBeenCalled();
+      expect(store.failSend.mock.calls).toEqual([['s1', code]]);
+    });
+
+    it('fails a confirmed send the SDK can no longer prepare', async () => {
+      const { wallets, store, sdk } = await confirmed();
+      sdk.prepareSendPayment.mockRejectedValueOnce(new Error('insufficient funds'));
+      await wallets.requests();
+      await wallets.idle();
+      expect(store.failSend.mock.calls).toEqual([['s1', 'insufficient-funds']]);
+    });
+
+    it('asks for no swap of a leaf worth more than the device gives away, and stores nothing to confirm', async () => {
+      const { wallets, store, sdk, leafValues } = await withSwapLeaves();
+      leafValues.set('huge', 1_000_001);
+      store.openSends.mockResolvedValue([requested('s1', 'lnbc1', null)]);
+      sdk.buildUnsignedTransferPackage.mockResolvedValueOnce(swap('swap-1', ['huge']));
+      await wallets.requests();
+      await wallets.idle();
+      expect(store.failSend.mock.calls).toEqual([['s1', 'swap-cap']]);
+      expect(store.prepareSwap).not.toHaveBeenCalled();
+    });
+
+    it('stores a swap of exactly the most the device gives away', async () => {
+      const { wallets, store, sdk, leafValues } = await withSwapLeaves();
+      leafValues.set('huge', 1_000_000);
+      store.openSends.mockResolvedValue([requested('s1', 'lnbc1', null)]);
+      sdk.buildUnsignedTransferPackage.mockResolvedValueOnce(swap('swap-1', ['huge']));
+      await wallets.requests();
+      await wallets.idle();
+      expect(store.prepareSwap).toHaveBeenCalledWith('s1', expect.objectContaining({ swapSats: 1_000_000 }));
+      expect(store.failSend).not.toHaveBeenCalled();
+    });
+
+    it('fails a send whose swap needs more leaves than a device is asked to sign for', async () => {
+      const { wallets, store, sdk, leafValues } = await withSwapLeaves();
+      // 49 leaves of 21 sats, 1029 together: 48 of them (1008) do not reach 1020 + 3.
+      const many = Array.from({ length: MAX_SIGN_LEAVES + 1 }, (_, index) => `many-${index}`);
+      many.forEach((id) => leafValues.set(id, 21));
+      store.openSends.mockResolvedValue([requested('s1', 'lnbc1', null)]);
+      sdk.buildUnsignedTransferPackage.mockResolvedValueOnce({ ...swap('swap-1', many), amountSat: 1020 });
+      await wallets.requests();
+      await wallets.idle();
+      expect(store.failSend.mock.calls).toEqual([['s1', 'leaf-limit']]);
+      expect(store.prepareSwap).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['a leaf the leaf store does not hold', swap('swap-1', ['mid', 'unknown'])],
+      ['no leaf', swap('swap-1', [])],
+      ['leaves in a form it cannot read', { ...swap(), prepareTransfer: { leaves: [{ id: 'mid' }] } }],
+      ['no list of leaves', { ...swap(), prepareTransfer: {} }],
+    ])('fails a send whose swap names %s as sign-context', async (_label, unsigned) => {
+      const { wallets, store, sdk } = await withSwapLeaves();
+      store.openSends.mockResolvedValue([requested('s1', 'lnbc1', null)]);
+      sdk.buildUnsignedTransferPackage.mockResolvedValueOnce(unsigned);
+      await wallets.requests();
+      await wallets.idle();
+      expect(store.failSend.mock.calls).toEqual([['s1', 'sign-context']]);
+      expect(store.prepareSwap).not.toHaveBeenCalled();
+    });
+
+    it('fails a send that needs a swap as sign-context while the SDK keeps its leaves where they cannot be read', async () => {
+      const { wallets, store, sdk } = await withSwapLeaves({ leafStore: false });
+      store.openSends.mockResolvedValue([requested('s1', 'lnbc1', null)]);
+      sdk.buildUnsignedTransferPackage.mockResolvedValueOnce(swap());
+      await wallets.requests();
+      await wallets.idle();
+      expect(store.failSend.mock.calls).toEqual([['s1', 'sign-context']]);
+    });
+
+    it.each([
+      ['a swap', { type: 'swap', prepareTransfer: swap().prepareTransfer }],
+      ['a transfer', { type: 'transfer', prepareTransfer: transfer.prepareTransfer, amountSat: 1000 }],
+    ])('never hands %s package without an amount and a fee to a device', async (_label, unsigned) => {
+      const { wallets, store, sdk } = await withSwapLeaves();
+      store.openSends.mockResolvedValue([requested('s1', 'lnbc1', null)]);
+      sdk.buildUnsignedTransferPackage.mockResolvedValueOnce(unsigned);
+      await wallets.requests();
+      await wallets.idle();
+      expect(store.failSend.mock.calls).toEqual([['s1', 'unsupported-package']]);
+      expect(store.prepareSend).not.toHaveBeenCalled();
+      expect(store.prepareSwap).not.toHaveBeenCalled();
+    });
+
+    it('stores a transfer package that names no transfer id or target without a payment id', async () => {
+      const { wallets, store, sdk } = await opened();
+      store.openSends.mockResolvedValue([requested('s1', 'lnbc1', null)]);
+      const unsigned = {
+        type: 'transfer',
+        prepareTransfer: { leaves: [requestLeaf('leaf-a')] },
+        amountSat: 1003,
+        feeSat: 0,
+      };
+      sdk.buildUnsignedTransferPackage.mockResolvedValueOnce(unsigned);
+      await wallets.requests();
+      await wallets.idle();
+      expect(store.prepareSend.mock.calls).toEqual([
+        [
+          's1',
+          {
+            package: unsigned,
+            signContext: { purpose: 'send', leaves: [contextLeaf('leaf-a', 1003)] },
+            amountSat: 1003,
+            feeSat: 0,
+            target: undefined,
+            paymentId: null,
+            expiresAt: new Date(NOW + CONFIG.packageLifetimeMs),
+          },
+        ],
+      ]);
+    });
+
+    it('never stores a package that is no transfer for a device', async () => {
+      const { wallets, store, sdk } = await opened();
+      store.openSends.mockResolvedValue([requested('s1', 'lnbc1', null)]);
+      sdk.buildUnsignedTransferPackage.mockResolvedValueOnce({ type: 'token', prepareTokenTransaction: {} });
+      await wallets.requests();
+      await wallets.idle();
+      expect(sdk.publishSignedTransferPackage).not.toHaveBeenCalled();
+      expect(store.prepareSend).not.toHaveBeenCalled();
+      expect(store.failSend).toHaveBeenCalledWith('s1', 'unsupported-package');
+    });
+  });
+
+  describe('the renewal of a leaf', () => {
+    // A leaf whose node transaction is at the initial timelock and whose refund runs low: the SDK renews it on the
+    // parent's output (`refund`). The parent spends nothing real here; the device checks the bytes, not this test.
+    const node = (id: string, change: Record<string, unknown> = {}) => ({
+      ...storedNode(id, 4000),
+      parent_node_id: `${id}-parent`,
+      node_tx: storedTx(4000, 2000),
+      refund_tx: storedTx(4000, 100),
+      ...change,
+    });
+    const parent = (id: string) => ({ id: `${id}-parent`, node_tx: storedTx(4000, 0), status: 'Splitted' });
+    const job = (id: string) => ({
+      derivation: { type: 'signingLeaf', leafId: { id } },
+      sighash: [1],
+      verifyingKey: [2],
+    });
+    const renewal = (sdk: FakeSdk, ids: string[]) =>
+      sdk.syncWallet.mockImplementationOnce(async () => {
+        await (sdk.signers as Signers).spark.signFrost(ids.map(job));
+        return {};
+      });
+
+    it('hands the device the renewal context of the leaves from the leaf store, with the parent where it builds on it', async () => {
+      const { wallets, sdk, bridge, storedNodes, storedParents, store } = await opened();
+      // A leaf that names no parent needs none for its kind (`zero`).
+      storedNodes.set('r1', node('r1')).set('z1', node('z1', { node_tx: storedTx(4000, 0), parent_node_id: null }));
+      storedParents.set('r1', parent('r1'));
+      renewal(sdk, ['r1', 'z1']);
+      await wallets.syncAll();
+      await wallets.idle();
+      const frost = bridge.call.mock.calls.filter((call) => call[3] === 'signFrost');
+      expect(frost).toHaveLength(1);
+      expect(frost[0].slice(0, 4)).toEqual([A, { job: 'claim', jobRef: null }, 'spark', 'signFrost']);
+      expect((frost[0] as unknown[])[5]).toEqual({
+        purpose: 'renew',
+        leaves: [
+          {
+            ...contextLeaf('r1', 4000),
+            nodeTx: rawTx(4000, 2000),
+            refundSequence: 100,
+            kind: 'refund',
+            parentNodeTx: rawTx(4000, 0),
+          },
+          { ...contextLeaf('z1', 4000), nodeTx: rawTx(4000, 0), refundSequence: 100, kind: 'zero' },
+        ],
+      });
+      expect(store.setWalletState).toHaveBeenLastCalledWith(A, { status: 'ready', balanceSats: 2500 });
+    });
+
+    it('asks the device for no renewal of a leaf the store does not hold with its parent, and syncs on', async () => {
+      const { wallets, sdk, bridge, storedNodes, store } = await opened();
+      // The parent is not stored (the SDK fetches it from the operators while it renews).
+      storedNodes.set('r1', node('r1'));
+      sdk.syncWallet.mockImplementationOnce(async () => {
+        // The SDK keeps a leaf it could not renew and goes on with the sync.
+        await (sdk.signers as Signers).spark.signFrost([job('r1')]).catch(() => undefined);
+        return {};
+      });
+      await wallets.syncAll();
+      await wallets.idle();
+      expect(bridge.call.mock.calls.filter((call) => call[3] === 'signFrost')).toEqual([]);
+      // No claim was refused: the wallet state carries no error code.
+      expect(store.setWalletState).toHaveBeenLastCalledWith(A, { status: 'ready', balanceSats: 2500 });
+    });
+
+    it('reads no parents for leaves that name none', async () => {
+      const { wallets, sdk, bridge, storedNodes, leaves } = await opened();
+      storedNodes.set('z1', node('z1', { node_tx: storedTx(4000, 0), parent_node_id: null }));
+      renewal(sdk, ['z1']);
+      await wallets.syncAll();
+      await wallets.idle();
+      expect(leaves.parents).not.toHaveBeenCalled();
+      const frost = bridge.call.mock.calls.filter((call) => call[3] === 'signFrost');
+      expect((frost[0] as unknown[])[5]).toEqual({
+        purpose: 'renew',
+        leaves: [{ ...contextLeaf('z1', 4000), nodeTx: rawTx(4000, 0), refundSequence: 100, kind: 'zero' }],
+      });
+    });
+
+    it('hands over no renewal context while the SDK keeps its leaves where they cannot be read', async () => {
+      const { wallets, sdk, bridge } = await opened({ leafStore: false });
+      sdk.syncWallet.mockImplementationOnce(async () => {
+        await (sdk.signers as Signers).spark.signFrost([job('r1')]).catch(() => undefined);
+        return {};
+      });
+      await wallets.syncAll();
+      await wallets.idle();
+      expect(bridge.call.mock.calls.filter((call) => call[3] === 'signFrost')).toEqual([]);
+    });
+  });
+
+  describe('the sign context of a package and of a claim', () => {
+    const signer = (sdk: FakeSdk) => (sdk.signers as Signers).spark;
+
+    it.each([
+      ['more than amount plus fee', 1004],
+      ['less than amount plus fee', 1002],
+    ])('stores no package whose leaves are worth %s', async (_label, value) => {
+      const { wallets, store, leafValues } = await opened();
+      leafValues.set('leaf-a', value);
+      store.openSends.mockResolvedValue([requested('s1', 'spark1x', 1000)]);
+      await wallets.requests();
+      await wallets.idle();
+      expect(store.failSend.mock.calls).toEqual([['s1', 'package-value']]);
+      expect(store.prepareSend).not.toHaveBeenCalled();
+    });
+
+    it('stores no package without the data of each of its leaves', async () => {
+      const { wallets, store, leafValues, leaves } = await opened();
+      leafValues.delete('leaf-a');
+      store.openSends.mockResolvedValue([requested('s1', 'spark1x', 1000)]);
+      await wallets.requests();
+      await wallets.idle();
+      // Asked for exactly the leaves of the package, of this wallet.
+      expect(leaves.nodes.mock.calls).toEqual([[ID_A, ['leaf-a']]]);
+      expect(store.failSend.mock.calls).toEqual([['s1', 'sign-context']]);
+      expect(store.prepareSend).not.toHaveBeenCalled();
+    });
+
+    it('stores no package while the SDK keeps its leaves where they cannot be read', async () => {
+      const { wallets, store } = await opened({ leafStore: false });
+      store.openSends.mockResolvedValue([requested('s1', 'spark1x', 1000)]);
+      await wallets.requests();
+      await wallets.idle();
+      expect(store.failSend.mock.calls).toEqual([['s1', 'sign-context']]);
+      expect(store.prepareSend).not.toHaveBeenCalled();
+    });
+
+    it('stores no package whose leaves it cannot read', async () => {
+      const { wallets, store, sdk } = await opened();
+      store.openSends.mockResolvedValue([requested('s1', 'spark1x', 1000)]);
+      sdk.buildUnsignedTransferPackage.mockResolvedValueOnce({
+        type: 'transfer',
+        prepareTransfer: { transferId: 't1', leaves: [{ id: 'leaf-a' }] },
+        amountSat: 1000,
+        feeSat: 3,
+      });
+      await wallets.requests();
+      await wallets.idle();
+      expect(store.failSend.mock.calls).toEqual([['s1', 'sign-context']]);
+    });
+
+    it('forwards a claim with the data of the leaves of its transfer', async () => {
+      const { wallets, sdk, bridge, claimLeaves, claimSourceFor, configs } = await opened();
+      const request = { transferId: 't0', leaves: [requestLeaf('in-1'), requestLeaf('in-2')] };
+      sdk.syncWallet.mockImplementationOnce(async () => {
+        await signer(sdk).prepareClaim(request);
+        return {};
+      });
+      await wallets.syncAll();
+      await wallets.idle();
+      // The source is made once, from the configuration the SDK instance is built with (it names the operators).
+      expect(claimSourceFor).toHaveBeenCalledTimes(1);
+      expect(claimSourceFor.mock.calls[0][0]).toEqual(configs[0]);
+      expect(configs[0]).toMatchObject({ network: 'mainnet', useDefaultExternalInputParsers: false });
+      expect(claimLeaves.mock.calls).toEqual([[ID_A, request]]);
+      expect(bridge.call.mock.calls.filter((call) => call[3] === 'prepareClaim')).toEqual([
+        [
+          A,
+          { job: 'claim', jobRef: null },
+          'spark',
+          'prepareClaim',
+          [request],
+          { purpose: 'claim', leaves: [contextLeaf('in-1', 500), contextLeaf('in-2', 500)] },
+        ],
+      ]);
+    });
+
+    it.each<[string, Parameters<typeof setup>[0], string, unknown]>([
+      [
+        'the wallets are given no source of the leaves of pending transfers',
+        { claimSource: 'none' },
+        'in-1',
+        undefined,
+      ],
+      ['the configuration names no operator to ask', { claimSource: false }, 'in-1', undefined],
+      ['the operator does not answer a leaf of the claim', {}, 'in-unknown', new Map()],
+      ['the operator answers the leaf of another id', {}, 'in-1', new Map([['in-1', contextLeaf('in-2', 500)]])],
+      [
+        'the entry of a leaf is not in the form the device reads',
+        {},
+        'in-1',
+        new Map([['in-1', storedNode('in-1', 500)]]),
+      ],
+      [
+        'the entry of a leaf carries a field the device does not know',
+        {},
+        'in-1',
+        new Map([['in-1', { ...contextLeaf('in-1', 500), value: 500 }]]),
+      ],
+      [
+        'the transaction of a leaf is in upper case',
+        {},
+        'in-1',
+        new Map([['in-1', { ...contextLeaf('in-1', 500), nodeTx: 'AB' }]]),
+      ],
+      [
+        'the direct transaction of a leaf is no hex',
+        {},
+        'in-1',
+        new Map([['in-1', { ...contextLeaf('in-1', 500), directTx: 'x' }]]),
+      ],
+      [
+        'the sequence of a leaf is no number',
+        {},
+        'in-1',
+        new Map([['in-1', { ...contextLeaf('in-1', 500), refundSequence: '1' }]]),
+      ],
+      [
+        'the verifying key of a leaf is no key',
+        {},
+        'in-1',
+        new Map([['in-1', { ...contextLeaf('in-1', 500), verifyingKey: 'ab' }]]),
+      ],
+      [
+        'the verifying key of a leaf is no text',
+        {},
+        'in-1',
+        new Map([['in-1', { ...contextLeaf('in-1', 500), verifyingKey: 7 }]]),
+      ],
+      ['the entry of a leaf is no object', {}, 'in-1', new Map([['in-1', 'x']])],
+    ])('asks no device for a claim and says why when %s', async (_label, options, leafId, answered) => {
+      const { wallets, store, sdk, bridge, claimLeaves } = await opened(options);
+      if (answered) {
+        claimLeaves.mockResolvedValue(answered as Map<string, unknown>);
+      }
+      sdk.syncWallet.mockImplementationOnce(async () => {
+        await signer(sdk)
+          .prepareClaim({ transferId: 't0', leaves: [requestLeaf(leafId)] })
+          .catch(() => undefined);
+        throw new Error('Signer error: external signer failed');
+      });
+      await wallets.syncAll();
+      await wallets.idle();
+      expect(bridge.call.mock.calls.filter((call) => call[3] === 'prepareClaim')).toEqual([]);
+      expect(store.setWalletState.mock.calls).toEqual([[A, { status: 'ready', errorCode: 'claim-sign-context' }]]);
+    });
+
+    it('forwards a claim whose leaves have a direct transaction, and none that names a leaf twice', async () => {
+      const { wallets, sdk, bridge, claimLeaves } = await opened();
+      const withDirect = { ...contextLeaf('in-1', 500), directTx: contextLeaf('x', 499).nodeTx };
+      claimLeaves.mockResolvedValue(new Map<string, unknown>([['in-1', withDirect]]));
+      const outcomes: unknown[] = [];
+      sdk.syncWallet.mockImplementationOnce(async () => {
+        for (const leaves of [[requestLeaf('in-1')], [requestLeaf('in-1'), requestLeaf('in-1')], []]) {
+          outcomes.push(
+            await signer(sdk)
+              .prepareClaim({ transferId: 't0', leaves })
+              .then(
+                () => 'forwarded',
+                (error: SignRefusedError) => error.code,
+              ),
+          );
+        }
+        return {};
+      });
+      await wallets.syncAll();
+      await wallets.idle();
+      expect(outcomes).toEqual(['forwarded', 'sign-context', 'sign-context']);
+      expect(
+        bridge.call.mock.calls.filter((call) => call[3] === 'prepareClaim').map((call) => (call as unknown[])[5]),
+      ).toEqual([{ purpose: 'claim', leaves: [withDirect] }]);
+    });
+
+    it.each([
+      ['with its code', new ClaimLeavesError('no-session'), 'no-session'],
+      ['for another reason', new Error('boom with an address'), 'unknown'],
+    ])('asks no device for a claim when the leaves cannot be read, and logs why %s', async (_label, error, code) => {
+      const { wallets, store, sdk, bridge, claimLeaves, log } = await opened();
+      claimLeaves.mockRejectedValue(error);
+      sdk.syncWallet.mockImplementationOnce(async () => {
+        await signer(sdk)
+          .prepareClaim({ transferId: 't0', leaves: [requestLeaf('in-1')] })
+          .catch(() => undefined);
+        throw new Error('Signer error: external signer failed');
+      });
+      await wallets.syncAll();
+      await wallets.idle();
+      expect(bridge.call.mock.calls.filter((call) => call[3] === 'prepareClaim')).toEqual([]);
+      expect(store.setWalletState.mock.calls).toEqual([[A, { status: 'ready', errorCode: 'claim-sign-context' }]]);
+      expect(log.entries.filter((entry) => entry.message === 'spark claim leaves not read')).toEqual([
+        expect.objectContaining({ fields: { code } }),
+      ]);
+    });
+
+    it('asks no device for a leaf swap without the data of its leaves', async () => {
+      const { wallets, sdk, bridge } = await opened();
+      let refusal: unknown;
+      sdk.syncWallet.mockImplementationOnce(async () => {
+        refusal = await signer(sdk)
+          .prepareTransfer({ transferId: 't0', leaves: [requestLeaf('gone')] })
+          .catch((error: unknown) => error);
+        return {};
+      });
+      await wallets.syncAll();
+      await wallets.idle();
+      expect(refusal).toBeInstanceOf(SignRefusedError);
+      expect((refusal as SignRefusedError).code).toBe('sign-context');
+      expect(bridge.call.mock.calls.filter((call) => call[3] === 'prepareTransfer')).toEqual([]);
+    });
+
+    it('names the ends of a send and the refusals that carry a code of their own', () => {
+      expect(sparkErrorCode(new SendEndError('swap-changed'))).toBe('swap-changed');
+      expect(sparkErrorCode(new SignRefusedError('sign-context'))).toBe('sign-context');
+      expect([...NAMED_REFUSALS].sort()).toEqual(['answer-too-large', 'leaf-limit', 'sign-context']);
+    });
+
+    it('ends a swap the sync service did not finish when the wallet opens, before any work', async () => {
+      const { store } = await opened();
+      expect(store.interruptedSwaps.mock.calls).toEqual([[A]]);
+    });
+  });
+
+  describe('the leaf cap and answers too large to store', () => {
+    const leaves = (count: number) => Array.from({ length: count }, (_, index) => requestLeaf(`leaf-${index}`));
+    const unsignedWith = (count: number) => ({
+      type: 'transfer',
+      prepareTransfer: { transferId: 't1', receiverPublicKey: [2], leaves: leaves(count) },
+      amountSat: 1000,
+      feeSat: 3,
+      target: { type: 'spark', address: 'spark1x' },
+    });
+    /** What the SDK makes of a signer's error: an error of its own with a text, never the signer's error object. */
+    const sdkError = () => new Error('Signer error: external signer failed');
+    const signer = (sdk: FakeSdk) => (sdk.signers as Signers).spark;
+
+    it('fails a send whose package covers more leaves than the cap as leaf-limit, and stores no package', async () => {
+      const { wallets, store, sdk } = await opened();
+      store.openSends.mockResolvedValue([requested('s1', 'spark1x', 1000)]);
+      sdk.buildUnsignedTransferPackage.mockResolvedValueOnce(unsignedWith(MAX_SIGN_LEAVES + 1));
+      await wallets.requests();
+      await wallets.idle();
+      expect(store.failSend).toHaveBeenCalledWith('s1', 'leaf-limit');
+      expect(store.prepareSend).not.toHaveBeenCalled();
+    });
+
+    it('stores the package of a send that covers exactly as many leaves as the cap', async () => {
+      const { wallets, store, sdk, leafValues } = await opened();
+      // 48 leaves worth 1003 sats together.
+      leaves(MAX_SIGN_LEAVES).forEach((leaf, index) => leafValues.set(leaf.nodeId.id, index === 0 ? 956 : 1));
+      store.openSends.mockResolvedValue([requested('s1', 'spark1x', 1000)]);
+      sdk.buildUnsignedTransferPackage.mockResolvedValueOnce(unsignedWith(MAX_SIGN_LEAVES));
+      await wallets.requests();
+      await wallets.idle();
+      expect(store.prepareSend).toHaveBeenCalledWith('s1', expect.objectContaining({ paymentId: 't1' }));
+      expect(store.failSend).not.toHaveBeenCalled();
+    });
+
+    it('fails a send whose swap is over the cap as leaf-limit, whatever the SDK makes of the refusal, without a sign request', async () => {
+      const { wallets, store, sdk, labels } = await opened();
+      store.openSends.mockResolvedValue([requested('s1', 'spark1x', 1000)]);
+      sdk.buildUnsignedTransferPackage.mockImplementationOnce(async () => {
+        await signer(sdk)
+          .prepareTransfer({ transferId: 't0', leaves: leaves(MAX_SIGN_LEAVES + 1) })
+          .catch(() => undefined);
+        throw sdkError();
+      });
+      await wallets.requests();
+      await wallets.idle();
+      expect(store.failSend).toHaveBeenCalledWith('s1', 'leaf-limit');
+      expect(labels.map((label) => label.method)).not.toContain('prepareTransfer');
+      expect(store.prepareSend).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      [
+        'the device refuses a sign request because its answer was too large to store',
+        'answer-too-large',
+        'answer-too-large',
+      ],
+      ['the device refuses a sign request for another reason', 'policy', 'unknown'],
+    ])('ends a send as failed when %s', async (_label, refusal, code) => {
+      const { wallets, store, sdk, bridge } = await opened();
+      store.openSends.mockResolvedValue([requested('s1', 'spark1x', 1000)]);
+      sdk.buildUnsignedTransferPackage.mockImplementationOnce(async () => {
+        bridge.call.mockRejectedValueOnce(new SignRefusedError(refusal));
+        await signer(sdk)
+          .prepareClaim({ transferId: 't0', leaves: leaves(1) })
+          .catch(() => undefined);
+        throw sdkError();
+      });
+      await wallets.requests();
+      await wallets.idle();
+      expect(store.failSend).toHaveBeenCalledWith('s1', code);
+      expect(store.prepareSend).not.toHaveBeenCalled();
+    });
+
+    it('names a size refusal the signer error itself carries, and no other refusal', () => {
+      expect(sparkErrorCode(new LeafLimitError())).toBe('leaf-limit');
+      expect(sparkErrorCode(new SignRefusedError('leaf-limit'))).toBe('leaf-limit');
+      expect(sparkErrorCode(new SignRefusedError('answer-too-large'))).toBe('answer-too-large');
+      expect(sparkErrorCode(new SignRefusedError('policy'))).toBe('signer-refused');
+      expect([...SIZE_REFUSALS].sort()).toEqual(['answer-too-large', 'leaf-limit']);
+      expect(claimRefusalCode('leaf-limit')).toBe('claim-leaf-limit');
+    });
+
+    it.each([
+      ['a claim over the cap, without a sign request', MAX_SIGN_LEAVES + 1, undefined, 'claim-leaf-limit'],
+      ['a claim whose answer the device could not store', 1, 'answer-too-large', 'claim-answer-too-large'],
+    ])('keeps the wallet ready and says why when a sync fails on %s', async (_label, count, refusal, code) => {
+      const { wallets, store, sdk, bridge, labels, log } = await opened();
+      sdk.syncWallet.mockImplementationOnce(async () => {
+        if (refusal) {
+          bridge.call.mockRejectedValueOnce(new SignRefusedError(refusal));
+        }
+        await signer(sdk)
+          .prepareClaim({ transferId: 't0', leaves: leaves(count) })
+          .catch(() => undefined);
+        throw sdkError();
+      });
+      await wallets.syncAll();
+      await wallets.idle();
+      expect(store.setWalletState.mock.calls).toEqual([[A, { status: 'ready', errorCode: code }]]);
+      // Over the cap the device is not asked at all.
+      expect(bridge.call.mock.calls.filter((entry) => entry[3] === 'prepareClaim')).toHaveLength(refusal ? 1 : 0);
+      expect(labels).toEqual([]);
+      expect(log.entries.some((entry) => entry.message === 'spark work failed')).toBe(true);
+      // Nothing of the sync is stored: the balance and the payments stay as the last sync left them.
+      expect(store.upsertPayments).not.toHaveBeenCalled();
+    });
+
+    it('stores the balance with the reason when the SDK goes on after a refused claim', async () => {
+      const { wallets, store, sdk } = await opened();
+      sdk.syncWallet.mockImplementationOnce(async () => {
+        await signer(sdk)
+          .prepareClaim({ transferId: 't0', leaves: leaves(MAX_SIGN_LEAVES + 1) })
+          .catch(() => undefined);
+        return {};
+      });
+      await wallets.syncAll();
+      await wallets.idle();
+      expect(store.setWalletState.mock.calls).toEqual([
+        [A, { status: 'ready', balanceSats: 2500, errorCode: 'claim-leaf-limit' }],
+      ]);
+    });
+
+    it('clears the reason with the next sync that claims, and carries no refusal into other work', async () => {
+      const { wallets, store, sdk } = await opened();
+      sdk.syncWallet.mockImplementationOnce(async () => {
+        await signer(sdk)
+          .prepareClaim({ transferId: 't0', leaves: leaves(MAX_SIGN_LEAVES + 1) })
+          .catch(() => undefined);
+        throw sdkError();
+      });
+      await wallets.syncAll();
+      await wallets.idle();
+      store.setWalletState.mockClear();
+      // A send that fails for a reason of its own keeps that reason.
+      store.openSends.mockResolvedValue([requested('s1', 'nonsense', null)]);
+      sdk.prepareSendPayment.mockRejectedValueOnce(new Error('Invalid input'));
+      await wallets.requests();
+      await wallets.idle();
+      expect(store.failSend).toHaveBeenCalledWith('s1', 'invalid-destination');
+      // The store writes no error code for a state without one, which clears the stored one.
+      await wallets.syncAll();
+      await wallets.idle();
+      expect(store.setWalletState.mock.calls).toEqual([[A, { status: 'ready', balanceSats: 2500 }]]);
+    });
+
+    it('writes no state for a sync that fails without a size refusal', async () => {
+      const { wallets, store, sdk, bridge } = await opened();
+      sdk.syncWallet.mockImplementationOnce(async () => {
+        bridge.call.mockRejectedValueOnce(new SignRefusedError('policy'));
+        await signer(sdk)
+          .prepareClaim({ transferId: 't0', leaves: leaves(1) })
+          .catch(() => undefined);
+        throw sdkError();
+      });
+      await wallets.syncAll();
+      await wallets.idle();
+      expect(store.setWalletState).not.toHaveBeenCalled();
+    });
   });
 
   it('fails a send the SDK cannot prepare', async () => {
@@ -1500,6 +2673,77 @@ describe('SparkWallets jobs', () => {
     expect(store.upsertPayments).toHaveBeenCalledTimes(2);
   });
 
+  it('names the leaves of a signed package before it publishes it: their refunds go to the device as no renewal', async () => {
+    const { wallets, store, sdk, bridge } = await opened();
+    const unsigned = { type: 'transfer', prepareTransfer: { transferId: 't1', leaves: [requestLeaf('leaf-a')] } };
+    store.openSends.mockResolvedValue([{ ...signed('s1'), package: unsigned }]);
+    // The SDK signs the refunds of the package's leaves while it publishes it, as SDK 0.28.3 does.
+    sdk.publishSignedTransferPackage.mockImplementationOnce(async () => {
+      await (sdk.signers?.spark.signFrost as (...args: unknown[]) => Promise<unknown>)([
+        {
+          derivation: { type: 'signingLeaf', leafId: { id: 'leaf-a' } },
+          sighash: [1],
+          verifyingKey: [2],
+          operatorCommitments: [],
+          adaptorV2: false,
+        },
+      ]);
+      return { type: 'paymentSent', payment: payment({ id: 'sent' }) };
+    });
+    await wallets.requests();
+    await wallets.idle();
+    const frost = bridge.call.mock.calls.filter((call) => call[3] === 'signFrost');
+    expect(frost).toHaveLength(1);
+    // Five arguments: no sign context, so the device judges the call against the package it signed.
+    expect(frost[0]).toHaveLength(5);
+    expect(frost[0][1]).toEqual({ job: 'send', jobRef: 's1' });
+    expect(store.publishedSend).toHaveBeenCalledWith('s1', 'sent');
+  });
+
+  it('prepares a renewed send again and publishes only the package the device signed after the renewal', async () => {
+    const { wallets, store, sdk } = await opened();
+    const unsigned = (transferId: string) => ({
+      type: 'transfer',
+      prepareTransfer: { transferId, leaves: [requestLeaf('leaf-a')] },
+      amountSat: 1000,
+      feeSat: 3,
+    });
+    // The first package: prepared, held by the wallet, never signed.
+    store.openSends.mockResolvedValue([requested('s1', 'lnbc1', null)]);
+    sdk.buildUnsignedTransferPackage.mockResolvedValueOnce(unsigned('t1'));
+    await wallets.requests();
+    await wallets.idle();
+    // The device renewed the send: it is requested again, and its old package no longer pending.
+    store.pendingPackages.mockResolvedValueOnce(new Set());
+    sdk.buildUnsignedTransferPackage.mockResolvedValueOnce(unsigned('t2'));
+    await wallets.requests();
+    await wallets.idle();
+    expect(store.pendingPackages).toHaveBeenLastCalledWith(['s1']);
+    expect(store.prepareSend.mock.calls.map(([id, prepared]) => [id, prepared.paymentId])).toEqual([
+      ['s1', 't1'],
+      ['s1', 't2'],
+    ]);
+    // Nothing was published for either package so far: no signature, no claim.
+    expect(store.claimPublish).not.toHaveBeenCalled();
+    expect(sdk.publishSignedTransferPackage).not.toHaveBeenCalled();
+
+    // The device signs the second package; the send carries that package and its signature.
+    const signedRenewed = { ...signed('s1'), package: unsigned('t2') };
+    store.openSends.mockResolvedValue([signedRenewed]);
+    await wallets.requests();
+    await wallets.idle();
+    expect(store.claimPublish.mock.calls).toEqual([['s1']]);
+    expect(sdk.publishSignedTransferPackage.mock.calls).toEqual([
+      [{ signedPackage: { unsigned: unsigned('t2'), signature: { type: 'transfer', signed: { amount: 7n } } } }],
+    ]);
+    // A further run that still reads the send as signed cannot claim it again: published once.
+    store.claimPublish.mockResolvedValue(false);
+    await wallets.requests();
+    await wallets.idle();
+    expect(sdk.publishSignedTransferPackage).toHaveBeenCalledTimes(1);
+    expect(store.publishedSend).toHaveBeenCalledTimes(1);
+  });
+
   it('never publishes a package it could not claim, and fails one that cannot be decoded', async () => {
     const { wallets, store, sdk } = await opened();
     store.openSends.mockResolvedValue([signed('s1'), signed('s2', { $bytes: 'zz' })]);
@@ -1528,6 +2772,67 @@ describe('SparkWallets jobs', () => {
     ]);
     expect(store.failSend).not.toHaveBeenCalled();
     expect(store.publishedSend).not.toHaveBeenCalled();
+  });
+});
+
+describe('SparkWallets: the job spark.address (docs/lightning-address.md, section 7)', () => {
+  const LIGHTNING = { domain: 'dfx.swiss', serverAddress: '10.0.3.7' };
+
+  it('gives the SDK the address domain as its LNURL domain while the Lightning address is on', async () => {
+    const { wallets, configs } = setup({ lightningAddress: LIGHTNING });
+    await wallets.reconcile();
+    await wallets.idle();
+    expect(configs[0]).toMatchObject({ lnurlDomain: 'http://dfx.swiss' });
+  });
+
+  it('queues nothing while the Lightning address is off', async () => {
+    const { wallets, labels } = setup();
+    await wallets.reconcile();
+    await wallets.idle();
+    labels.length = 0;
+    await wallets.addresses();
+    await wallets.idle();
+    expect(labels).toEqual([]);
+  });
+
+  it("runs the job once per open wallet on its queue, and labels the wallet's sign requests as the job says", async () => {
+    const runs: AddressWallet[] = [];
+    const gate = deferred();
+    const addresses = {
+      run: jest.fn(async (wallet: AddressWallet) => {
+        runs.push(wallet);
+        await gate.promise;
+        wallet.setJob({ job: 'address', jobRef: 'row-1', register: { domain: 'dfx.swiss', name: 'f37ee27f7d3264c7' } });
+        await (wallet.sdk as unknown as FakeSdk).signers?.spark.signFrost('x');
+      }),
+    };
+    const { wallets, labels, sdks } = setup({
+      lightningAddress: LIGHTNING,
+      addresses: addresses as unknown as SparkAddresses,
+    });
+    await wallets.reconcile();
+    await wallets.idle();
+    labels.length = 0;
+    await wallets.addresses();
+    // Queued once, also when the job runs again while the first run waits.
+    await wallets.addresses();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(addresses.run).toHaveBeenCalledTimes(1);
+    expect(runs[0]).toMatchObject({ accountId: A, identityPublicKey: ID_A, sdk: sdks.get(ID_A) });
+    gate.resolve();
+    await wallets.idle();
+    expect(labels).toEqual([
+      {
+        account: A,
+        job: { job: 'address', jobRef: 'row-1', register: { domain: 'dfx.swiss', name: 'f37ee27f7d3264c7' } },
+        method: 'signFrost',
+      },
+    ]);
+    // After the work the wallet's label is the session again.
+    labels.length = 0;
+    await wallets.syncAll();
+    await wallets.idle();
+    expect(labels.map((label) => label.job.job)).toEqual(['claim']);
   });
 });
 

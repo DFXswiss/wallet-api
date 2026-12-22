@@ -8,16 +8,25 @@ import {
   decodeDestination,
   decodeWalletAddress,
   normalizeAddress,
+  readDestination,
 } from '../src/bitcoin/bitcoin-network';
 import { p2pkh, p2shP2wpkh, p2tr, p2wpkh, walletCode } from './bitcoin-fixtures';
 
 const mainnet = BITCOIN_NETWORKS.Bitcoin;
 const testnet4 = BITCOIN_NETWORKS.BitcoinTestnet4;
 const regtest = BITCOIN_NETWORKS.BitcoinRegtest;
+const mutinynet = BITCOIN_NETWORKS.BitcoinMutinynet;
 
 describe('bitcoin networks', () => {
-  it('knows mainnet, testnet4, and regtest with their bech32 prefixes', () => {
+  it('knows mainnet, Mutinynet, testnet4, and regtest with their bech32 prefixes', () => {
+    expect(Object.keys(BITCOIN_NETWORKS)).toEqual(['Bitcoin', 'BitcoinMutinynet', 'BitcoinTestnet4', 'BitcoinRegtest']);
     expect(bitcoinNetwork('Bitcoin')?.params.bech32).toBe('bc');
+    // Mutinynet is a signet: the testnet parameters (tb, the test versions of base58 and WIF).
+    expect(bitcoinNetwork('BitcoinMutinynet')).toEqual({
+      blockchain: 'BitcoinMutinynet',
+      params: TESTNET_PARAMS,
+      feeFallback: { fast: 3, normal: 2, slow: 1 },
+    });
     expect(bitcoinNetwork('BitcoinTestnet4')?.params.bech32).toBe('tb');
     expect(bitcoinNetwork('BitcoinRegtest')?.params.bech32).toBe('bcrt');
     expect(bitcoinNetwork('Litecoin')).toBeUndefined();
@@ -41,6 +50,7 @@ describe('wallet addresses', () => {
     ['Bitcoin', MAINNET_PARAMS, 'bc1q'],
     ['BitcoinTestnet4', TESTNET_PARAMS, 'tb1q'],
     ['BitcoinRegtest', REGTEST_PARAMS, 'bcrt1q'],
+    ['BitcoinMutinynet', TESTNET_PARAMS, 'tb1q'],
   ])('accepts a P2WPKH address on %s', (blockchain, params, prefix) => {
     const address = p2wpkh(1, params);
     expect(address.startsWith(prefix)).toBe(true);
@@ -66,6 +76,9 @@ describe('wallet addresses', () => {
     ['a testnet address on regtest', regtest, p2wpkh(1, TESTNET_PARAMS)],
     ['a regtest address on testnet4', testnet4, p2wpkh(1, REGTEST_PARAMS)],
     ['a regtest address on mainnet', mainnet, p2wpkh(1, REGTEST_PARAMS)],
+    ['a mainnet address on Mutinynet', mutinynet, p2wpkh(1, MAINNET_PARAMS)],
+    ['a regtest address on Mutinynet', mutinynet, p2wpkh(1, REGTEST_PARAMS)],
+    ['a P2TR address on Mutinynet', mutinynet, p2tr(1, TESTNET_PARAMS)],
     ['a P2PKH address', regtest, p2pkh(1, REGTEST_PARAMS)],
     ['a P2SH address', regtest, p2shP2wpkh(1, REGTEST_PARAMS)],
     ['a P2TR address', regtest, p2tr(1, REGTEST_PARAMS)],
@@ -103,6 +116,41 @@ describe('destinations', () => {
     });
   });
 
+  it('takes on Mutinynet the testnet addresses (tb) of every standard type, and names mainnet and regtest wrong', () => {
+    for (const [address, type] of [
+      [p2wpkh(3, TESTNET_PARAMS), 'wpkh'],
+      [p2pkh(3, TESTNET_PARAMS), 'pkh'],
+      [p2shP2wpkh(3, TESTNET_PARAMS), 'sh'],
+      [p2tr(3, TESTNET_PARAMS), 'tr'],
+      [p2wpkh(3, TESTNET_PARAMS).toUpperCase(), 'wpkh'],
+    ] as const) {
+      expect(decodeDestination(mutinynet, address)).toMatchObject({ address: normalizeAddress(address), type });
+    }
+    for (const address of [p2wpkh(3, MAINNET_PARAMS), p2tr(3, MAINNET_PARAMS), p2pkh(3, MAINNET_PARAMS)]) {
+      expect(walletCode(() => decodeDestination(mutinynet, address))).toEqual({
+        status: 400,
+        code: 'DestinationWrongNetwork',
+      });
+    }
+    for (const address of [p2wpkh(3, REGTEST_PARAMS), p2tr(3, REGTEST_PARAMS)]) {
+      expect(walletCode(() => decodeDestination(mutinynet, address))).toEqual({
+        status: 400,
+        code: 'DestinationWrongNetwork',
+      });
+    }
+    // A Mutinynet (tb) address is wrong on mainnet and on regtest.
+    for (const network of [mainnet, regtest]) {
+      expect(walletCode(() => decodeDestination(network, p2wpkh(3, TESTNET_PARAMS)))).toEqual({
+        status: 400,
+        code: 'DestinationWrongNetwork',
+      });
+    }
+    expect(walletCode(() => decodeDestination(mutinynet, 'tb1qnotanaddress'))).toEqual({
+      status: 400,
+      code: 'DestinationInvalid',
+    });
+  });
+
   it('refuses an invalid destination', () => {
     for (const address of [
       '',
@@ -115,5 +163,15 @@ describe('destinations', () => {
         code: 'DestinationInvalid',
       });
     }
+  });
+
+  it('reads a destination without throwing, with the same three outcomes', () => {
+    const address = p2wpkh(3, REGTEST_PARAMS);
+    expect(readDestination(regtest, address)).toEqual(decodeDestination(regtest, address));
+    expect(readDestination(regtest, address.toUpperCase())).toMatchObject({ address, type: 'wpkh' });
+    expect(readDestination(regtest, p2wpkh(3, MAINNET_PARAMS))).toBe('wrongNetwork');
+    expect(readDestination(mainnet, p2tr(3, TESTNET_PARAMS))).toBe('wrongNetwork');
+    expect(readDestination(regtest, 'hello')).toBeUndefined();
+    expect(readDestination(regtest, `${address}x`)).toBeUndefined();
   });
 });

@@ -4,7 +4,9 @@ import { Test } from '@nestjs/testing';
 import { WalletConfigController } from '../../src/config/wallet-config.controller';
 import { WalletFamilies } from '../../src/config/wallet-families';
 import { WALLET_FEATURES, WalletFeatures, effectiveWalletFeatures } from '../../src/config/wallet-features';
+import { WalletNetworks } from '../../src/config/wallet-networks';
 import { allFamiliesOn } from '../wallet-families.fixtures';
+import { allNetworksOn } from '../wallet-networks.fixtures';
 import { featuresWith } from '../wallet-features.fixtures';
 import { emailLoginConfig } from './fixtures';
 
@@ -57,6 +59,7 @@ describe('features.emailPasswordLogin of GET /v1/wallet/config', () => {
             { provide: WalletFamilies, useValue: allFamiliesOn() },
             { provide: WalletFeatures, useValue: featuresWith({ emailPasswordLogin, passwordWallet }) },
             { provide: ConfigService, useValue: { get: (key: string) => values[key] } },
+            { provide: WalletNetworks, useValue: allNetworksOn() },
           ],
         }).compile();
         app = moduleRef.createNestApplication({ logger: false });

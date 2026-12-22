@@ -9,6 +9,7 @@ import { OpaqueHistoryId1799172400000 } from '../../../src/migrations/1799172400
 import { featuresWith } from '../../wallet-features.fixtures';
 import { freshSchema, testDatabaseUrl } from '../support/database';
 import { TXID } from './fixtures';
+import { allNetworksOn } from '../../wallet-networks.fixtures';
 
 const A = '00000000-0000-4000-8000-0000000001a1';
 const B = '00000000-0000-4000-8000-0000000001b1';
@@ -69,6 +70,7 @@ describe('opaque history ids on the database', () => {
     service = new DfxHistoryService(
       new DfxHistoryStore(api),
       { get: () => undefined } as unknown as ConfigService,
+      allNetworksOn(),
       ids,
     );
     await source.query(`INSERT INTO "wallet_account" ("id") VALUES ($1), ($2)`, [A, B]);

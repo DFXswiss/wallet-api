@@ -3,9 +3,14 @@ import { ClientKeys } from '../common/client-key.service';
 import { walletError } from '../common/wallet-error';
 import { WalletFeatures } from '../config/wallet-features';
 import { AuthenticateBeginResult, PasskeyService, VerifiedConfirmation } from '../passkey/passkey.service';
-import { ConfirmationTarget, confirmationDigest } from '../passkey/transaction-confirmation';
+import {
+  BitcoinConfirmationTarget,
+  ConfirmationTarget,
+  SparkConfirmationTarget,
+  confirmationDigest,
+} from '../passkey/transaction-confirmation';
 
-export type { ConfirmationTarget, VerifiedConfirmation };
+export type { BitcoinConfirmationTarget, ConfirmationTarget, SparkConfirmationTarget, VerifiedConfirmation };
 
 /**
  * The one injection token of the {@link PasswordConfirmations} provider (README.md, "Transaction confirmation",

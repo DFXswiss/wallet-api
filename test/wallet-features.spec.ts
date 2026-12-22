@@ -36,7 +36,7 @@ function allFeatures(flag: boolean): Record<WalletFeature, boolean> {
 }
 
 describe('wallet feature configuration', () => {
-  it('knows exactly the twenty-two wallet features, in alphabetical order', () => {
+  it('knows exactly the twenty-seven wallet features, in alphabetical order', () => {
     expect([...WALLET_FEATURES]).toEqual([
       'assetList',
       'bitcoinCancel',
@@ -44,12 +44,14 @@ describe('wallet feature configuration', () => {
       'businessReceipts',
       'chainReceipts',
       'customFeeRate',
+      'destinationCheck',
       'dfxHistory',
       'emailPasswordLogin',
       'fiatBalances',
       'fiatValues',
       'hardwareWallets',
       'lastPasskeyConfirmation',
+      'lightningAddress',
       'liveUpdates',
       'nextBlockFee',
       'opaqueHistoryIds',
@@ -61,6 +63,8 @@ describe('wallet feature configuration', () => {
       'walletManagement',
       'walletNames',
       'walletSettings',
+      'waystoneRegtest',
+      'waystoneWelcomeGrant',
     ]);
     expect(isWalletFeature('transactionPasskeyConfirmation')).toBe(true);
     expect(isWalletFeature('assetList')).toBe(true);
@@ -69,12 +73,14 @@ describe('wallet feature configuration', () => {
     expect(isWalletFeature('businessReceipts')).toBe(true);
     expect(isWalletFeature('chainReceipts')).toBe(true);
     expect(isWalletFeature('customFeeRate')).toBe(true);
+    expect(isWalletFeature('destinationCheck')).toBe(true);
     expect(isWalletFeature('dfxHistory')).toBe(true);
     expect(isWalletFeature('emailPasswordLogin')).toBe(true);
     expect(isWalletFeature('fiatBalances')).toBe(true);
     expect(isWalletFeature('fiatValues')).toBe(true);
     expect(isWalletFeature('hardwareWallets')).toBe(true);
     expect(isWalletFeature('lastPasskeyConfirmation')).toBe(true);
+    expect(isWalletFeature('lightningAddress')).toBe(true);
     expect(isWalletFeature('liveUpdates')).toBe(true);
     expect(isWalletFeature('nextBlockFee')).toBe(true);
     expect(isWalletFeature('opaqueHistoryIds')).toBe(true);
@@ -85,6 +91,8 @@ describe('wallet feature configuration', () => {
     expect(isWalletFeature('walletManagement')).toBe(true);
     expect(isWalletFeature('walletNames')).toBe(true);
     expect(isWalletFeature('walletSettings')).toBe(true);
+    expect(isWalletFeature('waystoneRegtest')).toBe(true);
+    expect(isWalletFeature('waystoneWelcomeGrant')).toBe(true);
     expect(isWalletFeature('__proto__')).toBe(false);
     expect(isWalletFeature(1)).toBe(false);
   });

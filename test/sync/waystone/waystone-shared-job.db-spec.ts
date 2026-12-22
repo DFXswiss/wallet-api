@@ -1,0 +1,606 @@
+import { DataSource } from 'typeorm';
+import { SYNC_ROLE } from '../../../src/database/database-roles';
+import { SyncDatabase } from '../../../src/sync/database';
+import { WAYSTONE_INTERVAL_MS } from '../../../src/sync/waystone/waystone-job';
+import {
+  WAYSTONE_NODE_METHODS,
+  WAYSTONE_SHARED_NODE_METHODS,
+  NODE_TIMEOUT_MS,
+  WaystoneNodeClient,
+} from '../../../src/sync/waystone/waystone-node-client';
+import {
+  KEEP_BLOCKS,
+  MAX_BLOCKS_PER_RUN,
+  NO_SHARED_FAUCET,
+  WAYSTONE_SHARED_JOB,
+  waystoneSharedJob,
+} from '../../../src/sync/waystone/waystone-shared-job';
+import { SHARED_SUBMIT_BATCH, WAYSTONE_SHARED_LOCK } from '../../../src/sync/waystone/waystone-shared-store';
+import { WaystoneSubmitClient } from '../../../src/sync/waystone/waystone-submit-client';
+import { WaystoneSharedMode1799250000000 } from '../../../src/migrations/1799250000000-WaystoneSharedMode';
+import { WaystoneQueueCheck1799260000000 } from '../../../src/migrations/1799260000000-WaystoneQueueCheck';
+import { liveOutput } from '../../../src/waystone/live/live-keys';
+import { fromHex, toHex } from '../../../src/waystone/p2mr';
+import { freshSchema, testDatabaseUrl } from '../support/database';
+import { MemoryLogger } from '../support/fakes';
+import { MOCK_COOKIE, MockRpcError, WaystoneNodeMock } from '../support/waystone-node-mock';
+import { MOCK_TOKEN, WaystoneQueueMock } from '../support/waystone-queue-mock';
+
+const ACCOUNT = '00000000-0000-4000-8000-0000000000c1';
+const LIVE = liveOutput('secp521r1', fromHex(`01${'23'.repeat(65)}`));
+const SCRIPT = toHex(LIVE.scriptPubKey);
+
+function roleUrl(role: string): string {
+  const url = new URL(testDatabaseUrl());
+  url.searchParams.set('options', `-c role=${role}`);
+  return url.toString();
+}
+
+const payment = (n: number) => `00000000-0000-4000-8000-00000000a${String(n).padStart(3, '0')}`;
+const hexOf = (n: number) => `02${String(n).padStart(4, '0')}`;
+const txidOf = (n: number) => WaystoneQueueMock.txid(hexOf(n));
+
+describe('the shared Waystone network job of the sync service (WAYSTONE_REGTEST_MODE=shared)', () => {
+  let owner: DataSource;
+  let db: SyncDatabase;
+  let node: WaystoneNodeMock;
+  let queue: WaystoneQueueMock;
+  let queuePort: number;
+  let nodePort: number;
+  let log: MemoryLogger;
+  let run: () => Promise<unknown>;
+
+  beforeAll(async () => {
+    owner = await freshSchema();
+    db = SyncDatabase.connect(roleUrl(SYNC_ROLE), new MemoryLogger());
+  });
+
+  afterAll(async () => {
+    await db?.close();
+    await owner?.destroy();
+  });
+
+  beforeEach(async () => {
+    await owner.query(
+      `TRUNCATE "wallet_account", "waystone_utxo", "waystone_node_state", "waystone_chain_block" CASCADE`,
+    );
+    await owner.query(`INSERT INTO "wallet_account" ("id") VALUES ($1)`, [ACCOUNT]);
+    node = new WaystoneNodeMock();
+    nodePort = await node.listen();
+    queue = new WaystoneQueueMock();
+    queuePort = await queue.listen();
+    log = new MemoryLogger();
+    const client = new WaystoneNodeClient(
+      nodePort,
+      '/c',
+      undefined,
+      async () => MOCK_COOKIE,
+      NODE_TIMEOUT_MS,
+      WAYSTONE_SHARED_NODE_METHODS,
+    );
+    const job = waystoneSharedJob(
+      db,
+      client,
+      new WaystoneSubmitClient(queuePort, '/t', undefined, async () => MOCK_TOKEN),
+      log,
+    );
+    expect([job.name, job.intervalMs]).toEqual([WAYSTONE_SHARED_JOB, WAYSTONE_INTERVAL_MS]);
+    run = () => job.run();
+  });
+
+  afterEach(async () => {
+    await node.close();
+    await queue.close();
+  });
+
+  const nodeState = async () =>
+    (await owner.query(`SELECT "status", "height", "reason" FROM "waystone_node_state"`)) as unknown[];
+  const blocks = async () =>
+    (await owner.query(`SELECT "height", "hash" FROM "waystone_chain_block" ORDER BY "height"`)) as {
+      height: number;
+      hash: string;
+    }[];
+  const payments = () =>
+    owner.query(
+      `SELECT "id", "status", "block_hash", "height", "reason", "attempt_height", "submit_count",
+         "submitted_at" IS NOT NULL AS "submitted" FROM "waystone_payment" ORDER BY "id"`,
+    );
+
+  async function storePayment(n: number, createdAt = '2026-12-18T10:00:00Z'): Promise<void> {
+    await owner.query(
+      `INSERT INTO "waystone_prepare" ("id", "wallet_account_id", "unsigned_tx", "leaf_script", "control_block",
+         "amount_sats", "fee_sats", "change_sats", "expires_at") VALUES ($1, $2, '00', 'bb', 'cc', 1000, 1000, 0, now())`,
+      [payment(n), ACCOUNT],
+    );
+    await owner.query(
+      `INSERT INTO "waystone_payment" ("id", "prepare_id", "wallet_account_id", "txid", "signed_tx", "created_at")
+       VALUES ($1, $1, $2, $3, $4, $5)`,
+      [payment(n), ACCOUNT, txidOf(n), hexOf(n), createdAt],
+    );
+  }
+
+  it('checks the node first: regtest and patched, else unavailable with nothing else asked', async () => {
+    node.chain = 'main';
+    await run();
+    node.chain = 'regtest';
+    node.patched = 'true';
+    await run();
+    expect(node.methods()).toEqual(['getblockchaininfo', 'getblockchaininfo']);
+    expect(await nodeState()).toEqual([
+      { status: 'unavailable', height: null, reason: 'node is not the patched Waystone regtest node' },
+    ]);
+    node.handlers.getblockchaininfo = () => {
+      throw new MockRpcError('Loading block index');
+    };
+    await run();
+    expect(await nodeState()).toEqual([{ status: 'unavailable', height: null, reason: 'Loading block index' }]);
+    expect(queue.requests).toEqual([]);
+    expect(log.messages('warn')).toEqual(Array(3).fill('waystone shared node unavailable'));
+  });
+
+  it('starts at the tip, never mines, and calls only the read methods of the shared mode', async () => {
+    await run();
+    expect(await blocks()).toEqual([{ height: 100, hash: node.blockHash(100) }]);
+    expect(await nodeState()).toEqual([{ status: 'ok', height: 100, reason: null }]);
+    node.mineTxids([]);
+    node.mineTxids([]);
+    await run();
+    expect((await blocks()).map((block) => block.height)).toEqual([100, 101, 102]);
+    expect(await nodeState()).toEqual([{ status: 'ok', height: 102, reason: null }]);
+    const used = new Set(node.methods());
+    expect([...used].every((method) => (WAYSTONE_SHARED_NODE_METHODS as readonly string[]).includes(method))).toBe(
+      true,
+    );
+    expect(
+      WAYSTONE_NODE_METHODS.filter((method) => !(WAYSTONE_SHARED_NODE_METHODS as readonly string[]).includes(method)),
+    ).toEqual(['generatetoaddress', 'generateblock', 'getrawtransaction']);
+    expect(used.has('generatetoaddress') || used.has('generateblock')).toBe(false);
+  });
+
+  it('fails queued faucet requests: the shared network has no faucet', async () => {
+    await owner.query(
+      `INSERT INTO "waystone_faucet_request" ("id", "wallet_account_id", "address") VALUES
+         ('00000000-0000-4000-8000-00000000f001', $1, 'bcrt1z'),
+         ('00000000-0000-4000-8000-00000000f002', $1, 'bcrt1z')`,
+      [ACCOUNT],
+    );
+    await owner.query(
+      `UPDATE "waystone_faucet_request" SET "status" = 'paid' WHERE "id" = '00000000-0000-4000-8000-00000000f002'`,
+    );
+    await run();
+    expect(await owner.query(`SELECT "status", "reason" FROM "waystone_faucet_request" ORDER BY "id"`)).toEqual([
+      { status: 'failed', reason: NO_SHARED_FAUCET },
+      { status: 'paid', reason: null },
+    ]);
+    expect(node.methods()).not.toContain('generatetoaddress');
+  });
+
+  it('submits a payment to the queue and confirms it only by its block, never by the queue', async () => {
+    await run();
+    await storePayment(1);
+    await run();
+    expect(queue.submitted()).toEqual([hexOf(1)]);
+    expect(await payments()).toEqual([
+      {
+        id: payment(1),
+        status: 'queued',
+        block_hash: null,
+        height: null,
+        reason: null,
+        attempt_height: 100,
+        submit_count: 1,
+        submitted: true,
+      },
+    ]);
+    // The queue says mined, but no block of the node holds it yet: still queued, not submitted again.
+    queue.entries.get(txidOf(1))!.status = 'mined';
+    node.mineTxids(['other']);
+    await run();
+    expect((await payments())[0]).toMatchObject({ status: 'queued', submit_count: 1 });
+    // The producer mines it: confirmed with its block.
+    const hash = node.mineTxids(['other-2', txidOf(1)]);
+    await run();
+    expect((await payments())[0]).toMatchObject({ status: 'confirmed', block_hash: hash, height: 102 });
+    expect(queue.submitted()).toEqual([hexOf(1)]);
+    // A confirmed payment is not asked about again.
+    const asked = queue.requests.length;
+    await run();
+    expect(queue.requests.length).toBe(asked);
+  });
+
+  it('warns when the queue says mined in a block the best chain does not hold, and keeps the payment queued', async () => {
+    await run();
+    await storePayment(1);
+    await run();
+    node.mineTxids([]);
+    // The queue says mined at 101, but block 101 of the best chain does not hold it (its block left the chain).
+    Object.assign(queue.entries.get(txidOf(1))!, { status: 'mined', blockhash: 'ee'.repeat(32), height: 101 });
+    await run();
+    expect((await payments())[0]).toMatchObject({ status: 'queued', submit_count: 1 });
+    expect(log.messages('warn')).toEqual(['waystone queue reports a payment mined in a block outside the best chain']);
+    // Mined at a height the scan has not reached yet: no warning (the next run reads it).
+    queue.entries.get(txidOf(1))!.height = 102;
+    await run();
+    queue.entries.get(txidOf(1))!.height = undefined;
+    await run();
+    expect(log.messages('warn')).toHaveLength(1);
+  });
+
+  it('submits the identical hex again when the queue forgot it, and keeps payments queued while it is down', async () => {
+    await run();
+    await storePayment(1);
+    await run();
+    queue.forget();
+    await run();
+    expect(queue.submitted()).toEqual([hexOf(1), hexOf(1)]);
+    expect((await payments())[0]).toMatchObject({ status: 'queued', submit_count: 2, attempt_height: 100 });
+    // The queue is down: the payment stays queued, the node stays available.
+    await queue.close();
+    node.mineTxids([]);
+    await run();
+    expect((await payments())[0]).toMatchObject({ status: 'queued', submit_count: 2 });
+    expect(await nodeState()).toEqual([{ status: 'ok', height: 101, reason: null }]);
+    expect(log.messages('warn')).toEqual(['waystone submission queue unavailable: payments stay queued']);
+    queue = new WaystoneQueueMock();
+    await queue.listen();
+  });
+
+  it('rejects a payment the queue rejected, with its reason, once the scan has caught up', async () => {
+    await run();
+    queue.reject.set(hexOf(1), 'bad-txns-inputs-missingorspent');
+    queue.reject.set(hexOf(2), 'block-script-verify-flag-failed (Invalid Schnorr signature)');
+    await storePayment(1, '2026-12-18T10:00:00Z');
+    await storePayment(2, '2026-12-18T10:00:01Z');
+    // A later status answer without a reason.
+    queue.answer = (method, path) =>
+      method === 'GET' && path.endsWith(txidOf(3))
+        ? { status: 200, body: JSON.stringify({ txid: txidOf(3), status: 'rejected' }) }
+        : undefined;
+    await storePayment(3, '2026-12-18T10:00:02Z');
+    await run();
+    await run();
+    expect((await payments()).map((row: any) => [row.status, row.reason])).toEqual([
+      ['rejected', 'bad-txns-inputs-missingorspent'],
+      ['rejected', 'block-script-verify-flag-failed (Invalid Schnorr signature)'],
+      ['rejected', 'rejected by the block producer'],
+    ]);
+  });
+
+  it('rejects a payment whose submission the queue refuses, only once the scan has caught up', async () => {
+    await run();
+    await storePayment(1);
+    queue.answer = (method) =>
+      method === 'POST'
+        ? { status: 400, body: JSON.stringify({ error: 'not-a-transaction', reason: 'TX decode failed' }) }
+        : undefined;
+    // 60 new blocks: the first run reads 50 of them and must not reject yet.
+    for (let n = 0; n < 60; n++) {
+      node.mineTxids([]);
+    }
+    await run();
+    expect((await payments())[0]).toMatchObject({ status: 'queued', submit_count: 0, reason: null });
+    await run();
+    expect((await payments())[0]).toMatchObject({
+      status: 'rejected',
+      submit_count: 0,
+      reason: 'submission refused: not-a-transaction (TX decode failed)',
+    });
+  });
+
+  it('honours Retry-After of a full queue: no call to the queue before it has passed', async () => {
+    let clock = Date.parse('2026-12-18T12:00:00Z');
+    const job = waystoneSharedJob(
+      db,
+      new WaystoneNodeClient(nodePort, '/c', undefined, async () => MOCK_COOKIE),
+      new WaystoneSubmitClient(queuePort, '/t', undefined, async () => MOCK_TOKEN),
+      log,
+      () => clock,
+    );
+    await job.run();
+    await storePayment(1);
+    await storePayment(2, '2026-12-18T10:00:01Z');
+    queue.answer = (method) =>
+      method === 'POST'
+        ? { status: 429, body: JSON.stringify({ error: 'queue-full' }), headers: { 'retry-after': '30' } }
+        : undefined;
+    await job.run();
+    // The first submission was answered 429: the second payment is not tried in the same run.
+    expect(queue.requests.filter((request) => request.method === 'POST')).toHaveLength(1);
+    expect((await payments()).map((row: any) => [row.status, row.submit_count])).toEqual([
+      ['queued', 0],
+      ['queued', 0],
+    ]);
+    expect(log.messages('warn')).toEqual(['waystone submission queue busy: payments stay queued']);
+    queue.answer = undefined;
+    clock += 29_000;
+    await job.run();
+    expect(queue.requests.filter((request) => request.method === 'POST')).toHaveLength(1);
+    expect(log.messages('info')).toEqual(['waystone submission queue asked to wait: payments stay queued']);
+    expect(await nodeState()).toEqual([{ status: 'ok', height: 100, reason: null }]);
+    clock += 1_000;
+    await job.run();
+    expect(queue.submitted()).toEqual([hexOf(1), hexOf(1), hexOf(2)]);
+    expect((await payments()).map((row: any) => row.submit_count)).toEqual([1, 1]);
+  });
+
+  it('answers a submission rejected without a reason with a reason of its own', async () => {
+    await run();
+    await storePayment(1);
+    queue.answer = (method) =>
+      method === 'POST' ? { status: 202, body: JSON.stringify({ txid: txidOf(1), status: 'rejected' }) } : undefined;
+    await run();
+    expect((await payments())[0]).toMatchObject({ status: 'rejected', reason: 'rejected by the block producer' });
+  });
+
+  it('never rejects while blocks are still to be read, and catches up in bounded steps', async () => {
+    await run();
+    await storePayment(1);
+    await run();
+    // 120 blocks come in; the payment is in block 220. The queue reports it rejected (a wrong hint).
+    for (let n = 0; n < 119; n++) {
+      node.mineTxids([]);
+    }
+    const hash = node.mineTxids([txidOf(1)]);
+    queue.entries.get(txidOf(1))!.status = 'rejected';
+    await run();
+    expect((await blocks()).at(-1)?.height).toBe(100 + MAX_BLOCKS_PER_RUN);
+    expect((await payments())[0]).toMatchObject({ status: 'queued' });
+    await run();
+    expect((await blocks()).at(-1)?.height).toBe(100 + 2 * MAX_BLOCKS_PER_RUN);
+    expect((await payments())[0]).toMatchObject({ status: 'queued' });
+    await run();
+    expect((await payments())[0]).toMatchObject({ status: 'confirmed', block_hash: hash, height: 220 });
+    expect(await nodeState()).toEqual([{ status: 'ok', height: 220, reason: null }]);
+  });
+
+  it('starts the first scan at the earliest submission, not at the tip', async () => {
+    await storePayment(1);
+    await owner.query(
+      `UPDATE "waystone_payment" SET "attempt_height" = 95, "submit_count" = 1, "submitted_at" = now()`,
+    );
+    queue.txids.set(hexOf(1), txidOf(1));
+    await run();
+    expect((await blocks()).map((block) => block.height)).toEqual([96, 97, 98, 99, 100]);
+  });
+
+  it('queues a payment again when its block leaves the best chain, and confirms it in the new block', async () => {
+    await run();
+    await storePayment(1);
+    await run();
+    node.mineTxids([]);
+    const first = node.mineTxids([txidOf(1)]);
+    await run();
+    expect((await payments())[0]).toMatchObject({ status: 'confirmed', block_hash: first, height: 102 });
+    // invalidateblock of 102: two other blocks at 102 and 103, without the payment.
+    node.invalidate(102);
+    node.mineTxids([]);
+    node.mineTxids([]);
+    await run();
+    expect((await payments())[0]).toMatchObject({ status: 'queued', block_hash: null, height: null });
+    expect(await blocks()).toEqual([100, 101, 102, 103].map((height) => ({ height, hash: node.blockHash(height) })));
+    expect(log.messages('warn')).toEqual(['waystone shared reorg: payments queued again']);
+    // The producer mines it again: confirmed in its new block.
+    const again = node.mineTxids([txidOf(1)]);
+    await run();
+    expect((await payments())[0]).toMatchObject({ status: 'confirmed', block_hash: again, height: 104 });
+  });
+
+  it('follows a node whose chain got shorter, and a reorg below every scanned block', async () => {
+    await run();
+    await storePayment(1);
+    await run();
+    const hash = node.mineTxids([txidOf(1)]);
+    await run();
+    expect((await payments())[0]).toMatchObject({ status: 'confirmed', block_hash: hash });
+    // The node lost block 101 and has nothing new yet.
+    node.invalidate(101);
+    await run();
+    expect((await payments())[0]).toMatchObject({ status: 'queued' });
+    expect((await blocks()).map((block) => block.height)).toEqual([100]);
+    // Every scanned block is gone: the scan starts again KEEP_BLOCKS below the lowest one (here at 0), in bounded steps.
+    node.invalidate(100);
+    node.mineTxids([]);
+    node.mineTxids([txidOf(1)]);
+    await run();
+    expect(log.messages('warn')).toContain('waystone shared reorg below every scanned block: scanning again');
+    expect((await blocks()).map((block) => block.height)).toEqual(
+      Array.from({ length: MAX_BLOCKS_PER_RUN }, (_, height) => height),
+    );
+    await run();
+    await run();
+    expect((await blocks()).at(-1)).toEqual({ height: 101, hash: node.blockHash(101) });
+    expect((await payments())[0]).toMatchObject({ status: 'confirmed', height: 101, block_hash: node.blockHash(101) });
+  });
+
+  it('stops the scan where the chain moved while it was read', async () => {
+    await run();
+    node.mineTxids([]);
+    node.mineTxids([]);
+    const getblock = node.handlers.getblock;
+    node.handlers.getblock = (params) => {
+      const block = getblock(params) as { height: number };
+      return block.height === 102 ? { ...block, previousblockhash: 'f'.repeat(64) } : block;
+    };
+    await run();
+    expect((await blocks()).map((block) => block.height)).toEqual([100, 101]);
+    expect(log.messages('warn')).toEqual(['waystone shared chain moved during the scan']);
+    node.handlers.getblock = getblock;
+    await run();
+    expect((await blocks()).map((block) => block.height)).toEqual([100, 101, 102]);
+  });
+
+  it('forgets scanned blocks older than the reorg window', async () => {
+    await owner.query(`INSERT INTO "waystone_chain_block" ("height", "hash") VALUES (5, 'old'), ($1, $2)`, [
+      1199,
+      node.blockHash(1199),
+    ]);
+    node.height = 1200;
+    await run();
+    expect((await blocks()).map((block) => block.height)).toEqual([1199, 1200]);
+    expect(1200 - KEEP_BLOCKS + 1).toBeGreaterThan(5);
+  });
+
+  it('rolls the run back and records the node unavailable on an error answer, then goes on', async () => {
+    await run();
+    await storePayment(1);
+    node.mineTxids([]);
+    node.handlers.scantxoutset = () => {
+      throw new MockRpcError('Scan already in progress');
+    };
+    await owner.query(
+      `INSERT INTO "waystone_live_address" ("wallet_account_id", "key_type", "public_key", "address", "script_pubkey",
+         "leaf_script", "control_block", "key_version") VALUES ($1, 'secp521r1', 'aa', $2, $3, 'bb', 'cc', 161)`,
+      [ACCOUNT, LIVE.address, SCRIPT],
+    );
+    await run();
+    expect(await nodeState()).toEqual([{ status: 'unavailable', height: 100, reason: 'Scan already in progress' }]);
+    // The submission went out, but its record was rolled back: the next run sends the identical hex once more.
+    expect((await payments())[0]).toMatchObject({ submit_count: 0 });
+    expect((await blocks()).map((block) => block.height)).toEqual([100]);
+    node.handlers.scantxoutset = () => ({
+      success: true,
+      unspents: [{ txid: 'aa', vout: 0, scriptPubKey: SCRIPT, amount: 0.5, height: 101 }],
+    });
+    await run();
+    expect(queue.submitted()).toEqual([hexOf(1), hexOf(1)]);
+    expect(queue.entries.size).toBe(1);
+    expect(await owner.query(`SELECT "txid", "amount_sats", "coinbase" FROM "waystone_utxo"`)).toEqual([
+      { txid: 'aa', amount_sats: '50000000', coinbase: false },
+    ]);
+    expect(await nodeState()).toEqual([{ status: 'ok', height: 101, reason: null }]);
+  });
+
+  it('records an unreachable node in the middle of a run as unavailable', async () => {
+    await run();
+    node.handlers.getblockcount = () => {
+      throw new Error('crash');
+    };
+    await run();
+    expect(await nodeState()).toEqual([
+      { status: 'unavailable', height: 100, reason: 'node answered HTTP 500 without JSON' },
+    ]);
+  });
+
+  it('skips the run while another process holds the lock', async () => {
+    const holder = owner.createQueryRunner();
+    await holder.connect();
+    await holder.startTransaction();
+    try {
+      await holder.query(`SELECT pg_advisory_xact_lock($1)`, [WAYSTONE_SHARED_LOCK]);
+      await storePayment(1);
+      await run();
+      expect(node.methods()).toEqual(['getblockchaininfo']);
+      expect(queue.requests).toEqual([]);
+      expect(await nodeState()).toEqual([]);
+      expect(log.messages('info')).toEqual(['waystone shared run skipped: another run holds the lock']);
+    } finally {
+      await holder.rollbackTransaction();
+      await holder.release();
+    }
+    await run();
+    expect(queue.submitted()).toEqual([hexOf(1)]);
+  });
+
+  it(`submits at most ${SHARED_SUBMIT_BATCH} payments per run, oldest first`, async () => {
+    await run();
+    for (let n = 1; n <= SHARED_SUBMIT_BATCH + 2; n++) {
+      await storePayment(n, `2026-12-18T10:00:${String(n).padStart(2, '0')}Z`);
+    }
+    await run();
+    expect(queue.submitted()).toEqual(Array.from({ length: SHARED_SUBMIT_BATCH }, (_, i) => hexOf(i + 1)));
+  });
+
+  it('never lets payments stuck as mined outside the best chain hold back a newer payment', async () => {
+    await run();
+    const stuck = SHARED_SUBMIT_BATCH + 2;
+    for (let n = 1; n <= stuck; n++) {
+      await storePayment(n, `2026-12-18T10:00:${String(n).padStart(2, '0')}Z`);
+    }
+    await run();
+    await run();
+    expect(new Set(queue.submitted()).size).toBe(stuck);
+    // The queue says every one of them is mined at 101, in a block the best chain does not hold.
+    node.mineTxids([]);
+    for (let n = 1; n <= stuck; n++) {
+      Object.assign(queue.entries.get(txidOf(n))!, { status: 'mined', blockhash: 'ee'.repeat(32), height: 101 });
+    }
+    await run();
+    // A newer payment gets a slot in the very next run, although twelve older ones stay queued.
+    await storePayment(99, '2026-12-18T11:00:00Z');
+    const posts = queue.submitted().length;
+    await run();
+    expect(queue.submitted().slice(posts)).toEqual([hexOf(99)]);
+    expect((await payments()).filter((row: any) => row.status === 'queued')).toHaveLength(stuck + 1);
+    // The stuck ones take turns: after a few runs every one of them was looked up again, none was posted again.
+    const lookups = () =>
+      new Set(queue.requests.filter((request) => request.method === 'GET').map((request) => request.path));
+    for (let n = 0; n < 3; n++) {
+      await run();
+    }
+    expect([...lookups()].sort()).toEqual(
+      [...Array.from({ length: stuck }, (_, i) => txidOf(i + 1)), txidOf(99)]
+        .map((txid) => `/v1/submit/${txid}`)
+        .sort(),
+    );
+    expect(queue.submitted().slice(posts)).toEqual([hexOf(99)]);
+    // Still confirmed only by a block: the producer mines the newer one.
+    const hash = node.mineTxids([txidOf(99)]);
+    await run();
+    expect((await payments()).find((row: any) => row.id === payment(99))).toMatchObject({
+      status: 'confirmed',
+      block_hash: hash,
+    });
+  });
+
+  it('fails the run on an error that is neither the node nor the queue, so the job state shows it', async () => {
+    await run();
+    await storePayment(1);
+    await owner.query(`UPDATE "waystone_payment" SET "txid" = 'not-a-txid', "submitted_at" = now()`);
+    await expect(run()).rejects.toThrow('the submission queue takes only a txid of 64 lower-case hex digits');
+    const client = new WaystoneNodeClient(0, '/c');
+    jest.spyOn(client, 'getBlockchainInfo').mockRejectedValue(new TypeError('client broke'));
+    const job = waystoneSharedJob(db, client, new WaystoneSubmitClient(0, '/t'), log);
+    await expect(job.run()).rejects.toThrow('client broke');
+  });
+
+  it('fails the run when the database cannot be reached', async () => {
+    const failing = new SyncDatabase({
+      query: async () => Promise.reject(new Error('database gone')),
+      connect: async () => Promise.reject(new Error('database gone')),
+      end: async () => undefined,
+    });
+    const answer = (result: unknown) => async () => ({ status: 200, body: JSON.stringify({ result }) });
+    for (const result of [{ chain: 'main' }, { chain: 'regtest', blocks: 1, waystone_experimental: true }]) {
+      const job = waystoneSharedJob(
+        failing,
+        new WaystoneNodeClient(0, '/c', answer(result), async () => 'a:b'),
+        new WaystoneSubmitClient(0, '/t'),
+        log,
+      );
+      await expect(job.run()).rejects.toThrow('database gone');
+    }
+  });
+
+  it('migrates down and up again', async () => {
+    const runner = owner.createQueryRunner();
+    try {
+      await new WaystoneQueueCheck1799260000000().down(runner);
+      const column = `SELECT count(*)::int AS "n" FROM information_schema.columns
+        WHERE table_name = 'waystone_payment' AND column_name = 'queue_checked_at'`;
+      expect(await owner.query(column)).toEqual([{ n: 0 }]);
+      await new WaystoneQueueCheck1799260000000().up(runner);
+      expect(await owner.query(column)).toEqual([{ n: 1 }]);
+      await new WaystoneQueueCheck1799260000000().down(runner);
+      await new WaystoneSharedMode1799250000000().down(runner);
+      expect(await owner.query(`SELECT to_regclass('waystone_chain_block') AS "table"`)).toEqual([{ table: null }]);
+      await new WaystoneSharedMode1799250000000().up(runner);
+      await new WaystoneQueueCheck1799260000000().up(runner);
+      expect(await owner.query(`SELECT to_regclass('waystone_chain_block')::text AS "table"`)).toEqual([
+        { table: 'waystone_chain_block' },
+      ]);
+      expect(await owner.query(column)).toEqual([{ n: 1 }]);
+    } finally {
+      await runner.release();
+    }
+  });
+});

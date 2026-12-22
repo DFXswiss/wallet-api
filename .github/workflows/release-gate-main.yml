@@ -28,7 +28,8 @@
 # the statuses, so a success is withdrawn by the next shared run after a failed or cancelled run, a deleted or edited
 # record, or a new head:
 # - workflow_run of a run on the branch staging that was not skipped (a heavy suite started by hand, the light checks of
-#   the release pull request or of the push to staging, the signal "Release source branch"), also a cancelled one;
+#   the push to staging, which are those of the release pull request, the signal "Release source branch"), also a
+#   cancelled one;
 # - issue_comment of a user whose comment holds a release record, or held one before an edit;
 # - schedule every 10 minutes and a manual start on the default branch, so a missed event costs at most one sweep.
 

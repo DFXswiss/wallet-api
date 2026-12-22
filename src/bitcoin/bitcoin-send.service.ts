@@ -102,7 +102,7 @@ import {
   parseRawTransaction,
   parseTransactionHex,
 } from './raw-transaction';
-import { CheckedConfirmation, ConfirmationTarget, TransactionConfirmations } from './transaction-confirmations';
+import { BitcoinConfirmationTarget, CheckedConfirmation, TransactionConfirmations } from './transaction-confirmations';
 
 // The tip row must be at most MAX_TIP_AGE_MS old and the index at most MAX_INDEX_LAG_BLOCKS behind its node; more,
 // and its outputs may already be spent. The read routes use the same limits for `complete`.
@@ -175,7 +175,7 @@ export function parseAmount(raw: unknown): number | 'max' {
 }
 
 // The network of a sending route follows the rule of the database read routes (`chainNetwork` of step 3): a known
-// Bitcoin network, `BitcoinRegtest` only on stg, dev, and loc, otherwise 404 `EsploraNotConfigured`. A known network
+// Bitcoin network of the environment (`bitcoinBlockchainsOf`), otherwise 404 `EsploraNotConfigured`. A known network
 // the sync service does not sync has no tip row and answers 503 `ChainSyncStale`. The spending addresses are decoded
 // like the wallet addresses of `account` (`decodeWalletAddresses`).
 
@@ -748,7 +748,7 @@ export class BitcoinSendService {
     walletAccountId: string,
     blockchain: string,
     prepareId: string,
-  ): Promise<ConfirmationTarget> {
+  ): Promise<BitcoinConfirmationTarget> {
     chainNetwork(this.environment, blockchain);
     if (!UUID_PATTERN.test(prepareId)) {
       throw walletError(404, 'PrepareNotFound');
@@ -967,7 +967,7 @@ export class BitcoinSendService {
   async confirmationOf(
     walletAccountId: string,
     sessionKey: string | undefined,
-    target: ConfirmationTarget,
+    target: BitcoinConfirmationTarget,
     confirmation: unknown,
   ): Promise<CheckedConfirmation | null> {
     if (this.confirmationCheck) {
@@ -994,7 +994,7 @@ export class BitcoinSendService {
   async confirmationOrQueued(
     walletAccountId: string,
     sessionKey: string | undefined,
-    target: ConfirmationTarget,
+    target: BitcoinConfirmationTarget,
     confirmation: unknown,
   ): Promise<{ queued: true } | { queued: false; confirmed: CheckedConfirmation | null }> {
     try {
@@ -1939,8 +1939,8 @@ export class BitcoinSendService {
 
   /**
    * The fee rates from `btc_fee_estimate`: 503 `FeeEstimatesStale` when the row is missing or older than
-   * {@link MAX_FEE_AGE_MS}; without any estimate the fallback rates of regtest and testnet4 outside `prd`, else 503
-   * `FeeEstimatesUnavailable`.
+   * {@link MAX_FEE_AGE_MS}; without any estimate the fallback rates of a test network (Mutinynet, and testnet4 and
+   * regtest on `loc`), in every environment alike, else 503 `FeeEstimatesUnavailable`.
    */
   private async feeRates(network: BitcoinNetwork): Promise<FeeRates> {
     const stored = await this.store.feeEstimates(network.blockchain);
@@ -1951,7 +1951,7 @@ export class BitcoinSendService {
     if (rates) {
       return rates;
     }
-    if (network.feeFallback && this.environment !== undefined && this.environment !== 'prd') {
+    if (network.feeFallback) {
       return { ...network.feeFallback };
     }
     throw walletError(503, 'FeeEstimatesUnavailable');

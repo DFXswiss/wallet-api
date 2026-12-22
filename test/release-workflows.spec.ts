@@ -487,7 +487,7 @@ describe('release workflows', () => {
     }
     const status = readWorkflow('release-pr-status.yml');
     expect((parseWorkflow(status).on as Mapping).workflow_run).toEqual({
-      workflows: ['Release PR author', 'Release source branch', 'a38 pr event'],
+      workflows: ['Release PR author', 'Release source branch'],
       types: ['completed'],
     });
     expect(status).toContain('for pair in staging:develop main:staging; do');

@@ -13,6 +13,7 @@ type ExceptionBody = {
   packageFee?: unknown;
   replacedBy?: unknown;
   retryAfter?: unknown;
+  reason?: unknown;
 };
 
 /** A Bitcoin txid as the service stores and answers it: 64 lower-case hex digits. */
@@ -30,8 +31,9 @@ function retryAfterOf(body: ExceptionBody): number | undefined {
  * `prepareId`, the bounds `min` and `max` of `FeeRateOutOfRange` and `min` of `FeeRateTooLow` (sat/vB in steps of
  * 0.1, such as 0.1), the
  * `packageFee` of `FeeExceedsAmount` (whole sats), `replacedBy` of `PaymentSpedUp` (a txid: on submit the speed-up in
- * a block, on cancel the live version to cancel instead), and `retryAfter` (whole seconds; the filter also sends it as
- * the `Retry-After` header) are passed on when `walletError` set them, each only in its own shape.
+ * a block, on cancel the live version to cancel instead), `retryAfter` (whole seconds; the filter also sends it as
+ * the `Retry-After` header), and the `reason` of a code answered with one (`WALLET_ERROR_REASONS`) are passed on when
+ * `walletError` set them, each only in its own shape.
  */
 function codedBody(status: number, body: ExceptionBody & { code: string }): Record<string, unknown> {
   const catalogued = typeof body.retryable === 'boolean' && typeof body.userMessage === 'string';
@@ -48,6 +50,7 @@ function codedBody(status: number, body: ExceptionBody & { code: string }): Reco
       : {}),
     ...(typeof body.replacedBy === 'string' && TXID.test(body.replacedBy) ? { replacedBy: body.replacedBy } : {}),
     ...(retryAfterOf(body) !== undefined ? { retryAfter: retryAfterOf(body) } : {}),
+    ...(typeof body.reason === 'string' ? { reason: body.reason } : {}),
   };
 }
 

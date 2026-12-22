@@ -7,7 +7,9 @@ import { readWalletRuntimeConfig } from './config/environment';
 async function bootstrap(): Promise<void> {
   const app = await NestFactory.create(AppModule, { bodyParser: false });
   const runtime = readWalletRuntimeConfig();
-  configureWalletApp(app, runtime.environment, process.env.PASSKEY_ORIGIN, process.env.PASSKEY_LOCAL_ORIGIN);
+  // CORS follows the relying parties: those of the test profile of a local run (`WALLET_LOC_PROFILE`), else the
+  // environment's.
+  configureWalletApp(app, runtime.profile, process.env.PASSKEY_ORIGIN, process.env.PASSKEY_LOCAL_ORIGIN);
   await app.listen(runtime.port);
 }
 

@@ -7,6 +7,7 @@ import { MAINNET_PARAMS, bitcoinNetwork, decodeWalletAddress } from '../../src/b
 import { FINAL_SEQUENCE, buildUnsignedPayment } from '../../src/bitcoin/psbt-builder';
 import { WalletFamilies } from '../../src/config/wallet-families';
 import { WalletFeature, WalletFeatures } from '../../src/config/wallet-features';
+import { WalletLookups } from '../../src/config/wallet-lookups';
 import { p2wpkh } from '../bitcoin-fixtures';
 import {
   CHANGE,
@@ -18,6 +19,7 @@ import {
 } from '../bitcoin-service.fixtures';
 import { decodeSparkAddress } from '../../src/addresses/spark-address';
 import { VALID_SPARK_ADDRESS } from '../spark-address.fixtures';
+import { BOLT11_INVOICE } from '../spark/bolt11.fixtures';
 import { signSparkMessage } from '../spark-identity-proof.fixtures';
 import { allFamiliesOn } from '../wallet-families.fixtures';
 import {
@@ -29,6 +31,8 @@ import {
   ultraDescriptor,
 } from '../ultra.fixtures';
 import { allFeaturesOn } from '../wallet-features.fixtures';
+import { WaystoneRegtestService } from '../../src/waystone/waystone-regtest.service';
+import { liveOutput } from '../../src/waystone/live/live-keys';
 import { KNOWN_ENDPOINT_VIOLATIONS } from './known-violations';
 import { NetworkGuard } from './network-guard';
 import { TestAuthenticator } from './test-authenticator';
@@ -69,6 +73,8 @@ const SPARK_REFUSED_REQUEST = '00000000-0000-4000-8000-0000000005a2';
 const SPARK_RECEIVE = '00000000-0000-4000-8000-0000000005b1';
 const SPARK_SEND = '00000000-0000-4000-8000-0000000005c1';
 const SPARK_REFUSED_SEND = '00000000-0000-4000-8000-0000000005c2';
+const SPARK_RENEWED_SEND = '00000000-0000-4000-8000-0000000005c3';
+const SPARK_SWAP_SEND = '00000000-0000-4000-8000-0000000005c4';
 
 /** A login proof (32 bytes, base64url) and its Argon2id parameters, as a device derives them, for the e-mail cases. */
 const EMAIL_LOGIN_PROOF = 'AQ'.repeat(21) + 'A';
@@ -86,6 +92,20 @@ const EMAIL_LOGIN_KDF = {
 /** The transaction the receipt case renders: the stored previous transaction of storeSyncedChain, paying RECEIVE. */
 const RECEIPT_TXID = spendableUtxo(100_000, 'f').txid;
 
+/** A BIP-340 x-only key (the generator's x) for the Waystone cases, and a verify body from its synthetic spend. */
+const WAYSTONE_KEY = '79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798';
+const WAYSTONE_SPEND = new WaystoneRegtestService().prepare(WAYSTONE_KEY).spend;
+const WAYSTONE_VERIFY_BODY = {
+  unsignedTx: WAYSTONE_SPEND.unsignedTx,
+  prevouts: WAYSTONE_SPEND.prevouts,
+  inputIndex: 0,
+  witness: [],
+};
+
+/** A secp521r1 key of the demo leaf of the live Waystone path and its address. */
+const WAYSTONE_LIVE_KEY = `01${'23'.repeat(65)}`;
+const WAYSTONE_LIVE_ADDRESS = liveOutput('secp521r1', Buffer.from(WAYSTONE_LIVE_KEY, 'hex')).address;
+
 /** A regtest account key (tpub) for the descriptor case, from a fixed seed. */
 const DESCRIPTOR_KEY = HDKey.fromMasterSeed(Buffer.alloc(32, 1), { private: 0x04358394, public: 0x043587cf }).derive(
   "m/84'/1'/0'",
@@ -101,6 +121,9 @@ const OTHER_ORIGIN_KEY = HDKey.fromMasterSeed(Buffer.alloc(32, 3), { private: 0x
 ).publicExtendedKey;
 
 const UPSTREAMS = {
+  // The local pair of the LNURL host list (loc only): the lookup route accepts a link of it and writes the lookup; only
+  // the sync service would connect to its second origin.
+  LNURL_LOCAL_ORIGINS: 'http://localhost:3999=http://lnurl.example',
   ESPLORA_BASE_URLS: JSON.stringify({ Bitcoin: 'https://esplora.example', BitcoinTestnet4: 'https://esplora.example' }),
   ESPLORA_REGTEST_URL: 'http://regtest-esplora.example:3000',
   // No endpoint reads these any more (step 4 prices, step 8 EVM); set here so an endpoint that still read them would
@@ -147,6 +170,11 @@ type Context = {
   revokeBody: (confirmLast: boolean) => Promise<unknown>;
   passwordChangeBody: () => Promise<unknown>;
   sparkSessionBody: () => Promise<unknown>;
+  /**
+   * The body of a Spark send in fiat, after the sync service wrote the price again: a send is converted only with a
+   * price of the last 60 seconds, and the cases before this one may take longer.
+   */
+  sparkFiatSendBody: () => Promise<unknown>;
   /** The body of combine (two PSBTs, each signed by one key) or submit (one PSBT with both signatures). */
   ultraBody: (route: 'combine' | 'submit') => Promise<unknown>;
   /**
@@ -284,6 +312,87 @@ function cases(context: Context): Case[] {
       path: '/v1/wallet/settings',
       session: true,
       json: { currency: 'EUR' },
+    },
+
+    // The Waystone regtest experiment (feature waystoneRegtest, switched on for this test; ENVIRONMENT loc answers
+    // BitcoinRegtest): computed in the process, no table, no other service.
+    {
+      route: 'POST /v1/wallet/waystone/regtest/prepare',
+      label: 'P2MR output and synthetic spend of the Waystone regtest experiment',
+      status: 200,
+      method: 'POST',
+      path: '/v1/wallet/waystone/regtest/prepare',
+      session: true,
+      json: { publicKey: WAYSTONE_KEY },
+    },
+    {
+      route: 'POST /v1/wallet/waystone/regtest/verify',
+      label: 'check of a P2MR witness of the Waystone regtest experiment',
+      status: 200,
+      method: 'POST',
+      path: '/v1/wallet/waystone/regtest/verify',
+      session: true,
+      json: WAYSTONE_VERIFY_BODY,
+    },
+    {
+      route: 'POST /v1/wallet/waystone/regtest/prepare',
+      label: 'Waystone prepare while the waystoneRegtest feature is off',
+      status: 403,
+      code: 'WalletFeatureDisabled',
+      method: 'POST',
+      path: '/v1/wallet/waystone/regtest/prepare',
+      session: true,
+      json: { publicKey: WAYSTONE_KEY },
+      featureOff: 'waystoneRegtest',
+    },
+    // The live regtest path: the database of this service only (the node state is stored before the cases run); only
+    // the sync service talks to the node.
+    {
+      route: 'POST /v1/wallet/waystone/regtest/live/address',
+      label: 'register the live address of the Waystone regtest path',
+      status: 200,
+      method: 'POST',
+      path: '/v1/wallet/waystone/regtest/live/address',
+      session: true,
+      json: { keyType: 'secp521r1', publicKey: WAYSTONE_LIVE_KEY, address: WAYSTONE_LIVE_ADDRESS },
+    },
+    {
+      route: 'POST /v1/wallet/waystone/regtest/live/faucet',
+      label: 'queue a faucet request of the Waystone regtest path',
+      status: 200,
+      method: 'POST',
+      path: '/v1/wallet/waystone/regtest/live/faucet',
+      session: true,
+      json: {},
+    },
+    {
+      route: 'GET /v1/wallet/waystone/regtest/live/account',
+      label: 'live account of the Waystone regtest path',
+      status: 200,
+      method: 'GET',
+      path: '/v1/wallet/waystone/regtest/live/account',
+      session: true,
+    },
+    {
+      route: 'POST /v1/wallet/waystone/regtest/live/prepare',
+      label: 'prepare a payment of the Waystone regtest path',
+      // No UTXO is stored for the address: the logic ran and found none.
+      status: 422,
+      code: 'WaystoneInsufficientFunds',
+      method: 'POST',
+      path: '/v1/wallet/waystone/regtest/live/prepare',
+      session: true,
+      json: { destination: WAYSTONE_LIVE_ADDRESS, amountSats: 1000 },
+    },
+    {
+      route: 'POST /v1/wallet/waystone/regtest/live/submit',
+      label: 'submit a payment of the Waystone regtest path',
+      status: 404,
+      code: 'WaystonePrepareNotFound',
+      method: 'POST',
+      path: '/v1/wallet/waystone/regtest/live/submit',
+      session: true,
+      json: { prepareId: '00000000-0000-4000-8000-00000000ab01', signedTx: '02' },
     },
 
     {
@@ -588,6 +697,35 @@ function cases(context: Context): Case[] {
       method: 'GET',
       path: '/v1/wallet/lightning-address/alice@lightning.example',
     },
+    // The LNURL lookups of scan to pay (lookup lnurl switched on for this test): written to and answered from
+    // lnurl_lookup; the sync service resolves them.
+    {
+      route: 'POST /v1/wallet/lnurl/lookups',
+      label: 'LNURL lookup request',
+      status: 201,
+      method: 'POST',
+      path: '/v1/wallet/lnurl/lookups',
+      session: true,
+      json: { input: 'http://localhost:3999/v1/lnurlp/pl_offline' },
+    },
+    {
+      route: 'GET /v1/wallet/lnurl/lookups/:id',
+      label: 'LNURL lookup answer of an unknown id',
+      status: 404,
+      code: 'LnurlLookupNotFound',
+      method: 'GET',
+      path: '/v1/wallet/lnurl/lookups/00000000-0000-4000-8000-00000000abcd?waitSeconds=0',
+      session: true,
+    },
+    {
+      route: 'POST /v1/wallet/lnurl/lookups/:id/renew',
+      label: 'LNURL lookup renewal of an unknown id',
+      status: 404,
+      code: 'LnurlLookupNotFound',
+      method: 'POST',
+      path: '/v1/wallet/lnurl/lookups/00000000-0000-4000-8000-00000000abcd/renew',
+      session: true,
+    },
 
     // Spark (spark family): the device's session, its sign requests, and the requests the sync service carries out.
     // The cases run in this order; the session ends last, so the sign requests are polled on a live session.
@@ -672,9 +810,6 @@ function cases(context: Context): Case[] {
       route: 'POST /v1/wallet/spark/send',
       label: 'Spark send request',
       status: 201,
-      // The Spark send refuses while transactionPasskeyConfirmation is on (it takes no confirmation yet), so its
-      // feature is off for this case: the request must reach the route's logic.
-      featureOff: 'transactionPasskeyConfirmation',
       method: 'POST',
       path: '/v1/wallet/spark/send',
       session: true,
@@ -692,12 +827,81 @@ function cases(context: Context): Case[] {
       route: 'POST /v1/wallet/spark/send/:id/signature',
       label: 'Spark send signature',
       status: 201,
-      // As the send request: refused while transactionPasskeyConfirmation is on.
+      // While transactionPasskeyConfirmation is on, a signature needs the passkey confirmation of the send (403
+      // TransactionConfirmationRequired), so its feature is off for this case: the signature reaches the store.
       featureOff: 'transactionPasskeyConfirmation',
       method: 'POST',
       path: `/v1/wallet/spark/send/${SPARK_SEND}/signature`,
       session: true,
       json: { signature: { type: 'transfer', signed: {} } },
+    },
+    // A send of an LNURL lookup: the lookup is read from lnurl_lookup (here an unknown one).
+    {
+      route: 'POST /v1/wallet/spark/send',
+      label: 'Spark send of an unknown LNURL lookup',
+      status: 404,
+      code: 'LnurlLookupNotFound',
+      method: 'POST',
+      path: '/v1/wallet/spark/send',
+      session: true,
+      json: { lookupId: '00000000-0000-4000-8000-00000000abcd' },
+    },
+    // A send with a request id and an amount in fiat: converted with the price the sync service wrote (price_quote).
+    {
+      route: 'POST /v1/wallet/spark/send',
+      label: 'Spark send request in fiat with a request id',
+      status: 201,
+      method: 'POST',
+      path: '/v1/wallet/spark/send',
+      session: true,
+      json: () => context.sparkFiatSendBody(),
+    },
+    {
+      route: 'GET /v1/wallet/spark/sends',
+      label: 'Spark send list',
+      status: 200,
+      method: 'GET',
+      path: '/v1/wallet/spark/sends',
+      session: true,
+    },
+    {
+      route: 'POST /v1/wallet/spark/send/:id/renew',
+      label: 'Spark send renewal',
+      status: 201,
+      method: 'POST',
+      path: `/v1/wallet/spark/send/${SPARK_RENEWED_SEND}/renew`,
+      session: true,
+    },
+    {
+      route: 'POST /v1/wallet/spark/send/:id/confirm',
+      label: 'Spark send confirmation',
+      status: 201,
+      // The confirmation of a leaf swap without a passkey: its feature is off for this case.
+      featureOff: 'transactionPasskeyConfirmation',
+      method: 'POST',
+      path: `/v1/wallet/spark/send/${SPARK_SWAP_SEND}/confirm`,
+      session: true,
+    },
+    {
+      route: 'POST /v1/wallet/spark/send/:id/confirm',
+      label: 'Spark send confirmation without the passkey confirmation',
+      // The feature is on and no confirmation came: the logic read the prepared send and refused.
+      status: 403,
+      code: 'TransactionConfirmationRequired',
+      method: 'POST',
+      path: `/v1/wallet/spark/send/${SPARK_SWAP_SEND}/confirm`,
+      session: true,
+      json: {},
+    },
+    {
+      route: 'POST /v1/wallet/spark/send/:id/confirm/begin',
+      label: 'begin the passkey confirmation of a Spark send',
+      // A send this account never made: the feature switch and the session let it through, the logic ran and found none.
+      status: 404,
+      code: 'SparkRequestNotFound',
+      method: 'POST',
+      path: '/v1/wallet/spark/send/00000000-0000-4000-8000-00000000c0de/confirm/begin',
+      session: true,
     },
     {
       route: 'POST /v1/wallet/spark/send/:id/refusal',
@@ -707,6 +911,16 @@ function cases(context: Context): Case[] {
       path: `/v1/wallet/spark/send/${SPARK_REFUSED_SEND}/refusal`,
       session: true,
       json: { code: 'user-declined' },
+    },
+    // The wallet's own Lightning address (feature lightningAddress, switched on for this test): the registered row of
+    // the account's identity (storeSparkRows).
+    {
+      route: 'GET /v1/wallet/spark/lightning-address',
+      label: 'Spark Lightning address',
+      status: 200,
+      method: 'GET',
+      path: '/v1/wallet/spark/lightning-address',
+      session: true,
     },
     {
       route: 'DELETE /v1/wallet/spark/session',
@@ -825,6 +1039,41 @@ function cases(context: Context): Case[] {
       path: '/v1/wallet/fiat',
       session: true,
       featureOff: 'fiatBalances',
+    },
+    // The destination check of the send field (feature destinationCheck, switched on for this test): it decodes its
+    // input and reads the family switches. A unified QR code runs the BIP-21 parser and the invoice decoder.
+    {
+      route: 'POST /v1/wallet/destination',
+      label: 'destination check',
+      status: 200,
+      method: 'POST',
+      path: '/v1/wallet/destination',
+      session: true,
+      json: { input: `bitcoin:${DESTINATION}?amount=0.001&lightning=${BOLT11_INVOICE}`, blockchain: 'BitcoinRegtest' },
+    },
+    // An LNURL and a Lightning address would need a lookup at a third-party server: refused, never looked up.
+    {
+      route: 'POST /v1/wallet/destination',
+      label: 'destination check of a Lightning address',
+      status: 400,
+      code: 'DestinationUnsupported',
+      method: 'POST',
+      path: '/v1/wallet/destination',
+      session: true,
+      json: { input: 'alice@printer.local' },
+    },
+    // The same route with the `destinationCheck` feature switched off (its value per environment is in
+    // src/config/environments/<env>.ts): refused before the session.
+    {
+      route: 'POST /v1/wallet/destination',
+      label: 'destination check while the destinationCheck feature is off',
+      status: 403,
+      code: 'WalletFeatureDisabled',
+      method: 'POST',
+      path: '/v1/wallet/destination',
+      session: true,
+      json: { input: 'alice@printer.local' },
+      featureOff: 'destinationCheck',
     },
     {
       route: 'POST /v1/wallet/dfx-link/delete',
@@ -1299,6 +1548,15 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
         signature: signSparkMessage(1n, issued.message),
       };
     },
+    // What the price job of the sync service writes every 30 seconds.
+    sparkFiatSendBody: async () => {
+      await app.get(DataSource).query(`UPDATE "price_quote" SET "source_time" = now(), "synced_at" = now()`);
+      return {
+        destination: VALID_SPARK_ADDRESS,
+        amountFiat: { amount: '10.50', currency: 'chf' },
+        clientRequestId: '00000000-0000-4000-8000-0000000005d1',
+      };
+    },
     // The payment the prepare case stored; two of the test keys sign it, as two devices would.
     ultraBody: async (route) => {
       const [prepared] = await app.get(DataSource).query(
@@ -1336,6 +1594,9 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
       // The two secrets of the e-mail login, so its routes run their whole logic.
       WALLET_EMAIL_LOOKUP_SECRET: 'architecture-test-email-lookup-secret-32',
       WALLET_EMAIL_VERIFIER_SECRET: 'architecture-test-email-verifier-secret',
+      // The node of the live Waystone path: only the sync service would reach it; wallet-api must not.
+      WAYSTONE_REGTEST_NODE_RPC_PORT: '18443',
+      WAYSTONE_REGTEST_NODE_COOKIE_PATH: '/nonexistent/.cookie',
     });
     guard.install();
 
@@ -1354,6 +1615,8 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
       .useValue(allFamiliesOn())
       .overrideProvider(WalletFeatures)
       .useValue(allFeaturesOn())
+      .overrideProvider(WalletLookups)
+      .useValue(new WalletLookups({ lnurl: true, ens: false }))
       .compile();
     app = moduleRef.createNestApplication({ bodyParser: false, logger: false });
     configureWalletApp(app, 'loc', process.env.PASSKEY_ORIGIN);
@@ -1364,6 +1627,8 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
 
     const dataSource = app.get(DataSource);
     await dataSource.query('INSERT INTO wallet_account (id) VALUES ($1)', [ACCOUNT_ID]);
+    // The node state as the sync service writes it, so the live Waystone routes reach their logic.
+    await dataSource.query(`INSERT INTO waystone_node_state (id, status, height) VALUES (1, 'ok', 100)`);
     // Prices as the sync service writes them, so the price routes and balance-history get past the price read.
     await dataSource.query(`INSERT INTO price_quote VALUES ('btc', 'chf', 72000, now(), now())`);
     await dataSource.query(
@@ -1547,7 +1812,8 @@ export function registeredRoutes(app: INestApplication): string[] {
 
 /**
  * Stores what the Spark cases act on: the account's Spark address, a live session, two pending sign requests, a
- * receive request, and a send whose package the sync service has prepared.
+ * receive request, a send whose package the sync service has prepared, and the registered Lightning address of the
+ * identity.
  */
 async function storeSparkRows(dataSource: DataSource): Promise<void> {
   await dataSource.query(`INSERT INTO passkey_address (wallet_account_id, chain, address) VALUES ($1, 'spark', $2)`, [
@@ -1569,13 +1835,26 @@ async function storeSparkRows(dataSource: DataSource): Promise<void> {
     `INSERT INTO spark_receive_request (id, wallet_account_id, method, amount_sats) VALUES ($1, $2, 'bolt11', 1000)`,
     [SPARK_RECEIVE, ACCOUNT_ID],
   );
-  for (const id of [SPARK_SEND, SPARK_REFUSED_SEND]) {
+  for (const id of [SPARK_SEND, SPARK_REFUSED_SEND, SPARK_RENEWED_SEND]) {
     await dataSource.query(
       `INSERT INTO spark_send_request (id, wallet_account_id, destination, amount_sats, status, package, prepared_at, expires_at)
        VALUES ($1, $2, $3, 1000, 'prepared', '{}', now(), now() + interval '1 hour')`,
       [id, ACCOUNT_ID, VALID_SPARK_ADDRESS],
     );
   }
+  await dataSource.query(
+    `INSERT INTO spark_lightning_address (wallet_account_id, identity_public_key, domain, name, status, registered_at)
+     VALUES ($1, $2, 'example.com', '0123456789abcdef', 'registered', now())`,
+    [ACCOUNT_ID, SPARK_IDENTITY],
+  );
+
+  // A send that waits for the confirmation of its leaf swap: prepared without a package.
+  await dataSource.query(
+    `INSERT INTO spark_send_request
+       (id, wallet_account_id, destination, amount_sats, status, amount_sat, fee_sat, swap_sats, prepared_at, expires_at)
+     VALUES ($1, $2, $3, 1000, 'prepared', 1000, 0, 1024, now(), now() + interval '1 hour')`,
+    [SPARK_SWAP_SEND, ACCOUNT_ID, VALID_SPARK_ADDRESS],
+  );
 }
 
 /**

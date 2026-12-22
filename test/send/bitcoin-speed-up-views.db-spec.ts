@@ -34,6 +34,7 @@ import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 import { MemoryLogger } from '../sync/support/fakes';
 import { allFamiliesOn } from '../wallet-families.fixtures';
 import { featuresWith } from '../wallet-features.fixtures';
+import { allNetworksOn } from '../wallet-networks.fixtures';
 
 // History, balance, portfolio, chain receipts and the CoinTracking export after a speed-up (feature bitcoinSpeedUp,
 // README.md "Speed up a transaction"): every state is written the way the sync service writes it (BitcoinStore,
@@ -337,13 +338,15 @@ describe('history, balance, portfolio, receipts and export after a speed-up (dat
     const account = await accountAnswer();
     await source.query(`UPDATE "wallet_history_state" SET "due" = true WHERE "wallet_account_id" = $1`, [ACCOUNT]);
     await matchJob(new HistoryStore(sync), log, () => undefined).run();
-    const merged = (await new DfxHistoryService(new DfxHistoryStore(api), config).page(ACCOUNT, undefined, undefined))
-      .entries;
+    const merged = (
+      await new DfxHistoryService(new DfxHistoryStore(api), config, allNetworksOn()).page(ACCOUNT, undefined, undefined)
+    ).entries;
     const business = new BusinessReceiptService(
       new BusinessReceiptStore(api),
       new BitcoinReceiptService(config, new BitcoinReceiptStore(api)),
       featuresWith({}),
       allFamiliesOn(),
+      allNetworksOn(),
     );
     const csv = (await business.cointracking(ACCOUNT, 'all', NOW)).csv.split('\r\n').slice(1).filter(Boolean);
     const [holding] = await bitcoinHoldings(sync, ACCOUNT, await readTips(sync, Date.now()), new Set([REGTEST]));
@@ -557,6 +560,7 @@ describe('history, balance, portfolio, receipts and export after a speed-up (dat
       new BitcoinReceiptService(config, new BitcoinReceiptStore(api)),
       featuresWith({}),
       allFamiliesOn(),
+      allNetworksOn(),
     );
     const file = await business.receipt(ACCOUNT, entryId(faster), { currency: 'chf', language: 'en' }, NOW);
     expect(Buffer.from(file.pdf.slice(0, 5)).toString()).toBe('%PDF-');
