@@ -1,11 +1,13 @@
 import { Body, Controller, Get, Header, HttpCode, Logger, Post, Req, Res, UseGuards } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { ApiBearerAuth, ApiOkResponse, ApiProperty, ApiTags } from '@nestjs/swagger';
-import { IsInt, IsString } from 'class-validator';
+import { Allow, IsBoolean, IsInt, IsOptional, IsString } from 'class-validator';
 import { Response } from 'express';
 import { AuthenticatedRequest, SessionGuard } from '../../auth/session.guard';
 import { walletError } from '../../common/wallet-error';
 import { RequireWalletFeature, WalletFeatureGuard } from '../../config/wallet-feature.guard';
+import { RequireWalletNetwork, WalletNetworkGuard } from '../../config/wallet-network.guard';
+import { WalletFeatures } from '../../config/wallet-features';
 import { admitWaystone } from '../waystone-regtest.controller';
 import { WaystoneRegtestLimiter } from '../waystone-regtest.limiter';
 import {
@@ -16,7 +18,7 @@ import {
   readWaystoneLiveConfig,
 } from './live-config';
 import { LIVE_KEY_TYPES } from './live-keys';
-import { LiveAccountAnswer, LiveAddressAnswer, LivePrepareAnswer, WaystoneLiveService } from './live.service';
+import { LiveAccountAnswer, LiveAddressAnswer, LivePrepareAnswer, LiveGate, WaystoneLiveService } from './live.service';
 
 // The decorators check only the JSON types (400 `BadRequest`); the values are checked by the service.
 export class LiveAddressRequestDto {
@@ -24,13 +26,28 @@ export class LiveAddressRequestDto {
   @IsString()
   keyType: string;
 
-  @ApiProperty({ description: 'The key of the demo leaf, lower-case hex: 66 bytes (secp521r1) or 98 bytes (hybrid).' })
+  @ApiProperty({
+    description:
+      'The key of the demo leaf, lower-case hex: 66 bytes (secp521r1), 98 bytes (hybrid) or 146 bytes (triple key ' +
+      'secp256k1 || secp521r1 || SHRINCS, the only type of the shared mode).',
+  })
   @IsString()
   publicKey: string;
 
   @ApiProperty({ description: 'The `bcrt1z` address the device computed; it must be the one of the key.' })
   @IsString()
   address: string;
+
+  @ApiProperty({
+    required: false,
+    description:
+      'True when the key is the stable live key of the wallet (the same on every unlock), not a disposable one: the ' +
+      'opt-in of the once-only welcome grant of the shared DEV network (feature waystoneWelcomeGrant). Absent or ' +
+      'false: no grant. Required in the shared mode (400 WaystoneStableAddressRequired).',
+  })
+  @IsOptional()
+  @IsBoolean()
+  stableAddress?: boolean;
 }
 
 export class LivePrepareRequestDto {
@@ -53,12 +70,28 @@ export class LiveSubmitRequestDto {
   })
   @IsString()
   signedTx: string;
+
+  @ApiProperty({
+    required: false,
+    description:
+      'Feature `transactionPasskeyConfirmation`, for a payment of a stable address (README.md, "Welcome grant"): the ' +
+      'answer to the challenge of POST /v1/wallet/bitcoin/BitcoinRegtest/prepare/:prepareId/confirm/begin, in the ' +
+      'form of the Bitcoin submit (a passkey assertion, or `{ challengeId, signature }` of an e-mail account). 403 ' +
+      '`TransactionConfirmationRequired` without it, 400 `TransactionConfirmationInvalid` for one that is not valid for ' +
+      'exactly this payment, account and session, or is used or expired. Ignored for a disposable address and while ' +
+      'the feature is off.',
+  })
+  // Kept by the whitelist but not validated here, as `confirmation` of the Bitcoin submit: the service answers every
+  // malformed value with 400 `TransactionConfirmationInvalid` while it is needed, and ignores it otherwise.
+  @Allow()
+  confirmation?: unknown;
 }
 
 /**
  * `/v1/wallet/waystone/regtest/live` (feature `waystoneRegtest`, README.md "Live regtest path"): the live regtest path
  * of the Waystone experiment, answered from the database of this service only; the sync service alone talks to the
- * patched regtest node. Order: WalletFeatureGuard (403 `WalletFeatureDisabled`), SessionGuard (401), the JSON types
+ * patched regtest node. Order: WalletFeatureGuard (403 `WalletFeatureDisabled`), WalletNetworkGuard (403
+ * `WalletNetworkDisabled` while the network `Waystone` is switched off), SessionGuard (401), the JSON types
  * (400 `BadRequest`), the budget (429 `WaystoneRateLimited`), the regtest check (403 `WaystoneRegtestUnavailable`),
  * the node (503 `WaystoneNodeUnavailable` while the path is off - the isolated mode without its node variables, the
  * shared mode outside `dev` and `loc`, an unknown `WAYSTONE_REGTEST_MODE` - and on every route but `account` while the
@@ -69,19 +102,30 @@ export class LiveSubmitRequestDto {
 @ApiTags('waystone')
 @ApiBearerAuth()
 @RequireWalletFeature('waystoneRegtest')
-@UseGuards(WalletFeatureGuard, SessionGuard)
+@RequireWalletNetwork('Waystone')
+@UseGuards(WalletFeatureGuard, WalletNetworkGuard, SessionGuard)
 @Controller('wallet/waystone/regtest/live')
 export class WaystoneLiveController {
   private readonly live: WaystoneLiveConfig;
   private readonly available: boolean;
+  /**
+   * The stable address and the welcome grant act only in the shared mode on an environment of the shared mode (`dev`,
+   * `loc`; `available` says so in the shared mode), the grant only with its switch besides: never on `stg` or `prd`
+   * (README.md, "Welcome grant").
+   */
+  private readonly gate: LiveGate;
 
   constructor(
     private readonly service: WaystoneLiveService,
     private readonly limiter: WaystoneRegtestLimiter,
     private readonly config: ConfigService,
+    features: WalletFeatures,
   ) {
     this.live = readWaystoneLiveConfig((name) => config.get<string>(name));
     this.available = liveAvailable(this.live, config.get<string>('ENVIRONMENT'));
+    const stable = this.live.mode === 'shared' && this.available;
+    // The shared mode runs only the triple key of the DFX test network v2 (README.md, "Triple key").
+    this.gate = { stable, grant: stable && features.isEnabled('waystoneWelcomeGrant'), tripleOnly: stable };
     const logger = new Logger(WaystoneLiveController.name);
     if (this.live.mode === null) {
       logger.warn(
@@ -124,7 +168,7 @@ export class WaystoneLiveController {
     @Body() dto: LiveAddressRequestDto,
     @Res({ passthrough: true }) response: Response,
   ): Promise<LiveAddressAnswer> {
-    return this.service.registerAddress(await this.admit('liveWrite', request, response, true), dto);
+    return this.service.registerAddress(await this.admit('liveWrite', request, response, true), dto, this.gate);
   }
 
   @Post('faucet')
@@ -157,6 +201,7 @@ export class WaystoneLiveController {
       await this.admit('liveRead', request, response, false),
       this.live.explorerUrl,
       this.live.mode as WaystoneMode,
+      this.gate,
     );
   }
 
@@ -169,7 +214,7 @@ export class WaystoneLiveController {
     @Body() dto: LivePrepareRequestDto,
     @Res({ passthrough: true }) response: Response,
   ): Promise<LivePrepareAnswer> {
-    return this.service.prepare(await this.admit('liveWrite', request, response, true), dto);
+    return this.service.prepare(await this.admit('liveWrite', request, response, true), dto, this.gate);
   }
 
   @Post('submit')
@@ -181,6 +226,12 @@ export class WaystoneLiveController {
     @Body() dto: LiveSubmitRequestDto,
     @Res({ passthrough: true }) response: Response,
   ): Promise<{ paymentId: string; txid: string; status: 'queued' }> {
-    return this.service.submit(await this.admit('liveWrite', request, response, true), dto);
+    // The session key binds the transaction confirmation of a stable address's payment to this session.
+    return this.service.submit(
+      await this.admit('liveWrite', request, response, true),
+      dto,
+      request.walletSessionKey as string,
+      this.gate,
+    );
   }
 }

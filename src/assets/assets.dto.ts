@@ -2,7 +2,7 @@ import { ApiProperty } from '@nestjs/swagger';
 import { WALLET_FAMILIES, WalletFamily } from '../config/wallet-families';
 
 export class WalletNetworkDto {
-  @ApiProperty({ description: 'Network id, as in the Bitcoin routes, for example `Bitcoin` or `BitcoinTestnet4`.' })
+  @ApiProperty({ description: 'Network id, as in the Bitcoin routes, for example `Bitcoin` or `BitcoinMutinynet`.' })
   id: string;
 
   @ApiProperty({ description: 'Display name.' })

@@ -124,6 +124,21 @@
       "reason": "Heavy suite of the CI start rule: runs npm run test:spark against a Postgres service container that the job starts. It starts only by hand (workflow_dispatch) and is no required check."
     },
     {
+      "workflow": ".github/workflows/wallet-api-heavy.yml",
+      "job": "waystone-node",
+      "reason": "Opt-in preparation of the Waystone acceptance: builds the patched regtest node of the pinned DFXswiss/packages commit with its harness, cached by its source. It runs only by hand (workflow_dispatch with the input waystone) and is no required check and no release item."
+    },
+    {
+      "workflow": ".github/workflows/wallet-api-heavy.yml",
+      "job": "waystone-wallet",
+      "reason": "Opt-in preparation of the Waystone acceptance: bundles the wallet and the producer site of the pinned DFXswiss/packages commit, cached by its source. It runs only by hand (workflow_dispatch with the input waystone) and is no required check and no release item."
+    },
+    {
+      "workflow": ".github/workflows/wallet-api-heavy.yml",
+      "job": "waystone",
+      "reason": "Opt-in Waystone acceptance: runs the regtest spec of the welcome grant in its required mode against the patched node, the producer site and a Postgres service container. It runs only by hand (workflow_dispatch with the input waystone) and is no required check and no release item."
+    },
+    {
       "workflow": ".github/workflows/ensure-branches.yml",
       "job": "ensure",
       "reason": "Creates the develop and staging refs when they are absent. It is housekeeping, not an author test."
@@ -191,7 +206,7 @@
     {
       "workflow": ".github/workflows/cancel-light-wallet-api-ci.yml",
       "job": "cancel",
-      "reason": "Canceller of the CI start rule: on a push to a branch other than develop, staging and main, and on a closed pull request the Hub could have dispatched for (head in this repository, base develop, head no long-lived branch), its run joins the light checks' group of that branch and cancels the older run; any other closed pull request is keyed release-pr:<number>, the group of its own pull_request runs, which its close cancels. Its job is always skipped (no runner). It is not an author test."
+      "reason": "Canceller of the CI start rule: on a push to a branch other than develop, staging and main, and on a closed pull request the Hub could have dispatched for (head in this repository, base develop, head no long-lived branch), its run joins the light checks' group of that branch and cancels the older run; any other closed pull request is keyed release-pr:<number>, an unused key: its close cancels nothing. Its job is always skipped (no runner). It is not an author test."
     },
     {
       "workflow": ".github/workflows/cancel-heavy-wallet-api-heavy.yml",

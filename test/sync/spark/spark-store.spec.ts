@@ -95,6 +95,7 @@ describe('SparkSyncStore (statements; the grants are checked in spark.db-spec.ts
     const expiresAt = new Date(0);
     await store.prepareSend('s1', {
       package: { a: 1 },
+      signContext: { purpose: 'send', leaves: [] },
       amountSat: 10,
       feeSat: 1,
       target: undefined,
@@ -108,7 +109,7 @@ describe('SparkSyncStore (statements; the grants are checked in spark.db-spec.ts
     await store.settleSends(ACCOUNT);
     await store.expireRequests(600_000);
     expect(db.calls.slice(1).map((call) => call.params)).toEqual([
-      ['s1', '{"a":1}', 10, 1, 'null', 't1', expiresAt],
+      ['s1', '{"a":1}', 10, 1, 'null', 't1', expiresAt, '{"purpose":"send","leaves":[]}'],
       ['s1', 'p1'],
       ['s1', 'expired'],
       ['s1', 'unknown'],
@@ -119,6 +120,108 @@ describe('SparkSyncStore (statements; the grants are checked in spark.db-spec.ts
       [600],
       [600],
     ]);
+  });
+
+  it('reads a confirmed send that waits for its swap as the work to do, and only while its confirmation is not taken', async () => {
+    const db = new RecordingDb(() => [
+      { id: 's1', wallet_account_id: ACCOUNT, destination: 'x', amount_sats: '7', status: 'confirmed' },
+    ]);
+    const [send] = await new SparkSyncStore(db).openSends([ACCOUNT]);
+    expect(send).toMatchObject({ id: 's1', status: 'confirmed', amountSats: 7 });
+    expect(db.calls[0].sql).toContain(`CASE WHEN "status" = 'prepared' THEN 'confirmed' ELSE "status" END`);
+    expect(db.calls[0].sql).toContain(
+      `("status" = 'prepared' AND "package" IS NULL AND "confirmed_at" IS NOT NULL
+               AND "swap_started_at" IS NULL AND "expires_at" > now())`,
+    );
+  });
+
+  it('writes a send that waits for its swap, takes its confirmation once, and stores the package after the swap', async () => {
+    const taken = [{ amount_sat: '1000', fee_sat: '3', swap_sats: '1100', swap_package: { type: 'swap' } }];
+    const db = new RecordingDb((sql) => (sql.includes('"swap_started_at" = now()') ? taken.splice(0) : []));
+    const store = new SparkSyncStore(db);
+    const expiresAt = new Date(0);
+    await store.prepareSwap('s1', {
+      amountSat: 1000,
+      feeSat: 3,
+      swapSats: 1100,
+      swapPackage: { type: 'swap' },
+      expiresAt,
+    });
+    // The swap kept from the prepare comes back with what the user confirmed.
+    await expect(store.claimSwap('s1')).resolves.toEqual({
+      amountSat: 1000,
+      feeSat: 3,
+      swapSats: 1100,
+      swapPackage: { type: 'swap' },
+    });
+    await expect(store.claimSwap('s1')).resolves.toBeUndefined();
+    await store.storeSwappedPackage('s1', {
+      package: { a: 1 },
+      signContext: { purpose: 'send', leaves: [] },
+      target: undefined,
+      paymentId: null,
+      expiresAt,
+    });
+    await store.storeSwappedPackage('s1', {
+      package: {},
+      signContext: {},
+      target: { b: 2 },
+      paymentId: 't1',
+      expiresAt,
+    });
+    await store.interruptedSwaps(ACCOUNT);
+    expect(db.calls.map((call) => call.params)).toEqual([
+      ['s1', 1000, 3, 1100, expiresAt, '{"type":"swap"}'],
+      ['s1'],
+      ['s1'],
+      ['s1', '{"a":1}', '{"purpose":"send","leaves":[]}', 'null', null, expiresAt],
+      ['s1', '{}', '{}', '{"b":2}', 't1', expiresAt],
+      [ACCOUNT],
+    ]);
+    // A send is prepared for its swap only from `requested`, and nothing else of it is written then.
+    expect(db.calls[0].sql).toContain(`WHERE "id" = $1 AND "status" = 'requested'`);
+    expect(db.calls[0].sql).not.toContain('"package"');
+    expect(db.calls[0].sql).toContain('"swap_package" = $6');
+    // The confirmation is taken only once, only when the device stored it, and only while the send waits for it.
+    expect(db.calls[1].sql).toContain(
+      `WHERE "id" = $1 AND "status" = 'prepared' AND "package" IS NULL AND "confirmed_at" IS NOT NULL
+         AND "swap_started_at" IS NULL AND "expires_at" > now()`,
+    );
+    // The package is stored only for a send whose swap was taken and that is still prepared without one.
+    expect(db.calls[3].sql).toContain(
+      `WHERE "id" = $1 AND "status" = 'prepared' AND "package" IS NULL AND "swap_started_at" IS NOT NULL`,
+    );
+    // A swap that was taken and left no package fails its send; it is not taken again.
+    expect(db.calls[5].sql).toContain(`"status" = 'failed', "error_code" = 'swap-interrupted'`);
+    expect(db.calls[5].sql).toContain(
+      `WHERE "wallet_account_id" = $1 AND "status" = 'prepared' AND "package" IS NULL
+         AND "swap_started_at" IS NOT NULL`,
+    );
+  });
+
+  it('answers a confirmation taken from a send prepared before the swap was kept without a swap package', async () => {
+    const db = new RecordingDb(() => [{ amount_sat: '1000', fee_sat: '3', swap_sats: '1100', swap_package: null }]);
+    await expect(new SparkSyncStore(db).claimSwap('s1')).resolves.toEqual({
+      amountSat: 1000,
+      feeSat: 3,
+      swapSats: 1100,
+      swapPackage: null,
+    });
+    expect(db.calls[0].sql).toContain('RETURNING "amount_sat", "fee_sat", "swap_sats", "swap_package"');
+  });
+
+  it('offers a confirmed swap anew by renewing the send, only while its swap was taken and nothing was stored', async () => {
+    const answers = [[{ id: 's1' }], []];
+    const db = new RecordingDb(() => answers.shift() ?? []);
+    const store = new SparkSyncStore(db);
+    await expect(store.reofferSwap('s1')).resolves.toBe(true);
+    await expect(store.reofferSwap('s1')).resolves.toBe(false);
+    expect(db.calls.map((call) => call.params)).toEqual([['s1'], ['s1']]);
+    // `requested` again: the renewal trigger clears package, swap, kept swap and confirmation.
+    expect(db.calls[0].sql).toContain(`SET "status" = 'requested', "updated_at" = now()`);
+    expect(db.calls[0].sql).toContain(
+      `WHERE "id" = $1 AND "status" = 'prepared' AND "package" IS NULL AND "swap_started_at" IS NOT NULL`,
+    );
   });
 
   it('answers which packages may still be signed or published', async () => {

@@ -67,7 +67,11 @@ class PortfolioHeaderDto {
   @ApiProperty({ description: 'True once the prices are older than their limit; the values are still answered.' })
   pricesStale: boolean;
 
-  @ApiProperty({ description: 'True when an asset of a test network is part of the answer.' })
+  @ApiProperty({
+    description:
+      'True when the total (and the history points) are values of test networks: the account holds assets of test ' +
+      'networks only. Real money and test coins are never added up.',
+  })
   testValue: boolean;
 }
 
@@ -75,7 +79,10 @@ export class PortfolioResponseDto extends PortfolioHeaderDto {
   @ApiProperty({
     type: Number,
     nullable: true,
-    description: 'Total value of all assets; null while one of them is not known, never a sum that leaves one out.',
+    description:
+      'Total value of the counted assets: mainnet and the fiat balances, the assets of test networks only when the ' +
+      'account holds nothing else (never real money and test coins together); null while a wallet syncs or a ' +
+      'counted value is not known.',
   })
   total: number | null;
 

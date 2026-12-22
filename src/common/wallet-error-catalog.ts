@@ -231,6 +231,53 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     userMessage: 'This address belongs to another Bitcoin network.',
     retryable: false,
   },
+  // The destination check of the send field (`POST /v1/wallet/destination`).
+  DestinationUnrecognized: {
+    userMessage: 'This is not a destination the wallet can pay. Please check what you scanned or entered.',
+    retryable: false,
+  },
+  DestinationUnsupported: {
+    userMessage: 'The wallet cannot pay this kind of destination yet.',
+    retryable: false,
+  },
+  DestinationOtherNetwork: {
+    userMessage: 'This destination belongs to another network.',
+    retryable: false,
+  },
+  DestinationExpired: {
+    userMessage: 'This invoice has expired. Please ask the recipient for a new one.',
+    retryable: false,
+  },
+  DestinationRateLimited: {
+    userMessage: 'Too many destinations were checked. Please try again in a minute.',
+    retryable: true,
+  },
+  // The LNURL lookups of scan to pay (`/v1/wallet/lnurl/lookups`).
+  LnurlLookupTooMany: {
+    userMessage: 'Other payment requests are still being looked up. Please wait a moment and try again.',
+    retryable: true,
+  },
+  LnurlLookupRateLimited: {
+    userMessage: 'Too many payment requests were looked up. Please try again in a minute.',
+    retryable: true,
+  },
+  LnurlLookupNotFound: {
+    userMessage: 'This payment request is not known. Please scan it again.',
+    retryable: false,
+  },
+  // A Spark send of a lookup (`POST /v1/wallet/spark/send` with `lookupId`).
+  LnurlLookupNotReady: {
+    userMessage: 'This payment request is still being looked up. Please wait a moment.',
+    retryable: true,
+  },
+  LnurlLookupFailed: {
+    userMessage: 'This payment request cannot be paid. Nothing left your wallet. Please scan it again.',
+    retryable: false,
+  },
+  SparkLookupConflict: {
+    userMessage: 'This payment names a destination and a payment request. Please start the payment again.',
+    retryable: false,
+  },
   DestinationIsOwnAddress: {
     userMessage: 'This is an address of your own wallet.',
     retryable: false,
@@ -318,6 +365,24 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     userMessage: 'Your wallet was refreshed too often. Please try again in a minute.',
     retryable: true,
   },
+  // A change of the settings of a wallet account (`POST /v1/wallet/settings`, feature `walletSettings`, README.md
+  // "Wallet settings").
+  SettingsEmpty: {
+    userMessage: 'Please choose a setting to change.',
+    retryable: false,
+  },
+  ExpertModeInvalid: {
+    userMessage: 'The expert mode can only be switched on or off.',
+    retryable: false,
+  },
+  NetworkModeInvalid: {
+    userMessage: 'Please choose mainnet or testnet.',
+    retryable: false,
+  },
+  NetworkModeRequiresExpertMode: {
+    userMessage: 'Testnet is available only in the expert mode. Please switch the expert mode on first.',
+    retryable: false,
+  },
   // The Waystone regtest experiment (feature `waystoneRegtest`, README.md "Waystone regtest experiment"): regtest play
   // money of an isolated test node, never any network.
   WaystoneRateLimited: {
@@ -346,6 +411,24 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
   },
   WaystoneAddressMissing: {
     userMessage: 'Please create the regtest address first.',
+    retryable: false,
+  },
+  // A stable live address of the shared DEV network never changes and never becomes disposable (README.md, "Welcome
+  // grant").
+  WaystoneStableAddressLocked: {
+    userMessage: 'This wallet already has its fixed address on the test network. It cannot be replaced.',
+    retryable: false,
+  },
+  WaystoneKeyTypeRetired: {
+    userMessage: 'This key type is no longer used on the shared test network. Please update the app.',
+    retryable: false,
+  },
+  WaystoneStableAddressRequired: {
+    userMessage: 'The shared test network takes only the fixed address of the wallet. Please update the app.',
+    retryable: false,
+  },
+  WaystonePrepareStale: {
+    userMessage: 'This payment was prepared for an earlier address of the wallet. Please start a new payment.',
     retryable: false,
   },
   WaystoneFaucetUnavailable: {
@@ -393,3 +476,17 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     retryable: false,
   },
 };
+
+/**
+ * Reasons a code is answered with (`reason` of the error), each with a sentence of its own that replaces the code's:
+ * the code stays what released clients compare, and the user is told why. `hostNotAllowed`: `DestinationUnsupported`
+ * for an LNURL-pay or a Lightning address of a host that is not on the environment's list (docs/spark-scan-to-pay.md,
+ * section 4), with the sentence the app shows for a lookup refused for the same reason.
+ */
+export const WALLET_ERROR_REASONS = {
+  hostNotAllowed: {
+    userMessage:
+      'This payment request leads to a server the wallet does not pay. Nothing was paid. Please check the code with the receiver.',
+    retryable: false,
+  },
+} as const satisfies Record<string, WalletErrorEntry>;

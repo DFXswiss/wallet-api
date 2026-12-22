@@ -1,15 +1,28 @@
 import type { SparkSdkLoader } from '../../../src/sync/spark/sdk-port';
-import { SPARK_JOBS, SPARK_PURGE_INTERVAL_MS, sparkModule } from '../../../src/sync/spark/spark-module';
-import type { SyncContext } from '../../../src/sync/sync-app';
+import {
+  SPARK_JOBS,
+  SPARK_PURGE_INTERVAL_MS,
+  claimLeafSources,
+  readSparkNetworks,
+  sparkModule,
+  walletsConfig,
+} from '../../../src/sync/spark/spark-module';
+import { lnurlDomainOf } from '../../../src/sync/spark/spark-config';
+import { type SyncContext, runFromProcess } from '../../../src/sync/sync-app';
 import { SyncMetrics } from '../../../src/sync/metrics';
 import { withSwitchesAsync } from '../../environment-switches.fixtures';
 import { FakeListenClient, MemoryLogger, RecordingDb } from '../support/fakes';
 
-function context(db = new RecordingDb(), triggered: string[] = []): SyncContext {
+function context(
+  db = new RecordingDb(),
+  triggered: string[] = [],
+  environment: SyncContext['config']['environment'] = 'stg',
+  env: SyncContext['env'] = { SPARK_BREEZ_API_KEY: 'k', SPARK_STORAGE: '/var/lib/spark' },
+): SyncContext {
   return {
-    env: { SPARK_BREEZ_API_KEY: 'k', SPARK_STORAGE: '/var/lib/spark' },
+    env,
     config: {
-      environment: 'stg',
+      environment,
       databaseUrl: 'postgres://x',
       health: { host: '127.0.0.1', port: 0 },
       staleAfterMs: 120000,
@@ -67,6 +80,144 @@ describe('Spark module of the sync service', () => {
     expect(loader.load).not.toHaveBeenCalled();
   });
 
+  it('opens a connection of its own to the Postgres storage of the SDK for the leaf data, and closes it when it stops', async () => {
+    const opened: string[] = [];
+    const close = jest.fn(async () => undefined);
+    const storage = { ...context(), env: { SPARK_BREEZ_API_KEY: 'k', SPARK_STORAGE: 'postgres://spark@db/spark' } };
+    const module = await sparkModule({
+      loader: { load: jest.fn() } as unknown as SparkSdkLoader,
+      sparkEnabled: () => true,
+      connectStorage: (url) => {
+        opened.push(url);
+        return { query: jest.fn(async () => []), close };
+      },
+    })(storage);
+    expect(opened).toEqual(['postgres://spark@db/spark']);
+    expect(close).not.toHaveBeenCalled();
+    await module.stop?.();
+    expect(close).toHaveBeenCalledTimes(1);
+    // By default the connection is a pool of the sync service's own kind; it connects only with its first query.
+    const byDefault = await sparkModule({
+      loader: { load: jest.fn() } as unknown as SparkSdkLoader,
+      sparkEnabled: () => true,
+    })(storage);
+    await expect(byDefault.stop?.()).resolves.toBeUndefined();
+  });
+
+  it('makes the source of claim leaves from the storage and the coordinator of the SDK configuration', async () => {
+    const frame = (message: Buffer) => {
+      const head = Buffer.alloc(5);
+      head.writeUInt32BE(message.length, 1);
+      return Buffer.concat([head, message]);
+    };
+    const coordinator = `03${'c0'.repeat(32)}`;
+    const identity = `02${'ab'.repeat(32)}`;
+    const sdkConfig = {
+      network: 'regtest',
+      sparkConfig: {
+        coordinatorIdentifier: '01',
+        signingOperators: [{ identifier: '01', address: 'http://spark-proxy:8535', identityPublicKey: coordinator }],
+      },
+    };
+    const storage = new RecordingDb(() => [{ token: 'session-token', expiration: Date.now() / 1000 + 60 }]);
+    const urls: string[] = [];
+    const source = claimLeafSources(storage, async (url) => {
+      urls.push(url);
+      return new Response(new Uint8Array(frame(Buffer.alloc(0))), { status: 200 });
+    })(sdkConfig);
+    await expect(source?.(identity, { transferId: '019c5a1e-3d2b-7a90-8f4e-6b1c2d3e4f50' })).resolves.toEqual(
+      new Map(),
+    );
+    expect(urls).toEqual(['http://spark-proxy:8535/spark.SparkService/query_all_transfers']);
+    expect(storage.calls[0].params).toEqual([Buffer.from(identity, 'hex'), Buffer.from(coordinator, 'hex')]);
+    // A configuration that names no coordinator gives no source: nobody is asked.
+    expect(claimLeafSources(storage)({ network: 'regtest' })).toBeUndefined();
+  });
+
+  it('opens no storage connection while the SDK keeps its state in a directory', async () => {
+    const connectStorage = jest.fn();
+    const module = await sparkModule({
+      loader: { load: jest.fn() } as unknown as SparkSdkLoader,
+      sparkEnabled: () => true,
+      connectStorage,
+    })(context());
+    await module.stop?.();
+    expect(connectStorage).not.toHaveBeenCalled();
+  });
+
+  // Every deployed server (Develop, Staging, Production) runs the Breez SDK on mainnet while the spark family is on: the
+  // same path everywhere, no other backend and no switch. Without the Breez API key the Spark part refuses to start.
+  it.each(['dev', 'stg', 'prd'] as const)(
+    'refuses to start without SPARK_BREEZ_API_KEY in %s and never loads the SDK',
+    async (environment) => {
+      const loader = { load: jest.fn() };
+      const factory = sparkModule({
+        loader: loader as unknown as SparkSdkLoader,
+        sparkEnabled: () => true,
+        lightningAddressEnabled: () => false,
+      });
+      for (const env of [
+        { SPARK_STORAGE: '/var/lib/spark' },
+        { SPARK_BREEZ_API_KEY: '  ', SPARK_STORAGE: '/var/lib/spark' },
+        // A variable of the removed simulator switch changes nothing: the key is still required.
+        { SPARK_BACKEND: 'simulator', SPARK_STORAGE: '/var/lib/spark' },
+      ]) {
+        expect(() => factory(context(new RecordingDb(), [], environment, env))).toThrow(
+          'SPARK_BREEZ_API_KEY is required',
+        );
+      }
+      expect(loader.load).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['dev', 'stg', 'prd'] as const)(
+    'builds the wallets on the SDK loader in %s, with the key, whatever SPARK_BACKEND says',
+    async (environment) => {
+      const loader = { load: jest.fn() };
+      const module = await sparkModule({
+        loader: loader as unknown as SparkSdkLoader,
+        sparkEnabled: () => true,
+        lightningAddressEnabled: () => false,
+      })(
+        context(new RecordingDb(() => []), [], environment, {
+          SPARK_BREEZ_API_KEY: 'k',
+          SPARK_STORAGE: '/var/lib/spark',
+          SPARK_BACKEND: 'simulator',
+        }),
+      );
+      expect(module.jobs.map((job) => job.name)).toEqual([
+        SPARK_JOBS.sessions,
+        SPARK_JOBS.sync,
+        SPARK_JOBS.requests,
+        SPARK_JOBS.purge,
+      ]);
+      await module.stop?.();
+    },
+  );
+
+  it('stops the sync service at boot when the Spark part refuses to start', async () => {
+    const log = new MemoryLogger();
+    const proc = {
+      env: { ENVIRONMENT: 'dev', SYNC_DATABASE_URL: 'postgres://x', SPARK_STORAGE: '/var/lib/spark' },
+      once: jest.fn(),
+    };
+    const closed = jest.fn(async () => undefined);
+    const running = await runFromProcess(proc as never, {
+      connect: () => ({ close: closed }) as unknown as SyncContext['db'],
+      log,
+      modules: [
+        sparkModule({
+          loader: { load: jest.fn() } as unknown as SparkSdkLoader,
+          sparkEnabled: () => true,
+          lightningAddressEnabled: () => false,
+        }),
+      ],
+    });
+    expect(running).toBeUndefined();
+    expect((proc as { exitCode?: number }).exitCode).toBe(1);
+    expect(closed).toHaveBeenCalled();
+  });
+
   it('has the job spark.address only while the Lightning address is on (docs/lightning-address.md, section 7)', async () => {
     const loader = { load: jest.fn() } as unknown as SparkSdkLoader;
     // Off by the environment file (set by the test) and by the injected switch: no job, no variable read.
@@ -88,6 +239,72 @@ describe('Spark module of the sync service', () => {
     await job?.run();
     expect((on.db as unknown as RecordingDb).calls).toEqual([]);
     await module.stop?.();
+  });
+
+  // The network Lightning (README.md, "Wallet networks"): no Lightning address is registered while it is off; the
+  // shared jobs of the one Spark wallet stay while either network is on.
+  it.each([
+    ['both on', { spark: true, lightning: true }, true],
+    ['Lightning off', { spark: true, lightning: false }, false],
+    ['Spark off', { spark: false, lightning: true }, true],
+    ['both off', { spark: false, lightning: false }, false],
+  ])('has the job spark.address with %s only while Lightning is on', async (_name, networks, address) => {
+    const loader = { load: jest.fn() } as unknown as SparkSdkLoader;
+    const on = context();
+    on.env = { ...on.env, SPARK_LIGHTNING_ADDRESS_DOMAIN: 'dfx.swiss', SPARK_LNURL_SERVER_ADDRESS: '10.0.3.7' };
+    const module = await sparkModule({
+      loader,
+      sparkEnabled: () => true,
+      lightningAddressEnabled: () => true,
+      networks: () => networks,
+    })(on);
+    const names = module.jobs.map((job) => job.name);
+    expect(names.includes(SPARK_JOBS.address)).toBe(address);
+    expect(names).toEqual(expect.arrayContaining([SPARK_JOBS.sessions, SPARK_JOBS.sync, SPARK_JOBS.requests]));
+    const warnings = (on.log as MemoryLogger).messages('warn');
+    expect(warnings.includes('spark lightning address not registered: the network Lightning is switched off')).toBe(
+      !address,
+    );
+    await module.stop?.();
+  });
+
+  // Lightning off: the wallets are built without the Lightning address, so no SDK instance gets its domain (step L0).
+  it.each([
+    ['both on', { spark: true, lightning: true }, 'http://dfx.swiss'],
+    ['Lightning off', { spark: true, lightning: false }, undefined],
+    ['Spark off', { spark: false, lightning: true }, 'http://dfx.swiss'],
+    ['both off', { spark: false, lightning: false }, undefined],
+  ])(
+    'builds the wallets with the Lightning-address domain with %s only while Lightning is on',
+    (_name, networks, domain) => {
+      const lightningAddress = { domain: 'dfx.swiss', serverAddress: '10.0.3.7' };
+      const config = walletsConfig({ enabled: true, lightningAddress }, networks);
+      expect(lnurlDomainOf(config.lightningAddress as never)).toBe(domain);
+      expect(config.enabled).toBe(true);
+    },
+  );
+
+  // The production wiring without an injected `networks`: the switches of the environment file (set by the test).
+  it.each([
+    [true, true],
+    [true, false],
+    [false, true],
+    [false, false],
+  ])('reads Spark %p and Lightning %p from the environment file by default', async (Spark, Lightning) => {
+    await withSwitchesAsync('stg', { walletNetworks: { Spark, Lightning } }, async () => {
+      expect(readSparkNetworks('stg')).toEqual({ spark: Spark, lightning: Lightning });
+      const on = context();
+      on.env = { ...on.env, SPARK_LIGHTNING_ADDRESS_DOMAIN: 'dfx.swiss', SPARK_LNURL_SERVER_ADDRESS: '10.0.3.7' };
+      const module = await sparkModule({
+        loader: { load: jest.fn() } as unknown as SparkSdkLoader,
+        sparkEnabled: () => true,
+        lightningAddressEnabled: () => true,
+      })(on);
+      const names = module.jobs.map((job) => job.name);
+      expect(names.includes(SPARK_JOBS.address)).toBe(Lightning);
+      expect(names).toEqual(expect.arrayContaining([SPARK_JOBS.sessions, SPARK_JOBS.sync, SPARK_JOBS.requests]));
+      await module.stop?.();
+    });
   });
 
   it('wakes the jobs and the waiting signer calls on the notifications of wallet-api', async () => {

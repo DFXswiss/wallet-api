@@ -16,6 +16,8 @@ import { WalletFamilies } from '../src/config/wallet-families';
 import { CHANGE, RECEIVE } from './bitcoin-service.fixtures';
 import { allFamiliesOff, allFamiliesOn } from './wallet-families.fixtures';
 import { errorBody } from './wallet-error.fixtures';
+import { WalletNetworks } from '../src/config/wallet-networks';
+import { allNetworksOn } from './wallet-networks.fixtures';
 
 const VALID_TOKEN = 'valid-session-token';
 
@@ -54,7 +56,7 @@ function databaseService() {
     createQueryRunner: () => runner,
     transaction: (work: (manager: unknown) => Promise<unknown>) => work(db),
   };
-  const config = { get: (key: string) => (key === 'ENVIRONMENT' ? 'stg' : undefined) } as unknown as ConfigService;
+  const config = { get: (key: string) => (key === 'ENVIRONMENT' ? 'loc' : undefined) } as unknown as ConfigService;
   const service = new ChainBalanceHistoryService(config, new ChainStore(db));
   return { service, queries: () => db.query.mock.calls.length + runner.query.mock.calls.length };
 }
@@ -64,6 +66,7 @@ async function launch(families: WalletFamilies, service: unknown, accounts: unkn
     controllers: [BitcoinBalanceHistoryController],
     providers: [
       { provide: WalletFamilies, useValue: families },
+      { provide: WalletNetworks, useValue: allNetworksOn(families) },
       { provide: SessionAccountService, useValue: accounts },
       { provide: ChainBalanceHistoryService, useValue: service },
       BalanceHistoryLimiter,

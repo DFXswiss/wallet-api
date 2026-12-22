@@ -1,8 +1,12 @@
 import { REGTEST_ENVIRONMENTS } from '../../bitcoin/chain/chain-networks';
 import type { WalletEnvironment } from '../../config/environment';
 import { readWalletFeatures } from '../../config/wallet-features';
+import { readWalletNetworks } from '../../config/wallet-networks';
 import { SHARED_ENVIRONMENTS, readWaystoneLiveConfig } from '../../waystone/live/live-config';
+import { switchesOf } from '../config';
+import type { SyncLogger } from '../logger';
 import type { SyncModuleFactory } from '../sync-app';
+import { GRANT_RESERVE_KEY_VARIABLE, GrantReserve, ReserveKeyInvalid } from './waystone-grant-reserve';
 import { waystoneJob } from './waystone-job';
 import { NODE_TIMEOUT_MS, PostJson, WAYSTONE_SHARED_NODE_METHODS, WaystoneNodeClient } from './waystone-node-client';
 import { waystoneSharedJob } from './waystone-shared-job';
@@ -17,12 +21,41 @@ export type WaystoneModuleDependencies = {
   /** The submission queue of the shared mode. */
   call?: HttpCall;
   readToken?: (path: string) => Promise<string>;
+  /** `waystoneWelcomeGrant` of the environment; tests pass their own, production reads the config. */
+  grantEnabled?: (environment: WalletEnvironment) => boolean;
+  /**
+   * The switch of the network `Waystone` (README.md, "Wallet networks") of the environment's own file, as wallet-api reads
+   * it (`createWalletNetworks`); tests pass their own, production reads the config.
+   */
+  networkEnabled?: (environment: WalletEnvironment) => boolean;
 };
 
 /**
+ * The operator reserve of the welcome grant from `WAYSTONE_GRANT_RESERVE_KEY`, or null (grants stay pending). Read only
+ * in the shared mode on `dev` or `loc` with `waystoneWelcomeGrant` on; the log names the variable and the reserve's
+ * address, never the key.
+ */
+function readReserve(raw: string | undefined, log: SyncLogger): GrantReserve | null {
+  if (raw === undefined || raw.trim() === '') {
+    log.warn(`waystone welcome grant not signed: ${GRANT_RESERVE_KEY_VARIABLE} is unset, grants stay pending`);
+    return null;
+  }
+  try {
+    const reserve = GrantReserve.fromHex(raw);
+    log.info('waystone welcome grant reserve', { address: reserve.address });
+    return reserve;
+  } catch (error) {
+    // `fromHex` checks the value before any library sees it, so it throws only `ReserveKeyInvalid`, whose message
+    // names the variable and never its value.
+    log.warn(`waystone welcome grant not signed: ${(error as ReserveKeyInvalid).message}, grants stay pending`);
+    return null;
+  }
+}
+
+/**
  * The Waystone regtest part of the sync service (docs/sync-service.md, "Waystone regtest node"). Its job is registered
- * only while the feature `waystoneRegtest` of the environment is on and the environment answers `BitcoinRegtest`
- * (never `prd`); otherwise it has no job (with the feature on, it says why). `WAYSTONE_REGTEST_MODE` chooses the job:
+ * only while the feature `waystoneRegtest` of the environment is on and the environment is one of the experiment
+ * (`REGTEST_ENVIRONMENTS`, never `prd`); otherwise it has no job (with the feature on, it says why). `WAYSTONE_REGTEST_MODE` chooses the job:
  *
  * - `isolated` (unset means `isolated` only on `loc`; elsewhere unset is no job): the job of the harness node, with
  *   `WAYSTONE_REGTEST_NODE_RPC_PORT` and `WAYSTONE_REGTEST_NODE_COOKIE_PATH`.
@@ -32,8 +65,20 @@ export type WaystoneModuleDependencies = {
  */
 export function waystoneModule(deps: WaystoneModuleDependencies = {}): SyncModuleFactory {
   const enabled = deps.enabled ?? ((environment: WalletEnvironment) => readWalletFeatures(environment).waystoneRegtest);
+  const grantEnabled =
+    deps.grantEnabled ?? ((environment: WalletEnvironment) => readWalletFeatures(environment).waystoneWelcomeGrant);
+  const networkEnabled =
+    deps.networkEnabled ?? ((environment: WalletEnvironment) => readWalletNetworks(environment).Waystone);
   return ({ env, config, db, log }) => {
-    if (!enabled(config.environment)) {
+    // The switches of the switch file (`switchesOf`); the environment lists below still read `ENVIRONMENT`.
+    if (!enabled(switchesOf(config))) {
+      return { jobs: [] };
+    }
+    // The network switch fails closed for the sync part as well: no node is read, no queued payment is handed on and no
+    // welcome grant is signed while `Waystone` is off, whatever the feature says. Nothing stored is changed; it goes on
+    // once the switch is on again.
+    if (!networkEnabled(config.environment)) {
+      log.warn('waystone regtest node not synced: the network Waystone is switched off');
       return { jobs: [] };
     }
     if (!REGTEST_ENVIRONMENTS.includes(config.environment)) {
@@ -69,7 +114,9 @@ export function waystoneModule(deps: WaystoneModuleDependencies = {}): SyncModul
         WAYSTONE_SHARED_NODE_METHODS,
       );
       const queue = new WaystoneSubmitClient(live.submit.port, live.submit.tokenPath, deps.call, deps.readToken);
-      return { jobs: [waystoneSharedJob(db, node, queue, log)] };
+      const grantsOn = grantEnabled(switchesOf(config));
+      const reserve = grantsOn ? readReserve(env[GRANT_RESERVE_KEY_VARIABLE], log) : null;
+      return { jobs: [waystoneSharedJob(db, node, queue, log, Date.now, reserve, grantsOn)] };
     }
     if (!live.node) {
       log.warn(

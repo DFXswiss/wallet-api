@@ -277,12 +277,10 @@ export const WORKFLOWS: Record<string, WorkflowEntry> = {
   'release-pr-author.yml': { ...RELEASE, digest: '5fed27fcc1c7527a' },
   'release-pr-status.yml': { ...cells(NONE, NONE, 'schedule + CI run'), digest: '3c244bfc714b8b48' },
   'release-source-branch.yml': { ...RELEASE, digest: 'bcdd0c53563fc784' },
-  'wallet-api-ci.yml': {
-    ...cells('push + release PR', 'push + release PR', 'push + PR after Review 1'),
-    digest: 'f2b77ec652b0dd34',
-  },
+  // No release PR label: a release pull request takes the push run of its head commit (default CI budget).
+  'wallet-api-ci.yml': { ...cells('push', 'push', 'push + PR after Review 1'), digest: 'b3bd3ee30e65c854' },
   'wallet-api-dev.yml': { ...cells(NONE, NONE, 'push'), digest: '4938d21d3f35bde5' },
-  'wallet-api-heavy.yml': { ...OFF, digest: 'e5731cf138b6db96' },
+  'wallet-api-heavy.yml': { ...OFF, digest: '47590c2dc02b5b62' },
   'wallet-api-prd.yml': { ...cells('push', NONE, NONE), digest: 'be428219addebee5' },
   'wallet-api-stg.yml': { ...cells(NONE, 'push', NONE), digest: 'f829d7b9bb94f0f8' },
 };

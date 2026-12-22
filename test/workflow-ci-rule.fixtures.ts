@@ -52,7 +52,10 @@ export const RELEASE_PR_IF =
   "((github.event.pull_request.head.ref == 'develop' && github.event.pull_request.base.ref == 'staging') || " +
   "(github.event.pull_request.head.ref == 'staging' && github.event.pull_request.base.ref == 'main'))";
 
-/** Every job of a light workflow: a push to a long-lived branch, a release pull request, or a dispatch. */
+/**
+ * Every job of a light workflow: a push to a long-lived branch or a dispatch. The release pull request branch is a
+ * fail-closed guard that no trigger of wallet-api-ci.yml starts (a release pull request takes the push run of its head).
+ */
 export const LIGHT_JOB_IF =
   "(github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/staging' || " +
   "github.ref == 'refs/heads/main')) || " +
@@ -198,7 +201,8 @@ export const LIGHT_GROUP =
 // The key of a canceller run: the pushed branch; for a closed pull request its head branch only when the Hub could have
 // dispatched for it (head in this repository, base develop, head no long-lived branch); every other closed pull request
 // (a release pull request, a fork's, one with a long-lived head or another base) is keyed by its number,
-// `release-pr:<number>`, the group of its own pull_request runs (a colon no branch name can hold).
+// `release-pr:<number>` (a colon no branch name can hold), the light workflow's key for a pull_request event, which no
+// trigger of it starts any more, so such a close cancels nothing.
 export const CANCEL_KEY =
   "${{ github.event_name != 'pull_request' && github.ref_name || " +
   "(github.event.pull_request.head.repo.full_name == github.repository && github.base_ref == 'develop' && " +

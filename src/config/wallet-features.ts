@@ -20,6 +20,8 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 //   check of `feeRateSatPerVb` in `POST /v1/wallet/bitcoin/:blockchain/prepare` (422 `FeeRateOutOfRange`, and
 //   `feeRateLimits` in its answer; README.md, "GET fees" and "POST prepare"); while off, both routes answer as before
 //   the feature (BitcoinSendService.prepare, ChainService.fees).
+// - `destinationCheck`: `POST /v1/wallet/destination`, what the text of a QR code, a paste or a manual entry is and
+//   which family pays it (README.md, "Destination").
 // - `dfxHistory`: the DFX account link and the merged history of chain and DFX business transactions
 //   (`/v1/wallet/dfx-link`, `/v1/wallet/history`; README.md, "DFX history"), and its sync jobs.
 // - `emailPasswordLogin`: `POST /v1/wallet/email/prelogin`, `register`, `login` and `password`, a wallet account that
@@ -67,9 +69,10 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 //   signal `POST /v1/wallet/session/activity` belongs to no switch.
 // - `transactionPasskeyConfirmation`: `POST /v1/wallet/bitcoin/:blockchain/prepare/:prepareId/confirm/begin`, the
 //   passkey ceremony bound to one prepared payment, and the field `confirmation` that `POST submit` of the Bitcoin and
-//   Ultra routes then require before they queue a signed payment (README.md, "Transaction confirmation"); while on,
-//   the Spark send (`POST /v1/wallet/spark/send` and its `signature`), which takes no confirmation yet, answers 403
-//   `TransactionConfirmationRequired`; while off, the begin route answers 403 `WalletFeatureDisabled`, submit ignores
+//   Ultra routes then require before they queue a signed payment (README.md, "Transaction confirmation"), and for a
+//   Spark send `POST /v1/wallet/spark/send/:id/confirm/begin` and the field `confirmation` that
+//   `POST /v1/wallet/spark/send/:id/confirm` then requires before the device signs anything (README.md, "Spark
+//   sends"); while off, both begin routes answer 403 `WalletFeatureDisabled`, submit and the Spark confirmation ignore
 //   `confirmation` and the Spark send works, exactly as before the feature.
 // - `ultra`: the DFX Ultra 2-of-3 multisig account, the routes `/v1/wallet/ultra/:blockchain/*` (README.md, "DFX
 //   Ultra").
@@ -81,15 +84,23 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 //   `POST /v1/wallet/wallets/descriptor` (README.md, "Wallets"); the routes also need `walletManagement`. While off,
 //   the route answers 403 `WalletFeatureDisabled`, the wallets carry no `name`, and a `name` of a create request is
 //   ignored, as before the feature.
-// - `walletSettings`: `GET` and `POST /v1/wallet/settings`, the settings of the account (its display currency), stored
-//   here instead of on the device (README.md, "Wallet settings").
+// - `walletSettings`: `GET` and `POST /v1/wallet/settings`, the settings of the account (its display currency, its
+//   expert mode and its network mode), stored here instead of on the device (README.md, "Wallet settings").
 // - `waystoneRegtest`: `POST /v1/wallet/waystone/regtest/prepare` and `POST /v1/wallet/waystone/regtest/verify`, a
 //   regtest-only P2MR (BIP-360) experiment for the Waystone proposal (README.md, "Waystone regtest experiment"): a
 //   two-leaf P2MR output for a disposable key of the device with a synthetic spend that is never broadcast, and the
 //   check of a P2MR script-path witness, computed in the process; and the live regtest path
 //   (`/v1/wallet/waystone/regtest/live/*`, README.md "Live regtest path") with the sync job of the patched regtest
-//   node, which runs only while the node variables are set. Where this service does not answer `BitcoinRegtest`
+//   node, which runs only while the node variables are set. Outside the environments of the experiment
 //   (`prd`), every route answers 403 `WaystoneRegtestUnavailable` and the sync service has no job for the node.
+// - `waystoneWelcomeGrant`: the once-only welcome grant of 10000 sats on the shared Waystone DEV network (README.md,
+//   "Welcome grant"): `stableAddress: true` of `POST /v1/wallet/waystone/regtest/live/address` creates the grant of a
+//   new account once, `welcomeGrant` of that answer and of `GET live/account` shows it, and the sync service signs it
+//   from the operator reserve (`WAYSTONE_GRANT_RESERVE_KEY`) and hands it to the producer's queue. It has no route of
+//   its own and acts only with `waystoneRegtest`, in the shared mode and on `dev` or `loc`; while off, no grant is
+//   created, signed or handed to the producer, and `welcomeGrant` is null. Exception: a grant handed to the producer
+//   while it was on is still followed to its block, so its reserve outputs stay held (README.md, "Features"). The
+//   stable address (`stableAddress`) and the confirmation of its payments belong to the shared mode, not to this switch.
 //
 // Every environment file sets every switch to `true` or `false`; a missing switch, another value, or an unknown key
 // stops boot. While a feature is off, its routes answer 403 `WalletFeatureDisabled` before any other work
@@ -103,6 +114,7 @@ export const WALLET_FEATURES = [
   'businessReceipts',
   'chainReceipts',
   'customFeeRate',
+  'destinationCheck',
   'dfxHistory',
   'emailPasswordLogin',
   'fiatBalances',
@@ -122,6 +134,7 @@ export const WALLET_FEATURES = [
   'walletNames',
   'walletSettings',
   'waystoneRegtest',
+  'waystoneWelcomeGrant',
 ] as const;
 
 export type WalletFeature = (typeof WALLET_FEATURES)[number];

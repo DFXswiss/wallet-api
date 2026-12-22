@@ -11,7 +11,10 @@
 // account events (stream, listener, migration `1799210000000-LiveAccountEvents`), of the speed-up of an unconfirmed
 // transaction (routes, migration `1799220000000-BitcoinSpeedUp`), of the e-mail login (routes, migration
 // `1799231000000-EmailLogin`), of the Waystone regtest experiment (routes, live path, sync job of its node, migrations
-// `1799240000000-WaystoneRegtest` and `1799250000000-WaystoneSharedMode`), and of the feature switches and
+// `1799240000000-WaystoneRegtest` and `1799250000000-WaystoneSharedMode`), of the destination check (test/destination/),
+// of the LNURL lookups of scan to pay (routes in test/lnurl/, resolver in test/sync/lnurl/, migration
+// `1799400000000-LnurlLookup`), and of the
+// feature switches and
 // their guard (`test/wallet-features.spec.ts`), with 100 % coverage of these modules: `npm run test:sync`. It also runs
 // the passkey database tests (`test/passkey/`), which are not counted in its coverage. The `*.db-spec.ts` tests need a
 // Postgres database that they wipe, named by SYNC_TEST_DATABASE_URL (docs/sync-service.md). The register test of the
@@ -49,9 +52,18 @@ module.exports = {
     '<rootDir>/test/receipts/**/*.spec.ts',
     '<rootDir>/test/receipts/**/*.db-spec.ts',
     '<rootDir>/test/wallet-features.spec.ts',
+    // The test profile of a local run (WALLET_LOC_PROFILE): the switches of the sync modules.
+    '<rootDir>/test/loc-profile.spec.ts',
     // The fiat balances of the linked DFX account (endpoint side; the sync side is in test/sync/dfx/).
     '<rootDir>/test/fiat/**/*.spec.ts',
+    // The own Lightning address (step L1 of docs/lightning-address.md).
+    '<rootDir>/test/lightning-address/**/*.spec.ts',
+    '<rootDir>/test/lightning-address/**/*.db-spec.ts',
     '<rootDir>/test/fiat/**/*.db-spec.ts',
+    // The destination check of the send field.
+    '<rootDir>/test/destination/**/*.spec.ts',
+    // The LNURL lookups of scan to pay (endpoint side; the sync side is under test/sync/lnurl/).
+    '<rootDir>/test/lnurl/**/*.spec.ts',
     // The DFX account link and the merged history (endpoint side; the sync side is under test/sync/dfx/).
     '<rootDir>/test/dfx-history/**/*.spec.ts',
     // The pre-computed portfolio (sync job and routes).
@@ -85,6 +97,10 @@ module.exports = {
   collectCoverage: true,
   collectCoverageFrom: [
     'src/sync/**/*.ts',
+    // The Spark simulator and the hermetic sync service: test code the default build never compiles (only the Docker
+    // stage `e2e` ships it), held to the same coverage as the sync service.
+    'test/support/spark-simulator/**/*.ts',
+    'test/support/sync-hermetic.ts',
     'src/database/**/*.ts',
     // Steps 3 and 5: the Bitcoin read routes from the database.
     'src/bitcoin/chain/**/*.ts',
@@ -145,13 +161,17 @@ module.exports = {
     'src/bitcoin/hardware-wallet.ts',
     // Step 4: the price routes (endpoint side).
     'src/prices/**/*.ts',
-    // Step 7: the lookups that wait for their sync.
+    // Step 7: the lookups; the LNURL lookups of scan to pay are answered from `lnurl_lookup`.
     'src/config/wallet-lookups.ts',
-    'src/lnurl/lnurl.service.ts',
+    'src/config/lnurl-hosts.ts',
+    'src/lnurl/**/*.ts',
+    'src/migrations/1799400000000-LnurlLookup.ts',
     'src/ens/ens.service.ts',
     // The central asset registry and the feature switches.
     'src/assets/**/*.ts',
     'src/migrations/1798741200000-AssetRegistry.ts',
+    // Mutinynet, the test network of the hosted environments, in the registry.
+    'src/migrations/1799283000000-BitcoinMutinynet.ts',
     // The PDF receipts of chain transactions (from the database).
     'src/receipts/**/*.ts',
     'src/bitcoin/receipt/**/*.ts',
@@ -160,6 +180,8 @@ module.exports = {
     // The fiat balances: the tables on the DFX link of the DFX history, and the route.
     'src/migrations/1799100000000-FiatBalance.ts',
     'src/fiat/**/*.ts',
+    // The destination check of the send field (its BOLT11 decoder is covered by `npm run test:spark`).
+    'src/destination/**/*.ts',
     // The pre-computed portfolio (endpoint side; the sync job is under src/sync/).
     'src/portfolio/**/*.ts',
     'src/migrations/1798800000000-PortfolioHistory.ts',
@@ -178,6 +200,8 @@ module.exports = {
     // The settings of a wallet account and the names of its watch-only wallets.
     'src/wallet-settings/**/*.ts',
     'src/migrations/1799170000000-WalletSettingsNames.ts',
+    // The expert mode and the network mode of a wallet account.
+    'src/migrations/1799284000000-WalletExpertNetworkMode.ts',
     // The opaque ids of the merged history (feature opaqueHistoryIds; the module is under src/dfx-history/).
     'src/migrations/1799172400000-OpaqueHistoryId.ts',
     // The live account events: the stream, its listener, and the triggers that notify.
@@ -193,6 +217,10 @@ module.exports = {
     // Its shared DEV mode: the scanned blocks and the submissions of the payments.
     'src/migrations/1799250000000-WaystoneSharedMode.ts',
     'src/migrations/1799260000000-WaystoneQueueCheck.ts',
+    // The welcome grant of the shared DEV mode, the stable live address and the incoming outputs.
+    'src/migrations/1799270000000-WaystoneWelcomeGrant.ts',
+    // The triple key of the DFX test network v2: the hard cut of the shared mode.
+    'src/migrations/1799280000000-WaystoneTripleKey.ts',
   ],
   // The regtest integration tests run on their own: `npm run test:sync:regtest`.
   testPathIgnorePatterns: ['/node_modules/', '<rootDir>/test/sync/regtest/'],
