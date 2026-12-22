@@ -258,6 +258,20 @@ const hasDescendantSql = (alias: string) => `EXISTS (
     AND di->>'txid' IN (${alias}."txid", s."txid"))`;
 
 /**
+ * The most transactions one statement of {@link SpendTransaction.mempoolAncestorsOfEach} reads for the history of
+ * `account` (feature `bitcoinSpeedUp`): 100 rows (`historyLimit` at most) times 25 ancestors each
+ * (`MAX_ANCESTOR_COUNT`). A walk that would need more is answered as beyond the limits.
+ */
+export const MAX_WALK_TXIDS_PER_STATEMENT = 2_500;
+
+/**
+ * The most hex characters of unconfirmed transactions all statements of {@link SpendTransaction.mempoolAncestorsOfEach}
+ * read together for `account` (1 MB of transactions): 2,500 transactions of 400 bytes. A walk that would need more is
+ * answered as beyond the limits.
+ */
+export const MAX_WALK_HEX_CHARS = 2_000_000;
+
+/**
  * SQL: whether an output of the live version of the outbox row `alias` (its live speed-up `s`, else the row itself)
  * that the sync service stores (`btc_utxo`) has `spent_by_txid`: a stored mempool transaction spends it, also one sent
  * outside this service, which {@link hasDescendantSql} does not see. A speed-up would evict that transaction (feature
@@ -650,6 +664,150 @@ export class SpendTransaction {
       ancestor.unknownParents = !noUnconfirmedParents && inputs.some((txid) => missing.has(txid));
     }
     return found;
+  }
+
+  /**
+   * Feature `bitcoinSpeedUp`: the walk of {@link mempoolAncestors} for each tip of `tips` alone, with `limit`, all walks
+   * at once. They advance level by level together, and each level reads every stored transaction the walks still ask
+   * for in one statement (a transaction read for one walk serves every other), so the statements do not grow with the
+   * tips: as many as the levels of the longest walk, at most `limit` + 1. Each walk is the map
+   * `mempoolAncestors([tip], limit)` answers on the same rows, under the tip in `walks` (tips in txid order). Two bounds
+   * keep the work of a call small whatever the rows hold: a level reads at most `maxTxids` transactions (the walks are
+   * served in tip order), and all levels together read at most `maxHexChars` of unconfirmed transactions (each
+   * statement takes them in txid order while their sum fits, and answers the others without them). A walk whose
+   * transactions do not fit stops there and is named in `cutOff` (beyond the limits, as a walk `limit` stops).
+   */
+  async mempoolAncestorsOfEach(
+    tips: readonly string[],
+    limit: number,
+    maxTxids: number,
+    maxHexChars: number,
+  ): Promise<{ walks: Map<string, Map<string, MempoolAncestor>>; cutOff: string[] }> {
+    type Walk = {
+      found: Map<string, MempoolAncestor>;
+      inputsOf: Map<string, { inputs: string[]; noUnconfirmedParents: boolean }>;
+      seen: Set<string>;
+      missing: Set<string>;
+      next: string[];
+    };
+    // What a statement answered of a txid: null when it is not stored, `inputs` only for one without a block,
+    // 'unread' for one without a block that did not fit into `maxHexChars`.
+    type Read = { blockHeight: number | null; fee: number | null; vsize: number; inputs: string[]; noParents: boolean };
+    const read = new Map<string, Read | null | 'unread'>();
+    let hexCharsLeft = maxHexChars;
+    const walks = new Map<string, Walk>(
+      [...new Set(tips)]
+        .sort()
+        .map((tip) => [
+          tip,
+          { found: new Map(), inputsOf: new Map(), seen: new Set(), missing: new Set(), next: [tip] },
+        ]),
+    );
+    const cutOff: string[] = [];
+    for (;;) {
+      const asked = new Set<string>();
+      const advancing: Walk[] = [];
+      for (const [tip, walk] of walks) {
+        if (walk.next.length === 0 || walk.found.size > limit) {
+          continue;
+        }
+        const unread = walk.next.filter((txid) => !read.has(txid) && !asked.has(txid));
+        if (asked.size + unread.length > maxTxids) {
+          cutOff.push(tip);
+          walk.next = [];
+          continue;
+        }
+        unread.forEach((txid) => asked.add(txid));
+        advancing.push(walk);
+      }
+      if (advancing.length === 0) {
+        break;
+      }
+      if (asked.size > 0) {
+        // The raw transaction only of one without a block, while the sum of their sizes (in txid order, read from the
+        // column's length without reading it) fits into what is left of `maxHexChars`.
+        const rows: {
+          txid: string;
+          rawHex: string | null;
+          fee: string | null;
+          vsize: number;
+          blockHeight: number | null;
+          unconfirmedParents: boolean | null;
+        }[] = await this.runner.query(
+          `SELECT t."txid", CASE WHEN t."block_height" IS NULL AND sum(CASE WHEN t."block_height" IS NULL
+               THEN octet_length(t."raw_hex") ELSE 0 END) OVER (ORDER BY t."txid") <= $3 THEN t."raw_hex" END AS "rawHex",
+             t."vsize", t."block_height" AS "blockHeight", t."unconfirmed_parents" AS "unconfirmedParents",
+             COALESCE(t."fee", (SELECT o."fee" FROM "btc_outgoing_transaction" o
+               WHERE o."blockchain" = t."blockchain" AND o."txid" = t."txid" ORDER BY o."created_at" DESC LIMIT 1)) AS "fee"
+           FROM "btc_transaction" t
+           WHERE t."blockchain" = $1 AND t."txid" = ANY($2::text[])`,
+          [this.blockchain, [...asked], hexCharsLeft],
+        );
+        for (const row of rows) {
+          if (row.blockHeight === null && row.rawHex === null) {
+            read.set(row.txid, 'unread');
+            continue;
+          }
+          hexCharsLeft -= row.rawHex?.length ?? 0;
+          const inputs =
+            row.blockHeight === null && row.rawHex !== null
+              ? [
+                  ...new Set(
+                    parseRawTransaction(Buffer.from(row.rawHex, 'hex'), MAX_PREVIOUS_TRANSACTION_BYTES).inputs.map(
+                      (input) => input.txid,
+                    ),
+                  ),
+                ]
+              : [];
+          read.set(row.txid, {
+            blockHeight: row.blockHeight,
+            fee: row.fee === null ? null : Number(row.fee),
+            vsize: Number(row.vsize),
+            inputs,
+            noParents: row.unconfirmedParents === false,
+          });
+        }
+        asked.forEach((txid) => read.has(txid) || read.set(txid, null));
+      }
+      for (const [tip, walk] of walks) {
+        if (!advancing.includes(walk)) {
+          continue;
+        }
+        if (walk.next.some((txid) => read.get(txid) === 'unread')) {
+          cutOff.push(tip);
+          walk.next = [];
+          continue;
+        }
+        walk.next.forEach((txid) => walk.seen.add(txid));
+        const parents = new Set<string>();
+        for (const txid of walk.next) {
+          const stored = read.get(txid) as Read | null;
+          if (stored === null) {
+            walk.missing.add(txid);
+            continue;
+          }
+          if (stored.blockHeight !== null) {
+            continue;
+          }
+          walk.found.set(txid, { txid, fee: stored.fee, vsize: stored.vsize, parents: stored.inputs });
+          walk.inputsOf.set(txid, { inputs: stored.inputs, noUnconfirmedParents: stored.noParents });
+          stored.inputs.filter((parent) => !walk.seen.has(parent)).forEach((parent) => parents.add(parent));
+        }
+        walk.next = [...parents];
+      }
+    }
+    // As at the end of `mempoolAncestors`, for each walk.
+    for (const walk of walks.values()) {
+      for (const ancestor of walk.found.values()) {
+        const { inputs, noUnconfirmedParents } = walk.inputsOf.get(ancestor.txid) as {
+          inputs: string[];
+          noUnconfirmedParents: boolean;
+        };
+        ancestor.parents = inputs.filter((txid) => walk.found.has(txid));
+        ancestor.unknownParents = !noUnconfirmedParents && inputs.some((txid) => walk.missing.has(txid));
+      }
+    }
+    return { walks: new Map([...walks].map(([tip, walk]) => [tip, walk.found])), cutOff: cutOff.sort() };
   }
 
   /** The stored previous transactions (hex, without witness) by txid; missing ones are absent. */
@@ -1299,22 +1457,26 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
    * Feature `bitcoinSpeedUp`: what the incoming route reads of the unconfirmed transactions `txids` (parents a child may
    * pay for), for `speedUp` of the history: those that are out-of-date versions of a payment (`stale`, as
    * {@link SpendTransaction.staleInputs}), and the unconfirmed ancestors of each, itself included (`ancestors`, as
-   * {@link SpendTransaction.mempoolAncestors} with `limit`). Read on `runner` when given (the read snapshot of
-   * `account`).
+   * {@link SpendTransaction.mempoolAncestors} with `limit`, all in one walk, {@link SpendTransaction.mempoolAncestorsOfEach},
+   * of at most `limit` + 1 statements whatever the number of txids). `cutOff`, only when not empty: the txids whose walk
+   * stopped at `maxTxids` transactions in one statement or at `maxHexChars` of transactions in all, beyond the limits
+   * like a walk `limit` stopped. Read on `runner` when given (the read snapshot of `account`).
    */
   async speedUpParents(
     blockchain: string,
     txids: readonly string[],
     limit: number,
     runner: Runner = this.dataSource,
-  ): Promise<{ stale: string[]; ancestors: Map<string, Map<string, MempoolAncestor>> }> {
-    const read = new SpendTransaction(runner, blockchain);
+    maxTxids: number = MAX_WALK_TXIDS_PER_STATEMENT,
+    maxHexChars: number = MAX_WALK_HEX_CHARS,
+  ): Promise<{ stale: string[]; ancestors: Map<string, Map<string, MempoolAncestor>>; cutOff?: string[] }> {
     const distinct = [...new Set(txids)].sort();
-    const ancestors = new Map<string, Map<string, MempoolAncestor>>();
-    for (const txid of distinct) {
-      ancestors.set(txid, await read.mempoolAncestors([txid], limit));
+    if (distinct.length === 0) {
+      return { stale: [], ancestors: new Map() };
     }
-    return { stale: distinct.length === 0 ? [] : await read.staleInputs(distinct), ancestors };
+    const read = new SpendTransaction(runner, blockchain);
+    const { walks, cutOff } = await read.mempoolAncestorsOfEach(distinct, limit, maxTxids, maxHexChars);
+    return { stale: await read.staleInputs(distinct), ancestors: walks, ...(cutOff.length > 0 ? { cutOff } : {}) };
   }
 
   /** The account's unresolved payment of the blockchain (its oldest `queued` outbox row), read on `runner` when given. */

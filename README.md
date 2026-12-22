@@ -1662,14 +1662,10 @@ request can succeed when it is sent again); `userMessage` is always a fixed sent
 translation key), and what varies comes as fields of its own (`prepareId` of `PaymentUnresolved`, `min` and `max` of
 `FeeRateOutOfRange`, `min` of `FeeRateTooLow`, `replacedBy` of `PaymentSpedUp`, a txid, `packageFee` of
 `FeeExceedsAmount`, `reason` of `DestinationUnsupported` (`hostNotAllowed`, whose sentence replaces the code's
-`userMessage`), and `retryAfter`, the whole seconds to wait, also sent as the `Retry-After` header, only on
-these refusals: those of the e-mail routes (section "E-mail login": 429 `ChallengeRateLimited` and 503
-`ChallengeLockBusy` of `prelogin`, 429 `RegistrationRateLimited` of `register`, 429 `EmailLoginRateLimited` of
-`login` and `password`, 429 `WalletSeedRateLimited` of `password`), 429 `EmailLoginRateLimited` of `submit` and 503
-`ChallengeLockBusy` of `prepare/:prepareId/confirm/begin`, both for the password confirmation of an e-mail account;
-429 `WaystoneRateLimited` and `WaystoneFaucetLimited` of the Waystone routes (section "Waystone regtest experiment");
-the passkey routes and the `/v1/wallet/seed` routes send none in the body, and no other refusal does; the fields are
-those of `WalletErrorResponseDto`, `src/common/wallet-error.dto.ts`). `BadRequest`, `PayloadTooLarge`, the session codes,
+`userMessage`), and `retryAfter`, the whole seconds to wait, also sent as the `Retry-After` header: `retryAfter`
+comes on the refusals whose throw site sets it, and the sections of the routes name them (those of the password
+confirmation of an e-mail account, on every route that checks one, section "E-mail login", "Transaction
+confirmation"); the fields are those of `WalletErrorResponseDto`, `src/common/wallet-error.dto.ts`). `BadRequest`, `PayloadTooLarge`, the session codes,
 `WalletFamilyDisabled` and `WalletFeatureDisabled` are not in the catalog. The life cycle of a payment is
 [docs/payment-lifecycle.md](docs/payment-lifecycle.md). The
 request body is checked in two steps. First, the JSON types: a missing required field, or a field of the wrong JSON
@@ -2936,7 +2932,11 @@ row says, in the order of the route, `ParentReplaced` when it is an out-of-date 
 `TooManyUnconfirmedAncestors` when it and its unconfirmed ancestors exceed the ancestor limits even with the smallest
 child (one input, one output, 110 vB; the route answers that at every rate; a child of more inputs is larger, and the
 route checks its size), then `AncestryUnknown` while its fee or that of an unconfirmed ancestor is not stored or an
-ancestor's chain may go beyond what is stored.
+ancestor's chain may go beyond what is stored. `POST account` reads the ancestors of all these rows in one walk of at
+most 26 statements, of at most 2,500 transactions each and 1 MB of transactions in all
+(`MAX_WALK_TXIDS_PER_STATEMENT`, `MAX_WALK_HEX_CHARS`; figures in `test/send/bitcoin-speed-up-volume.db-spec.ts`); a row whose ancestors do not
+fit into these bounds says `TooManyUnconfirmedAncestors`, also where the route, which reads one transaction's ancestors
+alone, would answer otherwise.
 A history row of a transaction the account sent answers what its outgoing row answers, confirmed or not (a confirmed
 replacement: `SpeedUpNotPossible`); a confirmed incoming or `self` row without an outgoing row says `ParentConfirmed`.
 One exception: a confirmed outgoing history row without an outgoing row says `PaymentAlreadyConfirmed`, where the

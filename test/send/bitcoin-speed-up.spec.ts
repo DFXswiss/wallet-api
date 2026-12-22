@@ -4793,6 +4793,13 @@ describe('prepareChildPaysForParent', () => {
     expect(await history()).toEqual([{ possible: true }]);
     context.store.mempool.get(context.parent)!.unknownParents = true;
     expect(await history()).toEqual([{ possible: false, reason: 'AncestryUnknown' }]);
+    // A row whose walk the store cut off at its bounds is beyond the limits, before AncestryUnknown.
+    const read = context.store.speedUpParents.bind(context.store);
+    const cut = jest
+      .spyOn(context.store, 'speedUpParents')
+      .mockImplementationOnce(async (...args) => ({ ...(await read(...args)), cutOff: [context.parent] }));
+    expect(await history()).toEqual([{ possible: false, reason: 'TooManyUnconfirmedAncestors' }]);
+    cut.mockRestore();
     // Confirmed and outgoing rows are not read: their answer needs no ancestors.
     context.store.ancestorReads.length = 0;
     await history([

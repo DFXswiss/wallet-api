@@ -1097,14 +1097,20 @@ export class BitcoinSendService {
       return undefined;
     }
     const txids = view.history.filter((entry) => !entry.confirmed && entry.direction !== 'outgoing').map((e) => e.txid);
-    const { stale, ancestors } = await this.store.speedUpParents(blockchain, txids, MAX_ANCESTOR_COUNT, db);
+    const { stale, ancestors, cutOff } = await this.store.speedUpParents(blockchain, txids, MAX_ANCESTOR_COUNT, db);
+    // A walk the store cut off at its bound of one statement is beyond the limits, as one `MAX_ANCESTOR_COUNT` stopped.
+    const beyond = new Set(cutOff ?? []);
     return {
       stale: new Set(stale),
       tooManyAncestors: new Set(
-        [...ancestors].filter(([, found]) => historyTooManyAncestors(found)).map(([txid]) => txid),
+        [...ancestors]
+          .filter(([txid, found]) => beyond.has(txid) || historyTooManyAncestors(found))
+          .map(([txid]) => txid),
       ),
       ancestryUnknown: new Set(
-        [...ancestors].filter(([, found]) => historyAncestryUnknown(found)).map(([txid]) => txid),
+        [...ancestors]
+          .filter(([txid, found]) => !beyond.has(txid) && historyAncestryUnknown(found))
+          .map(([txid]) => txid),
       ),
     };
   }

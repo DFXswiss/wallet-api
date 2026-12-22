@@ -941,16 +941,20 @@ describe('BitcoinSendStore and the speed-up (Postgres, role wallet_api)', () => 
       replacement_kind: 'speedUp',
       created_at: ago(200),
     });
-    // One walk per distinct txid (known is named twice), in txid order, and one read of the out-of-date versions.
-    const walks = jest.spyOn(SpendTransaction.prototype, 'mempoolAncestors');
+    // One walk of every distinct txid at once (known is named twice), in txid order, and one read of the out-of-date
+    // versions; no walk of a single txid.
+    const walks = jest.spyOn(SpendTransaction.prototype, 'mempoolAncestorsOfEach');
+    const single = jest.spyOn(SpendTransaction.prototype, 'mempoolAncestors');
     const staleReads = jest.spyOn(SpendTransaction.prototype, 'staleInputs');
     let read: Awaited<ReturnType<typeof store.speedUpParents>>;
     try {
       read = await store.speedUpParents(REGTEST, [known, onUnknown, unknownFee, txid('a'), known], 25);
-      expect(walks.mock.calls).toEqual([known, onUnknown, unknownFee, txid('a')].sort().map((id) => [[id], 25]));
+      expect(walks.mock.calls).toEqual([[[known, onUnknown, unknownFee, txid('a')].sort(), 25, 2_500, 2_000_000]]);
+      expect(single).not.toHaveBeenCalled();
       expect(staleReads.mock.calls).toEqual([[[known, onUnknown, unknownFee, txid('a')].sort()]]);
     } finally {
       walks.mockRestore();
+      single.mockRestore();
       staleReads.mockRestore();
     }
     // Without a txid nothing is read at all.
