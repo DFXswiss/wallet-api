@@ -2934,12 +2934,18 @@ child (one input, one output, 110 vB; the route answers that at every rate; a ch
 route checks its size), then `AncestryUnknown` while its fee or that of an unconfirmed ancestor is not stored, an
 ancestor's chain may go beyond what is stored, or the answer could not read all its unconfirmed ancestors within the
 bounds below. `POST account` reads the ancestors of all these rows in one walk of at most 26 statements, within bounds
-that all rows of one answer share: at most 2,500 unconfirmed transactions read in one statement and 1 MB of them in
-all, taken in txid order (confirmed and unknown inputs do not count), and at most 10,000 transactions looked up in
-all, confirmed ones included, taken row by row in txid order of the rows (`MAX_WALK_UNCONFIRMED_PER_STATEMENT`,
-`MAX_WALK_HEX_CHARS`, `MAX_WALK_LOOKUPS`; figures in `test/send/bitcoin-speed-up-volume.db-spec.ts`). A row whose walk
-does not finish within them says `AncestryUnknown` (retryable: nothing is wrong with the transaction), unless what it
-found already exceeds the ancestor limits; the route reads one transaction's ancestors alone and may prepare its child.
+that all rows of one answer share, each counted over the whole answer: at most 1,000 unconfirmed transactions read
+(`MAX_WALK_UNCONFIRMED`) and 500 kB of them (`MAX_WALK_HEX_CHARS`, 1,000,000 hex characters), confirmed and unknown
+inputs not counted, and at most 5,000 transactions looked up (`MAX_WALK_LOOKUPS`), confirmed ones included. Each level
+of the walk serves the rows one after another in txid order of the rows: a row takes its lookups and its unconfirmed
+transactions while what is left of the bounds fits, and a row whose walk needs more does not finish. So in a level
+the rows served first finish first, but every level serves every row still walking: beyond the bounds every row of
+the answer may be unfinished (100 rows of 24 unconfirmed transactions each: none finishes). The bounds are reached
+only when the unconfirmed incoming rows of one answer have more than 1,000 unconfirmed ancestors (the rows themselves
+included) or 500 kB of them together, or when the walk would look up more than 5,000 transactions (the rows and the
+inputs of every unconfirmed transaction it reads). A row whose walk does not finish within them says `AncestryUnknown`
+(retryable: nothing is wrong with the transaction), unless what it found already exceeds the ancestor limits; the
+route reads one transaction's ancestors alone and may prepare its child. Figures: `test/send/bitcoin-speed-up-volume.db-spec.ts`.
 A history row of a transaction the account sent answers what its outgoing row answers, confirmed or not (a confirmed
 replacement: `SpeedUpNotPossible`); a confirmed incoming or `self` row without an outgoing row says `ParentConfirmed`.
 One exception: a confirmed outgoing history row without an outgoing row says `PaymentAlreadyConfirmed`, where the

@@ -82,7 +82,11 @@ Measured 2026-12-17 on `develop` (b1b46a3) in the full-stack harness of DFXswiss
 staff member opened every page of the app: the app called only `GET /v1/wallet/config`, which answered in 6.1 to
 6.7 ms in the browser through front-api.
 
-- Known violations: none measured.
+- Known violations: `POST /v1/wallet/bitcoin/:blockchain/submit` waits inside the request for the broadcaster, up to
+  `DEFAULT_SUBMIT_TIMING.waitMs` (5,000 ms), for every payment; with the wait set to 300 ms and no broadcaster it took
+  307.0 to 313.8 ms for an ordinary payment, and 5.0 to 6.7 ms with the wait set to 0
+  (`test/send/bitcoin-speed-up-volume.db-spec.ts` on `e32b3b5`, 300,000 rows per table). No pull request repairs it
+  yet: issue #248.
 - Open calls: the live account events, `GET /v1/wallet/spark/sign-requests` with `waitSeconds`,
   `GET /v1/wallet/history/export/cointracking`, `GET /v1/wallet/history/:id/receipt` and
   `GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt` (section 3).

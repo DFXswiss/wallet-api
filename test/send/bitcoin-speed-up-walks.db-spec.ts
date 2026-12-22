@@ -1,5 +1,11 @@
 import { DataSource } from 'typeorm';
-import { BitcoinSendStore, SpendTransaction } from '../../src/bitcoin/bitcoin-send.store';
+import {
+  BitcoinSendStore,
+  MAX_WALK_HEX_CHARS,
+  MAX_WALK_LOOKUPS,
+  MAX_WALK_UNCONFIRMED,
+  SpendTransaction,
+} from '../../src/bitcoin/bitcoin-send.store';
 import { MempoolAncestor } from '../../src/bitcoin/package-fee';
 import { FINAL_SEQUENCE, serializeWithoutWitness, txidFromSerialization } from '../../src/bitcoin/psbt-builder';
 import { API_ROLE } from '../../src/database/database-roles';
@@ -249,9 +255,9 @@ describe('the unconfirmed ancestors of every history row in one walk (Postgres, 
       // A third of the rounds bound the unconfirmed transactions of a statement, a third the bytes of all (a transaction
       // here: 164 to 3,400 hex characters), a third the lookups of all.
       const [maxUnconfirmed, maxHexChars, maxLookups] = [
-        [1 + Math.floor(random() * 12), 2_000_000, 10_000],
-        [2_500, 500 + Math.floor(random() * 20_000), 10_000],
-        [2_500, 2_000_000, 1 + Math.floor(random() * 200)],
+        [1 + Math.floor(random() * 12), MAX_WALK_HEX_CHARS, MAX_WALK_LOOKUPS],
+        [MAX_WALK_UNCONFIRMED, 500 + Math.floor(random() * 20_000), MAX_WALK_LOOKUPS],
+        [MAX_WALK_UNCONFIRMED, MAX_WALK_HEX_CHARS, 1 + Math.floor(random() * 200)],
       ][round % 3];
       const expected = await oneWalkPerRow(api, history, 25);
       const { runner, statements } = recording();
@@ -298,9 +304,10 @@ describe('the unconfirmed ancestors of every history row in one walk (Postgres, 
     expect(cuts.every((each) => each > 20)).toBe(true);
   }, 600_000);
 
-  it('reads unconfirmed transactions in txid order up to exactly the bytes left, without counting confirmed ones', async () => {
+  it('reads unconfirmed transactions row by row up to exactly the bytes left, without counting confirmed ones', async () => {
     await owner.query(`DELETE FROM "btc_transaction"`);
-    // Confirmed coins every row also spends: asked at the second level with the parents, never read, never counted.
+    // Confirmed coins every row also spends, before its parent: asked at the second level ahead of the parents, never
+    // read, never counted (counted, they would push the first parent out).
     const coins: string[] = [];
     for (let index = 0; index < 8; index++) {
       coins.push(await put(transaction([notStored(index)], 10 + index), true));
@@ -309,13 +316,12 @@ describe('the unconfirmed ancestors of every history row in one walk (Postgres, 
     const parentOf = new Map<string, string>();
     for (const salt of [1, 2]) {
       const parent = await put(transaction([notStored(100 + salt)], salt), false);
-      parentOf.set(await put(transaction([parent, ...coins], 20 + salt), false), parent);
+      parentOf.set(await put(transaction([...coins, parent], 20 + salt), false), parent);
     }
-    const rows = [...parentOf.keys()];
-    const [first, second] = [...parentOf.values()].sort();
+    const rows = [...parentOf.keys()].sort();
+    // The rows are served in their txid order: the parent of the first row first.
+    const [first, second] = rows.map((row) => parentOf.get(row) as string);
     const rowOf = (parent: string) => rows.find((row) => parentOf.get(row) === parent) as string;
-    // A coin with a lower txid than the first parent: counted, it would push the first parent out.
-    expect(coins.some((coin) => coin < first)).toBe(true);
     const hexOf = async (txid: string) =>
       (
         (await owner.query(`SELECT length("raw_hex") AS "n" FROM "btc_transaction" WHERE "txid" = $1`, [txid])) as {
@@ -326,7 +332,7 @@ describe('the unconfirmed ancestors of every history row in one walk (Postgres, 
     const budget = (await hexOf(rows[0])) + (await hexOf(rows[1])) + (await hexOf(first));
     expect(await hexOf(second)).toBe(await hexOf(first));
     const { runner, statements } = recording();
-    const actual = await store.speedUpParents(REGTEST, rows, 25, runner as never, 2_500, budget);
+    const actual = await store.speedUpParents(REGTEST, rows, 25, runner as never, MAX_WALK_UNCONFIRMED, budget);
     expect(actual.cutOff).toEqual([rowOf(second)]);
     const expected = await oneWalkPerRow(api, rows, 25);
     expect(sorted(actual.ancestors.get(rowOf(first)))).toEqual(sorted(expected.ancestors.get(rowOf(first))));
@@ -335,36 +341,68 @@ describe('the unconfirmed ancestors of every history row in one walk (Postgres, 
     expect(readOf(statements)).toEqual({ perStatement: [2, 1, 0], hexChars: budget });
   });
 
-  it('reads at most the bound of unconfirmed transactions in all statements, in txid order', async () => {
+  it('reads at most the bound of unconfirmed transactions in all statements, row by row', async () => {
     await owner.query(`DELETE FROM "btc_transaction"`);
-    // Confirmed coins every row also spends: asked with the parents, never counted.
+    // Confirmed coins every row also spends, before its parents: asked ahead of them, never counted.
     const coins: string[] = [];
     for (let index = 0; index < 8; index++) {
       coins.push(await put(transaction([notStored(250 + index)], 50 + index), true));
     }
     // Three rows of two unconfirmed parents each: the second level asks for six; of the bound of seven the rows took
-    // three, four are left.
-    const parentsOf = new Map<string, string[]>();
+    // three, four are left: the parents of the first two rows in row order.
+    const rows: string[] = [];
     for (const row of [0, 1, 2]) {
       const parents = [
         await put(transaction([notStored(200 + row * 2)], 30 + row * 2), false),
         await put(transaction([notStored(201 + row * 2)], 31 + row * 2), false),
       ];
-      parentsOf.set(await put(transaction([...parents, ...coins], 40 + row), false), parents);
+      rows.push(await put(transaction([...coins, ...parents], 40 + row), false));
     }
-    const ordered = [...parentsOf.values()].flat().sort();
-    const read = new Set(ordered.slice(0, 4));
-    // A coin before the fourth parent: counted, it would push that parent out.
-    expect(coins.some((coin) => coin < ordered[3])).toBe(true);
-    const expectedCut = [...parentsOf]
-      .filter(([, parents]) => parents.some((parent) => !read.has(parent)))
-      .map(([row]) => row)
-      .sort();
-    expect(expectedCut.length).toBeGreaterThan(0);
+    const sortedRows = [...rows].sort();
     const { runner, statements } = recording();
-    const actual = await store.speedUpParents(REGTEST, [...parentsOf.keys()], 25, runner as never, 7, 2_000_000);
-    expect(actual.cutOff).toEqual(expectedCut);
-    expect(readOf(statements).perStatement).toEqual([3, 4, ...(expectedCut.length === 3 ? [] : [0])]);
+    const actual = await store.speedUpParents(REGTEST, rows, 25, runner as never, 7, MAX_WALK_HEX_CHARS);
+    expect(actual.cutOff).toEqual([sortedRows[2]]);
+    const expected = await oneWalkPerRow(api, rows, 25);
+    for (const row of sortedRows.slice(0, 2)) {
+      expect(sorted(actual.ancestors.get(row))).toEqual(sorted(expected.ancestors.get(row)));
+    }
+    // The rows, the four parents, the inputs of those parents (not stored).
+    expect(readOf(statements).perStatement).toEqual([3, 4, 0]);
+  });
+
+  it('finishes the rows served first when one level does not fit, and none when every level uses the bound up', async () => {
+    await owner.query(`DELETE FROM "btc_transaction"`);
+    // Ten rows of three unconfirmed parents each, one level: with 22 unconfirmed transactions the ten rows leave 12,
+    // the parents of the first four rows in row order. Those four are answered in full, the other six not.
+    const wide: string[] = [];
+    for (let row = 0; row < 10; row++) {
+      const parents: string[] = [];
+      for (let parent = 0; parent < 3; parent++) {
+        parents.push(await put(transaction([notStored(700 + row * 3 + parent)], 700 + row * 3 + parent), false));
+      }
+      wide.push(await put(transaction(parents, 800 + row), false));
+    }
+    const sortedWide = [...wide].sort();
+    const actual = await store.speedUpParents(REGTEST, wide, 25, undefined, 22, MAX_WALK_HEX_CHARS);
+    expect(actual.cutOff).toEqual(sortedWide.slice(4));
+    const expected = await oneWalkPerRow(api, wide, 25);
+    for (const row of sortedWide.slice(0, 4)) {
+      expect(sorted(actual.ancestors.get(row))).toEqual(sorted(expected.ancestors.get(row)));
+    }
+    // Four rows of a chain of three: with 8, each level serves every row (4, then 4), and the third level has nothing
+    // left, so no row finishes, although the bound would hold two of the rows in full.
+    await owner.query(`DELETE FROM "btc_transaction"`);
+    const deep: string[] = [];
+    for (let row = 0; row < 4; row++) {
+      let spends = notStored(900 + row);
+      for (let level = 0; level < 3; level++) {
+        spends = await put(transaction([spends], 900 + row * 3 + level), false);
+      }
+      deep.push(spends);
+    }
+    expect((await store.speedUpParents(REGTEST, deep, 25, undefined, 8, MAX_WALK_HEX_CHARS)).cutOff).toEqual(
+      [...deep].sort(),
+    );
   });
 
   it('looks up at most the bound of txids in all statements, the rows in row order, up to exactly the bound', async () => {
@@ -380,7 +418,15 @@ describe('the unconfirmed ancestors of every history row in one walk (Postgres, 
     }
     const sortedRows = [...rows].sort();
     const { runner, statements } = recording();
-    const actual = await store.speedUpParents(REGTEST, rows, 25, runner as never, 2_500, 2_000_000, 11);
+    const actual = await store.speedUpParents(
+      REGTEST,
+      rows,
+      25,
+      runner as never,
+      MAX_WALK_UNCONFIRMED,
+      MAX_WALK_HEX_CHARS,
+      11,
+    );
     // The first two rows in row order take their 4 coins each (8: equal to what is left is still looked up).
     expect(actual.cutOff).toEqual([sortedRows[2]]);
     expect(walkStatements(statements).map((each) => (each.parameters?.[1] as string[]).length)).toEqual([3, 8]);
@@ -409,18 +455,17 @@ describe('the unconfirmed ancestors of every history row in one walk (Postgres, 
 
   it('leaves a row unfinished only for the bytes another row used first, with its own walk within the limits', async () => {
     await owner.query(`DELETE FROM "btc_transaction"`);
-    // A parent of 499,773 bytes (16,120 outputs: 999,546 hex characters) and one of 82, the large one first in txid
-    // order; their two rows of 82 bytes each take 328 of the 1,000,000 hex characters first, the large one leaves 126.
+    // A parent of 499,773 bytes (16,120 outputs: 999,546 hex characters) and one of 82; the row on the large one is
+    // first in row order. The two rows of 82 bytes each take 328 of the 1,000,000 hex characters first, the large
+    // parent leaves 126.
     const large = await put(transaction([notStored(300)], 300, 16_120), false);
-    let salt = 301;
-    let small = txidFromSerialization(transaction([notStored(301)], salt));
-    while (small < large) {
-      salt++;
-      small = txidFromSerialization(transaction([notStored(301)], salt));
-    }
-    await put(transaction([notStored(301)], salt), false);
+    const small = await put(transaction([notStored(301)], 301), false);
     const onLarge = await put(transaction([large], 400), false);
-    const onSmall = await put(transaction([small], 401), false);
+    let salt = 401;
+    while (txidFromSerialization(transaction([small], salt)) < onLarge) {
+      salt++;
+    }
+    const onSmall = await put(transaction([small], salt), false);
     const actual = await store.speedUpParents(REGTEST, [onLarge, onSmall], 25);
     expect(actual.cutOff).toEqual([onSmall]);
     // Alone, its walk is two transactions: within every limit.

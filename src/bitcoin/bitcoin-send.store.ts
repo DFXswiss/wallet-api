@@ -259,15 +259,16 @@ const hasDescendantSql = (alias: string) => `EXISTS (
 
 /**
  * The most unconfirmed transactions all statements of {@link SpendTransaction.mempoolAncestorsOfEach} read together
- * for the history of `account` (feature `bitcoinSpeedUp`), shared by all its rows in txid order. Confirmed and unknown
- * inputs do not count. A row whose walk needs one that does not fit is not finished (`AncestryUnknown`).
+ * for the history of `account` (feature `bitcoinSpeedUp`), shared by all its rows, served row by row at each level.
+ * Confirmed and unknown inputs do not count. A row whose walk needs one that does not fit is not finished
+ * (`AncestryUnknown`).
  */
 export const MAX_WALK_UNCONFIRMED = 1_000;
 
 /**
  * The most hex characters of unconfirmed transactions all statements of {@link SpendTransaction.mempoolAncestorsOfEach}
- * read together for `account` (500 kB of transactions), shared by all its rows in txid order. A row whose walk needs
- * one that does not fit is not finished (`AncestryUnknown`).
+ * read together for `account` (500 kB of transactions), shared by all its rows, served row by row at each level. A row
+ * whose walk needs one that does not fit is not finished (`AncestryUnknown`).
  */
 export const MAX_WALK_HEX_CHARS = 1_000_000;
 
@@ -682,12 +683,15 @@ export class SpendTransaction {
    *
    * Three bounds, shared by all walks, keep the work of a call small whatever the rows hold. Two count unconfirmed
    * transactions only (what is read and parsed), never a confirmed or unknown one: all statements together read at most
-   * `maxUnconfirmed` of them and at most `maxHexChars` of their hex; each statement takes the unconfirmed transactions
-   * it was asked for in txid order while both what is left fits, and answers the others without them.
-   * The third counts every txid looked up (an index lookup each, without the transaction of a confirmed one): all
-   * statements together look up at most `maxLookups`, the walks taking theirs in tip order while they fit. A walk that
-   * needs a transaction beyond a bound is not finished: it stops there and is named in `cutOff`, with what it found so
-   * far.
+   * `maxUnconfirmed` of them and at most `maxHexChars` of their hex. The third counts every txid looked up (one
+   * primary-key lookup each, without the transaction of a confirmed one): all statements together look up at most
+   * `maxLookups`. Each level serves the walks in tip order: they take their lookups while those fit, and the statement
+   * reads the unconfirmed transactions it was asked for in that same order while what is left of both other bounds fits,
+   * and answers the rest without them. A walk that needs a transaction beyond a bound is not finished: it stops there
+   * and is named in `cutOff`, with what it found so far. Within a level the walks served first finish first; but every
+   * level serves every walk still going, so a deep walk of many tips can use a bound up for all of them (100 tips of 24
+   * unconfirmed transactions each with `maxUnconfirmed` 1,000: none finishes). Serving a walk to its end before the next
+   * one would need statements per walk, and holding budget back for the first walks would cut walks that need little.
    */
   async mempoolAncestorsOfEach(
     tips: readonly string[],
@@ -743,8 +747,8 @@ export class SpendTransaction {
       if (asked.size > 0) {
         // Of a confirmed transaction only that it is in a block; of an unconfirmed one the transaction, while the
         // number of unconfirmed ones and the sum of their sizes (read from the column's length without reading it), in
-        // txid order, fit into what is left of `maxUnconfirmed` and `maxHexChars`. One primary-key lookup per txid:
-        // `LIMIT 1` keeps the planner from scanning the table for a long list.
+        // the order the walks asked for them (`rank`), fit into what is left of `maxUnconfirmed` and `maxHexChars`. One
+        // primary-key lookup per txid: `LIMIT 1` keeps the planner from scanning the table for a long list.
         const rows: {
           txid: string;
           rawHex: string | null;
@@ -755,15 +759,15 @@ export class SpendTransaction {
         }[] = await this.runner.query(
           `SELECT t."txid", t."block_height" IS NOT NULL AS "confirmed",
              CASE WHEN t."block_height" IS NULL
-               AND count(*) FILTER (WHERE t."block_height" IS NULL) OVER (ORDER BY t."txid") <= $3
-               AND sum(octet_length(t."raw_hex")) FILTER (WHERE t."block_height" IS NULL) OVER (ORDER BY t."txid") <= $4
+               AND count(*) FILTER (WHERE t."block_height" IS NULL) OVER (ORDER BY a."rank") <= $3
+               AND sum(octet_length(t."raw_hex")) FILTER (WHERE t."block_height" IS NULL) OVER (ORDER BY a."rank") <= $4
                THEN t."raw_hex" END AS "rawHex",
              CASE WHEN t."block_height" IS NULL THEN t."vsize" END AS "vsize",
              t."unconfirmed_parents" AS "unconfirmedParents",
              CASE WHEN t."block_height" IS NULL THEN COALESCE(t."fee", (SELECT o."fee" FROM "btc_outgoing_transaction" o
                WHERE o."blockchain" = t."blockchain" AND o."txid" = t."txid" ORDER BY o."created_at" DESC LIMIT 1)) END
                AS "fee"
-           FROM unnest($2::text[]) AS a("txid"),
+           FROM unnest($2::text[]) WITH ORDINALITY AS a("txid", "rank"),
              LATERAL (SELECT * FROM "btc_transaction" s WHERE s."blockchain" = $1 AND s."txid" = a."txid" LIMIT 1) t`,
           [this.blockchain, [...asked], unconfirmedLeft, hexCharsLeft],
         );
@@ -1481,7 +1485,7 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
    * {@link SpendTransaction.mempoolAncestors} with `limit`, all in one walk, {@link SpendTransaction.mempoolAncestorsOfEach},
    * of at most `limit` + 1 statements whatever the number of txids). `cutOff`, only when not empty: the txids whose walk
    * was not finished because what it needs did not fit into the bounds all walks share (unconfirmed transactions:
-   * `maxUnconfirmed` and `maxHexChars` in all, taken in txid order; lookups: `maxLookups` in all, taken in row order);
+   * `maxUnconfirmed` and `maxHexChars` in all; lookups: `maxLookups` in all; each level serving the rows in row order);
    * their `ancestors` are what the walk found so far. Read on `runner` when given (the read snapshot of `account`).
    */
   async speedUpParents(

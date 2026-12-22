@@ -2,6 +2,7 @@ import { INestApplication } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Test } from '@nestjs/testing';
 import { createHash } from 'node:crypto';
+import { IncomingMessage, Server, ServerResponse } from 'node:http';
 import { performance } from 'node:perf_hooks';
 import { DataSource } from 'typeorm';
 import { bitcoinNetwork, decodeWalletAddress } from '../../src/bitcoin/bitcoin-network';
@@ -24,8 +25,9 @@ import { featuresWith } from '../wallet-features.fixtures';
 // `bitcoinSpeedUp` adds behind calls, at a volume like production's: 300,000 rows in each table these calls read
 // (`btc_transaction`, `btc_utxo`, `btc_outgoing_transaction`, `btc_address_transaction`; the rule names no number, and
 // production's are not known here), over 1,000 accounts. The reads alone (the statements behind the calls) and the
-// whole requests over HTTP (docs/100-ms-rule.md, section 2: from the request line to the last byte of the answer, as
-// the client sees it on the same machine) each run `RUNS` times after one warm-up; every run must stay under 100 ms.
+// whole requests over HTTP, measured as section 2 says (from the request line and headers received to the last byte
+// of the answer handed to the transport), each run `RUNS` times after one warm-up. As section 1 says, every single
+// request counts and one that takes longer than 100 ms breaks the rule: every run must take at most 100 ms.
 // `SPEED_UP_VOLUME=1` prints the figures (statements, the slowest and fastest run, the plans' execution times).
 
 const REGTEST = 'BitcoinRegtest';
@@ -140,8 +142,10 @@ describe('the reads and requests of the speed-up at a volume like production (Po
   }
 
   /**
-   * The whole request, as the client sees it (fetch to the app on the same machine): once to warm up, then `RUNS`
-   * times, each after `before` (not timed); every answer must have `status`.
+   * The whole request as docs/100-ms-rule.md, section 2, measures it: from the moment the service has received the
+   * request line and the headers (the HTTP server's `request` event) to the moment it has handed the last byte of the
+   * answer to the transport (the response's `finish` event). Once to warm up, then `RUNS` times, each after `before`
+   * (not timed); every answer must have `status`.
    */
   async function timed(
     send: () => Promise<Answer>,
@@ -154,10 +158,10 @@ describe('the reads and requests of the speed-up at a volume like production (Po
     const times: number[] = [];
     for (let run = 0; run < RUNS; run++) {
       await before();
-      const start = performance.now();
+      served.length = 0;
       answer = await send();
-      times.push(performance.now() - start);
-      expect(answer.status).toBe(status);
+      expect([answer.status, served.length]).toEqual([status, 1]);
+      times.push(served[0]);
     }
     return {
       slowestMs: round(Math.max(...times)),
@@ -166,6 +170,9 @@ describe('the reads and requests of the speed-up at a volume like production (Po
       runsMs: times.map(round),
     };
   }
+
+  /** The durations of the requests the app served (section 2), in the order they finished. */
+  const served: number[] = [];
 
   const network = bitcoinNetwork(REGTEST) as NonNullable<ReturnType<typeof bitcoinNetwork>>;
   const scriptOf = (address: string) => Buffer.from(decodeWalletAddress(network, address).script);
@@ -237,8 +244,12 @@ describe('the reads and requests of the speed-up at a volume like production (Po
       'btc_address_transaction',
       'btc_outgoing_transaction',
     ]) {
-      await owner.query(`ANALYZE "${table}"`);
+      await owner.query(`VACUUM (ANALYZE) "${table}"`);
     }
+    // The tables as production has them, settled: the bulk load above (1.2 million rows in seconds) is written back
+    // now, not by a checkpoint that runs while the requests are timed (runs of this test without it had one running
+    // then), and vacuumed, so no autovacuum of the load runs while they are timed either.
+    await owner.query('CHECKPOINT');
 
     // The app, as bitcoin-speed-up-accounts.http.db-spec.ts boots it, with bitcoinSpeedUp on.
     Object.assign(process.env, {
@@ -272,6 +283,13 @@ describe('the reads and requests of the speed-up at a volume like production (Po
     configureWalletApp(app, 'loc', ORIGIN);
     await app.listen(0, '127.0.0.1');
     baseUrl = (await app.getUrl()).replace('[::1]', '127.0.0.1');
+    (app.getHttpServer() as Server).prependListener(
+      'request',
+      (_request: IncomingMessage, response: ServerResponse) => {
+        const start = performance.now();
+        response.on('finish', () => served.push(performance.now() - start));
+      },
+    );
     const passkey = new TestAuthenticator('localhost', ORIGIN);
     const begin = await call('POST', '/v1/wallet/register/begin', {});
     const finish = await call('POST', '/v1/wallet/register/finish', {
@@ -463,7 +481,7 @@ describe('the reads and requests of the speed-up at a volume like production (Po
           }
           figures[`speedUpParents ${rows} rows x ${depth}`] = { before, after, unfinished: unfinished.size };
           expect(after.statements).toBeLessThanOrEqual(depth + 2);
-          expect(after.slowestMs).toBeLessThan(BOUND_MS);
+          expect(after.slowestMs).toBeLessThanOrEqual(BOUND_MS);
         }, 600_000);
       }
     }
@@ -475,11 +493,11 @@ describe('the reads and requests of the speed-up at a volume like production (Po
       const full = await fans(9);
       expect((await read(full)(api)).cutOff).toBeUndefined();
       const within = await measure(read(full));
-      // 10 parents each: 100 + 1,000; the first 900 parents in txid order are read, a row with a parent among the other
-      // 100 is not finished.
+      // 10 parents each: 100 + 1,000; the rows are served in row order, the parents of the first 90 are read, the last
+      // 10 rows are not finished.
       const beyond = await fans(10);
       const cutOff = (await read(beyond)(api)).cutOff ?? [];
-      expect([cutOff.length > 0, cutOff.length <= 100]).toEqual([true, true]);
+      expect(cutOff).toEqual([...beyond].sort().slice(90));
       const over = await measure(read(beyond));
       figures['speedUpParents 100 rows x 9 unconfirmed parents (1,000)'] = within;
       figures['speedUpParents 100 rows x 10 unconfirmed parents (beyond 1,000)'] = {
@@ -488,7 +506,7 @@ describe('the reads and requests of the speed-up at a volume like production (Po
       };
       // The rows, their parents, the parents' inputs (in blocks), the out-of-date versions.
       expect([within.statements, over.statements]).toEqual([4, 4]);
-      expect([within.slowestMs, over.slowestMs].every((ms) => ms < BOUND_MS)).toBe(true);
+      expect([within.slowestMs, over.slowestMs].every((ms) => ms <= BOUND_MS)).toBe(true);
     }, 600_000);
 
     it('reads at most 500 kB of transactions for all rows in time, and leaves the rows beyond unfinished', async () => {
@@ -499,18 +517,18 @@ describe('the reads and requests of the speed-up at a volume like production (Po
       const full = await fans(9, 14);
       expect((await read(full)(api)).cutOff).toBeUndefined();
       const within = await measure(read(full));
-      // 900 parents of 9,353 bytes (300 outputs): after the rows, 49 parents in txid order fit (918,000 / 18,706); every
-      // walk with a parent beyond them stops.
+      // 900 parents of 9,353 bytes (300 outputs): after the rows, 49 parents fit (918,000 / 18,706), served row by row:
+      // those of the first five rows (45) and four of the sixth; the last 95 rows stop.
       const large = await fans(9, 300);
       const cutOff = (await read(large)(api)).cutOff ?? [];
-      expect(cutOff.length).toBeGreaterThanOrEqual(90);
+      expect(cutOff).toEqual([...large].sort().slice(5));
       const beyond = await measure(read(large));
       figures['speedUpParents 100 rows x 9 parents of 485 bytes (955,000 hex characters)'] = within;
       figures['speedUpParents 100 rows x 9 parents of 9,353 bytes (beyond 500 kB)'] = {
         ...beyond,
         unfinished: cutOff.length,
       };
-      expect([within.slowestMs, beyond.slowestMs].every((ms) => ms < BOUND_MS)).toBe(true);
+      expect([within.slowestMs, beyond.slowestMs].every((ms) => ms <= BOUND_MS)).toBe(true);
     }, 600_000);
 
     it('reads rows of many confirmed inputs in time: 100 x 26 and 100 x 49 in full, 100 x 200 up to the lookups', async () => {
@@ -544,7 +562,7 @@ describe('the reads and requests of the speed-up at a volume like production (Po
           level,
         };
         expect(figure.statements).toBe(3);
-        expect([figure.slowestMs, level.executionMs].every((ms) => ms < BOUND_MS)).toBe(true);
+        expect([figure.slowestMs, level.executionMs].every((ms) => ms <= BOUND_MS)).toBe(true);
       }
     }, 600_000);
 
@@ -563,7 +581,7 @@ describe('the reads and requests of the speed-up at a volume like production (Po
       figures['lockOutgoing'] = locked;
       for (const each of [outgoing, locked]) {
         expect(each.plan.indexes).toContain('PK_btc_utxo');
-        expect([each.off.slowestMs, each.on.slowestMs, each.plan.executionMs].every((ms) => ms < BOUND_MS)).toBe(true);
+        expect([each.off.slowestMs, each.on.slowestMs, each.plan.executionMs].every((ms) => ms <= BOUND_MS)).toBe(true);
       }
     }, 600_000);
 
@@ -576,7 +594,7 @@ describe('the reads and requests of the speed-up at a volume like production (Po
       for (const count of [1, 100]) {
         const figure = { run: await measure(stale(count)), plan: await plan(stale(count)) };
         figures[`staleInputs ${count}`] = figure;
-        expect([figure.run.slowestMs, figure.plan.executionMs].every((ms) => ms < BOUND_MS)).toBe(true);
+        expect([figure.run.slowestMs, figure.plan.executionMs].every((ms) => ms <= BOUND_MS)).toBe(true);
       }
     }, 600_000);
   });
@@ -600,37 +618,35 @@ describe('the reads and requests of the speed-up at a volume like production (Po
           runsMs: figure.runsMs,
           reasons: reasons(figure.answer),
         };
-        expect([name, figure.slowestMs < BOUND_MS]).toEqual([name, true]);
+        expect([name, figure.slowestMs <= BOUND_MS]).toEqual([name, true]);
       }
     }, 600_000);
 
     it('answers a row left unfinished by another row with AncestryUnknown, and its child is still prepared', async () => {
       await clean();
-      // The parent of one row is 499,773 bytes and first in txid order; the other row's parent is 82 bytes. The two rows
-      // (82 bytes each) and the large parent take 999,874 of the 1,000,000 hex characters.
-      const [large] = await unconfirmed([
+      // The parent of one row is 499,773 bytes, and that row is first in row order; the other row's parent is 82 bytes.
+      // The two rows (82 bytes each) and the large parent take 999,874 of the 1,000,000 hex characters.
+      const [large, small] = await unconfirmed([
         serializeWithoutWitness(
           [{ txid: seededTxid(50_000), vout: 0 }],
           Array.from({ length: 16_120 }, (_, output) => ({ value: 1_000 + output, script: SCRIPT })),
           FINAL_SEQUENCE,
         ),
-      ]);
-      let salt = 0;
-      const smallRaw = () =>
         serializeWithoutWitness(
           [{ txid: seededTxid(50_001), vout: 0 }],
-          [{ value: 200_000 + salt, script: SCRIPT }],
+          [{ value: 200_000, script: SCRIPT }],
           FINAL_SEQUENCE,
-        );
-      while (txidFromSerialization(smallRaw()) < large) {
-        salt++;
-      }
-      const [small] = await unconfirmed([smallRaw()]);
+        ),
+      ]);
       const pay = (spends: string, value: number) =>
         serializeWithoutWitness([{ txid: spends, vout: 0 }], [{ value, script: scriptOf(RECEIVE) }], FINAL_SEQUENCE);
-      const [onLarge, onSmall] = await unconfirmed([pay(large, 10_000), pay(small, 150_000)]);
+      let value = 150_000;
+      while (txidFromSerialization(pay(small, value)) < txidFromSerialization(pay(large, 10_000))) {
+        value++;
+      }
+      const [onLarge, onSmall] = await unconfirmed([pay(large, 10_000), pay(small, value)]);
       await inHistory([onLarge, onSmall]);
-      await owner.query(`UPDATE "btc_utxo" SET "value" = 150000 WHERE "txid" = $1`, [onSmall]);
+      await owner.query(`UPDATE "btc_utxo" SET "value" = $2 WHERE "txid" = $1`, [onSmall, value]);
       const answer = await account();
       expect(answer.status).toBe(200);
       const rowOf = (txid: string) =>
@@ -701,7 +717,7 @@ describe('the reads and requests of the speed-up at a volume like production (Po
       figures['POST incoming/:txid/speed-up, 24 ancestors of 15,987 bytes'] = only(prepared);
       figures['POST submit of the child, waiting 300 ms for the broadcaster'] = only(waiting);
       figures['POST submit of the child, without the wait'] = only(own);
-      expect([prepared.slowestMs, own.slowestMs].every((ms) => ms < BOUND_MS)).toBe(true);
+      expect([prepared.slowestMs, own.slowestMs].every((ms) => ms <= BOUND_MS)).toBe(true);
     }, 600_000);
 
     it('prepares and submits a speed-up of a payment with 1,000 spendable outputs in time, up to 1,000 sat/vB', async () => {
@@ -830,7 +846,7 @@ describe('the reads and requests of the speed-up at a volume like production (Po
         ['POST submit of the speed-up, without the wait', own],
       ] as const) {
         figures[name] = only(figure);
-        expect([name, figure.slowestMs < BOUND_MS]).toEqual([name, true]);
+        expect([name, figure.slowestMs <= BOUND_MS]).toEqual([name, true]);
       }
     }, 600_000);
   });
