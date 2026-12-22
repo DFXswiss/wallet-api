@@ -2835,7 +2835,7 @@ describe('SparkWallets jobs', () => {
     expect(store.publishedSend).not.toHaveBeenCalled();
   });
 
-  // DEV, 2026-12-21/22: a send waited behind a timer sync of its wallet (13.5 s for a prepare of 0.6-1.6 s).
+  // A send of a wallet does not wait behind a timer sync of that wallet.
   describe('sends before syncs', () => {
     /** Lets queued work run as far as it can without waiting for work that hangs. */
     const flush = async () => {
