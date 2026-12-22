@@ -20,11 +20,12 @@ made, and how the address reaches the wallet.
   holds no wallet key, has no access to wallet-api's database and reaches neither wallet-api nor the device. Of a
   wallet it receives only what the sync service sends it to register (identity public key, name, domain and
   description); the sync service calling it is what rule 3 allows. Payers use its LNURL-pay paths.
-- **Switches.** The address exists only while all three are on in the environment's `src/config/environments/<env>.ts`:
-  the family `walletFamilies.spark`, the network `Lightning` (`walletNetworks`, README.md,
-  ["Wallet networks"](../README.md#wallet-networks)) and the feature `walletFeatures.lightningAddress`. While one of them
-  is off, wallet-api's route refuses (section 7), the sync service builds the SDK without an LNURL server and registers
-  nothing (section 3).
+- **Switches.** wallet-api's route, the job `spark.address` and the SDK's LNURL server client run only while all three
+  are on in the environment's `src/config/environments/<env>.ts`: the family `walletFamilies.spark`, the network
+  `Lightning` (`walletNetworks`, README.md, ["Wallet networks"](../README.md#wallet-networks)) and the feature
+  `walletFeatures.lightningAddress`. While the family is off, the sync service loads no SDK at all; while the network
+  or the feature is off, it builds the SDK without an LNURL server and registers nothing (section 3), and the route
+  refuses (section 7). A name the LNURL server already holds stays registered there.
 - **Scope.** Plain receive only: no Nostr zap receipts, no payment webhook, no way to give an address up and no LNURL
   QR code. The device refuses every LNURL message but the register (section 4).
 
@@ -63,7 +64,7 @@ made, and how the address reaches the wallet.
   on that route rewrites `Host`. Before each register the job checks that the domain resolves to exactly that address
   and to nothing else (`routeReady` in `spark-addresses.ts`); otherwise it registers nothing and marks the row `failed`
   with `unreachable`, so a missing host entry never sends a register over the public network. The check gates only the
-  register: while the feature is on, the SDK keeps its LNURL server client. A request on this route carries no secret:
+  register: while the network `Lightning` and the feature are on, the SDK keeps its LNURL server client. A request on this route carries no secret:
   a register is a signature over the six fields of section 4, valid for 600 seconds.
 
 ## 4. What the device signs
@@ -179,7 +180,7 @@ only once the server has registered it.**
 - **When.** The job `spark.address` runs at the interval of the session job and queues one piece of work on every
   wallet whose SDK instance is open for a live device session (`SparkWallets.addresses`). The device signature it
   needs exists only during such a session. For a wallet whose row is `registered`, or whose next attempt is not due,
-  the work does nothing.
+  the work registers nothing; it still moves a row of another account to the session's account (section 7, step 1).
 - **Before a name is registered.** `GET /v1/wallet/spark/lightning-address` answers `pending`. The device shows that
   the address is being set up and never a name it computed itself before the row is `registered`. Once it is
   `registered`, the device shows the address only when it equals its own derivation (otherwise `failed` with
@@ -249,8 +250,8 @@ service logs a warning and registers nothing. For one open wallet:
 4. Label the wallet's work `address`, bound to the row (its `id`, domain and name), and call
    `registerLightningAddress` with the name and the description `Pay to <name>@<domain>`. The SDK asks the proxy for
    one `signMessage`, which becomes one sign request (section 4); the device answers through wallet-api.
-5. An answer whose address is exactly `<name>@<domain>` makes the row `registered`; anything else `failed` with a code
-   of section 6.
+5. An answer whose address is exactly `<name>@<domain>` makes the row `registered`; any other answer or error makes it
+   `failed` with a code of section 6. A stop of the sync service leaves it `requested`.
 
-While the feature is on, a sync of the SDK (job `claim`) also asks for a `breez-lnurl:v2` `metadata` signature to read
+While the family, the network `Lightning` and the feature are all on, a sync of the SDK (job `claim`) also asks for a `breez-lnurl:v2` `metadata` signature to read
 the wallet's payment metadata from the LNURL server. The proxy refuses it as `lnurl-message`, without a sign request.
