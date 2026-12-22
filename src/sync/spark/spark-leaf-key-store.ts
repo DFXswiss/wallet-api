@@ -7,8 +7,9 @@ import { decodeSparkValue, encodeSparkValue } from './spark-codec';
 /**
  * The second level of the leaf key cache of the proxy signers (`proxySigners`, docs/spark-spike.md, section 4):
  * `spark_leaf_key` (migration 1799450000000-SparkLeafKey) as the sync service reads and writes it. A leaf public key the
- * device answered once is kept here, by wallet account, identity public key of the session and leaf id, so it is not
- * asked for again after a restart of the sync service or a reopen of the wallet.
+ * device answered once is kept here, by wallet account, identity public key of the session and leaf id, so while its
+ * row is stored it is not asked for again after a restart of the sync service or a reopen of the wallet; the job
+ * `spark.purge` deletes a row after `SPARK_LEAF_KEY_RETENTION_DAYS`, and a leaf still held is then asked for once more.
  *
  * Why a stored key may be reused (SDK 0.28.3): the device answers `getPublicKeyForLeaf` with the SDK's own signer
  * (`defaultExternalSigners`), which reads only `id` of its argument (`ExternalTreeNodeId`) and derives the key at
