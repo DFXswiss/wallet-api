@@ -24,6 +24,7 @@ import {
   SPARK_PAYMENTS_PER_PAGE,
   SPARK_REOPEN_AFTER_MS,
   SPARK_REOPEN_MAX_MS,
+  SPARK_SYNC_WAIT_MS,
   SparkWallets,
   UnsupportedPackageError,
   claimRefusalCode,
@@ -1621,6 +1622,66 @@ describe('SparkWallets jobs', () => {
       expect(store.failSend).not.toHaveBeenCalled();
     });
 
+    /** Runs the first sync after the open (which settles what the open marked) and forgets it. */
+    async function afterFirstSync(context: Awaited<ReturnType<typeof withSwapLeaves>>) {
+      await context.wallets.syncAll();
+      await context.wallets.idle();
+      context.sdk.syncWallet.mockClear();
+      context.store.settleSends.mockClear();
+    }
+
+    it('starts no sync while a prepared swap waits for its confirmation, for at most SPARK_SYNC_WAIT_MS', async () => {
+      const context = await withSwapLeaves();
+      const { wallets, store, sdk, clock } = context;
+      await afterFirstSync(context);
+      store.openSends.mockResolvedValueOnce([requested('s1', 'lnbc1', null)]);
+      sdk.buildUnsignedTransferPackage.mockResolvedValueOnce(swap());
+      await wallets.requests();
+      await wallets.idle();
+      expect(store.prepareSwap).toHaveBeenCalledTimes(1);
+      await wallets.syncAll();
+      await wallets.idle();
+      clock.now += SPARK_SYNC_WAIT_MS - 1;
+      await wallets.requests();
+      await wallets.idle();
+      expect(sdk.syncWallet).not.toHaveBeenCalled();
+      clock.now += 1;
+      await wallets.requests();
+      await wallets.idle();
+      expect(sdk.syncWallet).toHaveBeenCalledTimes(1);
+    });
+
+    it('waits for the signature of the package a swap ended with, and not after a swap that did not run to its end', async () => {
+      const context = await withSwapLeaves();
+      const { wallets, store, sdk, log } = context;
+      await afterFirstSync(context);
+      // s1: confirmed and swapped; its package now waits for the signature, so the sync waits.
+      store.openSends.mockResolvedValueOnce([confirmedSend('s1')]);
+      store.claimSwap.mockResolvedValueOnce(CONFIRMED as never);
+      sdk.buildUnsignedTransferPackage.mockResolvedValueOnce(swap()).mockResolvedValueOnce(transfer);
+      sdk.publishSignedTransferPackage.mockResolvedValueOnce({ type: 'swapCompleted' });
+      await wallets.requests();
+      await wallets.idle();
+      expect(store.storeSwappedPackage).toHaveBeenCalledTimes(1);
+      await wallets.syncAll();
+      await wallets.idle();
+      expect(sdk.syncWallet).not.toHaveBeenCalled();
+      // s2: its swap is published, but the outcome is unknown: the sync runs at once to bring back what it moved.
+      store.openSends.mockResolvedValueOnce([confirmedSend('s2')]);
+      store.claimSwap.mockResolvedValueOnce(CONFIRMED as never);
+      sdk.buildUnsignedTransferPackage.mockResolvedValueOnce(swap());
+      sdk.publishSignedTransferPackage.mockRejectedValueOnce(new Error('connection reset'));
+      await wallets.requests();
+      await wallets.idle();
+      expect(store.failSend).toHaveBeenCalledWith('s2', 'swap-interrupted');
+      expect(sdk.syncWallet).toHaveBeenCalledTimes(1);
+      expect(store.settleSends).toHaveBeenCalledWith(A);
+      expect(log.entries.filter((entry) => entry.message === 'spark send step').map((entry) => entry.fields)).toEqual([
+        { send: 's1', step: 'swap', waitMs: 0, ms: 0 },
+        { send: 's2', step: 'swap', waitMs: 0, ms: 0 },
+      ]);
+    });
+
     it('carries out the confirmed swap once, signed by the device with its sign context, and stores the package', async () => {
       const { wallets, store, sdk, bridge } = await confirmed();
       sdk.buildUnsignedTransferPackage.mockResolvedValueOnce(swap()).mockResolvedValueOnce(transfer);
@@ -2772,6 +2833,274 @@ describe('SparkWallets jobs', () => {
     ]);
     expect(store.failSend).not.toHaveBeenCalled();
     expect(store.publishedSend).not.toHaveBeenCalled();
+  });
+
+  // DEV, 2026-12-21/22: a send waited behind a timer sync of its wallet (13.5 s for a prepare of 0.6-1.6 s).
+  describe('sends before syncs', () => {
+    /** Lets queued work run as far as it can without waiting for work that hangs. */
+    const flush = async () => {
+      for (let turn = 0; turn < 10; turn++) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+    };
+
+    /** An open wallet whose first sync ran (it settles what the open marked), with the mocks cleared. */
+    async function synced(options: Parameters<typeof setup>[0] = {}) {
+      const context = await opened(options);
+      await context.wallets.syncAll();
+      await context.wallets.idle();
+      for (const sdk of context.sdks.values()) {
+        Object.values(sdk).forEach((mock) => (jest.isMockFunction(mock) ? mock.mockClear() : undefined));
+      }
+      Object.values(context.store).forEach((mock) => mock.mockClear());
+      context.labels.length = 0;
+      context.log.entries.length = 0;
+      return context;
+    }
+
+    const order = (first: jest.Mock, second: jest.Mock) =>
+      expect(first.mock.invocationCallOrder[0]).toBeLessThan(second.mock.invocationCallOrder[0]);
+
+    it('runs a send that arrives before a due sync first, and the sync right after it', async () => {
+      const { wallets, store, sdk } = await synced();
+      const receive = deferred();
+      sdk.receivePayment.mockImplementationOnce(async () => {
+        await receive.promise;
+        return { paymentRequest: 'lnbc1' };
+      });
+      store.openReceives.mockResolvedValueOnce([
+        { id: 'r1', accountId: A, method: 'sparkAddress', amountSats: null, description: null },
+      ]);
+      await wallets.requests();
+      await flush();
+      // The timer queues the sync while the receive runs; then the device's signature of s1 comes in.
+      await wallets.syncAll();
+      store.openSends.mockResolvedValueOnce([signed('s1')]);
+      await wallets.requests();
+      receive.resolve();
+      await wallets.idle();
+      order(sdk.publishSignedTransferPackage, sdk.syncWallet);
+      expect(sdk.syncWallet).toHaveBeenCalledTimes(1);
+      expect(store.publishedSend).toHaveBeenCalledWith('s1', 'sent');
+      order(store.publishedSend, store.settleSends);
+    });
+
+    it('never interrupts a running claim, and lets a send queued during it go before what the sync stores', async () => {
+      const { wallets, store, sdk, labels } = await synced();
+      const claim = deferred();
+      sdk.syncWallet.mockImplementationOnce(async () => {
+        await sdk.signers?.spark.signFrost('x');
+        await claim.promise;
+        await sdk.signers?.spark.signFrost('y');
+        return {};
+      });
+      await wallets.syncAll();
+      await flush();
+      store.openSends.mockResolvedValueOnce([requested('s1', 'spark1x', 1000)]);
+      await wallets.requests();
+      // A second timer run while the sync is not stored yet queues no second sync.
+      await wallets.syncAll();
+      await flush();
+      expect(sdk.prepareSendPayment).not.toHaveBeenCalled();
+      claim.resolve();
+      await wallets.idle();
+      // One job at a time: both sign requests of the claim carry its label, then the send's.
+      expect(labels.map((label) => label.job)).toEqual([
+        { job: 'claim', jobRef: null },
+        { job: 'claim', jobRef: null },
+        { job: 'send', jobRef: 's1' },
+      ]);
+      order(sdk.prepareSendPayment, sdk.getInfo);
+      order(sdk.prepareSendPayment, sdk.listPayments);
+      expect(sdk.syncWallet).toHaveBeenCalledTimes(1);
+      order(sdk.listPayments, store.settleSends);
+      expect(store.setWalletState).toHaveBeenCalledWith(A, { status: 'ready', balanceSats: 2500 });
+    });
+
+    it('keeps the refusal of a claim for what the sync stores after a send ran in between', async () => {
+      const { wallets, store, sdk } = await synced();
+      const claim = deferred();
+      sdk.syncWallet.mockImplementationOnce(async () => {
+        await claim.promise;
+        // A claim over the leaf cap is refused by the proxy signer; the SDK goes on.
+        const over = Array.from({ length: MAX_SIGN_LEAVES + 1 }, (_, index) => requestLeaf(`leaf-${index}`));
+        await (sdk.signers as Signers).spark.prepareClaim({ transferId: 't0', leaves: over }).catch(() => undefined);
+        return {};
+      });
+      await wallets.syncAll();
+      await flush();
+      store.openSends.mockResolvedValueOnce([requested('s1', 'spark1x', 1000)]);
+      await wallets.requests();
+      claim.resolve();
+      await wallets.idle();
+      expect(store.prepareSend).toHaveBeenCalledTimes(1);
+      expect(store.setWalletState).toHaveBeenCalledWith(A, {
+        status: 'ready',
+        balanceSats: 2500,
+        errorCode: claimRefusalCode('leaf-limit'),
+      });
+    });
+
+    it('starts no sync while a prepared package waits for its signature, for at most SPARK_SYNC_WAIT_MS', async () => {
+      const { wallets, store, sdk, clock } = await synced();
+      store.openSends.mockResolvedValueOnce([requested('s1', 'spark1x', 1000)]);
+      await wallets.requests();
+      await wallets.idle();
+      expect(store.prepareSend).toHaveBeenCalledTimes(1);
+      clock.now += 10_000;
+      await wallets.syncAll();
+      await wallets.idle();
+      expect(sdk.syncWallet).not.toHaveBeenCalled();
+      clock.now += SPARK_SYNC_WAIT_MS - 10_000 - 1;
+      await wallets.requests();
+      await wallets.idle();
+      expect(sdk.syncWallet).not.toHaveBeenCalled();
+      // The wait for the signature is over: the sync held back runs in the next run of a job, once.
+      clock.now += 1;
+      await wallets.requests();
+      await wallets.idle();
+      await wallets.requests();
+      await wallets.idle();
+      expect(sdk.syncWallet).toHaveBeenCalledTimes(1);
+      expect(store.settleSends).toHaveBeenCalledWith(A);
+    });
+
+    it('runs a held sync right after the publish of the package it waited for', async () => {
+      const { wallets, store, sdk, clock, log } = await synced();
+      store.openSends.mockResolvedValueOnce([requested('s1', 'spark1x', 1000)]);
+      await wallets.requests();
+      await wallets.idle();
+      await wallets.syncAll();
+      await wallets.idle();
+      expect(sdk.syncWallet).not.toHaveBeenCalled();
+      clock.now += 5000;
+      store.openSends.mockResolvedValueOnce([signed('s1')]);
+      await wallets.requests();
+      await wallets.idle();
+      expect(sdk.syncWallet).toHaveBeenCalledTimes(1);
+      order(sdk.publishSignedTransferPackage, sdk.syncWallet);
+      expect(log.entries.filter((entry) => entry.message === 'spark send step').map((entry) => entry.fields)).toEqual([
+        { send: 's1', step: 'prepare', waitMs: 0, ms: 0 },
+        { send: 's1', step: 'publish', waitMs: 0, ms: 0 },
+      ]);
+    });
+
+    it('does not let sends in a row hold back a sync for longer than SPARK_SYNC_WAIT_MS', async () => {
+      const { wallets, store, sdk, clock } = await synced();
+      store.openSends.mockResolvedValueOnce([requested('s0', 'spark1x', 1000)]);
+      await wallets.requests();
+      await wallets.idle();
+      const due = clock.now;
+      await wallets.syncAll();
+      await wallets.idle();
+      // Every 5 s a new send is requested and prepared: a package always waits for its signature, and work is queued.
+      for (let index = 1; clock.now - due < SPARK_SYNC_WAIT_MS; index++) {
+        clock.now += 5000;
+        store.openSends.mockResolvedValueOnce([requested(`s${index}`, 'spark1x', 1000)]);
+        await wallets.requests();
+        await wallets.syncAll();
+        await wallets.idle();
+        if (clock.now - due < SPARK_SYNC_WAIT_MS) {
+          expect(sdk.syncWallet).not.toHaveBeenCalled();
+        }
+      }
+      // Due for SPARK_SYNC_WAIT_MS: it runs next, before the send queued in the same run.
+      expect(sdk.syncWallet).toHaveBeenCalledTimes(1);
+      expect(sdk.syncWallet.mock.invocationCallOrder[0]).toBeLessThan(
+        sdk.prepareSendPayment.mock.invocationCallOrder.at(-1) as number,
+      );
+      expect(store.prepareSend).toHaveBeenCalledTimes(7);
+    });
+
+    it('settles a publish that ended unknown with the next sync, also while another package waits for its signature', async () => {
+      const { wallets, store, sdk } = await synced();
+      store.openSends.mockResolvedValueOnce([requested('s0', 'spark1x', 1000)]);
+      await wallets.requests();
+      await wallets.idle();
+      await wallets.syncAll();
+      await wallets.idle();
+      expect(sdk.syncWallet).not.toHaveBeenCalled();
+      sdk.publishSignedTransferPackage.mockRejectedValueOnce(new Error('connection reset'));
+      store.openSends.mockResolvedValueOnce([signed('s1')]);
+      await wallets.requests();
+      await wallets.idle();
+      expect(store.unknownSend).toHaveBeenCalledWith('s1', 'unknown');
+      expect(sdk.syncWallet).toHaveBeenCalledTimes(1);
+      order(store.unknownSend, store.settleSends);
+      // Once that sync stored the payments, the next one waits for the signature of s0 again.
+      await wallets.syncAll();
+      await wallets.idle();
+      expect(sdk.syncWallet).toHaveBeenCalledTimes(1);
+    });
+
+    it('syncs a wallet after its open without waiting for a signature, so interrupted sends are settled', async () => {
+      const { wallets, store, sdk } = await opened();
+      store.openSends.mockResolvedValueOnce([requested('s0', 'spark1x', 1000)]);
+      await wallets.requests();
+      await wallets.idle();
+      await wallets.syncAll();
+      await wallets.idle();
+      expect(sdk.syncWallet).toHaveBeenCalledTimes(1);
+      order(store.interruptedPublishes, store.settleSends);
+      order(store.interruptedSwaps, store.settleSends);
+    });
+
+    it('does not hold back the sync of another account', async () => {
+      const sessions = [
+        { accountId: A, identityPublicKey: ID_A },
+        { accountId: B, identityPublicKey: ID_B },
+      ];
+      const context = setup({ sessions });
+      context.identities.push(ID_A, ID_B);
+      await context.wallets.reconcile();
+      await context.wallets.idle();
+      await context.wallets.syncAll();
+      await context.wallets.idle();
+      const [sdkA, sdkB] = [ID_A, ID_B].map((id) => context.sdks.get(id) as FakeSdk);
+      sdkA.syncWallet.mockClear();
+      sdkB.syncWallet.mockClear();
+      context.store.openSends.mockResolvedValueOnce([requested('s1', 'spark1x', 1000)]);
+      await context.wallets.requests();
+      await context.wallets.idle();
+      await context.wallets.syncAll();
+      await context.wallets.idle();
+      expect(sdkA.syncWallet).not.toHaveBeenCalled();
+      expect(sdkB.syncWallet).toHaveBeenCalledTimes(1);
+      expect(context.store.setWalletState).toHaveBeenLastCalledWith(B, { status: 'ready', balanceSats: 2500 });
+    });
+
+    it('logs a sync that changed the balance or was slow, with its wait and durations, and no amounts', async () => {
+      const { wallets, sdk, clock, log } = await opened();
+      const syncs = () => log.entries.filter((entry) => entry.message === 'spark sync').map((entry) => entry.fields);
+      await wallets.syncAll();
+      await wallets.idle();
+      expect(syncs()).toEqual([
+        { account: A, waitMs: 0, claimMs: 0, storeWaitMs: 0, storeMs: 0, balanceChanged: true },
+      ]);
+      // Fast, and nothing changed: no line.
+      await wallets.syncAll();
+      await wallets.idle();
+      expect(syncs()).toHaveLength(1);
+      sdk.syncWallet.mockImplementationOnce(async () => {
+        clock.now += 1200;
+        return {};
+      });
+      sdk.listPayments.mockImplementationOnce(async () => {
+        clock.now += 300;
+        return { payments: [] };
+      });
+      await wallets.syncAll();
+      await wallets.idle();
+      expect(syncs().at(-1)).toEqual({
+        account: A,
+        waitMs: 0,
+        claimMs: 1200,
+        storeWaitMs: 0,
+        storeMs: 300,
+        balanceChanged: false,
+      });
+      expect(JSON.stringify(log.entries)).not.toContain('2500');
+    });
   });
 });
 
