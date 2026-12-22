@@ -314,9 +314,10 @@ describe('early leaf keys of a claim', () => {
       await answerClaim();
       await claim;
       // Every outcome of the round is there at once; whatever order the reads settle in, no request follows.
-      ids.slice(0, MAX_EARLY_KEY_REQUESTS).forEach((id, index) =>
-        mark(pendingKey(id), index === failing ? { refusal: 'policy' } : { answer: keyOf(id) }),
-      );
+      for (let index = 0; index < MAX_EARLY_KEY_REQUESTS; index++) {
+        const id = ids[index];
+        mark(pendingKey(id), index === failing ? { refusal: 'policy' } : { answer: keyOf(id) });
+      }
       bridge.wake();
       await settle();
       expect(keyRows()).toHaveLength(MAX_EARLY_KEY_REQUESTS);
