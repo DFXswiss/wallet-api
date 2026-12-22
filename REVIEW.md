@@ -58,8 +58,9 @@ Check every pull request for each of these points; each one that is not met is a
    no login, no wallet data and no payer data, and their answers are used for this check only. For a Lightning address
    or an LNURL-pay of a third-party server (owner decision D2, reversed flow) the device itself sends the `GET` of the
    pay request to the host named in the scanned text and, once the user entered the amount, the `GET` of the callback
-   that pay request names, with only `amount` added, on the origin of the pay request or on another host that is itself
-   a public name over https on the default port without user info (DFXswiss/packages#399); the invoice it gets is the
+   that pay request names, with only `amount` added, to a callback URL without user info, on the origin of the pay
+   request or on another host that is itself a public name over https on the default port; a local host of `loc` only
+   on the pay request's origin (DFXswiss/packages#399); the invoice it gets is the
    one it hands to wallet-api as the destination and the only one it signs. wallet-api makes no request to such a host
    and stores no lookup of it. Every other DFX API request of the wallet for scan to pay (a lookup, a renewal) stays
    with the sync service; a client change that sends one, that takes host or link id from a server answer, or that

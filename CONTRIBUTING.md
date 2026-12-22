@@ -11,7 +11,9 @@ orders of the fiat balance, and granting the read-only DFX history credential, w
 balances and history included, never comes through it), and the device's own requests of scan to pay (owner decisions
 D1 and D2 of 2026-12-17: "after the user's yes the device fetches the invoice from the DFX API itself, host from its
 own fixed list, host and link id from the scanned text, signs only on exact match"; "Lightning addresses/LNURL-pay of
-any host: the device fetches pay request and invoice from the scanned host and pays exactly that invoice"). The rule is
+any host: the device fetches pay request and invoice from the scanned host and pays exactly that invoice"; since
+DFXswiss/packages#399 the invoice comes from the callback that pay request names, on its origin or on another public
+https host). The rule is
 [docs/architecture-rule.md](docs/architecture-rule.md). It is binding and comes before every other section here. A pull
 request that adds an outbound call (HTTP, RPC, websocket, forwarding) to an endpoint, imports a network client outside
 `src/sync/`, or lets endpoint code call the sync service is rejected.

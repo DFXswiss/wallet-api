@@ -147,8 +147,8 @@ only on an exact match"):
 1. `POST /v1/wallet/destination` classifies the scanned text: `kind` `lightningAddress` or `lnurlPay` with `resolver`
    `device` (a listed DFX API host answers `resolver` `service`, a lookup as before).
 2. The device fetches the pay request from the scanned host itself (metadata, `minSendable`, `maxSendable`; the
-   callback on the origin of the pay request or on another host that is itself a public name over https on the
-   default port without user info, a local host of `loc` only on the pay request's origin; one `text/plain` entry)
+   callback a URL without user info, on the origin of the pay request or on another host that is itself a public name
+   over https on the default port, a local host of `loc` only on the pay request's origin; one `text/plain` entry)
    and shows it; the user enters the amount.
 3. The device fetches the callback with only that amount added itself (no comment, no payer data) and checks
    the invoice: amount, `description_hash = sha256(metadata)`, expiry, the Spark network of the session.
@@ -176,7 +176,8 @@ paid; the app says so in a clear sentence.
   (the pay request, then its callback). Required for every send of a lookup, the second exception to rule 8 of
   REVIEW.md.
 - **D2** (decided 17.12., yes; section 4): Lightning addresses and LNURL-pay of third-party hosts are paid with the
-  invoice the device fetched itself from the scanned host and checked exactly; wallet-api only classifies them and
+  invoice the device fetched itself from the callback its pay request names (on the pay request's origin or on another
+  public https host, section 4) and checked exactly; wallet-api only classifies them and
   makes no request to such a host. The fixed list stays for OpenCryptoPay and every lookup.
 - **D3** (decided 17.12., yes): an OpenCryptoPay link without an available Lightning entry is `noLightning`, no
   fallback to another method (an on-chain payment of such a link is not offered); the DFX API's `404`
