@@ -169,8 +169,8 @@ reserved`) ends the row `failed` with `name-taken`; it is never tried again and 
 
 **What the address reveals.** Nothing about balance or history; the domain shows that it is a DFX wallet. Whoever knows a wallet's identity
 public key, for example from its Spark address, which contains it, can compute its Lightning address and so link the
-two. The other direction, from a name to the identity, needs the tables of the LNURL server or of DFX. Two passkeys
-have two identities and two names that cannot be linked.
+two. The other direction, from a name to the identity, needs the tables of the LNURL server or of DFX. Two wallets
+with different seeds have two identities and two names that the derivation does not link.
 
 ## 6. When it is created
 
@@ -218,8 +218,8 @@ server.**
 - One row per identity and domain (unique `(domain, identity_public_key)`). `(domain, name)` is unique only over
   `registered` rows, so a second identity with a colliding name is stored as `requested` and ends `failed` with
   `name-taken` from the server's answer, never by a failed insert.
-- Grants (`SPARK_LIGHTNING_ADDRESS_GRANTS`): `wallet_sync` may read, insert and update; `wallet_api` only reads. No
-  role may delete; a removed account takes its rows with it.
+- Grants (`SPARK_LIGHTNING_ADDRESS_GRANTS`): `wallet_sync` may read, insert and update; `wallet_api` only reads.
+  Neither `wallet_sync` nor `wallet_api` may delete; a removed account takes its rows with it.
 - `spark_sign_request.job` accepts `address`; `job_ref` of such a request is the row's `id`.
 - The LNURL server's database is its own; neither wallet-api nor the sync service has access to it.
 
