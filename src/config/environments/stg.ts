@@ -12,7 +12,7 @@ export const StgEnvironment: EnvironmentConfig = {
   // offered only while its family, the environment and, for Waystone, waystoneRegtest allow it as well.
   walletNetworks: {
     Bitcoin: true, // Bitcoin mainnet: /v1/wallet/bitcoin/Bitcoin/*, Ultra, Esplora paths, bitcoin addresses
-    BitcoinMutinynet: true, // Mutinynet signet: /v1/wallet/bitcoin/BitcoinMutinynet/*, Ultra, Esplora paths
+    BitcoinMutinynet: false, // Mutinynet signet: /v1/wallet/bitcoin/BitcoinMutinynet/*, Ultra, Esplora paths
     BitcoinTestnet4: true, // testnet4: /v1/wallet/bitcoin/BitcoinTestnet4/*, Ultra, Esplora paths
     BitcoinRegtest: true, // Bitcoin regtest: /v1/wallet/bitcoin/BitcoinRegtest/*, Ultra, Esplora paths
     Spark: true, // Spark transfers: sends to and receives at a Spark address
