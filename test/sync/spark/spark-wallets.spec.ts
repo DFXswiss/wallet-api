@@ -2835,7 +2835,8 @@ describe('SparkWallets jobs', () => {
     expect(store.publishedSend).not.toHaveBeenCalled();
   });
 
-  // A send of a wallet does not wait behind a timer sync of that wallet.
+  // A send queued before a due timer sync of its wallet runs before that sync, unless the sync has waited
+  // SPARK_SYNC_WAIT_MS or its claim is already running.
   describe('sends before syncs', () => {
     /** Lets queued work run as far as it can without waiting for work that hangs. */
     const flush = async () => {

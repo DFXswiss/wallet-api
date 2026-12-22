@@ -435,7 +435,10 @@ export class SparkWallets {
     return [...this.wallets.values()].filter((wallet) => wallet.state === 'open').map((wallet) => wallet.accountId);
   }
 
-  /** Resolves once every queued piece of work has run (tests, stop). */
+  /**
+   * Resolves once no run of a wallet's queue is on its tail (tests, stop): every piece that can run now has run. A sync
+   * held for a signature (`signWait`) stays queued and runs with a later job run.
+   */
   async idle(): Promise<void> {
     let tails: Promise<void>[];
     do {
@@ -713,7 +716,10 @@ export class SparkWallets {
     }
   }
 
-  /** Closes the wallet once its queued work is done; nothing new is queued for it. */
+  /**
+   * Closes the wallet once the piece that runs (and the store step of a sync whose claim ran) is done; other queued
+   * work, a held sync included, is dropped (`nextWork`), and nothing new is queued for it.
+   */
   private close(wallet: Wallet): void {
     if (wallet.state === 'closing') {
       return;
