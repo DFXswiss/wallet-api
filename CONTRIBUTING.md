@@ -37,7 +37,7 @@ challenge, and signs the unsigned payment. It returns the signed payment.
 Spark is behind its switch `walletFamilies.spark` (`src/config/environments/<env>.ts`, which alone says where it is
 on) and may be switched on only where it follows the architecture rule; a pull request that switches it on where it
 does not is rejected (D1 and D2 do not change that). Its network traffic runs through this service and the sync service, not from the device; the only
-requests of the device to another host are the two of scan to pay that the architecture rule names (D1 and D2). This
+requests of the device to another host are those of scan to pay that the architecture rule names (D1 and D2). This
 service stores the Spark address and returns destination checks and prices from its database. A lookup of a DFX
 payment link goes through this service, which answers from its database; only the sync service contacts the DFX API
 for it, and the device checks the invoice once more itself (D1). A Lightning address or an LNURL-pay of another host

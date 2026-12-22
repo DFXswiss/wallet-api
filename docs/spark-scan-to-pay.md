@@ -147,8 +147,10 @@ only on an exact match"):
 1. `POST /v1/wallet/destination` classifies the scanned text: `kind` `lightningAddress` or `lnurlPay` with `resolver`
    `device` (a listed DFX API host answers `resolver` `service`, a lookup as before).
 2. The device fetches the pay request from the scanned host itself (metadata, `minSendable`, `maxSendable`; the
-   callback on the same origin, one `text/plain` entry) and shows it; the user enters the amount.
-3. The device fetches the callback with only that amount itself (same origin, no comment, no payer data) and checks
+   callback on the origin of the pay request or on another host that is itself a public name over https on the
+   default port without user info, a local host of `loc` only on the pay request's origin; one `text/plain` entry)
+   and shows it; the user enters the amount.
+3. The device fetches the callback with only that amount added itself (no comment, no payer data) and checks
    the invoice: amount, `description_hash = sha256(metadata)`, expiry, the Spark network of the session.
 4. It sends exactly that BOLT11 to `POST /v1/wallet/spark/send` as `destination`, as any invoice; at the confirmation
    and before it signs it requires the prepared send to have exactly that invoice as destination and target, and no
@@ -158,8 +160,11 @@ wallet-api neither substitutes nor fetches anything for such a server: `POST /v1
 (`hostNotAllowed`), and the sync service asks only hosts of the fixed list. The fixed list stays for OpenCryptoPay and
 for every lookup (quote, fiat amount, Lightning method, the `404` of D3). OpenCryptoPay keeps the lookup with the
 direct check of section 3: the DFX API answers the same open invoice per quote, so the order there stays as built; the
-reversed order would move the quote handling to the device and would be no safer. The callback must stay on the
-origin of the pay request (LUD-06 allows any callback URL; the conservative choice keeps it on the scanned host).
+reversed order would move the quote handling to the device and would be no safer. LUD-06 allows a callback on any
+host, so the callback of a third-party server may be on another host than its pay request (DFXswiss/packages#399;
+Wallet of Satoshi answers on `walletofsatoshi.com` with a callback on `livingroomofsatoshi.com`), as long as that host
+is itself a public name as above (`acceptedCallback`). The direct check of a DFX API lookup (section 3) keeps the
+callback on the origin of the pay request.
 LNURL-withdraw, -auth and -channel stay refused. A server whose CORS does not allow the device's request cannot be
 paid; the app says so in a clear sentence.
 
