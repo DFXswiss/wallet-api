@@ -122,6 +122,11 @@ Consequences for the build:
 - The proxy answers `getIdentityPublicKey` from the registered Spark identity and caches leaf public keys: no device
   round trip for public data. That leaves the operator authentication (once per operator session; sessions are cached
   by the SDK's session store) and the real signing calls.
+- A claim asks for the public key of every leaf it brings, one after the other (`sign_claim_refunds`,
+  `spark/src/services/transfer.rs`), right after its `prepareClaim`, which names the same leaves (`nodeId`, the id
+  `get_public_key_for_leaf` takes). The proxy therefore asks the device for the keys it does not know yet as soon as
+  the `prepareClaim` row is written, in the job of that claim, so the device answers them together with the claim
+  instead of one round trip per leaf ([sync-service.md](sync-service.md), Spark, "Signers").
 - Target per device round trip: ≤ 1 s (long-poll on the database with `LISTEN`, as for lookups in the migration plan).
 - Limits of the proxy: `signAuthenticationChallenge` fails after 30 s, well inside the operators' 60 s. Every other
   sign request fails after 60 s, and the SDK call fails with it; those 60 s are ours to choose, the protocol allows far

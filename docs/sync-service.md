@@ -762,7 +762,16 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
   ([spark-spike.md](spark-spike.md), section 6.2). The calls the device never signs, in any job (the static deposit
   and watchtower calls, `prepareTokenTransaction`, `signSparkInvoice` and `signLeafRefundSpend`; `NEVER_SIGNED_METHODS`),
   are refused here with the code `never-signed`, without a row. The identity public key comes
-  from the session, leaf public keys are cached; nothing else is signed here. `supportsAdaptorV2` answers `false`, so
+  from the session, leaf public keys are cached; nothing else is signed here. A claim (SDK `0.28.3`,
+  `sign_claim_refunds`) asks for the key of each of its leaves one after the other, each waiting for the device; its
+  `prepareClaim` names those leaves already. So once the row of a `prepareClaim` of the jobs `claim` or `send` is
+  written, the proxy asks for the keys of its leaves that are neither cached nor on their way, labelled with the job of
+  that `prepareClaim`, at most `MAX_EARLY_KEY_REQUESTS` (19) at a time: with the claim they fill one poll of the device
+  (`SPARK_LIMITS.signRequestBatch`, 20, oldest first, so the claim comes first), and the next leaf is asked for as one
+  is answered. A key call for a leaf whose key is on its way waits for that request, so no leaf is asked for twice at
+  once. An early request that fails is not remembered and fails nothing: the SDK's own call asks the device as without
+  it, and the claim asks for no further key early; a `prepareClaim` the proxy refuses itself makes none, and one the
+  device refuses or does not answer starts none after it. `supportsAdaptorV2` answers `false`, so
   no FROST job carries the flag `adaptorV2`, which the device signer (SDK `0.28.3`) refuses. The operator login waits at most
   `SPARK_LOGIN_SIGN_TIMEOUT_SECONDS` (operators refuse after one minute), every other call `SPARK_SIGN_TIMEOUT_SECONDS`.
   A waiting call learns of the answer from the notification `spark_sign_answer` (and polls once a second as a

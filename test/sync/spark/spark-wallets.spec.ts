@@ -2316,6 +2316,8 @@ describe('SparkWallets jobs', () => {
           'prepareClaim',
           [request],
           { purpose: 'claim', leaves: [contextLeaf('in-1', 500), contextLeaf('in-2', 500)] },
+          // Told when the row is written: it starts the early key requests of the two leaves.
+          expect.any(Function),
         ],
       ]);
     });
