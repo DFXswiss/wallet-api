@@ -3066,6 +3066,35 @@ describe('SparkWallets jobs', () => {
       expect(sdk.syncWallet).toHaveBeenCalledTimes(1);
     });
 
+    it('keeps the next sync unheld when a publish ends unknown between the claim and the store step of a sync', async () => {
+      const { wallets, store, sdk } = await synced();
+      const claim = deferred();
+      sdk.syncWallet.mockImplementationOnce(async () => {
+        await claim.promise;
+        return {};
+      });
+      await wallets.syncAll();
+      await flush();
+      // During the claim, s0 is requested (its package then waits for its signature) and s1's publish ends unknown.
+      sdk.publishSignedTransferPackage.mockRejectedValueOnce(new Error('connection reset'));
+      store.openSends.mockResolvedValueOnce([requested('s0', 'spark1x', 1000), signed('s1')]);
+      await wallets.requests();
+      claim.resolve();
+      await wallets.idle();
+      expect(store.prepareSend).toHaveBeenCalledTimes(1);
+      expect(store.unknownSend).toHaveBeenCalledWith('s1', 'unknown');
+      order(store.unknownSend, store.settleSends);
+      expect(sdk.syncWallet).toHaveBeenCalledTimes(1);
+      // The store step read a claim made before that publish: the next sync runs at once, s0's signature or not.
+      await wallets.syncAll();
+      await wallets.idle();
+      expect(sdk.syncWallet).toHaveBeenCalledTimes(2);
+      // That one settled it: the sync after it waits for the signature of s0 again.
+      await wallets.syncAll();
+      await wallets.idle();
+      expect(sdk.syncWallet).toHaveBeenCalledTimes(2);
+    });
+
     it('syncs a wallet after its open without waiting for a signature, so interrupted sends are settled', async () => {
       const { wallets, store, sdk } = await opened();
       store.openSends.mockResolvedValueOnce([requested('s0', 'spark1x', 1000)]);

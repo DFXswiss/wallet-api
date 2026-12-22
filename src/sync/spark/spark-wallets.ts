@@ -310,6 +310,8 @@ type Wallet = {
    * the payments. Such a sync does not wait for a signature (`signWait`); it still runs after queued sends.
    */
   settle: boolean;
+  /** Raised each time `settle` is set, so a store step clears only what was set before its claim (`markSettle`). */
+  settleMark: number;
   /** Prepares running now: each may still store a package, so it holds the wallet like one (`leaseEnds`). */
   preparing: number;
   /** The balance the last sync of this open stored, so a sync that changed nothing logs nothing. */
@@ -585,6 +587,7 @@ export class SparkWallets {
       packages: new Map(),
       signWait: new Map(),
       settle: true,
+      settleMark: 0,
       preparing: 0,
     };
     this.wallets.set(wallet.accountId, wallet);
@@ -785,8 +788,8 @@ export class SparkWallets {
    * 1. a sync that has waited `SPARK_SYNC_WAIT_MS` since it was queued, so that sends in a row cannot hold it back
    *    for longer;
    * 2. otherwise the work of the user and the device (receives, sends, address) and what a sync stores after its
-   *    claim, in the order they were queued: a send queued during a claim runs before the store step, and work queued
-   *    after the store step runs after it, so the store step waits only for the work queued during its claim;
+   *    claim, in the order they were queued: the store step waits for the work queued before it (work queued during
+   *    its claim, and work an overdue sync went ahead of), and work queued after the claim ended waits behind it;
    * 3. then a due sync, unless a package of the wallet waits for its signature or a swap for its confirmation
    *    (`signWait`); the jobs ask again in their next runs (`schedule`), so the sync starts once that wait is over. A
    *    sync that the outcome of a send waits for (`settle`) does not wait for a signature.
@@ -837,6 +840,12 @@ export class SparkWallets {
       }
       wallet.heldUntil = Math.max(wallet.heldUntil, this.now() + work.holdMs);
     }
+  }
+
+  /** The outcome of a send waits for a sync: the next one waits for no signature (`settle`). */
+  private markSettle(wallet: Wallet): void {
+    wallet.settle = true;
+    wallet.settleMark++;
   }
 
   /** A package that can no longer be signed or published no longer holds its wallet, nor a sync. */
@@ -904,7 +913,7 @@ export class SparkWallets {
       }
       throw error;
     }
-    const claim = { waitedMs, claimMs: this.now() - started, refusal: wallet.refusal };
+    const claim = { waitedMs, claimMs: this.now() - started, refusal: wallet.refusal, settleMark: wallet.settleMark };
     wallet.waiting.push({
       key: 'sync',
       kind: 'store',
@@ -925,15 +934,18 @@ export class SparkWallets {
   private async storeSync(
     wallet: Wallet,
     sdk: SdkInstance,
-    claim: { waitedMs: number; claimMs: number; refusal: string | null },
+    claim: { waitedMs: number; claimMs: number; refusal: string | null; settleMark: number },
     storeWaitMs: number,
   ): Promise<void> {
     const started = this.now();
     const info = await sdk.getInfo({ ensureSynced: false });
     await this.storePayments(wallet, sdk);
     await this.deps.store.settleSends(wallet.accountId);
-    // The payments are read after every publish so far (no work runs during this step): what could be settled is.
-    wallet.settle = false;
+    // Cleared only when no send ended `unknown` or `swap-interrupted` after the claim: such an outcome needs a claim
+    // made after it, so the next sync still waits for no signature.
+    if (wallet.settleMark === claim.settleMark) {
+      wallet.settle = false;
+    }
     // The same when the SDK went on after the refused claim: the balance is stored with the reason next to it. The
     // refusal is the claim's, kept from its piece of work (this step asks the device nothing).
     const { refusal } = claim;
@@ -1445,7 +1457,7 @@ export class SparkWallets {
     } catch (error) {
       // What a swap that did not run to its end moved comes back with a sync: the next one waits for no signature.
       if (error instanceof SendEndError && error.code === SWAP_INTERRUPTED_CODE) {
-        wallet.settle = true;
+        this.markSettle(wallet);
       }
       await this.endSend(request, 'swap', wallet.refusal ?? sparkErrorCode(error));
     } finally {
@@ -1488,7 +1500,7 @@ export class SparkWallets {
         result = await sdk.publishSignedTransferPackage({ signedPackage });
       } catch (error) {
         // Settled from the payments by the next sync, which waits for no signature (`settle`).
-        wallet.settle = true;
+        this.markSettle(wallet);
         await this.deps.store.unknownSend(request.id, sparkErrorCode(error));
         return;
       }
