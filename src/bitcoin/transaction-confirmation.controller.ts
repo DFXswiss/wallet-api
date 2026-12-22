@@ -1,9 +1,12 @@
 import { Controller, HttpCode, HttpException, Param, Post, Req, Res, UseGuards } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { ApiBearerAuth, ApiExtraModels, ApiOkResponse, ApiParam, ApiTags, getSchemaPath } from '@nestjs/swagger';
 import { Response } from 'express';
 import { AuthenticatedRequest, SessionGuard } from '../auth/session.guard';
 import { ClientKeyService } from '../common/client-key.service';
+import { walletError } from '../common/wallet-error';
 import { RequireWalletFeature, WalletFeatureGuard } from '../config/wallet-feature.guard';
+import { WalletFeatures } from '../config/wallet-features';
 import { retryWhenBusy } from '../passkey/passkey.controller';
 import { BitcoinFamilyGuard } from './bitcoin-family.guard';
 import { BlockchainParam, retryLater } from './bitcoin-send.controller';
@@ -11,15 +14,28 @@ import { BitcoinSendService } from './bitcoin-send.service';
 import { PasswordConfirmationBeginResponseDto, TransactionConfirmationBeginResponseDto } from './bitcoin-submit.dto';
 import { ConfirmationBeginLimiter } from './confirmation-begin-limiter';
 import { TransactionConfirmations } from './transaction-confirmations';
-import { WaystoneConfirmationTargets } from '../waystone/live/live-confirmation';
+import {
+  WAYSTONE_CONFIRMATION_BLOCKCHAIN,
+  WaystoneConfirmationTargets,
+  sharedLiveMode,
+} from '../waystone/live/live-confirmation';
 
-/** 404 `PrepareNotFound` of the Bitcoin prepared payments. */
+/** The code of a 404 of the Bitcoin prepared payments, else undefined. */
+function notFoundCode(error: unknown): unknown {
+  return error instanceof HttpException && error.getStatus() === 404
+    ? (error.getResponse() as { code?: unknown }).code
+    : undefined;
+}
+
+/**
+ * 404 `PrepareNotFound` of the Bitcoin prepared payments, or 404 `EsploraNotConfigured` of a blockchain the Bitcoin
+ * routes do not answer here (`BitcoinRegtest` outside `loc`, src/bitcoin/chain/chain-networks.ts): either way no
+ * Bitcoin prepared payment can have this id, so the Waystone target may answer (it answers only for `BitcoinRegtest` in
+ * its shared mode, else the Bitcoin refusal stays).
+ */
 function isPrepareNotFound(error: unknown): boolean {
-  return (
-    error instanceof HttpException &&
-    error.getStatus() === 404 &&
-    (error.getResponse() as { code?: unknown }).code === 'PrepareNotFound'
-  );
+  const code = notFoundCode(error);
+  return code === 'PrepareNotFound' || code === 'EsploraNotConfigured';
 }
 
 // The begin of a transaction confirmation (feature `transactionPasskeyConfirmation`, README.md "Transaction
@@ -32,13 +48,36 @@ function isPrepareNotFound(error: unknown): boolean {
 @UseGuards(BitcoinFamilyGuard, WalletFeatureGuard, SessionGuard)
 @Controller('wallet/bitcoin/:blockchain/prepare')
 export class TransactionConfirmationController {
+  /**
+   * Whether the shared mode of the Waystone live path runs here (`dev`, `loc`): then `BitcoinRegtest` is the label of
+   * its payments, and a miss of both lookups is 404 `PrepareNotFound`, as before the Bitcoin routes stopped answering
+   * `BitcoinRegtest` on `dev`.
+   */
+  private readonly waystoneShared: boolean;
+
   constructor(
     private readonly send: BitcoinSendService,
     private readonly confirmations: TransactionConfirmations,
     private readonly clients: ClientKeyService,
     private readonly begins: ConfirmationBeginLimiter,
     private readonly waystone: WaystoneConfirmationTargets,
-  ) {}
+    config: ConfigService,
+    features: WalletFeatures,
+  ) {
+    this.waystoneShared = sharedLiveMode(config, features);
+  }
+
+  /**
+   * The refusal of a begin that found no target: the Bitcoin one, except 404 `PrepareNotFound` instead of 404
+   * `EsploraNotConfigured` for `BitcoinRegtest` in the shared Waystone mode, where that label names Waystone payments.
+   */
+  private missing(blockchain: string, error: unknown): unknown {
+    return this.waystoneShared &&
+      blockchain === WAYSTONE_CONFIRMATION_BLOCKCHAIN &&
+      notFoundCode(error) === 'EsploraNotConfigured'
+      ? walletError(404, 'PrepareNotFound')
+      : error;
+  }
 
   @Post(':prepareId/confirm/begin')
   @HttpCode(200)
@@ -93,7 +132,7 @@ export class TransactionConfirmationController {
       // target, and anything else keeps the Bitcoin refusal.
       target = isPrepareNotFound(error) ? await this.waystone.find(walletAccountId, blockchain, prepareId) : null;
       if (!target) {
-        retryLater(response, error);
+        retryLater(response, this.missing(blockchain, error));
       }
     }
     const result = await retryWhenBusy(response, () =>

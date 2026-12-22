@@ -652,7 +652,9 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
   });
 
   describe('the stable address and the welcome grant (README, "Welcome grant")', () => {
-    const SHARED = { stable: true, grant: true };
+    // The stable address and the grant of the older key types, as before the triple key: `tripleOnly` off (the triple
+    // key and the hard cut are tested in live-triple.db-spec.ts).
+    const SHARED = { stable: true, grant: true, tripleOnly: false };
     // `null`: a request without the field (a default parameter would turn an explicit `undefined` into `true`).
     const stableRegister = (account = ACCOUNT, gate = SHARED, stableAddress: boolean | null = true) =>
       service.registerAddress(
@@ -686,6 +688,7 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
           height: null,
           confirmations: 0,
           reason: null,
+          retired: false,
         },
       });
       // Opened again, unlocked again: the same grant, never a second one.
@@ -708,7 +711,7 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
       await stableRegister(ACCOUNT, SHARED, null);
       await stableRegister(ACCOUNT, SHARED, false);
       // The shared mode without the grant: stable, but no grant (and no welcomeGrant in the answer).
-      expect((await stableRegister(OTHER, { stable: true, grant: false })).welcomeGrant).toBeNull();
+      expect((await stableRegister(OTHER, { stable: true, grant: false, tripleOnly: false })).welcomeGrant).toBeNull();
       expect(await owner.query(`SELECT "stable" FROM "waystone_live_address" ORDER BY "wallet_account_id"`)).toEqual([
         { stable: false },
         { stable: true },
@@ -832,6 +835,7 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
         height: 201,
         confirmations: 10,
         reason: null,
+        retired: false,
       });
       expect(answer.incoming).toEqual([
         { txid: 'r1', vout: 3, amountSats: 7000, height: 207, confirmations: 4, kind: 'received' },
@@ -847,7 +851,10 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
         expect.objectContaining({ txid: 'p1', status: 'queued', confirmations: 0 }),
       ]);
       // Without the grant switch the account answers no grant.
-      expect((await service.account(ACCOUNT, null, 'shared', { stable: true, grant: false })).welcomeGrant).toBeNull();
+      expect(
+        (await service.account(ACCOUNT, null, 'shared', { stable: true, grant: false, tripleOnly: false }))
+          .welcomeGrant,
+      ).toBeNull();
     });
 
     describe('the transaction confirmation of a stable payment (service level)', () => {
@@ -903,14 +910,13 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
         expect(await failure(service.submit(OTHER, { prepareId: prepared.prepareId, signedTx }, 'key'))).toBe(
           '403 TransactionConfirmationRequired',
         );
-        // The begin of the confirmation finds it as well (shared mode).
+        // The begin of the confirmation of the shared mode, which runs only the triple key, takes no prepare of an
+        // older key type (README.md, "Triple key"): no target; the triple key's targets are in live-triple.db-spec.ts.
         const config = {
           get: (key: string) => ({ WAYSTONE_REGTEST_MODE: 'shared', ENVIRONMENT: 'loc' })[key],
         } as never;
         const targets = new WaystoneConfirmationTargets(api, config, featuresWith({}));
-        expect(await targets.find(OTHER, 'BitcoinRegtest', prepared.prepareId)).toMatchObject({
-          prepareId: prepared.prepareId,
-        });
+        expect(await targets.find(OTHER, 'BitcoinRegtest', prepared.prepareId)).toBeNull();
         // B's later disposable registration is refused; the address stays stable.
         expect(await failure(stableRegister(OTHER, SHARED, null))).toBe('409 WaystoneStableAddressLocked');
       });
@@ -1040,39 +1046,6 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
           } as unknown as TransactionConfirmations).submit(ACCOUNT, { prepareId: prepared.prepareId, signedTx }, 'k'),
         ).rejects.toThrow('broken');
         expect(await owner.query(`SELECT count(*)::int AS "n" FROM "waystone_payment"`)).toEqual([{ n: 0 }]);
-      });
-
-      it('finds the confirmation target only for a stable prepare of the account in the shared mode', async () => {
-        const config = (mode: string, environment = 'loc') =>
-          ({ get: (key: string) => ({ WAYSTONE_REGTEST_MODE: mode, ENVIRONMENT: environment })[key] }) as never;
-        const targets = new WaystoneConfirmationTargets(api, config('shared'), featuresWith({}));
-        const { prepared } = await prepareStable(service);
-        const txid = waystoneTxid(prepared.unsignedTx);
-        expect(await targets.find(ACCOUNT, 'BitcoinRegtest', prepared.prepareId)).toEqual({
-          blockchain: 'BitcoinRegtest',
-          prepareId: prepared.prepareId,
-          txid,
-        });
-        // Another label, another account, no UUID, an unknown id: no target.
-        expect(await targets.find(ACCOUNT, 'BitcoinTestnet4', prepared.prepareId)).toBeNull();
-        expect(await targets.find(OTHER, 'BitcoinRegtest', prepared.prepareId)).toBeNull();
-        expect(await targets.find(ACCOUNT, 'BitcoinRegtest', 'p')).toBeNull();
-        expect(await targets.find(ACCOUNT, 'BitcoinRegtest', '00000000-0000-4000-8000-00000000eeee')).toBeNull();
-        // Outside the shared DEV mode, or with the switch off: never a target.
-        for (const off of [
-          new WaystoneConfirmationTargets(api, config('isolated'), featuresWith({})),
-          new WaystoneConfirmationTargets(api, config('shared', 'stg'), featuresWith({})),
-          new WaystoneConfirmationTargets(api, config('shared', 'prd'), featuresWith({})),
-          new WaystoneConfirmationTargets(api, config('shared'), featuresWith({ waystoneRegtest: false })),
-        ]) {
-          expect(await off.find(ACCOUNT, 'BitcoinRegtest', prepared.prepareId)).toBeNull();
-        }
-        // A prepare marked stable is a target, and so is one that spends an address some account holds as stable now.
-        await owner.query(`UPDATE "waystone_prepare" SET "stable" = false`);
-        expect(await targets.find(ACCOUNT, 'BitcoinRegtest', prepared.prepareId)).toMatchObject({ txid });
-        // A prepare that spends no stable address is no target.
-        await owner.query(`UPDATE "waystone_live_address" SET "stable" = false`);
-        expect(await targets.find(ACCOUNT, 'BitcoinRegtest', prepared.prepareId)).toBeNull();
       });
     });
   });

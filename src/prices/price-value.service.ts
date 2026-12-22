@@ -12,9 +12,9 @@ import { PriceQuoteRow, PriceStore } from './price.store';
 export const MAINNET_BLOCKCHAIN = 'Bitcoin';
 
 /**
- * Whether values of coins of `blockchain` are test values: coins of a test network (`BitcoinTestnet4`,
- * `BitcoinRegtest`) have no market value and are valued at the BTC mainnet price, as in `balance-history` and the
- * portfolio.
+ * Whether values of coins of `blockchain` are test values: coins of a test network (`BitcoinMutinynet`,
+ * `BitcoinTestnet4`, `BitcoinRegtest`) have no market value and are valued at the BTC mainnet price, as in
+ * `balance-history` and the portfolio.
  */
 export function isTestValue(blockchain: string): boolean {
   return blockchain !== MAINNET_BLOCKCHAIN;
@@ -65,7 +65,7 @@ function usable(quote: PriceQuoteRow): quote is PriceQuoteRow & { currency: Pric
 export class PriceValueService {
   constructor(
     private readonly store: PriceStore,
-    // The environment decides whether `BitcoinRegtest` is a known blockchain (chainNetwork); without it, it is not.
+    // The environment decides which blockchains are known (chainNetwork); without it, mainnet and Mutinynet.
     @Optional() private readonly config?: ConfigService,
   ) {}
 

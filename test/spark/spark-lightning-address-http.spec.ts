@@ -11,6 +11,8 @@ import { SparkLightningAddressService } from '../../src/spark/spark-lightning-ad
 import { SparkLightningAddressController } from '../../src/spark/spark-lightning-address.controller';
 import { allFamiliesOn, launchFamilies } from '../wallet-families.fixtures';
 import { featuresWith } from '../wallet-features.fixtures';
+import { WalletNetworks } from '../../src/config/wallet-networks';
+import { allNetworksOn } from '../wallet-networks.fixtures';
 
 const ACCOUNT = 'account-1';
 const PATH = '/v1/wallet/spark/lightning-address';
@@ -21,6 +23,7 @@ async function start(families: WalletFamilies, features: WalletFeatures) {
   const moduleRef = await Test.createTestingModule({
     controllers: [SparkLightningAddressController],
     providers: [
+      { provide: WalletNetworks, useValue: allNetworksOn() },
       { provide: WalletFamilies, useValue: families },
       { provide: WalletFeatures, useValue: features },
       { provide: SessionAccountService, useValue: accounts },

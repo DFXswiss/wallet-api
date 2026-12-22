@@ -17,7 +17,7 @@ import {
 // key, seed, or private extended key in any field (400 `PlaintextSecretRefused`).
 
 const BlockchainProperty = () =>
-  ApiProperty({ enum: Object.keys(BITCOIN_NETWORKS), description: 'BitcoinRegtest only outside production.' });
+  ApiProperty({ enum: Object.keys(BITCOIN_NETWORKS), description: 'BitcoinTestnet4 and BitcoinRegtest only on loc.' });
 
 // The optional name of a new watch-only wallet (feature `walletNames`). `@Allow` keeps the field through the
 // ValidationPipe without a type check: while the feature is off it is ignored, as every unknown field was before the

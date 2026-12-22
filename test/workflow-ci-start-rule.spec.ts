@@ -686,8 +686,8 @@ const PR_BASES = { branches: ['staging', 'main'] };
 const LONG_LIVED = ['develop', 'staging', 'main'];
 // The complete trigger set of every workflow of this repository.
 export const TRIGGER_PINS: Record<string, Mapping> = {
+  // No pull_request (default CI budget): a release pull request takes the push run of its head commit.
   'wallet-api-ci.yml': {
-    pull_request: { ...PR_BASES, types: ['opened', 'synchronize', 'reopened'] },
     push: { branches: LONG_LIVED },
     workflow_dispatch: {
       inputs: { pr: { required: true, type: 'string' }, head: { required: true, type: 'string' } },
@@ -1394,7 +1394,11 @@ describe('CI start rule', () => {
     expect(prose).toContain('run from the default branch (`develop`)');
     expect(prose).toContain('A dispatched light run runs the light workflow of the ref the dispatch names');
     expect(prose).toContain('The cancellers run from the commit of their event');
-    expect(prose).toContain('are the exception of point 5: their own `pull_request` runs start the light checks only');
+    expect(prose).toContain(
+      'are the exception of point 5: their light checks are the push run of their head commit, the tip of `develop` or ' +
+        '`staging`, draft or not; they have no `pull_request` run of the light workflow',
+    );
+    expect(prose).not.toContain('their own `pull_request` runs start the light checks');
     // the canceller limits
     expect(prose).toContain('the close of a conflicted pull request cancels nothing');
     expect(prose).toContain(
@@ -1567,23 +1571,43 @@ describe('CI start rule', () => {
     expect(withReady).toEqual(Object.keys(RELEASE_SIGNAL_JOBS).sort());
   });
 
-  it('m) and j) refuse a path filter on the light workflow, so every newer release commit that starts a pull_request run cancels the older run', () => {
+  it('m) refuses a path filter on the light workflow, so every push of a long-lived branch runs the light checks', () => {
     expect(triggerProblems('wallet-api-ci.yml', readWorkflow('wallet-api-ci.yml'))).toEqual([]);
     for (const [key, value] of [
       ['paths', ['src/**']],
       ['paths-ignore', ['docs/**', '**.md']],
     ] as [string, string[]][]) {
       const workflow = readWorkflow('wallet-api-ci.yml');
-      ((workflow.on as Mapping).pull_request as Mapping)[key] = value;
+      ((workflow.on as Mapping).push as Mapping)[key] = value;
       expect({ key, problems: triggerProblems('wallet-api-ci.yml', workflow) }).toEqual({
         key,
-        problems: ['m) trigger pull_request of wallet-api-ci.yml differs from its pin'],
-      });
-      expect({ key, problems: startRuleProblems('wallet-api-ci.yml', workflow) }).toEqual({
-        key,
-        problems: [`j) pull_request has the filter ${key}`],
+        problems: ['m) trigger push of wallet-api-ci.yml differs from its pin'],
       });
     }
+    // the generic rule j) still refuses a filter on a release pull_request trigger of a light workflow
+    const filtered = lightWorkflow();
+    ((filtered.on as Mapping).pull_request as Mapping).paths = ['src/**'];
+    expect(startRuleProblems('wallet-api-ci.yml', filtered)).toEqual(['j) pull_request has the filter paths']);
+  });
+
+  it('runs the light checks of a release pull request once per head: on the push of its head, never on pull_request', () => {
+    // default CI budget (CONTRIBUTING.md): the push run of develop or staging puts Format, Lint, Build and Test on the
+    // head commit of the release pull request; a pull_request run of the same tree would double the runner time
+    const workflow = readWorkflow('wallet-api-ci.yml');
+    expect(Object.keys(triggersOf(workflow)).sort()).toEqual(['push', 'workflow_dispatch']);
+    expect(triggersOf(workflow).push).toEqual({ branches: ['develop', 'staging', 'main'] });
+    // re-adding the release pull_request trigger fails the pin
+    const readded = readWorkflow('wallet-api-ci.yml');
+    (readded.on as Mapping).pull_request = {
+      branches: ['staging', 'main'],
+      types: ['opened', 'synchronize', 'reopened'],
+    };
+    expect(triggerProblems('wallet-api-ci.yml', readded)).toEqual([
+      'm) pull_request is no pinned trigger of wallet-api-ci.yml',
+    ]);
+    // the release gate of main reads the push or dispatch run of the head, never a pull_request run
+    const gate = readFileSync(join(__dirname, '..', 'scripts', 'release-gate-main.sh'), 'utf8');
+    expect(gate).toContain('workflow_items "${LIGHT_WORKFLOW}" "$2" "push workflow_dispatch"');
   });
 
   it('claims no serialized run is never cancelled: a newer run replaces a waiting one', () => {
@@ -1651,6 +1675,15 @@ describe('CI start rule', () => {
     const required = guard.lifecycle.required_checks as Record<string, string[]>;
     expect(required).toEqual({ '.github/workflows/wallet-api-ci.yml': REQUIRED_CHECK_NAMES });
     expect(guard.lifecycle.required_workflows).toEqual(['.github/workflows/wallet-api-ci.yml']);
+    // The Hub of agent.dfx.swiss dispatches exactly lifecycle.light_workflows after a defect-free Review 1 (the job of
+    // the retired gate), with the inputs each declares among pr, head and base: the light workflow and no other
+    expect(guard.lifecycle.light_workflows).toEqual(['.github/workflows/wallet-api-ci.yml']);
+    const dispatch = triggersOf(ci).workflow_dispatch;
+    const dispatchInputs = isMapping(dispatch) && isMapping(dispatch.inputs) ? Object.keys(dispatch.inputs) : [];
+    expect(dispatchInputs.filter((name) => ['pr', 'head', 'base'].includes(name)).sort()).toEqual(['head', 'pr']);
+    expect(readFileSync(join(root, 'CONTRIBUTING.md'), 'utf8').replace(/\s+/g, ' ')).toContain(
+      'The Hub dispatches exactly the workflows that `lifecycle.light_workflows` of `.github/pr-guard.json` lists, `.github/workflows/wallet-api-ci.yml` and no other, and passes exactly the inputs each declares among `pr`, `head` and `base`.',
+    );
     // Draft and Ready are the author's (ADR-871 phase 3, ADR-1298): no auto-ready, and no workflow approval with it
     expect(guard.lifecycle.enabled).toBe(true);
     expect(guard.lifecycle.auto_ready).toBe(false);
@@ -2088,8 +2121,9 @@ describe('CI start rule', () => {
         expect({ file, branch, pushed }).toEqual({ file, branch, pushed: dispatched });
       }
     }
-    // a release pull request's run has a group of its own, keyed by its number with a colon, which no branch name can
-    // hold (git check-ref-format), so no branch's dispatch, push or canceller run ever shares it
+    // the key for a pull_request event, kept as a guard (no trigger of the light workflow starts such a run): a group of
+    // its own, keyed by the number with a colon, which no branch name can hold (git check-ref-format), so no branch's
+    // dispatch, push or canceller run ever shares it
     const release = interpolate(LIGHT_GROUP, pullRequestContext({ number: 5 }));
     expect(release).toBe('light-wallet-api-ci-release-pr:5');
     const key = release.slice('light-wallet-api-ci-'.length);
@@ -2162,12 +2196,14 @@ describe('CI start rule', () => {
       expect({ why, real: real.endsWith(`release-pr:${pr.number}`) }).toEqual({ why, real: true });
       expect({ why, mutated: mutated.endsWith(`release-pr:${pr.number}`) }).toEqual({ why, mutated: false });
     }
-    // the release pull request's own light run is cancelled by its close
+    // the close of a release pull request keys the light workflow's pull_request group, which no trigger starts any
+    // more: it cancels nothing there, and never the push run of its head branch
     expect(interpolate(LIGHT_CANCEL_GROUP, closedContext({ number: 5, head: 'develop', base: 'staging' }))).toBe(
       interpolate(LIGHT_GROUP, pullRequestContext({ number: 5 })),
     );
-    // any pull request into staging or main (a release, a stray branch, a fork) cancels its own runs through its
-    // number group, and never the dispatch runs of its head branch or the push runs of a long-lived branch
+    // any pull request into staging or main (a release, a stray branch, a fork) is keyed by its number group, which
+    // holds no light run (no pull_request trigger), and never the dispatch runs of its head branch or the push runs of
+    // a long-lived branch
     for (const base of ['staging', 'main']) {
       for (const [head, headRepo] of [
         ['develop', REPO],
@@ -2264,7 +2300,7 @@ describe('CI start rule: what the conditions do', () => {
     expect(stepFails(pullRequestContext({}))).toBe(false);
   });
 
-  it('runs the light jobs and signals of a pull request only for the release pull requests', () => {
+  it('lets the job condition of the light jobs (kept as a guard, no pull_request trigger) and the signals pass only release pull requests', () => {
     const release = [
       { head: 'develop', base: 'staging' },
       { head: 'staging', base: 'main' },

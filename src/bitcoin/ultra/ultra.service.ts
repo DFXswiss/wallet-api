@@ -513,7 +513,8 @@ export class UltraService {
     if (rates) {
       return rates[choice as FeeRateChoice];
     }
-    if (network.feeFallback && this.environment !== undefined && this.environment !== 'prd') {
+    // The fallback rates of a test network, in every environment alike (as `GET fees` and `prepare`).
+    if (network.feeFallback) {
       return network.feeFallback[choice as FeeRateChoice];
     }
     throw walletError(503, 'FeeEstimatesUnavailable');

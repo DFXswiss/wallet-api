@@ -741,12 +741,17 @@ function listedAddresses(field: string | null): string[] {
  * Only the DFX rows of the wallet count ({@link ownDfxRows}: of the account's `addresses` or chain transactions, or a
  * row on no blockchain that a movement of its fiat balance names); the others make no entry, and the movements of the
  * fiat balance that belong to them make none either (they are business transactions of another wallet).
+ *
+ * `sparkPayments` are the payments of the account's Spark wallet (empty while the spark family is off): each is an
+ * entry of its own ({@link sparkEntry}), so Lightning and Spark payments are in the same list as everything else, in
+ * time order. No DFX business transaction names one today, so none is merged into a DFX entry.
  */
 export function matchHistory(
   chainTxs: readonly ChainTx[],
   allDfxRows: readonly DfxRow[],
   fiatMovements: readonly StoredFiatMovement[],
   addresses: readonly string[],
+  sparkPayments: readonly StoredSparkPayment[] = [],
 ): MatchedEntry[] {
   const chain = new Map(chainTxs.map((tx) => [chainKey(tx.networkId, tx.txId), tx]));
   const used = new Set<string>();
@@ -775,7 +780,92 @@ export function matchHistory(
   for (const fiat of fiatHistoryEntries(fiatMovements, merged)) {
     entries.push(fiatEntry(fiat, byId));
   }
+  for (const payment of sparkPayments) {
+    entries.push(sparkEntry(payment));
+  }
   return entries.sort((a, b) => b.time.getTime() - a.time.getTime() || (a.id < b.id ? 1 : -1));
+}
+
+/**
+ * One payment of the account's Spark wallet as the sync service stored it (`spark_payment`), with what the account's
+ * send that made it names (README.md, "Spark payments"): a Lightning payment (`lightning`, over a BOLT11 invoice) or a
+ * transfer between Spark wallets (`spark`). Amount and fee in sats.
+ */
+export type StoredSparkPayment = {
+  id: string;
+  direction: 'send' | 'receive';
+  method: 'lightning' | 'spark';
+  status: 'pending' | 'completed' | 'failed';
+  amountSats: bigint;
+  feeSats: bigint;
+  paidAt: Date;
+  updatedAt: Date;
+  invoice: string | null;
+  address: string | null;
+  description: string | null;
+};
+
+/** The asset of the Spark wallet in the registry (src/assets): BTC on the network `Spark`. */
+export const SPARK_ASSET_ID = assetId('Spark', NATIVE_SYMBOL);
+
+const SPARK_STATES: Readonly<Record<StoredSparkPayment['status'], HistoryState>> = {
+  pending: 'pending',
+  completed: 'completed',
+  failed: 'failed',
+};
+
+/** The id of an entry of a Spark payment: `s-` and the SHA-256 of the payment's id in base64url (any id fits). */
+export function sparkEntryId(paymentId: string): string {
+  return `s-${createHash('sha256').update(paymentId).digest('base64url')}`;
+}
+
+/**
+ * The entry of a payment of the Spark wallet: a `receive` or a `send` of BTC on `Spark` with its amount, its fee as the
+ * wallet's network fee (a send only), at the time of the payment. A failed payment moved nothing, so it shows no leg
+ * and no fee, as every failed entry shows only what moved. No chain transaction belongs to it: the detail names the
+ * payment instead (`spark`).
+ */
+function sparkEntry(payment: StoredSparkPayment): MatchedEntry {
+  const kind: HistoryKind = payment.direction === 'send' ? 'send' : 'receive';
+  const state = SPARK_STATES[payment.status];
+  const moved = state !== 'failed';
+  const legs: AssetLeg[] =
+    moved && payment.amountSats > 0n
+      ? [{ assetId: SPARK_ASSET_ID, amount: coinAmount(payment.amountSats), direction: kind === 'send' ? 'out' : 'in' }]
+      : [];
+  const fees: HistoryFee[] =
+    moved && kind === 'send' && payment.feeSats > 0n
+      ? [{ kind: 'network', amount: coinAmount(payment.feeSats), assetId: SPARK_ASSET_ID }]
+      : [];
+  const id = sparkEntryId(payment.id);
+  const time = payment.paidAt.toISOString();
+  return {
+    id,
+    kind,
+    state,
+    time: payment.paidAt,
+    dfxUid: null,
+    entry: { id, kind, state, time, legs, fiatLegs: [], chainTxIds: [], dfxReference: null },
+    detail: {
+      fees,
+      rates: [],
+      paymentMethod: null,
+      times: {
+        created: time,
+        updated: payment.updatedAt.toISOString(),
+        completed: state === 'completed' ? time : null,
+      },
+      chainTransactions: [],
+      dfx: null,
+      spark: {
+        paymentId: payment.id,
+        method: payment.method,
+        invoice: payment.invoice,
+        address: payment.address,
+        description: payment.description,
+      },
+    },
+  };
 }
 
 /** A fingerprint of the entries; the stored rows are replaced only when it changes. */

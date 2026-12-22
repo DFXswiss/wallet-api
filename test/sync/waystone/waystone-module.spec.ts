@@ -220,4 +220,42 @@ describe('Waystone shared mode of the sync service (WAYSTONE_REGTEST_MODE=shared
     expect((await waystoneModule({ enabled: () => true })(ctx)).jobs).toEqual([]);
     expect(log.messages('warn')).toEqual([MISSING]);
   });
+
+  // The network Waystone (README.md, "Wallet networks"): switched off, the sync part fails closed as the routes do.
+  it.each([
+    ['isolated', NODE, 'loc'],
+    [
+      'shared, with the welcome grant on',
+      {
+        WAYSTONE_REGTEST_MODE: 'shared',
+        WAYSTONE_SHARED_NODE_RPC_PORT: '18443',
+        WAYSTONE_SHARED_NODE_COOKIE_PATH: '/c',
+        WAYSTONE_SHARED_SUBMIT_PORT: '18500',
+        WAYSTONE_SHARED_SUBMIT_TOKEN_PATH: '/t',
+      },
+      'dev',
+    ],
+  ])(
+    'has no job in the %s mode while the network Waystone is switched off, and says why',
+    async (_mode, env, environment) => {
+      const { ctx, log } = context(env, environment);
+      const module = await waystoneModule({
+        enabled: () => true,
+        grantEnabled: () => true,
+        networkEnabled: () => false,
+      })(ctx);
+      expect(module.jobs).toEqual([]);
+      expect(log.messages('warn')).toEqual(['waystone regtest node not synced: the network Waystone is switched off']);
+    },
+  );
+
+  it('reads the network switch of the environment file by default, in both positions', async () => {
+    for (const Waystone of [false, true]) {
+      const { ctx } = context(NODE);
+      const module = await withSwitchesAsync('loc', { walletNetworks: { Waystone } }, () =>
+        waystoneModule({ enabled: () => true, readCookie: async () => 'x:y' })(ctx),
+      );
+      expect(module.jobs.map((job) => job.name)).toEqual(Waystone ? [WAYSTONE_JOB] : []);
+    }
+  });
 });

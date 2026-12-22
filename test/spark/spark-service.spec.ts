@@ -1,18 +1,33 @@
+import { bolt11ExpiresAt, decodeBolt11 } from '../../src/spark/bolt11';
 import { HttpException } from '@nestjs/common';
 import { decodeSparkAddress } from '../../src/addresses/spark-address';
 import { WalletFeatures } from '../../src/config/wallet-features';
-import { SPARK_LIMITS, SparkService } from '../../src/spark/spark.service';
-import type { SparkStore } from '../../src/spark/spark.store';
-import { VALID_SPARK_ADDRESS } from '../spark-address.fixtures';
+import { SPARK_LIMITS, SparkService, paymentView } from '../../src/spark/spark.service';
+import type { PaymentRow, SparkStore } from '../../src/spark/spark.store';
+import { KEY_2G, VALID_SPARK_ADDRESS, sparkAddress } from '../spark-address.fixtures';
 import { signSparkMessage } from '../spark-identity-proof.fixtures';
 import { featuresWith } from '../wallet-features.fixtures';
-import { BOLT11_INVOICE } from './bolt11.fixtures';
+import {
+  BOLT11_INVOICE,
+  BOLT11_SPEC,
+  BOLT11_TIMESTAMP,
+  bech32String,
+  bolt11Invoice,
+  expiryField,
+} from './bolt11.fixtures';
+import { ANSWER_LIMIT_BYTES, LEAF_SWAP_ANSWER_BYTES, answerOfBytes } from './spark-answer.fixtures';
 
 const ACCOUNT = '00000000-0000-4000-8000-000000000001';
 const ID = '00000000-0000-4000-8000-000000000002';
+/** Another send of the account: the one that holds an invoice. */
+const OPEN_ID = '00000000-0000-4000-8000-000000000003';
+/** The id the device made for a payment intent. */
+const REQUEST_ID = '00000000-0000-4000-8000-0000000000c1';
 const IDENTITY = (decodeSparkAddress(VALID_SPARK_ADDRESS) as { identityPublicKey: string }).identityPublicKey;
 const NOW = Date.parse('2026-12-01T12:00:00.000Z');
 const AT = new Date(NOW - 1000);
+/** The price of one bitcoin in CHF as the sync service keeps it, synced five seconds ago. */
+const QUOTE = { price: 72514.31, sourceTime: new Date(NOW - 10_000), syncedAt: new Date(NOW - 5000) };
 
 type FakeStore = { [K in keyof SparkStore]: jest.Mock };
 
@@ -39,6 +54,7 @@ function fakeStore(): FakeStore {
     endSession: jest.fn(async () => undefined),
     session: jest.fn(async () => undefined),
     walletState: jest.fn(async () => undefined),
+    priceQuotes: jest.fn(async () => []),
     pendingSignRequests: jest.fn(async () => []),
     closeSignRequest: jest.fn(async () => true),
     signRequestStatus: jest.fn(async () => undefined),
@@ -49,7 +65,14 @@ function fakeStore(): FakeStore {
     send: jest.fn(async () => undefined),
     signSend: jest.fn(async () => true),
     refuseSend: jest.fn(async () => true),
-    hasUnsettledSendTo: jest.fn(async () => false),
+    renewSend: jest.fn(async () => true),
+    confirmSend: jest.fn(async () => false),
+    confirmSendWith: jest.fn(async () => undefined),
+    listSends: jest.fn(async () => []),
+    sendByClientRequest: jest.fn(async () => undefined),
+    unsettledSendTo: jest.fn(async () => undefined),
+    quote: jest.fn(async () => undefined),
+    lnurlLookup: jest.fn(async () => undefined),
   };
 }
 
@@ -99,9 +122,12 @@ const receiveRow = {
   method: 'bolt11',
   amountSats: 1000,
   description: null,
+  fiat: null,
   status: 'requested',
   paymentRequest: null,
   errorCode: null,
+  paidAt: null,
+  paymentId: null,
   createdAt: AT,
   updatedAt: AT,
 };
@@ -110,8 +136,15 @@ const sendRow = {
   id: ID,
   destination: 'alice@lightning.example',
   amountSats: 1000,
+  clientRequestId: null,
+  fiat: null,
+  lnurl: null,
   status: 'prepared',
   package: { type: 'transfer' },
+  signContext: { purpose: 'send', leaves: [{ leafId: 'a' }] },
+  swapSats: null,
+  confirmedAt: null,
+  passkeyConfirmation: null,
   amountSat: 1000,
   feeSat: 3,
   target: { type: 'lightning' },
@@ -162,7 +195,7 @@ describe('SparkService sessions', () => {
     expect(store.upsertSession).toHaveBeenCalledWith(ACCOUNT, IDENTITY);
     expect(view).toEqual({
       session: null,
-      wallet: { status: 'idle', errorCode: null, balanceSats: null, syncedAt: null },
+      wallet: { status: 'idle', errorCode: null, balanceSats: null, balanceFiat: null, syncedAt: null },
     });
   });
 
@@ -284,7 +317,58 @@ describe('SparkService sessions', () => {
     });
     await expect(service.state(ACCOUNT)).resolves.toEqual({
       session: { live, startedAt: AT.toISOString(), lastSeenAt: session.lastSeenAt.toISOString() },
-      wallet: { status: 'ready', errorCode: null, balanceSats: 2500, syncedAt: AT.toISOString() },
+      wallet: {
+        status: 'ready',
+        errorCode: null,
+        balanceSats: 2500,
+        // No price is stored: no value, and the answer says so.
+        balanceFiat: { chf: null, eur: null, usd: null, priceTime: null, stale: true },
+        syncedAt: AT.toISOString(),
+      },
+    });
+  });
+
+  it('answers the fiat value of the balance from the stored prices, only while they are fresh', async () => {
+    const { service, store, clock } = setup();
+    const wallet = { status: 'ready', errorCode: null, balanceSats: 2500, syncedAt: AT, updatedAt: AT };
+    const quoted = (currency: string, price: number) => ({
+      currency,
+      price,
+      sourceTime: new Date(NOW - 10_000),
+      syncedAt: new Date(NOW - 5000),
+    });
+    store.walletState.mockResolvedValue(wallet);
+    store.priceQuotes.mockResolvedValue([quoted('chf', 72514.31), quoted('eur', 77810.2), quoted('usd', 90233.5)]);
+    const fresh = {
+      chf: '1.81',
+      eur: '1.95',
+      usd: '2.26',
+      priceTime: new Date(NOW - 10_000).toISOString(),
+      stale: false,
+    };
+    expect((await service.state(ACCOUNT)).wallet).toMatchObject({ balanceSats: 2500, balanceFiat: fresh });
+    // The clock of the service decides: 60 seconds after the sync the prices still count, a millisecond later not.
+    clock.now = NOW + 55_000;
+    expect((await service.state(ACCOUNT)).wallet.balanceFiat).toEqual(fresh);
+    clock.now = NOW + 55_001;
+    expect((await service.state(ACCOUNT)).wallet.balanceFiat).toEqual({
+      chf: null,
+      eur: null,
+      usd: null,
+      priceTime: null,
+      stale: true,
+    });
+    // Without a balance there is nothing to value, whatever the prices are.
+    clock.now = NOW;
+    store.walletState.mockResolvedValue({ ...wallet, balanceSats: null });
+    expect((await service.state(ACCOUNT)).wallet).toMatchObject({ balanceSats: null, balanceFiat: null });
+    store.walletState.mockResolvedValue(undefined);
+    expect((await service.state(ACCOUNT)).wallet).toEqual({
+      status: 'idle',
+      errorCode: null,
+      balanceSats: null,
+      balanceFiat: null,
+      syncedAt: null,
     });
   });
 
@@ -363,6 +447,30 @@ describe('SparkService sign requests', () => {
     expect(store.closeSignRequest).toHaveBeenCalledWith(ACCOUNT, ID, { answer: [{ share: 'ab' }] });
   });
 
+  it('limits an answer and a signature to 512 KiB', () => {
+    expect(SPARK_LIMITS.maxAnswerBytes).toBe(ANSWER_LIMIT_BYTES);
+  });
+
+  it('stores the answer of a swap of 14 leaves (74,664 bytes)', async () => {
+    const { service, store } = setup();
+    const answer = answerOfBytes(LEAF_SWAP_ANSWER_BYTES);
+    await service.answerSignRequest(ACCOUNT, ID, answer);
+    expect(store.closeSignRequest).toHaveBeenCalledWith(ACCOUNT, ID, { answer });
+  });
+
+  it('stores an answer of exactly 512 KiB and refuses one byte more', async () => {
+    const { service, store } = setup();
+    const largest = answerOfBytes(ANSWER_LIMIT_BYTES);
+    await service.answerSignRequest(ACCOUNT, ID, largest);
+    expect(store.closeSignRequest).toHaveBeenCalledTimes(1);
+    expect(store.closeSignRequest).toHaveBeenCalledWith(ACCOUNT, ID, { answer: largest });
+    expect(await code(service.answerSignRequest(ACCOUNT, ID, answerOfBytes(ANSWER_LIMIT_BYTES + 1)))).toEqual({
+      status: 413,
+      code: 'SparkAnswerTooLarge',
+    });
+    expect(store.closeSignRequest).toHaveBeenCalledTimes(1);
+  });
+
   it.each([
     ['too large', 'x'.repeat(SPARK_LIMITS.maxAnswerBytes)],
     ['not JSON', undefined],
@@ -396,6 +504,100 @@ describe('SparkService sign requests', () => {
 });
 
 describe('SparkService payments, receive and send', () => {
+  describe('the shape of a payment', () => {
+    const row = (overrides: Partial<PaymentRow> = {}): PaymentRow => ({
+      id: 'p1',
+      direction: 'send',
+      method: 'spark',
+      status: 'completed',
+      amountSats: 2500,
+      feeSats: 3,
+      paidAt: AT,
+      invoice: null,
+      description: null,
+      sendDestination: null,
+      ...overrides,
+    });
+
+    it('has exactly the documented fields', () => {
+      expect(Object.keys(paymentView(row())).sort()).toEqual(
+        [
+          'address',
+          'amountSats',
+          'description',
+          'direction',
+          'feeSats',
+          'id',
+          'invoice',
+          'kind',
+          'status',
+          'time',
+        ].sort(),
+      );
+      expect(paymentView(row())).toEqual({
+        id: 'p1',
+        direction: 'out',
+        kind: 'spark',
+        status: 'completed',
+        amountSats: 2500,
+        feeSats: 3,
+        time: AT.toISOString(),
+        invoice: null,
+        address: null,
+        description: null,
+      });
+    });
+
+    it.each([
+      ['send', 'out'],
+      ['receive', 'in'],
+    ] as const)('answers the direction %s as %s', (direction, expected) => {
+      expect(paymentView(row({ direction })).direction).toBe(expected);
+    });
+
+    it.each(['lightning', 'spark'] as const)('answers the kind %s', (method) => {
+      expect(paymentView(row({ method })).kind).toBe(method);
+    });
+
+    it.each(['pending', 'completed', 'failed'] as const)('answers the status %s', (status) => {
+      expect(paymentView(row({ status })).status).toBe(status);
+    });
+
+    it('names the Spark address of the send that made a sent payment', () => {
+      expect(paymentView(row({ sendDestination: 'spark1address' }))).toMatchObject({
+        address: 'spark1address',
+        invoice: null,
+      });
+    });
+
+    it('names the invoice of a Lightning payment: the one the SDK reports, else the one the send named', () => {
+      const lightning = { method: 'lightning' } as const;
+      expect(paymentView(row({ ...lightning, invoice: 'lnbc1sdk', sendDestination: 'lnbc1send' }))).toMatchObject({
+        invoice: 'lnbc1sdk',
+        address: null,
+      });
+      expect(paymentView(row({ ...lightning, sendDestination: 'lnbc1send' }))).toMatchObject({
+        invoice: 'lnbc1send',
+        address: null,
+      });
+      // An invoice that was paid over Spark is still an invoice, never an address.
+      expect(paymentView(row({ sendDestination: 'lnbc1send' }))).toMatchObject({ invoice: 'lnbc1send', address: null });
+    });
+
+    it('names neither for a received payment without an invoice, and carries the description', () => {
+      expect(paymentView(row({ direction: 'receive' }))).toMatchObject({ invoice: null, address: null });
+      expect(paymentView(row({ description: 'tea' })).description).toBe('tea');
+    });
+
+    it('never answers a field of the SDK', () => {
+      const view = paymentView({ ...row(), details: { preimage: 'SECRET' }, method: 'spark' } as PaymentRow);
+      expect(JSON.stringify(view)).not.toContain('SECRET');
+      expect(view).not.toHaveProperty('details');
+      expect(view).not.toHaveProperty('method');
+      expect(view).not.toHaveProperty('paidAt');
+    });
+  });
+
   it('lists payments with the default page and with a given one', async () => {
     const { service, store } = setup();
     store.payments.mockResolvedValue([
@@ -407,20 +609,24 @@ describe('SparkService payments, receive and send', () => {
         amountSats: 1000,
         feeSats: 0,
         paidAt: AT,
-        details: {},
+        invoice: 'lnbc1invoice',
+        description: 'tea',
+        sendDestination: null,
       },
     ]);
     await expect(service.payments(ACCOUNT)).resolves.toEqual({
       payments: [
         {
           id: 'p1',
-          direction: 'receive',
-          method: 'lightning',
+          direction: 'in',
+          kind: 'lightning',
           status: 'completed',
           amountSats: 1000,
           feeSats: 0,
-          paidAt: AT.toISOString(),
-          details: {},
+          time: AT.toISOString(),
+          invoice: 'lnbc1invoice',
+          address: null,
+          description: 'tea',
         },
       ],
     });
@@ -434,18 +640,161 @@ describe('SparkService payments, receive and send', () => {
     store.createReceive.mockResolvedValue(receiveRow);
     await expect(
       service.createReceive(ACCOUNT, { method: 'bolt11', amountSats: 1000, description: 'tea' }),
-    ).resolves.toEqual({ ...receiveRow, createdAt: AT.toISOString(), updatedAt: AT.toISOString() });
+    ).resolves.toEqual({
+      id: ID,
+      method: 'bolt11',
+      amountSats: 1000,
+      description: null,
+      status: 'requested',
+      paymentRequest: null,
+      errorCode: null,
+      invoiceExpiresAt: null,
+      paid: false,
+      paidAt: null,
+      paymentId: null,
+      amountFiat: null,
+      rate: null,
+      createdAt: AT.toISOString(),
+      updatedAt: AT.toISOString(),
+    });
     expect(store.createReceive).toHaveBeenCalledWith(
       ACCOUNT,
-      { method: 'bolt11', amountSats: 1000, description: 'tea' },
+      { method: 'bolt11', amountSats: 1000, description: 'tea', fiat: null },
       SPARK_LIMITS.maxOpenRequests,
     );
     await service.createReceive(ACCOUNT, { method: 'sparkAddress' });
     expect(store.createReceive).toHaveBeenLastCalledWith(
       ACCOUNT,
-      { method: 'sparkAddress', amountSats: null, description: null },
+      { method: 'sparkAddress', amountSats: null, description: null, fiat: null },
       SPARK_LIMITS.maxOpenRequests,
     );
+    // No price is read for a request without an amount in fiat.
+    expect(store.quote).not.toHaveBeenCalled();
+  });
+
+  describe('an invoice asked for in fiat', () => {
+    const FIAT = { amount: '10.50', currency: 'chf' };
+    // 10.50 CHF at 72514.31 CHF per bitcoin: 14479.86... sats, rounded up.
+    const SATS = 14480;
+
+    it('converts the amount to sats once with the current price, rounded up, and keeps amount and price', async () => {
+      const { service, store } = setup();
+      store.quote.mockResolvedValue(QUOTE);
+      store.createReceive.mockImplementation(
+        async (_account: string, request: { amountSats: number; fiat: unknown }) => ({
+          ...receiveRow,
+          amountSats: request.amountSats,
+          fiat: request.fiat,
+        }),
+      );
+      const answer = await service.createReceive(ACCOUNT, { method: 'bolt11', amountFiat: FIAT, description: 'tea' });
+      expect(store.quote).toHaveBeenCalledWith('chf');
+      expect(store.createReceive).toHaveBeenCalledWith(
+        ACCOUNT,
+        {
+          method: 'bolt11',
+          amountSats: SATS,
+          description: 'tea',
+          fiat: { amount: '10.50', currency: 'chf', price: QUOTE.price, priceTime: QUOTE.sourceTime },
+        },
+        SPARK_LIMITS.maxOpenRequests,
+      );
+      expect(answer).toMatchObject({
+        amountSats: SATS,
+        amountFiat: { amount: '10.50', currency: 'chf' },
+        rate: { currency: 'chf', price: QUOTE.price, time: QUOTE.sourceTime.toISOString() },
+      });
+      // The row's fiat is answered as amountFiat and rate only.
+      expect(answer).not.toHaveProperty('fiat');
+    });
+
+    it('converts with the price of the currency the user entered', async () => {
+      const { service, store } = setup();
+      store.quote.mockImplementation(async (currency: string) =>
+        currency === 'eur' ? { ...QUOTE, price: 50000 } : QUOTE,
+      );
+      store.createReceive.mockResolvedValue(receiveRow);
+      await service.createReceive(ACCOUNT, { method: 'bolt11', amountFiat: { amount: '10', currency: 'eur' } });
+      // 10 EUR at 50000 EUR per bitcoin: exactly 20000 sats.
+      expect(store.createReceive).toHaveBeenCalledWith(
+        ACCOUNT,
+        expect.objectContaining({
+          amountSats: 20000,
+          fiat: expect.objectContaining({ currency: 'eur', price: 50000 }),
+        }),
+        SPARK_LIMITS.maxOpenRequests,
+      );
+    });
+
+    it('answers the stored amount and price when the request is read again', async () => {
+      const { service, store } = setup();
+      store.receive.mockResolvedValue({
+        ...receiveRow,
+        amountSats: SATS,
+        fiat: { amount: '10.50', currency: 'eur', price: 70000, priceTime: AT },
+      });
+      await expect(service.receive(ACCOUNT, ID)).resolves.toMatchObject({
+        amountSats: SATS,
+        amountFiat: { amount: '10.50', currency: 'eur' },
+        rate: { currency: 'eur', price: 70000, time: AT.toISOString() },
+      });
+    });
+
+    it('refuses an amount in sats and in fiat at once, before any price is read', async () => {
+      const { service, store } = setup();
+      store.quote.mockResolvedValue(QUOTE);
+      expect(
+        await code(service.createReceive(ACCOUNT, { method: 'bolt11', amountSats: 1000, amountFiat: FIAT })),
+      ).toEqual({ status: 400, code: 'SparkAmountConflict' });
+      expect(store.quote).not.toHaveBeenCalled();
+      expect(store.createReceive).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['a malformed amount', { amount: '10.505', currency: 'chf' }],
+      ['a zero amount', { amount: '0', currency: 'chf' }],
+      ['an unknown currency', { amount: '10', currency: 'gbp' }],
+      ['no currency', { amount: '10' }],
+    ])('refuses %s with 400 SparkAmountInvalid', async (_label, amountFiat) => {
+      const { service, store } = setup();
+      store.quote.mockResolvedValue(QUOTE);
+      expect(await code(service.createReceive(ACCOUNT, { method: 'bolt11', amountFiat }))).toEqual({
+        status: 400,
+        code: 'SparkAmountInvalid',
+      });
+      expect(store.createReceive).not.toHaveBeenCalled();
+    });
+
+    it('refuses an amount in fiat for the Spark address', async () => {
+      const { service, store } = setup();
+      store.quote.mockResolvedValue(QUOTE);
+      expect(await code(service.createReceive(ACCOUNT, { method: 'sparkAddress', amountFiat: FIAT }))).toEqual({
+        status: 400,
+        code: 'SparkAmountInvalid',
+      });
+      expect(store.quote).not.toHaveBeenCalled();
+      expect(store.createReceive).not.toHaveBeenCalled();
+    });
+
+    it('answers 503 PricesNotSynced without a price, and once the price is older than 60 seconds', async () => {
+      const { service, store } = setup();
+      const request = { method: 'bolt11' as const, amountFiat: FIAT };
+      expect(await code(service.createReceive(ACCOUNT, request))).toEqual({ status: 503, code: 'PricesNotSynced' });
+      store.quote.mockResolvedValue({ ...QUOTE, syncedAt: new Date(NOW - 60_001) });
+      expect(await code(service.createReceive(ACCOUNT, request))).toEqual({ status: 503, code: 'PricesNotSynced' });
+      expect(store.createReceive).not.toHaveBeenCalled();
+    });
+
+    it('refuses an amount worth more than all bitcoin at the current price', async () => {
+      const { service, store } = setup();
+      store.quote.mockResolvedValue({ ...QUOTE, price: 0.01 });
+      expect(
+        await code(
+          service.createReceive(ACCOUNT, { method: 'bolt11', amountFiat: { amount: '999999999', currency: 'chf' } }),
+        ),
+      ).toEqual({ status: 400, code: 'SparkAmountInvalid' });
+      expect(store.createReceive).not.toHaveBeenCalled();
+    });
   });
 
   it('refuses a receive request beyond the open limit', async () => {
@@ -464,9 +813,45 @@ describe('SparkService payments, receive and send', () => {
     await expect(service.receive(ACCOUNT, ID)).resolves.toMatchObject({ id: ID, status: 'requested' });
   });
 
+  it('answers the expiry of the invoice of a receive request, and its payment once the sync service stored it', async () => {
+    const { service, store } = setup();
+    const invoice = BOLT11_INVOICE;
+    const ready = { ...receiveRow, status: 'ready', paymentRequest: invoice };
+    store.receive.mockResolvedValue(ready);
+    const decoded = decodeBolt11(invoice);
+    const expiresAt = bolt11ExpiresAt(decoded as NonNullable<typeof decoded>).toISOString();
+    expect(decoded?.expirySeconds).toBe(3600);
+    await expect(service.receive(ACCOUNT, ID)).resolves.toMatchObject({
+      paymentRequest: invoice,
+      invoiceExpiresAt: expiresAt,
+      paid: false,
+      paidAt: null,
+      paymentId: null,
+    });
+    store.receive.mockResolvedValue({ ...ready, paidAt: AT, paymentId: 'payment-1' });
+    await expect(service.receive(ACCOUNT, ID)).resolves.toMatchObject({
+      invoiceExpiresAt: expiresAt,
+      paid: true,
+      paidAt: AT.toISOString(),
+      paymentId: 'payment-1',
+    });
+    store.receive.mockResolvedValue({
+      ...receiveRow,
+      method: 'sparkAddress',
+      status: 'ready',
+      paymentRequest: VALID_SPARK_ADDRESS,
+    });
+    await expect(service.receive(ACCOUNT, ID)).resolves.toMatchObject({
+      invoiceExpiresAt: null,
+      paid: null,
+      paidAt: null,
+      paymentId: null,
+    });
+  });
+
   it('creates a send request to an invoice or a Spark address, normalized', async () => {
     const { service, store } = setup();
-    store.createSend.mockResolvedValue(sendRow);
+    store.createSend.mockResolvedValue({ row: sendRow, created: true });
     await expect(
       service.createSend(ACCOUNT, { destination: `  lightning:${BOLT11_INVOICE.toUpperCase()} ` }),
     ).resolves.toMatchObject({
@@ -476,26 +861,32 @@ describe('SparkService payments, receive and send', () => {
     });
     expect(store.createSend).toHaveBeenCalledWith(
       ACCOUNT,
-      { destination: BOLT11_INVOICE, amountSats: null },
+      { destination: BOLT11_INVOICE, amountSats: null, clientRequestId: null, fiat: null, lnurl: null },
       SPARK_LIMITS.maxOpenRequests,
     );
     await service.createSend(ACCOUNT, { destination: VALID_SPARK_ADDRESS, amountSats: 5 });
     expect(store.createSend).toHaveBeenLastCalledWith(
       ACCOUNT,
-      { destination: VALID_SPARK_ADDRESS, amountSats: 5 },
+      { destination: VALID_SPARK_ADDRESS, amountSats: 5, clientRequestId: null, fiat: null, lnurl: null },
       SPARK_LIMITS.maxOpenRequests,
     );
+    // Without a request id nothing is looked up, and without a fiat amount no price is read.
+    expect(store.sendByClientRequest).not.toHaveBeenCalled();
+    expect(store.quote).not.toHaveBeenCalled();
   });
 
-  it('refuses a second unsettled send to the same invoice', async () => {
+  it('refuses a second unsettled send to the same invoice, and names the send that holds it', async () => {
     const { service, store } = setup();
     store.createSend.mockResolvedValue(undefined);
-    store.hasUnsettledSendTo.mockResolvedValue(true);
-    expect(await code(service.createSend(ACCOUNT, { destination: BOLT11_INVOICE }))).toEqual({
-      status: 409,
+    store.unsettledSendTo.mockResolvedValue(OPEN_ID);
+    const error = await service.createSend(ACCOUNT, { destination: BOLT11_INVOICE }).catch((caught) => caught);
+    expect((error as HttpException).getResponse()).toEqual({
+      statusCode: 409,
       code: 'SparkInvoiceSendOpen',
+      message: 'SparkInvoiceSendOpen',
+      sendId: OPEN_ID,
     });
-    expect(store.hasUnsettledSendTo).toHaveBeenCalledWith(ACCOUNT, BOLT11_INVOICE);
+    expect(store.unsettledSendTo).toHaveBeenCalledWith(ACCOUNT, BOLT11_INVOICE);
   });
 
   it.each([
@@ -519,7 +910,461 @@ describe('SparkService payments, receive and send', () => {
       status: 429,
       code: 'SparkTooManyOpenRequests',
     });
-    expect(store.hasUnsettledSendTo).toHaveBeenCalledTimes(1);
+    expect(store.unsettledSendTo).toHaveBeenCalledTimes(1);
+  });
+
+  it('answers what the destination of a send is, and when its invoice expires', async () => {
+    const { service, store } = setup();
+    const invoice = bolt11Invoice({ hrp: 'lnbc2500u', fields: [expiryField(600)] });
+    store.send.mockResolvedValue({ ...sendRow, destination: invoice });
+    await expect(service.send(ACCOUNT, ID)).resolves.toEqual({
+      id: ID,
+      destination: invoice,
+      kind: 'bolt11',
+      invoiceExpiresAt: new Date((BOLT11_TIMESTAMP + 600) * 1000).toISOString(),
+      amountSats: 1000,
+      amountFiat: null,
+      rate: null,
+      lnurl: null,
+      clientRequestId: null,
+      status: 'prepared',
+      package: { type: 'transfer' },
+      // Handed through as the sync service stored it; the device reads and checks it.
+      signContext: { purpose: 'send', leaves: [{ leafId: 'a' }] },
+      swap: null,
+      amountSat: 1000,
+      feeSat: 3,
+      target: { type: 'lightning' },
+      paymentId: null,
+      errorCode: null,
+      createdAt: AT.toISOString(),
+      preparedAt: AT.toISOString(),
+      signedAt: null,
+      publishedAt: null,
+      expiresAt: new Date(NOW + 60_000).toISOString(),
+      updatedAt: AT.toISOString(),
+    });
+    store.send.mockResolvedValue({ ...sendRow, destination: VALID_SPARK_ADDRESS });
+    await expect(service.send(ACCOUNT, ID)).resolves.toMatchObject({ kind: 'sparkAddress', invoiceExpiresAt: null });
+    // An invoice stored before the decoder read tagged fields: still an invoice, its expiry not known.
+    store.send.mockResolvedValue({ ...sendRow, destination: bech32String('lnbc', 200) });
+    await expect(service.send(ACCOUNT, ID)).resolves.toMatchObject({ kind: 'bolt11', invoiceExpiresAt: null });
+  });
+
+  it('answers the fiat amount of a send and the price it was converted with', async () => {
+    const { service, store } = setup();
+    store.send.mockResolvedValue({
+      ...sendRow,
+      destination: VALID_SPARK_ADDRESS,
+      amountSats: 14_480,
+      clientRequestId: REQUEST_ID,
+      fiat: { amount: '10.50', currency: 'chf', price: 72514.31, priceTime: QUOTE.sourceTime },
+    });
+    const view = await service.send(ACCOUNT, ID);
+    expect(view).toMatchObject({
+      amountSats: 14_480,
+      amountFiat: { amount: '10.50', currency: 'chf' },
+      rate: { currency: 'chf', price: 72514.31, time: QUOTE.sourceTime.toISOString() },
+      clientRequestId: REQUEST_ID,
+    });
+    expect(view).not.toHaveProperty('fiat');
+  });
+
+  it('refuses an invoice that has expired before a request is stored', async () => {
+    const { service, store, clock } = setup();
+    const invoice = bolt11Invoice({ timestamp: NOW / 1000 - 3600 });
+    expect(await code(service.createSend(ACCOUNT, { destination: invoice }))).toEqual({
+      status: 410,
+      code: 'SparkInvoiceExpired',
+    });
+    expect(await code(service.createSend(ACCOUNT, { destination: BOLT11_SPEC.coffee }))).toEqual({
+      status: 410,
+      code: 'SparkInvoiceExpired',
+    });
+    expect(store.createSend).not.toHaveBeenCalled();
+    // One second earlier it is still taken.
+    clock.now = NOW - 1000;
+    store.createSend.mockResolvedValue({ row: { ...sendRow, destination: invoice }, created: true });
+    await expect(service.createSend(ACCOUNT, { destination: invoice })).resolves.toMatchObject({ kind: 'bolt11' });
+  });
+
+  describe('with a request id', () => {
+    const stored = { ...sendRow, destination: VALID_SPARK_ADDRESS, amountSats: 5, clientRequestId: REQUEST_ID };
+
+    it('stores the send under the id of the device, in lower case', async () => {
+      const { service, store } = setup();
+      store.createSend.mockResolvedValue({ row: stored, created: true });
+      await expect(
+        service.createSend(ACCOUNT, {
+          destination: VALID_SPARK_ADDRESS,
+          amountSats: 5,
+          clientRequestId: REQUEST_ID.toUpperCase(),
+        }),
+      ).resolves.toMatchObject({ id: ID, clientRequestId: REQUEST_ID });
+      expect(store.sendByClientRequest).toHaveBeenCalledWith(ACCOUNT, REQUEST_ID);
+      expect(store.createSend).toHaveBeenCalledWith(
+        ACCOUNT,
+        { destination: VALID_SPARK_ADDRESS, amountSats: 5, clientRequestId: REQUEST_ID, fiat: null, lnurl: null },
+        SPARK_LIMITS.maxOpenRequests,
+      );
+    });
+
+    it('answers the same send for the same request, whatever became of it, and stores nothing', async () => {
+      const { service, store } = setup();
+      for (const status of ['requested', 'prepared', 'published', 'failed', 'expired']) {
+        store.sendByClientRequest.mockResolvedValue({ ...stored, status });
+        await expect(
+          service.createSend(ACCOUNT, { destination: VALID_SPARK_ADDRESS, amountSats: 5, clientRequestId: REQUEST_ID }),
+        ).resolves.toMatchObject({ id: ID, status, clientRequestId: REQUEST_ID });
+      }
+      expect(store.createSend).not.toHaveBeenCalled();
+    });
+
+    it('answers the same send for an invoice that has expired since, and for a fiat amount without a fresh price', async () => {
+      const { service, store } = setup();
+      const invoice = bolt11Invoice({ timestamp: NOW / 1000 - 3600 });
+      store.sendByClientRequest.mockResolvedValue({ ...stored, destination: invoice, amountSats: null });
+      await expect(
+        service.createSend(ACCOUNT, { destination: invoice.toUpperCase(), clientRequestId: REQUEST_ID }),
+      ).resolves.toMatchObject({ id: ID, destination: invoice });
+      // The sats of a fiat amount were fixed by the first request: no price is read again.
+      const fiat = { amount: '10.50', currency: 'chf', price: 72514.31, priceTime: QUOTE.sourceTime };
+      store.sendByClientRequest.mockResolvedValue({ ...stored, amountSats: 14_480, fiat });
+      for (const amount of ['10.5', '10.50']) {
+        await expect(
+          service.createSend(ACCOUNT, {
+            destination: VALID_SPARK_ADDRESS,
+            amountFiat: { amount, currency: 'chf' },
+            clientRequestId: REQUEST_ID,
+          }),
+        ).resolves.toMatchObject({ id: ID, amountSats: 14_480, amountFiat: { amount: '10.50', currency: 'chf' } });
+      }
+      expect(store.quote).not.toHaveBeenCalled();
+      expect(store.createSend).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['another destination', { destination: sparkAddress(KEY_2G), amountSats: 5 }, stored],
+      ['another amount', { destination: VALID_SPARK_ADDRESS, amountSats: 6 }, stored],
+      [
+        'a fiat amount where sats were asked',
+        { destination: VALID_SPARK_ADDRESS, amountFiat: { amount: '1', currency: 'chf' } },
+        stored,
+      ],
+      [
+        'no amount where one was asked',
+        { destination: BOLT11_INVOICE },
+        { ...stored, destination: BOLT11_INVOICE, amountSats: 5 },
+      ],
+      [
+        'an amount where none was asked',
+        { destination: BOLT11_INVOICE, amountSats: 5 },
+        { ...stored, destination: BOLT11_INVOICE, amountSats: null },
+      ],
+      [
+        'sats where a fiat amount was asked',
+        { destination: VALID_SPARK_ADDRESS, amountSats: 14_480 },
+        { ...stored, amountSats: 14_480, fiat: { amount: '10.50', currency: 'chf', price: 1, priceTime: AT } },
+      ],
+      [
+        'another fiat amount',
+        { destination: VALID_SPARK_ADDRESS, amountFiat: { amount: '10.51', currency: 'chf' } },
+        { ...stored, amountSats: 14_480, fiat: { amount: '10.50', currency: 'chf', price: 1, priceTime: AT } },
+      ],
+      [
+        'another currency',
+        { destination: VALID_SPARK_ADDRESS, amountFiat: { amount: '10.50', currency: 'eur' } },
+        { ...stored, amountSats: 14_480, fiat: { amount: '10.50', currency: 'chf', price: 1, priceTime: AT } },
+      ],
+    ])('answers 409 SparkRequestIdConflict for the same id with %s', async (_label, request, row) => {
+      const { service, store } = setup();
+      store.sendByClientRequest.mockResolvedValue(row);
+      expect(await code(service.createSend(ACCOUNT, { ...request, clientRequestId: REQUEST_ID }))).toEqual({
+        status: 409,
+        code: 'SparkRequestIdConflict',
+      });
+      expect(store.createSend).not.toHaveBeenCalled();
+    });
+
+    it('answers the send of a request with the same id that was stored a moment before', async () => {
+      const { service, store } = setup();
+      // Not there at the lookup, there at the insert: the store answers the first request's row.
+      store.createSend.mockResolvedValue({ row: stored, created: false });
+      await expect(
+        service.createSend(ACCOUNT, { destination: VALID_SPARK_ADDRESS, amountSats: 5, clientRequestId: REQUEST_ID }),
+      ).resolves.toMatchObject({ id: ID });
+      expect(
+        await code(
+          service.createSend(ACCOUNT, { destination: VALID_SPARK_ADDRESS, amountSats: 6, clientRequestId: REQUEST_ID }),
+        ),
+      ).toEqual({ status: 409, code: 'SparkRequestIdConflict' });
+    });
+  });
+
+  describe('with an amount in fiat', () => {
+    const request = { destination: VALID_SPARK_ADDRESS, amountFiat: { amount: '10.50', currency: 'chf' } };
+
+    it('converts the amount to sats once, rounded up, and stores the amount and the price', async () => {
+      const { service, store } = setup();
+      store.quote.mockResolvedValue(QUOTE);
+      const fiat = { amount: '10.50', currency: 'chf', price: 72514.31, priceTime: QUOTE.sourceTime };
+      store.createSend.mockResolvedValue({
+        row: { ...sendRow, destination: VALID_SPARK_ADDRESS, amountSats: 14_480, fiat },
+        created: true,
+      });
+      await expect(service.createSend(ACCOUNT, request)).resolves.toMatchObject({
+        amountSats: 14_480,
+        amountFiat: { amount: '10.50', currency: 'chf' },
+        rate: { currency: 'chf', price: 72514.31, time: QUOTE.sourceTime.toISOString() },
+      });
+      expect(store.quote).toHaveBeenCalledWith('chf');
+      // 10.50 / 72514.31 BTC = 14479.9... sats: 14480 cover the amount, 14479 would not.
+      expect(store.createSend).toHaveBeenCalledWith(
+        ACCOUNT,
+        { destination: VALID_SPARK_ADDRESS, amountSats: 14_480, clientRequestId: null, fiat, lnurl: null },
+        SPARK_LIMITS.maxOpenRequests,
+      );
+    });
+
+    it('takes a fiat amount for an invoice without an amount, and as the amount a Spark address needs', async () => {
+      const { service, store } = setup();
+      store.quote.mockResolvedValue(QUOTE);
+      store.createSend.mockResolvedValue({ row: sendRow, created: true });
+      await service.createSend(ACCOUNT, { destination: BOLT11_INVOICE, amountFiat: { amount: '1', currency: 'chf' } });
+      expect(store.createSend).toHaveBeenLastCalledWith(
+        ACCOUNT,
+        expect.objectContaining({ destination: BOLT11_INVOICE, amountSats: 1380 }),
+        SPARK_LIMITS.maxOpenRequests,
+      );
+    });
+
+    it('answers 503 PricesNotSynced without a price, and once the price is older than 60 seconds', async () => {
+      const { service, store, clock } = setup();
+      expect(await code(service.createSend(ACCOUNT, request))).toEqual({ status: 503, code: 'PricesNotSynced' });
+      store.quote.mockResolvedValue(QUOTE);
+      clock.now = QUOTE.syncedAt.getTime() + 60_001;
+      expect(await code(service.createSend(ACCOUNT, request))).toEqual({ status: 503, code: 'PricesNotSynced' });
+      expect(store.createSend).not.toHaveBeenCalled();
+      // At exactly 60 seconds the price still counts as fresh, as on GET /v1/wallet/prices.
+      clock.now = QUOTE.syncedAt.getTime() + 60_000;
+      store.createSend.mockResolvedValue({ row: sendRow, created: true });
+      await expect(service.createSend(ACCOUNT, request)).resolves.toMatchObject({ id: ID });
+    });
+
+    it('answers 400 SparkAmountConflict for an amount in sats and in fiat at once', async () => {
+      const { service, store } = setup();
+      expect(await code(service.createSend(ACCOUNT, { ...request, amountSats: 5 }))).toEqual({
+        status: 400,
+        code: 'SparkAmountConflict',
+      });
+      // Before anything is read, also for a request id the account used before.
+      expect(
+        await code(service.createSend(ACCOUNT, { ...request, amountSats: 5, clientRequestId: REQUEST_ID })),
+      ).toEqual({ status: 400, code: 'SparkAmountConflict' });
+      expect(store.sendByClientRequest).not.toHaveBeenCalled();
+      expect(store.quote).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['a number as amount', { amount: 10.5, currency: 'chf' }],
+      ['an amount of zero', { amount: '0.00', currency: 'chf' }],
+      ['three decimal places', { amount: '1.005', currency: 'chf' }],
+      ['a negative amount', { amount: '-1', currency: 'chf' }],
+      ['an exponent', { amount: '1e3', currency: 'chf' }],
+      ['ten digits before the point', { amount: '1000000000', currency: 'chf' }],
+      ['a leading zero', { amount: '01', currency: 'chf' }],
+      ['no amount', { currency: 'chf' }],
+      ['an unknown currency', { amount: '1', currency: 'gbp' }],
+      ['a currency in upper case', { amount: '1', currency: 'CHF' }],
+      ['no currency', { amount: '1' }],
+      ['an empty object', {}],
+      ['null', null],
+      ['a string', '10.50 chf'],
+    ])('answers 400 SparkAmountInvalid for %s', async (_label, amountFiat) => {
+      const { service, store } = setup();
+      store.quote.mockResolvedValue(QUOTE);
+      expect(await code(service.createSend(ACCOUNT, { destination: VALID_SPARK_ADDRESS, amountFiat }))).toEqual({
+        status: 400,
+        code: 'SparkAmountInvalid',
+      });
+      expect(store.quote).not.toHaveBeenCalled();
+      expect(store.createSend).not.toHaveBeenCalled();
+    });
+
+    it('answers 400 SparkAmountInvalid when the amount is worth more than all bitcoin', async () => {
+      const { service, store } = setup();
+      store.quote.mockResolvedValue({ ...QUOTE, price: 0.01 });
+      expect(
+        await code(
+          service.createSend(ACCOUNT, {
+            destination: VALID_SPARK_ADDRESS,
+            amountFiat: { amount: '999999999.99', currency: 'usd' },
+          }),
+        ),
+      ).toEqual({ status: 400, code: 'SparkAmountInvalid' });
+      expect(store.createSend).not.toHaveBeenCalled();
+    });
+  });
+
+  it('lists the sends that are not final and those that ended in the last 24 hours, each as GET send answers it', async () => {
+    const { service, store } = setup();
+    await expect(service.sends(ACCOUNT)).resolves.toEqual({ sends: [] });
+    expect(store.listSends).toHaveBeenLastCalledWith(ACCOUNT, false, {
+      unfinished: 50,
+      final: 20,
+      finalSeconds: 86_400,
+    });
+    const rows = [
+      { ...sendRow, destination: VALID_SPARK_ADDRESS, clientRequestId: REQUEST_ID },
+      { ...sendRow, id: OPEN_ID, destination: BOLT11_INVOICE, status: 'published', publishedAt: AT },
+    ];
+    store.listSends.mockResolvedValue(rows);
+    store.send.mockResolvedValueOnce(rows[0]).mockResolvedValueOnce(rows[1]);
+    const listed = await service.sends(ACCOUNT, true);
+    expect(store.listSends).toHaveBeenLastCalledWith(ACCOUNT, true, {
+      unfinished: 50,
+      final: 20,
+      finalSeconds: 86_400,
+    });
+    // The same shape as the single send, field for field.
+    expect(listed).toEqual({ sends: [await service.send(ACCOUNT, ID), await service.send(ACCOUNT, OPEN_ID)] });
+    expect(listed.sends[0]).toMatchObject({ id: ID, kind: 'sparkAddress', clientRequestId: REQUEST_ID, rate: null });
+    expect(listed.sends[1]).toMatchObject({ id: OPEN_ID, kind: 'bolt11', status: 'published' });
+    expect(SPARK_LIMITS).toMatchObject({
+      maxListedUnfinishedSends: 50,
+      maxListedFinalSends: 20,
+      listedFinalSeconds: 86_400,
+    });
+  });
+
+  describe('renewing a send', () => {
+    const requested = {
+      ...sendRow,
+      destination: VALID_SPARK_ADDRESS,
+      status: 'requested',
+      package: null,
+      amountSat: null,
+      feeSat: null,
+      target: null,
+      preparedAt: null,
+      expiresAt: null,
+    };
+
+    it('sends a prepared send back to be prepared again and answers it', async () => {
+      const { service, store } = setup();
+      store.send
+        .mockResolvedValueOnce({ ...sendRow, destination: VALID_SPARK_ADDRESS })
+        .mockResolvedValueOnce(requested);
+      await expect(service.renewSend(ACCOUNT, ID)).resolves.toMatchObject({
+        id: ID,
+        status: 'requested',
+        package: null,
+        expiresAt: null,
+      });
+      expect(store.renewSend).toHaveBeenCalledWith(ACCOUNT, ID, SPARK_LIMITS.maxOpenRequests);
+    });
+
+    it.each([
+      ['whose package has run out', { status: 'prepared', expiresAt: new Date(NOW - 1000) }],
+      ['the sync service set expired', { status: 'expired', expiresAt: new Date(NOW - 1000) }],
+      ['to an invoice that is still valid', { status: 'prepared', destination: BOLT11_INVOICE }],
+    ])('renews a send %s', async (_label, row) => {
+      const { service, store } = setup();
+      store.send
+        .mockResolvedValueOnce({ ...sendRow, destination: VALID_SPARK_ADDRESS, ...row })
+        .mockResolvedValueOnce(requested);
+      await expect(service.renewSend(ACCOUNT, ID)).resolves.toMatchObject({ status: 'requested' });
+      expect(store.renewSend).toHaveBeenCalledTimes(1);
+    });
+
+    it('answers a send that is requested already as it is, so the request can be sent again', async () => {
+      const { service, store } = setup();
+      store.send.mockResolvedValue(requested);
+      await expect(service.renewSend(ACCOUNT, ID)).resolves.toMatchObject({ id: ID, status: 'requested' });
+      expect(store.renewSend).not.toHaveBeenCalled();
+    });
+
+    it('answers 404 SparkRequestNotFound for a send the account does not have', async () => {
+      const { service, store } = setup();
+      expect(await code(service.renewSend(ACCOUNT, ID))).toEqual({ status: 404, code: 'SparkRequestNotFound' });
+      expect(store.renewSend).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['signed', { status: 'signed', signedAt: AT }],
+      ['publishing', { status: 'publishing', signedAt: AT }],
+      ['published', { status: 'published', signedAt: AT, publishedAt: AT }],
+      ['unknown', { status: 'unknown', signedAt: AT }],
+      ['failed', { status: 'failed', errorCode: 'insufficient-funds' }],
+      ['refused', { status: 'refused', errorCode: 'user-declined' }],
+      ['expired after its signature', { status: 'expired', signedAt: AT }],
+    ])('answers 409 SparkRequestClosed for a send that is %s, and changes nothing', async (_label, row) => {
+      const { service, store } = setup();
+      store.send.mockResolvedValue({ ...sendRow, destination: VALID_SPARK_ADDRESS, ...row });
+      expect(await code(service.renewSend(ACCOUNT, ID))).toEqual({ status: 409, code: 'SparkRequestClosed' });
+      expect(store.renewSend).not.toHaveBeenCalled();
+    });
+
+    it('answers 410 SparkInvoiceExpired when the invoice itself has expired, from the second it does', async () => {
+      const { service, store, clock } = setup();
+      const invoice = bolt11Invoice({ timestamp: NOW / 1000 - 3600 });
+      store.send.mockResolvedValue({ ...sendRow, destination: invoice, expiresAt: new Date(NOW - 1000) });
+      expect(await code(service.renewSend(ACCOUNT, ID))).toEqual({ status: 410, code: 'SparkInvoiceExpired' });
+      store.send.mockResolvedValue({ ...sendRow, destination: invoice, status: 'expired' });
+      expect(await code(service.renewSend(ACCOUNT, ID))).toEqual({ status: 410, code: 'SparkInvoiceExpired' });
+      expect(store.renewSend).not.toHaveBeenCalled();
+      clock.now = NOW - 1000;
+      store.send
+        .mockResolvedValueOnce({ ...sendRow, destination: invoice })
+        .mockResolvedValueOnce({ ...requested, destination: invoice });
+      await expect(service.renewSend(ACCOUNT, ID)).resolves.toMatchObject({ status: 'requested', kind: 'bolt11' });
+    });
+
+    it.each([
+      ['gone', undefined, { status: 404, code: 'SparkRequestNotFound' }],
+      ['signed meanwhile', { ...sendRow, status: 'signed', signedAt: AT }, { status: 409, code: 'SparkRequestClosed' }],
+      ['refused meanwhile', { ...sendRow, status: 'refused' }, { status: 409, code: 'SparkRequestClosed' }],
+      [
+        'expired after a signature',
+        { ...sendRow, status: 'expired', signedAt: AT },
+        { status: 409, code: 'SparkRequestClosed' },
+      ],
+    ])('names why a renewal changed nothing: %s', async (_label, after, expected) => {
+      const { service, store } = setup();
+      store.renewSend.mockResolvedValue(false);
+      store.send.mockResolvedValueOnce({ ...sendRow, destination: VALID_SPARK_ADDRESS }).mockResolvedValue(after);
+      expect(await code(service.renewSend(ACCOUNT, ID))).toEqual(expected);
+    });
+
+    it('answers the send when another request renewed it meanwhile', async () => {
+      const { service, store } = setup();
+      store.renewSend.mockResolvedValue(false);
+      store.send.mockResolvedValueOnce({ ...sendRow, destination: VALID_SPARK_ADDRESS }).mockResolvedValue(requested);
+      await expect(service.renewSend(ACCOUNT, ID)).resolves.toMatchObject({ status: 'requested' });
+    });
+
+    it('answers 409 SparkInvoiceSendOpen with the send that holds the invoice of an expired send by now', async () => {
+      const { service, store } = setup();
+      const expired = { ...sendRow, destination: BOLT11_INVOICE, status: 'expired' };
+      store.renewSend.mockResolvedValue(false);
+      store.send.mockResolvedValue(expired);
+      store.unsettledSendTo.mockResolvedValue(OPEN_ID);
+      const error = await service.renewSend(ACCOUNT, ID).catch((caught) => caught);
+      expect((error as HttpException).getResponse()).toEqual({
+        statusCode: 409,
+        code: 'SparkInvoiceSendOpen',
+        message: 'SparkInvoiceSendOpen',
+        sendId: OPEN_ID,
+      });
+      expect(store.unsettledSendTo).toHaveBeenCalledWith(ACCOUNT, BOLT11_INVOICE);
+    });
+
+    it('answers 429 SparkTooManyOpenRequests for an expired send at the open cap', async () => {
+      const { service, store } = setup();
+      store.renewSend.mockResolvedValue(false);
+      store.send.mockResolvedValue({ ...sendRow, destination: VALID_SPARK_ADDRESS, status: 'expired' });
+      expect(await code(service.renewSend(ACCOUNT, ID))).toEqual({ status: 429, code: 'SparkTooManyOpenRequests' });
+    });
   });
 
   it('reads a send request of the account', async () => {
@@ -536,7 +1381,29 @@ describe('SparkService payments, receive and send', () => {
       status: 'signed',
       signedAt: AT.toISOString(),
     });
-    expect(store.signSend).toHaveBeenCalledWith(ACCOUNT, ID, { type: 'transfer' });
+    expect(store.signSend).toHaveBeenCalledWith(ACCOUNT, ID, { type: 'transfer' }, false);
+  });
+
+  it('stores a signature of 74,664 bytes, the size of an answer over 14 leaves', async () => {
+    const { service, store } = setup();
+    store.send.mockResolvedValue({ ...sendRow, status: 'signed', signedAt: AT });
+    const signature = answerOfBytes(LEAF_SWAP_ANSWER_BYTES);
+    await expect(service.signSend(ACCOUNT, ID, signature)).resolves.toMatchObject({ status: 'signed' });
+    expect(store.signSend).toHaveBeenCalledWith(ACCOUNT, ID, signature, false);
+  });
+
+  it('stores a signature of exactly 512 KiB and refuses one byte more', async () => {
+    const { service, store } = setup();
+    store.send.mockResolvedValue({ ...sendRow, status: 'signed', signedAt: AT });
+    const largest = answerOfBytes(ANSWER_LIMIT_BYTES);
+    await expect(service.signSend(ACCOUNT, ID, largest)).resolves.toMatchObject({ status: 'signed' });
+    expect(store.signSend).toHaveBeenCalledTimes(1);
+    expect(store.signSend).toHaveBeenCalledWith(ACCOUNT, ID, largest, false);
+    expect(await code(service.signSend(ACCOUNT, ID, answerOfBytes(ANSWER_LIMIT_BYTES + 1)))).toEqual({
+      status: 413,
+      code: 'SparkAnswerTooLarge',
+    });
+    expect(store.signSend).toHaveBeenCalledTimes(1);
   });
 
   it('refuses a signature that is too large', async () => {
@@ -553,11 +1420,88 @@ describe('SparkService payments, receive and send', () => {
     ['prepared but expired', sendRow, { status: 410, code: 'SparkRequestExpired' }],
     ['not prepared', { ...sendRow, status: 'requested' }, { status: 409, code: 'SparkRequestClosed' }],
     ['already signed', { ...sendRow, status: 'signed' }, { status: 409, code: 'SparkRequestClosed' }],
+    [
+      'prepared without a package, waiting for its swap',
+      { ...sendRow, package: null, signContext: null, swapSats: 1100 },
+      { status: 409, code: 'SparkRequestClosed' },
+    ],
   ])('names why a signature was not stored: %s', async (_label, row, expected) => {
     const { service, store } = setup();
     store.signSend.mockResolvedValue(false);
     store.send.mockResolvedValue(row);
     expect(await code(service.signSend(ACCOUNT, ID, {}))).toEqual(expected);
+  });
+
+  describe('a send that needs a leaf swap first', () => {
+    const waiting = { ...sendRow, package: null, signContext: null, swapSats: 1100, confirmedAt: null };
+
+    it('answers the swap the user confirms with amount and fee, and no package before it', async () => {
+      const { service, store } = setup();
+      store.send.mockResolvedValue(waiting);
+      await expect(service.send(ACCOUNT, ID)).resolves.toMatchObject({
+        status: 'prepared',
+        package: null,
+        signContext: null,
+        amountSat: 1000,
+        feeSat: 3,
+        swap: { sats: 1100, confirmedAt: null },
+      });
+      const view = (await service.send(ACCOUNT, ID)) as Record<string, unknown>;
+      // The row's own names for the swap are not answered next to `swap`.
+      expect(Object.keys(view)).not.toEqual(expect.arrayContaining(['swapSats']));
+      expect(Object.keys(view)).not.toEqual(expect.arrayContaining(['confirmedAt']));
+    });
+
+    it('stores the confirmation and answers the send with it', async () => {
+      const { service, store } = setup();
+      store.confirmSend.mockResolvedValue(true);
+      store.send.mockResolvedValue({ ...waiting, confirmedAt: AT });
+      await expect(service.confirmSend(ACCOUNT, ID)).resolves.toMatchObject({
+        id: ID,
+        swap: { sats: 1100, confirmedAt: AT.toISOString() },
+      });
+      expect(store.confirmSend.mock.calls).toEqual([[ACCOUNT, ID]]);
+    });
+
+    it('answers a send that is confirmed already as it is: the confirmation is stored once', async () => {
+      const { service, store } = setup();
+      store.confirmSend.mockResolvedValue(false);
+      // Confirmed before, with or without its package by now.
+      store.send.mockResolvedValue({ ...waiting, confirmedAt: AT });
+      await expect(service.confirmSend(ACCOUNT, ID)).resolves.toMatchObject({
+        package: null,
+        swap: { sats: 1100, confirmedAt: AT.toISOString() },
+      });
+      store.send.mockResolvedValue({ ...sendRow, swapSats: 1100, confirmedAt: AT });
+      await expect(service.confirmSend(ACCOUNT, ID)).resolves.toMatchObject({
+        package: { type: 'transfer' },
+        swap: { sats: 1100, confirmedAt: AT.toISOString() },
+      });
+    });
+
+    it.each([
+      ['unknown', undefined, { status: 404, code: 'SparkRequestNotFound' }],
+      ['not prepared yet', { ...waiting, status: 'requested' }, { status: 409, code: 'SparkRequestClosed' }],
+      ['failed', { ...waiting, status: 'failed' }, { status: 409, code: 'SparkRequestClosed' }],
+      [
+        'confirmed, then signed',
+        { ...waiting, status: 'signed', confirmedAt: AT },
+        { status: 409, code: 'SparkRequestClosed' },
+      ],
+      ['run out before the confirmation', waiting, { status: 410, code: 'SparkRequestExpired' }],
+    ])('names why a confirmation was not stored: %s', async (_label, row, expected) => {
+      const { service, store } = setup();
+      store.confirmSend.mockResolvedValue(false);
+      store.send.mockResolvedValue(row);
+      expect(await code(service.confirmSend(ACCOUNT, ID))).toEqual(expected);
+    });
+
+    it('answers a prepared send with its package as it is: the device confirms every send before it signs', async () => {
+      const { service, store } = setup();
+      store.confirmSend.mockResolvedValue(false);
+      store.send.mockResolvedValue(sendRow);
+      await expect(service.confirmSend(ACCOUNT, ID)).resolves.toMatchObject({ id: ID, status: 'prepared' });
+    });
   });
 
   it('closes a prepared send the device will not sign with its code', async () => {
@@ -588,59 +1532,5 @@ describe('SparkService defaults', () => {
     store.pendingSignRequests.mockResolvedValueOnce([]).mockResolvedValue([signRequest]);
     const service = new SparkService(store as unknown as SparkStore, CONFIRMATION_OFF);
     await expect(service.signRequests(ACCOUNT, 1)).resolves.toMatchObject({ requests: [{ id: ID }] });
-  });
-});
-
-// Feature `transactionPasskeyConfirmation` (README.md, "Transaction confirmation"): a Spark send takes no passkey
-// confirmation yet, so while the feature is on it fails closed. Every other feature is on in both positions.
-describe('SparkService send while transactionPasskeyConfirmation is on', () => {
-  const ON = featuresWith({ transactionPasskeyConfirmation: true });
-
-  it('refuses a new send with 403 TransactionConfirmationRequired and stores nothing', async () => {
-    const { service, store } = setup(undefined, ON);
-    for (const request of [
-      { destination: BOLT11_INVOICE },
-      { destination: VALID_SPARK_ADDRESS, amountSats: 5 },
-      // Refused before the destination is read: also a send that would be refused for its destination.
-      { destination: 'alice@lightning.example' },
-    ]) {
-      expect(await code(service.createSend(ACCOUNT, request))).toEqual({
-        status: 403,
-        code: 'TransactionConfirmationRequired',
-      });
-    }
-    expect(store.createSend).not.toHaveBeenCalled();
-    expect(store.hasUnsettledSendTo).not.toHaveBeenCalled();
-  });
-
-  it('refuses the signature of a prepared package with 403 TransactionConfirmationRequired and signs nothing', async () => {
-    const { service, store } = setup(undefined, ON);
-    store.send.mockResolvedValue(sendRow);
-    for (const signature of [{ type: 'transfer' }, 'x'.repeat(SPARK_LIMITS.maxAnswerBytes)]) {
-      expect(await code(service.signSend(ACCOUNT, ID, signature))).toEqual({
-        status: 403,
-        code: 'TransactionConfirmationRequired',
-      });
-    }
-    // Nothing is set to `signed`, so the sync service has nothing to publish; nothing is read either.
-    expect(store.signSend).not.toHaveBeenCalled();
-    expect(store.send).not.toHaveBeenCalled();
-  });
-
-  it('still lets the device refuse a prepared package and read its sends', async () => {
-    const { service, store } = setup(undefined, ON);
-    store.send.mockResolvedValue({ ...sendRow, status: 'refused', errorCode: 'user-declined' });
-    await expect(service.refuseSend(ACCOUNT, ID, 'user-declined')).resolves.toMatchObject({ status: 'refused' });
-    expect(store.refuseSend).toHaveBeenCalledWith(ACCOUNT, ID, 'user-declined');
-    await expect(service.send(ACCOUNT, ID)).resolves.toMatchObject({ status: 'refused' });
-  });
-
-  it('sends as before while the feature is off', async () => {
-    const { service, store } = setup(undefined, CONFIRMATION_OFF);
-    store.createSend.mockResolvedValue(sendRow);
-    await expect(service.createSend(ACCOUNT, { destination: BOLT11_INVOICE })).resolves.toMatchObject({ id: ID });
-    store.send.mockResolvedValue({ ...sendRow, status: 'signed', signedAt: AT });
-    await expect(service.signSend(ACCOUNT, ID, { type: 'transfer' })).resolves.toMatchObject({ status: 'signed' });
-    expect(store.signSend).toHaveBeenCalledWith(ACCOUNT, ID, { type: 'transfer' });
   });
 });

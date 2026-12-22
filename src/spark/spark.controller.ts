@@ -16,9 +16,14 @@ import {
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { Response } from 'express';
 import { AuthenticatedRequest, SessionGuard } from '../auth/session.guard';
+import { RequireWalletNetwork, WalletNetworkGuard } from '../config/wallet-network.guard';
+import { WalletNetwork, WalletNetworks } from '../config/wallet-networks';
 import { SparkFamilyGuard } from './spark-family.guard';
+import { SparkReceiveNetworkGuard, SparkSendNetworkGuard } from './spark-network.guard';
+import { SPARK_WALLET_NETWORKS, sparkPaymentNetworks, sparkReceiveNetwork, storedSendNetwork } from './spark-networks';
 import {
   AnswerSignRequestDto,
+  ConfirmSparkSendDto,
   CreateSparkReceiveDto,
   CreateSparkSendDto,
   RefuseSignRequestDto,
@@ -26,6 +31,7 @@ import {
   SignSparkSendDto,
   SparkIdentityChallengeDto,
   SparkPaymentsQueryDto,
+  SparkSendsQueryDto,
   StartSparkSessionDto,
   queryNumber,
 } from './spark.dto';
@@ -34,15 +40,34 @@ import { SparkService } from './spark.service';
 /**
  * The Spark routes of the device (docs/spark-spike.md, step S1). Every route answers from the database of wallet-api
  * only; the sync service runs the Breez SDK and talks to Spark (docs/architecture-rule.md). All of them answer 403
- * `WalletFamilyDisabled` while the spark family is off, before the session token is checked or looked up.
+ * `WalletFamilyDisabled` while the spark family is off, before the session token is checked or looked up, and 403
+ * `WalletNetworkDisabled` while the networks Spark and Lightning are both switched off (README.md, "Wallet networks"):
+ * the session, the state, the sign requests and the payments belong to the one Spark wallet both run on. A receive or a
+ * send of one network is refused while that network is switched off, and so are reading and signing a stored one.
  */
 @ApiTags('spark')
 @ApiBearerAuth()
 // The family check comes first: while spark is off, every route answers 403 before any token check or lookup.
-@UseGuards(SparkFamilyGuard, SessionGuard)
+@RequireWalletNetwork(...SPARK_WALLET_NETWORKS)
+@UseGuards(SparkFamilyGuard, WalletNetworkGuard, SessionGuard)
 @Controller('wallet/spark')
 export class SparkController {
-  constructor(private readonly spark: SparkService) {}
+  constructor(
+    private readonly spark: SparkService,
+    private readonly networks: WalletNetworks,
+  ) {}
+
+  /** 403 `WalletNetworkDisabled` for a stored receive or send of a network that is switched off now. */
+  private refuseSwitchedOff(network: WalletNetwork | undefined): void {
+    if (network) {
+      this.networks.assertSwitchedOn(network);
+    }
+  }
+
+  /** Reads the account's send (404 as `GET send/:id`) and refuses it while its network is switched off. */
+  private async refuseStoredSend(accountId: string, id: string): Promise<void> {
+    this.refuseSwitchedOff(storedSendNetwork((await this.spark.send(accountId, id)).destination));
+  }
 
   @Post('identity-challenge')
   identityChallenge(@Req() request: AuthenticatedRequest, @Body() dto: SparkIdentityChallengeDto) {
@@ -104,38 +129,97 @@ export class SparkController {
     await this.spark.refuseSignRequest(request.walletAccountId as string, id, dto.code);
   }
 
+  // Only the payments of networks that are switched on (`sparkPaymentNetworks`); `offset` and `limit` still count the
+  // stored rows, so a page may hold fewer entries and the next page goes on after the rows left out.
   @Get('payments')
-  payments(@Req() request: AuthenticatedRequest, @Query() query: SparkPaymentsQueryDto) {
-    return this.spark.payments(request.walletAccountId as string, queryNumber(query.offset), queryNumber(query.limit));
+  async payments(@Req() request: AuthenticatedRequest, @Query() query: SparkPaymentsQueryDto) {
+    const answer = await this.spark.payments(
+      request.walletAccountId as string,
+      queryNumber(query.offset),
+      queryNumber(query.limit),
+    );
+    return {
+      ...answer,
+      payments: answer.payments.filter((payment) =>
+        sparkPaymentNetworks(payment.kind).every((network) => this.networks.isSwitchedOn(network)),
+      ),
+    };
   }
 
   @Post('receive')
+  @UseGuards(SparkReceiveNetworkGuard)
   createReceive(@Req() request: AuthenticatedRequest, @Body() dto: CreateSparkReceiveDto) {
     return this.spark.createReceive(request.walletAccountId as string, dto);
   }
 
   @Get('receive/:id')
-  receive(@Req() request: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) {
-    return this.spark.receive(request.walletAccountId as string, id);
+  async receive(@Req() request: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) {
+    const view = await this.spark.receive(request.walletAccountId as string, id);
+    this.refuseSwitchedOff(sparkReceiveNetwork(view.method));
+    return view;
   }
 
   @Post('send')
+  @UseGuards(SparkSendNetworkGuard)
   createSend(@Req() request: AuthenticatedRequest, @Body() dto: CreateSparkSendDto) {
     return this.spark.createSend(request.walletAccountId as string, dto);
   }
 
-  @Get('send/:id')
-  send(@Req() request: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) {
-    return this.spark.send(request.walletAccountId as string, id);
+  // Only the sends of networks that are switched on, as `GET send/:id` answers them.
+  @Get('sends')
+  async sends(@Req() request: AuthenticatedRequest, @Query() query: SparkSendsQueryDto) {
+    const answer = await this.spark.sends(request.walletAccountId as string, query.open === 'true');
+    return {
+      ...answer,
+      sends: answer.sends.filter((send) => {
+        const network = storedSendNetwork(send.destination);
+        return network === undefined || this.networks.isSwitchedOn(network);
+      }),
+    };
   }
 
+  @Get('send/:id')
+  async send(@Req() request: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) {
+    const view = await this.spark.send(request.walletAccountId as string, id);
+    this.refuseSwitchedOff(storedSendNetwork(view.destination));
+    return view;
+  }
+
+  // A prepared send of a network that is switched off now is not signed, so the sync service never publishes it; the
+  // device can still refuse it (`send/:id/refusal`), which only closes it.
   @Post('send/:id/signature')
-  signSend(
+  async signSend(
     @Req() request: AuthenticatedRequest,
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: SignSparkSendDto,
   ) {
-    return this.spark.signSend(request.walletAccountId as string, id, dto.signature);
+    const accountId = request.walletAccountId as string;
+    await this.refuseStoredSend(accountId, id);
+    return this.spark.signSend(accountId, id, dto.signature);
+  }
+
+  /** No body: the send goes back to be prepared again as it was requested; not for a network that is switched off. */
+  @Post('send/:id/renew')
+  async renewSend(@Req() request: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) {
+    const accountId = request.walletAccountId as string;
+    await this.refuseStoredSend(accountId, id);
+    return this.spark.renewSend(accountId, id);
+  }
+
+  /**
+   * The user confirmed the prepared send: while `transactionPasskeyConfirmation` is on with its `confirmation`, which is
+   * checked and used up before the device signs anything; a send that needs a leaf swap is then swapped once. A send of
+   * a network that is switched off is refused before its confirmation is used up.
+   */
+  @Post('send/:id/confirm')
+  async confirmSend(
+    @Req() request: AuthenticatedRequest,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: ConfirmSparkSendDto,
+  ) {
+    const accountId = request.walletAccountId as string;
+    await this.refuseStoredSend(accountId, id);
+    return this.spark.confirmSend(accountId, id, request.walletSessionKey, dto.confirmation);
   }
 
   @Post('send/:id/refusal')

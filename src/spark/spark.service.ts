@@ -1,10 +1,43 @@
+import { createHash } from 'node:crypto';
 import { decodeSparkAddress } from '../addresses/spark-address';
+import type { ConfirmationBegin, TransactionConfirmations } from '../bitcoin/transaction-confirmations';
+import type { ClientKeys } from '../common/client-key.service';
 import { WalletErrors, walletError } from '../common/wallet-error';
 import { WalletFeatures } from '../config/wallet-features';
-import { classifySparkDestination } from './spark-destination';
+import type { SparkConfirmationTarget } from '../passkey/transaction-confirmation';
+import { UsableConfirmation, useTransactionConfirmation } from '../passkey/transaction-confirmation-use';
+import { priceFreshness } from '../prices/price-freshness';
+import { QUOTE_FRESH_MS } from '../prices/price-periods';
+import { bolt11ExpiresAt } from './bolt11';
+import { BalanceFiat, balanceFiat } from './spark-balance-fiat';
+import { SparkInput, readSparkDestination, readSparkInput, sparkDestinationKind } from './spark-destination';
+import { FiatAmount, fiatToSats, readFiatAmount, sameFiatAmount } from './spark-fiat';
 import { SparkIdentityProof, SparkIdentityProofs, SparkIdentityPurpose } from './spark-identity-proof';
+import { receiveStatus } from './spark-receive';
 import { SPARK_SESSION_LIVE_SECONDS } from './spark-session';
-import { PaymentRow, ReceiveRow, SendRow, SignRequestRow, SparkStore, isOpenIdentityConflict } from './spark.store';
+import {
+  PaymentRow,
+  ReceiveRow,
+  SendFiat,
+  SendLnurl,
+  SendRow,
+  SignRequestRow,
+  SparkStore,
+  isOpenIdentityConflict,
+} from './spark.store';
+
+/**
+ * What `POST /v1/wallet/spark/send` takes: the destination and at most one of the two amounts, or instead of the
+ * destination the id of a resolved LNURL lookup (`lookupId`), whose invoice is paid.
+ */
+export type SparkSendRequest = {
+  destination?: string;
+  lookupId?: string;
+  amountSats?: number;
+  /** `{ amount, currency }`; checked here, so a malformed one answers 400 `SparkAmountInvalid`. */
+  amountFiat?: unknown;
+  clientRequestId?: string;
+};
 
 export const SPARK_LIMITS = {
   /** Open receive requests, and open sends (requested, prepared, signed or publishing), per account. */
@@ -15,18 +48,36 @@ export const SPARK_LIMITS = {
   pollIntervalMs: 250,
   /** Sign requests handed out per poll. */
   signRequestBatch: 20,
-  /** Largest serialized answer or package signature. */
-  maxAnswerBytes: 64 * 1024,
+  /**
+   * Largest serialized answer or package signature: 512 KiB. An answer grows with the number of leaves it covers: the
+   * answer to `prepareClaim` for a swap of 14 leaves was 74,664 bytes, and under the former 64 KiB limit every retry
+   * was refused, so the send never ended. The request body that carries the largest answer (`{"answer":…}` or
+   * `{"signature":…}`, at most 14 bytes more) stays far below the 1 MB JSON body limit of `src/app-setup.ts`.
+   */
+  maxAnswerBytes: 512 * 1024,
   /** A session not seen for this long is not live; the sync service closes its SDK instance. */
   sessionLiveSeconds: SPARK_SESSION_LIVE_SECONDS,
   defaultPaymentsLimit: 20,
+  /** Sends that are not final answered by the send list: the open cap and room for sends with an unknown outcome. */
+  maxListedUnfinishedSends: 50,
+  /** Final sends answered by the send list: those that ended last. */
+  maxListedFinalSends: 20,
+  /** A final send stays in the send list for this long after it became final. */
+  listedFinalSeconds: 24 * 60 * 60,
 } as const;
 
 export type SparkSessionView = { live: boolean; startedAt: string; lastSeenAt: string };
 
 export type SparkStateView = {
   session: SparkSessionView | null;
-  wallet: { status: string; errorCode: string | null; balanceSats: number | null; syncedAt: string | null };
+  wallet: {
+    status: string;
+    errorCode: string | null;
+    balanceSats: number | null;
+    /** The value of the balance in chf, eur and usd at the current prices; null while there is no balance. */
+    balanceFiat: BalanceFiat | null;
+    syncedAt: string | null;
+  };
 };
 
 function iso(date: Date | null): string | null {
@@ -46,17 +97,117 @@ function signRequestView(row: SignRequestRow) {
   };
 }
 
-function paymentView(row: PaymentRow) {
-  return { ...row, paidAt: iso(row.paidAt) };
-}
+/**
+ * A payment as `GET /v1/wallet/spark/payments` answers it (README.md, "Spark payments"): a stable shape of this
+ * service, with closed sets for `direction`, `kind` and `status`, so a client lists received and sent payments without
+ * knowing the SDK.
+ */
+export type SparkPaymentView = {
+  id: string;
+  direction: 'in' | 'out';
+  kind: 'lightning' | 'spark';
+  status: 'pending' | 'completed' | 'failed';
+  amountSats: number;
+  feeSats: number;
+  time: string;
+  invoice: string | null;
+  address: string | null;
+  description: string | null;
+};
 
-function receiveView(row: ReceiveRow) {
-  return { ...row, createdAt: iso(row.createdAt), updatedAt: iso(row.updatedAt) };
-}
+/** A stored send destination is a BOLT11 invoice (lower case, `ln…`) or a Spark address. */
+const isInvoice = (destination: string): boolean => destination.startsWith('ln');
 
-function sendView(row: SendRow) {
+export function paymentView(row: PaymentRow): SparkPaymentView {
+  const destination = row.sendDestination;
   return {
-    ...row,
+    id: row.id,
+    direction: row.direction === 'send' ? 'out' : 'in',
+    kind: row.method,
+    status: row.status,
+    amountSats: row.amountSats,
+    feeSats: row.feeSats,
+    time: iso(row.paidAt) as string,
+    // The invoice the SDK reports, else the invoice the account's send named.
+    invoice: row.invoice ?? (destination !== null && isInvoice(destination) ? destination : null),
+    // The Spark address the account's send named; a received payment names none.
+    address: destination !== null && !isInvoice(destination) ? destination : null,
+    description: row.description,
+  };
+}
+
+/** An amount entered in fiat as the routes answer it: the amount, and the price it was converted with (`rate`). */
+function fiatView(fiat: SendFiat | null) {
+  return {
+    amountFiat: fiat ? { amount: fiat.amount, currency: fiat.currency } : null,
+    rate: fiat ? { currency: fiat.currency, price: fiat.price, time: iso(fiat.priceTime) } : null,
+  };
+}
+
+/**
+ * A receive request as the routes answer it: the row, what the invoice says about itself (expiry, paid), and for an
+ * invoice asked for in fiat that amount and the price its sats were computed with, so the client shows both.
+ */
+function receiveView(row: ReceiveRow) {
+  const { fiat, ...receive } = row;
+  return {
+    ...receive,
+    ...receiveStatus(row),
+    ...fiatView(fiat),
+    createdAt: iso(row.createdAt),
+    updatedAt: iso(row.updatedAt),
+  };
+}
+
+/** When the invoice of a stored destination expires; null for a Spark address, and for text the decoder does not read. */
+function invoiceExpiresAt(destination: string): Date | null {
+  const input = readSparkInput(destination);
+  return input?.kind === 'bolt11' ? bolt11ExpiresAt(input.invoice) : null;
+}
+
+/**
+ * When a send can no longer be paid: the expiry of its invoice, and for a send of a lookup the earlier of that and the
+ * offer's (an OpenCryptoPay quote may run out before its invoice).
+ */
+function sendExpiresAt(send: { destination: string; lnurl: SendLnurl | null }): Date | null {
+  const invoice = invoiceExpiresAt(send.destination);
+  const offer = send.lnurl?.offer.expiresAt ? new Date(send.lnurl.offer.expiresAt) : null;
+  // The destination of a send of a lookup is always the offer's invoice.
+  return offer && invoice && offer < invoice ? offer : invoice;
+}
+
+function sha256Hex(text: string): string {
+  return createHash('sha256').update(text, 'utf8').digest('hex');
+}
+
+/**
+ * A send as the routes answer it: the row, what its destination is (`kind`, and for an invoice when it expires), and
+ * for an amount entered in fiat that amount and the price it was converted with (`rate`), so the client can show fiat
+ * next to the sats and the fee. `signContext` is handed through as the sync service stored it: the device reads it
+ * strictly and trusts none of it.
+ */
+function sendView(row: SendRow) {
+  const { fiat, swapSats, confirmedAt, lnurl, ...rest } = row;
+  // The passkey confirmation of the send is wallet-api's own record: it is never answered.
+  const send: Omit<SendRow, 'fiat' | 'swapSats' | 'confirmedAt' | 'lnurl' | 'passkeyConfirmation'> & {
+    passkeyConfirmation?: unknown;
+  } = { ...rest };
+  delete send.passkeyConfirmation;
+  return {
+    ...send,
+    // A send whose leaves have to be swapped with the service provider first: what the swap gives away, and when the
+    // user confirmed the send with it. Until then it is prepared without a package.
+    swap: swapSats === null ? null : { sats: swapSats, confirmedAt: iso(confirmedAt) },
+    kind: sparkDestinationKind(row.destination),
+    invoiceExpiresAt: iso(sendExpiresAt(row)),
+    // A send of a scanned LNURL-pay or OpenCryptoPay link: the lookup and its offer as it was when the send was made
+    // (docs/spark-scan-to-pay.md). The device reads from it only the lookup id and the offer's invoice, to bind the
+    // send to the lookup it checked; what it checks before it signs (kind, invoice, metadata, payment hash, expiry,
+    // quote id) it reads from the lookup itself. For its own request of the same invoice at the DFX API (section 3,
+    // owner decision D1 of 2026-12-17) it takes host and link id from the scanned text and its own host list, and from
+    // the offer only the quote id; merchant, fiat, link, host, link id and callback of the offer are never read.
+    lnurl: lnurl ? { lookupId: lnurl.lookupId, offer: lnurl.offer } : null,
+    ...fiatView(fiat),
     createdAt: iso(row.createdAt),
     preparedAt: iso(row.preparedAt),
     signedAt: iso(row.signedAt),
@@ -73,13 +224,30 @@ function fitsAnswer(value: unknown): boolean {
 }
 
 /**
- * The refusal of a Spark send while the feature `transactionPasskeyConfirmation` is on (README.md, "Transaction
- * confirmation"): a Spark send takes no passkey confirmation yet, so it fails closed until it does. Nothing is stored.
+ * What the Spark endpoints need of `TransactionConfirmations` (feature `transactionPasskeyConfirmation`, README.md,
+ * "Transaction confirmation"): the begin of a confirmation of a target, and its check, which answers the confirmation
+ * to use up (403 `TransactionConfirmationRequired` without one, 400 `TransactionConfirmationInvalid` for one that is
+ * not a fresh confirmation of this account and session for exactly the target).
  */
-function refuseUnconfirmedSend(features: WalletFeatures): void {
-  if (features.isEnabled('transactionPasskeyConfirmation')) {
-    throw walletError(403, 'TransactionConfirmationRequired');
-  }
+export type SparkSendConfirmations = Pick<TransactionConfirmations, 'begin' | 'check'>;
+
+/** The values of a prepared send a confirmation is bound to (`SparkConfirmationTarget`). */
+function confirmationTargetOf(row: SendRow): SparkConfirmationTarget {
+  return {
+    kind: 'spark-send',
+    sendId: row.id,
+    clientRequestId: row.clientRequestId,
+    destination: row.destination,
+    amountSat: row.amountSat as number,
+    feeSat: row.feeSat as number,
+    swapSats: row.swapSats,
+  };
+}
+
+/** True when the send's passkey confirmation was bound to exactly its current amount and fee. */
+function confirmedAsPrepared(row: SendRow): boolean {
+  const confirmation = row.passkeyConfirmation;
+  return confirmation !== null && confirmation.amountSat === row.amountSat && confirmation.feeSat === row.feeSat;
 }
 
 /**
@@ -87,7 +255,9 @@ function refuseUnconfirmedSend(features: WalletFeatures): void {
  * service only reads and writes the Spark tables: the device's session, the sign requests and their answers, the
  * wallet state and payments the sync service keeps, and the receive and send requests the user starts. Built by the
  * factory of SparkModule; the clock and the pause of the long poll are parameters for the tests. `features` is
- * required, so a service cannot be built that skips the refusal of `refuseUnconfirmedSend`.
+ * required, so a service cannot be built that skips the passkey confirmation of a send while
+ * `transactionPasskeyConfirmation` is on; without `confirmations` such a confirmation is refused (403
+ * `TransactionConfirmationRequired`), it never passes.
  */
 export class SparkService {
   private readonly proofs: SparkIdentityProofs;
@@ -97,6 +267,7 @@ export class SparkService {
     private readonly features: WalletFeatures,
     private readonly now: () => number = Date.now,
     private readonly sleep: (ms: number) => Promise<void> = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    private readonly confirmations?: SparkSendConfirmations,
   ) {
     this.proofs = new SparkIdentityProofs(store);
   }
@@ -145,7 +316,11 @@ export class SparkService {
   }
 
   async state(accountId: string): Promise<SparkStateView> {
-    const [session, wallet] = await Promise.all([this.store.session(accountId), this.store.walletState(accountId)]);
+    const [session, wallet, quotes] = await Promise.all([
+      this.store.session(accountId),
+      this.store.walletState(accountId),
+      this.store.priceQuotes(),
+    ]);
     const live =
       !!session &&
       session.endedAt === null &&
@@ -159,9 +334,10 @@ export class SparkService {
             status: wallet.status,
             errorCode: wallet.errorCode,
             balanceSats: wallet.balanceSats,
+            balanceFiat: wallet.balanceSats === null ? null : balanceFiat(wallet.balanceSats, quotes, this.now()),
             syncedAt: iso(wallet.syncedAt),
           }
-        : { status: 'idle', errorCode: null, balanceSats: null, syncedAt: null },
+        : { status: 'idle', errorCode: null, balanceSats: null, balanceFiat: null, syncedAt: null },
     };
   }
 
@@ -210,21 +386,40 @@ export class SparkService {
     throw WalletErrors.sparkRequestClosed();
   }
 
-  async payments(accountId: string, offset = 0, limit: number = SPARK_LIMITS.defaultPaymentsLimit) {
+  async payments(
+    accountId: string,
+    offset = 0,
+    limit: number = SPARK_LIMITS.defaultPaymentsLimit,
+  ): Promise<{ payments: SparkPaymentView[] }> {
     const rows = await this.store.payments(accountId, offset, limit);
     return { payments: rows.map(paymentView) };
   }
 
+  /**
+   * Stores a receive request. An invoice may be asked for in sats or in fiat (`amountFiat`, never both): an amount in
+   * fiat is converted to sats here, once, with the current price of `price_quote` (rounded up, as for a send), and the
+   * request keeps the amount and the price; the invoice the sync service makes asks for those sats. A Spark address
+   * takes no amount in fiat (400 `SparkAmountInvalid`): it is no request for one amount.
+   */
   async createReceive(
     accountId: string,
-    request: { method: 'bolt11' | 'sparkAddress'; amountSats?: number; description?: string },
+    request: { method: 'bolt11' | 'sparkAddress'; amountSats?: number; amountFiat?: unknown; description?: string },
   ) {
+    if (request.amountSats !== undefined && request.amountFiat !== undefined) {
+      throw WalletErrors.sparkAmountConflict();
+    }
+    const amountFiat = request.amountFiat === undefined ? null : readFiatAmount(request.amountFiat);
+    if (amountFiat === undefined || (amountFiat && request.method !== 'bolt11')) {
+      throw WalletErrors.sparkAmountInvalid();
+    }
+    const fiat = amountFiat ? await this.convert(amountFiat) : null;
     const row = await this.store.createReceive(
       accountId,
       {
         method: request.method,
-        amountSats: request.amountSats ?? null,
+        amountSats: fiat ? fiat.amountSats : (request.amountSats ?? null),
         description: request.description ?? null,
+        fiat: fiat ? fiat.stored : null,
       },
       SPARK_LIMITS.maxOpenRequests,
     );
@@ -243,34 +438,174 @@ export class SparkService {
   }
 
   /**
-   * Stores a send to a Spark address or a BOLT11 invoice (see `classifySparkDestination`); everything else, also a
-   * blank destination, is refused before a request exists. A Spark address carries no amount, so it needs one. While
-   * `transactionPasskeyConfirmation` is on, every send is refused first (403 `TransactionConfirmationRequired`), so the
-   * sync service prepares no package that could not be signed.
+   * Stores a send to a Spark address or a BOLT11 invoice (see `readSparkDestination`); everything else, also a blank
+   * destination, is refused before a request exists. A Spark address carries no amount, so it needs one, in sats or in
+   * fiat (never both). An amount in fiat is converted to sats here, once, with the current price of `price_quote`,
+   * rounded up; the send keeps the amount and the price.
+   *
+   * `clientRequestId` makes the request safe to send again: the id of a send the account already has answers that
+   * send, whatever became of it, and stores nothing; with another destination or amount it answers 409
+   * `SparkRequestIdConflict`. A request that is sent again is not checked against the clock or the price a second time.
    */
-  async createSend(accountId: string, request: { destination: string; amountSats?: number }) {
-    refuseUnconfirmedSend(this.features);
-    const destination = classifySparkDestination(request.destination);
+  async createSend(accountId: string, request: SparkSendRequest) {
+    if (request.amountSats !== undefined && request.amountFiat !== undefined) {
+      throw WalletErrors.sparkAmountConflict();
+    }
+    const amountFiat = request.amountFiat === undefined ? null : readFiatAmount(request.amountFiat);
+    if (amountFiat === undefined) {
+      throw WalletErrors.sparkAmountInvalid();
+    }
+    const lnurl = request.lookupId === undefined ? null : await this.lookupSend(accountId, request);
+    const destination = lnurl ? lnurl.destination : readSparkDestination(request.destination ?? '');
     if (!destination) {
       throw WalletErrors.sparkDestinationUnsupported();
     }
-    if (destination.kind === 'sparkAddress' && request.amountSats === undefined) {
+    if (destination.kind === 'sparkAddress' && request.amountSats === undefined && !amountFiat) {
       throw WalletErrors.sparkAmountRequired();
     }
+    // The invoice of a lookup carries its amount; the send stores none of its own.
+    const asked = {
+      destination: destination.destination,
+      amountSats: lnurl ? null : (request.amountSats ?? null),
+      amountFiat,
+    };
+    const clientRequestId = request.clientRequestId?.toLowerCase() ?? null;
+    const known = clientRequestId ? await this.store.sendByClientRequest(accountId, clientRequestId) : undefined;
+    if (known) {
+      return this.sameSend(known, asked);
+    }
+    const expiresAt = sendExpiresAt({ destination: destination.destination, lnurl: lnurl?.send ?? null });
+    if (expiresAt && expiresAt.getTime() <= this.now()) {
+      throw WalletErrors.sparkInvoiceExpired();
+    }
+    const fiat = amountFiat ? await this.convert(amountFiat) : null;
     // One unsettled send per invoice: the outcome of a send to an invoice is also settled by the invoice, which two
     // sends would share.
-    const row = await this.store.createSend(
+    const stored = await this.store.createSend(
       accountId,
-      { destination: destination.destination, amountSats: request.amountSats ?? null },
+      {
+        destination: asked.destination,
+        amountSats: fiat ? fiat.amountSats : asked.amountSats,
+        clientRequestId,
+        fiat: fiat ? fiat.stored : null,
+        lnurl: lnurl?.send ?? null,
+      },
       SPARK_LIMITS.maxOpenRequests,
     );
-    if (!row) {
-      if (destination.kind === 'bolt11' && (await this.store.hasUnsettledSendTo(accountId, destination.destination))) {
-        throw WalletErrors.sparkInvoiceSendOpen();
+    if (!stored) {
+      const open =
+        destination.kind === 'bolt11' ? await this.store.unsettledSendTo(accountId, asked.destination) : undefined;
+      if (open) {
+        throw WalletErrors.sparkInvoiceSendOpen(open);
       }
       throw WalletErrors.sparkTooManyOpenRequests();
     }
+    // A request with the same id that was stored between the lookup above and the insert.
+    return stored.created ? sendView(stored.row) : this.sameSend(stored.row, asked);
+  }
+
+  /**
+   * The invoice of a resolved lookup of the account, for `POST send` with `lookupId` (docs/spark-scan-to-pay.md). 400 `SparkLookupConflict` with a destination as well, 400 `SparkAmountConflict` with an amount in fiat or
+   * an amount in sats that is not the invoice's; 404 `LnurlLookupNotFound`; 409 `LnurlLookupNotReady` while it is
+   * pending or waits for an amount, 409 `LnurlLookupFailed` for a failed lookup (an amount the merchant changed, an
+   * expired link, no Lightning, ...) and for an offer whose invoice is not the one it describes (amount, description
+   * hash of the metadata, network).
+   */
+  private async lookupSend(
+    accountId: string,
+    request: SparkSendRequest,
+  ): Promise<{ destination: SparkInput & { kind: 'bolt11' }; send: SendLnurl }> {
+    if (request.destination !== undefined) {
+      throw walletError(400, 'SparkLookupConflict');
+    }
+    if (request.amountFiat !== undefined) {
+      throw WalletErrors.sparkAmountConflict();
+    }
+    const lookup = await this.store.lnurlLookup(accountId, request.lookupId as string);
+    if (!lookup) {
+      throw walletError(404, 'LnurlLookupNotFound');
+    }
+    if (lookup.status === 'failed') {
+      throw walletError(409, 'LnurlLookupFailed');
+    }
+    const offer = lookup.status === 'invoice' ? lookup.offer : null;
+    if (!offer?.invoice) {
+      throw walletError(409, 'LnurlLookupNotReady');
+    }
+    const destination = readSparkDestination(offer.invoice.bolt11);
+    if (
+      destination?.kind !== 'bolt11' ||
+      destination.invoice.amountMsat !== BigInt(offer.invoice.amountMsat) ||
+      // Whole sats only: a send stores, shows and confirms sats, never a part of one.
+      !Number.isSafeInteger(offer.invoice.amountSats) ||
+      offer.invoice.amountSats * 1000 !== offer.invoice.amountMsat ||
+      destination.invoice.descriptionHash !== sha256Hex(offer.metadata)
+    ) {
+      throw walletError(409, 'LnurlLookupFailed');
+    }
+    if (request.amountSats !== undefined && request.amountSats !== offer.invoice.amountSats) {
+      throw WalletErrors.sparkAmountConflict();
+    }
+    return { destination, send: { lookupId: lookup.id, offer } };
+  }
+
+  /**
+   * Answers the send a request id already has when the request asks for the same destination and the same amount (in
+   * sats, or the same fiat amount and currency: its sats were fixed by the first request); 409
+   * `SparkRequestIdConflict` otherwise.
+   */
+  private sameSend(
+    row: SendRow,
+    asked: { destination: string; amountSats: number | null; amountFiat: FiatAmount | null },
+  ) {
+    const sameAmount = asked.amountFiat
+      ? row.fiat !== null &&
+        row.fiat.currency === asked.amountFiat.currency &&
+        sameFiatAmount(row.fiat.amount, asked.amountFiat.amount)
+      : row.fiat === null && row.amountSats === asked.amountSats;
+    if (row.destination !== asked.destination || !sameAmount) {
+      throw WalletErrors.sparkRequestIdConflict();
+    }
     return sendView(row);
+  }
+
+  /**
+   * Converts a fiat amount to sats with the current price the sync service keeps. A missing price, or one older than
+   * the price routes call fresh, answers 503 `PricesNotSynced`, the code of those routes: a send or a receive is never
+   * converted with a stale price.
+   */
+  private async convert(amountFiat: FiatAmount): Promise<{ amountSats: number; stored: SendFiat }> {
+    const quote = await this.store.quote(amountFiat.currency);
+    if (!quote || priceFreshness(quote.syncedAt, QUOTE_FRESH_MS, this.now()).stale) {
+      throw WalletErrors.pricesNotSynced();
+    }
+    const amountSats = fiatToSats(amountFiat.amount, quote.price);
+    if (amountSats === undefined) {
+      throw WalletErrors.sparkAmountInvalid();
+    }
+    return {
+      amountSats,
+      stored: {
+        amount: amountFiat.amount,
+        currency: amountFiat.currency,
+        price: quote.price,
+        priceTime: quote.sourceTime,
+      },
+    };
+  }
+
+  /**
+   * The sends of the account that are not final, and, unless `unfinishedOnly`, those that became final in the last 24
+   * hours, newest first, each as `GET send/:id` answers it. The device keeps no list of its own: after a restart it
+   * finds the payments it started here, by `clientRequestId`.
+   */
+  async sends(accountId: string, unfinishedOnly = false) {
+    const rows = await this.store.listSends(accountId, unfinishedOnly, {
+      unfinished: SPARK_LIMITS.maxListedUnfinishedSends,
+      final: SPARK_LIMITS.maxListedFinalSends,
+      finalSeconds: SPARK_LIMITS.listedFinalSeconds,
+    });
+    return { sends: rows.map(sendView) };
   }
 
   async send(accountId: string, id: string) {
@@ -284,22 +619,135 @@ export class SparkService {
   /**
    * Stores the device's signature of the prepared package. The device checked the package against what the user
    * confirmed before it signed (docs/spark-spike.md, 6.1); the sync service publishes it. While
-   * `transactionPasskeyConfirmation` is on, it is refused first (403 `TransactionConfirmationRequired`) and stores
-   * nothing: a signed send is published by the sync service, and a Spark send takes no passkey confirmation yet. A
-   * send prepared before the feature was switched on stays prepared until it expires or the device refuses it.
+   * `transactionPasskeyConfirmation` is on, only the signature of a package whose amount and fee are exactly those of
+   * the send's passkey confirmation (`POST send/:id/confirm`) is stored; any other is refused with 403
+   * `TransactionConfirmationRequired` and nothing is stored.
    */
   async signSend(accountId: string, id: string, signature: unknown) {
-    refuseUnconfirmedSend(this.features);
     if (!fitsAnswer(signature)) {
       throw WalletErrors.sparkAnswerTooLarge();
     }
-    if (!(await this.store.signSend(accountId, id, signature))) {
-      await this.failedSendClose(accountId, id);
+    // A send of a lookup whose quote or invoice ran out takes no signature: nothing is published for it, and the way on
+    // is a renewal of the lookup (`POST /v1/wallet/lnurl/lookups/:id/renew`) and a new send.
+    const current = await this.store.send(accountId, id);
+    const expiresAt = current?.lnurl ? sendExpiresAt(current) : null;
+    if (expiresAt && expiresAt.getTime() <= this.now()) {
+      throw WalletErrors.sparkInvoiceExpired();
+    }
+    const confirmed = this.confirmationRequired();
+    if (!(await this.store.signSend(accountId, id, signature, confirmed))) {
+      await this.failedSendClose(accountId, id, confirmed);
     }
     return this.send(accountId, id);
   }
 
-  /** Closes a prepared send the device will not sign; `code` is the device's reason, never free text. */
+  private confirmationRequired(): boolean {
+    return this.features.isEnabled('transactionPasskeyConfirmation');
+  }
+
+  /**
+   * The values a confirmation of the send `id` is bound to, read from the send as it is now (README.md, "Transaction
+   * confirmation", "Spark sends"). 404 `SparkRequestNotFound`; 409 `SparkRequestClosed` for a send that is not prepared
+   * or has no amount and fee yet; 410 `SparkRequestExpired` for a prepared send that ran out.
+   */
+  private async confirmable(accountId: string, id: string): Promise<SendRow> {
+    const row = await this.store.send(accountId, id);
+    if (!row) {
+      throw WalletErrors.sparkRequestNotFound();
+    }
+    if (row.status !== 'prepared' || row.amountSat === null || row.feeSat === null) {
+      throw WalletErrors.sparkRequestClosed();
+    }
+    if (row.expiresAt !== null && row.expiresAt.getTime() <= this.now()) {
+      throw WalletErrors.sparkRequestExpired();
+    }
+    return row;
+  }
+
+  /**
+   * The begin of the passkey confirmation of a prepared send (`POST send/:id/confirm/begin`, feature
+   * `transactionPasskeyConfirmation`): the challenge of `TransactionConfirmations.begin` for exactly this send as it is
+   * prepared now, in the form of the account's kind, with the send's id.
+   */
+  async beginConfirmation(
+    accountId: string,
+    sessionKey: string,
+    client: ClientKeys | null,
+    id: string,
+    origin?: string,
+  ): Promise<ConfirmationBegin & { sendId: string }> {
+    const row = await this.confirmable(accountId, id);
+    if (!this.confirmations) {
+      throw walletError(403, 'TransactionConfirmationRequired');
+    }
+    const begun = await this.confirmations.begin(accountId, sessionKey, client, confirmationTargetOf(row), origin);
+    return { ...begun, sendId: row.id };
+  }
+
+  /**
+   * Stores that the user confirmed a prepared send (`POST send/:id/confirm`).
+   *
+   * While `transactionPasskeyConfirmation` is on, every prepared send is confirmed this way before the device signs
+   * anything, with `confirmation`: the answer to the challenge of {@link beginConfirmation}, bound to exactly this send,
+   * its amount, fee and leaf swap. It is checked (403 `TransactionConfirmationRequired` without it, 400
+   * `TransactionConfirmationInvalid` for one that is not a fresh confirmation of this account and session for exactly
+   * the send as it is prepared now: another send, another fee, a used challenge) and used up in the transaction that
+   * marks the send confirmed. A send that waits for its leaf swap is confirmed for the swap at the same time. Sent again
+   * for a send that is confirmed already with its current amount and fee, it changes nothing and answers the send.
+   *
+   * While the feature is off, `confirmation` is ignored: a send that needs a leaf swap first is confirmed for it (one
+   * confirmation, one swap), and a send that has its package is answered as it is.
+   *
+   * 404 `SparkRequestNotFound`; 409 `SparkRequestClosed` for a send that is not prepared (or, feature off, has no swap
+   * and no package); 410 `SparkRequestExpired` when the prepared send ran out before the confirmation arrived.
+   */
+  async confirmSend(accountId: string, id: string, sessionKey?: string, confirmation?: unknown) {
+    if (this.confirmationRequired()) {
+      return this.confirmWithPasskey(accountId, id, sessionKey, confirmation);
+    }
+    if (await this.store.confirmSend(accountId, id)) {
+      return this.send(accountId, id);
+    }
+    const row = await this.store.send(accountId, id);
+    if (!row) {
+      throw WalletErrors.sparkRequestNotFound();
+    }
+    if (row.status !== 'prepared' || (row.swapSats === null && row.package === null)) {
+      throw WalletErrors.sparkRequestClosed();
+    }
+    if (row.swapSats !== null && row.confirmedAt === null) {
+      throw WalletErrors.sparkRequestExpired();
+    }
+    return sendView(row);
+  }
+
+  private async confirmWithPasskey(accountId: string, id: string, sessionKey?: string, confirmation?: unknown) {
+    const current = await this.store.send(accountId, id);
+    // A repeat of a confirmation that was taken (its answer was lost): answered as the send is, nothing checked again.
+    if (current && current.status === 'prepared' && confirmedAsPrepared(current)) {
+      return sendView(current);
+    }
+    const row = await this.confirmable(accountId, id);
+    const target = confirmationTargetOf(row);
+    if (!this.confirmations) {
+      throw walletError(403, 'TransactionConfirmationRequired');
+    }
+    const checked = await this.confirmations.check(accountId, sessionKey, target, confirmation);
+    // Null means the check's own switch was off when it ran: it checked nothing, so nothing is marked confirmed (the
+    // switch may change between the read above and the check). Fails closed.
+    if (checked === null) {
+      throw walletError(403, 'TransactionConfirmationRequired');
+    }
+    await this.store.confirmSendWith(accountId, id, target, (tx) =>
+      useTransactionConfirmation(tx, checked as UsableConfirmation),
+    );
+    return this.send(accountId, id);
+  }
+
+  /**
+   * Closes a prepared send the device will not sign; `code` is the device's reason, never free text. The send ends
+   * `refused`, or `failed` for the code `answer-too-large` (`SparkStore.refuseSend`).
+   */
   async refuseSend(accountId: string, id: string, code: string) {
     if (!(await this.store.refuseSend(accountId, id, code))) {
       await this.failedSendClose(accountId, id);
@@ -307,13 +755,75 @@ export class SparkService {
     return this.send(accountId, id);
   }
 
-  /** Throws the error of a signature or refusal that changed nothing: unknown, expired, or no longer prepared. */
-  private async failedSendClose(accountId: string, id: string): Promise<never> {
+  /**
+   * Sends a prepared send the device has not signed back to be prepared again, and answers it: one whose package is
+   * still valid, one whose package has run out, and one the sync service set `expired` for that. This is the way on
+   * when a package expired before the user confirmed it. A send that is `requested` already (renewed before, or not
+   * prepared yet) is answered as it is, so the request can be sent again.
+   *
+   * 409 `SparkRequestClosed` for a send the device signed or that has ended otherwise (signed, publishing, published,
+   * unknown, failed, refused, or expired after its signature): it is never prepared a second time. 410
+   * `SparkInvoiceExpired` when the invoice itself has expired: no new package could pay it. Renewing an `expired` send
+   * opens it again, so it answers 409 `SparkInvoiceSendOpen` when another send holds its invoice by now, and 429
+   * `SparkTooManyOpenRequests` at the open cap.
+   */
+  async renewSend(accountId: string, id: string) {
     const row = await this.store.send(accountId, id);
     if (!row) {
       throw WalletErrors.sparkRequestNotFound();
     }
-    if (row.status === 'prepared') {
+    if (row.status === 'requested') {
+      return sendView(row);
+    }
+    if ((row.status !== 'prepared' && row.status !== 'expired') || row.signedAt !== null) {
+      throw WalletErrors.sparkRequestClosed();
+    }
+    const expiresAt = sendExpiresAt(row);
+    if (expiresAt && expiresAt.getTime() <= this.now()) {
+      throw WalletErrors.sparkInvoiceExpired();
+    }
+    if (!(await this.store.renewSend(accountId, id, SPARK_LIMITS.maxOpenRequests))) {
+      await this.failedRenew(accountId, id);
+    }
+    return this.send(accountId, id);
+  }
+
+  /**
+   * Throws the error of a renewal that changed nothing, read from the send as it is now; returns for a send that is
+   * `requested` (another request renewed it meanwhile).
+   */
+  private async failedRenew(accountId: string, id: string): Promise<void> {
+    const row = await this.store.send(accountId, id);
+    if (!row) {
+      throw WalletErrors.sparkRequestNotFound();
+    }
+    if (row.status === 'requested') {
+      return;
+    }
+    if (row.status !== 'expired' || row.signedAt !== null) {
+      throw WalletErrors.sparkRequestClosed();
+    }
+    const open = await this.store.unsettledSendTo(accountId, row.destination);
+    if (open) {
+      throw WalletErrors.sparkInvoiceSendOpen(open);
+    }
+    throw WalletErrors.sparkTooManyOpenRequests();
+  }
+
+  /**
+   * Throws the error of a signature or refusal that changed nothing: unknown, expired, or no longer prepared. A
+   * prepared send without a package (it waits for its leaf swap) has nothing to sign yet: closed for this step.
+   */
+  private async failedSendClose(accountId: string, id: string, confirmed = false): Promise<never> {
+    const row = await this.store.send(accountId, id);
+    if (!row) {
+      throw WalletErrors.sparkRequestNotFound();
+    }
+    // While the passkey confirmation is required: a prepared package that is not confirmed with its amount and fee.
+    if (confirmed && row.status === 'prepared' && row.package !== null && !confirmedAsPrepared(row)) {
+      throw walletError(403, 'TransactionConfirmationRequired');
+    }
+    if (row.status === 'prepared' && row.package !== null) {
       throw WalletErrors.sparkRequestExpired();
     }
     throw WalletErrors.sparkRequestClosed();

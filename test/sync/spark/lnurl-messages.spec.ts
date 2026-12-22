@@ -3,6 +3,7 @@ import {
   IDENTITY_PROOF_REFUSAL,
   LNURL_MESSAGE_REFUSAL,
   LOGIN_METHOD,
+  NEVER_SIGNED_REFUSAL,
   SESSION_JOB,
   SIGN_MESSAGE_REFUSAL,
   SignBridge,
@@ -14,6 +15,8 @@ import {
   signMessageRefusal,
 } from '../../../src/sync/spark/sign-bridge';
 import { SPARK_IDENTITY_PROOF_TITLE } from '../../../src/spark/spark-session';
+import { LOGIN_CHALLENGE_REFUSAL } from '../../../src/sync/spark/login-challenge';
+import { operatorLoginChallenge } from '../support/login-challenge';
 
 /**
  * Build step L0 of the Lightning address (docs/lightning-address.md, sections 4 and 12): the proxy signer forwards no
@@ -243,30 +246,31 @@ describe('LNURL server messages at the proxy signer (Lightning address, step L0)
     expect(inserted).toEqual([]);
   });
 
-  it('still forwards operator challenges and deposit, refund and exit statements', async () => {
-    const { inserted, current, call } = setup();
+  it('refuses no operator challenge or statement as an LNURL message: each meets its own rule', async () => {
+    const { inserted, current, call, refusalOf } = setup();
     current.job = { job: 'receive', jobRef: 'r1' };
     const seeds = Array.from({ length: 64 }, (_, seed) => seed);
     for (const seed of seeds) {
+      // A made-up operator challenge is no LNURL message; it is refused only as no login challenge of this wallet.
       const challenge = operatorChallenge(seed);
       expect(isLnurlServerMessage(Buffer.from(challenge))).toBe(false);
-      await expect(call(LOGIN_METHOD, challenge)).resolves.toEqual({ bytes: [9] });
+      expect(await refusalOf(LOGIN_METHOD, challenge)).toBe(LOGIN_CHALLENGE_REFUSAL);
       const statements: [string, Uint8Array][] = [
         ['prepareStaticDepositClaim', depositStatement(seed, 0, derSignature(seed))],
         ['startStaticDepositRefund', depositStatement(seed, 2, sha256(`refund sighash ${seed}`))],
         ['startWatchtowerExitRecovery', exitStatement(seed)],
       ];
       for (const [method, userStatement] of statements) {
+        // No LNURL message either; these are calls the device never signs (`never-signed`).
         expect(isLnurlServerMessage(Buffer.from(userStatement))).toBe(false);
-        await expect(call(method, { index: seed, leafId: { id: `leaf-${seed}` }, userStatement })).resolves.toEqual({
-          bytes: [9],
-        });
+        const arg = { index: seed, leafId: { id: `leaf-${seed}` }, userStatement };
+        expect(await refusalOf(method, arg)).toBe(NEVER_SIGNED_REFUSAL);
       }
     }
-    expect(inserted).toHaveLength(seeds.length * 4);
-    // The operator login is labelled `session`, the statements with the current job.
+    expect(inserted).toEqual([]);
+    // A login challenge of an operator to this wallet's identity, of now, is forwarded, labelled `session`.
+    await expect(call(LOGIN_METHOD, operatorLoginChallenge(IDENTITY))).resolves.toEqual({ bytes: [9] });
     expect(inserted[0].slice(1, 4)).toEqual([SESSION_JOB, 'spark', LOGIN_METHOD]);
-    expect(inserted[1].slice(1, 4)).toEqual([{ job: 'receive', jobRef: 'r1' }, 'spark', 'prepareStaticDepositClaim']);
   });
 
   it('recognises the LNURL server messages by their bytes', () => {
