@@ -188,14 +188,14 @@ only once the server has registered it.**
 - **When registration fails.** The row becomes `failed` with a short code (`LIGHTNING_ADDRESS_ERRORS`,
   `src/sync/spark/spark-addresses.ts`):
 
-  | Code           | When                                                                              | Tried again    |
-  | -------------- | --------------------------------------------------------------------------------- | -------------- |
-  | `sign-refused` | the device refused the sign request                                               | backoff        |
-  | `sign-timeout` | the device did not answer in time                                                 | backoff        |
-  | `unreachable`  | the domain does not resolve to the server only (section 3), or no server answered | backoff        |
-  | `server-error` | any other answer, also one whose address is not exactly `<name>@<domain>`         | backoff        |
-  | `rate-limited` | the server's 429                                                                  | after 24 hours |
-  | `name-taken`   | the server's 409 for a name taken or reserved                                     | never          |
+  | Code           | When                                                                                                                               | Tried again    |
+  | -------------- | ---------------------------------------------------------------------------------------------------------------------------------- | -------------- |
+  | `sign-refused` | the device refused the sign request, or the proxy refused the bytes first (for example `lnurl-register`) and wrote no sign request | backoff        |
+  | `sign-timeout` | the device did not answer in time                                                                                                  | backoff        |
+  | `unreachable`  | the domain does not resolve to the server only (section 3), or no server answered                                                  | backoff        |
+  | `server-error` | any other answer, also one whose address is not exactly `<name>@<domain>`                                                          | backoff        |
+  | `rate-limited` | the server's 429                                                                                                                   | after 24 hours |
+  | `name-taken`   | the server's 409 for a name taken or reserved                                                                                      | never          |
 
   The backoff is the one of opening a wallet: after a minute, twice as long after each further attempt, at most after
   30 minutes. The device then reads the address as `failed` with that code; receiving by invoice and Spark address
