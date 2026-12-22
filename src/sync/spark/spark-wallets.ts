@@ -74,8 +74,8 @@ export const SPARK_WALLET_LEASE_MS = 5 * 60_000;
  * the wallet is queued or runs, and while a package it prepared waits for its signature or a prepared swap for its
  * confirmation (`signWait`, at most this long after the prepare, or after the swap that stored the package). Once it has waited this long it runs next, after the
  * work that runs, whatever else waits. The queue checks this when a job runs (`schedule`), so a held sync starts at
- * the latest one `spark.requests` interval (`SPARK_REQUEST_INTERVAL_SECONDS`) after its wait ends. A running piece of
- * work, a claim included, is never interrupted.
+ * most this long after it was queued, plus the piece that runs and up to one `spark.requests` interval
+ * (`SPARK_REQUEST_INTERVAL_SECONDS`). A running piece of work, a claim included, is never interrupted.
  */
 export const SPARK_SYNC_WAIT_MS = 30_000;
 /** A sync whose balance did not change gets a log line only when it waited or took at least this long. */
@@ -863,7 +863,8 @@ export class SparkWallets {
 
   /**
    * Queues a sync (which claims incoming transfers) of every open wallet; a sync holds no wallet longer. A sync waits
-   * for the sends of its wallet, at most `SPARK_SYNC_WAIT_MS` (`nextWork`).
+   * for the sends of its wallet, at most `SPARK_SYNC_WAIT_MS` plus the piece that runs and up to one `spark.requests`
+   * interval (`nextWork`).
    */
   async syncAll(): Promise<void> {
     for (const wallet of this.openWallets()) {
