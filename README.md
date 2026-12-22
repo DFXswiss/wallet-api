@@ -609,7 +609,8 @@ routes connect the two through the database of wallet-api only: they read and wr
 `1799440000000-SparkSendConfirmation`, read the Lightning-address table of `1799240000000-SparkLightningAddress`, the
 lookups of `1799400000000-LnurlLookup` (for a send with `lookupId`) and the current price the sync service
 keeps (`price_quote`, for a send amount in fiat), use the challenges of the transaction confirmations for the
-confirmation of a send (section "Transaction confirmation"), and reach nothing else.
+confirmation of a send (section "Transaction confirmation"), and reach nothing else. The wallet's own Lightning address
+is described in [docs/lightning-address.md](docs/lightning-address.md).
 
 A Spark identity is bound to an account only when the device proves that it holds the identity key: storing the Spark
 address (`PUT /v1/wallet/addresses`) and starting a session each need a signature of a challenge of
