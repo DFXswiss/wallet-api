@@ -393,6 +393,7 @@ the payment is in a block`, change `superseded`), instead of when the node refus
 - **Quarantine.** electrs serves its connections one request after the other, so a control request sent after a
   timeout waits behind the same slow lookup and times out as well; a timeout is therefore never followed by a control
   request at once. Where a timeout is booked depends on the address:
+
   - On probation, a timed-out read or confirming subscription is the address's failure at once when it is the first
     timeout of the run. The address is not confirmed, the read is its own, and nothing of the same run waits ahead of
     it. While a connection resubscribes after a reconnect (one at a time, each timer starting only at its turn on its
@@ -719,7 +720,7 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
   (`lnurlDomain`, `breez.tips` by default on mainnet): while `lightningAddress` or the network `Lightning` is off it is
   cleared, so the SDK builds
   no LNURL server client and a sync neither reads payment metadata from an LNURL server nor asks the device to sign for
-  it (step L0 of the design of the Lightning address; `test/sync/spark/spark-sdk-lnurl.spec.ts`); while it is on, it is
+  it ([lightning-address.md](lightning-address.md), section 3; `test/sync/spark/spark-sdk-lnurl.spec.ts`); while it is on, it is
   the environment's own LNURL server (below). A send amount in fiat never reaches the SDK:
   the endpoint converts it to sats with `price_quote` and stores the sats (README.md, "Spark sends"). No call of the
   sync service reaches the fiat service: in server mode SDK `0.28.3` uses it only for `listFiatRates`, `listFiatCurrencies` and its cross-chain
@@ -1342,6 +1343,7 @@ The once-only grant of 10000 sats to the stable live address of a new account (R
 ## Health and metrics
 
 - `GET /health`, body `{"status":...,"jobs":[...],"checks":[...]}`:
+
   - `unhealthy` (503) while a job has not succeeded within its limit, for example while Electrum is unreachable;
   - `degraded` (200) while a check is not ok: per blockchain `bitcoin.<blockchain>.index` with `indexHeight`,
     `nodeHeight`, and `lagBlocks`, degraded while the index is more than `SYNC_BITCOIN_MAX_INDEX_LAG_BLOCKS` (2) behind
@@ -1411,7 +1413,7 @@ SYNC_TEST_DATABASE_URL=postgres://wallet:wallet@127.0.0.1:55432/wallet_sync_test
 ```
 
 The register test of the Lightning address (`test/sync/spark/lightning-address-register.db-spec.ts`,
-[lightning-address.md](lightning-address.md), step L2) also needs Breez's LNURL server at the sync service's pin with a
+[lightning-address.md](lightning-address.md), sections 3 and 7) also needs Breez's LNURL server at the sync service's pin with a
 Postgres of its own, on regtest (`npm run lnurl:up`: docker-compose.yml, profile `lnurl`, built from the tag by
 `docker/lnurl/Dockerfile`), and reaches it as the sync service does, as `http://dfx.swiss` through a host entry: the
 server listens on port 80 of 127.0.0.1, the variable `SPARK_LNURL_TEST_ADDRESS=127.0.0.1` names that address, and
