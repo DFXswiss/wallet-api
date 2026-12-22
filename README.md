@@ -2931,12 +2931,15 @@ row says, in the order of the route, `ParentReplaced` when it is an out-of-date 
 `OutputAlreadySpent` when its unconfirmed outputs are all spent or reserved by a live prepared payment, then
 `TooManyUnconfirmedAncestors` when it and its unconfirmed ancestors exceed the ancestor limits even with the smallest
 child (one input, one output, 110 vB; the route answers that at every rate; a child of more inputs is larger, and the
-route checks its size), then `AncestryUnknown` while its fee or that of an unconfirmed ancestor is not stored or an
-ancestor's chain may go beyond what is stored. `POST account` reads the ancestors of all these rows in one walk of at
-most 26 statements, of at most 2,500 transactions each and 1 MB of transactions in all
-(`MAX_WALK_TXIDS_PER_STATEMENT`, `MAX_WALK_HEX_CHARS`; figures in `test/send/bitcoin-speed-up-volume.db-spec.ts`); a row whose ancestors do not
-fit into these bounds says `TooManyUnconfirmedAncestors`, also where the route, which reads one transaction's ancestors
-alone, would answer otherwise.
+route checks its size), then `AncestryUnknown` while its fee or that of an unconfirmed ancestor is not stored, an
+ancestor's chain may go beyond what is stored, or the answer could not read all its unconfirmed ancestors within the
+bounds below. `POST account` reads the ancestors of all these rows in one walk of at most 26 statements, within bounds
+that all rows of one answer share: at most 2,500 unconfirmed transactions read in one statement and 1 MB of them in
+all, taken in txid order (confirmed and unknown inputs do not count), and at most 10,000 transactions looked up in
+all, confirmed ones included, taken row by row in txid order of the rows (`MAX_WALK_UNCONFIRMED_PER_STATEMENT`,
+`MAX_WALK_HEX_CHARS`, `MAX_WALK_LOOKUPS`; figures in `test/send/bitcoin-speed-up-volume.db-spec.ts`). A row whose walk
+does not finish within them says `AncestryUnknown` (retryable: nothing is wrong with the transaction), unless what it
+found already exceeds the ancestor limits; the route reads one transaction's ancestors alone and may prepare its child.
 A history row of a transaction the account sent answers what its outgoing row answers, confirmed or not (a confirmed
 replacement: `SpeedUpNotPossible`); a confirmed incoming or `self` row without an outgoing row says `ParentConfirmed`.
 One exception: a confirmed outgoing history row without an outgoing row says `PaymentAlreadyConfirmed`, where the

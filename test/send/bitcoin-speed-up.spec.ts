@@ -4793,13 +4793,34 @@ describe('prepareChildPaysForParent', () => {
     expect(await history()).toEqual([{ possible: true }]);
     context.store.mempool.get(context.parent)!.unknownParents = true;
     expect(await history()).toEqual([{ possible: false, reason: 'AncestryUnknown' }]);
-    // A row whose walk the store cut off at its bounds is beyond the limits, before AncestryUnknown.
+    // A row whose walk the store did not finish within the bounds all rows share is not known in full: AncestryUnknown,
+    // never TooManyUnconfirmedAncestors for a walk within the limits; one already beyond them keeps that reason.
+    context.store.mempool.get(context.parent)!.unknownParents = false;
+    expect(await history()).toEqual([{ possible: true }]);
     const read = context.store.speedUpParents.bind(context.store);
-    const cut = jest
-      .spyOn(context.store, 'speedUpParents')
-      .mockImplementationOnce(async (...args) => ({ ...(await read(...args)), cutOff: [context.parent] }));
+    const unfinished = (found?: Map<string, MempoolAncestor>) =>
+      jest.spyOn(context.store, 'speedUpParents').mockImplementationOnce(async (...args) => {
+        const answer = await read(...args);
+        return {
+          ...answer,
+          ancestors: found ? new Map([[context.parent, found]]) : answer.ancestors,
+          cutOff: [context.parent],
+        };
+      });
+    const within = unfinished();
+    expect(await history()).toEqual([{ possible: false, reason: 'AncestryUnknown' }]);
+    within.mockRestore();
+    const beyond = new Map(
+      Array.from({ length: 25 }, (_, index) => {
+        const id = index.toString(16).padStart(64, '0');
+        const ancestor: MempoolAncestor = { txid: id, fee: 100, vsize: 100, parents: [], unknownParents: false };
+        return [id, ancestor] as [string, MempoolAncestor];
+      }),
+    );
+    const already = unfinished(beyond);
     expect(await history()).toEqual([{ possible: false, reason: 'TooManyUnconfirmedAncestors' }]);
-    cut.mockRestore();
+    already.mockRestore();
+    context.store.mempool.get(context.parent)!.unknownParents = true;
     // Confirmed and outgoing rows are not read: their answer needs no ancestors.
     context.store.ancestorReads.length = 0;
     await history([

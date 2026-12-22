@@ -1,22 +1,39 @@
+import { INestApplication } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { Test } from '@nestjs/testing';
 import { createHash } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { DataSource } from 'typeorm';
+import { bitcoinNetwork, decodeWalletAddress } from '../../src/bitcoin/bitcoin-network';
+import { BitcoinSendService } from '../../src/bitcoin/bitcoin-send.service';
 import { BitcoinSendStore, SpendTransaction } from '../../src/bitcoin/bitcoin-send.store';
 import { MAX_ANCESTOR_COUNT, MempoolAncestor } from '../../src/bitcoin/package-fee';
+import { PrepareLimiter } from '../../src/bitcoin/prepare-limiter';
+import { SubmitLimiter } from '../../src/bitcoin/submit-limiter';
 import { FINAL_SEQUENCE, serializeWithoutWitness, txidFromSerialization } from '../../src/bitcoin/psbt-builder';
+import { WalletFamilies } from '../../src/config/wallet-families';
+import { WalletFeatures } from '../../src/config/wallet-features';
 import { API_ROLE } from '../../src/database/database-roles';
+import { TestAuthenticator } from '../architecture/test-authenticator';
+import { CHANGE, DESTINATION, RECEIVE, signedHex } from '../bitcoin-service.fixtures';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
+import { allFamiliesOn } from '../wallet-families.fixtures';
+import { featuresWith } from '../wallet-features.fixtures';
 
-// The 100 ms rule (CONTRIBUTING.md, "Every API call within 100 ms"; docs/100-ms-rule.md) for the reads the feature
-// `bitcoinSpeedUp` adds behind calls, at a volume like production's: 300,000 rows in each table they read
-// (`btc_transaction`, `btc_utxo`, `btc_outgoing_transaction`; the rule names no number, and production's are not
-// known here), over 1,000 accounts. Each read runs `RUNS` times after one warm-up; every run must stay under 100 ms.
-// `SPEED_UP_VOLUME=1` prints the figures (statements, the slowest and fastest run, and the plans' execution times).
+// The 100 ms rule (CONTRIBUTING.md, "Every API call within 100 ms"; docs/100-ms-rule.md) for what the feature
+// `bitcoinSpeedUp` adds behind calls, at a volume like production's: 300,000 rows in each table these calls read
+// (`btc_transaction`, `btc_utxo`, `btc_outgoing_transaction`, `btc_address_transaction`; the rule names no number, and
+// production's are not known here), over 1,000 accounts. The reads alone (the statements behind the calls) and the
+// whole requests over HTTP (docs/100-ms-rule.md, section 2: from the request line to the last byte of the answer, as
+// the client sees it on the same machine) each run `RUNS` times after one warm-up; every run must stay under 100 ms.
+// `SPEED_UP_VOLUME=1` prints the figures (statements, the slowest and fastest run, the plans' execution times).
 
 const REGTEST = 'BitcoinRegtest';
+const BITCOIN = `/v1/wallet/bitcoin/${REGTEST}`;
+const ORIGIN = 'http://localhost:3000';
 const ACCOUNT = '00000000-0000-4000-8000-0000000000d1';
 const ROWS = 300_000;
-const RUNS = 5;
+const RUNS = Number(process.env.SPEED_UP_RUNS ?? 5);
 const BOUND_MS = 100;
 const SCRIPT = Buffer.from(`0014${'11'.repeat(20)}`, 'hex');
 
@@ -27,11 +44,15 @@ function roleUrl(role: string): string {
 }
 
 type Runner = { query: (sql: string, parameters?: unknown[]) => Promise<any> };
+type Answer = { status: number; body: any };
+type Figure = { statements?: number; slowestMs: number; fastestMs: number };
 
 const md5 = (text: string) => createHash('md5').update(text).digest('hex');
 
 /** The txid of the seeded confirmed transaction `index` (`md5('t' || i) || md5('u' || i)` below). */
 const seededTxid = (index: number) => md5(`t${index}`) + md5(`u${index}`);
+
+const round = (ms: number) => Math.round(ms * 10) / 10;
 
 /** The read of `speedUpParents` before it walked all rows at once (the figures "before"): one walk per row. */
 async function oneWalkPerRow(runner: Runner, txids: readonly string[], limit: number): Promise<unknown> {
@@ -44,16 +65,22 @@ async function oneWalkPerRow(runner: Runner, txids: readonly string[], limit: nu
   return { stale: await read.staleInputs(distinct), ancestors };
 }
 
-describe('the reads of the speed-up at a volume like production (Postgres, role wallet_api)', () => {
+describe('the reads and requests of the speed-up at a volume like production (Postgres, HTTP)', () => {
   let owner: DataSource;
   let api: DataSource;
   let store: BitcoinSendStore;
+  let app: INestApplication;
+  let baseUrl: string;
+  let token: string;
+  let accountId: string;
   const figures: Record<string, unknown> = {};
+  // How long submit waits for the broadcaster to try the payment once (develop's `DEFAULT_SUBMIT_TIMING`: 5,000 ms; no
+  // broadcaster runs here). The submits are timed with 300 ms, as bitcoin-speed-up-accounts.http.db-spec.ts sets it,
+  // and with 0 ms, the route's own work.
+  const timing = { waitMs: 300, pollMs: 20 };
 
   /** Runs `read` once to warm up and `RUNS` times on a runner that counts statements; answers the figures. */
-  async function measure(
-    read: (runner: Runner) => Promise<unknown>,
-  ): Promise<{ statements: number; slowestMs: number; fastestMs: number }> {
+  async function measure(read: (runner: Runner) => Promise<unknown>): Promise<Required<Figure>> {
     await read(api);
     const times: number[] = [];
     let statements = 0;
@@ -65,30 +92,83 @@ describe('the reads of the speed-up at a volume like production (Postgres, role 
       times.push(performance.now() - start);
       statements = count;
     }
-    const round = (ms: number) => Math.round(ms * 10) / 10;
     return { statements, slowestMs: round(Math.max(...times)), fastestMs: round(Math.min(...times)) };
   }
 
-  /** The plan of the one statement `read` sends: its execution time and the indexes it scans. */
-  async function plan(read: (runner: Runner) => Promise<unknown>): Promise<{ executionMs: number; indexes: string[] }> {
-    const sent: { sql: string; parameters?: unknown[] }[] = [];
-    await read({ query: (sql, parameters) => (sent.push({ sql, parameters }), api.query(sql, parameters)) });
-    expect(sent).toHaveLength(1);
+  /** The plan of a statement: its execution time, the indexes it scans and whether it read the heap for them. */
+  async function explain(
+    sql: string,
+    parameters?: unknown[],
+  ): Promise<{ executionMs: number; indexes: string[]; nodes: string[] }> {
     const [
       {
         'QUERY PLAN': [explained],
       },
-    ] = await api.query(`EXPLAIN (ANALYZE, FORMAT JSON) ${sent[0].sql}`, sent[0].parameters);
+    ] = await api.query(`EXPLAIN (ANALYZE, FORMAT JSON) ${sql}`, parameters);
     const indexes = new Set<string>();
+    const nodes = new Set<string>();
     const walk = (node: Record<string, unknown>) => {
       if (typeof node['Index Name'] === 'string') {
         indexes.add(node['Index Name']);
+        nodes.add(String(node['Node Type']));
       }
       ((node.Plans as Record<string, unknown>[] | undefined) ?? []).forEach(walk);
     };
     walk(explained.Plan);
-    return { executionMs: Math.round(explained['Execution Time'] * 10) / 10, indexes: [...indexes].sort() };
+    return { executionMs: round(explained['Execution Time']), indexes: [...indexes].sort(), nodes: [...nodes].sort() };
   }
+
+  /** The plan of the one statement `read` sends. */
+  async function plan(read: (runner: Runner) => Promise<unknown>) {
+    const sent: { sql: string; parameters?: unknown[] }[] = [];
+    await read({ query: (sql, parameters) => (sent.push({ sql, parameters }), api.query(sql, parameters)) });
+    expect(sent).toHaveLength(1);
+    return explain(sent[0].sql, sent[0].parameters);
+  }
+
+  async function call(method: string, path: string, json?: unknown): Promise<Answer> {
+    const response = await fetch(`${baseUrl}${path}`, {
+      method,
+      headers: {
+        authorization: `Bearer ${token}`,
+        ...(json === undefined ? {} : { 'content-type': 'application/json' }),
+      },
+      body: json === undefined ? undefined : JSON.stringify(json),
+    });
+    const text = await response.text();
+    return { status: response.status, body: text ? JSON.parse(text) : undefined };
+  }
+
+  /**
+   * The whole request, as the client sees it (fetch to the app on the same machine): once to warm up, then `RUNS`
+   * times, each after `before` (not timed); every answer must have `status`.
+   */
+  async function timed(
+    send: () => Promise<Answer>,
+    status: number,
+    before: () => Promise<unknown> = async () => undefined,
+  ): Promise<Figure & { answer: Answer; runsMs: number[] }> {
+    await before();
+    let answer = await send();
+    expect([answer.status, answer.body?.code]).toEqual([status, answer.body?.code]);
+    const times: number[] = [];
+    for (let run = 0; run < RUNS; run++) {
+      await before();
+      const start = performance.now();
+      answer = await send();
+      times.push(performance.now() - start);
+      expect(answer.status).toBe(status);
+    }
+    return {
+      slowestMs: round(Math.max(...times)),
+      fastestMs: round(Math.min(...times)),
+      answer,
+      runsMs: times.map(round),
+    };
+  }
+
+  const network = bitcoinNetwork(REGTEST) as NonNullable<ReturnType<typeof bitcoinNetwork>>;
+  const scriptOf = (address: string) => Buffer.from(decodeWalletAddress(network, address).script);
 
   beforeAll(async () => {
     owner = await freshSchema();
@@ -105,7 +185,8 @@ describe('the reads of the speed-up at a volume like production (Postgres, role 
        SELECT $1, 'bcrt1qvolume' || i, ${account} FROM generate_series(1, 1000) i`,
       [REGTEST],
     );
-    // Confirmed transactions of every account, each with one output the sync service stores, a third of them spent.
+    // Confirmed transactions of every account, each with one output the sync service stores, a third of them spent,
+    // and their history rows.
     await owner.query(
       `INSERT INTO "btc_transaction" ("blockchain", "txid", "raw_hex", "block_height", "fee", "vsize", "status",
          "synced_at", "unconfirmed_parents")
@@ -118,6 +199,13 @@ describe('the reads of the speed-up at a volume like production (Postgres, role 
          "spent_by_txid", "synced_at")
        SELECT $1, md5('t' || i) || md5('u' || i), 0, 'bcrt1qvolume' || (1 + i % 1000), 10000, '0014', 100,
          CASE WHEN i % 3 = 0 THEN md5('s' || i) || md5('v' || i) END, now()
+       FROM generate_series(1, $2::int) i`,
+      [REGTEST, ROWS],
+    );
+    await owner.query(
+      `INSERT INTO "btc_address_transaction" ("blockchain", "address", "txid", "received", "sent", "block_height",
+         "block_time")
+       SELECT $1, 'bcrt1qvolume' || (1 + i % 1000), md5('t' || i) || md5('u' || i), 10000, 0, 100 + i / 1000, now()
        FROM generate_series(1, $2::int) i`,
       [REGTEST, ROWS],
     );
@@ -146,9 +234,71 @@ describe('the reads of the speed-up at a volume like production (Postgres, role 
       'btc_watched_address',
       'btc_transaction',
       'btc_utxo',
+      'btc_address_transaction',
       'btc_outgoing_transaction',
     ]) {
       await owner.query(`ANALYZE "${table}"`);
+    }
+
+    // The app, as bitcoin-speed-up-accounts.http.db-spec.ts boots it, with bitcoinSpeedUp on.
+    Object.assign(process.env, {
+      ENVIRONMENT: 'loc',
+      DATABASE_URL: testDatabaseUrl(),
+      WALLET_SESSION_SECRET: 'speed-up-volume-test-session-secret-0032',
+      PASSKEY_RP_ID: 'localhost',
+      PASSKEY_ORIGIN: ORIGIN,
+    });
+    const { AppModule } = await import('../../src/app.module');
+    const { configureWalletApp } = await import('../../src/app-setup');
+    const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
+      .overrideProvider(WalletFamilies)
+      .useValue(allFamiliesOn())
+      .overrideProvider(WalletFeatures)
+      .useValue(featuresWith({ bitcoinSpeedUp: true, transactionPasskeyConfirmation: false }))
+      .overrideProvider(BitcoinSendService)
+      .useFactory({
+        factory: (config: ConfigService, sendStore: BitcoinSendStore, features: WalletFeatures) =>
+          new BitcoinSendService(config, sendStore, timing, features),
+        inject: [ConfigService, BitcoinSendStore, WalletFeatures],
+      })
+      // The budgets of 10 prepares and 30 submits a minute of an account (`PrepareLimiter`, `SubmitLimiter`, one map
+      // lookup each) would refuse the runs here.
+      .overrideProvider(PrepareLimiter)
+      .useValue({ take: () => undefined })
+      .overrideProvider(SubmitLimiter)
+      .useValue({ take: () => undefined })
+      .compile();
+    app = moduleRef.createNestApplication({ bodyParser: false, logger: false });
+    configureWalletApp(app, 'loc', ORIGIN);
+    await app.listen(0, '127.0.0.1');
+    baseUrl = (await app.getUrl()).replace('[::1]', '127.0.0.1');
+    const passkey = new TestAuthenticator('localhost', ORIGIN);
+    const begin = await call('POST', '/v1/wallet/register/begin', {});
+    const finish = await call('POST', '/v1/wallet/register/finish', {
+      challengeId: begin.body.challengeId,
+      response: passkey.register(begin.body.challenge),
+    });
+    expect(finish.status).toBe(200);
+    token = finish.body.token;
+    accountId = finish.body.accountId;
+    await owner.query(
+      `INSERT INTO btc_chain_tip (blockchain, height, hash, node_height, synced_at) VALUES ($1, 200, $2, 200, now())`,
+      [REGTEST, '00'.repeat(32)],
+    );
+    // `fast` 200 sat/vB: the highest custom rate is 1,000 sat/vB (five times `fast`, at most 1,000).
+    await owner.query(
+      `INSERT INTO "btc_fee_estimate" ("blockchain", "estimates", "synced_at") VALUES ($1, $2, now())`,
+      [REGTEST, JSON.stringify({ '1': 200, '6': 2, '144': 1 })],
+    );
+    for (const sql of [
+      `INSERT INTO btc_watched_address (blockchain, address, wallet_account_id, status, synced_at, synced_tip_height)
+       SELECT $1, address, $2, 'synced', now(), 200 FROM unnest($3::text[]) AS address`,
+      `INSERT INTO btc_address_request (blockchain, wallet_account_id, address, first_requested_at)
+       SELECT $1, $2, address, now() - interval '1 hour' FROM unnest($3::text[]) AS address`,
+      `INSERT INTO btc_address_owner (blockchain, address, wallet_account_id)
+       SELECT $1, address, $2 FROM unnest($3::text[]) AS address`,
+    ]) {
+      await owner.query(sql, [REGTEST, accountId, [RECEIVE, CHANGE]]);
     }
   }, 600_000);
 
@@ -156,14 +306,36 @@ describe('the reads of the speed-up at a volume like production (Postgres, role 
     if (process.env.SPEED_UP_VOLUME) {
       console.log(JSON.stringify(figures, null, 1));
     }
+    await app?.close();
     await api?.destroy();
     await owner?.destroy();
   });
 
+  /** Stores the unconfirmed transactions `raws` (fee 300, vsize 110 unless given) and answers their txids. */
+  async function unconfirmed(raws: Buffer[], fee = 300, vsize = 110): Promise<string[]> {
+    const txids = raws.map((raw) => txidFromSerialization(raw));
+    await owner.query(
+      `INSERT INTO "btc_transaction" ("blockchain", "txid", "raw_hex", "block_height", "fee", "vsize", "status",
+         "synced_at", "unconfirmed_parents")
+       SELECT $1, t.txid, t.raw, NULL, $4, $5, 'mempool', now(), true FROM unnest($2::text[], $3::text[]) AS t(txid, raw)`,
+      [REGTEST, txids, raws.map((raw) => raw.toString('hex')), fee, vsize],
+    );
+    return txids;
+  }
+
+  /** Removes every unconfirmed transaction and what the account built on them. */
+  async function clean(): Promise<void> {
+    await owner.query(`DELETE FROM "btc_transaction" WHERE "block_height" IS NULL`);
+    await owner.query(`DELETE FROM "btc_address_transaction" WHERE "address" = ANY($1::text[])`, [[RECEIVE, CHANGE]]);
+    await owner.query(`DELETE FROM "btc_utxo" WHERE "address" = ANY($1::text[])`, [[RECEIVE, CHANGE]]);
+    await owner.query(`DELETE FROM "btc_outgoing_transaction" WHERE "wallet_account_id" = $1`, [accountId]);
+    await owner.query(`DELETE FROM "bitcoin_prepared_payment" WHERE "wallet_account_id" = $1`, [accountId]);
+  }
+
   /** `rows` incoming transactions, each the end of a chain of `depth` unconfirmed ones on a stored confirmed output. */
   async function chains(rows: number, depth: number): Promise<string[]> {
-    await owner.query(`DELETE FROM "btc_transaction" WHERE "block_height" IS NULL`);
-    const columns: string[][] = [[], []];
+    await clean();
+    const raws: Buffer[] = [];
     const tips: string[] = [];
     for (let row = 0; row < rows; row++) {
       // An output of the seeded confirmed transaction 1,000 + row.
@@ -175,38 +347,13 @@ describe('the reads of the speed-up at a volume like production (Postgres, role 
           FINAL_SEQUENCE,
         );
         spends = txidFromSerialization(raw);
-        columns[0].push(spends);
-        columns[1].push(raw.toString('hex'));
+        raws.push(raw);
       }
       tips.push(spends);
     }
-    await owner.query(
-      `INSERT INTO "btc_transaction" ("blockchain", "txid", "raw_hex", "block_height", "fee", "vsize", "status",
-         "synced_at", "unconfirmed_parents")
-       SELECT $1, t.txid, t.raw, NULL, 300, 110, 'mempool', now(), true FROM unnest($2::text[], $3::text[]) AS t(txid, raw)`,
-      [REGTEST, ...columns],
-    );
+    await unconfirmed(raws);
     await owner.query(`ANALYZE "btc_transaction"`);
     return tips;
-  }
-
-  for (const rows of [50, 100]) {
-    for (const depth of [1, 5, 24]) {
-      it(`reads the speed-up parents of ${rows} history rows of ${depth} unconfirmed transactions each in time`, async () => {
-        const tips = await chains(rows, depth);
-        const before = await measure((runner) => oneWalkPerRow(runner, tips, MAX_ANCESTOR_COUNT));
-        const after = await measure((runner) =>
-          store.speedUpParents(REGTEST, tips, MAX_ANCESTOR_COUNT, runner as never),
-        );
-        figures[`speedUpParents ${rows} rows x ${depth}`] = { before, after };
-        // The same answer, in one walk of depth + 1 levels and the read of the out-of-date versions.
-        expect(await store.speedUpParents(REGTEST, tips, MAX_ANCESTOR_COUNT)).toEqual(
-          await oneWalkPerRow(api, tips, MAX_ANCESTOR_COUNT),
-        );
-        expect(after.statements).toBe(depth + 2);
-        expect(after.slowestMs).toBeLessThan(BOUND_MS);
-      }, 600_000);
-    }
   }
 
   /**
@@ -214,111 +361,477 @@ describe('the reads of the speed-up at a volume like production (Postgres, role 
    * `outputs` outputs each (1: 82 bytes; 9: 330 bytes; 300: 9,353 bytes). A row of 25 inputs has 1,066 bytes.
    */
   async function fans(fan: number, outputs = 1): Promise<string[]> {
-    await owner.query(`DELETE FROM "btc_transaction" WHERE "block_height" IS NULL`);
-    const columns: string[][] = [[], []];
-    const tips: string[] = [];
-    const add = (raw: Buffer) => {
-      const txid = txidFromSerialization(raw);
-      columns[0].push(txid);
-      columns[1].push(raw.toString('hex'));
-      return txid;
-    };
+    await clean();
+    const raws: Buffer[] = [];
     for (let row = 0; row < 100; row++) {
-      const parents = Array.from({ length: fan }, (_, each) =>
-        add(
-          serializeWithoutWitness(
-            [{ txid: seededTxid(2_000 + row * fan + each), vout: 0 }],
-            Array.from({ length: outputs }, (_, output) => ({ value: 50_000 + output, script: SCRIPT })),
-            FINAL_SEQUENCE,
-          ),
-        ),
-      );
-      tips.push(
-        add(
-          serializeWithoutWitness(
-            parents.map((txid) => ({ txid, vout: 0 })),
-            [{ value: 1_000_000 + row, script: SCRIPT }],
-            FINAL_SEQUENCE,
-          ),
+      const parents = Array.from({ length: fan }, (_, each) => {
+        const raw = serializeWithoutWitness(
+          [{ txid: seededTxid(2_000 + row * fan + each), vout: 0 }],
+          Array.from({ length: outputs }, (_, output) => ({ value: 50_000 + output, script: SCRIPT })),
+          FINAL_SEQUENCE,
+        );
+        raws.push(raw);
+        return txidFromSerialization(raw);
+      });
+      raws.push(
+        serializeWithoutWitness(
+          parents.map((txid) => ({ txid, vout: 0 })),
+          [{ value: 1_000_000 + row, script: SCRIPT }],
+          FINAL_SEQUENCE,
         ),
       );
     }
-    await owner.query(
-      `INSERT INTO "btc_transaction" ("blockchain", "txid", "raw_hex", "block_height", "fee", "vsize", "status",
-         "synced_at", "unconfirmed_parents")
-       SELECT $1, t.txid, t.raw, NULL, 300, 110, 'mempool', now(), true FROM unnest($2::text[], $3::text[]) AS t(txid, raw)`,
-      [REGTEST, ...columns],
+    await unconfirmed(raws);
+    await owner.query(`ANALYZE "btc_transaction"`);
+    return raws.filter((_, index) => index % (fan + 1) === fan).map((raw) => txidFromSerialization(raw));
+  }
+
+  /** 100 incoming transactions, each spending `inputs` stored confirmed coins of its own. */
+  async function onConfirmed(inputs: number): Promise<string[]> {
+    await clean();
+    const raws = Array.from({ length: 100 }, (_, row) =>
+      serializeWithoutWitness(
+        Array.from({ length: inputs }, (_, each) => ({ txid: seededTxid(10_000 + row * inputs + each), vout: 0 })),
+        [{ value: 1_000_000 + row, script: SCRIPT }],
+        FINAL_SEQUENCE,
+      ),
     );
+    const tips = await unconfirmed(raws);
     await owner.query(`ANALYZE "btc_transaction"`);
     return tips;
   }
 
-  it('reads the largest level the bound of one statement allows in time, and cuts off the walks beyond it', async () => {
-    // 100 rows of 25 parents each: the second level asks for 2,500 transactions, the bound, and reads them all.
-    const largest = await fans(25);
-    const read = (runner: Runner) => store.speedUpParents(REGTEST, largest, MAX_ANCESTOR_COUNT, runner as never);
-    expect((await read(api)).cutOff).toBeUndefined();
-    const level = await measure(read);
-    figures['speedUpParents 100 rows x 25 parents (2,500 at one level)'] = level;
-    // The rows, their 2,500 parents (26 found each: beyond the limits, the walk ends), the out-of-date versions.
-    expect(level.statements).toBe(3);
-    expect(level.slowestMs).toBeLessThan(BOUND_MS);
-    // 26 parents each: 96 walks fit into 2,500 (2,496), the last 4 are cut off.
-    const beyond = await fans(26);
-    expect((await store.speedUpParents(REGTEST, beyond, MAX_ANCESTOR_COUNT)).cutOff).toEqual(
-      [...beyond].sort().slice(96),
+  /** The unconfirmed incoming history of the account: each of `txids` pays 10,000 sat to RECEIVE (output 0). */
+  async function inHistory(txids: string[]): Promise<void> {
+    await owner.query(
+      `INSERT INTO "btc_address_transaction" ("blockchain", "address", "txid", "received", "sent", "block_height",
+         "block_time") SELECT $1, $2, txid, 10000, 0, NULL, NULL FROM unnest($3::text[]) AS txid`,
+      [REGTEST, RECEIVE, txids],
     );
-  }, 600_000);
+    await owner.query(
+      `INSERT INTO "btc_utxo" ("blockchain", "txid", "vout", "address", "value", "script", "block_height", "synced_at")
+       SELECT $1, txid, 0, $2, 10000, $3, NULL, now() FROM unnest($4::text[]) AS txid`,
+      [REGTEST, RECEIVE, scriptOf(RECEIVE).toString('hex'), txids],
+    );
+  }
 
-  it('reads at most 1 MB of transactions for all rows in time, and cuts off the walks beyond it', async () => {
-    // The 100 rows (213,200 hex characters) and 2,500 parents of 330 bytes (1,650,000): 1,863,200 of the 2,000,000;
-    // every walk is read.
-    const full = await fans(25, 9);
-    const read = (tips: string[]) => (runner: Runner) =>
-      store.speedUpParents(REGTEST, tips, MAX_ANCESTOR_COUNT, runner as never);
-    expect((await read(full)(api)).cutOff).toBeUndefined();
-    const within = await measure(read(full));
-    // 2,500 parents of 9,353 bytes (23.4 MB): after the rows, 95 parents in txid order fit (1,786,800 / 18,706);
-    // every walk with a parent beyond them stops.
-    const large = await fans(25, 300);
-    const cutOff = (await read(large)(api)).cutOff ?? [];
-    expect(cutOff.length).toBeGreaterThanOrEqual(96);
-    const beyond = await measure(read(large));
-    figures['speedUpParents 100 rows x 25 parents of 330 bytes'] = within;
-    figures['speedUpParents 100 rows x 25 parents of 9,353 bytes'] = { ...beyond, cutOff: cutOff.length };
-    expect([within.statements, beyond.statements]).toEqual([3, 3]);
-    expect([within.slowestMs, beyond.slowestMs].every((ms) => ms < BOUND_MS)).toBe(true);
-  }, 600_000);
+  const account = () => call('POST', `${BITCOIN}/account`, { addresses: [RECEIVE, CHANGE], historyLimit: 100 });
 
-  it('reads spentOnward of the 50 payments of the account and of one locked payment in time, on the index', async () => {
-    const view = (speedUp: boolean) => (runner: Runner) =>
-      store.outgoingOfAccount(ACCOUNT, REGTEST, 7 * 24 * 3_600_000, 50, null, runner as never, speedUp);
-    // The account's third payment: its output is spent onward.
-    const lock = (speedUp: boolean) => (runner: Runner) =>
-      new SpendTransaction(runner as never, REGTEST).lockOutgoing(seededTxid(3), ACCOUNT, null, speedUp);
-    expect(await view(true)(api)).toHaveLength(50);
-    expect((await view(true)(api)).filter((row: { spentOnward?: boolean }) => row.spentOnward)).toHaveLength(16);
-    expect(await lock(true)(api)).toMatchObject({ spentOnward: true });
-    const outgoing = { off: await measure(view(false)), on: await measure(view(true)), plan: await plan(view(true)) };
-    const locked = { off: await measure(lock(false)), on: await measure(lock(true)), plan: await plan(lock(true)) };
-    figures['outgoingOfAccount 50 rows'] = outgoing;
-    figures['lockOutgoing'] = locked;
-    for (const each of [outgoing, locked]) {
-      expect(each.plan.indexes).toContain('PK_btc_utxo');
-      expect([each.off.slowestMs, each.on.slowestMs, each.plan.executionMs].every((ms) => ms < BOUND_MS)).toBe(true);
+  /** The figures of a timed request, without its answer. */
+  const only = (figure: Figure & { runsMs?: number[] }) => ({
+    slowestMs: figure.slowestMs,
+    fastestMs: figure.fastestMs,
+    runsMs: figure.runsMs,
+  });
+
+  /** The reasons of the history rows of an account answer, counted. */
+  const reasons = (answer: Answer) =>
+    (answer.body.history as { speedUp?: { possible: boolean; reason?: string } }[]).reduce(
+      (counts, row) => {
+        const key = row.speedUp?.reason ?? (row.speedUp?.possible ? 'possible' : 'none');
+        counts[key] = (counts[key] ?? 0) + 1;
+        return counts;
+      },
+      {} as Record<string, number>,
+    );
+
+  describe('the reads', () => {
+    for (const rows of [50, 100]) {
+      for (const depth of [1, 5, 24]) {
+        it(`reads the speed-up parents of ${rows} history rows of ${depth} unconfirmed transactions each in time`, async () => {
+          const tips = await chains(rows, depth);
+          const before = await measure((runner) => oneWalkPerRow(runner, tips, MAX_ANCESTOR_COUNT));
+          const after = await measure((runner) =>
+            store.speedUpParents(REGTEST, tips, MAX_ANCESTOR_COUNT, runner as never),
+          );
+          // The same answer, in one walk of depth + 1 levels and the read of the out-of-date versions, while the rows
+          // hold at most 1,000 unconfirmed transactions (`MAX_WALK_UNCONFIRMED`); beyond, the rows that do not fit are
+          // not finished, every other one is the same.
+          const batched = (await store.speedUpParents(REGTEST, tips, MAX_ANCESTOR_COUNT)) as {
+            ancestors: Map<string, Map<string, MempoolAncestor>>;
+            cutOff?: string[];
+          };
+          const alone = (await oneWalkPerRow(api, tips, MAX_ANCESTOR_COUNT)) as {
+            ancestors: Map<string, Map<string, MempoolAncestor>>;
+          };
+          const unfinished = new Set(batched.cutOff ?? []);
+          expect(unfinished.size > 0).toBe(rows * depth > 1_000);
+          for (const [tip, walk] of alone.ancestors) {
+            if (!unfinished.has(tip)) {
+              expect(batched.ancestors.get(tip)).toEqual(walk);
+            }
+          }
+          figures[`speedUpParents ${rows} rows x ${depth}`] = { before, after, unfinished: unfinished.size };
+          expect(after.statements).toBeLessThanOrEqual(depth + 2);
+          expect(after.slowestMs).toBeLessThan(BOUND_MS);
+        }, 600_000);
+      }
     }
-  }, 600_000);
 
-  it('reads the out-of-date versions of 1 and of 100 txids in time', async () => {
-    // The first 100 payments of the outbox: every tenth was replaced (9, 19, ..., 99).
-    const txids = Array.from({ length: 100 }, (_, index) => md5(`o${index + 1}`) + md5(`p${index + 1}`));
-    const stale = (count: number) => (runner: Runner) =>
-      new SpendTransaction(runner as never, REGTEST).staleInputs(txids.slice(0, count));
-    expect(await stale(100)(api)).toHaveLength(10);
-    for (const count of [1, 100]) {
-      const figure = { run: await measure(stale(count)), plan: await plan(stale(count)) };
-      figures[`staleInputs ${count}`] = figure;
-      expect([figure.run.slowestMs, figure.plan.executionMs].every((ms) => ms < BOUND_MS)).toBe(true);
-    }
-  }, 600_000);
+    it('reads at most 1,000 unconfirmed transactions for all rows in time, and leaves the rows beyond unfinished', async () => {
+      const read = (tips: string[]) => (runner: Runner) =>
+        store.speedUpParents(REGTEST, tips, MAX_ANCESTOR_COUNT, runner as never);
+      // 100 rows of 9 unconfirmed parents each: 100 + 900, the bound, all read.
+      const full = await fans(9);
+      expect((await read(full)(api)).cutOff).toBeUndefined();
+      const within = await measure(read(full));
+      // 10 parents each: 100 + 1,000; the first 900 parents in txid order are read, a row with a parent among the other
+      // 100 is not finished.
+      const beyond = await fans(10);
+      const cutOff = (await read(beyond)(api)).cutOff ?? [];
+      expect([cutOff.length > 0, cutOff.length <= 100]).toEqual([true, true]);
+      const over = await measure(read(beyond));
+      figures['speedUpParents 100 rows x 9 unconfirmed parents (1,000)'] = within;
+      figures['speedUpParents 100 rows x 10 unconfirmed parents (beyond 1,000)'] = {
+        ...over,
+        unfinished: cutOff.length,
+      };
+      // The rows, their parents, the parents' inputs (in blocks), the out-of-date versions.
+      expect([within.statements, over.statements]).toEqual([4, 4]);
+      expect([within.slowestMs, over.slowestMs].every((ms) => ms < BOUND_MS)).toBe(true);
+    }, 600_000);
+
+    it('reads at most 500 kB of transactions for all rows in time, and leaves the rows beyond unfinished', async () => {
+      const read = (tips: string[]) => (runner: Runner) =>
+        store.speedUpParents(REGTEST, tips, MAX_ANCESTOR_COUNT, runner as never);
+      // The 100 rows of 9 inputs (410 bytes, 82,000 hex characters) and 900 parents of 485 bytes (14 outputs: 873,000):
+      // 955,000 of the 1,000,000; every walk is read.
+      const full = await fans(9, 14);
+      expect((await read(full)(api)).cutOff).toBeUndefined();
+      const within = await measure(read(full));
+      // 900 parents of 9,353 bytes (300 outputs): after the rows, 49 parents in txid order fit (918,000 / 18,706); every
+      // walk with a parent beyond them stops.
+      const large = await fans(9, 300);
+      const cutOff = (await read(large)(api)).cutOff ?? [];
+      expect(cutOff.length).toBeGreaterThanOrEqual(90);
+      const beyond = await measure(read(large));
+      figures['speedUpParents 100 rows x 9 parents of 485 bytes (955,000 hex characters)'] = within;
+      figures['speedUpParents 100 rows x 9 parents of 9,353 bytes (beyond 500 kB)'] = {
+        ...beyond,
+        unfinished: cutOff.length,
+      };
+      expect([within.slowestMs, beyond.slowestMs].every((ms) => ms < BOUND_MS)).toBe(true);
+    }, 600_000);
+
+    it('reads rows of many confirmed inputs in time: 100 x 26 and 100 x 49 in full, 100 x 200 up to the lookups', async () => {
+      // The rows take 100 lookups, their inputs 100 x `inputs`: 2,700 and 5,000 fit into the 5,000, and of 100 x 200
+      // the first 24 rows in row order (4,800 of the 4,900 left); the other 76 are not finished.
+      for (const [inputs, unfinished] of [
+        [26, 0],
+        [49, 0],
+        [200, 76],
+      ]) {
+        const tips = await onConfirmed(inputs);
+        const sent: { sql: string; parameters?: unknown[] }[] = [];
+        const read = await store.speedUpParents(REGTEST, tips, MAX_ANCESTOR_COUNT, {
+          query: (sql: string, parameters?: unknown[]) => (sent.push({ sql, parameters }), api.query(sql, parameters)),
+        } as never);
+        // Every finished walk is the row alone, its inputs in blocks.
+        const cutOff = new Set(read.cutOff ?? []);
+        expect([cutOff.size, [...read.ancestors].every(([tip, walk]) => cutOff.has(tip) || walk.size === 1)]).toEqual([
+          unfinished,
+          true,
+        ]);
+        const figure = await measure((runner) =>
+          store.speedUpParents(REGTEST, tips, MAX_ANCESTOR_COUNT, runner as never),
+        );
+        // The second level asks for the inputs of the rows at once, none of them read (all in blocks).
+        const level = await explain(sent[1].sql, sent[1].parameters);
+        figures[`speedUpParents 100 rows x ${inputs} confirmed inputs`] = {
+          ...figure,
+          lookedUp: (sent[1].parameters?.[1] as string[]).length,
+          unfinished,
+          level,
+        };
+        expect(figure.statements).toBe(3);
+        expect([figure.slowestMs, level.executionMs].every((ms) => ms < BOUND_MS)).toBe(true);
+      }
+    }, 600_000);
+
+    it('reads spentOnward of the 50 payments of the account and of one locked payment in time, on the index', async () => {
+      const view = (speedUp: boolean) => (runner: Runner) =>
+        store.outgoingOfAccount(ACCOUNT, REGTEST, 7 * 24 * 3_600_000, 50, null, runner as never, speedUp);
+      // The account's third payment: its output is spent onward.
+      const lock = (speedUp: boolean) => (runner: Runner) =>
+        new SpendTransaction(runner as never, REGTEST).lockOutgoing(seededTxid(3), ACCOUNT, null, speedUp);
+      expect(await view(true)(api)).toHaveLength(50);
+      expect((await view(true)(api)).filter((row: { spentOnward?: boolean }) => row.spentOnward)).toHaveLength(16);
+      expect(await lock(true)(api)).toMatchObject({ spentOnward: true });
+      const outgoing = { off: await measure(view(false)), on: await measure(view(true)), plan: await plan(view(true)) };
+      const locked = { off: await measure(lock(false)), on: await measure(lock(true)), plan: await plan(lock(true)) };
+      figures['outgoingOfAccount 50 rows'] = outgoing;
+      figures['lockOutgoing'] = locked;
+      for (const each of [outgoing, locked]) {
+        expect(each.plan.indexes).toContain('PK_btc_utxo');
+        expect([each.off.slowestMs, each.on.slowestMs, each.plan.executionMs].every((ms) => ms < BOUND_MS)).toBe(true);
+      }
+    }, 600_000);
+
+    it('reads the out-of-date versions of 1 and of 100 txids in time', async () => {
+      // The first 100 payments of the outbox: every tenth was replaced (9, 19, ..., 99).
+      const txids = Array.from({ length: 100 }, (_, index) => md5(`o${index + 1}`) + md5(`p${index + 1}`));
+      const stale = (count: number) => (runner: Runner) =>
+        new SpendTransaction(runner as never, REGTEST).staleInputs(txids.slice(0, count));
+      expect(await stale(100)(api)).toHaveLength(10);
+      for (const count of [1, 100]) {
+        const figure = { run: await measure(stale(count)), plan: await plan(stale(count)) };
+        figures[`staleInputs ${count}`] = figure;
+        expect([figure.run.slowestMs, figure.plan.executionMs].every((ms) => ms < BOUND_MS)).toBe(true);
+      }
+    }, 600_000);
+  });
+
+  describe('the whole requests over HTTP', () => {
+    it('answers POST account with 100 unconfirmed incoming rows in time: chains of 24, both bounds, many inputs', async () => {
+      const cases: [string, () => Promise<string[]>][] = [
+        ['100 rows x 24 unconfirmed (beyond 1,000)', () => chains(100, 24)],
+        ['100 rows x 9 unconfirmed parents (1,000)', () => fans(9)],
+        ['100 rows x 9 parents of 485 bytes (955,000 hex characters)', () => fans(9, 14)],
+        ['100 rows x 9 parents of 9,353 bytes (beyond 500 kB)', () => fans(9, 300)],
+        ['100 rows x 49 confirmed inputs (5,000 lookups)', () => onConfirmed(49)],
+        ['100 rows x 200 confirmed inputs (beyond 5,000 lookups)', () => onConfirmed(200)],
+      ];
+      for (const [name, build] of cases) {
+        await inHistory(await build());
+        const figure = await timed(account, 200);
+        figures[`POST account: ${name}`] = {
+          slowestMs: figure.slowestMs,
+          fastestMs: figure.fastestMs,
+          runsMs: figure.runsMs,
+          reasons: reasons(figure.answer),
+        };
+        expect([name, figure.slowestMs < BOUND_MS]).toEqual([name, true]);
+      }
+    }, 600_000);
+
+    it('answers a row left unfinished by another row with AncestryUnknown, and its child is still prepared', async () => {
+      await clean();
+      // The parent of one row is 499,773 bytes and first in txid order; the other row's parent is 82 bytes. The two rows
+      // (82 bytes each) and the large parent take 999,874 of the 1,000,000 hex characters.
+      const [large] = await unconfirmed([
+        serializeWithoutWitness(
+          [{ txid: seededTxid(50_000), vout: 0 }],
+          Array.from({ length: 16_120 }, (_, output) => ({ value: 1_000 + output, script: SCRIPT })),
+          FINAL_SEQUENCE,
+        ),
+      ]);
+      let salt = 0;
+      const smallRaw = () =>
+        serializeWithoutWitness(
+          [{ txid: seededTxid(50_001), vout: 0 }],
+          [{ value: 200_000 + salt, script: SCRIPT }],
+          FINAL_SEQUENCE,
+        );
+      while (txidFromSerialization(smallRaw()) < large) {
+        salt++;
+      }
+      const [small] = await unconfirmed([smallRaw()]);
+      const pay = (spends: string, value: number) =>
+        serializeWithoutWitness([{ txid: spends, vout: 0 }], [{ value, script: scriptOf(RECEIVE) }], FINAL_SEQUENCE);
+      const [onLarge, onSmall] = await unconfirmed([pay(large, 10_000), pay(small, 150_000)]);
+      await inHistory([onLarge, onSmall]);
+      await owner.query(`UPDATE "btc_utxo" SET "value" = 150000 WHERE "txid" = $1`, [onSmall]);
+      const answer = await account();
+      expect(answer.status).toBe(200);
+      const rowOf = (txid: string) =>
+        (answer.body.history as { txid: string; speedUp?: unknown }[]).find((row) => row.txid === txid)?.speedUp;
+      expect(rowOf(onSmall)).toEqual({ possible: false, reason: 'AncestryUnknown' });
+      expect(rowOf(onLarge)).toEqual({ possible: true });
+      // The route walks the row's ancestors alone and prepares its child.
+      const child = await call('POST', `${BITCOIN}/incoming/${onSmall}/speed-up`, {
+        addresses: [RECEIVE],
+        feeRateSatPerVb: 10,
+      });
+      expect(child).toMatchObject({ status: 201, body: { kind: 'childPaysForParent', parentTxid: onSmall } });
+    }, 600_000);
+
+    it('prepares and submits a child of a parent with the largest ancestor set in time', async () => {
+      await clean();
+      // 24 ancestors, the parent included (the most a child may have: Core's 25 with the child), of 15,987 bytes each
+      // (514 outputs): the vsize of each is stored as 4,000 vB (96,000 vB in all, within Core's 101,000 vB), as for a
+      // transaction whose witness takes three quarters of its bytes.
+      const raws: Buffer[] = [];
+      let spends = seededTxid(60_000);
+      for (let level = 0; level < 24; level++) {
+        const outputs = Array.from({ length: 514 }, (_, output) => ({ value: 1_000 + output, script: SCRIPT }));
+        if (level === 23) {
+          outputs[0] = { value: 10_000_000, script: scriptOf(RECEIVE) };
+        }
+        const raw = serializeWithoutWitness([{ txid: spends, vout: 0 }], outputs, FINAL_SEQUENCE);
+        raws.push(raw);
+        spends = txidFromSerialization(raw);
+      }
+      expect(raws.every((raw) => raw.length === 15_987)).toBe(true);
+      await unconfirmed(raws, 4_000, 4_000);
+      const parent = spends;
+      await owner.query(
+        `INSERT INTO "btc_utxo" ("blockchain", "txid", "vout", "address", "value", "script", "block_height", "synced_at")
+         VALUES ($1, $2, 0, $3, 10000000, $4, NULL, now())`,
+        [REGTEST, parent, RECEIVE, scriptOf(RECEIVE).toString('hex')],
+      );
+      await owner.query(`ANALYZE "btc_transaction"`);
+      const dropPrepared = () =>
+        owner.query(`DELETE FROM "bitcoin_prepared_payment" WHERE "wallet_account_id" = $1`, [accountId]);
+      const prepare = () =>
+        call('POST', `${BITCOIN}/incoming/${parent}/speed-up`, { addresses: [RECEIVE], feeRateSatPerVb: 10 });
+      const prepared = await timed(prepare, 201, dropPrepared);
+      // Submit: each run a new child, prepared before (not timed); the one before is taken out of the outbox. With the
+      // wait for the broadcaster of develop's design (300 ms here), and without it (the route's own work).
+      let child: Answer | undefined;
+      const submitChild = (waitMs: number) => {
+        timing.waitMs = waitMs;
+        return timed(
+          () =>
+            call('POST', `${BITCOIN}/submit`, {
+              prepareId: (child as Answer).body.prepareId,
+              transactionHex: signedHex((child as Answer).body),
+            }),
+          202,
+          async () => {
+            await owner.query(`DELETE FROM "btc_outgoing_transaction" WHERE "wallet_account_id" = $1`, [accountId]);
+            await dropPrepared();
+            child = await prepare();
+            expect(child.status).toBe(201);
+          },
+        );
+      };
+      const waiting = await submitChild(300);
+      const own = await submitChild(0);
+      timing.waitMs = 300;
+      figures['POST incoming/:txid/speed-up, 24 ancestors of 15,987 bytes'] = only(prepared);
+      figures['POST submit of the child, waiting 300 ms for the broadcaster'] = only(waiting);
+      figures['POST submit of the child, without the wait'] = only(own);
+      expect([prepared.slowestMs, own.slowestMs].every((ms) => ms < BOUND_MS)).toBe(true);
+    }, 600_000);
+
+    it('prepares and submits a speed-up of a payment with 1,000 spendable outputs in time, up to 1,000 sat/vB', async () => {
+      await clean();
+      // 1,000 confirmed outputs of 1,000,000 sat at RECEIVE, with their stored transactions.
+      const raws = Array.from({ length: 1_000 }, (_, index) =>
+        serializeWithoutWitness(
+          [{ txid: seededTxid(70_000 + index), vout: 0 }],
+          [{ value: 1_000_000, script: scriptOf(RECEIVE) }],
+          FINAL_SEQUENCE,
+        ),
+      );
+      const coins = raws.map((raw) => txidFromSerialization(raw));
+      await owner.query(
+        `INSERT INTO "btc_transaction" ("blockchain", "txid", "raw_hex", "block_height", "fee", "vsize", "status",
+           "synced_at", "unconfirmed_parents")
+         SELECT $1, t.txid, t.raw, 150, 200, 110, 'confirmed', now(), false FROM unnest($2::text[], $3::text[]) AS t(txid, raw)`,
+        [REGTEST, coins, raws.map((raw) => raw.toString('hex'))],
+      );
+      await owner.query(
+        `INSERT INTO "btc_utxo" ("blockchain", "txid", "vout", "address", "value", "script", "block_height", "synced_at")
+         SELECT $1, txid, 0, $2, 1000000, $3, 150, now() FROM unnest($4::text[]) AS txid`,
+        [REGTEST, RECEIVE, scriptOf(RECEIVE).toString('hex'), coins],
+      );
+      await owner.query(`ANALYZE "btc_utxo"`);
+      const payment = await call('POST', `${BITCOIN}/prepare`, {
+        addresses: [RECEIVE, CHANGE],
+        changeAddress: CHANGE,
+        destination: DESTINATION,
+        amount: '1500000',
+        feeRateSatPerVb: 2,
+      });
+      expect(payment.status).toBe(201);
+      const submit = (prepared: Answer) =>
+        call('POST', `${BITCOIN}/submit`, {
+          prepareId: prepared.body.prepareId,
+          transactionHex: signedHex(prepared.body),
+        });
+      expect((await submit(payment)).status).toBe(202);
+      await owner.query(`UPDATE btc_outgoing_transaction SET status = 'broadcast', attempts = 1 WHERE txid = $1`, [
+        payment.body.txid,
+      ]);
+      const dropPrepared = () =>
+        owner.query(
+          `DELETE FROM "bitcoin_prepared_payment" WHERE "wallet_account_id" = $1 AND "submitted_at" IS NULL`,
+          [accountId],
+        );
+      // Every outbox row of the account but the payment: a submitted row stays queued (no broadcaster runs here), and an
+      // unresolved payment would refuse the next prepare.
+      const dropOthers = () =>
+        owner.query(`DELETE FROM "btc_outgoing_transaction" WHERE "wallet_account_id" = $1 AND "txid" <> $2`, [
+          accountId,
+          payment.body.txid,
+        ]);
+      const speedUp = (rate: number) => () =>
+        call('POST', `${BITCOIN}/outgoing/${payment.body.txid}/speed-up`, { feeRateSatPerVb: rate });
+      // At the highest rate, 1,000 sat/vB: the plan adds coins from the 1,000.
+      const highest = await timed(speedUp(1000), 201, dropPrepared);
+      // Below the floor: the search for the lowest rate it accepts, from the floor up to 1,000 sat/vB.
+      const below = await timed(speedUp(0.1), 422, dropPrepared);
+      expect(below.answer.body.code).toBe('FeeRateTooLow');
+      // The live version paying 1,100 sat/vB (its stored fee raised): its floor is above 1,000 sat/vB, so no step up to
+      // 1,000 sat/vB is accepted (SpeedUpNotPossible).
+      const [{ vsize }] = await owner.query(
+        `SELECT octet_length(raw_hex) / 2 AS vsize FROM btc_outgoing_transaction WHERE txid = $1`,
+        [payment.body.txid],
+      );
+      const [{ fee }] = await owner.query(`SELECT fee FROM btc_outgoing_transaction WHERE txid = $1`, [
+        payment.body.txid,
+      ]);
+      await owner.query(`UPDATE btc_outgoing_transaction SET fee = $2 WHERE txid = $1`, [
+        payment.body.txid,
+        Number(vsize) * 1_100,
+      ]);
+      const nothing = await timed(speedUp(1000), 409, dropPrepared);
+      expect(nothing.answer.body.code).toBe('SpeedUpNotPossible');
+      await owner.query(`UPDATE btc_outgoing_transaction SET fee = $2 WHERE txid = $1`, [payment.body.txid, fee]);
+      // Submit: each run a new speed-up at 1,000 sat/vB, prepared before (not timed); the one before is taken out. With
+      // the wait for the broadcaster of develop's design (300 ms here), and without it (the route's own work).
+      let prepared: Answer | undefined;
+      const submitSpeedUp = (waitMs: number) => {
+        timing.waitMs = waitMs;
+        return timed(
+          () => submit(prepared as Answer),
+          202,
+          async () => {
+            await dropOthers();
+            await dropPrepared();
+            prepared = await speedUp(1000)();
+            expect(prepared.status).toBe(201);
+          },
+        );
+      };
+      const waiting = await submitSpeedUp(300);
+      const own = await submitSpeedUp(0);
+      // An ordinary payment's submit, develop's flow, for comparison: each run a new payment of 40,000 sat.
+      const submitPayment = (waitMs: number) => {
+        timing.waitMs = waitMs;
+        return timed(
+          () => submit(prepared as Answer),
+          202,
+          async () => {
+            await dropOthers();
+            await dropPrepared();
+            prepared = await call('POST', `${BITCOIN}/prepare`, {
+              addresses: [RECEIVE, CHANGE],
+              changeAddress: CHANGE,
+              destination: DESTINATION,
+              amount: '40000',
+              feeRateSatPerVb: 2,
+            });
+            expect(prepared.status).toBe(201);
+          },
+        );
+      };
+      const paymentWaiting = await submitPayment(300);
+      const paymentOwn = await submitPayment(0);
+      timing.waitMs = 300;
+      figures['POST submit of the speed-up, waiting 300 ms for the broadcaster'] = only(waiting);
+      figures['POST submit of an ordinary payment, waiting 300 ms for the broadcaster'] = only(paymentWaiting);
+      figures['POST submit of an ordinary payment, without the wait'] = only(paymentOwn);
+      for (const [name, figure] of [
+        ['POST outgoing/:txid/speed-up at 1,000 sat/vB, 1,000 outputs', highest],
+        ['POST outgoing/:txid/speed-up below the floor (FeeRateTooLow), 1,000 outputs', below],
+        ['POST outgoing/:txid/speed-up, floor above 1,000 sat/vB (SpeedUpNotPossible), 1,000 outputs', nothing],
+        ['POST submit of the speed-up, without the wait', own],
+      ] as const) {
+        figures[name] = only(figure);
+        expect([name, figure.slowestMs < BOUND_MS]).toEqual([name, true]);
+      }
+    }, 600_000);
+  });
 });

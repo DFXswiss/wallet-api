@@ -148,19 +148,58 @@ describe('the unconfirmed ancestors of every history row in one walk (Postgres, 
     return history;
   }
 
-  /** A runner that records each statement with its parameters. */
-  function recording(): { runner: Runner; statements: { sql: string; parameters?: unknown[] }[] } {
-    const statements: { sql: string; parameters?: unknown[] }[] = [];
+  type Recorded = { sql: string; parameters?: unknown[]; rows: Record<string, unknown>[] };
+
+  /** A runner that records each statement with its parameters and the rows it answered. */
+  function recording(): { runner: Runner; statements: Recorded[] } {
+    const statements: Recorded[] = [];
     return {
       statements,
       runner: {
-        query: (sql: string, parameters?: unknown[]) => {
-          statements.push({ sql, parameters });
-          return api.query(sql, parameters);
+        query: async (sql: string, parameters?: unknown[]) => {
+          const rows = await api.query(sql, parameters);
+          statements.push({ sql, parameters, rows });
+          return rows;
         },
       },
     };
   }
+
+  /** The statements of the walk (they read `raw_hex`). */
+  const walkStatements = (statements: Recorded[]) => statements.filter((each) => each.sql.includes('"raw_hex"'));
+
+  /** The transactions the walk statements answered with their bytes: count per statement and hex characters in all. */
+  function readOf(statements: Recorded[]): { perStatement: number[]; hexChars: number } {
+    const read = walkStatements(statements).map((each) =>
+      each.rows.filter((row) => typeof row.rawHex === 'string').map((row) => (row.rawHex as string).length),
+    );
+    return {
+      perStatement: read.map((each) => each.length),
+      hexChars: read.flat().reduce((sum, each) => sum + each, 0),
+    };
+  }
+
+  /** A transaction spending output 0 of each of `inputs`, with `outputs` outputs; `salt` makes its txid another. */
+  const transaction = (inputs: string[], salt: number, outputs = 1) =>
+    serializeWithoutWitness(
+      inputs.map((txid) => ({ txid, vout: 0 })),
+      Array.from({ length: outputs }, (_, output) => ({ value: 1_000 + salt * 100_000 + output, script: SCRIPT })),
+      FINAL_SEQUENCE,
+    );
+
+  /** Stores `raw` (as the sync service does), confirmed or not; answers its txid. */
+  async function put(raw: Buffer, confirmed: boolean): Promise<string> {
+    const txid = txidFromSerialization(raw);
+    await owner.query(
+      `INSERT INTO "btc_transaction" ("blockchain", "txid", "raw_hex", "block_height", "fee", "vsize", "status",
+         "synced_at", "unconfirmed_parents") VALUES ($1, $2, $3, $4, 100, 100, $5, now(), false)`,
+      [REGTEST, txid, raw.toString('hex'), confirmed ? 100 : null, confirmed ? 'confirmed' : 'mempool'],
+    );
+    return txid;
+  }
+
+  /** A made-up txid of a coin that is not stored. */
+  const notStored = (index: number) => index.toString(16).padStart(64, 'e');
 
   it('answers for random graphs and 1 to 100 rows, row by row, what one walk per row answers', async () => {
     const random = seeded(0xa9c3);
@@ -202,32 +241,193 @@ describe('the unconfirmed ancestors of every history row in one walk (Postgres, 
     ]);
   }, 600_000);
 
-  it('stops a walk at the bounds of a statement and of the bytes and names it, and answers every other one as one walk', async () => {
+  it('stops a walk at the bounds all walks share and names it, and answers every other one as one walk', async () => {
     const random = seeded(0x3c07);
-    const cuts = [0, 0];
-    for (let round = 0; round < 60; round++) {
+    const cuts = [0, 0, 0];
+    for (let round = 0; round < 90; round++) {
       const history = await graph(random, 1 + Math.floor(random() * 100));
-      // Half the rounds bound the transactions of a statement, half the bytes of all (a transaction here: 120 to 3,400
-      // hex characters).
-      const [maxTxids, maxHexChars] =
-        round % 2 === 0 ? [1 + Math.floor(random() * 12), 2_000_000] : [2_500, 500 + Math.floor(random() * 20_000)];
+      // A third of the rounds bound the unconfirmed transactions of a statement, a third the bytes of all (a transaction
+      // here: 164 to 3,400 hex characters), a third the lookups of all.
+      const [maxUnconfirmed, maxHexChars, maxLookups] = [
+        [1 + Math.floor(random() * 12), 2_000_000, 10_000],
+        [2_500, 500 + Math.floor(random() * 20_000), 10_000],
+        [2_500, 2_000_000, 1 + Math.floor(random() * 200)],
+      ][round % 3];
       const expected = await oneWalkPerRow(api, history, 25);
       const { runner, statements } = recording();
-      const actual = await store.speedUpParents(REGTEST, history, 25, runner as never, maxTxids, maxHexChars);
+      const actual = await store.speedUpParents(
+        REGTEST,
+        history,
+        25,
+        runner as never,
+        maxUnconfirmed,
+        maxHexChars,
+        maxLookups,
+      );
       const cutOff = new Set(actual.cutOff ?? []);
       expect([round, [...actual.ancestors.keys()]]).toEqual([round, [...expected.ancestors.keys()]]);
       for (const [tip, walk] of expected.ancestors) {
-        if (!cutOff.has(tip)) {
-          expect([round, tip, sorted(actual.ancestors.get(tip))]).toEqual([round, tip, sorted(walk)]);
+        const found = actual.ancestors.get(tip) as Map<string, MempoolAncestor>;
+        if (cutOff.has(tip)) {
+          // An unfinished walk found part of the walk alone, and is within the limits there.
+          expect([round, tip, [...found.keys()].every((txid) => walk.has(txid)), found.size <= 25]).toEqual([
+            round,
+            tip,
+            true,
+            true,
+          ]);
+        } else {
+          expect([round, tip, sorted(found)]).toEqual([round, tip, sorted(walk)]);
         }
       }
-      // No statement of the walk asks for more than the bound of a statement.
-      for (const { parameters } of statements.filter((each) => each.sql.includes('"raw_hex"'))) {
-        expect([round, (parameters?.[1] as string[]).length <= maxTxids]).toEqual([round, true]);
-      }
-      cuts[round % 2] += cutOff.size;
+      // What the statements answered with its bytes: within the bound of a statement each, and of the bytes in all.
+      const read = readOf(statements);
+      const lookups = walkStatements(statements).reduce(
+        (sum, each) => sum + (each.parameters?.[1] as string[]).length,
+        0,
+      );
+      expect([
+        round,
+        read.perStatement.reduce((sum, count) => sum + count, 0) <= maxUnconfirmed,
+        read.hexChars <= maxHexChars,
+        lookups <= maxLookups,
+      ]).toEqual([round, true, true, true]);
+      cuts[round % 3] += cutOff.size;
     }
-    // Both bounds cut walks off.
+    // Every bound cuts walks off.
     expect(cuts.every((each) => each > 20)).toBe(true);
+  }, 600_000);
+
+  it('reads unconfirmed transactions in txid order up to exactly the bytes left, without counting confirmed ones', async () => {
+    await owner.query(`DELETE FROM "btc_transaction"`);
+    // Confirmed coins every row also spends: asked at the second level with the parents, never read, never counted.
+    const coins: string[] = [];
+    for (let index = 0; index < 8; index++) {
+      coins.push(await put(transaction([notStored(index)], 10 + index), true));
+    }
+    // Two rows, each on an unconfirmed parent of its own (both of the same size) and on the coins.
+    const parentOf = new Map<string, string>();
+    for (const salt of [1, 2]) {
+      const parent = await put(transaction([notStored(100 + salt)], salt), false);
+      parentOf.set(await put(transaction([parent, ...coins], 20 + salt), false), parent);
+    }
+    const rows = [...parentOf.keys()];
+    const [first, second] = [...parentOf.values()].sort();
+    const rowOf = (parent: string) => rows.find((row) => parentOf.get(row) === parent) as string;
+    // A coin with a lower txid than the first parent: counted, it would push the first parent out.
+    expect(coins.some((coin) => coin < first)).toBe(true);
+    const hexOf = async (txid: string) =>
+      (
+        (await owner.query(`SELECT length("raw_hex") AS "n" FROM "btc_transaction" WHERE "txid" = $1`, [txid])) as {
+          n: number;
+        }[]
+      )[0].n;
+    // The first level reads the rows; what is left is exactly the first parent (equal is still read), not the second.
+    const budget = (await hexOf(rows[0])) + (await hexOf(rows[1])) + (await hexOf(first));
+    expect(await hexOf(second)).toBe(await hexOf(first));
+    const { runner, statements } = recording();
+    const actual = await store.speedUpParents(REGTEST, rows, 25, runner as never, 2_500, budget);
+    expect(actual.cutOff).toEqual([rowOf(second)]);
+    const expected = await oneWalkPerRow(api, rows, 25);
+    expect(sorted(actual.ancestors.get(rowOf(first)))).toEqual(sorted(expected.ancestors.get(rowOf(first))));
+    expect([...(actual.ancestors.get(rowOf(second)) as Map<string, unknown>).keys()]).toEqual([rowOf(second)]);
+    // The rows, the first parent (the coins come without their bytes), the input of the first parent (not stored).
+    expect(readOf(statements)).toEqual({ perStatement: [2, 1, 0], hexChars: budget });
+  });
+
+  it('reads at most the bound of unconfirmed transactions in all statements, in txid order', async () => {
+    await owner.query(`DELETE FROM "btc_transaction"`);
+    // Confirmed coins every row also spends: asked with the parents, never counted.
+    const coins: string[] = [];
+    for (let index = 0; index < 8; index++) {
+      coins.push(await put(transaction([notStored(250 + index)], 50 + index), true));
+    }
+    // Three rows of two unconfirmed parents each: the second level asks for six; of the bound of seven the rows took
+    // three, four are left.
+    const parentsOf = new Map<string, string[]>();
+    for (const row of [0, 1, 2]) {
+      const parents = [
+        await put(transaction([notStored(200 + row * 2)], 30 + row * 2), false),
+        await put(transaction([notStored(201 + row * 2)], 31 + row * 2), false),
+      ];
+      parentsOf.set(await put(transaction([...parents, ...coins], 40 + row), false), parents);
+    }
+    const ordered = [...parentsOf.values()].flat().sort();
+    const read = new Set(ordered.slice(0, 4));
+    // A coin before the fourth parent: counted, it would push that parent out.
+    expect(coins.some((coin) => coin < ordered[3])).toBe(true);
+    const expectedCut = [...parentsOf]
+      .filter(([, parents]) => parents.some((parent) => !read.has(parent)))
+      .map(([row]) => row)
+      .sort();
+    expect(expectedCut.length).toBeGreaterThan(0);
+    const { runner, statements } = recording();
+    const actual = await store.speedUpParents(REGTEST, [...parentsOf.keys()], 25, runner as never, 7, 2_000_000);
+    expect(actual.cutOff).toEqual(expectedCut);
+    expect(readOf(statements).perStatement).toEqual([3, 4, ...(expectedCut.length === 3 ? [] : [0])]);
+  });
+
+  it('looks up at most the bound of txids in all statements, the rows in row order, up to exactly the bound', async () => {
+    await owner.query(`DELETE FROM "btc_transaction"`);
+    // Three rows of four confirmed coins each: the rows take 3 lookups, the bound leaves exactly 8 for the coins.
+    const rows: string[] = [];
+    for (const row of [0, 1, 2]) {
+      const coins: string[] = [];
+      for (let coin = 0; coin < 4; coin++) {
+        coins.push(await put(transaction([notStored(500 + row * 4 + coin)], 500 + row * 4 + coin), true));
+      }
+      rows.push(await put(transaction(coins, 600 + row), false));
+    }
+    const sortedRows = [...rows].sort();
+    const { runner, statements } = recording();
+    const actual = await store.speedUpParents(REGTEST, rows, 25, runner as never, 2_500, 2_000_000, 11);
+    // The first two rows in row order take their 4 coins each (8: equal to what is left is still looked up).
+    expect(actual.cutOff).toEqual([sortedRows[2]]);
+    expect(walkStatements(statements).map((each) => (each.parameters?.[1] as string[]).length)).toEqual([3, 8]);
+    for (const row of sortedRows.slice(0, 2)) {
+      expect([...(actual.ancestors.get(row) as Map<string, unknown>).keys()]).toEqual([row]);
+    }
+  });
+
+  it('cuts off no row of many confirmed inputs: 100 rows of 26 confirmed coins each are all read in full', async () => {
+    await owner.query(`DELETE FROM "btc_transaction"`);
+    const rows: string[] = [];
+    for (let row = 0; row < 100; row++) {
+      const coins: string[] = [];
+      for (let coin = 0; coin < 26; coin++) {
+        coins.push(await put(transaction([notStored(1_000 + row * 26 + coin)], 1_000 + row * 26 + coin), true));
+      }
+      rows.push(await put(transaction(coins, 5_000 + row), false));
+    }
+    const actual = await store.speedUpParents(REGTEST, rows, 25);
+    expect(actual.cutOff).toBeUndefined();
+    const expected = await oneWalkPerRow(api, rows, 25);
+    for (const [row, walk] of expected.ancestors) {
+      expect([row, walk.size, sorted(actual.ancestors.get(row))]).toEqual([row, 1, sorted(walk)]);
+    }
+  }, 600_000);
+
+  it('leaves a row unfinished only for the bytes another row used first, with its own walk within the limits', async () => {
+    await owner.query(`DELETE FROM "btc_transaction"`);
+    // A parent of 499,773 bytes (16,120 outputs: 999,546 hex characters) and one of 82, the large one first in txid
+    // order; their two rows of 82 bytes each take 328 of the 1,000,000 hex characters first, the large one leaves 126.
+    const large = await put(transaction([notStored(300)], 300, 16_120), false);
+    let salt = 301;
+    let small = txidFromSerialization(transaction([notStored(301)], salt));
+    while (small < large) {
+      salt++;
+      small = txidFromSerialization(transaction([notStored(301)], salt));
+    }
+    await put(transaction([notStored(301)], salt), false);
+    const onLarge = await put(transaction([large], 400), false);
+    const onSmall = await put(transaction([small], 401), false);
+    const actual = await store.speedUpParents(REGTEST, [onLarge, onSmall], 25);
+    expect(actual.cutOff).toEqual([onSmall]);
+    // Alone, its walk is two transactions: within every limit.
+    const alone = await new SpendTransaction(api, REGTEST).mempoolAncestors([onSmall], 25);
+    expect([...alone.keys()].sort()).toEqual([onSmall, small].sort());
+    expect(sorted(actual.ancestors.get(onLarge))).toEqual(
+      sorted(await new SpendTransaction(api, REGTEST).mempoolAncestors([onLarge], 25)),
+    );
   }, 600_000);
 });
