@@ -762,7 +762,9 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
   ([spark-spike.md](spark-spike.md), section 6.2). The calls the device never signs, in any job (the static deposit
   and watchtower calls, `prepareTokenTransaction`, `signSparkInvoice` and `signLeafRefundSpend`; `NEVER_SIGNED_METHODS`),
   are refused here with the code `never-signed`, without a row. The identity public key comes
-  from the session, leaf public keys are cached; nothing else is signed here. `supportsAdaptorV2` answers `false`, so
+  from the session, leaf public keys are cached (in memory per wallet instance, and in `spark_leaf_key` by account,
+  identity key and leaf id, so a restart or a reopen asks the device again only for a leaf it has not answered; see
+  [spark-spike.md](spark-spike.md), section 4); nothing else is signed here. `supportsAdaptorV2` answers `false`, so
   no FROST job carries the flag `adaptorV2`, which the device signer (SDK `0.28.3`) refuses. The operator login waits at most
   `SPARK_LOGIN_SIGN_TIMEOUT_SECONDS` (operators refuse after one minute), every other call `SPARK_SIGN_TIMEOUT_SECONDS`.
   A waiting call learns of the answer from the notification `spark_sign_answer` (and polls once a second as a

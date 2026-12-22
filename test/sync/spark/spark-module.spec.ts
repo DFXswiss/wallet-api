@@ -75,6 +75,8 @@ describe('Spark module of the sync service', () => {
       expect.stringContaining('UPDATE "spark_send_request" SET "status" = \'failed\''),
       expect.stringContaining('UPDATE "spark_receive_request" SET "status" = \'failed\''),
       expect.stringContaining('DELETE FROM "spark_sign_request"'),
+      // The leaf keys past their retention (`SPARK_LEAF_KEY_RETENTION_DAYS`).
+      expect.stringContaining('DELETE FROM "spark_leaf_key"'),
     ]);
     await module.stop?.();
     expect(loader.load).not.toHaveBeenCalled();

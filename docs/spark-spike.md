@@ -120,7 +120,16 @@ Every argument and result made the JSON round trip unchanged, so the signer call
 Consequences for the build:
 
 - The proxy answers `getIdentityPublicKey` from the registered Spark identity and caches leaf public keys: no device
-  round trip for public data. That leaves the operator authentication (once per operator session; sessions are cached
+  round trip for public data a device has answered once. A leaf key is a function of the identity and the leaf id
+  alone: the SDK's signer (`spark_signer_adapter.rs`, `signing_path`) reads only `id` of its argument and derives the
+  key at `<account master>/1'/<first four bytes of SHA-256 of the id, mod 2^31>'`, under the account master whose
+  `0'` child is the identity key. The cache therefore has two levels: a map per wallet instance, and the table
+  `spark_leaf_key` of the sync service, by wallet account, identity public key of the session and leaf id
+  (`spark-leaf-key-store.ts`, migration `1799450000000-SparkLeafKey`), which outlives a restart of the sync service
+  and a reopen of the wallet. It stores the device's answer in its wire form, only an answer that is a compressed
+  secp256k1 key, never a refusal or a timeout; a missing, malformed or unreadable row asks the device, and a failed
+  write is logged and changes nothing. The job `spark.purge` deletes a row 30 days after it was stored, so rows of
+  leaves the wallet no longer holds do not grow without limit; a leaf still held is asked for once more. That leaves the operator authentication (once per operator session; sessions are cached
   by the SDK's session store) and the real signing calls.
 - Target per device round trip: ≤ 1 s (long-poll on the database with `LISTEN`, as for lookups in the migration plan).
 - Limits of the proxy: `signAuthenticationChallenge` fails after 30 s, well inside the operators' 60 s. Every other
