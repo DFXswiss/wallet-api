@@ -2936,14 +2936,14 @@ ancestor's chain may go beyond what is stored, or the answer could not read all 
 bounds below. `POST account` reads the ancestors of all these rows in one walk of at most 26 statements, within bounds
 that all rows of one answer share, each counted over the whole answer: at most 1,000 unconfirmed transactions read
 (`MAX_WALK_UNCONFIRMED`) and 500 kB of them (`MAX_WALK_HEX_CHARS`, 1,000,000 hex characters), confirmed and unknown
-inputs not counted, and at most 5,000 transactions looked up (`MAX_WALK_LOOKUPS`), confirmed ones included. Each level
+inputs not counted, and at most 3,000 transactions looked up (`MAX_WALK_LOOKUPS`), confirmed ones included. Each level
 of the walk serves the rows one after another in txid order of the rows: a row takes its lookups and its unconfirmed
 transactions while what is left of the bounds fits, and a row whose walk needs more does not finish. So in a level
 the rows served first finish first, but every level serves every row still walking: beyond the bounds every row of
 the answer may be unfinished (100 rows of 24 unconfirmed transactions each: none finishes). The bounds are reached
 only when the unconfirmed incoming rows of one answer have more than 1,000 unconfirmed ancestors (the rows themselves
-included) or 500 kB of them together, or when the walk would look up more than 5,000 transactions (the rows and the
-inputs of every unconfirmed transaction it reads). A row whose walk does not finish within them says `AncestryUnknown`
+included) or 500 kB of them together, or when the walk would look up more than 3,000 transactions (the rows and the
+inputs of every unconfirmed transaction it reads: 100 rows of up to 29 inputs each fit). A row whose walk does not finish within them says `AncestryUnknown`
 (retryable: nothing is wrong with the transaction), unless what it found already exceeds the ancestor limits; the
 route reads one transaction's ancestors alone and may prepare its child. Figures: `test/send/bitcoin-speed-up-volume.db-spec.ts`.
 A history row of a transaction the account sent answers what its outgoing row answers, confirmed or not (a confirmed

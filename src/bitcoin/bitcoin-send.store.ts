@@ -275,9 +275,9 @@ export const MAX_WALK_HEX_CHARS = 1_000_000;
 /**
  * The most txids all statements of {@link SpendTransaction.mempoolAncestorsOfEach} look up together for `account`,
  * confirmed and unknown inputs included (one primary-key lookup each), shared by all its rows in row order: 100 rows of
- * up to 49 inputs each. A row whose walk needs more is not finished (`AncestryUnknown`).
+ * up to 29 inputs each. A row whose walk needs more is not finished (`AncestryUnknown`).
  */
-export const MAX_WALK_LOOKUPS = 5_000;
+export const MAX_WALK_LOOKUPS = 3_000;
 
 /**
  * SQL: whether an output of the live version of the outbox row `alias` (its live speed-up `s`, else the row itself)

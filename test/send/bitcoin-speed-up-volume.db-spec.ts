@@ -29,6 +29,8 @@ const ACCOUNT = '00000000-0000-4000-8000-0000000000d1';
 const ROWS = 300_000;
 const RUNS = Number(process.env.SPEED_UP_RUNS ?? 5);
 const BOUND_MS = 100;
+/** The longest wait for an answer of the app's process or for an HTTP answer of it. */
+const ASK_TIMEOUT_MS = 60_000;
 const SCRIPT = Buffer.from(`0014${'11'.repeat(20)}`, 'hex');
 
 function roleUrl(role: string): string {
@@ -69,13 +71,35 @@ describe('the reads and requests of the speed-up at a volume like production (Po
   let accountId: string;
   const figures: Record<string, unknown> = {};
 
-  // The app's process: each message carries an id, its answer the same id.
+  // The app's process: each message carries an id, its answer the same id. An answer that does not come within
+  // `timeoutMs` fails the test with that message and ends the process (SIGKILL), so every later question fails at once
+  // instead of waiting; when the process ends, every open question fails (the `exit` handler below).
   const pending = new Map<number, (answer: Record<string, any>) => void>();
   let nextId = 1;
-  function ask(type: string, body: Record<string, unknown> = {}): Promise<Record<string, any>> {
+  function ask(
+    type: string,
+    body: Record<string, unknown> = {},
+    timeoutMs = ASK_TIMEOUT_MS,
+  ): Promise<Record<string, any>> {
     const id = nextId++;
     return new Promise((resolve, reject) => {
-      pending.set(id, (answer) => (answer.error ? reject(new Error(answer.error)) : resolve(answer)));
+      if (!app.connected) {
+        reject(new Error(`app process not connected (asked ${type})`));
+        return;
+      }
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error(`app process did not answer ${type} within ${timeoutMs} ms`));
+        app.kill('SIGKILL');
+      }, timeoutMs);
+      pending.set(id, (answer) => {
+        clearTimeout(timer);
+        if (answer.error) {
+          reject(new Error(answer.error));
+        } else {
+          resolve(answer);
+        }
+      });
       app.send({ id, type, ...body });
     });
   }
@@ -139,6 +163,7 @@ describe('the reads and requests of the speed-up at a volume like production (Po
         ...(json === undefined ? {} : { 'content-type': 'application/json' }),
       },
       body: json === undefined ? undefined : JSON.stringify(json),
+      signal: AbortSignal.timeout(ASK_TIMEOUT_MS),
     });
     const text = await response.text();
     return { status: response.status, body: text ? JSON.parse(text) : undefined };
@@ -266,6 +291,14 @@ describe('the reads and requests of the speed-up at a volume like production (Po
       },
       stdio: ['ignore', 'inherit', 'inherit', 'ipc'],
     });
+    // The process ends (stopped, killed, crashed): every open question fails with its exit code or signal. The process
+    // ends itself when this one goes away (its `disconnect` handler).
+    app.on('exit', (code, signal) => {
+      for (const [id, settle] of pending) {
+        pending.delete(id);
+        settle({ error: `app process ended (${code ?? signal})` });
+      }
+    });
     const listening = new Promise<Record<string, any>>((resolve) => pending.set(0, resolve));
     app.on('message', (answer: Record<string, any>) => {
       const settle = pending.get(answer.id);
@@ -310,16 +343,26 @@ describe('the reads and requests of the speed-up at a volume like production (Po
   afterAll(async () => {
     if (app?.connected) {
       // The heap of the app's process: its largest use after any timed request or read, in MB.
-      const { peakHeapUsed } = await ask('heap');
-      figures['heap of the app process (MB, peak used)'] = Math.round(peakHeapUsed / 1_048_576);
-      await ask('stop');
+      const heap = await ask('heap', {}, 10_000).catch((error: Error) => ({ error: error.message }));
+      figures['heap of the app process (MB, peak used)'] =
+        'peakHeapUsed' in heap ? Math.round(heap.peakHeapUsed / 1_048_576) : heap.error;
+      // At most 10 s for the process to stop; then it is killed.
+      let timer: NodeJS.Timeout | undefined;
+      await Promise.race([
+        ask('stop', {}, 10_000).catch(() => undefined),
+        new Promise((resolve) => (timer = setTimeout(resolve, 10_000))),
+      ]);
+      clearTimeout(timer);
+    }
+    if (app && app.exitCode === null && app.signalCode === null) {
+      app.kill('SIGKILL');
     }
     if (process.env.SPEED_UP_VOLUME) {
       console.log(JSON.stringify(figures, null, 1));
     }
     await api?.destroy();
     await owner?.destroy();
-  });
+  }, 30_000);
 
   /** Stores the unconfirmed transactions `raws` (fee 300, vsize 110 unless given) and answers their txids. */
   async function unconfirmed(raws: Buffer[], fee = 300, vsize = 110): Promise<string[]> {
@@ -521,13 +564,15 @@ describe('the reads and requests of the speed-up at a volume like production (Po
       expect([within.slowestMs, beyond.slowestMs].every((ms) => ms <= BOUND_MS)).toBe(true);
     }, 600_000);
 
-    it('reads rows of many confirmed inputs in time: 100 x 26 and 100 x 49 in full, 100 x 200 up to the lookups', async () => {
-      // The rows take 100 lookups, their inputs 100 x `inputs`: 2,700 and 5,000 fit into the 5,000, and of 100 x 200
-      // the first 24 rows in row order (4,800 of the 4,900 left); the other 76 are not finished.
+    it('reads rows of many confirmed inputs in time: 100 x 26 and 100 x 29 in full, 100 x 49 and 100 x 200 up to the lookups', async () => {
+      // The rows take 100 lookups, their inputs 100 x `inputs`: 2,700 and 3,000 fit into the 3,000 of
+      // `MAX_WALK_LOOKUPS`; of 100 x 49 the first 59 rows in row order (2,891 of the 2,900 left), of 100 x 200 the
+      // first 14 (2,800); the other 41 and 86 are not finished.
       for (const [inputs, unfinished] of [
         [26, 0],
-        [49, 0],
-        [200, 76],
+        [29, 0],
+        [49, 41],
+        [200, 86],
       ]) {
         const tips = await onConfirmed(inputs);
         const sent: { sql: string; parameters?: unknown[] }[] = [];
@@ -610,19 +655,30 @@ describe('the reads and requests of the speed-up at a volume like production (Po
         ['100 rows x 9 unconfirmed parents (1,000)', () => fans(9)],
         ['100 rows x 9 parents of 485 bytes (955,000 hex characters)', () => fans(9, 14)],
         ['100 rows x 9 parents of 9,353 bytes (beyond 500 kB)', () => fans(9, 300)],
-        ['100 rows x 49 confirmed inputs (5,000 lookups)', () => onConfirmed(49)],
-        ['100 rows x 200 confirmed inputs (beyond 5,000 lookups)', () => onConfirmed(200)],
+        ['100 rows x 29 confirmed inputs (3,000 lookups)', () => onConfirmed(29)],
+        ['100 rows x 49 confirmed inputs (beyond 3,000 lookups)', () => onConfirmed(49)],
+        ['100 rows x 200 confirmed inputs (beyond 3,000 lookups)', () => onConfirmed(200)],
       ];
+      // The rows of confirmed inputs the walk leaves unfinished within `MAX_WALK_LOOKUPS`, as the reads above count them.
+      const unknownRows: Record<string, number> = {
+        '100 rows x 29 confirmed inputs (3,000 lookups)': 0,
+        '100 rows x 49 confirmed inputs (beyond 3,000 lookups)': 41,
+        '100 rows x 200 confirmed inputs (beyond 3,000 lookups)': 86,
+      };
       for (const [name, build] of cases) {
         await inHistory(await build());
         const figure = await timed(account, 200);
+        const counted = reasons(figure.answer);
         figures[`POST account: ${name}`] = {
           slowestMs: figure.slowestMs,
           fastestMs: figure.fastestMs,
           runsMs: figure.runsMs,
-          reasons: reasons(figure.answer),
+          reasons: counted,
         };
         expect([name, figure.slowestMs <= BOUND_MS]).toEqual([name, true]);
+        if (name in unknownRows) {
+          expect([name, counted.AncestryUnknown ?? 0]).toEqual([name, unknownRows[name]]);
+        }
       }
     }, 600_000);
 

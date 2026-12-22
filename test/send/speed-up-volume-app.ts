@@ -17,8 +17,8 @@ import { featuresWith } from '../wallet-features.fixtures';
 // The app of test/send/bitcoin-speed-up-volume.db-spec.ts, in a process of its own: the spec starts it with
 // `child_process.fork` and the repository's ts-node, so the service runs with the heap of the service alone, without
 // jest and its compiler in the process (docs/100-ms-rule.md, section 2, counts every wait inside the service, the event
-// loop's too). It boots AppModule as bitcoin-speed-up-accounts.http.db-spec.ts does, with `bitcoinSpeedUp` on, the
-// budgets of prepare and submit replaced (one map lookup each; the runs would use them up) and the wait of submit for
+// loop's too). It boots AppModule as bitcoin-speed-up-accounts.http.db-spec.ts does, with `bitcoinSpeedUp` on and
+// `transactionPasskeyConfirmation` off (as `prd` and `stg` have it), the budgets of prepare and submit replaced (one map lookup each; the runs would use them up) and the wait of submit for
 // the broadcaster settable. It times every request from the HTTP server's `request` event (request line and headers
 // received) to the response's `finish` event (last byte handed to the transport), times the reads of the store the
 // spec names in this process as well, and answers the spec over IPC. Run only by that spec; not a test itself.
@@ -35,6 +35,9 @@ function roleUrl(role: string): string {
 }
 
 async function main(): Promise<void> {
+  // The spec's process went away (ended, killed), also while this one still boots: this one ends too, with its server
+  // and its database sessions.
+  process.on('disconnect', () => process.exit(1));
   // How long submit waits for the broadcaster to try the payment once (develop's `DEFAULT_SUBMIT_TIMING`: 5,000 ms).
   const timing = { waitMs: 300, pollMs: 20 };
   const { AppModule } = await import('../../src/app.module');
