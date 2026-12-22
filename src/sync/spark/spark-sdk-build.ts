@@ -1,5 +1,5 @@
 import { join } from 'node:path';
-import { SdkChainService, SdkInstance, SdkModule, SdkSignerObject } from './sdk-port';
+import { SdkChainService, SdkConfig, SdkInstance, SdkModule, SdkSignerObject } from './sdk-port';
 import { sparkFiatService, sparkLnurlClient } from './spark-chain-service';
 import type { SparkSyncConfig } from './spark-config';
 
@@ -32,20 +32,7 @@ export type SparkSdkBuild = {
  * storage keeps each identity in a directory of its own.
  */
 export async function buildSparkSdk(module: SdkModule, build: SparkSdkBuild): Promise<SdkInstance> {
-  const config = module.defaultServerConfig(build.network);
-  if (build.apiKey !== undefined) {
-    config.apiKey = build.apiKey;
-  }
-  // Only Spark addresses and BOLT11 invoices reach the SDK (wallet-api refuses the rest); no parser of the SDK may
-  // ask a third-party server about an input.
-  config.useDefaultExternalInputParsers = false;
-  config.externalInputParsers = [];
-  // The SDK's mainnet default names Breez's hosted server (`breez.tips`); with it, every `syncWallet` would read the
-  // payment metadata from that server and ask the device to sign a `metadata` message for it. So the domain is never
-  // the default: while the Lightning address is off it is unset (step L0), and the SDK builds no LNURL server client,
-  // neither asking for that signature nor calling such a server (test/sync/spark/spark-sdk-lnurl.spec.ts); while it is
-  // on, it is the environment's own LNURL server (`lnurlDomainOf`, step L2).
-  config.lnurlDomain = build.lnurlDomain;
+  const config = sparkSdkConfig(module, build);
   let builder = module.SdkBuilder.newWithSigner(config, build.signers.breez, build.signers.spark)
     .withChainService(build.chain)
     .withFiatService(sparkFiatService)
@@ -55,4 +42,32 @@ export async function buildSparkSdk(module: SdkModule, build: SparkSdkBuild): Pr
       ? builder.withStorageBackend(module.postgresStorage(module.defaultPostgresStorageConfig(build.storage.url)))
       : await builder.withDefaultStorage(join(build.storage.path, build.identityPublicKey));
   return builder.build();
+}
+
+/**
+ * The configuration the SDK instance of a wallet is built with: the server preset of the network with the settings
+ * below. It also names the operators the instance talks to (`sparkConfig`), which is where the sync service asks for
+ * the leaves of a pending transfer (`claim-leaves.ts`).
+ */
+export function sparkSdkConfig(
+  module: SdkModule,
+  build: Pick<SparkSdkBuild, 'network' | 'apiKey' | 'lnurlDomain'>,
+): SdkConfig {
+  const config = module.defaultServerConfig(build.network);
+  if (build.apiKey !== undefined) {
+    config.apiKey = build.apiKey;
+  }
+  // Only Spark addresses and BOLT11 invoices reach the SDK (wallet-api refuses the rest); no parser of the SDK may
+  // ask a third-party server about an input.
+  config.useDefaultExternalInputParsers = false;
+  config.externalInputParsers = [];
+  // The SDK's mainnet preset names Breez's hosted LNURL server (`breez.tips`), and with a domain every `syncWallet`
+  // reads the wallet's Lightning address from that server with a request the identity key signs (`signMessage`), on
+  // the SDK's own HTTP client, not the one of `withLnurlClient`. So the domain is never the default: while the
+  // Lightning address is off it is unset (step L0), and the SDK builds no client for such a server, neither asking for
+  // that signature nor calling it (test/sync/spark/spark-sdk-lnurl.spec.ts); while it is on, it is the environment's
+  // own LNURL server (`lnurlDomainOf`, step L2), and the proxy forwards a `signMessage` for it only as the register
+  // message of the job `address` (`lnurlSignRefusal`).
+  config.lnurlDomain = build.lnurlDomain;
+  return config;
 }

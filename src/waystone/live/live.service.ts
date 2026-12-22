@@ -1,11 +1,25 @@
 import { randomUUID } from 'node:crypto';
-import { Injectable } from '@nestjs/common';
+import { HttpException, Injectable, Optional } from '@nestjs/common';
 import { DataSource, EntityManager } from 'typeorm';
+import { useTransactionConfirmation } from '../../passkey/transaction-confirmation-use';
+import { CheckedConfirmation, TransactionConfirmations } from '../../bitcoin/transaction-confirmations';
 import { walletError } from '../../common/wallet-error';
+import { WAYSTONE_CONFIRMATION_BLOCKCHAIN, stablePrepare, stalePrepare, waystoneTxid } from './live-confirmation';
 import { Bytes, fromHex, toHex } from '../p2mr';
 import { Transaction, parseTransaction, serializeTransaction } from '../p2mr-transaction';
 import type { WaystoneMode } from './live-config';
-import { LiveKeyType, isLiveKey, isLiveKeyType, liveOutput, p2mrScriptOfAddress, txidOf } from './live-keys';
+import {
+  LiveKeyType,
+  TRIPLE_KEY_TYPE,
+  isLiveKey,
+  isLiveKeyType,
+  isTripleLeaf,
+  isTripleWitness,
+  liveOutput,
+  p2mrScriptOfAddress,
+  tripleFeeSats,
+  txidOf,
+} from './live-keys';
 
 /** Faucet requests per account and per hour, and of all accounts together. */
 export const FAUCET_PER_ACCOUNT_PER_HOUR = 2;
@@ -40,7 +54,52 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 export type LiveNodeState = { status: 'ok' | 'unavailable'; height: number | null };
 
-export type LiveAddressAnswer = { address: string; scriptPubKey: string; keyType: LiveKeyType };
+/** The amount of the welcome grant (README.md, "Welcome grant"); the database allows no other. */
+export const WELCOME_GRANT_SATS = 10_000;
+/** The incoming outputs the account answer lists, newest first. */
+export const INCOMING_LIST_LIMIT = 20;
+
+/** The welcome grant of an account (feature `waystoneWelcomeGrant`), or null. */
+export type WelcomeGrantAnswer = {
+  status: 'pending' | 'queued' | 'confirmed' | 'failed';
+  amountSats: number;
+  address: string;
+  txid: string | null;
+  height: number | null;
+  confirmations: number;
+  reason: string | null;
+  /**
+   * True when the grant was paid (or meant) to an earlier address of the account, not to its current live address: a
+   * grant of a legacy key before the hard cut to the triple key (README.md, "Triple key"). Its coins stay at that
+   * address; they are never counted in the balance of the current address and are no receipt of it.
+   */
+  retired: boolean;
+} | null;
+
+export type LiveAddressAnswer = {
+  address: string;
+  scriptPubKey: string;
+  keyType: LiveKeyType;
+  /** The account's welcome grant; null while the grant is off (README.md, "Welcome grant"). */
+  welcomeGrant: WelcomeGrantAnswer;
+};
+
+/**
+ * What the shared DEV mode adds to a request (live.controller.ts): `stable`, the opt-in `stableAddress` is honoured
+ * (the switch `waystoneRegtest`, mode `shared`, `dev` or `loc`); `grant`, also the welcome grant (`waystoneWelcomeGrant`
+ * besides); `tripleOnly`, only the triple key of the DFX test network v2 is registered, prepared and submitted, with the
+ * one-time hard cut of a legacy stable address (README.md, "Triple key"; true exactly where `stable` is). All false in
+ * the isolated mode and wherever the shared mode does not run.
+ */
+export type LiveGate = { stable: boolean; grant: boolean; tripleOnly: boolean };
+
+export const LIVE_GATE_OFF: LiveGate = Object.freeze({ stable: false, grant: false, tripleOnly: false });
+
+/**
+ * The advisory lock class (first int4 key) of one account's live address, with `hashtext` of the account as the second:
+ * its registrations run one after the other.
+ */
+export const LIVE_ADDRESS_LOCK = 724_900_003;
 
 export type LiveAccountAnswer = {
   address: string | null;
@@ -66,11 +125,30 @@ export type LiveAccountAnswer = {
     id: string;
     txid: string;
     status: 'queued' | 'confirmed' | 'rejected';
+    /** Sats to the destination and the fee of the payment. */
+    amountSats: number;
+    feeSats: number;
     blockHash: string | null;
     height: number | null;
+    /** Confirmations of a confirmed payment, else 0. */
+    confirmations: number;
     reason: string | null;
     createdAt: string;
   }[];
+  /**
+   * The outputs to the live address in the blocks of the best chain the sync service scanned (shared mode only; the
+   * isolated mode records none), newest first: `welcomeGrant` the grant, `change` the change of an own payment,
+   * `received` everything else (a payment of another wallet).
+   */
+  incoming: {
+    txid: string;
+    vout: number;
+    amountSats: number;
+    height: number;
+    confirmations: number;
+    kind: 'received' | 'change' | 'welcomeGrant';
+  }[];
+  welcomeGrant: WelcomeGrantAnswer;
   node: LiveNodeState;
   explorerUrl: string | null;
   /** `isolated` (the harness node) or `shared` (the shared DEV network: no faucet). */
@@ -90,6 +168,7 @@ export type LivePrepareAnswer = {
 };
 
 type AddressRow = {
+  stable: boolean;
   key_type: LiveKeyType;
   address: string;
   script_pubkey: string;
@@ -113,6 +192,11 @@ function iso(value: Date | null): string | null {
   return value === null ? null : value.toISOString();
 }
 
+/** Confirmations of something in the block at `height` while the node is at `nodeHeight`; 0 when either is unknown. */
+function confirmationsOf(height: number | null, nodeHeight: number | null): number {
+  return height === null || nodeHeight === null ? 0 : Math.max(0, nodeHeight - height + 1);
+}
+
 /**
  * The live regtest path of the Waystone experiment on the side of wallet-api (README.md, "Live regtest path"): it
  * reads and writes only the database of this service. The sync service pays the faucet requests, mines the payments on
@@ -120,7 +204,12 @@ function iso(value: Date | null): string | null {
  */
 @Injectable()
 export class WaystoneLiveService {
-  constructor(private readonly dataSource: DataSource) {}
+  constructor(
+    private readonly dataSource: DataSource,
+    // The established transaction confirmation (feature `transactionPasskeyConfirmation`) of the payments of a stable
+    // address. Without it a payment of a stable address is never queued (fail closed).
+    @Optional() private readonly confirmations?: TransactionConfirmations,
+  ) {}
 
   /** The node as the sync service last saw it; unavailable without a check within the last minute. */
   async nodeState(manager: EntityManager = this.dataSource.manager): Promise<LiveNodeState> {
@@ -134,11 +223,33 @@ export class WaystoneLiveService {
       : { status: 'unavailable', height: row?.height ?? null };
   }
 
-  /** Stores the one live address of the account after recomputing it from the key (replaces an earlier one). */
+  /**
+   * Stores the one live address of the account after recomputing it from the key (replaces an earlier one), with the
+   * stable address of the shared DEV mode (README.md, "Welcome grant"):
+   *
+   * - With `stableAddress: true` and `gate.stable`, the address is the account's stable address. Once stable it never
+   *   becomes disposable and is not replaced: a later registration of another address, or one without
+   *   `stableAddress: true`, answers 409 `WaystoneStableAddressLocked` (also in another mode), so no registration
+   *   replaces a funded stable address or the confirmation its payments need. The same stable address again changes
+   *   nothing (a wallet opened again, another unlock). The one exception is the hard cut of `gate.tripleOnly`
+   *   (README.md, "Triple key"): a stable address of an older key type is replaced once by the triple key, which is
+   *   then never replaced.
+   * - With `gate.grant` too, the same transaction creates the account's welcome grant once: only for an account created
+   *   since the grant started, at most one that counts per account (the unique index also decides between concurrent
+   *   calls), and none for an account whose retired address was funded.
+   *
+   * The registrations of one account run one after the other (advisory lock `LIVE_ADDRESS_LOCK`).
+   */
   async registerAddress(
     walletAccountId: string,
-    request: { keyType: string; publicKey: string; address: string },
+    request: { keyType: string; publicKey: string; address: string; stableAddress?: boolean },
+    gate: LiveGate = LIVE_GATE_OFF,
   ): Promise<LiveAddressAnswer> {
+    // The shared mode takes only the triple key (README.md, "Triple key"): an older key type is refused before
+    // anything else is read, and so is a disposable registration.
+    if (gate.tripleOnly && isLiveKeyType(request.keyType) && request.keyType !== TRIPLE_KEY_TYPE) {
+      throw walletError(400, 'WaystoneKeyTypeRetired');
+    }
     if (
       !isLiveKeyType(request.keyType) ||
       !/^(?:[0-9a-f]{2})+$/.test(request.publicKey) ||
@@ -151,25 +262,140 @@ export class WaystoneLiveService {
     if (request.address.toLowerCase() !== output.address) {
       throw walletError(400, 'WaystoneAddressMismatch');
     }
+    if (gate.tripleOnly && request.stableAddress !== true) {
+      throw walletError(400, 'WaystoneStableAddressRequired');
+    }
     const scriptPubKey = toHex(output.scriptPubKey);
-    await this.dataSource.query(
-      `INSERT INTO "waystone_live_address" ("wallet_account_id", "key_type", "public_key", "address", "script_pubkey",
-         "leaf_script", "control_block", "key_version")
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-       ON CONFLICT ("wallet_account_id") DO UPDATE SET "key_type" = $2, "public_key" = $3, "address" = $4,
-         "script_pubkey" = $5, "leaf_script" = $6, "control_block" = $7, "key_version" = $8, "updated_at" = now()`,
-      [
-        walletAccountId,
-        request.keyType,
-        request.publicKey,
-        output.address,
-        scriptPubKey,
-        toHex(output.leafScript),
-        toHex(output.controlBlock),
-        output.flag,
-      ],
-    );
-    return { address: output.address, scriptPubKey, keyType: request.keyType };
+    const keyType = request.keyType;
+    const stable = gate.stable && request.stableAddress === true;
+    return this.dataSource.transaction(async (manager) => {
+      await manager.query(`SELECT pg_advisory_xact_lock($1::int, hashtext($2))`, [LIVE_ADDRESS_LOCK, walletAccountId]);
+      const current = await this.address(manager, walletAccountId);
+      // The hard cut (README.md, "Triple key"): in the shared mode a stable address of an older key type is replaced
+      // once by the account's triple key; it is archived in `waystone_retired_address` with its coins left behind. A
+      // triple stable address is never replaced (the check below), so the cut happens at most once per account, and
+      // never outside the shared mode or for another key type.
+      const cut = gate.tripleOnly && current?.stable === true && current.key_type !== TRIPLE_KEY_TYPE;
+      if (!cut && current?.stable && (request.stableAddress !== true || current.script_pubkey !== scriptPubKey)) {
+        throw walletError(409, 'WaystoneStableAddressLocked');
+      }
+      if (cut) {
+        // `funded` is decided here, once: the sync service scans only live scripts, so the rows of a retired one may go.
+        // A grant to the address that is signed but not mined yet (of any account: two accounts of one seed are one
+        // wallet) counts as funding as well, so the outcome never depends on when its block comes.
+        await manager.query(
+          `INSERT INTO "waystone_retired_address" ("wallet_account_id", "key_type", "public_key", "address",
+             "script_pubkey", "stable", "funded", "bound_at")
+           SELECT a."wallet_account_id", a."key_type", a."public_key", a."address", a."script_pubkey", a."stable",
+             EXISTS (SELECT 1 FROM "waystone_incoming" i WHERE i."script_pubkey" = a."script_pubkey")
+               OR EXISTS (SELECT 1 FROM "waystone_utxo" u WHERE u."script_pubkey" = a."script_pubkey")
+               OR EXISTS (SELECT 1 FROM "waystone_grant" g WHERE g."script_pubkey" = a."script_pubkey"
+                 AND g."status" IN ('queued', 'confirmed')),
+             a."updated_at"
+             FROM "waystone_live_address" a WHERE a."wallet_account_id" = $1`,
+          [walletAccountId],
+        );
+      }
+      // The coins belong to the address, not to an account: an address that another account holds as stable (one seed
+      // in two accounts) is never registered as disposable, so every spend of it needs the confirmation. The account's
+      // own stable address again (checked just above: the same address with `stableAddress: true`) stays stable in any
+      // mode. The registrations of one address run one after the other as well.
+      await manager.query(`SELECT pg_advisory_xact_lock($1::int, hashtext($2))`, [LIVE_ADDRESS_LOCK, scriptPubKey]);
+      if (!stable && !current?.stable && (await this.stableScript(manager, scriptPubKey))) {
+        throw walletError(409, 'WaystoneStableAddressLocked');
+      }
+      await manager.query(
+        `INSERT INTO "waystone_live_address" ("wallet_account_id", "key_type", "public_key", "address", "script_pubkey",
+           "leaf_script", "control_block", "key_version", "stable")
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+         ON CONFLICT ("wallet_account_id") DO UPDATE SET "key_type" = $2, "public_key" = $3, "address" = $4,
+           "script_pubkey" = $5, "leaf_script" = $6, "control_block" = $7, "key_version" = $8,
+           "stable" = "waystone_live_address"."stable" OR $9, "updated_at" = now()`,
+        [
+          walletAccountId,
+          keyType,
+          request.publicKey,
+          output.address,
+          scriptPubKey,
+          toHex(output.leafScript),
+          toHex(output.controlBlock),
+          output.flag,
+          stable,
+        ],
+      );
+      if (stable && gate.grant) {
+        // Eligible only when the account was created since the grant started; the unique constraints keep one grant that
+        // counts per account and one per address (two accounts of one seed are one wallet), also between concurrent
+        // calls. A grant goes to the stable address of its registration; a triple stable address is never replaced, so
+        // a grant is never moved to another address.
+        //
+        // After the hard cut (README.md, "Triple key") the account keeps its one grant: a grant that was signed (queued,
+        // confirmed, or failed at the producer) stays the account's grant, and the unique index refuses a second one.
+        // Only a grant the migration superseded before it was signed does not count, and an account whose retired
+        // address was funded at the cut (`funded`) gets no grant on re-registration.
+        await manager.query(
+          `INSERT INTO "waystone_grant" ("id", "wallet_account_id", "address", "script_pubkey")
+           SELECT $1, a."id", $3, $4 FROM "wallet_account" a, "waystone_grant_state" s
+            WHERE a."id" = $2 AND a."created_at" >= s."accounts_since"
+              AND NOT EXISTS (
+                SELECT 1 FROM "waystone_retired_address" r WHERE r."wallet_account_id" = a."id" AND r."funded")
+           ON CONFLICT DO NOTHING`,
+          [randomUUID(), walletAccountId, output.address, scriptPubKey],
+        );
+      }
+      const welcomeGrant = gate.grant
+        ? await this.welcomeGrant(manager, walletAccountId, (await this.nodeState(manager)).height, scriptPubKey)
+        : null;
+      return { address: output.address, scriptPubKey, keyType, welcomeGrant };
+    });
+  }
+
+  /** Whether any account holds the address of this script as its stable address. */
+  private async stableScript(manager: EntityManager, scriptPubKey: string): Promise<boolean> {
+    const [row] = (await manager.query(
+      `SELECT EXISTS (SELECT 1 FROM "waystone_live_address" WHERE "script_pubkey" = $1 AND "stable") AS "stable"`,
+      [scriptPubKey],
+    )) as { stable: boolean }[];
+    return row.stable;
+  }
+
+  /**
+   * The welcome grant of the account as the sync service last recorded it, or null when it has none: its grant that
+   * counts, else the newest one the hard cut superseded. `retired` when it is not to `currentScript`, the account's
+   * current live address in the view of the answer (null: none).
+   */
+  private async welcomeGrant(
+    manager: EntityManager,
+    walletAccountId: string,
+    nodeHeight: number | null,
+    currentScript: string | null,
+  ): Promise<WelcomeGrantAnswer> {
+    const [row] = (await manager.query(
+      `SELECT "status", "amount_sats", "address", "script_pubkey", "txid", "height", "reason" FROM "waystone_grant"
+        WHERE "wallet_account_id" = $1 ORDER BY "superseded", "created_at" DESC, "id" LIMIT 1`,
+      [walletAccountId],
+    )) as {
+      status: NonNullable<WelcomeGrantAnswer>['status'];
+      amount_sats: string;
+      address: string;
+      script_pubkey: string;
+      txid: string | null;
+      height: number | null;
+      reason: string | null;
+    }[];
+    if (!row) {
+      return null;
+    }
+    return {
+      status: row.status,
+      amountSats: Number(row.amount_sats),
+      address: row.address,
+      txid: row.txid,
+      height: row.height,
+      confirmations: confirmationsOf(row.status === 'confirmed' ? row.height : null, nodeHeight),
+      reason: row.reason,
+      retired: row.script_pubkey !== currentScript,
+    };
   }
 
   /** Queues a faucet request within the budgets of the account and of all accounts. */
@@ -199,10 +425,13 @@ export class WaystoneLiveService {
     walletAccountId: string,
     explorerUrl: string | null,
     mode: WaystoneMode = 'isolated',
+    gate: LiveGate = LIVE_GATE_OFF,
   ): Promise<LiveAccountAnswer> {
     const manager = this.dataSource.manager;
     const node = await this.nodeState(manager);
-    const address = await this.address(manager, walletAccountId);
+    // In the shared mode an address of an older key type is no live address any more (the hard cut, README.md "Triple
+    // key"): the account answers none until it registers its triple key, and its coins are not counted.
+    const address = this.usable(await this.address(manager, walletAccountId), gate);
     const utxos = address ? await this.utxos(manager, address.script_pubkey) : [];
     // The shared network has no faucet: nothing remains and nothing frees.
     const window: FaucetWindow =
@@ -221,8 +450,10 @@ export class WaystoneLiveService {
       created_at: Date;
     }[];
     const payments = (await manager.query(
-      `SELECT "id", "txid", "status", "block_hash", "height", "reason", "created_at" FROM "waystone_payment"
-        WHERE "wallet_account_id" = $1 ORDER BY "created_at" DESC, "id" LIMIT $2`,
+      `SELECT pay."id", pay."txid", pay."status", pay."block_hash", pay."height", pay."reason", pay."created_at",
+         p."amount_sats", p."fee_sats"
+         FROM "waystone_payment" pay JOIN "waystone_prepare" p ON p."id" = pay."prepare_id"
+        WHERE pay."wallet_account_id" = $1 ORDER BY pay."created_at" DESC, pay."id" LIMIT $2`,
       [walletAccountId, LIVE_LIST_LIMIT],
     )) as {
       id: string;
@@ -232,7 +463,21 @@ export class WaystoneLiveService {
       height: number | null;
       reason: string | null;
       created_at: Date;
+      amount_sats: string;
+      fee_sats: string;
     }[];
+    const incoming = address
+      ? ((await manager.query(
+          `SELECT i."txid", i."vout", i."amount_sats", i."height",
+             EXISTS (SELECT 1 FROM "waystone_grant" g WHERE g."txid" = i."txid" AND g."wallet_account_id" = $2
+               AND g."script_pubkey" = i."script_pubkey") AS "grant",
+             EXISTS (SELECT 1 FROM "waystone_payment" p WHERE p."txid" = i."txid" AND p."wallet_account_id" = $2)
+               AS "own"
+             FROM "waystone_incoming" i WHERE i."script_pubkey" = $1
+            ORDER BY i."height" DESC, i."txid", i."vout" LIMIT $3`,
+          [address.script_pubkey, walletAccountId, INCOMING_LIST_LIMIT],
+        )) as { txid: string; vout: number; amount_sats: string; height: number; grant: boolean; own: boolean }[])
+      : [];
     return {
       address: address?.address ?? null,
       keyType: address?.key_type ?? null,
@@ -242,7 +487,7 @@ export class WaystoneLiveService {
         vout: utxo.vout,
         amountSats: Number(utxo.amount_sats),
         height: utxo.height,
-        confirmations: node.height === null ? 0 : Math.max(0, node.height - utxo.height + 1),
+        confirmations: confirmationsOf(utxo.height, node.height),
       })),
       faucet: {
         available: mode !== 'shared',
@@ -262,11 +507,25 @@ export class WaystoneLiveService {
         id: row.id,
         txid: row.txid,
         status: row.status,
+        amountSats: Number(row.amount_sats),
+        feeSats: Number(row.fee_sats),
         blockHash: row.block_hash,
         height: row.height,
+        confirmations: confirmationsOf(row.status === 'confirmed' ? row.height : null, node.height),
         reason: row.reason,
         createdAt: row.created_at.toISOString(),
       })),
+      incoming: incoming.map((row) => ({
+        txid: row.txid,
+        vout: row.vout,
+        amountSats: Number(row.amount_sats),
+        height: row.height,
+        confirmations: confirmationsOf(row.height, node.height),
+        kind: row.grant ? ('welcomeGrant' as const) : row.own ? ('change' as const) : ('received' as const),
+      })),
+      welcomeGrant: gate.grant
+        ? await this.welcomeGrant(manager, walletAccountId, node.height, address?.script_pubkey ?? null)
+        : null,
       node,
       explorerUrl,
       mode,
@@ -280,6 +539,7 @@ export class WaystoneLiveService {
   async prepare(
     walletAccountId: string,
     request: { destination: string; amountSats: number },
+    gate: LiveGate = LIVE_GATE_OFF,
   ): Promise<LivePrepareAnswer> {
     const destination = p2mrScriptOfAddress(request.destination);
     if (!destination) {
@@ -291,7 +551,8 @@ export class WaystoneLiveService {
     }
     return this.dataSource.transaction(async (manager) => {
       // Serializes the prepares of the account, so two of them never pick the same UTXO.
-      const address = await this.address(manager, walletAccountId, true);
+      // In the shared mode an address of an older key type is none (the hard cut, README.md "Triple key").
+      const address = this.usable(await this.address(manager, walletAccountId, true), gate);
       if (!address) {
         throw walletError(409, 'WaystoneAddressMissing');
       }
@@ -300,21 +561,35 @@ export class WaystoneLiveService {
       const spendable = (await this.utxos(manager, address.script_pubkey)).filter(
         (utxo) => !utxo.coinbase || tip - utxo.height + 1 >= COINBASE_MATURITY,
       );
-      const need = amount + LIVE_FEE_SATS;
+      // The fee of `inputs` inputs: flat for the older key types; for the triple key its exact virtual size at 1 sat/vB
+      // with a change output counted (README.md, "Triple key"), at least the flat fee.
+      const triple = address.key_type === TRIPLE_KEY_TYPE;
+      const feeOf = (inputs: number) => (triple ? tripleFeeSats(inputs, 2, LIVE_FEE_SATS) : LIVE_FEE_SATS);
       const chosen: UtxoRow[] = [];
       let total = 0;
       for (const utxo of spendable.filter((entry) => !entry.locked)) {
-        if (total >= need || chosen.length === MAX_LIVE_INPUTS) {
+        if ((chosen.length > 0 && total >= amount + feeOf(chosen.length)) || chosen.length === MAX_LIVE_INPUTS) {
           break;
         }
         chosen.push(utxo);
         total += Number(utxo.amount_sats);
       }
+      const fee = feeOf(Math.max(chosen.length, 1));
+      const need = amount + fee;
       if (total < need) {
-        const all = spendable.reduce((sum, utxo) => sum + Number(utxo.amount_sats), 0);
-        throw all >= need && spendable.some((utxo) => utxo.locked)
-          ? walletError(409, 'WaystoneUtxoLocked')
-          : walletError(422, 'WaystoneInsufficientFunds');
+        // Whether the payment would go through once the coins held by other payments are free: the selection then
+        // takes the spendable outputs largest first, at most eight, so some such prefix pays the amount and the fee of
+        // its inputs. That prefix holds a held coin, or the selection above would have found it.
+        let sum = 0;
+        let wouldPay = false;
+        for (const [index, utxo] of spendable.slice(0, MAX_LIVE_INPUTS).entries()) {
+          sum += Number(utxo.amount_sats);
+          if (sum >= amount + feeOf(index + 1)) {
+            wouldPay = true;
+            break;
+          }
+        }
+        throw wouldPay ? walletError(409, 'WaystoneUtxoLocked') : walletError(422, 'WaystoneInsufficientFunds');
       }
       const changeSats = total - need;
       const ownScript = fromHex(address.script_pubkey);
@@ -336,8 +611,9 @@ export class WaystoneLiveService {
       const unsignedTx = toHex(serializeTransaction(tx));
       const [{ expires_at: expiresAt }] = (await manager.query(
         `INSERT INTO "waystone_prepare" ("id", "wallet_account_id", "unsigned_tx", "leaf_script", "control_block",
-           "amount_sats", "fee_sats", "change_sats", "expires_at")
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, clock_timestamp() + make_interval(secs => $9)) RETURNING "expires_at"`,
+           "amount_sats", "fee_sats", "change_sats", "expires_at", "stable")
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, clock_timestamp() + make_interval(secs => $9), $10)
+         RETURNING "expires_at"`,
         [
           prepareId,
           walletAccountId,
@@ -345,9 +621,12 @@ export class WaystoneLiveService {
           address.leaf_script,
           address.control_block,
           amount,
-          LIVE_FEE_SATS,
+          fee,
           changeSats,
           PREPARE_TTL_SECONDS,
+          // A payment of a stable address (of any account) needs the transaction confirmation at submit (README.md,
+          // "Welcome grant"); `stablePrepare` checks the address again at begin and submit.
+          address.stable || (await this.stableScript(manager, address.script_pubkey)),
         ],
       )) as { expires_at: Date }[];
       for (const [index, utxo] of chosen.entries()) {
@@ -368,7 +647,7 @@ export class WaystoneLiveService {
         })),
         hashType: 1 as const,
         keyVersion: address.key_version,
-        feeSats: LIVE_FEE_SATS,
+        feeSats: fee,
         changeSats,
         expiresAt: expiresAt.toISOString(),
       };
@@ -379,19 +658,60 @@ export class WaystoneLiveService {
    * Queues the signed payment of a prepare for the sync service, once: its transaction without witnesses must be the
    * prepared one, and each witness exactly [signature, leaf script, control block] of the prepared leaf. Whether the
    * signatures are valid is judged by the node.
+   *
+   * A prepare of a stable address (README.md, "Welcome grant") needs the established transaction confirmation while
+   * `transactionPasskeyConfirmation` is on, exactly as a Bitcoin submit: `confirmation` answers the challenge of
+   * `POST /v1/wallet/bitcoin/BitcoinRegtest/prepare/:prepareId/confirm/begin` for the target (`BitcoinRegtest`, the
+   * prepareId, the txid of the prepared transaction), of this account and this session (`sessionKey`), checked before
+   * the lock (403 `TransactionConfirmationRequired`, 400 `TransactionConfirmationInvalid`) and used up in the
+   * transaction that queues the payment, so it is single use and a refused payment leaves it usable until it expires. A
+   * repeated submit of a queued payment answers 409 `WaystonePrepareUsed` before the confirmation. The prepares of a
+   * disposable address (and the isolated mode) are queued as before.
    */
   async submit(
     walletAccountId: string,
-    request: { prepareId: string; signedTx: string },
+    request: { prepareId: string; signedTx: string; confirmation?: unknown },
+    sessionKey?: string,
+    gate: LiveGate = LIVE_GATE_OFF,
   ): Promise<{ paymentId: string; txid: string; status: 'queued' }> {
     if (!UUID.test(request.prepareId)) {
       throw walletError(404, 'WaystonePrepareNotFound');
     }
+    // A prepare of an earlier key is refused before the confirmation is asked for (README.md, "Triple key"); a repeated
+    // submit of a queued payment is answered as before (409 `WaystonePrepareUsed`).
+    if (gate.tripleOnly && (await stalePrepare(this.dataSource.manager, walletAccountId, request.prepareId))) {
+      throw walletError(409, 'WaystonePrepareStale');
+    }
+    const { checked, confirmed } = await this.stableConfirmation(walletAccountId, request, sessionKey);
     return this.dataSource.transaction(async (manager) => {
+      // The locks in the order `registerAddress` takes them: the account, then (below) the addresses the payment spends,
+      // so a registration that makes one of them stable runs wholly before or after this submit, never in between.
+      await manager.query(`SELECT pg_advisory_xact_lock($1::int, hashtext($2))`, [LIVE_ADDRESS_LOCK, walletAccountId]);
       // The lock of the account's prepares (`prepare` takes the same row): a submit and a prepare of the account never
       // overlap, so a prepare at the expiry either sees the payment or the submit sees the expiry. The expiry is judged
       // with the time after the lock, not the start of the transaction.
       await this.address(manager, walletAccountId, true);
+      const inputs = (await manager.query(
+        `SELECT DISTINCT i."script_pubkey" FROM "waystone_prepare_input" i JOIN "waystone_prepare" p
+           ON p."id" = i."prepare_id" WHERE i."prepare_id" = $1 AND p."wallet_account_id" = $2 ORDER BY i."script_pubkey"`,
+        [request.prepareId, walletAccountId],
+      )) as { script_pubkey: string }[];
+      for (const input of inputs) {
+        await manager.query(`SELECT pg_advisory_xact_lock($1::int, hashtext($2))`, [
+          LIVE_ADDRESS_LOCK,
+          input.script_pubkey,
+        ]);
+      }
+      // Under those locks: a payment that spends a stable address now, whose confirmation was not checked above (the
+      // address became stable after that check), is refused while the confirmation is required (or its service is
+      // missing, fail closed); the client confirms and submits again. While the feature is off nothing is checked.
+      if (
+        !checked &&
+        (this.confirmations?.required ?? true) &&
+        (await stablePrepare(manager, walletAccountId, request.prepareId))
+      ) {
+        throw walletError(403, 'TransactionConfirmationRequired');
+      }
       const [prepare] = (await manager.query(
         `SELECT "unsigned_tx", "leaf_script", "control_block", "expires_at" <= clock_timestamp() AS "expired"
            FROM "waystone_prepare" WHERE "id" = $1 AND "wallet_account_id" = $2`,
@@ -405,6 +725,11 @@ export class WaystoneLiveService {
       ]);
       if (used) {
         throw walletError(409, 'WaystonePrepareUsed');
+      }
+      // Under the account's lock, so a registration of the triple key runs wholly before or after: a prepare of an
+      // earlier key (README.md, "Triple key") is never queued in the shared mode.
+      if (gate.tripleOnly && (await stalePrepare(manager, walletAccountId, request.prepareId))) {
+        throw walletError(409, 'WaystonePrepareStale');
       }
       if (prepare.expired) {
         throw walletError(410, 'WaystonePrepareExpired');
@@ -421,17 +746,24 @@ export class WaystoneLiveService {
       }
       const leaf = fromHex(prepare.leaf_script);
       const control = fromHex(prepare.control_block);
-      const witnessesValid = (signed.witnesses as Bytes[][]).every(
-        (witness) =>
-          witness.length === 3 &&
-          witness[0].length > 0 &&
-          witness[0].length <= MAX_LIVE_SIGNATURE_BYTES &&
-          toHex(witness[1]) === toHex(leaf) &&
-          toHex(witness[2]) === toHex(control),
+      // The triple key: every witness exactly [signature of 5973 bytes ending in SIGHASH_ALL, leaf, 0xc3]; the older
+      // key types as before.
+      const triple = isTripleLeaf(prepare.leaf_script);
+      const witnessesValid = (signed.witnesses as Bytes[][]).every((witness) =>
+        triple
+          ? isTripleWitness(witness, prepare.leaf_script, prepare.control_block)
+          : witness.length === 3 &&
+            witness[0].length > 0 &&
+            witness[0].length <= MAX_LIVE_SIGNATURE_BYTES &&
+            toHex(witness[1]) === toHex(leaf) &&
+            toHex(witness[2]) === toHex(control),
       );
       if (!witnessesValid) {
         throw walletError(400, 'WaystoneWitnessInvalid');
       }
+      // The confirmation checked above (null while the feature is off, or for a payment that spends no stable address,
+      // which the check under the locks above confirmed), used up in this transaction.
+      await useTransactionConfirmation(manager, confirmed);
       const paymentId = randomUUID();
       const txid = txidOf(unsigned);
       await manager.query(
@@ -441,6 +773,50 @@ export class WaystoneLiveService {
       );
       return { paymentId, txid, status: 'queued' as const };
     });
+  }
+
+  /**
+   * The transaction confirmation of a prepare that spends a stable address (`TransactionConfirmations.check`):
+   * `checked` true with the confirmation (null while the feature is off); `checked` false for any other prepare, which
+   * the submit judges again under its locks. Without the confirmation service a stable prepare is refused (403
+   * `TransactionConfirmationRequired`): the check can never be skipped by leaving it out. After a refusal, a payment an
+   * earlier attempt queued meanwhile is answered as a repeat (409 `WaystonePrepareUsed`).
+   */
+  private async stableConfirmation(
+    walletAccountId: string,
+    request: { prepareId: string; confirmation?: unknown },
+    sessionKey: string | undefined,
+  ): Promise<{ checked: boolean; confirmed: CheckedConfirmation | null }> {
+    const prepare = await stablePrepare(this.dataSource.manager, walletAccountId, request.prepareId);
+    if (!prepare) {
+      return { checked: false, confirmed: null };
+    }
+    if (prepare.used) {
+      throw walletError(409, 'WaystonePrepareUsed');
+    }
+    if (!this.confirmations) {
+      throw walletError(403, 'TransactionConfirmationRequired');
+    }
+    const target = {
+      blockchain: WAYSTONE_CONFIRMATION_BLOCKCHAIN,
+      prepareId: request.prepareId,
+      txid: waystoneTxid(prepare.unsigned_tx),
+    };
+    try {
+      return {
+        checked: true,
+        confirmed: await this.confirmations.check(walletAccountId, sessionKey, target, request.confirmation),
+      };
+    } catch (error) {
+      const code = error instanceof HttpException ? (error.getResponse() as { code?: unknown }).code : undefined;
+      if (
+        (code === 'TransactionConfirmationRequired' || code === 'TransactionConfirmationInvalid') &&
+        (await stablePrepare(this.dataSource.manager, walletAccountId, request.prepareId))?.used
+      ) {
+        throw walletError(409, 'WaystonePrepareUsed');
+      }
+      throw error;
+    }
   }
 
   /** A signed transaction with witness data, or 400 `WaystoneRequestInvalid`. */
@@ -460,13 +836,18 @@ export class WaystoneLiveService {
     return tx;
   }
 
+  /** The live address as the mode sees it: in the shared mode only a triple key is one (README.md, "Triple key"). */
+  private usable(address: AddressRow | undefined, gate: LiveGate): AddressRow | undefined {
+    return gate.tripleOnly && address?.key_type !== TRIPLE_KEY_TYPE ? undefined : address;
+  }
+
   private async address(
     manager: EntityManager,
     walletAccountId: string,
     forUpdate = false,
   ): Promise<AddressRow | undefined> {
     const [row] = (await manager.query(
-      `SELECT "key_type", "address", "script_pubkey", "leaf_script", "control_block", "key_version"
+      `SELECT "stable", "key_type", "address", "script_pubkey", "leaf_script", "control_block", "key_version"
          FROM "waystone_live_address" WHERE "wallet_account_id" = $1${forUpdate ? ' FOR UPDATE' : ''}`,
       [walletAccountId],
     )) as AddressRow[];

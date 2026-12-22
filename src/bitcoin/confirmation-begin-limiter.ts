@@ -8,8 +8,9 @@ import {
 } from './bitcoin-limits';
 
 /**
- * The per-account budget of `POST /v1/wallet/bitcoin/:blockchain/prepare/:prepareId/confirm/begin` (feature
- * `transactionPasskeyConfirmation`) in this instance, separate from the budget of `prepare` (`PrepareLimiter`). It
+ * The per-account budget of the begins of a transaction confirmation (feature `transactionPasskeyConfirmation`) in this
+ * instance: `POST /v1/wallet/bitcoin/:blockchain/prepare/:prepareId/confirm/begin` and the Spark send's
+ * `POST /v1/wallet/spark/send/:id/confirm/begin` share it, separate from the budget of `prepare` (`PrepareLimiter`). It
  * applies after the guards and before any database read, also to begins that end in an error.
  */
 @Injectable()

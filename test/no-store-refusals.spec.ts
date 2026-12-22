@@ -26,6 +26,8 @@ import { WalletSettingsLimiter } from '../src/wallet-settings/wallet-settings.li
 import { WalletSettingsService } from '../src/wallet-settings/wallet-settings.service';
 import { allFamiliesOff, allFamiliesOn } from './wallet-families.fixtures';
 import { featuresWith } from './wallet-features.fixtures';
+import { WalletNetworks } from '../src/config/wallet-networks';
+import { allNetworksOn } from './wallet-networks.fixtures';
 
 // The routes whose answer is `Cache-Control: no-store` (a static `@Header`). Nest sets that header only after the
 // guards pass, so their refusals get it from the exception filter, which sets it on every error answer (README.md,
@@ -94,6 +96,7 @@ async function start(setup: Setup): Promise<{ app: INestApplication; baseUrl: st
       WalletSettingsController,
     ],
     providers: [
+      { provide: WalletNetworks, useValue: allNetworksOn() },
       { provide: WalletFamilies, useValue: setup.families },
       { provide: WalletFeatures, useValue: setup.features },
       { provide: SessionAccountService, useValue: setup.accounts ?? {} },

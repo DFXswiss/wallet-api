@@ -190,7 +190,7 @@ export class ChainService {
 
   /**
    * Fast, normal, and slow fee rates from `btc_fee_estimate`. Estimates older than 2 minutes are answered with
-   * `stale: true`; without estimates the testnet and regtest fallback rates answer outside prd, else 503
+   * `stale: true`; without estimates the fallback rates of a test network answer, in every environment alike, else 503
    * `FeeEstimatesUnavailable`. While the feature `customFeeRate` is on, `custom` adds the bounds of a custom fee rate
    * from the same rates ({@link customFeeRateLimits}); while it is off, the answer is as before the feature.
    */
@@ -204,7 +204,7 @@ export class ChainService {
       const stale = now.getTime() - row.syncedAt.getTime() > FEE_STALE_AFTER_MS;
       return this.withFeatures({ blockchain, source: 'sync', unit: 'sat/vB', rates, syncedAt, stale }, row);
     }
-    if (network.feeFallback && this.environment !== undefined && this.environment !== 'prd') {
+    if (network.feeFallback) {
       return this.withFeatures(
         { blockchain, source: 'fallback', unit: 'sat/vB', rates: { ...network.feeFallback }, syncedAt, stale: false },
         row,

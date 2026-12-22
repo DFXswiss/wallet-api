@@ -74,8 +74,8 @@ export class DfxHistoryEntryDto {
   @ApiProperty({
     description:
       'Stable id. Feature `opaqueHistoryIds` on: `h-` and 22 random base64url characters, per account, that do not ' +
-      'reveal the txid. Off: `d-<DFX uid>`, `c-<network id>-<txid>`, or `f-<hash>` for an entry of the fiat balance ' +
-      'of the linked DFX account.',
+      'reveal the txid. Off: `d-<DFX uid>`, `c-<network id>-<txid>`, `f-<hash>` for an entry of the fiat balance ' +
+      'of the linked DFX account, or `s-<hash>` for a payment of the Spark wallet.',
   })
   id: string;
 

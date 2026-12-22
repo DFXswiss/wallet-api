@@ -60,12 +60,9 @@ describe('docs/ci-workflows.md', () => {
   it('keeps the sample sizes of the recorded measurement (cutoff 2026-12-17T22:14:17Z)', () => {
     const sizes = Object.fromEntries(Object.entries(MEASUREMENTS).map(([file, samples]) => [file, samples.length]));
     expect(sizes).toEqual({
-      'a38-guard.yml': 20,
-      'a38-pr-event.yml': 20,
       'auto-release-pr.yaml': 20,
       'cancel-heavy-wallet-api-heavy.yml': 0,
       'cancel-light-wallet-api-ci.yml': 0,
-      'ci-after-review-1.yml': 20,
       'ensure-branches.yml': 6,
       'release-gate-main.yml': 20,
       'release-pr-author.yml': 20,
@@ -416,7 +413,7 @@ describe('expectedLabels', () => {
     ]);
     expect(expectedLabels('release-gate-main.yml', files['release-gate-main.yml'], 'staging')).toEqual([]);
     expect(expectedLabels('release-gate-main.yml', files['release-gate-main.yml'], 'main')).toEqual(['release PR']);
-    expect(expectedLabels('a38-guard.yml', files['a38-guard.yml'], 'develop')).toEqual([
+    expect(expectedLabels('release-gate-main.yml', files['release-gate-main.yml'], 'develop')).toEqual([
       'schedule',
       'comment',
       'CI run',

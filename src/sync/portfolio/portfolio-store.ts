@@ -2,7 +2,9 @@ import { REQUESTED_ACTIVE_ADDRESSES_WINDOW_DAYS, REQUESTED_ADDRESSES_WINDOW_DAYS
 import { requestLapsed } from '../../bitcoin/chain/address-request';
 import { FIAT_STALE_AFTER_MS } from '../../fiat/fiat-model';
 import { FIAT_KNOWN_SINCE_SQL } from '../dfx/fiat-portfolio-source';
+import { sparkKeyPartsSql } from '../spark/spark-portfolio-source';
 import {
+  COUNTED_HOLDING_SQL,
   PORTFOLIO_CURRENCIES,
   PORTFOLIO_PERIODS,
   PortfolioCurrency,
@@ -42,9 +44,14 @@ export type StoredPrices = PortfolioPrices & { quoteRows: QuoteRow[] };
  * time of each answer, so a sync that changes nothing makes no account due, but one that turns the balances stale (or
  * current again) does.
  */
-const accountKeysSql = (filter: string, fiat: boolean, nowParam: string) => `
+const accountKeysSql = (filter: string, fiat: boolean, nowParam: string, spark: boolean) => `
   WITH "parts" AS (
-    SELECT p."account", true AS "member", p."part" FROM (${walletPartsSql(filter, fiat)}) p${
+    SELECT p."account", true AS "member", p."part" FROM (${walletPartsSql(filter, fiat, spark)}) p${
+      spark
+        ? `
+    UNION ALL${sparkKeyPartsSql(filter)}`
+        : ''
+    }${
       fiat
         ? `
     UNION ALL
@@ -125,10 +132,14 @@ const valuesOf = (row: Record<string, unknown>): CurrencyValues => ({
  * reads them.
  */
 export class PortfolioStore {
-  /** `fiat`: the fiat balances of the linked DFX account are part of the portfolio (`accountKeysSql`). */
+  /**
+   * `fiat`: the fiat balances of the linked DFX account are part of the portfolio; `spark`: the account's Spark wallet
+   * is (`accountKeysSql`).
+   */
   constructor(
     private readonly db: TransactionalDb,
     private readonly fiat: boolean,
+    private readonly spark: boolean,
   ) {}
 
   /**
@@ -161,7 +172,8 @@ export class PortfolioStore {
 
   /**
    * Revalues, for every account at once and in one transaction, what depends on the current prices alone: the value
-   * of each holding (its balance at the price of its `price_asset`, null without a price or balance), the totals, and
+   * of each holding (its balance at the price of its `price_asset`, null without a price or balance), the totals (of
+   * the holdings each counts, `COUNTED_HOLDING_SQL`: never real money and test coins together), and
    * the current points (those at `computed_at`) of the holdings and of the totals. The arithmetic is that of
    * `fiatValue` and `roundCents` in double precision, so the values equal those a computation stores. Only rows whose
    * values change are written; every other point stays as it is.
@@ -192,7 +204,7 @@ export class PortfolioStore {
       await tx.query(
         `UPDATE "portfolio_account" a SET ${assign('total', 't', '')}
          FROM (SELECT h."wallet_account_id", ${PORTFOLIO_CURRENCIES.map(total).join(', ')}
-               FROM "portfolio_holding" h GROUP BY h."wallet_account_id") t
+               FROM "portfolio_holding" h WHERE ${COUNTED_HOLDING_SQL} GROUP BY h."wallet_account_id") t
          WHERE a."wallet_account_id" = t."wallet_account_id" AND ${row('a', 'total_')} IS DISTINCT FROM ${row('t', '')}`,
       );
       await tx.query(
@@ -253,7 +265,7 @@ export class PortfolioStore {
   async accountKeys(now: number): Promise<Map<string, AccountKeys>> {
     const params = this.fiat ? [...WINDOWS, now] : WINDOWS;
     const rows = await this.db.query<KeysRow & { wallet_account_id: string }>(
-      accountKeysSql('IS NOT NULL', this.fiat, '$3'),
+      accountKeysSql('IS NOT NULL', this.fiat, '$3', this.spark),
       params,
     );
     return new Map(rows.map((row) => [row.wallet_account_id, toKeys(row)]));
@@ -265,7 +277,7 @@ export class PortfolioStore {
    */
   async accountKeysOf(db: Queryable, walletAccountId: string, now: number): Promise<AccountKeys | undefined> {
     const params = this.fiat ? [...WINDOWS, walletAccountId, now] : [...WINDOWS, walletAccountId];
-    const [row] = await db.query<KeysRow>(accountKeysSql('= $3', this.fiat, '$4'), params);
+    const [row] = await db.query<KeysRow>(accountKeysSql('= $3', this.fiat, '$4', this.spark), params);
     return row ? toKeys(row) : undefined;
   }
 

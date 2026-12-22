@@ -25,7 +25,8 @@ const PER_HOUR: Record<WaystoneBudget, number> = {
 /**
  * The per-account budgets of `/v1/wallet/waystone/regtest/*` in this instance (README.md, "Waystone regtest
  * experiment"): after the guards and the JSON type check, before the regtest check and the work, also for requests
- * that end in an error. A refused request answers 429 `WaystoneRateLimited` with `Retry-After`.
+ * that end in an error. A refused request answers 429 `WaystoneRateLimited` with `retryAfter` (body and `Retry-After`
+ * header).
  */
 @Injectable()
 export class WaystoneRegtestLimiter {
