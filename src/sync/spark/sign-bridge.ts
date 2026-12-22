@@ -470,8 +470,9 @@ export const CLAIM_JOBS: ReadonlySet<SparkJob> = new Set<SparkJob>(['claim', 'se
 
 /**
  * The most leaf key requests one claim has on their way early (`proxySigners`, "Early leaf keys"): one less than the
- * sign requests a device gets per poll (`SPARK_LIMITS.signRequestBatch`), so a `prepareClaim` and its key requests fit
- * into one poll. The leaves after them are asked for as these are answered.
+ * sign requests a device gets per poll (`SPARK_LIMITS.signRequestBatch`), so a `prepareClaim` and its first key
+ * requests fit into one poll when the device sees them together (its poll may also return the claim alone, as soon as
+ * that row is visible). The leaves after them are asked for in the next round, once the claim and these are answered.
  */
 export const MAX_EARLY_KEY_REQUESTS = SPARK_LIMITS.signRequestBatch - 1;
 
@@ -615,8 +616,8 @@ export function digestPathRefusal(path: unknown): string | undefined {
  * the device (`sign_claim_refunds`), also in the claim that ends a leaf swap inside a send. Its `prepareClaim` names
  * those leaves already, so when the proxy forwards a `prepareClaim` in a claim job (`CLAIM_JOBS`), it asks the device
  * for the keys of the leaves it does not know yet as soon as the `prepareClaim` row is written: as the job and job
- * reference of that `prepareClaim`, taken when it was called, at most `MAX_EARLY_KEY_REQUESTS` at a time, the next as
- * one ends. A key call for a leaf whose key is on its way waits for that request, so no leaf is asked for twice at
+ * reference of that `prepareClaim`, taken when it was called, in rounds of at most `MAX_EARLY_KEY_REQUESTS`, the next
+ * once the `prepareClaim` and every request of the round before are answered. A key call for a leaf whose key is on its way waits for that request, so no leaf is asked for twice at
  * once. An early request that fails (refused, timed out, the bridge stopped) is not remembered and fails nothing: the
  * SDK's own call then asks the device as without it, and no further early request of that claim is started. A
  * `prepareClaim` the proxy refuses itself makes no early request; only public keys are asked for early.
@@ -660,18 +661,27 @@ export function proxySigners(
     return done;
   };
   // The early key requests of one `prepareClaim` (see above): the leaves of `leafIds` neither in memory nor on their
-  // way when their turn comes, as `claimJob`. `start` is called once the `prepareClaim` row is written, `stop` when that
-  // call failed; a failed early request, and a job other than `claimJob`, stop it as well.
+  // way when their turn comes, as `claimJob`, in rounds of at most `MAX_EARLY_KEY_REQUESTS`. `start` is called once the
+  // `prepareClaim` row is written and starts the first round; `answered` once the device answered that call, `stop`
+  // when it failed. A later round starts only when the `prepareClaim` is answered and every request of the round before
+  // has ended, none of them failed: a failed early request, a failed `prepareClaim` and a job other than `claimJob`
+  // close it, whatever order the outcomes are read in, so no early request starts after any of them was seen.
   const earlyKeys = (leafIds: readonly string[], claimJob: SignJob) => {
     const queue = [...new Set(leafIds)];
     let open = true;
+    let written = false;
+    let answered = false;
     let running = 0;
-    const next = (): void => {
-      while (open && running < MAX_EARLY_KEY_REQUESTS && queue.length > 0) {
-        if (!sameJob(job(), claimJob)) {
-          open = false;
-          return;
-        }
+    const round = (): void => {
+      // Never before the `prepareClaim` row is written, so no early row is older than its claim.
+      if (!written || !open || running > 0) {
+        return;
+      }
+      if (!sameJob(job(), claimJob)) {
+        open = false;
+        return;
+      }
+      while (running < MAX_EARLY_KEY_REQUESTS && queue.length > 0) {
         const leafId = queue.shift() as string;
         if (leafKeys.get(leafId) !== undefined || keyRequests.has(leafId)) {
           continue;
@@ -685,12 +695,21 @@ export function proxySigners(
         );
         void track(leafId, true, request).then(() => {
           running--;
-          next();
+          if (answered) {
+            round();
+          }
         });
       }
     };
     return {
-      start: next,
+      start: () => {
+        written = true;
+        round();
+      },
+      answered: () => {
+        answered = true;
+        round();
+      },
       stop: () => {
         open = false;
       },
@@ -904,6 +923,8 @@ export function proxySigners(
         }
         throw error;
       }
+      // The SDK asks for the keys of an answered claim next: the later rounds of early requests may start.
+      early?.answered();
       if (typeof claimed === 'string' && CLAIM_JOBS.has(current.job)) {
         const payload = claimSigningPayload(args[0], answer);
         if (payload && payload.length <= MAX_CLAIM_MESSAGE_BYTES) {

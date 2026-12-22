@@ -96,23 +96,42 @@ function setup(options: { job?: SignJob; contextOf?: SignContextSource } = {}) {
   const leafOf = (row: Row) => (row.args[0] as { id: string }).id;
   const pendingKey = (leafId: string) =>
     keyRows().find((row) => leafOf(row) === leafId && row.status === 'pending') as Row;
-  const close = async (row: Row, close: { answer: unknown } | { refusal: string } | 'expired') => {
-    if (close === 'expired') {
+  type Outcome = { answer: unknown } | { refusal: string } | 'expired';
+  // Closes the row without waking the bridge: rows closed together are read in one wake, in the order of the calls.
+  const mark = (row: Row, outcome: Outcome) => {
+    if (outcome === 'expired') {
       row.status = 'expired';
-    } else if ('answer' in close) {
+    } else if ('answer' in outcome) {
       row.status = 'answered';
-      row.answer = close.answer;
+      row.answer = outcome.answer;
     } else {
       row.status = 'refused';
-      row.refusal_code = close.refusal;
+      row.refusal_code = outcome.refusal;
     }
+  };
+  const close = async (row: Row, outcome: Outcome) => {
+    mark(row, outcome);
     bridge.wake();
     await settle();
   };
   const answerKey = (leafId: string) => close(pendingKey(leafId), { answer: keyOf(leafId) });
   const claimRow = () => store.rows.find((row) => row.method === 'prepareClaim') as Row;
   const answerClaim = () => close(claimRow(), { answer: { operatorPackages: [] } });
-  return { store, bridge, state, prepareClaim, leafKey, keyRows, leafOf, pendingKey, close, answerKey, answerClaim };
+  return {
+    store,
+    bridge,
+    state,
+    prepareClaim,
+    leafKey,
+    keyRows,
+    leafOf,
+    pendingKey,
+    mark,
+    close,
+    answerKey,
+    claimRow,
+    answerClaim,
+  };
 }
 
 describe('early leaf keys of a claim', () => {
@@ -130,7 +149,7 @@ describe('early leaf keys of a claim', () => {
     expect(unhandled).toEqual([]);
   });
 
-  it('fits a prepareClaim and its early key requests into one poll of the device', () => {
+  it('keeps a round of early key requests and its prepareClaim within one poll of the device', () => {
     expect(MAX_EARLY_KEY_REQUESTS).toBe(19);
     expect(MAX_EARLY_KEY_REQUESTS + 1).toBe(SPARK_LIMITS.signRequestBatch);
   });
@@ -261,12 +280,69 @@ describe('early leaf keys of a claim', () => {
     const claim = prepareClaim(claimOf(ids));
     await settle();
     expect(keyRows()).toHaveLength(MAX_EARLY_KEY_REQUESTS);
+    await answerClaim();
+    await claim;
     await close(pendingKey(ids[0]), { refusal: 'policy' });
-    await answerKey(ids[1]);
+    for (const id of ids.slice(1, MAX_EARLY_KEY_REQUESTS)) {
+      await answerKey(id);
+    }
+    expect(keyRows()).toHaveLength(MAX_EARLY_KEY_REQUESTS);
+  });
+
+  it('starts the next round only once the prepareClaim and every request of the round before are answered', async () => {
+    const ids = leaves(MAX_EARLY_KEY_REQUESTS + 2);
+    const { prepareClaim, keyRows, leafOf, answerKey, answerClaim } = setup();
+    const claim = prepareClaim(claimOf(ids));
+    await settle();
+    for (const id of ids.slice(0, MAX_EARLY_KEY_REQUESTS)) {
+      await answerKey(id);
+    }
+    // Every key of the round is answered, the claim is not: no further request yet.
     expect(keyRows()).toHaveLength(MAX_EARLY_KEY_REQUESTS);
     await answerClaim();
     await claim;
+    expect(keyRows().map(leafOf)).toEqual(ids);
   });
+
+  it.each([0, 9, MAX_EARLY_KEY_REQUESTS - 1])(
+    'starts no further round when early request %i fails and the others are read in the same wake',
+    async (failing) => {
+      const ids = leaves(MAX_EARLY_KEY_REQUESTS + 2);
+      const { bridge, prepareClaim, keyRows, pendingKey, mark, answerClaim } = setup();
+      const claim = prepareClaim(claimOf(ids));
+      await settle();
+      await answerClaim();
+      await claim;
+      // Every outcome of the round is there at once; whatever order the reads settle in, no request follows.
+      ids.slice(0, MAX_EARLY_KEY_REQUESTS).forEach((id, index) =>
+        mark(pendingKey(id), index === failing ? { refusal: 'policy' } : { answer: keyOf(id) }),
+      );
+      bridge.wake();
+      await settle();
+      expect(keyRows()).toHaveLength(MAX_EARLY_KEY_REQUESTS);
+    },
+  );
+
+  it.each([
+    ['refuses', { refusal: 'policy' }, SignRefusedError],
+    ['does not answer', 'expired', SignTimeoutError],
+  ] as const)(
+    'starts no further round when the device %s the prepareClaim, also read in the same wake as its keys',
+    async (_label, outcome, error) => {
+      const ids = leaves(MAX_EARLY_KEY_REQUESTS + 2);
+      const { bridge, prepareClaim, keyRows, pendingKey, mark, claimRow } = setup();
+      const claim = prepareClaim(claimOf(ids)).catch((thrown: unknown) => thrown);
+      await settle();
+      for (const id of ids.slice(0, MAX_EARLY_KEY_REQUESTS)) {
+        mark(pendingKey(id), { answer: keyOf(id) });
+      }
+      mark(claimRow(), outcome);
+      bridge.wake();
+      await settle();
+      expect(await claim).toBeInstanceOf(error);
+      expect(keyRows()).toHaveLength(MAX_EARLY_KEY_REQUESTS);
+    },
+  );
 
   it('ends the early requests with the bridge: the key call then fails as without them, and nothing is unhandled', async () => {
     const { bridge, store, prepareClaim, leafKey, keyRows } = setup();
@@ -283,15 +359,19 @@ describe('early leaf keys of a claim', () => {
     expect(store.rows).toHaveLength(MAX_EARLY_KEY_REQUESTS + 1);
   });
 
-  it('stops the early requests when the device refuses or does not answer the prepareClaim', async () => {
+  it.each([
+    ['refuses', { refusal: 'policy' }, SignRefusedError],
+    ['does not answer', 'expired', SignTimeoutError],
+  ] as const)('stops the early requests when the device %s the prepareClaim', async (_label, outcome, error) => {
     const ids = leaves(MAX_EARLY_KEY_REQUESTS + 2);
-    const { store, prepareClaim, keyRows, close, answerKey } = setup();
-    const claim = prepareClaim(claimOf(ids)).catch((error: unknown) => error);
+    const { prepareClaim, keyRows, close, claimRow, answerKey } = setup();
+    const claim = prepareClaim(claimOf(ids)).catch((thrown: unknown) => thrown);
     await settle();
-    await close(store.rows[0], 'expired');
-    expect(await claim).toBeInstanceOf(SignTimeoutError);
-    await answerKey(ids[0]);
-    await answerKey(ids[1]);
+    await close(claimRow(), outcome);
+    expect(await claim).toBeInstanceOf(error);
+    for (const id of ids.slice(0, MAX_EARLY_KEY_REQUESTS)) {
+      await answerKey(id);
+    }
     expect(keyRows()).toHaveLength(MAX_EARLY_KEY_REQUESTS);
   });
 
@@ -326,8 +406,10 @@ describe('early leaf keys of a claim', () => {
     const own = leafKey({ id: last });
     await settle();
     expect(keyRows().map(leafOf)).toContain(last);
-    // An early request ends; the queue comes to the last leaf, which is on its way already.
-    await answerKey(ids[0]);
+    // The first round ends; the next round comes to the last leaf, which is on its way already.
+    for (const id of ids.slice(0, MAX_EARLY_KEY_REQUESTS)) {
+      await answerKey(id);
+    }
     expect(keyRows().filter((row) => leafOf(row) === last)).toHaveLength(1);
     await answerKey(last);
     expect(await own).toEqual(keyOf(last));
@@ -344,7 +426,9 @@ describe('early leaf keys of a claim', () => {
     await claim;
     // Another job runs now: the rest of the claim's leaves are not asked for early, in neither job.
     state.job = { job: 'send', jobRef: 's2' };
-    await answerKey(ids[0]);
+    for (const id of ids.slice(0, MAX_EARLY_KEY_REQUESTS)) {
+      await answerKey(id);
+    }
     expect(keyRows()).toHaveLength(MAX_EARLY_KEY_REQUESTS);
     expect(keyRows().every((row) => row.job === SEND)).toBe(true);
     // A key call of the SDK keeps the job that runs when it is made, as before.

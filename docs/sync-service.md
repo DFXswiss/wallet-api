@@ -766,12 +766,13 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
   `sign_claim_refunds`) asks for the key of each of its leaves one after the other, each waiting for the device; its
   `prepareClaim` names those leaves already. So once the row of a `prepareClaim` of the jobs `claim` or `send` is
   written, the proxy asks for the keys of its leaves that are neither cached nor on their way, labelled with the job of
-  that `prepareClaim`, at most `MAX_EARLY_KEY_REQUESTS` (19) at a time: with the claim they fill one poll of the device
-  (`SPARK_LIMITS.signRequestBatch`, 20, oldest first, so the claim comes first), and the next leaf is asked for as one
-  is answered. A key call for a leaf whose key is on its way waits for that request, so no leaf is asked for twice at
+  that `prepareClaim`, in rounds of at most `MAX_EARLY_KEY_REQUESTS` (19): the claim and its first round fit into one
+  poll of the device (`SPARK_LIMITS.signRequestBatch`, 20, oldest first, so the claim comes first) when the device
+  sees them together, though a poll may also hand out the claim alone, as soon as its row is visible. The next round
+  starts once the claim and every request of the round before are answered. A key call for a leaf whose key is on its way waits for that request, so no leaf is asked for twice at
   once. An early request that fails is not remembered and fails nothing: the SDK's own call asks the device as without
-  it, and the claim asks for no further key early; a `prepareClaim` the proxy refuses itself makes none, and one the
-  device refuses or does not answer starts none after it. `supportsAdaptorV2` answers `false`, so
+  it, and the claim starts no further round; a `prepareClaim` the proxy refuses itself makes none, and one the device
+  refuses or does not answer starts no round after its first. `supportsAdaptorV2` answers `false`, so
   no FROST job carries the flag `adaptorV2`, which the device signer (SDK `0.28.3`) refuses. The operator login waits at most
   `SPARK_LOGIN_SIGN_TIMEOUT_SECONDS` (operators refuse after one minute), every other call `SPARK_SIGN_TIMEOUT_SECONDS`.
   A waiting call learns of the answer from the notification `spark_sign_answer` (and polls once a second as a
