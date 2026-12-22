@@ -73,7 +73,9 @@ export const SPARK_WALLET_LEASE_MS = 5 * 60_000;
  * The longest a due sync of a wallet waits for its sends: from when `spark.sync` queued it, a sync waits while a send of
  * the wallet is queued or runs, and while a package it prepared waits for its signature or a prepared swap for its
  * confirmation (`signWait`, at most this long after the prepare, or after the swap that stored the package). Once it has waited this long it runs next, after the
- * work that runs, whatever else waits. A running piece of work, a claim included, is never interrupted.
+ * work that runs, whatever else waits. The queue checks this when a job runs (`schedule`), so a held sync starts at
+ * the latest one `spark.requests` interval (`SPARK_REQUEST_INTERVAL_SECONDS`) after its wait ends. A running piece of
+ * work, a claim included, is never interrupted.
  */
 export const SPARK_SYNC_WAIT_MS = 30_000;
 /** A sync whose balance did not change gets a log line only when it waited or took at least this long. */
@@ -387,7 +389,8 @@ type SwapPlan = { unsigned: SdkUnsignedPackage; amountSat: number; feeSat: numbe
  * prepare, swap and publish of sends) and the address register run in the order they were queued, before a due sync;
  * a sync also waits while a package of the wallet waits for its signature or a swap for its confirmation. A sync waits
  * at most `SPARK_SYNC_WAIT_MS` from when `spark.sync` queued it, then it runs next, so sends in a row or a send left
- * open hold back the claims of incoming payments by at most that long. What a sync stores after its claim is a piece
+ * open hold back the claims of incoming payments by at most that long, plus the piece that runs and up to one
+ * `spark.requests` interval, the job run that finds the wait over. What a sync stores after its claim is a piece
  * of its own, which a send queued during the claim goes before.
  *
  * Opening is fair across accounts: only building the instance, which asks the device nothing, takes one of the

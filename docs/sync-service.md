@@ -805,7 +805,9 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
   (`SPARK_SYNC_WAIT_MS`); it starts right after the publish of
   that package, or in the first run of `spark.requests` after that wait. A sync waits at most 30 seconds from when
   it was queued: then it runs next, after the work that runs, whatever else waits, so sends in a row or a send left
-  open hold back the claims of incoming payments by at most that long. A sync that the outcome of a send waits for
+  open hold back the claims of incoming payments by at most that long, plus the piece that runs and up to one
+  interval of `spark.requests` (`SPARK_REQUEST_INTERVAL_SECONDS`, 2 by default): a wait that ended is found by the
+  next job run. A sync that the outcome of a send waits for
   waits for no signature: the first sync after an open (which marks interrupted publishes and swaps) and the first
   after a publish that ended `unknown` or a swap that ended `swap-interrupted`. A sync has two pieces: the claim
   (`syncWallet`), then what it stores (balance, payments, `settleSends`, read from the SDK at that time), which a send
