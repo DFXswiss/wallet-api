@@ -436,8 +436,8 @@ export class SparkWallets {
   }
 
   /**
-   * Resolves once no run of a wallet's queue is on its tail (tests, stop): every piece that can run now has run. A sync
-   * held for a signature (`signWait`) stays queued and runs with a later job run.
+   * Resolves once no run of a wallet's queue is on its tail (tests, stop). A sync still waiting (held by `signWait`, or
+   * able to run because its wait ended) runs only when a later job run calls `schedule`.
    */
   async idle(): Promise<void> {
     let tails: Promise<void>[];
