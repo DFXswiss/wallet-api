@@ -72,7 +72,7 @@ export const SPARK_WALLET_LEASE_MS = 5 * 60_000;
 /**
  * The longest a due sync of a wallet waits for its sends: from when `spark.sync` queued it, a sync waits while a send of
  * the wallet is queued or runs, and while a package it prepared waits for its signature or a prepared swap for its
- * confirmation (`signWait`, at most this long after the prepare). Once it has waited this long it runs next, after the
+ * confirmation (`signWait`, at most this long after the prepare, or after the swap that stored the package). Once it has waited this long it runs next, after the
  * work that runs, whatever else waits. A running piece of work, a claim included, is never interrupted.
  */
 export const SPARK_SYNC_WAIT_MS = 30_000;
@@ -300,7 +300,8 @@ type Wallet = {
   packages: Map<string, number>;
   /**
    * The sends of `packages` whose package waits for its signature or whose swap waits for its confirmation, each until
-   * when a sync waits for it (`SPARK_SYNC_WAIT_MS` after its prepare); dropped with its package.
+   * when a sync waits for it (`SPARK_SYNC_WAIT_MS` after its prepare, counted again from the swap that stored its
+   * package); dropped with its package.
    */
   signWait: Map<string, number>;
   /**
@@ -783,9 +784,10 @@ export class SparkWallets {
    * stored (`store`); other work is dropped, as before, and stays in its table for the next open. On an open wallet:
    * 1. a sync that has waited `SPARK_SYNC_WAIT_MS` since it was queued, so that sends in a row cannot hold it back
    *    for longer;
-   * 2. otherwise the work of the user and the device (receives, sends, address), in the order it was queued;
-   * 3. then what a sync stores after its claim, so a send queued during a claim runs before it;
-   * 4. then a due sync, unless a package of the wallet waits for its signature or a swap for its confirmation
+   * 2. otherwise the work of the user and the device (receives, sends, address) and what a sync stores after its
+   *    claim, in the order they were queued: a send queued during a claim runs before the store step, and work queued
+   *    after the store step runs after it, so the store step waits only for the work queued during its claim;
+   * 3. then a due sync, unless a package of the wallet waits for its signature or a swap for its confirmation
    *    (`signWait`); the jobs ask again in their next runs (`schedule`), so the sync starts once that wait is over. A
    *    sync that the outcome of a send waits for (`settle`) does not wait for a signature.
    */
@@ -802,9 +804,11 @@ export class SparkWallets {
     if (sync && now - sync.queuedAt >= SPARK_SYNC_WAIT_MS) {
       return sync;
     }
-    const first = (kind: QueuedWork['kind']) => wallet.waiting.find((work) => work.kind === kind);
+    // Work and the store step in the order they were queued: work queued after the store step waits behind it, so
+    // work that keeps arriving cannot starve it.
+    const next = wallet.waiting.find((work) => work.kind !== 'sync');
     const waitsForDevice = !wallet.settle && [...wallet.signWait.values()].some((until) => until > now);
-    return first('work') ?? first('store') ?? (sync && !waitsForDevice ? sync : undefined);
+    return next ?? (sync && !waitsForDevice ? sync : undefined);
   }
 
   /**

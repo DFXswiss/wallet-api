@@ -801,14 +801,16 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
   included, is never interrupted (`nextWork` in `spark-wallets.ts`). Receives, the prepare, swap and publish of sends,
   and the register of the Lightning address run in the order they were queued, before a sync that `spark.sync`
   queued. A sync also waits while a package of the wallet waits for its signature, or a prepared swap for its
-  confirmation, at most 30 seconds after its prepare (`SPARK_SYNC_WAIT_MS`); it starts right after the publish of
+  confirmation, at most 30 seconds after its prepare, or after the swap that stored the package of a confirmed swap
+  (`SPARK_SYNC_WAIT_MS`); it starts right after the publish of
   that package, or in the first run of `spark.requests` after that wait. A sync waits at most 30 seconds from when
   it was queued: then it runs next, after the work that runs, whatever else waits, so sends in a row or a send left
   open hold back the claims of incoming payments by at most that long. A sync that the outcome of a send waits for
   waits for no signature: the first sync after an open (which marks interrupted publishes and swaps) and the first
   after a publish that ended `unknown` or a swap that ended `swap-interrupted`. A sync has two pieces: the claim
   (`syncWallet`), then what it stores (balance, payments, `settleSends`, read from the SDK at that time), which a send
-  queued during the claim goes before, and no further sync starts before it. The log has a line `spark sync` (the
+  queued during the claim goes before; work queued after the claim ended waits behind it, and no further sync starts
+  before it. The log has a line `spark sync` (the
   wait in the queue, the claim and the store) for a sync that changed the balance or waited or took a second or
   more, and a line `spark send step` (`prepare`, `swap`, `publish`: wait and duration) for each step of a send that
   ran; neither carries an amount or a destination.

@@ -2917,6 +2917,39 @@ describe('SparkWallets jobs', () => {
       expect(store.setWalletState).toHaveBeenCalledWith(A, { status: 'ready', balanceSats: 2500 });
     });
 
+    it('runs the store step of a sync before work that keeps arriving after its claim', async () => {
+      const { wallets, store, sdk } = await synced();
+      const claim = deferred();
+      sdk.syncWallet.mockImplementationOnce(async () => {
+        await claim.promise;
+        return {};
+      });
+      await wallets.syncAll();
+      await flush();
+      // s1 arrives during the claim; while s1 is prepared, s2 and then a receive keep arriving.
+      const hang = deferred<unknown>();
+      sdk.prepareSendPayment.mockImplementationOnce(() => hang.promise);
+      store.openSends.mockResolvedValueOnce([requested('s1', 'spark1x', 1000)]);
+      await wallets.requests();
+      claim.resolve();
+      await flush();
+      expect(sdk.prepareSendPayment).toHaveBeenCalledTimes(1);
+      store.openSends.mockResolvedValueOnce([requested('s2', 'spark1x', 1000)]);
+      await wallets.requests();
+      store.openReceives.mockResolvedValueOnce([
+        { id: 'r1', accountId: A, method: 'sparkAddress', amountSats: null, description: null },
+      ]);
+      await wallets.requests();
+      hang.resolve({ prepared: true });
+      await wallets.idle();
+      // Only s1, queued during the claim, went first; the store step ran before s2 and the receive.
+      const storedAt = store.settleSends.mock.invocationCallOrder[0];
+      expect(sdk.prepareSendPayment.mock.invocationCallOrder[0]).toBeLessThan(storedAt);
+      expect(sdk.prepareSendPayment.mock.invocationCallOrder[1]).toBeGreaterThan(storedAt);
+      expect(sdk.receivePayment.mock.invocationCallOrder[0]).toBeGreaterThan(storedAt);
+      expect(store.prepareSend.mock.calls.map((call) => call[0])).toEqual(['s1', 's2']);
+    });
+
     it('keeps the refusal of a claim for what the sync stores after a send ran in between', async () => {
       const { wallets, store, sdk } = await synced();
       const claim = deferred();
