@@ -1,6 +1,6 @@
 import { HttpException } from '@nestjs/common';
 import { walletError } from '../src/common/wallet-error';
-import { WALLET_ERROR_CATALOG } from '../src/common/wallet-error-catalog';
+import { WALLET_ERROR_CATALOG, WALLET_ERROR_REASONS } from '../src/common/wallet-error-catalog';
 import { WalletExceptionFilter, walletParserErrorMiddleware } from '../src/common/wallet-exception.filter';
 
 // Every error answer carries `Cache-Control: no-store` (README.md, "Wallet families"): respond() fails without it.
@@ -160,6 +160,31 @@ describe('wallet exception filter', () => {
       expect(respond(new HttpException({ code: 'Odd', message: 'x', replacedBy }, 409))).toEqual({
         status: 409,
         body: { statusCode: 409, code: 'Odd', message: 'Odd' },
+      });
+    }
+  });
+
+  it('passes on the reason of DestinationUnsupported with its sentence, any string as it is, and nothing else', () => {
+    expect(respond(walletError(400, 'DestinationUnsupported', { reason: 'hostNotAllowed' }))).toEqual({
+      status: 400,
+      body: {
+        statusCode: 400,
+        code: 'DestinationUnsupported',
+        message: 'DestinationUnsupported',
+        userMessage: WALLET_ERROR_REASONS.hostNotAllowed.userMessage,
+        retryable: false,
+        reason: 'hostNotAllowed',
+      },
+    });
+    // The filter checks only that `reason` is a string; `walletError` takes only the reasons of WALLET_ERROR_REASONS.
+    expect(respond(new HttpException({ code: 'Odd', message: 'x', reason: 'unknown' }, 400))).toEqual({
+      status: 400,
+      body: { statusCode: 400, code: 'Odd', message: 'Odd', reason: 'unknown' },
+    });
+    for (const reason of [7, { hostNotAllowed: true }, ['hostNotAllowed'], true, null, undefined]) {
+      expect(respond(new HttpException({ code: 'Odd', message: 'x', reason }, 400))).toEqual({
+        status: 400,
+        body: { statusCode: 400, code: 'Odd', message: 'Odd' },
       });
     }
   });

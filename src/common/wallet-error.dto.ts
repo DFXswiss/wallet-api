@@ -1,4 +1,5 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import { WALLET_ERROR_REASONS } from './wallet-error-catalog';
 
 /**
  * The body of an error answer with a code, as `WalletExceptionFilter` (src/common/wallet-exception.filter.ts) writes
@@ -70,12 +71,21 @@ export class WalletErrorResponseDto {
   packageFee?: number;
 
   @ApiPropertyOptional({
+    enum: Object.keys(WALLET_ERROR_REASONS),
+    description:
+      'For `DestinationUnsupported` of a scan-to-pay target: why it is refused; `userMessage` is then the sentence of ' +
+      'that reason.',
+  })
+  reason?: string;
+
+  @ApiPropertyOptional({
     description:
       'The whole seconds to wait, also sent as the `Retry-After` header, only on these refusals: of the e-mail ' +
       'routes, 429 `ChallengeRateLimited` and 503 `ChallengeLockBusy` of `prelogin`, 429 `RegistrationRateLimited` ' +
       'of `register`, 429 `EmailLoginRateLimited` of `login` and `password`, 429 `WalletSeedRateLimited` of ' +
       '`password`; for the password confirmation of an e-mail account, 429 `EmailLoginRateLimited` of `submit` and ' +
-      '503 `ChallengeLockBusy` of `prepare/:prepareId/confirm/begin`. The passkey routes and the `/v1/wallet/seed` ' +
+      '503 `ChallengeLockBusy` of `prepare/:prepareId/confirm/begin`; of the Waystone routes, 429 ' +
+      '`WaystoneRateLimited` and `WaystoneFaucetLimited`. The passkey routes and the `/v1/wallet/seed` ' +
       'routes send none in the body.',
   })
   retryAfter?: number;
