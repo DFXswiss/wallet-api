@@ -22,7 +22,7 @@ export const DevEnvironment: EnvironmentConfig = {
   },
   // The lookups (README.md, "Lookups"): 403 LookupDisabled while off.
   walletLookups: {
-    lnurl: true, // LNURL-pay and Lightning-address lookup through the sync service (docs/spark-scan-to-pay.md)
+    lnurl: true, // LNURL-pay and Lightning-address destinations: sync or device per LnurlHostList.reachable
     ens: false, // ENS name and reverse lookup
   },
   // Features deployed switched off until they are released: 403 WalletFeatureDisabled while off. A new feature is on
