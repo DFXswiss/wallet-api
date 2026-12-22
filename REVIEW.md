@@ -62,6 +62,15 @@ Check every pull request for each of these points; each one that is not met is a
    client change that sends one, or that takes host, link id or callback from a server answer, is a defect.
 9. A document that contradicts the rule is corrected in the same pull request.
 
+## Every API call within 100 ms
+
+See CONTRIBUTING.md, "Every API call within 100 ms", and [docs/100-ms-rule.md](docs/100-ms-rule.md). Each of these is a
+defect:
+
+1. A pull request that adds or changes a call, or a statement behind it, without figures that show every single request
+   holds 100 ms at a volume like production's; figures from an empty or small database are no proof.
+2. A higher bound, an exemption not decided by the owner, or a slow request explained with the test machine.
+
 ## Switch changes
 
 Switching a feature on or off is a one-line change (CONTRIBUTING.md, "Switch changes"). Each of these is a defect:

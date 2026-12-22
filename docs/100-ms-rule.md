@@ -1,0 +1,90 @@
+# Every API call of app.dfx.swiss within 100 ms
+
+This is the decision record of the rule in this repository. [CONTRIBUTING.md](../CONTRIBUTING.md) states it in its
+section "Every API call within 100 ms", and every review checks it.
+
+## The owner's words
+
+> die 100 ms regel will ich auch für app.dfx.swiss
+
+> Ich will keine RUnner Schwankungs ausreden, ich will eine top performante api
+
+The rule is the one of agent.dfx.swiss, carried over as it is written there (DFXswiss/agent, rule E-87 and its
+ADR-1191, "every API call answers within 100 ms"). DFXswiss/app holds the same rule for its pages
+(`docs/100-ms-rule.md` there), and front-api holds it for the routes it answers itself (its README).
+
+## Decision
+
+### 1. The rule
+
+No call of this service that app.dfx.swiss sends (`/v1/wallet/*` through front-api) may take longer than 100 ms, for
+every single request of every route. One request over 100 ms breaks the rule. A median, a 95th or a 99th percentile is
+only an aid for reports, never the bound. A database statement behind such a call that alone takes longer than 100 ms
+breaks the rule, also when the call answers in time by chance. The sync service and the other jobs are no calls, but
+they must not hold a connection, a lock or another resource a call needs so long that the call waits beyond the bound.
+
+### 2. What is measured
+
+The measure starts when the service has received the request line and the headers and ends when it has handed the last
+byte of the answer to the transport. Everything in between counts: waiting for the event loop or a database
+connection, receiving the body, the session check, every statement, every call to another system (a chain backend, a
+price source, Spark) and sending the answer.
+
+### 3. Rebuild, never exempt
+
+Work that needs longer is rebuilt so that the call answers within the bound: an index or a better query, a figure the
+sync service keeps up to date in the database, a result prepared in the background and stored, accept and return, or a
+call to another system moved out of the request into a job whose result the request reads.
+
+Not allowed: raising the bound for a route, a client or an environment; a list of exemptions that anyone other than the
+owner fills; measuring something narrower than section 2; dropping data or cutting an answer below what the wallet
+needs.
+
+This decision grants no exemption. Three kinds of call of this service do not end with an answer within 100 ms by
+their nature: the live account events (`text/event-stream`), a channel that stays open; a route that waits on purpose
+for another actor (the long poll `GET /v1/wallet/spark/sign-requests` with `waitSeconds`, up to 25 s); and a route that
+answers a whole file, whose size the file sets (the CoinTracking export `GET /v1/wallet/history/export/cointracking`,
+the PDF receipt `GET /v1/wallet/history/:id/receipt` and the Bitcoin receipt
+`GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt`). Only the owner
+decides an exemption for them; until then each is open. The proposal is that the opening, the preparation of every
+event and the answer once the awaited event is there hold the bound, while the time the channel stays open or the
+route waits does not count; and that a file is small enough to hold the bound, or gets a bound in bytes for the owner
+to decide.
+
+A pull request that adds or changes a call, or a statement behind it, shows that it holds the bound at a volume like
+production's (the rows of the tables it reads, as production has them); a measurement on an empty or small database is
+no proof.
+
+### 4. A violation is a product defect
+
+A call or a statement over the bound is a product defect. It is repaired in a pull request of its own, with the
+figures before and after, measured as section 2 says. It is never repaired behind a feature switch, and the repair
+never waits for another feature. It is never explained with the noise of a CI runner and never answered with a higher
+bound: the calls are made fast enough to stay far under 100 ms on the runners the CI uses.
+
+### 5. What the rule requires of its enforcement
+
+The rule requires the following; this decision states them as requirements, not as things that exist:
+
+- A timing test in the normal CI, on the runners the CI uses, that fails when a single request of a call, or a
+  statement behind it, takes longer than 100 ms, measured as section 2 says, at a volume like production's.
+- The service records the duration of every request, per route, as section 2 measures it, and of every statement,
+  without bodies, parameters or secrets; a metric of these durations and an alarm for every single request and
+  statement over the bound; a view of the routes and statements that broke it recently.
+- A statement timeout and pool settings that fit the rule, a bound on every wait for a lock inside a request, and a
+  bound on identical work that runs at the same time.
+- The inventory below lists every call with its measured figures, every known violation with the pull request that
+  repairs it, and the open calls, until it lists none.
+
+## Inventory
+
+Measured 2026-12-17 on `develop` (b1b46a3) in the full-stack harness of DFXswiss/app, while a signed-in customer and a
+staff member opened every page of the app: the app called only `GET /v1/wallet/config`, which answered in 6.1 to
+6.7 ms in the browser through front-api.
+
+- Known violations: none measured.
+- Open calls: the live account events, `GET /v1/wallet/spark/sign-requests` with `waitSeconds`,
+  `GET /v1/wallet/history/export/cointracking`, `GET /v1/wallet/history/:id/receipt` and
+  `GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt` (section 3).
+- Not measured: the calls of the passkey wallet, which need a passkey ceremony, production's figures, and a volume like
+  production's.
