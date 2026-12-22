@@ -1,34 +1,26 @@
-import { INestApplication } from '@nestjs/common';
-import { ConfigService } from '@nestjs/config';
-import { Test } from '@nestjs/testing';
+import { ChildProcess, fork } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { IncomingMessage, Server, ServerResponse } from 'node:http';
-import { performance } from 'node:perf_hooks';
+import { join } from 'node:path';
 import { DataSource } from 'typeorm';
 import { bitcoinNetwork, decodeWalletAddress } from '../../src/bitcoin/bitcoin-network';
-import { BitcoinSendService } from '../../src/bitcoin/bitcoin-send.service';
 import { BitcoinSendStore, SpendTransaction } from '../../src/bitcoin/bitcoin-send.store';
 import { MAX_ANCESTOR_COUNT, MempoolAncestor } from '../../src/bitcoin/package-fee';
-import { PrepareLimiter } from '../../src/bitcoin/prepare-limiter';
-import { SubmitLimiter } from '../../src/bitcoin/submit-limiter';
 import { FINAL_SEQUENCE, serializeWithoutWitness, txidFromSerialization } from '../../src/bitcoin/psbt-builder';
-import { WalletFamilies } from '../../src/config/wallet-families';
-import { WalletFeatures } from '../../src/config/wallet-features';
 import { API_ROLE } from '../../src/database/database-roles';
 import { TestAuthenticator } from '../architecture/test-authenticator';
 import { CHANGE, DESTINATION, RECEIVE, signedHex } from '../bitcoin-service.fixtures';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
-import { allFamiliesOn } from '../wallet-families.fixtures';
-import { featuresWith } from '../wallet-features.fixtures';
 
 // The 100 ms rule (CONTRIBUTING.md, "Every API call within 100 ms"; docs/100-ms-rule.md) for what the feature
 // `bitcoinSpeedUp` adds behind calls, at a volume like production's: 300,000 rows in each table these calls read
 // (`btc_transaction`, `btc_utxo`, `btc_outgoing_transaction`, `btc_address_transaction`; the rule names no number, and
-// production's are not known here), over 1,000 accounts. The reads alone (the statements behind the calls) and the
-// whole requests over HTTP, measured as section 2 says (from the request line and headers received to the last byte
-// of the answer handed to the transport), each run `RUNS` times after one warm-up. As section 1 says, every single
-// request counts and one that takes longer than 100 ms breaks the rule: every run must take at most 100 ms.
-// `SPEED_UP_VOLUME=1` prints the figures (statements, the slowest and fastest run, the plans' execution times).
+// production's are not known here), over 1,000 accounts. The app runs in a process of its own
+// (test/send/speed-up-volume-app.ts, started with the repository's ts-node), as the service runs in production: not in
+// this one, whose heap holds jest and its TypeScript compiler. It times the whole requests as section 2 says (from the
+// request line and headers received to the last byte of the answer handed to the transport) and the reads alone (the
+// statements behind the calls), each `RUNS` times after one warm-up. As section 1 says, every single request counts
+// and one that takes longer than 100 ms breaks the rule: every run must take at most 100 ms. `SPEED_UP_VOLUME=1`
+// prints the figures (statements, the slowest and fastest run, the plans' execution times, the app's heap).
 
 const REGTEST = 'BitcoinRegtest';
 const BITCOIN = `/v1/wallet/bitcoin/${REGTEST}`;
@@ -71,29 +63,40 @@ describe('the reads and requests of the speed-up at a volume like production (Po
   let owner: DataSource;
   let api: DataSource;
   let store: BitcoinSendStore;
-  let app: INestApplication;
+  let app: ChildProcess;
   let baseUrl: string;
   let token: string;
   let accountId: string;
   const figures: Record<string, unknown> = {};
-  // How long submit waits for the broadcaster to try the payment once (develop's `DEFAULT_SUBMIT_TIMING`: 5,000 ms; no
-  // broadcaster runs here). The submits are timed with 300 ms, as bitcoin-speed-up-accounts.http.db-spec.ts sets it,
-  // and with 0 ms, the route's own work.
-  const timing = { waitMs: 300, pollMs: 20 };
 
-  /** Runs `read` once to warm up and `RUNS` times on a runner that counts statements; answers the figures. */
-  async function measure(read: (runner: Runner) => Promise<unknown>): Promise<Required<Figure>> {
-    await read(api);
-    const times: number[] = [];
-    let statements = 0;
-    for (let run = 0; run < RUNS; run++) {
-      let count = 0;
-      const runner = { query: (sql: string, parameters?: unknown[]) => (count++, api.query(sql, parameters)) };
-      const start = performance.now();
-      await read(runner);
-      times.push(performance.now() - start);
-      statements = count;
-    }
+  // The app's process: each message carries an id, its answer the same id.
+  const pending = new Map<number, (answer: Record<string, any>) => void>();
+  let nextId = 1;
+  function ask(type: string, body: Record<string, unknown> = {}): Promise<Record<string, any>> {
+    const id = nextId++;
+    return new Promise((resolve, reject) => {
+      pending.set(id, (answer) => (answer.error ? reject(new Error(answer.error)) : resolve(answer)));
+      app.send({ id, type, ...body });
+    });
+  }
+
+  /**
+   * How long submit waits for the broadcaster to try the payment once (develop's `DEFAULT_SUBMIT_TIMING`: 5,000 ms; no
+   * broadcaster runs here): the submits are timed with 300 ms, as bitcoin-speed-up-accounts.http.db-spec.ts sets it,
+   * and with 0 ms, the route's own work.
+   */
+  const waitForBroadcaster = (waitMs: number) => ask('waitMs', { waitMs });
+
+  /** A read of the store the app's process times: `read` names it there. */
+  type Read = { read: string; args: Record<string, unknown> };
+  const parentsOf = (tips: string[]): Read => ({ read: 'speedUpParents', args: { tips, limit: MAX_ANCESTOR_COUNT } });
+
+  /** Runs `read` in the app's process once to warm up and `RUNS` times, counting statements; answers the figures. */
+  async function measure({ read, args }: Read): Promise<Required<Figure>> {
+    const { statements, times } = (await ask('measure', { read, args, runs: RUNS })) as {
+      statements: number;
+      times: number[];
+    };
     return { statements, slowestMs: round(Math.max(...times)), fastestMs: round(Math.min(...times)) };
   }
 
@@ -142,10 +145,10 @@ describe('the reads and requests of the speed-up at a volume like production (Po
   }
 
   /**
-   * The whole request as docs/100-ms-rule.md, section 2, measures it: from the moment the service has received the
-   * request line and the headers (the HTTP server's `request` event) to the moment it has handed the last byte of the
-   * answer to the transport (the response's `finish` event). Once to warm up, then `RUNS` times, each after `before`
-   * (not timed); every answer must have `status`.
+   * The whole request as docs/100-ms-rule.md, section 2, measures it: the app's process times it from the moment it has
+   * received the request line and the headers (the HTTP server's `request` event) to the moment it has handed the last
+   * byte of the answer to the transport (the response's `finish` event). Once to warm up, then `RUNS` times, each after
+   * `before` (not timed); every answer must have `status`.
    */
   async function timed(
     send: () => Promise<Answer>,
@@ -158,10 +161,11 @@ describe('the reads and requests of the speed-up at a volume like production (Po
     const times: number[] = [];
     for (let run = 0; run < RUNS; run++) {
       await before();
-      served.length = 0;
+      await ask('durations');
       answer = await send();
-      expect([answer.status, served.length]).toEqual([status, 1]);
-      times.push(served[0]);
+      const { durations } = (await ask('durations')) as { durations: number[] };
+      expect([answer.status, durations.length]).toEqual([status, 1]);
+      times.push(durations[0]);
     }
     return {
       slowestMs: round(Math.max(...times)),
@@ -170,9 +174,6 @@ describe('the reads and requests of the speed-up at a volume like production (Po
       runsMs: times.map(round),
     };
   }
-
-  /** The durations of the requests the app served (section 2), in the order they finished. */
-  const served: number[] = [];
 
   const network = bitcoinNetwork(REGTEST) as NonNullable<ReturnType<typeof bitcoinNetwork>>;
   const scriptOf = (address: string) => Buffer.from(decodeWalletAddress(network, address).script);
@@ -251,45 +252,31 @@ describe('the reads and requests of the speed-up at a volume like production (Po
     // then), and vacuumed, so no autovacuum of the load runs while they are timed either.
     await owner.query('CHECKPOINT');
 
-    // The app, as bitcoin-speed-up-accounts.http.db-spec.ts boots it, with bitcoinSpeedUp on.
-    Object.assign(process.env, {
-      ENVIRONMENT: 'loc',
-      DATABASE_URL: testDatabaseUrl(),
-      WALLET_SESSION_SECRET: 'speed-up-volume-test-session-secret-0032',
-      PASSKEY_RP_ID: 'localhost',
-      PASSKEY_ORIGIN: ORIGIN,
-    });
-    const { AppModule } = await import('../../src/app.module');
-    const { configureWalletApp } = await import('../../src/app-setup');
-    const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
-      .overrideProvider(WalletFamilies)
-      .useValue(allFamiliesOn())
-      .overrideProvider(WalletFeatures)
-      .useValue(featuresWith({ bitcoinSpeedUp: true, transactionPasskeyConfirmation: false }))
-      .overrideProvider(BitcoinSendService)
-      .useFactory({
-        factory: (config: ConfigService, sendStore: BitcoinSendStore, features: WalletFeatures) =>
-          new BitcoinSendService(config, sendStore, timing, features),
-        inject: [ConfigService, BitcoinSendStore, WalletFeatures],
-      })
-      // The budgets of 10 prepares and 30 submits a minute of an account (`PrepareLimiter`, `SubmitLimiter`, one map
-      // lookup each) would refuse the runs here.
-      .overrideProvider(PrepareLimiter)
-      .useValue({ take: () => undefined })
-      .overrideProvider(SubmitLimiter)
-      .useValue({ take: () => undefined })
-      .compile();
-    app = moduleRef.createNestApplication({ bodyParser: false, logger: false });
-    configureWalletApp(app, 'loc', ORIGIN);
-    await app.listen(0, '127.0.0.1');
-    baseUrl = (await app.getUrl()).replace('[::1]', '127.0.0.1');
-    (app.getHttpServer() as Server).prependListener(
-      'request',
-      (_request: IncomingMessage, response: ServerResponse) => {
-        const start = performance.now();
-        response.on('finish', () => served.push(performance.now() - start));
+    // The app in its own process (test/send/speed-up-volume-app.ts), with bitcoinSpeedUp on, the budgets of prepare and
+    // submit replaced and the wait of submit for the broadcaster settable; it answers with its address once it listens.
+    app = fork(join(__dirname, 'speed-up-volume-app.ts'), [], {
+      execArgv: ['-r', 'ts-node/register/transpile-only'],
+      env: {
+        ...process.env,
+        ENVIRONMENT: 'loc',
+        DATABASE_URL: testDatabaseUrl(),
+        WALLET_SESSION_SECRET: 'speed-up-volume-test-session-secret-0032',
+        PASSKEY_RP_ID: 'localhost',
+        PASSKEY_ORIGIN: ORIGIN,
       },
-    );
+      stdio: ['ignore', 'inherit', 'inherit', 'ipc'],
+    });
+    const listening = new Promise<Record<string, any>>((resolve) => pending.set(0, resolve));
+    app.on('message', (answer: Record<string, any>) => {
+      const settle = pending.get(answer.id);
+      pending.delete(answer.id);
+      settle?.(answer);
+    });
+    const started = await listening;
+    if (started.error) {
+      throw new Error(started.error);
+    }
+    baseUrl = started.url;
     const passkey = new TestAuthenticator('localhost', ORIGIN);
     const begin = await call('POST', '/v1/wallet/register/begin', {});
     const finish = await call('POST', '/v1/wallet/register/finish', {
@@ -321,10 +308,15 @@ describe('the reads and requests of the speed-up at a volume like production (Po
   }, 600_000);
 
   afterAll(async () => {
+    if (app?.connected) {
+      // The heap of the app's process: its largest use after any timed request or read, in MB.
+      const { peakHeapUsed } = await ask('heap');
+      figures['heap of the app process (MB, peak used)'] = Math.round(peakHeapUsed / 1_048_576);
+      await ask('stop');
+    }
     if (process.env.SPEED_UP_VOLUME) {
       console.log(JSON.stringify(figures, null, 1));
     }
-    await app?.close();
     await api?.destroy();
     await owner?.destroy();
   });
@@ -458,10 +450,8 @@ describe('the reads and requests of the speed-up at a volume like production (Po
       for (const depth of [1, 5, 24]) {
         it(`reads the speed-up parents of ${rows} history rows of ${depth} unconfirmed transactions each in time`, async () => {
           const tips = await chains(rows, depth);
-          const before = await measure((runner) => oneWalkPerRow(runner, tips, MAX_ANCESTOR_COUNT));
-          const after = await measure((runner) =>
-            store.speedUpParents(REGTEST, tips, MAX_ANCESTOR_COUNT, runner as never),
-          );
+          const before = await measure({ read: 'oneWalkPerRow', args: { tips, limit: MAX_ANCESTOR_COUNT } });
+          const after = await measure(parentsOf(tips));
           // The same answer, in one walk of depth + 1 levels and the read of the out-of-date versions, while the rows
           // hold at most 1,000 unconfirmed transactions (`MAX_WALK_UNCONFIRMED`); beyond, the rows that do not fit are
           // not finished, every other one is the same.
@@ -492,13 +482,13 @@ describe('the reads and requests of the speed-up at a volume like production (Po
       // 100 rows of 9 unconfirmed parents each: 100 + 900, the bound, all read.
       const full = await fans(9);
       expect((await read(full)(api)).cutOff).toBeUndefined();
-      const within = await measure(read(full));
+      const within = await measure(parentsOf(full));
       // 10 parents each: 100 + 1,000; the rows are served in row order, the parents of the first 90 are read, the last
       // 10 rows are not finished.
       const beyond = await fans(10);
       const cutOff = (await read(beyond)(api)).cutOff ?? [];
       expect(cutOff).toEqual([...beyond].sort().slice(90));
-      const over = await measure(read(beyond));
+      const over = await measure(parentsOf(beyond));
       figures['speedUpParents 100 rows x 9 unconfirmed parents (1,000)'] = within;
       figures['speedUpParents 100 rows x 10 unconfirmed parents (beyond 1,000)'] = {
         ...over,
@@ -516,13 +506,13 @@ describe('the reads and requests of the speed-up at a volume like production (Po
       // 955,000 of the 1,000,000; every walk is read.
       const full = await fans(9, 14);
       expect((await read(full)(api)).cutOff).toBeUndefined();
-      const within = await measure(read(full));
+      const within = await measure(parentsOf(full));
       // 900 parents of 9,353 bytes (300 outputs): after the rows, 49 parents fit (918,000 / 18,706), served row by row:
       // those of the first five rows (45) and four of the sixth; the last 95 rows stop.
       const large = await fans(9, 300);
       const cutOff = (await read(large)(api)).cutOff ?? [];
       expect(cutOff).toEqual([...large].sort().slice(5));
-      const beyond = await measure(read(large));
+      const beyond = await measure(parentsOf(large));
       figures['speedUpParents 100 rows x 9 parents of 485 bytes (955,000 hex characters)'] = within;
       figures['speedUpParents 100 rows x 9 parents of 9,353 bytes (beyond 500 kB)'] = {
         ...beyond,
@@ -550,9 +540,7 @@ describe('the reads and requests of the speed-up at a volume like production (Po
           unfinished,
           true,
         ]);
-        const figure = await measure((runner) =>
-          store.speedUpParents(REGTEST, tips, MAX_ANCESTOR_COUNT, runner as never),
-        );
+        const figure = await measure(parentsOf(tips));
         // The second level asks for the inputs of the rows at once, none of them read (all in blocks).
         const level = await explain(sent[1].sql, sent[1].parameters);
         figures[`speedUpParents 100 rows x ${inputs} confirmed inputs`] = {
@@ -575,8 +563,21 @@ describe('the reads and requests of the speed-up at a volume like production (Po
       expect(await view(true)(api)).toHaveLength(50);
       expect((await view(true)(api)).filter((row: { spentOnward?: boolean }) => row.spentOnward)).toHaveLength(16);
       expect(await lock(true)(api)).toMatchObject({ spentOnward: true });
-      const outgoing = { off: await measure(view(false)), on: await measure(view(true)), plan: await plan(view(true)) };
-      const locked = { off: await measure(lock(false)), on: await measure(lock(true)), plan: await plan(lock(true)) };
+      const viewIn = (speedUp: boolean): Read => ({ read: 'outgoingOfAccount', args: { account: ACCOUNT, speedUp } });
+      const lockIn = (speedUp: boolean): Read => ({
+        read: 'lockOutgoing',
+        args: { txid: seededTxid(3), account: ACCOUNT, speedUp },
+      });
+      const outgoing = {
+        off: await measure(viewIn(false)),
+        on: await measure(viewIn(true)),
+        plan: await plan(view(true)),
+      };
+      const locked = {
+        off: await measure(lockIn(false)),
+        on: await measure(lockIn(true)),
+        plan: await plan(lock(true)),
+      };
       figures['outgoingOfAccount 50 rows'] = outgoing;
       figures['lockOutgoing'] = locked;
       for (const each of [outgoing, locked]) {
@@ -592,7 +593,10 @@ describe('the reads and requests of the speed-up at a volume like production (Po
         new SpendTransaction(runner as never, REGTEST).staleInputs(txids.slice(0, count));
       expect(await stale(100)(api)).toHaveLength(10);
       for (const count of [1, 100]) {
-        const figure = { run: await measure(stale(count)), plan: await plan(stale(count)) };
+        const figure = {
+          run: await measure({ read: 'staleInputs', args: { txids: txids.slice(0, count) } }),
+          plan: await plan(stale(count)),
+        };
         figures[`staleInputs ${count}`] = figure;
         expect([figure.run.slowestMs, figure.plan.executionMs].every((ms) => ms <= BOUND_MS)).toBe(true);
       }
@@ -694,8 +698,8 @@ describe('the reads and requests of the speed-up at a volume like production (Po
       // Submit: each run a new child, prepared before (not timed); the one before is taken out of the outbox. With the
       // wait for the broadcaster of develop's design (300 ms here), and without it (the route's own work).
       let child: Answer | undefined;
-      const submitChild = (waitMs: number) => {
-        timing.waitMs = waitMs;
+      const submitChild = async (waitMs: number) => {
+        await waitForBroadcaster(waitMs);
         return timed(
           () =>
             call('POST', `${BITCOIN}/submit`, {
@@ -713,7 +717,7 @@ describe('the reads and requests of the speed-up at a volume like production (Po
       };
       const waiting = await submitChild(300);
       const own = await submitChild(0);
-      timing.waitMs = 300;
+      await waitForBroadcaster(300);
       figures['POST incoming/:txid/speed-up, 24 ancestors of 15,987 bytes'] = only(prepared);
       figures['POST submit of the child, waiting 300 ms for the broadcaster'] = only(waiting);
       figures['POST submit of the child, without the wait'] = only(own);
@@ -798,8 +802,8 @@ describe('the reads and requests of the speed-up at a volume like production (Po
       // Submit: each run a new speed-up at 1,000 sat/vB, prepared before (not timed); the one before is taken out. With
       // the wait for the broadcaster of develop's design (300 ms here), and without it (the route's own work).
       let prepared: Answer | undefined;
-      const submitSpeedUp = (waitMs: number) => {
-        timing.waitMs = waitMs;
+      const submitSpeedUp = async (waitMs: number) => {
+        await waitForBroadcaster(waitMs);
         return timed(
           () => submit(prepared as Answer),
           202,
@@ -814,8 +818,8 @@ describe('the reads and requests of the speed-up at a volume like production (Po
       const waiting = await submitSpeedUp(300);
       const own = await submitSpeedUp(0);
       // An ordinary payment's submit, develop's flow, for comparison: each run a new payment of 40,000 sat.
-      const submitPayment = (waitMs: number) => {
-        timing.waitMs = waitMs;
+      const submitPayment = async (waitMs: number) => {
+        await waitForBroadcaster(waitMs);
         return timed(
           () => submit(prepared as Answer),
           202,
@@ -835,7 +839,7 @@ describe('the reads and requests of the speed-up at a volume like production (Po
       };
       const paymentWaiting = await submitPayment(300);
       const paymentOwn = await submitPayment(0);
-      timing.waitMs = 300;
+      await waitForBroadcaster(300);
       figures['POST submit of the speed-up, waiting 300 ms for the broadcaster'] = only(waiting);
       figures['POST submit of an ordinary payment, waiting 300 ms for the broadcaster'] = only(paymentWaiting);
       figures['POST submit of an ordinary payment, without the wait'] = only(paymentOwn);
