@@ -12,6 +12,7 @@ import {
   SignTimeoutError,
   proxySigners,
 } from '../../../src/sync/spark/sign-bridge';
+import type { StoredLeafKeys } from '../../../src/sync/spark/spark-leaf-key-store';
 import { requestLeaf } from './sign-context.fixtures';
 
 /**
@@ -79,7 +80,7 @@ async function settle(): Promise<void> {
   }
 }
 
-function setup(options: { job?: SignJob; contextOf?: SignContextSource } = {}) {
+function setup(options: { job?: SignJob; contextOf?: SignContextSource; stored?: StoredLeafKeys } = {}) {
   const store = new MemoryRequests();
   // The poll never fires: a waiting call reads its row only when the test wakes the bridge, as after a notification.
   const bridge = new SignBridge(
@@ -89,7 +90,16 @@ function setup(options: { job?: SignJob; contextOf?: SignContextSource } = {}) {
     () => new Promise<void>(() => undefined),
   );
   const state = { job: options.job ?? CLAIM };
-  const signers = proxySigners(bridge, ACCOUNT, IDENTITY, () => state.job, undefined, options.contextOf);
+  const signers = proxySigners(
+    bridge,
+    ACCOUNT,
+    IDENTITY,
+    () => state.job,
+    undefined,
+    options.contextOf,
+    undefined,
+    options.stored,
+  );
   const prepareClaim = signers.spark.prepareClaim as (request: unknown) => Promise<unknown>;
   const leafKey = signers.spark.getPublicKeyForLeaf as (leaf: unknown) => Promise<unknown>;
   const keyRows = () => store.rows.filter((row) => row.method === 'getPublicKeyForLeaf');
@@ -203,6 +213,30 @@ describe('early leaf keys of a claim', () => {
     expect(await leafKey({ id: 'b' })).toEqual(keyOf('b'));
     expect(await leafKey({ id: 'c' })).toEqual(keyOf('c'));
     expect(keyRows()).toHaveLength(3);
+  });
+
+  it('asks the device early only for leaves without a stored key, and stores what it answers', async () => {
+    const table = new Map<string, unknown>([['a', keyOf('a')]]);
+    const stored = {
+      read: jest.fn(async (_account: string, _identity: string, leafId: string) => table.get(leafId)),
+      write: jest.fn(async (_account: string, _identity: string, leafId: string, key: unknown) => {
+        table.set(leafId, key);
+      }),
+    };
+    const { prepareClaim, leafKey, keyRows, leafOf, answerKey, answerClaim } = setup({
+      stored: stored as unknown as StoredLeafKeys,
+    });
+    const claim = prepareClaim(claimOf(['a', 'b']));
+    await settle();
+    // `a` is answered from the table, before and without a sign request; only `b` goes to the device.
+    expect(keyRows().map(leafOf)).toEqual(['b']);
+    await answerKey('b');
+    await answerClaim();
+    await claim;
+    expect(stored.write.mock.calls).toEqual([[ACCOUNT, IDENTITY, 'b', keyOf('b')]]);
+    expect(await leafKey({ id: 'a' })).toEqual(keyOf('a'));
+    expect(await leafKey({ id: 'b' })).toEqual(keyOf('b'));
+    expect(keyRows()).toHaveLength(1);
   });
 
   it('makes no early request when every leaf is known', async () => {
