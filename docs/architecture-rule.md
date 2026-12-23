@@ -31,8 +31,7 @@ The rule, as it applies here (German wording binding, English translation below)
    own fixed list and the host and link id from the scanned text, and signs only on an exact match. D2: for a Lightning
    address or an LNURL-pay of any host the device fetches the pay request from the scanned host and the invoice from
    the callback that pay request names, on its origin or on another public https host, and pays exactly that invoice.
-   Jede andere Anfrage
-   dafür bleibt beim Sync-Dienst (siehe „Exceptions“).
+   Every other request for it stays with the sync service (see "Exceptions").
 2. Jeder Endpunkt von wallet-api liest und schreibt ausschliesslich die interne Datenbank von wallet-api. Kein Endpunkt
    greift während einer Anfrage auf einen externen Dienst oder ein anderes Programm zu: kein HTTP, kein RPC, kein
    Websocket, keine Weiterleitung.
