@@ -10,7 +10,7 @@ export const LONG_LIVED_BRANCHES = ['develop', 'staging', 'main'];
 export const TRUSTED_ASSOCIATIONS = ['OWNER', 'MEMBER', 'COLLABORATOR', 'CONTRIBUTOR'];
 export const REVIEW_MARKER = '<!-- A38-REVIEW:v1 -->';
 export const REPORT_MARKER = '<!-- DFX-LOCAL-CI:v1 -->';
-// The title prefixes of a first-run review as a comment once carried it, for the sample comments that must start
+// The title prefixes of a comment shaped like a first-run review, for the sample comments that must start
 // nothing: Review 1 is the record of the Hub of agent.dfx.swiss (CONTRIBUTING.md, CI start rule), never a comment.
 export const FIRST_REVIEW_TITLES = ['First review with ', 'Erster Review mit '];
 export const FIRST_RUN_LANES = ['conformity-a', 'logic-a'];
@@ -711,7 +711,7 @@ export function scheduleContext(): Record<string, Value> {
 }
 
 /**
- * A first-run review as a comment body, as A38 wrote it before the review records (examples/a38-review-comments.md of
+ * A comment body shaped like a first-run review in the form of examples/a38-review-comments.md of
  * DFXswiss/agent): a sample comment that must start nothing, because Review 1 is a record of the Hub.
  */
 export function reviewOneBody(

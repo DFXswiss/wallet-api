@@ -746,7 +746,7 @@ operation `review.verdict` and its clear half, naming this repository, the pull 
 40-hex head, and that the Hub stores in the Agent database; the Hub accepts it only from a session whose task works on
 the pull request. It starts the light checks only without a merge blocker. A head has at most one record per review
 run, and a record of the second run is none. Only a review record counts, never a comment: no comment on the pull
-request, whatever its author, its association or its text (also the former review marker `<!-- A38-REVIEW:v1 -->`), is
+request, whatever its author, its association or its text (also the review marker `<!-- A38-REVIEW:v1 -->`), is
 a Review 1, and no workflow of this repository reads a review from a comment.
 
 ### Default CI budget
@@ -1113,7 +1113,7 @@ head of that pull request:
 - every required check is green on that head (the checks of `wallet-api-ci.yml` listed above); a failed, cancelled,
   skipped, or missing check is not green. The light checks of that head come from the Hub of agent.dfx.swiss after its
   Review 1 record (section "CI start rule"); a pull request held Ready without them gets them first;
-- the records of both reviews ([REVIEW.md](REVIEW.md), A38) name exactly that head and report no finding;
+- the records of both reviews ([REVIEW.md](REVIEW.md), A38) name exactly that head and hold no merge blocker;
 - the A38 report or its waiver covers that head where the Hub requires one (`agent/approval`);
 - the author has marked the pull request Ready (Draft and Ready are the author's, not the Hub's);
 - GitHub reports no conflict with the base;

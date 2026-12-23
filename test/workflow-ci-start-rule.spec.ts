@@ -1480,7 +1480,7 @@ describe('CI start rule', () => {
     );
     // no comment is a Review 1, whatever its author or association
     expect(prose).toContain(
-      'no comment on the pull request, whatever its author, its association or its text (also the former ' +
+      'no comment on the pull request, whatever its author, its association or its text (also the ' +
         'review marker `<!-- A38-REVIEW:v1 -->`), is a Review 1',
     );
     // no claim about the association the bots of this repository show (unverified wording refused)
