@@ -3,11 +3,10 @@
 This is the decision record of the rule in this repository. [CONTRIBUTING.md](../CONTRIBUTING.md) states it in its
 section "Every API call within 100 ms", and every review checks it.
 
-## The owner's words
+## Scope
 
-> die 100 ms regel will ich auch für app.dfx.swiss
-
-> Ich will keine RUnner Schwankungs ausreden, ich will eine top performante api
+The 100 ms rule applies to app.dfx.swiss in full, and so to every call of this service that app.dfx.swiss sends. The
+API is built to be fast: the noise of CI runners never excuses a call over the bound.
 
 The rule is the one of agent.dfx.swiss, carried over as it is written there (DFXswiss/agent, rule E-87 and its
 ADR-1191, "every API call answers within 100 ms"). DFXswiss/app holds the same rule for its pages

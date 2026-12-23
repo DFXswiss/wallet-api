@@ -9,9 +9,10 @@ Every endpoint reads and writes only the database of this service; only the sepa
 and other programs; the passkey wallet talks to this service only, except the DFX login for buy, sell, the banking
 orders of the fiat balance, and granting the read-only DFX history credential, which the rule names (wallet data,
 balances and history included, never comes through it), and the device's own requests of scan to pay (owner decisions
-D1 and D2 of 2026-12-17: "after the user's yes the device fetches the invoice from the DFX API itself, host from its
-own fixed list, host and link id from the scanned text, signs only on exact match"; "Lightning addresses/LNURL-pay of
-any host: the device fetches pay request and invoice from the scanned host and pays exactly that invoice"). The rule is
+D1 and D2 of 2026-12-17: after the user's confirmation the device fetches the invoice from the DFX API itself, takes
+the host from its own fixed list and the host and link id from the scanned text, and signs only on an exact match (D1);
+for a Lightning address or an LNURL-pay of any host the device fetches the pay request and the invoice from the scanned
+host and pays exactly that invoice (D2)). The rule is
 [docs/architecture-rule.md](docs/architecture-rule.md). It is binding and comes before every other section here. A pull
 request that adds an outbound call (HTTP, RPC, websocket, forwarding) to an endpoint, imports a network client outside
 `src/sync/`, or lets endpoint code call the sync service is rejected.
@@ -48,8 +49,8 @@ private key reaches it only as device-made ciphertext, section "Seeds: device-en
 ## Password accounts are equal to PRF accounts
 
 **A password account is a full passkey wallet account.** This is binding, decided by the owner on 2026-12-11, and every
-review checks it: "Password-protected wallets must be absolutely equal to passkey wallets. With a passkey that has PRF,
-the PRF module signs (unlocks the key material); with a passkey without PRF, the password signs." The same rule is in
+review checks it: a password-protected wallet is equal in every respect to a passkey wallet. With a passkey that has
+PRF, the PRF module signs (it unlocks the key material); with a passkey without PRF, the password signs. The same rule is in
 the CONTRIBUTING.md of DFXswiss/app and DFXswiss/packages (`@dfx.swiss/wallet`).
 
 1. An account keeps its seed in one of two ways (`wallet_account.seed_protection`): `prf`, derived on the device from
@@ -84,7 +85,7 @@ ciphertext made on the device, never with the key to it, and nothing in the serv
 secret are stored this way:
 
 - An imported seed (M-03 part B): the rule for the imported seeds of measure M-03 part B, approved by the owner on
-  2026-12-07 ("alles vollständig und professionell umsetzen", including this rule change). Routes and format:
+  2026-12-07 together with this rule change, with the order to implement it completely. Routes and format:
   README.md, section "Imported seeds".
 - The wallet's own seed of an account whose passkey has no PRF (feature `passwordWallet`): the device wraps its data key
   under a key it derives from the user's personal password with Argon2id, and the service stores the ciphertext, the
@@ -102,8 +103,8 @@ secret"). This service makes it, stores it with the session and hands it out onl
 encrypts the recovery words it keeps for a page reload under it as well as under a non-extractable key of the browser,
 so a copy of the browser profile cannot open them once the session has ended. The words, their ciphertext and the
 browser's key never reach this service, so it still cannot decrypt anything. This exception came with the pull request
-that adds the feature, by the owner's decision of 2026-12-11 on DFXswiss/app#1878 ("Finding 1: A ... wallet-api hands
-out a per-session secret only while the session is valid, and the stored words are also encrypted with it"). A pull
+that adds the feature, by the owner's decision of 2026-12-11 on finding 1 of DFXswiss/app#1878: wallet-api hands out a
+per-session secret only while the session is valid, and the stored words are also encrypted with it. A pull
 request is incomplete when it lets the reload secret outlive the end of its session (sign-out, revocation) in the
 database, hands it out for a session that is not live, or lets that ciphertext reach this service.
 
@@ -351,13 +352,13 @@ sync service reads the business transactions and the fiat balances of the DFX ac
 balances"), and nothing in this service can buy, sell, change, refund, or place an order through it. The banking
 orders and their deposit instructions (and buy and sell, as before) go from the wallet to the DFX API through the DFX
 login, the exception of the architecture rule. This rule
-follows the owner's order of 8 December 2026 for the wallet product requirements ("make sure everything is completed in
-full").
+follows the owner's order of 8 December 2026 that the wallet product requirements are completed in full.
 
 ## Every API call within 100 ms
 
-Rule of the owner, verbatim: "die 100 ms regel will ich auch für app.dfx.swiss" and "Ich will keine RUnner Schwankungs
-ausreden, ich will eine top performante api". The decision record is [docs/100-ms-rule.md](docs/100-ms-rule.md).
+The 100 ms rule of agent.dfx.swiss applies to app.dfx.swiss and so to every call of this service, in full: the API is
+built to be fast, and the noise of CI runners never excuses a call over the bound. The decision record is
+[docs/100-ms-rule.md](docs/100-ms-rule.md).
 
 - **Every call within 100 ms.** No call of this service takes longer than 100 ms, for every single request: from the
   request line and headers received to the last byte of the answer handed to the transport, every wait inside the
@@ -373,14 +374,19 @@ ausreden, ich will eine top performante api". The decision record is [docs/100-m
 
 ## Internal content belongs in DFXswiss/intern
 
-Rule of the owner, verbatim:
-
-> interne arbeitspläne, und co, das dokumentieren wir alles im intern repo.
-> die anderen 7 repos sollen nur das beinhalten was wirklich in dieses repo gehört und sollen nur die ist situation abbilden. keine historie, keine "geplant" und so
-
-In English: Internal work plans, roadmaps, audits and similar are documented only in the private repository [DFXswiss/intern](https://github.com/DFXswiss/intern). This repository contains only what belongs to it and describes only the current state: no history, no "planned"/roadmap/TODO content.
+Internal work plans, roadmaps, audits and similar are documented only in the private repository [DFXswiss/intern](https://github.com/DFXswiss/intern). This repository contains only what belongs to it and describes only the current state: no history, no "planned"/roadmap/TODO content.
 
 This section is the single allowed mention of a private repository in this repository.
+
+## Language and rule texts
+
+Everything in this repository is written in English: documentation, rule texts, code comments, commit messages, pull
+request titles and texts. A rule is stated as a rule, in the present tense, with what applies and to whom. It never
+quotes a person, names no speaker and carries no verbatim sentence; the reason and the date of a decision belong in the
+pull request that brings it, not in the rule text. The only exceptions are the bilingual EN/DE review comments on pull
+requests (the German first-run title `Erster Review mit <reviewer>` that section "CI start rule" accepts beside the
+English one) and the user-facing translations of the receipts (the text catalog `src/receipts/receipt-texts.ts`, one
+catalog per language, and its samples in `test/receipts/samples/`).
 
 ## Passkey wallet: permanent RP ID and frozen derivations
 
@@ -1421,9 +1427,8 @@ A missing configuration does not pass:
 
 ### Staging equals Production
 
-The owner's decision of 2026-12-14, verbatim: "die Feature Schalter müssen zwischen PRD und STG immer identsich sein,
-wenn es nicht identisch ist, ist es ein bug! bitte sicherstellen dass das als Regel definiert und korrekt umgesetzt
-ist" (the feature switches of PRD and STG must always be identical; a difference is a bug).
+The feature switches of Production (PRD) and Staging (STG) are always identical; a difference between them is a bug.
+The owner decided this rule on 2026-12-14; it is defined and implemented as follows.
 
 - Every switch of `stg.ts` has the value it has in `prd.ts`, in every section, `walletFamilies`, `walletLookups` and
   `walletFeatures`, and in every section or switch added later. A difference between the two files is a bug. There is
@@ -1432,7 +1437,7 @@ ist" (the feature switches of PRD and STG must always be identical; a difference
   `SYNC_BITCOIN_BLOCKCHAINS` starts whatever the `bitcoin` switch says is an existing deviation named in points 5 and 6
   of "Feature configuration", not an exception to this rule. The emergency switch-off stays as section "Emergency
   switch-off" says; its follow-up configuration pull request changes `stg.ts` and `prd.ts` together.
-- Interpretation (by the session that wrote this rule, for the owner to correct): the rule applies to the versioned
+- Interpretation (the owner may correct it): the rule applies to the versioned
   files at every commit of every branch. An activation or deactivation pull request therefore changes the line of the
   switch in `stg.ts` and `prd.ts` together (section "Switch changes"), and the only difference left is one in time:
   for the versioned files between the deployment of `staging` and the owner's merge into `main`, for the running
@@ -1452,19 +1457,14 @@ ist" (the feature switches of PRD and STG must always be identical; a difference
 
 ### External providers: mocks on Develop and Staging
 
-The owner's decision of 2026-12-14, verbatim, in two statements: "[...] Externe Anbieter wie Banken und Mails müssen
-mittels Mocks abgedeckt werden, so dass man alles vollständig simulieren kann." and "[...] Das sollte klar als Regel
-definiert sein, dass es auf Staging und Develop mit Mocks abgedeckt wird. Alles, was wir mit Tests abdecken können, wird
-mit Tests abgedeckt. Externe Anbieter wie Banken, die werden mit Mocks abgedeckt." (first statement: external providers
-such as banks and mail must be covered by mocks, so that everything can be simulated completely; second statement: it
-should be defined clearly as a rule that it is covered with mocks on Staging and Develop; whatever can be covered by
-tests is covered by tests; external providers such as banks are covered with mocks). The test-suite part of this rule
-stands in the public app repository (DFXswiss/app, CONTRIBUTING.md, "What 100 % means").
+External providers such as banks and mail services are covered by mocks, so that everything can be simulated
+completely. The owner decided this rule on 2026-12-14. The test-suite part of this rule stands in the public app
+repository (DFXswiss/app, CONTRIBUTING.md, "What 100 % means").
 
 - On Staging and Develop, external providers are covered by mocks, so that everything can be simulated completely.
 - Whatever can be covered by tests is covered by tests.
 
-Interpretation (by the session that wrote this rule, for the owner to correct):
+Interpretation (the owner may correct it):
 
 - The external providers of this service are the services outside this repository that it talks to, other than the DFX
   API: the Bitcoin indexes and nodes (Electrum), the price source and the price proxy (DFXswiss/pricing-proxy, a company
