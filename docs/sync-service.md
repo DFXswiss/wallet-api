@@ -801,6 +801,25 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
   network `Lightning` is switched on, at the interval of `spark.sessions`) registers the Lightning addresses. Errors are
   stored as short codes, never as SDK text. The database listener runs `spark.sessions` on `spark_session` and
   `spark.requests` on `spark_receive` and `spark_send`.
+- **Order of work.** Each wallet has one queue and runs one piece of work at a time; a running piece, a claim
+  included, is never interrupted (`nextWork` in `spark-wallets.ts`). Receives, the prepare, swap and publish of sends,
+  and the register of the Lightning address run in the order they were queued, before a sync that `spark.sync`
+  queued. A sync also waits while a package of the wallet waits for its signature, or a prepared swap for its
+  confirmation, at most 30 seconds after its prepare, or after the swap that stored the package of a confirmed swap
+  (`SPARK_SYNC_WAIT_MS`); it starts right after the publish of
+  that package, or in the first run of `spark.requests` after that wait. A sync waits at most 30 seconds from when
+  it was queued: then it runs next, after the work that runs, whatever else waits, so sends in a row or a send left
+  open hold back the claims of incoming payments by at most that long, plus the piece that runs and up to one
+  interval of `spark.requests` (`SPARK_REQUEST_INTERVAL_SECONDS`, 2 by default): a wait that ended is found by the
+  next job run. A sync that the outcome of a send waits for
+  waits for no signature: the first sync after an open (which marks interrupted publishes and swaps) and the first
+  after a publish that ended `unknown` or a swap that ended `swap-interrupted`. A sync has two pieces: the claim
+  (`syncWallet`), then what it stores (balance, payments, `settleSends`, read from the SDK at that time), which a send
+  queued during the claim goes before; work queued after the claim ended waits behind it, and no further sync starts
+  before it. The log has a line `spark sync` (the
+  wait in the queue, the claim and the store) for a sync that changed the balance or waited or took a second or
+  more, and a line `spark send step` (`prepare`, `swap`, `publish`: wait and duration) for each step of a send that
+  ran; neither carries an amount or a destination.
 - **Sign context.** The device signs a FROST share only for a refund transaction it built itself, from the data of
   the leaves it signs for, and checks that data again ([spark-spike.md](spark-spike.md), section 6.3). This service
   hands it over (`sign-context.ts`): with the package of a send (`sign_context` of the send, purpose `send`), and with
