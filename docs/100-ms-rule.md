@@ -87,6 +87,12 @@ staff member opened every page of the app: the app called only `GET /v1/wallet/c
   307.0 to 313.8 ms for an ordinary payment, and 5.0 to 6.7 ms with the wait set to 0
   (`test/send/bitcoin-speed-up-volume.db-spec.ts` on `e32b3b5`, 300,000 rows per table). No pull request repairs it
   yet: issue #248.
+- Known violations: `POST /v1/wallet/bitcoin/:blockchain/account` writes on every request (`requestWatchedAddresses`
+  in `src/bitcoin/chain/chain.store.ts` sets `last_requested_at`), so its COMMIT waits for the WAL flush; with
+  `bitcoinSpeedUp` off one request took 137.1 ms, its COMMIT 123.1 ms with 12 ticks of iowait, once in 70 baseline
+  runs (`test/send/bitcoin-speed-up-volume.db-spec.ts` with `SPEED_UP_BASELINE=1` on `1b24cc7`, 300,000 rows per
+  table, a work VM of 1 core). The baseline test holds this request to 100 ms and can fail on it. No pull request
+  repairs it yet: issue #250.
 - Open calls: the live account events, `GET /v1/wallet/spark/sign-requests` with `waitSeconds`,
   `GET /v1/wallet/history/export/cointracking`, `GET /v1/wallet/history/:id/receipt` and
   `GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt` (section 3).
