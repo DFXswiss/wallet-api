@@ -44,9 +44,14 @@ export class BitcoinSpeedUpController {
     type: BitcoinSpeedUpPrepareResponseDto,
     description:
       'The prepared replacement (replace-by-fee): the same amount to the same destination with a higher fee. 404 ' +
-      '`PaymentNotFound`; 409 `SpeedUpNotPossible`, `PaymentNotBroadcast`, `PaymentAlreadyConfirmed`, ' +
-      '`PaymentCancelled`, `CancelPending`, `PaymentSpentOnward`, `PaymentNotReplaceable`; 422 `FeeRateTooLow`, ' +
-      '`SpeedUpSendsEverything`, `InsufficientFunds`, `PsbtTooLarge`; ' +
+      '`PaymentNotFound`; 409 `SpeedUpNotPossible` (also when no rate from `currentFeeRate` plus 0.1 up to `max` of ' +
+      'the bounds of a custom fee rate passes the rate guards), `PaymentNotBroadcast`, `PaymentAlreadyConfirmed`, ' +
+      '`PaymentCancelled`, `CancelPending`, `PaymentSpentOnward` (also while a stored mempool transaction spends an ' +
+      'output of its live version), `PaymentNotReplaceable`; 422 `FeeRateTooLow` (with `min`), `FeeRateOutOfRange` ' +
+      '(also with `min` and `max` the lowest and highest step below the requested rate that the rate guards pass, when ' +
+      'they refuse every rate from the requested one up to the maximum), ' +
+      '`SpeedUpSendsEverything`, `InsufficientFunds`, `PsbtTooLarge`, `AncestryUnknown` (an unconfirmed ancestor of ' +
+      'its inputs whose fee or chain is not stored yet; retryable); ' +
       COMMON_ERRORS,
   })
   async speedUpOutgoing(
@@ -74,9 +79,13 @@ export class BitcoinSpeedUpController {
     description:
       'The prepared child (child pays for parent) that spends the wallet’s outputs of the transaction to the wallet. ' +
       'A child of the same transaction prepared before and not submitted is ended. 404 `ParentNotFound` (also for ' +
-      'a stored transaction that pays none of `addresses`); 409 `ParentConfirmed`, `ParentReplaced`, `ParentIsOutgoingPayment`, ' +
-      '`OutputNotSpendable`, `OutputAlreadySpent`; 422 `OutputBelowCost`, `AncestryUnknown`, ' +
-      '`ParentFeeSufficient`, `PsbtTooLarge`; ' +
+      'a stored transaction that pays none of `addresses`); 409 `ParentConfirmed`, `ParentReplaced` (it left the ' +
+      'mempool, or it is an out-of-date version of a payment its sender sped up or cancelled), ' +
+      '`ParentIsOutgoingPayment`, `OutputNotSpendable`, `OutputAlreadySpent`; 422 `OutputBelowCost`, ' +
+      '`AncestryUnknown` (the fee or chain of the transaction or of an unconfirmed ancestor is not stored yet; ' +
+      'retryable), `ParentFeeSufficient` (the requested rate is not above `currentFeeRate`, the rate at which a ' +
+      'miner takes the transaction with its unconfirmed ancestors now, rounded up to 0.1; the transaction may pay up ' +
+      'to 0.1 less), `PsbtTooLarge`; ' +
       COMMON_ERRORS,
   })
   async speedUpIncoming(

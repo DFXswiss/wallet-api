@@ -10,6 +10,7 @@ import {
   SpendTransaction,
 } from '../../src/bitcoin/bitcoin-send.store';
 import { errorCode, speedUpRefusal } from '../../src/bitcoin/bitcoin-speed-up';
+import { FINAL_SEQUENCE, serializeWithoutWitness, txidFromSerialization } from '../../src/bitcoin/psbt-builder';
 import { API_ROLE } from '../../src/database/database-roles';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 
@@ -386,7 +387,7 @@ describe('BitcoinSendStore and the speed-up (Postgres, role wallet_api)', () => 
 
     // A version in a block is never out of date: its outbox row confirmed, or its stored transaction in a block; an
     // output in a block stays spendable whatever its transaction. The newer speed-up 3 conflicts with the older one in
-    // the block (Review 2, F1): out of date although it is still `broadcast`.
+    // the block: out of date although it is still `broadcast`.
     await owner.query(`UPDATE "btc_outgoing_transaction" SET "status" = 'confirmed' WHERE "txid" = $1`, [txid('1')]);
     await owner.query(
       `INSERT INTO "btc_transaction" ("blockchain", "txid", "raw_hex", "vsize", "status", "synced_at", "block_height")
@@ -397,7 +398,7 @@ describe('BitcoinSendStore and the speed-up (Postgres, role wallet_api)', () => 
     expect(await read()).toEqual({ spendable: ['1', '7', 'a', 'b', 'c', 'e'], stale: ['2', '3', 'a'] });
   });
 
-  // Review 2, F1: a version of a payment in a block decides, whichever version is newer and still out.
+  // A version of a payment in a block decides, whichever version is newer and still out.
   describe('a version of the payment in a block', () => {
     const speedUp = (status: string, seconds: number) => ({
       status,
@@ -619,7 +620,7 @@ describe('BitcoinSendStore and the speed-up (Postgres, role wallet_api)', () => 
     return record.id;
   }
 
-  it('frees what an ended replacement or child reserved within the same transaction (F2, F3)', async () => {
+  it('frees what an ended replacement or child reserved within the same transaction', async () => {
     await owner.query(
       `INSERT INTO "btc_watched_address" ("blockchain", "address", "status") VALUES ($1, $2, 'synced')`,
       [REGTEST, ADDRESS],
@@ -803,5 +804,180 @@ describe('BitcoinSendStore and the speed-up (Postgres, role wallet_api)', () => 
       { txid: txid('b'), vout: 5, value: 1_005, address: ADDRESS, taken: false },
     ]);
     expect(await under((tx) => tx.parentOutputs(txid('b'), ['bcrt1qnone']))).toEqual([]);
+  });
+
+  /** An output of the transaction `byte` at ADDRESS, unconfirmed, spent in the mempool by `spentBy` or unspent. */
+  const storedOutput = (byte: string, vout: number, spentBy: string | null, blockchain = REGTEST) =>
+    owner.query(
+      `INSERT INTO "btc_utxo" ("blockchain", "txid", "vout", "address", "value", "script", "block_height",
+         "spent_by_txid", "synced_at") VALUES ($1, $2, $3, $4, 1000, '0014', NULL, $5, now())`,
+      [blockchain, txid(byte), vout, ADDRESS, spentBy],
+    );
+
+  it('reads a stored mempool spend of an output of the live version, for the speed-up only', async () => {
+    await owner.query(
+      `INSERT INTO "btc_watched_address" ("blockchain", "address", "status")
+       VALUES ($1, $2, 'synced'), ('BitcoinTestnet4', $2, 'synced')`,
+      [REGTEST, ADDRESS],
+    );
+    await row('a', { status: 'broadcast', created_at: ago(300) });
+    await row('1', {
+      status: 'broadcast',
+      replaces_txid: txid('a'),
+      replacement_kind: 'speedUp',
+      created_at: ago(200),
+    });
+    const lockForSpeedUp = (byte: string) =>
+      store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.lockOutgoing(txid(byte), ACCOUNT, null, true));
+    const rowsWithSpeedUp = async () =>
+      new Map(
+        (await store.outgoingOfAccount(ACCOUNT, REGTEST, 7 * 24 * 3_600_000, 50, null, undefined, true)).map(
+          (entry) => [entry.txid, entry],
+        ),
+      );
+    const spent = async () => ({
+      locked: (await lockForSpeedUp('a'))?.spentOnward,
+      view: (await rowsWithSpeedUp()).get(txid('a'))?.spentOnward,
+    });
+    // The live version's change unspent; an output of the replaced payment spent (it left the mempool with it), and an
+    // output with the live txid on another blockchain spent: neither is the live version's.
+    await storedOutput('1', 1, null);
+    await storedOutput('a', 1, txid('f'));
+    await storedOutput('1', 2, txid('f'), 'BitcoinTestnet4');
+    expect(await spent()).toEqual({ locked: false, view: false });
+    // Spent by a transaction sent outside this service: a speed-up would evict it.
+    await owner.query(`UPDATE "btc_utxo" SET "spent_by_txid" = $1 WHERE "txid" = $2 AND "blockchain" = $3`, [
+      txid('f'),
+      txid('1'),
+      REGTEST,
+    ]);
+    expect(await spent()).toEqual({ locked: true, view: true });
+    const viewRow = (await rowsWithSpeedUp()).get(txid('a')) as OutgoingRow;
+    expect(outgoingView(viewRow, true, true).speedUp).toEqual({ possible: false, reason: 'PaymentSpentOnward' });
+    // The cancellation keeps its own rule: no outbox payment spends an output of it, and its lock reads no spend.
+    expect(await lock('a')).toMatchObject({ hasDescendant: false });
+    expect(await lock('a')).not.toHaveProperty('spentOnward');
+    expect(outgoingView(viewRow, true, true).cancellable).toBe(true);
+    // The view reads it for the payment, not for the speed-up's own row.
+    expect((await rowsWithSpeedUp()).get(txid('1'))?.spentOnward).toBe(false);
+    // While the switch is off the account answer reads no spend.
+    expect((await rowsOf()).get(txid('a'))).not.toHaveProperty('spentOnward');
+    // Without a live speed-up the payment is its own live version: its spent output counts.
+    await owner.query(`UPDATE "btc_outgoing_transaction" SET "status" = 'rejected' WHERE "txid" = $1`, [txid('1')]);
+    expect(await spent()).toEqual({ locked: true, view: true });
+    await owner.query(`UPDATE "btc_utxo" SET "spent_by_txid" = NULL WHERE "txid" = $1`, [txid('a')]);
+    expect(await spent()).toEqual({ locked: false, view: false });
+    // The view reads it for a broadcast payment only: a payment in a block whose output a mempool transaction spends
+    // reads false there (its row offers no speed-up), while the route's lock reads every payment.
+    await owner.query(`UPDATE "btc_utxo" SET "spent_by_txid" = $1 WHERE "txid" = $2 AND "blockchain" = $3`, [
+      txid('f'),
+      txid('a'),
+      REGTEST,
+    ]);
+    await owner.query(`UPDATE "btc_outgoing_transaction" SET "status" = 'confirmed' WHERE "txid" = $1`, [txid('a')]);
+    expect(await spent()).toEqual({ locked: true, view: false });
+  });
+
+  it('reads no stored spend for the account answer and the cancel lock while the switch is off', async () => {
+    await owner.query(
+      `INSERT INTO "btc_watched_address" ("blockchain", "address", "status") VALUES ($1, $2, 'synced')`,
+      [REGTEST, ADDRESS],
+    );
+    await row('a', { status: 'broadcast', created_at: ago(300) });
+    await storedOutput('a', 1, txid('f'));
+    const statements: string[] = [];
+    const recording = {
+      query: (sql: string, parameters?: unknown[]) => {
+        statements.push(sql);
+        return api.query(sql, parameters);
+      },
+    };
+    const week = 7 * 24 * 3_600_000;
+    const [offRow] = await store.outgoingOfAccount(ACCOUNT, REGTEST, week, 50, null, recording);
+    const offLock = await new SpendTransaction(recording, REGTEST).lockOutgoing(txid('a'), ACCOUNT);
+    const [onRow] = await store.outgoingOfAccount(ACCOUNT, REGTEST, week, 50, null, recording, true);
+    const onLock = await new SpendTransaction(recording, REGTEST).lockOutgoing(txid('a'), ACCOUNT, null, true);
+    const [offView, offCancel, onView, onCancel] = statements;
+    for (const sql of [offView, offCancel]) {
+      expect(sql).not.toContain('spent_by_txid');
+      expect(sql).not.toContain('btc_utxo');
+    }
+    expect(offRow).not.toHaveProperty('spentOnward');
+    expect(offLock).not.toHaveProperty('spentOnward');
+    // On: the same statement with exactly one column more.
+    const without = (sql: string, after: string) =>
+      sql.slice(0, sql.indexOf(after) + after.length) +
+      sql.slice(sql.indexOf(' AS "spentOnward"') + ' AS "spentOnward"'.length);
+    expect(without(onView, 'o."sale"')).toBe(offView);
+    expect(without(onCancel, 'AS "changeAddress"')).toBe(offCancel);
+    expect(onRow).toMatchObject({ spentOnward: true });
+    expect(onLock).toMatchObject({ spentOnward: true });
+    expect({ ...onRow, spentOnward: undefined }).toEqual(offRow);
+    expect({ ...onLock, spentOnward: undefined }).toEqual(offLock);
+  });
+
+  it('reads the out-of-date versions and the unconfirmed ancestors of the parents of the history', async () => {
+    const script = Buffer.from(`0014${'11'.repeat(20)}`, 'hex');
+    /** A stored mempool transaction spending `spends`, with its fee (null: not stored); answers its txid. */
+    const stored = async (spends: string, fee: number | null): Promise<string> => {
+      const raw = serializeWithoutWitness([{ txid: spends, vout: 0 }], [{ value: 1_000, script }], FINAL_SEQUENCE);
+      const id = txidFromSerialization(raw);
+      await owner.query(
+        `INSERT INTO "btc_transaction" ("blockchain", "txid", "raw_hex", "vsize", "fee", "status", "synced_at",
+           "unconfirmed_parents") VALUES ($1, $2, $3, 100, $4, 'mempool', now(), false)`,
+        [REGTEST, id, raw.toString('hex'), fee],
+      );
+      return id;
+    };
+    const confirmed = 'c'.repeat(64);
+    const known = await stored(confirmed, 100);
+    const unknownFee = await stored(confirmed.replace(/c$/, 'd'), null);
+    const onUnknown = await stored(unknownFee, 200);
+    // The payment a of the account with a speed-up out: a is out of date.
+    await row('a', { status: 'broadcast', created_at: ago(300) });
+    await row('1', {
+      status: 'broadcast',
+      replaces_txid: txid('a'),
+      replacement_kind: 'speedUp',
+      created_at: ago(200),
+    });
+    // One walk of every distinct txid at once (known is named twice), in txid order, and one read of the out-of-date
+    // versions; no walk of a single txid.
+    const walks = jest.spyOn(SpendTransaction.prototype, 'mempoolAncestorsOfEach');
+    const single = jest.spyOn(SpendTransaction.prototype, 'mempoolAncestors');
+    const staleReads = jest.spyOn(SpendTransaction.prototype, 'staleInputs');
+    let read: Awaited<ReturnType<typeof store.speedUpParents>>;
+    try {
+      read = await store.speedUpParents(REGTEST, [known, onUnknown, unknownFee, txid('a'), known], 25);
+      expect(walks.mock.calls).toEqual([[[known, onUnknown, unknownFee, txid('a')].sort(), 25, 250, 250_000, 1_500]]);
+      expect(single).not.toHaveBeenCalled();
+      expect(staleReads.mock.calls).toEqual([[[known, onUnknown, unknownFee, txid('a')].sort()]]);
+    } finally {
+      walks.mockRestore();
+      single.mockRestore();
+      staleReads.mockRestore();
+    }
+    // Without a txid nothing is read at all.
+    const statements: string[] = [];
+    const recording = {
+      query: (sql: string, parameters?: unknown[]) => {
+        statements.push(sql);
+        return api.query(sql, parameters);
+      },
+    };
+    expect(await store.speedUpParents(REGTEST, [], 25, recording)).toEqual({ stale: [], ancestors: new Map() });
+    expect(statements).toEqual([]);
+    expect(read.stale).toEqual([txid('a')]);
+    expect([...read.ancestors.keys()]).toEqual([known, onUnknown, unknownFee, txid('a')].sort());
+    expect(read.ancestors.get(known)).toEqual(
+      new Map([[known, { txid: known, fee: 100, vsize: 100, parents: [], unknownParents: false }]]),
+    );
+    expect([...(read.ancestors.get(onUnknown) as Map<string, unknown>).values()]).toEqual([
+      { txid: onUnknown, fee: 200, vsize: 100, parents: [unknownFee], unknownParents: false },
+      { txid: unknownFee, fee: null, vsize: 100, parents: [], unknownParents: false },
+    ]);
+    // Not stored in btc_transaction: no ancestors.
+    expect(read.ancestors.get(txid('a'))).toEqual(new Map());
+    expect(await store.speedUpParents(REGTEST, [], 25)).toEqual({ stale: [], ancestors: new Map() });
   });
 });

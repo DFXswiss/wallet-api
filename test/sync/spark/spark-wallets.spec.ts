@@ -1171,7 +1171,7 @@ describe('SparkWallets instance leases', () => {
     expect(store.pendingPackages).toHaveBeenLastCalledWith(['s0', 's1']);
   });
 
-  // Review 2 of #82: a publish that threw before its claim (a database error) still dropped the package, so the wallet,
+  // A publish that threw before its claim (a database error) still dropped the package, so the wallet,
   // past its lease, was closed and the signed send was never published.
   it('keeps a signed package held when its publish throws, and publishes it on the next run', async () => {
     const context = pool(2, 1);
