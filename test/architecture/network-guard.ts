@@ -25,6 +25,12 @@ import net = require('node:net');
  * - Programs: `child_process` cannot start anything.
  *
  * A blocked connection fails like an unreachable host; nothing leaves the process.
+ *
+ * Once uninstalled, a patched function blocks nothing: it hands every call to the function it replaced. A patched
+ * function can outlive `uninstall` and stay on its module: a `jest.spyOn` of the same function made while the guard was
+ * installed keeps the patched function as its original, and Jest puts that original back when it restores the spy and
+ * again when it tears the test file down (`restoreAllMocks`), after the test file's own `afterAll`. Node.js modules are
+ * shared by every test file of a run in band, so an active leftover would block the lookups of every later test file.
  */
 export type BlockedAttempt = { kind: 'connect' | 'lookup' | 'udp' | 'process'; target: string };
 
@@ -70,6 +76,8 @@ export class NetworkGuard {
   private readonly endpoints = new Set<string>();
   private readonly hosts = new Set<string>();
   private readonly socketPaths = new Set<string>();
+  /** True between `install` and `uninstall`; a patched function left on its module afterwards passes every call. */
+  private active = false;
 
   /** `allow`: `{ host, port }` of TCP endpoints and `{ path }` of unix sockets that may be reached. */
   constructor(allow: ReadonlyArray<{ host?: string; port?: number | string; path?: string }> = []) {
@@ -89,6 +97,7 @@ export class NetworkGuard {
   }
 
   install(): void {
+    this.active = true;
     this.patchConnect();
     this.patchLookups();
     this.patchDatagrams();
@@ -96,6 +105,7 @@ export class NetworkGuard {
   }
 
   uninstall(): void {
+    this.active = false;
     while (this.restores.length > 0) {
       (this.restores.pop() as Restore)();
     }
@@ -117,9 +127,10 @@ export class NetworkGuard {
     net.Socket.prototype.connect = function (this: net.Socket, ...args: unknown[]) {
       const target = connectTarget(args);
       const allowed =
-        target.path !== undefined
+        !guard.active ||
+        (target.path !== undefined
           ? guard.socketPaths.has(target.path)
-          : guard.endpoints.has(endpointKey(target.host, target.port));
+          : guard.endpoints.has(endpointKey(target.host, target.port)));
       if (allowed) {
         return (original as (...rest: unknown[]) => net.Socket).apply(this, args);
       }
@@ -140,6 +151,8 @@ export class NetworkGuard {
     // A loopback name resolves locally and reaches nothing; the connection that follows is checked by its port.
     const allowedName = (host: unknown) =>
       typeof host === 'string' && (hostKey(host) === 'loopback' || this.hosts.has(hostKey(host)));
+    const passes = (name: (typeof DNS_FUNCTIONS)[number], host: unknown) =>
+      !this.active || (name !== 'reverse' && name !== 'lookupService' && allowedName(host));
     const record = (host: unknown) => this.record({ kind: 'lookup', target: String(host) });
     const blockedError = (host: unknown) =>
       Object.assign(new Error(`Name lookup blocked by the architecture test: ${String(host)}`), { code: 'ENOTFOUND' });
@@ -151,7 +164,7 @@ export class NetworkGuard {
           continue;
         }
         target[name] = function (this: unknown, host: unknown, ...rest: unknown[]) {
-          if (name !== 'reverse' && name !== 'lookupService' && allowedName(host)) {
+          if (passes(name, host)) {
             return original.call(this, host, ...rest);
           }
           record(host);
@@ -173,7 +186,7 @@ export class NetworkGuard {
           continue;
         }
         target[name] = async function (this: unknown, host: unknown, ...rest: unknown[]) {
-          if (name !== 'reverse' && name !== 'lookupService' && allowedName(host)) {
+          if (passes(name, host)) {
             return original.call(this, host, ...rest);
           }
           record(host);
@@ -193,10 +206,14 @@ export class NetworkGuard {
 
   private patchDatagrams(): void {
     const record = (target: string) => this.record({ kind: 'udp', target });
+    const active = () => this.active;
     const prototype = dgram.Socket.prototype as any;
     for (const name of ['send', 'connect'] as const) {
       const original = prototype[name];
       prototype[name] = function (this: dgram.Socket, ...args: unknown[]) {
+        if (!active()) {
+          return original.apply(this, args);
+        }
         const port = args.find((value) => typeof value === 'number');
         const host = args.find((value, index) => index > 0 && typeof value === 'string');
         record(`${host ?? 'localhost'}:${port ?? '?'}`);
@@ -215,10 +232,14 @@ export class NetworkGuard {
 
   private patchProcesses(): void {
     const record = (target: string) => this.record({ kind: 'process', target });
+    const active = () => this.active;
     const module = childProcess as any;
     for (const name of PROCESS_FUNCTIONS) {
       const original = module[name];
-      module[name] = function (command: unknown) {
+      module[name] = function (this: unknown, command: unknown, ...rest: unknown[]) {
+        if (!active()) {
+          return original.call(this, command, ...rest);
+        }
         record(`${name} ${String(command)}`);
         throw Object.assign(new Error(`Starting a program is blocked by the architecture test: ${String(command)}`), {
           code: 'EACCES',
