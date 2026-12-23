@@ -162,10 +162,9 @@ describe('raw transaction parser', () => {
   it('reads the input txids as the parser does, and refuses exactly what the parser refuses', () => {
     // Transactions of every shape the parser reads (legacy and segwit, 1 to 4 inputs, varints of 1, 3, 5 and 9 bytes,
     // empty scripts and witness items, inputs without witness; the shapes are counted and asserted below), fixed ones
-    // the generator does not make (zero inputs in a long count, zero outputs, a witness only on an input before the
-    // last), each
-    // also cut at every length, with one byte more, with each byte replaced by 0x00, 0x01, 0xfd, 0xfe, 0xff and its
-    // complement, and under a `maxBytes` one byte too small.
+    // the generator does not make (zero inputs in a long count, zero outputs) and the smallest case of one it also
+    // makes (a witness only on an input before the last), each also cut at every length, with one byte more, with each
+    // byte replaced by 0x00, 0x01, 0xfd, 0xfe, 0xff and its complement, and under a `maxBytes` one byte too small.
     let seed = 7;
     // A linear congruential generator, computed exactly (BigInt), whose high bits are read.
     const random = (below: number) => {
@@ -306,7 +305,10 @@ describe('raw transaction parser', () => {
     // The generated shapes the comment above names: segwit transactions and ones of several inputs read, every varint
     // width, and both ways (read, refused) among the generated and the changed transactions.
     if (process.env.PSBT_SHAPES === '1') {
-      console.log(JSON.stringify({ ...shapes, widths: [...shapes.widths].sort(), read, refused }));
+      // `read` and `refused` count every sample and every changed one: printed under their own names.
+      console.log(
+        JSON.stringify({ ...shapes, widths: [...shapes.widths].sort(), samplesRead: read, changedRefused: refused }),
+      );
     }
     expect({
       segwitRead: shapes.segwitRead >= 10,
