@@ -381,8 +381,12 @@ request titles and texts. A rule is stated as a rule, in the present tense, with
 quotes a person, names no speaker and carries no verbatim sentence; the reason and the date of a decision belong in the
 pull request that brings it, not in the rule text. The only exceptions are the bilingual EN/DE review comments on pull
 requests (the German first-run title `Erster Review mit <reviewer>` that section "CI start rule" accepts beside the
-English one) and the user-facing translations of the receipts (the text catalog `src/receipts/receipt-texts.ts`, one
-catalog per language, and its samples in `test/receipts/samples/`).
+English one), the user-facing translations of the receipts (the text catalog `src/receipts/receipt-texts.ts`, one
+catalog per language, and its samples in `test/receipts/samples/`), and the sentences a test requires word for word,
+such as those of section "CI start rule" that `test/workflow-ci-start-rule.spec.ts` pins (for example "The owner's
+rule, binding for every workflow"); such a sentence changes only together with its test. A pull request brings every
+line it adds or changes in line with this rule; older text it does not touch is no defect of that pull request and is
+brought in line when it is next changed.
 
 ## Passkey wallet: permanent RP ID and frozen derivations
 
