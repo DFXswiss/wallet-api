@@ -687,11 +687,14 @@ export class SpendTransaction {
    * transactions only (what is read and parsed), never a confirmed or unknown one: all statements together read at most
    * `maxUnconfirmed` of them and at most `maxHexChars` of their hex. The third counts every txid looked up (one
    * primary-key lookup each, without the transaction of a confirmed one): all statements together look up at most
-   * `maxLookups`. Each level serves the walks in tip order: they take their lookups while those fit, and the statement
-   * reads the unconfirmed transactions it was asked for in that same order while what is left of both other bounds fits,
-   * and answers the rest without them. A walk that needs a transaction beyond a bound is not finished: it stops there
-   * and is named in `cutOff`, with what it found so far. Within a level the walks served first finish first; but every
-   * level serves every walk still going, so a deep walk of many tips can use a bound up for all of them (100 tips of 24
+   * `maxLookups`. Each level serves the walks in tip order. A walk takes its lookups (the txids it asks for that were not
+   * looked up before) when all of them fit what is left of that bound; a walk that needs more stops, and a later walk
+   * that needs fewer still takes its own. The statement then reads the unconfirmed transactions it was asked for, in that
+   * order, up to the first one that does not fit what is left of the two other bounds (the window sums run over every
+   * unconfirmed transaction asked for): that one and every later one of the level are answered without their bytes,
+   * also one that would fit, and none of them is asked for again at a later level. A walk that needs a transaction it
+   * cannot have is not finished: it stops there and is named in `cutOff`, with what it found so far. Every level
+   * serves every walk still going, so a deep walk of many tips can use a bound up for all of them (100 tips of 24
    * unconfirmed transactions each with `maxUnconfirmed` 250: none finishes). Serving a walk to its end before the next
    * one would need statements per walk, and holding budget back for the first walks would cut walks that need little.
    */
@@ -726,7 +729,8 @@ export class SpendTransaction {
     const cutOff: string[] = [];
     let lookupsLeft = maxLookups;
     for (;;) {
-      // The txids to look up, walk by walk in tip order while they fit into what is left of `maxLookups`.
+      // The txids to look up, walk by walk in tip order: each walk whose new txids all fit into what is left of
+      // `maxLookups` takes them; one whose do not stops, and a later one may still take its own.
       const asked = new Set<string>();
       const advancing: [string, Walk][] = [];
       for (const [tip, walk] of walks) {

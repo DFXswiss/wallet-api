@@ -2937,10 +2937,14 @@ bounds below. `POST account` reads the ancestors of all these rows in one walk o
 that all rows of one answer share, each counted over the whole answer: at most 250 unconfirmed transactions read
 (`MAX_WALK_UNCONFIRMED`) and 125 kB of them (`MAX_WALK_HEX_CHARS`, 250,000 hex characters), confirmed and unknown
 inputs not counted, and at most 1,500 transactions looked up (`MAX_WALK_LOOKUPS`), confirmed ones included. Each level
-of the walk serves the rows one after another in txid order of the rows: a row takes its lookups and its unconfirmed
-transactions while what is left of the bounds fits, and a row whose walk needs more does not finish. So in a level
-the rows served first finish first, but every level serves every row still walking: beyond the bounds every row of
-the answer may be unfinished (100 rows of 24 unconfirmed transactions each: none finishes). The bounds are reached
+of the walk serves the rows one after another in txid order of the rows. A row takes its lookups (the transactions it
+asks for that were not looked up before) when all of them fit what is left of that bound; a row that needs more does
+not finish, and a later row that needs fewer still may. The level then reads the unconfirmed transactions the rows
+asked for, in that order, up to the first one that does not fit what is left of the two other bounds: that
+transaction and every later one of the level are not read, also one that would fit, and none of them is read at a
+later level; a row whose walk needs one of them does not finish. Every level serves every row still walking, so
+beyond the bounds every row of the answer may be unfinished (100 rows of 24 unconfirmed transactions each: none
+finishes). The bounds are reached
 only when the unconfirmed incoming rows of one answer have more than 250 unconfirmed ancestors (the rows themselves
 included) or 125 kB of them together, or when the walk would look up more than 1,500 transactions (the rows and the
 inputs of every unconfirmed transaction it reads: 100 rows of up to 14 confirmed or unknown inputs each fit). A row
