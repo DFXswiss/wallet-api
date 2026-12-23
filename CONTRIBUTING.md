@@ -204,8 +204,8 @@ The heavy suites need a Postgres database. They are no required check and start 
   its node, and the migration `1799240000000-WaystoneRegtest`), of the destination check
   (`POST /v1/wallet/destination`, `src/destination/`), of the LNURL lookups of scan to pay (the routes, the resolver
   of the sync service, and the migration `1799400000000-LnurlLookup`), of the registration of the wallets' Lightning addresses
-  against Breez's LNURL server on regtest (the job "Sync tests" builds and starts the server of docker-compose.yml,
-  profile `lnurl`; docs/sync-service.md, "Tests"), among them the grants of the two database roles, and 100 % coverage
+  against Breez's LNURL server on regtest (the parts `shard-1` and `shard-2` of the job "Sync tests" build and start
+  the server of docker-compose.yml, profile `lnurl`; docs/sync-service.md, "Tests"), among them the grants of the two database roles, and 100 % coverage
   of their
   modules; it also runs the passkey database tests (`test/passkey/`), which are not counted in its coverage.
 - `npm run test:spark` (Spark tests; needs `SYNC_TEST_DATABASE_URL` as well): the Spark endpoints, their tables and
@@ -225,7 +225,9 @@ The time limits keep every run of a pull request or a push, waiting included, un
   commit: a newer push to the branch cancels the run of the older commit through
   `cancel-light-wallet-api-ci.yml`, and a newer start for the same branch cancels the older run, so no run waits.
 - `wallet-api-heavy.yml`: the jobs run in parallel with 8 minutes each; it starts only by hand. A newer commit of the
-  branch cancels it through `cancel-heavy-wallet-api-heavy.yml`.
+  branch cancels it through `cancel-heavy-wallet-api-heavy.yml`. The Sync tests run in three parts in parallel, each
+  with its own Postgres server: two halves of the suite and the timing tests of the 100 ms rule alone. The job
+  `Sync tests` then waits for them and merges their coverage, so it ends at most 8 + 8 minutes after the start.
 - `cancel-light-wallet-api-ci.yml`, `cancel-heavy-wallet-api-heavy.yml`: no runner; their only job is skipped.
 - `release-pr-author.yml`, `release-source-branch.yml`: 1 minute each, for the release pull requests only. They only
   signal a pull request event; their completion starts `release-pr-status.yml`.

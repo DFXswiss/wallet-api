@@ -115,8 +115,13 @@
     },
     {
       "workflow": ".github/workflows/wallet-api-heavy.yml",
+      "job": "sync-part",
+      "reason": "Part of the heavy suite Sync tests of the CI start rule: runs a part of npm run test:sync against a Postgres service container that the job starts. It starts only by hand (workflow_dispatch) and is no required check."
+    },
+    {
+      "workflow": ".github/workflows/wallet-api-heavy.yml",
       "job": "sync",
-      "reason": "Heavy suite of the CI start rule: runs npm run test:sync against a Postgres service container that the job starts. It starts only by hand (workflow_dispatch) and is no required check."
+      "reason": "Heavy suite of the CI start rule: judges the parts of npm run test:sync and checks their merged coverage. It starts only by hand (workflow_dispatch) and is no required check."
     },
     {
       "workflow": ".github/workflows/wallet-api-heavy.yml",
