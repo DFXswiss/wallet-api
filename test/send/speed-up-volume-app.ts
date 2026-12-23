@@ -58,10 +58,13 @@ function roleUrl(role: string): string {
 //   (microseconds in which some runnable task of the machine waited for a CPU; absent where the kernel has no PSI).
 // - scheduler: who had the core, per task of the kernel, from /proc/<task>/schedstat (time run on a CPU, time spent
 //   runnable waiting for one), as deltas over the window in ms: this process' main thread (`app main thread`) and its
-//   other threads summed (`app other threads`: GC helpers, libuv, compiler), and, when Postgres runs on this machine,
-//   each process of it summed by its role (`postgres backend`, `postgres checkpointer`, `postgres autovacuum worker`,
-//   ...). A task that ended inside the window is missing, one that started inside it counts from its start. Null where
-//   /proc has no schedstat.
+//   other threads summed (`app other threads`: GC helpers, libuv, compiler), the spec's process with all its threads
+//   (`test process`: jest, the client of the requests, with its own garbage collection), and, when Postgres runs on
+//   this machine, each process of it summed by its role (`postgres backend`, `postgres checkpointer`, `postgres
+//   autovacuum worker`, ...). A task that ended inside the window is missing, one that started inside it counts from
+//   its start. Null where /proc has no schedstat.
+// - slowestStatement: of the statements that ended in the window, the one with the longest round trip: its ms and the
+//   first 100 characters of its text, whitespace folded.
 // The /proc files are read synchronously once before and once after the window, nothing in between.
 type Window = {
   start: number;
@@ -83,9 +86,12 @@ type Split = {
   notOnMainThreadOrDatabaseMs: number;
   machine: { stat: Record<string, number> | null; pressureSomeUs: number | null };
   scheduler: Record<string, { runMs: number; waitMs: number }> | null;
+  slowestStatement: { ms: number; text: string } | null;
 };
 const STAT_FIELDS = ['user', 'nice', 'system', 'idle', 'iowait', 'irq', 'softirq', 'steal'];
 const database = { ms: 0, statements: 0 };
+/** The last statements sent through the pg driver: when each ended, its round trip, its text. */
+const statementLog: { end: number; ms: number; text: unknown }[] = [];
 const collections: { start: number; end: number; kind: number }[] = [];
 const threadCpu = () => (process as unknown as { threadCpuUsage: () => NodeJS.CpuUsage }).threadCpuUsage();
 const cpuMs = (usage: NodeJS.CpuUsage) => (usage.user + usage.system) / 1000;
@@ -149,6 +155,15 @@ function tasks(): Map<string, [number, number]> | null {
     }
   } catch {
     return null;
+  }
+  // The spec's process (jest, the client of the requests), all its threads summed.
+  try {
+    for (const tid of readdirSync(`/proc/${process.ppid}/task`)) {
+      const times = read(`/proc/${process.ppid}/task/${tid}/schedstat`);
+      if (times) all.set(`test process ${tid}`, times);
+    }
+  } catch {
+    // Gone.
   }
   if (postmaster !== null) {
     let children = '';
@@ -243,13 +258,22 @@ function closeWindow(window: Window): Split & { end: number; start: number } {
       pressureSomeUs: pressure !== null && window.pressure !== null ? pressure - window.pressure : null,
     },
     scheduler,
+    slowestStatement: null,
   };
 }
 
 /** `split` with the garbage collections V8 has reported that overlap its window, without the window's times. */
 function withCollections({ start, end, ...split }: Split & { end: number; start: number }): Split {
+  const slowest = statementLog
+    .filter((each) => each.end >= start && each.end <= end)
+    .reduce<(typeof statementLog)[number] | null>((most, each) => (most && most.ms >= each.ms ? most : each), null);
+  const text = (given: unknown) =>
+    (typeof given === 'string' ? given : String((given as { text?: unknown } | null)?.text ?? ''))
+      .replace(/\s+/g, ' ')
+      .slice(0, 100);
   return {
     ...split,
+    slowestStatement: slowest ? { ms: slowest.ms, text: text(slowest.text) } : null,
     gc: collections
       .filter((each) => each.end > start && each.start < end)
       .map((each) => ({ kind: each.kind, ms: Math.min(end, each.end) - Math.max(start, each.start) })),
@@ -264,8 +288,14 @@ function timeStatements(): void {
   pg.Client.prototype.query = function (this: unknown, ...args: unknown[]) {
     const at = performance.now();
     const done = () => {
-      database.ms += performance.now() - at;
+      const end = performance.now();
+      database.ms += end - at;
       database.statements += 1;
+      // The text is kept as given (a string or a query config) and read only for the slowest of a window.
+      statementLog.push({ end, ms: end - at, text: args[0] });
+      if (statementLog.length > 4_000) {
+        statementLog.splice(0, 2_000);
+      }
     };
     const last = args[args.length - 1];
     if (typeof last === 'function') {
