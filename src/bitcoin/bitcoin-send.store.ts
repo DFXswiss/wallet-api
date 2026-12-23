@@ -13,7 +13,7 @@ import {
 import { requestWatchedAddresses } from './chain/chain.store';
 import type { StoredDerivation } from './hardware-wallet';
 import type { MempoolAncestor } from './package-fee';
-import { MAX_PREVIOUS_TRANSACTION_BYTES, parseRawTransaction } from './raw-transaction';
+import { inputTxidsOf, MAX_PREVIOUS_TRANSACTION_BYTES, parseRawTransaction } from './raw-transaction';
 
 /** SQLSTATE of a lock wait that ran past `lock_timeout`. */
 const LOCK_NOT_AVAILABLE = '55P03';
@@ -791,13 +791,10 @@ export class SpendTransaction {
           read.set(row.txid, {
             fee: row.fee === null ? null : Number(row.fee),
             vsize: Number(row.vsize),
-            inputs: [
-              ...new Set(
-                parseRawTransaction(Buffer.from(row.rawHex, 'hex'), MAX_PREVIOUS_TRANSACTION_BYTES).inputs.map(
-                  (input) => input.txid,
-                ),
-              ),
-            ],
+            // Only the inputs, read in place (the same txids and the same refusal as `parseRawTransaction`): the walk
+            // needs nothing else of a transaction, and building the rest for every transaction read was most of what
+            // its requests allocated.
+            inputs: [...new Set(inputTxidsOf(Buffer.from(row.rawHex, 'hex'), MAX_PREVIOUS_TRANSACTION_BYTES))],
             noParents: row.unconfirmedParents === false,
           });
         }

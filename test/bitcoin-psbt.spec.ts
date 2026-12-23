@@ -15,7 +15,9 @@ import {
   PreparedPrevout,
   SIGHASH_ALL,
   extractFromPsbt,
+  MAX_PREVIOUS_TRANSACTION_BYTES,
   hasValidP2wpkhSignatures,
+  inputTxidsOf,
   isSignedP2wpkh,
   outpointKey,
   p2wpkhSighashPreimage,
@@ -156,6 +158,108 @@ describe('raw transaction parser', () => {
     const noOutputs = serializeWithoutWitness(inputs, [], RBF_SEQUENCE);
     expect(walletCode(() => parseRawTransaction(noOutputs))).toEqual({ status: 400, code: 'TransactionInvalid' });
   });
+
+  it('reads the input txids as the parser does, and refuses exactly what the parser refuses', () => {
+    // Transactions of every shape the parser reads (legacy and segwit, varints of 1, 3, 5 and 9 bytes, empty scripts
+    // and witness items, inputs without witness), each also cut at every length, with one byte more, with each byte
+    // replaced by 0x00, 0x01, 0xfd, 0xfe, 0xff and its complement, and under a `maxBytes` one byte too small.
+    let seed = 7;
+    const random = (below: number) => {
+      seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648;
+      return seed % below;
+    };
+    const bytes = (length: number) => Buffer.from(Array.from({ length }, () => random(256)));
+    // A varint of `value` in the shortest form, or now and then in a longer one (3, 5 or 9 bytes).
+    const varInt = (value: number) => {
+      const form = random(8);
+      if (value < 0xfd && form > 2) {
+        return Buffer.from([value]);
+      }
+      if (form === 0 || form > 2) {
+        const encoded = Buffer.alloc(3, 0xfd);
+        encoded.writeUInt16LE(value, 1);
+        return encoded;
+      }
+      if (form === 1) {
+        const encoded = Buffer.alloc(5, 0xfe);
+        encoded.writeUInt32LE(value, 1);
+        return encoded;
+      }
+      const encoded = Buffer.alloc(9, 0xff);
+      encoded.writeBigUInt64LE(BigInt(value), 1);
+      return encoded;
+    };
+    const transaction = () => {
+      const segwit = random(2) === 1;
+      const inputCount = 1 + random(4);
+      const parts = [bytes(4), segwit ? Buffer.from([0x00, 0x01]) : Buffer.alloc(0), varInt(inputCount)];
+      for (let input = 0; input < inputCount; input++) {
+        const scriptSig = bytes(random(3) === 0 ? random(4) : 0);
+        parts.push(bytes(36), varInt(scriptSig.length), scriptSig, bytes(4));
+      }
+      const outputCount = 1 + random(3);
+      parts.push(varInt(outputCount));
+      for (let output = 0; output < outputCount; output++) {
+        const script = bytes(random(26));
+        parts.push(bytes(8), varInt(script.length), script);
+      }
+      if (segwit) {
+        const bare = random(4) === 0;
+        for (let input = 0; input < inputCount; input++) {
+          const items = bare ? 0 : random(3);
+          parts.push(varInt(items));
+          for (let item = 0; item < items; item++) {
+            const data = bytes(random(6));
+            parts.push(varInt(data.length), data);
+          }
+        }
+      }
+      parts.push(bytes(4));
+      return Buffer.concat(parts);
+    };
+    const outcome = <T>(run: () => T) => {
+      try {
+        return { txids: run() };
+      } catch (error) {
+        return walletCode(() => {
+          throw error;
+        });
+      }
+    };
+    const same = (raw: Buffer, maxBytes = MAX_PREVIOUS_TRANSACTION_BYTES) =>
+      expect(outcome(() => inputTxidsOf(raw, maxBytes))).toEqual(
+        outcome(() => parseRawTransaction(raw, maxBytes).inputs.map((input) => input.txid)),
+      );
+    const signed = Buffer.from(signAll(buildUnsignedPayment(inputs, outputs, RBF_SEQUENCE).psbt).extract());
+    const samples = [serializeWithoutWitness(inputs, outputs, RBF_SEQUENCE), signed];
+    for (let index = 0; index < 80; index++) {
+      samples.push(transaction());
+    }
+    let read = 0;
+    let refused = 0;
+    for (const raw of samples) {
+      read += 'txids' in outcome(() => parseRawTransaction(raw, MAX_PREVIOUS_TRANSACTION_BYTES)) ? 1 : 0;
+      same(raw);
+      same(raw, raw.length);
+      same(raw, raw.length - 1);
+      same(Buffer.concat([raw, Buffer.from([0])]));
+      for (let length = 0; length < raw.length; length++) {
+        same(raw.subarray(0, length));
+      }
+      for (let at = 0; at < raw.length; at++) {
+        for (const value of [0x00, 0x01, 0xfd, 0xfe, 0xff, raw[at] ^ 0xff]) {
+          const changed = Buffer.from(raw);
+          changed[at] = value;
+          same(changed);
+          refused += 'code' in outcome(() => parseRawTransaction(changed, MAX_PREVIOUS_TRANSACTION_BYTES)) ? 1 : 0;
+        }
+      }
+    }
+    // Most generated transactions are read, and many of the changed ones are refused: both ways are compared.
+    expect([read > 40, refused > 4_000]).toEqual([true, true]);
+    expect(inputTxidsOf(signed)).toEqual(inputs.map((input) => input.txid));
+    // About 2.5 s on one core: tens of thousands of changed transactions, each read both ways.
+  }, 30_000);
 
   it('refuses hex that is not hex', () => {
     for (const hex of ['', 'abc', 'zz', '0x00']) {

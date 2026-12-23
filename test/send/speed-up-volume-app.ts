@@ -1,7 +1,9 @@
 import { ConfigService } from '@nestjs/config';
 import { Test } from '@nestjs/testing';
+import { readdirSync, readFileSync } from 'node:fs';
 import { IncomingMessage, Server, ServerResponse } from 'node:http';
-import { performance } from 'node:perf_hooks';
+import { createRequire } from 'node:module';
+import { performance, PerformanceObserver } from 'node:perf_hooks';
 import { DataSource } from 'typeorm';
 import { BitcoinSendService } from '../../src/bitcoin/bitcoin-send.service';
 import { BitcoinSendStore, SpendTransaction } from '../../src/bitcoin/bitcoin-send.store';
@@ -36,10 +38,273 @@ function roleUrl(role: string): string {
   return url.toString();
 }
 
+// The split of every timed request and read, recorded always (not only on demand), so that a slow one explains itself.
+// What each figure is:
+// - wallMs: the time the bound is held to (the request's `request` to `finish` events, or the read).
+// - processCpuMs: CPU time of this whole process in the window (`process.cpuUsage`, user and system), its helper
+//   threads included: garbage collection marking concurrently, compilation, libuv.
+// - mainThreadCpuMs: CPU time of the main thread alone (`process.threadCpuUsage`): the request's JavaScript and the GC
+//   pauses on that thread.
+// - gc: every garbage collection of this process that overlaps the window, with its kind (V8's: 1 minor, 2 major, 4
+//   incremental, 8 weak callbacks, 16 forced) and its milliseconds inside the window. These are the pauses V8 reports;
+//   marking done concurrently on helper threads is not in them but in processCpuMs.
+// - databaseMs, statements: the round trips of the statements this process sent through the pg driver that ended in
+//   the window, summed, and their number: Postgres' work, the transfer, and any time Postgres waited for a core.
+// - notOnMainThreadOrDatabaseMs: wallMs less mainThreadCpuMs less databaseMs: time the request neither ran on the main
+//   thread nor waited for Postgres, that is waiting for the core (to helper threads, other processes or the host) or for
+//   anything else; slightly negative when the two overlap.
+// - machine: deltas over the window of the `cpu` line of /proc/stat (user, nice, system, idle, iowait, irq, softirq,
+//   steal; in clock ticks of 10 ms each, so only coarse for one request) and of the `some total` of /proc/pressure/cpu
+//   (microseconds in which some runnable task of the machine waited for a CPU; absent where the kernel has no PSI).
+// - scheduler: who had the core, per task of the kernel, from /proc/<task>/schedstat (time run on a CPU, time spent
+//   runnable waiting for one), as deltas over the window in ms: this process' main thread (`app main thread`) and its
+//   other threads summed (`app other threads`: GC helpers, libuv, compiler), and, when Postgres runs on this machine,
+//   each process of it summed by its role (`postgres backend`, `postgres checkpointer`, `postgres autovacuum worker`,
+//   ...). A task that ended inside the window is missing, one that started inside it counts from its start. Null where
+//   /proc has no schedstat.
+// The /proc files are read synchronously once before and once after the window, nothing in between.
+type Window = {
+  start: number;
+  cpu: NodeJS.CpuUsage;
+  thread: NodeJS.CpuUsage;
+  databaseMs: number;
+  statements: number;
+  stat: number[] | null;
+  pressure: number | null;
+  tasks: Map<string, [number, number]> | null;
+};
+type Split = {
+  wallMs: number;
+  processCpuMs: number;
+  mainThreadCpuMs: number;
+  gc: { kind: number; ms: number }[];
+  databaseMs: number;
+  statements: number;
+  notOnMainThreadOrDatabaseMs: number;
+  machine: { stat: Record<string, number> | null; pressureSomeUs: number | null };
+  scheduler: Record<string, { runMs: number; waitMs: number }> | null;
+};
+const STAT_FIELDS = ['user', 'nice', 'system', 'idle', 'iowait', 'irq', 'softirq', 'steal'];
+const database = { ms: 0, statements: 0 };
+const collections: { start: number; end: number; kind: number }[] = [];
+const threadCpu = () => (process as unknown as { threadCpuUsage: () => NodeJS.CpuUsage }).threadCpuUsage();
+const cpuMs = (usage: NodeJS.CpuUsage) => (usage.user + usage.system) / 1000;
+
+function procStat(): number[] | null {
+  try {
+    return readFileSync('/proc/stat', 'utf8').split('\n')[0].trim().split(/\s+/).slice(1, 9).map(Number);
+  } catch {
+    return null;
+  }
+}
+
+function cpuPressure(): number | null {
+  try {
+    const some = readFileSync('/proc/pressure/cpu', 'utf8').split('\n')[0];
+    return Number(/total=(\d+)/.exec(some)?.[1] ?? NaN);
+  } catch {
+    return null;
+  }
+}
+
+/** The process id of the Postgres server when it runs on this machine (found once the app is connected), else null. */
+let postmaster: number | null = null;
+const roles = new Map<string, string>();
+
+/** The role of the Postgres process `pid`, from its command line (`postgres: 16/main: checkpointer`, ...). */
+function postgresRole(pid: string): string {
+  let role = roles.get(pid);
+  if (role === undefined) {
+    let title = '';
+    try {
+      title = readFileSync(`/proc/${pid}/cmdline`, 'utf8').replace(/\0/g, ' ').trim();
+    } catch {
+      // Ended meanwhile.
+    }
+    const background =
+      /(checkpointer|background writer|walwriter|autovacuum launcher|autovacuum worker|logical replication launcher|archiver|startup|walreceiver|walsender)/.exec(
+        title,
+      );
+    role = `postgres ${background ? background[1] : 'backend'}`;
+    roles.set(pid, role);
+  }
+  return role;
+}
+
+/** Run and wait time in ns of every task named in the comment above, keyed `<group> <task id>`; null without schedstat. */
+function tasks(): Map<string, [number, number]> | null {
+  const read = (path: string): [number, number] | null => {
+    try {
+      const [run, wait] = readFileSync(path, 'utf8').split(' ');
+      return [Number(run), Number(wait)];
+    } catch {
+      return null;
+    }
+  };
+  const all = new Map<string, [number, number]>();
+  try {
+    for (const tid of readdirSync('/proc/self/task')) {
+      const times = read(`/proc/self/task/${tid}/schedstat`);
+      if (times) all.set(`${Number(tid) === process.pid ? 'app main thread' : 'app other threads'} ${tid}`, times);
+    }
+  } catch {
+    return null;
+  }
+  if (postmaster !== null) {
+    let children = '';
+    try {
+      children = readFileSync(`/proc/${postmaster}/task/${postmaster}/children`, 'utf8');
+    } catch {
+      // No children list in this kernel: the app's threads alone.
+    }
+    for (const pid of children.trim().split(/\s+/).filter(Boolean)) {
+      const times = read(`/proc/${pid}/schedstat`);
+      if (times) all.set(`${postgresRole(pid)} ${pid}`, times);
+    }
+  }
+  return all.size > 0 ? all : null;
+}
+
+/** The deltas of `after` over `before` summed by group (the key without its task id), in ms. */
+function schedulerOf(
+  before: Map<string, [number, number]> | null,
+  after: Map<string, [number, number]> | null,
+): Split['scheduler'] {
+  if (!before || !after) {
+    return null;
+  }
+  const groups: Record<string, { runMs: number; waitMs: number }> = {};
+  for (const [key, [run, wait]] of after) {
+    const [runBefore, waitBefore] = before.get(key) ?? [0, 0];
+    const group = key.slice(0, key.lastIndexOf(' '));
+    const sum = (groups[group] ??= { runMs: 0, waitMs: 0 });
+    sum.runMs += (run - runBefore) / 1e6;
+    sum.waitMs += (wait - waitBefore) / 1e6;
+  }
+  return groups;
+}
+
+/** Finds the Postgres server's process through the backend of `runner` when it is a process of this machine. */
+async function findPostmaster(runner: Runner): Promise<void> {
+  const [{ pid }] = await runner.query('SELECT pg_backend_pid() AS pid');
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const parent = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[1]);
+    if (/postgres/.test(readFileSync(`/proc/${parent}/cmdline`, 'utf8'))) {
+      postmaster = parent;
+    }
+  } catch {
+    // Postgres runs elsewhere: the app's threads alone.
+  }
+}
+
+function openWindow(): Window {
+  const stat = procStat();
+  const pressure = cpuPressure();
+  return {
+    stat,
+    pressure,
+    tasks: tasks(),
+    databaseMs: database.ms,
+    statements: database.statements,
+    cpu: process.cpuUsage(),
+    thread: threadCpu(),
+    start: performance.now(),
+  };
+}
+
+/** The split of `window`, closed now; `gc` is filled in by `withCollections` once V8 has reported them. */
+function closeWindow(window: Window): Split & { end: number; start: number } {
+  const end = performance.now();
+  const processCpuMs = cpuMs(process.cpuUsage(window.cpu));
+  const mainThreadCpuMs = cpuMs(threadCpu());
+  const databaseMs = database.ms - window.databaseMs;
+  const statements = database.statements - window.statements;
+  const stat = procStat();
+  const pressure = cpuPressure();
+  const scheduler = schedulerOf(window.tasks, tasks());
+  return {
+    start: window.start,
+    end,
+    wallMs: end - window.start,
+    processCpuMs,
+    mainThreadCpuMs: mainThreadCpuMs - cpuMs(window.thread),
+    gc: [],
+    databaseMs,
+    statements,
+    notOnMainThreadOrDatabaseMs: end - window.start - (mainThreadCpuMs - cpuMs(window.thread)) - databaseMs,
+    machine: {
+      stat:
+        stat && window.stat
+          ? Object.fromEntries(
+              STAT_FIELDS.map((field, index) => [field, stat[index] - (window.stat as number[])[index]]),
+            )
+          : null,
+      pressureSomeUs: pressure !== null && window.pressure !== null ? pressure - window.pressure : null,
+    },
+    scheduler,
+  };
+}
+
+/** `split` with the garbage collections V8 has reported that overlap its window, without the window's times. */
+function withCollections({ start, end, ...split }: Split & { end: number; start: number }): Split {
+  return {
+    ...split,
+    gc: collections
+      .filter((each) => each.end > start && each.start < end)
+      .map((each) => ({ kind: each.kind, ms: Math.min(end, each.end) - Math.max(start, each.start) })),
+  };
+}
+
+/** Counts the round trip of every statement sent through the pg driver (the app's pool and the reads' data source). */
+function timeStatements(): void {
+  // The same module instance TypeORM loads (the package has no types here, so it is loaded, not imported).
+  const pg = createRequire(__filename)('pg') as { Client: { prototype: { query: (...args: unknown[]) => unknown } } };
+  const query = pg.Client.prototype.query;
+  pg.Client.prototype.query = function (this: unknown, ...args: unknown[]) {
+    const at = performance.now();
+    const done = () => {
+      database.ms += performance.now() - at;
+      database.statements += 1;
+    };
+    const last = args[args.length - 1];
+    if (typeof last === 'function') {
+      args[args.length - 1] = function (this: unknown, ...result: unknown[]) {
+        done();
+        return (last as (...result: unknown[]) => unknown).apply(this, result);
+      };
+      return query.apply(this, args);
+    }
+    const result = query.apply(this, args) as { then?: unknown } | undefined;
+    if (result && typeof result.then === 'function') {
+      return (result as Promise<unknown>).then(
+        (value) => (done(), value),
+        (error) => {
+          done();
+          throw error;
+        },
+      );
+    }
+    return result;
+  };
+  new PerformanceObserver((list) => {
+    for (const entry of list.getEntries()) {
+      collections.push({
+        start: entry.startTime,
+        end: entry.startTime + entry.duration,
+        kind: (entry as unknown as { detail?: { kind?: number } }).detail?.kind ?? 0,
+      });
+    }
+    collections.splice(0, Math.max(0, collections.length - 2_000));
+  }).observe({ entryTypes: ['gc'] });
+}
+
 async function main(): Promise<void> {
   // The spec's process went away (ended, killed), also while this one still boots: this one ends too, with its server
   // and its database sessions.
   process.on('disconnect', () => process.exit(1));
+  // Before the app loads the pg driver's pool: every statement is counted for the splits.
+  timeStatements();
   // How long submit waits for the broadcaster to try the payment once (develop's `DEFAULT_SUBMIT_TIMING`: 5,000 ms).
   const timing = { waitMs: 300, pollMs: 20 };
   const { AppModule } = await import('../../src/app.module');
@@ -71,11 +336,11 @@ async function main(): Promise<void> {
 
   let peakHeapUsed = 0;
   const sampleHeap = () => (peakHeapUsed = Math.max(peakHeapUsed, process.memoryUsage().heapUsed));
-  const served: number[] = [];
+  const served: (Split & { end: number; start: number })[] = [];
   (app.getHttpServer() as Server).prependListener('request', (_request: IncomingMessage, response: ServerResponse) => {
-    const start = performance.now();
+    const window = openWindow();
     response.on('finish', () => {
-      served.push(performance.now() - start);
+      served.push(closeWindow(window));
       sampleHeap();
     });
   });
@@ -83,6 +348,7 @@ async function main(): Promise<void> {
   // The reads of the store, as role wallet_api, timed here too.
   const api = new DataSource({ type: 'postgres', url: roleUrl(API_ROLE) });
   await api.initialize();
+  await findPostmaster(api);
   const store = new BitcoinSendStore(api);
   const reads: Record<string, (runner: Runner, args: any) => Promise<unknown>> = {
     speedUpParents: (runner, { tips, limit }) => store.speedUpParents(REGTEST, tips, limit, runner as never),
@@ -112,6 +378,7 @@ async function main(): Promise<void> {
     await reads[name](api, args);
     const times: number[] = [];
     const statementTimes: number[] = [];
+    const windows: (Split & { end: number; start: number })[] = [];
     let statements = 0;
     for (let run = 0; run < runs; run++) {
       let count = 0;
@@ -126,13 +393,17 @@ async function main(): Promise<void> {
           }
         },
       };
-      const start = performance.now();
+      const window = openWindow();
       await reads[name](runner, args);
-      times.push(performance.now() - start);
+      const split = closeWindow(window);
+      times.push(split.wallMs);
+      windows.push(split);
       statements = count;
       sampleHeap();
     }
-    return { statements, times, statementTimes };
+    // Lets V8 report the collections of the last run before the splits are answered (outside every timed window).
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    return { statements, times, statementTimes, splits: windows.map(withCollections) };
   }
 
   const answer = (id: number, body: Record<string, unknown>) => process.send?.({ id, ...body });
@@ -140,9 +411,11 @@ async function main(): Promise<void> {
     void (async () => {
       try {
         switch (message.type) {
-          case 'durations':
-            answer(message.id, { durations: served.splice(0) });
+          case 'durations': {
+            const splits = served.splice(0).map(withCollections);
+            answer(message.id, { durations: splits.map((split) => split.wallMs), splits });
             break;
+          }
           case 'waitMs':
             timing.waitMs = message.waitMs as number;
             answer(message.id, {});

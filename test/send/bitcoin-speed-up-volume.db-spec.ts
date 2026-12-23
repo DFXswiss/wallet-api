@@ -55,6 +55,12 @@ function roleUrl(role: string): string {
 type Runner = { query: (sql: string, parameters?: unknown[]) => Promise<any> };
 type Answer = { status: number; body: any };
 type Figure = { statements?: number; slowestMs: number; fastestMs: number };
+/** The split of one timed request or read, as test/send/speed-up-volume-app.ts records it (its comment says each figure). */
+type Split = { wallMs: number; [figure: string]: unknown };
+
+/** The split of the slowest of `splits`. */
+const slowestOf = (splits: Split[]): Split =>
+  splits.reduce((slowest, each) => (each.wallMs > slowest.wallMs ? each : slowest));
 
 const md5 = (text: string) => createHash('md5').update(text).digest('hex');
 
@@ -135,11 +141,12 @@ describe('the reads and requests of the speed-up at a volume like production (Po
   async function measure({
     read,
     args,
-  }: Read): Promise<Required<Figure> & { runsMs: number[]; slowestStatementMs: number }> {
-    const { statements, times, statementTimes } = (await ask('measure', { read, args, runs: RUNS })) as {
+  }: Read): Promise<Required<Figure> & { runsMs: number[]; slowestStatementMs: number; slowestSplit: Split }> {
+    const { statements, times, statementTimes, splits } = (await ask('measure', { read, args, runs: RUNS })) as {
       statements: number;
       times: number[];
       statementTimes: number[];
+      splits: Split[];
     };
     return {
       statements,
@@ -147,23 +154,31 @@ describe('the reads and requests of the speed-up at a volume like production (Po
       fastestMs: Math.min(...times),
       runsMs: times,
       slowestStatementMs: Math.max(...statementTimes),
+      slowestSplit: slowestOf(splits),
     };
   }
 
   /**
    * Holds a timed value to the bound (docs/100-ms-rule.md, sections 1 and 2): `what` names the case and the value, and a
-   * failure says both with the time and the bound, so a failed run carries its figures.
+   * failure says both with the time and the bound, and the split of the slowest one (test/send/speed-up-volume-app.ts
+   * says what each of its figures is), so a failed run carries its figures and their cause.
    */
-  function holds(what: string, ms: number): void {
+  function holds(what: string, ms: number, split?: Split): void {
     if (!(ms <= BOUND_MS)) {
-      throw new Error(`${what}: ${ms.toFixed(1)} ms, more than the bound of ${BOUND_MS} ms`);
+      const cause = split
+        ? `; split: ${JSON.stringify(split, (_key, value) => (typeof value === 'number' ? round(value) : value))}`
+        : '';
+      throw new Error(`${what}: ${ms.toFixed(1)} ms, more than the bound of ${BOUND_MS} ms${cause}`);
     }
   }
 
   /** Holds a read measured by `measure`: its slowest run and its slowest statement. */
-  function holdsRead(what: string, figure: { slowestMs: number; slowestStatementMs: number }): void {
-    holds(`${what}, slowest read`, figure.slowestMs);
-    holds(`${what}, slowest statement of the read`, figure.slowestStatementMs);
+  function holdsRead(
+    what: string,
+    figure: { slowestMs: number; slowestStatementMs: number; slowestSplit: Split },
+  ): void {
+    holds(`${what}, slowest read`, figure.slowestMs, figure.slowestSplit);
+    holds(`${what}, slowest statement of the read`, figure.slowestStatementMs, figure.slowestSplit);
   }
 
   /** The plan of a statement: its execution time, the indexes it scans and whether it read the heap for them. */
@@ -236,20 +251,28 @@ describe('the reads and requests of the speed-up at a volume like production (Po
     send: () => Promise<Answer>,
     status: number,
     before: () => Promise<unknown> = async () => undefined,
-  ): Promise<Figure & { answer: Answer; runsMs: number[] }> {
+  ): Promise<Figure & { answer: Answer; runsMs: number[]; slowestSplit: Split }> {
     await before();
     let answer = await send();
     expect([answer.status, answer.body?.code]).toEqual([status, answer.body?.code]);
     const times: number[] = [];
+    const splits: Split[] = [];
     for (let run = 0; run < RUNS; run++) {
       await before();
       await ask('durations');
       answer = await send();
-      const { durations } = (await ask('durations')) as { durations: number[] };
+      const { durations, splits: served } = (await ask('durations')) as { durations: number[]; splits: Split[] };
       expect([answer.status, durations.length]).toEqual([status, 1]);
       times.push(durations[0]);
+      splits.push(served[0]);
     }
-    return { slowestMs: Math.max(...times), fastestMs: Math.min(...times), answer, runsMs: times };
+    return {
+      slowestMs: Math.max(...times),
+      fastestMs: Math.min(...times),
+      answer,
+      runsMs: times,
+      slowestSplit: slowestOf(splits),
+    };
   }
 
   const network = bitcoinNetwork(REGTEST) as NonNullable<ReturnType<typeof bitcoinNetwork>>;
@@ -522,11 +545,12 @@ describe('the reads and requests of the speed-up at a volume like production (Po
 
   const account = () => call('POST', `${BITCOIN}/account`, { addresses: [RECEIVE, CHANGE], historyLimit: 100 });
 
-  /** The figures of a timed request, without its answer. */
-  const only = (figure: Figure & { runsMs?: number[] }) => ({
+  /** The figures of a timed request, without its answer: the split of its slowest run among them. */
+  const only = (figure: Figure & { runsMs?: number[]; slowestSplit?: Split }) => ({
     slowestMs: figure.slowestMs,
     fastestMs: figure.fastestMs,
     runsMs: figure.runsMs,
+    slowestSplit: figure.slowestSplit,
   });
 
   /** The reasons of the history rows of an account answer, counted. */
@@ -545,8 +569,11 @@ describe('the reads and requests of the speed-up at a volume like production (Po
       for (const depth of [1, 5, 24]) {
         it(`reads the speed-up parents of ${rows} history rows of ${depth} unconfirmed transactions each in time`, async () => {
           const tips = await chains(rows, depth);
-          const before = await measure({ read: 'oneWalkPerRow', args: { tips, limit: MAX_ANCESTOR_COUNT } });
+          // The read of this change first, then the read before it (develop's, which no request of this change runs):
+          // what that one allocates (about 400 MB over the six cases, sampled with V8's heap profiler) is then garbage the
+          // app may collect while the next case loads its rows, rather than during this case's timed read.
           const after = await measure(parentsOf(tips));
+          const before = await measure({ read: 'oneWalkPerRow', args: { tips, limit: MAX_ANCESTOR_COUNT } });
           // The same answer, in one walk of depth + 1 levels and the read of the out-of-date versions, while the rows
           // hold at most `MAX_WALK_UNCONFIRMED` unconfirmed transactions (250); beyond, the rows that do not fit are
           // not finished, every other one is the same.
@@ -747,9 +774,10 @@ describe('the reads and requests of the speed-up at a volume like production (Po
           slowestMs: figure.slowestMs,
           fastestMs: figure.fastestMs,
           runsMs: figure.runsMs,
+          slowestSplit: figure.slowestSplit,
           reasons: counted,
         };
-        holds(`POST account: ${name}, slowest request`, figure.slowestMs);
+        holds(`POST account: ${name}, slowest request`, figure.slowestMs, figure.slowestSplit);
         // With `bitcoinSpeedUp` off (SPEED_UP_BASELINE) no row carries `speedUp`.
         expect([name, counted.AncestryUnknown ?? 0]).toEqual([name, BASELINE ? 0 : unknownRows[name]]);
       }
@@ -850,8 +878,12 @@ describe('the reads and requests of the speed-up at a volume like production (Po
       figures['POST incoming/:txid/speed-up, 24 ancestors of 15,987 bytes'] = only(prepared);
       figures['POST submit of the child, waiting 300 ms for the broadcaster'] = only(waiting);
       figures['POST submit of the child, without the wait'] = only(own);
-      holds('POST incoming/:txid/speed-up, 24 ancestors of 15,987 bytes, slowest request', prepared.slowestMs);
-      holds('POST submit of the child, without the wait, slowest request', own.slowestMs);
+      holds(
+        'POST incoming/:txid/speed-up, 24 ancestors of 15,987 bytes, slowest request',
+        prepared.slowestMs,
+        prepared.slowestSplit,
+      );
+      holds('POST submit of the child, without the wait, slowest request', own.slowestMs, own.slowestSplit);
     }, 600_000);
 
     it('prepares and submits a speed-up of a payment with 1,000 spendable outputs in time, up to 1,000 sat/vB', async () => {
@@ -982,7 +1014,7 @@ describe('the reads and requests of the speed-up at a volume like production (Po
         ['POST submit of an ordinary payment, without the wait', paymentOwn],
       ] as const) {
         figures[name] = only(figure);
-        holds(`${name}, slowest request`, figure.slowestMs);
+        holds(`${name}, slowest request`, figure.slowestMs, figure.slowestSplit);
       }
     }, 600_000);
   });
