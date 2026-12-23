@@ -103,21 +103,36 @@ async function main(): Promise<void> {
     staleInputs: (runner, { txids }) => new SpendTransaction(runner as never, REGTEST).staleInputs(txids),
   };
 
-  /** Runs a read once to warm up and `runs` times on a runner that counts statements. */
+  /**
+   * Runs a read once to warm up and `runs` times on a runner that counts statements and times each of them as the
+   * service runs it: from handing it to the database client to the rows it answers (docs/100-ms-rule.md, section 1:
+   * a statement behind a call that alone takes longer than 100 ms breaks the rule).
+   */
   async function measure(name: string, args: unknown, runs: number) {
     await reads[name](api, args);
     const times: number[] = [];
+    const statementTimes: number[] = [];
     let statements = 0;
     for (let run = 0; run < runs; run++) {
       let count = 0;
-      const runner = { query: (sql: string, parameters?: unknown[]) => (count++, api.query(sql, parameters)) };
+      const runner = {
+        query: async (sql: string, parameters?: unknown[]) => {
+          count++;
+          const at = performance.now();
+          try {
+            return await api.query(sql, parameters);
+          } finally {
+            statementTimes.push(performance.now() - at);
+          }
+        },
+      };
       const start = performance.now();
       await reads[name](runner, args);
       times.push(performance.now() - start);
       statements = count;
       sampleHeap();
     }
-    return { statements, times };
+    return { statements, times, statementTimes };
   }
 
   const answer = (id: number, body: Record<string, unknown>) => process.send?.({ id, ...body });

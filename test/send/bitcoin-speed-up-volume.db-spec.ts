@@ -25,9 +25,11 @@ import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 // this one, whose heap holds jest and its TypeScript compiler. It times the whole requests as section 2 says (from the
 // request line and headers received to the last byte of the answer handed to the transport) and the reads alone (the
 // statements behind the calls), each `RUNS` times after one warm-up. As section 1 says, every single request counts
-// and one that takes longer than 100 ms breaks the rule: the test fails when a timed request or read, other than the
-// submits that wait for the broadcaster, takes more than 100 ms. `SPEED_UP_VOLUME=1` prints the figures (statements,
-// the slowest and fastest run, the plans' execution times, the app's heap). `SPEED_UP_BASELINE=1` with
+// and one that takes longer than 100 ms breaks the rule, as does a statement behind a call that alone takes longer: the
+// test fails when a timed request, read or statement (each statement timed in the app's process as the service runs it,
+// and the level statements also by EXPLAIN ANALYZE inside Postgres), other than the submits that wait for the
+// broadcaster, takes more than 100 ms, and the failure names the case, the value and the bound. Every run prints the
+// figures (statements, the slowest and fastest run, the plans' execution times, the app's heap). `SPEED_UP_BASELINE=1` with
 // `-t 'answers POST account'` times the same `POST account` cases with `bitcoinSpeedUp` off in the app's process
 // (develop's answer for the same history rows), the share of the time that is not this feature's.
 
@@ -126,13 +128,42 @@ describe('the reads and requests of the speed-up at a volume like production (Po
   type Read = { read: string; args: Record<string, unknown> };
   const parentsOf = (tips: string[]): Read => ({ read: 'speedUpParents', args: { tips, limit: MAX_ANCESTOR_COUNT } });
 
-  /** Runs `read` in the app's process once to warm up and `RUNS` times, counting statements; answers the figures. */
-  async function measure({ read, args }: Read): Promise<Required<Figure> & { runsMs: number[] }> {
-    const { statements, times } = (await ask('measure', { read, args, runs: RUNS })) as {
+  /**
+   * Runs `read` in the app's process once to warm up and `RUNS` times, counting statements and timing each of them as
+   * the service runs it; answers the figures.
+   */
+  async function measure({
+    read,
+    args,
+  }: Read): Promise<Required<Figure> & { runsMs: number[]; slowestStatementMs: number }> {
+    const { statements, times, statementTimes } = (await ask('measure', { read, args, runs: RUNS })) as {
       statements: number;
       times: number[];
+      statementTimes: number[];
     };
-    return { statements, slowestMs: Math.max(...times), fastestMs: Math.min(...times), runsMs: times };
+    return {
+      statements,
+      slowestMs: Math.max(...times),
+      fastestMs: Math.min(...times),
+      runsMs: times,
+      slowestStatementMs: Math.max(...statementTimes),
+    };
+  }
+
+  /**
+   * Holds a timed value to the bound (docs/100-ms-rule.md, sections 1 and 2): `what` names the case and the value, and a
+   * failure says both with the time and the bound, so a failed run carries its figures.
+   */
+  function holds(what: string, ms: number): void {
+    if (!(ms <= BOUND_MS)) {
+      throw new Error(`${what}: ${ms.toFixed(1)} ms, more than the bound of ${BOUND_MS} ms`);
+    }
+  }
+
+  /** Holds a read measured by `measure`: its slowest run and its slowest statement. */
+  function holdsRead(what: string, figure: { slowestMs: number; slowestStatementMs: number }): void {
+    holds(`${what}, slowest read`, figure.slowestMs);
+    holds(`${what}, slowest statement of the read`, figure.slowestStatementMs);
   }
 
   /** The plan of a statement: its execution time, the indexes it scans and whether it read the heap for them. */
@@ -378,10 +409,9 @@ describe('the reads and requests of the speed-up at a volume like production (Po
     if (app && app.exitCode === null && app.signalCode === null) {
       app.kill('SIGKILL');
     }
-    if (process.env.SPEED_UP_VOLUME) {
-      // Rounded to 0.1 ms only here; every assertion compares the unrounded times.
-      console.log(JSON.stringify(figures, (_key, value) => (typeof value === 'number' ? round(value) : value), 1));
-    }
+    // Every run prints its figures, a failed one too. Rounded to 0.1 ms only here; every assertion compares the
+    // unrounded times.
+    console.log(JSON.stringify(figures, (_key, value) => (typeof value === 'number' ? round(value) : value), 1));
     await api?.destroy();
     await owner?.destroy();
   }, 30_000);
@@ -536,7 +566,7 @@ describe('the reads and requests of the speed-up at a volume like production (Po
           }
           figures[`speedUpParents ${rows} rows x ${depth}`] = { before, after, unfinished: unfinished.size };
           expect(after.statements).toBeLessThanOrEqual(depth + 2);
-          expect(after.slowestMs).toBeLessThanOrEqual(BOUND_MS);
+          holdsRead(`speedUpParents ${rows} rows x ${depth}`, after);
         }, 600_000);
       }
     }
@@ -562,7 +592,8 @@ describe('the reads and requests of the speed-up at a volume like production (Po
       };
       // The rows, their parents, the parents' inputs (in blocks), the out-of-date versions.
       expect([within.statements, over.statements]).toEqual([4, 4]);
-      expect([within.slowestMs, over.slowestMs].every((ms) => ms <= BOUND_MS)).toBe(true);
+      holdsRead('speedUpParents 100 rows x 1 unconfirmed parent (200)', within);
+      holdsRead('speedUpParents 100 rows x 2 unconfirmed parents (beyond 250)', over);
     }, 600_000);
 
     it('reads at most 125 kB of transactions for all rows in time, and leaves the rows beyond unfinished', async () => {
@@ -585,7 +616,8 @@ describe('the reads and requests of the speed-up at a volume like production (Po
         ...beyond,
         unfinished: cutOff.length,
       };
-      expect([within.slowestMs, beyond.slowestMs].every((ms) => ms <= BOUND_MS)).toBe(true);
+      holdsRead('speedUpParents 100 rows x 1 parent of 1,136 bytes', within);
+      holdsRead('speedUpParents 100 rows x 1 parent of 9,353 bytes (beyond 125 kB)', beyond);
     }, 600_000);
 
     it('reads rows of many confirmed inputs in time: 100 x 14 in full, 100 x 26, 49 and 200 up to the lookups', async () => {
@@ -620,7 +652,12 @@ describe('the reads and requests of the speed-up at a volume like production (Po
           level,
         };
         expect(figure.statements).toBe(3);
-        expect([figure.slowestMs, level.executionMs].every((ms) => ms <= BOUND_MS)).toBe(true);
+        holdsRead(`speedUpParents 100 rows x ${inputs} confirmed inputs`, figure);
+        // The level statement's own execution inside Postgres, as EXPLAIN ANALYZE reports it.
+        holds(
+          `speedUpParents 100 rows x ${inputs} confirmed inputs, level statement (EXPLAIN ANALYZE)`,
+          level.executionMs,
+        );
       }
     }, 600_000);
 
@@ -650,9 +687,14 @@ describe('the reads and requests of the speed-up at a volume like production (Po
       };
       figures['outgoingOfAccount 50 rows'] = outgoing;
       figures['lockOutgoing'] = locked;
-      for (const each of [outgoing, locked]) {
+      for (const [name, each] of [
+        ['outgoingOfAccount 50 rows', outgoing],
+        ['lockOutgoing', locked],
+      ] as const) {
         expect(each.plan.indexes).toContain('PK_btc_utxo');
-        expect([each.off.slowestMs, each.on.slowestMs, each.plan.executionMs].every((ms) => ms <= BOUND_MS)).toBe(true);
+        holdsRead(`${name}, spentOnward not read`, each.off);
+        holdsRead(`${name}, spentOnward read`, each.on);
+        holds(`${name}, statement (EXPLAIN ANALYZE)`, each.plan.executionMs);
       }
     }, 600_000);
 
@@ -668,7 +710,8 @@ describe('the reads and requests of the speed-up at a volume like production (Po
           plan: await plan(stale(count)),
         };
         figures[`staleInputs ${count}`] = figure;
-        expect([figure.run.slowestMs, figure.plan.executionMs].every((ms) => ms <= BOUND_MS)).toBe(true);
+        holdsRead(`staleInputs ${count}`, figure.run);
+        holds(`staleInputs ${count}, statement (EXPLAIN ANALYZE)`, figure.plan.executionMs);
       }
     }, 600_000);
   });
@@ -706,7 +749,7 @@ describe('the reads and requests of the speed-up at a volume like production (Po
           runsMs: figure.runsMs,
           reasons: counted,
         };
-        expect([name, figure.slowestMs <= BOUND_MS]).toEqual([name, true]);
+        holds(`POST account: ${name}, slowest request`, figure.slowestMs);
         // With `bitcoinSpeedUp` off (SPEED_UP_BASELINE) no row carries `speedUp`.
         expect([name, counted.AncestryUnknown ?? 0]).toEqual([name, BASELINE ? 0 : unknownRows[name]]);
       }
@@ -807,7 +850,8 @@ describe('the reads and requests of the speed-up at a volume like production (Po
       figures['POST incoming/:txid/speed-up, 24 ancestors of 15,987 bytes'] = only(prepared);
       figures['POST submit of the child, waiting 300 ms for the broadcaster'] = only(waiting);
       figures['POST submit of the child, without the wait'] = only(own);
-      expect([prepared.slowestMs, own.slowestMs].every((ms) => ms <= BOUND_MS)).toBe(true);
+      holds('POST incoming/:txid/speed-up, 24 ancestors of 15,987 bytes, slowest request', prepared.slowestMs);
+      holds('POST submit of the child, without the wait, slowest request', own.slowestMs);
     }, 600_000);
 
     it('prepares and submits a speed-up of a payment with 1,000 spendable outputs in time, up to 1,000 sat/vB', async () => {
@@ -938,7 +982,7 @@ describe('the reads and requests of the speed-up at a volume like production (Po
         ['POST submit of an ordinary payment, without the wait', paymentOwn],
       ] as const) {
         figures[name] = only(figure);
-        expect([name, figure.slowestMs <= BOUND_MS]).toEqual([name, true]);
+        holds(`${name}, slowest request`, figure.slowestMs);
       }
     }, 600_000);
   });
