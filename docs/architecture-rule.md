@@ -127,8 +127,8 @@ item of this list):
     of the pay request at the URL of the scanned text, then the `GET` of the callback it names, only on the same origin,
     without user info, and with only `amount` added. Host from `SPARK_LNURL_DIRECT_HOSTS` of `@dfx.swiss/wallet` per environment, the
     answers used only for the comparison with the package.
-  - **D2, Lightning addresses and LNURL-pay of any host:** "the device fetches pay request and invoice from the scanned
-    host and pays exactly that invoice": the `GET` of the pay request at the host named in the scanned text and, once
+  - **D2, Lightning addresses and LNURL-pay of any host:** the device fetches the pay request from the scanned host,
+    fetches the invoice from the callback that pay request names, and pays exactly that invoice: the `GET` of the pay request at the host named in the scanned text and, once
     the user entered the amount, the `GET` of the callback it names with only `amount` added, to a callback URL without
     user info, on the origin of the pay request or on another host that is itself a public name over https on the
     default port; a local host of `loc` only on the pay request's origin (DFXswiss/packages#399). The invoice is the destination the device hands to wallet-api and the only one it signs.
