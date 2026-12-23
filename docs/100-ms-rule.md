@@ -99,12 +99,17 @@ staff member opened every page of the app: the app called only `GET /v1/wallet/c
   8.0 ms, the test process 0 ms, 4 ticks at nice <= 0, iowait 0, steal 0. On `9381643` the same request with 100 rows
   x 1 parent of 9,353 bytes took 163.4 ms once, without a split. On the CI's runners (heavy run 51421961995 of
   `.github/workflows/wallet-api-heavy.yml` on `8011f76`, GitHub-hosted runner, the volume test in the in-band run of
-  the whole sync suite, its first execution there) two requests failed the bound: `POST account` with 100 rows x 200
-  confirmed inputs (beyond 1,500 lookups) took 113.7 ms, its split: wall 113.7 ms, the app's process 11.6 ms of CPU,
-  its main thread 11.0 ms; `POST incoming/:txid/speed-up` of a child of a parent with 24 ancestors of 15,987 bytes took
-  180.7 ms, its split with garbage collection events. The cause is not established. Missing: repeated runs of the
-  volume test on the CI's runners (at least 15) and a trace of where the wall time beyond the CPU time goes. The volume
-  test can fail on it. No pull request repairs it yet: issue #251.
+  the whole sync suite, its first execution there) the same request with 100 rows x 200 confirmed inputs (beyond 1,500
+  lookups) took 113.7 ms once, its split: wall 113.7 ms, the app's process 11.6 ms of CPU, its main thread 11.0 ms.
+  The cause is not established. Missing: repeated runs of the volume test on the CI's runners (at least 15) and a trace
+  of where the wall time beyond the CPU time goes. The volume test can fail on it. No pull request repairs it yet:
+  issue #251.
+- Known violations: `POST /v1/wallet/bitcoin/:blockchain/incoming/:txid/speed-up` of a child of a parent with 24
+  ancestors of 15,987 bytes took 180.7 ms once, in the same heavy run 51421961995 on `8011f76` (GitHub-hosted runner,
+  `test/send/bitcoin-speed-up-volume.db-spec.ts` in the in-band run of the whole sync suite), without a split recorded
+  in figures; the test's output named garbage collection events in it. The cause is not established. Missing:
+  repeated runs of the volume test on the CI's runners (at least 15) with the split of each slow request, and a trace.
+  The volume test can fail on it. No pull request repairs it yet: issue #258.
 - Open calls: the live account events, `GET /v1/wallet/spark/sign-requests` with `waitSeconds`,
   `GET /v1/wallet/history/export/cointracking`, `GET /v1/wallet/history/:id/receipt` and
   `GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt` (section 3).
