@@ -3,11 +3,10 @@
 This is the decision record of the rule in this repository. [CONTRIBUTING.md](../CONTRIBUTING.md) states it in its
 section "Every API call within 100 ms", and every review checks it.
 
-## The owner's words
+## Scope
 
-> die 100 ms regel will ich auch für app.dfx.swiss
-
-> Ich will keine RUnner Schwankungs ausreden, ich will eine top performante api
+The 100 ms rule applies to app.dfx.swiss in full, and so to every call of this service that app.dfx.swiss sends. The
+API is built to be fast: the noise of CI runners never excuses a call over the bound.
 
 The rule is the one of agent.dfx.swiss, carried over as it is written there (DFXswiss/agent, rule E-87 and its
 ADR-1191, "every API call answers within 100 ms"). DFXswiss/app holds the same rule for its pages
@@ -82,7 +81,26 @@ Measured 2026-12-17 on `develop` (b1b46a3) in the full-stack harness of DFXswiss
 staff member opened every page of the app: the app called only `GET /v1/wallet/config`, which answered in 6.1 to
 6.7 ms in the browser through front-api.
 
-- Known violations: none measured.
+- Known violations: `POST /v1/wallet/bitcoin/:blockchain/submit` waits inside the request for the broadcaster, up to
+  `DEFAULT_SUBMIT_TIMING.waitMs` (5,000 ms), for every payment; with the wait set to 300 ms and no broadcaster it took
+  307.0 to 313.8 ms for an ordinary payment, and 5.0 to 6.7 ms with the wait set to 0
+  (`test/send/bitcoin-speed-up-volume.db-spec.ts` on `e32b3b5`, 300,000 rows per table). No pull request repairs it
+  yet: issue #248.
+- Known violations: `POST /v1/wallet/bitcoin/:blockchain/account` writes on every request (`requestWatchedAddresses`
+  in `src/bitcoin/chain/chain.store.ts` sets `last_requested_at`), so its COMMIT waits for the WAL flush; with
+  `bitcoinSpeedUp` off one request took 137.1 ms, its COMMIT 123.1 ms with 12 ticks of iowait, once in 70 baseline
+  runs (`test/send/bitcoin-speed-up-volume.db-spec.ts` with `SPEED_UP_BASELINE=1` on `1b24cc7`, 300,000 rows per
+  table, a work VM of 1 core). The baseline test holds this request to 100 ms and can fail on it. No pull request
+  repairs it yet: issue #250.
+- Known violations: `POST /v1/wallet/bitcoin/:blockchain/account` with `bitcoinSpeedUp` on took 110.5 ms once, in run
+  15 of 15 (`test/send/bitcoin-speed-up-volume.db-spec.ts` on `952a801`, 300,000 rows per table, a work VM of 1 core and
+  2 GiB shared by the app, the test and Postgres 16); its recorded split: the main thread ran 15.3 ms and waited 89.0 ms
+  for the core, the app's other threads ran 41.2 ms, one major garbage collection of 17.0 ms, the Postgres backend
+  8.0 ms, the test process 0 ms, 4 ticks at nice <= 0, iowait 0, steal 0. On `9381643` the same request with 100 rows
+  x 1 parent of 9,353 bytes took 163.4 ms once, without a split. The cause is not established. Missing: the job "Sync
+  tests" of `.github/workflows/wallet-api-heavy.yml`, started by a person on the CI's runners and repeated (at least
+  15 runs), which would also execute the merged volume test for the first time; it needs a time limit that lets the
+  job finish (#249). The volume test can fail on it. No pull request repairs it yet: issue #251.
 - Open calls: the live account events, `GET /v1/wallet/spark/sign-requests` with `waitSeconds`,
   `GET /v1/wallet/history/export/cointracking`, `GET /v1/wallet/history/:id/receipt` and
   `GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt` (section 3).

@@ -65,6 +65,38 @@ describe('the codes of the payment routes', () => {
     }
   });
 
+  // Clients show the sentence or key on it: the exact text and retry hint of each speed-up code whose sentence names
+  // its causes (README.md "Speed up a transaction").
+  it('answers the speed-up codes with these exact sentences and retry hints', () => {
+    const codes = ['PaymentSpentOnward', 'FeeRateTooLow', 'ParentReplaced', 'AncestryUnknown', 'ParentFeeSufficient'];
+    expect(Object.fromEntries(codes.map((code) => [code, WALLET_ERROR_CATALOG[code]]))).toEqual({
+      PaymentSpentOnward: {
+        userMessage:
+          'Another payment spends or is about to spend an output of this payment, so it cannot be sped up now.',
+        retryable: false,
+      },
+      FeeRateTooLow: {
+        userMessage: 'This fee rate is too low for this speed-up. Please choose at least the rate named.',
+        retryable: false,
+      },
+      ParentReplaced: {
+        userMessage:
+          'This transaction cannot be sped up: it left the mempool, or its sender replaced it or is replacing it with another version.',
+        retryable: false,
+      },
+      AncestryUnknown: {
+        userMessage:
+          'The fees of this transaction and of the unconfirmed transactions it depends on are not all known yet. Please try again in a few minutes.',
+        retryable: true,
+      },
+      ParentFeeSufficient: {
+        userMessage:
+          "This fee rate is not higher than the transaction's current fee rate. Please choose a higher fee rate.",
+        retryable: false,
+      },
+    });
+  });
+
   it('tells a fee that also pays for unconfirmed parents (packageFee above 0) with its own sentence', () => {
     const entry = WALLET_ERROR_CATALOG.FeeExceedsAmount;
     expect(walletError(422, 'FeeExceedsAmount', { packageFee: 525 }).getResponse()).toEqual({

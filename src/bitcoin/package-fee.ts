@@ -15,7 +15,10 @@ export const MAX_ANCESTOR_VSIZE = 101_000;
 /** An unconfirmed transaction the payment would depend on, as the sync service stored it. */
 export type MempoolAncestor = {
   txid: string;
-  /** Sats; null when the sync service could not learn it (counted as 0: the payment then pays for all of it). */
+  /**
+   * Sats; null when the sync service could not learn it. {@link packageFeeDeficit} (`POST prepare`) counts it as 0, so
+   * the payment then pays for all of it; the two speed-up routes refuse it (`AncestryUnknown`).
+   */
   fee: number | null;
   vsize: number;
   /** The txids of its own unconfirmed parents (each one a key of the same map). */

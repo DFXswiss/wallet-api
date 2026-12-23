@@ -85,6 +85,14 @@ export function feeRateOf(fee: number, vsize: number): number {
 }
 
 /**
+ * The rate `fee` pays for `vsize`, rounded down to a {@link FEE_RATE_STEP_SAT_PER_VB}: a rate it reaches. An integer
+ * quotient is exact in floating point, so a fee that pays exactly a step is that step.
+ */
+export function reachedFeeRateOf(fee: number, vsize: number): number {
+  return rateOfSteps(Math.floor((fee * STEPS_PER_SAT_PER_VB) / vsize));
+}
+
+/**
  * The bounds of a custom fee rate (feature `customFeeRate`), from the rates the stored estimates give (or the fallback
  * rates): `min` is the relay minimum, `max` is five times `fast`, at least 10 and at most
  * {@link MAX_FEE_RATE_SAT_PER_VB}. Above `max` a payment would pay far more than the network asks for the next block,

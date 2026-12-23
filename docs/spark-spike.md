@@ -18,6 +18,9 @@ Owner decision of 2026-12-01:
   DFX's own chain data. As built in S2, the SDK's chain service answers tip and fee rates from the rows the Bitcoin
   part of the sync service keeps (DFX's Electrum) and refuses every other lookup, so on-chain deposits and withdrawals
   stay off; see the S2 row of section 7.
+  "Only the sync service" compares it with wallet-api, the passkey wallet and the app, the programs the architecture
+  rule covers; the self-hosted LNURL server of the Lightning address is a separate program outside that scope and
+  talks to the SSP and Breez itself ([lightning-address.md](lightning-address.md), section 1).
 - **The device signs.** The two signers the SDK gets are proxies: every signer call becomes a row, the device reads it
   through wallet-api, checks it, signs locally and writes the answer through wallet-api. The device signs with
   `defaultExternalSigners(mnemonic, null, 'mainnet', 1)` of the SDK's WebAssembly, which only computes; step S3
@@ -120,7 +123,16 @@ Every argument and result made the JSON round trip unchanged, so the signer call
 Consequences for the build:
 
 - The proxy answers `getIdentityPublicKey` from the registered Spark identity and caches leaf public keys: no device
-  round trip for public data. That leaves the operator authentication (once per operator session; sessions are cached
+  round trip for public data a device has answered once. A leaf key is a function of the identity and the leaf id
+  alone: the SDK's signer (`spark_signer_adapter.rs`, `signing_path`) reads only `id` of its argument and derives the
+  key at `<account master>/1'/<first four bytes of SHA-256 of the id, mod 2^31>'`, under the account master whose
+  `0'` child is the identity key. The cache therefore has two levels: a map per wallet instance, and the table
+  `spark_leaf_key` of the sync service, by wallet account, identity public key of the session and leaf id
+  (`spark-leaf-key-store.ts`, migration `1799450000000-SparkLeafKey`), which outlives a restart of the sync service
+  and a reopen of the wallet. It stores the device's answer in its wire form, only an answer that is a compressed
+  secp256k1 key, never a refusal or a timeout; a missing, malformed or unreadable row asks the device, and a failed
+  write is logged and changes nothing. The job `spark.purge` deletes a row 30 days after it was stored, so rows of
+  leaves the wallet no longer holds do not grow without limit; a leaf still held is asked for once more. That leaves the operator authentication (once per operator session; sessions are cached
   by the SDK's session store) and the real signing calls.
 - A claim asks for the public key of every leaf it brings, one after the other (`sign_claim_refunds`,
   `spark/src/services/transfer.rs`), right after its `prepareClaim`, which names the same leaves (`nodeId`, the id
@@ -161,6 +173,8 @@ transfer and its claim with delayed `prepareTransfer`, `signFrost` and `prepareC
 - **Webhooks.** Breez can notify a server of incoming payments (`registerWebhook`). That would be inbound traffic to
   the sync service, not to wallet-api. The first build uses polling (`syncWallet` while a device session is live); a
   webhook is a later, separate decision.
+
+The wallet's own Lightning address is described in [lightning-address.md](lightning-address.md).
 
 ## 6. What the device can check before it signs
 

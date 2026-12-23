@@ -15,6 +15,7 @@ import {
   transferLeafIds,
 } from './sign-context';
 import { decodeSparkValue, encodeSparkValue } from './spark-codec';
+import { type StoredLeafKeys, isStorableLeafId } from './spark-leaf-key-store';
 import type { SdkSignerObject } from './sdk-port';
 
 /**
@@ -612,15 +613,24 @@ export function digestPathRefusal(path: unknown): string | undefined {
  * labelled with `job()`, the wallet's current job, except the operator login, which is always `session`, and except
  * what the proxy refuses itself, without a sign request (below).
  *
+ * The leaf key cache has two levels: a map that lives as long as this wallet's instance, and, with `storedLeafKeys`,
+ * the table `spark_leaf_key` (`spark-leaf-key-store.ts`), by account, identity public key of the session and leaf id,
+ * which outlives a restart of the sync service and a reopen of the wallet. A leaf found in neither goes to the device
+ * exactly as before; its answer is kept in both, in the table only when it is a leaf public key. A refusal or a
+ * timeout throws as before and is kept nowhere. A failed or malformed read of the table asks the device, and a failed
+ * write is logged, so the table never fails a call (`StoredLeafKeys`). For one identity the SDK's signer derives the
+ * key from the leaf id alone (docs/spark-spike.md, section 4), so a stored key is the device's answer.
+ *
  * Early leaf keys: SDK 0.28.3 asks for the public key of each leaf a claim brings one after the other, each waiting for
  * the device (`sign_claim_refunds`), also in the claim that ends a leaf swap inside a send. Its `prepareClaim` names
- * those leaves already, so when the proxy forwards a `prepareClaim` in a claim job (`CLAIM_JOBS`), it asks the device
- * for the keys of the leaves it does not know yet as soon as the `prepareClaim` row is written: as the job and job
- * reference of that `prepareClaim`, taken when it was called, in rounds of at most `MAX_EARLY_KEY_REQUESTS`, the next
- * once the `prepareClaim` and every request of the round before are answered. A key call for a leaf whose key is on its way waits for that request, so no leaf is asked for twice at
- * once. An early request that fails (refused, timed out, the bridge stopped) is not remembered and fails nothing: the
- * SDK's own call then asks the device as without it, and no further early request of that claim is started. A
- * `prepareClaim` the proxy refuses itself makes no early request; only public keys are asked for early.
+ * those leaves already, so when the proxy forwards a `prepareClaim` in a claim job (`CLAIM_JOBS`), it looks up the keys
+ * of the leaves not in memory as soon as the `prepareClaim` row is written, in the same order as a key call (the
+ * table, then the device): as the job and job reference of that `prepareClaim`, taken when it was called, in rounds of
+ * at most `MAX_EARLY_KEY_REQUESTS`, the next once the `prepareClaim` and every lookup of the round before are answered.
+ * A key call for a leaf whose key is on its way waits for that lookup, so no leaf is asked for twice at once. An early
+ * request that fails (refused, timed out, the bridge stopped) is not remembered and fails nothing: the SDK's own call
+ * then asks the device as without it, and no further early request of that claim is started. A `prepareClaim` the
+ * proxy refuses itself makes no early request; only public keys are asked for early.
  */
 export function proxySigners(
   bridge: SignBridge,
@@ -640,6 +650,8 @@ export function proxySigners(
   // The clock of the time checks: the timestamp of a login challenge (`loginChallengeRefusal`) and of the register
   // message of the job `address` (`lnurlSignRefusal`).
   now: () => number = Date.now,
+  // The second level of the leaf key cache (see above); without it the keys live only as long as this instance.
+  storedLeafKeys?: StoredLeafKeys,
 ): { breez: SdkSignerObject; spark: SdkSignerObject; namePackage: (leafIds: readonly string[]) => void } {
   const leafKeys = new Map<unknown, unknown>();
   // The key requests of leaves that are on their way to the device, by leaf id. An early one (`early`) never rejects:
@@ -648,11 +660,19 @@ export function proxySigners(
   // has ended, so a leaf has at most one request on its way.
   const keyRequests = new Map<unknown, { early: boolean; done: Promise<unknown> }>();
   const sameJob = (a: SignJob, b: SignJob) => a.job === b.job && a.jobRef === b.jobRef;
-  // Asks the device for the key of one leaf as `labelled` and keeps a fresh answer in memory. A refusal or a timeout
-  // throws, and nothing is kept.
+  // The key of one leaf that is not in memory: the stored key (the second level, above), else the device, asked as
+  // `labelled`. Either is kept in memory, and a fresh answer is stored as well. A refusal or a timeout throws, and
+  // nothing is kept.
   const deviceKey = async (leafId: unknown, args: unknown[], labelled: SignJob): Promise<unknown> => {
+    const persisted = storedLeafKeys && isStorableLeafId(leafId) ? storedLeafKeys : undefined;
+    const stored = await persisted?.read(accountId, identityPublicKey, leafId as string);
+    if (stored !== undefined) {
+      leafKeys.set(leafId, stored);
+      return stored;
+    }
     const key = await bridge.call(accountId, labelled, 'spark', 'getPublicKeyForLeaf', args);
     leafKeys.set(leafId, key);
+    await persisted?.write(accountId, identityPublicKey, leafId as string, key);
     return key;
   };
   const track = (leafId: unknown, early: boolean, request: Promise<unknown>): Promise<unknown> => {
