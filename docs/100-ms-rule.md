@@ -99,8 +99,9 @@ staff member opened every page of the app: the app called only `GET /v1/wallet/c
   for the core, the app's other threads ran 41.2 ms, one major garbage collection of 17.0 ms, the Postgres backend
   8.0 ms, the test process 0 ms, 4 ticks at nice <= 0, iowait 0, steal 0. On `9381643` the same request with 100 rows
   x 1 parent of 9,353 bytes took 163.4 ms once, without a split. The cause is not established. Missing: the job "Sync
-  tests" of `.github/workflows/wallet-api-heavy.yml` on the CI's runners, repeated, which also executes the merged
-  volume test for the first time (#249). The volume test can fail on it. No pull request repairs it yet: issue #251.
+  tests" of `.github/workflows/wallet-api-heavy.yml`, started by a person on the CI's runners and repeated (at least
+  15 runs), which would also execute the merged volume test for the first time; it needs a time limit that lets the
+  job finish (#249). The volume test can fail on it. No pull request repairs it yet: issue #251.
 - Open calls: the live account events, `GET /v1/wallet/spark/sign-requests` with `waitSeconds`,
   `GET /v1/wallet/history/export/cointracking`, `GET /v1/wallet/history/:id/receipt` and
   `GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt` (section 3).
