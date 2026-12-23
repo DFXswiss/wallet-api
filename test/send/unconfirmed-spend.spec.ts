@@ -63,7 +63,7 @@ describe('the fee a payment adds for its unconfirmed ancestors (child pays for p
   });
 
   it('never lets the surplus of a high-fee ancestor that miners take alone pay for a low-fee one behind it', () => {
-    // Review 1, defect 1: Y 100 vB at 100 sat/vB; X spends Y, 100 vB at 1 sat/vB; the payment at 10 sat/vB. Miners
+    // Y 100 vB at 100 sat/vB; X spends Y, 100 vB at 1 sat/vB; the payment at 10 sat/vB. Miners
     // take Y alone; X stays and lacks 9 sat/vB × 100 vB.
     const entries = mempool(ancestor('y', 10_000, 100), ancestor('x', 100, 100, ['y']));
     expect(packageFeeDeficit(entries, 110, 10)).toEqual({ fee: 900, ancestorCount: 2, ancestorVsize: 100 });
@@ -189,7 +189,7 @@ describe('coin selection with unconfirmed outputs', () => {
   });
 
   it('pays with inputs whose deficit drops when one more is added, instead of flipping to InsufficientFunds', async () => {
-    // Review 1, defect 2: X (1000 vB, fee 0) holds 41,000 sat of the wallet; Z spends X (100 vB, fee 100,000) and
+    // X (1000 vB, fee 0) holds 41,000 sat of the wallet; Z spends X (100 vB, fee 100,000) and
     // holds 10,000 sat. X alone needs 2,000 sat for X; with Z, miners take X and Z without the payment, so nothing.
     const x = 'a'.repeat(64);
     const z = 'b'.repeat(64);
@@ -312,7 +312,7 @@ describe('prepare from unconfirmed outputs (the refund of a cancelled payment)',
   });
 
   it('reports no packageFee when the output is unconfirmed but no unconfirmed ancestor is stored', async () => {
-    // Review 1 of packages#346: btc_utxo still says unconfirmed, btc_transaction already has the block (or no row).
+    // btc_utxo still says unconfirmed, btc_transaction already has the block (or no row).
     const { service, store, refund } = unconfirmedOnly(10_000);
     store.mempool.delete(refund.txid);
     const prepared = await service.prepare(ACCOUNT, REGTEST, prepareDto({ amount: '30000', includeUnconfirmed: true }));
@@ -322,7 +322,7 @@ describe('prepare from unconfirmed outputs (the refund of a cancelled payment)',
   });
 
   it('never spends an output whose unconfirmed ancestry has parents the sync service never stored', async () => {
-    // Review 1, defect 3: an incoming payment whose sender's transaction spends unconfirmed outputs that touch no
+    // An incoming payment whose sender's transaction spends unconfirmed outputs that touch no
     // wallet address. Neither their fee nor the chain limits can be known, so it waits for its confirmation.
     const { service, store, refund } = unconfirmedOnly(10_000);
     store.mempool.set(refund.txid, { ...ancestor(refund.txid, 10_000, 141), unknownParents: true });

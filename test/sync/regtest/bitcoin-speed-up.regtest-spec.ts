@@ -446,14 +446,14 @@ describe('speeding up a transaction against regtest (wallet-api, sync service, e
     running = await startSyncService();
     await waitFor('the payment confirmed', async () => (await outgoing(payment.txid))?.status === 'confirmed');
     await waitFor('the speed-up refused', async () => (await outgoing(faster.txid))?.status === 'rejected');
-    // By the node, or by the sync service once it saw the payment in the block first (Review 2, F1).
+    // By the node, or by the sync service once it saw the payment in the block first.
     expect((await outgoing(faster.txid)).last_error).toMatch(/missingorspent|missing-inputs|bad-txns|superseded/);
     expect(await code(() => speedUp(payment.txid, 6))).toEqual({ status: 409, code: 'PaymentAlreadyConfirmed' });
     expect(await viewOf(payment.txid)).toMatchObject({ status: 'confirmed', currentTxid: payment.txid });
     expect(mempool()).not.toContain(faster.txid);
   });
 
-  it('answers the older speed-up a miner took while a newer one was out, everywhere (Review 2, F1)', async () => {
+  it('answers the older speed-up a miner took while a newer one was out, everywhere', async () => {
     mine(1, minerAddress);
     await fund(addressOf(0, 15), '0.5');
     const payment = await pay([addressOf(0, 15)], 15);
@@ -544,7 +544,7 @@ describe('speeding up a transaction against regtest (wallet-api, sync service, e
     const address = addressOf(0, 7);
     const parent = cli('-rpcwallet=t', '-named', 'sendtoaddress', `address=${address}`, 'amount=0.3', 'fee_rate=1');
     await synced(parent, false, address);
-    // A child prepared at another rate first: the second prepare supersedes it (Review 2, F3).
+    // A child prepared at another rate first: the second prepare supersedes it.
     const superseded = await patiently(() =>
       service.prepareChildPaysForParent(ACCOUNT, REGTEST, parent, { addresses: [address], feeRateSatPerVb: 8 }),
     );

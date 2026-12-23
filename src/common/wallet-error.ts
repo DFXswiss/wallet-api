@@ -6,15 +6,23 @@ export type WalletErrorBody = {
   code: string;
   /** The code. Released clients compare it; the sentence for the user is `userMessage`. */
   message: string;
-  /** For the codes of the payment routes (`WALLET_ERROR_CATALOG`): a sentence meant for the user. */
+  /** For the codes of `WALLET_ERROR_CATALOG`, on whichever route answers them: a sentence meant for the user. */
   userMessage?: string;
-  /** For the codes of the payment routes: whether the same request can succeed when it is sent again. */
+  /** For the codes of `WALLET_ERROR_CATALOG`: whether the same request can succeed when it is sent again. */
   retryable?: boolean;
-  /** For `PaymentUnresolved`: the prepared payment that is still being sent. */
+  /** For `PaymentUnresolved`: the prepared payment that is still being sent, when it has one. */
   prepareId?: string;
-  /** For `FeeRateOutOfRange`: the lowest fee rate in sat/vB that a custom rate may have. */
+  /**
+   * For `FeeRateOutOfRange`: the lowest fee rate in sat/vB that a custom rate may have, or, from the outgoing speed-up,
+   * the lowest step from its floor up that its rate guards do not refuse. For `FeeRateTooLow`: the lowest 0.1 step
+   * from the requested rate up that the rate guards of the speed-up do not refuse (no lower bound of the accepted
+   * rates).
+   */
   min?: number;
-  /** For `FeeRateOutOfRange`: the highest fee rate in sat/vB that a custom rate may have. */
+  /**
+   * For `FeeRateOutOfRange`: the highest fee rate in sat/vB that a custom rate may have, or, from the outgoing speed-up,
+   * the highest step below the requested rate that its rate guards do not refuse.
+   */
   max?: number;
   /**
    * For `PaymentSpedUp`: on submit, the txid of the speed-up of the payment that is in a block; on cancel, the txid of
@@ -28,8 +36,8 @@ export type WalletErrorBody = {
    */
   packageFee?: number;
   /**
-   * On the refusals of the e-mail routes that ask to wait (429, and 503 `ChallengeLockBusy`): the whole seconds of the
-   * `Retry-After` header, for a client that cannot read response headers.
+   * The whole seconds of the `Retry-After` header, for a client that cannot read response headers, on the refusals
+   * whose throw site sets it (README.md lists them).
    */
   retryAfter?: number;
   /** For `SparkInvoiceSendOpen`: the send of the account that holds the invoice. */

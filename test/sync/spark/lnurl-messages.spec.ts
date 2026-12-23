@@ -19,10 +19,9 @@ import { LOGIN_CHALLENGE_REFUSAL } from '../../../src/sync/spark/login-challenge
 import { operatorLoginChallenge } from '../support/login-challenge';
 
 /**
- * Build step L0 of the Lightning address (docs/lightning-address.md, sections 4 and 12): the proxy signer forwards no
- * `signMessage` (no job is `address` before step L2), and refuses an LNURL server message on every other call that
- * signs caller-chosen bytes with the identity key, without writing a sign request. Operator challenges and deposit,
- * refund and exit statements still pass.
+ * How the proxy signer treats the LNURL server messages, and that `isLnurlServerMessage` recognises them by their bytes.
+ * The rules themselves are described in src/sync/spark/sign-bridge.ts; the register check of the job `address` is
+ * tested in test/sync/spark/sign-bridge.spec.ts.
  */
 
 const ACCOUNT = '00000000-0000-4000-8000-0000000000a1';

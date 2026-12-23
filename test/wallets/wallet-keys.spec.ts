@@ -192,7 +192,7 @@ describe('secrets in a request', () => {
     );
     expect(looksLikeSecret(Array.from({ length: 12 }, () => 'a').join('-'))).toBe(false);
     expect(findSecret(Object.fromEntries(words.map((word, n) => [`field${n}`, word])))).toBe(false);
-    // A slot whose kind and ciphertext pieces once made twelve words in a row (Review 1).
+    // A slot whose kind and ciphertext pieces once made twelve words in a row.
     const slotBody = {
       v: 1,
       id: '53a7d15e-0000-4000-8000-000000000001',
