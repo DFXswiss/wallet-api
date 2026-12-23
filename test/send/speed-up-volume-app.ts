@@ -44,13 +44,13 @@ function roleUrl(role: string): string {
 //   listener to the first statement of the response's `finish` listener (the opening samples below are taken after
 //   the start, so their time is inside the measured time; the closing ones after the end); for a read likewise.
 // - processCpuMs: CPU time of this whole process in the window (`process.cpuUsage`, user and system), its helper
-//   threads included (garbage collection work done concurrently, compilation, libuv).
-// - mainThreadCpuMs: CPU time of the main thread alone (`process.threadCpuUsage`): the request's JavaScript and the GC
-//   pauses on that thread.
+//   threads included (the figure does not say what they run).
+// - mainThreadCpuMs: CPU time of the main thread alone (`process.threadCpuUsage`), whatever runs on it.
 // - gc: every garbage collection of this process that overlaps the window, as `perf_hooks` reports it: its `kind`
 //   (`detail.kind`, one of `perf_hooks.constants.NODE_PERFORMANCE_GC_*`; named by `GC_KINDS` below), its `flags`
 //   (`detail.flags`, a bit set of the `NODE_PERFORMANCE_GC_FLAGS_*` constants) and its milliseconds inside the window.
-//   These are the entries V8 reports; work done concurrently on helper threads is not in them but in processCpuMs.
+//   These are the entries `perf_hooks` reports, nothing more; the CPU time of the process' other threads is only in
+//   processCpuMs and in `scheduler`.
 // - databaseMs, statements: the round trips of the statements this process sent through the pg driver that ended in
 //   the window, summed, and their number: Postgres' work, the transfer, and any time Postgres waited for a core.
 // - notOnMainThreadOrDatabaseMs: wallMs less mainThreadCpuMs less databaseMs: time the request neither ran on the main
@@ -61,8 +61,8 @@ function roleUrl(role: string): string {
 //   (microseconds in which some runnable task of the machine waited for a CPU; absent where the kernel has no PSI).
 // - scheduler: who had the core, per task of the kernel, from /proc/<task>/schedstat (time run on a CPU, time spent
 //   runnable waiting for one), as deltas over the window in ms: this process' main thread (`app main thread`) and its
-//   other threads summed (`app other threads`: GC helpers, libuv, compiler), the spec's process with all its threads
-//   (`test process`: jest, the client of the requests, with its own garbage collection), and, when Postgres runs on
+//   other threads summed (`app other threads`; what they run is not recorded), the spec's process with all its threads
+//   (`test process`: jest, the client of the requests), and, when Postgres runs on
 //   this machine, each process of it summed by its role (`postgres backend`, `postgres checkpointer`, `postgres
 //   autovacuum worker`, ...). Other processes of the machine are not in it: reading all of them for every window
 //   raised the medians of the baseline by about 0.5 ms; their time is only in `machine` (`user`: processes at a nice

@@ -621,8 +621,8 @@ describe('the reads and requests of the speed-up at a volume like production (Po
           const after = await measure(parentsOf(tips));
           // This branch's previous one-walk-per-row read (no request of this head runs it) is timed on the same rows by
           // the last test, after every timed read and request: what it allocates in the app's process (about 400 MB
-          // over the six cases, sampled with V8's heap profiler, near a third of all the app allocates in a run) would
-          // otherwise be marked by the app's garbage collector while later reads and requests are timed.
+          // over the six cases, sampled with V8's heap profiler, near a third of all the app allocates in a run) is timed
+          // last so that this allocation does not fall into the windows of later timed reads and requests.
           beforeOf.set(`speedUpParents ${rows} rows x ${depth}`, { rows, depth, tips });
           // The same answer, in one walk of depth + 1 levels and the read of the out-of-date versions, while the rows
           // hold at most `MAX_WALK_UNCONFIRMED` unconfirmed transactions (250); beyond, the rows that do not fit are
