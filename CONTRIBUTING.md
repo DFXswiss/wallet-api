@@ -204,8 +204,8 @@ The heavy suites need a Postgres database. They are no required check and start 
   its node, and the migration `1799240000000-WaystoneRegtest`), of the destination check
   (`POST /v1/wallet/destination`, `src/destination/`), of the LNURL lookups of scan to pay (the routes, the resolver
   of the sync service, and the migration `1799400000000-LnurlLookup`), of the registration of the wallets' Lightning addresses
-  against Breez's LNURL server on regtest (the job "Sync tests" builds and starts the server of docker-compose.yml,
-  profile `lnurl`; docs/sync-service.md, "Tests"), among them the grants of the two database roles, and 100 % coverage
+  against Breez's LNURL server on regtest (the parts `shard-1` and `shard-2` of the job "Sync tests" build and start
+  the server of docker-compose.yml, profile `lnurl`; docs/sync-service.md, "Tests"), among them the grants of the two database roles, and 100 % coverage
   of their
   modules; it also runs the passkey database tests (`test/passkey/`), which are not counted in its coverage.
 - `npm run test:spark` (Spark tests; needs `SYNC_TEST_DATABASE_URL` as well): the Spark endpoints, their tables and
