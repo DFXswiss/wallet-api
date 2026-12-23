@@ -57,6 +57,11 @@ module.exports = {
           '<rootDir>/test/custom-fee-rate.spec.ts',
           // The next-block fee rate and the wide custom bound (feature nextBlockFee).
           '<rootDir>/test/next-block-fee.spec.ts',
+          // The switches of the wallet networks (README.md, "Wallet networks"): the answers of the portfolio, the
+          // history, the receipts, the destination check and the wallet routes while a network is off.
+          '<rootDir>/test/wallet-networks.spec.ts',
+          '<rootDir>/test/wallet-networks-scan-to-pay.spec.ts',
+          '<rootDir>/test/wallet-network-wiring.spec.ts',
           // The passkey database tests: full challenge pools and revocation on Postgres (the passkey modules are covered by
           // `npm test`, not here).
           '<rootDir>/test/passkey/**/*.db-spec.ts',
