@@ -766,7 +766,20 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
   from the session, leaf public keys are cached (in memory per wallet instance, and in `spark_leaf_key` by account,
   identity key and leaf id, so after a restart or a reopen the table answers a leaf while its row is stored;
   `spark.purge` deletes rows older than 30 days, after which a leaf still held is asked for once more; see
-  [spark-spike.md](spark-spike.md), section 4); nothing else is signed here. `supportsAdaptorV2` answers `false`, so
+  [spark-spike.md](spark-spike.md), section 4); nothing else is signed here. A claim (SDK `0.28.3`,
+  `sign_claim_refunds`) asks for the key of each of its leaves one after the other, each waiting for the device; its
+  `prepareClaim` names those leaves already. So once the row of a `prepareClaim` of the jobs `claim` or `send` is
+  written, the proxy looks up the keys of its leaves that are neither in memory nor on their way, as a key call does
+  (`spark_leaf_key` first, then the device), labelled with the job of that `prepareClaim`, in rounds of at most
+  `MAX_EARLY_KEY_REQUESTS` (19): the claim and its first round fit into one poll of the device
+  (`SPARK_LIMITS.signRequestBatch`, 20, oldest first, so the claim comes first) when the device sees them together,
+  though a poll may also hand out the claim alone, as soon as its row is visible. The next round starts once the claim
+  and every lookup of the round before are answered. A key call for a leaf whose key is on its way waits for that
+  lookup, so no leaf is asked for twice at once. An early request that fails is not remembered and fails nothing, and
+  the claim starts no further round: after a refusal or a timeout the SDK's own call asks the device as without it,
+  after a stop of the bridge it fails at once with `SignStoppedError`, as without early requests; a `prepareClaim` the proxy
+  refuses itself makes none, and one the device refuses or does not answer starts no round after its first.
+  `supportsAdaptorV2` answers `false`, so
   no FROST job carries the flag `adaptorV2`, which the device signer (SDK `0.28.3`) refuses. The operator login waits at most
   `SPARK_LOGIN_SIGN_TIMEOUT_SECONDS` (operators refuse after one minute), every other call `SPARK_SIGN_TIMEOUT_SECONDS`.
   A waiting call learns of the answer from the notification `spark_sign_answer` (and polls once a second as a

@@ -134,6 +134,12 @@ Consequences for the build:
   write is logged and changes nothing. The job `spark.purge` deletes a row 30 days after it was stored, so rows of
   leaves the wallet no longer holds do not grow without limit; a leaf still held is asked for once more. That leaves the operator authentication (once per operator session; sessions are cached
   by the SDK's session store) and the real signing calls.
+- A claim asks for the public key of every leaf it brings, one after the other (`sign_claim_refunds`,
+  `spark/src/services/transfer.rs`), right after its `prepareClaim`, which names the same leaves (`nodeId`, the id
+  `get_public_key_for_leaf` takes). The proxy therefore asks the device for the keys it does not know yet as soon as
+  the `prepareClaim` row is written, in the job of that claim, in rounds of at most 19: the claim and its first round
+  fit into one poll of the device when the device sees them together, and further keys follow in later rounds
+  ([sync-service.md](sync-service.md), Spark, "Signers").
 - Target per device round trip: ≤ 1 s (long-poll on the database with `LISTEN`, as for lookups in the migration plan).
 - Limits of the proxy: `signAuthenticationChallenge` fails after 30 s, well inside the operators' 60 s. Every other
   sign request fails after 60 s, and the SDK call fails with it; those 60 s are ours to choose, the protocol allows far

@@ -182,6 +182,8 @@ export class SignBridge {
   /**
    * Puts one signer call into the database as `job` and waits for the device's answer. `context` is the sign context
    * of the leaves the call names (`sign-context.ts`); it travels next to the arguments, as `request.context`.
+   * `written` is told once the row is written, before the call waits: what it writes then is newer than this row, so
+   * the device's poll (oldest first) hands this row out before it.
    */
   async call(
     accountId: string,
@@ -190,6 +192,7 @@ export class SignBridge {
     method: string,
     args: unknown[],
     context?: SignContext | RenewContext,
+    written?: () => void,
   ): Promise<unknown> {
     if (this.stopped) {
       throw new SignStoppedError();
@@ -204,6 +207,7 @@ export class SignBridge {
       { args: encodeSparkValue(args), ...(context ? { context } : {}) },
       new Date(deadline),
     );
+    written?.();
     for (;;) {
       const row = await this.store.read(id);
       if (row?.status === 'answered') {
@@ -466,6 +470,14 @@ export const MAX_CLAIM_MESSAGE_BYTES = SPARK_LIMITS.maxAnswerBytes;
 export const CLAIM_JOBS: ReadonlySet<SparkJob> = new Set<SparkJob>(['claim', 'send']);
 
 /**
+ * The most leaf key requests one claim has on their way early (`proxySigners`, "Early leaf keys"): one less than the
+ * sign requests a device gets per poll (`SPARK_LIMITS.signRequestBatch`), so a `prepareClaim` and its first key
+ * requests fit into one poll when the device sees them together (its poll may also return the claim alone, as soon as
+ * that row is visible). The leaves after them are asked for in the next round, once the claim and these are answered.
+ */
+export const MAX_EARLY_KEY_REQUESTS = SPARK_LIMITS.signRequestBatch - 1;
+
+/**
  * The one message a wallet may still have signed for a claim: its bytes (hex), the job that prepared the claim, and
  * the leaves the claim brings.
  */
@@ -608,6 +620,18 @@ export function digestPathRefusal(path: unknown): string | undefined {
  * timeout throws as before and is kept nowhere. A failed or malformed read of the table asks the device, and a failed
  * write is logged, so the table never fails a call (`StoredLeafKeys`). For one identity the SDK's signer derives the
  * key from the leaf id alone (docs/spark-spike.md, section 4), so a stored key is the device's answer.
+ *
+ * Early leaf keys: SDK 0.28.3 asks for the public key of each leaf a claim brings one after the other, each waiting for
+ * the device (`sign_claim_refunds`), also in the claim that ends a leaf swap inside a send. Its `prepareClaim` names
+ * those leaves already, so when the proxy forwards a `prepareClaim` in a claim job (`CLAIM_JOBS`), it looks up the keys
+ * of the leaves not in memory as soon as the `prepareClaim` row is written, in the same order as a key call (the
+ * table, then the device): as the job and job reference of that `prepareClaim`, taken when it was called, in rounds of
+ * at most `MAX_EARLY_KEY_REQUESTS`, the next once the `prepareClaim` and every lookup of the round before are answered.
+ * A key call for a leaf whose key is on its way waits for that lookup, so no leaf is asked for twice at once. An early
+ * request that fails is not remembered and fails nothing, and no further early request of that claim is started.
+ * After a refusal or a timeout the SDK's own call then asks the device as without it; after a stop of the bridge it
+ * fails at once with `SignStoppedError`, as it would without early requests. A `prepareClaim` the
+ * proxy refuses itself makes no early request; only public keys are asked for early.
  */
 export function proxySigners(
   bridge: SignBridge,
@@ -631,6 +655,87 @@ export function proxySigners(
   storedLeafKeys?: StoredLeafKeys,
 ): { breez: SdkSignerObject; spark: SdkSignerObject; namePackage: (leafIds: readonly string[]) => void } {
   const leafKeys = new Map<unknown, unknown>();
+  // The key requests of leaves that are on their way to the device, by leaf id. An early one (`early`) never rejects:
+  // a call that finds it waits for it and then looks again. Any other is a key call of the SDK, whose answer and error
+  // every call for the same leaf shares. A request is put in only for a leaf that has none, and leaves the map when it
+  // has ended, so a leaf has at most one request on its way.
+  const keyRequests = new Map<unknown, { early: boolean; done: Promise<unknown> }>();
+  const sameJob = (a: SignJob, b: SignJob) => a.job === b.job && a.jobRef === b.jobRef;
+  // The key of one leaf that is not in memory: the stored key (the second level, above), else the device, asked as
+  // `labelled`. Either is kept in memory, and a fresh answer is stored as well. A refusal or a timeout throws, and
+  // nothing is kept.
+  const deviceKey = async (leafId: unknown, args: unknown[], labelled: SignJob): Promise<unknown> => {
+    const persisted = storedLeafKeys && isStorableLeafId(leafId) ? storedLeafKeys : undefined;
+    const stored = await persisted?.read(accountId, identityPublicKey, leafId as string);
+    if (stored !== undefined) {
+      leafKeys.set(leafId, stored);
+      return stored;
+    }
+    const key = await bridge.call(accountId, labelled, 'spark', 'getPublicKeyForLeaf', args);
+    leafKeys.set(leafId, key);
+    await persisted?.write(accountId, identityPublicKey, leafId as string, key);
+    return key;
+  };
+  const track = (leafId: unknown, early: boolean, request: Promise<unknown>): Promise<unknown> => {
+    const done = request.finally(() => keyRequests.delete(leafId));
+    keyRequests.set(leafId, { early, done });
+    return done;
+  };
+  // The early key requests of one `prepareClaim` (see above): the leaves of `leafIds` neither in memory nor on their
+  // way when their turn comes, as `claimJob`, in rounds of at most `MAX_EARLY_KEY_REQUESTS`. `start` is called once the
+  // `prepareClaim` row is written and starts the first round; `answered` once the device answered that call, `stop`
+  // when it failed. A later round starts only when the `prepareClaim` is answered and every request of the round before
+  // has ended, none of them failed: a failed early request, a failed `prepareClaim` and a job other than `claimJob`
+  // close it, whatever order the outcomes are read in, so no early request starts after any of them was seen.
+  const earlyKeys = (leafIds: readonly string[], claimJob: SignJob) => {
+    const queue = [...new Set(leafIds)];
+    let open = true;
+    let written = false;
+    let answered = false;
+    let running = 0;
+    const round = (): void => {
+      // Never before the `prepareClaim` row is written, so no early row is older than its claim.
+      if (!written || !open || running > 0) {
+        return;
+      }
+      if (!sameJob(job(), claimJob)) {
+        open = false;
+        return;
+      }
+      while (running < MAX_EARLY_KEY_REQUESTS && queue.length > 0) {
+        const leafId = queue.shift() as string;
+        if (leafKeys.get(leafId) !== undefined || keyRequests.has(leafId)) {
+          continue;
+        }
+        running++;
+        const request = deviceKey(leafId, [{ id: leafId }], claimJob).then(
+          () => undefined,
+          () => {
+            open = false;
+          },
+        );
+        void track(leafId, true, request).then(() => {
+          running--;
+          if (answered) {
+            round();
+          }
+        });
+      }
+    };
+    return {
+      start: () => {
+        written = true;
+        round();
+      },
+      answered: () => {
+        answered = true;
+        round();
+      },
+      stop: () => {
+        open = false;
+      },
+    };
+  };
   // The claim signing payload each of this wallet's transfers may still have signed, by transfer id: the message the
   // proxy built itself from the newest `prepareClaim` request of that transfer and the device's answer to it, with the
   // job that prepared it. A transfer has at most one; it is forwarded once (`takeClaim`).
@@ -779,6 +884,7 @@ export function proxySigners(
         throw new SignRefusedError(LEAF_LIMIT_REFUSAL);
       }
       let context: SignContext | RenewContext | undefined;
+      let early: ReturnType<typeof earlyKeys> | undefined;
       if (LEAF_METHODS.has(method)) {
         const claim = method === 'prepareClaim';
         const leafIds = claim ? claimLeafIds(args[0]) : transferLeafIds(args[0]);
@@ -790,6 +896,14 @@ export function proxySigners(
             onRefused({ method, code: SIGN_CONTEXT_REFUSAL });
             throw new SignRefusedError(SIGN_CONTEXT_REFUSAL);
           }
+        }
+        // Early leaf keys (see above): every check of the proxy passed, so this claim goes to the device.
+        const unknownKeys =
+          claim && CLAIM_JOBS.has(current.job)
+            ? leafIds?.filter((id) => leafKeys.get(id) === undefined && !keyRequests.has(id))
+            : undefined;
+        if (unknownKeys?.length) {
+          early = earlyKeys(unknownKeys, current);
         }
       }
       // A renewal (docs/spark-spike.md, 6.6): a `signFrost` whose jobs all name leaves, none of them named by a
@@ -811,10 +925,14 @@ export function proxySigners(
       }
       let answer: unknown;
       try {
-        answer = context
-          ? await bridge.call(accountId, current, 'spark', method, args, context)
-          : await bridge.call(accountId, current, 'spark', method, args);
+        answer = early
+          ? await bridge.call(accountId, current, 'spark', method, args, context, early.start)
+          : context
+            ? await bridge.call(accountId, current, 'spark', method, args, context)
+            : await bridge.call(accountId, current, 'spark', method, args);
       } catch (error) {
+        // The SDK asks for no key of a claim that failed: no further early request of it is started.
+        early?.stop();
         if (error instanceof SignRefusedError) {
           if (typeof claimed === 'string' && error.code === ANSWER_TOO_LARGE_REFUSAL) {
             tooLargeClaims.add(claimed);
@@ -826,6 +944,8 @@ export function proxySigners(
         }
         throw error;
       }
+      // The SDK asks for the keys of an answered claim next: the later rounds of early requests may start.
+      early?.answered();
       if (typeof claimed === 'string' && CLAIM_JOBS.has(current.job)) {
         const payload = claimSigningPayload(args[0], answer);
         if (payload && payload.length <= MAX_CLAIM_MESSAGE_BYTES) {
@@ -845,20 +965,23 @@ export function proxySigners(
   spark.getPublicKeyForLeaf = async (...callerArgs: unknown[]) => {
     const args = plainSignerArgs(callerArgs);
     const leafId = (Object(args[0]) as { id?: unknown }).id;
-    const cached = leafKeys.get(leafId);
-    if (cached !== undefined) {
-      return cached;
+    for (;;) {
+      const cached = leafKeys.get(leafId);
+      if (cached !== undefined) {
+        return cached;
+      }
+      const pending = keyRequests.get(leafId);
+      if (pending === undefined) {
+        break;
+      }
+      if (!pending.early) {
+        return pending.done;
+      }
+      // An early request never rejects: answered, the key is in memory. Refused or timed out, this call asks the device
+      // itself; after a stop of the bridge it fails at once with `SignStoppedError` and writes no row.
+      await pending.done;
     }
-    const persisted = storedLeafKeys && isStorableLeafId(leafId) ? storedLeafKeys : undefined;
-    const stored = await persisted?.read(accountId, identityPublicKey, leafId as string);
-    if (stored !== undefined) {
-      leafKeys.set(leafId, stored);
-      return stored;
-    }
-    const key = await bridge.call(accountId, job(), 'spark', 'getPublicKeyForLeaf', args);
-    leafKeys.set(leafId, key);
-    await persisted?.write(accountId, identityPublicKey, leafId as string, key);
-    return key;
+    return track(leafId, false, deviceKey(leafId, args, job()));
   };
   const breez: SdkSignerObject = {};
   for (const method of BREEZ_SIGNER_METHODS) {
