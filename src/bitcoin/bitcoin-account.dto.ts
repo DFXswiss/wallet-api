@@ -150,10 +150,17 @@ export class BitcoinHistoryEntryDto {
       'Feature `bitcoinSpeedUp` (only while it is on): whether this transaction can be sped up now: one the account ' +
       'sent, confirmed or not, as its outgoing row says (`POST outgoing/:txid/speed-up`), another one by a child that ' +
       'spends the wallet’s unspent output of it (`POST incoming/:txid/speed-up`); else the code the route answers ' +
-      '(a confirmed incoming or self transaction: `ParentConfirmed`). One exception: a confirmed outgoing transaction ' +
-      'without an outgoing row answers `PaymentAlreadyConfirmed`, where the route answers 404 `PaymentNotFound`, ' +
-      'because the answer cannot tell a payment older than the recent outgoing rows from one not sent through this ' +
-      'service.',
+      '(a confirmed incoming or self transaction: `ParentConfirmed`; an unconfirmed one that is an out-of-date version ' +
+      'of a payment its sender sped up or cancelled: `ParentReplaced`; one whose unconfirmed ancestors exceed the ' +
+      'ancestor limits even with the smallest child: `TooManyUnconfirmedAncestors`; one whose fee, or the fee or ' +
+      'chain of an unconfirmed ancestor, is not stored yet: `AncestryUnknown`). Two exceptions: a confirmed outgoing ' +
+      'transaction without an outgoing row answers `PaymentAlreadyConfirmed`, where the route answers 404 ' +
+      '`PaymentNotFound`, because the answer cannot tell a payment older than the recent outgoing rows from one not sent ' +
+      'through this service; and an unconfirmed incoming or self transaction whose unconfirmed ancestors this answer ' +
+      'could not read within the bounds all its rows share (README.md, "Speed up a transaction") answers ' +
+      '`AncestryUnknown` (retryable) when no earlier refusal applies (`ParentReplaced`, `OutputAlreadySpent` first), ' +
+      'or `TooManyUnconfirmedAncestors` when what it read already exceeds the ancestor limits, where the route, which ' +
+      'reads them alone, may prepare a child.',
   })
   speedUp?: BitcoinSpeedUpStateDto;
 

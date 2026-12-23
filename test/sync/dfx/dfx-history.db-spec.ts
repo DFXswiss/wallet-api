@@ -246,6 +246,29 @@ describe('DFX history on the database', () => {
     }
   });
 
+  it('reads the network parts of a stored detail without them, or not as lists, as empty', async () => {
+    const G = '00000000-0000-4000-8000-000000000010';
+    const entry = (id: string) => JSON.stringify({ id });
+    await source.query(`INSERT INTO "wallet_account" ("id") VALUES ($1)`, [G]);
+    try {
+      await source.query(
+        `INSERT INTO "wallet_history_entry" ("wallet_account_id", "id", "kind", "state", "time", "entry", "detail")
+         VALUES ($1, 'c-1', 'send', 'pending', '2026-12-02T10:00:00Z', $2, '{}'),
+                ($1, 'c-2', 'send', 'pending', '2026-12-01T10:00:00Z', $3, $4)`,
+        [G, entry('c-1'), entry('c-2'), JSON.stringify({ rates: {}, fees: 'none', chainTransactions: 1, spark: 'x' })],
+      );
+      const empty = { rates: [], fees: [], chainTransactions: [], spark: null };
+      expect(await store.page(G, null, 10)).toEqual({
+        entries: [{ id: 'c-1' }, { id: 'c-2' }],
+        networkParts: [empty, empty],
+        matchedAt: null,
+      });
+    } finally {
+      await source.query(`DELETE FROM "wallet_history_entry" WHERE "wallet_account_id" = $1`, [G]);
+      await source.query(`DELETE FROM "wallet_account" WHERE "id" = $1`, [G]);
+    }
+  });
+
   it('keeps a credential exactly while the link is active or being revoked', async () => {
     expect(
       await asRole(source, API_ROLE, `INSERT INTO "dfx_link" ("wallet_account_id", "state") VALUES ('${B}', 'active')`),

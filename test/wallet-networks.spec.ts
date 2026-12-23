@@ -645,6 +645,15 @@ describe('portfolio and history by network', () => {
     );
     expect(testOff.assets.map((asset) => asset.assetId)).toEqual(['Bitcoin:BTC', 'fiat:EUR']);
     expect(testOff.total).toBe(15.25);
+    // A counted value that is not known leaves the total of what is still answered unknown.
+    const unknown = [holding('Bitcoin:BTC', null, false), ...HOLDINGS.slice(1)];
+    const unknownView = await portfolio(networksWith({ BitcoinMutinynet: false }), unknown, 15.25).portfolio(
+      'a',
+      'chf',
+      NOW,
+    );
+    expect(unknownView.assets.map((asset) => asset.assetId)).toEqual(['Bitcoin:BTC', 'fiat:EUR']);
+    expect(unknownView.total).toBeNull();
   });
 
   // The stored points total every held asset; they cannot be split at request time, so they are withheld whole.

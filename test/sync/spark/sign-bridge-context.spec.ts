@@ -84,8 +84,18 @@ describe('the sign context of a sign request', () => {
     const request = { transferId: 't1', leaves: [requestLeaf('a'), requestLeaf('b')] };
     await call(method, request);
     expect(contextOf.mock.calls).toEqual([[purpose, ['a', 'b'], request]]);
+    // A claim also names when its row is written, which starts the early key requests of its leaves
+    // (sign-bridge-early-keys.spec.ts).
     expect(bridge.call.mock.calls).toEqual([
-      [ACCOUNT, JOB, 'spark', method, [request], contextFor(purpose, ['a', 'b'])],
+      [
+        ACCOUNT,
+        JOB,
+        'spark',
+        method,
+        [request],
+        contextFor(purpose, ['a', 'b']),
+        ...(method === 'prepareClaim' ? [expect.any(Function)] : []),
+      ],
     ]);
     expect(refusals).toEqual([]);
   });

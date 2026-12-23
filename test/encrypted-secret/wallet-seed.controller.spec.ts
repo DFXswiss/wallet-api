@@ -275,6 +275,8 @@ describe('wallet-seed routes over HTTP', () => {
     const limited = await call('POST', '/password/begin', {});
     expect(limited).toMatchObject({ status: 429, code: 'WalletSeedRateLimited' });
     expect(Number(limited.retryAfter)).toBeGreaterThan(3500);
+    // The header only: the seed routes send no `retryAfter` in the body.
+    expect(limited.body).not.toHaveProperty('retryAfter');
     // Reads have a budget of their own.
     for (let n = 0; n < WALLET_SEED_READS_PER_HOUR; n++) {
       expect(await call('GET', '')).toMatchObject({ status: 200 });

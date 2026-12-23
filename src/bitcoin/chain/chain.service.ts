@@ -89,7 +89,8 @@ export class ChainService {
    * addresses the sync service does not watch yet are added for it and answered as `syncing` (409
    * `TooManyAddresses` beyond the cap of the account or the waiting-request cap, `MAX_WAITING_REQUESTS`; see
    * `requestWatchedAddresses`). Everything is read in one read-only snapshot, so balances,
-   * outputs, history, and tip are of one moment; `alongside` reads more on the same snapshot (the outbox of step 6).
+   * outputs, history, and tip are of one moment; `alongside` reads more on the same snapshot (the outbox of step 6),
+   * with the view read so far.
    */
   async account<T = undefined>(
     walletAccountId: string,
@@ -101,7 +102,7 @@ export class ChainService {
       importId?: unknown;
       scriptType?: unknown;
     },
-    alongside?: (db: Queryable, wallet: WalletSelector) => Promise<T>,
+    alongside?: (db: Queryable, wallet: WalletSelector, view: ChainAccountView) => Promise<T>,
     now: number = Date.now(),
   ): Promise<ChainAccountView & { alongside: T | undefined; receive?: ReceiveState }> {
     const network = chainNetwork(this.environment, blockchain);
@@ -153,8 +154,8 @@ export class ChainService {
       const rows = await chain.addresses(blockchain, read);
       const utxos = await chain.utxos(blockchain, read);
       const history = await chain.history(blockchain, read, historyLimit + 1);
-      const extra = alongside ? await alongside(db, wallet) : undefined;
       const view = buildChainAccountView({ blockchain, addresses, tip, rows, utxos, history, historyLimit, now });
+      const extra = alongside ? await alongside(db, wallet, view) : undefined;
       return { ...view, alongside: extra };
     });
     if (!ordered) {
