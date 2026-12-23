@@ -42,6 +42,7 @@ import { sparkReceiveNetwork, storedSendNetwork } from '../../spark/spark-networ
 import type { SparkAddresses } from './spark-addresses';
 import { decodeSparkValue, encodeSparkValue } from './spark-codec';
 import { type SparkSyncConfig, lnurlDomainOf } from './spark-config';
+import type { StoredLeafKeys } from './spark-leaf-key-store';
 import { buildSparkSdk, sparkSdkConfig } from './spark-sdk-build';
 import { ConfirmedSwap, LiveSession, ReceiveRequest, SendRequest, SparkSyncStore, StoredPayment } from './spark-store';
 
@@ -304,6 +305,11 @@ export type SparkWalletsDependencies = {
    * networks and run while the spark family is on. Absent: both networks run.
    */
   networks?: { spark: boolean; lightning: boolean };
+  /**
+   * The stored leaf public keys (`spark_leaf_key`), the second level of the proxy signers' leaf key cache. Without it a
+   * leaf key lives only as long as the wallet's instance and is asked for again after a reopen.
+   */
+  leafKeys?: StoredLeafKeys;
   now?: () => number;
 };
 
@@ -572,6 +578,7 @@ export class SparkWallets {
         },
         (purpose, leafIds, request) => this.requestContext(identityPublicKey, purpose, leafIds, request),
         this.now,
+        this.deps.leafKeys,
       );
       sdk = await buildSparkSdk(module, {
         network: SPARK_NETWORK,

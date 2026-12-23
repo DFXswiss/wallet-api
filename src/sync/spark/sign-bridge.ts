@@ -15,6 +15,7 @@ import {
   transferLeafIds,
 } from './sign-context';
 import { decodeSparkValue, encodeSparkValue } from './spark-codec';
+import { type StoredLeafKeys, isStorableLeafId } from './spark-leaf-key-store';
 import type { SdkSignerObject } from './sdk-port';
 
 /**
@@ -599,6 +600,14 @@ export function digestPathRefusal(path: unknown): string | undefined {
  * no round trip); leaf public keys are cached once the device has answered them; everything else goes to the device,
  * labelled with `job()`, the wallet's current job, except the operator login, which is always `session`, and except
  * what the proxy refuses itself, without a sign request (below).
+ *
+ * The leaf key cache has two levels: a map that lives as long as this wallet's instance, and, with `storedLeafKeys`,
+ * the table `spark_leaf_key` (`spark-leaf-key-store.ts`), by account, identity public key of the session and leaf id,
+ * which outlives a restart of the sync service and a reopen of the wallet. A leaf found in neither goes to the device
+ * exactly as before; its answer is kept in both, in the table only when it is a leaf public key. A refusal or a
+ * timeout throws as before and is kept nowhere. A failed or malformed read of the table asks the device, and a failed
+ * write is logged, so the table never fails a call (`StoredLeafKeys`). For one identity the SDK's signer derives the
+ * key from the leaf id alone (docs/spark-spike.md, section 4), so a stored key is the device's answer.
  */
 export function proxySigners(
   bridge: SignBridge,
@@ -618,6 +627,8 @@ export function proxySigners(
   // The clock of the time checks: the timestamp of a login challenge (`loginChallengeRefusal`) and of the register
   // message of the job `address` (`lnurlSignRefusal`).
   now: () => number = Date.now,
+  // The second level of the leaf key cache (see above); without it the keys live only as long as this instance.
+  storedLeafKeys?: StoredLeafKeys,
 ): { breez: SdkSignerObject; spark: SdkSignerObject; namePackage: (leafIds: readonly string[]) => void } {
   const leafKeys = new Map<unknown, unknown>();
   // The claim signing payload each of this wallet's transfers may still have signed, by transfer id: the message the
@@ -838,8 +849,15 @@ export function proxySigners(
     if (cached !== undefined) {
       return cached;
     }
+    const persisted = storedLeafKeys && isStorableLeafId(leafId) ? storedLeafKeys : undefined;
+    const stored = await persisted?.read(accountId, identityPublicKey, leafId as string);
+    if (stored !== undefined) {
+      leafKeys.set(leafId, stored);
+      return stored;
+    }
     const key = await bridge.call(accountId, job(), 'spark', 'getPublicKeyForLeaf', args);
     leafKeys.set(leafId, key);
+    await persisted?.write(accountId, identityPublicKey, leafId as string, key);
     return key;
   };
   const breez: SdkSignerObject = {};

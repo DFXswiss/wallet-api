@@ -952,7 +952,9 @@ the sync service the other three and never `confirmed_at`, so the sync service c
 The later Spark migrations add their own columns: with `1799410000000-SparkSendLookup` the endpoints may insert
 `lnurl_lookup_id` and `lnurl_offer`, with `1799430000000-SparkSwapPackage` the sync service may update `swap_package`,
 and with `1799440000000-SparkSendConfirmation` the endpoints may update `passkey_confirmed_at`, `confirmed_amount_sat`
-and `confirmed_fee_sat`.
+and `confirmed_fee_sat`. Migration `1799450000000-SparkLeafKey` adds `spark_leaf_key`, the leaf public keys the device
+answered, which only the sync service reads and writes (docs/spark-spike.md, section 4); the endpoints get no right on
+it.
 
 `GET /v1/wallet/spark/sends` lists the sends of the account, from the database only, so the device needs no storage
 of its own for an unfinished payment (owner decision of 2026-12-11: that logic belongs in this service). After a
