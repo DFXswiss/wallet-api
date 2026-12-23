@@ -1325,6 +1325,7 @@ describe('CI start rule', () => {
     expect(Object.keys(triggersOf(heavy))).toEqual(['workflow_dispatch']);
     expect(jobsOf(heavy).map(([id]) => id)).toEqual([
       'architecture',
+      'sync-part',
       'sync',
       'spark',
       'waystone-node',
@@ -1338,7 +1339,11 @@ describe('CI start rule', () => {
     const heavy = readWorkflow(HEAVY_FILE);
     const jobs = Object.fromEntries(jobsOf(heavy)) as Record<string, Mapping>;
     // the three suites run on every start, the three Waystone jobs only with `waystone` true (default false)
-    for (const id of ['architecture', 'sync', 'spark']) expect(jobs[id].if).toBeUndefined();
+    for (const id of ['architecture', 'sync-part', 'spark']) expect(jobs[id].if).toBeUndefined();
+    // "Sync tests" judges its parts on every start, also when one of them failed, and is skipped only on a cancel
+    expect(jobs.sync.needs).toBe('sync-part');
+    expect(jobs.sync.if).toBe('${{ !cancelled() }}');
+    for (const id of ['sync-part', 'sync']) expect(jobs[id]['timeout-minutes']).toBe(8);
     for (const id of ['waystone-node', 'waystone-wallet', 'waystone']) {
       expect(jobs[id].if).toBe('inputs.waystone');
       expect(jobs[id]['timeout-minutes']).toBe(8);

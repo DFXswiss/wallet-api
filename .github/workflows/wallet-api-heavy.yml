@@ -73,10 +73,27 @@ jobs:
       - run: npm ci --no-audit --no-fund
       - run: npm run check:architecture
 
-  sync:
-    name: Sync tests
+  # `npm run test:sync` in three parts in parallel, each on a runner and a Postgres server of its own
+  # (jest.sync.config.js, SYNC_TEST_PART): two halves of the suite (`--shard`) and the timing tests of the 100 ms rule
+  # alone, which measure Postgres and must not share it with the rest of the suite. One run of the whole suite no
+  # longer fits the 8 minutes. The job "Sync tests" below judges the parts and their merged coverage.
+  sync-part:
+    name: Sync tests part ${{ matrix.part }}
     runs-on: ubuntu-latest
     timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: shard-1
+            kind: shard
+            shard: --shard=1/2
+          - part: shard-2
+            kind: shard
+            shard: --shard=2/2
+          - part: volume
+            kind: volume
+            shard: ''
     services:
       postgres:
         image: postgres:16
@@ -98,6 +115,7 @@ jobs:
       # The LNURL server of the Lightning-address register test (docker-compose.yml, profile lnurl), reached as
       # http://dfx.swiss through the host entry below (test/sync/spark/lightning-address-register.db-spec.ts).
       SPARK_LNURL_TEST_ADDRESS: 127.0.0.1
+      SYNC_TEST_PART: ${{ matrix.kind }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -107,10 +125,12 @@ jobs:
           node-version: 24.24.0
           cache: npm
       - name: Set up Docker Buildx
+        if: matrix.kind == 'shard'
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       # Breez's LNURL server at the sync service's pin, built from its tag (docker/lnurl/Dockerfile); the layer cache
-      # keeps later runs from compiling it again.
+      # keeps later runs from compiling it again. Only the halves of the suite need it.
       - name: Build the LNURL server
+        if: matrix.kind == 'shard'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: docker/lnurl
@@ -120,11 +140,50 @@ jobs:
           cache-from: type=gha,scope=wallet-api-lnurl
           cache-to: type=gha,mode=max,scope=wallet-api-lnurl
       - name: Start the LNURL server
+        if: matrix.kind == 'shard'
         run: |
           echo "127.0.0.1 dfx.swiss" | sudo tee -a /etc/hosts
           docker compose --profile lnurl up -d --no-build --wait lnurl-postgres lnurl
       - run: npm ci --no-audit --no-fund
-      - run: npm run test:sync
+      - run: npm run test:sync -- ${{ matrix.shard }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sync-coverage-${{ matrix.part }}
+          path: coverage/coverage-final.json
+          if-no-files-found: error
+          retention-days: 1
+
+  # The heavy suite "Sync tests" (the name the release gate judges, scripts/release-gate-main.sh): passes only when
+  # every part passed and the merged coverage of the parts meets the threshold of jest.sync.config.js.
+  sync:
+    name: Sync tests
+    needs: sync-part
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Check that every part passed
+        env:
+          PARTS: ${{ needs.sync-part.result }}
+        run: |
+          echo "parts: ${PARTS}"
+          test "${PARTS}" = success
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.24.0
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: sync-coverage-*
+          path: ${{ runner.temp }}/sync-coverage
+      - name: Merge the coverage of the parts and check the threshold
+        run: >-
+          node scripts/sync-coverage-merge.mjs "${RUNNER_TEMP}/sync-coverage"
+          sync-coverage-shard-1 sync-coverage-shard-2 sync-coverage-volume
 
   spark:
     name: Spark tests

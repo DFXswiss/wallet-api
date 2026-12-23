@@ -75,11 +75,15 @@ function scriptArray(name: string): string[] {
  * The names of the jobs of a workflow that run on every start. The opt-in jobs of the heavy workflow (the Waystone
  * acceptance, `if: inputs.waystone`, input default false) are no release item: the gate never waits for them.
  */
+/**
+ * The names of the jobs the gate judges: every job but the opt-in Waystone jobs and the parts of a suite, a job that a
+ * judged job names in `needs` (the parts of "Sync tests"), which the gate judges through that job.
+ */
 function jobNames(file: string): string[] {
   const jobs = readYaml(join(root, '.github', 'workflows', file)).jobs as Record<string, Mapping>;
-  return Object.values(jobs)
-    .filter((job) => job.if !== 'inputs.waystone')
-    .map((job) => String(job.name));
+  const judged = Object.entries(jobs).filter(([, job]) => job.if !== 'inputs.waystone');
+  const parts = new Set(judged.flatMap(([, job]) => [job.needs ?? []].flat().map(String)));
+  return judged.filter(([key]) => !parts.has(key)).map(([, job]) => String(job.name));
 }
 
 describe('release gate of main: the workflow', () => {

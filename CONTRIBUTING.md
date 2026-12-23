@@ -225,7 +225,9 @@ The time limits keep every run of a pull request or a push, waiting included, un
   commit: a newer push to the branch cancels the run of the older commit through
   `cancel-light-wallet-api-ci.yml`, and a newer start for the same branch cancels the older run, so no run waits.
 - `wallet-api-heavy.yml`: the jobs run in parallel with 8 minutes each; it starts only by hand. A newer commit of the
-  branch cancels it through `cancel-heavy-wallet-api-heavy.yml`.
+  branch cancels it through `cancel-heavy-wallet-api-heavy.yml`. The Sync tests run in three parts in parallel, each
+  with its own Postgres server: two halves of the suite and the timing tests of the 100 ms rule alone. The job
+  `Sync tests` then waits for them and merges their coverage, so it ends at most 8 + 8 minutes after the start.
 - `cancel-light-wallet-api-ci.yml`, `cancel-heavy-wallet-api-heavy.yml`: no runner; their only job is skipped.
 - `release-pr-author.yml`, `release-source-branch.yml`: 1 minute each, for the release pull requests only. They only
   signal a pull request event; their completion starts `release-pr-status.yml`.
