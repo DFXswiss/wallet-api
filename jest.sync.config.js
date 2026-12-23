@@ -23,8 +23,8 @@
 //
 // The job "Sync tests" of .github/workflows/wallet-api-heavy.yml runs the suite in parts, each on a runner and a
 // Postgres server of its own, named by SYNC_TEST_PART: `shard` (with `--shard=<n>/<total>`) runs every test but the
-// timing tests of the 100 ms rule (VOLUME_SPECS), `volume` runs only those, alone on their server, as the rule's
-// measurement needs. A part writes its raw coverage (coverage/coverage-final.json) and checks no threshold; the job
+// timing tests of the 100 ms rule (VOLUME_SPECS, the longest single test file), `volume` runs only those, so the
+// parts fit the job's time limit. A part writes its raw coverage (coverage/coverage-final.json) and checks no threshold; the job
 // merges the parts and checks the 100 % of coverageThreshold below on the whole (scripts/sync-coverage-merge.mjs).
 // Without SYNC_TEST_PART the whole suite runs in one process and checks the threshold itself.
 const VOLUME_SPECS = ['<rootDir>/test/send/bitcoin-speed-up-volume.db-spec.ts'];
