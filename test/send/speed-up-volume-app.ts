@@ -61,8 +61,11 @@ function roleUrl(role: string): string {
 //   other threads summed (`app other threads`: GC helpers, libuv, compiler), the spec's process with all its threads
 //   (`test process`: jest, the client of the requests, with its own garbage collection), and, when Postgres runs on
 //   this machine, each process of it summed by its role (`postgres backend`, `postgres checkpointer`, `postgres
-//   autovacuum worker`, ...). A task that ended inside the window is missing, one that started inside it counts from
-//   its start. Null where /proc has no schedstat.
+//   autovacuum worker`, ...), and every other process of the machine that is not a kernel thread, by its name
+//   (`other <name>`, only those that ran or waited in the window; found again before every request and read, so one
+//   started since counts too: the VM's agent, a shell, ...). A task that ended inside the window is missing, one that
+//   started inside it counts from its start. Kernel threads are not in it (their time is in `system` of `machine`).
+//   Null where /proc has no schedstat.
 // - slowestStatement: of the statements that ended in the window, the one with the longest round trip: its ms and the
 //   first 100 characters of its text, whitespace folded.
 // The /proc files are read synchronously once before and once after the window, nothing in between.
@@ -137,6 +140,39 @@ function postgresRole(pid: string): string {
   return role;
 }
 
+/** The other processes of the machine (see the comment above), with their names: found by `findOthers`. */
+let others: { pid: string; name: string }[] = [];
+
+/**
+ * Finds every process of the machine that is neither a kernel thread nor this one, the spec's or one of Postgres:
+ * one read of /proc/<pid>/stat each, before a request or read, outside every timed window.
+ */
+function findOthers(): void {
+  const own = new Set([String(process.pid), String(process.ppid), String(postmaster)]);
+  const found: { pid: string; name: string }[] = [];
+  let pids: string[] = [];
+  try {
+    pids = readdirSync('/proc').filter((entry) => /^\d+$/.test(entry) && !own.has(entry));
+  } catch {
+    // No /proc.
+  }
+  for (const pid of pids) {
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+      const close = stat.lastIndexOf(')');
+      // After the name: state, ppid, pgrp, session, tty, tpgid, flags.
+      const fields = stat.slice(close + 2).split(' ');
+      const kernelThread = (Number(fields[6]) & 0x00200000) !== 0;
+      if (!kernelThread && fields[1] !== String(postmaster)) {
+        found.push({ pid, name: stat.slice(stat.indexOf('(') + 1, close) });
+      }
+    } catch {
+      // Ended meanwhile.
+    }
+  }
+  others = found;
+}
+
 /** Run and wait time in ns of every task named in the comment above, keyed `<group> <task id>`; null without schedstat. */
 function tasks(): Map<string, [number, number]> | null {
   const read = (path: string): [number, number] | null => {
@@ -164,6 +200,16 @@ function tasks(): Map<string, [number, number]> | null {
     }
   } catch {
     // Gone.
+  }
+  for (const { pid, name } of others) {
+    try {
+      for (const tid of readdirSync(`/proc/${pid}/task`)) {
+        const times = read(`/proc/${pid}/task/${tid}/schedstat`);
+        if (times) all.set(`other ${name} ${pid}:${tid}`, times);
+      }
+    } catch {
+      // Ended meanwhile.
+    }
   }
   if (postmaster !== null) {
     let children = '';
@@ -195,6 +241,12 @@ function schedulerOf(
     const sum = (groups[group] ??= { runMs: 0, waitMs: 0 });
     sum.runMs += (run - runBefore) / 1e6;
     sum.waitMs += (wait - waitBefore) / 1e6;
+  }
+  // Of the other processes only those that ran or waited.
+  for (const [group, { runMs, waitMs }] of Object.entries(groups)) {
+    if (group.startsWith('other ') && runMs < 0.05 && waitMs < 0.05) {
+      delete groups[group];
+    }
   }
   return groups;
 }
@@ -379,6 +431,7 @@ async function main(): Promise<void> {
   const api = new DataSource({ type: 'postgres', url: roleUrl(API_ROLE) });
   await api.initialize();
   await findPostmaster(api);
+  findOthers();
   const store = new BitcoinSendStore(api);
   const reads: Record<string, (runner: Runner, args: any) => Promise<unknown>> = {
     speedUpParents: (runner, { tips, limit }) => store.speedUpParents(REGTEST, tips, limit, runner as never),
@@ -423,6 +476,7 @@ async function main(): Promise<void> {
           }
         },
       };
+      findOthers();
       const window = openWindow();
       await reads[name](runner, args);
       const split = closeWindow(window);
@@ -443,6 +497,8 @@ async function main(): Promise<void> {
         switch (message.type) {
           case 'durations': {
             const splits = served.splice(0).map(withCollections);
+            // The spec asks before every timed request: the other processes are found again here.
+            findOthers();
             answer(message.id, { durations: splits.map((split) => split.wallMs), splits });
             break;
           }

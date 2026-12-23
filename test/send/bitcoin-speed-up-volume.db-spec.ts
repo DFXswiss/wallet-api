@@ -89,6 +89,8 @@ describe('the reads and requests of the speed-up at a volume like production (Po
   let token: string;
   let accountId: string;
   const figures: Record<string, unknown> = {};
+  /** The tips of the cases of `speedUpParents` whose read before this change the last test times, by case. */
+  const beforeOf = new Map<string, string[]>();
 
   // The app's process: each message carries an id, its answer the same id. An answer that does not come within
   // `timeoutMs` fails the test with that message and ends the process (SIGKILL), so every later question fails at once
@@ -569,11 +571,12 @@ describe('the reads and requests of the speed-up at a volume like production (Po
       for (const depth of [1, 5, 24]) {
         it(`reads the speed-up parents of ${rows} history rows of ${depth} unconfirmed transactions each in time`, async () => {
           const tips = await chains(rows, depth);
-          // The read of this change first, then the read before it (develop's, which no request of this change runs):
-          // what that one allocates (about 400 MB over the six cases, sampled with V8's heap profiler) is then garbage the
-          // app may collect while the next case loads its rows, rather than during this case's timed read.
           const after = await measure(parentsOf(tips));
-          const before = await measure({ read: 'oneWalkPerRow', args: { tips, limit: MAX_ANCESTOR_COUNT } });
+          // The read before this change (develop's, which no request of this change runs) is timed on the same rows by
+          // the last test, after every timed read and request: what it allocates in the app's process (about 400 MB
+          // over the six cases, sampled with V8's heap profiler, near a third of all the app allocates in a run) would
+          // otherwise be marked by the app's garbage collector while later reads and requests are timed.
+          beforeOf.set(`speedUpParents ${rows} rows x ${depth}`, tips);
           // The same answer, in one walk of depth + 1 levels and the read of the out-of-date versions, while the rows
           // hold at most `MAX_WALK_UNCONFIRMED` unconfirmed transactions (250); beyond, the rows that do not fit are
           // not finished, every other one is the same.
@@ -591,7 +594,7 @@ describe('the reads and requests of the speed-up at a volume like production (Po
               expect(batched.ancestors.get(tip)).toEqual(walk);
             }
           }
-          figures[`speedUpParents ${rows} rows x ${depth}`] = { before, after, unfinished: unfinished.size };
+          figures[`speedUpParents ${rows} rows x ${depth}`] = { after, unfinished: unfinished.size };
           expect(after.statements).toBeLessThanOrEqual(depth + 2);
           holdsRead(`speedUpParents ${rows} rows x ${depth}`, after);
         }, 600_000);
@@ -1018,4 +1021,16 @@ describe('the reads and requests of the speed-up at a volume like production (Po
       }
     }, 600_000);
   });
+
+  // Last, after every timed read and request (see the reads): the read before this change on the rows of each case of
+  // `speedUpParents`, one `mempoolAncestors` walk per row, for the comparison docs/100-ms-rule.md, section 4, asks for.
+  // Not held to the bound: no path of this change runs it. The tables then hold the rows of every case, as the later
+  // cases' timed reads found them.
+  it('times the read before this change on the rows of each case, for the comparison', async () => {
+    expect(beforeOf.size).toBe(6);
+    for (const [name, tips] of beforeOf) {
+      const before = await measure({ read: 'oneWalkPerRow', args: { tips, limit: MAX_ANCESTOR_COUNT } });
+      figures[name] = { before, ...(figures[name] as object) };
+    }
+  }, 600_000);
 });
