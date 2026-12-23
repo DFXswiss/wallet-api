@@ -93,6 +93,14 @@ staff member opened every page of the app: the app called only `GET /v1/wallet/c
   runs (`test/send/bitcoin-speed-up-volume.db-spec.ts` with `SPEED_UP_BASELINE=1` on `1b24cc7`, 300,000 rows per
   table, a work VM of 1 core). The baseline test holds this request to 100 ms and can fail on it. No pull request
   repairs it yet: issue #250.
+- Known violations: `POST /v1/wallet/bitcoin/:blockchain/account` with `bitcoinSpeedUp` on took 110.5 ms once, in run
+  15 of 15 (`test/send/bitcoin-speed-up-volume.db-spec.ts` on `952a801`, 300,000 rows per table, a work VM of 1 core and
+  2 GiB shared by the app, the test and Postgres 16); its recorded split: the main thread ran 15.3 ms and waited 89.0 ms
+  for the core, the app's other threads ran 41.2 ms, one major garbage collection of 17.0 ms, the Postgres backend
+  8.0 ms, the test process 0 ms, 4 ticks at nice <= 0, iowait 0, steal 0. On `9381643` the same request with 100 rows
+  x 1 parent of 9,353 bytes took 163.4 ms once, without a split. The cause is not established. Missing: the job "Sync
+  tests" of `.github/workflows/wallet-api-heavy.yml` on the CI's runners, repeated, which also executes the merged
+  volume test for the first time (#249). The volume test can fail on it. No pull request repairs it yet: issue #251.
 - Open calls: the live account events, `GET /v1/wallet/spark/sign-requests` with `waitSeconds`,
   `GET /v1/wallet/history/export/cointracking`, `GET /v1/wallet/history/:id/receipt` and
   `GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt` (section 3).
