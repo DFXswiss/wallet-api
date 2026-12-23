@@ -10,8 +10,8 @@ export const LONG_LIVED_BRANCHES = ['develop', 'staging', 'main'];
 export const TRUSTED_ASSOCIATIONS = ['OWNER', 'MEMBER', 'COLLABORATOR', 'CONTRIBUTOR'];
 export const REVIEW_MARKER = '<!-- A38-REVIEW:v1 -->';
 export const REPORT_MARKER = '<!-- DFX-LOCAL-CI:v1 -->';
-// The title prefixes of a first-run Review comment, any reviewer: `First review with Review session <ID>` from the
-// platform, `First review with <model>` from a local review run; every Review 1 comment A38 counts.
+// The title prefixes of a first-run review as a comment once carried it, for the sample comments that must start
+// nothing: Review 1 is the record of the Hub of agent.dfx.swiss (CONTRIBUTING.md, CI start rule), never a comment.
 export const FIRST_REVIEW_TITLES = ['First review with ', 'Erster Review mit '];
 export const FIRST_RUN_LANES = ['conformity-a', 'logic-a'];
 // The zero-defects field as A38 writes it in its compact JSON.
@@ -31,14 +31,14 @@ export const RELEASE_STATUS_NAMES = [
   'release gate / Cloudflare security review',
 ];
 
-// The platform's GitHub App (its login as GitHub shows it; the App `dfx-agent` of DFXswiss/agent): it posts the Review 1
-// of the pull requests it opens, is no collaborator, and its association (NONE, or CONTRIBUTOR once one of its commits is on the default branch) is no
+// The platform's GitHub App (its login as GitHub shows it; the App `dfx-agent` of DFXswiss/agent): its comments are no
+// Review 1 (that is a record of the Hub), it is no collaborator, and its association (NONE, or CONTRIBUTOR once one of its commits is on the default branch) is no
 // proof of anything. Only its current login: the earlier
 // `dfx-agent-ci[bot]` no longer exists, and a login no App holds could be registered by anyone.
 export const PLATFORM_APPS = ['dfx-agent[bot]'];
 export const RETIRED_APP_LOGINS = ['dfx-agent-ci[bot]'];
 // Bots with the associations GitHub gives them (CONTRIBUTOR once one of their commits is on the default branch; MEMBER
-// as well): none of them counts as the author of a Review 1 comment.
+// as well): no comment of theirs starts anything, and none of them gives a Review 1 record.
 export const BOT_ASSOCIATION_CASES: [string, string][] = [
   'github-actions[bot]',
   'renovate[bot]',
@@ -710,7 +710,10 @@ export function scheduleContext(): Record<string, Value> {
   };
 }
 
-/** A Review 1 comment body as A38 writes it (examples/a38-review-comments.md of DFXswiss/agent). */
+/**
+ * A first-run review as a comment body, as A38 wrote it before the review records (examples/a38-review-comments.md of
+ * DFXswiss/agent): a sample comment that must start nothing, because Review 1 is a record of the Hub.
+ */
 export function reviewOneBody(
   head: string,
   defects = 0,

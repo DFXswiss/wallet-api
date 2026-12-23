@@ -154,7 +154,7 @@ pull request between them (the lifecycle runs without auto-ready, `lifecycle.aut
 `workflow_approval.enabled` are false), and nothing returns a pull request to draft by itself; a Review 2 with defects
 blocks the merge instead.
 `staging` and `main` are excluded: their only pull requests are the release pull requests, which carry changes that
-already passed A38 on `develop`, so the bot-opened release pull requests get no A38 review comments. The Hub reads
+already passed A38 on `develop`, so the bot-opened release pull requests get no review records. The Hub reads
 `.github/pr-guard.json` from the default branch, so the exclusion of `staging` needs the default branch `develop`
 (switch-over steps in the section on the two gates below).
 
@@ -382,9 +382,7 @@ This section is the single allowed mention of a private repository in this repos
 Everything in this repository is written in English: documentation, rule texts, code comments, commit messages, pull
 request titles and texts. A rule is stated as a rule, in the present tense, with what applies and to whom. It never
 quotes a person, names no speaker and carries no verbatim sentence; the reason and the date of a decision belong in the
-pull request that brings it, not in the rule text. The only exceptions are the bilingual EN/DE review comments on pull
-requests (the German first-run title `Erster Review mit <reviewer>` that section "CI start rule" accepts beside the
-English one), the user-facing translations of the receipts (the text catalog `src/receipts/receipt-texts.ts`, one
+pull request that brings it, not in the rule text. The only exceptions are the user-facing translations of the receipts (the text catalog `src/receipts/receipt-texts.ts`, one
 catalog per language, and its samples in `test/receipts/samples/`), and the sentences a test requires word for word:
 those of section "CI start rule" that `test/workflow-ci-start-rule.spec.ts` pins (`CI_RULE_SENTENCES`,
 `DRAFT_ORDER_RULE` and the further sentences it expects, for example the rule sentence on heavy suites that never start
@@ -498,7 +496,7 @@ This repository's row of its table:
 - Stage 3 enforced by: the required status `release gate` (below), once an admin requires it on `main`; until then
   the person who merges checks the same conditions on the head.
 
-Stage 1, feature pull request into `develop`: after the Review 1 comment of the head the Hub of agent.dfx.swiss
+Stage 1, feature pull request into `develop`: after the Review 1 record of the head the Hub of agent.dfx.swiss
 dispatches `Wallet API CI`,
 whose job Test runs `npm test`, every `*.spec.ts` file of the repository. There is no selection of touched tests, so no
 touched light test can be left out and nothing can fail open; a changed path, a deleted file or a change of the test
@@ -507,7 +505,7 @@ and are heavy (section "CI start rule"). A touched database test runs only by ha
 wallet-api-heavy.yml --ref <branch>`), and at the latest in stage 3, where the gate requires all three heavy jobs.
 
 Stage 2, release pull request `develop` -> `staging`: the light checks only, from the push run of its head commit (the
-tip of `develop`; section "Default CI budget"). No review comment, no heavy suite.
+tip of `develop`; section "Default CI budget"). No review record, no heavy suite.
 
 Stage 3, release pull request `staging` -> `main`: before every merge, on exactly its head,
 
@@ -710,8 +708,8 @@ Where two rules meet (each read so that both hold):
 
 - `CONTRIBUTING.md:17-19` and `:121` ("no required check"): the heavy suites stay no required check of any pull request
   and start only by hand; on `main` the gate's status is required, not a heavy suite, and the gate starts none.
-- `CONTRIBUTING.md:100-102` (release pull requests get no A38 review comments): the release review and the release
-  records carry no A38 review marker, so the Hub of agent.dfx.swiss ignores them for A38.
+- `CONTRIBUTING.md:100-102` (release pull requests get no review records): the release review and the release
+  records are comments people write by hand and no review records, so the Hub of agent.dfx.swiss ignores them for A38.
 - Section "CI start rule", item 1 (no run before Review 1): the gate takes a runner on a pull request only for the
   release pull request `staging` -> `main` (the exception of point 5, like its signals; its light checks are the push
   run of its head commit) and for a comment with a release record of a user, a run of the review process (section
@@ -721,13 +719,13 @@ Where two rules meet (each read so that both hold):
 
 The owner's rule, binding for every workflow of this repository: **No CI before Review 1.**
 
-1. On a pull request no run that takes a runner starts before a Review 1 comment for its current head exists: no light
+1. On a pull request no run that takes a runner starts before a Review 1 record for its current head exists: no light
    check, no control or signal workflow (`Release source branch`, `Release PR author`, `Release pull request status`,
-   or any later scanner, review bot, notice or canceller), and nothing of the platform's CI controller. The label `ci`
-   does not lift this, and a new commit voids it until a Review 1 comment names the new head. The review process
-   itself takes no runner of this repository: the Hub of agent.dfx.swiss reads the A38 comments and judges them with
+   or any later scanner, review bot, notice or canceller), and nothing the Hub of agent.dfx.swiss dispatches. The label
+   `ci` does not lift this, and a new commit voids it until a Review 1 record names the new head. The review process
+   itself takes no runner of this repository: the Hub of agent.dfx.swiss reads the review records and judges them with
    its check run `agent/approval` (section "Runs on comments are part of the review process").
-2. Draft or not, once the Review 1 comment for the head exists only the light checks start automatically; a draft also
+2. Draft or not, once the Review 1 record for the head exists only the light checks start automatically; a draft also
    needs the label `ci`.
 3. Heavy suites never start automatically (no push, pull request, comment, label, ready for review, `workflow_run`,
    schedule or the CI controller of the Hub). They start only by hand, by a person or on a person's explicit order. No
@@ -740,28 +738,16 @@ The owner's rule, binding for every workflow of this repository: **No CI before 
    commit of a pull request, and a branch created before this rule until `develop` is merged into it once.
 5. The only exception: the release pull requests that `auto-release-pr.yaml` opens (`develop` -> `staging` and
    `staging` -> `main`, head branch in this repository, opened by `github-actions[bot]`). By the rule of this repository
-   they get no review comments (section "Merging"), so they keep their light checks automatically, draft or not, and
+   they get no review records (section "Merging"), so they keep their light checks automatically, draft or not, and
    the signals of their status (below).
 
-A Review 1 comment for the head is an issue comment on the pull request whose author is a person (`user.type` not
-`Bot`) with the association `OWNER`, `MEMBER`, `COLLABORATOR` or `CONTRIBUTOR` (GitHub's `author_association`; an
-organization member with a private membership shows as `CONTRIBUTOR`) and write, maintain or admin permission on this
-repository (`GET /repos/{repo}/collaborators/{login}/permission`, read before anything is dispatched), or whose author
-is the platform's GitHub App, `dfx-agent[bot]` with `user.type` `Bot`, its only current login (A38 counts only the
-pull request author's review comments, so a pull request the App `dfx-agent`
-opened gets its Review 1 from that App; an App is no collaborator and needs no permission check). The association is
-never accepted for a bot: GitHub gives an App or bot account the association `CONTRIBUTOR` once one of its commits is
-on the default branch (until then it shows `NONE`; a condition must hold for either), so every condition
-checks `user.type` first, and any other bot is refused whatever its association (`github-actions[bot]`,
-`renovate[bot]`, `dependabot[bot]`, ...). A login no App holds is never listed, because anyone could register it later. The
-comment holds `<!-- A38-REVIEW:v1 -->`, a first-run title line
-`First review with <reviewer>` (or `Erster Review mit <reviewer>`), and in the JSON block between the markers `"head"`
-equal to the pull request's current 40-hex head and zero defects, written compactly as A38 writes its JSON:
-`"defects":0`, without a space. Any reviewer counts: a
-platform review session titles it `First review with Review session <ID>`, a local review run
-`First review with <model>`. When the JSON block lists its lanes, they are exactly the first run (`conformity-a` with
-`logic-a`). A second-run comment (`Second review with ...`, lanes `conformity-b` with `logic-b`) or a comment with both
-runs is none.
+A Review 1 record for the head is the record of the first review run that a session of agent.dfx.swiss gives with the
+operation `review.verdict` and its clear half, naming this repository, the pull request's number and its current
+40-hex head, and that the Hub stores in the Agent database; the Hub accepts it only from a session whose task works on
+the pull request. It starts the light checks only without a merge blocker. A head has at most one record per review
+run, and a record of the second run is none. Only a review record counts, never a comment: no comment on the pull
+request, whatever its author, its association or its text (also the former review marker `<!-- A38-REVIEW:v1 -->`), is
+a Review 1, and no workflow of this repository reads a review from a comment.
 
 ### Default CI budget
 
@@ -774,7 +760,7 @@ Prioritize fast checks that catch consequential failures and avoid duplicate wor
 manually triggered workflows. Required checks remain required even when run manually.
 
 What one change starts by default (manual-only: the heavy suites and every `workflow_dispatch` start by a person;
-the sweeps on `schedule` and the runs on review comments belong to no change):
+the sweeps on `schedule` and the runs on release record comments belong to no change):
 
 - Push to `develop`: the light checks, the DEV deploy, `auto-release-pr.yaml`; on the release pull request into
   `staging` its two signals (`Release PR author`, `Release source branch`), and as follow-up `release-pr-status.yml`.
@@ -796,8 +782,9 @@ match). These are measurements of single runs, no hard maximum: the light job Te
 
 ### The Hub starts the light checks
 
-The Hub of agent.dfx.swiss (its CI controller) starts the light checks after Review 1; no workflow of this repository
-does (ADR-871 of DFXswiss/agent, phase 3). For a Review 1 comment of the head it checks that the pull request is open,
+The Hub of agent.dfx.swiss (its flow) starts the light checks after Review 1; no workflow of this repository does
+(ADR-871 of DFXswiss/agent, phase 3). When it stored the Review 1 record of the head without a merge blocker, it
+checks that the pull request is open,
 that its head branch is in this repository, that its base is exactly `develop` (a release pull request takes the push run of
 its head commit, any other base gets none), that its head branch is none of `develop`, `staging` and `main` in any letter
 case (a back-merge into `develop`: its close is keyed by its number and would not cancel a dispatch run of that branch,
@@ -837,8 +824,8 @@ the failed check.
 
 ### How CI starts
 
-- Post the Review 1 comment for the head. That is all for a pull request that is not a draft.
-- On a draft, set the label `ci` first and then post the Review 1 comment. In the reverse order the Hub starts the
+- Give the Review 1 record for the head. That is all for a pull request that is not a draft.
+- On a draft, set the label `ci` first and then give the Review 1 record. In the reverse order the Hub starts the
   light checks once it finds the label, or a person starts them by hand (below). There is no trigger on the label (a
   `labeled` trigger would take a runner when the label comes before Review 1).
 - Old branches: a branch created before this rule carries the old light workflow, whose `workflow_dispatch` has no
@@ -846,7 +833,7 @@ the failed check.
 - Required checks on old branches: until the remedy, no light run is dispatched for such a branch. Check runs belong
   to the commit, not to the pull request, so a check run of the same commit from another run may still show on it;
   only a run dispatched by the Hub or started by a person for that head counts. The remedy for every old branch is
-  to merge `develop` into it once (it then carries the current workflows) and post the Review 1 comment for the new
+  to merge `develop` into it once (it then carries the current workflows) and give the Review 1 record for the new
   head.
 
 - A person can start the light checks of a branch of this repository directly:
@@ -893,9 +880,9 @@ dispatch runs the workflow file of the branch's new tip. Changes to workflow fil
 The release gate of `main` (`release-gate-main.yml`, section "Test and review protocol") also runs a job for a comment
 on a pull request, only for one that holds the tag `A38-RELEASE-RECORD:v1` or held it before an edit, whose author is a person
 (`user.type` `User`); it reads the runs and records of the pull requests into `main` and posts a status, and builds and
-tests nothing. No other workflow runs a job for a comment: the Hub of agent.dfx.swiss reads the A38 comments of the
-review process (the Review comments and the local CI report) itself, judges A38 with its check run `agent/approval`
-and dispatches the light checks after Review 1. Every other comment (any other text, any other author, an issue) takes
+tests nothing. No other workflow runs a job for a comment: the Hub of agent.dfx.swiss reads the records of the review
+process (the review records and the local CI record) itself, judges A38 with its check run `agent/approval` and
+dispatches the light checks after Review 1. Every other comment (any other text, any other author, an issue) takes
 no runner.
 
 ### What runs when
@@ -1012,7 +999,7 @@ budget they also had a `pull_request` run of the same tree, which doubled the ru
 Held runs: GitHub holds the `pull_request` runs of a pull request from a fork and, at times, the signal runs
 of the release pull requests for approval. Until the Hub releases held runs itself (`release_held_runs`,
 ADR-871 of DFXswiss/agent, phase 2), a maintainer with write access approves them ("Approve workflows to
-run"), for a fork's pull request only after its review comments exist.
+run"), for a fork's pull request only after its review records exist.
 
 ### Every workflow
 
@@ -1076,7 +1063,7 @@ when:
   types, inputs, schedules, the workflows a `workflow_run` follows), so any other trigger (`status`, `check_suite`,
   `check_run`, `merge_group`, `repository_dispatch`, `pull_request_target`, ...), push branch or followed workflow
   fails, and so does a workflow without a pin;
-- this section no longer states the order for a draft (label `ci` first, then the Review 1 comment) word for word, or
+- this section no longer states the order for a draft (label `ci` first, then the Review 1 record) word for word, or
   no longer documents the remedy for old branches;
 - any job that starts automatically has a service or a container, starts a browser or a service, runs a heavy suite,
   starts a workflow (the Hub of agent.dfx.swiss dispatches the light checks, no job here), uses Docker outside the
@@ -1125,8 +1112,8 @@ head of that pull request:
 
 - every required check is green on that head (the checks of `wallet-api-ci.yml` listed above); a failed, cancelled,
   skipped, or missing check is not green. The light checks of that head come from the Hub of agent.dfx.swiss after its
-  Review 1 comment (section "CI start rule"); a pull request held Ready without them gets them first;
-- the comments of both reviews ([REVIEW.md](REVIEW.md), A38) name exactly that head and report no finding;
+  Review 1 record (section "CI start rule"); a pull request held Ready without them gets them first;
+- the records of both reviews ([REVIEW.md](REVIEW.md), A38) name exactly that head and report no finding;
 - the A38 report or its waiver covers that head where the Hub requires one (`agent/approval`);
 - the author has marked the pull request Ready (Draft and Ready are the author's, not the Hub's);
 - GitHub reports no conflict with the base;
@@ -1135,7 +1122,7 @@ head of that pull request:
 
 An AI agent also merges the release pull request from `develop` into `staging` itself. That pull request carries only
 changes that already passed the conditions above on `develop`. The Hub leaves it out for A38 (`.github/pr-guard.json`
-excludes `staging`), so no review comments are written for it. Its
+excludes `staging`), so no review records are given for it. Its
 conditions on its final head are:
 
 - it was opened by the release automation, and its head is `develop` of this repository;

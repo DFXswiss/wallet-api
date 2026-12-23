@@ -40,8 +40,8 @@ import {
 } from './workflow-ci-rule.fixtures';
 
 // The CI start rule of CONTRIBUTING.md (owner rule "No CI before Review 1"):
-// 1. on a pull request no run that takes a runner starts before a Review 1 comment names its current head; the label
-//    `ci` does not lift this, and a new commit voids it until a Review 1 comment names the new head;
+// 1. on a pull request no run that takes a runner starts before a Review 1 record names its current head; the label
+//    `ci` does not lift this, and a new commit voids it until a Review 1 record names the new head;
 // 2. the Hub of agent.dfx.swiss then dispatches only the light checks (a draft also needs the label `ci`); the
 //    in-repository gate, the A38 guard and its event signal are retired, the Hub judges A38 with agent/approval;
 // 3. the only exception are the release pull requests of auto-release-pr.yaml (develop -> staging, staging -> main, head
@@ -160,14 +160,14 @@ export const PR_JOB_IF: Record<string, Record<string, string>> = {
 };
 // The rule of CONTRIBUTING.md for a draft (decision D1 of the five repositories), pinned word for word.
 export const DRAFT_ORDER_RULE =
-  'On a draft, set the label `ci` first and then post the Review 1 comment. In the reverse order the Hub starts the ' +
+  'On a draft, set the label `ci` first and then give the Review 1 record. In the reverse order the Hub starts the ' +
   'light checks once it finds the label, or a person starts them by hand (below).';
 
 // The rule sentences of the items of the CI start rule in CONTRIBUTING.md, word for word (whitespace made one space).
 export const CI_RULE_SENTENCES = [
-  'On a pull request no run that takes a runner starts before a Review 1 comment for its current head exists',
-  'The label `ci` does not lift this, and a new commit voids it until a Review 1 comment names the new head.',
-  'Draft or not, once the Review 1 comment for the head exists only the light checks start automatically; a draft ' +
+  'On a pull request no run that takes a runner starts before a Review 1 record for its current head exists',
+  'The label `ci` does not lift this, and a new commit voids it until a Review 1 record names the new head.',
+  'Draft or not, once the Review 1 record for the head exists only the light checks start automatically; a draft ' +
     'also needs the label `ci`.',
   'Heavy suites never start automatically (no push, pull request, comment, label, ready for review, `workflow_run`, ' +
     'schedule or the CI controller of the Hub).',
@@ -1386,8 +1386,8 @@ describe('CI start rule', () => {
     expect(prose).toContain('The remedy for every old branch is to merge `develop` into it once');
     // point 1: the review process takes no runner here; the Hub judges A38
     expect(prose).toContain(
-      'The review process itself takes no runner of this repository: the Hub of agent.dfx.swiss reads the A38 ' +
-        'comments and judges them with its check run `agent/approval`',
+      'The review process itself takes no runner of this repository: the Hub of agent.dfx.swiss reads the review ' +
+        'records and judges them with its check run `agent/approval`',
     );
     // where the workflows run from, and the release pull request exception
     expect(prose).toContain('### Where the workflows run from');
@@ -1440,13 +1440,16 @@ describe('CI start rule', () => {
     expect(section).not.toMatch(
       /\b20\d\d-\d\d-\d\d\b|\b\d{1,2} (?:January|February|March|April|May|June|July|August|September|October|November|December) 20\d\d\b/,
     );
-    // the race fails closed and its cost, and a CONTRIBUTOR needs write permission
+    // the race fails closed and its cost; Review 1 is a record of the Hub, never a comment
     expect(prose).toContain(
       'The job never ends skipped there, because a skipped required check counts as passed: the race fails closed. It ' +
         'costs a few seconds of a runner, only in that race.',
     );
-    expect(prose).toContain('an organization member with a private membership shows as `CONTRIBUTOR`');
-    expect(prose).toContain('`GET /repos/{repo}/collaborators/{login}/permission`');
+    expect(prose).toContain(
+      'A Review 1 record for the head is the record of the first review run that a session of agent.dfx.swiss gives ' +
+        'with the operation `review.verdict` and its clear half',
+    );
+    expect(prose).toContain('Only a review record counts, never a comment');
     expect(prose).not.toMatch(/every job is skipped|the dispatch skips it/);
     // CONTRIBUTOR comments are never called trusted; the write check is named, decided on `permission`
     expect(contributing).not.toMatch(/\btrusted (?:A38 comments|author|Review)/);
@@ -1466,26 +1469,19 @@ describe('CI start rule', () => {
         'the Hub or started by a person for that head counts',
     );
     expect(prose).not.toMatch(/required checks never arrive|cannot be merged/);
-    // no comment and no light run starts a workflow of this repository: the Hub reads them
+    // no comment and no light run starts a workflow of this repository: the Hub reads the records
     expect(prose).toContain(
-      'No other workflow runs a job for a comment: the Hub of agent.dfx.swiss reads the A38 comments',
+      'No other workflow runs a job for a comment: the Hub of agent.dfx.swiss reads the records of the review process',
     );
     // an inner `${{` or `}}` is refused
     expect(prose).toContain(
       'A condition that still holds `${{` or `}}` after removing one outer `${{ }}` around the whole value is refused in ' +
         'every case, also inside quotes',
     );
-    // the platform App: exactly its one current login, no other bot, no retired login
-    expect(prose).toContain('`dfx-agent[bot]` with `user.type` `Bot`, its only current login');
-    expect(prose).toContain('any other bot is refused');
-    // a bot's association is never accepted
+    // no comment is a Review 1, whatever its author or association
     expect(prose).toContain(
-      'The association is never accepted for a bot: GitHub gives an App or bot account the association `CONTRIBUTOR` ' +
-        'once one of its commits is on the default branch',
-    );
-    expect(prose).toContain(
-      'once one of its commits is on the default branch (until then it shows `NONE`; a condition must hold for either), ' +
-        'so every condition checks `user.type` first',
+      'no comment on the pull request, whatever its author, its association or its text (also the former ' +
+        'review marker `<!-- A38-REVIEW:v1 -->`), is a Review 1',
     );
     // no claim about the association the bots of this repository show (unverified wording refused)
     const oldClaim = /`?(?:dfx-agent|github-actions)\[bot\]`? (?:and [^.]*)?comment with `?CONTRIBUTOR/;
@@ -1500,8 +1496,9 @@ describe('CI start rule', () => {
     }
     expect(contributing).not.toMatch(/App has the association `NONE`/);
     for (const retired of RETIRED_APP_LOGINS) expect(contributing).not.toContain(retired);
-    // the compact JSON of the Review 1 comment
-    expect(prose).toContain('written compactly as A38 writes its JSON: `"defects":0`, without a space.');
+    // the Review 1 record starts the light checks only without a merge blocker; a second-run record is none
+    expect(prose).toContain('It starts the light checks only without a merge blocker.');
+    expect(prose).toContain('A head has at most one record per review run, and a record of the second run is none.');
     // cancellers also on a closed pull request
     expect(prose).toContain('and both on every closed pull request (`pull_request` with the type `closed`)');
     expect(prose).toContain('`cancel-heavy-wallet-api-heavy.yml` on every push to any branch');
@@ -1520,7 +1517,7 @@ describe('CI start rule', () => {
     expect(prose).toContain(
       'Until the Hub releases held runs itself (`release_held_runs`, ADR-871 of DFXswiss/agent, phase 2), a maintainer ' +
         'with write access approves them ("Approve workflows to run"), for a fork\'s pull request only after its review ' +
-        'comments exist.',
+        'records exist.',
     );
     // old branches: the Hub dispatches with the inputs pr and head only
     expect(prose).toContain(
