@@ -8,8 +8,8 @@ Changes to Wallet API come through a draft pull request against `develop`. Pull 
 Every endpoint reads and writes only the database of this service; only the separate sync service reaches providers
 and other programs; the passkey wallet talks to this service only, except the DFX login for buy, sell, the banking
 orders of the fiat balance, and granting the read-only DFX history credential, which the rule names (wallet data,
-balances and history included, never comes through it), and the device's own requests of scan to pay (owner decisions
-D1 and D2 of 2026-12-17: after the user's confirmation the device fetches the invoice from the DFX API itself, takes
+balances and history included, never comes through it), and the device's own requests of scan to pay (D1 and
+D2: after the user's confirmation the device fetches the invoice from the DFX API itself, takes
 the host from its own fixed list and the host and link id from the scanned text, and signs only on an exact match (D1);
 for a Lightning address or an LNURL-pay of any host the device fetches the pay request and the invoice from the scanned
 host and pays exactly that invoice (D2)). The rule is
@@ -48,7 +48,7 @@ private key reaches it only as device-made ciphertext, section "Seeds: device-en
 
 ## Password accounts are equal to PRF accounts
 
-**A password account is a full passkey wallet account.** This is binding, decided by the owner on 2026-12-11, and every
+**A password account is a full passkey wallet account.** This is binding, and every
 review checks it: a password-protected wallet is equal in every respect to a passkey wallet. With a passkey that has
 PRF, the PRF module signs (it unlocks the key material); with a passkey without PRF, the password signs. The same rule is in
 the CONTRIBUTING.md of DFXswiss/app and DFXswiss/packages (`@dfx.swiss/wallet`).
@@ -84,16 +84,14 @@ Seeds and private keys never reach this service in plaintext. A seed or an impor
 ciphertext made on the device, never with the key to it, and nothing in the service can decrypt it. Three kinds of
 secret are stored this way:
 
-- An imported seed (M-03 part B): the rule for the imported seeds of measure M-03 part B, approved by the owner on
-  2026-12-07 together with this rule change, with the order to implement it completely. Routes and format:
+- An imported seed (M-03 part B): the rule for the imported seeds of measure M-03 part B. Routes and format:
   README.md, section "Imported seeds".
 - The wallet's own seed of an account whose passkey has no PRF (feature `passwordWallet`): the device wraps its data key
   under a key it derives from the user's personal password with Argon2id, and the service stores the ciphertext, the
-  wrapped key, and the public Argon2id parameters. The owner's requirements for the DFX Wallet ask for passkeys without
-  PRF with a mandatory personal password; this extension of the rule came with the pull request that adds the feature
-  and was approved by the owner on 2026-12-08, with the order to merge the wallet requirements completed in full.
+  wrapped key, and the public Argon2id parameters. The requirements for the DFX Wallet ask for passkeys without PRF
+  with a mandatory personal password; this extension of the rule came with the pull request that adds the feature.
   Routes and format: README.md, section "Password wallet".
-- An imported private key (a `private-key` wallet, feature `walletManagement`): the owner's product requirements for
+- An imported private key (a `private-key` wallet, feature `walletManagement`): the product requirements for
   the wallet (section 3: private keys and seeds are encrypted on the device, only encrypted secrets are stored
   centrally) put it under the same rule and format as an imported seed; only its public key arrives in plaintext.
   Routes and format: README.md, section "Wallets".
@@ -103,14 +101,13 @@ secret"). This service makes it, stores it with the session and hands it out onl
 encrypts the recovery words it keeps for a page reload under it as well as under a non-extractable key of the browser,
 so a copy of the browser profile cannot open them once the session has ended. The words, their ciphertext and the
 browser's key never reach this service, so it still cannot decrypt anything. This exception came with the pull request
-that adds the feature, by the owner's decision of 2026-12-11 on finding 1 of DFXswiss/app#1878: wallet-api hands out a
+that adds the feature and answers finding 1 of DFXswiss/app#1878: wallet-api hands out a
 per-session secret only while the session is valid, and the stored words are also encrypted with it. A pull
 request is incomplete when it lets the reload secret outlive the end of its session (sign-out, revocation) in the
 database, hands it out for a session that is not live, or lets that ciphertext reach this service.
 
 One value derived from the personal password reaches this service on purpose: the login proof of the e-mail login
-(feature `emailPasswordLogin`, README.md, "E-mail login"), by the owner's order of 15.12.2026 that the wallet must be
-usable with an e-mail address and a password only, with the security of the password wallet. The device derives it
+(feature `emailPasswordLogin`, README.md, "E-mail login"), because the wallet is usable with an e-mail address and a password only, with the security of the password wallet. The device derives it
 with Argon2id under a salt of its own and then HKDF-SHA-256 with its own info, so it is independent of the key of a
 passphrase slot and cannot open a seed or a wrapped key; this service keeps only an HMAC of it under a server secret
 (`verifier`) and only compares HMACs, so it still derives no key from a password and can decrypt nothing. A pull
@@ -351,8 +348,7 @@ service is the read-only DFX history link (README.md, section "DFX history"; tab
 sync service reads the business transactions and the fiat balances of the DFX account with it (README.md, "Fiat
 balances"), and nothing in this service can buy, sell, change, refund, or place an order through it. The banking
 orders and their deposit instructions (and buy and sell, as before) go from the wallet to the DFX API through the DFX
-login, the exception of the architecture rule. This rule
-follows the owner's order of 8 December 2026 that the wallet product requirements are completed in full.
+login, the exception of the architecture rule.
 
 ## Every API call within 100 ms
 
@@ -390,7 +386,7 @@ catalog per language, and its samples in `test/receipts/samples/`).
 
 ## Passkey wallet: permanent RP ID and frozen derivations
 
-**Both rules below are binding, approved by the owner on 2026-12-11, and every review checks them.** The seed of a PRF
+**Both rules below are binding, and every review checks them.** The seed of a PRF
 wallet exists nowhere but in the PRF output of its passkey, and that output depends on the RP ID and on every input of
 the derivation. Changing either makes every wallet of an environment unreachable, on every device and in every later
 client (browser extension, Android, iOS, desktop). The same rules are in the CONTRIBUTING.md of DFXswiss/packages and
@@ -1169,7 +1165,7 @@ The rule of this repository, as of every DFX repository:
   environment deploys from another branch, and `staging` never follows `main`.
 - Deployments to Develop and Staging are automatic today: a merge into `develop` or `staging` rolls out its environment
   with no manual step and no approval between the merge and the rollout. Planned: a two-key gate for all environments,
-  Develop and Staging included (owner decision 2026-12-12). Production is rolled out only after two
+  Develop and Staging included. Production is rolled out only after two
   valid approvals from whitelisted keys; a merge into `main` is not the production rollout (section
   "Production rollout").
 - The release pull requests from `develop` into `staging` and from `staging` into `main` come only from the release
@@ -1211,8 +1207,7 @@ Production is rolled out only after two valid approvals from whitelisted keys. A
 is not the production rollout.
 
 Today Develop and Staging deploy automatically from `develop` and `staging`, without an approval. Planned: Develop and
-Staging also need two key approvals; a two-key gate for all environments is designed and built in a task of its own
-(owner decision 2026-12-12).
+Staging also need two key approvals; a two-key gate for all environments is designed and built in a task of its own.
 
 - `wallet-api-prd.yml` stays enabled and only publishes the image tag `latest` (and the commit SHA tag) on a push to
   `main`; so does the release by hand of [docs/release-image.md](docs/release-image.md), the fallback when the
@@ -1397,14 +1392,14 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    exception: a deployment variable starts it whatever the `bitcoin` switch says.
 7. A new feature is on in `dev` and off in `stg` and `prd`; `stg` equals `prd` in every switch (without `loc`), always,
    and a test checks it (section "Staging equals Production"). Deviation: the families `spark` and `evm` may stay off in `dev`
-   against this point, by the owner decision of 2026-11-27, and for Spark by the architecture rule
+   against this point, an approved exception, and for Spark by the architecture rule
    ([docs/architecture-rule.md](docs/architecture-rule.md), the section "Where the logic lives" above, and REVIEW.md),
    which comes first. The lookup `lnurl` has its sync and is a switch that needs `spark`; `ens` can be on only once its
    sync exists (`src/config/wallet-lookups.ts`). The feature `lightningAddress` needs `spark`
-   and may stay off in `dev` while `spark` is off there, as part of this Spark exception, by the owner decision of
-   2026-12-16 given for step L1 of the Lightning address (pull request #174 switched nothing on). The
+   and may stay off in `dev` while `spark` is off there, as part of this Spark exception, approved for step L1 of the
+   Lightning address (pull request #174 switched nothing on). The
    feature `destinationCheck` (the destination check of scan to pay) may stay off in `dev` against this point as well,
-   a recorded exception by the owner decision of 2026-12-19: it leads to Spark payments, and Spark runs on mainnet on
+   a recorded and approved exception: it leads to Spark payments, and Spark runs on mainnet on
    every deployed server (docs/sync-service.md), so while it is off Develop offers no such payment. Where they are on
    is stated only in `src/config/environments/<env>.ts`. Recommendation: record them as explicit exceptions for
    Develop, or end an exception by an isolated configuration pull request on a person's order once the architecture
@@ -1428,7 +1423,7 @@ A missing configuration does not pass:
 ### Staging equals Production
 
 The feature switches of Production (PRD) and Staging (STG) are always identical; a difference between them is a bug.
-The owner decided this rule on 2026-12-14; it is defined and implemented as follows.
+It is defined and implemented as follows.
 
 - Every switch of `stg.ts` has the value it has in `prd.ts`, in every section, `walletFamilies`, `walletLookups` and
   `walletFeatures`, and in every section or switch added later. A difference between the two files is a bug. There is
@@ -1458,7 +1453,7 @@ The owner decided this rule on 2026-12-14; it is defined and implemented as foll
 ### External providers: mocks on Develop and Staging
 
 External providers such as banks and mail services are covered by mocks, so that everything can be simulated
-completely. The owner decided this rule on 2026-12-14. The test-suite part of this rule stands in the public app
+completely. The test-suite part of this rule stands in the public app
 repository (DFXswiss/app, CONTRIBUTING.md, "What 100 % means").
 
 - On Staging and Develop, external providers are covered by mocks, so that everything can be simulated completely.
@@ -1493,7 +1488,7 @@ Interpretation (the owner may correct it):
 Where this repository still differs from this rule (each deviation is fixed in a pull request of its own; the pull
 request that added this section changed no behaviour):
 
-- Deviation by the owner's decision (the mainnet and testnet modes of the wallet the same on Develop, Staging and
+- Approved deviation (the mainnet and testnet modes of the wallet the same on Develop, Staging and
   Production): every hosted environment answers and may sync mainnet `Bitcoin` and the public test network
   `BitcoinMutinynet` (`bitcoinBlockchainsOf` in `src/bitcoin/chain/chain-networks.ts`), so Develop and Staging reach a
   mainnet and Production reaches a test network where their Electrum servers are set
@@ -1507,7 +1502,7 @@ request that added this section changed no behaviour):
   `WALLET_PRICE_HISTORY_URL` is set, the sync service writes no prices, and while no price is stored the price routes,
   `fiatValues` and the portfolio answer 503 `PricesNotSynced`. Recommendation: a price simulator for Develop and
   Staging.
-- Deviation by the owner's decision: Spark runs on mainnet on every deployed server (README.md, "Spark addresses";
+- Approved deviation: Spark runs on mainnet on every deployed server (README.md, "Spark addresses";
   docs/sync-service.md, "Spark"). While `walletFamilies.spark` is on, the sync service of Develop, Staging and
   Production alike runs the Breez SDK on mainnet with `SPARK_BREEZ_API_KEY`, and refuses to start its Spark part
   without that key; a deployed server has no other Spark backend and no switch for one. The Spark simulator is a test
