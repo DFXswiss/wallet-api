@@ -775,8 +775,9 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
   (`SPARK_LIMITS.signRequestBatch`, 20, oldest first, so the claim comes first) when the device sees them together,
   though a poll may also hand out the claim alone, as soon as its row is visible. The next round starts once the claim
   and every lookup of the round before are answered. A key call for a leaf whose key is on its way waits for that
-  lookup, so no leaf is asked for twice at once. An early request that fails is not remembered and fails nothing: the
-  SDK's own call asks the device as without it, and the claim starts no further round; a `prepareClaim` the proxy
+  lookup, so no leaf is asked for twice at once. An early request that fails is not remembered and fails nothing, and
+  the claim starts no further round: after a refusal or a timeout the SDK's own call asks the device as without it,
+  after a stop of the bridge it fails at once with `SignStoppedError`, as without early requests; a `prepareClaim` the proxy
   refuses itself makes none, and one the device refuses or does not answer starts no round after its first.
   `supportsAdaptorV2` answers `false`, so
   no FROST job carries the flag `adaptorV2`, which the device signer (SDK `0.28.3`) refuses. The operator login waits at most

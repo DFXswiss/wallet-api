@@ -628,8 +628,9 @@ export function digestPathRefusal(path: unknown): string | undefined {
  * table, then the device): as the job and job reference of that `prepareClaim`, taken when it was called, in rounds of
  * at most `MAX_EARLY_KEY_REQUESTS`, the next once the `prepareClaim` and every lookup of the round before are answered.
  * A key call for a leaf whose key is on its way waits for that lookup, so no leaf is asked for twice at once. An early
- * request that fails (refused, timed out, the bridge stopped) is not remembered and fails nothing: the SDK's own call
- * then asks the device as without it, and no further early request of that claim is started. A `prepareClaim` the
+ * request that fails is not remembered and fails nothing, and no further early request of that claim is started.
+ * After a refusal or a timeout the SDK's own call then asks the device as without it; after a stop of the bridge it
+ * fails at once with `SignStoppedError`, as it would without early requests. A `prepareClaim` the
  * proxy refuses itself makes no early request; only public keys are asked for early.
  */
 export function proxySigners(
