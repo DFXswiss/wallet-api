@@ -56,7 +56,7 @@ Check every pull request for each of these points; each one that is not met is a
    origin, without user info, and with only `amount` added. Host and link id come from the scanned text, never from a server answer, and
    the host from the fixed list per environment in `@dfx.swiss/wallet` (`SPARK_LNURL_DIRECT_HOSTS`); the requests carry
    no login, no wallet data and no payer data, and their answers are used for this check only. For a Lightning address
-   or an LNURL-pay of a third-party server (owner decision D2, reversed flow) the device itself sends the `GET` of the
+   or an LNURL-pay of a third-party server (approved decision D2, reversed flow) the device itself sends the `GET` of the
    pay request to the host named in the scanned text and, once the user entered the amount, the `GET` of the callback
    that pay request names, with only `amount` added, to a callback URL without user info, on the origin of the pay
    request or on another host that is itself a public name over https on the default port; a local host of `loc` only
