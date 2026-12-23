@@ -2742,7 +2742,8 @@ account (its outbox row with `replacesTxid: null`), body `{ feeRateSatPerVb, add
   Bitcoin Core's block assembly with the chosen rate as its minimum takes the replacement at a score of that rate or
   more (Core itself stops at the first package whose fee with its ancestors left is below that rate, not at a score
   below it: the score is the model's criterion, stricter than Core's stop), a tie of the replacement itself with a set of ancestors counted against
-  it (Core breaks it by the replacement's txid, unknown before signing): `packageFee` is that fee less the rate for
+  it (Core breaks it by the replacement's txid, which depends on the inputs, fee and outputs the planner is choosing
+  and is known only once the unsigned transaction is built): `packageFee` is that fee less the rate for
   the replacement's size (never below 0), `ancestorVsize` the vsize of the ancestors a miner takes together with it at
   that fee while `packageFee.fee` is above 0, and 0 when it is 0 (the rate for the replacement's own size already
   makes a miner take it, also where it takes ancestors with it then); `ancestorCount` is the number of all its
@@ -2896,7 +2897,8 @@ the incoming answer has no `packageFeeRate`. Ties among the ancestors are ordere
 them. A tie of the transaction itself with a set of ancestors (Core breaks it by txid) counts
 FOR the live version or the parent in `currentFeeRate`, the higher of the two scores it may get, so a rate
 above it outscores the version whichever way that tie goes; it counts AGAINST the new transaction in the new rate to
-show, the lower score, as it does in the fee (its txid is not known before signing). Rounding to 0.1 sat/vB:
+show, the lower score, as it does in the fee (its txid is not available to the fee planner, which chooses the inputs,
+fee and outputs it depends on; it is known once the unsigned transaction is built). Rounding to 0.1 sat/vB:
 `currentFeeRate` is rounded UP (it may be up to 0.1 above what is paid now, and a speed-up needs at least that figure
 plus 0.1), the new rate to show (`packageFeeRate`, and the incoming `feeRate`) is rounded DOWN, so in the
 model it is always a rate the new transaction reaches, whichever way its own tie is broken, and still at least the
@@ -2949,8 +2951,9 @@ only when the unconfirmed incoming rows of one answer have more than 250 unconfi
 included) or 125 kB of them together, or when the walk would look up more than 1,500 transactions (the rows and the
 inputs of every unconfirmed transaction it reads: 100 rows of up to 14 confirmed or unknown inputs each fit). A row
 whose walk does not finish within them says `AncestryUnknown` (retryable: the answer ran out of its bounds; the route
-decides), unless what it found already exceeds the ancestor limits; the route reads one transaction's ancestors alone
-and may prepare its child. Figures: `test/send/bitcoin-speed-up-volume.db-spec.ts`.
+decides) when no earlier refusal applies (`ParentReplaced` and `OutputAlreadySpent` come first, in the order above),
+and `TooManyUnconfirmedAncestors` when what it found already exceeds the ancestor limits; the route reads one
+transaction's ancestors alone and may prepare its child. Figures: `test/send/bitcoin-speed-up-volume.db-spec.ts`.
 A history row of a transaction the account sent answers what its outgoing row answers, confirmed or not (a confirmed
 replacement: `SpeedUpNotPossible`); a confirmed incoming or `self` row without an outgoing row says `ParentConfirmed`.
 One exception: a confirmed outgoing history row without an outgoing row says `PaymentAlreadyConfirmed`, where the

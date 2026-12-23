@@ -1099,7 +1099,8 @@ export class BitcoinSendService {
     const txids = view.history.filter((entry) => !entry.confirmed && entry.direction !== 'outgoing').map((e) => e.txid);
     const { stale, ancestors, cutOff } = await this.store.speedUpParents(blockchain, txids, MAX_ANCESTOR_COUNT, db);
     // A walk the store did not finish within the bounds all rows of this answer share is not known in full: the row
-    // says `AncestryUnknown`, unless what it found is beyond the limits already (then it is beyond them in full too).
+    // says `AncestryUnknown`, unless what it found is beyond the limits already (then it is beyond them in full too);
+    // `historyWithSpeedUp` answers `ParentReplaced` and `OutputAlreadySpent` before either.
     const unfinished = new Set(cutOff ?? []);
     return {
       stale: new Set(stale),

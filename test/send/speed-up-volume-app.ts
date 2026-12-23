@@ -3,7 +3,7 @@ import { Test } from '@nestjs/testing';
 import { readdirSync, readFileSync } from 'node:fs';
 import { IncomingMessage, Server, ServerResponse } from 'node:http';
 import { createRequire } from 'node:module';
-import { performance, PerformanceObserver } from 'node:perf_hooks';
+import { constants as perfConstants, performance, PerformanceObserver } from 'node:perf_hooks';
 import { DataSource } from 'typeorm';
 import { BitcoinSendService } from '../../src/bitcoin/bitcoin-send.service';
 import { BitcoinSendStore, SpendTransaction } from '../../src/bitcoin/bitcoin-send.store';
@@ -40,14 +40,17 @@ function roleUrl(role: string): string {
 
 // The split of every timed request and read, recorded always (not only on demand), so that a slow one explains itself.
 // What each figure is:
-// - wallMs: the time the bound is held to (the request's `request` to `finish` events, or the read).
+// - wallMs: the time the bound is held to: for a request from the first statement of the HTTP server's `request`
+//   listener to the first statement of the response's `finish` listener (the opening samples below are taken after
+//   the start, so their time is inside the measured time; the closing ones after the end); for a read likewise.
 // - processCpuMs: CPU time of this whole process in the window (`process.cpuUsage`, user and system), its helper
-//   threads included: garbage collection marking concurrently, compilation, libuv.
+//   threads included (garbage collection work done concurrently, compilation, libuv).
 // - mainThreadCpuMs: CPU time of the main thread alone (`process.threadCpuUsage`): the request's JavaScript and the GC
 //   pauses on that thread.
-// - gc: every garbage collection of this process that overlaps the window, with its kind (V8's: 1 minor, 2 major, 4
-//   incremental, 8 weak callbacks, 16 forced) and its milliseconds inside the window. These are the pauses V8 reports;
-//   marking done concurrently on helper threads is not in them but in processCpuMs.
+// - gc: every garbage collection of this process that overlaps the window, as `perf_hooks` reports it: its `kind`
+//   (`detail.kind`, one of `perf_hooks.constants.NODE_PERFORMANCE_GC_*`; named by `GC_KINDS` below), its `flags`
+//   (`detail.flags`, a bit set of the `NODE_PERFORMANCE_GC_FLAGS_*` constants) and its milliseconds inside the window.
+//   These are the entries V8 reports; work done concurrently on helper threads is not in them but in processCpuMs.
 // - databaseMs, statements: the round trips of the statements this process sent through the pg driver that ended in
 //   the window, summed, and their number: Postgres' work, the transfer, and any time Postgres waited for a core.
 // - notOnMainThreadOrDatabaseMs: wallMs less mainThreadCpuMs less databaseMs: time the request neither ran on the main
@@ -66,8 +69,9 @@ function roleUrl(role: string): string {
 //   of 0 or below, `nice`: processes at a positive nice, `system`: the kernel). A task that ended inside the window is
 //   missing, one that started inside it counts from its start. Null where /proc has no schedstat.
 // - slowestStatement: of the statements that ended in the window, the one with the longest round trip: its ms and the
-//   first 100 characters of its text, whitespace folded.
-// The /proc files are read synchronously once before and once after the window, nothing in between.
+//   first 100 characters of its text, whitespace folded. Recorded for every timed request and read; the spec holds it
+//   to the bound for every timed request.
+// The /proc files are read synchronously right after the start and right after the end of the window.
 type Window = {
   start: number;
   cpu: NodeJS.CpuUsage;
@@ -82,7 +86,7 @@ type Split = {
   wallMs: number;
   processCpuMs: number;
   mainThreadCpuMs: number;
-  gc: { kind: number; ms: number }[];
+  gc: { kind: number; name: string; flags: number; ms: number }[];
   databaseMs: number;
   statements: number;
   notOnMainThreadOrDatabaseMs: number;
@@ -94,7 +98,19 @@ const STAT_FIELDS = ['user', 'nice', 'system', 'idle', 'iowait', 'irq', 'softirq
 const database = { ms: 0, statements: 0 };
 /** The last statements sent through the pg driver: when each ended, its round trip, its text. */
 const statementLog: { end: number; ms: number; text: unknown }[] = [];
-const collections: { start: number; end: number; kind: number }[] = [];
+const collections: { start: number; end: number; kind: number; flags: number }[] = [];
+/** The names of the GC kinds of `perf_hooks`, from its constants. */
+const GC_KINDS: Record<number, string> = {
+  [perfConstants.NODE_PERFORMANCE_GC_MINOR]: 'minor',
+  [perfConstants.NODE_PERFORMANCE_GC_MAJOR]: 'major',
+  [perfConstants.NODE_PERFORMANCE_GC_INCREMENTAL]: 'incremental',
+  [perfConstants.NODE_PERFORMANCE_GC_WEAKCB]: 'weak callbacks',
+};
+// Not in the type definitions of every Node version: minor mark-sweep (2 on Node 24).
+const MINOR_MARK_SWEEP = (perfConstants as Record<string, number>).NODE_PERFORMANCE_GC_MINOR_MARK_SWEEP;
+if (MINOR_MARK_SWEEP !== undefined) {
+  GC_KINDS[MINOR_MARK_SWEEP] = 'minor mark-sweep';
+}
 const threadCpu = () => (process as unknown as { threadCpuUsage: () => NodeJS.CpuUsage }).threadCpuUsage();
 const cpuMs = (usage: NodeJS.CpuUsage) => (usage.user + usage.system) / 1000;
 
@@ -215,24 +231,28 @@ async function findPostmaster(runner: Runner): Promise<void> {
   }
 }
 
-function openWindow(): Window {
-  const stat = procStat();
-  const pressure = cpuPressure();
+/**
+ * Opens a window that started at `start` (taken by the caller as its first statement): the samples are read after the
+ * start, so the time they take is inside the measured time.
+ */
+function openWindow(start: number): Window {
   return {
-    stat,
-    pressure,
-    tasks: tasks(),
-    databaseMs: database.ms,
-    statements: database.statements,
+    start,
     cpu: process.cpuUsage(),
     thread: threadCpu(),
-    start: performance.now(),
+    databaseMs: database.ms,
+    statements: database.statements,
+    stat: procStat(),
+    pressure: cpuPressure(),
+    tasks: tasks(),
   };
 }
 
-/** The split of `window`, closed now; `gc` is filled in by `withCollections` once V8 has reported them. */
-function closeWindow(window: Window): Split & { end: number; start: number } {
-  const end = performance.now();
+/**
+ * The split of `window`, closed at `end` (taken by the caller as its first statement; the closing samples are read after
+ * it); `gc` is filled in by `withCollections` once V8 has reported them.
+ */
+function closeWindow(window: Window, end: number): Split & { end: number; start: number } {
   const processCpuMs = cpuMs(process.cpuUsage(window.cpu));
   const mainThreadCpuMs = cpuMs(threadCpu());
   const databaseMs = database.ms - window.databaseMs;
@@ -278,7 +298,12 @@ function withCollections({ start, end, ...split }: Split & { end: number; start:
     slowestStatement: slowest ? { ms: slowest.ms, text: text(slowest.text) } : null,
     gc: collections
       .filter((each) => each.end > start && each.start < end)
-      .map((each) => ({ kind: each.kind, ms: Math.min(end, each.end) - Math.max(start, each.start) })),
+      .map((each) => ({
+        kind: each.kind,
+        name: GC_KINDS[each.kind] ?? 'unknown',
+        flags: each.flags,
+        ms: Math.min(end, each.end) - Math.max(start, each.start),
+      })),
   };
 }
 
@@ -325,6 +350,7 @@ function timeStatements(): void {
         start: entry.startTime,
         end: entry.startTime + entry.duration,
         kind: (entry as unknown as { detail?: { kind?: number } }).detail?.kind ?? 0,
+        flags: (entry as unknown as { detail?: { flags?: number } }).detail?.flags ?? 0,
       });
     }
     collections.splice(0, Math.max(0, collections.length - 2_000));
@@ -369,10 +395,14 @@ async function main(): Promise<void> {
   let peakHeapUsed = 0;
   const sampleHeap = () => (peakHeapUsed = Math.max(peakHeapUsed, process.memoryUsage().heapUsed));
   const served: (Split & { end: number; start: number })[] = [];
+  // The first listener of `request`, and its first statement takes the start (docs/100-ms-rule.md, section 2: the
+  // request line and the headers are received); the first statement of the `finish` listener takes the end.
   (app.getHttpServer() as Server).prependListener('request', (_request: IncomingMessage, response: ServerResponse) => {
-    const window = openWindow();
+    const start = performance.now();
+    const window = openWindow(start);
     response.on('finish', () => {
-      served.push(closeWindow(window));
+      const end = performance.now();
+      served.push(closeWindow(window, end));
       sampleHeap();
     });
   });
@@ -384,7 +414,8 @@ async function main(): Promise<void> {
   const store = new BitcoinSendStore(api);
   const reads: Record<string, (runner: Runner, args: any) => Promise<unknown>> = {
     speedUpParents: (runner, { tips, limit }) => store.speedUpParents(REGTEST, tips, limit, runner as never),
-    // The read of `speedUpParents` before it walked all rows at once (the figures "before"): one walk per row.
+    // The figures "before": the previous implementation of this branch's `speedUpParents` (one walk per row, each with
+    // develop's single-row `mempoolAncestors`); develop itself has no `speedUpParents`.
     oneWalkPerRow: async (runner, { tips, limit }) => {
       const read = new SpendTransaction(runner as never, REGTEST);
       const distinct = [...new Set(tips as string[])].sort();
@@ -425,9 +456,9 @@ async function main(): Promise<void> {
           }
         },
       };
-      const window = openWindow();
+      const window = openWindow(performance.now());
       await reads[name](runner, args);
-      const split = closeWindow(window);
+      const split = closeWindow(window, performance.now());
       times.push(split.wallMs);
       windows.push(split);
       statements = count;

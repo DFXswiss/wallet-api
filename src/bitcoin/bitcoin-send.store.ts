@@ -260,24 +260,27 @@ const hasDescendantSql = (alias: string) => `EXISTS (
 /**
  * The most unconfirmed transactions all statements of {@link SpendTransaction.mempoolAncestorsOfEach} read together
  * for the history of `account` (feature `bitcoinSpeedUp`), shared by all its rows, served row by row at each level.
- * Confirmed and unknown inputs do not count. A row whose walk needs one that does not fit is not finished
- * (`AncestryUnknown`, or `TooManyUnconfirmedAncestors` when what it found already exceeds the limits).
+ * Confirmed and unknown inputs do not count. A row whose walk needs one that does not fit is not finished: it says
+ * `AncestryUnknown` when no earlier refusal applies (`ParentReplaced` and `OutputAlreadySpent` come first), or
+ * `TooManyUnconfirmedAncestors` when what it found already exceeds the limits.
  */
 export const MAX_WALK_UNCONFIRMED = 250;
 
 /**
  * The most hex characters of unconfirmed transactions all statements of {@link SpendTransaction.mempoolAncestorsOfEach}
  * read together for `account` (125 kB of transactions), shared by all its rows, served row by row at each level. A row
- * whose walk needs one that does not fit is not finished (`AncestryUnknown`, or `TooManyUnconfirmedAncestors` when what
- * it found already exceeds the limits).
+ * whose walk needs one that does not fit is not finished: it says `AncestryUnknown` when no earlier refusal applies
+ * (`ParentReplaced` and `OutputAlreadySpent` come first), or `TooManyUnconfirmedAncestors` when what it found already
+ * exceeds the limits.
  */
 export const MAX_WALK_HEX_CHARS = 250_000;
 
 /**
  * The most txids all statements of {@link SpendTransaction.mempoolAncestorsOfEach} look up together for `account`,
  * confirmed and unknown inputs included (one primary-key lookup each), shared by all its rows in row order: 100 rows of
- * up to 14 confirmed or unknown inputs each. A row whose walk needs more is not finished (`AncestryUnknown`, or
- * `TooManyUnconfirmedAncestors` when what it found already exceeds the limits).
+ * up to 14 confirmed or unknown inputs each. A row whose walk needs more is not finished: it says `AncestryUnknown`
+ * when no earlier refusal applies (`ParentReplaced` and `OutputAlreadySpent` come first), or
+ * `TooManyUnconfirmedAncestors` when what it found already exceeds the limits.
  */
 export const MAX_WALK_LOOKUPS = 1_500;
 

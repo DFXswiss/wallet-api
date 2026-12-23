@@ -694,7 +694,8 @@ describe('the plan of a replace-by-fee speed-up', () => {
     expect(packageRate(282, 141, new Map())).toBe(2);
   });
 
-  // Core breaks a tie of scores by txid, unknown before signing. The fee counts a tie against the replacement, and so
+  // Core breaks a tie of scores by txid, which the fee planner does not have: it depends on the inputs, fee and outputs
+  // being chosen (known once the unsigned transaction is built). The fee counts a tie against the replacement, and so
   // does the rate the answer shows (`packageFeeRate`): with the tie for it, it would show 17.5, a rate it does not
   // reach when a miner takes the set that ties with it first (10.0).
   it('shows the new rate a miner takes the replacement at with a tie counted against it', () => {
@@ -2157,7 +2158,8 @@ describe('the plan of a replace-by-fee speed-up', () => {
  *   (`CTxMemPoolModifiedEntry`, `nModFeesWithAncestors`, `nSizeWithAncestors`);
  * - the next entry is the first by `CompareTxMemPoolEntryByAncestorFee`: its key is the own fee and size when
  *   `fee × sizeWithAncestors <= feesWithAncestors × size`, else the totals, the higher key first; on a tie the lower
- *   hash ({@link coreHashLess}), and a tie of the version, whose hash is not known before signing, as `versionFirst` of
+ *   hash ({@link coreHashLess}), and a tie of the version, whose hash the fee planner does not have (it depends on the
+ *   inputs, fee and outputs being chosen; known once the unsigned transaction is built), as `versionFirst` of
  *   {@link coreSelection} says;
  * - the entry is added with its ancestors not in the block yet (`addPackageTxs`), and every remaining entry that
  *   descends from an added one loses its fee and size from its totals (`UpdatePackagesForAdded`).
@@ -2168,8 +2170,9 @@ function coreRate(fee: number, vsize: number, ancestors: ReadonlyMap<string, Mem
 }
 
 /**
- * The rate a miner takes the version at whichever way it breaks a tie of keys (Core compares txids, unknown before
- * signing), rounded down to 0.1 sat/vB: the lower of its keys with the version first and with it last.
+ * The rate a miner takes the version at whichever way it breaks a tie of keys (Core compares txids, which the fee planner
+ * does not have before the unsigned transaction is built), rounded down to 0.1 sat/vB: the lower of its keys with the
+ * version first and with it last.
  */
 function coreReachedRate(fee: number, vsize: number, ancestors: ReadonlyMap<string, MempoolAncestor>): number {
   return Math.min(
@@ -2284,7 +2287,8 @@ function coreSelection(
       ? [entry.feesWithAncestors, entry.sizeWithAncestors]
       : [entry.fee, entry.size];
   // `CompareTxMemPoolEntryByAncestorFee`: the higher key first; on a tie the lower hash. The version's
-  // hash is not known before signing: `versionFirst` decides its ties.
+  // hash is not available to the fee planner (known once the unsigned transaction is built): `versionFirst` decides
+  // its ties.
   const sortsFirst = (a: Entry, b: Entry): boolean => {
     const [aFee, aSize] = key(a);
     const [bFee, bSize] = key(b);
@@ -2670,7 +2674,8 @@ describe('the plan of a child that pays for its parent', () => {
     expect([counts.plans >= 15_000, counts.oneSat >= 600, counts.earlier >= 200]).toEqual([true, true, true]);
   });
 
-  // The fee counts a tie of scores against the child (Core breaks it by txid, unknown before signing), and so does the
+  // The fee counts a tie of scores against the child (Core breaks it by txid, which the fee planner does not have before
+  // the unsigned transaction is built), and so does the
   // `feeRate` the answer shows: with the tie for it, it would show 22.5, a rate it does not reach when a miner takes
   // the tied set first (4,950 sat over 330 vB).
   it('answers the feeRate the child reaches with a tie counted against it', () => {
@@ -4828,6 +4833,58 @@ describe('prepareChildPaysForParent', () => {
       { ...entry, txid: 'd'.repeat(64), direction: 'outgoing' },
     ]);
     expect(context.store.ancestorReads).toEqual([]);
+  });
+
+  it('answers an earlier refusal of a history row left unfinished by the shared bounds before AncestryUnknown', async () => {
+    const context = incoming();
+    const entry: HistoryView = {
+      txid: context.parent,
+      confirmed: false,
+      height: null,
+      time: null,
+      confirmations: 0,
+      netAmount: 30_000,
+      fee: 0,
+      direction: 'incoming',
+    };
+    const unspent: UtxoView = {
+      txid: context.parent,
+      vout: 0,
+      value: 30_000,
+      address: RECEIVE,
+      confirmed: false,
+      height: null,
+      confirmations: 0,
+    };
+    const read = context.store.speedUpParents.bind(context.store);
+    // The store did not finish the walk of the row within the bounds all rows share (`cutOff`), and may name it stale.
+    const cutOff = (stale: string[]) =>
+      jest.spyOn(context.store, 'speedUpParents').mockImplementationOnce(async (...args) => {
+        const answer = await read(...args);
+        return { ...answer, stale, cutOff: [context.parent] };
+      });
+    const reason = async (utxos: UtxoView[]) =>
+      (
+        context.service
+          .historyWithSpeedUp(
+            { history: [entry], utxos },
+            [],
+            new Set(),
+            await context.service.speedUpParents(REGTEST, { history: [entry] }),
+          )
+          .history.map((row) => (row as HistorySpeedUpView).speedUp)[0] as { reason?: string }
+      ).reason;
+    // Cut off alone: AncestryUnknown.
+    cutOff([]);
+    expect(await reason([unspent])).toBe('AncestryUnknown');
+    // Cut off, and no unspent output of it is left: OutputAlreadySpent, as the route answers first.
+    cutOff([]);
+    expect(await reason([])).toBe('OutputAlreadySpent');
+    // Cut off, and an out-of-date version of a payment: ParentReplaced, before OutputAlreadySpent too.
+    cutOff([context.parent]);
+    expect(await reason([unspent])).toBe('ParentReplaced');
+    cutOff([context.parent]);
+    expect(await reason([])).toBe('ParentReplaced');
   });
 });
 

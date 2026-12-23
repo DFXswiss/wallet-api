@@ -268,8 +268,9 @@ export const txidBefore = (a: string, b: string): boolean =>
  * their descendants (`UpdatePackagesForAdded`). Over the ancestors alone that order does not depend on the version (it
  * is their descendant): {@link taken} is it. Ancestors whose scores tie are ordered by txid as Core orders them
  * ({@link txidBefore}; the keys of the map are the txids), so no answer depends on the order of the map. Every
- * ancestor's fee must be known ({@link assertAncestryKnown}). The version's own txid is not known before it is signed:
- * each method says how its ties count.
+ * ancestor's fee must be known ({@link assertAncestryKnown}). The version's own txid is not available to the fee planner:
+ * it depends on the inputs, the fee and the outputs the planner is choosing (it is known once the unsigned transaction
+ * is built): each method says how its ties count.
  */
 export class AncestorPackage {
   /** The sets in the order a miner takes them without the version, each with its score. */
@@ -338,7 +339,8 @@ export class AncestorPackage {
    * The ancestors are taken in the order of {@link taken} whatever the transaction pays (it is their descendant). So it
    * is taken at the rate when, for some take-point j, the first j sets all score at least the rate ({@link takenAlone})
    * and its own score after them is at least the rate and above the next set's (a tie counts against it: Core breaks it
-   * by txid, unknown before signing). That score only rises with the fee, so the least fee is the least over the
+   * by txid, which depends on the fee chosen here, known only once the unsigned transaction is built). That score only
+   * rises with the fee, so the least fee is the least over the
    * take-points of each one's least integer fee.
    */
   leastFee(vsize: number, feeRate: number): { fee: number; ancestorVsize: number } {
@@ -408,7 +410,8 @@ export class AncestorPackage {
 
   /**
    * The score at which a miner takes a new transaction that pays `fee` for `vsize` with these ancestors
-   * ({@link scoreOf}), a tie of it with a set of ancestors counted AGAINST it (its txid is not known before signing),
+   * ({@link scoreOf}), a tie of it with a set of ancestors counted AGAINST it (its txid is not available to the fee
+   * planner, which chooses the inputs, fee and outputs it depends on; it is known once the unsigned transaction is built),
    * rounded DOWN to 0.1 sat/vB: a rate it reaches whichever way Core breaks that tie.
    */
   reachedRateOf(fee: number, vsize: number): number {

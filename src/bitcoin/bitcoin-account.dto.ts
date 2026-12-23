@@ -158,7 +158,9 @@ export class BitcoinHistoryEntryDto {
       '`PaymentNotFound`, because the answer cannot tell a payment older than the recent outgoing rows from one not sent ' +
       'through this service; and an unconfirmed incoming or self transaction whose unconfirmed ancestors this answer ' +
       'could not read within the bounds all its rows share (README.md, "Speed up a transaction") answers ' +
-      '`AncestryUnknown` (retryable), where the route, which reads them alone, may prepare a child.',
+      '`AncestryUnknown` (retryable) when no earlier refusal applies (`ParentReplaced`, `OutputAlreadySpent` first), ' +
+      'or `TooManyUnconfirmedAncestors` when what it read already exceeds the ancestor limits, where the route, which ' +
+      'reads them alone, may prepare a child.',
   })
   speedUp?: BitcoinSpeedUpStateDto;
 

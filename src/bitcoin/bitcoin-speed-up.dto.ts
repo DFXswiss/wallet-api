@@ -144,7 +144,8 @@ export class BitcoinSpeedUpPrepareBaseDto {
       'unconfirmed ancestors, over its vsize) rounded UP to 0.1, which the device checks against the PSBT; incoming, ' +
       'the score at which a miner takes the child with the parent and its unconfirmed ancestors (as `currentFeeRate`, ' +
       'but a tie of the child itself with an ancestor set counted against it, the lower score) rounded DOWN to 0.1, a ' +
-      'rate the child reaches whichever way that tie is broken (its txid is not known before signing), above ' +
+      'rate the child reaches whichever way that tie is broken (its txid depends on the inputs, fee and outputs the ' +
+      'planner chooses and is known only once the unsigned transaction is built), above ' +
       '`currentFeeRate`. The rate to show next to ' +
       '`currentFeeRate` is `packageFeeRate` outgoing, this one incoming.',
   })
@@ -193,8 +194,9 @@ export class BitcoinSpeedUpPrepareBaseDto {
       'Sats of `fee` for unconfirmed ancestors, as on prepare; always present for incoming. Exact in the model of ' +
       'Bitcoin Core v29.0: the least fee at which Core takes the transaction at the chosen rate or more (its block ' +
       'assembly with that rate as its minimum; ties among the ancestors ordered by their txids as Core orders them, ' +
-      'a tie of the transaction itself with an ancestor set counted against it, as its txid is not known before ' +
-      'signing), less the rate for its own size, never below 0. `ancestorVsize` is the size ' +
+      'a tie of the transaction itself with an ancestor set counted against it, as its txid is not available to the ' +
+      'fee planner, which chooses the inputs, fee and outputs it depends on; it is known once the unsigned ' +
+      'transaction is built), less the rate for its own size, never below 0. `ancestorVsize` is the size ' +
       'of the ancestors a miner takes together with it at that fee while `fee` is above 0; it is 0 when `fee` is 0 ' +
       '(the rate for its own size already makes a miner take it), also where a miner takes ancestors with it then. ' +
       '`ancestorCount` is the number of all its unconfirmed ancestors, not only those taken with it. A child carries 1 ' +

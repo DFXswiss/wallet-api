@@ -26,9 +26,10 @@ import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 // request line and headers received to the last byte of the answer handed to the transport) and the reads alone (the
 // statements behind the calls), each `RUNS` times after one warm-up. As section 1 says, every single request counts
 // and one that takes longer than 100 ms breaks the rule, as does a statement behind a call that alone takes longer: the
-// test fails when a timed request, read or statement (each statement timed in the app's process as the service runs it,
-// and the level statements also by EXPLAIN ANALYZE inside Postgres), other than the submits that wait for the
-// broadcaster, takes more than 100 ms, and the failure names the case, the value and the bound. Every run prints the
+// test fails when a timed request (other than the whole submits that wait for the broadcaster, issue #248), a read or a
+// statement (each statement timed in the app's process as the service runs it, within every timed request and read, the
+// waiting submits included; the level statements also by EXPLAIN ANALYZE inside Postgres) takes more than 100 ms, and
+// the failure names the case, the value, the bound and the split. Every run prints the
 // figures (statements, the slowest and fastest run, the plans' execution times, the app's heap). `SPEED_UP_BASELINE=1` with
 // `-t 'answers POST account'` times the same `POST account` cases with `bitcoinSpeedUp` off in the app's process
 // (develop's answer for the same history rows), the share of the time that is not this feature's.
@@ -58,6 +59,9 @@ type Figure = { statements?: number; slowestMs: number; fastestMs: number };
 /** The split of one timed request or read, as test/send/speed-up-volume-app.ts records it (its comment says each figure). */
 type Split = { wallMs: number; [figure: string]: unknown };
 
+/** The round trip of the slowest statement of a split (0 when it has none). */
+const statementMsOf = (split: Split): number => (split.slowestStatement as { ms?: number } | null | undefined)?.ms ?? 0;
+
 /** The split of the slowest of `splits`. */
 const slowestOf = (splits: Split[]): Split =>
   splits.reduce((slowest, each) => (each.wallMs > slowest.wallMs ? each : slowest));
@@ -69,7 +73,11 @@ const seededTxid = (index: number) => md5(`t${index}`) + md5(`u${index}`);
 
 const round = (ms: number) => Math.round(ms * 10) / 10;
 
-/** The read of `speedUpParents` before it walked all rows at once (the figures "before"): one walk per row. */
+/**
+ * The previous implementation of this branch's `speedUpParents` (the figures "before"): one walk per row, each with
+ * develop's single-row `mempoolAncestors`. Not develop's account read: develop has no `speedUpParents`; develop's
+ * answer of `POST account` is the HTTP baseline (`SPEED_UP_BASELINE=1`), named separately.
+ */
 async function oneWalkPerRow(runner: Runner, txids: readonly string[], limit: number): Promise<unknown> {
   const read = new SpendTransaction(runner as never, REGTEST);
   const distinct = [...new Set(txids)].sort();
@@ -89,7 +97,7 @@ describe('the reads and requests of the speed-up at a volume like production (Po
   let token: string;
   let accountId: string;
   const figures: Record<string, unknown> = {};
-  /** The cases of `speedUpParents` whose read before this change the last test times: their rows, by case. */
+  /** The cases of `speedUpParents` whose previous one-walk-per-row read the last test times: their rows, by case. */
   const beforeOf = new Map<string, { rows: number; depth: number; tips: string[] }>();
 
   // The app's process: each message carries an id, its answer the same id. An answer that does not come within
@@ -247,13 +255,24 @@ describe('the reads and requests of the speed-up at a volume like production (Po
    * The whole request as docs/100-ms-rule.md, section 2, measures it: the app's process times it from the moment it has
    * received the request line and the headers (the HTTP server's `request` event) to the moment it has handed the last
    * byte of the answer to the transport (the response's `finish` event). Once to warm up, then `RUNS` times, each after
-   * `before` (not timed); every answer must have `status`.
+   * `before` (not timed); every answer must have `status`. Also the slowest statement of every timed request (the
+   * longest round trip of a statement the app's process sent that ended inside the request; statements of the app's own
+   * background work in that time are counted too, so the figure can only be larger than the request's own) and the split
+   * of the request it was in.
    */
   async function timed(
     send: () => Promise<Answer>,
     status: number,
     before: () => Promise<unknown> = async () => undefined,
-  ): Promise<Figure & { answer: Answer; runsMs: number[]; slowestSplit: Split }> {
+  ): Promise<
+    Figure & {
+      answer: Answer;
+      runsMs: number[];
+      slowestSplit: Split;
+      slowestStatementMs: number;
+      slowestStatementSplit: Split;
+    }
+  > {
     await before();
     let answer = await send();
     expect([answer.status, answer.body?.code]).toEqual([status, answer.body?.code]);
@@ -268,13 +287,33 @@ describe('the reads and requests of the speed-up at a volume like production (Po
       times.push(durations[0]);
       splits.push(served[0]);
     }
+    const byStatement = splits.reduce((most, each) => (statementMsOf(each) > statementMsOf(most) ? each : most));
     return {
       slowestMs: Math.max(...times),
       fastestMs: Math.min(...times),
       answer,
       runsMs: times,
       slowestSplit: slowestOf(splits),
+      slowestStatementMs: statementMsOf(byStatement),
+      slowestStatementSplit: byStatement,
     };
+  }
+
+  /**
+   * Holds a request measured by `timed` to the bound: the slowest statement of every timed request (section 1: a
+   * statement behind a call that alone takes longer than 100 ms breaks the rule), and the slowest whole request unless
+   * `wholeRequest` is `'known violation'` (the submits that wait for the broadcaster, issue #248; their statements are
+   * held all the same).
+   */
+  function holdsRequest(
+    what: string,
+    figure: { slowestMs: number; slowestSplit: Split; slowestStatementMs: number; slowestStatementSplit: Split },
+    wholeRequest: 'held' | 'known violation' = 'held',
+  ): void {
+    if (wholeRequest === 'held') {
+      holds(`${what}, slowest request`, figure.slowestMs, figure.slowestSplit);
+    }
+    holds(`${what}, slowest statement of a request`, figure.slowestStatementMs, figure.slowestStatementSplit);
   }
 
   const network = bitcoinNetwork(REGTEST) as NonNullable<ReturnType<typeof bitcoinNetwork>>;
@@ -319,7 +358,14 @@ describe('the reads and requests of the speed-up at a volume like production (Po
        FROM generate_series(1, $2::int) i`,
       [REGTEST, ROWS],
     );
-    // The outbox of every account: payments in blocks, every tenth a speed-up or cancellation of the one before.
+    // The outbox of every account, a synthetic distribution (row i of 300,000, account 1 + i % 1000): status `replaced`
+    // where i % 10 = 9, else `confirmed`; where i % 10 = 0 a replacement row (`replacement_kind` `speedUp` where
+    // i % 20 = 0, else `cancel`) whose `replaces_txid` names row i - 1000 (the same account; a `confirmed` row, or no
+    // stored row for i <= 1000). So the rows that name a replaced payment and the `replaced` rows are not the same
+    // pairs: the volume of the joins on `replaces_txid` is there, a coherent pair is not. The linking with a coherent
+    // pair (a payment `replaced` by its confirmed speed-up and by a later cancellation) is verified by "reads a payment
+    // with its live speed-up, the version that replaced it, and a speed-up as such" in
+    // test/send/bitcoin-speed-up.store.db-spec.ts.
     await owner.query(
       `INSERT INTO "btc_outgoing_transaction" ("blockchain", "txid", "wallet_account_id", "raw_hex", "inputs", "amount",
          "fee", "destination", "status", "replaces_txid", "replacement_kind", "created_at", "updated_at")
@@ -548,11 +594,12 @@ describe('the reads and requests of the speed-up at a volume like production (Po
   const account = () => call('POST', `${BITCOIN}/account`, { addresses: [RECEIVE, CHANGE], historyLimit: 100 });
 
   /** The figures of a timed request, without its answer: the split of its slowest run among them. */
-  const only = (figure: Figure & { runsMs?: number[]; slowestSplit?: Split }) => ({
+  const only = (figure: Figure & { runsMs?: number[]; slowestSplit?: Split; slowestStatementMs?: number }) => ({
     slowestMs: figure.slowestMs,
     fastestMs: figure.fastestMs,
     runsMs: figure.runsMs,
     slowestSplit: figure.slowestSplit,
+    slowestStatementMs: figure.slowestStatementMs,
   });
 
   /** The reasons of the history rows of an account answer, counted. */
@@ -572,7 +619,7 @@ describe('the reads and requests of the speed-up at a volume like production (Po
         it(`reads the speed-up parents of ${rows} history rows of ${depth} unconfirmed transactions each in time`, async () => {
           const tips = await chains(rows, depth);
           const after = await measure(parentsOf(tips));
-          // The read before this change (develop's, which no request of this change runs) is timed on the same rows by
+          // This branch's previous one-walk-per-row read (no request of this head runs it) is timed on the same rows by
           // the last test, after every timed read and request: what it allocates in the app's process (about 400 MB
           // over the six cases, sampled with V8's heap profiler, near a third of all the app allocates in a run) would
           // otherwise be marked by the app's garbage collector while later reads and requests are timed.
@@ -778,9 +825,10 @@ describe('the reads and requests of the speed-up at a volume like production (Po
           fastestMs: figure.fastestMs,
           runsMs: figure.runsMs,
           slowestSplit: figure.slowestSplit,
+          slowestStatementMs: figure.slowestStatementMs,
           reasons: counted,
         };
-        holds(`POST account: ${name}, slowest request`, figure.slowestMs, figure.slowestSplit);
+        holdsRequest(`POST account: ${name}`, figure);
         // With `bitcoinSpeedUp` off (SPEED_UP_BASELINE) no row carries `speedUp`.
         expect([name, counted.AncestryUnknown ?? 0]).toEqual([name, BASELINE ? 0 : unknownRows[name]]);
       }
@@ -881,12 +929,10 @@ describe('the reads and requests of the speed-up at a volume like production (Po
       figures['POST incoming/:txid/speed-up, 24 ancestors of 15,987 bytes'] = only(prepared);
       figures['POST submit of the child, waiting 300 ms for the broadcaster'] = only(waiting);
       figures['POST submit of the child, without the wait'] = only(own);
-      holds(
-        'POST incoming/:txid/speed-up, 24 ancestors of 15,987 bytes, slowest request',
-        prepared.slowestMs,
-        prepared.slowestSplit,
-      );
-      holds('POST submit of the child, without the wait, slowest request', own.slowestMs, own.slowestSplit);
+      holdsRequest('POST incoming/:txid/speed-up, 24 ancestors of 15,987 bytes', prepared);
+      holdsRequest('POST submit of the child, without the wait', own);
+      // The wait for the broadcaster is the known violation of develop's submit (issue #248); its statements are not.
+      holdsRequest('POST submit of the child, waiting 300 ms for the broadcaster', waiting, 'known violation');
     }, 600_000);
 
     it('prepares and submits a speed-up of a payment with 1,000 spendable outputs in time, up to 1,000 sat/vB', async () => {
@@ -1007,8 +1053,8 @@ describe('the reads and requests of the speed-up at a volume like production (Po
       await waitForBroadcaster(300);
       figures['POST submit of the speed-up, waiting 300 ms for the broadcaster'] = only(waiting);
       figures['POST submit of an ordinary payment, waiting 300 ms for the broadcaster'] = only(paymentWaiting);
-      // The submits that wait for the broadcaster are the known violation of develop's submit (issue #248): timed, not
-      // held to the bound; every other request is.
+      // The submits that wait for the broadcaster are the known violation of develop's submit (issue #248): their whole
+      // requests are timed, not held to the bound; their statements are, and every other request is.
       for (const [name, figure] of [
         ['POST outgoing/:txid/speed-up at 1,000 sat/vB, 1,000 outputs', highest],
         ['POST outgoing/:txid/speed-up below the floor (FeeRateTooLow), 1,000 outputs', below],
@@ -1017,16 +1063,23 @@ describe('the reads and requests of the speed-up at a volume like production (Po
         ['POST submit of an ordinary payment, without the wait', paymentOwn],
       ] as const) {
         figures[name] = only(figure);
-        holds(`${name}, slowest request`, figure.slowestMs, figure.slowestSplit);
+        holdsRequest(name, figure);
       }
+      holdsRequest('POST submit of the speed-up, waiting 300 ms for the broadcaster', waiting, 'known violation');
+      holdsRequest(
+        'POST submit of an ordinary payment, waiting 300 ms for the broadcaster',
+        paymentWaiting,
+        'known violation',
+      );
     }, 600_000);
   });
 
-  // Last, after every timed read and request (see the reads): the read before this change, one `mempoolAncestors` walk
-  // per row, for the comparison docs/100-ms-rule.md, section 4, asks for, on the rows of each case of `speedUpParents`,
+  // Last, after every timed read and request (see the reads): the previous implementation of this branch's
+  // `speedUpParents`, one walk per row with develop's single-row `mempoolAncestors` (not develop's account read: develop
+  // has no `speedUpParents`), for the comparison docs/100-ms-rule.md, section 4, asks for, on the rows of each case,
   // stored again as the case stored them (every case first removes the unconfirmed transactions of the one before).
   // Not held to the bound: no path of this change runs it.
-  it('times the read before this change on the rows of each case, for the comparison', async () => {
+  it("times this branch's previous one-walk-per-row read on the rows of each case, for the comparison", async () => {
     expect(beforeOf.size).toBe(6);
     for (const [name, { rows, depth, tips: caseTips }] of beforeOf) {
       const tips = await chains(rows, depth);
