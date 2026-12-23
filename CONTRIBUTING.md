@@ -261,7 +261,7 @@ statuses work this way, within the CI start rule (section "CI start rule"): `rel
 `release-source-branch.yml` run without permissions only for the release pull requests (into `staging` or `main`, their
 jobs only for `develop` -> `staging` and `staging` -> `main` from this repository, opened by `github-actions[bot]`),
 and `release-pr-status.yml` follows their completion through `workflow_run` (below). An ordinary pull request has no
-signal run. The Hub of agent.dfx.swiss reads the Review and local CI report comments and the light runs of a pull
+signal run. The Hub of agent.dfx.swiss reads the review records, the local CI record and the light runs of a pull
 request itself; no workflow of this repository follows them.
 
 The two gates of pull requests into `staging` and `main` are the commit statuses "Release PR from the bot" (the author
