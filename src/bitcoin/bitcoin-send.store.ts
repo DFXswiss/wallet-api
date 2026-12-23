@@ -261,23 +261,25 @@ const hasDescendantSql = (alias: string) => `EXISTS (
  * The most unconfirmed transactions all statements of {@link SpendTransaction.mempoolAncestorsOfEach} read together
  * for the history of `account` (feature `bitcoinSpeedUp`), shared by all its rows, served row by row at each level.
  * Confirmed and unknown inputs do not count. A row whose walk needs one that does not fit is not finished
- * (`AncestryUnknown`).
+ * (`AncestryUnknown`, or `TooManyUnconfirmedAncestors` when what it found already exceeds the limits).
  */
-export const MAX_WALK_UNCONFIRMED = 1_000;
+export const MAX_WALK_UNCONFIRMED = 250;
 
 /**
  * The most hex characters of unconfirmed transactions all statements of {@link SpendTransaction.mempoolAncestorsOfEach}
- * read together for `account` (500 kB of transactions), shared by all its rows, served row by row at each level. A row
- * whose walk needs one that does not fit is not finished (`AncestryUnknown`).
+ * read together for `account` (125 kB of transactions), shared by all its rows, served row by row at each level. A row
+ * whose walk needs one that does not fit is not finished (`AncestryUnknown`, or `TooManyUnconfirmedAncestors` when what
+ * it found already exceeds the limits).
  */
-export const MAX_WALK_HEX_CHARS = 1_000_000;
+export const MAX_WALK_HEX_CHARS = 250_000;
 
 /**
  * The most txids all statements of {@link SpendTransaction.mempoolAncestorsOfEach} look up together for `account`,
  * confirmed and unknown inputs included (one primary-key lookup each), shared by all its rows in row order: 100 rows of
- * up to 29 inputs each. A row whose walk needs more is not finished (`AncestryUnknown`).
+ * up to 14 confirmed or unknown inputs each. A row whose walk needs more is not finished (`AncestryUnknown`, or
+ * `TooManyUnconfirmedAncestors` when what it found already exceeds the limits).
  */
-export const MAX_WALK_LOOKUPS = 3_000;
+export const MAX_WALK_LOOKUPS = 1_500;
 
 /**
  * SQL: whether an output of the live version of the outbox row `alias` (its live speed-up `s`, else the row itself)
@@ -690,7 +692,7 @@ export class SpendTransaction {
    * and answers the rest without them. A walk that needs a transaction beyond a bound is not finished: it stops there
    * and is named in `cutOff`, with what it found so far. Within a level the walks served first finish first; but every
    * level serves every walk still going, so a deep walk of many tips can use a bound up for all of them (100 tips of 24
-   * unconfirmed transactions each with `maxUnconfirmed` 1,000: none finishes). Serving a walk to its end before the next
+   * unconfirmed transactions each with `maxUnconfirmed` 250: none finishes). Serving a walk to its end before the next
    * one would need statements per walk, and holding budget back for the first walks would cut walks that need little.
    */
   async mempoolAncestorsOfEach(

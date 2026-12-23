@@ -252,8 +252,8 @@ describe('the unconfirmed ancestors of every history row in one walk (Postgres, 
     const cuts = [0, 0, 0];
     for (let round = 0; round < 90; round++) {
       const history = await graph(random, 1 + Math.floor(random() * 100));
-      // A third of the rounds bound the unconfirmed transactions of a statement, a third the bytes of all (a transaction
-      // here: 164 to 3,400 hex characters), a third the lookups of all.
+      // A third of the rounds bound the unconfirmed transactions of all statements, a third the bytes of all (a
+      // transaction here: 164 to 3,400 hex characters), a third the lookups of all.
       const [maxUnconfirmed, maxHexChars, maxLookups] = [
         [1 + Math.floor(random() * 12), MAX_WALK_HEX_CHARS, MAX_WALK_LOOKUPS],
         [MAX_WALK_UNCONFIRMED, 500 + Math.floor(random() * 20_000), MAX_WALK_LOOKUPS],
@@ -286,7 +286,8 @@ describe('the unconfirmed ancestors of every history row in one walk (Postgres, 
           expect([round, tip, sorted(found)]).toEqual([round, tip, sorted(walk)]);
         }
       }
-      // What the statements answered with its bytes: within the bound of a statement each, and of the bytes in all.
+      // What the statements answered with its bytes: within the bound of unconfirmed transactions in all, and of the
+      // bytes in all.
       const read = readOf(statements);
       const lookups = walkStatements(statements).reduce(
         (sum, each) => sum + (each.parameters?.[1] as string[]).length,
@@ -435,13 +436,42 @@ describe('the unconfirmed ancestors of every history row in one walk (Postgres, 
     }
   });
 
-  it('cuts off no row of many confirmed inputs: 100 rows of 26 confirmed coins each are all read in full', async () => {
+  it('counts a txid two rows ask for in one level once against the lookups', async () => {
     await owner.query(`DELETE FROM "btc_transaction"`);
+    // Two rows on the same three confirmed coins: 2 lookups for the rows, then the 3 coins once, though both rows ask
+    // for them in the second level. With exactly 5 lookups both rows finish.
+    const coins: string[] = [];
+    for (let coin = 0; coin < 3; coin++) {
+      coins.push(await put(transaction([notStored(950 + coin)], 950 + coin), true));
+    }
+    const rows = [await put(transaction(coins, 960), false), await put(transaction(coins, 961), false)];
+    const { runner, statements } = recording();
+    const actual = await store.speedUpParents(
+      REGTEST,
+      rows,
+      25,
+      runner as never,
+      MAX_WALK_UNCONFIRMED,
+      MAX_WALK_HEX_CHARS,
+      5,
+    );
+    expect(actual.cutOff).toBeUndefined();
+    expect(walkStatements(statements).map((each) => (each.parameters?.[1] as string[]).length)).toEqual([2, 3]);
+    const expected = await oneWalkPerRow(api, rows, 25);
+    for (const row of rows) {
+      expect(sorted(actual.ancestors.get(row))).toEqual(sorted(expected.ancestors.get(row)));
+    }
+  });
+
+  it('cuts off no row of many confirmed inputs: 100 rows of 14 confirmed coins each are all read in full', async () => {
+    await owner.query(`DELETE FROM "btc_transaction"`);
+    // 100 lookups for the rows and 1,400 for their coins: exactly `MAX_WALK_LOOKUPS`.
+    expect(MAX_WALK_LOOKUPS).toBe(1_500);
     const rows: string[] = [];
     for (let row = 0; row < 100; row++) {
       const coins: string[] = [];
-      for (let coin = 0; coin < 26; coin++) {
-        coins.push(await put(transaction([notStored(1_000 + row * 26 + coin)], 1_000 + row * 26 + coin), true));
+      for (let coin = 0; coin < 14; coin++) {
+        coins.push(await put(transaction([notStored(1_000 + row * 14 + coin)], 1_000 + row * 14 + coin), true));
       }
       rows.push(await put(transaction(coins, 5_000 + row), false));
     }
@@ -455,10 +485,11 @@ describe('the unconfirmed ancestors of every history row in one walk (Postgres, 
 
   it('leaves a row unfinished only for the bytes another row used first, with its own walk within the limits', async () => {
     await owner.query(`DELETE FROM "btc_transaction"`);
-    // A parent of 499,773 bytes (16,120 outputs: 999,546 hex characters) and one of 82; the row on the large one is
-    // first in row order. The two rows of 82 bytes each take 328 of the 1,000,000 hex characters first, the large
-    // parent leaves 126.
-    const large = await put(transaction([notStored(300)], 300, 16_120), false);
+    // A parent of 124,828 bytes (4,025 outputs: 249,656 hex characters) and one of 82; the row on the large one is
+    // first in row order. The two rows of 82 bytes each take 328 of the 250,000 hex characters (`MAX_WALK_HEX_CHARS`)
+    // first, the large parent leaves 16.
+    expect(MAX_WALK_HEX_CHARS).toBe(250_000);
+    const large = await put(transaction([notStored(300)], 300, 4_025), false);
     const small = await put(transaction([notStored(301)], 301), false);
     const onLarge = await put(transaction([large], 400), false);
     let salt = 401;

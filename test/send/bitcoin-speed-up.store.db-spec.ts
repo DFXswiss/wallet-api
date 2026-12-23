@@ -949,9 +949,7 @@ describe('BitcoinSendStore and the speed-up (Postgres, role wallet_api)', () => 
     let read: Awaited<ReturnType<typeof store.speedUpParents>>;
     try {
       read = await store.speedUpParents(REGTEST, [known, onUnknown, unknownFee, txid('a'), known], 25);
-      expect(walks.mock.calls).toEqual([
-        [[known, onUnknown, unknownFee, txid('a')].sort(), 25, 1_000, 1_000_000, 3_000],
-      ]);
+      expect(walks.mock.calls).toEqual([[[known, onUnknown, unknownFee, txid('a')].sort(), 25, 250, 250_000, 1_500]]);
       expect(single).not.toHaveBeenCalled();
       expect(staleReads.mock.calls).toEqual([[[known, onUnknown, unknownFee, txid('a')].sort()]]);
     } finally {

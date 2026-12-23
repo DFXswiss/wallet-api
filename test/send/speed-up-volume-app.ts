@@ -17,9 +17,11 @@ import { featuresWith } from '../wallet-features.fixtures';
 // The app of test/send/bitcoin-speed-up-volume.db-spec.ts, in a process of its own: the spec starts it with
 // `child_process.fork` and the repository's ts-node, so the service runs with the heap of the service alone, without
 // jest and its compiler in the process (docs/100-ms-rule.md, section 2, counts every wait inside the service, the event
-// loop's too). It boots AppModule as bitcoin-speed-up-accounts.http.db-spec.ts does, with `bitcoinSpeedUp` on and
-// `transactionPasskeyConfirmation` off (as `prd` and `stg` have it), the budgets of prepare and submit replaced (one map lookup each; the runs would use them up) and the wait of submit for
-// the broadcaster settable. It times every request from the HTTP server's `request` event (request line and headers
+// loop's too). It boots AppModule as bitcoin-speed-up-accounts.http.db-spec.ts does, with `bitcoinSpeedUp` on (off with
+// SPEED_UP_BASELINE=1, the baseline of `POST account`) and `transactionPasskeyConfirmation` off (its switch:
+// `src/config/environments/<env>.ts`; the confirmation check of `POST submit` is therefore not timed), the budgets of
+// prepare and submit replaced (one map lookup each; the runs would use them up) and the wait of submit for the
+// broadcaster settable. It times every request from the HTTP server's `request` event (request line and headers
 // received) to the response's `finish` event (last byte handed to the transport), times the reads of the store the
 // spec names in this process as well, and answers the spec over IPC. Run only by that spec; not a test itself.
 
@@ -46,7 +48,12 @@ async function main(): Promise<void> {
     .overrideProvider(WalletFamilies)
     .useValue(allFamiliesOn())
     .overrideProvider(WalletFeatures)
-    .useValue(featuresWith({ bitcoinSpeedUp: true, transactionPasskeyConfirmation: false }))
+    .useValue(
+      featuresWith({
+        bitcoinSpeedUp: process.env.SPEED_UP_BASELINE !== '1',
+        transactionPasskeyConfirmation: false,
+      }),
+    )
     .overrideProvider(BitcoinSendService)
     .useFactory({
       factory: (config: ConfigService, sendStore: BitcoinSendStore, features: WalletFeatures) =>

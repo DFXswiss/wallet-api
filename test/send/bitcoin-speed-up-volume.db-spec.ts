@@ -3,7 +3,13 @@ import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { DataSource } from 'typeorm';
 import { bitcoinNetwork, decodeWalletAddress } from '../../src/bitcoin/bitcoin-network';
-import { BitcoinSendStore, SpendTransaction } from '../../src/bitcoin/bitcoin-send.store';
+import {
+  BitcoinSendStore,
+  MAX_WALK_HEX_CHARS,
+  MAX_WALK_LOOKUPS,
+  MAX_WALK_UNCONFIRMED,
+  SpendTransaction,
+} from '../../src/bitcoin/bitcoin-send.store';
 import { MAX_ANCESTOR_COUNT, MempoolAncestor } from '../../src/bitcoin/package-fee';
 import { FINAL_SEQUENCE, serializeWithoutWitness, txidFromSerialization } from '../../src/bitcoin/psbt-builder';
 import { API_ROLE } from '../../src/database/database-roles';
@@ -19,8 +25,11 @@ import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 // this one, whose heap holds jest and its TypeScript compiler. It times the whole requests as section 2 says (from the
 // request line and headers received to the last byte of the answer handed to the transport) and the reads alone (the
 // statements behind the calls), each `RUNS` times after one warm-up. As section 1 says, every single request counts
-// and one that takes longer than 100 ms breaks the rule: every run must take at most 100 ms. `SPEED_UP_VOLUME=1`
-// prints the figures (statements, the slowest and fastest run, the plans' execution times, the app's heap).
+// and one that takes longer than 100 ms breaks the rule: the test fails when a timed request or read, other than the
+// submits that wait for the broadcaster, takes more than 100 ms. `SPEED_UP_VOLUME=1` prints the figures (statements,
+// the slowest and fastest run, the plans' execution times, the app's heap). `SPEED_UP_BASELINE=1` with
+// `-t 'answers POST account'` times the same `POST account` cases with `bitcoinSpeedUp` off in the app's process
+// (develop's answer for the same history rows), the share of the time that is not this feature's.
 
 const REGTEST = 'BitcoinRegtest';
 const BITCOIN = `/v1/wallet/bitcoin/${REGTEST}`;
@@ -29,6 +38,8 @@ const ACCOUNT = '00000000-0000-4000-8000-0000000000d1';
 const ROWS = 300_000;
 const RUNS = Number(process.env.SPEED_UP_RUNS ?? 5);
 const BOUND_MS = 100;
+/** `bitcoinSpeedUp` off in the app's process: the baseline of `POST account` (see above). */
+const BASELINE = process.env.SPEED_UP_BASELINE === '1';
 /** The longest wait for an answer of the app's process or for an HTTP answer of it. */
 const ASK_TIMEOUT_MS = 60_000;
 const SCRIPT = Buffer.from(`0014${'11'.repeat(20)}`, 'hex');
@@ -116,12 +127,12 @@ describe('the reads and requests of the speed-up at a volume like production (Po
   const parentsOf = (tips: string[]): Read => ({ read: 'speedUpParents', args: { tips, limit: MAX_ANCESTOR_COUNT } });
 
   /** Runs `read` in the app's process once to warm up and `RUNS` times, counting statements; answers the figures. */
-  async function measure({ read, args }: Read): Promise<Required<Figure>> {
+  async function measure({ read, args }: Read): Promise<Required<Figure> & { runsMs: number[] }> {
     const { statements, times } = (await ask('measure', { read, args, runs: RUNS })) as {
       statements: number;
       times: number[];
     };
-    return { statements, slowestMs: round(Math.max(...times)), fastestMs: round(Math.min(...times)) };
+    return { statements, slowestMs: Math.max(...times), fastestMs: Math.min(...times), runsMs: times };
   }
 
   /** The plan of a statement: its execution time, the indexes it scans and whether it read the heap for them. */
@@ -144,7 +155,7 @@ describe('the reads and requests of the speed-up at a volume like production (Po
       ((node.Plans as Record<string, unknown>[] | undefined) ?? []).forEach(walk);
     };
     walk(explained.Plan);
-    return { executionMs: round(explained['Execution Time']), indexes: [...indexes].sort(), nodes: [...nodes].sort() };
+    return { executionMs: explained['Execution Time'], indexes: [...indexes].sort(), nodes: [...nodes].sort() };
   }
 
   /** The plan of the one statement `read` sends. */
@@ -155,18 +166,33 @@ describe('the reads and requests of the speed-up at a volume like production (Po
     return explain(sent[0].sql, sent[0].parameters);
   }
 
+  /**
+   * An HTTP request to the app's process. One that is not answered within `ASK_TIMEOUT_MS` fails with a message that
+   * names it and ends the process (SIGKILL), so every later request and question fails at once instead of waiting.
+   */
   async function call(method: string, path: string, json?: unknown): Promise<Answer> {
-    const response = await fetch(`${baseUrl}${path}`, {
-      method,
-      headers: {
-        authorization: `Bearer ${token}`,
-        ...(json === undefined ? {} : { 'content-type': 'application/json' }),
-      },
-      body: json === undefined ? undefined : JSON.stringify(json),
-      signal: AbortSignal.timeout(ASK_TIMEOUT_MS),
-    });
-    const text = await response.text();
-    return { status: response.status, body: text ? JSON.parse(text) : undefined };
+    if (app.exitCode !== null || app.signalCode !== null) {
+      throw new Error(`app process ended (${app.exitCode ?? app.signalCode}): ${method} ${path} not sent`);
+    }
+    try {
+      const response = await fetch(`${baseUrl}${path}`, {
+        method,
+        headers: {
+          authorization: `Bearer ${token}`,
+          ...(json === undefined ? {} : { 'content-type': 'application/json' }),
+        },
+        body: json === undefined ? undefined : JSON.stringify(json),
+        signal: AbortSignal.timeout(ASK_TIMEOUT_MS),
+      });
+      const text = await response.text();
+      return { status: response.status, body: text ? JSON.parse(text) : undefined };
+    } catch (error) {
+      if ((error as Error)?.name === 'TimeoutError') {
+        app.kill('SIGKILL');
+        throw new Error(`app process did not answer ${method} ${path} within ${ASK_TIMEOUT_MS} ms`);
+      }
+      throw error;
+    }
   }
 
   /**
@@ -192,12 +218,7 @@ describe('the reads and requests of the speed-up at a volume like production (Po
       expect([answer.status, durations.length]).toEqual([status, 1]);
       times.push(durations[0]);
     }
-    return {
-      slowestMs: round(Math.max(...times)),
-      fastestMs: round(Math.min(...times)),
-      answer,
-      runsMs: times.map(round),
-    };
+    return { slowestMs: Math.max(...times), fastestMs: Math.min(...times), answer, runsMs: times };
   }
 
   const network = bitcoinNetwork(REGTEST) as NonNullable<ReturnType<typeof bitcoinNetwork>>;
@@ -358,7 +379,8 @@ describe('the reads and requests of the speed-up at a volume like production (Po
       app.kill('SIGKILL');
     }
     if (process.env.SPEED_UP_VOLUME) {
-      console.log(JSON.stringify(figures, null, 1));
+      // Rounded to 0.1 ms only here; every assertion compares the unrounded times.
+      console.log(JSON.stringify(figures, (_key, value) => (typeof value === 'number' ? round(value) : value), 1));
     }
     await api?.destroy();
     await owner?.destroy();
@@ -411,7 +433,7 @@ describe('the reads and requests of the speed-up at a volume like production (Po
 
   /**
    * 100 incoming transactions, each spending `fan` unconfirmed ones of its own (on stored confirmed outputs) of
-   * `outputs` outputs each (1: 82 bytes; 9: 330 bytes; 300: 9,353 bytes). A row of 25 inputs has 1,066 bytes.
+   * `outputs` outputs each (1: 82 bytes; 35: 1,136 bytes; 300: 9,353 bytes). A row of 1 input has 82 bytes.
    */
   async function fans(fan: number, outputs = 1): Promise<string[]> {
     await clean();
@@ -496,7 +518,7 @@ describe('the reads and requests of the speed-up at a volume like production (Po
           const before = await measure({ read: 'oneWalkPerRow', args: { tips, limit: MAX_ANCESTOR_COUNT } });
           const after = await measure(parentsOf(tips));
           // The same answer, in one walk of depth + 1 levels and the read of the out-of-date versions, while the rows
-          // hold at most 1,000 unconfirmed transactions (`MAX_WALK_UNCONFIRMED`); beyond, the rows that do not fit are
+          // hold at most `MAX_WALK_UNCONFIRMED` unconfirmed transactions (250); beyond, the rows that do not fit are
           // not finished, every other one is the same.
           const batched = (await store.speedUpParents(REGTEST, tips, MAX_ANCESTOR_COUNT)) as {
             ancestors: Map<string, Map<string, MempoolAncestor>>;
@@ -506,7 +528,7 @@ describe('the reads and requests of the speed-up at a volume like production (Po
             ancestors: Map<string, Map<string, MempoolAncestor>>;
           };
           const unfinished = new Set(batched.cutOff ?? []);
-          expect(unfinished.size > 0).toBe(rows * depth > 1_000);
+          expect(unfinished.size > 0).toBe(rows * depth > MAX_WALK_UNCONFIRMED);
           for (const [tip, walk] of alone.ancestors) {
             if (!unfinished.has(tip)) {
               expect(batched.ancestors.get(tip)).toEqual(walk);
@@ -519,21 +541,22 @@ describe('the reads and requests of the speed-up at a volume like production (Po
       }
     }
 
-    it('reads at most 1,000 unconfirmed transactions for all rows in time, and leaves the rows beyond unfinished', async () => {
+    it('reads at most 250 unconfirmed transactions for all rows in time, and leaves the rows beyond unfinished', async () => {
+      expect(MAX_WALK_UNCONFIRMED).toBe(250);
       const read = (tips: string[]) => (runner: Runner) =>
         store.speedUpParents(REGTEST, tips, MAX_ANCESTOR_COUNT, runner as never);
-      // 100 rows of 9 unconfirmed parents each: 100 + 900, the bound, all read.
-      const full = await fans(9);
+      // 100 rows of 1 unconfirmed parent each: 100 + 100, all read.
+      const full = await fans(1);
       expect((await read(full)(api)).cutOff).toBeUndefined();
       const within = await measure(parentsOf(full));
-      // 10 parents each: 100 + 1,000; the rows are served in row order, the parents of the first 90 are read, the last
-      // 10 rows are not finished.
-      const beyond = await fans(10);
+      // 2 parents each: 100 + 200; the rows are served in row order, the 150 left take the parents of the first 75
+      // rows, the last 25 rows are not finished.
+      const beyond = await fans(2);
       const cutOff = (await read(beyond)(api)).cutOff ?? [];
-      expect(cutOff).toEqual([...beyond].sort().slice(90));
+      expect(cutOff).toEqual([...beyond].sort().slice(75));
       const over = await measure(parentsOf(beyond));
-      figures['speedUpParents 100 rows x 9 unconfirmed parents (1,000)'] = within;
-      figures['speedUpParents 100 rows x 10 unconfirmed parents (beyond 1,000)'] = {
+      figures['speedUpParents 100 rows x 1 unconfirmed parent (200)'] = within;
+      figures['speedUpParents 100 rows x 2 unconfirmed parents (beyond 250)'] = {
         ...over,
         unfinished: cutOff.length,
       };
@@ -542,37 +565,39 @@ describe('the reads and requests of the speed-up at a volume like production (Po
       expect([within.slowestMs, over.slowestMs].every((ms) => ms <= BOUND_MS)).toBe(true);
     }, 600_000);
 
-    it('reads at most 500 kB of transactions for all rows in time, and leaves the rows beyond unfinished', async () => {
+    it('reads at most 125 kB of transactions for all rows in time, and leaves the rows beyond unfinished', async () => {
+      expect(MAX_WALK_HEX_CHARS).toBe(250_000);
       const read = (tips: string[]) => (runner: Runner) =>
         store.speedUpParents(REGTEST, tips, MAX_ANCESTOR_COUNT, runner as never);
-      // The 100 rows of 9 inputs (410 bytes, 82,000 hex characters) and 900 parents of 485 bytes (14 outputs: 873,000):
-      // 955,000 of the 1,000,000; every walk is read.
-      const full = await fans(9, 14);
+      // The 100 rows of 1 input (82 bytes, 16,400 hex characters) and 100 parents of 1,136 bytes (35 outputs: 227,200):
+      // 243,600 of the 250,000; every walk is read.
+      const full = await fans(1, 35);
       expect((await read(full)(api)).cutOff).toBeUndefined();
       const within = await measure(parentsOf(full));
-      // 900 parents of 9,353 bytes (300 outputs): after the rows, 49 parents fit (918,000 / 18,706), served row by row:
-      // those of the first five rows (45) and four of the sixth; the last 95 rows stop.
-      const large = await fans(9, 300);
+      // 100 parents of 9,353 bytes (300 outputs): after the rows, 12 parents fit (233,600 / 18,706), those of the first
+      // 12 rows in row order; the last 88 rows stop.
+      const large = await fans(1, 300);
       const cutOff = (await read(large)(api)).cutOff ?? [];
-      expect(cutOff).toEqual([...large].sort().slice(5));
+      expect(cutOff).toEqual([...large].sort().slice(12));
       const beyond = await measure(parentsOf(large));
-      figures['speedUpParents 100 rows x 9 parents of 485 bytes (955,000 hex characters)'] = within;
-      figures['speedUpParents 100 rows x 9 parents of 9,353 bytes (beyond 500 kB)'] = {
+      figures['speedUpParents 100 rows x 1 parent of 1,136 bytes (243,600 hex characters)'] = within;
+      figures['speedUpParents 100 rows x 1 parent of 9,353 bytes (beyond 125 kB)'] = {
         ...beyond,
         unfinished: cutOff.length,
       };
       expect([within.slowestMs, beyond.slowestMs].every((ms) => ms <= BOUND_MS)).toBe(true);
     }, 600_000);
 
-    it('reads rows of many confirmed inputs in time: 100 x 26 and 100 x 29 in full, 100 x 49 and 100 x 200 up to the lookups', async () => {
-      // The rows take 100 lookups, their inputs 100 x `inputs`: 2,700 and 3,000 fit into the 3,000 of
-      // `MAX_WALK_LOOKUPS`; of 100 x 49 the first 59 rows in row order (2,891 of the 2,900 left), of 100 x 200 the
-      // first 14 (2,800); the other 41 and 86 are not finished.
+    it('reads rows of many confirmed inputs in time: 100 x 14 in full, 100 x 26, 49 and 200 up to the lookups', async () => {
+      // The rows take 100 lookups, their inputs 100 x `inputs`: 1,500 fit exactly into the 1,500 of `MAX_WALK_LOOKUPS`;
+      // of the 1,400 left after the rows, 100 x 26 take the first 53 rows in row order (1,378), 100 x 49 the first 28
+      // (1,372), 100 x 200 the first 7 (1,400); the other 47, 72 and 93 are not finished.
+      expect(MAX_WALK_LOOKUPS).toBe(1_500);
       for (const [inputs, unfinished] of [
-        [26, 0],
-        [29, 0],
-        [49, 41],
-        [200, 86],
+        [14, 0],
+        [26, 47],
+        [49, 72],
+        [200, 93],
       ]) {
         const tips = await onConfirmed(inputs);
         const sent: { sql: string; parameters?: unknown[] }[] = [];
@@ -651,19 +676,25 @@ describe('the reads and requests of the speed-up at a volume like production (Po
   describe('the whole requests over HTTP', () => {
     it('answers POST account with 100 unconfirmed incoming rows in time: chains of 24, both bounds, many inputs', async () => {
       const cases: [string, () => Promise<string[]>][] = [
-        ['100 rows x 24 unconfirmed (beyond 1,000)', () => chains(100, 24)],
-        ['100 rows x 9 unconfirmed parents (1,000)', () => fans(9)],
-        ['100 rows x 9 parents of 485 bytes (955,000 hex characters)', () => fans(9, 14)],
-        ['100 rows x 9 parents of 9,353 bytes (beyond 500 kB)', () => fans(9, 300)],
-        ['100 rows x 29 confirmed inputs (3,000 lookups)', () => onConfirmed(29)],
-        ['100 rows x 49 confirmed inputs (beyond 3,000 lookups)', () => onConfirmed(49)],
-        ['100 rows x 200 confirmed inputs (beyond 3,000 lookups)', () => onConfirmed(200)],
+        ['100 rows x 24 unconfirmed (beyond 250)', () => chains(100, 24)],
+        ['100 rows x 1 unconfirmed parent (200)', () => fans(1)],
+        ['100 rows x 2 unconfirmed parents (beyond 250)', () => fans(2)],
+        ['100 rows x 1 parent of 1,136 bytes (243,600 hex characters)', () => fans(1, 35)],
+        ['100 rows x 1 parent of 9,353 bytes (beyond 125 kB)', () => fans(1, 300)],
+        ['100 rows x 14 confirmed inputs (1,500 lookups)', () => onConfirmed(14)],
+        ['100 rows x 49 confirmed inputs (beyond 1,500 lookups)', () => onConfirmed(49)],
+        ['100 rows x 200 confirmed inputs (beyond 1,500 lookups)', () => onConfirmed(200)],
       ];
-      // The rows of confirmed inputs the walk leaves unfinished within `MAX_WALK_LOOKUPS`, as the reads above count them.
+      // The rows the walk leaves unfinished within the bounds (`AncestryUnknown`), as the reads above count them.
       const unknownRows: Record<string, number> = {
-        '100 rows x 29 confirmed inputs (3,000 lookups)': 0,
-        '100 rows x 49 confirmed inputs (beyond 3,000 lookups)': 41,
-        '100 rows x 200 confirmed inputs (beyond 3,000 lookups)': 86,
+        '100 rows x 24 unconfirmed (beyond 250)': 100,
+        '100 rows x 1 unconfirmed parent (200)': 0,
+        '100 rows x 2 unconfirmed parents (beyond 250)': 25,
+        '100 rows x 1 parent of 1,136 bytes (243,600 hex characters)': 0,
+        '100 rows x 1 parent of 9,353 bytes (beyond 125 kB)': 88,
+        '100 rows x 14 confirmed inputs (1,500 lookups)': 0,
+        '100 rows x 49 confirmed inputs (beyond 1,500 lookups)': 72,
+        '100 rows x 200 confirmed inputs (beyond 1,500 lookups)': 93,
       };
       for (const [name, build] of cases) {
         await inHistory(await build());
@@ -676,20 +707,19 @@ describe('the reads and requests of the speed-up at a volume like production (Po
           reasons: counted,
         };
         expect([name, figure.slowestMs <= BOUND_MS]).toEqual([name, true]);
-        if (name in unknownRows) {
-          expect([name, counted.AncestryUnknown ?? 0]).toEqual([name, unknownRows[name]]);
-        }
+        // With `bitcoinSpeedUp` off (SPEED_UP_BASELINE) no row carries `speedUp`.
+        expect([name, counted.AncestryUnknown ?? 0]).toEqual([name, BASELINE ? 0 : unknownRows[name]]);
       }
     }, 600_000);
 
     it('answers a row left unfinished by another row with AncestryUnknown, and its child is still prepared', async () => {
       await clean();
-      // The parent of one row is 499,773 bytes, and that row is first in row order; the other row's parent is 82 bytes.
-      // The two rows (82 bytes each) and the large parent take 999,874 of the 1,000,000 hex characters.
+      // The parent of one row is 124,828 bytes, and that row is first in row order; the other row's parent is 82 bytes.
+      // The two rows (82 bytes each) and the large parent take 249,984 of the 250,000 hex characters.
       const [large, small] = await unconfirmed([
         serializeWithoutWitness(
           [{ txid: seededTxid(50_000), vout: 0 }],
-          Array.from({ length: 16_120 }, (_, output) => ({ value: 1_000 + output, script: SCRIPT })),
+          Array.from({ length: 4_025 }, (_, output) => ({ value: 1_000 + output, script: SCRIPT })),
           FINAL_SEQUENCE,
         ),
         serializeWithoutWitness(
@@ -898,12 +928,14 @@ describe('the reads and requests of the speed-up at a volume like production (Po
       await waitForBroadcaster(300);
       figures['POST submit of the speed-up, waiting 300 ms for the broadcaster'] = only(waiting);
       figures['POST submit of an ordinary payment, waiting 300 ms for the broadcaster'] = only(paymentWaiting);
-      figures['POST submit of an ordinary payment, without the wait'] = only(paymentOwn);
+      // The submits that wait for the broadcaster are the known violation of develop's submit (issue #248): timed, not
+      // held to the bound; every other request is.
       for (const [name, figure] of [
         ['POST outgoing/:txid/speed-up at 1,000 sat/vB, 1,000 outputs', highest],
         ['POST outgoing/:txid/speed-up below the floor (FeeRateTooLow), 1,000 outputs', below],
         ['POST outgoing/:txid/speed-up, floor above 1,000 sat/vB (SpeedUpNotPossible), 1,000 outputs', nothing],
         ['POST submit of the speed-up, without the wait', own],
+        ['POST submit of an ordinary payment, without the wait', paymentOwn],
       ] as const) {
         figures[name] = only(figure);
         expect([name, figure.slowestMs <= BOUND_MS]).toEqual([name, true]);
