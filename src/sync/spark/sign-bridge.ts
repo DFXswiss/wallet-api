@@ -977,7 +977,8 @@ export function proxySigners(
       if (!pending.early) {
         return pending.done;
       }
-      // An early request never rejects: answered, the key is in memory; failed, this call asks the device itself.
+      // An early request never rejects: answered, the key is in memory. Refused or timed out, this call asks the device
+      // itself; after a stop of the bridge it fails at once with `SignStoppedError` and writes no row.
       await pending.done;
     }
     return track(leafId, false, deviceKey(leafId, args, job()));
