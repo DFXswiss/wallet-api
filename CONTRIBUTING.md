@@ -163,7 +163,7 @@ The standard is pinned at
 No A38 guard workflow runs in this repository (ADR-871 of DFXswiss/agent, phase 3).
 
 This is a public repository. The trusted `.github/pr-guard.json` sets `"public_ci_on_github": true`, so a pull request
-needs no author local CI report: the Hub records the reason `public repository`, and the required light checks of
+needs no `local_ci` record: the Hub records the reason `public repository`, and the required light checks of
 `lifecycle.required_checks` are required before the author marks it Ready. The reviews, the required light checks and
 a pull request without conflict stay required.
 
@@ -261,7 +261,7 @@ statuses work this way, within the CI start rule (section "CI start rule"): `rel
 `release-source-branch.yml` run without permissions only for the release pull requests (into `staging` or `main`, their
 jobs only for `develop` -> `staging` and `staging` -> `main` from this repository, opened by `github-actions[bot]`),
 and `release-pr-status.yml` follows their completion through `workflow_run` (below). An ordinary pull request has no
-signal run. The Hub of agent.dfx.swiss reads the review records, the local CI record and the light runs of a pull
+signal run. The Hub of agent.dfx.swiss reads the review records, the `local_ci` record and the light runs of a pull
 request itself; no workflow of this repository follows them.
 
 The two gates of pull requests into `staging` and `main` are the commit statuses "Release PR from the bot" (the author
@@ -881,7 +881,7 @@ The release gate of `main` (`release-gate-main.yml`, section "Test and review pr
 on a pull request, only for one that holds the tag `A38-RELEASE-RECORD:v1` or held it before an edit, whose author is a person
 (`user.type` `User`); it reads the runs and records of the pull requests into `main` and posts a status, and builds and
 tests nothing. No other workflow runs a job for a comment: the Hub of agent.dfx.swiss reads the records of the review
-process (the review records and the local CI record) itself, judges A38 with its check run `agent/approval` and
+process (the review records and the `local_ci` record) itself, judges A38 with its check run `agent/approval` and
 dispatches the light checks after Review 1. Every other comment (any other text, any other author, an issue) takes
 no runner.
 
@@ -1114,7 +1114,7 @@ head of that pull request:
   skipped, or missing check is not green. The light checks of that head come from the Hub of agent.dfx.swiss after its
   Review 1 record (section "CI start rule"); a pull request held Ready without them gets them first;
 - the records of both reviews ([REVIEW.md](REVIEW.md), A38) name exactly that head and hold no merge blocker;
-- the A38 report or its waiver covers that head where the Hub requires one (`agent/approval`);
+- the `local_ci` record or its waiver covers that head where the Hub requires one (`agent/approval`);
 - the author has marked the pull request Ready (Draft and Ready are the author's, not the Hub's);
 - GitHub reports no conflict with the base;
 - the branch rule of the base is satisfied, a required approval included: while a rule requires one, the agent merges

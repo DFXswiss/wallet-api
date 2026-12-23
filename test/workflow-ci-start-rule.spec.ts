@@ -1378,7 +1378,7 @@ describe('CI start rule', () => {
         "with this repository's token and secrets.",
     );
     expect(prose).not.toMatch(/pushing the reviewed head|fork's branch pushed to this repository/);
-    // the comment runs are review-process runs of trusted A38 comments
+    // the section on the runs on comments (the release gate on release records) is there
     expect(prose).toContain('### Runs on comments are part of the review process');
     // a non-release pull request into staging or main has no window to pass on skipped runs
     expect(prose).toContain('There is no window in which such a pull request passes.');
