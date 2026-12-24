@@ -7,8 +7,8 @@
 // - `push`: a push to that branch;
 // - `PR`: a pull request into that branch (the target branch); `release PR`: only the release pull request into it
 //   (develop -> staging, staging -> main, opened by github-actions[bot]), as its job conditions require;
-// - `PR after Review 1`: a pull request into develop once its Review 1 comment exists (the Hub of agent.dfx.swiss
-//   dispatches wallet-api-ci.yml with the inputs pr and head by itself, so it counts as automatic);
+// - `PR after Review 1`: a pull request into develop once the Review 1 record of its head exists (the Hub of
+//   agent.dfx.swiss dispatches wallet-api-ci.yml with the inputs pr and head by itself, so it counts as automatic);
 // - `schedule`, `comment`, `CI run`: schedule, issue_comment and workflow_run, which GitHub takes from the default
 //   branch's file only, so they belong to the develop cell.
 // Job conditions decide: expectedLabels() evaluates the `if` of every job with the expression reader of

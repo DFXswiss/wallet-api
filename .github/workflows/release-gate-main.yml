@@ -11,7 +11,7 @@
 # head, fails on a real failure, and cancels its own run while the gate is pending, so the required check shows
 # "cancelled", never success (if the cancel has not landed within 300 s, the job fails); it posts no status (its own group could finish late and post an old state). Only this
 # job may write Actions (to cancel its own run); it starts nothing. Release pull requests keep their light checks
-# without a Review 1 comment (CI start rule, point 5), and so does this run. With the ruleset "Require workflows to
+# without a Review 1 record (CI start rule, point 5), and so does this run. With the ruleset "Require workflows to
 # pass" pinned to this file on the default branch, that required workflow carries the verdict of the release pull
 # request. For every other pull request into main both jobs are SKIPPED by their conditions (skipped counts as passed
 # for a required workflow); the source-branch workflow is skipped there as well, so only the forgeable statuses hold

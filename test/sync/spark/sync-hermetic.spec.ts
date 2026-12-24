@@ -13,6 +13,7 @@ import { join } from 'node:path';
 import { lightningAddressDescription } from '../../../src/sync/spark/lightning-address-name';
 import { SPARK_NETWORK, SdkInstance, SdkUnsignedPackage } from '../../../src/sync/spark/sdk-port';
 import { SignBridge, SignJob, proxySigners } from '../../../src/sync/spark/sign-bridge';
+import { claimContext, claimLeafIds, leafContext, transferLeafIds } from '../../../src/sync/spark/sign-context';
 import { decodeSparkValue, encodeSparkValue } from '../../../src/sync/spark/spark-codec';
 import { buildSparkSdk } from '../../../src/sync/spark/spark-sdk-build';
 import { SPARK_JOBS, sparkModule } from '../../../src/sync/spark/spark-module';
@@ -164,6 +165,15 @@ describe('the hermetic sync service (test/support/sync-hermetic.ts)', () => {
       ).rejects.toThrow('SPARK_STORAGE must be a database of its own');
       expect(spark.simulator()).toBeUndefined();
       await expect(spark.loader.load()).rejects.toThrow('the Spark simulator is not built yet');
+      // The leaves the wallets read come from the simulator alone: none before it is built.
+      for (const read of [
+        spark.leafStore.nodes('02', ['leaf']),
+        spark.leafStore.held('02', ['leaf']),
+        spark.leafStore.parents('02', [{ leafId: 'leaf', parentId: 'parent' }]),
+        spark.claimLeaves('02', { transferId: 'transfer' }),
+      ]) {
+        await expect(read).rejects.toThrow('the Spark simulator is not built yet');
+      }
     });
 
     it('connects with the sync service database and logs as JSON by default', () => {
@@ -325,12 +335,27 @@ describe('the hermetic sync service (test/support/sync-hermetic.ts)', () => {
           ['account-a', new FakeDevice(1)],
           ['account-b', new FakeDevice(2)],
         ]);
+        // The leaves of each claim, with the sign context the sync service hands the device for it from the source
+        // the module's wallets read (`claimLeaves`); undefined would end the claim with `sign-context`.
+        const claims: { identity: string; leafIds: string[]; context: unknown }[] = [];
         const bridge = {
           call: async (account: string, _job: SignJob, _signer: 'spark' | 'breez', method: string, args: unknown[]) => {
             const device = devices.get(account) as FakeDevice;
+            if (method === 'prepareClaim') {
+              const leafIds = claimLeafIds(args[0]) as string[];
+              const context = claimContext(leafIds, await spark.claimLeaves(device.identity, args[0]));
+              claims.push({ identity: device.identity, leafIds, context });
+            }
             return wire(await (device.signer()[method] as (...rest: unknown[]) => Promise<unknown>)(...wire(args)));
           },
         } as unknown as SignBridge;
+        /** The values of the leaves the wallet now holds of each of its claims, by the module's leaf store. */
+        const claimed = async (identity: string) => {
+          const mine = claims.filter((claim) => claim.identity === identity);
+          expect(mine.every((claim) => claim.context !== undefined)).toBe(true);
+          const leafIds = mine.flatMap((claim) => claim.leafIds);
+          return leafContext('claim', leafIds, await spark.leafStore.held(identity, leafIds))?.values;
+        };
         let job: SignJob = { job: 'session', jobRef: null };
         const open = async (account: string): Promise<SdkInstance> => {
           const device = devices.get(account) as FakeDevice;
@@ -353,6 +378,8 @@ describe('the hermetic sync service (test/support/sync-hermetic.ts)', () => {
         job = { job: 'claim', jobRef: null };
         await a.syncWallet({});
         expect((await a.getInfo({})).balanceSats).toBe(50_000);
+        const identityA = devices.get('account-a')?.identity as string;
+        expect(await claimed(identityA)).toEqual([50_000]);
 
         job = { job: 'send', jobRef: 's1' };
         const prepareResponse = await a.prepareSendPayment({
@@ -360,6 +387,15 @@ describe('the hermetic sync service (test/support/sync-hermetic.ts)', () => {
           amount: 5_000n,
         });
         const unsigned = wire(await a.buildUnsignedTransferPackage({ prepareResponse }));
+        // The sign context of the package, from the module's leaf store: its leaves are worth amount plus fee, else
+        // the send would end with `sign-context` or `package-value`.
+        const sendLeaves = transferLeafIds((unsigned as SdkUnsignedPackage).prepareTransfer) as string[];
+        expect(leafContext('send', sendLeaves, await spark.leafStore.nodes(identityA, sendLeaves))?.values).toEqual([
+          5_000,
+        ]);
+        expect(await spark.leafStore.parents(identityA, [{ leafId: sendLeaves[0], parentId: 'parent' }])).toEqual(
+          new Map(),
+        );
         const signature = wire(devices.get('account-a')?.signTransfer(unsigned as SdkUnsignedPackage));
         await a.publishSignedTransferPackage({ signedPackage: { unsigned, signature } });
         // A second publish is a simulator failure (`simulator-package-unknown`); the sync service stores it as unknown.
@@ -373,6 +409,7 @@ describe('the hermetic sync service (test/support/sync-hermetic.ts)', () => {
         job = { job: 'claim', jobRef: null };
         await b.syncWallet({});
         expect((await b.getInfo({})).balanceSats).toBe(5_000);
+        expect(await claimed(devices.get('account-b')?.identity as string)).toEqual([5_000]);
 
         job = { job: 'address', jobRef: 'row-1', register: { domain: 'dfx.example', name: 'alice' } };
         await expect(

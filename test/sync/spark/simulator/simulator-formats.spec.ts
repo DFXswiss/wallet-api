@@ -34,17 +34,25 @@ describe('Spark simulator formats (mainnet shapes, no network)', () => {
     );
   });
 
-  it('has three simulated operators with threshold 2, under keys of its own', async () => {
+  it('has three simulated operators with threshold 2, under the operator keys the device pins', async () => {
     const sdk = (await importSparkSdk()) as {
-      defaultServerConfig(network: string): { sparkConfig: { signingOperators: { identityPublicKey: string }[] } };
+      defaultServerConfig(network: string): {
+        sparkConfig: { signingOperators: { id: number; identifier: string; identityPublicKey: string }[] };
+      };
     };
-    const real = sdk.defaultServerConfig('mainnet').sparkConfig.signingOperators.map((op) => op.identityPublicKey);
-    expect(SIMULATED_OPERATORS.map((op) => op.id)).toEqual([0, 1, 2]);
+    // The device refuses every other operator set (`@dfx.swiss/wallet`, sign policy `pinnedOperators`).
+    const real = sdk
+      .defaultServerConfig('mainnet')
+      .sparkConfig.signingOperators.map((op) => ({ id: op.id, identifier: op.identifier, key: op.identityPublicKey }));
+    expect(
+      SIMULATED_OPERATORS.map((operator) => ({
+        id: operator.id,
+        identifier: Buffer.from(operator.identifier.bytes).toString('hex'),
+        key: Buffer.from(operator.publicKey).toString('hex'),
+      })),
+    ).toEqual(real);
     for (const operator of SIMULATED_OPERATORS) {
-      expect(operator.identifier.bytes).toHaveLength(32);
-      const key = Buffer.from(operator.publicKey).toString('hex');
-      expect(compressedKey(key)).toBeDefined();
-      expect(real).not.toContain(key);
+      expect(compressedKey(Buffer.from(operator.publicKey).toString('hex'))).toBeDefined();
     }
     expect(compressedKey(SIMULATED_NODE_PUBLIC_KEY)).toBeDefined();
   });

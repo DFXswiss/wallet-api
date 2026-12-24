@@ -1,8 +1,10 @@
 import type { SparkSdkLoader } from '../../../src/sync/spark/sdk-port';
+import { PostgresLeafStore } from '../../../src/sync/spark/sign-context';
 import {
   SPARK_JOBS,
   SPARK_PURGE_INTERVAL_MS,
   claimLeafSources,
+  leafSources,
   readSparkNetworks,
   sparkModule,
   walletsConfig,
@@ -134,6 +136,32 @@ describe('Spark module of the sync service', () => {
     expect(storage.calls[0].params).toEqual([Buffer.from(identity, 'hex'), Buffer.from(coordinator, 'hex')]);
     // A configuration that names no coordinator gives no source: nobody is asked.
     expect(claimLeafSources(storage)({ network: 'regtest' })).toBeUndefined();
+  });
+
+  it('reads leaves from the given sources, else from the storage of the SDK, else from nowhere', () => {
+    const leafStore = { nodes: jest.fn(), held: jest.fn(), parents: jest.fn() };
+    const claimLeaves = jest.fn();
+    const storage = new RecordingDb();
+    const given = leafSources({ leafStore, claimLeaves }, storage);
+    expect(given.leaves).toBe(leafStore);
+    // The given source answers for every SDK configuration, also one that names no coordinator.
+    expect(given.claimLeaves?.({ network: 'regtest' })).toBe(claimLeaves);
+    expect(storage.calls).toEqual([]);
+    const fromStorage = leafSources({}, storage);
+    expect(fromStorage.leaves).toBeInstanceOf(PostgresLeafStore);
+    expect(fromStorage.claimLeaves?.({ network: 'regtest' })).toBeUndefined();
+    expect(leafSources({}, undefined)).toEqual({ leaves: undefined, claimLeaves: undefined });
+  });
+
+  it('opens no storage connection when both sources of leaves are given, and one when only one is', async () => {
+    const connectStorage = jest.fn(() => ({ query: jest.fn(async () => []), close: jest.fn(async () => undefined) }));
+    const storage = { ...context(), env: { SPARK_BREEZ_API_KEY: 'k', SPARK_STORAGE: 'postgres://spark@db/spark' } };
+    const leafStore = { nodes: jest.fn(), held: jest.fn(), parents: jest.fn() };
+    const deps = { loader: { load: jest.fn() } as unknown as SparkSdkLoader, sparkEnabled: () => true, connectStorage };
+    await (await sparkModule({ ...deps, leafStore, claimLeaves: jest.fn() })(storage)).stop?.();
+    expect(connectStorage).not.toHaveBeenCalled();
+    await (await sparkModule({ ...deps, leafStore })(storage)).stop?.();
+    expect(connectStorage).toHaveBeenCalledTimes(1);
   });
 
   it('opens no storage connection while the SDK keeps its state in a directory', async () => {

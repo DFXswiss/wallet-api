@@ -995,7 +995,8 @@ last Dockerfile stage and the release workflows).
   its process. It runs exactly the module list of the deployed sync service (`defaultDependencies().modules` of
   `src/sync/sync-app.ts`, in its order: core, prices, Bitcoin, Spark, portfolio, DFX history, DFX fiat balances,
   Waystone, and any module added to that list), each read from its own variables and environment switches as deployed;
-  only the Spark module is replaced (`hermeticModules`): the spark family is on and its loader is the simulator's. What
+  only the Spark module is replaced (`hermeticModules`): the spark family is on, its loader is the simulator's, and its
+  wallets read leaves from the simulator (`leafStore` and `claimLeaves`, see "Leaves" below). What
   the other modules reach is what their variables name; a harness points them at its own mocks or leaves them unset,
   and then they stay off as on a deployed server. It refuses `ENVIRONMENT=prd` and a set
   `SPARK_BREEZ_API_KEY` before any connection and then exits with code 1; its Spark module refuses the same once more.
@@ -1025,11 +1026,24 @@ What it does:
   transfer (`prepareClaim`, in a sync), and the signed package of a send (published once).
 - **Mainnet shapes.** Plain mainnet Spark addresses (`spark1…`), BOLT11 invoices on Bitcoin mainnet (`lnbc…`, signed by
   a simulated Lightning node), and transfer packages to the receiver's identity (Spark) or to the pinned mainnet SSP
-  identity (Lightning), with three simulated operators (threshold 2, keys of the simulator) and no leaves. Nothing of
-  them reaches a network; a pasted address or invoice of the real network is paid only inside the simulator's ledger.
+  identity (Lightning), with three simulated operators (threshold 2, under the public keys of the mainnet operators,
+  which the device pins; the simulator holds none of their private keys). Nothing of them reaches a network; a pasted
+  address or invoice of the real network is paid only inside the simulator's ledger.
+- **Leaves.** Claims and packages carry leaves (`simulator-leaves.ts`), so the device checks and signs them as against
+  mainnet. A claim brings one leaf worth the transfer, with its key encrypted to the receiving wallet's identity key
+  (ECIES, the form the SDK's signer opens) and a sender signature of the simulator; a repeated claim carries the same
+  bytes, as the device's held leaf rule asks. A package spends one leaf of the sender worth exactly amount plus fee,
+  made from the wallet's balance when the package is built (as the SDK would after a leaf swap with the service
+  provider, without asking the device), its key derived from that leaf. Each leaf has a node transaction with one input
+  that pays its value to the taproot key of the leaf's verifying key (a key of the simulator by leaf id), and a refund
+  with the first timelock (sequence 2000). The simulator keeps no SDK storage and has no coordinator, so the hermetic
+  sync service reads the leaves of a send and of a claim from the simulator (`leafStore` and `claimLeaves` of
+  `sparkModule`, which no deployed server sets) and hands the device the sign context it checks; the balance stays
+  that of the ledger's payments. The simulator calls no `signFrost` and no leaf renewal.
 - **Ledger.** One document in `SPARK_STORAGE`: the table `spark_simulator_ledger` of its Postgres database (created on
   first use, one row locked per transaction), or the file `spark-simulator-ledger.json` of its directory. It must be a
-  database of its own, never the one of wallet-api or of the sync service.
+  database of its own, never the one of wallet-api or of the sync service. A ledger stored before the simulator kept
+  leaves reads with none; its pending receives get theirs when they are claimed.
 - **Payments.** Spark address to Spark address between simulated wallets; a BOLT11 invoice of a simulated wallet (paid
   once, before it expires after 24 h, never by its own wallet); any other BOLT11 invoice is paid at once to a simulated
   external sink. A send completes when it is published; the receiver's payment is pending until its wallet's next sync
