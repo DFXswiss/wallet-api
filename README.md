@@ -1592,10 +1592,10 @@ at least 32 characters), and deletes them with the expired challenge and the exp
 ## Response times
 
 The last measured time of every endpoint is in [docs/response-times.csv](docs/response-times.csv): one row per endpoint,
-`duration_ms` measured as [docs/100-ms-rule.md](docs/100-ms-rule.md), section 2 says, `measured_at` in UTC, both empty
-while no such measurement is recorded: a figure without its time of day is left out. The file covers this API; the sync
-service, a process of its own that answers only its health check and its metrics, has no row. The file is renewed from
-recorded lines, never by hand:
+`duration_ms` measured as [docs/100-ms-rule.md](docs/100-ms-rule.md), section 2 says, `measured_at` in UTC, both `0`
+(never measured, not 0 ms) while no such measurement is recorded: a figure without its time of day is left out. The file
+covers this API; the sync service, a process of its own that answers only its health check and its metrics, has no row.
+The file is renewed from recorded lines, never by hand:
 
 ```sh
 node scripts/response-times/update.js requests.log
