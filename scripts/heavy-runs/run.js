@@ -164,6 +164,8 @@ async function start(run, files, { need, runs, log, run: execRun = runTest, prep
     const started = new Date();
     const code = await execRun(fill(commandOf(run, files)), env, stop.signal);
     stop.signal.throwIfAborted();
+    // The shell's codes for a command it cannot start: no test ran.
+    if ([126, 127].includes(code)) throw new Error(`${run.name}: a command could not start (${code}): no result`);
     const report = {
       test: run.name,
       last_run: `${started.toISOString().slice(0, 19)}Z`,

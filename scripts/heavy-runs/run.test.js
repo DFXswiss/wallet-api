@@ -193,6 +193,14 @@ test('starts exactly the named run with what it needs, reports it and ends with 
   }
 });
 
+test('a command that cannot start is no red test', async () => {
+  for (const end of [126, 127]) {
+    const { code, lines, removed } = await startFirst(end);
+    assert.match(code, /could not start \(\d+\): no result/);
+    assert.deepEqual([lines, removed], [[], 1]);
+  }
+});
+
 test('a stopped run has no report, and what it needed is removed', async () => {
   const listeners = process.listenerCount('SIGTERM');
   for (const step of ['prepare', 'test']) {
