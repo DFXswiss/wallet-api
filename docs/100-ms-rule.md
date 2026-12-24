@@ -29,6 +29,18 @@ byte of the answer to the transport. Everything in between counts: waiting for t
 connection, receiving the body, the session check, every statement, every call to another system (a chain backend, a
 price source, Spark) and sending the answer.
 
+The service logs this measure per request, when its response closes (`src/common/request-time.ts`):
+
+```text
+response-time 2026-01-31T08:58:08.537Z 3.377ms 200 GET /v1/wallet/history/{id}/receipt
+```
+
+The line holds the time of day, the duration, the status and the route by its pattern, and nothing the client sent;
+`unmatched` is a request no route took. A connection that closed before the last byte ends the line with `aborted`. An
+event stream ends it with `stream`, whoever closed it: the time it stayed open is no answer time. The clock starts when
+the HTTP parser hands over the request, so a wait in the socket before that, while the event loop is busy, is not in the
+figure, and a request the parser refuses leaves no line.
+
 ### 3. Rebuild, never exempt
 
 Work that needs longer is rebuilt so that the call answers within the bound: an index or a better query, a figure the
@@ -63,7 +75,8 @@ bound: the calls are made fast enough to stay far under 100 ms on the runners th
 
 ### 5. What the rule requires of its enforcement
 
-The rule requires the following; this decision states them as requirements, not as things that exist:
+The rule requires the following. The duration of every request is recorded (section 2); the rest are requirements, not
+things that exist:
 
 - A timing test in the normal CI, on the runners the CI uses, that fails when a single request of a call, or a
   statement behind it, takes longer than 100 ms, measured as section 2 says, at a volume like production's.

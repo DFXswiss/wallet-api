@@ -1,0 +1,130 @@
+import { Body, Controller, Get, INestApplication, Logger, Module, Param, Post, Res } from '@nestjs/common';
+import { NestFactory } from '@nestjs/core';
+import type { Response } from 'express';
+import { request as httpRequest } from 'node:http';
+import { AddressInfo } from 'node:net';
+import { configureWalletApp } from '../src/app-setup';
+
+const SLOW_MS = 60;
+const SECRET = 'secret-4711';
+
+// Sends the head at once and the last byte later: the time of a request ends with the second.
+function answerSlowly(res: Response, type: string): void {
+  res.writeHead(200, { 'Content-Type': type });
+  res.write('a');
+  setTimeout(() => res.end('b'), SLOW_MS);
+}
+
+@Controller('wallet/probe')
+class ProbeController {
+  @Get(':id/receipt')
+  receipt(@Param('id') _id: string, @Res() res: Response): void {
+    answerSlowly(res, 'text/plain');
+  }
+
+  @Get('events')
+  events(@Res() res: Response): void {
+    answerSlowly(res, 'text/event-stream; charset=utf-8');
+  }
+
+  @Get('open-events')
+  openEvents(@Res() res: Response): void {
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    res.write('a');
+  }
+
+  @Get('hold')
+  hold(@Res() res: Response): void {
+    res.writeHead(200);
+    res.write('a');
+  }
+
+  @Post()
+  create(@Body() _body: unknown): { ok: boolean } {
+    return { ok: true };
+  }
+}
+
+@Module({ controllers: [ProbeController] })
+class ProbeModule {}
+
+describe('the record of the request time', () => {
+  let app: INestApplication;
+  let lines: string[];
+
+  beforeAll(async () => {
+    app = await NestFactory.create(ProbeModule, { bodyParser: false, logger: false });
+    configureWalletApp(app, 'prd', undefined);
+    await app.listen(0, '127.0.0.1');
+  });
+
+  afterAll(() => app.close());
+
+  beforeEach(() => {
+    lines = [];
+    jest.spyOn(Logger.prototype, 'log').mockImplementation((line: string) => void lines.push(line));
+  });
+
+  afterEach(() => jest.restoreAllMocks());
+
+  function send(method: string, path: string, options: { body?: string; leave?: boolean } = {}): Promise<void> {
+    const { port } = app.getHttpServer().address() as AddressInfo;
+    const headers: Record<string, string> = { 'Content-Type': 'application/json', 'User-Agent': SECRET };
+    return new Promise((resolve, reject) => {
+      const req = httpRequest({ host: '127.0.0.1', port, method, path, headers, agent: false }, (res) => {
+        res.on('error', () => undefined);
+        res.on('close', resolve);
+        if (options.leave) req.destroy();
+        else res.resume();
+      });
+      req.on('error', reject);
+      req.end(options.body);
+    });
+  }
+
+  // The response closes on the server a moment after the client has the last byte.
+  async function record(): Promise<{ ms: number; rest: string }> {
+    for (let attempt = 0; attempt < 200 && !lines.length; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).not.toContain(SECRET);
+    const match = /^response-time \d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z (\d+\.\d{3})ms (.+)$/.exec(lines[0]);
+    return { ms: Number(match?.[1]), rest: match?.[2] ?? '' };
+  }
+
+  it('names the route by its pattern and ends with the last byte, not with the head', async () => {
+    await send('GET', `/v1/wallet/probe/${SECRET}/receipt?q=${SECRET}`);
+
+    const { ms, rest } = await record();
+    expect(rest).toBe('200 GET /v1/wallet/probe/{id}/receipt');
+    expect(ms).toBeGreaterThanOrEqual(SLOW_MS - 5);
+  });
+
+  it.each([
+    ['ended by itself', 'events', false],
+    ['its client left', 'open-events', true],
+  ])('marks the time an event stream stayed open that %s', async (_what, path, leave) => {
+    await send('GET', `/v1/wallet/probe/${path}`, { leave });
+
+    expect((await record()).rest).toBe(`200 GET /v1/wallet/probe/${path} stream`);
+  });
+
+  it('marks a connection that closed before the last byte', async () => {
+    await send('GET', '/v1/wallet/probe/hold', { leave: true });
+
+    expect((await record()).rest).toBe('200 GET /v1/wallet/probe/hold aborted');
+  });
+
+  it.each([
+    ['a body', 'POST', '/v1/wallet/probe', '{}', '201 POST /v1/wallet/probe'],
+    ['a body the parser refuses', 'POST', '/v1/wallet/probe', '{', '400 POST unmatched'],
+    ['a path no route takes', 'GET', `/v1/wallet/${SECRET}`, undefined, '404 GET unmatched'],
+    ['a CORS preflight', 'OPTIONS', '/v1/wallet/probe', undefined, '204 OPTIONS unmatched'],
+    ['the API documentation', 'GET', '/v1/wallet/docs-json', undefined, '200 GET /v1/wallet/docs-json'],
+  ])('records a request with %s', async (_what, method, path, body, expected) => {
+    await send(method, path, { body });
+
+    expect((await record()).rest).toBe(expected);
+  });
+});
