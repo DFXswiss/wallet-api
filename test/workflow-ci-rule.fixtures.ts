@@ -210,6 +210,8 @@ export const CANCEL_KEY =
 export const LIGHT_CANCEL_GROUP = `light-wallet-api-ci-${CANCEL_KEY}`;
 export const HEAVY_GROUP = 'heavy-wallet-api-heavy-${{ github.ref_name }}';
 export const HEAVY_CANCEL_GROUP = `heavy-wallet-api-heavy-${CANCEL_KEY}`;
+/** The job-level group of every heavy job: at most one runner per branch. */
+export const HEAVY_RUNNER_GROUP = 'heavy-runner-${{ github.head_ref || github.ref_name }}';
 
 /** The event of a closed pull request. */
 export function closedContext(pr: { number: number; head: string; headRepo?: string | null; base?: string }) {
