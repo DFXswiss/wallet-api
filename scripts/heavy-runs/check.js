@@ -88,17 +88,21 @@ function judgeTouched(definition, text, base, root, now) {
     if (hash) commits.push({ hash, parents, files: [] });
     else commits.at(-1).files.push(entry.replace(/^\n/, ''));
   }
+  // The commits of the base since then that changed the list.
+  const ofBase = git('log', '--full-history', '--format=%H', `${from}..${base}`, '--', FILE)
+    .split('\n')
+    .filter(Boolean);
   const isOf = (name) => (file) => runsOf(definition, file).includes(name);
   const open = [...list(git('diff', ...names, 'HEAD')), ...added];
 
   // A result counts when the commit that entered it holds every own change of the run, also one that was taken back. A
   // result entered again later is still that of the first time, so every commit that entered it must hold them.
   const isRenewed = (name, row) => {
-    // The result of the base is no own one, also when it was taken over without a merge.
-    if (timeOf(row) <= timeOf(rowAt(from, name)) || row === rowAt(base, name)) return false;
+    // A result of the base is no own one, also when it was taken over without a merge.
+    if (timeOf(row) <= timeOf(rowAt(from, name)) || ofBase.some((hash) => rowAt(hash, name) === row)) return false;
     // An own result stands until a newer one is entered, above all a red one.
     const earlier = commits.filter(({ files }) => files.includes(FILE)).map(({ hash }) => rowAt(hash, name));
-    if (earlier.some((other) => timeOf(other) > timeOf(row) && timeOf(other) <= now)) return false;
+    if (earlier.some((other) => other !== row && timeOf(other) >= timeOf(row) && timeOf(other) <= now)) return false;
     // Not committed yet: it is new unless a commit held it before.
     if (row !== rowAt('HEAD', name)) return !earlier.includes(row);
     if (open.some(isOf(name))) return false;
