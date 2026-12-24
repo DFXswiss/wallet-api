@@ -273,7 +273,7 @@ export const WORKFLOWS: Record<string, WorkflowEntry> = {
   'cancel-heavy-wallet-api-heavy.yml': { ...OFF, digest: 'ce59d08f786724d5' },
   'cancel-light-wallet-api-ci.yml': { ...OFF, digest: '752eae41d2d750b1' },
   'ensure-branches.yml': { ...cells('push', NONE, NONE), digest: '3373b42b2170f75e' },
-  'release-gate-main.yml': { ...cells('release PR', NONE, 'schedule + comment + CI run'), digest: '3c327c67c9a3f0c8' },
+  'release-gate-main.yml': { ...cells('release PR', NONE, 'schedule + comment + CI run'), digest: 'a214c7d67bd62057' },
   'release-pr-author.yml': { ...RELEASE, digest: '5fed27fcc1c7527a' },
   'release-pr-status.yml': { ...cells(NONE, NONE, 'schedule + CI run'), digest: '3c244bfc714b8b48' },
   'release-source-branch.yml': { ...RELEASE, digest: 'bcdd0c53563fc784' },

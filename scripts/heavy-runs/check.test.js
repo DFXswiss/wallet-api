@@ -1,0 +1,353 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const { execFileSync } = require('node:child_process');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { test } = require('node:test');
+const { MAX_AGE_HOURS, judgeAge, main, touchedBy } = require('./check');
+const { HEADER } = require('./run');
+
+const NOW = Date.parse('2026-01-31T12:00:00Z');
+const ago = (ms) => `${new Date(NOW - ms).toISOString().slice(0, 19)}Z`;
+const LIMIT = MAX_AGE_HOURS * 3_600_000;
+const csv = (...rows) => `${[HEADER, ...rows].join('\n')}\n`;
+const run = (name, paths, code) => ({ name, paths, code, command: 'true', needs: 'nothing' });
+const definition = {
+  heavy: String.raw`\.db$`,
+  central: ['src/common.ts'],
+  needs: { nothing: { text: 'nothing' } },
+  runs: [run('a', ['test/a'], ['src/a']), run('b', ['test/b'], ['src/b'])],
+};
+
+test('a release takes a green row of up to 72 hours, to the second, and nothing else', () => {
+  assert.equal(MAX_AGE_HOURS, 72);
+  const reasonOf = (values) => judgeAge(csv(`a,${values}`), ['a'], NOW)[0]?.reason;
+  assert.equal(reasonOf(`${ago(0)},9.0,1,pass`), undefined);
+  assert.equal(reasonOf(`${ago(LIMIT)},9.0,1,pass`), undefined);
+  assert.equal(reasonOf(`${ago(LIMIT + 1000)},9.0,1,pass`), 'older than 72 h');
+  assert.equal(reasonOf(`${ago(-1000)},9.0,1,pass`), 'in the future');
+  assert.equal(reasonOf(`${ago(0)},9.0,1,fail`), 'red');
+  assert.equal(reasonOf('0,0,0,'), 'never run');
+});
+
+test('a run is touched by its test files and the code of its topic, never by a shared file', () => {
+  const changed = [
+    'docs/x.md',
+    'package-lock.json',
+    'scripts/heavy-runs/run.js',
+    'src/a/x.ts',
+    'src/common.ts',
+    'test/b/gone.db',
+    'test/b/x.spec.ts',
+  ];
+  const { touched, shared } = touchedBy(definition, changed);
+  assert.deepEqual(
+    [...touched],
+    [
+      ['a', ['src/a/x.ts']],
+      ['b', ['test/b/gone.db']],
+    ],
+  );
+  assert.deepEqual(shared, ['package-lock.json', 'scripts/heavy-runs/run.js', 'src/common.ts']);
+});
+
+// A repository with the branch `develop` and, checked out, a feature branch from it.
+function repository(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'heavy-runs-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const env = { ...process.env, GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: '1' };
+  const git = (...args) =>
+    execFileSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@example.com', ...args], { cwd: root, env });
+  const commit = (files, { isOpen } = {}) => {
+    for (const [file, text] of Object.entries(files)) {
+      fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+      fs.writeFileSync(path.join(root, file), text);
+    }
+    if (isOpen) return;
+    git('add', '-A');
+    git('commit', '-q', '-m', 'x');
+  };
+  const check = (...args) => {
+    const lines = [];
+    return {
+      code: main(['--root', root, ...args], { log: (line) => lines.push(line), now: NOW }),
+      text: lines.join('\n'),
+    };
+  };
+  git('init', '-q', '-b', 'develop');
+  commit({
+    'docs/test-results.csv': csv(`a,${ago(LIMIT * 2)},9.0,1,pass`, 'b,0,0,0,'),
+    'test/heavy-runs.json': JSON.stringify(definition),
+    'test/a/x.db': '1',
+    'test/b/x.db': '1',
+    'src/a/x.ts': '1',
+    'src/b/x.ts': '1',
+    'src/common.ts': '1',
+  });
+  git('checkout', '-q', '-b', 'feature');
+  return { check, commit, git };
+}
+
+test('a pull request must renew exactly the touched runs, after its last change, and green', (t) => {
+  const { check, commit } = repository(t);
+  const row = (values) => ({ 'docs/test-results.csv': csv(`a,${values}`, 'b,0,0,0,') });
+
+  commit({ 'src/common.ts': '2' });
+  const shared = check('--base', 'develop');
+  assert.equal(shared.code, 0);
+  assert.match(shared.text, /^0 of 0 touched [^]*## Changed shared files.*\n\n- src\/common\.ts$/);
+
+  commit({ 'src/a/x.ts': '2' });
+  const due = check('--base', 'develop');
+  assert.equal(due.code, 1);
+  assert.match(due.text, /^1 of 1 touched [^]*- a: not renewed after the last change\n[^]*- a: src\/a\/x\.ts/);
+
+  commit(row(`${ago(3000)},9.0,1,fail`));
+  assert.match(check('--base', 'develop').text, /- a: red/);
+  commit(row(`${ago(2000)},9.0,1,pass`));
+  assert.equal(check('--base', 'develop').code, 0);
+
+  commit({ 'src/a/x.ts': '3' });
+  assert.equal(check('--base', 'develop').code, 1);
+  commit(row(`${ago(1000)},9.0,1,pass`));
+  assert.equal(check('--base', 'develop').code, 0);
+});
+
+test('a result of the base is no result of the pull request', (t) => {
+  const { check, commit, git } = repository(t);
+  commit({ 'src/a/x.ts': '2' });
+  git('checkout', '-q', 'develop');
+  const row = { 'docs/test-results.csv': csv(`a,${ago(1000)},9.0,1,pass`, 'b,0,0,0,') };
+  commit(row);
+  git('checkout', '-q', 'feature');
+  commit(row, { isOpen: true });
+  assert.equal(check('--base', 'develop').code, 1);
+  git('checkout', '-q', '.');
+  git('checkout', '-q', '-b', 'copy');
+  commit(row);
+  git('checkout', '-q', 'develop');
+  // Also when the base has a newer one meanwhile.
+  commit({ 'docs/test-results.csv': csv(`a,${ago(0)},9.0,1,pass`, 'b,0,0,0,') });
+  git('checkout', '-q', 'copy');
+  assert.equal(check('--base', 'develop').code, 1);
+  git('checkout', '-q', 'feature');
+  git('merge', '-q', '--no-edit', 'develop');
+  assert.equal(check('--base', 'develop').code, 1);
+});
+
+test('an older green result does not replace a newer red one', (t) => {
+  const { check, commit, git } = repository(t);
+  const row = (ms, result) => ({ 'docs/test-results.csv': csv(`a,${ago(ms)},9.0,1,${result}`, 'b,0,0,0,') });
+  commit({ 'src/a/x.ts': '2' });
+  commit(row(3000, 'pass'));
+  assert.equal(check('--base', 'develop').code, 0);
+  commit(row(2000, 'fail'));
+  assert.match(check('--base', 'develop').text, /- a: red/);
+  git('revert', '--no-edit', 'HEAD');
+  assert.match(check('--base', 'develop').text, /- a: not renewed after the last change/);
+  commit(row(2000, 'pass'));
+  assert.match(check('--base', 'develop').text, /- a: not renewed after the last change/);
+  commit(row(1000, 'pass'));
+  assert.equal(check('--base', 'develop').code, 0);
+});
+
+test('what a merge of the base resolves by hand is a change of the pull request', (t) => {
+  const { check, commit, git } = repository(t);
+  const row = (ms) => ({ 'docs/test-results.csv': csv(`a,${ago(ms)},9.0,1,pass`, 'b,0,0,0,') });
+  commit({ 'src/a/x.ts': '2' });
+  commit(row(3000));
+  git('checkout', '-q', 'develop');
+  commit({ 'src/a/y.ts': '1' });
+  git('checkout', '-q', 'feature');
+  git('merge', '-q', '--no-edit', 'develop');
+  assert.equal(check('--base', 'develop').code, 0);
+
+  // The base changed another part of the same file: git merges it without help.
+  const lines = (first, last) => ({ 'src/a/long.ts': `${[first, 1, 2, 3, 4, 5, 6, 7, 8, last].join('\n')}\n` });
+  git('checkout', '-q', 'develop');
+  commit(lines('old', 'old'));
+  git('checkout', '-q', 'feature');
+  git('merge', '-q', '--no-edit', 'develop');
+  commit(lines('own', 'old'));
+  commit(row(2000));
+  git('checkout', '-q', 'develop');
+  commit(lines('old', 'theirs'));
+  git('checkout', '-q', 'feature');
+  git('merge', '-q', '--no-edit', 'develop');
+  assert.equal(check('--base', 'develop').code, 0);
+
+  git('checkout', '-q', 'develop');
+  commit({ 'src/a/x.ts': '3' });
+  git('checkout', '-q', 'feature');
+  assert.throws(() => git('merge', '-q', '--no-edit', 'develop'));
+  commit({ 'src/a/x.ts': '4' });
+  assert.equal(check('--base', 'develop').code, 1);
+  commit(row(1000));
+  assert.equal(check('--base', 'develop').code, 0);
+});
+
+test('an old result that is entered again is no new one', (t) => {
+  const { check, commit, git } = repository(t);
+  const row = (ms, result) => ({ 'docs/test-results.csv': csv(`a,${ago(ms)},9.0,1,${result}`, 'b,0,0,0,') });
+  commit({ 'src/a/x.ts': '2' });
+  commit(row(3000, 'pass'));
+  commit({ 'src/a/x.ts': '3' });
+  commit(row(2000, 'fail'));
+  assert.match(check('--base', 'develop').text, /- a: red/);
+  commit(row(3000, 'pass'), { isOpen: true });
+  assert.match(check('--base', 'develop').text, /- a: not renewed after the last change/);
+  commit(row(1000, 'pass'), { isOpen: true });
+  assert.equal(check('--base', 'develop').code, 0);
+  git('checkout', '-q', '.');
+  git('revert', '--no-edit', 'HEAD');
+  assert.match(check('--base', 'develop').text, /- a: not renewed after the last change/);
+  commit(row(1000, 'pass'));
+  assert.equal(check('--base', 'develop').code, 0);
+
+  // No newer result stands against it: a commit held it before the last change.
+  git('checkout', '-q', '-b', 'other', 'develop');
+  commit({ 'src/a/x.ts': '2' });
+  commit(row(3000, 'pass'));
+  git('revert', '--no-edit', 'HEAD');
+  commit({ 'src/a/x.ts': '3' });
+  commit(row(3000, 'pass'), { isOpen: true });
+  assert.match(check('--base', 'develop').text, /- a: not renewed after the last change/);
+});
+
+test('an old result that a merge of the base replaced is no new one when it comes back', (t) => {
+  const { check, commit, git } = repository(t);
+  const row = (ms) => ({ 'docs/test-results.csv': csv(`a,${ago(ms)},9.0,1,pass`, 'b,0,0,0,') });
+  commit({ 'src/a/x.ts': '2' });
+  commit(row(2000));
+  commit({ 'src/a/x.ts': '3' });
+  git('checkout', '-q', 'develop');
+  commit(row(3000));
+  git('checkout', '-q', 'feature');
+  assert.throws(() => git('merge', '-q', '--no-edit', 'develop'));
+  commit(row(3000));
+  commit(row(2000));
+  assert.match(check('--base', 'develop').text, /- a: not renewed after the last change/);
+  commit(row(1000));
+  assert.equal(check('--base', 'develop').code, 0);
+});
+
+test('a merged history without a common commit counts like every other branch', (t) => {
+  const { check, commit, git } = repository(t);
+  commit({ 'src/a/x.ts': '2' });
+  commit({ 'docs/test-results.csv': csv(`a,${ago(1000)},9.0,1,pass`, 'b,0,0,0,') });
+  git('checkout', '-q', '--orphan', 'other');
+  git('rm', '-rfq', '.');
+  commit({ 'src/a/other.ts': '1' });
+  git('checkout', '-q', 'feature');
+  git('merge', '-q', '--no-edit', '--allow-unrelated-histories', 'other');
+  assert.match(check('--base', 'develop').text, /- a: not renewed after the last change/);
+});
+
+test('a result must follow the changes of every merged branch', (t) => {
+  const { check, commit, git } = repository(t);
+  const row = (ms) => ({ 'docs/test-results.csv': csv(`a,${ago(ms)},9.0,1,pass`, 'b,0,0,0,') });
+  git('checkout', '-q', '-b', 'side');
+  commit({ 'src/a/side.ts': '1' });
+  git('checkout', '-q', 'feature');
+  commit({ 'src/a/x.ts': '2' });
+  commit(row(4000));
+  assert.equal(check('--base', 'develop').code, 0);
+  git('merge', '-q', '--no-edit', 'side');
+  assert.match(check('--base', 'develop').text, /- a: not renewed after the last change/);
+  commit(row(3000));
+  assert.equal(check('--base', 'develop').code, 0);
+
+  // The result of the other branch, taken over by hand, did not see this one.
+  git('checkout', '-q', 'side');
+  commit(row(2000));
+  git('checkout', '-q', 'feature');
+  assert.throws(() => git('merge', '-q', '--no-edit', 'side'));
+  commit(row(2000));
+  assert.equal(check('--base', 'develop').code, 1);
+  commit(row(1000));
+  assert.equal(check('--base', 'develop').code, 0);
+});
+
+test('a change that was taken back after the run is a change', (t) => {
+  const { check, commit, git } = repository(t);
+  const row = (ms) => ({ 'docs/test-results.csv': csv(`a,${ago(ms)},9.0,1,pass`, 'b,0,0,0,') });
+  commit({ 'src/a/x.ts': '2', 'src/a/y.ts': '1', 'src/a/z.ts': '1' });
+  commit(row(3000));
+  assert.equal(check('--base', 'develop').code, 0);
+  commit({ 'src/a/x.ts': '1' });
+  assert.equal(check('--base', 'develop').code, 1);
+  commit(row(2000));
+  assert.equal(check('--base', 'develop').code, 0);
+  git('rm', '-q', 'src/a/y.ts');
+  git('commit', '-q', '-m', 'x');
+  assert.equal(check('--base', 'develop').code, 1);
+});
+
+test('a file named like a commit in the output of git hides no change', (t) => {
+  const { check, commit, git } = repository(t);
+  commit({ 'src/a/x.ts': '2' });
+  const hash = git('rev-parse', 'HEAD').toString().trim();
+  commit({ 'docs/test-results.csv': csv(`a,${ago(1000)},9.0,1,pass`, 'b,0,0,0,') });
+  assert.equal(check('--base', 'develop').code, 0);
+  commit({ [`>${hash}`]: '1', 'src/a/x.ts': '3' });
+  assert.equal(check('--base', 'develop').code, 1);
+  git('reset', '-q', '--hard', 'HEAD~1');
+  commit({ '\n-': '1', [`\n/${hash}`]: '1', 'src/a/x.ts': '3' });
+  assert.equal(check('--base', 'develop').code, 1);
+});
+
+test('a row must be newer than that of the base and not in the future, and every changed file counts', (t) => {
+  const { check, commit } = repository(t);
+  const row = (ms) => ({ 'docs/test-results.csv': csv(`a,${ago(ms)},9.0,1,pass`, 'b,0,0,0,') });
+  commit({ 'src/a/\u00fc.ts': '1' });
+  assert.equal(check('--base', 'develop').code, 1);
+  commit(row(LIMIT * 3));
+  assert.match(check('--base', 'develop').text, /- a: not renewed after the last change/);
+  commit(row(-1000));
+  assert.match(check('--base', 'develop').text, /- a: in the future/);
+  commit(row(2000));
+  assert.equal(check('--base', 'develop').code, 0);
+  commit({ 'src/a/new.ts': '1' }, { isOpen: true });
+  assert.match(check('--base', 'develop').text, /- a: not renewed after the last change/);
+  commit(row(1000));
+  assert.equal(check('--base', 'develop').code, 0);
+  commit({ 'src/a/x.ts': '2' }, { isOpen: true });
+  assert.equal(check('--base', 'develop').code, 1);
+});
+
+test('the base may have no list yet, and a run without a result stays red when touched', (t) => {
+  const { check, commit, git } = repository(t);
+  git('checkout', '-q', 'develop');
+  git('rm', '-q', 'docs/test-results.csv');
+  git('commit', '-q', '-m', 'x');
+  git('checkout', '-q', '-b', 'other');
+  commit({ 'docs/test-results.csv': csv(`a,${ago(0)},9.0,1,pass`, 'b,0,0,0,'), 'src/b/x.ts': '2', 'src/a/x.ts': '2' });
+  const { code, text } = check('--base', 'develop');
+  assert.equal(code, 1);
+  assert.match(text, /## Due [^\n]*\n\n- b: never run\n\n/);
+});
+
+test('without a base it judges every row, and what it cannot read is not judged', (t) => {
+  const { check, commit } = repository(t);
+  const due = check();
+  assert.equal(due.code, 1);
+  assert.match(due.text, /^2 of 2 heavy test runs due\n[^]*\n- a: older than 72 h\n- b: never run$/);
+  assert.deepEqual(check('--due'), { code: 0, text: 'a\nb' });
+  commit({ 'docs/test-results.csv': csv(`a,${ago(0)},9.0,1,pass`, `b,${ago(0)},9.0,1,pass`) });
+  assert.equal(check().code, 0);
+  assert.match(check().text, /^0 of 2 heavy test runs due\n[^]*- none$/);
+
+  commit({ 'docs/test-results.csv': csv('a,0,0,0,') });
+  assert.equal(check().code, 2);
+  assert.match(check().text, /^not judged: [^]*the rows are not the runs/);
+  assert.equal(check('--base', 'no-such-commit').code, 2);
+  commit({
+    'docs/test-results.csv': csv(),
+    'test/heavy-runs.json': JSON.stringify({ ...definition, runs: [], heavy: 'x^' }),
+  });
+  assert.match(check().text, /^not judged: [^]*names no heavy test/);
+  for (const args of [['x'], ['--due', 'x'], ['--base'], ['--base', ''], ['--root']])
+    assert.match(check(...args).text, /usage/);
+});

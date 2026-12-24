@@ -9,8 +9,8 @@
 # The input `waystone` (default false) adds the opt-in Waystone acceptance (jobs waystone-node, waystone-wallet,
 # waystone): the welcome grant and a transfer between two stable wallets against a real patched Bitcoin Core 31.3 and
 # the real producer of DFXswiss/packages, both from the pinned commit WAYSTONE_PACKAGES_REF (README.md, "Welcome
-# grant"; docs/sync-service.md, "Tests"). Local regtest only: fresh keys of the run, no secret, no live network. It is
-# no release item (scripts/release-gate-main.sh judges Architecture, Sync tests and Spark tests only):
+# grant"; docs/sync-service.md, "Tests"). Local regtest only: fresh keys of the run, no secret, no live network. No
+# release asks for a run of this workflow (scripts/release-gate-main.sh reads docs/test-results.csv):
 #   gh workflow run wallet-api-heavy.yml --ref <branch> -f waystone=true
 
 name: Wallet API heavy suites
@@ -39,11 +39,16 @@ env:
   # that changes only versions and changelogs.
   WAYSTONE_PACKAGES_REF: d13cfca693b9ba01c41ce532ce6d0ec42f066166
 
+# Every job has the same job-level group, so the heavy jobs of a branch run one after the other, on one runner at a time
+# (CONTRIBUTING.md, time limits). `queue: max` lets them wait in order; the default would cancel a waiting job.
 jobs:
   architecture:
     name: Architecture
     runs-on: ubuntu-latest
     timeout-minutes: 8
+    concurrency:
+      group: heavy-runner-${{ github.head_ref || github.ref_name }}
+      queue: max
     services:
       postgres:
         image: postgres:16
@@ -73,7 +78,7 @@ jobs:
       - run: npm ci --no-audit --no-fund
       - run: npm run check:architecture
 
-  # `npm run test:sync` in three parts in parallel, each on a runner and a Postgres server of its own
+  # `npm run test:sync` in three parts, one at a time, each on a runner and a Postgres server of its own
   # (jest.sync.config.js, SYNC_TEST_PART): two halves of the suite (`--shard`) and the timing tests of the 100 ms rule,
   # the longest single test file, in a part of their own. One run of the whole suite no longer fits the 8 minutes. The
   # job "Sync tests" below judges the parts and their merged coverage.
@@ -81,8 +86,12 @@ jobs:
     name: Sync tests part ${{ matrix.part }}
     runs-on: ubuntu-latest
     timeout-minutes: 8
+    concurrency:
+      group: heavy-runner-${{ github.head_ref || github.ref_name }}
+      queue: max
     strategy:
       fail-fast: false
+      max-parallel: 1
       matrix:
         include:
           - part: shard-1
@@ -153,7 +162,7 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # The heavy suite "Sync tests" (the name the release gate judges, scripts/release-gate-main.sh): passes only when
+  # The heavy suite "Sync tests": passes only when
   # every part passed and the merged coverage of the parts meets the threshold of jest.sync.config.js.
   sync:
     name: Sync tests
@@ -161,6 +170,9 @@ jobs:
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 8
+    concurrency:
+      group: heavy-runner-${{ github.head_ref || github.ref_name }}
+      queue: max
     steps:
       - name: Check that every part passed
         env:
@@ -189,6 +201,9 @@ jobs:
     name: Spark tests
     runs-on: ubuntu-latest
     timeout-minutes: 8
+    concurrency:
+      group: heavy-runner-${{ github.head_ref || github.ref_name }}
+      queue: max
     services:
       postgres:
         image: postgres:16
@@ -218,12 +233,10 @@ jobs:
       - run: npm ci --no-audit --no-fund
       - run: npm run test:spark
 
-  # The opt-in Waystone acceptance (input `waystone`). Two preparing jobs in parallel, each cached by its pinned source,
-  # then the test; each job within the 8 minutes of this workflow. Deviation from "the jobs run in parallel"
-  # (CONTRIBUTING.md, time limits): the job `waystone` waits for the two preparing jobs (`needs`), because it runs on
-  # what they built; with both caches cold one run takes at most 8 + 8 minutes plus the wait for a runner, with warm
-  # caches the preparing jobs end within seconds. It runs only on the opt-in input, never on a default start, and the
-  # three suites keep running in parallel. The node: the existing harness build of
+  # The opt-in Waystone acceptance (input `waystone`). Two preparing jobs, each cached by its pinned source, then the
+  # test; each job within the 8 minutes of this workflow. The job `waystone` waits for the two preparing jobs (`needs`),
+  # because it runs on what they built; with warm caches the preparing jobs end within seconds. It runs only on the
+  # opt-in input, never on a default start. The node: the existing harness build of
   # DFXswiss/packages (`run.sh build`, patched Bitcoin Core 31.3 from its pinned tarball and patch), compiled without
   # optimisation (CMAKE_BUILD_TYPE=Debug, read by CMake from the environment) so a cache miss fits the budget.
   waystone-node:
@@ -231,6 +244,9 @@ jobs:
     if: inputs.waystone
     runs-on: ubuntu-latest
     timeout-minutes: 8
+    concurrency:
+      group: heavy-runner-${{ github.head_ref || github.ref_name }}
+      queue: max
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -269,6 +285,9 @@ jobs:
     if: inputs.waystone
     runs-on: ubuntu-latest
     timeout-minutes: 8
+    concurrency:
+      group: heavy-runner-${{ github.head_ref || github.ref_name }}
+      queue: max
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -315,6 +334,9 @@ jobs:
     needs: [waystone-node, waystone-wallet]
     runs-on: ubuntu-latest
     timeout-minutes: 8
+    concurrency:
+      group: heavy-runner-${{ github.head_ref || github.ref_name }}
+      queue: max
     services:
       postgres:
         image: postgres:16

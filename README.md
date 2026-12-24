@@ -1589,6 +1589,13 @@ only an HMAC-SHA256 of each bucket (`passkey_challenge.client_key` and `client_n
 `passkey_ceremony_begin`), under a key derived from `WALLET_SESSION_SECRET` (the service does not start without one of
 at least 32 characters), and deletes them with the expired challenge and the expired begin record.
 
+## Response times
+
+The last measured time of every endpoint of this API is in [docs/response-times.csv](docs/response-times.csv), measured as
+[docs/100-ms-rule.md](docs/100-ms-rule.md), section 2 says. The sync service, a process of its own that answers only its
+health check and its metrics, has no row. How to renew the list: [CONTRIBUTING.md](CONTRIBUTING.md), "Affected tests and
+response times".
+
 ## Browser access (CORS)
 
 Browsers on the app origin call this API through the DFX API host. CORS allows only the environment's app origin (on

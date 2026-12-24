@@ -23,12 +23,11 @@ export const RELEASE_STATUS_NAMES = [
   // the release gate of main: the overall status and one per item
   'release gate',
   'release gate / light checks',
-  'release gate / Architecture',
-  'release gate / Sync tests',
-  'release gate / Spark tests',
+  'release gate / heavy test runs',
   'release gate / Full-stack E2E',
   'release gate / release review',
   'release gate / Cloudflare security review',
+  'release gate / response times',
 ];
 
 // The platform's GitHub App (its login as GitHub shows it; the App `dfx-agent` of DFXswiss/agent): its comments are no
@@ -211,6 +210,8 @@ export const CANCEL_KEY =
 export const LIGHT_CANCEL_GROUP = `light-wallet-api-ci-${CANCEL_KEY}`;
 export const HEAVY_GROUP = 'heavy-wallet-api-heavy-${{ github.ref_name }}';
 export const HEAVY_CANCEL_GROUP = `heavy-wallet-api-heavy-${CANCEL_KEY}`;
+/** The job-level group of every heavy job: at most one runner per branch. */
+export const HEAVY_RUNNER_GROUP = 'heavy-runner-${{ github.head_ref || github.ref_name }}';
 
 /** The event of a closed pull request. */
 export function closedContext(pr: { number: number; head: string; headRepo?: string | null; base?: string }) {

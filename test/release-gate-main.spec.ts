@@ -1,7 +1,8 @@
 import { spawnSync } from 'child_process';
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { createHash } from 'crypto';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { join } from 'path';
+import { dirname, join } from 'path';
 import { parse } from 'yaml';
 import {
   commentContext,
@@ -53,35 +54,27 @@ const CONTEXT = 'release gate';
 // the items, each its own status, and every context the gate posts (overall first)
 const ITEMS = [
   'light checks',
-  'Architecture',
-  'Sync tests',
-  'Spark tests',
+  'heavy test runs',
   'Full-stack E2E',
   'release review',
   'Cloudflare security review',
+  'response times',
 ];
 const CONTEXTS = [CONTEXT, ...ITEMS.map((name) => `${CONTEXT} / ${name}`)];
 const HEAD = 'a'.repeat(40);
 const OTHER = 'b'.repeat(40);
 
-/** The names of a bash array of the script, such as HEAVY_JOBS=('A' 'B'). */
+/** The names of a bash array of the script, such as LIGHT_JOBS=('A' 'B'). */
 function scriptArray(name: string): string[] {
   const match = new RegExp(`^${name}=\\(([^)]*)\\)$`, 'm').exec(script);
   if (!match) throw new Error(`no array ${name}`);
   return [...match[1].matchAll(/'([^']*)'/g)].map((m) => m[1]);
 }
 
-/**
- * The names of the jobs the gate judges: every job that runs on every start, but the parts of a suite. The opt-in jobs
- * of the heavy workflow (the Waystone acceptance, `if: inputs.waystone`, input default false) are no release item: the
- * gate never waits for them. A part is a job that a judged job names in `needs` (the parts of "Sync tests"); the gate
- * judges it through that job.
- */
+/** The names of the jobs of a workflow. */
 function jobNames(file: string): string[] {
   const jobs = readYaml(join(root, '.github', 'workflows', file)).jobs as Record<string, Mapping>;
-  const judged = Object.entries(jobs).filter(([, job]) => job.if !== 'inputs.waystone');
-  const parts = new Set(judged.flatMap(([, job]) => [job.needs ?? []].flat().map(String)));
-  return judged.filter(([key]) => !parts.has(key)).map(([, job]) => String(job.name));
+  return Object.values(jobs).map((job) => String(job.name));
 }
 
 describe('release gate of main: the workflow', () => {
@@ -98,7 +91,7 @@ describe('release gate of main: the workflow', () => {
       // the verdict run of the release pull request into main
       pull_request: { branches: ['staging', 'main'], types: ['opened', 'synchronize', 'reopened'] },
       workflow_run: {
-        workflows: ['Wallet API heavy suites', 'Wallet API CI', 'Release source branch'],
+        workflows: ['Wallet API CI', 'Release source branch'],
         types: ['completed'],
       },
       issue_comment: { types: ['created', 'edited', 'deleted'] },
@@ -107,7 +100,6 @@ describe('release gate of main: the workflow', () => {
     });
     // the followed workflows exist under these names
     for (const [file, name] of [
-      ['wallet-api-heavy.yml', 'Wallet API heavy suites'],
       ['wallet-api-ci.yml', 'Wallet API CI'],
       ['release-source-branch.yml', 'Release source branch'],
     ]) {
@@ -199,7 +191,7 @@ describe('release gate of main: the workflow', () => {
     // The pending descriptions name the manual start for people as data: a line that only passes one quoted text to
     // `item ... pending` and runs nothing. The text runs to the end of the line and holds plain text and ${VAR}
     // expansions only (no $( ), no backtick, no second command), so the exempt line can never start anything. Exactly
-    // two lines are such hints: the light and heavy hint and the E2E hint.
+    // two lines are such hints: the hint of the light checks and the E2E hint.
     const hint =
       /^\s*item "\$\{[A-Za-z0-9_]+\}" pending "not started(?: - start by hand)?: gh workflow run (?:[^"\\`$]|\$\{[A-Za-z0-9_]+\})*"$/;
     const codeOf = (text: string) =>
@@ -221,7 +213,7 @@ describe('release gate of main: the workflow', () => {
     ]) {
       expect({ line, refused: start.test(codeOf(`${script}\n${line}\n`)) }).toEqual({ line, refused: true });
     }
-    // what the workflow runs (its comments name the manual start of the heavy suites for people)
+    // what the workflow runs
     expect([...steps, ...verdictSteps].some((step) => start.test(String(step.run ?? '')))).toBe(false);
     // every write: the statuses, and the cancel of this run (RUN_ID) only
     const writes = code.split('\n').filter((line) => /-X\s+(POST|PUT|PATCH|DELETE)/.test(line));
@@ -231,8 +223,9 @@ describe('release gate of main: the workflow', () => {
     ]);
   });
 
-  it('requires every heavy job and every light check by name', () => {
-    expect(scriptArray('HEAVY_JOBS')).toEqual(jobNames('wallet-api-heavy.yml'));
+  it('requires every light check by name and no run of a heavy suite', () => {
+    expect(script).not.toContain('wallet-api-heavy');
+    expect(script).toContain("RUNS_ITEM='heavy test runs'");
     expect(scriptArray('LIGHT_JOBS')).toEqual(jobNames('wallet-api-ci.yml'));
     expect(scriptArray('LIGHT_JOBS')).toEqual(REQUIRED_CHECK_NAMES);
     expect(scriptArray('KINDS')).toEqual(['release-review', 'cloudflare-security-review']);
@@ -243,10 +236,12 @@ describe('release gate of main: the workflow', () => {
     expect(scriptArray('KIND_ITEMS')).toEqual(['release review', 'Cloudflare security review']);
     expect(ITEMS).toEqual([
       'light checks',
-      ...scriptArray('HEAVY_JOBS'),
+      'heavy test runs',
       'Full-stack E2E',
       ...scriptArray('KIND_ITEMS'),
+      'response times',
     ]);
+    expect(script).toContain("TIMES_ITEM='response times'");
     // every context is a required release status name, so the start rule refuses a job of that name
     for (const context of CONTEXTS) expect(RELEASE_STATUS_NAMES).toContain(context);
     expect(script).toContain(`MARKER='${RELEASE_RECORD_MARKER}'`);
@@ -423,6 +418,7 @@ const fakeGh = [
   // the repository and any file on any ref: a recorder file, if a case offers one (it must never count)
   '  repos/DFXswiss/wallet-api) answer repo.json ;;',
   '  repos/*/contents/*) answer recorder-file.raw ;;',
+  '  repos/DFXswiss/wallet-api/tarball/*) answer head.tgz ;;',
   // the app's full-stack E2E runs, and the raw log of a job
   '  repos/DFXswiss/app/actions/workflows/full-stack-e2e.yml/runs*) answer app-runs.json ;;',
   // the compare of a run's commit with its branch: compare-<commit>.json; none: 404
@@ -430,7 +426,6 @@ const fakeGh = [
   '  repos/DFXswiss/app/actions/jobs/*/logs) id="${path%/logs}"; answer "log-${id##*/}.txt" ;;',
   '  repos/*/pulls*) answer pulls.json ;;',
   '  repos/*/actions/workflows/wallet-api-ci.yml/runs*) answer light-runs.json ;;',
-  '  repos/*/actions/workflows/wallet-api-heavy.yml/runs*) answer heavy-runs.json ;;',
   '  repos/*/actions/runs/*/jobs*) id="${path#*/actions/runs/}"; answer "jobs-${id%%/*}.json" ;;',
   '  repos/*/commits/*/status*) answer status.json ;;',
   '  repos/*/commits/*) answer commit.json ;;',
@@ -441,6 +436,61 @@ const fakeGh = [
   '    answer "permission-${login}.json" ;;',
   '  *) echo "unexpected api $*" >&2; exit 2 ;;',
   'esac',
+].join('\n');
+
+/** An archive as GitHub answers it: the files below one directory. `links` are symbolic links (path -> target). */
+function archive(files: Record<string, string>, links: Record<string, string> = {}): Buffer {
+  const dir = mkdtempSync(join(tmpdir(), 'release-gate-archive-'));
+  try {
+    for (const [name, text] of Object.entries(files)) {
+      mkdirSync(dirname(join(dir, 'head', name)), { recursive: true });
+      writeFileSync(join(dir, 'head', name), text);
+    }
+    for (const [name, target] of Object.entries(links)) symlinkSync(target, join(dir, 'head', name));
+    return spawnSync('tar', ['-cz', '-C', dir, 'head']).stdout;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+// A head with one endpoint and the five routes of the API documentation.
+const HEAD_ROUTES = ['', '-json', '-yaml', '/docs/swagger-ui-init.js', '/swagger-ui-init.js'].map(
+  (suffix) => `GET /v1/docs${suffix}`,
+);
+const HEAD_FILES = {
+  'src/app-setup.ts': `app.setGlobalPrefix('v1'); SwaggerModule.setup('v1/docs', app, document);`,
+  'src/a.controller.ts': `@Controller('a') class A { @Get() a() {} }`,
+  'docs/response-times.csv': 'endpoint,duration_ms,measured_at\n',
+  'test/a.db-spec.ts': '',
+  'test/heavy-runs.json': JSON.stringify({
+    heavy: '-spec\\.ts$',
+    central: [],
+    runs: [{ name: 'a', paths: ['test/a.db-spec.ts'], command: 'true', needs: 'nothing', code: ['src'] }],
+  }),
+  'docs/test-results.csv': 'test,last_run,duration_seconds,cpu_cores,result\n',
+};
+const hoursAgo = (hours: number) => new Date(Date.now() - hours * 3_600_000).toISOString();
+/** The list of the heavy test runs with one run, that ended `hours` ago with `result`. */
+const runsList = (hours: number, result = 'pass') => ({
+  'docs/test-results.csv': `${HEAD_FILES['docs/test-results.csv']}a,${hoursAgo(hours).slice(0, 19)}Z,1.0,1,${result}\n`,
+});
+/** The head whose endpoint `GET /v1/a` has `row`; the documentation was measured just now, the heavy run is green. */
+function headWith(row: string, files: Record<string, string> = runsList(1)): Buffer {
+  const now = new Date().toISOString();
+  const rows = [...HEAD_ROUTES.map((route) => `${route},1.0,${now}`), `GET /v1/a,${row}`];
+  const csv = `${HEAD_FILES['docs/response-times.csv']}${rows.join('\n')}\n`;
+  return archive({ ...HEAD_FILES, 'docs/response-times.csv': csv, ...files });
+}
+const NO_RUN = { 'docs/test-results.csv': `${HEAD_FILES['docs/test-results.csv']}a,0,0,0,\n` };
+const ANY_HEAD = archive(HEAD_FILES);
+// The checks of the two lists have tests of their own (scripts/response-times/check.test.js and
+// scripts/heavy-runs/check.test.js): where a case is about another item, this stand-in answers for them at once.
+const fakeNode = [
+  '#!/usr/bin/env bash',
+  'case "$1" in',
+  '  scripts/heavy-runs/check.js) echo "0 of 1 heavy test runs due" ;;',
+  '  *) echo "0 of 1 endpoints due; 0 over 100 ms" ;;',
+  'esac',
+  '',
 ].join('\n');
 
 interface Run {
@@ -473,7 +523,6 @@ interface Fixture {
   recorderFile: string | null;
   pulls: Mapping[];
   lightRuns: Run[] | null;
-  heavyRuns: Run[] | null;
   jobs: Record<number, Mapping[] | null>;
   comments: Comment[] | null;
   permissions: Record<string, string>;
@@ -486,6 +535,8 @@ interface Fixture {
   compares: Record<string, string>;
   commitDate: string | null;
   current: Mapping[];
+  // the files of the head, judged by the real check (undefined: the stand-in answers; null: unreadable)
+  head?: Buffer | null;
 }
 
 const okJobs = (names: string[]) => names.map((name) => ({ name, conclusion: 'success' }));
@@ -545,7 +596,6 @@ function resolveLog(
   ].join('\r\n');
 }
 const LIGHT = ['Format', 'Lint', 'Build', 'Test'];
-const HEAVY = ['Architecture', 'Sync tests', 'Spark tests'];
 
 function rec(kind: string, result = 'pass', extra: Mapping = {}, head = HEAD): string {
   return `${RELEASE_RECORD_MARKER}${JSON.stringify({ kind, head, result, ...extra })} -->`;
@@ -564,10 +614,8 @@ function base(): Fixture {
     pulls: [{ number: 125, head: { sha: HEAD } }],
     // the push run of staging, whose head is the release pull request's head
     lightRuns: [{ id: 11, event: 'push', created_at: '2026-12-12T11:00:00Z' }],
-    heavyRuns: [{ id: 21, event: 'workflow_dispatch', created_at: '2026-12-12T11:10:00Z' }],
     jobs: {
       11: okJobs(LIGHT),
-      21: okJobs(HEAVY),
       31: [
         { id: 77, name: 'Resolve heads', conclusion: 'success' },
         { id: 78, name: e2eSummary(), conclusion: 'success' },
@@ -615,12 +663,18 @@ function runGate(
   f: Fixture,
   body = script,
   extraEnv: Record<string, string> = {},
+  cwd = root,
 ): { status: number | null; posted: string[]; calls: string[]; output: string } {
   const dir = mkdtempSync(join(tmpdir(), 'release-gate-'));
   try {
     const write = (name: string, value: unknown) => writeFileSync(join(dir, name), JSON.stringify(value));
     writeFileSync(join(dir, 'gh'), fakeGh);
     chmodSync(join(dir, 'gh'), 0o755);
+    if (f.head === undefined) {
+      writeFileSync(join(dir, 'node'), fakeNode);
+      chmodSync(join(dir, 'node'), 0o755);
+    }
+    if (f.head !== null) writeFileSync(join(dir, 'head.tgz'), f.head ?? ANY_HEAD);
     write('pulls.json', f.pulls);
     const runs = (list: Run[]) => ({
       workflow_runs: list.map(({ headRepo, ...r }) => ({
@@ -631,7 +685,6 @@ function runGate(
       })),
     });
     if (f.lightRuns) write('light-runs.json', runs(f.lightRuns));
-    if (f.heavyRuns) write('heavy-runs.json', runs(f.heavyRuns));
     for (const [id, jobs] of Object.entries(f.jobs)) if (jobs) write(`jobs-${id}.json`, { jobs });
     if (f.comments) {
       write(
@@ -661,6 +714,7 @@ function runGate(
     write('status.json', { statuses: f.current });
     writeFileSync(join(dir, 'script.sh'), body);
     const result = spawnSync('bash', [join(dir, 'script.sh')], {
+      cwd,
       encoding: 'utf8',
       env: {
         PATH: `${dir}:${process.env.PATH ?? ''}`,
@@ -721,6 +775,24 @@ function edit(change: (f: Fixture) => void): Fixture {
 
 // One negative case per condition of the gate. Each must fail the status.
 const NEGATIVE: Record<string, Fixture> = {
+  'a heavy test run never ran': edit((f) => (f.head = headWith(`5.0,${hoursAgo(1)}`, NO_RUN))),
+  'a heavy test run is red': edit((f) => (f.head = headWith(`5.0,${hoursAgo(1)}`, runsList(1, 'fail')))),
+  'a heavy test run is older than 72 hours': edit((f) => (f.head = headWith(`5.0,${hoursAgo(1)}`, runsList(72.01)))),
+  'the head has no row for a heavy test run': edit(
+    (f) => (f.head = headWith(`5.0,${hoursAgo(1)}`, { 'docs/test-results.csv': HEAD_FILES['docs/test-results.csv'] })),
+  ),
+  'a response time is missing': edit((f) => (f.head = headWith('0,0'))),
+  'a response time is older than 72 hours': edit((f) => (f.head = headWith(`5.0,${hoursAgo(72.01)}`))),
+  'the files of the head are unreadable': edit((f) => (f.head = null)),
+  'the routes of the head are unreadable': edit(
+    (f) => (f.head = archive({ 'src/a.ts': '', 'docs/a.md': '', 'test/a.ts': '' })),
+  ),
+  'the head has a link in place of the file': edit(
+    (f) => (f.head = archive({ ...HEAD_FILES, 'docs/a.csv': '' }, { 'src/b.ts': '/etc/hostname' })),
+  ),
+  'the head has a link among its tests': edit(
+    (f) => (f.head = archive({ ...HEAD_FILES, 'docs/a.csv': '' }, { 'test/b.ts': '/etc/hostname' })),
+  ),
   'no light run at the head': edit((f) => (f.lightRuns = [])),
   'light runs unreadable': edit((f) => (f.lightRuns = null)),
   'the newest light run failed': edit((f) => {
@@ -730,32 +802,11 @@ const NEGATIVE: Record<string, Fixture> = {
   'a light job failed': edit((f) => (f.jobs[11]![3] = { name: 'Test', conclusion: 'failure' })),
   'a light job is missing': edit((f) => (f.jobs[11] = okJobs(['Format', 'Lint', 'Build']))),
   'a light job was skipped': edit((f) => (f.jobs[11]![0] = { name: 'Format', conclusion: 'skipped' })),
-  'no heavy run at the head': edit((f) => (f.heavyRuns = [])),
-  'heavy runs unreadable': edit((f) => (f.heavyRuns = null)),
-  'heavy jobs unreadable': edit((f) => (f.jobs[21] = null)),
-  // the jobs of the failed run are recorded as passed, so only the run's conclusion fails it
-  'the newest heavy run failed': edit((f) => {
-    f.heavyRuns!.push({
-      id: 22,
-      event: 'workflow_dispatch',
-      conclusion: 'failure',
-      created_at: '2026-12-12T11:20:00Z',
-    });
-    f.jobs[22] = okJobs(HEAVY);
-  }),
+  'light jobs unreadable': edit((f) => (f.jobs[11] = null)),
   // GitHub lists only the latest attempt of a run: a re-run must never hide a failure and let an older success count
-  'a newer heavy run at the head is still running': edit((f) => {
-    f.heavyRuns!.push({
-      id: 22,
-      event: 'workflow_dispatch',
-      status: 'in_progress',
-      conclusion: null,
-      created_at: '2026-12-12T11:20:00Z',
-    });
-  }),
-  'a re-run of a failed newer heavy run is queued': edit((f) => {
-    f.heavyRuns!.push({
-      id: 22,
+  'a re-run of a failed newer light run is queued': edit((f) => {
+    f.lightRuns!.push({
+      id: 12,
       event: 'workflow_dispatch',
       status: 'queued',
       conclusion: null,
@@ -772,28 +823,29 @@ const NEGATIVE: Record<string, Fixture> = {
       created_at: '2026-12-12T11:05:00Z',
     });
   }),
-  'a failed newer heavy run was re-run and cancelled': edit((f) => {
-    f.heavyRuns!.push({
-      id: 22,
+  'a failed newer light run was re-run and cancelled': edit((f) => {
+    f.lightRuns!.push({
+      id: 12,
       event: 'workflow_dispatch',
       conclusion: 'cancelled',
       run_attempt: 2,
       created_at: '2026-12-12T11:20:00Z',
     });
-    f.jobs[22] = okJobs(HEAVY);
+    f.jobs[12] = okJobs(LIGHT);
   }),
-  // the heavy jobs run independently: a first attempt whose Sync tests already failed, cancelled by hand
+  // the jobs run independently: a first attempt whose Lint already failed, cancelled by hand
   'a newer first attempt with a failed job was cancelled': edit((f) => {
-    f.heavyRuns!.push({
+    f.lightRuns!.push({
       id: 24,
       event: 'workflow_dispatch',
       conclusion: 'cancelled',
       created_at: '2026-12-12T11:20:00Z',
     });
     f.jobs[24] = [
-      { name: 'Architecture', conclusion: 'success' },
-      { name: 'Sync tests', conclusion: 'failure' },
-      { name: 'Spark tests', conclusion: 'cancelled' },
+      { name: 'Format', conclusion: 'success' },
+      { name: 'Lint', conclusion: 'failure' },
+      { name: 'Build', conclusion: 'success' },
+      { name: 'Test', conclusion: 'cancelled' },
     ];
   }),
   'a failed newer light run was re-run and skipped': edit((f) => {
@@ -806,17 +858,15 @@ const NEGATIVE: Record<string, Fixture> = {
     });
     f.jobs[12] = okJobs(LIGHT);
   }),
-  'the heavy run was not started by hand': edit((f) => (f.heavyRuns![0].event = 'workflow_call')),
+  'the light run was not started by a push or by hand': edit((f) => (f.lightRuns![0].event = 'workflow_call')),
   // a pull_request run at the same head SHA runs its base's workflow file: never counts, also when it is newer and green
-  'a newer green pull_request heavy run does not replace a failed manual run': edit((f) => {
-    f.heavyRuns![0].conclusion = 'failure';
-    f.heavyRuns!.push({ id: 22, event: 'pull_request', created_at: '2026-12-12T11:20:00Z' });
-    f.jobs[22] = okJobs(HEAVY);
+  'a newer green pull_request light run does not replace a failed one': edit((f) => {
+    f.lightRuns![0].conclusion = 'failure';
+    f.lightRuns!.push({ id: 12, event: 'pull_request', created_at: '2026-12-12T11:20:00Z' });
+    f.jobs[12] = okJobs(LIGHT);
   }),
   'only a pull_request light run at the head': edit((f) => (f.lightRuns![0].event = 'pull_request')),
-  'the heavy run comes from a fork': edit((f) => (f.heavyRuns![0].headRepo = 'someone/wallet-api')),
-  'a heavy job is missing': edit((f) => (f.jobs[21] = okJobs(['Architecture', 'Sync tests']))),
-  'a heavy job failed': edit((f) => (f.jobs[21]![2] = { name: 'Spark tests', conclusion: 'failure' })),
+  'the light run comes from a fork': edit((f) => (f.lightRuns![0].headRepo = 'someone/wallet-api')),
   'no release-review record': edit(
     (f) => (f.comments![0].body = f.comments![0].body.replace(rec('release-review'), '')),
   ),
@@ -1160,9 +1210,8 @@ describeScript('release gate of main: the script', () => {
     expect(statusOf(result.posted, 'release gate / light checks')?.url).toBe(
       `https://github.com/${REPO}/actions/runs/11`,
     );
-    expect(statusOf(result.posted, 'release gate / Sync tests')?.url).toBe(
-      `https://github.com/${REPO}/actions/runs/21`,
-    );
+    // the check of a list has no run of its own: its item links this evaluation
+    expect(statusOf(result.posted, 'release gate / heavy test runs')?.url).toBe('https://example.invalid/run');
     expect(statusOf(result.posted, 'release gate / Full-stack E2E')?.url).toBe(
       'https://github.com/DFXswiss/app/actions/runs/31',
     );
@@ -1178,13 +1227,11 @@ describeScript('release gate of main: the script', () => {
   // pending: something is not started, still running or not recorded yet (no failure); failure: something failed
   const PENDING = [
     'no light run at the head',
-    'no heavy run at the head',
     'only a pull_request light run at the head',
-    'the heavy run was not started by hand',
-    'the heavy run comes from a fork',
-    'a newer heavy run at the head is still running',
-    'a re-run of a failed newer heavy run is queued',
+    'the light run was not started by a push or by hand',
+    'the light run comes from a fork',
     'a newer light run at the head is still running',
+    'a re-run of a failed newer light run is queued',
     'no release-review record',
     'no cloudflare-security-review record',
     'the records name another head',
@@ -1204,10 +1251,9 @@ describeScript('release gate of main: the script', () => {
   it('is pending while something is not started, running or not recorded, and fails only on a failure', () => {
     for (const name of PENDING) expect({ name, state: verdict(NEGATIVE[name]) }).toEqual({ name, state: 'pending' });
     for (const name of [
-      'the newest heavy run failed',
-      'a failed newer heavy run was re-run and cancelled',
+      'the newest light run failed',
+      'a failed newer light run was re-run and cancelled',
       'a newer first attempt with a failed job was cancelled',
-      'a heavy job failed',
       'a light job failed',
       'a record says fail',
       'the record comment was edited',
@@ -1222,6 +1268,16 @@ describeScript('release gate of main: the script', () => {
       'light runs unreadable',
       'comments unreadable',
       'the recorder variable is unset',
+      'a heavy test run never ran',
+      'a heavy test run is red',
+      'a heavy test run is older than 72 hours',
+      'the head has no row for a heavy test run',
+      'a response time is missing',
+      'a response time is older than 72 hours',
+      'the files of the head are unreadable',
+      'the routes of the head are unreadable',
+      'the head has a link in place of the file',
+      'the head has a link among its tests',
     ]) {
       expect({ name, state: verdict(NEGATIVE[name]) }).toEqual({ name, state: 'failure' });
     }
@@ -1233,10 +1289,6 @@ describeScript('release gate of main: the script', () => {
       return s ? [s.state, s.description] : ['none', ''];
     };
     // not started: pending with the manual start, never failure
-    expect(item(NEGATIVE['no heavy run at the head'], 'Sync tests')).toEqual([
-      'pending',
-      'not started - start by hand: gh workflow run wallet-api-heavy.yml --ref staging',
-    ]);
     expect(item(NEGATIVE['no light run at the head'], 'light checks')).toEqual([
       'pending',
       'not started - start by hand: gh workflow run wallet-api-ci.yml --ref staging',
@@ -1247,27 +1299,29 @@ describeScript('release gate of main: the script', () => {
     expect(e2eHint.length).toBeLessThanOrEqual(140);
     expect(item(NEGATIVE['no app run after the head commit'], 'Full-stack E2E')).toEqual(['pending', e2eHint]);
     // running: pending with the attempt, linked to the run
-    expect(item(NEGATIVE['a re-run of a failed newer heavy run is queued'], 'Architecture')).toEqual([
+    expect(item(NEGATIVE['a re-run of a failed newer light run is queued'], 'light checks')).toEqual([
       'pending',
       'running (attempt 2)',
     ]);
     expect(
-      statusOf(runGate(NEGATIVE['a newer heavy run at the head is still running']).posted, 'release gate / Spark tests')
-        ?.url,
-    ).toBe(`https://github.com/${REPO}/actions/runs/22`);
+      statusOf(
+        runGate(NEGATIVE['a newer light run at the head is still running']).posted,
+        'release gate / light checks',
+      )?.url,
+    ).toBe(`https://github.com/${REPO}/actions/runs/12`);
     // failed and cancelled runs: failure with a new start by hand
-    expect(item(NEGATIVE['the newest heavy run failed'], 'Sync tests')).toEqual([
+    expect(item(NEGATIVE['the newest light run failed'], 'light checks')).toEqual([
       'failure',
       'failed: failure; start a new run by hand',
     ]);
-    expect(item(NEGATIVE['a newer first attempt with a failed job was cancelled'], 'Architecture')).toEqual([
+    expect(item(NEGATIVE['a newer first attempt with a failed job was cancelled'], 'light checks')).toEqual([
       'failure',
       'failed: cancelled; start a new run by hand',
     ]);
-    // one heavy job failed in a successful run: only its item fails
-    const spark = NEGATIVE['a heavy job failed'];
-    expect(item(spark, 'Spark tests')).toEqual(['failure', 'failed: job Spark tests failure; start a new run by hand']);
-    expect(item(spark, 'Architecture')[0]).toBe('success');
+    // one job failed in a successful run: only that item fails
+    const job = NEGATIVE['a light job failed'];
+    expect(item(job, 'light checks')).toEqual(['failure', 'failed: job Test failure; start a new run by hand']);
+    expect(item(job, 'Full-stack E2E')[0]).toBe('success');
     expect(item(NEGATIVE['a light job is missing'], 'light checks')).toEqual([
       'failure',
       'failed: job Test missing; start a new run by hand',
@@ -1300,13 +1354,120 @@ describeScript('release gate of main: the script', () => {
     ]);
   });
 
+  it('judges the response times of the head, names every value over 100 ms and fails for none of them', () => {
+    const slow = runGate(edit((f) => (f.head = headWith(`5000.0,${hoursAgo(71.9)}`))));
+    const passed = '0 of 6 endpoints due; 1 over 100 ms';
+    expect(statusOf(slow.posted, 'release gate / response times')).toMatchObject({
+      state: 'success',
+      description: passed,
+    });
+    expect(slow.output).toMatch(/^\| - GET \/v1\/a: 5000\.0 ms, measured at /m);
+
+    const describe = (name: string) =>
+      statusOf(runGate(NEGATIVE[name]).posted, 'release gate / response times')?.description;
+    expect(describe('a response time is missing')).toBe('1 of 6 endpoints due (1 not measured); 0 over 100 ms');
+    expect(describe('a response time is older than 72 hours')).toBe(
+      '1 of 6 endpoints due (1 older than 72 h); 0 over 100 ms',
+    );
+    expect(describe('the files of the head are unreadable')).toBe('the files of the head could not be read');
+    expect(describe('the head has a link in place of the file')).toBe('the files of the head could not be read');
+    expect(describe('the routes of the head are unreadable')).toBe(
+      'not judged: the list or the code it is compared with cannot be read',
+    );
+  });
+
+  it('judges the list of the heavy test runs at the head and asks for no run of a suite', () => {
+    const described = (name: string) => {
+      const { posted, output } = runGate(NEGATIVE[name]);
+      return [statusOf(posted, 'release gate / heavy test runs')?.description, /^\| - a: (.*)$/m.exec(output)?.[1]];
+    };
+    expect(described('a heavy test run never ran')).toEqual(['1 of 1 heavy test runs due', 'never run']);
+    expect(described('a heavy test run is red')).toEqual(['1 of 1 heavy test runs due', 'red']);
+    expect(described('a heavy test run is older than 72 hours')).toEqual([
+      '1 of 1 heavy test runs due',
+      'older than 72 h',
+    ]);
+    expect(described('the head has a link among its tests')[0]).toBe('the files of the head could not be read');
+    expect(described('the head has no row for a heavy test run')[0]).toBe(
+      'not judged: the list or the code it is compared with cannot be read',
+    );
+    const green = runGate(edit((f) => (f.head = headWith(`5.0,${hoursAgo(1)}`, runsList(71.9)))));
+    expect(statusOf(green.posted, 'release gate / heavy test runs')).toMatchObject({
+      state: 'success',
+      description: '0 of 1 heavy test runs due',
+    });
+    expect(statusOf(green.posted)?.state).toBe('success');
+    expect(green.calls.filter((call) => call.includes('wallet-api-heavy'))).toEqual([]);
+  });
+
+  it('does not wait for a check of a list that does not end', () => {
+    // a pattern that backtracks for longer than any run
+    const definition = { central: [], heavy: '^(([a-z/.]+)+)+X$', needs: {}, runs: [] };
+    const files = {
+      'test/heavy-runs.json': JSON.stringify(definition),
+      [`test/${'a'.repeat(60)}.ts`]: '',
+      ...runsList(1),
+    };
+    const head = headWith(`5.0,${hoursAgo(1)}`, files);
+    const { posted } = runGate(
+      edit((f) => (f.head = head)),
+      script,
+      { LIST_CHECK_SECONDS: '5' },
+    );
+    expect(statusOf(posted, 'release gate / heavy test runs')).toMatchObject({
+      state: 'failure',
+      description: 'not judged: the list or the code it is compared with cannot be read',
+    });
+    expect(statusOf(posted, 'release gate / response times')?.state).toBe('success');
+  });
+
+  it('starts no line of the log with text of the head', () => {
+    for (const newline of ['\n', '\r']) {
+      const controller = `@Controller(X(${newline}::warning::forged${newline})) class A {}`;
+      const { output } = runGate(edit((f) => (f.head = archive({ ...HEAD_FILES, 'src/a.controller.ts': controller }))));
+      expect(output).toContain('| ::warning::forged');
+      // `^` of a multiline pattern also matches after \r
+      expect(output).not.toMatch(/^::warning/m);
+    }
+  });
+
+  it('loads the TypeScript parser of package-lock.json only with the sha512 stated there', () => {
+    const parser = archive({ 'index.js': 'parser' });
+    const integrity = `sha512-${createHash('sha512').update(parser).digest('base64')}`;
+    const run = (stated: string) => {
+      const checkout = mkdtempSync(join(tmpdir(), 'release-gate-checkout-'));
+      try {
+        const entry = { resolved: 'https://registry.npmjs.org/typescript.tgz', integrity: stated };
+        writeFileSync(
+          join(checkout, 'package-lock.json'),
+          JSON.stringify({ packages: { 'node_modules/typescript': entry } }),
+        );
+        writeFileSync(join(checkout, 'parser.tgz'), parser);
+        // the stand-in for curl: `-o <file> <url>` are its last three arguments
+        const curl = `curl() { cp '${join(checkout, 'parser.tgz')}' "\${@: -2:1}"; }\n`;
+        const { posted } = runGate(
+          base(),
+          script.replace('set -euo pipefail\n', `set -euo pipefail\n${curl}`),
+          {},
+          checkout,
+        );
+        const loaded = join(checkout, 'node_modules', 'typescript', 'index.js');
+        return [statusOf(posted, 'release gate / response times')?.state, existsSync(loaded)];
+      } finally {
+        rmSync(checkout, { recursive: true, force: true });
+      }
+    };
+    expect(run(integrity)).toEqual(['success', true]);
+    expect(run(`sha512-${Buffer.alloc(64).toString('base64')}`)).toEqual(['failure', false]);
+  });
+
   it('sets the overall status: success only when every item passes, failure when one fails, pending otherwise', () => {
     expect(verdict(base())).toBe('success');
     // one pending item, the rest success
-    expect(verdict(NEGATIVE['no heavy run at the head'])).toBe('pending');
+    expect(verdict(NEGATIVE['no light run at the head'])).toBe('pending');
     // a failure wins over a pending item
     const both = edit((f) => {
-      f.heavyRuns = [];
+      f.lightRuns = [];
       f.comments![0].body = f.comments![0].body.replace(rec('release-review'), rec('release-review', 'fail'));
     });
     expect(verdict(both)).toBe('failure');
@@ -1314,21 +1475,21 @@ describeScript('release gate of main: the script', () => {
     expect(overall?.description).toBe(
       '#125: 1 item(s) failed; release review: the newest release-review record of releaser (comment 501) is a fail',
     );
-    expect(statusOf(runGate(NEGATIVE['no heavy run at the head']).posted)?.description).toBe(
-      '#125: waiting for 3 item(s); Architecture: not started - start by hand: gh workflow run wallet-api-heavy.yml --ref staging',
+    expect(statusOf(runGate(NEGATIVE['no light run at the head']).posted)?.description).toBe(
+      '#125: waiting for 1 item(s); light checks: not started - start by hand: gh workflow run wallet-api-ci.yml --ref staging',
     );
   });
 
   it('drops no run: a cancelled newest first attempt fails, also over an older success and an older failure', () => {
     const f = edit((g) => {
-      g.heavyRuns!.unshift({
+      g.lightRuns!.unshift({
         id: 20,
         event: 'workflow_dispatch',
         conclusion: 'failure',
         created_at: '2026-12-12T10:30:00Z',
       });
-      g.heavyRuns!.push({
-        id: 23,
+      g.lightRuns!.push({
+        id: 13,
         event: 'workflow_dispatch',
         conclusion: 'cancelled',
         created_at: '2026-12-12T11:40:00Z',
@@ -1336,39 +1497,39 @@ describeScript('release gate of main: the script', () => {
     });
     expect(verdict(f)).toBe('failure');
     expect(runGate(f).output).toContain(
-      'release gate / Sync tests: failure - failed: cancelled; start a new run by hand',
+      'release gate / light checks: failure - failed: cancelled; start a new run by hand',
     );
   });
 
   it('names a running or re-run-and-cancelled run, and lifts it with a fresh run started by hand', () => {
-    expect(runGate(NEGATIVE['a newer heavy run at the head is still running']).output).toContain(
-      'release gate / Architecture: pending - running (attempt 1)',
+    expect(runGate(NEGATIVE['a newer light run at the head is still running']).output).toContain(
+      'release gate / light checks: pending - running (attempt 1)',
     );
-    expect(runGate(NEGATIVE['a re-run of a failed newer heavy run is queued']).output).toContain(
-      'release gate / Architecture: pending - running (attempt 2)',
+    expect(runGate(NEGATIVE['a re-run of a failed newer light run is queued']).output).toContain(
+      'release gate / light checks: pending - running (attempt 2)',
     );
-    expect(runGate(NEGATIVE['a failed newer heavy run was re-run and cancelled']).output).toContain(
-      'release gate / Spark tests: failure - failed: cancelled; start a new run by hand',
+    expect(runGate(NEGATIVE['a failed newer light run was re-run and cancelled']).output).toContain(
+      'release gate / light checks: failure - failed: cancelled; start a new run by hand',
     );
     // a fresh dispatch after the cancelled re-run decides again
     const lifted = edit((f) => {
-      f.heavyRuns!.push(
+      f.lightRuns!.push(
         {
-          id: 22,
+          id: 12,
           event: 'workflow_dispatch',
           conclusion: 'cancelled',
           run_attempt: 2,
           created_at: '2026-12-12T11:20:00Z',
         },
-        { id: 23, event: 'workflow_dispatch', created_at: '2026-12-12T11:25:00Z' },
+        { id: 13, event: 'workflow_dispatch', created_at: '2026-12-12T11:25:00Z' },
       );
-      f.jobs[23] = okJobs(HEAVY);
+      f.jobs[13] = okJobs(LIGHT);
     });
     expect(verdict(lifted)).toBe('success');
     // once the running run completed green it counts
     const completed = edit((f) => {
-      f.heavyRuns!.push({ id: 22, event: 'workflow_dispatch', run_attempt: 2, created_at: '2026-12-12T11:20:00Z' });
-      f.jobs[22] = okJobs(HEAVY);
+      f.lightRuns!.push({ id: 12, event: 'workflow_dispatch', run_attempt: 2, created_at: '2026-12-12T11:20:00Z' });
+      f.jobs[12] = okJobs(LIGHT);
     });
     expect(verdict(completed)).toBe('success');
   });
@@ -1423,7 +1584,7 @@ describeScript('release gate of main: the script', () => {
       }).toEqual({ name, status: 1, statuses: [], cancelled: state === 'pending' });
     }
     // pending: the run cancels exactly itself, then (not cancelled by the stand-in) fails, never succeeds
-    const pending = verdictRun(NEGATIVE['no heavy run at the head']);
+    const pending = verdictRun(NEGATIVE['no light run at the head']);
     expect(pending.posted).toEqual([CANCEL]);
     expect(pending.output).toContain('The release gate is pending on');
     expect(pending.output).toContain('The run was not cancelled in time; pending is no success.');
@@ -1437,8 +1598,8 @@ describeScript('release gate of main: the script', () => {
     expect(failed.posted).toEqual([]);
     expect(failed.output).toContain('::error::The release gate fails on');
     // without a run id, or when the cancel fails, pending is no success either
-    expect(verdictRun(NEGATIVE['no heavy run at the head'], { RUN_ID: '' })).toMatchObject({ status: 1, posted: [] });
-    expect(verdictRun(NEGATIVE['no heavy run at the head'], { RUN_ID: '96; true' })).toMatchObject({
+    expect(verdictRun(NEGATIVE['no light run at the head'], { RUN_ID: '' })).toMatchObject({ status: 1, posted: [] });
+    expect(verdictRun(NEGATIVE['no light run at the head'], { RUN_ID: '96; true' })).toMatchObject({
       status: 1,
       posted: [],
     });
@@ -1471,7 +1632,7 @@ describeScript('release gate of main: the script', () => {
     // the pull request was closed after the event (no longer an open pull request into main): fail, never skip green
     expect(verdictRun(edit((f) => (f.pulls = [{ number: 126, head: { sha: OTHER } }]))).status).toBe(1);
     // every other trigger ends green, also when the gate does not hold
-    expect(runGate(NEGATIVE['no heavy run at the head']).status).toBe(0);
+    expect(runGate(NEGATIVE['no light run at the head']).status).toBe(0);
     expect(runGate(NEGATIVE['a record says fail']).status).toBe(0);
   });
 
@@ -1489,7 +1650,7 @@ describeScript('release gate of main: the script', () => {
         'pending is no success',
         '    success)\n      echo "The release gate holds',
         '    success | pending)\n      echo "The release gate holds',
-        NEGATIVE['no heavy run at the head'],
+        NEGATIVE['no light run at the head'],
         {},
       ],
       [
@@ -1497,7 +1658,7 @@ describeScript('release gate of main: the script', () => {
         'the wait after the cancel ends failed',
         '      echo "::error::The run was not cancelled in time; pending is no success."\n      exit 1',
         '      exit 0',
-        NEGATIVE['no heavy run at the head'],
+        NEGATIVE['no light run at the head'],
         {},
       ],
       [
@@ -1722,15 +1883,17 @@ describeScript('release gate of main: the script', () => {
     expect(current).toHaveLength(CONTEXTS.length);
     expect(runGate(edit((f) => (f.current = current))).posted).toEqual([]);
     // a changed item posts only that item
-    const changed = current.map((c) => (c.context === 'release gate / Sync tests' ? { ...c, state: 'pending' } : c));
+    const changed = current.map((c) =>
+      c.context === 'release gate / heavy test runs' ? { ...c, state: 'pending' } : c,
+    );
     expect(statuses(runGate(edit((f) => (f.current = changed))).posted).map((s) => s.context)).toEqual([
-      'release gate / Sync tests',
+      'release gate / heavy test runs',
     ]);
   });
 
   it('re-posts an item whose deciding run changed, but not for a new link to this evaluation, by mutation too', () => {
-    // a newer re-run of a failed heavy run is queued: same state and description as before, another run decides
-    const f = NEGATIVE['a re-run of a failed newer heavy run is queued'];
+    // a newer re-run of a failed light run is queued: same state and description as before, another run decides
+    const f = NEGATIVE['a re-run of a failed newer light run is queued'];
     const posted = statuses(runGate(f).posted);
     const OLD_RUN = `https://github.com/${REPO}/actions/runs/20`;
     const OLD_EVALUATION = 'https://example.invalid/old-run';
@@ -1738,33 +1901,27 @@ describeScript('release gate of main: the script', () => {
       context: s.context,
       state: s.state,
       description: s.description,
-      // the heavy items linked an older run; the entries that link the evaluation link an older evaluation
-      target_url:
-        s.url.startsWith('https://github.com/') && s.context !== 'release gate / light checks'
-          ? OLD_RUN
-          : s.url === 'https://example.invalid/run'
-            ? OLD_EVALUATION
-            : s.url,
+      // the light checks linked an older run; the entries that link the evaluation link an older evaluation
+      target_url: s.url.startsWith('https://github.com/')
+        ? OLD_RUN
+        : s.url === 'https://example.invalid/run'
+          ? OLD_EVALUATION
+          : s.url,
     }));
     const stale = { ...f, current };
-    // the heavy items link the run that decides now; the overall status and the records keep their old link
+    // the light checks link the run that decides now; the overall status and the records keep their old link
     const reposted = statuses(runGate(stale).posted);
     expect(reposted.map((s) => s.context).sort()).toEqual(
-      [
-        'release gate / Architecture',
-        'release gate / Full-stack E2E',
-        'release gate / Spark tests',
-        'release gate / Sync tests',
-      ].sort(),
+      ['release gate / light checks', 'release gate / Full-stack E2E'].sort(),
     );
     for (const s of reposted.filter((p) => p.context !== 'release gate / Full-stack E2E')) {
       expect({ context: s.context, url: s.url }).toEqual({
         context: s.context,
-        url: `https://github.com/${REPO}/actions/runs/22`,
+        url: `https://github.com/${REPO}/actions/runs/12`,
       });
     }
     // a "not started" item links this evaluation: a new evaluation link alone posts nothing
-    const notStarted = NEGATIVE['no heavy run at the head'];
+    const notStarted = NEGATIVE['no light run at the head'];
     const notStartedCurrent = statuses(runGate(notStarted).posted).map((s) => ({
       context: s.context,
       state: s.state,
@@ -1788,6 +1945,16 @@ describeScript('release gate of main: the script', () => {
   // [check, the replacements that remove it (original -> replacement), its negative case]
   const MUTATIONS: [string, [string, string][], string][] = [
     [
+      'the response times',
+      [
+        [
+          '      list_item "${TIMES_ITEM}" \'endpoints\' scripts/response-times/check.js "${dir}/head"\n',
+          '      item "${TIMES_ITEM}" success ok\n',
+        ],
+      ],
+      'a response time is older than 72 hours',
+    ],
+    [
       'the light checks',
       [
         [
@@ -1798,14 +1965,14 @@ describeScript('release gate of main: the script', () => {
       'no light run at the head',
     ],
     [
-      'the heavy suites',
+      'the heavy test runs',
       [
         [
-          'workflow_items "${HEAVY_WORKFLOW}" "$2" "workflow_dispatch" "" "${HEAVY_JOBS[@]}"',
-          'for name in "${HEAVY_JOBS[@]}"; do item "${name}" success ok; done',
+          '    list_item "${RUNS_ITEM}" \'heavy test runs\' scripts/heavy-runs/check.js "${dir}/head"\n',
+          '    item "${RUNS_ITEM}" success ok\n',
         ],
       ],
-      'no heavy run at the head',
+      'a heavy test run is older than 72 hours',
     ],
     [
       'a failed item fails the overall status',
@@ -1815,25 +1982,25 @@ describeScript('release gate of main: the script', () => {
     [
       'a pending item keeps the overall status pending',
       [['  elif [ "${pendings}" -gt 0 ]; then', '  elif false; then']],
-      'no heavy run at the head',
+      'no light run at the head',
     ],
     [
       // any event: a newer green pull_request run would count
       'only runs of the listed events count',
       [['      | select(((.event // "") as $e | $events | split(" ") | index($e)) != null)\n', '']],
-      'a newer green pull_request heavy run does not replace a failed manual run',
+      'a newer green pull_request light run does not replace a failed one',
     ],
-    ['only runs of this repository count', [[RUNS_END_JQ, ']']], 'the heavy run comes from a fork'],
+    ['only runs of this repository count', [[RUNS_END_JQ, ']']], 'the light run comes from a fork'],
     [
       'the conclusion of the newest run',
       [['if [ "${conclusion}" != "success" ]; then', 'if false; then']],
-      'the newest heavy run failed',
+      'the newest light run failed',
     ],
     // only completed runs count: a run in progress (a re-run of a failed one) hides the failure
     [
       'a newer run in progress fails the condition',
       [[RUNS_END_JQ, `${RUNS_END_JQ.slice(0, -1)} | select(.status == "completed")]`]],
-      'a re-run of a failed newer heavy run is queued',
+      'a re-run of a failed newer light run is queued',
     ],
     [
       'a newer light run in progress fails the condition',
@@ -1844,7 +2011,7 @@ describeScript('release gate of main: the script', () => {
     [
       'a re-run that ended cancelled fails the condition',
       [[RUNS_END_JQ, `${RUNS_END_JQ.slice(0, -1)} | select(${DROP_ENDED} | not)]`]],
-      'a failed newer heavy run was re-run and cancelled',
+      'a failed newer light run was re-run and cancelled',
     ],
     [
       'a re-run that ended skipped fails the condition',
@@ -1861,7 +2028,7 @@ describeScript('release gate of main: the script', () => {
     [
       'each job by name',
       [['    if [ "${job_state}" != "success" ]; then', '    if false; then']],
-      'a heavy job is missing',
+      'a light job is missing',
     ],
     [
       'each light job by name',

@@ -166,7 +166,7 @@
     {
       "workflow": ".github/workflows/release-gate-main.yml",
       "job": "judge",
-      "reason": "Release gate of main (stage 3): posts the statuses release gate and release gate / <item> on the head of a pull request into main from the runs and release records it reads through the API. It starts nothing, checks out only the default branch and is not an author test."
+      "reason": "Release gate of main (stage 3): posts the statuses release gate and release gate / <item> on the head of a pull request into main from the runs, the release records and the two lists (heavy test runs, response times) it reads through the API. It starts nothing, checks out only the default branch and is not an author test."
     },
     {
       "workflow": ".github/workflows/release-gate-main.yml",
