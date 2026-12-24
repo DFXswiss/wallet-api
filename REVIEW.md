@@ -23,7 +23,7 @@ Check every pull request for each of these points; each one that is not met is a
    container. Code outside `src/sync/` does not import `src/sync/`. Adding a package or Node.js module to the allow list
    of `test/architecture/no-outbound-clients.spec.ts` needs the same review as a change of the rule.
 5. The light checks of CONTRIBUTING.md passed on the head of the pull request before it is merged. By the CI start rule
-   ("No CI before Review 1") they start only after the Review 1 comment for that head, so a review finds none yet and
+   ("No CI before Review 1") they start only after the Review 1 record for that head, so a review finds none yet and
    that is no defect; a skipped light check is no evidence that it passed. A pull request whose newest light checks
    are skipped or missing must not be merged: it first gets a real `success` run. `npm run check:architecture` and
    `npm run test:sync` ("Architecture" and "Sync tests" of `.github/workflows/wallet-api-heavy.yml`) are heavy suites
