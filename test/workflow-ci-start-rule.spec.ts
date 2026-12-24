@@ -8,6 +8,7 @@ import {
   evaluate,
   HEAVY_CANCEL_GROUP,
   HEAVY_GROUP,
+  HEAVY_RUNNER_GROUP,
   HEAD_CHECK_STEP,
   interpolate,
   LIGHT_CANCEL_GROUP,
@@ -182,9 +183,9 @@ export const CI_RULE_SENTENCES = [
   'so they keep their light checks automatically, draft or not, and the signals of their status (below).',
   'The deploy workflows keep their serialization: a run in progress is never cancelled, and a newer run replaces a ' +
     'waiting one of the same group.',
-  'A concurrency group holds one run in progress and at most one waiting run: with `cancel-in-progress: false` a run ' +
-    'in progress is never cancelled, and a newer run replaces a waiting one of the same group, which ends cancelled; ' +
-    'the newest run decides.',
+  'A concurrency group without `queue: max` holds one run in progress and at most one waiting run: with ' +
+    '`cancel-in-progress: false` a run in progress is never cancelled, and a newer run replaces a waiting one of ' +
+    'the same group, which ends cancelled; the newest run decides.',
   // "What runs when"
   'There is no `labeled` and no `ready_for_review` trigger: neither a label nor leaving draft starts CI.',
 ];
@@ -581,6 +582,27 @@ export function startRuleProblems(file: string, workflow: Mapping): string[] {
   for (const [id, job] of jobs) {
     const name = String(job.name ?? id);
     if (statuses.includes(name.toLowerCase())) problems.push(`l) job ${id} carries the required status name ${name}`);
+  }
+
+  // p) at most one heavy job at a time per branch: every job of a workflow that starts only by hand waits in the shared
+  // group; a job that calls a reusable workflow has none, because its called jobs would wait for it.
+  if (automatic.length === 0) {
+    for (const [id, job] of jobs) {
+      const { concurrency, strategy } = job;
+      if (job.uses !== undefined) {
+        if (concurrency !== undefined) problems.push(`p) calling job ${id} has a concurrency group`);
+      } else if (
+        !isMapping(concurrency) ||
+        concurrency.group !== HEAVY_RUNNER_GROUP ||
+        concurrency.queue !== 'max' ||
+        Object.keys(concurrency).length !== 2
+      ) {
+        problems.push(`p) heavy job ${id} concurrency is not exactly ${HEAVY_RUNNER_GROUP} with queue: max`);
+      }
+      if (isMapping(strategy) && strategy.matrix !== undefined && strategy['max-parallel'] !== 1) {
+        problems.push(`p) heavy job ${id} has a matrix without max-parallel: 1`);
+      }
+    }
   }
 
   return problems;
@@ -1335,6 +1357,46 @@ describe('CI start rule', () => {
     expect(heavy.concurrency).toEqual({ group: HEAVY_GROUP, 'cancel-in-progress': true });
   });
 
+  it('p) runs at most one heavy job at a time per branch', () => {
+    const shared = { group: HEAVY_RUNNER_GROUP, queue: 'max' };
+    const heavy = readWorkflow(HEAVY_FILE);
+    expect(startRuleProblems(HEAVY_FILE, heavy)).toEqual([]);
+    for (const [, job] of jobsOf(heavy)) expect(job.concurrency).toEqual(shared);
+    // one group per branch, and not the group of the workflow, which the run itself holds
+    const group = interpolate(HEAVY_RUNNER_GROUP, dispatchContext('feature', {}));
+    expect(group).toBe('heavy-runner-feature');
+    expect(group).not.toBe(interpolate(HEAVY_GROUP, dispatchContext('feature', {})));
+    for (const [id] of jobsOf(heavy)) {
+      for (const concurrency of [
+        undefined,
+        HEAVY_RUNNER_GROUP,
+        { group: HEAVY_RUNNER_GROUP },
+        { group: HEAVY_RUNNER_GROUP, queue: 'single' },
+        { ...shared, group: `heavy-runner-${id}` },
+        { ...shared, 'cancel-in-progress': true },
+      ]) {
+        const workflow = readWorkflow(HEAVY_FILE);
+        (workflow.jobs as Record<string, Mapping>)[id].concurrency = concurrency;
+        expect({ concurrency, problems: startRuleProblems(HEAVY_FILE, workflow) }).toEqual({
+          concurrency,
+          problems: [`p) heavy job ${id} concurrency is not exactly ${HEAVY_RUNNER_GROUP} with queue: max`],
+        });
+      }
+    }
+    const parallel = readWorkflow(HEAVY_FILE);
+    delete ((parallel.jobs as Record<string, Mapping>)['sync-part'].strategy as Mapping)['max-parallel'];
+    expect(startRuleProblems(HEAVY_FILE, parallel)).toEqual([
+      'p) heavy job sync-part has a matrix without max-parallel: 1',
+    ]);
+    // any other workflow that starts only by hand; a calling job has no group of its own
+    const manual = (job: Mapping) => startRuleProblems('second.yml', { on: 'workflow_dispatch', jobs: { suite: job } });
+    expect(manual({ 'runs-on': 'ubuntu-latest' })).toHaveLength(1);
+    expect(manual({ uses: './.github/workflows/wallet-api-heavy.yml' })).toEqual([]);
+    expect(manual({ uses: './.github/workflows/wallet-api-heavy.yml', concurrency: shared })).toEqual([
+      'p) calling job suite has a concurrency group',
+    ]);
+  });
+
   it('runs the Waystone acceptance only on its opt-in input, never on a default start, with no secret and no token', () => {
     const heavy = readWorkflow(HEAVY_FILE);
     const jobs = Object.fromEntries(jobsOf(heavy)) as Record<string, Mapping>;
@@ -1760,7 +1822,8 @@ describe('CI start rule', () => {
       'j) job e2e can take a runner on pull_request before Review 1',
     ]);
     expect(startRuleProblems('heavy.yml', { on: 'push', jobs: { suite: {} } })[0]).toMatch(/^a\) job suite/);
-    expect(startRuleProblems('heavy.yml', { on: ['workflow_dispatch'], jobs: { suite: {} } })).toEqual([]);
+    const suite = { concurrency: { group: HEAVY_RUNNER_GROUP, queue: 'max' } };
+    expect(startRuleProblems('heavy.yml', { on: ['workflow_dispatch'], jobs: { suite } })).toEqual([]);
   });
 
   it('b) refuses services, containers and Docker in a light job', () => {

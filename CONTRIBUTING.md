@@ -251,10 +251,12 @@ The time limits keep every run of a pull request or a push, waiting included, un
 - `wallet-api-ci.yml`: the jobs run in parallel with 8 minutes each. Its concurrency group is the branch, never the
   commit: a newer push to the branch cancels the run of the older commit through
   `cancel-light-wallet-api-ci.yml`, and a newer start for the same branch cancels the older run, so no run waits.
-- `wallet-api-heavy.yml`: the jobs run in parallel with 8 minutes each; it starts only by hand. A newer commit of the
-  branch cancels it through `cancel-heavy-wallet-api-heavy.yml`. The Sync tests run in three parts in parallel, each
-  with its own Postgres server: two halves of the suite and the timing tests of the 100 ms rule alone. The job
-  `Sync tests` then waits for them and merges their coverage, so it ends at most 8 + 8 minutes after the start.
+- `wallet-api-heavy.yml`: 8 minutes per job. It starts only by hand, not by a pull request or a push, so the ten
+  minutes do not cover the whole run. Every job shares one job-level concurrency group per branch
+  (`heavy-runner-<branch>`, `queue: max`: the jobs wait in order), so the jobs run one after the other, on one runner at
+  a time. A newer commit of the branch cancels the run through `cancel-heavy-wallet-api-heavy.yml`. The Sync tests run
+  in three parts, one at a time (`max-parallel: 1`), each with its own Postgres server: two halves of the suite and the
+  timing tests of the 100 ms rule alone. The job `Sync tests` then merges their coverage.
 - `cancel-light-wallet-api-ci.yml`, `cancel-heavy-wallet-api-heavy.yml`: no runner; their only job is skipped.
 - `release-pr-author.yml`, `release-source-branch.yml`: 1 minute each, for the release pull requests only. They only
   signal a pull request event; their completion starts `release-pr-status.yml`.
@@ -1048,7 +1050,7 @@ Control workflows build and test nothing: `release-pr-author.yml`, `release-sour
 group per pull request, a newer event cancels the older signal), `ensure-branches.yml` (a newer push to `main` cancels
 the older run), and `release-pr-status.yml`, `release-gate-main.yml` and `auto-release-pr.yaml`, which are serialized
 by design (`cancel-in-progress: false`: the status sweep works through every open pull request, the release automation must not stop half-way; a completion with nothing to do gets a
-group of its own, so it never replaces a waiting run). A concurrency group holds one run in progress and at most one
+group of its own, so it never replaces a waiting run). A concurrency group without `queue: max` holds one run in progress and at most one
 waiting run: with `cancel-in-progress: false` a run in progress is never cancelled, and a newer run replaces a waiting
 one of the same group, which ends cancelled; the newest run decides. Deploy workflows (`wallet-api-dev.yml`,
 `wallet-api-stg.yml`, `wallet-api-prd.yml`) have no workflow concurrency, so each pushed head is built; their promote
@@ -1100,6 +1102,9 @@ when:
   deploy jobs, or a control job runs a build or test tool;
 - a deploy or serialized control workflow loses its non-cancelling concurrency, a workflow other than a control
   workflow uses `schedule` or `workflow_run`, or a condition reacts to a label other than `ci`;
+- a job of a workflow that starts only by hand (a heavy job) does not have exactly the job-level concurrency group
+  `heavy-runner-<branch>` with `queue: max` (`HEAVY_RUNNER_GROUP` of `test/workflow-ci-rule.fixtures.ts`), its matrix
+  lacks `max-parallel: 1`, or a job that calls a reusable workflow has a group, which its called jobs would wait for;
 - a job of any workflow is not classified in `.github/a38.json`, or a workflow is neither required nor ignored in
   `.github/pr-guard.json`.
 
