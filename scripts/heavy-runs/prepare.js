@@ -11,7 +11,8 @@
  *   prepare   a command that runs before the test
  *   env       the environment of the commands; null removes a variable of the caller
  *
- * `{dir}` is a temporary folder of the run and `{port}` the port of its database.
+ * `{dir}` is a temporary folder of the run, which its commands also get as TMPDIR, and `{port}` the port of its
+ * database.
  */
 
 const crypto = require('node:crypto');
@@ -105,7 +106,7 @@ async function prepare(need, undo, options = {}) {
   }
 
   const fill = (text) => text.replaceAll('{dir}', dir).replaceAll('{port}', port);
-  const env = { ...process.env };
+  const env = { ...process.env, TMPDIR: dir };
   if (need.compose) env.COMPOSE_PROJECT_NAME = id;
   for (const [name, value] of Object.entries(need.env ?? {})) {
     if (value === null) delete env[name];

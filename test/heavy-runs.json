@@ -259,14 +259,20 @@
       "paths": ["test/waystone", "test/sync/waystone"],
       "command": "npx jest -c jest.sync.config.js --runInBand --coverage=false",
       "needs": "database",
-      "code": ["src/waystone", "src/sync/waystone", "src/waystone/live"]
+      "code": [
+        "src/waystone",
+        "src/sync/waystone",
+        "src/waystone/live",
+        "src/waystone/p2mr.ts",
+        "src/waystone/p2mr-transaction.ts"
+      ]
     },
     {
       "name": "waystone acceptance",
       "paths": ["test/sync/regtest/waystone-shared.regtest-spec.ts"],
       "command": "npx jest -c jest.regtest.config.js --runInBand --json --outputFile='{dir}/acceptance.json'",
       "needs": "waystone",
-      "code": ["src/waystone/live", "src/sync/waystone"],
+      "code": ["src/waystone/live", "src/waystone/p2mr.ts", "src/waystone/p2mr-transaction.ts", "src/sync/waystone"],
       "check": "node scripts/waystone-acceptance-check.mjs '{dir}/acceptance.json'"
     },
     {

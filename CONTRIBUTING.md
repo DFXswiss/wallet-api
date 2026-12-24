@@ -232,7 +232,8 @@ The heavy suites need a Postgres database. They are no required check and start 
 The rule stands in [DFXswiss/agent](https://github.com/DFXswiss/agent/blob/develop/images/harness/RULES.md#what-a-pull-request-tests-and-measures). Only here:
 
 - List: `docs/test-results.csv`. Definition of the runs: `test/heavy-runs.json`; the light check Test
-  fails when a heavy test belongs to no run or a file of `src/` to no topic.
+  fails when a heavy test belongs to no run or a file of `src/` to no topic
+  and is not `central`.
 - Start: `node scripts/heavy-runs/run.js '<name>'`, without a name it lists the runs. It needs `npm ci` and Docker. Enter the result:
   `node scripts/heavy-runs/enter.js <log>`.
 - Check: `node scripts/heavy-runs/check.js` names the runs that are due for a release, with `--base origin/develop`
