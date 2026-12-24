@@ -4,35 +4,55 @@
  * The heavy test runs of this repository, each started alone.
  *
  *   node scripts/heavy-runs/run.js             names every run, its files and what it needs
- *   node scripts/heavy-runs/run.js '<name>'    starts exactly this run and ends with its exit code
+ *   node scripts/heavy-runs/run.js '<name>'    makes what this run needs, runs it, removes what it made
+ *
+ * The start ends with the exit code of the test, or with 70 when the test could not run. A test that ended prints its
+ * report as the last line; scripts/heavy-runs/enter.js takes the row of docs/test-results.csv only from there.
  *
  * test/heavy-runs.json is the one definition: `heavy` is the pattern of the test files no light check runs, and each
- * run has a name, its paths (files or folders), its start command and what it needs. A heavy test belongs to the run
- * with the longest path that holds it. The command gets the files of its run appended.
+ * run has a name, its paths (files or folders), its start command, what it needs (scripts/heavy-runs/prepare.js) and
+ * the code of its topic. A heavy test belongs to the run with the longest path that holds it. The command gets the
+ * files of its run appended. A file of src/ belongs to the runs with the longest code entry that holds it; `central`
+ * names the rest of src/, which belongs to no topic.
  *
  * docs/test-results.csv holds the last result of every run, one row per run. A row of zeros with an empty result is a
- * run without a result yet.
+ * run without a result yet. The duration is that of the test, without what the start makes and removes.
  */
 
-const { spawnSync } = require('node:child_process');
+const { spawn } = require('node:child_process');
+const crypto = require('node:crypto');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
+const { cleanUp, prepare } = require('./prepare');
 
 const ROOT = path.join(__dirname, '..', '..');
 const HEADER = 'test,last_run,duration_seconds,cpu_cores,result';
 const NEVER = '0,0,0,';
-const RESULT = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ,\d+(\.\d+)?,[1-9]\d*,(pass|fail)$/;
+const RESULT = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)Z,\d+(\.\d+)?,[1-9]\d*,(pass|fail)$/;
+const REPORT = 'heavy-run-report ';
+const NOT_RUN = 70;
 
 const readDefinition = (root = ROOT) => JSON.parse(fs.readFileSync(path.join(root, 'test', 'heavy-runs.json'), 'utf8'));
 
-function heavyFiles(heavy, root = ROOT) {
-  const pattern = new RegExp(heavy);
+function filesBelow(folder, root = ROOT) {
   return fs
-    .readdirSync(path.join(root, 'test'), { recursive: true })
-    .map((name) => `test/${name.split(path.sep).join('/')}`)
-    .filter((name) => pattern.test(name))
+    .readdirSync(path.join(root, folder), { recursive: true, withFileTypes: true })
+    .filter((entry) => entry.isFile())
+    .map((entry) => path.relative(root, path.join(entry.parentPath, entry.name)).split(path.sep).join('/'))
     .sort();
 }
+
+function heavyFiles(heavy, root = ROOT) {
+  const pattern = new RegExp(heavy);
+  return filesBelow('test', root).filter((name) => pattern.test(name));
+}
+
+const holds = (entry, file) => file === entry || file.startsWith(`${entry}/`);
+
+// The longest of the entries that hold the file.
+const longestOf = (entries, file) =>
+  entries.filter((entry) => holds(entry, file)).sort((one, other) => other.length - one.length)[0];
 
 // The files of every run by its name, and what keeps a heavy test from belonging to exactly one run.
 function assign(runs, files) {
@@ -41,10 +61,10 @@ function assign(runs, files) {
   const assigned = new Map();
   for (const run of runs) {
     if (!run.name || /[,"\r\n]/.test(run.name)) problems.push(`not a name for a row: ${run.name}`);
-    if (!run.command || !run.needs) problems.push(`${run.name}: no command or no needs`);
+    if (!run.command || !run.needs || !run.paths?.length) problems.push(`${run.name}: no command, needs or paths`);
     if (assigned.has(run.name)) problems.push(`two runs are named ${run.name}`);
     assigned.set(run.name, []);
-    for (const entry of run.paths) {
+    for (const entry of run.paths ?? []) {
       if (owners.has(entry)) problems.push(`${entry} is a path of two runs`);
       owners.set(entry, run.name);
     }
@@ -52,8 +72,7 @@ function assign(runs, files) {
 
   const used = new Set();
   for (const file of files) {
-    const holding = [...owners.keys()].filter((entry) => file === entry || file.startsWith(`${entry}/`));
-    const [longest] = holding.sort((one, other) => other.length - one.length);
+    const longest = longestOf([...owners.keys()], file);
     if (!longest) {
       problems.push(`${file} belongs to no run`);
       continue;
@@ -65,6 +84,48 @@ function assign(runs, files) {
   return { assigned, problems };
 }
 
+// The names of the runs whose topic the code file belongs to; none for a central file.
+function topicsOf(runs, file) {
+  const longest = longestOf([...new Set(runs.flatMap((run) => run.code))], file);
+  return runs.filter((run) => run.code.includes(longest)).map((run) => run.name);
+}
+
+// What keeps a file of src/ from belonging to a topic or being named central, and an entry from holding a file.
+function codeProblems({ central, runs }, files) {
+  const entries = [...new Set(runs.flatMap((run) => run.code))];
+  const problems = files
+    .filter((file) => !longestOf([...entries, ...central], file))
+    .map((file) => `${file} belongs to no topic and is not central`);
+  for (const entry of [...entries, ...central]) {
+    if (entry.startsWith('src/') && !files.some((file) => holds(entry, file))) problems.push(`${entry} holds no file`);
+  }
+  for (const entry of central) if (entries.includes(entry)) problems.push(`${entry} is a topic and central`);
+  return problems;
+}
+
+// One value for the content of the tests of a run and the code of its topic: a report belongs to exactly that content.
+function contentOf(run, runs, tests, root = ROOT) {
+  const code = run.code
+    .filter((entry) => fs.existsSync(path.join(root, entry)))
+    .flatMap((entry) => (fs.statSync(path.join(root, entry)).isFile() ? [entry] : filesBelow(entry, root)))
+    .filter((file) => topicsOf(runs, file).includes(run.name));
+  const hash = crypto.createHash('sha256');
+  for (const file of [...new Set([...tests, ...code])].sort()) {
+    hash
+      .update(`${file}\0`)
+      .update(fs.readFileSync(path.join(root, file)))
+      .update('\0');
+  }
+  return hash.digest('hex');
+}
+
+// Whether the values of a row are a result of a time that exists.
+function isResult(values) {
+  const time = RESULT.exec(values)?.[1];
+  const date = new Date(`${time}Z`);
+  return Boolean(time) && !Number.isNaN(date.getTime()) && date.toISOString().startsWith(time);
+}
+
 // What is wrong with the text of docs/test-results.csv: it has exactly one readable row per run, in their order.
 function rowProblems(text, names) {
   const [header, ...lines] = text.split('\n');
@@ -72,7 +133,7 @@ function rowProblems(text, names) {
   const problems = lines
     .filter((line) => {
       const values = line.slice(line.indexOf(',') + 1);
-      return values !== NEVER && !RESULT.test(values);
+      return values !== NEVER && !isResult(values);
     })
     .map((line) => `unreadable row: ${line}`);
   const rows = lines.map((line) => line.split(',')[0]);
@@ -81,40 +142,102 @@ function rowProblems(text, names) {
 }
 
 const quote = (file) => `'${file.replaceAll("'", String.raw`'\''`)}'`;
-const commandOf = (run, files) => `${run.command} ${files.map(quote).join(' ')}`;
+const commandOf = (run, files) =>
+  [`${run.command} ${files.map(quote).join(' ')}`, ...(run.check ? [run.check] : [])].join(' && ');
 
-function start(command) {
-  return spawnSync(command, { cwd: ROOT, shell: true, stdio: 'inherit' }).status ?? 1;
+// Runs the command in a process group of its own. A signal to the start ends that group, and then there is no code.
+function runCommand(command, env) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, {
+      cwd: ROOT,
+      detached: true,
+      env,
+      shell: true,
+      stdio: ['ignore', 'inherit', 'inherit'],
+    });
+    let isStopped = false;
+    const stop = () => {
+      isStopped = true;
+      process.kill(-child.pid, 'SIGTERM');
+    };
+    const signals = ['SIGINT', 'SIGTERM', 'SIGHUP'];
+    for (const signal of signals) process.on(signal, stop);
+    const end = (settle, value) => {
+      for (const signal of signals) process.off(signal, stop);
+      settle(value);
+    };
+    child.on('error', (error) => end(reject, error));
+    child.on('close', (code) => end(resolve, isStopped ? undefined : (code ?? 1)));
+  });
 }
 
-function main(args, { log = console.log, run: startRun = start } = {}) {
+async function start(run, files, { need, runs, log, run: execRun = runCommand, prepare: make = prepare }) {
+  const undo = [];
+  try {
+    const content = contentOf(run, runs, files);
+    const { env, fill } = await make(need, undo, { root: ROOT, log });
+    const started = new Date();
+    const code = await execRun(fill(commandOf(run, files)), env);
+    if (code === undefined) throw new Error(`${run.name} was stopped: no result`);
+    const report = {
+      test: run.name,
+      last_run: `${started.toISOString().slice(0, 19)}Z`,
+      duration_seconds: ((Date.now() - started.getTime()) / 1000).toFixed(1),
+      cpu_cores: os.availableParallelism(),
+      result: code ? 'fail' : 'pass',
+      content,
+    };
+    return { code, report };
+  } finally {
+    await cleanUp(undo);
+  }
+}
+
+async function main(args, options = {}) {
+  const { log = console.log } = options;
   const { heavy, needs, runs } = readDefinition();
   const { assigned, problems } = assign(runs, heavyFiles(heavy));
   if (problems.length) throw new Error(problems.join('\n'));
   if (!args.length) {
     for (const run of runs)
       log(
-        [
-          run.name,
-          `  needs ${needs[run.needs] ?? run.needs}`,
-          ...assigned.get(run.name).map((file) => `  ${file}`),
-        ].join('\n'),
+        [run.name, `  needs ${needs[run.needs].text}`, ...assigned.get(run.name).map((file) => `  ${file}`)].join('\n'),
       );
     return 0;
   }
   const run = runs.find((entry) => entry.name === args[0]);
   if (!run || args.length > 1)
     throw new Error(`usage: run.js ['<name>'], one of: ${runs.map((entry) => entry.name).join(', ')}`);
-  return startRun(commandOf(run, assigned.get(run.name)));
+  const { code, report } = await start(run, assigned.get(run.name), { ...options, need: needs[run.needs], runs, log });
+  log(`${REPORT}${JSON.stringify(report)}`);
+  return code;
 }
 
-module.exports = { HEADER, ROOT, assign, commandOf, heavyFiles, main, readDefinition, rowProblems };
+module.exports = {
+  HEADER,
+  REPORT,
+  ROOT,
+  assign,
+  codeProblems,
+  commandOf,
+  contentOf,
+  filesBelow,
+  heavyFiles,
+  isResult,
+  main,
+  readDefinition,
+  rowProblems,
+  topicsOf,
+};
 
 if (require.main === module) {
-  try {
-    process.exitCode = main(process.argv.slice(2));
-  } catch (error) {
-    console.error(error.message);
-    process.exitCode = 2;
-  }
+  main(process.argv.slice(2)).then(
+    (code) => {
+      process.exitCode = code;
+    },
+    (error) => {
+      console.error(error.message);
+      process.exitCode = NOT_RUN;
+    },
+  );
 }
