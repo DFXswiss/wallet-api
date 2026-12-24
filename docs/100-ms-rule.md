@@ -35,11 +35,13 @@ The service logs this measure per request, when its response closes (`src/common
 response-time 2026-01-31T08:58:08.537Z 3.377ms 200 GET /v1/wallet/history/{id}/receipt
 ```
 
-The line holds the time of day, the duration, the status and the route by its pattern, and nothing the client sent;
-`unmatched` is a request no route took. A connection that closed before the last byte ends the line with `aborted`. An
-event stream ends it with `stream`, whoever closed it: the time it stayed open is no answer time. The clock starts when
-the HTTP parser hands over the request, so a wait in the socket before that, while the event loop is busy, is not in the
-figure, and a request the parser refuses leaves no line.
+The line holds the time of day the response closed, the duration, the status, the method and the route by its pattern,
+and nothing else the client sent; `unmatched` is a request no route took, also one answered before a route could take it
+(a body the JSON parser refuses, a CORS preflight). A connection that closed before the last byte ends the line with
+`aborted`; when no answer had begun, its status is only the one set so far (200, or that of the route), not one the
+client got. An event stream ends it with `stream`, whoever closed it: the time it stayed open is no answer time. The
+clock starts when the HTTP parser hands over the request, so a wait in the socket before that, while the event loop is
+busy, is not in the figure, and a request the parser refuses leaves no line.
 
 ### 3. Rebuild, never exempt
 

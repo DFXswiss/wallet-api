@@ -55,6 +55,7 @@ describe('the record of the request time', () => {
   beforeAll(async () => {
     app = await NestFactory.create(ProbeModule, { bodyParser: false, logger: false });
     configureWalletApp(app, 'prd', undefined);
+    app.getHttpAdapter().get(/^\/pattern$/ as unknown as string, (_req: unknown, res: Response) => res.end());
     await app.listen(0, '127.0.0.1');
   });
 
@@ -121,6 +122,7 @@ describe('the record of the request time', () => {
     ['a body the parser refuses', 'POST', '/v1/wallet/probe', '{', '400 POST unmatched'],
     ['a path no route takes', 'GET', `/v1/wallet/${SECRET}`, undefined, '404 GET unmatched'],
     ['a CORS preflight', 'OPTIONS', '/v1/wallet/probe', undefined, '204 OPTIONS unmatched'],
+    ['a route whose path is a pattern', 'GET', '/pattern', undefined, '200 GET unmatched'],
     ['the API documentation', 'GET', '/v1/wallet/docs-json', undefined, '200 GET /v1/wallet/docs-json'],
   ])('records a request with %s', async (_what, method, path, body, expected) => {
     await send(method, path, { body });
