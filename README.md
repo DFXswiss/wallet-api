@@ -1601,11 +1601,12 @@ recorded lines, never by hand:
 node scripts/response-times/update.js requests.log
 ```
 
-The script reads lines with a record `response-time <time> <duration>ms <status> <endpoint>`, replaces a row only with a
-newer record, keeps the other rows and gives an endpoint the code adds a row; `--check` says whether the file is
-current. Only an endpoint the code has reaches the file, with its parameters as `{name}`, so it holds no identifier.
-Refused, failed, aborted, streamed and `HEAD` requests are left out and counted in the output, those over 100 ms on a
-line of their own.
+The script reads the lines with a record `response-time <time> <duration>ms <status> <endpoint>` directly behind the
+prefix of the logger; a record anywhere else in a line may be text a client sent and does not count. It replaces a row
+only with a newer record, keeps the other rows and gives an endpoint the code adds a row; `--check` says whether the
+file is current. Only an endpoint the code has reaches the file, with its parameters as `{name}`, so it holds no
+identifier. Refused, failed, aborted, streamed, `HEAD` and unmatched requests are left out and counted in the output,
+those over 100 ms on a line of their own (without the streams: the time one stays open is no answer time).
 
 ## Browser access (CORS)
 
