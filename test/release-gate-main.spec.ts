@@ -1395,6 +1395,27 @@ describeScript('release gate of main: the script', () => {
     expect(green.calls.filter((call) => call.includes('wallet-api-heavy'))).toEqual([]);
   });
 
+  it('does not wait for a check of a list that does not end', () => {
+    // a pattern that backtracks for longer than any run
+    const definition = { central: [], heavy: '^(([a-z/.]+)+)+X$', needs: {}, runs: [] };
+    const files = {
+      'test/heavy-runs.json': JSON.stringify(definition),
+      [`test/${'a'.repeat(60)}.ts`]: '',
+      ...runsList(1),
+    };
+    const head = headWith(`5.0,${hoursAgo(1)}`, files);
+    const { posted } = runGate(
+      edit((f) => (f.head = head)),
+      script,
+      { LIST_CHECK_SECONDS: '5' },
+    );
+    expect(statusOf(posted, 'release gate / heavy test runs')).toMatchObject({
+      state: 'failure',
+      description: 'not judged: the list or the code it is compared with cannot be read',
+    });
+    expect(statusOf(posted, 'release gate / response times')?.state).toBe('success');
+  });
+
   it('starts no line of the log with text of the head', () => {
     for (const newline of ['\n', '\r']) {
       const controller = `@Controller(X(${newline}::warning::forged${newline})) class A {}`;

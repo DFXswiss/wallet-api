@@ -481,7 +481,8 @@ typescript_parser() {
 # fixed words and counts.
 list_item() {
   local report message code=0
-  report=$(node "$3" --root "$4" 2>&1) || code=$?
+  # with a limit: the check runs a pattern of the head's files, and the other pull requests still have to be judged
+  report=$(timeout "${LIST_CHECK_SECONDS:-30}" node "$3" --root "$4" 2>&1) || code=$?
   tr '\r' '\n' <<< "${report}" | sed 's/^/| /' # the log starts a new line at \r as well
   message="${report%%$'\n'*}"
   # anything but the message of a finished check, also a crash of node, is no judgement
