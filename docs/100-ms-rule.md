@@ -29,6 +29,16 @@ byte of the answer to the transport. Everything in between counts: waiting for t
 connection, receiving the body, the session check, every statement, every call to another system (a chain backend, a
 price source, Spark) and sending the answer.
 
+The service logs this measure per request, when its response closes (`src/common/request-time.ts`):
+
+```text
+response-time 2026-01-31T08:58:08.537Z 3.377ms 200 GET /v1/wallet/history/{id}/receipt
+```
+
+The line holds the time of day, the duration, the status and the route by its pattern, and nothing the client sent;
+`unmatched` is a request no route took. A connection that closed before the last byte ends the line with `aborted`, an
+event stream with `stream`: the time it stayed open is no answer time.
+
 ### 3. Rebuild, never exempt
 
 Work that needs longer is rebuilt so that the call answers within the bound: an index or a better query, a figure the
