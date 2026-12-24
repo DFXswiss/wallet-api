@@ -1589,6 +1589,20 @@ only an HMAC-SHA256 of each bucket (`passkey_challenge.client_key` and `client_n
 `passkey_ceremony_begin`), under a key derived from `WALLET_SESSION_SECRET` (the service does not start without one of
 at least 32 characters), and deletes them with the expired challenge and the expired begin record.
 
+## Response times
+
+The last measured time of every endpoint is in [docs/response-times.csv](docs/response-times.csv): one row per endpoint,
+`duration_ms` measured as [docs/100-ms-rule.md](docs/100-ms-rule.md), section 2 says, `measured_at` in UTC, both empty
+while no such measurement is recorded. The file is renewed from recorded lines, never by hand:
+
+```sh
+node scripts/response-times/update.js requests.log
+```
+
+The script reads lines with a record `response-time <time> <duration>ms <status> <endpoint>`, replaces a row only with a
+newer record, keeps the other rows and gives an endpoint the code adds a row; `--check` says whether the file is
+current. Only an endpoint the code has reaches the file, with its parameters as `{name}`, so it holds no identifier.
+
 ## Browser access (CORS)
 
 Browsers on the app origin call this API through the DFX API host. CORS allows only the environment's app origin (on

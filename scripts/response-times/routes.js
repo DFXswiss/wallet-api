@@ -1,0 +1,109 @@
+'use strict';
+
+/*
+ * Every HTTP route this service registers: `GET /v1/wallet/example/{id}`.
+ *
+ * The routes of the controllers below src/ are read from their decorators: the global prefix, the controller's path and
+ * the handler's path, as NestJS joins them. Of two routing decorators on one handler the upper one counts, because it
+ * is applied last. A decorator this reader cannot resolve is an error, never a missing row. The routes of the API
+ * documentation follow from the path src/app-setup.ts gives SwaggerModule.setup.
+ */
+
+const fs = require('node:fs');
+const path = require('node:path');
+const ts = require('typescript');
+
+const METHODS = {
+  Get: 'GET',
+  Post: 'POST',
+  Put: 'PUT',
+  Delete: 'DELETE',
+  Patch: 'PATCH',
+  Options: 'OPTIONS',
+  Head: 'HEAD',
+  All: 'ALL',
+  Sse: 'GET',
+};
+
+function sourceFiles(directory) {
+  return fs.readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
+    const file = path.join(directory, entry.name);
+    if (entry.isDirectory()) return sourceFiles(file);
+    return /(?<!\.d)\.ts$/.test(entry.name) ? [file] : [];
+  });
+}
+
+function decoratorCalls(node) {
+  return (ts.getDecorators(node) ?? [])
+    .map((decorator) => decorator.expression)
+    .filter(ts.isCallExpression)
+    .map((call) => ({ name: call.expression.getText(), args: call.arguments }));
+}
+
+// A literal, a list of them or a missing argument.
+function pathsOf(node) {
+  if (!node) return [''];
+  if (ts.isStringLiteralLike(node)) return [node.text];
+  if (ts.isArrayLiteralExpression(node)) return node.elements.flatMap(pathsOf);
+  throw new Error(`cannot resolve ${node.getText()} in ${node.getSourceFile().fileName}`);
+}
+
+function joinPath(...parts) {
+  const joined = parts
+    .flatMap((part) => part.split('/'))
+    .filter(Boolean)
+    .join('/');
+  return `/${joined}`.replace(/:(\w+)/g, '{$1}');
+}
+
+function routesOfSource(text, fileName, prefix) {
+  const source = ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest, true);
+  const routes = [];
+
+  const visit = (node) => {
+    ts.forEachChild(node, visit);
+    if (!ts.isClassDeclaration(node)) return;
+    const controller = decoratorCalls(node).find((call) => call.name === 'Controller');
+    if (!controller) return;
+    const bases = pathsOf(controller.args[0]);
+
+    for (const member of node.members.filter(ts.isMethodDeclaration)) {
+      const route = decoratorCalls(member).find((call) => Object.hasOwn(METHODS, call.name));
+      if (!route) continue;
+      for (const base of bases) {
+        for (const sub of pathsOf(route.args[0])) routes.push(`${METHODS[route.name]} ${joinPath(prefix, base, sub)}`);
+      }
+    }
+  };
+  visit(source);
+  return routes;
+}
+
+function setupValue(text, pattern) {
+  const match = pattern.exec(text);
+  if (!match) throw new Error(`src/app-setup.ts has no ${pattern}`);
+  return match[1];
+}
+
+// The routes @nestjs/swagger registers for its page, its two forms of the document and its start script; the script is
+// registered below the last segment of the page as well.
+function documentationRoutes(page) {
+  const last = page.split('/').pop();
+  return ['', '-json', '-yaml', '/swagger-ui-init.js', `/${last}/swagger-ui-init.js`].map(
+    (suffix) => `GET /${page}${suffix}`,
+  );
+}
+
+function listEndpoints(root) {
+  const setup = fs.readFileSync(path.join(root, 'src/app-setup.ts'), 'utf8');
+  const prefix = setupValue(setup, /setGlobalPrefix\('([^']+)'\)/);
+  const page = setupValue(setup, /SwaggerModule\.setup\('([^']+)'/);
+
+  const routes = sourceFiles(path.join(root, 'src')).flatMap((file) => {
+    const text = fs.readFileSync(file, 'utf8');
+    return text.includes('@Controller(') ? routesOfSource(text, file, prefix) : [];
+  });
+  return [...new Set([...routes, ...documentationRoutes(page)])];
+}
+
+module.exports = { listEndpoints, routesOfSource };
