@@ -42,7 +42,7 @@ import {
 // The CI start rule of CONTRIBUTING.md (owner rule "No CI before Review 1"):
 // 1. on a pull request no run that takes a runner starts before a Review 1 record names its current head; the label
 //    `ci` does not lift this, and a new commit voids it until a Review 1 record names the new head;
-// 2. the Hub of agent.dfx.swiss then dispatches only the light checks (a draft also needs the label `ci`); the
+// 2. the Hub of agent.dfx.swiss then dispatches only the light checks (draft or not, without the label `ci`); the
 //    in-repository gate, the A38 guard and its event signal are retired, the Hub judges A38 with agent/approval;
 // 3. the only exception are the release pull requests of auto-release-pr.yaml (develop -> staging, staging -> main, head
 //    in this repository, opened by github-actions[bot]), which keep their light checks automatically;
@@ -160,15 +160,15 @@ export const PR_JOB_IF: Record<string, Record<string, string>> = {
 };
 // The rule of CONTRIBUTING.md for a draft (decision D1 of the five repositories), pinned word for word.
 export const DRAFT_ORDER_RULE =
-  'On a draft, set the label `ci` first and then give the Review 1 record. In the reverse order the Hub starts the ' +
-  'light checks once it finds the label, or a person starts them by hand (below).';
+  'On a draft the Review 1 record starts the light checks as on any other pull request; the label `ci` is no ' +
+  'condition and starts nothing.';
 
 // The rule sentences of the items of the CI start rule in CONTRIBUTING.md, word for word (whitespace made one space).
 export const CI_RULE_SENTENCES = [
   'On a pull request no run that takes a runner starts before a Review 1 record for its current head exists',
   'The label `ci` does not lift this, and a new commit voids it until a Review 1 record names the new head.',
-  'Draft or not, once the Review 1 record for the head exists only the light checks start automatically; a draft ' +
-    'also needs the label `ci`.',
+  'Draft or not, once the Review 1 record for the head exists only the light checks start automatically; the label ' +
+    '`ci` is no condition.',
   'Heavy suites never start automatically (no push, pull request, comment, label, ready for review, `workflow_run`, ' +
     'schedule or the CI controller of the Hub).',
   "They start only by hand, by a person or on a person's explicit order.",
@@ -1372,6 +1372,8 @@ describe('CI start rule', () => {
     // prettier wraps the prose: compare with every run of whitespace made one space
     const prose = section.replace(/\s+/g, ' ');
     expect(prose).toContain(DRAFT_ORDER_RULE);
+    // the label ci is no condition on a draft, and no reversed order needs a remedy
+    expect(prose).not.toMatch(/set the label `ci` first|In the reverse order|a draft also needs the label/);
     // fork pull requests: never run a fork's workflows here
     expect(prose).toContain(
       "Never push a fork's head to a branch of this repository and dispatch it: its workflows and scripts would run " +

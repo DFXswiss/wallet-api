@@ -725,8 +725,8 @@ The owner's rule, binding for every workflow of this repository: **No CI before 
    `ci` does not lift this, and a new commit voids it until a Review 1 record names the new head. The review process
    itself takes no runner of this repository: the Hub of agent.dfx.swiss reads the review records and judges them with
    its check run `agent/approval` (section "Runs on comments are part of the review process").
-2. Draft or not, once the Review 1 record for the head exists only the light checks start automatically; a draft also
-   needs the label `ci`.
+2. Draft or not, once the Review 1 record for the head exists only the light checks start automatically; the label `ci`
+   is no condition.
 3. Heavy suites never start automatically (no push, pull request, comment, label, ready for review, `workflow_run`,
    schedule or the CI controller of the Hub). They start only by hand, by a person or on a person's explicit order. No
    suite is deleted; each stays runnable by hand.
@@ -788,8 +788,8 @@ checks that the pull request is open,
 that its head branch is in this repository, that its base is exactly `develop` (a release pull request takes the push run of
 its head commit, any other base gets none), that its head branch is none of `develop`, `staging` and `main` in any letter
 case (a back-merge into `develop`: its close is keyed by its number and would not cancel a dispatch run of that branch,
-and a case variant such as `Develop` would join the push group of `develop`), and for a draft that it carries the label
-`ci` (any letter case). Then it dispatches every light workflow on the head branch with the inputs `pr` and `head`:
+and a case variant such as `Develop` would join the push group of `develop`); the label `ci` is no condition, also on a
+draft. Then it dispatches every light workflow on the head branch with the inputs `pr` and `head`:
 
 ```sh
 gh workflow run wallet-api-ci.yml --ref <head branch> -f pr=<number> -f head=<head SHA>
@@ -825,8 +825,8 @@ the failed check.
 ### How CI starts
 
 - Give the Review 1 record for the head. That is all for a pull request that is not a draft.
-- On a draft, set the label `ci` first and then give the Review 1 record. In the reverse order the Hub starts the
-  light checks once it finds the label, or a person starts them by hand (below). There is no trigger on the label (a
+- On a draft the Review 1 record starts the light checks as on any other pull request; the label `ci` is no condition
+  and starts nothing. There is no trigger on the label (a
   `labeled` trigger would take a runner when the label comes before Review 1).
 - Old branches: a branch created before this rule carries the old light workflow, whose `workflow_dispatch` has no
   inputs `pr` and `head`, so it cannot take the Hub's dispatch and carries no head check.
@@ -961,7 +961,7 @@ stand in for them: GitHub matches a required check by its name, and until the sw
 minutes of waiting and running) posts the failing status, the required status is missing and blocks the merge as well.
 There is no window in which such a pull request passes.
 
-On a pull request into `develop` the order is: Review 1 (with the label `ci` set before it on a draft), the Hub's
+On a pull request into `develop` the order is: Review 1 (draft or not, without the label `ci`), the Hub's
 dispatch, the light checks, then the Hub's judgement (`agent/approval`); the author marks the pull request Ready,
 which starts no run.
 
@@ -1063,7 +1063,7 @@ when:
   types, inputs, schedules, the workflows a `workflow_run` follows), so any other trigger (`status`, `check_suite`,
   `check_run`, `merge_group`, `repository_dispatch`, `pull_request_target`, ...), push branch or followed workflow
   fails, and so does a workflow without a pin;
-- this section no longer states the order for a draft (label `ci` first, then the Review 1 record) word for word, or
+- this section no longer states the rule for a draft (the Review 1 record alone, without the label `ci`) word for word, or
   no longer documents the remedy for old branches;
 - any job that starts automatically has a service or a container, starts a browser or a service, runs a heavy suite,
   starts a workflow (the Hub of agent.dfx.swiss dispatches the light checks, no job here), uses Docker outside the
