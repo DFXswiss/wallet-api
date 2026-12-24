@@ -13,7 +13,7 @@ portfolio and prices,2026-12-24T20:45:02Z,15.9,1,pass
 spark routes,2026-12-24T20:45:19Z,19.5,1,fail
 spark sync and lnurl lookups,2026-12-24T20:45:40Z,18.5,1,pass
 lightning address registration,0,0,0,
-spark device contract,0,0,0,
+spark device contract,2026-12-24T20:48:25Z,3.1,1,pass
 waystone,2026-12-24T20:46:00Z,27.3,1,pass
 waystone acceptance,0,0,0,
 bitcoin regtest,0,0,0,
