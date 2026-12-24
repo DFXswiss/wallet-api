@@ -23,10 +23,14 @@
  * to come (the clock of the server ahead of this one). How many of them took longer than the bound is a line of its
  * own, so the file never hides them silently; an open stream is not among those, its time is no answer time. The value of
  * a stream is the time to its first event, the record that ends `opened`.
+ *
+ * The value of an endpoint that refuses every request on purpose is the time of its 403. refused.js names these
+ * endpoints; a record in which one of them answered a request stops the run.
  */
 
 const fs = require('node:fs');
 const path = require('node:path');
+const { REFUSAL, REFUSED } = require('./refused');
 const { listEndpoints } = require('./routes');
 
 const ROOT = path.resolve(__dirname, '../..');
@@ -113,13 +117,21 @@ function parseRecords(text) {
   return records;
 }
 
+// Whether the request did the work of its endpoint: for one of refused.js that is its refusal.
+function didItsWork({ endpoint, status }) {
+  const isAnswered = status >= 200 && status < 400;
+  if (!Object.hasOwn(REFUSED, endpoint)) return isAnswered;
+  if (isAnswered) throw new Error(`${endpoint} answered ${status}: remove its entry from refused.js`);
+  return status === REFUSAL;
+}
+
 function renew(rows, endpoints, records) {
   const next = new Map([...endpoints].sort(byPath).map((e) => [e, rows.get(e) ?? { duration: '', measuredAt: '' }]));
   const skipped = { incomplete: 0, slow: 0, time: 0, unknown: 0 };
 
   for (const record of records) {
     const row = next.get(record.endpoint);
-    const isComplete = record.status >= 200 && record.status < 400 && ['', 'opened'].includes(record.end);
+    const isComplete = didItsWork(record) && ['', 'opened'].includes(record.end);
     const isPast = isPastTime(record.measuredAt);
     if (row && isComplete && isPast) {
       // Of two records of one millisecond the slower one counts, whatever the order of the lines.

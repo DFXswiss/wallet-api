@@ -15,7 +15,7 @@
  * The service records each request itself (src/common/request-time.ts); update.js enters the record. A measurement in
  * another VM is entered the same way: the records are part of the output, so the log is a source for update.js. An
  * endpoint whose cases all end refused keeps its old value and is named at the end: its value comes from the log of
- * staging or Production.
+ * staging or Production. The endpoints of refused.js refuse on purpose: their refusal is what is measured.
  */
 
 const { spawnSync } = require('node:child_process');
