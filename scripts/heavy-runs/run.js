@@ -12,8 +12,8 @@
  * test/heavy-runs.json is the one definition: `heavy` is the pattern of the test files no light check runs, and each
  * run has a name, its paths (files or folders), its start command, what it needs (scripts/heavy-runs/prepare.js) and
  * the code of its topic; `check` is a command that judges a passed test once more. A heavy test belongs to the run
- * with the longest path that holds it. The command gets the files of its run appended. A file of src/ belongs to the runs with the longest code entry that holds it; `central`
- * names the rest of src/, which belongs to no topic.
+ * with the longest path that holds it. The command gets the files of its run appended. A file of src/ belongs to the
+ * runs with the longest code entry that holds it; `central` names the rest of src/, which belongs to no topic.
  *
  * docs/test-results.csv holds the last result of every run, one row per run. A row of zeros with an empty result is a
  * run without a result yet. The duration is that of the test, without what the start makes and removes.

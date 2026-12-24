@@ -714,7 +714,7 @@ export const TRIGGER_PINS: Record<string, Mapping> = {
   'release-gate-main.yml': {
     pull_request: { ...PR_BASES, types: ['opened', 'synchronize', 'reopened'] },
     workflow_run: {
-      workflows: ['Wallet API heavy suites', 'Wallet API CI', 'Release source branch'],
+      workflows: ['Wallet API CI', 'Release source branch'],
       types: ['completed'],
     },
     issue_comment: { types: ['created', 'edited', 'deleted'] },
@@ -754,7 +754,7 @@ export const STABLE_CONTROL_HASHES: Record<string, string> = {
   'release-source-branch.yml': '749ea36e675907d88f4f1319656eeb436b4c1464e052dffca0c2780592b3fe8a',
   'release-pr-author.yml': 'bc7fa295979c51e0d1639df634024b7a107989580a0eaddb334efee4cef150b6',
   'release-pr-status.yml': 'eea2922ee61976e103b4292d650134593397228131354b86374552aa943d604b',
-  'release-gate-main.yml': 'd3281e1fb692f2870be726c2906e544b9bb1a3593fde1e8f0c3962a4b6e08f1e',
+  'release-gate-main.yml': 'ffacc0aaf889d5c986c087f520022ec52a7efceb4671cfff52ccd8162f54dd8c',
 };
 
 const lightWorkflow = (): Mapping => ({
@@ -1311,7 +1311,7 @@ describe('CI start rule', () => {
         ...RELEASE_STATUS_NAMES,
         'release source branch',
         'RELEASE GATE',
-        'Release Gate / Sync Tests',
+        'Release Gate / Heavy Test Runs',
       ]) {
         const workflow = readWorkflow(file);
         (workflow.jobs as Record<string, Mapping>)[id].name = name;

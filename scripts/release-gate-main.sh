@@ -11,11 +11,10 @@
 #    (failure, cancelled, timed_out, skipped, ...) -> failure "failed: <conclusion>; start a new run by hand", and a job
 #    that is missing or not `success` -> failure as well. The API lists only a run's latest attempt, so neither a
 #    re-run nor a cancel may hide a failure and let an older success count; the jobs of a run run independently, so a
-#    run cancelled after one job failed is a failure too. A new run started by hand lifts it;
-# 2. one item per heavy suite ("Architecture", "Sync tests", "Spark tests"): the same for wallet-api-heavy.yml, but only
-#    runs started by hand (`workflow_dispatch`) count, and each item needs the run's `success` and its own job's
-#    `success`. A pull_request run at the same head SHA runs the workflow file of its merge commit (the base's) and
-#    never counts for either, also when it is newer;
+#    run cancelled after one job failed is a failure too. A new run started by hand lifts it. A pull_request run at the
+#    same head SHA runs the workflow file of its merge commit (the base's) and never counts, also when it is newer;
+# 2. "heavy test runs": scripts/heavy-runs/check.js judges docs/test-results.csv at the head: a run that is red, never run
+#    or too old -> failure, else success; its report is in the log of this run. No run of a suite is asked for;
 # 3. "Full-stack E2E": the hand-started (`workflow_dispatch`) runs of .github/workflows/full-stack-e2e.yml in
 #    DFXswiss/app on a branch of that repository (develop, staging or main; its commit must be on that branch, compare
 #    API status identical or ahead, since a run started on a tag reports the tag name), created after the head commit
@@ -71,7 +70,7 @@
 #
 # The gate starts nothing: no workflow, no heavy suite, no re-run; its only write besides statuses is the cancel of its
 # own verdict run. It reads GitHub through the API only and runs no code of a pull request: the files of the head are
-# data for the check of the default branch, and the TypeScript parser that check needs is the archive package-lock.json
+# data for the checks of the default branch, and the TypeScript parser one of them needs is the archive package-lock.json
 # of the default branch names, taken only with the sha512 it states.
 #
 # Environment: REPO (owner/name), GH_TOKEN (for gh), RUN_URL (the target URL of the statuses), RUN_ID (this run),
@@ -85,15 +84,14 @@ APP_REPO="${APP_REPO:-DFXswiss/app}"
 LIGHT_WORKFLOW='wallet-api-ci.yml'
 LIGHT_JOBS=('Format' 'Lint' 'Build' 'Test')
 LIGHT_ITEM='light checks'
-HEAVY_WORKFLOW='wallet-api-heavy.yml'
-HEAVY_JOBS=('Architecture' 'Sync tests' 'Spark tests')
+RUNS_ITEM='heavy test runs'
 E2E_WORKFLOW='full-stack-e2e.yml'
 E2E_PATH=".github/workflows/${E2E_WORKFLOW}"
 E2E_ITEM='Full-stack E2E'
 KINDS=('release-review' 'cloudflare-security-review')
 KIND_ITEMS=('release review' 'Cloudflare security review')
 TIMES_ITEM='response times'
-ITEMS=("${LIGHT_ITEM}" "${HEAVY_JOBS[@]}" "${E2E_ITEM}" "${KIND_ITEMS[@]}" "${TIMES_ITEM}")
+ITEMS=("${LIGHT_ITEM}" "${RUNS_ITEM}" "${E2E_ITEM}" "${KIND_ITEMS[@]}" "${TIMES_ITEM}")
 MARKER='<!-- A38-RELEASE-RECORD:v1 '
 sep=$'\x1f'
 
@@ -141,18 +139,16 @@ recorder() {
   [ -n "${recorders}" ] && grep -Fxq -- "${1,,}" <<< "${recorders}"
 }
 
-# workflow_items <file> <sha> <events> <item or ''> <job names...>: the items of one workflow. With an item name, that
-# one item needs every job; without, each job is its own item. Only runs of one of the events (space-separated) whose
-# head repository is this repository count: a pull_request run at the same head SHA runs the workflow file of its
-# merge commit (the base's), and a run of a fork is no run of this repository, so neither ever counts, also not when it
-# is newer.
+# workflow_items <file> <sha> <events> <item> <job names...>: the item of one workflow, which needs every job. Only runs
+# of one of the events (space-separated) whose head repository is this repository count: a pull_request run at the same
+# head SHA runs the workflow file of its merge commit (the base's), and a run of a fork is no run of this repository, so
+# neither ever counts, also not when it is newer.
 workflow_items() {
   local file="$1" sha="$2" events="$3" whole="$4"
   shift 4
-  local names=() pages newest id status conclusion attempt url jobs name job_state
-  if [ -n "${whole}" ]; then names=("${whole}"); else names=("$@"); fi
+  local pages newest id status conclusion attempt url jobs name job_state
   if ! pages=$(gh api --paginate "repos/${REPO}/actions/workflows/${file}/runs?head_sha=${sha}&per_page=100"); then
-    for name in "${names[@]}"; do item "${name}" failure "the runs of ${file} could not be read"; done
+    item "${whole}" failure "the runs of ${file} could not be read"
     return 0
   fi
   # The newest counted run decides, whatever its state; no run is dropped. The jobs of a run run independently, so a run
@@ -168,13 +164,11 @@ workflow_items() {
       | if . == null then "" else [(.id | tostring), (.status // "" | tostring), (.conclusion // "" | tostring),
           (.run_attempt // 1 | tostring)] | join($sep) end' \
     <<< "${pages}"); then
-    for name in "${names[@]}"; do item "${name}" failure "the runs of ${file} could not be parsed"; done
+    item "${whole}" failure "the runs of ${file} could not be parsed"
     return 0
   fi
   if [ -z "${newest}" ]; then
-    for name in "${names[@]}"; do
-      item "${name}" pending "not started - start by hand: gh workflow run ${file} --ref staging"
-    done
+    item "${whole}" pending "not started - start by hand: gh workflow run ${file} --ref staging"
     return 0
   fi
   IFS="${sep}" read -r id status conclusion attempt <<< "${newest}"
@@ -186,20 +180,18 @@ workflow_items() {
   url="${RUN_URL:-}"
   if [ "${id}" != "?" ]; then url="https://github.com/${REPO}/actions/runs/${id}"; fi
   if [ "${status}" != "completed" ]; then
-    for name in "${names[@]}"; do item "${name}" pending "running (attempt ${attempt})" "${url}"; done
+    item "${whole}" pending "running (attempt ${attempt})" "${url}"
     return 0
   fi
   if [ "${conclusion}" != "success" ]; then
-    for name in "${names[@]}"; do
-      item "${name}" failure "failed: ${conclusion:-none}; start a new run by hand" "${url}"
-    done
+    item "${whole}" failure "failed: ${conclusion:-none}; start a new run by hand" "${url}"
     return 0
   fi
   if ! jobs=$(gh api --paginate "repos/${REPO}/actions/runs/${id}/jobs?filter=latest&per_page=100"); then
-    for name in "${names[@]}"; do item "${name}" failure "the jobs of run ${id} could not be read" "${url}"; done
+    item "${whole}" failure "the jobs of run ${id} could not be read" "${url}"
     return 0
   fi
-  for name in "${names[@]}"; do item "${name}" success "run ${id} succeeded (attempt ${attempt})" "${url}"; done
+  item "${whole}" success "run ${id} succeeded (attempt ${attempt})" "${url}"
   for name in "$@"; do
     # missing, success, or the first conclusion that is not success (GitHub's words only)
     job_state=$(jq -rs --arg name "${name}" '[.[].jobs[]? | select(.name == $name)]
@@ -208,7 +200,7 @@ workflow_items() {
       <<< "${jobs}" 2> /dev/null) || job_state="unreadable"
     [[ "${job_state}" =~ ^[a-z_]{1,20}$ ]] || job_state="unknown"
     if [ "${job_state}" != "success" ]; then
-      item "${whole:-${name}}" failure "failed: job ${name} ${job_state}; start a new run by hand" "${url}"
+      item "${whole}" failure "failed: job ${name} ${job_state}; start a new run by hand" "${url}"
     fi
   done
 }
@@ -484,29 +476,41 @@ typescript_parser() {
   mv "${dir}/typescript" node_modules/typescript
 }
 
-# response_times <sha>: the item of docs/response-times.csv. The report goes to the log with every line prefixed, since
-# it may name text of the head's files; the message (its first line) holds only fixed words and counts.
-response_times() {
-  local sha="$1" dir report message code=0
+# list_item <item> <what its rows are> <check.js> <directory of the head>: the item of one list. The report goes to the
+# log with every line prefixed, since it may name text of the head's files; the message (its first line) holds only
+# fixed words and counts.
+list_item() {
+  local report message code=0
+  report=$(node "$3" --root "$4" 2>&1) || code=$?
+  tr '\r' '\n' <<< "${report}" | sed 's/^/| /' # the log starts a new line at \r as well
+  message="${report%%$'\n'*}"
+  # anything but the message of a finished check, also a crash of node, is no judgement
+  if ! [[ "${message}" =~ ^[0-9]+\ of\ [0-9]+\ $2\ due ]] || [ "${code}" -gt 1 ]; then
+    item "$1" failure "not judged: the list or the code it is compared with cannot be read"
+  elif [ "${code}" -eq 1 ]; then
+    item "$1" failure "${message}"
+  else
+    item "$1" success "${message}"
+  fi
+}
+
+# lists <sha>: the items of docs/test-results.csv and docs/response-times.csv.
+lists() {
+  local sha="$1" dir name
   dir=$(mktemp -d)
   mkdir "${dir}/head"
   if ! gh api "repos/${REPO}/tarball/${sha}" > "${dir}/head.tgz" ||
     ! tar -xzf "${dir}/head.tgz" -C "${dir}/head" --strip-components=1 ||
-    [ -n "$(find "${dir}/head/src" "${dir}/head/docs" -type l 2>&1)" ]; then
-    item "${TIMES_ITEM}" failure "the files of the head could not be read"
-  elif ! typescript_parser "${dir}"; then
-    item "${TIMES_ITEM}" failure "the TypeScript parser of package-lock.json could not be loaded"
+    [ -n "$(find "${dir}/head/src" "${dir}/head/docs" "${dir}/head/test" -type l 2>&1)" ]; then
+    for name in "${RUNS_ITEM}" "${TIMES_ITEM}"; do
+      item "${name}" failure "the files of the head could not be read"
+    done
   else
-    report=$(node scripts/response-times/check.js --root "${dir}/head" 2>&1) || code=$?
-    tr '\r' '\n' <<< "${report}" | sed 's/^/| /' # the log starts a new line at \r as well
-    message="${report%%$'\n'*}"
-    # anything but the message of a finished check, also a crash of node, is no judgement
-    if ! [[ "${message}" =~ ^[0-9]+\ of\ [0-9]+\ endpoints\ due ]] || [ "${code}" -gt 1 ]; then
-      item "${TIMES_ITEM}" failure "not judged: the file or the routes of the code cannot be read"
-    elif [ "${code}" -eq 1 ]; then
-      item "${TIMES_ITEM}" failure "${message}"
+    list_item "${RUNS_ITEM}" 'heavy test runs' scripts/heavy-runs/check.js "${dir}/head"
+    if typescript_parser "${dir}"; then
+      list_item "${TIMES_ITEM}" 'endpoints' scripts/response-times/check.js "${dir}/head"
     else
-      item "${TIMES_ITEM}" success "${message}"
+      item "${TIMES_ITEM}" failure "the TypeScript parser of package-lock.json could not be loaded"
     fi
   fi
   rm -rf "${dir}"
@@ -520,13 +524,11 @@ judge() {
   # The defaults: an item no check reached is a failure (fail closed).
   local name
   for name in "${ITEMS[@]}"; do item "${name}" failure "not judged"; done
-  # the light checks run on the push to staging (the head of the release pull request) and by dispatch; the heavy
-  # suites only by hand
+  # the light checks run on the push to staging (the head of the release pull request) and by dispatch
   workflow_items "${LIGHT_WORKFLOW}" "$2" "push workflow_dispatch" "${LIGHT_ITEM}" "${LIGHT_JOBS[@]}"
-  workflow_items "${HEAVY_WORKFLOW}" "$2" "workflow_dispatch" "" "${HEAVY_JOBS[@]}"
   e2e_item "$2"
   records "$1" "$2"
-  response_times "$2"
+  lists "$2"
 }
 
 # rank <state>: failure 2, pending 1, success 0 (the worse state wins when pull requests share a head).

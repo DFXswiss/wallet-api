@@ -53,6 +53,7 @@ test('no two runs share a name, a folder or a compose project', async () => {
   assert.notEqual(one.made.env.DIR, two.made.env.DIR);
   assert.notEqual(one.made.env.COMPOSE_PROJECT_NAME, two.made.env.COMPOSE_PROJECT_NAME);
   assert.ok(fs.existsSync(one.made.env.DIR));
+  assert.equal(one.made.env.TMPDIR, one.made.env.DIR);
   await cleanUp(one.undo);
   await cleanUp(two.undo);
   assert.equal(one.lines().at(-1), 'docker compose --profile p down -v');
