@@ -482,7 +482,7 @@ typescript_parser() {
 list_item() {
   local report message code=0
   report=$(node "$3" --root "$4" 2>&1) || code=$?
-  sed 's/^/| /' <<< "${report}"
+  tr '\r' '\n' <<< "${report}" | sed 's/^/| /' # the log starts a new line at \r as well
   message="${report%%$'\n'*}"
   # anything but the message of a finished check, also a crash of node, is no judgement
   if ! [[ "${message}" =~ ^[0-9]+\ of\ [0-9]+\ $2\ due ]] || [ "${code}" -gt 1 ]; then

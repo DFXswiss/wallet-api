@@ -39,8 +39,9 @@ The line holds the time of day the response closed, the duration, the status, th
 and nothing else the client sent; `unmatched` is a request no route took, also one answered before a route could take it
 (a body the JSON parser refuses, a CORS preflight). A connection that closed before the last byte ends the line with
 `aborted`; when no answer had begun, its status is only the one set so far (200, or that of the route), not one the
-client got. An event stream ends it with `stream`, whoever closed it: the time it stayed open is no answer time. The
-clock starts when the HTTP parser hands over the request, so a wait in the socket before that, while the event loop is
+client got. An event stream ends it with `stream`, whoever closed it: the time it stayed open is no answer time. When
+the live account events hand their first event to the transport, they log a line that ends with `opened`; its time is the
+value of their row in `docs/response-times.csv`, and it grants no exemption (section 3). The clock starts when the HTTP parser hands over the request, so a wait in the socket before that, while the event loop is
 busy, is not in the figure, and a request the parser refuses leaves no line.
 
 ### 3. Rebuild, never exempt

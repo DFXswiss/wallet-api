@@ -35,7 +35,7 @@ Here it means:
   `release gate / response times` the former.
 - `node scripts/response-times/measure.js ['<endpoint>' ... | --base <commit>]` measures them on the Postgres server of
   `ARCHITECTURE_TEST_DATABASE_URL` (its role needs `CREATEDB` and `CREATEROLE`). It names an endpoint whose test cases all end refused:
-  its value comes from the log of Production, `node scripts/response-times/update.js <log>`.
+  its value comes from the log of staging or Production, `node scripts/response-times/update.js <log>`.
 
 ## Where the logic lives
 

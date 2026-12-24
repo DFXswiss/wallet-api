@@ -4,6 +4,7 @@ import type { Response } from 'express';
 import { request as httpRequest } from 'node:http';
 import { AddressInfo } from 'node:net';
 import { configureWalletApp } from '../src/app-setup';
+import { STREAM_OPENED } from '../src/common/request-time';
 
 const SLOW_MS = 60;
 const SECRET = 'secret-4711';
@@ -31,6 +32,12 @@ class ProbeController {
   openEvents(@Res() res: Response): void {
     res.writeHead(200, { 'Content-Type': 'text/event-stream' });
     res.write('a');
+  }
+
+  @Get('opened-events')
+  openedEvents(@Res() res: Response): void {
+    answerSlowly(res, 'text/event-stream');
+    res.emit(STREAM_OPENED);
   }
 
   @Get('hold')
@@ -84,15 +91,19 @@ describe('the record of the request time', () => {
   }
 
   // The response closes on the server a moment after the client has the last byte.
-  async function record(): Promise<{ ms: number; rest: string }> {
-    for (let attempt = 0; attempt < 200 && !lines.length; attempt++) {
+  async function records(count: number): Promise<{ ms: number; rest: string }[]> {
+    for (let attempt = 0; attempt < 200 && lines.length < count; attempt++) {
       await new Promise((resolve) => setTimeout(resolve, 5));
     }
-    expect(lines).toHaveLength(1);
-    expect(lines[0]).not.toContain(SECRET);
-    const match = /^response-time \d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z (\d+\.\d{3})ms (.+)$/.exec(lines[0]);
-    return { ms: Number(match?.[1]), rest: match?.[2] ?? '' };
+    expect(lines).toHaveLength(count);
+    return lines.map((line) => {
+      expect(line).not.toContain(SECRET);
+      const match = /^response-time \d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z (\d+\.\d{3})ms (.+)$/.exec(line);
+      return { ms: Number(match?.[1]), rest: match?.[2] ?? '' };
+    });
   }
+
+  const record = async () => (await records(1))[0];
 
   it('names the route by its pattern and ends with the last byte, not with the head', async () => {
     await send('GET', `/v1/wallet/probe/${SECRET}/receipt?q=${SECRET}`);
@@ -109,6 +120,17 @@ describe('the record of the request time', () => {
     await send('GET', `/v1/wallet/probe/${path}`, { leave });
 
     expect((await record()).rest).toBe(`200 GET /v1/wallet/probe/${path} stream`);
+  });
+
+  it('records the time to the first event of a stream before the time it stayed open', async () => {
+    await send('GET', '/v1/wallet/probe/opened-events');
+
+    const [opened, closed] = await records(2);
+    expect([opened.rest, closed.rest]).toEqual([
+      '200 GET /v1/wallet/probe/opened-events opened',
+      '200 GET /v1/wallet/probe/opened-events stream',
+    ]);
+    expect(closed.ms - opened.ms).toBeGreaterThanOrEqual(SLOW_MS - 5);
   });
 
   it('marks a connection that closed before the last byte', async () => {
