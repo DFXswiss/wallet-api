@@ -64,7 +64,8 @@ function assign(runs, files) {
   const assigned = new Map();
   for (const run of runs) {
     if (!run.name || /[,"\r\n]/.test(run.name)) problems.push(`not a name for a row: ${run.name}`);
-    if (!run.command || !run.needs || !run.paths?.length) problems.push(`${run.name}: no command, needs or paths`);
+    if (!run.command || !run.needs || !run.paths?.length || !run.code)
+      problems.push(`${run.name}: no command, needs, paths or code`);
     if (assigned.has(run.name)) problems.push(`two runs are named ${run.name}`);
     assigned.set(run.name, []);
     for (const entry of run.paths ?? []) {
@@ -102,7 +103,7 @@ function codeProblems({ central, runs }, files) {
   for (const entry of [...entries, ...central]) {
     if (entry.startsWith('src/') && !files.some((file) => holds(entry, file))) problems.push(`${entry} holds no file`);
   }
-  for (const entry of central) if (entries.includes(entry)) problems.push(`${entry} is a topic and central`);
+  for (const entry of central) if (longestOf(entries, entry)) problems.push(`${entry} is in a topic and central`);
   return problems;
 }
 

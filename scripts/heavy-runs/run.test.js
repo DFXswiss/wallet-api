@@ -76,9 +76,12 @@ test('refuses a name or a path twice, a name that breaks a row, and a run withou
   assert.deepEqual(twice.problems, ['two runs are named a', 'test/a is a path of two runs']);
   assert.deepEqual(assign([run('a,b', 'test/a')], ['test/a/one']).problems, ['not a name for a row: a,b']);
   assert.deepEqual(assign([{ ...run('a', 'test/a'), command: '' }], ['test/a/one']).problems, [
-    'a: no command, needs or paths',
+    'a: no command, needs, paths or code',
   ]);
-  assert.deepEqual(assign([run('a')], []).problems, ['a: no command, needs or paths']);
+  assert.deepEqual(assign([run('a')], []).problems, ['a: no command, needs, paths or code']);
+  assert.deepEqual(assign([{ ...run('a', 'test/a'), code: undefined }], ['test/a/one']).problems, [
+    'a: no command, needs, paths or code',
+  ]);
 });
 
 test('takes a run without a result and a passed or failed one, and nothing between', () => {
@@ -108,11 +111,12 @@ test('takes a run without a result and a passed or failed one, and nothing betwe
 test('every file of src/ belongs to a topic or is named central, and every entry holds a file', () => {
   assert.deepEqual(codeProblems(definition, filesBelow('src')), []);
 
-  const topics = { central: ['src/c', 'src/a'], runs: [{ ...run('a'), code: ['src/a', 'src/gone'] }] };
+  const topics = { central: ['src/c', 'src/a', 'src/a/x.ts'], runs: [{ ...run('a'), code: ['src/a', 'src/gone'] }] };
   assert.deepEqual(codeProblems(topics, ['src/a/x.ts', 'src/b.ts', 'src/c/x.ts']), [
     'src/b.ts belongs to no topic and is not central',
     'src/gone holds no file',
-    'src/a is a topic and central',
+    'src/a is in a topic and central',
+    'src/a/x.ts is in a topic and central',
   ]);
 });
 
