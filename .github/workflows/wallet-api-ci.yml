@@ -122,6 +122,8 @@ jobs:
           fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # The whole history: the last step compares the branch with develop.
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -129,6 +131,16 @@ jobs:
           cache: npm
       - run: npm ci --no-audit --no-fund
       - run: npm run lint
+      # Reads files and starts no test. Only a dispatched run belongs to a pull request.
+      - name: Check the rows of the touched heavy test runs
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [ "${EVENT}" != "workflow_dispatch" ]; then
+            echo "Only a feature pull request is checked."
+            exit 0
+          fi
+          node scripts/heavy-runs/check.js touched origin/develop
 
   build:
     name: Build

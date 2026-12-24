@@ -223,6 +223,7 @@ The rule stands in [DFXswiss/agent](https://github.com/DFXswiss/agent/blob/devel
   its entry there, else the light check Test fails.
 - Start: `node scripts/heavy-runs/run.js '<name>'`, without a name it lists the runs. It needs Docker. Enter the result:
   `node scripts/heavy-runs/enter.js <log>`.
+- Check: `node scripts/heavy-runs/check.js touched`, in the light job Lint.
 - `lightning address registration` needs root for a line in `/etc/hosts`, `waystone acceptance` the tools of a C++ build.
 
 The A38 job inventory (`.github/a38.json`) and the required checks of `.github/pr-guard.json` cover only the four light

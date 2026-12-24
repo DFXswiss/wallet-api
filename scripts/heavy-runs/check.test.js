@@ -1,0 +1,147 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const { execFileSync } = require('node:child_process');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { test } = require('node:test');
+const { MAX_AGE_HOURS, judgeAge, main, touchedBy } = require('./check');
+const { HEADER } = require('./run');
+
+const NOW = Date.parse('2026-01-31T12:00:00Z');
+const ago = (ms) => `${new Date(NOW - ms).toISOString().slice(0, 19)}Z`;
+const LIMIT = MAX_AGE_HOURS * 3_600_000;
+const csv = (...rows) => `${[HEADER, ...rows].join('\n')}\n`;
+const run = (name, paths, code) => ({ name, paths, code, command: 'true', needs: 'nothing' });
+const definition = {
+  heavy: String.raw`\.db$`,
+  central: ['src/common.ts'],
+  needs: { nothing: { text: 'nothing' } },
+  runs: [run('a', ['test/a'], ['src/a']), run('b', ['test/b'], ['src/b'])],
+};
+
+test('a release takes a green row of up to 72 hours, to the second, and nothing else', () => {
+  assert.equal(MAX_AGE_HOURS, 72);
+  const reasonOf = (values) => judgeAge(csv(`a,${values}`), ['a'], NOW)[0]?.reason;
+  assert.equal(reasonOf(`${ago(0)},9.0,1,pass`), undefined);
+  assert.equal(reasonOf(`${ago(LIMIT)},9.0,1,pass`), undefined);
+  assert.equal(reasonOf(`${ago(LIMIT + 1000)},9.0,1,pass`), 'older than 72 h');
+  assert.equal(reasonOf(`${ago(-1000)},9.0,1,pass`), 'in the future');
+  assert.equal(reasonOf(`${ago(0)},9.0,1,fail`), 'red');
+  assert.equal(reasonOf('0,0,0,'), 'never run');
+});
+
+test('a run is touched by its test files and the code of its topic, never by a shared file', () => {
+  const changed = [
+    'docs/x.md',
+    'package-lock.json',
+    'src/a/x.ts',
+    'src/common.ts',
+    'test/b/gone.db',
+    'test/b/x.spec.ts',
+  ];
+  const { touched, shared } = touchedBy(definition, changed);
+  assert.deepEqual(
+    [...touched],
+    [
+      ['a', ['src/a/x.ts']],
+      ['b', ['test/b/gone.db']],
+    ],
+  );
+  assert.deepEqual(shared, ['package-lock.json', 'src/common.ts']);
+});
+
+// A repository with the branch `develop` and, checked out, a feature branch from it.
+function repository(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'heavy-runs-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const env = { ...process.env, GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: '1' };
+  const git = (...args) =>
+    execFileSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@example.com', ...args], { cwd: root, env });
+  const commit = (files) => {
+    for (const [file, text] of Object.entries(files)) {
+      fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+      fs.writeFileSync(path.join(root, file), text);
+    }
+    git('add', '-A');
+    git('commit', '-q', '-m', 'x');
+  };
+  const check = (...args) => {
+    const lines = [];
+    return { code: main(args, { log: (line) => lines.push(line), now: NOW, root }), text: lines.join('\n') };
+  };
+  git('init', '-q', '-b', 'develop');
+  commit({
+    'docs/test-results.csv': csv(`a,${ago(LIMIT * 2)},9.0,1,pass`, 'b,0,0,0,'),
+    'test/heavy-runs.json': JSON.stringify(definition),
+    'test/a/x.db': '1',
+    'test/b/x.db': '1',
+    'src/a/x.ts': '1',
+    'src/b/x.ts': '1',
+    'src/common.ts': '1',
+  });
+  git('checkout', '-q', '-b', 'feature');
+  return { check, commit, git };
+}
+
+test('a pull request must renew exactly the touched runs, after its last change, and green', (t) => {
+  const { check, commit } = repository(t);
+  const row = (values) => ({ 'docs/test-results.csv': csv(`a,${values}`, 'b,0,0,0,') });
+
+  commit({ 'src/common.ts': '2' });
+  const shared = check('touched', 'develop');
+  assert.equal(shared.code, 0);
+  assert.match(shared.text, /^0 of 2 .*\n\nShared files.*\nsrc\/common\.ts$/);
+
+  commit({ 'src/a/x.ts': '2' });
+  const due = check('touched', 'develop');
+  assert.equal(due.code, 1);
+  assert.match(due.text, /^1 of 2 [^]*- a: not renewed after the last change/);
+
+  commit(row(`${ago(3000)},9.0,1,fail`));
+  assert.match(check('touched', 'develop').text, /- a: red/);
+  commit(row(`${ago(2000)},9.0,1,pass`));
+  assert.equal(check('touched', 'develop').code, 0);
+
+  commit({ 'src/a/x.ts': '3' });
+  assert.equal(check('touched', 'develop').code, 1);
+  commit(row(`${ago(1000)},9.0,1,pass`));
+  assert.equal(check('touched', 'develop').code, 0);
+});
+
+test('a result of the base is no result of the pull request', (t) => {
+  const { check, commit, git } = repository(t);
+  commit({ 'src/a/x.ts': '2' });
+  git('checkout', '-q', 'develop');
+  commit({ 'docs/test-results.csv': csv(`a,${ago(0)},9.0,1,pass`, 'b,0,0,0,') });
+  git('checkout', '-q', 'feature');
+  git('merge', '-q', '--no-edit', 'develop');
+  assert.equal(check('touched', 'develop').code, 1);
+});
+
+test('the base may have no list yet, and a run without a result stays red when touched', (t) => {
+  const { check, commit, git } = repository(t);
+  git('checkout', '-q', 'develop');
+  git('rm', '-q', 'docs/test-results.csv');
+  git('commit', '-q', '-m', 'x');
+  git('checkout', '-q', '-b', 'other');
+  commit({ 'docs/test-results.csv': csv(`a,${ago(0)},9.0,1,pass`, 'b,0,0,0,'), 'src/b/x.ts': '2', 'src/a/x.ts': '2' });
+  const { code, text } = check('touched', 'develop');
+  assert.equal(code, 1);
+  assert.match(text, /To renew [^]*:\n- b: never run$/);
+});
+
+test('a release and the due list read every row, also of another folder', (t) => {
+  const { check, commit } = repository(t);
+  assert.equal(check('release').code, 1);
+  assert.equal(check('release').text, '2 of 2 heavy test runs due\n- a: older than 72 h\n- b: never run');
+  assert.equal(check('due').text, 'a\nb');
+  commit({ 'docs/test-results.csv': csv(`a,${ago(0)},9.0,1,pass`, `b,${ago(0)},9.0,1,pass`) });
+  assert.deepEqual(check('release'), { code: 0, text: '0 of 2 heavy test runs due' });
+  assert.throws(() => check('release', os.tmpdir()), /ENOENT/);
+  commit({ 'docs/test-results.csv': csv('a,0,0,0,') });
+  assert.throws(() => check('release'), /the rows are not the runs/);
+  for (const args of [[], ['x'], ['due', 'x'], ['touched', 'develop', 'x']])
+    assert.throws(() => check(...args), /usage/);
+});
