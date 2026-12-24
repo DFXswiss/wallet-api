@@ -217,7 +217,7 @@ The heavy suites need a Postgres database. They are no required check and start 
 
 ### Heavy test runs
 
-The rule stands in [DFXswiss/agent](https://github.com/DFXswiss/agent/blob/develop/images/harness/RULES.md#a-pull-request-runs-only-the-tests-it-affects). Only here:
+The rule stands in [DFXswiss/agent](https://github.com/DFXswiss/agent/blob/develop/images/harness/RULES.md#what-a-pull-request-tests-and-measures). Only here:
 
 - List: `docs/test-results.csv`. Definition of the runs: `test/heavy-runs.json`; a new heavy test or folder of `src/` needs
   its entry there, else the light check Test fails.
