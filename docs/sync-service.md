@@ -1025,8 +1025,12 @@ What it does:
   transfer (`prepareClaim`, in a sync), and the signed package of a send (published once).
 - **Mainnet shapes.** Plain mainnet Spark addresses (`spark1…`), BOLT11 invoices on Bitcoin mainnet (`lnbc…`, signed by
   a simulated Lightning node), and transfer packages to the receiver's identity (Spark) or to the pinned mainnet SSP
-  identity (Lightning), with three simulated operators (threshold 2, keys of the simulator) and no leaves. Nothing of
-  them reaches a network; a pasted address or invoice of the real network is paid only inside the simulator's ledger.
+  identity (Lightning), with three simulated operators (threshold 2, under the public keys of the mainnet operators,
+  which the device pins; the simulator holds none of their private keys) and no leaves. Nothing of them reaches a
+  network; a pasted address or invoice of the real network is paid only inside the simulator's ledger. The device
+  (`@dfx.swiss/wallet` 2.0.0-beta.5 and later) signs the Lightning receive and the operator login, but refuses a claim
+  or a transfer package without leaves (`invalid-request`), so a claim and a send through the simulator end refused
+  until it hands out simulated leaves.
 - **Ledger.** One document in `SPARK_STORAGE`: the table `spark_simulator_ledger` of its Postgres database (created on
   first use, one row locked per transaction), or the file `spark-simulator-ledger.json` of its directory. It must be a
   database of its own, never the one of wallet-api or of the sync service.
