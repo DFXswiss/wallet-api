@@ -36,10 +36,10 @@ response-time 2026-01-31T08:58:08.537Z 3.377ms 200 GET /v1/wallet/history/{id}/r
 ```
 
 The line holds the time of day, the duration, the status and the route by its pattern, and nothing the client sent;
-`unmatched` is a request no route took. A connection that closed before the last byte ends the line with `aborted`, also
-an event stream its client left; an event stream that ended by itself ends it with `stream`: the time it stayed open is
-no answer time. The clock starts when the HTTP parser hands over the request, so a wait in the socket before that, while
-the event loop is busy, is not in the figure, and a request the parser refuses leaves no line.
+`unmatched` is a request no route took. A connection that closed before the last byte ends the line with `aborted`. An
+event stream ends it with `stream`, whoever closed it: the time it stayed open is no answer time. The clock starts when
+the HTTP parser hands over the request, so a wait in the socket before that, while the event loop is busy, is not in the
+figure, and a request the parser refuses leaves no line.
 
 ### 3. Rebuild, never exempt
 

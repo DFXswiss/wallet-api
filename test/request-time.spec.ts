@@ -27,6 +27,12 @@ class ProbeController {
     answerSlowly(res, 'text/event-stream; charset=utf-8');
   }
 
+  @Get('open-events')
+  openEvents(@Res() res: Response): void {
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    res.write('a');
+  }
+
   @Get('hold')
   hold(@Res() res: Response): void {
     res.writeHead(200);
@@ -95,10 +101,13 @@ describe('the record of the request time', () => {
     expect(ms).toBeGreaterThanOrEqual(SLOW_MS - 5);
   });
 
-  it('marks the time an event stream stayed open', async () => {
-    await send('GET', '/v1/wallet/probe/events');
+  it.each([
+    ['ended by itself', 'events', false],
+    ['its client left', 'open-events', true],
+  ])('marks the time an event stream stayed open that %s', async (_what, path, leave) => {
+    await send('GET', `/v1/wallet/probe/${path}`, { leave });
 
-    expect((await record()).rest).toBe('200 GET /v1/wallet/probe/events stream');
+    expect((await record()).rest).toBe(`200 GET /v1/wallet/probe/${path} stream`);
   });
 
   it('marks a connection that closed before the last byte', async () => {
