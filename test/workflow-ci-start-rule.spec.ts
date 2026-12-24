@@ -183,9 +183,9 @@ export const CI_RULE_SENTENCES = [
   'so they keep their light checks automatically, draft or not, and the signals of their status (below).',
   'The deploy workflows keep their serialization: a run in progress is never cancelled, and a newer run replaces a ' +
     'waiting one of the same group.',
-  'A concurrency group holds one run in progress and at most one waiting run: with `cancel-in-progress: false` a run ' +
-    'in progress is never cancelled, and a newer run replaces a waiting one of the same group, which ends cancelled; ' +
-    'the newest run decides.',
+  'A concurrency group without `queue: max` holds one run in progress and at most one waiting run: with ' +
+    '`cancel-in-progress: false` a run in progress is never cancelled, and a newer run replaces a waiting one of ' +
+    'the same group, which ends cancelled; the newest run decides.',
   // "What runs when"
   'There is no `labeled` and no `ready_for_review` trigger: neither a label nor leaving draft starts CI.',
 ];

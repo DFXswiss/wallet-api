@@ -1050,7 +1050,7 @@ Control workflows build and test nothing: `release-pr-author.yml`, `release-sour
 group per pull request, a newer event cancels the older signal), `ensure-branches.yml` (a newer push to `main` cancels
 the older run), and `release-pr-status.yml`, `release-gate-main.yml` and `auto-release-pr.yaml`, which are serialized
 by design (`cancel-in-progress: false`: the status sweep works through every open pull request, the release automation must not stop half-way; a completion with nothing to do gets a
-group of its own, so it never replaces a waiting run). A concurrency group holds one run in progress and at most one
+group of its own, so it never replaces a waiting run). A concurrency group without `queue: max` holds one run in progress and at most one
 waiting run: with `cancel-in-progress: false` a run in progress is never cancelled, and a newer run replaces a waiting
 one of the same group, which ends cancelled; the newest run decides. Deploy workflows (`wallet-api-dev.yml`,
 `wallet-api-stg.yml`, `wallet-api-prd.yml`) have no workflow concurrency, so each pushed head is built; their promote
