@@ -82,8 +82,9 @@ function judgeTouched(definition, text, base, root, now) {
   // The own commits, each with its parents and files. A merge of the base brings changes of others; of a merge only what
   // was resolved by hand is an own change.
   const commits = [];
-  for (const entry of list(git('log', '--diff-merges=remerge', '--format=>%H %P', ...names, `${from}..HEAD`))) {
-    const [hash, ...parents] = /^\n?>([0-9a-f]{40,64}(?: [0-9a-f]{40,64})*) ?$/.exec(entry)?.[1].split(' ') ?? [];
+  // A path of git never starts with a slash, so none can look like the line of a commit.
+  for (const entry of list(git('log', '--diff-merges=remerge', '--format=/%H %P', ...names, `${from}..HEAD`))) {
+    const [hash, ...parents] = /^\/([0-9a-f]{40,64}(?: [0-9a-f]{40,64})*) ?$/.exec(entry)?.[1].split(' ') ?? [];
     if (hash) commits.push({ hash, parents, files: [] });
     else commits.at(-1).files.push(entry.replace(/^\n/, ''));
   }
@@ -93,8 +94,13 @@ function judgeTouched(definition, text, base, root, now) {
   // A result counts when the commit that entered it holds every own change of the run, also one that was taken back. A
   // result entered again later is still that of the first time, so every commit that entered it must hold them.
   const isRenewed = (name, row) => {
-    if (timeOf(row) <= timeOf(rowAt(from, name))) return false;
-    if (row !== rowAt('HEAD', name)) return true;
+    // The result of the base is no own one, also when it was taken over without a merge.
+    if (timeOf(row) <= timeOf(rowAt(from, name)) || row === rowAt(base, name)) return false;
+    // An own result stands until a newer one is entered, above all a red one.
+    const earlier = commits.filter(({ files }) => files.includes(FILE)).map(({ hash }) => rowAt(hash, name));
+    if (earlier.some((other) => timeOf(other) > timeOf(row) && timeOf(other) <= now)) return false;
+    // Not committed yet: it is new unless a commit held it before.
+    if (row !== rowAt('HEAD', name)) return !earlier.includes(row);
     if (open.some(isOf(name))) return false;
     const changes = commits.filter(({ files }) => files.some(isOf(name)));
     const entered = commits.filter(
