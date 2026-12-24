@@ -1592,8 +1592,8 @@ at least 32 characters), and deletes them with the expired challenge and the exp
 ## Response times
 
 The last measured time of every endpoint is in [docs/response-times.csv](docs/response-times.csv): one row per endpoint,
-`duration_ms` measured as [docs/100-ms-rule.md](docs/100-ms-rule.md), section 2 says, `measured_at` in UTC, both empty
-while no such measurement is recorded: a figure without its time of day is left out. The file covers this API; the sync
+`duration_ms` measured as [docs/100-ms-rule.md](docs/100-ms-rule.md), section 2 says, `measured_at` in UTC, both `0`
+(never measured, not 0 ms) while no such measurement is recorded: a figure without its time of day is left out. The file covers this API; the sync
 service, a process of its own that answers only its health check and its metrics, has no row. The file is renewed from
 recorded lines, never by hand:
 
@@ -1611,16 +1611,17 @@ records with a time still to come are left out and counted in the output, those 
 (without the streams: the time one stays open is no answer time).
 
 `node scripts/response-times/check.js` names every endpoint whose value is missing, unreadable, in the future or older
-than 74 hours, and every value over 100 ms; the release gate of `main` runs it
-([CONTRIBUTING.md](CONTRIBUTING.md), "Heavy tests and response times"). Single due values are entered from one of two
-sources:
+than 72 hours, and every value over 100 ms; the release gate of `main` runs it. With `--base <commit>` it names the
+endpoints a change touches and has not renewed ([CONTRIBUTING.md](CONTRIBUTING.md), "Heavy tests and response times").
+Values come from one of two sources:
 
+- a test: `node scripts/response-times/measure.js ['<endpoint>' ... | --base <commit>]` gives every endpoint a run of
+  its own, the endpoint's cases in `test/architecture/endpoints-offline.spec.ts`, with a new database on the server
+  `ARCHITECTURE_TEST_DATABASE_URL` names (the role needs `CREATEDB`), which it drops afterwards. It enters what the
+  service recorded and prints it, so the log of a run in another VM can be entered with `update.js`. It names the
+  endpoints it got no value for, because their cases end refused;
 - the log of Production, with `update.js` as above; a read (`GET`) without a recent record may be requested once, a
-  request that writes or deletes never;
-- a test: `node scripts/response-times/measure.js ['<endpoint>' ...]` runs only the cases of the due (or the named)
-  endpoints in `test/architecture/endpoints-offline.spec.ts` against the throw-away database
-  `ARCHITECTURE_TEST_DATABASE_URL` and enters what the service recorded. It names the endpoints it got no value for: a
-  case that ends refused, or that needs the case before it, leaves none.
+  request that writes or deletes never.
 
 ## Browser access (CORS)
 

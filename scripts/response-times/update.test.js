@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { spawnSync } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 const { describe, test } = require('node:test');
 const { listEndpoints } = require('./routes');
 const {
@@ -61,18 +61,18 @@ describe('docs/response-times.csv', () => {
 });
 
 describe('renewing the file', () => {
-  test('gives every endpoint of the code a row, sorted by path and then by method, empty without a record', () => {
+  test('gives every endpoint of the code a row, sorted by path and then by method, 0 without a record', () => {
     const { text, code } = run({});
 
     assert.equal(code, 0);
-    assert.equal(text, csv('GET /v1/a/{id},,', 'GET /v1/b,,', 'POST /v1/b,,'));
+    assert.equal(text, csv('GET /v1/a/{id},0,0', 'GET /v1/b,0,0', 'POST /v1/b,0,0'));
   });
 
   test('replaces a row only with a newer record, whatever the order of the lines', () => {
     const before = csv(
       'GET /v1/a/{id},5.0,2026-01-01T00:00:00.001Z',
       'GET /v1/b,7.0,2026-01-01T00:00:00.002Z',
-      'POST /v1/b,,',
+      'POST /v1/b,0,0',
     );
     const tie = [`response-time ${T2} 8.000ms 200 POST /v1/b`, `response-time ${T2} 8.500ms 200 POST /v1/b`];
     const { text } = run({
@@ -92,7 +92,7 @@ describe('renewing the file', () => {
   test('keeps a row without a new record, adds a new endpoint and drops one the code no longer has', () => {
     const { text } = run({ before: csv(`GET /v1/b,7.0,${T1}`, `GET /v1/gone,3.0,${T1}`) });
 
-    assert.equal(text, csv('GET /v1/a/{id},,', `GET /v1/b,7.0,${T1}`, 'POST /v1/b,,'));
+    assert.equal(text, csv('GET /v1/a/{id},0,0', `GET /v1/b,7.0,${T1}`, 'POST /v1/b,0,0'));
   });
 
   test('never writes a path that is no endpoint of the code, and says how many records it left out', () => {
@@ -110,7 +110,7 @@ describe('renewing the file', () => {
       ].join('\n'),
     });
 
-    assert.equal(text, csv('GET /v1/a/{id},,', 'GET /v1/b,,', `POST /v1/b,1.0,${T1}`));
+    assert.equal(text, csv('GET /v1/a/{id},0,0', 'GET /v1/b,0,0', `POST /v1/b,1.0,${T1}`));
     assert.deepEqual(output, [
       '3 endpoints, 1 measured, 0 over 100 ms',
       '9 records read, not taken: 5 refused, failed, aborted or streamed, 1 without a row, 2 with a time that does not exist or is to come',
@@ -136,7 +136,7 @@ describe('renewing the file', () => {
       ].join('\n'),
     });
 
-    assert.equal(text, csv('GET /v1/a/{id},,', 'GET /v1/b,,', 'POST /v1/b,,'));
+    assert.equal(text, csv('GET /v1/a/{id},0,0', 'GET /v1/b,0,0', 'POST /v1/b,0,0'));
     assert.deepEqual(output.slice(1), [
       '7 records read, not taken: 6 refused, failed, aborted or streamed, 1 without a row, 0 with a time that does not exist or is to come',
       '5 of those not taken took longer than 100 ms, open streams not counted',
@@ -165,7 +165,7 @@ describe('renewing the file', () => {
 
 describe('--check', () => {
   test('passes on a current file and leaves it alone', () => {
-    const before = csv('GET /v1/a/{id},,', 'GET /v1/b,,', 'POST /v1/b,,');
+    const before = csv('GET /v1/a/{id},0,0', 'GET /v1/b,0,0', 'POST /v1/b,0,0');
 
     assert.deepEqual(run({ before, args: ['--check'] }), {
       code: 0,
@@ -175,7 +175,7 @@ describe('--check', () => {
   });
 
   test('fails on a file without a row for an endpoint, or without a file, and writes nothing', () => {
-    const before = csv('GET /v1/b,,');
+    const before = csv('GET /v1/b,0,0');
     const { code, text, output } = run({ before, args: ['--check'] });
 
     assert.equal(code, 1);
@@ -274,19 +274,23 @@ describe('reading records', () => {
 describe('the form of the file', () => {
   test('refuses another header, a missing end of line, a broken row and a second row of an endpoint', () => {
     assert.throws(() => parseCsv('endpoint\n'), /first line/);
-    assert.throws(() => parseCsv(`${HEADER}\nGET /v1/b,,`), /line break/);
+    assert.throws(() => parseCsv(`${HEADER}\nGET /v1/b,0,0`), /line break/);
     for (const row of [
       'GET /v1/b,5.0,',
       `GET /v1/b,,${T1}`,
+      'GET /v1/b,,',
+      `GET /v1/b,0,${T1}`,
+      'GET /v1/b,0.0,0',
+      'GET /v1/b,5.0,0',
       `GET /v1/b,5,${T1}`,
       'GET /v1/b,5.0,2026-02-30T00:00:00.000Z',
       'GET /v1/b,5.0,9999-12-31T23:59:59.999Z',
-      'GET /v1/b?x=1,,',
-      'GET /v1/b,,,',
+      'GET /v1/b?x=1,0,0',
+      'GET /v1/b,0,0,',
     ]) {
       assert.throws(() => parseCsv(csv(row)), /not a row/, row);
     }
-    assert.throws(() => parseCsv(csv('GET /v1/b,,', 'GET /v1/b,,')), /two rows/);
+    assert.throws(() => parseCsv(csv('GET /v1/b,0,0', 'GET /v1/b,0,0')), /two rows/);
   });
 
   test('writes one decimal and never hides a value over the bound by rounding', () => {
@@ -317,6 +321,27 @@ test('reads records from stdin', () => {
 
     assert.equal(result.stderr, '');
     assert.equal(fs.readFileSync(file, 'utf8'), csv(`GET /v1/b,5.0,${T1}`));
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('two runs at once each renew their own row', async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'response-times-'));
+  const file = path.join(directory, 'response-times.csv');
+  const code = `require('./update').main(['-'], { file: process.argv[1], endpoints: JSON.parse(process.argv[2]) })`;
+  const endpoints = Array.from({ length: 6 }, (_, index) => `GET /v1/${index}`);
+  try {
+    await Promise.all(
+      endpoints.map((endpoint) => {
+        const child = spawn(process.execPath, ['-e', code, file, JSON.stringify(endpoints)], { cwd: __dirname });
+        child.stdin.end(`response-time ${T1} 5.0ms 200 ${endpoint}\n`);
+        return new Promise((resolve) => child.on('close', resolve));
+      }),
+    );
+
+    assert.equal(fs.readFileSync(file, 'utf8'), csv(...endpoints.map((endpoint) => `${endpoint},5.0,${T1}`)));
+    assert.deepEqual(fs.readdirSync(directory), ['response-times.csv']);
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
   }

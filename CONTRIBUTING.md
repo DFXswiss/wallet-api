@@ -27,20 +27,28 @@ removes its entries. Nothing may be added to that list. From step 9 of the plan 
 
 ## Heavy tests and response times
 
-Heavy tests and measurements run one at a time. No change needs a whole heavy suite.
+Heavy tests and measurements run one at a time. No change needs a whole heavy suite, and no schedule starts anything.
 
-- Due is only what the pull request touches, what has no result or a red one, and what is older than 74 hours. Only
-  what is due runs, alone or in a small group. A person starts it or orders it; no schedule does.
-- One heavy test runs by its file, for example `npx jest -c jest.sync.config.js --coverage=false <file>` with the
-  database [docs/sync-service.md](docs/sync-service.md) names. A pull request that touches a heavy test, or the code it
-  proves, runs that test on its final state and names the result in its text.
-- `docs/response-times.csv` holds the last measured time of every endpoint. `node scripts/response-times/check.js`
-  names what is due, `node scripts/response-times/measure.js` measures exactly that (or the endpoints it is given) in a
-  test, and `node scripts/response-times/update.js <log>` enters the records of a log of Production. A value comes only
-  from the record of a real request, through these scripts: never by hand, never estimated. Nobody sends a request that
-  writes or deletes to Production to measure it.
-- Only the release pull request `staging` -> `main` turns red for an old or missing time, through the item
-  `release gate / response times` (section "Test and review protocol"); a pull request into `develop` never does.
+- **A pull request into `develop` renews what it touches**, and nothing else, however old or empty the rest is. It
+  touches an endpoint when it changes the endpoint's handler or code the handler calls itself (one step), and a heavy
+  test when it changes a file of the test or code of the topic the test belongs to. Further steps and shared code
+  (configuration, common helpers, dependencies, the database layer) touch nothing by themselves; the check names them as
+  a note.
+- **The release pull request `staging` -> `main` needs every row** of `docs/response-times.csv` renewed within the last
+  72 hours; `0` means never measured and is red. The item `release gate / response times` (section "Test and review
+  protocol") checks it.
+- What is touched runs before Review 1, one run at a time, in a test VM of the platform (`test.run`), never on a GitHub
+  runner. The order: finish the code, run and measure what it touches, enter the rows, push, then Review 1 and the light
+  checks on that head. One heavy test runs by its file, for example `npx jest -c jest.sync.config.js --coverage=false
+<file>` with the database [docs/sync-service.md](docs/sync-service.md) names.
+- Every run stands alone: it has its own start command, prepares and removes what it needs, depends on no other run and
+  no order, and renews one row.
+- `node scripts/response-times/check.js --base origin/develop` names what a change touches and has not renewed; the
+  light check `Test` runs the same comparison and measures nothing. Without `--base` it names every row that is due for
+  a release. `node scripts/response-times/measure.js` takes the same `--base`, or endpoints by name, and measures them.
+- A value comes only from the record of a real request, through `measure.js`, or through `update.js` from the log of a
+  run or of Production: never by hand, never estimated. Nobody sends a request that writes or deletes to Production to
+  measure it. A value over 100 ms is entered and named; it turns no check red.
 
 ## Where the logic lives
 
@@ -538,7 +546,7 @@ Stage 3, release pull request `staging` -> `main`: before every merge, on exactl
    without the A38 review marker (so it is no Review 1 or Review 2 comment), names the head and reports no defect;
 5. the Cloudflare security review of the range from `main` to the head passed (procedure and pass criterion: the
    protocol above);
-6. every endpoint has a readable response time in `docs/response-times.csv` that is at most 74 hours old.
+6. every endpoint has a readable response time in `docs/response-times.csv` that is at most 72 hours old.
 
 A new head needs 1 to 5 again (the security review only for the added commits); 6 is judged on its files.
 
@@ -641,10 +649,9 @@ failure. The judgement is `scripts/release-gate-main.sh`:
 
 - 6: `scripts/response-times/check.js` of the default branch reads `docs/response-times.csv` and the routes of `src/` at
   the head SHA, as files (no code of the head runs), and measures nothing. A row or a value that is missing, unreadable,
-  in the future or older than 74 hours (`MAX_AGE_HOURS`, the one place of the limit) is a `failure`, as is a head the gate
+  in the future or older than 72 hours (`MAX_AGE_HOURS`, the one place of the limit) is a `failure`, as is a head the gate
   cannot read; the item is never `pending`. A value over 100 ms is no `failure`, but the report in the log of the run
-  always names it. An event stream has no answer time ([docs/100-ms-rule.md](docs/100-ms-rule.md), section 2): its row
-  stays empty, and the report names it. The sweep every 10 minutes judges again, so a time that grows too old turns the
+  always names it. The sweep every 10 minutes judges again, so a time that grows too old turns the
   item red by itself. New values reach the release through `develop` and `staging` like every change.
 
 The gate starts nothing: no heavy suite, no light check, no re-run. Its job `verdict` runs on the release pull

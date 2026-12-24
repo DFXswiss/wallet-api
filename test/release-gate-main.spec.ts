@@ -462,19 +462,19 @@ function archive(files: Record<string, string>, links: Record<string, string> = 
     rmSync(dir, { recursive: true, force: true });
   }
 }
-// A head with one endpoint, one event stream and the five routes of the API documentation.
+// A head with one endpoint and the five routes of the API documentation.
 const HEAD_ROUTES = ['', '-json', '-yaml', '/docs/swagger-ui-init.js', '/swagger-ui-init.js'].map(
   (suffix) => `GET /v1/docs${suffix}`,
 );
 const HEAD_FILES = {
   'src/app-setup.ts': `app.setGlobalPrefix('v1'); SwaggerModule.setup('v1/docs', app, document);`,
-  'src/a.controller.ts': `@Controller('a') class A { @Get() a() {} @Sse('s') s() {} }`,
+  'src/a.controller.ts': `@Controller('a') class A { @Get() a() {} }`,
   'docs/response-times.csv': 'endpoint,duration_ms,measured_at\n',
 };
 /** The head whose endpoint `GET /v1/a` has `row`; the documentation was measured just now. */
 function headWith(row: string): Buffer {
   const now = new Date().toISOString();
-  const rows = [...HEAD_ROUTES.map((route) => `${route},1.0,${now}`), 'GET /v1/a/s,,', `GET /v1/a,${row}`];
+  const rows = [...HEAD_ROUTES.map((route) => `${route},1.0,${now}`), `GET /v1/a,${row}`];
   const csv = `${HEAD_FILES['docs/response-times.csv']}${rows.join('\n')}\n`;
   return archive({ ...HEAD_FILES, 'docs/response-times.csv': csv });
 }
@@ -771,8 +771,8 @@ function edit(change: (f: Fixture) => void): Fixture {
 
 // One negative case per condition of the gate. Each must fail the status.
 const NEGATIVE: Record<string, Fixture> = {
-  'a response time is missing': edit((f) => (f.head = headWith(','))),
-  'a response time is older than 74 hours': edit((f) => (f.head = headWith(`5.0,${hoursAgo(74.01)}`))),
+  'a response time is missing': edit((f) => (f.head = headWith('0,0'))),
+  'a response time is older than 72 hours': edit((f) => (f.head = headWith(`5.0,${hoursAgo(72.01)}`))),
   'the files of the head are unreadable': edit((f) => (f.head = null)),
   'the routes of the head are unreadable': edit((f) => (f.head = archive({ 'src/a.ts': '', 'docs/a.md': '' }))),
   'the head has a link in place of the file': edit(
@@ -1280,7 +1280,7 @@ describeScript('release gate of main: the script', () => {
       'comments unreadable',
       'the recorder variable is unset',
       'a response time is missing',
-      'a response time is older than 74 hours',
+      'a response time is older than 72 hours',
       'the files of the head are unreadable',
       'the routes of the head are unreadable',
       'the head has a link in place of the file',
@@ -1363,8 +1363,8 @@ describeScript('release gate of main: the script', () => {
   });
 
   it('judges the response times of the head, names every value over 100 ms and fails for none of them', () => {
-    const slow = runGate(edit((f) => (f.head = headWith(`5000.0,${hoursAgo(73.9)}`))));
-    const passed = '0 of 7 endpoints due; 1 over 100 ms';
+    const slow = runGate(edit((f) => (f.head = headWith(`5000.0,${hoursAgo(71.9)}`))));
+    const passed = '0 of 6 endpoints due; 1 over 100 ms';
     expect(statusOf(slow.posted, 'release gate / response times')).toMatchObject({
       state: 'success',
       description: passed,
@@ -1373,9 +1373,9 @@ describeScript('release gate of main: the script', () => {
 
     const describe = (name: string) =>
       statusOf(runGate(NEGATIVE[name]).posted, 'release gate / response times')?.description;
-    expect(describe('a response time is missing')).toBe('1 of 7 endpoints due (1 not measured); 0 over 100 ms');
-    expect(describe('a response time is older than 74 hours')).toBe(
-      '1 of 7 endpoints due (1 older than 74 h); 0 over 100 ms',
+    expect(describe('a response time is missing')).toBe('1 of 6 endpoints due (1 not measured); 0 over 100 ms');
+    expect(describe('a response time is older than 72 hours')).toBe(
+      '1 of 6 endpoints due (1 older than 72 h); 0 over 100 ms',
     );
     expect(describe('the files of the head are unreadable')).toBe('the files of the head could not be read');
     expect(describe('the head has a link in place of the file')).toBe('the files of the head could not be read');
@@ -1911,7 +1911,7 @@ describeScript('release gate of main: the script', () => {
     [
       'the response times',
       [['  response_times "$2"\n', '  item "${TIMES_ITEM}" success ok\n']],
-      'a response time is older than 74 hours',
+      'a response time is older than 72 hours',
     ],
     [
       'the light checks',
