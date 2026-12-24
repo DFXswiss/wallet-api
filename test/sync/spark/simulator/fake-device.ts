@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from 'node:crypto';
+import { createDecipheriv, createHash, hkdfSync, randomBytes } from 'node:crypto';
 import { secp256k1 } from '@noble/curves/secp256k1';
 import type { SdkSignerObject, SdkUnsignedPackage } from '../../../../src/sync/spark/sdk-port';
 
@@ -55,6 +55,23 @@ export class FakeDevice {
       })),
       prepareClaim: call('prepareClaim', () => ({ operatorPackages: [] })),
     };
+  }
+
+  /**
+   * Opens the leaf key ciphertext of a claim with the identity key, as the SDK's signer does (ECIES: ephemeral key of
+   * 65 bytes, 16-byte nonce, tag, AES-256-GCM under HKDF-SHA256 of the ephemeral key and the shared point); throws for
+   * a ciphertext made for another key or changed.
+   */
+  openLeafKey(ciphertext: Uint8Array): Buffer {
+    const bytes = Buffer.from(ciphertext);
+    const ephemeral = bytes.subarray(0, 65);
+    const shared = secp256k1.getSharedSecret(this.key, ephemeral, false);
+    const key = Buffer.from(
+      hkdfSync('sha256', Buffer.concat([ephemeral, shared]), Buffer.alloc(0), Buffer.alloc(0), 32),
+    );
+    const decipher = createDecipheriv('aes-256-gcm', key, bytes.subarray(65, 81));
+    decipher.setAuthTag(bytes.subarray(81, 97));
+    return Buffer.concat([decipher.update(bytes.subarray(97)), decipher.final()]);
   }
 
   /** What the device posts for a prepared send it checked (`SparkDeviceSession.send`): its signed transfer. */
