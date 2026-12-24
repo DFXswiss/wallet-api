@@ -644,7 +644,8 @@ failure. The judgement is `scripts/release-gate-main.sh`:
 - 2 and 6: `scripts/heavy-runs/check.js` and `scripts/response-times/check.js` of the default branch read the two lists,
   the definition of the runs, the test files and `src/` at the head SHA as files (no code of the head runs). A red
   result, or a head the gate cannot read, is a `failure`; the items are never `pending`. The reports are in the log of
-  the run.
+  the run. The 100 % coverage thresholds of the Sync and Spark tests are no release condition: only a run of the whole
+  suite can judge them.
 
 The gate starts nothing: no heavy suite, no light check, no re-run. Its job `verdict` runs on the release pull
 request's own `pull_request` events into `main` (the verdict run, below; its checkout is the default branch too, never

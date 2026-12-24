@@ -9,8 +9,8 @@
 # The input `waystone` (default false) adds the opt-in Waystone acceptance (jobs waystone-node, waystone-wallet,
 # waystone): the welcome grant and a transfer between two stable wallets against a real patched Bitcoin Core 31.3 and
 # the real producer of DFXswiss/packages, both from the pinned commit WAYSTONE_PACKAGES_REF (README.md, "Welcome
-# grant"; docs/sync-service.md, "Tests"). Local regtest only: fresh keys of the run, no secret, no live network. It is
-# no release item (scripts/release-gate-main.sh judges Architecture, Sync tests and Spark tests only):
+# grant"; docs/sync-service.md, "Tests"). Local regtest only: fresh keys of the run, no secret, no live network. No
+# release asks for a run of this workflow (scripts/release-gate-main.sh reads docs/test-results.csv):
 #   gh workflow run wallet-api-heavy.yml --ref <branch> -f waystone=true
 
 name: Wallet API heavy suites
@@ -153,7 +153,7 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # The heavy suite "Sync tests" (the name the release gate judges, scripts/release-gate-main.sh): passes only when
+  # The heavy suite "Sync tests": passes only when
   # every part passed and the merged coverage of the parts meets the threshold of jest.sync.config.js.
   sync:
     name: Sync tests

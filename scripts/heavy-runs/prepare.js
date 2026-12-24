@@ -48,19 +48,20 @@ async function hold(port, log, wait = WAIT_MS, stop) {
   }
 }
 
-async function startDatabase(image, name, exec, wait, stop) {
+async function startDatabase(image, name, { exec, make, wait, stop }) {
   const settings = ['USER', 'PASSWORD', 'DB'].flatMap((key) => ['-e', `POSTGRES_${key}=wallet`]);
+  // Without the stop: the daemon could make the container after its removal.
   await exec('docker', ['run', '-d', '--name', name, ...settings, '-p', '127.0.0.1::5432', image], { quiet: true });
   for (let left = DATABASE_TRIES; ; await sleep(wait, stop)) {
     try {
       // Over TCP: the server that only sets the database up does not listen there.
-      await exec('docker', ['exec', name, 'pg_isready', '-h', '127.0.0.1', '-U', 'wallet'], { quiet: true });
+      await make('docker', ['exec', name, 'pg_isready', '-h', '127.0.0.1', '-U', 'wallet'], { quiet: true });
       break;
     } catch (error) {
       if (!--left) throw error;
     }
   }
-  return (await exec('docker', ['port', name, '5432/tcp'], { quiet: true })).trim().split(':').pop();
+  return (await make('docker', ['port', name, '5432/tcp'], { quiet: true })).trim().split(':').pop();
 }
 
 // Adds the line for `host` when none is there, and returns what removes it.
@@ -88,7 +89,8 @@ function addHost(host, file) {
 
 /**
  * Makes what `need` names. Every step registers its removal in `undo` before or as it is made, so the caller can clean
- * up after a failure halfway. `stop` (an AbortSignal) ends the step it meets, never a removal.
+ * up after a failure halfway. `stop` (an AbortSignal) ends the step it meets, but never a removal or
+ * `docker run`, which has to end before the container can be removed.
  * Returns the environment of the commands and `fill` for the placeholders.
  */
 async function prepare(need, undo, options = {}) {
@@ -102,7 +104,7 @@ async function prepare(need, undo, options = {}) {
   let port = '';
   if (need.postgres) {
     undo.push(() => exec('docker', ['rm', '-f', '-v', id], { quiet: true }));
-    port = await startDatabase(need.postgres, id, make, wait, stop);
+    port = await startDatabase(need.postgres, id, { exec, make, wait, stop });
   }
 
   const fill = (text) => text.replaceAll('{dir}', dir).replaceAll('{port}', port);

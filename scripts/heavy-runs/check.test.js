@@ -36,6 +36,7 @@ test('a run is touched by its test files and the code of its topic, never by a s
   const changed = [
     'docs/x.md',
     'package-lock.json',
+    'scripts/heavy-runs/run.js',
     'src/a/x.ts',
     'src/common.ts',
     'test/b/gone.db',
@@ -49,7 +50,7 @@ test('a run is touched by its test files and the code of its topic, never by a s
       ['b', ['test/b/gone.db']],
     ],
   );
-  assert.deepEqual(shared, ['package-lock.json', 'src/common.ts']);
+  assert.deepEqual(shared, ['package-lock.json', 'scripts/heavy-runs/run.js', 'src/common.ts']);
 });
 
 // A repository with the branch `develop` and, checked out, a feature branch from it.
@@ -135,14 +136,94 @@ test('what a merge of the base resolves by hand is a change of the pull request'
   git('merge', '-q', '--no-edit', 'develop');
   assert.equal(check('--base', 'develop').code, 0);
 
+  // The base changed another part of the same file: git merges it without help.
+  const lines = (first, last) => ({ 'src/a/long.ts': `${[first, 1, 2, 3, 4, 5, 6, 7, 8, last].join('\n')}\n` });
+  git('checkout', '-q', 'develop');
+  commit(lines('old', 'old'));
+  git('checkout', '-q', 'feature');
+  git('merge', '-q', '--no-edit', 'develop');
+  commit(lines('own', 'old'));
+  commit(row(2000));
+  git('checkout', '-q', 'develop');
+  commit(lines('old', 'theirs'));
+  git('checkout', '-q', 'feature');
+  git('merge', '-q', '--no-edit', 'develop');
+  assert.equal(check('--base', 'develop').code, 0);
+
   git('checkout', '-q', 'develop');
   commit({ 'src/a/x.ts': '3' });
   git('checkout', '-q', 'feature');
   assert.throws(() => git('merge', '-q', '--no-edit', 'develop'));
   commit({ 'src/a/x.ts': '4' });
   assert.equal(check('--base', 'develop').code, 1);
+  commit(row(1000));
+  assert.equal(check('--base', 'develop').code, 0);
+});
+
+test('an old result that is entered again is no new one', (t) => {
+  const { check, commit, git } = repository(t);
+  const row = (ms, result) => ({ 'docs/test-results.csv': csv(`a,${ago(ms)},9.0,1,${result}`, 'b,0,0,0,') });
+  commit({ 'src/a/x.ts': '2' });
+  commit(row(3000, 'pass'));
+  commit({ 'src/a/x.ts': '3' });
+  commit(row(2000, 'fail'));
+  assert.match(check('--base', 'develop').text, /- a: red/);
+  git('revert', '--no-edit', 'HEAD');
+  assert.match(check('--base', 'develop').text, /- a: not renewed after the last change/);
+  commit(row(1000, 'pass'));
+  assert.equal(check('--base', 'develop').code, 0);
+});
+
+test('a merged history without a common commit counts like every other branch', (t) => {
+  const { check, commit, git } = repository(t);
+  commit({ 'src/a/x.ts': '2' });
+  commit({ 'docs/test-results.csv': csv(`a,${ago(1000)},9.0,1,pass`, 'b,0,0,0,') });
+  git('checkout', '-q', '--orphan', 'other');
+  git('rm', '-rfq', '.');
+  commit({ 'src/a/other.ts': '1' });
+  git('checkout', '-q', 'feature');
+  git('merge', '-q', '--no-edit', '--allow-unrelated-histories', 'other');
+  assert.match(check('--base', 'develop').text, /- a: not renewed after the last change/);
+});
+
+test('a result must follow the changes of every merged branch', (t) => {
+  const { check, commit, git } = repository(t);
+  const row = (ms) => ({ 'docs/test-results.csv': csv(`a,${ago(ms)},9.0,1,pass`, 'b,0,0,0,') });
+  git('checkout', '-q', '-b', 'side');
+  commit({ 'src/a/side.ts': '1' });
+  git('checkout', '-q', 'feature');
+  commit({ 'src/a/x.ts': '2' });
+  commit(row(4000));
+  assert.equal(check('--base', 'develop').code, 0);
+  git('merge', '-q', '--no-edit', 'side');
+  assert.match(check('--base', 'develop').text, /- a: not renewed after the last change/);
+  commit(row(3000));
+  assert.equal(check('--base', 'develop').code, 0);
+
+  // The result of the other branch, taken over by hand, did not see this one.
+  git('checkout', '-q', 'side');
+  commit(row(2000));
+  git('checkout', '-q', 'feature');
+  assert.throws(() => git('merge', '-q', '--no-edit', 'side'));
+  commit(row(2000));
+  assert.equal(check('--base', 'develop').code, 1);
+  commit(row(1000));
+  assert.equal(check('--base', 'develop').code, 0);
+});
+
+test('a change that was taken back after the run is a change', (t) => {
+  const { check, commit, git } = repository(t);
+  const row = (ms) => ({ 'docs/test-results.csv': csv(`a,${ago(ms)},9.0,1,pass`, 'b,0,0,0,') });
+  commit({ 'src/a/x.ts': '2', 'src/a/y.ts': '1', 'src/a/z.ts': '1' });
+  commit(row(3000));
+  assert.equal(check('--base', 'develop').code, 0);
+  commit({ 'src/a/x.ts': '1' });
+  assert.equal(check('--base', 'develop').code, 1);
   commit(row(2000));
   assert.equal(check('--base', 'develop').code, 0);
+  git('rm', '-q', 'src/a/y.ts');
+  git('commit', '-q', '-m', 'x');
+  assert.equal(check('--base', 'develop').code, 1);
 });
 
 test('a row must be newer than that of the base and not in the future, and every changed file counts', (t) => {
@@ -154,6 +235,10 @@ test('a row must be newer than that of the base and not in the future, and every
   assert.match(check('--base', 'develop').text, /- a: not renewed after the last change/);
   commit(row(-1000));
   assert.match(check('--base', 'develop').text, /- a: in the future/);
+  commit(row(2000));
+  assert.equal(check('--base', 'develop').code, 0);
+  commit({ 'src/a/new.ts': '1' }, { isOpen: true });
+  assert.match(check('--base', 'develop').text, /- a: not renewed after the last change/);
   commit(row(1000));
   assert.equal(check('--base', 'develop').code, 0);
   commit({ 'src/a/x.ts': '2' }, { isOpen: true });
@@ -186,5 +271,11 @@ test('without a base it judges every row, and what it cannot read is not judged'
   assert.equal(check().code, 2);
   assert.match(check().text, /^not judged: [^]*the rows are not the runs/);
   assert.equal(check('--base', 'no-such-commit').code, 2);
-  for (const args of [['x'], ['--due', 'x'], ['--base'], ['--root']]) assert.match(check(...args).text, /usage/);
+  commit({
+    'docs/test-results.csv': csv(),
+    'test/heavy-runs.json': JSON.stringify({ ...definition, runs: [], heavy: 'x^' }),
+  });
+  assert.match(check().text, /^not judged: [^]*names no heavy test/);
+  for (const args of [['x'], ['--due', 'x'], ['--base'], ['--base', ''], ['--root']])
+    assert.match(check(...args).text, /usage/);
 });

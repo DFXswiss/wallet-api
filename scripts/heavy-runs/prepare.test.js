@@ -75,6 +75,24 @@ test('removes what was made when a later step fails', async () => {
   );
 });
 
+test('a stop lets docker make the container, which is then removed', async () => {
+  const stop = new AbortController();
+  const undo = [];
+  const calls = [];
+  const exec = async (command, args, options) => {
+    calls.push([args[0], options.stop]);
+    if (args[0] === 'run') stop.abort();
+    options.stop?.throwIfAborted();
+    return '';
+  };
+  const options = { root: '/', exec, wait: 0, stop: stop.signal };
+  await assert.rejects(prepare({ postgres: 'postgres:16' }, undo, options), /aborted/);
+  await cleanUp(undo, assert.fail);
+  assert.deepEqual(calls[0], ['run', undefined]);
+  assert.deepEqual(calls[1], ['exec', stop.signal]);
+  assert.deepEqual(calls.at(-1), ['rm', undefined]);
+});
+
 test('a stop ends the step it meets, with everything that step started', async () => {
   const stop = new AbortController();
   const undo = [];

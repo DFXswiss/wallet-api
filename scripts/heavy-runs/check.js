@@ -20,7 +20,7 @@ const { ROOT, assign, heavyFiles, readDefinition, rowProblems, topicsOf } = requ
 const MAX_AGE_HOURS = 72;
 const FILE = 'docs/test-results.csv';
 const SHARED =
-  /^(src|test|docker|patches)\/|^(jest\..*|tsconfig.*|package(-lock)?\.json|docker-compose\.yml|Dockerfile)$/;
+  /^(src|test|docker|patches|config|packages|scripts\/heavy-runs)\/|^(jest\..*|tsconfig.*|package(-lock)?\.json|docker-compose\.yml|Dockerfile)$/;
 
 const rowsOf = (text) => new Map(text.split('\n').map((line) => [line.split(',')[0], line]));
 
@@ -44,23 +44,28 @@ function judgeAge(text, names, now) {
   });
 }
 
+const isHeavyTest = ({ heavy }, file) => file.startsWith('test/') && new RegExp(heavy).test(file);
+
+// The names of the runs a change of the file touches.
+const runsOf = (definition, file) =>
+  isHeavyTest(definition, file)
+    ? [...assign(definition.runs, [file]).assigned].filter(([, files]) => files.length).map(([name]) => name)
+    : topicsOf(definition.runs, file);
+
 // The files of each run among `changed`, by its name, and the shared files that touch no run.
-function touchedBy({ heavy, runs }, changed) {
-  const pattern = new RegExp(heavy);
+function touchedBy(definition, changed) {
   const touched = new Map();
   const shared = [];
   for (const file of changed) {
-    const isTest = file.startsWith('test/') && pattern.test(file);
-    const names = isTest
-      ? [...assign(runs, [file]).assigned].filter(([, files]) => files.length).map(([name]) => name)
-      : topicsOf(runs, file);
+    const isTest = isHeavyTest(definition, file);
+    const names = runsOf(definition, file);
     for (const name of names) touched.set(name, [...(touched.get(name) ?? []), file]);
     if (!names.length && !isTest && SHARED.test(file) && !/\.spec\.ts$|\.test\.js$/.test(file)) shared.push(file);
   }
   return { touched, shared };
 }
 
-// `text` is the list as it is now, with uncommitted changes.
+// `text` is the list as it is now. What is not committed yet counts as changed, also a new file.
 function judgeTouched(definition, text, base, root, now) {
   const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8', maxBuffer: 1 << 28 });
   const list = (output) => output.split('\0').filter(Boolean);
@@ -70,24 +75,44 @@ function judgeTouched(definition, text, base, root, now) {
   const timeOf = (row) => Date.parse(row?.split(',')[1]) || 0;
 
   const from = git('merge-base', base, 'HEAD').trim();
-  const changed = list(git('diff', '--name-only', '--no-renames', '-z', from));
-  const { touched, shared } = touchedBy(definition, changed);
-  // The state before the last own change of the files. A merge of the base brings changes of others; of a merge only
-  // what was resolved by hand is an own change.
-  const beforeLast = (files) => {
-    if (git('diff', '--name-only', 'HEAD', '--', ...files)) return 'HEAD';
-    const options = ['--diff-merges=remerge', '--name-only', '--no-renames', '--format=%x00%H'];
-    const commits = list(git('log', ...options, `${from}..HEAD`, '--', ...files)).map((entry) =>
-      entry.trim().split('\n'),
+  const names = ['--name-only', '--no-renames', '-z'];
+  const added = list(git('ls-files', '--others', '--exclude-standard', '-z'));
+  const { touched, shared } = touchedBy(definition, [...list(git('diff', ...names, from)), ...added]);
+
+  // The own commits, each with its parents and files. A merge of the base brings changes of others; of a merge only what
+  // was resolved by hand is an own change.
+  const commits = [];
+  for (const entry of list(git('log', '--diff-merges=remerge', '--format=>%H %P', ...names, `${from}..HEAD`))) {
+    const [hash, ...parents] = /^\n?>([0-9a-f]{40,64}(?: [0-9a-f]{40,64})*) ?$/.exec(entry)?.[1].split(' ') ?? [];
+    if (hash) commits.push({ hash, parents, files: [] });
+    else commits.at(-1).files.push(entry.replace(/^\n/, ''));
+  }
+  const isOf = (name) => (file) => runsOf(definition, file).includes(name);
+  const open = [...list(git('diff', ...names, 'HEAD')), ...added];
+
+  // A result counts when the commit that entered it holds every own change of the run, also one that was taken back. A
+  // result entered again later is still that of the first time, so every commit that entered it must hold them.
+  const isRenewed = (name, row) => {
+    if (timeOf(row) <= timeOf(rowAt(from, name))) return false;
+    if (row !== rowAt('HEAD', name)) return true;
+    if (open.some(isOf(name))) return false;
+    const changes = commits.filter(({ files }) => files.some(isOf(name)));
+    const entered = commits.filter(
+      ({ hash, parents, files }) =>
+        files.includes(FILE) && rowAt(hash, name) === row && !parents.some((parent) => rowAt(parent, name) === row),
     );
-    const last = commits.find(([, ...names]) => names.some(Boolean));
-    return last ? `${last[0]}^` : from;
+    const holdsAll = ({ hash }) => {
+      const held = git('rev-list', `${from}..${hash}`).split('\n');
+      return changes.every((change) => held.includes(change.hash));
+    };
+    return entered.length > 0 && entered.every(holdsAll);
   };
-  const due = [...touched].flatMap(([name, files]) => {
+
+  const due = [...touched.keys()].flatMap((name) => {
     const row = rowsOf(text).get(name);
-    const isRenewed = row !== rowAt(beforeLast(files), name) && timeOf(row) > timeOf(rowAt(from, name));
     const reason =
-      redOf(row) ?? (timeOf(row) > now ? 'in the future' : isRenewed ? undefined : 'not renewed after the last change');
+      redOf(row) ??
+      (timeOf(row) > now ? 'in the future' : isRenewed(name, row) ? undefined : 'not renewed after the last change');
     return reason ? [{ name, reason }] : [];
   });
   return { touched, shared, due };
@@ -96,8 +121,10 @@ function judgeTouched(definition, text, base, root, now) {
 function readRows(definition, root) {
   const text = fs.readFileSync(path.join(root, FILE), 'utf8');
   const names = definition.runs.map((run) => run.name);
+  const files = heavyFiles(definition.heavy, root);
   const problems = [
-    ...assign(definition.runs, heavyFiles(definition.heavy, root)).problems,
+    ...(files.length ? [] : ['the definition names no heavy test']),
+    ...assign(definition.runs, files).problems,
     ...rowProblems(text, names),
   ];
   if (problems.length) throw new Error(problems.join('\n'));
@@ -147,7 +174,7 @@ function main(args, { log = console.log, now = Date.now() } = {}) {
     const root = take('--root', ROOT);
     const base = take('--base', null);
     const isDue = rest[0] === '--due';
-    if (!root || base === undefined || rest.length > (isDue ? 1 : 0)) {
+    if (!root || base === undefined || base === '' || rest.length > (isDue ? 1 : 0)) {
       throw new Error('usage: check.js [--root <directory>] [--base <commit>] [--due]');
     }
     const result = judge(root, base, now);
