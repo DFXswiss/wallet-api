@@ -36,8 +36,10 @@ response-time 2026-01-31T08:58:08.537Z 3.377ms 200 GET /v1/wallet/history/{id}/r
 ```
 
 The line holds the time of day, the duration, the status and the route by its pattern, and nothing the client sent;
-`unmatched` is a request no route took. A connection that closed before the last byte ends the line with `aborted`, an
-event stream with `stream`: the time it stayed open is no answer time.
+`unmatched` is a request no route took. A connection that closed before the last byte ends the line with `aborted`, also
+an event stream its client left; an event stream that ended by itself ends it with `stream`: the time it stayed open is
+no answer time. The clock starts when the HTTP parser hands over the request, so a wait in the socket before that, while
+the event loop is busy, is not in the figure, and a request the parser refuses leaves no line.
 
 ### 3. Rebuild, never exempt
 
@@ -73,7 +75,8 @@ bound: the calls are made fast enough to stay far under 100 ms on the runners th
 
 ### 5. What the rule requires of its enforcement
 
-The rule requires the following; this decision states them as requirements, not as things that exist:
+The rule requires the following. The duration of every request is recorded (section 2); the rest are requirements, not
+things that exist:
 
 - A timing test in the normal CI, on the runners the CI uses, that fails when a single request of a call, or a
   statement behind it, takes longer than 100 ms, measured as section 2 says, at a volume like production's.
