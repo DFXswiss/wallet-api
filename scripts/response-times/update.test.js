@@ -117,6 +117,12 @@ describe('renewing the file', () => {
     ]);
   });
 
+  test('takes the time to the first event of a stream, not the time it stayed open', () => {
+    const input = `response-time ${T1} 4.0ms 200 GET /v1/b opened\nresponse-time ${T2} 900.0ms 200 GET /v1/b stream`;
+
+    assert.match(run({ input }).text, new RegExp(`^GET /v1/b,4\\.0,${T1}$`, 'm'));
+  });
+
   test('says that it read no record when a file holds none', () => {
     const { output } = run({ input: 'started\n' });
 
@@ -229,11 +235,11 @@ describe('reading records', () => {
   });
 
   test('takes how a request ended only as a word of its own', () => {
-    const ends = ['', ' aborted', ' stream req=0f', ' streamed'].map(
+    const ends = ['', ' aborted', ' stream req=0f', ' opened', ' streamed'].map(
       (end) => parseRecords(`response-time ${T1} 1.0ms 200 GET /v1/b${end}`)[0].end,
     );
 
-    assert.deepEqual(ends, ['', 'aborted', 'stream', '']);
+    assert.deepEqual(ends, ['', 'aborted', 'stream', 'opened', '']);
   });
 
   test('takes a page without a method', () => {

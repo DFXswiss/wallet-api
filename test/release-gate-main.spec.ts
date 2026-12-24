@@ -1385,10 +1385,13 @@ describeScript('release gate of main: the script', () => {
   });
 
   it('starts no line of the log with text of the head', () => {
-    const forged = { ...HEAD_FILES, 'src/a.controller.ts': `@Controller(X(\n::warning::forged\n)) class A {}` };
-    const { output } = runGate(edit((f) => (f.head = archive(forged))));
-    expect(output).toContain('| ::warning::forged');
-    expect(output).not.toMatch(/^::warning/m);
+    for (const newline of ['\n', '\r']) {
+      const controller = `@Controller(X(${newline}::warning::forged${newline})) class A {}`;
+      const { output } = runGate(edit((f) => (f.head = archive({ ...HEAD_FILES, 'src/a.controller.ts': controller }))));
+      expect(output).toContain('| ::warning::forged');
+      // `^` of a multiline pattern also matches after \r
+      expect(output).not.toMatch(/^::warning/m);
+    }
   });
 
   it('loads the TypeScript parser of package-lock.json only with the sha512 stated there', () => {

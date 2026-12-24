@@ -21,7 +21,8 @@
  * or from 400), which did not do the work of its endpoint, one that ended `aborted` or was an open `stream`, a name
  * without a row (a HEAD request, `<method> unmatched`, a removed endpoint) and a time that does not exist or is still
  * to come (the clock of the server ahead of this one). How many of them took longer than the bound is a line of its
- * own, so the file never hides them silently; an open stream is not among those, its time is no answer time.
+ * own, so the file never hides them silently; an open stream is not among those, its time is no answer time. The value of
+ * a stream is the time to its first event, the record that ends `opened`.
  */
 
 const fs = require('node:fs');
@@ -43,7 +44,7 @@ const BEFORE = String.raw`(?:\[Nest\] \d+\s+- [\d/.,:\s]+(?:[AP]M\s+)?LOG \[Requ
 // The name ends at a space or at the end of the line, so a path with another character is no record instead of a
 // shorter path.
 const RECORD = new RegExp(
-  `^${BEFORE}response-time (${TIME}) (\\d{1,12}(?:\\.\\d+)?)ms ([1-9]\\d{2}) (${ENDPOINT}|[A-Z-]+ unmatched)(?: (aborted|stream))?(?=\\s|$)`,
+  `^${BEFORE}response-time (${TIME}) (\\d{1,12}(?:\\.\\d+)?)ms ([1-9]\\d{2}) (${ENDPOINT}|[A-Z-]+ unmatched)(?: (aborted|stream|opened))?(?=\\s|$)`,
 );
 // eslint-disable-next-line no-control-regex -- the colour codes of a terminal
 const COLOUR = /\x1b\[[0-9;]*m/g;
@@ -118,7 +119,7 @@ function renew(rows, endpoints, records) {
 
   for (const record of records) {
     const row = next.get(record.endpoint);
-    const isComplete = record.status >= 200 && record.status < 400 && !record.end;
+    const isComplete = record.status >= 200 && record.status < 400 && ['', 'opened'].includes(record.end);
     const isPast = isPastTime(record.measuredAt);
     if (row && isComplete && isPast) {
       // Of two records of one millisecond the slower one counts, whatever the order of the lines.

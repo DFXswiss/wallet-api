@@ -498,7 +498,7 @@ response_times() {
     item "${TIMES_ITEM}" failure "the TypeScript parser of package-lock.json could not be loaded"
   else
     report=$(node scripts/response-times/check.js --root "${dir}/head" 2>&1) || code=$?
-    sed 's/^/| /' <<< "${report}"
+    tr '\r' '\n' <<< "${report}" | sed 's/^/| /' # the log starts a new line at \r as well
     message="${report%%$'\n'*}"
     # anything but the message of a finished check, also a crash of node, is no judgement
     if ! [[ "${message}" =~ ^[0-9]+\ of\ [0-9]+\ endpoints\ due ]] || [ "${code}" -gt 1 ]; then

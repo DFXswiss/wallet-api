@@ -15,7 +15,7 @@
  * The service records each request itself (src/common/request-time.ts); update.js enters the record. A measurement in
  * another VM is entered the same way: the records are part of the output, so the log is a source for update.js. An
  * endpoint whose cases all end refused keeps its old value and is named at the end: its value comes from the log of
- * Production.
+ * staging or Production.
  */
 
 const { spawnSync } = require('node:child_process');
@@ -105,7 +105,8 @@ async function main(args, { file = FILE, endpoints = listEndpoints(ROOT), log = 
   for (const endpoint of wanted) {
     if (!(await measureOne(endpoint, { file, endpoints, log, run }))) left.push(endpoint);
   }
-  if (left.length) log(`not measured, take them from the log of Production (update.js):\n${left.join('\n')}`);
+  if (left.length)
+    log(`not measured, take them from the log of staging or Production (update.js):\n${left.join('\n')}`);
   return left.length ? 1 : 0;
 }
 
