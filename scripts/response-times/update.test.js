@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { spawnSync } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 const { describe, test } = require('node:test');
 const { listEndpoints } = require('./routes');
 const {
@@ -321,6 +321,27 @@ test('reads records from stdin', () => {
 
     assert.equal(result.stderr, '');
     assert.equal(fs.readFileSync(file, 'utf8'), csv(`GET /v1/b,5.0,${T1}`));
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('two runs at once each renew their own row', async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'response-times-'));
+  const file = path.join(directory, 'response-times.csv');
+  const code = `require('./update').main(['-'], { file: process.argv[1], endpoints: JSON.parse(process.argv[2]) })`;
+  const endpoints = Array.from({ length: 6 }, (_, index) => `GET /v1/${index}`);
+  try {
+    await Promise.all(
+      endpoints.map((endpoint) => {
+        const child = spawn(process.execPath, ['-e', code, file, JSON.stringify(endpoints)], { cwd: __dirname });
+        child.stdin.end(`response-time ${T1} 5.0ms 200 ${endpoint}\n`);
+        return new Promise((resolve) => child.on('close', resolve));
+      }),
+    );
+
+    assert.equal(fs.readFileSync(file, 'utf8'), csv(...endpoints.map((endpoint) => `${endpoint},5.0,${T1}`)));
+    assert.deepEqual(fs.readdirSync(directory), ['response-times.csv']);
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
   }

@@ -1,7 +1,8 @@
 import { spawnSync } from 'child_process';
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { createHash } from 'crypto';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { join } from 'path';
+import { dirname, join } from 'path';
 import { parse } from 'yaml';
 import {
   commentContext,
@@ -59,6 +60,7 @@ const ITEMS = [
   'Full-stack E2E',
   'release review',
   'Cloudflare security review',
+  'response times',
 ];
 const CONTEXTS = [CONTEXT, ...ITEMS.map((name) => `${CONTEXT} / ${name}`)];
 const HEAD = 'a'.repeat(40);
@@ -246,7 +248,9 @@ describe('release gate of main: the workflow', () => {
       ...scriptArray('HEAVY_JOBS'),
       'Full-stack E2E',
       ...scriptArray('KIND_ITEMS'),
+      'response times',
     ]);
+    expect(script).toContain("TIMES_ITEM='response times'");
     // every context is a required release status name, so the start rule refuses a job of that name
     for (const context of CONTEXTS) expect(RELEASE_STATUS_NAMES).toContain(context);
     expect(script).toContain(`MARKER='${RELEASE_RECORD_MARKER}'`);
@@ -423,6 +427,7 @@ const fakeGh = [
   // the repository and any file on any ref: a recorder file, if a case offers one (it must never count)
   '  repos/DFXswiss/wallet-api) answer repo.json ;;',
   '  repos/*/contents/*) answer recorder-file.raw ;;',
+  '  repos/DFXswiss/wallet-api/tarball/*) answer head.tgz ;;',
   // the app's full-stack E2E runs, and the raw log of a job
   '  repos/DFXswiss/app/actions/workflows/full-stack-e2e.yml/runs*) answer app-runs.json ;;',
   // the compare of a run's commit with its branch: compare-<commit>.json; none: 404
@@ -442,6 +447,42 @@ const fakeGh = [
   '  *) echo "unexpected api $*" >&2; exit 2 ;;',
   'esac',
 ].join('\n');
+
+/** An archive as GitHub answers it: the files below one directory. `links` are symbolic links (path -> target). */
+function archive(files: Record<string, string>, links: Record<string, string> = {}): Buffer {
+  const dir = mkdtempSync(join(tmpdir(), 'release-gate-archive-'));
+  try {
+    for (const [name, text] of Object.entries(files)) {
+      mkdirSync(dirname(join(dir, 'head', name)), { recursive: true });
+      writeFileSync(join(dir, 'head', name), text);
+    }
+    for (const [name, target] of Object.entries(links)) symlinkSync(target, join(dir, 'head', name));
+    return spawnSync('tar', ['-cz', '-C', dir, 'head']).stdout;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+// A head with one endpoint and the five routes of the API documentation.
+const HEAD_ROUTES = ['', '-json', '-yaml', '/docs/swagger-ui-init.js', '/swagger-ui-init.js'].map(
+  (suffix) => `GET /v1/docs${suffix}`,
+);
+const HEAD_FILES = {
+  'src/app-setup.ts': `app.setGlobalPrefix('v1'); SwaggerModule.setup('v1/docs', app, document);`,
+  'src/a.controller.ts': `@Controller('a') class A { @Get() a() {} }`,
+  'docs/response-times.csv': 'endpoint,duration_ms,measured_at\n',
+};
+/** The head whose endpoint `GET /v1/a` has `row`; the documentation was measured just now. */
+function headWith(row: string): Buffer {
+  const now = new Date().toISOString();
+  const rows = [...HEAD_ROUTES.map((route) => `${route},1.0,${now}`), `GET /v1/a,${row}`];
+  const csv = `${HEAD_FILES['docs/response-times.csv']}${rows.join('\n')}\n`;
+  return archive({ ...HEAD_FILES, 'docs/response-times.csv': csv });
+}
+const hoursAgo = (hours: number) => new Date(Date.now() - hours * 3_600_000).toISOString();
+const ANY_HEAD = archive(HEAD_FILES);
+// The check of the response times has tests of its own (scripts/response-times/check.test.js): where a case is about
+// another item, this stand-in answers for it at once.
+const fakeNode = '#!/usr/bin/env bash\necho "0 of 1 endpoints due; 0 over 100 ms"\n';
 
 interface Run {
   id: number;
@@ -486,6 +527,8 @@ interface Fixture {
   compares: Record<string, string>;
   commitDate: string | null;
   current: Mapping[];
+  // the files of the head, judged by the real check (undefined: the stand-in answers; null: unreadable)
+  head?: Buffer | null;
 }
 
 const okJobs = (names: string[]) => names.map((name) => ({ name, conclusion: 'success' }));
@@ -615,12 +658,18 @@ function runGate(
   f: Fixture,
   body = script,
   extraEnv: Record<string, string> = {},
+  cwd = root,
 ): { status: number | null; posted: string[]; calls: string[]; output: string } {
   const dir = mkdtempSync(join(tmpdir(), 'release-gate-'));
   try {
     const write = (name: string, value: unknown) => writeFileSync(join(dir, name), JSON.stringify(value));
     writeFileSync(join(dir, 'gh'), fakeGh);
     chmodSync(join(dir, 'gh'), 0o755);
+    if (f.head === undefined) {
+      writeFileSync(join(dir, 'node'), fakeNode);
+      chmodSync(join(dir, 'node'), 0o755);
+    }
+    if (f.head !== null) writeFileSync(join(dir, 'head.tgz'), f.head ?? ANY_HEAD);
     write('pulls.json', f.pulls);
     const runs = (list: Run[]) => ({
       workflow_runs: list.map(({ headRepo, ...r }) => ({
@@ -661,6 +710,7 @@ function runGate(
     write('status.json', { statuses: f.current });
     writeFileSync(join(dir, 'script.sh'), body);
     const result = spawnSync('bash', [join(dir, 'script.sh')], {
+      cwd,
       encoding: 'utf8',
       env: {
         PATH: `${dir}:${process.env.PATH ?? ''}`,
@@ -721,6 +771,13 @@ function edit(change: (f: Fixture) => void): Fixture {
 
 // One negative case per condition of the gate. Each must fail the status.
 const NEGATIVE: Record<string, Fixture> = {
+  'a response time is missing': edit((f) => (f.head = headWith('0,0'))),
+  'a response time is older than 72 hours': edit((f) => (f.head = headWith(`5.0,${hoursAgo(72.01)}`))),
+  'the files of the head are unreadable': edit((f) => (f.head = null)),
+  'the routes of the head are unreadable': edit((f) => (f.head = archive({ 'src/a.ts': '', 'docs/a.md': '' }))),
+  'the head has a link in place of the file': edit(
+    (f) => (f.head = archive({ ...HEAD_FILES, 'docs/a.csv': '' }, { 'src/b.ts': '/etc/hostname' })),
+  ),
   'no light run at the head': edit((f) => (f.lightRuns = [])),
   'light runs unreadable': edit((f) => (f.lightRuns = null)),
   'the newest light run failed': edit((f) => {
@@ -1222,6 +1279,11 @@ describeScript('release gate of main: the script', () => {
       'light runs unreadable',
       'comments unreadable',
       'the recorder variable is unset',
+      'a response time is missing',
+      'a response time is older than 72 hours',
+      'the files of the head are unreadable',
+      'the routes of the head are unreadable',
+      'the head has a link in place of the file',
     ]) {
       expect({ name, state: verdict(NEGATIVE[name]) }).toEqual({ name, state: 'failure' });
     }
@@ -1298,6 +1360,65 @@ describeScript('release gate of main: the script', () => {
       'failure',
       'failed: failure; start a new run by hand',
     ]);
+  });
+
+  it('judges the response times of the head, names every value over 100 ms and fails for none of them', () => {
+    const slow = runGate(edit((f) => (f.head = headWith(`5000.0,${hoursAgo(71.9)}`))));
+    const passed = '0 of 6 endpoints due; 1 over 100 ms';
+    expect(statusOf(slow.posted, 'release gate / response times')).toMatchObject({
+      state: 'success',
+      description: passed,
+    });
+    expect(slow.output).toMatch(/^\| - GET \/v1\/a: 5000\.0 ms, measured at /m);
+
+    const describe = (name: string) =>
+      statusOf(runGate(NEGATIVE[name]).posted, 'release gate / response times')?.description;
+    expect(describe('a response time is missing')).toBe('1 of 6 endpoints due (1 not measured); 0 over 100 ms');
+    expect(describe('a response time is older than 72 hours')).toBe(
+      '1 of 6 endpoints due (1 older than 72 h); 0 over 100 ms',
+    );
+    expect(describe('the files of the head are unreadable')).toBe('the files of the head could not be read');
+    expect(describe('the head has a link in place of the file')).toBe('the files of the head could not be read');
+    expect(describe('the routes of the head are unreadable')).toBe(
+      'not judged: the file or the routes of the code cannot be read',
+    );
+  });
+
+  it('starts no line of the log with text of the head', () => {
+    const forged = { ...HEAD_FILES, 'src/a.controller.ts': `@Controller(X(\n::warning::forged\n)) class A {}` };
+    const { output } = runGate(edit((f) => (f.head = archive(forged))));
+    expect(output).toContain('| ::warning::forged');
+    expect(output).not.toMatch(/^::warning/m);
+  });
+
+  it('loads the TypeScript parser of package-lock.json only with the sha512 stated there', () => {
+    const parser = archive({ 'index.js': 'parser' });
+    const integrity = `sha512-${createHash('sha512').update(parser).digest('base64')}`;
+    const run = (stated: string) => {
+      const checkout = mkdtempSync(join(tmpdir(), 'release-gate-checkout-'));
+      try {
+        const entry = { resolved: 'https://registry.npmjs.org/typescript.tgz', integrity: stated };
+        writeFileSync(
+          join(checkout, 'package-lock.json'),
+          JSON.stringify({ packages: { 'node_modules/typescript': entry } }),
+        );
+        writeFileSync(join(checkout, 'parser.tgz'), parser);
+        // the stand-in for curl: `-o <file> <url>` are its last three arguments
+        const curl = `curl() { cp '${join(checkout, 'parser.tgz')}' "\${@: -2:1}"; }\n`;
+        const { posted } = runGate(
+          base(),
+          script.replace('set -euo pipefail\n', `set -euo pipefail\n${curl}`),
+          {},
+          checkout,
+        );
+        const loaded = join(checkout, 'node_modules', 'typescript', 'index.js');
+        return [statusOf(posted, 'release gate / response times')?.state, existsSync(loaded)];
+      } finally {
+        rmSync(checkout, { recursive: true, force: true });
+      }
+    };
+    expect(run(integrity)).toEqual(['success', true]);
+    expect(run(`${integrity.slice(0, -4)}AA==`)).toEqual(['failure', false]);
   });
 
   it('sets the overall status: success only when every item passes, failure when one fails, pending otherwise', () => {
@@ -1787,6 +1908,11 @@ describeScript('release gate of main: the script', () => {
   // The mutation proof: each check of the script, removed, lets its negative case pass.
   // [check, the replacements that remove it (original -> replacement), its negative case]
   const MUTATIONS: [string, [string, string][], string][] = [
+    [
+      'the response times',
+      [['  response_times "$2"\n', '  item "${TIMES_ITEM}" success ok\n']],
+      'a response time is older than 72 hours',
+    ],
     [
       'the light checks',
       [

@@ -25,6 +25,18 @@ in `test/architecture/known-violations.ts`: the check passes with them, fails on
 and fails on every listed one that is gone, so each step of [docs/sync-migration-plan.md](docs/sync-migration-plan.md)
 removes its entries. Nothing may be added to that list. From step 9 of the plan on, the check is part of `npm test`.
 
+## Affected tests and response times
+
+The rule is defined once, in DFXswiss/agent: [What a pull request tests and measures](https://github.com/DFXswiss/agent/blob/develop/images/harness/RULES.md#what-a-pull-request-tests-and-measures).
+Here it means:
+
+- The list of the endpoints is `docs/response-times.csv`. `node scripts/response-times/check.js` names the rows that are
+  due for a release, with `--base origin/develop` those of a change; the light check `Test` runs the latter and
+  `release gate / response times` the former.
+- `node scripts/response-times/measure.js ['<endpoint>' ... | --base <commit>]` measures them on the Postgres server of
+  `ARCHITECTURE_TEST_DATABASE_URL` (its role needs `CREATEDB` and `CREATEROLE`). It names an endpoint whose test cases all end refused:
+  its value comes from the log of Production, `node scripts/response-times/update.js <log>`.
+
 ## Where the logic lives
 
 Wallet logic, data preparation, and calculations belong in this repository. DFXswiss/app stays a thin client. A pull
@@ -529,9 +541,10 @@ Stage 3, release pull request `staging` -> `main`: before every merge, on exactl
 4. the release review, one review run of the diff from `main` to the head, is posted on the release pull request
    without the A38 review marker (so it is no Review 1 or Review 2 comment), names the head and reports no defect;
 5. the Cloudflare security review of the range from `main` to the head passed (procedure and pass criterion: the
-   protocol above).
+   protocol above);
+6. every row of `docs/response-times.csv` is renewed (section "Affected tests and response times").
 
-A new head needs all of it again (the security review only for the added commits).
+A new head needs 1 to 5 again (the security review only for the added commits); 6 is judged on its files.
 
 `.github/workflows/release-gate-main.yml` (workflow "release gate") checks this and posts on the head of every open
 pull request into `main` one commit status per item and the overall status `release gate`. No check, status, job or
@@ -546,6 +559,7 @@ workflow name of the gate contains the protocol's name. The items and their cont
 | `release gate / Full-stack E2E`             | 3: the app's run of the release stack    |
 | `release gate / release review`             | 4: the release-review record             |
 | `release gate / Cloudflare security review` | 5: the cloudflare-security-review record |
+| `release gate / response times`             | 6: `docs/response-times.csv`             |
 
 Each item is `pending` while it is not started ("not started - start by hand: gh workflow run <file> --ref staging";
 for the E2E "not started: gh workflow run full-stack-e2e.yml -R DFXswiss/app -f branch=staging -f wallet_api=<head
@@ -620,7 +634,7 @@ failure. The judgement is `scripts/release-gate-main.sh`:
   recorder list that lets no record count is a `failure`. The release review and the security review put their record
   into their own comment.
 
-  Residuals: a token that may write issues (for example a workflow's `GITHUB_TOKEN` with `issues: write`, or a person
+  Residuals of 4 and 5: a token that may write issues (for example a workflow's `GITHUB_TOKEN` with `issues: write`, or a person
   with triage, maintain or admin) can delete a recorder's `fail` comment; the deletion leaves no trace in the comments,
   so any `pass` counts again. Deleted comments are visible only in the audit log. An account with write access can
   likewise delete a failed workflow run (of the light checks or a heavy suite), so an older successful run of the same
@@ -628,6 +642,10 @@ failure. The judgement is `scripts/release-gate-main.sh`:
   cancel it is a `failure`). The gate judges again on the completion of a run on `staging` (also a cancelled one) and
   every 10 minutes, so between a re-run's start and the next judgement an older `success` status can still stand. An edit within the same second as the comment's creation is invisible (`updated_at` equals
   `created_at`).
+
+- 6: `scripts/response-times/check.js` of the default branch reads the list and the routes of `src/` at the head SHA as
+  files (no code of the head runs). A red result, or a head the gate cannot read, is a `failure`; the item is never
+  `pending`. The report is in the log of the run.
 
 The gate starts nothing: no heavy suite, no light check, no re-run. Its job `verdict` runs on the release pull
 request's own `pull_request` events into `main` (the verdict run, below; its checkout is the default branch too, never
