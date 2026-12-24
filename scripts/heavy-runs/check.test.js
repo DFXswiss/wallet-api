@@ -119,10 +119,28 @@ test('a result of the base is no result of the pull request', (t) => {
   const { check, commit, git } = repository(t);
   commit({ 'src/a/x.ts': '2' });
   git('checkout', '-q', 'develop');
-  commit({ 'docs/test-results.csv': csv(`a,${ago(0)},9.0,1,pass`, 'b,0,0,0,') });
+  const row = { 'docs/test-results.csv': csv(`a,${ago(0)},9.0,1,pass`, 'b,0,0,0,') };
+  commit(row);
   git('checkout', '-q', 'feature');
+  commit(row, { isOpen: true });
+  assert.equal(check('--base', 'develop').code, 1);
+  git('checkout', '-q', '.');
   git('merge', '-q', '--no-edit', 'develop');
   assert.equal(check('--base', 'develop').code, 1);
+});
+
+test('an older green result does not replace a newer red one', (t) => {
+  const { check, commit, git } = repository(t);
+  const row = (ms, result) => ({ 'docs/test-results.csv': csv(`a,${ago(ms)},9.0,1,${result}`, 'b,0,0,0,') });
+  commit({ 'src/a/x.ts': '2' });
+  commit(row(3000, 'pass'));
+  assert.equal(check('--base', 'develop').code, 0);
+  commit(row(2000, 'fail'));
+  assert.match(check('--base', 'develop').text, /- a: red/);
+  git('revert', '--no-edit', 'HEAD');
+  assert.match(check('--base', 'develop').text, /- a: not renewed after the last change/);
+  commit(row(1000, 'pass'));
+  assert.equal(check('--base', 'develop').code, 0);
 });
 
 test('what a merge of the base resolves by hand is a change of the pull request', (t) => {
@@ -255,6 +273,9 @@ test('a file named like a commit in the output of git hides no change', (t) => {
   commit({ 'docs/test-results.csv': csv(`a,${ago(1000)},9.0,1,pass`, 'b,0,0,0,') });
   assert.equal(check('--base', 'develop').code, 0);
   commit({ [`>${hash}`]: '1', 'src/a/x.ts': '3' });
+  assert.equal(check('--base', 'develop').code, 1);
+  git('reset', '-q', '--hard', 'HEAD~1');
+  commit({ '\n-': '1', [`\n/${hash}`]: '1', 'src/a/x.ts': '3' });
   assert.equal(check('--base', 'develop').code, 1);
 });
 
