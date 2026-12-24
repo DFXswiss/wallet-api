@@ -1,8 +1,8 @@
 import { SIMULATOR_ERRORS, SparkSimulatorError } from './simulator-error';
 
 /**
- * The simulator's ledger: every simulated wallet's payments, the invoices it issued, the packages it built, the faucet's
- * use and the Lightning addresses of its LNURL server, in one document. Play money: nothing in it exists on any network.
+ * The simulator's ledger: every simulated wallet's payments, the invoices it issued, the packages it built, the leaves
+ * of its claims and packages, the faucet's use and the Lightning addresses of its LNURL server, in one document. Play money: nothing in it exists on any network.
  */
 export const LEDGER_FORMAT = 'dfx-spark-simulator/1';
 

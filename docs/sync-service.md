@@ -995,7 +995,8 @@ last Dockerfile stage and the release workflows).
   its process. It runs exactly the module list of the deployed sync service (`defaultDependencies().modules` of
   `src/sync/sync-app.ts`, in its order: core, prices, Bitcoin, Spark, portfolio, DFX history, DFX fiat balances,
   Waystone, and any module added to that list), each read from its own variables and environment switches as deployed;
-  only the Spark module is replaced (`hermeticModules`): the spark family is on and its loader is the simulator's. What
+  only the Spark module is replaced (`hermeticModules`): the spark family is on, its loader is the simulator's, and its
+  wallets read leaves from the simulator (`leafStore` and `claimLeaves`, see "Leaves" below). What
   the other modules reach is what their variables name; a harness points them at its own mocks or leaves them unset,
   and then they stay off as on a deployed server. It refuses `ENVIRONMENT=prd` and a set
   `SPARK_BREEZ_API_KEY` before any connection and then exits with code 1; its Spark module refuses the same once more.

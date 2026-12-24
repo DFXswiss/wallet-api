@@ -32,7 +32,8 @@ import { SparkSimulator, createSparkSimulator } from './spark-simulator/spark-si
  *   called.
  * - It runs exactly the modules of the deployed sync service (`hermeticModules`): prices, Bitcoin, portfolio, the DFX
  *   history and fiat balances, Waystone and every module added to that list later, each with its own variables and
- *   switches, as deployed. Only the Spark module differs: the spark family is on and its loader is the simulator's.
+ *   switches, as deployed. Only the Spark module differs: the spark family is on, its loader is the simulator's, and
+ *   its wallets read the leaves of sends and claims from the simulator (`leafStore`, `claimLeaves`).
  *   What the other modules reach is what their variables name (in the full-stack harness its own mocks).
  * - `readSparkSyncConfig` keeps requiring `SPARK_BREEZ_API_KEY`; the harness supplies `HERMETIC_BREEZ_KEY_PLACEHOLDER`
  *   itself, a value that names no key and that the simulator ignores.
