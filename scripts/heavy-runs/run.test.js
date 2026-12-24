@@ -16,6 +16,7 @@ const {
   contentOf,
   filesBelow,
   heavyFiles,
+  isInstalled,
   main,
   readDefinition,
   rowProblems,
@@ -153,18 +154,21 @@ test('the content of a run changes with its tests and the code of its topic, and
   }
 });
 
-// Starts the first run with stand-ins for what it needs and for the test.
-async function startFirst(end) {
+// Starts the first run with stand-ins for what it needs and for the test; `stopIn` names the step a signal meets.
+async function startFirst(end, stopIn) {
   const seen = { lines: [], removed: 0 };
   const code = await main([names[0]], {
     log: (line) => seen.lines.push(line),
     prepare: async (need, undo) => {
       seen.need = need;
       undo.push(() => (seen.removed += 1));
+      if (stopIn === 'prepare') process.emit('SIGTERM');
       return { env: { A: '1' }, fill: (text) => `${text} filled` };
     },
-    run: async (...args) => {
-      seen.started = args;
+    run: async (command, env, stop) => {
+      stop.throwIfAborted();
+      seen.started = [command, env];
+      if (stopIn === 'test') process.emit('SIGINT');
       return end;
     },
   }).catch((error) => error.message);
@@ -190,9 +194,18 @@ test('starts exactly the named run with what it needs, reports it and ends with 
 });
 
 test('a stopped run has no report, and what it needed is removed', async () => {
-  const { code, lines, removed } = await startFirst(undefined);
-  assert.match(code, /was stopped: no result/);
-  assert.deepEqual([lines, removed], [[], 1]);
+  const listeners = process.listenerCount('SIGTERM');
+  for (const step of ['prepare', 'test']) {
+    const { code, lines, removed, started } = await startFirst(1, step);
+    assert.match(code, /was stopped: no result/);
+    assert.deepEqual([lines, removed, Boolean(started)], [[], 1, step === 'test']);
+  }
+  assert.equal(process.listenerCount('SIGTERM'), listeners);
+});
+
+test('sees whether the dependencies are installed', () => {
+  assert.equal(isInstalled(), true);
+  assert.equal(isInstalled(os.tmpdir()), false);
 });
 
 test('quotes the files, and adds the check of a run', async () => {

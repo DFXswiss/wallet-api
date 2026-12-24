@@ -74,6 +74,17 @@ test('removes what was made when a later step fails', async () => {
   );
 });
 
+test('a stop ends the step it meets, with everything that step started', async () => {
+  const stop = new AbortController();
+  const undo = [];
+  const started = Date.now();
+  setTimeout(() => stop.abort(), 100);
+  await assert.rejects(prepare({ prepare: 'sleep 30 & sleep 30' }, undo, { root: '/', stop: stop.signal }), /failed/);
+  await assert.rejects(prepare({ prepare: 'true' }, undo, { root: '/', stop: stop.signal }), /aborted/);
+  assert.ok(Date.now() - started < 10_000);
+  await cleanUp(undo, assert.fail);
+});
+
 test('a removal that fails is named and does not keep the others from running', async () => {
   const done = [];
   const lines = [];
@@ -96,6 +107,13 @@ test('a second start waits until the first one frees what exists once', async ()
   await new Promise((resolve) => setTimeout(resolve, 50));
   assert.equal(isHeld, false);
   assert.equal(lines.length, 1);
+  const stop = new AbortController();
+  const stopped = assert.rejects(
+    hold(port, () => undefined, 60_000, stop.signal),
+    /aborted/,
+  );
+  setTimeout(() => stop.abort(), 20);
+  await stopped;
   await free();
   await (
     await second
@@ -115,6 +133,8 @@ test('adds a host line once, removes only its own and says when it may not', () 
       remove();
       assert.equal(fs.readFileSync(file, 'utf8'), '127.0.0.1 localhost\n');
     }
+    fs.writeFileSync(file, '10.0.0.1 b.example a.example\n');
+    assert.throws(() => addHost('a.example', file), /leads a\.example to 10\.0\.0\.1/);
     assert.throws(() => addHost('a.example', dir), /EISDIR/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
