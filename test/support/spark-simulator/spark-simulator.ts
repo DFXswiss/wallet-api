@@ -8,6 +8,8 @@ import type {
   SdkSignerObject,
   SdkUnsignedPackage,
 } from '../../../src/sync/spark/sdk-port';
+import type { LeafStore } from '../../../src/sync/spark/sign-context';
+import type { ClaimLeafSource } from '../../../src/sync/spark/spark-wallets';
 import { SIMULATOR_ERRORS, SparkSimulatorError } from './simulator-error';
 import {
   MAINNET_SSP_IDENTITY_PUBLIC_KEY,
@@ -21,7 +23,16 @@ import {
   verifyCompact,
 } from './simulator-formats';
 import { FaucetCaps, isFaucetInvoice, issueInvoice, lightningFeeSats, settleFaucet } from './simulator-invoices';
-import { LedgerPackage, LedgerPayment, LedgerState, LedgerStore, balanceOf, readLedger } from './simulator-ledger';
+import { claimLeafInput, leafClaim, simulatedClaimLeaves, simulatedLeafStore } from './simulator-leaves';
+import {
+  LeafClaim,
+  LedgerPackage,
+  LedgerPayment,
+  LedgerState,
+  LedgerStore,
+  balanceOf,
+  readLedger,
+} from './simulator-ledger';
 import { SimulatedLnurlServer } from './simulator-lnurl';
 import { PostgresPoolFactory, ledgerStore } from './simulator-store';
 
@@ -162,10 +173,11 @@ export class SimulatedWallet implements SdkInstance {
       ),
     );
     for (const payment of pending) {
+      const [leafId, claim] = await store.transaction((state) => ({ state, result: this.claimLeaf(state, payment) }));
       await this.sign('prepareClaim', {
         transferId: payment.id,
         senderIdentityPublicKey: [...Buffer.from(payment.sender as string, 'hex')],
-        leaves: [],
+        leaves: [claimLeafInput(leafId, claim)],
         operatorRecipients: SIMULATED_OPERATORS,
         threshold: SIMULATED_THRESHOLD,
       });
@@ -174,10 +186,36 @@ export class SimulatedWallet implements SdkInstance {
           (entry) => entry.identity === this.identity && entry.id === payment.id && entry.paymentType === 'receive',
         ) as LedgerPayment;
         claimed.status = 'completed';
+        state.leaves[leafId].status = 'available';
         return { state, result: undefined };
       });
     }
     return {};
+  }
+
+  /**
+   * The leaf a pending receive brings, worth the transfer, with its claim: the one made at an earlier claim attempt
+   * that did not complete (claimed again with the same bytes, as the SDK repeats a claim), else a new one. The sync
+   * service reads it for the claim's sign context (`simulatedClaimLeaves`).
+   */
+  private claimLeaf(state: LedgerState, payment: LedgerPayment): [string, LeafClaim] {
+    const made = Object.entries(state.leaves).find(
+      ([, leaf]) => leaf.identity === this.identity && leaf.transferId === payment.id && leaf.status === 'claiming',
+    );
+    if (made) {
+      // A leaf is `claiming` only with the claim it was made with.
+      return [made[0], made[1].claim as LeafClaim];
+    }
+    const leafId = randomUUID();
+    const claim = leafClaim(leafId, payment.id, this.identity);
+    state.leaves[leafId] = {
+      identity: this.identity,
+      value: payment.amount,
+      transferId: payment.id,
+      status: 'claiming',
+      claim,
+    };
+    return [leafId, claim];
   }
 
   async listPayments(request: {
@@ -322,8 +360,9 @@ export class SimulatedWallet implements SdkInstance {
 
   /**
    * The package the device signs: a `transfer` to the receiver's identity (Spark) or to the pinned mainnet SSP
-   * (Lightning), with the simulated operators as recipients and no leaves (play money has none). The simulator keeps it,
-   * so only this package, unchanged and once, can be published.
+   * (Lightning), with the simulated operators as recipients and one leaf worth exactly amount plus fee, made from the
+   * wallet's balance (simulator-leaves.ts), whose data the sync service reads for the device (`simulatedLeafStore`). The
+   * simulator keeps it, so only this package, unchanged and once, can be published.
    */
   async buildUnsignedTransferPackage(request: { prepareResponse: unknown }): Promise<SdkUnsignedPackage> {
     this.open();
@@ -333,11 +372,18 @@ export class SimulatedWallet implements SdkInstance {
     }
     await this.login();
     const transferId = randomUUID();
+    const leafId = randomUUID();
     await this.context.store.transaction((state) => {
       if (balanceOf(state, this.identity) < plan.amountSat + plan.feeSat) {
         throw new Error('insufficient funds');
       }
       state.packages[transferId] = { identity: this.identity, ...plan, published: false };
+      state.leaves[leafId] = {
+        identity: this.identity,
+        value: plan.amountSat + plan.feeSat,
+        transferId,
+        status: 'sending',
+      };
       return { state, result: undefined };
     });
     return {
@@ -345,7 +391,9 @@ export class SimulatedWallet implements SdkInstance {
       prepareTransfer: {
         transferId,
         receiverPublicKey: [...Buffer.from(plan.receiver, 'hex')],
-        leaves: [],
+        leaves: [
+          { nodeId: { id: leafId }, newLeafId: { id: randomUUID() }, signingKey: { derivedFrom: { id: leafId } } },
+        ],
         operatorRecipients: SIMULATED_OPERATORS,
         threshold: SIMULATED_THRESHOLD,
       },
@@ -398,6 +446,11 @@ export class SimulatedWallet implements SdkInstance {
       }
       const sent = this.settle(state, transferId, stored, nowMs);
       stored.published = true;
+      for (const leaf of Object.values(state.leaves)) {
+        if (leaf.identity === this.identity && leaf.transferId === transferId && leaf.status === 'sending') {
+          leaf.status = 'spent';
+        }
+      }
       return { state, result: sent };
     });
     return { type: 'paymentSent', payment: toSdkPayment(payment) };
@@ -529,6 +582,10 @@ export type SparkSimulator = {
   module: SdkModule;
   /** The simulated LNURL server (Lightning addresses, LNURL-pay). */
   lnurl: SimulatedLnurlServer;
+  /** The wallets' leaves, for the sync service in place of the SDK's leaf store (`leafStore` of `sparkModule`). */
+  leaves: LeafStore;
+  /** The leaves of pending transfers, for the sync service in place of the coordinator (`claimLeaves`). */
+  claimLeaves: ClaimLeafSource;
   /** Closes the connection to its storage. */
   close(): Promise<void>;
 };
@@ -548,7 +605,13 @@ export function createSparkSimulator(options: SparkSimulatorOptions): SparkSimul
         new SimulatedBuilder(context, config, sparkSigner),
     },
   };
-  return { module, lnurl, close: () => store.close() };
+  return {
+    module,
+    lnurl,
+    leaves: simulatedLeafStore(store),
+    claimLeaves: simulatedClaimLeaves(store),
+    close: () => store.close(),
+  };
 }
 
 /** A number as a protobuf varint in its shortest form. */

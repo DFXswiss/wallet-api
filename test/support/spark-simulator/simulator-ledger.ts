@@ -51,11 +51,35 @@ export type LedgerPackage = {
   published: boolean;
 };
 
+/**
+ * A leaf of a simulated wallet (simulator-leaves.ts): made for a claim (`claiming` until the claim is booked, then
+ * `available`) or for a package (`sending` until it is published, then `spent`). It carries only the data the device
+ * checks; the balance is that of the payments.
+ */
+export type LedgerLeaf = {
+  /** The wallet the leaf belongs to (the receiver of a claim, the sender of a package). */
+  identity: string;
+  value: number;
+  /** The transfer the leaf came with (claim) or the package it is spent in (send). */
+  transferId: string;
+  status: 'claiming' | 'available' | 'sending' | 'spent';
+  /**
+   * For a claimed leaf: the key ciphertext and the sender signature of its claim (hex), made once, so a claim that is
+   * repeated carries the same bytes (the device's held leaf rule refuses a leaf claimed with others).
+   */
+  claim?: LeafClaim;
+};
+
+/** The claim of a leaf as `prepareClaim` names it: the leaf key encrypted to the receiver and the sender's signature. */
+export type LeafClaim = { leafKeyCiphertext: string; senderSignature: string };
+
 export type LedgerState = {
   format: typeof LEDGER_FORMAT;
   payments: LedgerPayment[];
   invoices: Record<string, LedgerInvoice>;
   packages: Record<string, LedgerPackage>;
+  /** The leaves of claims and packages, by leaf id. */
+  leaves: Record<string, LedgerLeaf>;
   /** Faucet sats paid per identity on one UTC day. */
   faucet: Record<string, { day: string; sats: number }>;
   /** Lightning addresses of the LNURL server (`<name>@<domain>`) and their identity. */
@@ -65,7 +89,16 @@ export type LedgerState = {
 };
 
 export function emptyLedger(): LedgerState {
-  return { format: LEDGER_FORMAT, payments: [], invoices: {}, packages: {}, faucet: {}, addresses: {}, registers: {} };
+  return {
+    format: LEDGER_FORMAT,
+    payments: [],
+    invoices: {},
+    packages: {},
+    leaves: {},
+    faucet: {},
+    addresses: {},
+    registers: {},
+  };
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -73,9 +106,14 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 
 /**
  * The ledger of a stored document, or SparkSimulatorError `simulator-state-damaged` when it is none: another format,
- * a missing part, or a payment that is not one. The simulator never repairs or replaces a ledger it cannot read.
+ * a missing part, or a payment that is not one. The simulator never repairs or replaces a ledger it cannot read. A
+ * ledger stored before the simulator kept leaves has none yet and reads with no leaf: its pending receives get theirs
+ * when they are claimed.
  */
 export function parseLedger(value: unknown): LedgerState {
+  if (isRecord(value) && value.leaves === undefined) {
+    value.leaves = {};
+  }
   const valid =
     isRecord(value) &&
     value.format === LEDGER_FORMAT &&
@@ -88,7 +126,7 @@ export function parseLedger(value: unknown): LedgerState {
         Number.isSafeInteger(payment.amount) &&
         Number.isSafeInteger(payment.fees),
     ) &&
-    ['invoices', 'packages', 'faucet', 'addresses', 'registers'].every((key) => isRecord(value[key]));
+    ['invoices', 'packages', 'leaves', 'faucet', 'addresses', 'registers'].every((key) => isRecord(value[key]));
   if (!valid) {
     throw new SparkSimulatorError(SIMULATOR_ERRORS.stateDamaged);
   }

@@ -5,6 +5,8 @@ import { SyncDatabase } from '../../src/sync/database';
 import type { ListenClientFactory } from '../../src/sync/database-listener';
 import { JsonLogger, SyncLogger } from '../../src/sync/logger';
 import { SparkSdkLoader } from '../../src/sync/spark/sdk-port';
+import type { LeafStore } from '../../src/sync/spark/sign-context';
+import type { ClaimLeafSource } from '../../src/sync/spark/spark-wallets';
 import { SparkSyncConfig, readSparkSyncConfig } from '../../src/sync/spark/spark-config';
 import { sparkModule } from '../../src/sync/spark/spark-module';
 import {
@@ -68,18 +70,32 @@ export type HermeticOptions = {
 export type HermeticSpark = {
   factory: SyncModuleFactory;
   loader: SparkSdkLoader;
+  /** The leaves the wallets of the module read for a send (`leafStore` of `sparkModule`): the simulator's. */
+  leafStore: LeafStore;
+  /** The leaves of a transfer the wallets of the module read for a claim (`claimLeaves` of `sparkModule`). */
+  claimLeaves: ClaimLeafSource;
   /** The simulator, once the factory has built it. */
   simulator(): SparkSimulator | undefined;
 };
 
 export function hermeticSpark(options: HermeticOptions = {}): HermeticSpark {
   let simulator: SparkSimulator | undefined;
-  const loader = new SparkSdkLoader(async () => {
+  const built = (): SparkSimulator => {
     if (!simulator) {
       throw new Error('the Spark simulator is not built yet');
     }
-    return simulator.module;
-  });
+    return simulator;
+  };
+  const loader = new SparkSdkLoader(async () => built().module);
+  // The simulator keeps no SDK storage and has no coordinator: the wallets read the leaves of a send and of a claim
+  // from the simulator, so the device gets the sign context it checks (simulator-leaves.ts). Both are read only when a
+  // wallet signs, after the factory built the simulator.
+  const leafStore: LeafStore = {
+    nodes: async (identity, leafIds) => built().leaves.nodes(identity, leafIds),
+    held: async (identity, leafIds) => built().leaves.held(identity, leafIds),
+    parents: async (identity, leaves) => built().leaves.parents(identity, leaves),
+  };
+  const claimLeaves: ClaimLeafSource = async (identity, request) => built().claimLeaves(identity, request);
   const sparkEnabled = () => true;
   const factory: SyncModuleFactory = async (context) => {
     // A second line behind `hermeticEnv`: never in prd, never with a real key.
@@ -99,24 +115,26 @@ export function hermeticSpark(options: HermeticOptions = {}): HermeticSpark {
       sparkEnabled,
       lightningAddressEnabled: options.lightningAddressEnabled,
       listenClient: options.listenClient,
+      leafStore,
+      claimLeaves,
     })(context);
     // Nothing above opens a connection; the simulator reads its storage only when the first wallet opens.
-    const built = createSparkSimulator({
+    const created = createSparkSimulator({
       storage: spark.storage,
       faucet,
       now: options.now,
       poolFactory: options.poolFactory,
     });
-    simulator = built;
+    simulator = created;
     return {
       ...module,
       stop: async () => {
         await module.stop?.();
-        await built.close();
+        await created.close();
       },
     };
   };
-  return { factory, loader, simulator: () => simulator };
+  return { factory, loader, leafStore, claimLeaves, simulator: () => simulator };
 }
 
 export type HermeticBase = Pick<SyncDependencies, 'connect' | 'log'>;
