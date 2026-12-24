@@ -14,29 +14,27 @@
  * `{dir}` is a temporary folder of the run and `{port}` the port of its database.
  */
 
-const { spawnSync } = require('node:child_process');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
+const { setTimeout: sleepFor } = require('node:timers/promises');
+const { runCommand } = require('./command');
 
 const WAIT_MS = 1000;
 const DATABASE_TRIES = 60;
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const sleep = (ms, stop) => sleepFor(ms, undefined, { signal: stop });
 
-function execute(command, args, { cwd, env, quiet, input } = {}) {
-  const stdio = quiet ? ['pipe', 'pipe', 'pipe'] : ['ignore', 'inherit', 'inherit'];
-  const result = spawnSync(command, args, { cwd, env, input, stdio, encoding: 'utf8' });
-  if (result.status !== 0) {
-    throw new Error(`${command} ${args.join(' ')} failed: ${result.error?.message ?? result.stderr ?? result.status}`);
-  }
-  return result.stdout ?? '';
+async function execute(command, args, options) {
+  const { code, stdout, stderr } = await runCommand(command, args, options);
+  if (code !== 0) throw new Error(`${command} ${args.join(' ')} failed: ${stderr || code}`);
+  return stdout;
 }
 
 // Holds the port; waits while another start does.
-async function hold(port, log, wait = WAIT_MS) {
-  for (let isTold = false; ; await sleep(wait)) {
+async function hold(port, log, wait = WAIT_MS, stop) {
+  for (let isTold = false; ; await sleep(wait, stop)) {
     const server = net.createServer();
     const error = await new Promise((resolve) => {
       server.once('error', resolve);
@@ -49,27 +47,30 @@ async function hold(port, log, wait = WAIT_MS) {
   }
 }
 
-async function startDatabase(image, name, exec, wait) {
+async function startDatabase(image, name, exec, wait, stop) {
   const settings = ['USER', 'PASSWORD', 'DB'].flatMap((key) => ['-e', `POSTGRES_${key}=wallet`]);
-  exec('docker', ['run', '-d', '--name', name, ...settings, '-p', '127.0.0.1::5432', image], { quiet: true });
-  for (let left = DATABASE_TRIES; ; await sleep(wait)) {
+  await exec('docker', ['run', '-d', '--name', name, ...settings, '-p', '127.0.0.1::5432', image], { quiet: true });
+  for (let left = DATABASE_TRIES; ; await sleep(wait, stop)) {
     try {
       // Over TCP: the server that only sets the database up does not listen there.
-      exec('docker', ['exec', name, 'pg_isready', '-h', '127.0.0.1', '-U', 'wallet'], { quiet: true });
+      await exec('docker', ['exec', name, 'pg_isready', '-h', '127.0.0.1', '-U', 'wallet'], { quiet: true });
       break;
     } catch (error) {
       if (!--left) throw error;
     }
   }
-  return exec('docker', ['port', name, '5432/tcp'], { quiet: true }).trim().split(':').pop();
+  return (await exec('docker', ['port', name, '5432/tcp'], { quiet: true })).trim().split(':').pop();
 }
 
 // Adds the line for `host` when none is there, and returns what removes it.
 function addHost(host, file) {
   const line = `127.0.0.1 ${host} # heavy test run`;
   const lines = () => fs.readFileSync(file, 'utf8').split('\n');
-  const isThere = lines().some((entry) => entry.split('#')[0].trim().split(/\s+/).slice(1).includes(host));
-  if (isThere) return () => undefined;
+  const there = lines()
+    .map((entry) => entry.split('#')[0].trim().split(/\s+/))
+    .find(([, ...names]) => names.includes(host));
+  if (there && there[0] !== '127.0.0.1') throw new Error(`${file} leads ${host} to ${there[0]}, not to 127.0.0.1`);
+  if (there) return () => undefined;
   try {
     fs.appendFileSync(file, `${lines().at(-1) ? '\n' : ''}${line}\n`);
   } catch (error) {
@@ -86,19 +87,20 @@ function addHost(host, file) {
 
 /**
  * Makes what `need` names. Every step registers its removal in `undo` before or as it is made, so the caller can clean
- * up after a failure halfway. Returns the environment of the commands and `fill` for the placeholders.
+ * up after a failure halfway. `stop` (an AbortSignal) ends the step it meets, never a removal. Returns the environment of the commands and `fill` for the placeholders.
  */
 async function prepare(need, undo, options = {}) {
-  const { root, log = console.log, exec = execute, hostsFile = '/etc/hosts', wait = WAIT_MS } = options;
+  const { root, log = console.log, exec = execute, hostsFile = '/etc/hosts', wait = WAIT_MS, stop } = options;
+  const make = (command, args, settings) => exec(command, args, { ...settings, stop });
   const id = `heavy-run-${crypto.randomBytes(4).toString('hex')}`;
-  if (need.lock) undo.push(await hold(need.lock, log, wait));
+  if (need.lock) undo.push(await hold(need.lock, log, wait, stop));
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), `${id}-`));
   undo.push(() => fs.rmSync(dir, { recursive: true, force: true }));
   let port = '';
   if (need.postgres) {
     undo.push(() => exec('docker', ['rm', '-f', '-v', id], { quiet: true }));
-    port = await startDatabase(need.postgres, id, exec, wait);
+    port = await startDatabase(need.postgres, id, make, wait, stop);
   }
 
   const fill = (text) => text.replaceAll('{dir}', dir).replaceAll('{port}', port);
@@ -112,9 +114,9 @@ async function prepare(need, undo, options = {}) {
   if (need.compose) {
     const compose = ['compose', '--profile', need.compose.profile];
     undo.push(() => exec('docker', [...compose, 'down', '-v'], { cwd: root, env }));
-    exec('docker', [...compose, 'up', '-d', ...need.compose.up], { cwd: root, env });
+    await make('docker', [...compose, 'up', '-d', ...need.compose.up], { cwd: root, env });
   }
-  if (need.prepare) exec('/bin/sh', ['-c', fill(need.prepare)], { cwd: root, env });
+  if (need.prepare) await make('/bin/sh', ['-c', fill(need.prepare)], { cwd: root, env });
   return { env, fill };
 }
 

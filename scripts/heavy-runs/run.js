@@ -11,7 +11,7 @@
  *
  * test/heavy-runs.json is the one definition: `heavy` is the pattern of the test files no light check runs, and each
  * run has a name, its paths (files or folders), its start command, what it needs (scripts/heavy-runs/prepare.js) and
- * the code of its topic. A heavy test belongs to the run with the longest path that holds it. The command gets the
+ * the code of its topic; `check` is a command that judges the test's result after it. A heavy test belongs to the run with the longest path that holds it. The command gets the
  * files of its run appended. A file of src/ belongs to the runs with the longest code entry that holds it; `central`
  * names the rest of src/, which belongs to no topic.
  *
@@ -19,11 +19,11 @@
  * run without a result yet. The duration is that of the test, without what the start makes and removes.
  */
 
-const { spawn } = require('node:child_process');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { runCommand } = require('./command');
 const { cleanUp, prepare } = require('./prepare');
 
 const ROOT = path.join(__dirname, '..', '..');
@@ -32,6 +32,9 @@ const NEVER = '0,0,0,';
 const RESULT = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)Z,\d+(\.\d+)?,[1-9]\d*,(pass|fail)$/;
 const REPORT = 'heavy-run-report ';
 const NOT_RUN = 70;
+
+// Without the dependencies a command fails before any test: that is no red test.
+const isInstalled = (root = ROOT) => fs.existsSync(path.join(root, 'node_modules', '.package-lock.json'));
 
 const readDefinition = (root = ROOT) => JSON.parse(fs.readFileSync(path.join(root, 'test', 'heavy-runs.json'), 'utf8'));
 
@@ -145,40 +148,22 @@ const quote = (file) => `'${file.replaceAll("'", String.raw`'\''`)}'`;
 const commandOf = (run, files) =>
   [`${run.command} ${files.map(quote).join(' ')}`, ...(run.check ? [run.check] : [])].join(' && ');
 
-// Runs the command in a process group of its own. A signal to the start ends that group, and then there is no code.
-function runCommand(command, env) {
-  return new Promise((resolve, reject) => {
-    const child = spawn(command, {
-      cwd: ROOT,
-      detached: true,
-      env,
-      shell: true,
-      stdio: ['ignore', 'inherit', 'inherit'],
-    });
-    let isStopped = false;
-    const stop = () => {
-      isStopped = true;
-      process.kill(-child.pid, 'SIGTERM');
-    };
-    const signals = ['SIGINT', 'SIGTERM', 'SIGHUP'];
-    for (const signal of signals) process.on(signal, stop);
-    const end = (settle, value) => {
-      for (const signal of signals) process.off(signal, stop);
-      settle(value);
-    };
-    child.on('error', (error) => end(reject, error));
-    child.on('close', (code) => end(resolve, isStopped ? undefined : (code ?? 1)));
-  });
-}
+const SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'];
+const runTest = async (command, env, stop) =>
+  (await runCommand(command, [], { cwd: ROOT, env, shell: true, stop })).code;
 
-async function start(run, files, { need, runs, log, run: execRun = runCommand, prepare: make = prepare }) {
+// A signal to the start ends the step it meets, and what was made is removed before the start ends.
+async function start(run, files, { need, runs, log, run: execRun = runTest, prepare: make = prepare }) {
   const undo = [];
+  const stop = new AbortController();
+  const abort = () => stop.abort(new Error(`${run.name} was stopped: no result`));
+  for (const signal of SIGNALS) process.on(signal, abort);
   try {
     const content = contentOf(run, runs, files);
-    const { env, fill } = await make(need, undo, { root: ROOT, log });
+    const { env, fill } = await make(need, undo, { root: ROOT, log, stop: stop.signal });
     const started = new Date();
-    const code = await execRun(fill(commandOf(run, files)), env);
-    if (code === undefined) throw new Error(`${run.name} was stopped: no result`);
+    const code = await execRun(fill(commandOf(run, files)), env, stop.signal);
+    stop.signal.throwIfAborted();
     const report = {
       test: run.name,
       last_run: `${started.toISOString().slice(0, 19)}Z`,
@@ -188,8 +173,11 @@ async function start(run, files, { need, runs, log, run: execRun = runCommand, p
       content,
     };
     return { code, report };
+  } catch (error) {
+    throw stop.signal.aborted ? stop.signal.reason : error;
   } finally {
     await cleanUp(undo);
+    for (const signal of SIGNALS) process.off(signal, abort);
   }
 }
 
@@ -208,6 +196,7 @@ async function main(args, options = {}) {
   const run = runs.find((entry) => entry.name === args[0]);
   if (!run || args.length > 1)
     throw new Error(`usage: run.js ['<name>'], one of: ${runs.map((entry) => entry.name).join(', ')}`);
+  if (!isInstalled()) throw new Error('the dependencies are missing: run npm ci first');
   const { code, report } = await start(run, assigned.get(run.name), { ...options, need: needs[run.needs], runs, log });
   log(`${REPORT}${JSON.stringify(report)}`);
   return code;
@@ -223,6 +212,7 @@ module.exports = {
   contentOf,
   filesBelow,
   heavyFiles,
+  isInstalled,
   isResult,
   main,
   readDefinition,

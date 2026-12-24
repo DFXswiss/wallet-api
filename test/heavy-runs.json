@@ -39,11 +39,11 @@
     },
     "lnurl": {
       "text": "Docker: a Postgres 16 and an LNURL server of its own. Port 80 of 127.0.0.1 and the line for dfx.swiss in /etc/hosts exist once on a machine, so two starts run one after the other; adding the line needs root",
-      "lock": 47911,
+      "lock": 27911,
       "postgres": "postgres:16",
       "compose": {
         "profile": "lnurl",
-        "up": ["--wait", "lnurl-postgres", "lnurl"]
+        "up": ["--build", "--wait", "lnurl-postgres", "lnurl"]
       },
       "host": "dfx.swiss",
       "env": {
@@ -58,11 +58,11 @@
     },
     "regtest": {
       "text": "Docker: a Postgres 16 and a regtest chain of its own. Port 60401 of 127.0.0.1 exists once on a machine, so two starts run one after the other",
-      "lock": 47912,
+      "lock": 27912,
       "postgres": "postgres:16",
       "compose": {
         "profile": "regtest",
-        "up": ["bitcoind", "electrs"]
+        "up": ["--build", "bitcoind", "electrs"]
       },
       "env": {
         "ENVIRONMENT": "loc",
@@ -125,7 +125,14 @@
       "paths": ["test/send"],
       "command": "npx jest -c jest.sync.config.js --runInBand --coverage=false",
       "needs": "database",
-      "code": ["src/bitcoin", "src/destination", "src/addresses"]
+      "code": [
+        "src/bitcoin",
+        "src/destination",
+        "src/addresses",
+        "src/bitcoin/bitcoin-cancel.ts",
+        "src/bitcoin/bitcoin-send.service.ts",
+        "src/bitcoin/bitcoin-send.store.ts"
+      ]
     },
     {
       "name": "bitcoin speed-up",
@@ -149,7 +156,7 @@
       "paths": ["test/send/bitcoin-speed-up-volume.db-spec.ts"],
       "command": "npx jest -c jest.sync.config.js --runInBand --coverage=false",
       "needs": "database",
-      "code": ["src/bitcoin/bitcoin-speed-up.ts"]
+      "code": ["src/bitcoin/bitcoin-speed-up.ts", "src/bitcoin/package-fee.ts"]
     },
     {
       "name": "bitcoin accounts and receipts",
@@ -224,7 +231,8 @@
         "src/lnurl",
         "src/sync/spark/sign-context.ts",
         "src/sync/spark/sign-bridge.ts",
-        "src/sync/spark/claim-leaves.ts"
+        "src/sync/spark/claim-leaves.ts",
+        "src/sync/spark/spark-address-store.ts"
       ]
     },
     {
@@ -266,7 +274,16 @@
       "paths": ["test/sync/regtest"],
       "command": "npx jest -c jest.regtest.config.js --runInBand",
       "needs": "regtest",
-      "code": ["src/sync/bitcoin", "docker/electrs"]
+      "code": [
+        "src/sync/bitcoin",
+        "src/live-events",
+        "src/bitcoin/bitcoin-cancel.ts",
+        "src/bitcoin/bitcoin-send.service.ts",
+        "src/bitcoin/bitcoin-send.store.ts",
+        "src/bitcoin/bitcoin-speed-up.ts",
+        "src/bitcoin/package-fee.ts",
+        "docker/electrs"
+      ]
     }
   ]
 }
