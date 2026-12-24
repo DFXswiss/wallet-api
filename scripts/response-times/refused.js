@@ -6,7 +6,7 @@
  *
  * Only the owner adds an entry: a refused request of any other endpoint did not do the work of its endpoint and never
  * counts. An entry goes as soon as its endpoint answers a request: update.js stops at such a record, and
- * test/response-times.spec.ts and the cases of test/architecture/endpoints-offline.spec.ts fail.
+ * test/response-times.spec.ts fails, for the ENS entries already when the service accepts ENS switched on.
  */
 
 const REFUSAL = 403;

@@ -4,7 +4,7 @@ import { Test } from '@nestjs/testing';
 import { REFUSED } from '../scripts/response-times/refused';
 import { WalletExceptionFilter } from '../src/common/wallet-exception.filter';
 import { WalletFamilies } from '../src/config/wallet-families';
-import { WalletLookups } from '../src/config/wallet-lookups';
+import { WalletLookupSwitches, WalletLookups } from '../src/config/wallet-lookups';
 import { WalletNetworks } from '../src/config/wallet-networks';
 import { EnsController } from '../src/ens/ens.controller';
 import { EnsService } from '../src/ens/ens.service';
@@ -49,7 +49,14 @@ describe('scripts/response-times', () => {
 });
 
 describe('scripts/response-times/refused.js', () => {
-  it('names only endpoints that refuse also with every switch on: remove the entry of one that answers', async () => {
+  // The next test runs with ENS off, the only position the service accepts. Once it accepts `ens: true`, this test fails:
+  // switch ENS on in the next one and remove the two ENS entries from refused.js if they answer.
+  it('holds the ENS entries only while the service refuses to start with ENS on', () => {
+    const switches = { lnurl: true, ens: true } as unknown as WalletLookupSwitches;
+    expect(() => new WalletLookups(switches)).toThrow('walletLookups.ens must be false');
+  });
+
+  it('names only endpoints that refuse with all else switched on: remove the entry of one that answers', async () => {
     const moduleRef = await Test.createTestingModule({
       controllers: [EnsController, LnurlController],
       providers: [
