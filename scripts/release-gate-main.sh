@@ -30,7 +30,9 @@
 #    of another stack, does not count. None -> pending "not started: gh workflow run full-stack-e2e.yml -R <app repo>
 #    -f branch=staging -f wallet_api=<head>" (the app's input branch defaults to develop);
 # 4. "release review" and 5. "Cloudflare security review": the release records (below). The kind passes -> success; a
-#    fail or a blocked entry -> failure with its fixed reason; no record -> pending.
+#    fail or a blocked entry -> failure with its fixed reason; no record -> pending;
+# 6. "response times": scripts/response-times/check.js judges docs/response-times.csv and the routes of src/ at the head:
+#    red -> failure, else success; its report is in the log of this run.
 #
 # The overall status "release gate" is success only when every item is success, failure when any item is failure, and
 # pending otherwise. Every read that fails makes its item a failure, never a success.
@@ -68,7 +70,9 @@
 # workflow_run.pull_requests, which is empty for a run of a branch.
 #
 # The gate starts nothing: no workflow, no heavy suite, no re-run; its only write besides statuses is the cancel of its
-# own verdict run. It reads GitHub through the API only and runs no code of a pull request.
+# own verdict run. It reads GitHub through the API only and runs no code of a pull request: the files of the head are
+# data for the check of the default branch, and the TypeScript parser that check needs is the archive package-lock.json
+# of the default branch names, taken only with the sha512 it states.
 #
 # Environment: REPO (owner/name), GH_TOKEN (for gh), RUN_URL (the target URL of the statuses), RUN_ID (this run),
 # RELEASE_RECORDERS, APP_REPO (default DFXswiss/app), CANCEL_WAIT (seconds the verdict run waits for its cancel,
@@ -88,7 +92,8 @@ E2E_PATH=".github/workflows/${E2E_WORKFLOW}"
 E2E_ITEM='Full-stack E2E'
 KINDS=('release-review' 'cloudflare-security-review')
 KIND_ITEMS=('release review' 'Cloudflare security review')
-ITEMS=("${LIGHT_ITEM}" "${HEAVY_JOBS[@]}" "${E2E_ITEM}" "${KIND_ITEMS[@]}")
+TIMES_ITEM='response times'
+ITEMS=("${LIGHT_ITEM}" "${HEAVY_JOBS[@]}" "${E2E_ITEM}" "${KIND_ITEMS[@]}" "${TIMES_ITEM}")
 MARKER='<!-- A38-RELEASE-RECORD:v1 '
 sep=$'\x1f'
 
@@ -465,6 +470,48 @@ records() {
   done
 }
 
+# typescript_parser <directory>: node_modules/typescript of the checkout; a missing one is unpacked from the archive of
+# package-lock.json (no install, no script of a package), checked against its sha512 first.
+typescript_parser() {
+  local dir="$1" entry='.packages["node_modules/typescript"]' url integrity
+  [ ! -d node_modules/typescript ] || return 0
+  url=$(jq -er "${entry}.resolved | select(startswith(\"https://registry.npmjs.org/\"))" package-lock.json) || return 1
+  integrity=$(jq -er "${entry}.integrity | select(startswith(\"sha512-\"))" package-lock.json) || return 1
+  curl -fsS --max-time 60 -o "${dir}/typescript.tgz" "${url}" || return 1
+  [ "sha512-$(openssl dgst -sha512 -binary "${dir}/typescript.tgz" | base64 -w 0)" = "${integrity}" ] || return 1
+  mkdir -p "${dir}/typescript" node_modules || return 1
+  tar -xzf "${dir}/typescript.tgz" -C "${dir}/typescript" --strip-components=1 || return 1
+  mv "${dir}/typescript" node_modules/typescript
+}
+
+# response_times <sha>: the item of docs/response-times.csv. The report goes to the log with every line prefixed, since
+# it may name text of the head's files; the message (its first line) holds only fixed words and counts.
+response_times() {
+  local sha="$1" dir report message code=0
+  dir=$(mktemp -d)
+  mkdir "${dir}/head"
+  if ! gh api "repos/${REPO}/tarball/${sha}" > "${dir}/head.tgz" ||
+    ! tar -xzf "${dir}/head.tgz" -C "${dir}/head" --strip-components=1 ||
+    [ -n "$(find "${dir}/head/src" "${dir}/head/docs" -type l 2>&1)" ]; then
+    item "${TIMES_ITEM}" failure "the files of the head could not be read"
+  elif ! typescript_parser "${dir}"; then
+    item "${TIMES_ITEM}" failure "the TypeScript parser of package-lock.json could not be loaded"
+  else
+    report=$(node scripts/response-times/check.js --root "${dir}/head" 2>&1) || code=$?
+    sed 's/^/| /' <<< "${report}"
+    message="${report%%$'\n'*}"
+    # anything but the message of a finished check, also a crash of node, is no judgement
+    if ! [[ "${message}" =~ ^[0-9]+\ of\ [0-9]+\ endpoints\ due ]] || [ "${code}" -gt 1 ]; then
+      item "${TIMES_ITEM}" failure "not judged: the file or the routes of the code cannot be read"
+    elif [ "${code}" -eq 1 ]; then
+      item "${TIMES_ITEM}" failure "${message}"
+    else
+      item "${TIMES_ITEM}" success "${message}"
+    fi
+  fi
+  rm -rf "${dir}"
+}
+
 # judge <number> <sha>: fills the items of one pull request.
 judge() {
   item_state=()
@@ -479,6 +526,7 @@ judge() {
   workflow_items "${HEAVY_WORKFLOW}" "$2" "workflow_dispatch" "" "${HEAVY_JOBS[@]}"
   e2e_item "$2"
   records "$1" "$2"
+  response_times "$2"
 }
 
 # rank <state>: failure 2, pending 1, success 0 (the worse state wins when pull requests share a head).

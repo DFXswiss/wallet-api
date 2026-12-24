@@ -29,6 +29,7 @@ export const RELEASE_STATUS_NAMES = [
   'release gate / Full-stack E2E',
   'release gate / release review',
   'release gate / Cloudflare security review',
+  'release gate / response times',
 ];
 
 // The platform's GitHub App (its login as GitHub shows it; the App `dfx-agent` of DFXswiss/agent): its comments are no

@@ -6,7 +6,7 @@ import { join } from 'path';
 const SCRIPTS = join(__dirname, '..', 'scripts', 'response-times');
 
 describe('scripts/response-times', () => {
-  it.each(['update.test.js', 'routes.test.js'])(
+  it.each(['update.test.js', 'routes.test.js', 'touched.test.js', 'check.test.js', 'measure.test.js'])(
     'passes every case of %s',
     (file) => {
       const result = spawnSync(process.execPath, ['--test', join(SCRIPTS, file)], { encoding: 'utf8' });

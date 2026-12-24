@@ -20,6 +20,7 @@ import {
 import { decodeSparkAddress } from '../../src/addresses/spark-address';
 import { VALID_SPARK_ADDRESS } from '../spark-address.fixtures';
 import { BOLT11_INVOICE } from '../spark/bolt11.fixtures';
+import { responseTimeLogger } from '../response-time-logger';
 import { signSparkMessage } from '../spark-identity-proof.fixtures';
 import { allFamiliesOn } from '../wallet-families.fixtures';
 import {
@@ -182,6 +183,11 @@ type Context = {
    * and a queued payment of the account refuses every further prepare (409 `PaymentUnresolved`).
    */
   ultraPrepareBody: () => Promise<unknown>;
+  /**
+   * Sends the request of the first case of another route, for a case that needs what that one stores, and gives
+   * `body`. So every endpoint passes alone, in any order (scripts/response-times/measure.js runs one at a time).
+   */
+  after: (route: string, body?: unknown) => Promise<unknown>;
 };
 
 function cases(context: Context): Case[] {
@@ -1019,8 +1025,7 @@ function cases(context: Context): Case[] {
       json: { credential: `dfxh_${'A'.repeat(43)}` },
     },
     // Fiat balances of the linked DFX account (feature fiatBalances, switched on for this test): from the database only.
-    // Here, after the link above made the stored link active again, so the case reads the whole answer with the synced
-    // balances (storeFiatRows), and before the unlink below.
+    // The case links the account first, so it reads the whole answer with the synced balances (storeFiatRows).
     {
       route: 'GET /v1/wallet/fiat',
       label: 'fiat balances',
@@ -1028,6 +1033,7 @@ function cases(context: Context): Case[] {
       method: 'GET',
       path: '/v1/wallet/fiat',
       session: true,
+      json: () => context.after('PUT /v1/wallet/dfx-link'),
     },
     // The same route with the `fiatBalances` feature switched off: refused before the session.
     {
@@ -1184,7 +1190,7 @@ function cases(context: Context): Case[] {
     },
 
     // The e-mail login (features emailPasswordLogin and passwordWallet, switched on for this test): the database of
-    // this service only. The cases run in this order: the registration creates the account the login signs in to.
+    // this service only.
     {
       route: 'POST /v1/wallet/email/prelogin',
       label: 'parameters of the login proof',
@@ -1222,7 +1228,11 @@ function cases(context: Context): Case[] {
       status: 200,
       method: 'POST',
       path: '/v1/wallet/email/login',
-      json: { email: 'architecture@example.com', loginProof: EMAIL_LOGIN_PROOF },
+      json: () =>
+        context.after('POST /v1/wallet/email/register', {
+          email: 'architecture@example.com',
+          loginProof: EMAIL_LOGIN_PROOF,
+        }),
     },
     {
       // The right current proof reaches the replacement of the slots, which the account (no stored seed yet) refuses.
@@ -1306,7 +1316,11 @@ function cases(context: Context): Case[] {
       method: 'POST',
       path: '/v1/wallet/wallets/descriptor',
       session: true,
-      json: { blockchain: 'BitcoinRegtest', descriptor: `wpkh(${WATCH_ONLY_KEY}/<0;1>/*)` },
+      json: () =>
+        context.after('POST /v1/wallet/wallets/xpub', {
+          blockchain: 'BitcoinRegtest',
+          descriptor: `wpkh(${WATCH_ONLY_KEY}/<0;1>/*)`,
+        }),
     },
     {
       route: 'POST /v1/wallet/wallets/xpub/candidates',
@@ -1557,8 +1571,15 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
         clientRequestId: '00000000-0000-4000-8000-0000000005d1',
       };
     },
-    // The payment the prepare case stored; two of the test keys sign it, as two devices would.
+    after: async (route, body) => {
+      const first = cases(context()).find((entry) => entry.route === route) as Case;
+      const json = typeof first.json === 'function' ? await (first.json as () => Promise<unknown>)() : first.json;
+      await call(first, json);
+      return body;
+    },
+    // A payment prepared for this case; two of the test keys sign it, as two devices would.
     ultraBody: async (route) => {
+      await context().after('POST /v1/wallet/ultra/:blockchain/prepare');
       const [prepared] = await app.get(DataSource).query(
         `SELECT "id", "psbt" FROM "bitcoin_prepared_payment" WHERE "multisig_descriptor_id" = $1
            ORDER BY "created_at" DESC LIMIT 1`,
@@ -1618,7 +1639,7 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
       .overrideProvider(WalletLookups)
       .useValue(new WalletLookups({ lnurl: true, ens: false }))
       .compile();
-    app = moduleRef.createNestApplication({ bodyParser: false, logger: false });
+    app = moduleRef.createNestApplication({ bodyParser: false, logger: responseTimeLogger() });
     configureWalletApp(app, 'loc', process.env.PASSKEY_ORIGIN);
     await app.listen(0, '127.0.0.1');
     baseUrl = (await app.getUrl()).replace('[::1]', '127.0.0.1');
@@ -1859,7 +1880,7 @@ async function storeSparkRows(dataSource: DataSource): Promise<void> {
 
 /**
  * Synced EUR and CHF balances of the test account's DFX link. The link is stored `refused` (no credential), so the case
- * `PUT /v1/wallet/dfx-link` links it again and the fiat case after it reads its whole answer.
+ * `PUT /v1/wallet/dfx-link` links it again; the fiat case sends that request first and reads its whole answer.
  */
 async function storeFiatRows(dataSource: DataSource): Promise<void> {
   await dataSource.query(`INSERT INTO dfx_link (wallet_account_id, state) VALUES ($1, 'refused')`, [ACCOUNT_ID]);

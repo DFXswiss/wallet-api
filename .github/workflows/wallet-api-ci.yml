@@ -213,3 +213,12 @@ jobs:
           cache: npm
       - run: npm ci --no-audit --no-fund
       - run: npm test
+      # Compares code and rows of the head with develop (CONTRIBUTING.md, "Affected tests and response times").
+      - name: Response times of the touched endpoints
+        run: |
+          if [ "${GITHUB_EVENT_NAME}" != "workflow_dispatch" ]; then
+            echo "Only the run of a pull request is checked."
+            exit 0
+          fi
+          git fetch --quiet --no-tags --unshallow origin "${GITHUB_REF}" "+refs/heads/develop:refs/remotes/origin/develop"
+          node scripts/response-times/check.js --base origin/develop

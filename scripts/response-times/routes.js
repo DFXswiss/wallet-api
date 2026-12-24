@@ -55,9 +55,9 @@ function joinPath(...parts) {
   return `/${joined}`.replace(/:(\w+)/g, '{$1}');
 }
 
-function routesOfSource(text, fileName, prefix) {
-  const source = ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest, true);
-  const routes = [];
+// Every route of a parsed source file with the method that answers it.
+function handlersOfSource(source, prefix) {
+  const handlers = [];
 
   const visit = (node) => {
     ts.forEachChild(node, visit);
@@ -66,19 +66,26 @@ function routesOfSource(text, fileName, prefix) {
     if (!controller) return;
     const bases = pathsOf(controller.args[0]);
 
-    for (const member of node.members.filter(ts.isMethodDeclaration)) {
-      const calls = decoratorCalls(member);
+    for (const handler of node.members.filter(ts.isMethodDeclaration)) {
+      const calls = decoratorCalls(handler);
       // A record names the method of its request, so a row for every method at once could never be filled.
-      if (calls.some((call) => call.name === 'All')) throw new Error(`cannot give @All one row in ${fileName}`);
+      if (calls.some((call) => call.name === 'All')) throw new Error(`cannot give @All one row in ${source.fileName}`);
       const route = calls.find((call) => Object.hasOwn(METHODS, call.name));
       if (!route) continue;
       for (const base of bases) {
-        for (const sub of pathsOf(route.args[0])) routes.push(`${METHODS[route.name]} ${joinPath(prefix, base, sub)}`);
+        for (const sub of pathsOf(route.args[0])) {
+          handlers.push({ route: `${METHODS[route.name]} ${joinPath(prefix, base, sub)}`, handler });
+        }
       }
     }
   };
   visit(source);
-  return routes;
+  return handlers;
+}
+
+function routesOfSource(text, fileName, prefix) {
+  const source = ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest, true);
+  return handlersOfSource(source, prefix).map(({ route }) => route);
 }
 
 function setupValue(text, pattern) {
@@ -96,16 +103,19 @@ function documentationRoutes(page) {
   );
 }
 
-function listEndpoints(root) {
-  const setup = fs.readFileSync(path.join(root, 'src/app-setup.ts'), 'utf8');
-  const prefix = setupValue(setup, /setGlobalPrefix\('([^']+)'\)/);
-  const page = setupValue(setup, /SwaggerModule\.setup\('([^']+)'/);
+const readSetup = (root) => fs.readFileSync(path.join(root, 'src/app-setup.ts'), 'utf8');
 
-  const routes = sourceFiles(path.join(root, 'src')).flatMap((file) => {
-    const text = fs.readFileSync(file, 'utf8');
-    return text.includes('@Controller(') ? routesOfSource(text, file, prefix) : [];
-  });
+const prefixOf = (root) => setupValue(readSetup(root), /setGlobalPrefix\('([^']+)'\)/);
+
+function controllerFiles(root) {
+  return sourceFiles(path.join(root, 'src')).filter((file) => fs.readFileSync(file, 'utf8').includes('@Controller('));
+}
+
+function listEndpoints(root) {
+  const prefix = prefixOf(root);
+  const routes = controllerFiles(root).flatMap((file) => routesOfSource(fs.readFileSync(file, 'utf8'), file, prefix));
+  const page = setupValue(readSetup(root), /SwaggerModule\.setup\('([^']+)'/);
   return [...new Set([...routes, ...documentationRoutes(page)])];
 }
 
-module.exports = { listEndpoints, routesOfSource };
+module.exports = { controllerFiles, handlersOfSource, listEndpoints, prefixOf, routesOfSource };

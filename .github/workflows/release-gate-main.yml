@@ -1,7 +1,7 @@
 # Release gate of main (stage 3 of the test and review protocol, CONTRIBUTING.md "Test and review protocol"): posts on
 # the head of every open pull request into main one commit status per item ("release gate / light checks", one per
 # heavy suite, "release gate / Full-stack E2E", "release gate / release review", "release gate / Cloudflare security
-# review") and the overall status "release gate": success only when every item is success, failure when any item
+# review", "release gate / response times") and the overall status "release gate": success only when every item is success, failure when any item
 # fails, pending otherwise (a suite not started yet or still running, a record not posted yet). The judgement is
 # scripts/release-gate-main.sh, which states the items and the record format. Who may record is the Actions repository
 # variable A38_RELEASE_RECORDERS, which only an admin can change (no file of any branch). No job carries the name of a
