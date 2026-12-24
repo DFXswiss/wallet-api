@@ -119,12 +119,20 @@ test('a result of the base is no result of the pull request', (t) => {
   const { check, commit, git } = repository(t);
   commit({ 'src/a/x.ts': '2' });
   git('checkout', '-q', 'develop');
-  const row = { 'docs/test-results.csv': csv(`a,${ago(0)},9.0,1,pass`, 'b,0,0,0,') };
+  const row = { 'docs/test-results.csv': csv(`a,${ago(1000)},9.0,1,pass`, 'b,0,0,0,') };
   commit(row);
   git('checkout', '-q', 'feature');
   commit(row, { isOpen: true });
   assert.equal(check('--base', 'develop').code, 1);
   git('checkout', '-q', '.');
+  git('checkout', '-q', '-b', 'copy');
+  commit(row);
+  git('checkout', '-q', 'develop');
+  // Also when the base has a newer one meanwhile.
+  commit({ 'docs/test-results.csv': csv(`a,${ago(0)},9.0,1,pass`, 'b,0,0,0,') });
+  git('checkout', '-q', 'copy');
+  assert.equal(check('--base', 'develop').code, 1);
+  git('checkout', '-q', 'feature');
   git('merge', '-q', '--no-edit', 'develop');
   assert.equal(check('--base', 'develop').code, 1);
 });
@@ -138,6 +146,8 @@ test('an older green result does not replace a newer red one', (t) => {
   commit(row(2000, 'fail'));
   assert.match(check('--base', 'develop').text, /- a: red/);
   git('revert', '--no-edit', 'HEAD');
+  assert.match(check('--base', 'develop').text, /- a: not renewed after the last change/);
+  commit(row(2000, 'pass'));
   assert.match(check('--base', 'develop').text, /- a: not renewed after the last change/);
   commit(row(1000, 'pass'));
   assert.equal(check('--base', 'develop').code, 0);
@@ -195,6 +205,15 @@ test('an old result that is entered again is no new one', (t) => {
   assert.match(check('--base', 'develop').text, /- a: not renewed after the last change/);
   commit(row(1000, 'pass'));
   assert.equal(check('--base', 'develop').code, 0);
+
+  // No newer result stands against it: a commit held it before the last change.
+  git('checkout', '-q', '-b', 'other', 'develop');
+  commit({ 'src/a/x.ts': '2' });
+  commit(row(3000, 'pass'));
+  git('revert', '--no-edit', 'HEAD');
+  commit({ 'src/a/x.ts': '3' });
+  commit(row(3000, 'pass'), { isOpen: true });
+  assert.match(check('--base', 'develop').text, /- a: not renewed after the last change/);
 });
 
 test('an old result that a merge of the base replaced is no new one when it comes back', (t) => {
