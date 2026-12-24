@@ -1593,7 +1593,9 @@ at least 32 characters), and deletes them with the expired challenge and the exp
 
 The last measured time of every endpoint is in [docs/response-times.csv](docs/response-times.csv): one row per endpoint,
 `duration_ms` measured as [docs/100-ms-rule.md](docs/100-ms-rule.md), section 2 says, `measured_at` in UTC, both empty
-while no such measurement is recorded. The file is renewed from recorded lines, never by hand:
+while no such measurement is recorded: a figure without its time of day is left out. The file covers this API; the sync
+service, a process of its own that answers only its health check and its metrics, has no row. The file is renewed from
+recorded lines, never by hand:
 
 ```sh
 node scripts/response-times/update.js requests.log
@@ -1602,6 +1604,8 @@ node scripts/response-times/update.js requests.log
 The script reads lines with a record `response-time <time> <duration>ms <status> <endpoint>`, replaces a row only with a
 newer record, keeps the other rows and gives an endpoint the code adds a row; `--check` says whether the file is
 current. Only an endpoint the code has reaches the file, with its parameters as `{name}`, so it holds no identifier.
+Refused, failed, aborted, streamed and `HEAD` requests are left out and counted in the output, those over 100 ms on a
+line of their own.
 
 ## Browser access (CORS)
 

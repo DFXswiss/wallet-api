@@ -5,7 +5,7 @@
  *
  * The routes of the controllers below src/ are read from their decorators: the global prefix, the controller's path and
  * the handler's path, as NestJS joins them. Of two routing decorators on one handler the upper one counts, because it
- * is applied last. A decorator this reader cannot resolve is an error, never a missing row. The routes of the API
+ * is applied last. A path this reader cannot resolve is an error, never a missing row. The routes of the API
  * documentation follow from the path src/app-setup.ts gives SwaggerModule.setup.
  */
 
