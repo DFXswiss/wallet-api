@@ -222,3 +222,11 @@ jobs:
           fi
           git fetch --quiet --no-tags --unshallow origin "${GITHUB_REF}" "+refs/heads/develop:refs/remotes/origin/develop"
           node scripts/response-times/check.js --base origin/develop
+      # Reads files and starts no test; the step above fetched develop (CONTRIBUTING.md, "Heavy test runs").
+      - name: Results of the touched heavy test runs
+        run: |
+          if [ "${GITHUB_EVENT_NAME}" != "workflow_dispatch" ]; then
+            echo "Only the run of a pull request is checked."
+            exit 0
+          fi
+          node scripts/heavy-runs/check.js --base origin/develop

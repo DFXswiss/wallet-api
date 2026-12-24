@@ -4,7 +4,7 @@ import { join } from 'path';
 // The heavy test runs (test/heavy-runs.json, docs/test-results.csv) have their tests beside the scripts that start them and enter a result
 // (scripts/heavy-runs/*.test.js, node:test): the definition, the list and the heavy tests of the code agree.
 describe('scripts/heavy-runs', () => {
-  it.each(['run', 'prepare', 'enter'])(
+  it.each(['run', 'prepare', 'enter', 'check'])(
     'passes every case of %s.test.js',
     (name) => {
       const script = join(__dirname, '..', 'scripts', 'heavy-runs', `${name}.test.js`);

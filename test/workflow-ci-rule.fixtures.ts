@@ -23,9 +23,7 @@ export const RELEASE_STATUS_NAMES = [
   // the release gate of main: the overall status and one per item
   'release gate',
   'release gate / light checks',
-  'release gate / Architecture',
-  'release gate / Sync tests',
-  'release gate / Spark tests',
+  'release gate / heavy test runs',
   'release gate / Full-stack E2E',
   'release gate / release review',
   'release gate / Cloudflare security review',
