@@ -131,7 +131,7 @@ function main(args, { log = console.log, now } = {}) {
     const root = take('--root', ROOT);
     const base = take('--base', null);
     const isDue = rest[0] === '--due';
-    if (!root || base === undefined || rest.length > (isDue ? 1 : 0)) {
+    if (!root || base === undefined || base === '' || rest.length > (isDue ? 1 : 0)) {
       throw new Error('usage: check.js [--root <directory>] [--base <commit>] [--due]');
     }
 

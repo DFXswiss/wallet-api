@@ -1,11 +1,11 @@
 test,last_run,duration_seconds,cpu_cores,result
-architecture,0,0,0,
+architecture,2026-12-24T16:59:29Z,28.7,1,pass
 sign-in and sessions,0,0,0,
 wallets and settings,0,0,0,
 bitcoin payments,0,0,0,
 bitcoin speed-up,0,0,0,
 bitcoin speed-up at volume,0,0,0,
-bitcoin accounts and receipts,0,0,0,
+bitcoin accounts and receipts,2026-12-24T16:59:59Z,15.7,1,pass
 bitcoin sync,0,0,0,
 database schema and roles,0,0,0,
 dfx history and fiat balances,0,0,0,

@@ -36,7 +36,7 @@ POST /v1/wallet/email/register,0,0
 GET /v1/wallet/ens/address,0,0
 GET /v1/wallet/ens/name,0,0
 GET /v1/wallet/esplora/{blockchain}/*,0,0
-GET /v1/wallet/events,0,0
+GET /v1/wallet/events,2.0,2026-12-24T17:02:07.613Z
 GET /v1/wallet/fiat,2.0,2026-12-24T16:29:49.712Z
 GET /v1/wallet/health,0,0
 GET /v1/wallet/history,0,0

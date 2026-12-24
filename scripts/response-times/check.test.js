@@ -122,7 +122,7 @@ test('reads the file and the routes below --root, and says so when it cannot', (
     assert.equal(run('--root', root).code, 0);
     assert.deepEqual(run('--root', root, '--due'), { code: 0, text: '' });
 
-    for (const args of [['--root'], ['--base'], ['--all'], ['--due', 'x']])
+    for (const args of [['--root'], ['--base'], ['--base', '', '--root', root], ['--all'], ['--due', 'x']])
       assert.equal(run(...args).code, 2, args.join(' '));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
