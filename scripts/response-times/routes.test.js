@@ -48,9 +48,10 @@ test('gives every path of a list a route and one handler with two routing decora
   ]);
 });
 
-test('ignores a class that is no controller and fails on a path it cannot resolve', () => {
+test('ignores a class that is no controller and fails on a path it cannot resolve and on @All', () => {
   assert.deepEqual(routesOf(`class A { @Get('x') x() {} }`), []);
   assert.throws(() => routesOf(`@Controller(PATH) class A { @Get() x() {} }`), /cannot resolve PATH/);
+  assert.throws(() => routesOf(`@Controller('a') class A { @All() x() {} }`), /cannot give @All one row/);
 });
 
 test('finds the routes of the code and those of the API documentation', () => {

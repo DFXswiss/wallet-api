@@ -21,7 +21,6 @@ const METHODS = {
   Patch: 'PATCH',
   Options: 'OPTIONS',
   Head: 'HEAD',
-  All: 'ALL',
   Sse: 'GET',
 };
 
@@ -68,7 +67,10 @@ function routesOfSource(text, fileName, prefix) {
     const bases = pathsOf(controller.args[0]);
 
     for (const member of node.members.filter(ts.isMethodDeclaration)) {
-      const route = decoratorCalls(member).find((call) => Object.hasOwn(METHODS, call.name));
+      const calls = decoratorCalls(member);
+      // A record names the method of its request, so a row for every method at once could never be filled.
+      if (calls.some((call) => call.name === 'All')) throw new Error(`cannot give @All one row in ${fileName}`);
+      const route = calls.find((call) => Object.hasOwn(METHODS, call.name));
       if (!route) continue;
       for (const base of bases) {
         for (const sub of pathsOf(route.args[0])) routes.push(`${METHODS[route.name]} ${joinPath(prefix, base, sub)}`);
