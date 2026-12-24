@@ -1,5 +1,5 @@
 test,last_run,duration_seconds,cpu_cores,result
-architecture,2026-12-24T16:59:29Z,28.7,1,pass
+architecture,2026-12-24T17:42:04Z,31.1,1,pass
 sign-in and sessions,0,0,0,
 wallets and settings,0,0,0,
 bitcoin payments,0,0,0,
