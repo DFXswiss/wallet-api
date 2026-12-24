@@ -102,6 +102,11 @@ staff member opened every page of the app: the app called only `GET /v1/wallet/c
   307.0 to 313.8 ms for an ordinary payment, and 5.0 to 6.7 ms with the wait set to 0
   (`test/send/bitcoin-speed-up-volume.db-spec.ts` on `e32b3b5`, 300,000 rows per table). No pull request repairs it
   yet: issue #248.
+- Known violations: `POST /v1/wallet/ultra/:blockchain/submit` waits inside the request for the broadcaster of the sync
+  service in the same way (`BitcoinSendService.waitForResult`), for every payment. It took 5,014.3 ms on 2026-12-24
+  (`scripts/response-times/measure.js`, a new database, a work VM of 1 core, no sync service running). This figure
+  shows an outage of the sync service, when the request waits its full 5,000 ms and answers 202 `queued`; the time with
+  the service running is not measured. No pull request repairs it yet.
 - Known violations: `POST /v1/wallet/bitcoin/:blockchain/account` writes on every request (`requestWatchedAddresses`
   in `src/bitcoin/chain/chain.store.ts` sets `last_requested_at`), so its COMMIT waits for the WAL flush; with
   `bitcoinSpeedUp` off one request took 137.1 ms, its COMMIT 123.1 ms with 12 ticks of iowait, once in 70 baseline
