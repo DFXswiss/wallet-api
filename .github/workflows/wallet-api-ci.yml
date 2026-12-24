@@ -213,8 +213,7 @@ jobs:
           cache: npm
       - run: npm ci --no-audit --no-fund
       - run: npm test
-      # A pull request renews the response time of every endpoint it touches (CONTRIBUTING.md, "Heavy tests and response
-      # times"). This compares code and rows of the head with develop; it measures nothing.
+      # Compares code and rows of the head with develop (CONTRIBUTING.md, "Affected tests and response times").
       - name: Response times of the touched endpoints
         run: |
           if [ "${GITHUB_EVENT_NAME}" != "workflow_dispatch" ]; then

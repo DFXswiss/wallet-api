@@ -9,8 +9,8 @@
  *
  * Without an argument it measures what check.js names as due. One run is the cases of one endpoint in
  * test/architecture/endpoints-offline.spec.ts, which starts the whole service and never reaches Production. It has a
- * database of its own on the server ARCHITECTURE_TEST_DATABASE_URL names (its role may create databases), made for the
- * run and dropped after it, and renews one row. So no run needs another one, and two may run at the same time.
+ * database of its own on the server ARCHITECTURE_TEST_DATABASE_URL names (its role may create databases and roles), made for the
+ * run and dropped after it, and renews one row.
  *
  * The service records each request itself (src/common/request-time.ts); update.js enters the record. A measurement in
  * another VM is entered the same way: the records are part of the output, so the log is a source for update.js. An

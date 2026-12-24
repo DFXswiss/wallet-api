@@ -1,9 +1,9 @@
 'use strict';
 
 /*
- * The endpoints a change touches: those whose handler it changes, or a function of src/ the handler calls itself. One
- * step only: what such a function calls in turn does not count, and neither does shared code (CENTRAL), which the
- * report names as a note. What a change causes there is caught by the release check, which wants every row renewed.
+ * The endpoints a change touches: those whose handler, or a function of src/ the handler calls itself, has other code.
+ * The rule: https://github.com/DFXswiss/agent/blob/develop/images/harness/RULES.md#what-a-pull-request-tests-and-measures
+ * The report names changed shared files (CENTRAL) as a note.
  *
  * Both sides are compared as code, function by function: a comment, the layout or a moved file touches nothing. The
  * routes of the API documentation have no handler in src/, so no change touches them.

@@ -25,30 +25,19 @@ in `test/architecture/known-violations.ts`: the check passes with them, fails on
 and fails on every listed one that is gone, so each step of [docs/sync-migration-plan.md](docs/sync-migration-plan.md)
 removes its entries. Nothing may be added to that list. From step 9 of the plan on, the check is part of `npm test`.
 
-## Heavy tests and response times
+## Affected tests and response times
 
-Heavy tests and measurements run one at a time. No change needs a whole heavy suite, and no schedule starts anything.
+The rule is defined once, in DFXswiss/agent: [What a pull request tests and measures](https://github.com/DFXswiss/agent/blob/develop/images/harness/RULES.md#what-a-pull-request-tests-and-measures).
+Here it means:
 
-- **A pull request into `develop` renews what it touches**, and nothing else, however old or empty the rest is. It
-  touches an endpoint when it changes the endpoint's handler or code the handler calls itself (one step), and a heavy
-  test when it changes a file of the test or code of the topic the test belongs to. Further steps and shared code
-  (configuration, common helpers, dependencies, the database layer) touch nothing by themselves; the check names them as
-  a note.
-- **The release pull request `staging` -> `main` needs every row** of `docs/response-times.csv` renewed within the last
-  72 hours; `0` means never measured and is red. The item `release gate / response times` (section "Test and review
-  protocol") checks it.
-- What is touched runs before Review 1, one run at a time, in a test VM of the platform (`test.run`), never on a GitHub
-  runner. The order: finish the code, run and measure what it touches, enter the rows, push, then Review 1 and the light
-  checks on that head. One heavy test runs by its file, for example `npx jest -c jest.sync.config.js --coverage=false
-<file>` with the database [docs/sync-service.md](docs/sync-service.md) names.
-- Every run stands alone: it has its own start command, prepares and removes what it needs, depends on no other run and
-  no order, and renews one row.
-- `node scripts/response-times/check.js --base origin/develop` names what a change touches and has not renewed; the
-  light check `Test` runs the same comparison and measures nothing. Without `--base` it names every row that is due for
-  a release. `node scripts/response-times/measure.js` takes the same `--base`, or endpoints by name, and measures them.
-- A value comes only from the record of a real request, through `measure.js`, or through `update.js` from the log of a
-  run or of Production: never by hand, never estimated. Nobody sends a request that writes or deletes to Production to
-  measure it. A value over 100 ms is entered and named; it turns no check red.
+- The list of the endpoints is `docs/response-times.csv`. `node scripts/response-times/check.js` names the rows that are
+  due for a release, with `--base origin/develop` those of a change; the light check `Test` runs the latter and
+  `release gate / response times` the former.
+- `node scripts/response-times/measure.js ['<endpoint>' ... | --base <commit>]` measures them on the Postgres server of
+  `ARCHITECTURE_TEST_DATABASE_URL` (its role needs `CREATEDB` and `CREATEROLE`). It names an endpoint whose test cases all end refused:
+  its value comes from the log of Production, `node scripts/response-times/update.js <log>`.
+- One database test runs with `npx jest -c jest.sync.config.js --coverage=false <file>`
+  ([docs/sync-service.md](docs/sync-service.md) names its database).
 
 ## Where the logic lives
 
@@ -528,8 +517,8 @@ dispatches `Wallet API CI`,
 whose job Test runs `npm test`, every `*.spec.ts` file of the repository. There is no selection of touched tests, so no
 touched light test can be left out and nothing can fail open; a changed path, a deleted file or a change of the test
 configuration all run the whole light suite. Limit: the `*.db-spec.ts` tests and the architecture check need Postgres
-and are heavy (section "CI start rule"). A touched database test runs alone (section "Heavy tests and response
-times"), and at the latest in stage 3, where the gate requires all three heavy jobs.
+and are heavy (section "CI start rule"). An affected database test runs alone (section "Affected tests and response
+times"); in stage 3 the gate requires all three heavy jobs.
 
 Stage 2, release pull request `develop` -> `staging`: the light checks only, from the push run of its head commit (the
 tip of `develop`; section "Default CI budget"). No review record, no heavy suite.
@@ -546,7 +535,7 @@ Stage 3, release pull request `staging` -> `main`: before every merge, on exactl
    without the A38 review marker (so it is no Review 1 or Review 2 comment), names the head and reports no defect;
 5. the Cloudflare security review of the range from `main` to the head passed (procedure and pass criterion: the
    protocol above);
-6. every endpoint has a readable response time in `docs/response-times.csv` that is at most 72 hours old.
+6. every row of `docs/response-times.csv` is renewed (section "Affected tests and response times").
 
 A new head needs 1 to 5 again (the security review only for the added commits); 6 is judged on its files.
 
@@ -647,12 +636,9 @@ failure. The judgement is `scripts/release-gate-main.sh`:
   every 10 minutes, so between a re-run's start and the next judgement an older `success` status can still stand. An edit within the same second as the comment's creation is invisible (`updated_at` equals
   `created_at`).
 
-- 6: `scripts/response-times/check.js` of the default branch reads `docs/response-times.csv` and the routes of `src/` at
-  the head SHA, as files (no code of the head runs), and measures nothing. A row or a value that is missing, unreadable,
-  in the future or older than 72 hours (`MAX_AGE_HOURS`, the one place of the limit) is a `failure`, as is a head the gate
-  cannot read; the item is never `pending`. A value over 100 ms is no `failure`, but the report in the log of the run
-  always names it. The sweep every 10 minutes judges again, so a time that grows too old turns the
-  item red by itself. New values reach the release through `develop` and `staging` like every change.
+- 6: `scripts/response-times/check.js` of the default branch reads the list and the routes of `src/` at the head SHA as
+  files (no code of the head runs). A red result, or a head the gate cannot read, is a `failure`; the item is never
+  `pending`. The report is in the log of the run.
 
 The gate starts nothing: no heavy suite, no light check, no re-run. Its job `verdict` runs on the release pull
 request's own `pull_request` events into `main` (the verdict run, below; its checkout is the default branch too, never

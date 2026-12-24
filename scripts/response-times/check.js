@@ -7,10 +7,9 @@
  *   node scripts/response-times/check.js --base <commit>              the endpoints the change since <commit> touches
  *   ... --due                                                         only the due endpoints, one per line
  *
- * An endpoint is due, and the check red, when its row or its measured value (0: never measured) is missing, unreadable,
- * in the future or older than MAX_AGE_HOURS. With --base only the endpoints the change touches (touched.js) are judged,
- * and each is due until its time is newer than the one the base has, whatever its age. A value over the bound of 100 ms
- * does not make the check red, nor does a changed shared file; the report always names both.
+ * The rule it checks: https://github.com/DFXswiss/agent/blob/develop/images/harness/RULES.md#what-a-pull-request-tests-and-measures
+ * Any endpoint that is due makes the check red. A value over the bound of 100 ms and a changed shared file do not; the
+ * report always names both.
  *
  * The first line of the report is a message of at most 140 characters that holds only fixed words and counts; the rest
  * is Markdown. scripts/release-gate-main.sh runs this check for a release into main, with --root on the files of the
@@ -23,7 +22,6 @@ const { listEndpoints } = require('./routes');
 const { changeSince } = require('./touched');
 const { BOUND_MS, HEADER, ROOT, byPath } = require('./update');
 
-// The one place of the limit: what is older is red, with no margin taken off.
 const MAX_AGE_HOURS = 72;
 
 const REASONS = {

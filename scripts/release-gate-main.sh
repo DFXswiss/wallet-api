@@ -31,9 +31,8 @@
 #    -f branch=staging -f wallet_api=<head>" (the app's input branch defaults to develop);
 # 4. "release review" and 5. "Cloudflare security review": the release records (below). The kind passes -> success; a
 #    fail or a blocked entry -> failure with its fixed reason; no record -> pending;
-# 6. "response times": scripts/response-times/check.js reads docs/response-times.csv and the routes of src/ at the head
-#    and measures nothing: a value that is missing, unreadable, in the future or older than its limit -> failure, else
-#    success. A value over 100 ms is no failure; the report in the log of this run always names it.
+# 6. "response times": scripts/response-times/check.js judges docs/response-times.csv and the routes of src/ at the head:
+#    red -> failure, else success; its report is in the log of this run.
 #
 # The overall status "release gate" is success only when every item is success, failure when any item is failure, and
 # pending otherwise. Every read that fails makes its item a failure, never a success.
