@@ -36,8 +36,6 @@ Here it means:
 - `node scripts/response-times/measure.js ['<endpoint>' ... | --base <commit>]` measures them on the Postgres server of
   `ARCHITECTURE_TEST_DATABASE_URL` (its role needs `CREATEDB` and `CREATEROLE`). It names an endpoint whose test cases all end refused:
   its value comes from the log of Production, `node scripts/response-times/update.js <log>`.
-- One database test runs with `npx jest -c jest.sync.config.js --coverage=false <file>`
-  ([docs/sync-service.md](docs/sync-service.md) names its database).
 
 ## Where the logic lives
 
@@ -228,6 +226,16 @@ The heavy suites need a Postgres database. They are no required check and start 
   `1799380000000-SparkSendRenew`,
   `1799390000000-SparkSendSignContext`, `1799410000000-SparkSendLookup`, `1799420000000-SparkReceiveFiat`,
   `1799430000000-SparkSwapPackage`, `1799440000000-SparkSendConfirmation`, `1799450000000-SparkLeafKey`).
+
+### Heavy test runs
+
+The rule stands in [DFXswiss/agent](https://github.com/DFXswiss/agent/blob/develop/images/harness/RULES.md#what-a-pull-request-tests-and-measures). Only here:
+
+- List: `docs/test-results.csv`. Definition of the runs: `test/heavy-runs.json`; a new heavy test or folder of `src/` needs
+  its entry there, else the light check Test fails.
+- Start: `node scripts/heavy-runs/run.js '<name>'`, without a name it lists the runs. It needs Docker. Enter the result:
+  `node scripts/heavy-runs/enter.js <log>`.
+- `lightning address registration` needs root for a line in `/etc/hosts`, `waystone acceptance` the tools of a C++ build.
 
 The A38 job inventory (`.github/a38.json`) and the required checks of `.github/pr-guard.json` cover only the four light
 checks; the three heavy suites are listed as exclusions there. The rule that decides which checks start when is the
@@ -516,9 +524,8 @@ Stage 1, feature pull request into `develop`: after the Review 1 record of the h
 dispatches `Wallet API CI`,
 whose job Test runs `npm test`, every `*.spec.ts` file of the repository. There is no selection of touched tests, so no
 touched light test can be left out and nothing can fail open; a changed path, a deleted file or a change of the test
-configuration all run the whole light suite. Limit: the `*.db-spec.ts` tests and the architecture check need Postgres
-and are heavy (section "CI start rule"). An affected database test runs alone (section "Affected tests and response
-times"); in stage 3 the gate requires all three heavy jobs.
+configuration all run the whole light suite. The heavy tests: section
+"Heavy test runs".
 
 Stage 2, release pull request `develop` -> `staging`: the light checks only, from the push run of its head commit (the
 tip of `develop`; section "Default CI budget"). No review record, no heavy suite.

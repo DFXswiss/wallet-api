@@ -1,0 +1,132 @@
+'use strict';
+
+/*
+ * What a heavy test run needs, made for this one run and removed after it. test/heavy-runs.json names it per run:
+ *
+ *   lock      a port of 127.0.0.1 this start holds while the run lasts, because the run uses something that exists once on
+ *             the machine; a second start waits. The system frees the port also when the start is killed
+ *   postgres  the image of a database server of its own, on a free port
+ *   compose   the profile and services of docker-compose.yml, as a project of its own with its own volumes
+ *   host      a name that must lead to 127.0.0.1: a line of /etc/hosts, unless it is there already
+ *   prepare   a command that runs before the test
+ *   env       the environment of the commands; null removes a variable of the caller
+ *
+ * `{dir}` is a temporary folder of the run and `{port}` the port of its database.
+ */
+
+const { spawnSync } = require('node:child_process');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const net = require('node:net');
+const os = require('node:os');
+const path = require('node:path');
+
+const WAIT_MS = 1000;
+const DATABASE_TRIES = 60;
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function execute(command, args, { cwd, env, quiet, input } = {}) {
+  const stdio = quiet ? ['pipe', 'pipe', 'pipe'] : ['ignore', 'inherit', 'inherit'];
+  const result = spawnSync(command, args, { cwd, env, input, stdio, encoding: 'utf8' });
+  if (result.status !== 0) {
+    throw new Error(`${command} ${args.join(' ')} failed: ${result.error?.message ?? result.stderr ?? result.status}`);
+  }
+  return result.stdout ?? '';
+}
+
+// Holds the port; waits while another start does.
+async function hold(port, log, wait = WAIT_MS) {
+  for (let isTold = false; ; await sleep(wait)) {
+    const server = net.createServer();
+    const error = await new Promise((resolve) => {
+      server.once('error', resolve);
+      server.listen({ host: '127.0.0.1', port, exclusive: true }, () => resolve(undefined));
+    });
+    if (!error) return () => new Promise((resolve) => server.close(resolve));
+    if (error.code !== 'EADDRINUSE') throw error;
+    if (!isTold) log(`waiting: another run holds what this one needs (port ${port})`);
+    isTold = true;
+  }
+}
+
+async function startDatabase(image, name, exec, wait) {
+  const settings = ['USER', 'PASSWORD', 'DB'].flatMap((key) => ['-e', `POSTGRES_${key}=wallet`]);
+  exec('docker', ['run', '-d', '--name', name, ...settings, '-p', '127.0.0.1::5432', image], { quiet: true });
+  for (let left = DATABASE_TRIES; ; await sleep(wait)) {
+    try {
+      // Over TCP: the server that only sets the database up does not listen there.
+      exec('docker', ['exec', name, 'pg_isready', '-h', '127.0.0.1', '-U', 'wallet'], { quiet: true });
+      break;
+    } catch (error) {
+      if (!--left) throw error;
+    }
+  }
+  return exec('docker', ['port', name, '5432/tcp'], { quiet: true }).trim().split(':').pop();
+}
+
+// Adds the line for `host` when none is there, and returns what removes it.
+function addHost(host, file) {
+  const line = `127.0.0.1 ${host} # heavy test run`;
+  const lines = () => fs.readFileSync(file, 'utf8').split('\n');
+  const isThere = lines().some((entry) => entry.split('#')[0].trim().split(/\s+/).slice(1).includes(host));
+  if (isThere) return () => undefined;
+  try {
+    fs.appendFileSync(file, `${lines().at(-1) ? '\n' : ''}${line}\n`);
+  } catch (error) {
+    throw new Error(`add "127.0.0.1 ${host}" to ${file} first, this start may not: ${error.message}`);
+  }
+  return () =>
+    fs.writeFileSync(
+      file,
+      lines()
+        .filter((entry) => entry !== line)
+        .join('\n'),
+    );
+}
+
+/**
+ * Makes what `need` names. Every step registers its removal in `undo` before or as it is made, so the caller can clean
+ * up after a failure halfway. Returns the environment of the commands and `fill` for the placeholders.
+ */
+async function prepare(need, undo, options = {}) {
+  const { root, log = console.log, exec = execute, hostsFile = '/etc/hosts', wait = WAIT_MS } = options;
+  const id = `heavy-run-${crypto.randomBytes(4).toString('hex')}`;
+  if (need.lock) undo.push(await hold(need.lock, log, wait));
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `${id}-`));
+  undo.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+  let port = '';
+  if (need.postgres) {
+    undo.push(() => exec('docker', ['rm', '-f', '-v', id], { quiet: true }));
+    port = await startDatabase(need.postgres, id, exec, wait);
+  }
+
+  const fill = (text) => text.replaceAll('{dir}', dir).replaceAll('{port}', port);
+  const env = { ...process.env };
+  if (need.compose) env.COMPOSE_PROJECT_NAME = id;
+  for (const [name, value] of Object.entries(need.env ?? {})) {
+    if (value === null) delete env[name];
+    else env[name] = fill(value);
+  }
+  if (need.host) undo.push(addHost(need.host, hostsFile));
+  if (need.compose) {
+    const compose = ['compose', '--profile', need.compose.profile];
+    undo.push(() => exec('docker', [...compose, 'down', '-v'], { cwd: root, env }));
+    exec('docker', [...compose, 'up', '-d', ...need.compose.up], { cwd: root, env });
+  }
+  if (need.prepare) exec('/bin/sh', ['-c', fill(need.prepare)], { cwd: root, env });
+  return { env, fill };
+}
+
+// Runs every removal, the last one first, also when one fails.
+async function cleanUp(undo, log = console.error) {
+  while (undo.length) {
+    try {
+      await undo.pop()();
+    } catch (error) {
+      log(`not removed: ${error.message}`);
+    }
+  }
+}
+
+module.exports = { addHost, cleanUp, hold, prepare };

@@ -1,0 +1,272 @@
+{
+  "heavy": "-spec\\.ts$|^test/architecture/.*\\.spec\\.ts$",
+  "central": [
+    "src/app-setup.ts",
+    "src/app.module.ts",
+    "src/data-source.ts",
+    "src/main.ts",
+    "src/common",
+    "src/config",
+    "src/database",
+    "src/diagnostics",
+    "src/ens",
+    "src/entities",
+    "src/health",
+    "src/proxy",
+    "src/sync"
+  ],
+  "needs": {
+    "architecture": {
+      "text": "Docker: a Postgres 16 of its own",
+      "postgres": "postgres:16",
+      "env": {
+        "ENVIRONMENT": "loc",
+        "WALLET_SESSION_SECRET": "heavy-run-test-secret-of-32-characters",
+        "ARCHITECTURE_TEST_DATABASE_URL": "postgres://wallet:wallet@127.0.0.1:{port}/wallet"
+      }
+    },
+    "database": {
+      "text": "Docker: a Postgres 16 of its own",
+      "postgres": "postgres:16",
+      "env": {
+        "ENVIRONMENT": "loc",
+        "WALLET_SESSION_SECRET": "heavy-run-test-secret-of-32-characters",
+        "SYNC_TEST_DATABASE_URL": "postgres://wallet:wallet@127.0.0.1:{port}/wallet",
+        "SYNC_TEST_PART": null,
+        "SPEED_UP_BASELINE": null,
+        "SPEED_UP_RUNS": null
+      }
+    },
+    "lnurl": {
+      "text": "Docker: a Postgres 16 and an LNURL server of its own. Port 80 of 127.0.0.1 and the line for dfx.swiss in /etc/hosts exist once on a machine, so two starts run one after the other; adding the line needs root",
+      "lock": 47911,
+      "postgres": "postgres:16",
+      "compose": {
+        "profile": "lnurl",
+        "up": ["--wait", "lnurl-postgres", "lnurl"]
+      },
+      "host": "dfx.swiss",
+      "env": {
+        "ENVIRONMENT": "loc",
+        "WALLET_SESSION_SECRET": "heavy-run-test-secret-of-32-characters",
+        "SYNC_TEST_DATABASE_URL": "postgres://wallet:wallet@127.0.0.1:{port}/wallet",
+        "SYNC_TEST_PART": null,
+        "SPEED_UP_BASELINE": null,
+        "SPEED_UP_RUNS": null,
+        "SPARK_LNURL_TEST_ADDRESS": "127.0.0.1"
+      }
+    },
+    "regtest": {
+      "text": "Docker: a Postgres 16 and a regtest chain of its own. Port 60401 of 127.0.0.1 exists once on a machine, so two starts run one after the other",
+      "lock": 47912,
+      "postgres": "postgres:16",
+      "compose": {
+        "profile": "regtest",
+        "up": ["bitcoind", "electrs"]
+      },
+      "env": {
+        "ENVIRONMENT": "loc",
+        "WALLET_SESSION_SECRET": "heavy-run-test-secret-of-32-characters",
+        "SYNC_TEST_DATABASE_URL": "postgres://wallet:wallet@127.0.0.1:{port}/wallet",
+        "SYNC_TEST_PART": null,
+        "SPEED_UP_BASELINE": null,
+        "SPEED_UP_RUNS": null
+      }
+    },
+    "waystone": {
+      "text": "Docker: a Postgres 16 of its own; the tools of a C++ build for the patched node, which the start builds (scripts/heavy-runs/waystone-inputs.sh)",
+      "postgres": "postgres:16",
+      "prepare": "bash scripts/heavy-runs/waystone-inputs.sh '{dir}'",
+      "env": {
+        "ENVIRONMENT": "loc",
+        "WALLET_SESSION_SECRET": "heavy-run-test-secret-of-32-characters",
+        "SYNC_TEST_DATABASE_URL": "postgres://wallet:wallet@127.0.0.1:{port}/wallet",
+        "SYNC_TEST_PART": null,
+        "SPEED_UP_BASELINE": null,
+        "SPEED_UP_RUNS": null,
+        "WAYSTONE_REGTEST_REQUIRED": "1",
+        "WAYSTONE_BITCOIND": "{dir}/bitcoind",
+        "WAYSTONE_WALLET_BUNDLE": "{dir}/wallet.cjs",
+        "WAYSTONE_SITE": "{dir}/site.mjs"
+      }
+    },
+    "packages": {
+      "text": "a checkout of DFXswiss/packages of its own, which the start makes",
+      "prepare": "git clone -q --depth 1 https://github.com/DFXswiss/packages.git '{dir}/packages' && cd '{dir}/packages' && npm ci --no-audit --no-fund",
+      "env": {
+        "SPARK_DEVICE_PACKAGES": "{dir}/packages"
+      }
+    }
+  },
+  "runs": [
+    {
+      "name": "architecture",
+      "paths": ["test/architecture"],
+      "command": "npx jest -c jest.architecture.config.js --runInBand",
+      "needs": "architecture",
+      "code": ["src/outbound"]
+    },
+    {
+      "name": "sign-in and sessions",
+      "paths": ["test/passkey", "test/email-login", "test/session-reload"],
+      "command": "npx jest -c jest.sync.config.js --runInBand --coverage=false",
+      "needs": "database",
+      "code": ["src/passkey", "src/email-login", "src/session-reload", "src/auth"]
+    },
+    {
+      "name": "wallets and settings",
+      "paths": ["test/wallets", "test/wallet-settings", "test/encrypted-secret", "test/assets"],
+      "command": "npx jest -c jest.sync.config.js --runInBand --coverage=false",
+      "needs": "database",
+      "code": ["src/wallets", "src/wallet", "src/wallet-settings", "src/encrypted-secret", "src/assets"]
+    },
+    {
+      "name": "bitcoin payments",
+      "paths": ["test/send"],
+      "command": "npx jest -c jest.sync.config.js --runInBand --coverage=false",
+      "needs": "database",
+      "code": ["src/bitcoin", "src/destination", "src/addresses"]
+    },
+    {
+      "name": "bitcoin speed-up",
+      "paths": [
+        "test/send/bitcoin-speed-up-accounts.http.db-spec.ts",
+        "test/send/bitcoin-speed-up-views.db-spec.ts",
+        "test/send/bitcoin-speed-up-walks.db-spec.ts",
+        "test/send/bitcoin-speed-up.store.db-spec.ts"
+      ],
+      "command": "npx jest -c jest.sync.config.js --runInBand --coverage=false",
+      "needs": "database",
+      "code": [
+        "src/bitcoin/bitcoin-speed-up.ts",
+        "src/bitcoin/bitcoin-speed-up.dto.ts",
+        "src/bitcoin/bitcoin-speed-up.controller.ts",
+        "src/bitcoin/package-fee.ts"
+      ]
+    },
+    {
+      "name": "bitcoin speed-up at volume",
+      "paths": ["test/send/bitcoin-speed-up-volume.db-spec.ts"],
+      "command": "npx jest -c jest.sync.config.js --runInBand --coverage=false",
+      "needs": "database",
+      "code": ["src/bitcoin/bitcoin-speed-up.ts"]
+    },
+    {
+      "name": "bitcoin accounts and receipts",
+      "paths": ["test/chain", "test/receipts", "test/live-events"],
+      "command": "npx jest -c jest.sync.config.js --runInBand --coverage=false",
+      "needs": "database",
+      "code": [
+        "src/bitcoin/chain",
+        "src/bitcoin/receipt",
+        "src/receipts",
+        "src/live-events",
+        "src/bitcoin/account-view.ts",
+        "src/bitcoin/balance-history.ts",
+        "src/bitcoin/bitcoin-balance-history.controller.ts",
+        "src/bitcoin/bitcoin-balance-history.dto.ts",
+        "src/bitcoin/bitcoin-account.dto.ts"
+      ]
+    },
+    {
+      "name": "bitcoin sync",
+      "paths": ["test/sync/bitcoin"],
+      "command": "npx jest -c jest.sync.config.js --runInBand --coverage=false",
+      "needs": "database",
+      "code": ["src/sync/bitcoin"]
+    },
+    {
+      "name": "database schema and roles",
+      "paths": [
+        "test/sync/schema.db-spec.ts",
+        "test/sync/roles.db-spec.ts",
+        "test/sync/descriptor-account-key.db-spec.ts",
+        "test/sync/bitcoin-cancel-migration.db-spec.ts",
+        "test/sync/bitcoin-sale-migration.db-spec.ts",
+        "test/sync/bitcoin-speed-up-migration.db-spec.ts",
+        "test/sync/fee-histogram-migration.db-spec.ts",
+        "test/sync/fractional-fee-rate-migration.db-spec.ts",
+        "test/sync/ultra-multisig-migration.db-spec.ts"
+      ],
+      "command": "npx jest -c jest.sync.config.js --runInBand --coverage=false",
+      "needs": "database",
+      "code": ["src/migrations", "src/database/database-roles.ts"]
+    },
+    {
+      "name": "dfx history and fiat balances",
+      "paths": ["test/sync/dfx", "test/business-receipts"],
+      "command": "npx jest -c jest.sync.config.js --runInBand --coverage=false",
+      "needs": "database",
+      "code": ["src/dfx-history", "src/sync/dfx", "src/business-receipts", "src/fiat"]
+    },
+    {
+      "name": "portfolio and prices",
+      "paths": ["test/portfolio", "test/sync/prices.db-spec.ts"],
+      "command": "npx jest -c jest.sync.config.js --runInBand --coverage=false",
+      "needs": "database",
+      "code": ["src/portfolio", "src/prices", "src/sync/portfolio", "src/sync/prices"]
+    },
+    {
+      "name": "spark routes",
+      "paths": ["test/spark"],
+      "command": "npx jest -c jest.spark.config.js --runInBand --coverage=false",
+      "needs": "database",
+      "code": ["src/spark"]
+    },
+    {
+      "name": "spark sync and lnurl lookups",
+      "paths": ["test/sync/spark", "test/sync/spark.db-spec.ts", "test/sync/lnurl"],
+      "command": "npx jest -c jest.sync.config.js --runInBand --coverage=false",
+      "needs": "database",
+      "code": [
+        "src/sync/spark",
+        "src/sync/lnurl",
+        "src/lnurl",
+        "src/sync/spark/sign-context.ts",
+        "src/sync/spark/sign-bridge.ts",
+        "src/sync/spark/claim-leaves.ts"
+      ]
+    },
+    {
+      "name": "lightning address registration",
+      "paths": ["test/sync/spark/lightning-address-register.db-spec.ts"],
+      "command": "npx jest -c jest.sync.config.js --runInBand --coverage=false",
+      "needs": "lnurl",
+      "code": [
+        "src/sync/spark/spark-addresses.ts",
+        "src/sync/spark/spark-address-store.ts",
+        "src/sync/spark/lightning-address-name.ts",
+        "docker/lnurl"
+      ]
+    },
+    {
+      "name": "spark device contract",
+      "paths": ["test/contract"],
+      "command": "npx jest -c jest.contract.config.js --runInBand",
+      "needs": "packages",
+      "code": ["src/sync/spark/sign-context.ts", "src/sync/spark/sign-bridge.ts", "src/sync/spark/claim-leaves.ts"]
+    },
+    {
+      "name": "waystone",
+      "paths": ["test/waystone", "test/sync/waystone"],
+      "command": "npx jest -c jest.sync.config.js --runInBand --coverage=false",
+      "needs": "database",
+      "code": ["src/waystone", "src/sync/waystone", "src/waystone/live"]
+    },
+    {
+      "name": "waystone acceptance",
+      "paths": ["test/sync/regtest/waystone-shared.regtest-spec.ts"],
+      "command": "npx jest -c jest.regtest.config.js --runInBand --json --outputFile='{dir}/acceptance.json'",
+      "needs": "waystone",
+      "code": ["src/waystone/live", "src/sync/waystone"],
+      "check": "node scripts/waystone-acceptance-check.mjs '{dir}/acceptance.json'"
+    },
+    {
+      "name": "bitcoin regtest",
+      "paths": ["test/sync/regtest"],
+      "command": "npx jest -c jest.regtest.config.js --runInBand",
+      "needs": "regtest",
+      "code": ["src/sync/bitcoin", "docker/electrs"]
+    }
+  ]
+}
