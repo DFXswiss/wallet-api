@@ -215,6 +215,12 @@ The heavy suites need a Postgres database. They are no required check and start 
   `1799390000000-SparkSendSignContext`, `1799410000000-SparkSendLookup`, `1799420000000-SparkReceiveFiat`,
   `1799430000000-SparkSwapPackage`, `1799440000000-SparkSendConfirmation`, `1799450000000-SparkLeafKey`).
 
+The heavy tests also start in runs by topic, each alone: `node scripts/heavy-runs/run.js '<name>'`, and without a name it
+lists every run with its files and what it needs. `test/heavy-runs.json` is their one definition (name, paths, start
+command), and `docs/test-results.csv` holds the last result of each run, one row per run; a row of zeros is a run without
+a result yet. The light check Test fails when a heavy test belongs to no run or a row is missing or left over
+(`scripts/heavy-runs/run.test.js`).
+
 The A38 job inventory (`.github/a38.json`) and the required checks of `.github/pr-guard.json` cover only the four light
 checks; the three heavy suites are listed as exclusions there. The rule that decides which checks start when is the
 section "CI start rule" below.

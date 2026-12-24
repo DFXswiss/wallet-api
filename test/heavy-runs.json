@@ -1,0 +1,136 @@
+{
+  "heavy": "-spec\\.ts$|^test/architecture/.*\\.spec\\.ts$",
+  "needs": {
+    "architecture": "Postgres 16 that the run wipes: ARCHITECTURE_TEST_DATABASE_URL, ENVIRONMENT=loc, WALLET_SESSION_SECRET (docs/architecture-rule.md)",
+    "database": "Postgres 16 that the run wipes: SYNC_TEST_DATABASE_URL, ENVIRONMENT=loc, WALLET_SESSION_SECRET (docs/sync-service.md, Tests)",
+    "lnurl": "as database, and the LNURL server: npm run lnurl:up, SPARK_LNURL_TEST_ADDRESS, a host entry (docs/sync-service.md, Tests)",
+    "regtest": "as database, and the regtest chain: npm run regtest:up (docs/sync-service.md, Tests)",
+    "waystone": "as database, and the patched node, the wallet bundle and the producer: WAYSTONE_BITCOIND, WAYSTONE_WALLET_BUNDLE, WAYSTONE_SITE (docs/sync-service.md, Tests)",
+    "packages": "a checkout of DFXswiss/packages after npm ci: SPARK_DEVICE_PACKAGES (docs/sync-service.md, Contract test of the sign contexts)"
+  },
+  "runs": [
+    {
+      "name": "architecture",
+      "paths": ["test/architecture"],
+      "command": "npx jest -c jest.architecture.config.js --runInBand",
+      "needs": "architecture"
+    },
+    {
+      "name": "sign-in and sessions",
+      "paths": ["test/passkey", "test/email-login", "test/session-reload"],
+      "command": "npx jest -c jest.sync.config.js --runInBand --coverage=false",
+      "needs": "database"
+    },
+    {
+      "name": "wallets and settings",
+      "paths": ["test/wallets", "test/wallet-settings", "test/encrypted-secret", "test/assets"],
+      "command": "npx jest -c jest.sync.config.js --runInBand --coverage=false",
+      "needs": "database"
+    },
+    {
+      "name": "bitcoin payments",
+      "paths": ["test/send"],
+      "command": "npx jest -c jest.sync.config.js --runInBand --coverage=false",
+      "needs": "database"
+    },
+    {
+      "name": "bitcoin speed-up",
+      "paths": [
+        "test/send/bitcoin-speed-up-accounts.http.db-spec.ts",
+        "test/send/bitcoin-speed-up-views.db-spec.ts",
+        "test/send/bitcoin-speed-up-walks.db-spec.ts",
+        "test/send/bitcoin-speed-up.store.db-spec.ts"
+      ],
+      "command": "npx jest -c jest.sync.config.js --runInBand --coverage=false",
+      "needs": "database"
+    },
+    {
+      "name": "bitcoin speed-up at volume",
+      "paths": ["test/send/bitcoin-speed-up-volume.db-spec.ts"],
+      "command": "npx jest -c jest.sync.config.js --runInBand --coverage=false",
+      "needs": "database"
+    },
+    {
+      "name": "bitcoin accounts and receipts",
+      "paths": ["test/chain", "test/receipts", "test/live-events"],
+      "command": "npx jest -c jest.sync.config.js --runInBand --coverage=false",
+      "needs": "database"
+    },
+    {
+      "name": "bitcoin sync",
+      "paths": ["test/sync/bitcoin"],
+      "command": "npx jest -c jest.sync.config.js --runInBand --coverage=false",
+      "needs": "database"
+    },
+    {
+      "name": "database schema and roles",
+      "paths": [
+        "test/sync/schema.db-spec.ts",
+        "test/sync/roles.db-spec.ts",
+        "test/sync/descriptor-account-key.db-spec.ts",
+        "test/sync/bitcoin-cancel-migration.db-spec.ts",
+        "test/sync/bitcoin-sale-migration.db-spec.ts",
+        "test/sync/bitcoin-speed-up-migration.db-spec.ts",
+        "test/sync/fee-histogram-migration.db-spec.ts",
+        "test/sync/fractional-fee-rate-migration.db-spec.ts",
+        "test/sync/ultra-multisig-migration.db-spec.ts"
+      ],
+      "command": "npx jest -c jest.sync.config.js --runInBand --coverage=false",
+      "needs": "database"
+    },
+    {
+      "name": "dfx history and fiat balances",
+      "paths": ["test/sync/dfx", "test/business-receipts"],
+      "command": "npx jest -c jest.sync.config.js --runInBand --coverage=false",
+      "needs": "database"
+    },
+    {
+      "name": "portfolio and prices",
+      "paths": ["test/portfolio", "test/sync/prices.db-spec.ts"],
+      "command": "npx jest -c jest.sync.config.js --runInBand --coverage=false",
+      "needs": "database"
+    },
+    {
+      "name": "spark routes",
+      "paths": ["test/spark"],
+      "command": "npx jest -c jest.spark.config.js --runInBand --coverage=false",
+      "needs": "database"
+    },
+    {
+      "name": "spark sync and lnurl lookups",
+      "paths": ["test/sync/spark", "test/sync/spark.db-spec.ts", "test/sync/lnurl"],
+      "command": "npx jest -c jest.sync.config.js --runInBand --coverage=false",
+      "needs": "database"
+    },
+    {
+      "name": "lightning address registration",
+      "paths": ["test/sync/spark/lightning-address-register.db-spec.ts"],
+      "command": "npx jest -c jest.sync.config.js --runInBand --coverage=false",
+      "needs": "lnurl"
+    },
+    {
+      "name": "spark device contract",
+      "paths": ["test/contract"],
+      "command": "npx jest -c jest.contract.config.js --runInBand",
+      "needs": "packages"
+    },
+    {
+      "name": "waystone",
+      "paths": ["test/waystone", "test/sync/waystone"],
+      "command": "npx jest -c jest.sync.config.js --runInBand --coverage=false",
+      "needs": "database"
+    },
+    {
+      "name": "waystone acceptance",
+      "paths": ["test/sync/regtest/waystone-shared.regtest-spec.ts"],
+      "command": "WAYSTONE_REGTEST_REQUIRED=1 npx jest -c jest.regtest.config.js --runInBand",
+      "needs": "waystone"
+    },
+    {
+      "name": "bitcoin regtest",
+      "paths": ["test/sync/regtest"],
+      "command": "npx jest -c jest.regtest.config.js --runInBand",
+      "needs": "regtest"
+    }
+  ]
+}
