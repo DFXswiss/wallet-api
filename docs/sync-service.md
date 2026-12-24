@@ -1027,10 +1027,10 @@ What it does:
   a simulated Lightning node), and transfer packages to the receiver's identity (Spark) or to the pinned mainnet SSP
   identity (Lightning), with three simulated operators (threshold 2, under the public keys of the mainnet operators,
   which the device pins; the simulator holds none of their private keys) and no leaves. Nothing of them reaches a
-  network; a pasted address or invoice of the real network is paid only inside the simulator's ledger. The device
-  (`@dfx.swiss/wallet` 2.0.0-beta.5 and later) signs the Lightning receive and the operator login, but refuses a claim
-  or a transfer package without leaves (`invalid-request`), so a claim and a send through the simulator end refused
-  until it hands out simulated leaves.
+  network; a pasted address or invoice of the real network is paid only inside the simulator's ledger. The device signs
+  the operator login and the Lightning receive. A claim and a send do not complete in the hermetic sync service:
+  without leaves there is no sign context, so the sync service ends both with `sign-context` before a device signs. The
+  device itself refuses a claim without leaves (`invalid-request`) and a package without leaves (`policy`).
 - **Ledger.** One document in `SPARK_STORAGE`: the table `spark_simulator_ledger` of its Postgres database (created on
   first use, one row locked per transaction), or the file `spark-simulator-ledger.json` of its directory. It must be a
   database of its own, never the one of wallet-api or of the sync service.
