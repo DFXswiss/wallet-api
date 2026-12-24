@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
-const { listEndpoints, routesOfSource } = require('./routes');
+const { listEndpoints, listStreams, routesOfSource } = require('./routes');
 const { ROOT } = require('./update');
 
 const routesOf = (text) => routesOfSource(text, 'example.controller.ts', 'v1');
@@ -69,6 +69,25 @@ test('fails when src/app-setup.ts names no prefix', () => {
     fs.mkdirSync(path.join(root, 'src'));
     fs.writeFileSync(path.join(root, 'src/app-setup.ts'), '');
     assert.throws(() => listEndpoints(root), /setGlobalPrefix/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('names the event streams of the code', () => {
+  assert.deepEqual(listStreams(ROOT), ['GET /v1/wallet/events']);
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'response-times-'));
+  try {
+    fs.mkdirSync(path.join(root, 'src'));
+    fs.writeFileSync(path.join(root, 'src/app-setup.ts'), `app.setGlobalPrefix('v1');`);
+    fs.writeFileSync(
+      path.join(root, 'src/a.controller.ts'),
+      `@Controller('a') class A {
+        @Sse('x') x() {} @Get('y') @ApiProduces('text/event-stream') y() {} @Get('z') @ApiProduces('text/csv') z() {}
+      }`,
+    );
+    assert.deepEqual(listStreams(root), ['GET /v1/a/x', 'GET /v1/a/y']);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

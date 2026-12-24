@@ -1610,6 +1610,18 @@ parameters as `{name}`, so it holds no identifier. Refused, failed, aborted, str
 records with a time still to come are left out and counted in the output, those over 100 ms on a line of their own
 (without the streams: the time one stays open is no answer time).
 
+`node scripts/response-times/check.js` names every endpoint whose value is missing, unreadable, in the future or older
+than 74 hours, and every value over 100 ms; the release gate of `main` runs it
+([CONTRIBUTING.md](CONTRIBUTING.md), "Heavy tests and response times"). Single due values are entered from one of two
+sources:
+
+- the log of Production, with `update.js` as above; a read (`GET`) without a recent record may be requested once, a
+  request that writes or deletes never;
+- a test: `node scripts/response-times/measure.js ['<endpoint>' ...]` runs only the cases of the due (or the named)
+  endpoints in `test/architecture/endpoints-offline.spec.ts` against the throw-away database
+  `ARCHITECTURE_TEST_DATABASE_URL` and enters what the service recorded. It names the endpoints it got no value for: a
+  case that ends refused, or that needs the case before it, leaves none.
+
 ## Browser access (CORS)
 
 Browsers on the app origin call this API through the DFX API host. CORS allows only the environment's app origin (on

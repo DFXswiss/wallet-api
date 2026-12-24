@@ -25,6 +25,23 @@ in `test/architecture/known-violations.ts`: the check passes with them, fails on
 and fails on every listed one that is gone, so each step of [docs/sync-migration-plan.md](docs/sync-migration-plan.md)
 removes its entries. Nothing may be added to that list. From step 9 of the plan on, the check is part of `npm test`.
 
+## Heavy tests and response times
+
+Heavy tests and measurements run one at a time. No change needs a whole heavy suite.
+
+- Due is only what the pull request touches, what has no result or a red one, and what is older than 74 hours. Only
+  what is due runs, alone or in a small group. A person starts it or orders it; no schedule does.
+- One heavy test runs by its file, for example `npx jest -c jest.sync.config.js --coverage=false <file>` with the
+  database [docs/sync-service.md](docs/sync-service.md) names. A pull request that touches a heavy test, or the code it
+  proves, runs that test on its final state and names the result in its text.
+- `docs/response-times.csv` holds the last measured time of every endpoint. `node scripts/response-times/check.js`
+  names what is due, `node scripts/response-times/measure.js` measures exactly that (or the endpoints it is given) in a
+  test, and `node scripts/response-times/update.js <log>` enters the records of a log of Production. A value comes only
+  from the record of a real request, through these scripts: never by hand, never estimated. Nobody sends a request that
+  writes or deletes to Production to measure it.
+- Only the release pull request `staging` -> `main` turns red for an old or missing time, through the item
+  `release gate / response times` (section "Test and review protocol"); a pull request into `develop` never does.
+
 ## Where the logic lives
 
 Wallet logic, data preparation, and calculations belong in this repository. DFXswiss/app stays a thin client. A pull
@@ -503,8 +520,8 @@ dispatches `Wallet API CI`,
 whose job Test runs `npm test`, every `*.spec.ts` file of the repository. There is no selection of touched tests, so no
 touched light test can be left out and nothing can fail open; a changed path, a deleted file or a change of the test
 configuration all run the whole light suite. Limit: the `*.db-spec.ts` tests and the architecture check need Postgres
-and are heavy (section "CI start rule"). A touched database test runs only by hand (`gh workflow run
-wallet-api-heavy.yml --ref <branch>`), and at the latest in stage 3, where the gate requires all three heavy jobs.
+and are heavy (section "CI start rule"). A touched database test runs alone (section "Heavy tests and response
+times"), and at the latest in stage 3, where the gate requires all three heavy jobs.
 
 Stage 2, release pull request `develop` -> `staging`: the light checks only, from the push run of its head commit (the
 tip of `develop`; section "Default CI budget"). No review record, no heavy suite.
@@ -520,9 +537,10 @@ Stage 3, release pull request `staging` -> `main`: before every merge, on exactl
 4. the release review, one review run of the diff from `main` to the head, is posted on the release pull request
    without the A38 review marker (so it is no Review 1 or Review 2 comment), names the head and reports no defect;
 5. the Cloudflare security review of the range from `main` to the head passed (procedure and pass criterion: the
-   protocol above).
+   protocol above);
+6. every endpoint has a readable response time in `docs/response-times.csv` that is at most 74 hours old.
 
-A new head needs all of it again (the security review only for the added commits).
+A new head needs 1 to 5 again (the security review only for the added commits); 6 is judged on its files.
 
 `.github/workflows/release-gate-main.yml` (workflow "release gate") checks this and posts on the head of every open
 pull request into `main` one commit status per item and the overall status `release gate`. No check, status, job or
@@ -537,6 +555,7 @@ workflow name of the gate contains the protocol's name. The items and their cont
 | `release gate / Full-stack E2E`             | 3: the app's run of the release stack    |
 | `release gate / release review`             | 4: the release-review record             |
 | `release gate / Cloudflare security review` | 5: the cloudflare-security-review record |
+| `release gate / response times`             | 6: `docs/response-times.csv`             |
 
 Each item is `pending` while it is not started ("not started - start by hand: gh workflow run <file> --ref staging";
 for the E2E "not started: gh workflow run full-stack-e2e.yml -R DFXswiss/app -f branch=staging -f wallet_api=<head
@@ -611,7 +630,7 @@ failure. The judgement is `scripts/release-gate-main.sh`:
   recorder list that lets no record count is a `failure`. The release review and the security review put their record
   into their own comment.
 
-  Residuals: a token that may write issues (for example a workflow's `GITHUB_TOKEN` with `issues: write`, or a person
+  Residuals of 4 and 5: a token that may write issues (for example a workflow's `GITHUB_TOKEN` with `issues: write`, or a person
   with triage, maintain or admin) can delete a recorder's `fail` comment; the deletion leaves no trace in the comments,
   so any `pass` counts again. Deleted comments are visible only in the audit log. An account with write access can
   likewise delete a failed workflow run (of the light checks or a heavy suite), so an older successful run of the same
@@ -619,6 +638,14 @@ failure. The judgement is `scripts/release-gate-main.sh`:
   cancel it is a `failure`). The gate judges again on the completion of a run on `staging` (also a cancelled one) and
   every 10 minutes, so between a re-run's start and the next judgement an older `success` status can still stand. An edit within the same second as the comment's creation is invisible (`updated_at` equals
   `created_at`).
+
+- 6: `scripts/response-times/check.js` of the default branch reads `docs/response-times.csv` and the routes of `src/` at
+  the head SHA, as files (no code of the head runs), and measures nothing. A row or a value that is missing, unreadable,
+  in the future or older than 74 hours (`MAX_AGE_HOURS`, the one place of the limit) is a `failure`, as is a head the gate
+  cannot read; the item is never `pending`. A value over 100 ms is no `failure`, but the report in the log of the run
+  always names it. An event stream has no answer time ([docs/100-ms-rule.md](docs/100-ms-rule.md), section 2): its row
+  stays empty, and the report names it. The sweep every 10 minutes judges again, so a time that grows too old turns the
+  item red by itself. New values reach the release through `develop` and `staging` like every change.
 
 The gate starts nothing: no heavy suite, no light check, no re-run. Its job `verdict` runs on the release pull
 request's own `pull_request` events into `main` (the verdict run, below; its checkout is the default branch too, never

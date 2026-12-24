@@ -6,7 +6,8 @@
  * The routes of the controllers below src/ are read from their decorators: the global prefix, the controller's path and
  * the handler's path, as NestJS joins them. Of two routing decorators on one handler the upper one counts, because it
  * is applied last. A path this reader cannot resolve is an error, never a missing row. The routes of the API
- * documentation follow from the path src/app-setup.ts gives SwaggerModule.setup.
+ * documentation follow from the path src/app-setup.ts gives SwaggerModule.setup. listStreams names the handlers that
+ * answer with an event stream (`@Sse` or `@ApiProduces('text/event-stream')`).
  */
 
 const fs = require('node:fs');
@@ -23,6 +24,7 @@ const METHODS = {
   Head: 'HEAD',
   Sse: 'GET',
 };
+const STREAM = 'text/event-stream';
 
 function sourceFiles(directory) {
   return fs.readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
@@ -55,7 +57,11 @@ function joinPath(...parts) {
   return `/${joined}`.replace(/:(\w+)/g, '{$1}');
 }
 
-function routesOfSource(text, fileName, prefix) {
+const isStream = (calls) =>
+  calls.some((call) => call.name === 'Sse' || (call.name === 'ApiProduces' && pathsOf(call.args[0]).includes(STREAM)));
+
+// Only the handlers whose decorators pass `isWanted`.
+function routesOfSource(text, fileName, prefix, isWanted = () => true) {
   const source = ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest, true);
   const routes = [];
 
@@ -71,7 +77,7 @@ function routesOfSource(text, fileName, prefix) {
       // A record names the method of its request, so a row for every method at once could never be filled.
       if (calls.some((call) => call.name === 'All')) throw new Error(`cannot give @All one row in ${fileName}`);
       const route = calls.find((call) => Object.hasOwn(METHODS, call.name));
-      if (!route) continue;
+      if (!route || !isWanted(calls)) continue;
       for (const base of bases) {
         for (const sub of pathsOf(route.args[0])) routes.push(`${METHODS[route.name]} ${joinPath(prefix, base, sub)}`);
       }
@@ -96,16 +102,22 @@ function documentationRoutes(page) {
   );
 }
 
-function listEndpoints(root) {
-  const setup = fs.readFileSync(path.join(root, 'src/app-setup.ts'), 'utf8');
-  const prefix = setupValue(setup, /setGlobalPrefix\('([^']+)'\)/);
-  const page = setupValue(setup, /SwaggerModule\.setup\('([^']+)'/);
+const readSetup = (root) => fs.readFileSync(path.join(root, 'src/app-setup.ts'), 'utf8');
 
-  const routes = sourceFiles(path.join(root, 'src')).flatMap((file) => {
+function controllerRoutes(root, isWanted) {
+  const prefix = setupValue(readSetup(root), /setGlobalPrefix\('([^']+)'\)/);
+  return sourceFiles(path.join(root, 'src')).flatMap((file) => {
     const text = fs.readFileSync(file, 'utf8');
-    return text.includes('@Controller(') ? routesOfSource(text, file, prefix) : [];
+    return text.includes('@Controller(') ? routesOfSource(text, file, prefix, isWanted) : [];
   });
+}
+
+function listEndpoints(root) {
+  const routes = controllerRoutes(root);
+  const page = setupValue(readSetup(root), /SwaggerModule\.setup\('([^']+)'/);
   return [...new Set([...routes, ...documentationRoutes(page)])];
 }
 
-module.exports = { listEndpoints, routesOfSource };
+const listStreams = (root) => [...new Set(controllerRoutes(root, isStream))];
+
+module.exports = { listEndpoints, listStreams, routesOfSource };
