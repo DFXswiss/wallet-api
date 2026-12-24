@@ -215,17 +215,15 @@ The heavy suites need a Postgres database. They are no required check and start 
   `1799390000000-SparkSendSignContext`, `1799410000000-SparkSendLookup`, `1799420000000-SparkReceiveFiat`,
   `1799430000000-SparkSwapPackage`, `1799440000000-SparkSendConfirmation`, `1799450000000-SparkLeafKey`).
 
-The heavy tests also start in runs by topic, each alone: `node scripts/heavy-runs/run.js '<name>'`, and without a name it
-lists every run with its files and what it needs. The start makes what the run needs (its own database, services and
-folder), runs only that test and removes all of it again, also after a failure; two runs may last at the same time, and
-where they need something that exists once on the machine, the second start waits. `test/heavy-runs.json` is their one
-definition (name, paths, start command, needs, and the code of the topic).
+### Heavy test runs
 
-`docs/test-results.csv` holds the last result of each run, one row per run; a row of zeros is a run without a result yet.
-A row comes only from the report of a real run: `node scripts/heavy-runs/enter.js <log>` enters the report line at the
-end of the run's output, a red run as red, and refuses it when the tests or the code of the topic changed since. Nobody
-writes a row by hand. The light check Test fails when a heavy test belongs to no run, a file of `src/` to no topic (or the
-list `central` of the definition), or a row is missing or left over (`scripts/heavy-runs/run.test.js`).
+The rule stands in [DFXswiss/agent](https://github.com/DFXswiss/agent/blob/develop/images/harness/RULES.md#a-pull-request-runs-only-the-tests-it-affects). Only here:
+
+- List: `docs/test-results.csv`. Definition of the runs: `test/heavy-runs.json`; a new heavy test or folder of `src/` needs
+  its entry there, else the light check Test fails.
+- Start: `node scripts/heavy-runs/run.js '<name>'`, without a name it lists the runs. It needs Docker. Enter the result:
+  `node scripts/heavy-runs/enter.js <log>`.
+- `lightning address registration` needs root for a line in `/etc/hosts`, `waystone acceptance` the tools of a C++ build.
 
 The A38 job inventory (`.github/a38.json`) and the required checks of `.github/pr-guard.json` cover only the four light
 checks; the three heavy suites are listed as exclusions there. The rule that decides which checks start when is the
@@ -514,9 +512,8 @@ Stage 1, feature pull request into `develop`: after the Review 1 record of the h
 dispatches `Wallet API CI`,
 whose job Test runs `npm test`, every `*.spec.ts` file of the repository. There is no selection of touched tests, so no
 touched light test can be left out and nothing can fail open; a changed path, a deleted file or a change of the test
-configuration all run the whole light suite. Limit: the `*.db-spec.ts` tests and the architecture check need Postgres
-and are heavy (section "CI start rule"). A touched database test runs only by hand (`gh workflow run
-wallet-api-heavy.yml --ref <branch>`), and at the latest in stage 3, where the gate requires all three heavy jobs.
+configuration all run the whole light suite. The heavy tests: section
+"Heavy test runs".
 
 Stage 2, release pull request `develop` -> `staging`: the light checks only, from the push run of its head commit (the
 tip of `develop`; section "Default CI budget"). No review record, no heavy suite.
