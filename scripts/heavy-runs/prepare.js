@@ -89,7 +89,8 @@ function addHost(host, file) {
 
 /**
  * Makes what `need` names. Every step registers its removal in `undo` before or as it is made, so the caller can clean
- * up after a failure halfway. `stop` (an AbortSignal) ends the step it meets, never a removal.
+ * up after a failure halfway. `stop` (an AbortSignal) ends the step it meets, but never a removal or
+ * `docker run`, which has to end before the container can be removed.
  * Returns the environment of the commands and `fill` for the placeholders.
  */
 async function prepare(need, undo, options = {}) {

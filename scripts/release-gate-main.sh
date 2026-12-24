@@ -75,7 +75,8 @@
 #
 # Environment: REPO (owner/name), GH_TOKEN (for gh), RUN_URL (the target URL of the statuses), RUN_ID (this run),
 # RELEASE_RECORDERS, APP_REPO (default DFXswiss/app), CANCEL_WAIT (seconds the verdict run waits for its cancel,
-# default 300, at most 300). Tested by test/release-gate-main.spec.ts with a stand-in gh.
+# default 300, at most 300), LIST_CHECK_SECONDS (the limit of the check of one list, default 30). Tested by
+# test/release-gate-main.spec.ts with a stand-in gh.
 
 set -euo pipefail
 

@@ -83,25 +83,29 @@ function judgeTouched(definition, text, base, root, now) {
   // was resolved by hand is an own change.
   const commits = [];
   for (const entry of list(git('log', '--diff-merges=remerge', '--format=>%H %P', ...names, `${from}..HEAD`))) {
-    const [hash, ...parents] = /^\n?>([0-9a-f]{40,64}(?: [0-9a-f]{40,64})*)$/.exec(entry)?.[1].split(' ') ?? [];
+    const [hash, ...parents] = /^\n?>([0-9a-f]{40,64}(?: [0-9a-f]{40,64})*) ?$/.exec(entry)?.[1].split(' ') ?? [];
     if (hash) commits.push({ hash, parents, files: [] });
     else commits.at(-1).files.push(entry.replace(/^\n/, ''));
   }
   const isOf = (name) => (file) => runsOf(definition, file).includes(name);
   const open = [...list(git('diff', ...names, 'HEAD')), ...added];
 
-  // A result counts when the commit that entered it holds every own change of the run, also one that was taken back.
+  // A result counts when the commit that entered it holds every own change of the run, also one that was taken back. A
+  // result entered again later is still that of the first time, so every commit that entered it must hold them.
   const isRenewed = (name, row) => {
     if (timeOf(row) <= timeOf(rowAt(from, name))) return false;
     if (row !== rowAt('HEAD', name)) return true;
     if (open.some(isOf(name))) return false;
     const changes = commits.filter(({ files }) => files.some(isOf(name)));
-    return commits.some(({ hash, parents, files }) => {
-      if (!files.includes(FILE) || rowAt(hash, name) !== row) return false;
-      if (parents.some((parent) => rowAt(parent, name) === row)) return false;
+    const entered = commits.filter(
+      ({ hash, parents, files }) =>
+        files.includes(FILE) && rowAt(hash, name) === row && !parents.some((parent) => rowAt(parent, name) === row),
+    );
+    const holdsAll = ({ hash }) => {
       const held = git('rev-list', `${from}..${hash}`).split('\n');
       return changes.every((change) => held.includes(change.hash));
-    });
+    };
+    return entered.length > 0 && entered.every(holdsAll);
   };
 
   const due = [...touched.keys()].flatMap((name) => {

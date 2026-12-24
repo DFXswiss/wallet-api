@@ -153,7 +153,8 @@ const SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'];
 const runTest = async (command, env, stop) =>
   (await runCommand(command, [], { cwd: ROOT, env, shell: true, stop })).code;
 
-// A signal to the start ends the step it meets, and what was made is removed before the start ends.
+// A signal to the start ends the step it meets (`docker run` ends by itself), and what was made is removed before the
+// start ends.
 async function start(run, files, { need, runs, log, run: execRun = runTest, prepare: make = prepare }) {
   const undo = [];
   const stop = new AbortController();

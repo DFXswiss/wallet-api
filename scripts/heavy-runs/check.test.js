@@ -160,6 +160,32 @@ test('what a merge of the base resolves by hand is a change of the pull request'
   assert.equal(check('--base', 'develop').code, 0);
 });
 
+test('an old result that is entered again is no new one', (t) => {
+  const { check, commit, git } = repository(t);
+  const row = (ms, result) => ({ 'docs/test-results.csv': csv(`a,${ago(ms)},9.0,1,${result}`, 'b,0,0,0,') });
+  commit({ 'src/a/x.ts': '2' });
+  commit(row(3000, 'pass'));
+  commit({ 'src/a/x.ts': '3' });
+  commit(row(2000, 'fail'));
+  assert.match(check('--base', 'develop').text, /- a: red/);
+  git('revert', '--no-edit', 'HEAD');
+  assert.match(check('--base', 'develop').text, /- a: not renewed after the last change/);
+  commit(row(1000, 'pass'));
+  assert.equal(check('--base', 'develop').code, 0);
+});
+
+test('a merged history without a common commit counts like every other branch', (t) => {
+  const { check, commit, git } = repository(t);
+  commit({ 'src/a/x.ts': '2' });
+  commit({ 'docs/test-results.csv': csv(`a,${ago(1000)},9.0,1,pass`, 'b,0,0,0,') });
+  git('checkout', '-q', '--orphan', 'other');
+  git('rm', '-rfq', '.');
+  commit({ 'src/a/other.ts': '1' });
+  git('checkout', '-q', 'feature');
+  git('merge', '-q', '--no-edit', '--allow-unrelated-histories', 'other');
+  assert.match(check('--base', 'develop').text, /- a: not renewed after the last change/);
+});
+
 test('a result must follow the changes of every merged branch', (t) => {
   const { check, commit, git } = repository(t);
   const row = (ms) => ({ 'docs/test-results.csv': csv(`a,${ago(ms)},9.0,1,pass`, 'b,0,0,0,') });
