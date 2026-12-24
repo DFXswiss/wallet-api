@@ -79,26 +79,36 @@ function judgeTouched(definition, text, base, root, now) {
   const added = list(git('ls-files', '--others', '--exclude-standard', '-z'));
   const { touched, shared } = touchedBy(definition, [...list(git('diff', ...names, from)), ...added]);
 
-  // The state before the last own change of each run, also of a change that was taken back. A merge of the base brings
-  // changes of others; of a merge only what was resolved by hand is an own change.
-  const beforeLast = new Map();
-  const note = (file, commit) => {
-    for (const name of runsOf(definition, file)) if (!beforeLast.has(name)) beforeLast.set(name, commit);
-  };
-  for (const file of [...list(git('diff', ...names, 'HEAD')), ...added]) note(file, 'HEAD');
-  let commit;
-  const log = git('log', '--topo-order', '--diff-merges=remerge', '--format=>%H', ...names, `${from}..HEAD`);
-  for (const entry of list(log)) {
-    const hash = /^\n?>([0-9a-f]{40,64})$/.exec(entry)?.[1];
-    if (hash) commit = hash;
-    else note(entry.replace(/^\n/, ''), `${commit}^`);
+  // The own commits, each with its parents and files. A merge of the base brings changes of others; of a merge only what
+  // was resolved by hand is an own change.
+  const commits = [];
+  for (const entry of list(git('log', '--diff-merges=remerge', '--format=>%H %P', ...names, `${from}..HEAD`))) {
+    const [hash, ...parents] = /^\n?>([0-9a-f]{40,64}(?: [0-9a-f]{40,64})*)$/.exec(entry)?.[1].split(' ') ?? [];
+    if (hash) commits.push({ hash, parents, files: [] });
+    else commits.at(-1).files.push(entry.replace(/^\n/, ''));
   }
+  const isOf = (name) => (file) => runsOf(definition, file).includes(name);
+  const open = [...list(git('diff', ...names, 'HEAD')), ...added];
+
+  // A result counts when the commit that entered it holds every own change of the run, also one that was taken back.
+  const isRenewed = (name, row) => {
+    if (timeOf(row) <= timeOf(rowAt(from, name))) return false;
+    if (row !== rowAt('HEAD', name)) return true;
+    if (open.some(isOf(name))) return false;
+    const changes = commits.filter(({ files }) => files.some(isOf(name)));
+    return commits.some(({ hash, parents, files }) => {
+      if (!files.includes(FILE) || rowAt(hash, name) !== row) return false;
+      if (parents.some((parent) => rowAt(parent, name) === row)) return false;
+      const held = git('rev-list', `${from}..${hash}`).split('\n');
+      return changes.every((change) => held.includes(change.hash));
+    });
+  };
 
   const due = [...touched.keys()].flatMap((name) => {
     const row = rowsOf(text).get(name);
-    const isRenewed = row !== rowAt(beforeLast.get(name) ?? from, name) && timeOf(row) > timeOf(rowAt(from, name));
     const reason =
-      redOf(row) ?? (timeOf(row) > now ? 'in the future' : isRenewed ? undefined : 'not renewed after the last change');
+      redOf(row) ??
+      (timeOf(row) > now ? 'in the future' : isRenewed(name, row) ? undefined : 'not renewed after the last change');
     return reason ? [{ name, reason }] : [];
   });
   return { touched, shared, due };

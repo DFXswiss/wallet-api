@@ -160,6 +160,31 @@ test('what a merge of the base resolves by hand is a change of the pull request'
   assert.equal(check('--base', 'develop').code, 0);
 });
 
+test('a result must follow the changes of every merged branch', (t) => {
+  const { check, commit, git } = repository(t);
+  const row = (ms) => ({ 'docs/test-results.csv': csv(`a,${ago(ms)},9.0,1,pass`, 'b,0,0,0,') });
+  git('checkout', '-q', '-b', 'side');
+  commit({ 'src/a/side.ts': '1' });
+  git('checkout', '-q', 'feature');
+  commit({ 'src/a/x.ts': '2' });
+  commit(row(4000));
+  assert.equal(check('--base', 'develop').code, 0);
+  git('merge', '-q', '--no-edit', 'side');
+  assert.match(check('--base', 'develop').text, /- a: not renewed after the last change/);
+  commit(row(3000));
+  assert.equal(check('--base', 'develop').code, 0);
+
+  // The result of the other branch, taken over by hand, did not see this one.
+  git('checkout', '-q', 'side');
+  commit(row(2000));
+  git('checkout', '-q', 'feature');
+  assert.throws(() => git('merge', '-q', '--no-edit', 'side'));
+  commit(row(2000));
+  assert.equal(check('--base', 'develop').code, 1);
+  commit(row(1000));
+  assert.equal(check('--base', 'develop').code, 0);
+});
+
 test('a change that was taken back after the run is a change', (t) => {
   const { check, commit, git } = repository(t);
   const row = (ms) => ({ 'docs/test-results.csv': csv(`a,${ago(ms)},9.0,1,pass`, 'b,0,0,0,') });
