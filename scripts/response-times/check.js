@@ -68,15 +68,15 @@ function judge(text, endpoints, now, before) {
 
   const untils = [...rows.values()].flat().map(([name, , , until]) => ({ name, until }));
   const { ignored, wrong } = ignoresOf(untils, now);
+  // To ignore a row takes a row that can be read.
+  for (const name of [...ignored.keys()]) if (reasonOf(rows.get(name), now) === 'unreadable') ignored.delete(name);
 
   const due = [];
   const over = [];
   for (const endpoint of [...endpoints].sort(byPath)) {
     const found = rows.get(endpoint);
     const reason = isWhole ? reasonOf(found, now, before?.(endpoint)) : 'unreadable';
-    // To ignore a row takes a row that can be read.
-    const isIgnored = ignored.has(endpoint) && !['row', 'unreadable'].includes(reason);
-    if (reason && !isIgnored) due.push({ endpoint, reason });
+    if (reason && !ignored.has(endpoint)) due.push({ endpoint, reason });
     for (const [, duration, measuredAt] of found ?? []) {
       if (DURATION.test(duration) && Number(duration) > BOUND_MS) over.push({ endpoint, duration, measuredAt });
     }

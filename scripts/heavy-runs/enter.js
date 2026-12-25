@@ -66,7 +66,10 @@ function enter(text, reports, { names, contentOfRun, now = Date.now() }) {
       throw new Error(`${report.test}: its tests or the code of its topic changed since that run; run it again`);
     }
     entry.row = `${report.test},${values}`;
-    if (report.result === 'pass') entry.until = '';
+  }
+  // Of two reports of one run the last one decides.
+  for (const entry of rows) {
+    if (entry.row.endsWith(',pass') && reports.some(({ test }) => test === entry.name)) entry.until = '';
   }
   return format(rows);
 }

@@ -39,6 +39,11 @@ test('a green result ends the ignoring of its row, a red one leaves it, and igno
     `${HEADER}\na,2026-01-31T08:58:08Z,61.5,4,fail,${until}\nb,0,0,0,,\n`,
   );
   assert.equal(enter(ignored, [report()], options), `${HEADER}\na,2026-01-31T08:58:08Z,61.5,4,pass,\nb,0,0,0,,\n`);
+  const later = report({ last_run: '2026-01-31T09:58:08Z', result: 'fail' });
+  assert.equal(
+    enter(ignored, [report(), later], options),
+    `${HEADER}\na,2026-01-31T09:58:08Z,61.5,4,fail,${until}\nb,0,0,0,,\n`,
+  );
   assert.equal(
     ignore(ignored, { name: 'a', until: '' }, options.names),
     `${HEADER}\na,${OLD},9.0,1,pass,\nb,0,0,0,,\n`,

@@ -106,7 +106,10 @@ test('an ignored row holds nothing back, whatever its value, and the report name
 
   // From its time on the row counts like every other one; a row nobody can read is never ignored.
   assert.deepEqual(dueOf(list(`GET /a,0,0,${ago(0).replace('.000', '')}`)), ['GET /a value']);
-  assert.deepEqual(dueOf(list(`GET /a,x,0,${soon}`)), ['GET /a unreadable']);
+  for (const rows of [[`GET /a,x,0,${soon}`], [`GET /a,0,0,${soon}`, `GET /a,0,0,${soon}`]]) {
+    const [message] = report(judge(list(...rows), ['GET /a'], NOW)).split('\n');
+    assert.equal(message, '1 of 1 endpoints due (1 unreadable); 0 over 100 ms; 0 ignored');
+  }
 });
 
 test('names a wrong time, also in a current row the change does not touch, and ignores nothing for it', () => {

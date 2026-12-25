@@ -134,6 +134,7 @@ function renew(rows, endpoints, records) {
   const next = new Map(
     [...endpoints].sort(byPath).map((e) => [e, rows.get(e) ?? { duration: '', measuredAt: '', until: '' }]),
   );
+  const renewed = new Set();
   const skipped = { incomplete: 0, slow: 0, time: 0, unknown: 0 };
 
   for (const record of records) {
@@ -144,14 +145,19 @@ function renew(rows, endpoints, records) {
       // Of two records of one millisecond the slower one counts, whatever the order of the lines.
       const isSameTime = record.measuredAt === row.measuredAt;
       if (record.measuredAt > row.measuredAt || (isSameTime && record.ms > Number(row.duration))) {
-        // A value within the bound ends the ignoring of its row.
-        const until = record.ms > BOUND_MS ? row.until : '';
-        next.set(record.endpoint, { duration: formatDuration(record.ms), measuredAt: record.measuredAt, until });
+        const value = { duration: formatDuration(record.ms), measuredAt: record.measuredAt };
+        next.set(record.endpoint, { ...value, until: row.until });
+        renewed.add(record.endpoint);
       }
       continue;
     }
     skipped[!isPast ? 'time' : isComplete ? 'unknown' : 'incomplete'] += 1;
     if (record.end !== 'stream' && record.ms > BOUND_MS) skipped.slow += 1;
+  }
+  // A new value within the bound ends the ignoring of its row: the last one, whatever the order of the lines.
+  for (const endpoint of renewed) {
+    const row = next.get(endpoint);
+    if (Number(row.duration) <= BOUND_MS) next.set(endpoint, { ...row, until: '' });
   }
   return { rows: next, skipped };
 }
@@ -253,4 +259,11 @@ module.exports = {
   summarize,
 };
 
-if (require.main === module) process.exitCode = main(process.argv.slice(2));
+if (require.main === module) {
+  try {
+    process.exitCode = main(process.argv.slice(2));
+  } catch (error) {
+    console.error(error.message);
+    process.exitCode = 1;
+  }
+}

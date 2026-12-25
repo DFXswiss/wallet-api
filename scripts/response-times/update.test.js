@@ -153,6 +153,22 @@ describe('renewing the file', () => {
     assert.equal(text, `${[HEADER, ...rows].join('\n')}\n`);
   });
 
+  test('the last value decides whether a row stays ignored, whatever the order of the lines', () => {
+    const before = csv('GET /v1/a/{id},0,0', 'GET /v1/b,0,0', 'POST /v1/b,0,0').replaceAll(/,$/gm, `,${UNTIL}`);
+    const lines = [
+      `response-time ${T1} 5.0ms 200 GET /v1/a/{id}`,
+      `response-time ${T2} 500.0ms 200 GET /v1/a/{id}`,
+      `response-time ${T1} 500.0ms 200 GET /v1/b`,
+      `response-time ${T2} 5.0ms 200 GET /v1/b`,
+      `response-time ${T2} 5.0ms 200 POST /v1/b`,
+      `response-time ${T2} 500.0ms 200 POST /v1/b`,
+    ];
+    const rows = [`GET /v1/a/{id},500.0,${T2},${UNTIL}`, `GET /v1/b,5.0,${T2},`, `POST /v1/b,500.0,${T2},${UNTIL}`];
+    for (const input of [lines, [...lines].reverse()]) {
+      assert.equal(run({ before, input: input.join('\n') }).text, `${[HEADER, ...rows].join('\n')}\n`);
+    }
+  });
+
   test('ignores a row and ends that, without a change of its value', () => {
     const before = csv('GET /v1/a/{id},0,0', `GET /v1/b,500.0,${T1}`, 'POST /v1/b,0,0');
     const ignored = run({ before, args: ['--ignore', 'GET /v1/b', UNTIL] });
@@ -383,5 +399,5 @@ test('runs from the command line', () => {
   const result = spawnSync(process.execPath, [path.join(__dirname, 'update.js'), '--check', 'x'], { encoding: 'utf8' });
 
   assert.equal(result.status, 1);
-  assert.match(result.stderr, /takes no file/);
+  assert.equal(result.stderr, '--check takes no file\n');
 });
