@@ -48,7 +48,7 @@ test('gives every endpoint a run of its own, which renews its row only, and prin
 
   assert.equal(result.code, 0);
   assert.deepEqual(result.asked, ['GET /a/{id}', 'POST /a']);
-  assert.deepEqual(result.csv, [`GET /a,1.0,${OLD}`, `POST /a,7.0,${TIME}`, `GET /a/{id},5.0,${TIME}`]);
+  assert.deepEqual(result.csv, [`GET /a,1.0,${OLD},`, `POST /a,7.0,${TIME},`, `GET /a/{id},5.0,${TIME},`]);
   assert.match(result.output, /^response-time \S+ 5\.04ms 200 GET \/a\/\{id\}$/m);
 });
 
@@ -60,7 +60,7 @@ test('keeps the old time after a refused request or a failed test, names the end
   });
 
   assert.equal(result.code, 1);
-  assert.deepEqual(result.csv, [`GET /a,1.0,${OLD}`, 'POST /a,0,0', `GET /a/{id},6.0,${TIME}`]);
+  assert.deepEqual(result.csv, [`GET /a,1.0,${OLD},`, 'POST /a,0,0,', `GET /a/{id},6.0,${TIME},`]);
   assert.match(result.output, /the test of POST \/a ended with 1: nothing is entered/);
   assert.match(result.output, /not measured, .*:\nGET \/a\nPOST \/a$/);
 });

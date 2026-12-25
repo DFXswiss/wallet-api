@@ -105,7 +105,7 @@ test('is red until the change renews the time of what it touches', () => {
   const service = ['return deep();', 'return deep() + 1;'];
   const red = change({ 'src/a/a.service.ts': service });
   assert.equal(red.code, 1);
-  assert.match(red.text, /^1 of 1 touched endpoints due \(1 not renewed\); 0 over 100 ms\n/);
+  assert.match(red.text, /^1 of 1 touched endpoints due \(1 not renewed\); 0 over 100 ms; 0 ignored\n/);
 
   const row = ['5.0,2026-01-01T00:00:00.000Z', '6.0,2026-01-01T00:00:00.001Z'];
   assert.equal(change({ 'src/a/a.service.ts': service, 'docs/response-times.csv': row }).code, 0);

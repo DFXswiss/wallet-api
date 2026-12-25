@@ -38,6 +38,8 @@ Here it means:
   its value comes from the log of staging or Production, `node scripts/response-times/update.js <log>`.
 - `scripts/response-times/refused.js` names the endpoints that refuse every request on purpose, each with its reason;
   only their 403 is measured. Only the owner adds an entry, and an entry goes as soon as its endpoint answers.
+- The rule also says when a row may be ignored until a time (its last column `ignored_until`). Set and end it with
+  `node scripts/response-times/update.js --ignore '<endpoint>' 2027-01-10T00:00:00Z` and `--unignore '<endpoint>'`.
 
 ## Where the logic lives
 
@@ -240,6 +242,8 @@ The rule stands in [DFXswiss/agent](https://github.com/DFXswiss/agent/blob/devel
   `node scripts/heavy-runs/enter.js <log>`.
 - Check: `node scripts/heavy-runs/check.js` names the runs that are due for a release, with `--base origin/develop`
   those of a change; the light check `Test` runs the latter and `release gate / heavy test runs` the former.
+- Ignore a row until a time: `node scripts/heavy-runs/enter.js --ignore '<name>' 2027-01-10T00:00:00Z`, and end it with
+  `--unignore '<name>'`.
 - `lightning address registration` needs root for a line in `/etc/hosts`, `waystone acceptance` the tools of a C++ build.
 
 The A38 job inventory (`.github/a38.json`) and the required checks of `.github/pr-guard.json` cover only the four light
@@ -645,8 +649,9 @@ failure. The judgement is `scripts/release-gate-main.sh`:
 
 - 2 and 6: `scripts/heavy-runs/check.js` and `scripts/response-times/check.js` of the default branch read the two lists,
   the definition of the runs, the test files and `src/` at the head SHA as files (no code of the head runs). A red
-  result, or a head the gate cannot read, is a `failure`; the items are never `pending`. The reports are in the log of
-  the run. The 100 % coverage thresholds of the Sync and Spark tests are no release condition: only a run of the whole
+  result, or a head the gate cannot read, is a `failure`; the items are never `pending`. Their text names how
+  many rows are ignored and when the first of them counts again; whoever merges compares that time with the clock. The
+  reports are in the log of the run. The 100 % coverage thresholds of the Sync and Spark tests are no release condition: only a run of the whole
   suite can judge them.
 
 The gate starts nothing: no heavy suite, no light check, no re-run. Its job `verdict` runs on the release pull
