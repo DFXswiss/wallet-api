@@ -12,7 +12,7 @@ const { HEADER } = require('./run');
 const NOW = Date.parse('2026-01-31T12:00:00Z');
 const ago = (ms) => `${new Date(NOW - ms).toISOString().slice(0, 19)}Z`;
 const LIMIT = MAX_AGE_HOURS * 3_600_000;
-const csv = (...rows) => `${[HEADER, ...rows].join('\n')}\n`;
+const csv = (...rows) => `${[HEADER, ...rows.map((row) => `${row},`)].join('\n')}\n`;
 const run = (name, paths, code) => ({ name, paths, code, command: 'true', needs: 'nothing' });
 const definition = {
   heavy: String.raw`\.db$`,
@@ -97,7 +97,7 @@ test('a pull request must renew exactly the touched runs, after its last change,
   commit({ 'src/common.ts': '2' });
   const shared = check('--base', 'develop');
   assert.equal(shared.code, 0);
-  assert.match(shared.text, /^0 of 0 touched [^]*## Changed shared files.*\n\n- src\/common\.ts$/);
+  assert.match(shared.text, /^0 of 0 touched [^\n]*; 0 ignored\n[^]*## Changed shared files.*\n\n- src\/common\.ts$/);
 
   commit({ 'src/a/x.ts': '2' });
   const due = check('--base', 'develop');
@@ -333,11 +333,14 @@ test('without a base it judges every row, and what it cannot read is not judged'
   const { check, commit } = repository(t);
   const due = check();
   assert.equal(due.code, 1);
-  assert.match(due.text, /^2 of 2 heavy test runs due\n[^]*\n- a: older than 72 h\n- b: never run$/);
+  assert.match(
+    due.text,
+    /^2 of 2 heavy test runs due; 0 ignored\n[^]*\n- a: older than 72 h\n- b: never run\n\n## Ignored\n\n- none$/,
+  );
   assert.deepEqual(check('--due'), { code: 0, text: 'a\nb' });
   commit({ 'docs/test-results.csv': csv(`a,${ago(0)},9.0,1,pass`, `b,${ago(0)},9.0,1,pass`) });
   assert.equal(check().code, 0);
-  assert.match(check().text, /^0 of 2 heavy test runs due\n[^]*- none$/);
+  assert.match(check().text, /^0 of 2 heavy test runs due; 0 ignored\n[^]*- none$/);
 
   commit({ 'docs/test-results.csv': csv('a,0,0,0,') });
   assert.equal(check().code, 2);
@@ -350,4 +353,72 @@ test('without a base it judges every row, and what it cannot read is not judged'
   assert.match(check().text, /^not judged: [^]*names no heavy test/);
   for (const args of [['x'], ['--due', 'x'], ['--base'], ['--base', ''], ['--root']])
     assert.match(check(...args).text, /usage/);
+});
+
+const ahead = (ms) => ago(-ms);
+const DAY = 86_400_000;
+
+test('an ignored row holds nothing back, whatever its result, and the report names it with its result and time', (t) => {
+  const { check, commit } = repository(t);
+  const list = (...rows) => ({ 'docs/test-results.csv': `${[HEADER, ...rows].join('\n')}\n` });
+  const [soon, late] = [ahead(1000), ahead(30 * DAY)];
+  commit({
+    'src/a/x.ts': '2',
+    'src/b/x.ts': '2',
+    ...list(`a,${ago(LIMIT * 2)},9.0,1,fail,${late}`, `b,0,0,0,,${soon}`),
+  });
+  for (const [args, first] of [
+    [[], '0 of 2 heavy test runs due'],
+    [['--base', 'develop'], '0 of 2 touched heavy test runs due'],
+  ]) {
+    const { code, text } = check(...args);
+    assert.equal(code, 0);
+    assert.equal(text.split('\n')[0], `${first}; 2 ignored, the first until ${soon}`);
+    assert.ok(
+      text.includes(`\n- a: red at ${ago(LIMIT * 2)}, ignored until ${late}\n- b: never run, ignored until ${soon}`),
+    );
+  }
+  assert.deepEqual(check('--due'), { code: 0, text: '' });
+
+  // From its time on the row counts like every other one.
+  commit(list(`a,${ago(LIMIT + 1000)},9.0,1,pass,${ago(0)}`, `b,${ago(0)},9.0,1,fail,${ago(1000)}`));
+  assert.match(check().text, /^2 of 2 heavy test runs due; 0 ignored\n[^]*- a: older than 72 h\n- b: red\n/);
+});
+
+test('a wrong time is red, also in a green row the change does not touch, and ignores nothing', (t) => {
+  const { check, commit } = repository(t);
+  for (const [until, problem] of [
+    [ahead(30 * DAY + 1000), 'is more than 30 days ahead'],
+    ['soon', 'is no time like 2027-01-10T00:00:00Z'],
+  ]) {
+    commit({
+      'docs/test-results.csv': `${[HEADER, `a,${ago(0)},9.0,1,pass,`, `b,${ago(0)},9.0,1,fail,${until}`].join('\n')}\n`,
+    });
+    const release = check();
+    assert.equal(release.code, 1);
+    assert.match(release.text, /^1 of 2 heavy test runs due; 0 ignored; 1 with a wrong ignored_until\n/);
+    assert.ok(release.text.endsWith(`- b: ignored_until ${problem}: ${until}`));
+    const change = check('--base', 'develop');
+    assert.equal(change.code, 1);
+    assert.match(change.text, /^0 of 0 touched heavy test runs due; 0 ignored; 1 with a wrong ignored_until\n/);
+  }
+});
+
+test('to ignore a row or to add the column is no new result', (t) => {
+  const { check, commit, git } = repository(t);
+  const values = `${ago(1000)},9.0,1,pass`;
+  const old = (row) => ({
+    'docs/test-results.csv': `${[HEADER.replace(',ignored_until', ''), row, 'b,0,0,0,'].join('\n')}\n`,
+  });
+  git('checkout', '-q', 'develop');
+  commit(old(`a,${values}`));
+  git('checkout', '-q', '-b', 'other');
+  commit({ 'src/a/x.ts': '2' });
+  for (const until of ['', ago(500)]) {
+    commit({ 'docs/test-results.csv': csv(`a,${values}`, 'b,0,0,0,').replace('pass,', `pass,${until}`) });
+    assert.match(check('--base', 'develop').text, /- a: not renewed after the last change/);
+  }
+  // A pull request from before the column.
+  commit(old(`a,${ago(0)},9.0,1,pass`));
+  assert.equal(check('--base', 'develop').code, 0);
 });

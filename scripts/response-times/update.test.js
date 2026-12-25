@@ -7,20 +7,9 @@ const path = require('node:path');
 const { spawn, spawnSync } = require('node:child_process');
 const { describe, test } = require('node:test');
 const { listEndpoints } = require('./routes');
-const {
-  FILE,
-  ROOT,
-  byPath,
-  formatCsv,
-  formatDuration,
-  main,
-  parseCsv,
-  parseRecords,
-  renew,
-  summarize,
-} = require('./update');
+const { FILE, ROOT, byPath, formatDuration, main, parseCsv, parseRecords, renew, summarize } = require('./update');
 
-const HEADER = 'endpoint,duration_ms,measured_at';
+const HEADER = 'endpoint,duration_ms,measured_at,ignored_until';
 const ENDPOINTS = ['POST /v1/b', 'GET /v1/b', 'GET /v1/a/{id}'];
 const T1 = '2026-01-01T00:00:00.001Z';
 const T2 = '2026-01-01T00:00:00.002Z';
@@ -45,15 +34,14 @@ function run({ before, input, args, endpoints = ENDPOINTS }) {
   }
 }
 
-const csv = (...rows) => `${[HEADER, ...rows].join('\n')}\n`;
+const csv = (...rows) => `${[HEADER, ...rows.map((row) => `${row},`)].join('\n')}\n`;
 
 describe('docs/response-times.csv', () => {
-  test('has the form the script writes, in order', () => {
+  test('has rows the script can read, in order', () => {
     const text = fs.readFileSync(FILE, 'utf8');
     const rows = parseCsv(text);
     const names = [...rows.keys()];
 
-    assert.equal(formatCsv(rows), text);
     assert.deepEqual(names, [...names].sort(byPath));
     assert.ok(listEndpoints(ROOT).length > 0);
     assert.match(summarize(rows), /^\d+ endpoints, \d+ measured, \d+ over 100 ms$/);
@@ -120,7 +108,7 @@ describe('renewing the file', () => {
   test('takes the time to the first event of a stream, not the time it stayed open', () => {
     const input = `response-time ${T1} 4.0ms 200 GET /v1/b opened\nresponse-time ${T2} 900.0ms 200 GET /v1/b stream`;
 
-    assert.match(run({ input }).text, new RegExp(`^GET /v1/b,4\\.0,${T1}$`, 'm'));
+    assert.match(run({ input }).text, new RegExp(`^GET /v1/b,4\\.0,${T1},$`, 'm'));
   });
 
   test('says that it read no record when a file holds none', () => {
@@ -147,6 +135,44 @@ describe('renewing the file', () => {
       '7 records read, not taken: 6 refused, failed, aborted or streamed, 1 without a row, 0 with a time that does not exist or is to come',
       '5 of those not taken took longer than 100 ms, open streams not counted',
     ]);
+  });
+
+  const UNTIL = new Date(Date.now() + 86_400_000).toISOString().replace(/\.\d+/, '');
+
+  test('a value within the bound ends the ignoring of its row, one over it leaves it', () => {
+    const before = csv(`GET /v1/a/{id},500.0,${T1}`, `GET /v1/b,500.0,${T1}`, 'POST /v1/b,0,0').replaceAll(
+      /,$/gm,
+      `,${UNTIL}`,
+    );
+    const { text } = run({
+      before,
+      input: `response-time ${T2} 100.0ms 200 GET /v1/a/{id}\nresponse-time ${T2} 100.04ms 200 GET /v1/b`,
+    });
+
+    const rows = [`GET /v1/a/{id},100.0,${T2},`, `GET /v1/b,100.1,${T2},${UNTIL}`, `POST /v1/b,0,0,${UNTIL}`];
+    assert.equal(text, `${[HEADER, ...rows].join('\n')}\n`);
+  });
+
+  test('ignores a row and ends that, without a change of its value', () => {
+    const before = csv('GET /v1/a/{id},0,0', `GET /v1/b,500.0,${T1}`, 'POST /v1/b,0,0');
+    const ignored = run({ before, args: ['--ignore', 'GET /v1/b', UNTIL] });
+
+    assert.equal(ignored.text, before.replace(`${T1},`, `${T1},${UNTIL}`));
+    assert.deepEqual(ignored.output, [`ignored until ${UNTIL}: GET /v1/b`]);
+    assert.equal(run({ before: ignored.text, args: ['--check'] }).code, 0);
+    assert.equal(run({ before: ignored.text, args: ['--unignore', 'GET /v1/b'] }).text, before);
+
+    const refused = (...args) => assert.throws.bind(assert, () => run({ before, args }));
+    refused('--ignore', 'GET /v1/c', UNTIL)(/no row for GET \/v1\/c/);
+    refused('--ignore', 'GET /v1/b', '9999-01-01T00:00:00Z')(/more than 30 days/);
+    refused('--ignore', 'GET /v1/b')(/usage/);
+  });
+
+  test('reads a file without the last column and writes it with one', () => {
+    const before = `endpoint,duration_ms,measured_at\nGET /v1/a/{id},0,0\nGET /v1/b,7.0,${T1}\nPOST /v1/b,0,0\n`;
+
+    assert.equal(run({ before, args: ['--check'] }).code, 0);
+    assert.equal(run({ before }).text, csv('GET /v1/a/{id},0,0', `GET /v1/b,7.0,${T1}`, 'POST /v1/b,0,0'));
   });
 
   test('stops at an endpoint whose name the file cannot hold, and writes nothing', () => {

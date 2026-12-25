@@ -14,7 +14,8 @@
 #    run cancelled after one job failed is a failure too. A new run started by hand lifts it. A pull_request run at the
 #    same head SHA runs the workflow file of its merge commit (the base's) and never counts, also when it is newer;
 # 2. "heavy test runs": scripts/heavy-runs/check.js judges docs/test-results.csv at the head: a run that is red, never run
-#    or too old -> failure, else success; its report is in the log of this run. No run of a suite is asked for;
+#    or too old, unless its row is ignored, or a wrong time there -> failure, else success; its report is in the log of
+#    this run. No run of a suite is asked for;
 # 3. "Full-stack E2E": the hand-started (`workflow_dispatch`) runs of .github/workflows/full-stack-e2e.yml in
 #    DFXswiss/app on a branch of that repository (develop, staging or main; its commit must be on that branch, compare
 #    API status identical or ahead, since a run started on a tag reports the tag name), created after the head commit
@@ -32,6 +33,8 @@
 #    fail or a blocked entry -> failure with its fixed reason; no record -> pending;
 # 6. "response times": scripts/response-times/check.js judges docs/response-times.csv and the routes of src/ at the head:
 #    red -> failure, else success; its report is in the log of this run.
+#    The text of 2 and 6 names how many rows are ignored and the first time at which one no longer is: from then on the
+#    next judgement counts that row again.
 #
 # The overall status "release gate" is success only when every item is success, failure when any item is failure, and
 # pending otherwise. Every read that fails makes its item a failure, never a success.
@@ -479,7 +482,7 @@ typescript_parser() {
 
 # list_item <item> <what its rows are> <check.js> <directory of the head>: the item of one list. The report goes to the
 # log with every line prefixed, since it may name text of the head's files; the message (its first line) holds only
-# fixed words and counts.
+# fixed words, counts and a time.
 list_item() {
   local report message code=0
   # with a limit: the check runs a pattern of the head's files, and the other pull requests still have to be judged

@@ -9,20 +9,38 @@
  *
  * The rule it checks: https://github.com/DFXswiss/agent/blob/develop/images/harness/RULES.md#what-a-pull-request-tests-and-measures
  * test/heavy-runs.json names the test files and the topic code of each run. A changed file of no topic makes nothing
- * red; the report names it. The first line of the report holds only fixed words and counts.
+ * red; the report names it. A row that is ignored (`ignored_until`, run.js) is never due, but the report always names it; a
+ * wrong time there is red. The first line of the report holds only fixed words, counts and the first of those times.
  */
 
 const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
-const { ROOT, assign, heavyFiles, readDefinition, rowProblems, topicsOf } = require('./run');
+const {
+  ROOT,
+  assign,
+  heavyFiles,
+  ignoreText,
+  ignoresOf,
+  partsOf,
+  readDefinition,
+  rowProblems,
+  topicsOf,
+} = require('./run');
 
 const MAX_AGE_HOURS = 72;
 const FILE = 'docs/test-results.csv';
 const SHARED =
   /^(src|test|docker|patches|config|packages|scripts\/heavy-runs)\/|^(jest\..*|tsconfig.*|package(-lock)?\.json|docker-compose\.yml|Dockerfile)$/;
 
-const rowsOf = (text) => new Map(text.split('\n').map((line) => [line.split(',')[0], line]));
+// The rows without their last column: to ignore a row is no new result.
+const rowsOf = (text) =>
+  new Map(
+    text
+      .split('\n')
+      .map(partsOf)
+      .map(({ name, row }) => [name, row]),
+  );
 
 // Why the row is no green result, or undefined.
 function redOf(row) {
@@ -141,16 +159,34 @@ function readRows(definition, root) {
   return { text, names };
 }
 
-function report({ of, due, touched, shared }) {
+// The last result of a row in words.
+function resultOf(row) {
+  const [, lastRun, , , result] = row.split(',');
+  return result ? `${result === 'pass' ? 'green' : 'red'} at ${lastRun}` : 'never run';
+}
+
+function report({ of, due, ignored, wrong, rows, touched, shared }) {
   const list = (title, entries) => ['', `## ${title}`, '', ...(entries.length ? entries : ['- none'])];
   const what = touched ? 'touched heavy test runs' : 'heavy test runs';
   const lines = [
-    `${due.length} of ${of} ${what} due`,
+    `${due.length} of ${of} ${what} due; ${ignoreText({ ignored, wrong })}`,
     ...list(
       'Due (scripts/heavy-runs/run.js, then enter.js)',
       due.map(({ name, reason }) => `- ${name}: ${reason}`),
     ),
+    ...list(
+      'Ignored',
+      [...ignored].map(([name, until]) => `- ${name}: ${resultOf(rows.get(name))}, ignored until ${until}`),
+    ),
   ];
+  if (wrong.length) {
+    lines.push(
+      ...list(
+        'Wrong (scripts/heavy-runs/enter.js --ignore or --unignore)',
+        wrong.map(({ name, problem }) => `- ${name}: ${problem}`),
+      ),
+    );
+  }
   if (touched) {
     lines.push(
       ...list(
@@ -169,9 +205,17 @@ function report({ of, due, touched, shared }) {
 function judge(root, base, now) {
   const definition = readDefinition(root);
   const { text, names } = readRows(definition, root);
-  if (!base) return { of: names.length, due: judgeAge(text, names, now) };
-  const change = judgeTouched(definition, text, base, root, now);
-  return { of: change.touched.size, ...change };
+  const ignores = ignoresOf(text.split('\n').slice(1, -1).map(partsOf), now);
+  const change = base
+    ? judgeTouched(definition, text, base, root, now)
+    : { due: judgeAge(text, names, now), touched: undefined };
+  return {
+    ...change,
+    ...ignores,
+    of: change.touched?.size ?? names.length,
+    rows: rowsOf(text),
+    due: change.due.filter(({ name }) => !ignores.ignored.has(name)),
+  };
 }
 
 function main(args, { log = console.log, now = Date.now() } = {}) {
@@ -193,7 +237,7 @@ function main(args, { log = console.log, now = Date.now() } = {}) {
       return 0;
     }
     log(report(result));
-    return result.due.length ? 1 : 0;
+    return result.due.length || result.wrong.length ? 1 : 0;
   } catch (error) {
     log(`not judged: the list, the definition or the base cannot be read\n\n${error.message}`);
     return 2;

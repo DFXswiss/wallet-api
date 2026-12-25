@@ -16,6 +16,8 @@ const {
   contentOf,
   filesBelow,
   heavyFiles,
+  ignoreOf,
+  ignoresOf,
   isInstalled,
   main,
   readDefinition,
@@ -106,6 +108,55 @@ test('takes a run without a result and a passed or failed one, and nothing betwe
   }
   assert.equal(rowProblems(csv('a,0,0,0,').slice(0, -1), ['a']).length, 1);
   assert.equal(rowProblems('test,last_run\n', []).length, 1);
+});
+
+test('reads a row with and without the last column, below the header with and without it', () => {
+  const old = HEADER.replace(/,ignored_until$/, '');
+  assert.notEqual(old, HEADER);
+  for (const header of [HEADER, old]) {
+    for (const row of ['a,0,0,0,', 'a,0,0,0,,', 'a,0,0,0,,2026-02-01T00:00:00Z']) {
+      assert.deepEqual(rowProblems(`${header}\n${row}\n`, ['a']), [], row);
+    }
+  }
+});
+
+test('a row is ignored until a time at most 30 days ahead', () => {
+  const now = Date.parse('2026-01-01T00:00:00Z');
+  const judged = (until) => {
+    const { ignored, wrong } = ignoresOf([{ name: 'a', until }], now);
+    return ignored.get('a') ?? wrong[0]?.problem;
+  };
+  const [far, unreadable] = ['is more than 30 days ahead', 'is no time like 2027-01-10T00:00:00Z'];
+  for (const [until, expected] of [
+    ['', undefined],
+    [undefined, undefined],
+    ['2025-12-31T23:59:59Z', undefined],
+    ['2026-01-01T00:00:00Z', undefined],
+    ['2026-01-01T00:00:01Z', '2026-01-01T00:00:01Z'],
+    ['2026-01-31T00:00:00Z', '2026-01-31T00:00:00Z'],
+    ['2026-01-31T00:00:01Z', `ignored_until ${far}: 2026-01-31T00:00:01Z`],
+    ...['x', '0', '2026-01-10', '2026-01-10T00:00:00.000Z', '2026-02-30T00:00:00Z', '2026-01-10T00:00:00Z,'].map(
+      (text) => [text, `ignored_until ${unreadable}: ${text}`],
+    ),
+  ]) {
+    assert.equal(judged(until), expected, until);
+  }
+
+  const set = (until) => ignoreOf(['--ignore', 'a', until], now);
+  assert.deepEqual(set('2026-01-31T00:00:00Z'), { name: 'a', until: '2026-01-31T00:00:00Z' });
+  assert.deepEqual(ignoreOf(['--unignore', 'a'], now), { name: 'a', until: '' });
+  assert.throws(() => set('2026-01-31T00:00:01Z'), /more than 30 days/);
+  assert.throws(() => set('2026-01-01T00:00:00Z'), /not in the future/);
+  assert.throws(() => set('x'), /no time like/);
+  for (const args of [
+    ['--ignore'],
+    ['--ignore', 'a'],
+    ['--unignore'],
+    ['--unignore', 'a', 'x'],
+    ['--ignore', 'a', 'x', 'y'],
+  ])
+    assert.throws(() => ignoreOf(args, now), /usage/, args.join(' '));
+  assert.equal(ignoreOf(['run.log'], now), undefined);
 });
 
 test('every file of src/ belongs to a topic or is named central, and every entry holds a file', () => {

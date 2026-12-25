@@ -459,28 +459,28 @@ const HEAD_ROUTES = ['', '-json', '-yaml', '/docs/swagger-ui-init.js', '/swagger
 const HEAD_FILES = {
   'src/app-setup.ts': `app.setGlobalPrefix('v1'); SwaggerModule.setup('v1/docs', app, document);`,
   'src/a.controller.ts': `@Controller('a') class A { @Get() a() {} }`,
-  'docs/response-times.csv': 'endpoint,duration_ms,measured_at\n',
+  'docs/response-times.csv': 'endpoint,duration_ms,measured_at,ignored_until\n',
   'test/a.db-spec.ts': '',
   'test/heavy-runs.json': JSON.stringify({
     heavy: '-spec\\.ts$',
     central: [],
     runs: [{ name: 'a', paths: ['test/a.db-spec.ts'], command: 'true', needs: 'nothing', code: ['src'] }],
   }),
-  'docs/test-results.csv': 'test,last_run,duration_seconds,cpu_cores,result\n',
+  'docs/test-results.csv': 'test,last_run,duration_seconds,cpu_cores,result,ignored_until\n',
 };
 const hoursAgo = (hours: number) => new Date(Date.now() - hours * 3_600_000).toISOString();
 /** The list of the heavy test runs with one run, that ended `hours` ago with `result`. */
-const runsList = (hours: number, result = 'pass') => ({
-  'docs/test-results.csv': `${HEAD_FILES['docs/test-results.csv']}a,${hoursAgo(hours).slice(0, 19)}Z,1.0,1,${result}\n`,
+const runsList = (hours: number, result = 'pass', until = '') => ({
+  'docs/test-results.csv': `${HEAD_FILES['docs/test-results.csv']}a,${hoursAgo(hours).slice(0, 19)}Z,1.0,1,${result},${until}\n`,
 });
 /** The head whose endpoint `GET /v1/a` has `row`; the documentation was measured just now, the heavy run is green. */
 function headWith(row: string, files: Record<string, string> = runsList(1)): Buffer {
   const now = new Date().toISOString();
-  const rows = [...HEAD_ROUTES.map((route) => `${route},1.0,${now}`), `GET /v1/a,${row}`];
+  const rows = [...HEAD_ROUTES.map((route) => `${route},1.0,${now},`), `GET /v1/a,${row},`];
   const csv = `${HEAD_FILES['docs/response-times.csv']}${rows.join('\n')}\n`;
   return archive({ ...HEAD_FILES, 'docs/response-times.csv': csv, ...files });
 }
-const NO_RUN = { 'docs/test-results.csv': `${HEAD_FILES['docs/test-results.csv']}a,0,0,0,\n` };
+const NO_RUN = { 'docs/test-results.csv': `${HEAD_FILES['docs/test-results.csv']}a,0,0,0,,\n` };
 const ANY_HEAD = archive(HEAD_FILES);
 // The checks of the two lists have tests of their own (scripts/response-times/check.test.js and
 // scripts/heavy-runs/check.test.js): where a case is about another item, this stand-in answers for them at once.
@@ -1356,7 +1356,7 @@ describeScript('release gate of main: the script', () => {
 
   it('judges the response times of the head, names every value over 100 ms and fails for none of them', () => {
     const slow = runGate(edit((f) => (f.head = headWith(`5000.0,${hoursAgo(71.9)}`))));
-    const passed = '0 of 6 endpoints due; 1 over 100 ms';
+    const passed = '0 of 6 endpoints due; 1 over 100 ms; 0 ignored';
     expect(statusOf(slow.posted, 'release gate / response times')).toMatchObject({
       state: 'success',
       description: passed,
@@ -1365,9 +1365,11 @@ describeScript('release gate of main: the script', () => {
 
     const describe = (name: string) =>
       statusOf(runGate(NEGATIVE[name]).posted, 'release gate / response times')?.description;
-    expect(describe('a response time is missing')).toBe('1 of 6 endpoints due (1 not measured); 0 over 100 ms');
+    expect(describe('a response time is missing')).toBe(
+      '1 of 6 endpoints due (1 not measured); 0 over 100 ms; 0 ignored',
+    );
     expect(describe('a response time is older than 72 hours')).toBe(
-      '1 of 6 endpoints due (1 older than 72 h); 0 over 100 ms',
+      '1 of 6 endpoints due (1 older than 72 h); 0 over 100 ms; 0 ignored',
     );
     expect(describe('the files of the head are unreadable')).toBe('the files of the head could not be read');
     expect(describe('the head has a link in place of the file')).toBe('the files of the head could not be read');
@@ -1381,10 +1383,10 @@ describeScript('release gate of main: the script', () => {
       const { posted, output } = runGate(NEGATIVE[name]);
       return [statusOf(posted, 'release gate / heavy test runs')?.description, /^\| - a: (.*)$/m.exec(output)?.[1]];
     };
-    expect(described('a heavy test run never ran')).toEqual(['1 of 1 heavy test runs due', 'never run']);
-    expect(described('a heavy test run is red')).toEqual(['1 of 1 heavy test runs due', 'red']);
+    expect(described('a heavy test run never ran')).toEqual(['1 of 1 heavy test runs due; 0 ignored', 'never run']);
+    expect(described('a heavy test run is red')).toEqual(['1 of 1 heavy test runs due; 0 ignored', 'red']);
     expect(described('a heavy test run is older than 72 hours')).toEqual([
-      '1 of 1 heavy test runs due',
+      '1 of 1 heavy test runs due; 0 ignored',
       'older than 72 h',
     ]);
     expect(described('the head has a link among its tests')[0]).toBe('the files of the head could not be read');
@@ -1394,10 +1396,32 @@ describeScript('release gate of main: the script', () => {
     const green = runGate(edit((f) => (f.head = headWith(`5.0,${hoursAgo(1)}`, runsList(71.9)))));
     expect(statusOf(green.posted, 'release gate / heavy test runs')).toMatchObject({
       state: 'success',
-      description: '0 of 1 heavy test runs due',
+      description: '0 of 1 heavy test runs due; 0 ignored',
     });
     expect(statusOf(green.posted)?.state).toBe('success');
     expect(green.calls.filter((call) => call.includes('wallet-api-heavy'))).toEqual([]);
+  });
+
+  it('lets an ignored row pass until its time, names that time, and fails for a wrong one', () => {
+    const inDays = (days: number) => `${new Date(Date.now() + days * 86_400_000).toISOString().slice(0, 19)}Z`;
+    const judged = (until: string) => {
+      const files = runsList(100, 'fail', until);
+      const { posted } = runGate(edit((f) => (f.head = headWith(`5.0,${hoursAgo(1)}`, files))));
+      const { state, description } = statusOf(posted, 'release gate / heavy test runs') ?? {};
+      return [state, description, statusOf(posted)?.state];
+    };
+    const until = inDays(1);
+    expect(judged(until)).toEqual([
+      'success',
+      `0 of 1 heavy test runs due; 1 ignored, the first until ${until}`,
+      'success',
+    ]);
+    expect(judged(inDays(-1))).toEqual(['failure', '1 of 1 heavy test runs due; 0 ignored', 'failure']);
+    expect(judged(inDays(31))).toEqual([
+      'failure',
+      '1 of 1 heavy test runs due; 0 ignored; 1 with a wrong ignored_until',
+      'failure',
+    ]);
   });
 
   it('does not wait for a check of a list that does not end', () => {
