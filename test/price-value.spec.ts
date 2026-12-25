@@ -151,16 +151,27 @@ describe('PriceValueService', () => {
     expect(store.quotes).not.toHaveBeenCalled();
   });
 
-  it('knows BitcoinRegtest only where the environment allows it, and without an environment not at all', async () => {
+  it('knows BitcoinRegtest only on loc, and Mutinynet in every environment, as a test network', async () => {
     const rows = [quote('chf', 72_514.31)];
     const config = (environment: string) => ({ get: () => environment }) as unknown as ConfigService;
     const store = { quotes: jest.fn(async () => rows) } as unknown as PriceStore;
     await expect(
-      new PriceValueService(store, config('stg')).btcValue('1', 'chf', 'BitcoinRegtest', NOW),
+      new PriceValueService(store, config('loc')).btcValue('1', 'chf', 'BitcoinRegtest', NOW),
     ).resolves.toMatchObject({ body: { testValue: true } });
-    for (const values of [new PriceValueService(store, config('prd')), new PriceValueService(store)]) {
+    for (const values of [
+      new PriceValueService(store, config('prd')),
+      new PriceValueService(store, config('stg')),
+      new PriceValueService(store, config('dev')),
+      new PriceValueService(store),
+    ]) {
       await expect(values.btcValue('1', 'chf', 'BitcoinRegtest', NOW)).rejects.toMatchObject({
         response: { code: 'EsploraNotConfigured' },
+      });
+      await expect(values.btcValue('1', 'chf', 'BitcoinMutinynet', NOW)).resolves.toMatchObject({
+        body: { testValue: true },
+      });
+      await expect(values.btcValue('1', 'chf', 'Bitcoin', NOW)).resolves.toMatchObject({
+        body: { testValue: false },
       });
     }
   });
@@ -173,7 +184,7 @@ describe('GET /v1/wallet/prices/btc/value', () => {
   let baseUrl: string;
   let store: { quotes: jest.Mock };
 
-  async function start(fiatValues: boolean, rows: PriceQuoteRow[], environment = 'stg') {
+  async function start(fiatValues: boolean, rows: PriceQuoteRow[], environment = 'loc') {
     await app?.close();
     store = { quotes: jest.fn(async () => rows) };
     const moduleRef = await Test.createTestingModule({

@@ -6,6 +6,7 @@ import { dfxModule } from './dfx/dfx-module';
 import { HealthCheck, HealthServer } from './health-server';
 import { JobRunner, SyncJob } from './job-runner';
 import { JobStateStore } from './job-state.store';
+import { lnurlModule } from './lnurl/lnurl-module';
 import { JsonLogger, SyncLogger } from './logger';
 import { SyncMetrics } from './metrics';
 import { portfolioModule } from './portfolio/portfolio.module';
@@ -64,6 +65,7 @@ export const defaultDependencies = (): SyncDependencies => ({
     pricesModule,
     bitcoinModule(),
     sparkModule(),
+    lnurlModule(),
     portfolioModule,
     dfxModule(),
     dfxFiatModule(),

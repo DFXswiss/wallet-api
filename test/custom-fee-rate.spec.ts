@@ -23,6 +23,8 @@ import { ACCOUNT, CHANGE, DESTINATION, RECEIVE } from './bitcoin-service.fixture
 import { sendSetup } from './send/send.fixtures';
 import { allFamiliesOn } from './wallet-families.fixtures';
 import { featuresWith } from './wallet-features.fixtures';
+import { WalletNetworks } from '../src/config/wallet-networks';
+import { allNetworksOn } from './wallet-networks.fixtures';
 
 const REGTEST = 'BitcoinRegtest';
 
@@ -275,6 +277,7 @@ describe('the custom fee rate over HTTP', () => {
       controllers: [BitcoinController, BitcoinSendController],
       providers: [
         { provide: WalletFamilies, useValue: allFamiliesOn() },
+        { provide: WalletNetworks, useValue: allNetworksOn(allFamiliesOn()) },
         { provide: SessionAccountService, useValue: { requireAccountId: async () => ACCOUNT } },
         { provide: ChainService, useValue: chain },
         { provide: AccountLimiter, useValue: { take: () => undefined } },

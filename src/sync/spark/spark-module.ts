@@ -1,4 +1,5 @@
 import type { WalletEnvironment } from '../../config/environment';
+import { readWalletNetworks } from '../../config/wallet-networks';
 import { SPARK_CHANNELS } from '../../spark/spark.store';
 import {
   DEFAULT_LISTEN_OPTIONS,
@@ -7,17 +8,25 @@ import {
   ListenOptions,
   pgListenClient,
 } from '../database-listener';
+import { switchesOf } from '../config';
+import { Queryable, SyncDatabase } from '../database';
+import type { SyncLogger } from '../logger';
 import type { SyncModuleFactory } from '../sync-app';
+import { ClaimFetch, OperatorClaimLeaves, claimOperators } from './claim-leaves';
 import { SparkSdkLoader } from './sdk-port';
 import { SignBridge, SignRequestStore } from './sign-bridge';
+import { LeafStore, PostgresLeafStore } from './sign-context';
 import { SparkAddressStore } from './spark-address-store';
 import { SparkAddresses } from './spark-addresses';
 import { SparkChainService } from './spark-chain-service';
+import { SparkLeafKeyStore, StoredLeafKeys } from './spark-leaf-key-store';
 import { readSparkSyncConfig } from './spark-config';
 import { SparkSyncStore } from './spark-store';
-import { SparkWallets } from './spark-wallets';
+import { ClaimLeafSource, SparkWallets } from './spark-wallets';
 
-/** Closed sign requests are purged once an hour. */
+/**
+ * Closed sign requests and leaf keys past their retention (`SPARK_LEAF_KEY_RETENTION_DAYS`) are purged once an hour.
+ */
 export const SPARK_PURGE_INTERVAL_MS = 3_600_000;
 
 export const SPARK_JOBS = {
@@ -34,10 +43,83 @@ export type SparkModuleDependencies = {
   sparkEnabled?: (environment: WalletEnvironment) => boolean;
   /** The wallet feature `lightningAddress`; tests pass their own, production reads the environment config. */
   lightningAddressEnabled?: (environment: WalletEnvironment) => boolean;
+  /**
+   * The switches of the networks Spark and Lightning (README.md, "Wallet networks") of the environment's own file, as
+   * wallet-api reads them (`createWalletNetworks`); tests pass their own, production reads the environment config.
+   */
+  networks?: (environment: WalletEnvironment) => { spark: boolean; lightning: boolean };
   /** The `LISTEN` connection that wakes the jobs and the signer bridge; `pg` by default. */
   listenClient?: ListenClientFactory;
   listenOptions?: ListenOptions;
+  /** Opens the connection to the SDK's Postgres storage the leaf data is read from; `SyncDatabase.connect` by default. */
+  connectStorage?: (url: string, log: SyncLogger) => Queryable & { close(): Promise<void> };
+  /** The HTTP call to the coordinator for the leaves of a pending transfer; `fetch` by default. */
+  claimFetch?: ClaimFetch;
+  /**
+   * Where the leaves of the wallets are read, in place of the SDK's Postgres leaf store (`PostgresLeafStore`). No
+   * deployed server sets it; the hermetic sync service hands over the leaves of the Spark simulator, which keeps no SDK
+   * storage (test/support/sync-hermetic.ts).
+   */
+  leafStore?: LeafStore;
+  /**
+   * Where the leaves of a pending transfer are read, for every SDK configuration, in place of its coordinator
+   * (`claimLeafSources`). No deployed server sets it; the hermetic sync service hands over the simulator's.
+   */
+  claimLeaves?: ClaimLeafSource;
 };
+
+/**
+ * The switches of the networks Spark and Lightning of the environment's own file (`walletNetworks.Spark`,
+ * `walletNetworks.Lightning`), as wallet-api reads them (`createWalletNetworks`): the default of `networks`.
+ */
+export function readSparkNetworks(environment: WalletEnvironment): { spark: boolean; lightning: boolean } {
+  const switches = readWalletNetworks(environment);
+  return { spark: switches.Spark, lightning: switches.Lightning };
+}
+
+/**
+ * The configuration the wallets are built with: while the network Lightning is switched off, without the Lightning
+ * address, so the SDK instances are built without its domain (step L0 of docs/lightning-address.md) and no sync asks
+ * for a metadata signature of the LNURL server; otherwise as read.
+ */
+export function walletsConfig<T extends { lightningAddress?: unknown }>(spark: T, networks: { lightning: boolean }): T {
+  return networks.lightning ? spark : { ...spark, lightningAddress: undefined };
+}
+
+/**
+ * Makes, for the configuration the SDK instances are built with, the source of the leaves of pending transfers over
+ * `storage` (the SDK's Postgres storage, for the operator session) and the operators of that configuration;
+ * undefined for a configuration that names no coordinator it can ask.
+ */
+export function claimLeafSources(
+  storage: Queryable,
+  claimFetch?: ClaimFetch,
+): (sdkConfig: unknown) => ClaimLeafSource | undefined {
+  return (sdkConfig) => {
+    const operators = claimOperators(sdkConfig);
+    if (!operators) {
+      return undefined;
+    }
+    const source = new OperatorClaimLeaves(storage, operators, claimFetch);
+    return (identityPublicKey, request) => source.leaves(identityPublicKey, request);
+  };
+}
+
+/**
+ * Where the wallets read leaf data: the sources given in `deps`, else the SDK's leaf store in `storage` and, for a
+ * claim, the coordinator of the operators the SDK instances are built with, asked with the operator session each
+ * instance keeps in the same storage. Without either, no sign context is handed over (`sign-context`).
+ */
+export function leafSources(
+  deps: Pick<SparkModuleDependencies, 'leafStore' | 'claimLeaves' | 'claimFetch'>,
+  storage: Queryable | undefined,
+): { leaves?: LeafStore; claimLeaves?: (sdkConfig: unknown) => ClaimLeafSource | undefined } {
+  const { claimLeaves } = deps;
+  return {
+    leaves: deps.leafStore ?? (storage && new PostgresLeafStore(storage)),
+    claimLeaves: claimLeaves ? () => claimLeaves : storage && claimLeafSources(storage, deps.claimFetch),
+  };
+}
 
 /**
  * The Spark part of the sync service (docs/spark-spike.md, step S2): the Breez SDK in server mode, one instance per live
@@ -49,28 +131,49 @@ export type SparkModuleDependencies = {
  */
 export function sparkModule(deps: SparkModuleDependencies = { loader: new SparkSdkLoader() }): SyncModuleFactory {
   return ({ env, config, db, metrics, log, trigger }) => {
-    const spark = readSparkSyncConfig(env, config.environment, deps.sparkEnabled, deps.lightningAddressEnabled);
+    // The Spark switches of the switch file (`switchesOf`: the test profile of a local run, else the environment).
+    const spark = readSparkSyncConfig(env, switchesOf(config), deps.sparkEnabled, deps.lightningAddressEnabled);
     if (!spark.enabled) {
       return { jobs: [] };
     }
     const signRequests = new SignRequestStore(db);
     const store = new SparkSyncStore(db);
+    const leafKeyStore = new SparkLeafKeyStore(db);
     const bridge = new SignBridge(signRequests, {
       signTimeoutMs: spark.signTimeoutMs,
       loginSignTimeoutMs: spark.loginSignTimeoutMs,
     });
-    // The Lightning address (docs/lightning-address.md): its job exists only while the feature is on.
-    const addresses = spark.lightningAddress
-      ? new SparkAddresses({ config: spark.lightningAddress, store: new SparkAddressStore(db), log })
-      : undefined;
+    // The sign context of a send and of a leaf swap is read from the SDK's own leaf store, which exists as tables
+    // only in its Postgres storage: a read-only connection of its own to that database. Not opened when both sources
+    // of leaves are given.
+    const ownSources = deps.leafStore !== undefined && deps.claimLeaves !== undefined;
+    const storage =
+      spark.storage.kind === 'postgres' && !ownSources
+        ? (deps.connectStorage ?? SyncDatabase.connect)(spark.storage.url, log)
+        : undefined;
+    // The networks Spark and Lightning are switched apart: the session, the sync and the claims of a wallet serve both
+    // and run while the spark family is on; what belongs to one network runs only while its switch is on.
+    const networks = (deps.networks ?? readSparkNetworks)(config.environment);
+    // The Lightning address (docs/lightning-address.md): its job exists only while the feature is on and the network
+    // Lightning is switched on; no address is registered and no signature asked for while Lightning is off.
+    if (spark.lightningAddress && !networks.lightning) {
+      log.warn('spark lightning address not registered: the network Lightning is switched off');
+    }
+    const addresses =
+      spark.lightningAddress && networks.lightning
+        ? new SparkAddresses({ config: spark.lightningAddress, store: new SparkAddressStore(db), log })
+        : undefined;
     const wallets = new SparkWallets({
-      config: spark,
+      config: walletsConfig(spark, networks),
       loader: deps.loader,
       bridge,
       store,
       chain: new SparkChainService(db),
       log,
+      ...leafSources(deps, storage),
       addresses,
+      networks,
+      leafKeys: new StoredLeafKeys(leafKeyStore, log),
     });
     const listener = new DatabaseListener(
       config.databaseUrl,
@@ -96,7 +199,14 @@ export function sparkModule(deps: SparkModuleDependencies = { loader: new SparkS
             await wallets.requests();
           },
         },
-        { name: SPARK_JOBS.purge, intervalMs: SPARK_PURGE_INTERVAL_MS, run: () => signRequests.purge() },
+        {
+          name: SPARK_JOBS.purge,
+          intervalMs: SPARK_PURGE_INTERVAL_MS,
+          run: async () => {
+            await signRequests.purge();
+            await leafKeyStore.purge();
+          },
+        },
         ...(addresses
           ? [{ name: SPARK_JOBS.address, intervalMs: spark.sessionIntervalMs, run: () => wallets.addresses() }]
           : []),
@@ -108,6 +218,7 @@ export function sparkModule(deps: SparkModuleDependencies = { loader: new SparkS
         await listener.stop();
         bridge.stop();
         await wallets.closeAll();
+        await storage?.close();
       },
     };
   };

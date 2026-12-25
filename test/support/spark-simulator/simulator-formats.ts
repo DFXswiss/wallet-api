@@ -22,20 +22,32 @@ export function sha256(data: Uint8Array | string): Buffer {
   return createHash('sha256').update(data).digest();
 }
 
-/** A deterministic private key of the simulator (its operators, its Lightning node); public play-money keys. */
+/** A deterministic private key of the simulator (its Lightning node); public play-money keys. */
 function simulatorKey(label: string): Uint8Array {
   return sha256(`dfx-spark-simulator:v1:${label}`);
 }
 
 /**
+ * The identity public keys of the SDK's mainnet signing operators, in the order of their identifiers 1, 2, 3, as the
+ * device pins them (`SDK_OPERATORS` of `@dfx.swiss/wallet`, the same set for mainnet and regtest): its sign policy
+ * refuses a request whose `operatorRecipients` are any other keys, so the simulator offers exactly these.
+ */
+const MAINNET_OPERATOR_PUBLIC_KEYS = [
+  '03dfbdff4b6332c220f8fa2ba8ed496c698ceada563fa01b67d9983bfc5c95e763',
+  '03e625e9768651c9be268e287245cc33f96a68ce9141b0b4769205db027ee8ed77',
+  '022eda13465a59205413086130a65dc0ed1b8f8e51937043161f8be0c369b1a410',
+];
+
+/**
  * The simulated Spark operators: the device encrypts its shares to their keys (`operatorRecipients`). Three operators
- * with threshold 2, as on mainnet, under keys of the simulator, never those of the real operators.
+ * with threshold 2, as on mainnet, under the public keys of the real operators. The simulator holds none of their
+ * private keys and never decrypts a share, and nothing it receives leaves its ledger, so no share reaches an operator.
  */
 export const SIMULATED_THRESHOLD = 2;
-export const SIMULATED_OPERATORS = [1, 2, 3].map((index) => ({
-  id: index - 1,
-  identifier: { bytes: [...Buffer.alloc(31), index] },
-  publicKey: [...secp256k1.getPublicKey(simulatorKey(`operator:${index}`), true)],
+export const SIMULATED_OPERATORS = MAINNET_OPERATOR_PUBLIC_KEYS.map((key, index) => ({
+  id: index,
+  identifier: { bytes: [...Buffer.alloc(31), index + 1] },
+  publicKey: [...Buffer.from(key, 'hex')],
 }));
 
 /** The key the simulated Lightning node signs its invoices with. */

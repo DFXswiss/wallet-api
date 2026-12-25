@@ -1,5 +1,8 @@
+import { BITCOIN_NETWORKS, TESTNET_PARAMS } from '../../../src/bitcoin/bitcoin-network';
 import {
+  CHECKPOINTS,
   GENESIS_HASHES,
+  chainIdentityOf,
   chainVariable,
   parseElectrumUrl,
   readBitcoinSyncConfig,
@@ -57,13 +60,64 @@ describe('Bitcoin sync configuration', () => {
     });
     const testnet = readBitcoinSyncConfig(
       { SYNC_BITCOIN_BLOCKCHAINS: 'BitcoinTestnet4', SYNC_BITCOINTESTNET4_ELECTRUM_URL: 'tcp://e:1' },
-      'stg',
+      'loc',
     );
-    expect(testnet.chains[0].genesisHash).toBe(GENESIS_HASHES.BitcoinTestnet4);
+    expect(testnet.chains[0]).toEqual({
+      network: expect.objectContaining({ blockchain: 'BitcoinTestnet4' }),
+      genesisHash: GENESIS_HASHES.BitcoinTestnet4,
+      electrum: { host: 'e', port: 1 },
+    });
   });
 
-  it.each([
-    [{ SYNC_BITCOIN_BLOCKCHAINS: 'BitcoinRegtest' }, 'prd', 'BitcoinRegtest is not synced when ENVIRONMENT is prd'],
+  it.each(['prd', 'stg', 'dev', 'loc'] as const)(
+    'syncs mainnet and Mutinynet on %s, Mutinynet with its genesis hash and its checkpoint',
+    (environment) => {
+      const config = readBitcoinSyncConfig(
+        {
+          SYNC_BITCOIN_BLOCKCHAINS: 'Bitcoin,BitcoinMutinynet',
+          SYNC_BITCOIN_ELECTRUM_URL: 'tcp://10.0.0.1:50001',
+          SYNC_BITCOINMUTINYNET_ELECTRUM_URL: 'tcp://10.0.0.2:60601',
+        },
+        environment,
+      );
+      expect(config.chains).toEqual([
+        {
+          network: expect.objectContaining({ blockchain: 'Bitcoin' }),
+          genesisHash: GENESIS_HASHES.Bitcoin,
+          electrum: { host: '10.0.0.1', port: 50001 },
+        },
+        {
+          network: expect.objectContaining({ blockchain: 'BitcoinMutinynet', params: TESTNET_PARAMS }),
+          genesisHash: '00000008819873e925422c1ff0f99f7cc9bbb232af63a077a480a3633bee1ef6',
+          checkpoint: { height: 2_000_000, hash: '0000033ea7f4cb1016a27257ceb32a7900f92436dbd3080873a6344508c7a9b9' },
+          electrum: { host: '10.0.0.2', port: 60601 },
+        },
+      ]);
+    },
+  );
+
+  it('pins the identities of the known chains: one per chain, a checkpoint where the genesis block is shared', () => {
+    expect(Object.keys(GENESIS_HASHES).sort()).toEqual(Object.keys(BITCOIN_NETWORKS).sort());
+    // Mutinynet shares its genesis block with every signet (BIP-325), so it alone needs a checkpoint.
+    expect(Object.keys(CHECKPOINTS)).toEqual(['BitcoinMutinynet']);
+    expect(chainIdentityOf('BitcoinMutinynet')).toEqual({
+      genesisHash: GENESIS_HASHES.BitcoinMutinynet,
+      checkpoint: CHECKPOINTS.BitcoinMutinynet,
+    });
+    for (const blockchain of ['Bitcoin', 'BitcoinTestnet4', 'BitcoinRegtest']) {
+      expect(chainIdentityOf(blockchain)).toEqual({ genesisHash: GENESIS_HASHES[blockchain] });
+    }
+    expect(new Set(Object.values(GENESIS_HASHES)).size).toBe(Object.keys(GENESIS_HASHES).length);
+  });
+
+  it.each<[Record<string, string>, string, string]>([
+    ...(['prd', 'stg', 'dev'] as const).flatMap((environment) =>
+      ['BitcoinRegtest', 'BitcoinTestnet4'].map((blockchain): [Record<string, string>, string, string] => [
+        { SYNC_BITCOIN_BLOCKCHAINS: `Bitcoin,${blockchain}` },
+        environment,
+        `${blockchain} is not synced when ENVIRONMENT is ${environment}`,
+      ]),
+    ),
     [{ SYNC_BITCOIN_BLOCKCHAINS: 'Litecoin' }, 'loc', 'Litecoin is not synced'],
     [{ SYNC_BITCOIN_BLOCKCHAINS: 'Bitcoin,Bitcoin' }, 'loc', 'names a blockchain twice'],
     [{ SYNC_BITCOIN_BLOCKCHAINS: 'BitcoinRegtest' }, 'loc', 'SYNC_BITCOINREGTEST_ELECTRUM_URL is required'],

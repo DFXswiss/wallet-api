@@ -7,6 +7,7 @@ import { AuthenticatedRequest, SessionGuard } from '../auth/session.guard';
 import { REGTEST_ENVIRONMENTS } from '../bitcoin/chain/chain-networks';
 import { walletError } from '../common/wallet-error';
 import { RequireWalletFeature, WalletFeatureGuard } from '../config/wallet-feature.guard';
+import { RequireWalletNetwork, WalletNetworkGuard } from '../config/wallet-network.guard';
 import { P2MR_VERIFY_ERRORS, P2mrVerifyResult } from './p2mr-verify';
 import { WaystoneBudget, WaystoneRegtestLimiter } from './waystone-regtest.limiter';
 import { PrepareAnswer, VerifyRequest, WaystoneRegtestService } from './waystone-regtest.service';
@@ -61,8 +62,8 @@ export class WaystoneVerifyAnswerDto implements P2mrVerifyResult {
 /**
  * The checks of every Waystone route after the guards and the JSON types: the per-account budget (429
  * `WaystoneRateLimited` with the limiter's whole seconds as `retryAfter` in the body and as `Retry-After`), then the
- * regtest check (403 `WaystoneRegtestUnavailable` where this service does not answer `BitcoinRegtest`, also without an
- * `ENVIRONMENT`).
+ * regtest check (403 `WaystoneRegtestUnavailable` outside the environments of the experiment, `REGTEST_ENVIRONMENTS`,
+ * also without an `ENVIRONMENT`).
  */
 export function admitWaystone(
   limiter: WaystoneRegtestLimiter,
@@ -87,15 +88,17 @@ export function admitWaystone(
 /**
  * `/v1/wallet/waystone/regtest` (feature `waystoneRegtest`, README.md "Waystone regtest experiment"): a regtest-only
  * P2MR (BIP-360) experiment, computed in the process. Order: WalletFeatureGuard (403 `WalletFeatureDisabled` while the
- * feature is off), SessionGuard (401), the ValidationPipe (JSON types only), the per-account budget (429
- * `WaystoneRateLimited`), the regtest check (403 `WaystoneRegtestUnavailable` where this service does not answer
- * `BitcoinRegtest`, so always on `prd`), then the service: no database, no outbound call, nothing stored or broadcast.
+ * feature is off), WalletNetworkGuard (403 `WalletNetworkDisabled` while the network `Waystone` is switched off),
+ * SessionGuard (401), the ValidationPipe (JSON types only), the per-account budget (429
+ * `WaystoneRateLimited`), the regtest check (403 `WaystoneRegtestUnavailable` outside the environments of the
+ * experiment, `REGTEST_ENVIRONMENTS`, so always on `prd`), then the service: no database, no outbound call, nothing stored or broadcast.
  * The answers are never cached.
  */
 @ApiTags('waystone')
 @ApiBearerAuth()
 @RequireWalletFeature('waystoneRegtest')
-@UseGuards(WalletFeatureGuard, SessionGuard)
+@RequireWalletNetwork('Waystone')
+@UseGuards(WalletFeatureGuard, WalletNetworkGuard, SessionGuard)
 @Controller('wallet/waystone/regtest')
 export class WaystoneRegtestController {
   constructor(

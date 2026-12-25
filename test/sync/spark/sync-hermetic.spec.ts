@@ -13,6 +13,7 @@ import { join } from 'node:path';
 import { lightningAddressDescription } from '../../../src/sync/spark/lightning-address-name';
 import { SPARK_NETWORK, SdkInstance, SdkUnsignedPackage } from '../../../src/sync/spark/sdk-port';
 import { SignBridge, SignJob, proxySigners } from '../../../src/sync/spark/sign-bridge';
+import { claimContext, claimLeafIds, leafContext, transferLeafIds } from '../../../src/sync/spark/sign-context';
 import { decodeSparkValue, encodeSparkValue } from '../../../src/sync/spark/spark-codec';
 import { buildSparkSdk } from '../../../src/sync/spark/spark-sdk-build';
 import { SPARK_JOBS, sparkModule } from '../../../src/sync/spark/spark-module';
@@ -30,6 +31,9 @@ import {
 } from '../../../src/sync/sync-app';
 import { waystoneModule } from '../../../src/sync/waystone/waystone.module';
 import { SyncDatabase } from '../../../src/sync/database';
+// The module object itself, so the stub reaches the default listen client of the deployed LNURL module.
+import * as databaseListener from '../../../src/sync/database-listener';
+import { LNURL_JOBS } from '../../../src/sync/lnurl/lnurl-module';
 import { JsonLogger } from '../../../src/sync/logger';
 import { SyncMetrics } from '../../../src/sync/metrics';
 import { NetworkGuard } from '../../architecture/network-guard';
@@ -161,6 +165,15 @@ describe('the hermetic sync service (test/support/sync-hermetic.ts)', () => {
       ).rejects.toThrow('SPARK_STORAGE must be a database of its own');
       expect(spark.simulator()).toBeUndefined();
       await expect(spark.loader.load()).rejects.toThrow('the Spark simulator is not built yet');
+      // The leaves the wallets read come from the simulator alone: none before it is built.
+      for (const read of [
+        spark.leafStore.nodes('02', ['leaf']),
+        spark.leafStore.held('02', ['leaf']),
+        spark.leafStore.parents('02', [{ leafId: 'leaf', parentId: 'parent' }]),
+        spark.claimLeaves('02', { transferId: 'transfer' }),
+      ]) {
+        await expect(read).rejects.toThrow('the Spark simulator is not built yet');
+      }
     });
 
     it('connects with the sync service database and logs as JSON by default', () => {
@@ -223,6 +236,7 @@ describe('the hermetic sync service (test/support/sync-hermetic.ts)', () => {
     let dir: string;
     const spies: jest.SpyInstance[] = [];
     const started: (RunningSync | undefined)[] = [];
+    let listenClientSpy: jest.SpyInstance | undefined;
 
     beforeAll(async () => {
       dir = await mkdtemp(join(tmpdir(), 'sync-hermetic-'));
@@ -247,6 +261,7 @@ describe('the hermetic sync service (test/support/sync-hermetic.ts)', () => {
     afterAll(async () => {
       await Promise.all(started.map((running) => running?.stop()));
       spies.forEach((spy) => spy.mockRestore());
+      listenClientSpy?.mockRestore();
       guard.uninstall();
       await rm(dir, { recursive: true, force: true });
     });
@@ -263,6 +278,10 @@ describe('the hermetic sync service (test/support/sync-hermetic.ts)', () => {
         waystoneRegtest: true,
         waystoneWelcomeGrant: false,
       },
+      // The LNURL module of the deployed list runs as well (spark and lnurl on): its jobs below, its listener on a fake
+      // client.
+      walletFamilies: { spark: true },
+      walletLookups: { lnurl: true },
     };
 
     it('starts the sync service on the simulator and moves play money without any connection', () =>
@@ -271,6 +290,10 @@ describe('the hermetic sync service (test/support/sync-hermetic.ts)', () => {
         const log = new MemoryLogger();
         const listen = new FakeListenClient();
         const spark = hermeticSpark({ lightningAddressEnabled: () => true, listenClient: () => listen });
+        // The deployed LNURL module takes the default listen client; here it gets a fake one instead of a connection.
+        const lnurlListen = new FakeListenClient();
+        const listenClient = jest.spyOn(databaseListener, 'pgListenClient').mockImplementation(() => lnurlListen);
+        listenClientSpy = listenClient;
         const proc = processOf({
           ...BASE_ENV,
           SPARK_STORAGE: dir,
@@ -292,6 +315,8 @@ describe('the hermetic sync service (test/support/sync-hermetic.ts)', () => {
           SPARK_JOBS.requests,
           SPARK_JOBS.purge,
           SPARK_JOBS.address,
+          LNURL_JOBS.lookups,
+          LNURL_JOBS.purge,
           'portfolio',
           'history.match',
         ]);
@@ -310,12 +335,27 @@ describe('the hermetic sync service (test/support/sync-hermetic.ts)', () => {
           ['account-a', new FakeDevice(1)],
           ['account-b', new FakeDevice(2)],
         ]);
+        // The leaves of each claim, with the sign context the sync service hands the device for it from the source
+        // the module's wallets read (`claimLeaves`); undefined would end the claim with `sign-context`.
+        const claims: { identity: string; leafIds: string[]; context: unknown }[] = [];
         const bridge = {
           call: async (account: string, _job: SignJob, _signer: 'spark' | 'breez', method: string, args: unknown[]) => {
             const device = devices.get(account) as FakeDevice;
+            if (method === 'prepareClaim') {
+              const leafIds = claimLeafIds(args[0]) as string[];
+              const context = claimContext(leafIds, await spark.claimLeaves(device.identity, args[0]));
+              claims.push({ identity: device.identity, leafIds, context });
+            }
             return wire(await (device.signer()[method] as (...rest: unknown[]) => Promise<unknown>)(...wire(args)));
           },
         } as unknown as SignBridge;
+        /** The values of the leaves the wallet now holds of each of its claims, by the module's leaf store. */
+        const claimed = async (identity: string) => {
+          const mine = claims.filter((claim) => claim.identity === identity);
+          expect(mine.every((claim) => claim.context !== undefined)).toBe(true);
+          const leafIds = mine.flatMap((claim) => claim.leafIds);
+          return leafContext('claim', leafIds, await spark.leafStore.held(identity, leafIds))?.values;
+        };
         let job: SignJob = { job: 'session', jobRef: null };
         const open = async (account: string): Promise<SdkInstance> => {
           const device = devices.get(account) as FakeDevice;
@@ -338,6 +378,8 @@ describe('the hermetic sync service (test/support/sync-hermetic.ts)', () => {
         job = { job: 'claim', jobRef: null };
         await a.syncWallet({});
         expect((await a.getInfo({})).balanceSats).toBe(50_000);
+        const identityA = devices.get('account-a')?.identity as string;
+        expect(await claimed(identityA)).toEqual([50_000]);
 
         job = { job: 'send', jobRef: 's1' };
         const prepareResponse = await a.prepareSendPayment({
@@ -345,6 +387,15 @@ describe('the hermetic sync service (test/support/sync-hermetic.ts)', () => {
           amount: 5_000n,
         });
         const unsigned = wire(await a.buildUnsignedTransferPackage({ prepareResponse }));
+        // The sign context of the package, from the module's leaf store: its leaves are worth amount plus fee, else
+        // the send would end with `sign-context` or `package-value`.
+        const sendLeaves = transferLeafIds((unsigned as SdkUnsignedPackage).prepareTransfer) as string[];
+        expect(leafContext('send', sendLeaves, await spark.leafStore.nodes(identityA, sendLeaves))?.values).toEqual([
+          5_000,
+        ]);
+        expect(await spark.leafStore.parents(identityA, [{ leafId: sendLeaves[0], parentId: 'parent' }])).toEqual(
+          new Map(),
+        );
         const signature = wire(devices.get('account-a')?.signTransfer(unsigned as SdkUnsignedPackage));
         await a.publishSignedTransferPackage({ signedPackage: { unsigned, signature } });
         // A second publish is a simulator failure (`simulator-package-unknown`); the sync service stores it as unknown.
@@ -358,6 +409,7 @@ describe('the hermetic sync service (test/support/sync-hermetic.ts)', () => {
         job = { job: 'claim', jobRef: null };
         await b.syncWallet({});
         expect((await b.getInfo({})).balanceSats).toBe(5_000);
+        expect(await claimed(devices.get('account-b')?.identity as string)).toEqual([5_000]);
 
         job = { job: 'address', jobRef: 'row-1', register: { domain: 'dfx.example', name: 'alice' } };
         await expect(
@@ -375,6 +427,9 @@ describe('the hermetic sync service (test/support/sync-hermetic.ts)', () => {
         await running?.stop();
         expect(close).toHaveBeenCalled();
         expect(listen.ended).toBe(true);
+        // Only the LNURL listener took the default listen client, on the database of the sync service, and it ended.
+        expect(listenClient.mock.calls).toEqual([[BASE_ENV.SYNC_DATABASE_URL]]);
+        expect(lnurlListen.ended).toBe(true);
         expect(db.calls.length).toBeGreaterThan(0);
         expect(guard.take()).toEqual([]);
         for (const spy of spies) {

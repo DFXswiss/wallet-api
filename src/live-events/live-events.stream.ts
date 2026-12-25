@@ -1,4 +1,5 @@
 import type { Response } from 'express';
+import { STREAM_OPENED } from '../common/request-time';
 import type { LiveEventKind } from './live-events.channel';
 
 /** What the hub hands an open stream. */
@@ -67,6 +68,7 @@ export class LiveStream implements LiveSink {
     this.response.writeHead(200, LIVE_STREAM_HEADERS);
     this.response.flushHeaders();
     this.ready();
+    this.response.emit(STREAM_OPENED);
     this.timers.push(setInterval(() => this.beat(), this.timing.heartbeatMs));
     this.timers.push(setTimeout(() => this.close(), this.timing.maxAgeMs));
   }

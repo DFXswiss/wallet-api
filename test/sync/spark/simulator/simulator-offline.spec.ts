@@ -70,6 +70,8 @@ describe('Spark simulator: no SDK, no network', () => {
     expect([...imports].sort()).toEqual([
       '@noble/curves/secp256k1',
       '@scure/base',
+      // The taproot script of a simulated leaf (simulator-leaves.ts); no network.
+      '@scure/btc-signer',
       'node:crypto',
       'node:fs/promises',
       'node:path',

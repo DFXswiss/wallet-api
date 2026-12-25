@@ -1,3 +1,4 @@
+import { operatorLoginChallenge } from '../support/login-challenge';
 import { type SdkInstance, type SdkSignerObject, SparkSdkLoader } from '../../../src/sync/spark/sdk-port';
 import { LOGIN_METHOD, SignBridge, SignJob, SignRequestStore } from '../../../src/sync/spark/sign-bridge';
 import type { SparkChainService } from '../../../src/sync/spark/spark-chain-service';
@@ -63,7 +64,9 @@ function fakeSdkModule() {
             return {
               getInfo: async () => ({ identityPubkey: Buffer.from(identity).toString('hex'), balanceSats: 0 }),
               updateUserSettings: async () => {
-                await (spark[LOGIN_METHOD] as (challenge: Uint8Array) => Promise<unknown>)(new Uint8Array([1]));
+                await (spark[LOGIN_METHOD] as (challenge: Uint8Array) => Promise<unknown>)(
+                  operatorLoginChallenge(Buffer.from(identity).toString('hex')),
+                );
               },
               disconnect: async () => undefined,
             } as unknown as SdkInstance;
@@ -107,6 +110,7 @@ describe('SparkWallets: a silent device does not hold the shared open limiter', 
       liveSessions: jest.fn(async () => sessions),
       setWalletState: jest.fn(async () => undefined),
       interruptedPublishes: jest.fn(async () => undefined),
+      interruptedSwaps: jest.fn(async () => undefined),
     };
     const wallets = new SparkWallets({
       config: CONFIG,

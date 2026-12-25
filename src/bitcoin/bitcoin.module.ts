@@ -68,5 +68,9 @@ import { WaystoneConfirmationTargets } from '../waystone/live/live-confirmation'
     // The prepared payments of a stable Waystone live address as confirmation targets (shared DEV mode only).
     WaystoneConfirmationTargets,
   ],
+  // The one transaction confirmation of the application (TransactionConfirmationsModule): the Spark send confirms
+  // through the same instance, with the same per-account budget of its begins (ConfirmationBeginLimiter) and the same
+  // client keys.
+  exports: [TransactionConfirmationsModule, ConfirmationBeginLimiter, ClientKeyService],
 })
 export class BitcoinModule {}

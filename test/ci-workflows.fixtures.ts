@@ -7,8 +7,8 @@
 // - `push`: a push to that branch;
 // - `PR`: a pull request into that branch (the target branch); `release PR`: only the release pull request into it
 //   (develop -> staging, staging -> main, opened by github-actions[bot]), as its job conditions require;
-// - `PR after Review 1`: a pull request into develop once its Review 1 comment exists (the Hub of agent.dfx.swiss
-//   dispatches wallet-api-ci.yml with the inputs pr and head by itself, so it counts as automatic);
+// - `PR after Review 1`: a pull request into develop once the Review 1 record of its head exists (the Hub of
+//   agent.dfx.swiss dispatches wallet-api-ci.yml with the inputs pr and head by itself, so it counts as automatic);
 // - `schedule`, `comment`, `CI run`: schedule, issue_comment and workflow_run, which GitHub takes from the default
 //   branch's file only, so they belong to the develop cell.
 // Job conditions decide: expectedLabels() evaluates the `if` of every job with the expression reader of
@@ -273,14 +273,14 @@ export const WORKFLOWS: Record<string, WorkflowEntry> = {
   'cancel-heavy-wallet-api-heavy.yml': { ...OFF, digest: 'ce59d08f786724d5' },
   'cancel-light-wallet-api-ci.yml': { ...OFF, digest: '752eae41d2d750b1' },
   'ensure-branches.yml': { ...cells('push', NONE, NONE), digest: '3373b42b2170f75e' },
-  'release-gate-main.yml': { ...cells('release PR', NONE, 'schedule + comment + CI run'), digest: '3c327c67c9a3f0c8' },
+  'release-gate-main.yml': { ...cells('release PR', NONE, 'schedule + comment + CI run'), digest: 'a214c7d67bd62057' },
   'release-pr-author.yml': { ...RELEASE, digest: '5fed27fcc1c7527a' },
   'release-pr-status.yml': { ...cells(NONE, NONE, 'schedule + CI run'), digest: '3c244bfc714b8b48' },
   'release-source-branch.yml': { ...RELEASE, digest: 'bcdd0c53563fc784' },
   // No release PR label: a release pull request takes the push run of its head commit (default CI budget).
   'wallet-api-ci.yml': { ...cells('push', 'push', 'push + PR after Review 1'), digest: 'b3bd3ee30e65c854' },
   'wallet-api-dev.yml': { ...cells(NONE, NONE, 'push'), digest: '4938d21d3f35bde5' },
-  'wallet-api-heavy.yml': { ...OFF, digest: '47590c2dc02b5b62' },
+  'wallet-api-heavy.yml': { ...OFF, digest: '7346121198702db1' },
   'wallet-api-prd.yml': { ...cells('push', NONE, NONE), digest: 'be428219addebee5' },
   'wallet-api-stg.yml': { ...cells(NONE, 'push', NONE), digest: 'f829d7b9bb94f0f8' },
 };

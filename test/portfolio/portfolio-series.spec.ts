@@ -1,4 +1,10 @@
-import { MAX_PORTFOLIO_POINTS, PORTFOLIO_PERIODS, isPortfolioPeriod } from '../../src/portfolio/portfolio-model';
+import {
+  MAX_PORTFOLIO_POINTS,
+  PORTFOLIO_PERIODS,
+  countedHoldings,
+  isPortfolioPeriod,
+  totalIsTestValue,
+} from '../../src/portfolio/portfolio-model';
 import {
   HoldingInput,
   PortfolioPrices,
@@ -201,10 +207,10 @@ describe('computePortfolio', () => {
 
   it('never answers a holding that syncs as 0: its balance, values, and every total are null', () => {
     const synced = btc({ balance: 100_000_000n, ledger: [{ time: NOW - DAY, amount: 100_000_000n }], complete: true });
-    const testnet = btc(null, { assetId: 'BitcoinTestnet4:BTC', testValue: true });
-    const portfolio = computePortfolio([synced, testnet], prices(10), NOW);
+    const other = btc(null, { source: 'other' });
+    const portfolio = computePortfolio([synced, other], prices(10), NOW);
     const syncing = portfolio.holdings[1];
-    expect(syncing).toMatchObject({ state: 'syncing', balance: null, testValue: true });
+    expect(syncing).toMatchObject({ state: 'syncing', balance: null, testValue: false });
     expect(syncing.values).toEqual({ chf: null, eur: null, usd: null });
     expect(Object.values(syncing.points).every((points) => points.length === 0)).toBe(true);
     expect(portfolio.totals).toEqual({ chf: null, eur: null, usd: null });
@@ -213,6 +219,11 @@ describe('computePortfolio', () => {
     }
     // The synced holding keeps its own values.
     expect(portfolio.holdings[0].values.chf).toBe(10);
+    // A test network that syncs beside real money is not counted, so it leaves the total as it is.
+    const testnet = btc(null, { assetId: 'BitcoinMutinynet:BTC', testValue: true });
+    expect(computePortfolio([synced, testnet], prices(10), NOW).totals.chf).toBe(10);
+    // Alone, it is counted, and the total is not known.
+    expect(computePortfolio([testnet], prices(10), NOW).totals.chf).toBeNull();
   });
 
   it('marks a holding whose source is behind as stale and still values it', () => {
@@ -267,20 +278,66 @@ describe('computePortfolio', () => {
         btc({ balance: 100_000_000n, ledger: [{ time: NOW - 2 * DAY, amount: 100_000_000n }], complete: true }),
         btc(
           { balance: 50_000_000n, ledger: [{ time: NOW - 20 * DAY, amount: 50_000_000n }], complete: true },
-          { assetId: 'BitcoinTestnet4:BTC', testValue: true },
+          { assetId: 'BitcoinMutinynet:BTC', testValue: true },
+        ),
+        btc(
+          { balance: 50_000_000n, ledger: [{ time: NOW - 2 * DAY, amount: 50_000_000n }], complete: true },
+          { assetId: 'Bitcoin:BTC', source: 'other' },
         ),
       ],
       prices(0.06),
       NOW,
     );
+    // The test coins are listed with their value but never added to real money.
+    expect(portfolio.holdings.map((holding) => holding.values.chf)).toEqual([0.06, 0.03, 0.03]);
     expect(portfolio.totals.chf).toBe(0.09);
+    expect(portfolio.totalPoints['1w'].at(-1)?.values.chf).toBe(0.09);
+    expect(portfolio.totalPoints.all[0].values.chf).toBe(0);
     // Both holdings share the times of `all`, which start at the older transaction.
     expect(portfolio.holdings[0].points.all.map((point) => point.time)).toEqual(
       portfolio.holdings[1].points.all.map((point) => point.time),
     );
     expect(portfolio.holdings[0].points.all[0].time).toBeLessThanOrEqual(NOW - 20 * DAY);
+    // An account with test coins only: their total, a test value.
+    const testOnly = computePortfolio(
+      [
+        btc(
+          { balance: 50_000_000n, ledger: [{ time: NOW - 20 * DAY, amount: 50_000_000n }], complete: true },
+          { assetId: 'BitcoinMutinynet:BTC', testValue: true },
+        ),
+        btc(
+          { balance: 100_000_000n, ledger: [{ time: NOW - 2 * DAY, amount: 100_000_000n }], complete: true },
+          { assetId: 'BitcoinRegtest:BTC', testValue: true },
+        ),
+      ],
+      prices(0.06),
+      NOW,
+    );
+    expect(testOnly.totals.chf).toBe(0.09);
+    expect(testOnly.totalPoints['1w'].at(-1)?.values.chf).toBe(0.09);
     const empty = computePortfolio([], prices(1), NOW);
     expect(empty.totals).toEqual({ chf: 0, eur: 0, usd: 0 });
     expect(empty.totalPoints.all).toEqual([{ time: NOW, values: { chf: 0, eur: 0, usd: 0 } }]);
+  });
+});
+
+describe('the holdings a total counts', () => {
+  const real = { id: 'btc', testValue: false };
+  const fiat = { id: 'fiat', testValue: false };
+  const mutinynet = { id: 'mutinynet', testValue: true };
+  const regtest = { id: 'regtest', testValue: true };
+
+  it('never adds test coins to real money', () => {
+    expect(countedHoldings([real, mutinynet, fiat])).toEqual([real, fiat]);
+    expect(countedHoldings([mutinynet, real])).toEqual([real]);
+    expect(countedHoldings([mutinynet, regtest])).toEqual([mutinynet, regtest]);
+    expect(countedHoldings([])).toEqual([]);
+  });
+
+  it('calls a total a test value only when it counts test networks alone', () => {
+    expect(totalIsTestValue([mutinynet, regtest])).toBe(true);
+    expect(totalIsTestValue([mutinynet, real])).toBe(false);
+    expect(totalIsTestValue([real])).toBe(false);
+    expect(totalIsTestValue([])).toBe(false);
   });
 });

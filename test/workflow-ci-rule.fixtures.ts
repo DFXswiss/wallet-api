@@ -10,8 +10,8 @@ export const LONG_LIVED_BRANCHES = ['develop', 'staging', 'main'];
 export const TRUSTED_ASSOCIATIONS = ['OWNER', 'MEMBER', 'COLLABORATOR', 'CONTRIBUTOR'];
 export const REVIEW_MARKER = '<!-- A38-REVIEW:v1 -->';
 export const REPORT_MARKER = '<!-- DFX-LOCAL-CI:v1 -->';
-// The title prefixes of a first-run Review comment, any reviewer: `First review with Review session <ID>` from the
-// platform, `First review with <model>` from a local review run; every Review 1 comment A38 counts.
+// The title prefixes of a comment shaped like a first-run review, for the sample comments that must start
+// nothing: Review 1 is the record of the Hub of agent.dfx.swiss (CONTRIBUTING.md, CI start rule), never a comment.
 export const FIRST_REVIEW_TITLES = ['First review with ', 'Erster Review mit '];
 export const FIRST_RUN_LANES = ['conformity-a', 'logic-a'];
 // The zero-defects field as A38 writes it in its compact JSON.
@@ -23,22 +23,21 @@ export const RELEASE_STATUS_NAMES = [
   // the release gate of main: the overall status and one per item
   'release gate',
   'release gate / light checks',
-  'release gate / Architecture',
-  'release gate / Sync tests',
-  'release gate / Spark tests',
+  'release gate / heavy test runs',
   'release gate / Full-stack E2E',
   'release gate / release review',
   'release gate / Cloudflare security review',
+  'release gate / response times',
 ];
 
-// The platform's GitHub App (its login as GitHub shows it; the App `dfx-agent` of DFXswiss/agent): it posts the Review 1
-// of the pull requests it opens, is no collaborator, and its association (NONE, or CONTRIBUTOR once one of its commits is on the default branch) is no
+// The platform's GitHub App (its login as GitHub shows it; the App `dfx-agent` of DFXswiss/agent): its comments are no
+// Review 1 (that is a record of the Hub), it is no collaborator, and its association (NONE, or CONTRIBUTOR once one of its commits is on the default branch) is no
 // proof of anything. Only its current login: the earlier
 // `dfx-agent-ci[bot]` no longer exists, and a login no App holds could be registered by anyone.
 export const PLATFORM_APPS = ['dfx-agent[bot]'];
 export const RETIRED_APP_LOGINS = ['dfx-agent-ci[bot]'];
 // Bots with the associations GitHub gives them (CONTRIBUTOR once one of their commits is on the default branch; MEMBER
-// as well): none of them counts as the author of a Review 1 comment.
+// as well): no comment of theirs starts anything, and none of them gives a Review 1 record.
 export const BOT_ASSOCIATION_CASES: [string, string][] = [
   'github-actions[bot]',
   'renovate[bot]',
@@ -211,6 +210,8 @@ export const CANCEL_KEY =
 export const LIGHT_CANCEL_GROUP = `light-wallet-api-ci-${CANCEL_KEY}`;
 export const HEAVY_GROUP = 'heavy-wallet-api-heavy-${{ github.ref_name }}';
 export const HEAVY_CANCEL_GROUP = `heavy-wallet-api-heavy-${CANCEL_KEY}`;
+/** The job-level group of every heavy job: at most one runner per branch. */
+export const HEAVY_RUNNER_GROUP = 'heavy-runner-${{ github.head_ref || github.ref_name }}';
 
 /** The event of a closed pull request. */
 export function closedContext(pr: { number: number; head: string; headRepo?: string | null; base?: string }) {
@@ -710,7 +711,10 @@ export function scheduleContext(): Record<string, Value> {
   };
 }
 
-/** A Review 1 comment body as A38 writes it (examples/a38-review-comments.md of DFXswiss/agent). */
+/**
+ * A comment body shaped like a first-run review in the form of examples/a38-review-comments.md of
+ * DFXswiss/agent): a sample comment that must start nothing, because Review 1 is a record of the Hub.
+ */
 export function reviewOneBody(
   head: string,
   defects = 0,

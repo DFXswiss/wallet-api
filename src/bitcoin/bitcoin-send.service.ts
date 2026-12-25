@@ -36,8 +36,13 @@ import { cancellationState, cancelRefusal, replacementFee, vsizeOf } from './bit
 import { BitcoinSale, parseSale, storedSale } from './bitcoin-sale';
 import type { HistoryView, UtxoView } from './account-view';
 import {
+  SpeedUpParents,
   childInputs,
+  historyAncestryUnknown,
+  historyTooManyAncestors,
   historyWithSpeedUp,
+  packageRate,
+  reachedPackageRate,
   parentStateRefusal,
   paysOneOf,
   planChildPaysForParent,
@@ -97,7 +102,7 @@ import {
   parseRawTransaction,
   parseTransactionHex,
 } from './raw-transaction';
-import { CheckedConfirmation, ConfirmationTarget, TransactionConfirmations } from './transaction-confirmations';
+import { BitcoinConfirmationTarget, CheckedConfirmation, TransactionConfirmations } from './transaction-confirmations';
 
 // The tip row must be at most MAX_TIP_AGE_MS old and the index at most MAX_INDEX_LAG_BLOCKS behind its node; more,
 // and its outputs may already be spent. The read routes use the same limits for `complete`.
@@ -170,7 +175,7 @@ export function parseAmount(raw: unknown): number | 'max' {
 }
 
 // The network of a sending route follows the rule of the database read routes (`chainNetwork` of step 3): a known
-// Bitcoin network, `BitcoinRegtest` only on stg, dev, and loc, otherwise 404 `EsploraNotConfigured`. A known network
+// Bitcoin network of the environment (`bitcoinBlockchainsOf`), otherwise 404 `EsploraNotConfigured`. A known network
 // the sync service does not sync has no tip row and answers 503 `ChainSyncStale`. The spending addresses are decoded
 // like the wallet addresses of `account` (`decodeWalletAddresses`).
 
@@ -420,8 +425,9 @@ function speedUpFields(
     replacesTxid: row.replacesTxid ?? null,
     cancelStatus: row.cancelStatus ?? null,
     currentStatus: row.currentStatus ?? row.status,
-    // A live prepared payment of the account on an output of it counts as well, as for the route.
-    hasDescendant: row.hasDescendant === true || row.preparedDescendant === true,
+    // A live prepared payment of the account on an output of it, and a stored mempool spend of an output of its live
+    // version, count as well, as for the route.
+    hasDescendant: row.hasDescendant === true || row.preparedDescendant === true || row.spentOnward === true,
     signals: signalsFromHex(row.signalHex),
   });
   // At the version limit the route refuses the next speed-up (`versionChain`), after the refusals above.
@@ -742,7 +748,7 @@ export class BitcoinSendService {
     walletAccountId: string,
     blockchain: string,
     prepareId: string,
-  ): Promise<ConfirmationTarget> {
+  ): Promise<BitcoinConfirmationTarget> {
     chainNetwork(this.environment, blockchain);
     if (!UUID_PATTERN.test(prepareId)) {
       throw walletError(404, 'PrepareNotFound');
@@ -887,7 +893,7 @@ export class BitcoinSendService {
         if (!(speedUp ? this.speedUpEnabled : this.cancelEnabled)) {
           throw WalletErrors.walletFeatureDisabled();
         }
-        const payment = await spend.lockOutgoing(locked.replacesTxid, walletAccountId, locked.id);
+        const payment = await spend.lockOutgoing(locked.replacesTxid, walletAccountId, locked.id, speedUp);
         if (payment) {
           await lockPaymentRow(spend, payment, walletAccountId);
         }
@@ -899,7 +905,7 @@ export class BitcoinSendService {
                 replacesTxid: payment.replacesTxid,
                 cancelStatus: payment.cancelStatus,
                 currentStatus: payment.currentStatus as OutgoingStatus,
-                hasDescendant: payment.hasDescendant || payment.preparedDescendant,
+                hasDescendant: payment.hasDescendant || payment.preparedDescendant || payment.spentOnward === true,
                 signals: signalsFromHex(payment.paymentRawHex),
               })
             : cancelRefusal({
@@ -961,7 +967,7 @@ export class BitcoinSendService {
   async confirmationOf(
     walletAccountId: string,
     sessionKey: string | undefined,
-    target: ConfirmationTarget,
+    target: BitcoinConfirmationTarget,
     confirmation: unknown,
   ): Promise<CheckedConfirmation | null> {
     if (this.confirmationCheck) {
@@ -988,7 +994,7 @@ export class BitcoinSendService {
   async confirmationOrQueued(
     walletAccountId: string,
     sessionKey: string | undefined,
-    target: ConfirmationTarget,
+    target: BitcoinConfirmationTarget,
     confirmation: unknown,
   ): Promise<{ queued: true } | { queued: false; confirmed: CheckedConfirmation | null }> {
     try {
@@ -1078,17 +1084,53 @@ export class BitcoinSendService {
   }
 
   /**
+   * Feature `bitcoinSpeedUp`: what the incoming route reads of the unconfirmed history rows of `view` that are not
+   * outgoing, on `db` when given, for {@link historyWithSpeedUp}: `stale`, `tooManyAncestors` and `ancestryUnknown`
+   * ({@link SpeedUpParents}). Undefined, and nothing read, while it is off.
+   */
+  async speedUpParents(
+    blockchain: string,
+    view: { history: readonly HistoryView[] },
+    db?: Queryable,
+  ): Promise<SpeedUpParents | undefined> {
+    if (!this.speedUpEnabled) {
+      return undefined;
+    }
+    const txids = view.history.filter((entry) => !entry.confirmed && entry.direction !== 'outgoing').map((e) => e.txid);
+    const { stale, ancestors, cutOff } = await this.store.speedUpParents(blockchain, txids, MAX_ANCESTOR_COUNT, db);
+    // A walk the store did not finish within the bounds all rows of this answer share is not known in full: the row
+    // says `AncestryUnknown`, unless what it found is beyond the limits already (then it is beyond them in full too);
+    // `historyWithSpeedUp` answers `ParentReplaced` and `OutputAlreadySpent` before either.
+    const unfinished = new Set(cutOff ?? []);
+    return {
+      stale: new Set(stale),
+      tooManyAncestors: new Set(
+        [...ancestors].filter(([, found]) => historyTooManyAncestors(found)).map(([txid]) => txid),
+      ),
+      ancestryUnknown: new Set(
+        [...ancestors]
+          .filter(
+            ([txid, found]) =>
+              historyAncestryUnknown(found) || (unfinished.has(txid) && !historyTooManyAncestors(found)),
+          )
+          .map(([txid]) => txid),
+      ),
+    };
+  }
+
+  /**
    * Feature `bitcoinSpeedUp`: the history rows of an account answer with `speedUp` and `replacementKind`
    * ({@link historyWithSpeedUp}) while it is on, an output in `reserved` ({@link speedUpReservations}) counting as taken
-   * as for the route; while it is off they are answered as they are.
+   * and `parents` ({@link speedUpParents}) read as for the route; while it is off they are answered as they are.
    */
   historyWithSpeedUp<T extends { history: HistoryView[]; utxos: UtxoView[] }>(
     view: T,
     outgoing: readonly BitcoinOutgoingDto[],
     reserved: ReadonlySet<string> = new Set(),
+    parents?: SpeedUpParents,
   ): T {
     return this.speedUpEnabled
-      ? { ...view, history: historyWithSpeedUp(view.history, outgoing, view.utxos, reserved) }
+      ? { ...view, history: historyWithSpeedUp(view.history, outgoing, view.utxos, reserved, parents) }
       : view;
   }
 
@@ -1110,6 +1152,8 @@ export class BitcoinSendService {
       MAX_OUTGOING_IN_VIEW,
       importId,
       db,
+      // Feature `bitcoinSpeedUp`: `spentOnward` is read only while it is on.
+      this.speedUpEnabled,
     );
     return rows.map((row) => outgoingView(row, this.cancelEnabled, this.speedUpEnabled));
   }
@@ -1353,19 +1397,20 @@ export class BitcoinSendService {
     }
 
     const prepared = await this.store.underSpendLock(blockchain, walletAccountId, async (tx) => {
-      const payment = await tx.lockOutgoing(txid, walletAccountId);
+      const payment = await tx.lockOutgoing(txid, walletAccountId, null, true);
       if (!payment) {
         throw walletError(404, 'PaymentNotFound');
       }
       await lockPaymentRow(tx, payment, walletAccountId);
       // A payment of the account prepared on an output of the payment (its change, `includeUnconfirmed`) and not
-      // submitted yet counts as a descendant: the speed-up would leave it without its input. Checked again at submit.
+      // submitted yet counts as a descendant: the speed-up would leave it without its input. So does a stored mempool
+      // transaction that spends an output of the live version (also one sent outside this service). Checked again at submit.
       const refusal = speedUpRefusal({
         status: payment.status,
         replacesTxid: payment.replacesTxid,
         cancelStatus: payment.cancelStatus,
         currentStatus: payment.currentStatus as OutgoingStatus,
-        hasDescendant: payment.hasDescendant || payment.preparedDescendant,
+        hasDescendant: payment.hasDescendant || payment.preparedDescendant || payment.spentOnward === true,
         signals: signalsFromHex(payment.paymentRawHex),
       });
       if (refusal) {
@@ -1401,7 +1446,7 @@ export class BitcoinSendService {
         [...new Set(payment.inputs.map((input) => input.txid))],
         MAX_ANCESTOR_COUNT,
       );
-      // The PSBT carries the previous transaction of every input (Review 2, F2): what the live version's inputs carry
+      // The PSBT carries the previous transaction of every input: what the live version's inputs carry
       // counts against the bound of prepare first, the added coins get the rest.
       const livePrevious = await tx.previousTransactions([...new Set(payment.inputs.map((input) => input.txid))]);
       const liveBytes = payment.inputs.reduce((sum, input) => sum + (livePrevious.get(input.txid)?.length ?? 0) / 2, 0);
@@ -1416,6 +1461,8 @@ export class BitcoinSendService {
         candidates,
         previousBytesBudget: MAX_PREVIOUS_TRANSACTIONS_BYTES - liveBytes,
         ancestors,
+        // Above the bounds of a custom fee rate a prepare answers FeeRateOutOfRange: the search for `min` stops there.
+        maxFeeRate: feeRateLimits.max,
       });
       const inputs: BitcoinPreparedInput[] = [...payment.inputs, ...plan.added].map(
         ({ txid: inputTxid, vout, value, address }) => ({ txid: inputTxid, vout, value, address }),
@@ -1510,9 +1557,12 @@ export class BitcoinSendService {
         changeAddress: plan.change > 0 ? change.address : null,
         changeAddedToFee: plan.changeAddedToFee,
         currentFee,
-        currentFeeRate: feeRateOf(currentFee, currentVsize),
+        // The rate of the live version with the unconfirmed ancestors it pays for, from which `FeeRateTooLow` counts.
+        currentFeeRate: packageRate(currentFee, currentVsize, ancestors),
         fee: plan.fee,
         feeRate: replacementRate,
+        // Rounded down, a rate the replacement reaches; `currentFeeRate` is rounded up.
+        packageFeeRate: reachedPackageRate(plan.fee, plan.vsize, ancestors),
         additionalFee: plan.fee - currentFee,
         remaining: plan.change,
         vsize: plan.vsize,
@@ -1585,6 +1635,11 @@ export class BitcoinSendService {
       if (sent) {
         throw walletError(409, 'ParentIsOutgoingPayment');
       }
+      // An out-of-date version of a payment (one its sender in this service sped up or cancelled) leaves the mempool
+      // once its replacement is accepted, and a child of it with it.
+      if ((await tx.staleInputs([txid])).length > 0) {
+        throw walletError(409, 'ParentReplaced');
+      }
       const unresolved = await tx.unresolved(walletAccountId);
       if (unresolved) {
         throw paymentUnresolved(unresolved);
@@ -1600,17 +1655,19 @@ export class BitcoinSendService {
       if (unspent.length === 0) {
         throw walletError(409, 'OutputAlreadySpent');
       }
-      // The PSBT carries the parent once per input: as many of its outputs as fit the bound of prepare (Review 2, F2).
+      // The PSBT carries the parent once per input: as many of its outputs as fit the bound of prepare.
       const free = childInputs(
         unspent,
         (parent as ParentTransaction).rawHex.length / 2,
         MAX_PREVIOUS_TRANSACTIONS_BYTES,
       );
       const ancestors = await tx.mempoolAncestors([txid], MAX_ANCESTOR_COUNT);
-      if ([...ancestors.values()].some((ancestor) => ancestor.unknownParents === true)) {
-        throw walletError(422, 'AncestryUnknown');
-      }
-      const plan = planChildPaysForParent({ inputValues: free.map((output) => output.value), feeRate, ancestors });
+      const plan = planChildPaysForParent({
+        inputValues: free.map((output) => output.value),
+        feeRate,
+        parentTxid: txid,
+        ancestors,
+      });
       const destination = decodeWalletAddress(network, free[0].address);
       const inputs: BitcoinPreparedInput[] = free.map(({ txid: inputTxid, vout, value, address }) => ({
         txid: inputTxid,
@@ -1675,9 +1732,9 @@ export class BitcoinSendService {
         destination: destination.address,
         amount: plan.value,
         currentFee: plan.currentFee,
-        currentFeeRate: feeRateOf(plan.currentFee, plan.currentVsize),
+        currentFeeRate: plan.currentFeeRate,
         fee: plan.fee,
-        feeRate: feeRateOf(plan.currentFee + plan.fee, plan.currentVsize + plan.vsize),
+        feeRate: plan.feeRate,
         additionalFee: plan.fee,
         remaining: plan.value,
         vsize: plan.vsize,
@@ -1891,8 +1948,8 @@ export class BitcoinSendService {
 
   /**
    * The fee rates from `btc_fee_estimate`: 503 `FeeEstimatesStale` when the row is missing or older than
-   * {@link MAX_FEE_AGE_MS}; without any estimate the fallback rates of regtest and testnet4 outside `prd`, else 503
-   * `FeeEstimatesUnavailable`.
+   * {@link MAX_FEE_AGE_MS}; without any estimate the fallback rates of a test network (Mutinynet, and testnet4 and
+   * regtest on `loc`), in every environment alike, else 503 `FeeEstimatesUnavailable`.
    */
   private async feeRates(network: BitcoinNetwork): Promise<FeeRates> {
     const stored = await this.store.feeEstimates(network.blockchain);
@@ -1903,7 +1960,7 @@ export class BitcoinSendService {
     if (rates) {
       return rates;
     }
-    if (network.feeFallback && this.environment !== undefined && this.environment !== 'prd') {
+    if (network.feeFallback) {
       return { ...network.feeFallback };
     }
     throw walletError(503, 'FeeEstimatesUnavailable');

@@ -8,7 +8,11 @@ Changes to Wallet API come through a draft pull request against `develop`. Pull 
 Every endpoint reads and writes only the database of this service; only the separate sync service reaches providers
 and other programs; the passkey wallet talks to this service only, except the DFX login for buy, sell, the banking
 orders of the fiat balance, and granting the read-only DFX history credential, which the rule names (wallet data,
-balances and history included, never comes through it). The rule is
+balances and history included, never comes through it), and the device's own requests of scan to pay (approved
+decisions D1 and D2: after the user's confirmation the device fetches the invoice from the DFX API itself, takes
+the host from its own fixed list and the host and link id from the scanned text, and signs only on an exact match (D1);
+for a Lightning address or an LNURL-pay of any host the device fetches the pay request and the invoice from the scanned
+host and pays exactly that invoice (D2)). The rule is
 [docs/architecture-rule.md](docs/architecture-rule.md). It is binding and comes before every other section here. A pull
 request that adds an outbound call (HTTP, RPC, websocket, forwarding) to an endpoint, imports a network client outside
 `src/sync/`, or lets endpoint code call the sync service is rejected.
@@ -21,6 +25,20 @@ in `test/architecture/known-violations.ts`: the check passes with them, fails on
 and fails on every listed one that is gone, so each step of [docs/sync-migration-plan.md](docs/sync-migration-plan.md)
 removes its entries. Nothing may be added to that list. From step 9 of the plan on, the check is part of `npm test`.
 
+## Affected tests and response times
+
+The rule is defined once, in DFXswiss/agent: [What a pull request tests and measures](https://github.com/DFXswiss/agent/blob/develop/images/harness/RULES.md#what-a-pull-request-tests-and-measures).
+Here it means:
+
+- The list of the endpoints is `docs/response-times.csv`. `node scripts/response-times/check.js` names the rows that are
+  due for a release, with `--base origin/develop` those of a change; the light check `Test` runs the latter and
+  `release gate / response times` the former.
+- `node scripts/response-times/measure.js ['<endpoint>' ... | --base <commit>]` measures them on the Postgres server of
+  `ARCHITECTURE_TEST_DATABASE_URL` (its role needs `CREATEDB` and `CREATEROLE`). It names an endpoint whose test cases all end refused:
+  its value comes from the log of staging or Production, `node scripts/response-times/update.js <log>`.
+- `scripts/response-times/refused.js` names the endpoints that refuse every request on purpose, each with its reason;
+  only their 403 is measured. Only the owner adds an entry, and an entry goes as soon as its endpoint answers.
+
 ## Where the logic lives
 
 Wallet logic, data preparation, and calculations belong in this repository. DFXswiss/app stays a thin client. A pull
@@ -31,20 +49,22 @@ For Bitcoin and EVM, balances, prices, fees, input selection, destination checks
 submission belong in this service. The device holds the seed, derives an address from that seed, signs the WebAuthn
 challenge, and signs the unsigned payment. It returns the signed payment.
 
-Spark is merged and stays switched off by its switch `walletFamilies.spark` (`src/config/environments/<env>.ts`) until
-it follows the architecture rule; it is completed rule-conforming, with its network traffic through
-this service and the sync service, not from the device (there is no exception for Spark). This service may store the
-Spark address and return destination checks and prices from its database. LNURL and Lightning-address lookups go
-through this service, which answers from its database; only the sync service contacts the LNURL servers (until step
-7b of docs/sync-migration-plan.md they are switched off). A pull
+Spark is behind its switch `walletFamilies.spark` (`src/config/environments/<env>.ts`, which alone says where it is
+on) and may be switched on only where it follows the architecture rule; a pull request that switches it on where it
+does not is rejected (D1 and D2 do not change that). Its network traffic runs through this service and the sync service, not from the device; the only
+requests of the device to another host are the two of scan to pay that the architecture rule names (D1 and D2). This
+service stores the Spark address and returns destination checks and prices from its database. A lookup of a DFX
+payment link goes through this service, which answers from its database; only the sync service contacts the DFX API
+for it, and the device checks the invoice once more itself (D1). A Lightning address or an LNURL-pay of another host
+is fetched by the device itself (D2); this service makes no request to such a host and stores no lookup of it. A pull
 request that moves the seed or the private key into this service in plaintext is incomplete; a seed or an imported
 private key reaches it only as device-made ciphertext, section "Seeds: device-encrypted ciphertext only".
 
 ## Password accounts are equal to PRF accounts
 
-**A password account is a full passkey wallet account.** This is binding, decided by the owner on 2026-12-11, and every
-review checks it: "Password-protected wallets must be absolutely equal to passkey wallets. With a passkey that has PRF,
-the PRF module signs (unlocks the key material); with a passkey without PRF, the password signs." The same rule is in
+**A password account is a full passkey wallet account.** This is binding and approved, and every
+review checks it: a password-protected wallet is equal in every respect to a passkey wallet. With a passkey that has
+PRF, the PRF module signs (it unlocks the key material); with a passkey without PRF, the password signs. The same rule is in
 the CONTRIBUTING.md of DFXswiss/app and DFXswiss/packages (`@dfx.swiss/wallet`).
 
 1. An account keeps its seed in one of two ways (`wallet_account.seed_protection`): `prf`, derived on the device from
@@ -78,16 +98,16 @@ Seeds and private keys never reach this service in plaintext. A seed or an impor
 ciphertext made on the device, never with the key to it, and nothing in the service can decrypt it. Three kinds of
 secret are stored this way:
 
-- An imported seed (M-03 part B): the rule for the imported seeds of measure M-03 part B, approved by the owner on
-  2026-12-07 ("alles vollständig und professionell umsetzen", including this rule change). Routes and format:
+- An imported seed (M-03 part B): the rule for the imported seeds of measure M-03 part B, an approved change of
+  this rule. Routes and format:
   README.md, section "Imported seeds".
 - The wallet's own seed of an account whose passkey has no PRF (feature `passwordWallet`): the device wraps its data key
   under a key it derives from the user's personal password with Argon2id, and the service stores the ciphertext, the
-  wrapped key, and the public Argon2id parameters. The owner's requirements for the DFX Wallet ask for passkeys without
-  PRF with a mandatory personal password; this extension of the rule came with the pull request that adds the feature
-  and was approved by the owner on 2026-12-08, with the order to merge the wallet requirements completed in full.
+  wrapped key, and the public Argon2id parameters. The requirements for the DFX Wallet ask for passkeys without PRF
+  with a mandatory personal password; this approved extension of the rule came with the pull request that adds the
+  feature.
   Routes and format: README.md, section "Password wallet".
-- An imported private key (a `private-key` wallet, feature `walletManagement`): the owner's product requirements for
+- An imported private key (a `private-key` wallet, feature `walletManagement`): the product requirements for
   the wallet (section 3: private keys and seeds are encrypted on the device, only encrypted secrets are stored
   centrally) put it under the same rule and format as an imported seed; only its public key arrives in plaintext.
   Routes and format: README.md, section "Wallets".
@@ -96,15 +116,15 @@ One key goes the other way: the reload secret of a session (feature `sessionRelo
 secret"). This service makes it, stores it with the session and hands it out only while the session is live; the app
 encrypts the recovery words it keeps for a page reload under it as well as under a non-extractable key of the browser,
 so a copy of the browser profile cannot open them once the session has ended. The words, their ciphertext and the
-browser's key never reach this service, so it still cannot decrypt anything. This exception came with the pull request
-that adds the feature, by the owner's decision of 2026-12-11 on DFXswiss/app#1878 ("Finding 1: A ... wallet-api hands
-out a per-session secret only while the session is valid, and the stored words are also encrypted with it"). A pull
+browser's key never reach this service, so it still cannot decrypt anything. This approved exception came with the pull
+request that adds the feature and answers finding 1 of DFXswiss/app#1878: wallet-api hands out a
+per-session secret only while the session is valid, and the stored words are also encrypted with it. A pull
 request is incomplete when it lets the reload secret outlive the end of its session (sign-out, revocation) in the
 database, hands it out for a session that is not live, or lets that ciphertext reach this service.
 
-One value derived from the personal password reaches this service on purpose: the login proof of the e-mail login
-(feature `emailPasswordLogin`, README.md, "E-mail login"), by the owner's order of 15.12.2026 that the wallet must be
-usable with an e-mail address and a password only, with the security of the password wallet. The device derives it
+One value derived from the personal password reaches this service on purpose, an approved exception: the login proof
+of the e-mail login (feature `emailPasswordLogin`, README.md, "E-mail login"), because the wallet must be usable with
+an e-mail address and a password only, with the security of the password wallet. The device derives it
 with Argon2id under a salt of its own and then HKDF-SHA-256 with its own info, so it is independent of the key of a
 passphrase slot and cannot open a seed or a wrapped key; this service keeps only an HMAC of it under a server secret
 (`verifier`) and only compares HMACs, so it still derives no key from a password and can decrypt nothing. A pull
@@ -148,7 +168,7 @@ pull request between them (the lifecycle runs without auto-ready, `lifecycle.aut
 `workflow_approval.enabled` are false), and nothing returns a pull request to draft by itself; a Review 2 with defects
 blocks the merge instead.
 `staging` and `main` are excluded: their only pull requests are the release pull requests, which carry changes that
-already passed A38 on `develop`, so the bot-opened release pull requests get no A38 review comments. The Hub reads
+already passed A38 on `develop`, so the bot-opened release pull requests get no review records. The Hub reads
 `.github/pr-guard.json` from the default branch, so the exclusion of `staging` needs the default branch `develop`
 (switch-over steps in the section on the two gates below).
 
@@ -157,7 +177,7 @@ The standard is pinned at
 No A38 guard workflow runs in this repository (ADR-871 of DFXswiss/agent, phase 3).
 
 This is a public repository. The trusted `.github/pr-guard.json` sets `"public_ci_on_github": true`, so a pull request
-needs no author local CI report: the Hub records the reason `public repository`, and the required light checks of
+needs no `local_ci` record: the Hub records the reason `public repository`, and the required light checks of
 `lifecycle.required_checks` are required before the author marks it Ready. The reviews, the required light checks and
 a pull request without conflict stay required.
 
@@ -195,13 +215,32 @@ The heavy suites need a Postgres database. They are no required check and start 
   `1799172400000-OpaqueHistoryId`), of the live account events (the stream, its listener, and the triggers of the
   migration `1799210000000-LiveAccountEvents`), of the e-mail login (its routes, keys, throttle and secrets, and the
   migration `1799231000000-EmailLogin`), of the Waystone regtest experiment (its routes, the live path, the sync job of
-  its node, and the migration `1799240000000-WaystoneRegtest`), of the registration of the wallets' Lightning addresses
-  against Breez's LNURL server on regtest (the job "Sync tests" builds and starts the server of docker-compose.yml,
-  profile `lnurl`; docs/sync-service.md, "Tests"), among them the grants of the two database roles, and 100 % coverage
+  its node, and the migration `1799240000000-WaystoneRegtest`), of the destination check
+  (`POST /v1/wallet/destination`, `src/destination/`), of the LNURL lookups of scan to pay (the routes, the resolver
+  of the sync service, and the migration `1799400000000-LnurlLookup`), of the registration of the wallets' Lightning addresses
+  against Breez's LNURL server on regtest (the parts `shard-1` and `shard-2` of the job "Sync tests" build and start
+  the server of docker-compose.yml, profile `lnurl`; docs/sync-service.md, "Tests"), among them the grants of the two database roles, and 100 % coverage
   of their
   modules; it also runs the passkey database tests (`test/passkey/`), which are not counted in its coverage.
 - `npm run test:spark` (Spark tests; needs `SYNC_TEST_DATABASE_URL` as well): the Spark endpoints, their tables and
-  grants, and 100 % coverage of `src/spark/` and the Spark migration.
+  grants, and 100 % coverage of `src/spark/` (the BOLT11 decoder of the destination check included) and the Spark
+  migrations (`1798200000000-SparkWallet`, `1798360000000-SparkIdentityProof`, `1799240000000-SparkLightningAddress`,
+  `1799380000000-SparkSendRenew`,
+  `1799390000000-SparkSendSignContext`, `1799410000000-SparkSendLookup`, `1799420000000-SparkReceiveFiat`,
+  `1799430000000-SparkSwapPackage`, `1799440000000-SparkSendConfirmation`, `1799450000000-SparkLeafKey`).
+
+### Heavy test runs
+
+The rule stands in [DFXswiss/agent](https://github.com/DFXswiss/agent/blob/develop/images/harness/RULES.md#what-a-pull-request-tests-and-measures). Only here:
+
+- List: `docs/test-results.csv`. Definition of the runs: `test/heavy-runs.json`; the light check Test
+  fails when a heavy test belongs to no run or a file of `src/` to no topic
+  and is not `central`.
+- Start: `node scripts/heavy-runs/run.js '<name>'`, without a name it lists the runs. It needs `npm ci` and Docker. Enter the result:
+  `node scripts/heavy-runs/enter.js <log>`.
+- Check: `node scripts/heavy-runs/check.js` names the runs that are due for a release, with `--base origin/develop`
+  those of a change; the light check `Test` runs the latter and `release gate / heavy test runs` the former.
+- `lightning address registration` needs root for a line in `/etc/hosts`, `waystone acceptance` the tools of a C++ build.
 
 The A38 job inventory (`.github/a38.json`) and the required checks of `.github/pr-guard.json` cover only the four light
 checks; the three heavy suites are listed as exclusions there. The rule that decides which checks start when is the
@@ -212,8 +251,12 @@ The time limits keep every run of a pull request or a push, waiting included, un
 - `wallet-api-ci.yml`: the jobs run in parallel with 8 minutes each. Its concurrency group is the branch, never the
   commit: a newer push to the branch cancels the run of the older commit through
   `cancel-light-wallet-api-ci.yml`, and a newer start for the same branch cancels the older run, so no run waits.
-- `wallet-api-heavy.yml`: the jobs run in parallel with 8 minutes each; it starts only by hand. A newer commit of the
-  branch cancels it through `cancel-heavy-wallet-api-heavy.yml`.
+- `wallet-api-heavy.yml`: 8 minutes per job. It starts only by hand, not by a pull request or a push, so the ten
+  minutes do not cover the whole run. Every job shares one job-level concurrency group per branch
+  (`heavy-runner-<branch>`, `queue: max`: the jobs wait in order), so the jobs run one after the other, on one runner at
+  a time. A newer commit of the branch cancels the run through `cancel-heavy-wallet-api-heavy.yml`. The Sync tests run
+  in three parts, one at a time (`max-parallel: 1`), each with its own Postgres server: two halves of the suite and the
+  timing tests of the 100 ms rule alone. The job `Sync tests` then merges their coverage.
 - `cancel-light-wallet-api-ci.yml`, `cancel-heavy-wallet-api-heavy.yml`: no runner; their only job is skipped.
 - `release-pr-author.yml`, `release-source-branch.yml`: 1 minute each, for the release pull requests only. They only
   signal a pull request event; their completion starts `release-pr-status.yml`.
@@ -249,7 +292,7 @@ statuses work this way, within the CI start rule (section "CI start rule"): `rel
 `release-source-branch.yml` run without permissions only for the release pull requests (into `staging` or `main`, their
 jobs only for `develop` -> `staging` and `staging` -> `main` from this repository, opened by `github-actions[bot]`),
 and `release-pr-status.yml` follows their completion through `workflow_run` (below). An ordinary pull request has no
-signal run. The Hub of agent.dfx.swiss reads the Review and local CI report comments and the light runs of a pull
+signal run. The Hub of agent.dfx.swiss reads the review records, the `local_ci` record and the light runs of a pull
 request itself; no workflow of this repository follows them.
 
 The two gates of pull requests into `staging` and `main` are the commit statuses "Release PR from the bot" (the author
@@ -339,24 +382,48 @@ service is the read-only DFX history link (README.md, section "DFX history"; tab
 sync service reads the business transactions and the fiat balances of the DFX account with it (README.md, "Fiat
 balances"), and nothing in this service can buy, sell, change, refund, or place an order through it. The banking
 orders and their deposit instructions (and buy and sell, as before) go from the wallet to the DFX API through the DFX
-login, the exception of the architecture rule. This rule
-follows the owner's order of 8 December 2026 for the wallet product requirements ("make sure everything is completed in
-full").
+login, the exception of the architecture rule. This rule is approved.
+
+## Every API call within 100 ms
+
+The 100 ms rule of agent.dfx.swiss applies to app.dfx.swiss and so to every call of this service, in full: the API is
+built to be fast, and the noise of CI runners never excuses a call over the bound. The decision record is
+[docs/100-ms-rule.md](docs/100-ms-rule.md).
+
+- **Every call within 100 ms.** No call of this service takes longer than 100 ms, for every single request: from the
+  request line and headers received to the last byte of the answer handed to the transport, every wait inside the
+  service included. One request over 100 ms breaks the rule; a percentile is never the bound.
+- **Every statement within 100 ms.** A database statement behind a call that alone takes longer breaks the rule.
+- **No call to another system inside the request**, as the architecture rule says: the sync service does it, and the
+  request reads the stored result.
+- **A violation is a product defect.** It is repaired in a pull request of its own with the figures before and after,
+  never explained with the noise of a CI runner and never answered with a higher bound. Only the owner exempts a call.
+- **Every review checks it** (REVIEW.md, "Every API call within 100 ms"). A pull request that adds or changes a call, or
+  a statement behind it, shows that it holds the rule at a volume like production's; a measurement on an empty or
+  small database is no proof.
 
 ## Internal content belongs in DFXswiss/intern
 
-Rule of the owner, verbatim:
-
-> interne arbeitspläne, und co, das dokumentieren wir alles im intern repo.
-> die anderen 7 repos sollen nur das beinhalten was wirklich in dieses repo gehört und sollen nur die ist situation abbilden. keine historie, keine "geplant" und so
-
-In English: Internal work plans, roadmaps, audits and similar are documented only in the private repository [DFXswiss/intern](https://github.com/DFXswiss/intern). This repository contains only what belongs to it and describes only the current state: no history, no "planned"/roadmap/TODO content.
+Internal work plans, roadmaps, audits and similar are documented only in the private repository [DFXswiss/intern](https://github.com/DFXswiss/intern). This repository contains only what belongs to it and describes only the current state: no history, no "planned"/roadmap/TODO content.
 
 This section is the single allowed mention of a private repository in this repository.
 
+## Language and rule texts
+
+Everything in this repository is written in English: documentation, rule texts, code comments, commit messages, pull
+request titles and texts. A rule is stated as a rule, in the present tense, with what applies and to whom. It never
+quotes a person, names no speaker and carries no verbatim sentence; the reason and the date of a decision belong in the
+pull request that brings it, not in the rule text. The only exceptions are the user-facing translations of the receipts (the text catalog `src/receipts/receipt-texts.ts`, one
+catalog per language, and its samples in `test/receipts/samples/`), and the sentences a test requires word for word:
+those of section "CI start rule" that `test/workflow-ci-start-rule.spec.ts` pins (`CI_RULE_SENTENCES`,
+`DRAFT_ORDER_RULE` and the further sentences it expects, for example the rule sentence on heavy suites that never start
+automatically); such a sentence changes only together with its test. A pull request brings every
+line it adds or changes in line with this rule; older text it does not touch is no defect of that pull request and is
+brought in line when it is next changed.
+
 ## Passkey wallet: permanent RP ID and frozen derivations
 
-**Both rules below are binding, approved by the owner on 2026-12-11, and every review checks them.** The seed of a PRF
+**Both rules below are binding and approved, and every review checks them.** The seed of a PRF
 wallet exists nowhere but in the PRF output of its passkey, and that output depends on the RP ID and on every input of
 the derivation. Changing either makes every wallet of an environment unreachable, on every device and in every later
 client (browser extension, Android, iOS, desktop). The same rules are in the CONTRIBUTING.md of DFXswiss/packages and
@@ -454,37 +521,36 @@ and replaces none: "No CI before Review 1" and "heavy suites only by hand" (sect
 This repository's row of its table:
 
 - Light checks of a feature pull request: `Wallet API CI` (`wallet-api-ci.yml`: Format, Lint, Build, Test).
-- Heavy suites, started by hand only, mandatory before every merge into `main`: `Wallet API heavy suites`
-  (`wallet-api-heavy.yml`: Architecture, Sync tests, Spark tests), and the `Full-stack E2E` of DFXswiss/app run with
-  this repository at the head of the release pull request.
+- Mandatory before every merge into `main`: a current green result of every heavy test run (section "Heavy test runs"),
+  and the `Full-stack E2E` of DFXswiss/app, started by hand with this repository at the head of the release pull
+  request. No run of `Wallet API heavy suites` is asked for.
 - Stage 3 enforced by: the required status `release gate` (below), once an admin requires it on `main`; until then
   the person who merges checks the same conditions on the head.
 
-Stage 1, feature pull request into `develop`: after the Review 1 comment of the head the Hub of agent.dfx.swiss
+Stage 1, feature pull request into `develop`: after the Review 1 record of the head the Hub of agent.dfx.swiss
 dispatches `Wallet API CI`,
 whose job Test runs `npm test`, every `*.spec.ts` file of the repository. There is no selection of touched tests, so no
 touched light test can be left out and nothing can fail open; a changed path, a deleted file or a change of the test
-configuration all run the whole light suite. Limit: the `*.db-spec.ts` tests and the architecture check need Postgres
-and are heavy (section "CI start rule"). A touched database test runs only by hand (`gh workflow run
-wallet-api-heavy.yml --ref <branch>`), and at the latest in stage 3, where the gate requires all three heavy jobs.
+configuration all run the whole light suite. The heavy tests: section
+"Heavy test runs".
 
 Stage 2, release pull request `develop` -> `staging`: the light checks only, from the push run of its head commit (the
-tip of `develop`; section "Default CI budget"). No review comment, no heavy suite.
+tip of `develop`; section "Default CI budget"). No review record, no heavy suite.
 
 Stage 3, release pull request `staging` -> `main`: before every merge, on exactly its head,
 
 1. the light checks of `Wallet API CI` succeeded;
-2. `Wallet API heavy suites`, started by hand on the head (`gh workflow run wallet-api-heavy.yml --ref staging`),
-   succeeded with all three jobs;
+2. every row of `docs/test-results.csv` is green and current (section "Heavy test runs");
 3. the `Full-stack E2E` of DFXswiss/app, started by hand with this repository at the head
    (`gh workflow run full-stack-e2e.yml --repo DFXswiss/app -f branch=staging -f wallet_api=<head SHA>`; started
    with `--ref staging` or another long-lived branch of the app), succeeded;
 4. the release review, one review run of the diff from `main` to the head, is posted on the release pull request
    without the A38 review marker (so it is no Review 1 or Review 2 comment), names the head and reports no defect;
 5. the Cloudflare security review of the range from `main` to the head passed (procedure and pass criterion: the
-   protocol above).
+   protocol above);
+6. every row of `docs/response-times.csv` is renewed (section "Affected tests and response times").
 
-A new head needs all of it again (the security review only for the added commits).
+A new head needs 1 and 3 to 5 again (the security review only for the added commits); 2 and 6 are judged on its files.
 
 `.github/workflows/release-gate-main.yml` (workflow "release gate") checks this and posts on the head of every open
 pull request into `main` one commit status per item and the overall status `release gate`. No check, status, job or
@@ -493,12 +559,11 @@ workflow name of the gate contains the protocol's name. The items and their cont
 | Context                                     | Item                                     |
 | ------------------------------------------- | ---------------------------------------- |
 | `release gate / light checks`               | 1: `Wallet API CI`                       |
-| `release gate / Architecture`               | 2: heavy job Architecture                |
-| `release gate / Sync tests`                 | 2: heavy job Sync tests                  |
-| `release gate / Spark tests`                | 2: heavy job Spark tests                 |
+| `release gate / heavy test runs`            | 2: `docs/test-results.csv`               |
 | `release gate / Full-stack E2E`             | 3: the app's run of the release stack    |
 | `release gate / release review`             | 4: the release-review record             |
 | `release gate / Cloudflare security review` | 5: the cloudflare-security-review record |
+| `release gate / response times`             | 6: `docs/response-times.csv`             |
 
 Each item is `pending` while it is not started ("not started - start by hand: gh workflow run <file> --ref staging";
 for the E2E "not started: gh workflow run full-stack-e2e.yml -R DFXswiss/app -f branch=staging -f wallet_api=<head
@@ -510,19 +575,15 @@ URL of a workflow item is the run that decides it. `release gate` is `success` o
 `failure` when any item is `failure`, and `pending` otherwise. Nothing that is only not started or still running is a
 failure. The judgement is `scripts/release-gate-main.sh`:
 
-- 1 and 2: the newest run of the workflow at the head SHA decides. No run is left out, whatever its state. GitHub
+- 1: the newest run of the workflow at the head SHA decides. No run is left out, whatever its state. GitHub
   lists only the latest attempt of a run, so a re-run hides the conclusion before it: a newer run that is queued or in
   progress, also a re-run of a failed run, keeps the item `pending` until it completes, and a newest run that ended
   cancelled or skipped is a `failure`, in any attempt (the jobs of a run run independently, so one may have failed
   before the cancel). Neither re-running nor cancelling a failed run lets an older success count; a run cancelled by
-  the concurrency group always has a newer run that decides. A new run started by hand lifts it. A heavy item needs
-  the run's `success` and its own job's `success`; the light item needs all four jobs. Only runs of this repository
-  (`head_repository`) count, for the light
-  checks only `push` (the push to `staging`) and `workflow_dispatch` runs, for the heavy suites only runs started by
-  hand (`workflow_dispatch`). A `pull_request` run at the same head SHA runs the workflow file of its merge commit (the
-  base's) and never counts, also when it is newer and green. A run of the heavy jobs inside another workflow
-  (`workflow_call`) does not count: its runs and its concurrency group belong to the calling workflow, so the gate
-  could not tell it from a partial run.
+  the concurrency group always has a newer run that decides. A new run started by hand lifts it. The item needs
+  the run's `success` and that of all four jobs. Only runs of this repository (`head_repository`) count, and only
+  `push` (the push to `staging`) and `workflow_dispatch` runs. A `pull_request` run at the same head SHA runs the
+  workflow file of its merge commit (the base's) and never counts, also when it is newer and green.
 - 3: the app's runs, read through the API: the runs of `.github/workflows/full-stack-e2e.yml` in DFXswiss/app,
   started by hand (`workflow_dispatch`) on `develop`, `staging` or `main` of that repository, created after the head
   commit was made, whose commit is on the branch the run names (a run started with `--ref refs/tags/staging` reports
@@ -573,25 +634,31 @@ failure. The judgement is `scripts/release-gate-main.sh`:
   recorder list that lets no record count is a `failure`. The release review and the security review put their record
   into their own comment.
 
-  Residuals: a token that may write issues (for example a workflow's `GITHUB_TOKEN` with `issues: write`, or a person
+  Residuals of 4 and 5: a token that may write issues (for example a workflow's `GITHUB_TOKEN` with `issues: write`, or a person
   with triage, maintain or admin) can delete a recorder's `fail` comment; the deletion leaves no trace in the comments,
   so any `pass` counts again. Deleted comments are visible only in the audit log. An account with write access can
-  likewise delete a failed workflow run (of the light checks or a heavy suite), so an older successful run of the same
+  likewise delete a failed workflow run (of the light checks), so an older successful run of the same
   head counts again (re-running or cancelling the failed run does not: while it runs the item is `pending`, after a
   cancel it is a `failure`). The gate judges again on the completion of a run on `staging` (also a cancelled one) and
   every 10 minutes, so between a re-run's start and the next judgement an older `success` status can still stand. An edit within the same second as the comment's creation is invisible (`updated_at` equals
   `created_at`).
 
+- 2 and 6: `scripts/heavy-runs/check.js` and `scripts/response-times/check.js` of the default branch read the two lists,
+  the definition of the runs, the test files and `src/` at the head SHA as files (no code of the head runs). A red
+  result, or a head the gate cannot read, is a `failure`; the items are never `pending`. The reports are in the log of
+  the run. The 100 % coverage thresholds of the Sync and Spark tests are no release condition: only a run of the whole
+  suite can judge them.
+
 The gate starts nothing: no heavy suite, no light check, no re-run. Its job `verdict` runs on the release pull
 request's own `pull_request` events into `main` (the verdict run, below; its checkout is the default branch too, never
 the pull request), and its job `judge` from the default branch on the completion of a run on `staging` that was not
-skipped (a heavy suite, the light checks, the signal "Release source branch"; also a cancelled run), on a comment of a
+skipped (the light checks, the signal "Release source branch"; also a cancelled run), on a comment of a
 user that holds the tag `A38-RELEASE-RECORD:v1` or held it before an edit (so editing a record out re-judges), every
 10 minutes and by hand on the default branch (a manual start on another ref is skipped); both jobs are skipped for
 every other event and take no runner. The runs of the shared group (`judge`, which alone may post statuses) judge
 every pull request into `main` from the current state and post the statuses, so the next shared run withdraws a
 success after a failed or cancelled run, an edited or deleted record or a new head; the 10-minute sweep catches what
-no event reports (for example a heavy run started on another branch at the same commit). The verdict run judges as
+no event reports (for example a row that grew too old). The verdict run judges as
 well but posts no status: its job succeeds only when `release gate` holds for its head, fails on a `failure`, and
 while the gate is `pending` cancels its own run (the only Actions write of the gate, `actions: write` in that job
 only), so the required check shows `cancelled`, never success; if the cancel fails or has not landed within 300 s,
@@ -625,7 +692,7 @@ Limits:
   file, from the default branch, as a required workflow of the release pull request, and a workflow added on a branch
   cannot stand in for it. What remains:
   - The verdict is taken when the event arrives. Stage 3 is normally not complete when the release pull request opens
-    or gets a new head (the heavy suites, the E2E and the records come later), so that run is `pending` and cancels
+    or gets a new head (the E2E and the records come later), so that run is `pending` and cancels
     itself (check `cancelled`, which blocks the merge like a failure). Once the status `release gate` turns
     `success`, the person who merges re-runs the verdict run (Re-run jobs on the pull request); the gate itself never
     re-runs anything. A re-run judges the same head anew.
@@ -634,8 +701,8 @@ Limits:
     it: the first head of a release pull request, and every head the bot pushed, has no `pull_request` run of the
     required gate workflow and nothing to re-run. A person then first creates an event on the current head: close the
     pull request and reopen it (event `reopened`), or bring a new head to `staging` themselves (event `synchronize`).
-    Only `opened`, `synchronize` and `reopened` start the gate and a ruleset-required workflow. Once the heavy suites,
-    the E2E and the records are in and the status `release gate` is `success`, the person re-runs that run, or
+    Only `opened`, `synchronize` and `reopened` start the gate and a ruleset-required workflow. Once the E2E
+    and the records are in and the status `release gate` is `success`, the person re-runs that run, or
     closes and reopens the pull request once more.
   - Inside a run, the job never ends green without a verdict: the release pull request `staging` -> `main` that was
     closed after the event, or whose head moved after the event, fails the job. But for every other pull request into
@@ -651,8 +718,8 @@ Limits:
     gets a skipped (and so green) run of the required workflow on that SHA; if GitHub matches required runs by SHA and
     workflow path, that run satisfies the release pull request's requirement and bypasses the verdict job. The same
     owner decision would close this as well.
-  - The required run is a snapshot. After the verdict run passed, a later `fail` or blocked record, a failed re-run of a
-    heavy suite, or a deleted record changes only the status `release gate` (which can be forged), not the green
+  - The required run is a snapshot. After the verdict run passed, a later `fail` or blocked record, a deleted
+    record, or a row that grew too old changes only the status `release gate` (which can be forged), not the green
     required run. The person who merges checks the status `release gate` at the moment of the merge, or closes
     and reopens the pull request after any later record or run, so the required run judges again.
   - The verdict run posts no status: it runs in its own concurrency group per run and could otherwise finish
@@ -671,9 +738,10 @@ Limits:
 Where two rules meet (each read so that both hold):
 
 - `CONTRIBUTING.md:17-19` and `:121` ("no required check"): the heavy suites stay no required check of any pull request
-  and start only by hand; on `main` the gate's status is required, not a heavy suite, and the gate starts none.
-- `CONTRIBUTING.md:100-102` (release pull requests get no A38 review comments): the release review and the release
-  records carry no A38 review marker, so the Hub of agent.dfx.swiss ignores them for A38.
+  and start only by hand; on `main` the gate's status is required, not a heavy suite; the gate reads the results of the heavy test runs and
+  starts none.
+- `CONTRIBUTING.md:100-102` (release pull requests get no review records): the release review and the release
+  records are comments people write by hand and no review records, so the Hub of agent.dfx.swiss ignores them for A38.
 - Section "CI start rule", item 1 (no run before Review 1): the gate takes a runner on a pull request only for the
   release pull request `staging` -> `main` (the exception of point 5, like its signals; its light checks are the push
   run of its head commit) and for a comment with a release record of a user, a run of the review process (section
@@ -683,14 +751,14 @@ Where two rules meet (each read so that both hold):
 
 The owner's rule, binding for every workflow of this repository: **No CI before Review 1.**
 
-1. On a pull request no run that takes a runner starts before a Review 1 comment for its current head exists: no light
+1. On a pull request no run that takes a runner starts before a Review 1 record for its current head exists: no light
    check, no control or signal workflow (`Release source branch`, `Release PR author`, `Release pull request status`,
-   or any later scanner, review bot, notice or canceller), and nothing of the platform's CI controller. The label `ci`
-   does not lift this, and a new commit voids it until a Review 1 comment names the new head. The review process
-   itself takes no runner of this repository: the Hub of agent.dfx.swiss reads the A38 comments and judges them with
+   or any later scanner, review bot, notice or canceller), and nothing the Hub of agent.dfx.swiss dispatches. The label
+   `ci` does not lift this, and a new commit voids it until a Review 1 record names the new head. The review process
+   itself takes no runner of this repository: the Hub of agent.dfx.swiss reads the review records and judges them with
    its check run `agent/approval` (section "Runs on comments are part of the review process").
-2. Draft or not, once the Review 1 comment for the head exists only the light checks start automatically; a draft also
-   needs the label `ci`.
+2. Draft or not, once the Review 1 record for the head exists only the light checks start automatically; the label `ci`
+   is no condition.
 3. Heavy suites never start automatically (no push, pull request, comment, label, ready for review, `workflow_run`,
    schedule or the CI controller of the Hub). They start only by hand, by a person or on a person's explicit order. No
    suite is deleted; each stays runnable by hand.
@@ -702,28 +770,16 @@ The owner's rule, binding for every workflow of this repository: **No CI before 
    commit of a pull request, and a branch created before this rule until `develop` is merged into it once.
 5. The only exception: the release pull requests that `auto-release-pr.yaml` opens (`develop` -> `staging` and
    `staging` -> `main`, head branch in this repository, opened by `github-actions[bot]`). By the rule of this repository
-   they get no review comments (section "Merging"), so they keep their light checks automatically, draft or not, and
+   they get no review records (section "Merging"), so they keep their light checks automatically, draft or not, and
    the signals of their status (below).
 
-A Review 1 comment for the head is an issue comment on the pull request whose author is a person (`user.type` not
-`Bot`) with the association `OWNER`, `MEMBER`, `COLLABORATOR` or `CONTRIBUTOR` (GitHub's `author_association`; an
-organization member with a private membership shows as `CONTRIBUTOR`) and write, maintain or admin permission on this
-repository (`GET /repos/{repo}/collaborators/{login}/permission`, read before anything is dispatched), or whose author
-is the platform's GitHub App, `dfx-agent[bot]` with `user.type` `Bot`, its only current login (A38 counts only the
-pull request author's review comments, so a pull request the App `dfx-agent`
-opened gets its Review 1 from that App; an App is no collaborator and needs no permission check). The association is
-never accepted for a bot: GitHub gives an App or bot account the association `CONTRIBUTOR` once one of its commits is
-on the default branch (until then it shows `NONE`; a condition must hold for either), so every condition
-checks `user.type` first, and any other bot is refused whatever its association (`github-actions[bot]`,
-`renovate[bot]`, `dependabot[bot]`, ...). A login no App holds is never listed, because anyone could register it later. The
-comment holds `<!-- A38-REVIEW:v1 -->`, a first-run title line
-`First review with <reviewer>` (or `Erster Review mit <reviewer>`), and in the JSON block between the markers `"head"`
-equal to the pull request's current 40-hex head and zero defects, written compactly as A38 writes its JSON:
-`"defects":0`, without a space. Any reviewer counts: a
-platform review session titles it `First review with Review session <ID>`, a local review run
-`First review with <model>`. When the JSON block lists its lanes, they are exactly the first run (`conformity-a` with
-`logic-a`). A second-run comment (`Second review with ...`, lanes `conformity-b` with `logic-b`) or a comment with both
-runs is none.
+A Review 1 record for the head is the record of the first review run that a session of agent.dfx.swiss gives with the
+operation `review.verdict` and its clear half, naming this repository, the pull request's number and its current
+40-hex head, and that the Hub stores in the Agent database; the Hub accepts it only from a session whose task works on
+the pull request. It starts the light checks only without a merge blocker. A head has at most one record per review
+run, and a record of the second run is none. Only a review record counts, never a comment: no comment on the pull
+request, whatever its author, its association or its text (also the review marker `<!-- A38-REVIEW:v1 -->`), is
+a Review 1, and no workflow of this repository reads a review from a comment.
 
 ### Default CI budget
 
@@ -739,7 +795,7 @@ How to count a change, job by job, and the measured pushes of `develop`, `stagin
 [docs/ci-runner-budget.md](docs/ci-runner-budget.md).
 
 What one change starts by default (manual-only: the heavy suites and every `workflow_dispatch` start by a person;
-the sweeps on `schedule` and the runs on review comments belong to no change):
+the sweeps on `schedule` and the runs on release record comments belong to no change):
 
 - Push to `develop`: the light checks, the DEV deploy, `auto-release-pr.yaml`; on the release pull request into
   `staging` its two signals (`Release PR author`, `Release source branch`), and as follow-up `release-pr-status.yml`.
@@ -762,17 +818,22 @@ measurements of single runs, no hard maximum: the light job Test alone took 130 
 
 ### The Hub starts the light checks
 
-The Hub of agent.dfx.swiss (its CI controller) starts the light checks after Review 1; no workflow of this repository
-does (ADR-871 of DFXswiss/agent, phase 3). For a Review 1 comment of the head it checks that the pull request is open,
+The Hub of agent.dfx.swiss (its flow) starts the light checks after Review 1; no workflow of this repository does
+(ADR-871 of DFXswiss/agent, phase 3). When it stored the Review 1 record of the head without a merge blocker, it
+checks that the pull request is open,
 that its head branch is in this repository, that its base is exactly `develop` (a release pull request takes the push run of
 its head commit, any other base gets none), that its head branch is none of `develop`, `staging` and `main` in any letter
 case (a back-merge into `develop`: its close is keyed by its number and would not cancel a dispatch run of that branch,
-and a case variant such as `Develop` would join the push group of `develop`), and for a draft that it carries the label
-`ci` (any letter case). Then it dispatches every light workflow on the head branch with the inputs `pr` and `head`:
+and a case variant such as `Develop` would join the push group of `develop`); the label `ci` is no condition, also on a
+draft. Then it dispatches every light workflow on the head branch with the inputs `pr` and `head`:
 
 ```sh
 gh workflow run wallet-api-ci.yml --ref <head branch> -f pr=<number> -f head=<head SHA>
 ```
+
+The Hub dispatches exactly the workflows that `lifecycle.light_workflows` of `.github/pr-guard.json` lists,
+`.github/workflows/wallet-api-ci.yml` and no other, and passes exactly the inputs each declares among `pr`, `head` and
+`base`. A person with write access may still start them by hand with the `gh workflow run` command above.
 
 Every light job starts with the step "Check the dispatched head", before any checkout. On a dispatch, when `head` is no
 longer the head of the branch (`inputs.head != github.sha`, a commit pushed between the Hub's check and the dispatch),
@@ -799,16 +860,16 @@ the failed check.
 
 ### How CI starts
 
-- Post the Review 1 comment for the head. That is all for a pull request that is not a draft.
-- On a draft, set the label `ci` first and then post the Review 1 comment. In the reverse order the Hub starts the
-  light checks once it finds the label, or a person starts them by hand (below). There is no trigger on the label (a
+- Give the Review 1 record for the head. That is all for a pull request that is not a draft.
+- On a draft the Review 1 record starts the light checks as on any other pull request; the label `ci` is no condition
+  and starts nothing. There is no trigger on the label (a
   `labeled` trigger would take a runner when the label comes before Review 1).
 - Old branches: a branch created before this rule carries the old light workflow, whose `workflow_dispatch` has no
   inputs `pr` and `head`, so it cannot take the Hub's dispatch and carries no head check.
 - Required checks on old branches: until the remedy, no light run is dispatched for such a branch. Check runs belong
   to the commit, not to the pull request, so a check run of the same commit from another run may still show on it;
   only a run dispatched by the Hub or started by a person for that head counts. The remedy for every old branch is
-  to merge `develop` into it once (it then carries the current workflows) and post the Review 1 comment for the new
+  to merge `develop` into it once (it then carries the current workflows) and give the Review 1 record for the new
   head.
 
 - A person can start the light checks of a branch of this repository directly:
@@ -855,9 +916,9 @@ dispatch runs the workflow file of the branch's new tip. Changes to workflow fil
 The release gate of `main` (`release-gate-main.yml`, section "Test and review protocol") also runs a job for a comment
 on a pull request, only for one that holds the tag `A38-RELEASE-RECORD:v1` or held it before an edit, whose author is a person
 (`user.type` `User`); it reads the runs and records of the pull requests into `main` and posts a status, and builds and
-tests nothing. No other workflow runs a job for a comment: the Hub of agent.dfx.swiss reads the A38 comments of the
-review process (the Review comments and the local CI report) itself, judges A38 with its check run `agent/approval`
-and dispatches the light checks after Review 1. Every other comment (any other text, any other author, an issue) takes
+tests nothing. No other workflow runs a job for a comment: the Hub of agent.dfx.swiss reads the records of the review
+process (the review records and the `local_ci` record) itself, judges A38 with its check run `agent/approval` and
+dispatches the light checks after Review 1. Every other comment (any other text, any other author, an issue) takes
 no runner.
 
 ### What runs when
@@ -936,7 +997,7 @@ stand in for them: GitHub matches a required check by its name, and until the sw
 minutes of waiting and running) posts the failing status, the required status is missing and blocks the merge as well.
 There is no window in which such a pull request passes.
 
-On a pull request into `develop` the order is: Review 1 (with the label `ci` set before it on a draft), the Hub's
+On a pull request into `develop` the order is: Review 1 (draft or not, without the label `ci`), the Hub's
 dispatch, the light checks, then the Hub's judgement (`agent/approval`); the author marks the pull request Ready,
 which starts no run.
 
@@ -974,7 +1035,7 @@ budget they also had a `pull_request` run of the same tree, which doubled the ru
 Held runs: GitHub holds the `pull_request` runs of a pull request from a fork and, at times, the signal runs
 of the release pull requests for approval. Until the Hub releases held runs itself (`release_held_runs`,
 ADR-871 of DFXswiss/agent, phase 2), a maintainer with write access approves them ("Approve workflows to
-run"), for a fork's pull request only after its review comments exist.
+run"), for a fork's pull request only after its review records exist.
 
 ### Every workflow
 
@@ -993,7 +1054,7 @@ Control workflows build and test nothing: `release-pr-author.yml`, `release-sour
 group per pull request, a newer event cancels the older signal), `ensure-branches.yml` (a newer push to `main` cancels
 the older run), and `release-pr-status.yml`, `release-gate-main.yml` and `auto-release-pr.yaml`, which are serialized
 by design (`cancel-in-progress: false`: the status sweep works through every open pull request, the release automation must not stop half-way; a completion with nothing to do gets a
-group of its own, so it never replaces a waiting run). A concurrency group holds one run in progress and at most one
+group of its own, so it never replaces a waiting run). A concurrency group without `queue: max` holds one run in progress and at most one
 waiting run: with `cancel-in-progress: false` a run in progress is never cancelled, and a newer run replaces a waiting
 one of the same group, which ends cancelled; the newest run decides. Deploy workflows (`wallet-api-dev.yml`,
 `wallet-api-stg.yml`, `wallet-api-prd.yml`) have no workflow concurrency, so each pushed head is built; their promote
@@ -1038,13 +1099,16 @@ when:
   types, inputs, schedules, the workflows a `workflow_run` follows), so any other trigger (`status`, `check_suite`,
   `check_run`, `merge_group`, `repository_dispatch`, `pull_request_target`, ...), push branch or followed workflow
   fails, and so does a workflow without a pin;
-- this section no longer states the order for a draft (label `ci` first, then the Review 1 comment) word for word, or
+- this section no longer states the rule for a draft (the Review 1 record alone, without the label `ci`) word for word, or
   no longer documents the remedy for old branches;
 - any job that starts automatically has a service or a container, starts a browser or a service, runs a heavy suite,
   starts a workflow (the Hub of agent.dfx.swiss dispatches the light checks, no job here), uses Docker outside the
   deploy jobs, or a control job runs a build or test tool;
 - a deploy or serialized control workflow loses its non-cancelling concurrency, a workflow other than a control
   workflow uses `schedule` or `workflow_run`, or a condition reacts to a label other than `ci`;
+- a job of a workflow that starts only by hand (a heavy job) does not have exactly the job-level concurrency group
+  `heavy-runner-<branch>` with `queue: max` (`HEAVY_RUNNER_GROUP` of `test/workflow-ci-rule.fixtures.ts`), its matrix
+  lacks `max-parallel: 1`, or a job that calls a reusable workflow has a group, which its called jobs would wait for;
 - a job of any workflow is not classified in `.github/a38.json`, or a workflow is neither required nor ignored in
   `.github/pr-guard.json`.
 
@@ -1087,9 +1151,9 @@ head of that pull request:
 
 - every required check is green on that head (the checks of `wallet-api-ci.yml` listed above); a failed, cancelled,
   skipped, or missing check is not green. The light checks of that head come from the Hub of agent.dfx.swiss after its
-  Review 1 comment (section "CI start rule"); a pull request held Ready without them gets them first;
-- the comments of both reviews ([REVIEW.md](REVIEW.md), A38) name exactly that head and report no finding;
-- the A38 report or its waiver covers that head where the Hub requires one (`agent/approval`);
+  Review 1 record (section "CI start rule"); a pull request held Ready without them gets them first;
+- the records of both reviews ([REVIEW.md](REVIEW.md), A38) name exactly that head and hold no merge blocker;
+- the `local_ci` record or its waiver covers that head where the Hub requires one (`agent/approval`);
 - the author has marked the pull request Ready (Draft and Ready are the author's, not the Hub's);
 - GitHub reports no conflict with the base;
 - the branch rule of the base is satisfied, a required approval included: while a rule requires one, the agent merges
@@ -1097,7 +1161,7 @@ head of that pull request:
 
 An AI agent also merges the release pull request from `develop` into `staging` itself. That pull request carries only
 changes that already passed the conditions above on `develop`. The Hub leaves it out for A38 (`.github/pr-guard.json`
-excludes `staging`), so no review comments are written for it. Its
+excludes `staging`), so no review records are given for it. Its
 conditions on its final head are:
 
 - it was opened by the release automation, and its head is `develop` of this repository;
@@ -1134,8 +1198,8 @@ The rule of this repository, as of every DFX repository:
   feature configuration of Production (`stg.ts`, equal to `prd.ts`). `main` is the branch of Production. No
   environment deploys from another branch, and `staging` never follows `main`.
 - Deployments to Develop and Staging are automatic today: a merge into `develop` or `staging` rolls out its environment
-  with no manual step and no approval between the merge and the rollout. Planned: a two-key gate for all environments,
-  Develop and Staging included (owner decision 2026-12-12). Production is rolled out only after two
+  with no manual step and no approval between the merge and the rollout. Planned and approved: a two-key gate for all
+  environments, Develop and Staging included. Production is rolled out only after two
   valid approvals from whitelisted keys; a merge into `main` is not the production rollout (section
   "Production rollout").
 - The release pull requests from `develop` into `staging` and from `staging` into `main` come only from the release
@@ -1177,8 +1241,7 @@ Production is rolled out only after two valid approvals from whitelisted keys. A
 is not the production rollout.
 
 Today Develop and Staging deploy automatically from `develop` and `staging`, without an approval. Planned: Develop and
-Staging also need two key approvals; a two-key gate for all environments is designed and built in a task of its own
-(owner decision 2026-12-12).
+Staging also need two key approvals; an approved two-key gate for all environments is designed and built in a task of its own.
 
 - `wallet-api-prd.yml` stays enabled and only publishes the image tag `latest` (and the commit SHA tag) on a push to
   `main`; so does the release by hand of [docs/release-image.md](docs/release-image.md), the fallback when the
@@ -1196,18 +1259,18 @@ The feature configuration of this repository is in `src/config/environments/`: `
 (`environment-config.ts`) and listed in `index.ts`. Today it has three sections: `walletFamilies` (`bitcoin`, `spark`,
 `evm`, each `true` or `false`), `walletFeatures` (one switch per feature that is deployed before it is released, the
 list `WALLET_FEATURES` of `src/config/wallet-features.ts`, each `true` or `false`; README.md, "Features"), and
-`walletLookups` (`lnurl`, `ens`, each only `false` until step 7b of
+`walletLookups` (`lnurl`, `true` or `false`; `ens`, only `false` until step 7b of
 [docs/sync-migration-plan.md](docs/sync-migration-plan.md)). Feature switches live only in these files; no environment
 variable sets one (README.md, "Wallet families"; the Bitcoin sync is the exception named in point 5 below). Secrets
 and connection settings stay in environment variables. A new switch is a key of `EnvironmentConfig` or of one of its
 sections, and all four files set it.
 
 Equal feature configuration does not make Staging equal to Production in every respect: networks and connections
-differ outside these files, for example the test networks: the sync service may sync `BitcoinTestnet4` and
-`BitcoinRegtest` on every environment but `prd` (the list `ALLOWED` in `src/sync/bitcoin/bitcoin-config.ts`; which
-blockchains it syncs is set by `SYNC_BITCOIN_BLOCKCHAINS`), and wallet-api answers
-`BitcoinRegtest` only on `stg`, `dev`, and `loc` (`src/bitcoin/chain/chain-networks.ts`, README.md "Optional
-variables"). A test on Staging covers the feature configuration of Production, not its networks.
+differ outside these files, for example the Electrum servers. The Bitcoin networks themselves are the same on every
+hosted environment: wallet-api answers and the sync service may sync `Bitcoin` and `BitcoinMutinynet` on `dev`, `stg`,
+and `prd` alike, and `BitcoinTestnet4` and `BitcoinRegtest` only on `loc` (`bitcoinBlockchainsOf` in
+`src/bitcoin/chain/chain-networks.ts`, README.md "Bitcoin networks"; which of them the sync service syncs is set by
+`SYNC_BITCOIN_BLOCKCHAINS`). A test on Staging covers the feature configuration of Production, not its servers.
 
 The DFX feature configuration model of the DFX team rule set, and where this repository stands:
 
@@ -1216,10 +1279,14 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
 2. The key set is a type over one list of features, so a missing or extra key fails the build; a test checks that every
    file has exactly the keys and only booleans, and that an unknown environment name is refused. Met:
    `Record<WalletFamily, boolean>` over `WALLET_FAMILIES`, `Record<WalletFeature, boolean>` over `WALLET_FEATURES`, and
-   `Record<WalletLookup, false>` over `WALLET_LOOKUPS`; `test/environment-configs.spec.ts`,
+   `WalletLookupSwitches` over `WALLET_LOOKUPS` (`lnurl` a boolean, `ens` only `false`, `src/config/wallet-lookups.ts`);
+   `test/environment-configs.spec.ts`,
    `test/wallet-families.spec.ts`, `test/wallet-features.spec.ts`, and `test/wallet-lookups.spec.ts`.
 3. The environment is selected once at boot by `ENVIRONMENT`; a missing or unknown value stops boot and never falls
-   back to a default. Met (`src/config/environment.ts`).
+   back to a default. Met (`src/config/environment.ts`). A local run (`ENVIRONMENT=loc`) may select the file of `dev`
+   or `stg` instead with `WALLET_LOC_PROFILE` (README.md, "Configuration"), for a local or isolated stack that needs
+   the relying parties and switches of that environment with the networks of `loc`; it selects a whole file, never one
+   switch, and on `dev`, `stg`, and `prd` any value stops boot, so no hosted environment ever runs with it.
 4. Code reads a switch only through one accessor, never the file directly. Partly met: the files are read only by one
    module per section, `src/config/wallet-families.ts` (`readWalletFamilies`, `WalletFamilies`),
    `src/config/wallet-features.ts` (`readWalletFeatures`, `WalletFeatures`), and `src/config/wallet-lookups.ts`
@@ -1243,8 +1310,10 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    Deviation: the Bitcoin sync jobs start from `SYNC_BITCOIN_BLOCKCHAINS` (`src/sync/bitcoin/bitcoin-config.ts`) and
    do not read the `bitcoin` switch, so they would keep running with `bitcoin` off; so would the timer of wallet-api
    that removes expired prepared Bitcoin payments from its database (`src/bitcoin/bitcoin-send.store.ts`).
-   Recommendation: a follow-up that starts both only while `bitcoin` is on, with tests of both positions. The lookups
-   have only the off position until their sync exists, so only that position is tested. Met for the wallet features:
+   Recommendation: a follow-up that starts both only while `bitcoin` is on, with tests of both positions. The lookup
+   `lnurl` is tested in both positions (`test/wallet-lookups.spec.ts`, `test/lnurl/lnurl-lookup-http.spec.ts`,
+   `test/sync/lnurl/lnurl-module.spec.ts`); `ens` has only the off position until its sync exists, so only that
+   position is tested. Met for the wallet features:
    while a feature is off, its routes answer 403 `WalletFeatureDisabled` before the session check, validation, and
    database access (`WalletFeatureGuard`, which
    fails closed for a guarded route without a feature), a sync job of a feature is registered only while its switch is
@@ -1252,7 +1321,8 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    (`test/dfx-history/dfx-history-http.spec.ts`, `test/sync/dfx/dfx-config.spec.ts`, `test/sync/dfx/dfx-module.spec.ts`
    for `dfxHistory`, `test/ultra-feature-guard.spec.ts` for `ultra`, `test/business-receipts/business-receipt-http.spec.ts`
    for `businessReceipts`, `test/send/bitcoin-cancel.controller.spec.ts` and `test/send/bitcoin-cancel.spec.ts` for
-   `bitcoinCancel`, `test/send/bitcoin-speed-up.controller.spec.ts` and `test/send/bitcoin-speed-up.spec.ts` for
+   `bitcoinCancel`, `test/destination/destination-http.spec.ts` for `destinationCheck`, which has no sync job,
+   `test/send/bitcoin-speed-up.controller.spec.ts` and `test/send/bitcoin-speed-up.spec.ts` for
    `bitcoinSpeedUp`, `test/price-value.spec.ts` and `test/send/bitcoin-send-fiat.spec.ts` for `fiatValues`,
    `test/dfx-history/history-ids.spec.ts`, `test/dfx-history/dfx-history.spec.ts`,
    `test/bitcoin-account-answer.spec.ts`, `test/send/bitcoin-send.controller.spec.ts`,
@@ -1272,10 +1342,14 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    which stay on: while it is off, submit ignores the field whatever it holds, and while it is on it refuses a signed
    submit without a valid one after the family check, the session check, the JSON type check, the submit budget and
    the service's checks of the signed transaction and of an already queued payment (README.md, "Transaction
-   confirmation"). It is also a refusal of the Spark send, which takes no confirmation yet: while it is on,
-   `POST /v1/wallet/spark/send` and its `signature` answer 403 `TransactionConfirmationRequired` after the family
-   check, the session check and the validation of the body (`test/spark/spark-service.spec.ts`,
-   `test/spark/spark-http.spec.ts`).
+   confirmation"). It is also the confirmation of a Spark send: while it is on,
+   `POST /v1/wallet/spark/send/:id/confirm/begin` answers the challenge of a prepared send, `POST
+/v1/wallet/spark/send/:id/confirm` refuses a send without a valid `confirmation` (403
+   `TransactionConfirmationRequired`, 400 `TransactionConfirmationInvalid`), and `POST /v1/wallet/spark/send/:id/signature`
+   refuses the signature of a package whose amount and fee were not confirmed that way (403
+   `TransactionConfirmationRequired`), each after the family check, the session check and the validation of the body
+   (`test/spark/spark-confirmation.spec.ts`, `test/spark/spark-http.spec.ts`); while it is off the begin answers 403
+   `WalletFeatureDisabled` and the other two ignore it.
    `fiatValues` is also the response field `fiat` of `POST prepare`, a route that stays on: while it is off, prepare
    reads no price and answers without it (README.md, "Features"). Deviation: the broadcaster of the sync service follows a cancelling replacement (status
    `replaced`, no new broadcast of the payment while its replacement is out) whatever `bitcoinCancel` says; while it is
@@ -1285,13 +1359,16 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    service follows every version of a payment (older versions `replaced` once a newer one is in a block, newer ones
    `rejected` at once once an older one is, also a cancellation) whatever the switch says, and while it is off
    `POST submit` queues no speed-up and no child (403 `WalletFeatureDisabled`).
-   Recommendation: keep it so, for the same reason. Deviation: two changes of `bitcoinSpeedUp` hold whatever the switch
-   says, so prepare, submit and cancel do not answer exactly as before it while it is off: `POST prepare` does not offer
-   an unconfirmed output of an out-of-date version of a payment and `POST submit` refuses a payment that spends one
-   (410 `PrepareExpired`), and a cancellation prepared again ends the one prepared before and not submitted, which no
-   longer counts toward the cap of live prepares (README.md, "Features" and "Speed up a transaction";
-   docs/payment-lifecycle.md). Recommendation: keep it so; the outputs of an out-of-date version are gone whatever the
-   switch says, and a payment cancelled while the feature was on can still be replaced by its versions. Deviation: `GET /v1/wallet/history/:id/receipt` (on while `businessReceipts` and
+   Recommendation: keep it so, for the same reason. Deviation: three changes of `bitcoinSpeedUp` hold whatever the
+   switch says, so prepare, submit and cancel do not answer exactly as before it while it is off: `POST prepare` does
+   not offer an unconfirmed output of an out-of-date version of a payment and `POST submit` refuses a payment that
+   spends one (410 `PrepareExpired`); a cancellation prepared again ends the one prepared before and not submitted,
+   which no longer counts toward the cap of live prepares; and a payment with a speed-up queued while the feature was
+   on answers 409 `PaymentSpedUp` with `replacedBy` (cancel of a version that is out of date, submit once its speed-up
+   is in a block) (README.md, "Features" and "Speed up a transaction"; docs/payment-lifecycle.md). Recommendation: keep
+   it so; the outputs of an out-of-date version are gone whatever the switch says, a payment cancelled while the
+   feature was on can still be replaced by its versions, and the client finds the live version without the fields of
+   the feature. Deviation: `GET /v1/wallet/history/:id/receipt` (on while `businessReceipts` and
    `dfxHistory` are on) answers a chain entry with the chain receipt, and refuses it while `chainReceipts` is off (403
    `WalletFeatureDisabled`) or the `bitcoin` family is off (403 `WalletFamilyDisabled`) only after the session check,
    the receipt budget, the check of the query, and the read of the entry, because only the entry says whether it is a
@@ -1349,13 +1426,18 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    exception: a deployment variable starts it whatever the `bitcoin` switch says.
 7. A new feature is on in `dev` and off in `stg` and `prd`; `stg` equals `prd` in every switch (without `loc`), always,
    and a test checks it (section "Staging equals Production"). Deviation: the families `spark` and `evm` may stay off in `dev`
-   against this point, by the owner decision of 2026-11-27, and for Spark by the architecture rule
+   against this point, an approved exception, and for Spark by the architecture rule
    ([docs/architecture-rule.md](docs/architecture-rule.md), the section "Where the logic lives" above, and REVIEW.md),
-   which comes first; the lookups cannot be on before their sync exists. The feature `lightningAddress` needs `spark`
-   and may stay off in `dev` while `spark` is off there, as part of this Spark exception, by the owner decision of
-   2026-12-16 given for step L1 of the Lightning address (pull request #174: every switch of the step stays off). Where they are on is stated only in
-   `src/config/environments/<env>.ts`. Recommendation: record them as explicit exceptions for Develop, or switch them
-   on in `dev` by an isolated configuration pull request on a person's order once the architecture rule allows it. `loc.ts` is the configuration of local runs; its switches are set per switch
+   which comes first. The lookup `lnurl` has its sync and is a switch that needs `spark`; `ens` can be on only once its
+   sync exists (`src/config/wallet-lookups.ts`). The feature `lightningAddress` needs `spark`
+   and may stay off in `dev` while `spark` is off there, as part of this Spark exception, approved for step L1 of the
+   Lightning address (pull request #174 switched nothing on). The
+   feature `destinationCheck` (the destination check of scan to pay) may stay off in `dev` against this point as well,
+   a recorded and approved exception: it leads to Spark payments, and Spark runs on mainnet on
+   every deployed server (docs/sync-service.md), so while it is off Develop offers no such payment. Where they are on
+   is stated only in `src/config/environments/<env>.ts`. Recommendation: record them as explicit exceptions for
+   Develop, or end an exception by an isolated configuration pull request on a person's order once the architecture
+   rule allows it. `loc.ts` is the configuration of local runs; its switches are set per switch
    on a person's order (for example one the app's full-stack E2E needs against this service). No test depends on the
    values of any file: a test that needs a switch in a position sets it itself (`test/wallet-features.fixtures.ts`,
    `test/environment-switches.fixtures.ts`; section "Switch changes"). Which feature is on in which environment is
@@ -1366,16 +1448,16 @@ A missing configuration does not pass:
 - an environment without its file, or a file without a key of `EnvironmentConfig` or of one of its sections, does not
   compile (`npm run build`, `npm test`);
 - a missing, unknown, or non-boolean switch of `walletFamilies` or `walletFeatures`, and a missing or unknown switch of
-  `walletLookups` or one that is not `false`, stops boot;
+  `walletLookups`, a `walletLookups.lnurl` that is not a boolean, or a `walletLookups.ens` that is not `false`, stops
+  boot;
 - `test/environment-configs.spec.ts` (part of `npm test`) fails for an optional key of `EnvironmentConfig` or of one of
   its sections, for a section that a file does not set, for a value that is not a boolean, for a key or type that
   differs from `prd.ts`, and for a value of `stg.ts` that differs from `prd.ts`.
 
 ### Staging equals Production
 
-The owner's decision of 2026-12-14, verbatim: "die Feature Schalter müssen zwischen PRD und STG immer identsich sein,
-wenn es nicht identisch ist, ist es ein bug! bitte sicherstellen dass das als Regel definiert und korrekt umgesetzt
-ist" (the feature switches of PRD and STG must always be identical; a difference is a bug).
+The feature switches of Production (PRD) and Staging (STG) are always identical; a difference between them is a bug.
+This approved rule is defined and implemented as follows.
 
 - Every switch of `stg.ts` has the value it has in `prd.ts`, in every section, `walletFamilies`, `walletLookups` and
   `walletFeatures`, and in every section or switch added later. A difference between the two files is a bug. There is
@@ -1384,7 +1466,7 @@ ist" (the feature switches of PRD and STG must always be identical; a difference
   `SYNC_BITCOIN_BLOCKCHAINS` starts whatever the `bitcoin` switch says is an existing deviation named in points 5 and 6
   of "Feature configuration", not an exception to this rule. The emergency switch-off stays as section "Emergency
   switch-off" says; its follow-up configuration pull request changes `stg.ts` and `prd.ts` together.
-- Interpretation (by the session that wrote this rule, for the owner to correct): the rule applies to the versioned
+- Interpretation (the owner may correct it): the rule applies to the versioned
   files at every commit of every branch. An activation or deactivation pull request therefore changes the line of the
   switch in `stg.ts` and `prd.ts` together (section "Switch changes"), and the only difference left is one in time:
   for the versioned files between the deployment of `staging` and the owner's merge into `main`, for the running
@@ -1404,19 +1486,14 @@ ist" (the feature switches of PRD and STG must always be identical; a difference
 
 ### External providers: mocks on Develop and Staging
 
-The owner's decision of 2026-12-14, verbatim, in two statements: "[...] Externe Anbieter wie Banken und Mails müssen
-mittels Mocks abgedeckt werden, so dass man alles vollständig simulieren kann." and "[...] Das sollte klar als Regel
-definiert sein, dass es auf Staging und Develop mit Mocks abgedeckt wird. Alles, was wir mit Tests abdecken können, wird
-mit Tests abgedeckt. Externe Anbieter wie Banken, die werden mit Mocks abgedeckt." (first statement: external providers
-such as banks and mail must be covered by mocks, so that everything can be simulated completely; second statement: it
-should be defined clearly as a rule that it is covered with mocks on Staging and Develop; whatever can be covered by
-tests is covered by tests; external providers such as banks are covered with mocks). The test-suite part of this rule
-stands in the public app repository (DFXswiss/app, CONTRIBUTING.md, "What 100 % means").
+External providers such as banks and mail services are covered by mocks, so that everything can be simulated
+completely. This rule is approved. The test-suite part of this rule stands in the public app
+repository (DFXswiss/app, CONTRIBUTING.md, "What 100 % means").
 
 - On Staging and Develop, external providers are covered by mocks, so that everything can be simulated completely.
 - Whatever can be covered by tests is covered by tests.
 
-Interpretation (by the session that wrote this rule, for the owner to correct):
+Interpretation (the owner may correct it):
 
 - The external providers of this service are the services outside this repository that it talks to, other than the DFX
   API: the Bitcoin indexes and nodes (Electrum), the price source and the price proxy (DFXswiss/pricing-proxy, a company
@@ -1445,22 +1522,21 @@ Interpretation (by the session that wrote this rule, for the owner to correct):
 Where this repository still differs from this rule (each deviation is fixed in a pull request of its own; the pull
 request that added this section changed no behaviour):
 
-- Deviation: mainnet Bitcoin is allowed outside Production by design. `ALLOWED` in `src/sync/bitcoin/bitcoin-config.ts`
-  lets `stg`, `dev` and `loc` sync `Bitcoin` beside `BitcoinTestnet4` and `BitcoinRegtest`, and where the family
-  `bitcoin` is on, wallet-api serves the `Bitcoin` routes. Which blockchains Develop and Staging sync is set outside
-  this repository (`SYNC_BITCOIN_BLOCKCHAINS`, `SYNC_<BLOCKCHAIN>_ELECTRUM_URL`), and no check stops a non-production
-  host from naming a mainnet Electrum server. Recommendation: allow outside `prd` only the networks that count as
-  simulators, once the owner has decided on the test networks (above).
+- Approved deviation (the mainnet and testnet modes of the wallet the same on Develop, Staging and
+  Production): every hosted environment answers and may sync mainnet `Bitcoin` and the public test network
+  `BitcoinMutinynet` (`bitcoinBlockchainsOf` in `src/bitcoin/chain/chain-networks.ts`), so Develop and Staging reach a
+  mainnet and Production reaches a test network where their Electrum servers are set
+  (`SYNC_BITCOIN_BLOCKCHAINS`, `SYNC_<BLOCKCHAIN>_ELECTRUM_URL`). The simulators `BitcoinRegtest` and
+  `BitcoinTestnet4` are only for `loc` (local development and the isolated tests).
 - Deviation: while `SYNC_BITCOIN_BLOCKCHAINS` is empty the sync service syncs no blockchain, so where the family
-  `bitcoin` is on, the Bitcoin routes have no chain data for want of a configured index. Recommendation: Develop and
-  Staging each sync a chain that a simulator covers, for example the regtest chain of Staging
-  (docs/sync-migration-plan.md).
+  `bitcoin` is on, the Bitcoin routes have no chain data for want of a configured index. Recommendation: every hosted
+  environment syncs `Bitcoin` and `BitcoinMutinynet` (docs/sync-service.md, "Mutinynet").
 - Deviation: the sync service reads prices from the real price source through the price proxy (DFXswiss/pricing-proxy,
   docs/sync-service.md), and there is no price mock for a deployed environment. While neither `WALLET_PRICE_URL` nor
   `WALLET_PRICE_HISTORY_URL` is set, the sync service writes no prices, and while no price is stored the price routes,
   `fiatValues` and the portfolio answer 503 `PricesNotSynced`. Recommendation: a price simulator for Develop and
   Staging.
-- Deviation by the owner's decision: Spark runs on mainnet on every deployed server (README.md, "Spark addresses";
+- Approved deviation: Spark runs on mainnet on every deployed server (README.md, "Spark addresses";
   docs/sync-service.md, "Spark"). While `walletFamilies.spark` is on, the sync service of Develop, Staging and
   Production alike runs the Breez SDK on mainnet with `SPARK_BREEZ_API_KEY`, and refuses to start its Spark part
   without that key; a deployed server has no other Spark backend and no switch for one. The Spark simulator is a test
@@ -1468,9 +1544,8 @@ request that added this section changed no behaviour):
   lives in `test/support/spark-simulator/`, which the default build never compiles, and is reached only by the tests,
   the hermetic entrypoint `test/support/sync-hermetic-main.ts` and the Docker stage `e2e` (`docker build --target e2e`,
   start command `sync-hermetic`), which no release workflow builds.
-- Deviation: the lookups (`walletLookups.lnurl`, `ens`) accept only `false` until their sync exists
-  (docs/sync-migration-plan.md, step 7b), and no LNURL or ENS mock exists yet. Recommendation: their mocks come with
-  their sync.
+- Deviation: the lookup `walletLookups.ens` accepts only `false` until its sync exists (docs/sync-migration-plan.md,
+  step 7b), and no LNURL or ENS mock exists yet. Recommendation: their mocks come with their sync.
 - Deviation: while `dfxHistory` is on, the DFX link job runs only while `SYNC_DFX_API_URL` and `SYNC_DFX_CREDENTIAL_KEY`
   are both set (with neither, the sync service only warns; with one of them, it does not start), and any `https` origin
   is accepted in every environment (`src/sync/dfx/dfx-config.ts`), so nothing refuses the production origin on Develop
@@ -1483,8 +1558,8 @@ request that added this section changed no behaviour):
 
 Switching a feature on or off is a one-line change. This applies to every per-environment on/off value of this
 repository: `walletFamilies` and `walletFeatures` in `src/config/environments/<env>.ts`, and any comparable
-per-environment switch added later. `walletLookups` is no switch yet: it accepts only `false` until its sync exists
-(README.md, "Lookups"), so switching a lookup on is a code change of its own.
+per-environment switch added later, among them `walletLookups.lnurl`. `walletLookups.ens` is no switch yet: it
+accepts only `false` until its sync exists (README.md, "Lookups"), so switching it on is a code change of its own.
 
 - Switching a feature on or off in an environment is a change of exactly one line of code: the line of that switch for
   that environment in its versioned configuration file (`src/config/environments/<env>.ts`).

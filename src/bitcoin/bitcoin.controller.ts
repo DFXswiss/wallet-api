@@ -18,7 +18,9 @@ const BlockchainParam = () =>
   ApiParam({
     name: 'blockchain',
     enum: Object.keys(BITCOIN_NETWORKS),
-    description: 'A Bitcoin blockchain id; BitcoinRegtest only outside production. Others answer 404.',
+    description:
+      'A Bitcoin blockchain id of the environment: `Bitcoin` or `BitcoinMutinynet`; `BitcoinTestnet4` and `BitcoinRegtest` ' +
+      'only on loc. Others answer 404 `EsploraNotConfigured`.',
   });
 
 // Guard order: BitcoinFamilyGuard (403 WalletFamilyDisabled while the bitcoin family is off), then SessionGuard,
@@ -58,18 +60,20 @@ export class BitcoinController {
       walletAccountId,
       blockchain,
       dto,
-      async (db, wallet) => ({
+      async (db, wallet, read) => ({
         outgoing: await this.send.outgoing(walletAccountId, blockchain, wallet.importId, db),
         unresolvedPayment: await this.send.unresolved(walletAccountId, blockchain, db),
-        // Feature `bitcoinSpeedUp`: the outputs live prepared payments reserve, on the same snapshot (not answered).
+        // Feature `bitcoinSpeedUp`: the outputs live prepared payments reserve, and what the incoming route reads of the
+        // parents of the history, on the same snapshot (not answered).
         reserved: await this.send.speedUpReservations(walletAccountId, blockchain, db),
+        parents: await this.send.speedUpParents(blockchain, read, db),
         // The sales of the account's sent transactions (README.md "Sales"), on the same snapshot (not answered).
         sales: await this.send.sales(walletAccountId, blockchain, db),
       }),
     );
-    const { reserved, sales, ...extra } = alongside as NonNullable<typeof alongside>;
+    const { reserved, parents, sales, ...extra } = alongside as NonNullable<typeof alongside>;
     // Feature `bitcoinSpeedUp`: the history rows say whether each can be sped up (only while it is on).
-    const spedUp = this.send.historyWithSpeedUp(view, extra.outgoing, reserved);
+    const spedUp = this.send.historyWithSpeedUp(view, extra.outgoing, reserved, parents);
     // A row of a sale names its sale, so the wallet never shows it as a payment to a recipient (no feature switch).
     const plain = { ...spedUp, history: historyWithSales(spedUp.history, sales), ...extra };
     // Feature `opaqueHistoryIds`: every row and payment names its entry of the history by `historyId`.

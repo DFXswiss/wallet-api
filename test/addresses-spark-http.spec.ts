@@ -8,6 +8,8 @@ import { SessionAccountService } from '../src/auth/session-account.service';
 import { SessionGuard } from '../src/auth/session.guard';
 import { WalletExceptionFilter } from '../src/common/wallet-exception.filter';
 import { WalletFamilies } from '../src/config/wallet-families';
+import { WalletNetworks } from '../src/config/wallet-networks';
+import { allNetworksOn } from './wallet-networks.fixtures';
 import {
   BECH32_CONST,
   KEY_G,
@@ -44,10 +46,17 @@ describe('PUT /v1/wallet/addresses with chain spark', () => {
       controllers: [AddressesController],
       providers: [
         { provide: WalletFamilies, useValue: families },
+        { provide: WalletNetworks, useValue: allNetworksOn(families) },
         { provide: SessionAccountService, useValue: accounts },
         {
           provide: AddressesService,
-          useValue: new AddressesService(repository as any, dataSource as any, families, proofs),
+          useValue: new AddressesService(
+            repository as any,
+            dataSource as any,
+            families,
+            proofs,
+            allNetworksOn(families),
+          ),
         },
         SessionGuard,
         AddressFamilyGuard,

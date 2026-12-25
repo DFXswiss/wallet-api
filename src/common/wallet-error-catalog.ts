@@ -82,6 +82,8 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     retryable: false,
   },
   // Speeding up a transaction (`outgoing/:txid/speed-up`, `incoming/:txid/speed-up`, feature `bitcoinSpeedUp`).
+  // For the rate of a speed-up only when no rate from the floor up to the maximum of a custom fee rate passes its rate
+  // guards; when a lower rate does, the answer is FeeRateOutOfRange with that range.
   SpeedUpNotPossible: {
     userMessage: 'This transaction cannot be sped up.',
     retryable: false,
@@ -90,17 +92,22 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     userMessage: 'This payment is already confirmed. It needs no speed-up.',
     retryable: false,
   },
+  // Answered when a queued or sent payment of the outbox or a stored mempool transaction spends an output of the live
+  // version, and when a payment of the account prepared on one and not submitted yet would spend it (it may still be
+  // released or expire), so the text says "spends or is about to spend" and does not ask to wait for a confirmation.
   PaymentSpentOnward: {
-    userMessage:
-      'Another payment already spends an output of this payment, so it cannot be sped up now. Please wait until it is confirmed.',
+    userMessage: 'Another payment spends or is about to spend an output of this payment, so it cannot be sped up now.',
     retryable: false,
   },
   PaymentNotReplaceable: {
     userMessage: 'This payment was sent without the option to replace it, so it cannot be sped up.',
     retryable: false,
   },
+  // Only the outgoing speed-up answers it, always with `min` (README.md "Speed up a transaction"): the rate may be
+  // refused because it is not above `currentFeeRate`, or because the replacement pays no higher own rate than the live
+  // version, so the text names neither cause.
   FeeRateTooLow: {
-    userMessage: 'This fee rate is not higher than the current one. Please choose a higher fee rate.',
+    userMessage: 'This fee rate is too low for this speed-up. Please choose at least the rate named.',
     retryable: false,
   },
   SpeedUpSendsEverything: {
@@ -120,8 +127,12 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     userMessage: 'This transaction is already confirmed. It needs no speed-up.',
     retryable: false,
   },
+  // Answered when the transaction left the mempool (dropped), and when its sender in this service queued, sent or got
+  // into a block another version of it (a speed-up or cancellation), or another version of it is in a block: a queued
+  // version may still be refused by the node, so the text offers "is replacing it" beside "it left the mempool".
   ParentReplaced: {
-    userMessage: 'This transaction is no longer waiting for a block: it was replaced or dropped.',
+    userMessage:
+      'This transaction cannot be sped up: it left the mempool, or its sender replaced it or is replacing it with another version.',
     retryable: false,
   },
   ParentIsOutgoingPayment: {
@@ -140,12 +151,19 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     userMessage: 'What this transaction pays to your wallet is too small to pay for the speed-up.',
     retryable: false,
   },
+  // Answered while the fee of the transaction itself (incoming) or of one of its unconfirmed ancestors is not stored,
+  // or the chain of one of them may go on beyond what is stored (its unconfirmed parents, and so their fees, unknown).
   AncestryUnknown: {
-    userMessage: 'This transaction depends on transactions that are not known yet. Please try again in a few minutes.',
+    userMessage:
+      'The fees of this transaction and of the unconfirmed transactions it depends on are not all known yet. Please try again in a few minutes.',
     retryable: true,
   },
+  // Answered when the requested rate is not above the transaction's current fee rate as the incoming answer shows it
+  // (`currentFeeRate`, its package rate rounded UP). The transaction itself may pay a little less, so the text speaks of
+  // that current fee rate, not of what the transaction pays.
   ParentFeeSufficient: {
-    userMessage: 'This transaction already pays this fee rate. Please choose a higher fee rate.',
+    userMessage:
+      "This fee rate is not higher than the transaction's current fee rate. Please choose a higher fee rate.",
     retryable: false,
   },
   // The signed payment does not fit the prepared one.
@@ -231,6 +249,53 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     userMessage: 'This address belongs to another Bitcoin network.',
     retryable: false,
   },
+  // The destination check of the send field (`POST /v1/wallet/destination`).
+  DestinationUnrecognized: {
+    userMessage: 'This is not a destination the wallet can pay. Please check what you scanned or entered.',
+    retryable: false,
+  },
+  DestinationUnsupported: {
+    userMessage: 'The wallet cannot pay this kind of destination yet.',
+    retryable: false,
+  },
+  DestinationOtherNetwork: {
+    userMessage: 'This destination belongs to another network.',
+    retryable: false,
+  },
+  DestinationExpired: {
+    userMessage: 'This invoice has expired. Please ask the recipient for a new one.',
+    retryable: false,
+  },
+  DestinationRateLimited: {
+    userMessage: 'Too many destinations were checked. Please try again in a minute.',
+    retryable: true,
+  },
+  // The LNURL lookups of scan to pay (`/v1/wallet/lnurl/lookups`).
+  LnurlLookupTooMany: {
+    userMessage: 'Other payment requests are still being looked up. Please wait a moment and try again.',
+    retryable: true,
+  },
+  LnurlLookupRateLimited: {
+    userMessage: 'Too many payment requests were looked up. Please try again in a minute.',
+    retryable: true,
+  },
+  LnurlLookupNotFound: {
+    userMessage: 'This payment request is not known. Please scan it again.',
+    retryable: false,
+  },
+  // A Spark send of a lookup (`POST /v1/wallet/spark/send` with `lookupId`).
+  LnurlLookupNotReady: {
+    userMessage: 'This payment request is still being looked up. Please wait a moment.',
+    retryable: true,
+  },
+  LnurlLookupFailed: {
+    userMessage: 'This payment request cannot be paid. Nothing left your wallet. Please scan it again.',
+    retryable: false,
+  },
+  SparkLookupConflict: {
+    userMessage: 'This payment names a destination and a payment request. Please start the payment again.',
+    retryable: false,
+  },
   DestinationIsOwnAddress: {
     userMessage: 'This is an address of your own wallet.',
     retryable: false,
@@ -252,7 +317,9 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     retryable: false,
   },
   // A fixed sentence like every entry: the passkey app uses it as its translation key. The bounds travel as the fields
-  // `min` and `max` of the answer, and `GET fees` answers them as `custom` before the user types.
+  // `min` and `max` of the answer, and `GET fees` answers them as `custom` before the user types. The outgoing speed-up
+  // also answers it with the range of the rates it can take now, below the requested one (README.md "Speed up a
+  // transaction").
   FeeRateOutOfRange: {
     userMessage: 'This fee rate is not possible right now. Please enter a fee rate within the limits shown.',
     retryable: false,
@@ -318,6 +385,24 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     userMessage: 'Your wallet was refreshed too often. Please try again in a minute.',
     retryable: true,
   },
+  // A change of the settings of a wallet account (`POST /v1/wallet/settings`, feature `walletSettings`, README.md
+  // "Wallet settings").
+  SettingsEmpty: {
+    userMessage: 'Please choose a setting to change.',
+    retryable: false,
+  },
+  ExpertModeInvalid: {
+    userMessage: 'The expert mode can only be switched on or off.',
+    retryable: false,
+  },
+  NetworkModeInvalid: {
+    userMessage: 'Please choose mainnet or testnet.',
+    retryable: false,
+  },
+  NetworkModeRequiresExpertMode: {
+    userMessage: 'Testnet is available only in the expert mode. Please switch the expert mode on first.',
+    retryable: false,
+  },
   // The Waystone regtest experiment (feature `waystoneRegtest`, README.md "Waystone regtest experiment"): regtest play
   // money of an isolated test node, never any network.
   WaystoneRateLimited: {
@@ -352,6 +437,18 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
   // grant").
   WaystoneStableAddressLocked: {
     userMessage: 'This wallet already has its fixed address on the test network. It cannot be replaced.',
+    retryable: false,
+  },
+  WaystoneKeyTypeRetired: {
+    userMessage: 'This key type is no longer used on the shared test network. Please update the app.',
+    retryable: false,
+  },
+  WaystoneStableAddressRequired: {
+    userMessage: 'The shared test network takes only the fixed address of the wallet. Please update the app.',
+    retryable: false,
+  },
+  WaystonePrepareStale: {
+    userMessage: 'This payment was prepared for an earlier address of the wallet. Please start a new payment.',
     retryable: false,
   },
   WaystoneFaucetUnavailable: {
@@ -399,3 +496,17 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     retryable: false,
   },
 };
+
+/**
+ * Reasons a code is answered with (`reason` of the error), each with a sentence of its own that replaces the code's:
+ * the code stays what released clients compare, and the user is told why. `hostNotAllowed`: `DestinationUnsupported`
+ * for an LNURL-pay or a Lightning address of a host that is not on the environment's list (docs/spark-scan-to-pay.md,
+ * section 4), with the sentence the app shows for a lookup refused for the same reason.
+ */
+export const WALLET_ERROR_REASONS = {
+  hostNotAllowed: {
+    userMessage:
+      'This payment request leads to a server the wallet does not pay. Nothing was paid. Please check the code with the receiver.',
+    retryable: false,
+  },
+} as const satisfies Record<string, WalletErrorEntry>;

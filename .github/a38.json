@@ -115,8 +115,13 @@
     },
     {
       "workflow": ".github/workflows/wallet-api-heavy.yml",
+      "job": "sync-part",
+      "reason": "Part of the heavy suite Sync tests of the CI start rule: runs a part of npm run test:sync against a Postgres service container that the job starts. It starts only by hand (workflow_dispatch) and is no required check."
+    },
+    {
+      "workflow": ".github/workflows/wallet-api-heavy.yml",
       "job": "sync",
-      "reason": "Heavy suite of the CI start rule: runs npm run test:sync against a Postgres service container that the job starts. It starts only by hand (workflow_dispatch) and is no required check."
+      "reason": "Heavy suite of the CI start rule: judges the parts of npm run test:sync and checks their merged coverage. It starts only by hand (workflow_dispatch) and is no required check."
     },
     {
       "workflow": ".github/workflows/wallet-api-heavy.yml",
@@ -161,7 +166,7 @@
     {
       "workflow": ".github/workflows/release-gate-main.yml",
       "job": "judge",
-      "reason": "Release gate of main (stage 3): posts the statuses release gate and release gate / <item> on the head of a pull request into main from the runs and release records it reads through the API. It starts nothing, checks out only the default branch and is not an author test."
+      "reason": "Release gate of main (stage 3): posts the statuses release gate and release gate / <item> on the head of a pull request into main from the runs, the release records and the two lists (heavy test runs, response times) it reads through the API. It starts nothing, checks out only the default branch and is not an author test."
     },
     {
       "workflow": ".github/workflows/release-gate-main.yml",

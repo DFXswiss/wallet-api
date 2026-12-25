@@ -105,6 +105,7 @@ that points at a server. Error messages name the variable, never its value.
 | Variable                    | Required | Meaning                                                                   |
 | --------------------------- | -------- | ------------------------------------------------------------------------- |
 | `ENVIRONMENT`               | yes      | `prd`, `stg`, `dev`, or `loc`                                             |
+| `WALLET_LOC_PROFILE`        | no       | `loc` only: `dev` or `stg`, the switch file of the jobs (README.md)       |
 | `SYNC_DATABASE_URL`         | yes      | `postgres://` URL of a login in the role `wallet_sync`                    |
 | `SYNC_HEALTH_HOST`          | no       | listen address of health and metrics, default `0.0.0.0`                   |
 | `SYNC_HEALTH_PORT`          | no       | port of health and metrics, default `3001`                                |
@@ -117,21 +118,67 @@ that points at a server. Error messages name the variable, never its value.
 Bitcoin (step 2). `SYNC_BITCOIN_BLOCKCHAINS` lists the blockchains to sync; per blockchain the variables are named
 `SYNC_<BLOCKCHAIN>_...` in upper case, for example `SYNC_BITCOINREGTEST_ELECTRUM_URL`.
 
-| Variable                                  | Required       | Meaning                                                                          |
-| ----------------------------------------- | -------------- | -------------------------------------------------------------------------------- |
-| `SYNC_BITCOIN_BLOCKCHAINS`                | no             | comma-separated: `Bitcoin`, `BitcoinTestnet4`, `BitcoinRegtest` (not on `prd`)   |
-| `SYNC_<BLOCKCHAIN>_ELECTRUM_URL`          | per blockchain | `tcp://host:port` of the Electrum server (romanz/electrs), the only chain source |
-| `SYNC_BITCOIN_GAP_LIMIT`                  | no             | unused addresses after the last used one, per chain, default 20                  |
-| `SYNC_BITCOIN_REORG_DEPTH`                | no             | newest blocks compared for a reorg on every tip run, default 100                 |
-| `SYNC_BITCOIN_MAX_INDEX_LAG_BLOCKS`       | no             | `/health` is `degraded` while the index is more blocks behind its node, 2        |
-| `SYNC_BITCOIN_TIP_INTERVAL_SECONDS`       | no             | tip and reorg check, default 5                                                   |
-| `SYNC_BITCOIN_FEE_INTERVAL_SECONDS`       | no             | fee estimates, default 60                                                        |
-| `SYNC_BITCOIN_ADDRESS_INTERVAL_SECONDS`   | no             | address work besides notifications, default 5                                    |
-| `SYNC_BITCOIN_BROADCAST_INTERVAL_SECONDS` | no             | broadcaster run besides the `NOTIFY` of wallet-api, default 5                    |
+| Variable                                  | Required       | Meaning                                                                                           |
+| ----------------------------------------- | -------------- | ------------------------------------------------------------------------------------------------- |
+| `SYNC_BITCOIN_BLOCKCHAINS`                | no             | comma-separated: `Bitcoin`, `BitcoinMutinynet`; `BitcoinTestnet4`, `BitcoinRegtest` only on `loc` |
+| `SYNC_<BLOCKCHAIN>_ELECTRUM_URL`          | per blockchain | `tcp://host:port` of the Electrum server (romanz/electrs), the only chain source                  |
+| `SYNC_BITCOIN_GAP_LIMIT`                  | no             | unused addresses after the last used one, per chain, default 20                                   |
+| `SYNC_BITCOIN_REORG_DEPTH`                | no             | newest blocks compared for a reorg on every tip run, default 100                                  |
+| `SYNC_BITCOIN_MAX_INDEX_LAG_BLOCKS`       | no             | `/health` is `degraded` while the index is more blocks behind its node, 2                         |
+| `SYNC_BITCOIN_TIP_INTERVAL_SECONDS`       | no             | tip and reorg check, default 5                                                                    |
+| `SYNC_BITCOIN_FEE_INTERVAL_SECONDS`       | no             | fee estimates, default 60                                                                         |
+| `SYNC_BITCOIN_ADDRESS_INTERVAL_SECONDS`   | no             | address work besides notifications, default 5                                                     |
+| `SYNC_BITCOIN_BROADCAST_INTERVAL_SECONDS` | no             | broadcaster run besides the `NOTIFY` of wallet-api, default 5                                     |
+
+The blockchains an environment may name are those the routes of wallet-api answer there (`bitcoinBlockchainsOf` of
+`src/bitcoin/chain/chain-networks.ts`, README.md "Bitcoin networks"): `Bitcoin` and `BitcoinMutinynet` on `dev`,
+`stg`, and `prd` alike, and also `BitcoinTestnet4` and `BitcoinRegtest` on `loc` (local development and the isolated
+tests). Any other name stops the start (`SYNC_BITCOIN_BLOCKCHAINS: <blockchain> is not synced when ENVIRONMENT is
+<env>`).
 
 On `prd` the sync service refuses to start when the Electrum host is, or resolves to, a public internet address
 (`src/sync/bitcoin/endpoint-guard.ts`): it talks only to DFX's own index (a private address or a local tunnel
-endpoint) and has no list of public servers.
+endpoint) and has no list of public servers. That holds for Mutinynet as well: its electrs on `prd` is DFX's own.
+
+### Mutinynet
+
+`BitcoinMutinynet` is Mutinynet (<https://mutinynet.com>), a custom signet of 30-second blocks and the test network of
+the wallet's testnet mode on every hosted environment. Its Electrum server is a romanz/electrs in front of a Bitcoin
+Core node started as a signet with exactly the parameters of Mutinynet
+(<https://blog.mutinywallet.com/mutinynet/>):
+
+```text
+signet=1
+signetchallenge=512102f7561d208dd9ae99bf497273e16f389bdbd6c4742ddb8e6b216e64fa2928ad8f51ae
+signetblocktime=30
+```
+
+`signetblocktime` is read by the Mutinynet build of Bitcoin Core, not by upstream Bitcoin Core; the node runs that
+build. Today it is the release `mutinynet-inq-nonstd-policy` of <https://github.com/benthecarman/bitcoin> (commit
+`0f51d5a8`, version 29.2), the binary the Dockerfile of <https://github.com/MutinyWallet/mutiny-net> installs.
+electrs runs with `--network signet` against that node, and how it reaches the node depends on its release:
+
+- electrs 0.12 (romanz/electrs `bindex`) reads the node over RPC and REST only (`-rest=1` on the node) and needs no
+  network magic, but it requires Bitcoin Core 31 or newer. The Mutinynet build is 29.2, so electrs 0.12 cannot index
+  Mutinynet.
+- Up to electrs 0.11 the index talks P2P to the node, and a custom signet has its own message start (network magic),
+  derived from its challenge: for Mutinynet `a5df2dcb`, the value the node logs at start as "Signet derived magic
+  (message start)". electrs 0.11.1 takes it as `--magic a5df2dcb`, releases 0.9.10 to 0.11.0 as
+  `--signet-magic a5df2dcb` (0.9.10 to 0.9.12 parse the hex as a number and swap its bytes, `src/config.rs`, so the
+  form as the node logs it is right there too). With `--network signet` alone electrs uses the magic of the default
+  signet and never indexes Mutinynet.
+
+The supported Electrum server for `BitcoinMutinynet` is therefore romanz/electrs v0.11.1 over P2P with
+`--network signet --magic a5df2dcb`. `Bitcoin` keeps electrs 0.12.1, as on dfxnode.
+
+Every signet shares one genesis block (BIP-325), so the genesis check alone cannot tell Mutinynet from the default signet:
+the sync service also checks a checkpoint, the hash of block 2000000
+(`0000033ea7f4cb1016a27257ceb32a7900f92436dbd3080873a6344508c7a9b9`, as
+<https://mutinynet.com/api/block-height/2000000> answers it; `CHECKPOINTS` of `src/sync/bitcoin/bitcoin-config.ts`).
+A server whose block 2000000 has another hash, or that has no such block yet (the default signet, a node still
+syncing), is refused like a server of another chain. Testnet3, testnet4, regtest and mainnet are refused at their
+genesis block already. The sync service needs no faucet, no key and no secret for it; test coins come from the
+Mutinynet faucet, which nothing in this repository calls.
 
 ## Prices (step 4)
 
@@ -204,18 +251,18 @@ the broadcasts, and the control request of the address work; the connection `add
 reads of the confirmed addresses; the connection `probe` reads the addresses on probation, without subscriptions.
 electrs answers the requests of a connection in order, and a request that times out closes its connection, so a
 timed-out address read never closes the connection of the tip, the fees, and the broadcasts, or that of the confirmed
-addresses. The connections do not isolate the server's work: electrs 0.12 serves all its connections one request
-after the other, so a slow lookup of an address delays the requests of every other connection and can make them time
-out. Each address read therefore costs the server one lookup before the history bound decides (see "Requested
-addresses are bounded"); a timed-out request on probation puts its address into quarantine at once (a requested
-address whose own history lookup timed out is refused instead, see there), and one of a
+addresses. The connections do not isolate the server's work: electrs (0.12, and 0.11.1 for Mutinynet) serves all
+its connections one request after the other, so a slow lookup of an address delays the requests of every other
+connection and can make them time out. Each address read therefore costs the server one lookup before the history
+bound decides (see "Requested addresses are bounded"); a timed-out request on probation puts its address into
+quarantine at once (a requested address whose own history lookup timed out is refused instead, see there), and one of a
 confirmed address waits for a decision once the server is idle again (see "Quarantine"). The subscriptions of one
 batch subscription and of a resubscription after a reconnect, and the unsubscriptions of an expiry, go out one at a
-time (`SUBSCRIPTIONS_AT_ONCE` in `src/sync/bitcoin/electrum-connection.ts`): electrs 0.12 takes every request that has
-reached it so far, from all connections, as one batch and answers all of them before it returns to its main loop,
-where it indexes new blocks, syncs its mempool, and handles a stop signal. A subscription reads the whole history of
-its address, so many sent at once would block electrs for all of them together. While the address connection
-resubscribes, a run sends no batch subscription and no expiry, so no second series runs beside it; a single
+time (`SUBSCRIPTIONS_AT_ONCE` in `src/sync/bitcoin/electrum-connection.ts`): electrs (0.12 and 0.11.1) takes every
+request that has reached it so far, from all connections, as one batch and answers all of them before it returns to
+its main loop, where it indexes new blocks, syncs its mempool, and handles a stop signal. A subscription reads the
+whole history of its address, so many sent at once would block electrs for all of them together. While the address
+connection resubscribes, a run sends no batch subscription and no expiry, so no second series runs beside it; a single
 subscription or unsubscription of one address (confirming, a decision, a history over the bound) still may. Full
 isolation needs a separate Electrum server for the addresses on probation; that is infrastructure outside this
 repository and not in place. **Electrum is the only chain source** (owner decision of 2026-12-01): the sync service has no RPC access
@@ -224,8 +271,9 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
 (`src/sync/bitcoin/bitcoin-chain-sync.ts`).
 
 - **Electrum**, per connection one TCP connection: `server.version`, then the genesis header (`blockchain.block.header`
-  at height 0) must be the configured network's, on every connect; a server of another chain is never used, so no job
-  writes anything from it. Then `blockchain.headers.subscribe` and `server.ping` as keep-alive. A lost connection is
+  at height 0) must be the configured network's, and for a chain that shares its genesis block (Mutinynet) also the
+  header at its checkpoint (section "Mutinynet"), on every connect; a server of another chain, or one that cannot show
+  the checkpoint, is never used, so no job writes anything from it. Then `blockchain.headers.subscribe` and `server.ping` as keep-alive. A lost connection is
   opened again with exponential backoff; every wanted scripthash is subscribed again, and each status hash is compared
   with the stored one (`btc_watched_address.electrum_status`). Only addresses whose status changed are read again. A
   scripthash counts as subscribed only once the server confirmed it on the current connection. A subscription that the
@@ -345,6 +393,7 @@ the payment is in a block`, change `superseded`), instead of when the node refus
 - **Quarantine.** electrs serves its connections one request after the other, so a control request sent after a
   timeout waits behind the same slow lookup and times out as well; a timeout is therefore never followed by a control
   request at once. Where a timeout is booked depends on the address:
+
   - On probation, a timed-out read or confirming subscription is the address's failure at once when it is the first
     timeout of the run. The address is not confirmed, the read is its own, and nothing of the same run waits ahead of
     it. While a connection resubscribes after a reconnect (one at a time, each timer starting only at its turn on its
@@ -657,16 +706,29 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
   second, and so on. The endpoints check that cap under a lock per account, so requests that arrive at the same time
   cannot pass it together.
 - **What the SDK reaches.** The Spark operators, the SSP and Breez (with the API key), and, while `lightningAddress` is
-  on, the environment's LNURL server for the register of the job `spark.address` (below); nothing else. Its chain service
+  on and the network `Lightning` is switched on (README.md, "Wallet networks"), the environment's LNURL server for the
+  register of the job `spark.address` (below); nothing else. While it is off, the SDK is built without an LNURL server
+  (`lnurlDomain` unset): the SDK's mainnet preset names Breez's hosted
+  one, and with a domain every `syncWallet` would read the wallet's Lightning address there with a request the
+  identity key signs, on a client of the SDK's own that `withLnurlClient` does not replace
+  ([spark-spike.md](spark-spike.md), section 7; `test/sync/spark/spark-sdk-lnurl.db-spec.ts` runs such a sync with the
+  pinned SDK). Its chain service
   is the sync service's own (`src/sync/spark/spark-chain-service.ts`): tip and fee rates from `btc_chain_tip` and
   `btc_fee_estimate` of `Bitcoin`, every other chain lookup refused, so Spark's on-chain deposits and withdrawals stay
   off. The fiat service and the LNURL client refuse every call, and the SDK's external input parsers are off: wallet-api
   accepts only Spark addresses and BOLT11 invoices as send destinations. The SDK's LNURL domain is never its default
-  (`lnurlDomain`, `breez.tips` by default on mainnet): while `lightningAddress` is off it is cleared, so the SDK builds
+  (`lnurlDomain`, `breez.tips` by default on mainnet): while `lightningAddress` or the network `Lightning` is off it is
+  cleared, so the SDK builds
   no LNURL server client and a sync neither reads payment metadata from an LNURL server nor asks the device to sign for
-  it (step L0 of the design of the Lightning address; `test/sync/spark/spark-sdk-lnurl.spec.ts`); while it is on, it is
-  the environment's own LNURL server (below). Before Spark is switched on, fiat rates for
-  Spark (from the sync service's own price rows) are still open.
+  it ([lightning-address.md](lightning-address.md), section 3; `test/sync/spark/spark-sdk-lnurl.spec.ts`); while it is on, it is
+  the environment's own LNURL server (below). A send amount in fiat never reaches the SDK:
+  the endpoint converts it to sats with `price_quote` and stores the sats (README.md, "Spark sends"). No call of the
+  sync service reaches the fiat service: in server mode SDK `0.28.3` uses it only for `listFiatRates`, `listFiatCurrencies` and its cross-chain
+  flows, and the sync service calls none of them (`test/sync/spark/spark-chain-service.spec.ts`; measured,
+  [spark-spike.md](spark-spike.md), section 7). Fiat values of Spark amounts come from the endpoints out of
+  `price_quote` (`GET /v1/wallet/prices`). Owner's decision of 2026-12-11: because wallet-api serves the rates from
+  its own database, the fiat rates for Spark are done and do not block switching Spark on. The transfer measurement
+  of [spark-spike.md](spark-spike.md), sections 7 and 8, is still open and still blocks it.
 - **Storage.** `SPARK_STORAGE` holds the SDK's state, among it the preimages of Lightning payments and its session
   tokens. It must be a database of its own: the sync service refuses to start when it names the database of
   `SYNC_DATABASE_URL` or `DATABASE_URL`. Neither `wallet_api` nor `wallet_sync` needs access to it. All wallets share
@@ -674,7 +736,8 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
   (before, every wallet with a remote signer shared one tenant and saw the others' payments;
   `test/sync/spark/spark-sdk-tenant.db-spec.ts` checks it with the pinned SDK). A directory keeps each identity in a
   directory of its own.
-- **Lightning address.** While the wallet feature `lightningAddress` is on as well
+- **Lightning address.** While the wallet feature `lightningAddress` is on and the network `Lightning` is switched on as
+  well (README.md, "Wallet networks")
   ([lightning-address.md](lightning-address.md), sections 3 to 7), the job `spark.address` registers each open
   wallet's own Lightning address with the environment's LNURL server, once: the SDK's `lnurlDomain` is
   `http://<SPARK_LIGHTNING_ADDRESS_DOMAIN>`, and that domain resolves to the LNURL server's private address only in the
@@ -688,19 +751,58 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
   `rate-limited` after 24 hours, `name-taken` never (it logs an error). While the feature is off the job does not
   exist and the SDK's `lnurlDomain` stays cleared.
 - **Signers.** The SDK gets proxy signers. Every call becomes a row of `spark_sign_request` with the job that caused it
-  (`session`, `claim`, `receive`, `send`, `address`); the device answers through wallet-api. Each wallet runs one piece of work
-  at a time, and the label is the job that runs; the operator login is always `session`. The identity public key comes
-  from the session, leaf public keys are cached; nothing else is signed here. The proxy forwards a `signMessage` only
-  in the job `address`, and there only when its bytes are exactly the register message of the job's row (its domain
-  and name, the hash of `Pay to <name>@<domain>`, a timestamp within 600 seconds); any other `signMessage` of that job
-  is refused as `lnurl-register`, and in every other job every `signMessage` (no other job may have free text or an
-  LNURL server message signed; refused as `lnurl-message` or `sign-message`). In every job it refuses an operator
-  challenge or a `userStatement` whose bytes are an LNURL server message (`breez-lnurl:` or a form from before `v2`,
-  `lnurl-message`). No refusal writes a sign request. `supportsAdaptorV2` answers `false`, so
-  FROST jobs keep the form the device signer of SDK `0.27.2` knows. The operator login waits at most
+  (`session`, `claim`, `receive`, `send`, `address`); the device answers through wallet-api. Each wallet runs one piece
+  of work at a time, and the label is the job that runs; the operator login is always `session`, and it is forwarded
+  only for a login challenge of an operator or the SSP issued to the wallet's identity now (`login-challenge.ts`). In the
+  job `address` a `signMessage` is forwarded only when its bytes are exactly the register message of the job's row (its
+  domain and name, the hash of `Pay to <name>@<domain>`, a timestamp within 600 seconds); any other `signMessage` of
+  that job is refused as `lnurl-register`. In every other job a `signMessage` is forwarded only as the signing payload
+  of a claim package the device just prepared, once per claim and in the job that prepared it (SDK `0.28.3` ends every
+  claim with it; `claim-payload.ts`); a message of an LNURL server is refused there, and on every other call that could
+  sign it in every job (`lnurl-message`), any other `signMessage` as `sign-message`, all without a row
+  ([spark-spike.md](spark-spike.md), section 6.2). The calls the device never signs, in any job (the static deposit
+  and watchtower calls, `prepareTokenTransaction`, `signSparkInvoice` and `signLeafRefundSpend`; `NEVER_SIGNED_METHODS`),
+  are refused here with the code `never-signed`, without a row. The identity public key comes
+  from the session, leaf public keys are cached (in memory per wallet instance, and in `spark_leaf_key` by account,
+  identity key and leaf id, so after a restart or a reopen the table answers a leaf while its row is stored;
+  `spark.purge` deletes rows older than 30 days, after which a leaf still held is asked for once more; see
+  [spark-spike.md](spark-spike.md), section 4); nothing else is signed here. A claim (SDK `0.28.3`,
+  `sign_claim_refunds`) asks for the key of each of its leaves one after the other, each waiting for the device; its
+  `prepareClaim` names those leaves already. So once the row of a `prepareClaim` of the jobs `claim` or `send` is
+  written, the proxy looks up the keys of its leaves that are neither in memory nor on their way, as a key call does
+  (`spark_leaf_key` first, then the device), labelled with the job of that `prepareClaim`, in rounds of at most
+  `MAX_EARLY_KEY_REQUESTS` (19): the claim and its first round fit into one poll of the device
+  (`SPARK_LIMITS.signRequestBatch`, 20, oldest first, so the claim comes first) when the device sees them together,
+  though a poll may also hand out the claim alone, as soon as its row is visible. The next round starts once the claim
+  and every lookup of the round before are answered. A key call for a leaf whose key is on its way waits for that
+  lookup, so no leaf is asked for twice at once. An early request that fails is not remembered and fails nothing, and
+  the claim starts no further round: after a refusal or a timeout the SDK's own call asks the device as without it,
+  after a stop of the bridge it fails at once with `SignStoppedError`, as without early requests; a `prepareClaim` the proxy
+  refuses itself makes none, and one the device refuses or does not answer starts no round after its first.
+  `supportsAdaptorV2` answers `false`, so
+  no FROST job carries the flag `adaptorV2`, which the device signer (SDK `0.28.3`) refuses. The operator login waits at most
   `SPARK_LOGIN_SIGN_TIMEOUT_SECONDS` (operators refuse after one minute), every other call `SPARK_SIGN_TIMEOUT_SECONDS`.
   A waiting call learns of the answer from the notification `spark_sign_answer` (and polls once a second as a
   fallback).
+- **Leaf cap.** The answer of a device to `prepareClaim` and to `prepareTransfer` grows with the leaves the request
+  covers (about 5.3 KB per leaf: 74,664 bytes for a swap of 14 leaves), and wallet-api stores an answer or a signature
+  of at most 512 KiB (`SPARK_LIMITS.maxAnswerBytes`, README.md, "Spark"). The proxy signer therefore asks a device to
+  sign for at most 48 leaves at once (`MAX_SIGN_LEAVES`: what fits into half of that limit at 5,400 bytes per leaf; the
+  other half is margin). A `prepareClaim` or `prepareTransfer` over more leaves is refused before any sign request is
+  written (`leaf-limit`), and a send whose package covers more leaves is not stored for the device. The ends are
+  defined: such a send is `failed` with the error code `leaf-limit`; a sync that could not claim such a transfer
+  leaves the wallet `ready` with the error code `claim-leaf-limit` in `GET /v1/wallet/spark/state`, the transfer stays
+  pending at the operators and every later sync tries it again, without a sign request. A device whose answer
+  wallet-api refused as too large (413 `SparkAnswerTooLarge`) refuses the sign request with the code
+  `answer-too-large` instead of sending it again; that ends a send as `failed` with `answer-too-large` and a claim
+  with the wallet error code `claim-answer-too-large`. The proxy signer then remembers that transfer (the newest 64
+  per open wallet, `MAX_TOO_LARGE_CLAIMS`) and refuses its later claims itself, with the same code and without a sign
+  request: the same leaves give the same answer, so the device does not sign the same claim again at every sync. The
+  transfer stays pending at the operators; it is put to the device once more only after the wallet was opened anew.
+  The next sync that claims clears the wallet's error code. The
+  SDK has no setting for the leaves of one swap or claim: the leaves of a claim are the sender's, and a swap takes the
+  leaves the SDK selects. What it offers is to keep the wallet's leaves few: `optimizeLeaves` and
+  `leafOptimizationConfig` (`multiplicity`) of its configuration, which this service does not call or set today.
 - **Jobs.** The jobs queue work per wallet and return, so a slow device holds up only its own wallet.
   `spark.sessions` opens and closes instances; `spark.sync` syncs (which claims incoming transfers) and stores balance
   and payments without preimages: the newest page by page until a payment it already stored as final and every
@@ -708,15 +810,154 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
   stopped (from the newest page again after each open; at most 20 pages of 50 per sync); `spark.requests`
   expires overdue sign requests, packages and requests without a session, creates invoices and addresses, prepares send
   packages (`buildUnsignedTransferPackage`) and publishes the ones the device signed (`publishSignedTransferPackage`);
-  `spark.purge` removes closed sign requests after a day; `spark.address` (only while `lightningAddress` is on, at the
-  interval of `spark.sessions`) registers the Lightning addresses. Errors are stored as short codes, never as SDK text. The
-  database listener runs `spark.sessions` on `spark_session` and `spark.requests` on `spark_receive` and `spark_send`.
+  `spark.purge` removes closed sign requests after a day; `spark.address` (only while `lightningAddress` is on and the
+  network `Lightning` is switched on, at the interval of `spark.sessions`) registers the Lightning addresses. Errors are
+  stored as short codes, never as SDK text. The database listener runs `spark.sessions` on `spark_session` and
+  `spark.requests` on `spark_receive` and `spark_send`.
+- **Order of work.** Each wallet has one queue and runs one piece of work at a time; a running piece, a claim
+  included, is never interrupted (`nextWork` in `spark-wallets.ts`). Receives, the prepare, swap and publish of sends,
+  and the register of the Lightning address run in the order they were queued, before a sync that `spark.sync`
+  queued. A sync also waits while a package of the wallet waits for its signature, or a prepared swap for its
+  confirmation, at most 30 seconds after its prepare, or after the swap that stored the package of a confirmed swap
+  (`SPARK_SYNC_WAIT_MS`); it starts right after the publish of
+  that package, or in the first run of `spark.requests` after that wait. A sync waits at most 30 seconds from when
+  it was queued: then it runs next, after the work that runs, whatever else waits, so sends in a row or a send left
+  open hold back the claims of incoming payments by at most that long, plus the piece that runs and up to one
+  interval of `spark.requests` (`SPARK_REQUEST_INTERVAL_SECONDS`, 2 by default): a wait that ended is found by the
+  next job run. A sync that the outcome of a send waits for
+  waits for no signature: the first sync after an open (which marks interrupted publishes and swaps) and the first
+  after a publish that ended `unknown` or a swap that ended `swap-interrupted`. A sync has two pieces: the claim
+  (`syncWallet`), then what it stores (balance, payments, `settleSends`, read from the SDK at that time), which a send
+  queued during the claim goes before; work queued after the claim ended waits behind it, and no further sync starts
+  before it. The log has a line `spark sync` (the
+  wait in the queue, the claim and the store) for a sync that changed the balance or waited or took a second or
+  more, and a line `spark send step` (`prepare`, `swap`, `publish`: wait and duration) for each step of a send that
+  ran; neither carries an amount or a destination.
+- **Sign context.** The device signs a FROST share only for a refund transaction it built itself, from the data of
+  the leaves it signs for, and checks that data again ([spark-spike.md](spark-spike.md), section 6.3). This service
+  hands it over (`sign-context.ts`): with the package of a send (`sign_context` of the send, purpose `send`), and with
+  the sign request of a `prepareTransfer` (purpose `swap`) and of a `prepareClaim` (purpose `claim`), as
+  `request.context` next to `request.args`. For the wallet's own leaves it reads the SDK's own leaf store, the table
+  `brz_tree_leaves` of the SDK's Postgres storage (`SPARK_STORAGE` as a `postgres://` URL), over a connection of its
+  own that only reads; with a directory as storage there is nothing to read, and every send ends `sign-context`. The
+  leaves of a claim belong to a pending transfer, which the wallet does not hold yet: for them this service asks the
+  coordinator of the wallet's operators itself (`claim-leaves.ts`): `query_all_transfers` for the transfer id of
+  the `prepareClaim`, over gRPC-web, with the operator session the wallet's SDK instance keeps in the same storage
+  (`brz_sessions`), and with no credential or login of its own (spark-spike.md, 6.3, "Claims"). When the leaves
+  cannot be read, the claim is refused before a sign request is written, the wallet state carries
+  `claim-sign-context`, and the next sync tries again. A call without a context to hand over is never written as a
+  sign request (`sign-context`); a package whose leaves are not worth exactly amount plus fee is not stored
+  (`package-value`). A renewal of the wallet's own leaves (a `signFrost` without a `prepareTransfer` or `prepareClaim`
+  of its leaves in the job) travels with its renewal context (purpose `renew`: the stored leaf, the kind the SDK picks
+  for it, and for two kinds the node transaction of its stored parent from `brz_tree_ancestors`), only in a sync or a
+  send; without one it is refused before a sign request (`renew-context`, `renew-job`), and the SDK tries again with a
+  later sync ([spark-spike.md](spark-spike.md), section 6.6).
+- **Leaf swaps.** A wallet holds its sats in leaves of fixed values. When they do not add up to amount plus fee of a
+  send, SDK `0.28.3` answers `buildUnsignedTransferPackage` with a `swap` package first: a transfer of leaves to the
+  SSP, which sends leaves of the same value in the needed denominations back. The device signs such a swap only
+  inside a send the user confirmed, so nothing is swapped while a send is prepared ([spark-spike.md](spark-spike.md),
+  section 6.4). `spark.requests` stores the send `prepared` without a package, with amount, fee and the value to swap
+  (`swap_sats`); the device stores the user's confirmation through `POST /v1/wallet/spark/send/:id/confirm`
+  (`confirmed_at`); only then this service takes the confirmation (`swap_started_at`, once), asks the device for the
+  swap as a sign request of that send (`prepareTransfer` with its `swap` context), publishes it, lets the SDK claim the
+  leaves that come back (sign requests of the same send), builds the package again, and stores it with its `send`
+  context. Before it asks, it takes the leaves the total does not need out of the SDK's swap package (the device
+  refuses a swap that gives away more than the payment needs) and asks for no swap of more than 1,000,000 sats. One
+  swap per confirmation: a send that needs another swap afterwards fails (`swap-incomplete`), one that is no longer
+  what the user confirmed when the swap is to run is offered anew without a signature (below), and one whose swap has an
+  unknown outcome fails as `swap-interrupted`: the publish of the signed swap failed (the SDK's error does not tell
+  whether the leaves reached the SSP), or this service did not finish the swap before it stopped (set when the wallet
+  opens again). The leaves come back with the next claim; nothing is swapped a second time for the confirmation. Only a `transfer` package is stored for the device; anything else fails as
+  `unsupported-package`.
 - **Publishing once.** A signed send is claimed (`publishing`) before its package goes to the operators and is never
   published again. Any error of the publish, and a publish that a stop interrupted, leaves it `unknown`: the SDK's
   error text does not tell reliably whether the package reached the operators. A sync then looks for its payment (the
   package's transfer id, or for Lightning the same invoice paid after the package was prepared, so a payment of an
   earlier send to that invoice never counts): pending or completed marks it `published`, failed marks it `failed`,
   none leaves it `unknown`. A signed send that is not claimed within the package lifetime expires.
+- **Renewed sends.** The device can send a prepared send it has not signed back to be prepared again
+  (`POST /v1/wallet/spark/send/:id/renew`, README.md "Spark sends"): one whose package is valid or has run out, or one
+  this service set `expired`. The send is then `requested` again, without a package, a transfer id, or a signature, and
+  `spark.requests` takes it up like a new one: the wallet stops holding its old package (the send is no longer among
+  the pending ones), a new package is prepared, and only a signature of that new package makes the send `signed`. The
+  database allows the way back to `requested` only for a send that is `prepared` or `expired` and has no signature (a
+  trigger of migration `1799380000000-SparkSendRenew`, which holds for `wallet_sync` and the owner of the tables as
+  well, and clears the old package in the same step). So a send that was signed, claimed, published, or left
+  `unknown` is never prepared a second time, and "Publishing once" holds across a renewal: what is published is the one
+  package the device signed, claimed once. The request timeout (`SPARK_REQUEST_TIMEOUT_SECONDS`) of a send counts from
+  when it last became `requested` (`requested_at`: its insert, or its renewal), so a renewed send has the whole
+  timeout again. The migration gives `wallet_sync` no new right; it reads the new columns and writes none of them.
+- **Sign policy of the proxy signer.** The device decides every signature and checks everything again
+  (`@dfx.swiss/wallet`, README); the proxy signer only does not ask it for what it refuses, and hands it the data it
+  builds from. Per signer call (`src/sync/spark/sign-bridge.ts`), each refusal without a sign request:
+
+  | Call                                                                                                          | Forwarded                                                                                                                                                                                               | Refused here                                                                                                          |
+  | ------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+  | every call                                                                                                    | as one plain-data copy of its arguments, the copy that was checked                                                                                                                                      | `not-plain`: a Proxy, a getter, an object of another class, a cycle, an own `__proto__` key                           |
+  | `signAuthenticationChallenge`                                                                                 | a login challenge of an operator or the SSP, issued to this identity now, labelled `session`                                                                                                            | `not-bytes`, `identity-proof`, `lnurl-message`, `login-challenge`, `login-identity`, `login-stale`                    |
+  | `signMessage`                                                                                                 | only the claim message the proxy built from the `prepareClaim` of a transfer and its answer, once, in the job that prepared it; in the job `address` only exactly the register message of the job's row | `not-bytes`, `identity-proof`, `lnurl-message`, `sign-message`; in the job `address` `lnurl-register`                 |
+  | `prepareTransfer` (a leaf swap)                                                                               | with the `swap` context of exactly its leaves, at most 48 leaves                                                                                                                                        | `leaf-limit`, `sign-context`                                                                                          |
+  | `prepareClaim`                                                                                                | with the `claim` context of exactly its leaves (from the coordinator), at most 48 leaves                                                                                                                | `leaf-limit`, `sign-context`; `answer-too-large` for a transfer whose claim answer wallet-api refused with 413 before |
+  | `signFrost`                                                                                                   | the refunds of a `prepareTransfer` or `prepareClaim` of the job without a context; a renewal with its `renew` context, in a sync or a send                                                              | `renew-context`, `renew-job`                                                                                          |
+  | the static deposit and watchtower calls, `prepareTokenTransaction`, `signSparkInvoice`, `signLeafRefundSpend` | never                                                                                                                                                                                                   | `never-signed` (after `not-bytes`, `identity-proof` and `lnurl-message`, which keep their codes)                      |
+  | `signEcdsa`, `signEcdsaRecoverable`, `signHashSchnorr` (Breez)                                                | only on a strict child derivation path                                                                                                                                                                  | `identity-key` for the root, `not-path` otherwise                                                                     |
+  | every other call                                                                                              | as it comes, labelled with the current job                                                                                                                                                              |                                                                                                                       |
+
+  A send never gets a signature of the device for its package from the proxy: the device signs the package itself,
+  with its `send` context (`signContext` of the send), only a package whose leaves are worth exactly amount plus fee.
+  The rules are pinned by the unit tests of `test/sync/spark/`.
+
+- **The swap cap and what follows from it.** The device gives away at most 1,000,000 sats in one leaf swap per
+  confirmed send (`SPARK_SWAP_MAX_SATS`), and only leaves the payment needs (the minimal set): what a dishonest sync
+  service and service provider could keep together is bounded by it (spark-spike.md, 6.5). This service applies the
+  same two rules before anything is shown or signed: it takes the leaves the total does not need out of the SDK's
+  swap (`minimalSwapLeaves`) and asks for no swap above the cap. The consequence: a payment that needs a larger swap
+  cannot be made while the cap holds, for example one from a wallet whose only leaf that covers it is worth more than
+  1,000,000 sats. Such a send ends `failed` with `swap-cap` before the user is asked, and the device shows that the
+  payment cannot be made now and that a smaller amount may work (`SPARK_SWAP_TOO_LARGE_MESSAGE`). Nothing was signed
+  and nothing moved.
+- **The states of a send with a leaf swap**, from the prepare to the package (spark-spike.md, 6.4): `prepared` without
+  a package and `swap: { sats, confirmedAt: null }` waits for the user; `POST send/:id/confirm` stores the yes once; this
+  service takes it once and swaps only when amount, fee and value to swap are still the confirmed ones; then it stores
+  the package with `swap.confirmedAt`. The swap carried out is the one shown: the SDK's swap package of the prepare is
+  kept with the send (`swap_package`, migration `1799430000000-SparkSwapPackage`) and carried out as it is while its
+  leaves are still held (available, not reserved, not missing: `PostgresLeafStore.held`), worth exactly the confirmed
+  value and a swap the device takes. SDK 0.28.3 selects the leaves of a swap in the order its tree store returns them
+  (`SLIM_LEAF_CANDIDATES_SQL` has no ORDER BY, and a refresh of the leaves rewrites the rows), so a swap built anew at
+  the confirmation could name other leaves of another value with nothing changed (`swap-changed` in 3 of 26 swaps of
+  the Full-Stack test). Without a kept swap (a send prepared before the swap was kept) or with one that no longer holds,
+  the swap is built anew (with the leaves the total does not need taken out) and carried out only when, with the
+  confirmed amount and fee, it gives away exactly the confirmed value; its leaves may be others of that value
+  (`spark swap carried out` logs `plan` `kept` or `built`). When neither holds (also when the swap built now cannot be
+  asked for: `swap-cap`, `leaf-limit`, `sign-context`, logged as the reason; the prepare that follows ends such a send
+  before the user is asked), or amount or fee changed, or the leaves add up by now to another payment, nothing is
+  signed: the send is renewed (`requested` again; the renewal trigger
+  clears package, swap, kept swap and confirmation), prepared with the swap of then, and the device asks the user
+  again. Every end and every offer anew is logged with the send id and its code or reason (`spark send ended` with
+  the step `prepare` or `swap`, `spark swap offered again`). The ends, each `failed` with its code and none swapped a
+  second time: `swap-cap` (over the cap, before the user is asked), `swap-changed` (after the swap, the package has
+  another amount or fee: it is not stored, so a fee higher than confirmed is never signed), `swap-incomplete` (a second
+  swap would be needed), `swap-interrupted` (the outcome of the swap is unknown:
+  its publish failed, or this service stopped during it; what it moved comes back with a later sync), and
+  `leaf-limit`, `answer-too-large`, `sign-context`, `signer-refused`, `signer-timeout` for the swap's sign requests. A
+  413 on a swap's sign request ends the send at once (`answer-too-large`): the confirmation is taken, so nothing is
+  tried again.
+- **Contract test of the sign contexts.** `npm run test:spark-contract` (`test/contract/spark-device.contract-spec.ts`)
+  runs the real device rule of `@dfx.swiss/wallet` and `@dfx.swiss/core` (the strict decoders, the builders of the
+  refunds and renewals and the sighash rule `SparkDeviceSession` calls) against the contexts this service builds, for
+  a send, a leaf swap, a claim and a renewal: built from the leaves as SDK `0.28.3` stores them (the SDK's refund and
+  renewal vectors) or receives them (the coordinator's answers of a real claim, `claim-leaves-live.json`), the device
+  builds exactly the hashes the SDK asks it to sign and signs; a context changed in one field, one byte or its form
+  is refused. It also checks that the proxy and the device agree on the swap cap and the minimal set, and that a
+  context reaches the device unchanged through the bridge. It needs a checkout of the packages repository with its
+  dependencies installed, named by `SPARK_DEVICE_PACKAGES` (no package is published for it), so it is no part of
+  `npm test` and no required check; run it by hand for every change of the sign contexts or of the device rule:
+
+  ```sh
+  git clone https://github.com/DFXswiss/packages.git ../packages && (cd ../packages && npm ci)
+  SPARK_DEVICE_PACKAGES=../packages npm run test:spark-contract
+  ```
+
 - **Wire format** of SDK values in the tables: a `Uint8Array` is `{"$bytes":"<hex>"}`, a `bigint` is
   `{"$bigint":"<decimal>"}` (`src/sync/spark/spark-codec.ts`; the device uses the same).
 
@@ -754,7 +995,8 @@ last Dockerfile stage and the release workflows).
   its process. It runs exactly the module list of the deployed sync service (`defaultDependencies().modules` of
   `src/sync/sync-app.ts`, in its order: core, prices, Bitcoin, Spark, portfolio, DFX history, DFX fiat balances,
   Waystone, and any module added to that list), each read from its own variables and environment switches as deployed;
-  only the Spark module is replaced (`hermeticModules`): the spark family is on and its loader is the simulator's. What
+  only the Spark module is replaced (`hermeticModules`): the spark family is on, its loader is the simulator's, and its
+  wallets read leaves from the simulator (`leafStore` and `claimLeaves`, see "Leaves" below). What
   the other modules reach is what their variables name; a harness points them at its own mocks or leaves them unset,
   and then they stay off as on a deployed server. It refuses `ENVIRONMENT=prd` and a set
   `SPARK_BREEZ_API_KEY` before any connection and then exits with code 1; its Spark module refuses the same once more.
@@ -784,11 +1026,24 @@ What it does:
   transfer (`prepareClaim`, in a sync), and the signed package of a send (published once).
 - **Mainnet shapes.** Plain mainnet Spark addresses (`spark1…`), BOLT11 invoices on Bitcoin mainnet (`lnbc…`, signed by
   a simulated Lightning node), and transfer packages to the receiver's identity (Spark) or to the pinned mainnet SSP
-  identity (Lightning), with three simulated operators (threshold 2, keys of the simulator) and no leaves. Nothing of
-  them reaches a network; a pasted address or invoice of the real network is paid only inside the simulator's ledger.
+  identity (Lightning), with three simulated operators (threshold 2, under the public keys of the mainnet operators,
+  which the device pins; the simulator holds none of their private keys). Nothing of them reaches a network; a pasted
+  address or invoice of the real network is paid only inside the simulator's ledger.
+- **Leaves.** Claims and packages carry leaves (`simulator-leaves.ts`), so the device checks and signs them as against
+  mainnet. A claim brings one leaf worth the transfer, with its key encrypted to the receiving wallet's identity key
+  (ECIES, the form the SDK's signer opens) and a sender signature of the simulator; a repeated claim carries the same
+  bytes, as the device's held leaf rule asks. A package spends one leaf of the sender worth exactly amount plus fee,
+  made from the wallet's balance when the package is built (as the SDK would after a leaf swap with the service
+  provider, without asking the device), its key derived from that leaf. Each leaf has a node transaction with one input
+  that pays its value to the taproot key of the leaf's verifying key (a key of the simulator by leaf id), and a refund
+  with the first timelock (sequence 2000). The simulator keeps no SDK storage and has no coordinator, so the hermetic
+  sync service reads the leaves of a send and of a claim from the simulator (`leafStore` and `claimLeaves` of
+  `sparkModule`, which no deployed server sets) and hands the device the sign context it checks; the balance stays
+  that of the ledger's payments. The simulator calls no `signFrost` and no leaf renewal.
 - **Ledger.** One document in `SPARK_STORAGE`: the table `spark_simulator_ledger` of its Postgres database (created on
   first use, one row locked per transaction), or the file `spark-simulator-ledger.json` of its directory. It must be a
-  database of its own, never the one of wallet-api or of the sync service.
+  database of its own, never the one of wallet-api or of the sync service. A ledger stored before the simulator kept
+  leaves reads with none; its pending receives get theirs when they are claimed.
 - **Payments.** Spark address to Spark address between simulated wallets; a BOLT11 invoice of a simulated wallet (paid
   once, before it expires after 24 h, never by its own wallet); any other BOLT11 invoice is paid at once to a simulated
   external sink. A send completes when it is published; the receiver's payment is pending until its wallet's next sync
@@ -983,7 +1238,7 @@ again.
 
 The live regtest path of the Waystone experiment (README.md, "Live regtest path") has one job, `waystone.regtest`
 (every 10 s, `src/sync/waystone/`). It exists only while the feature `waystoneRegtest` of the environment is on, the
-environment answers `BitcoinRegtest` (never `prd`), the mode is `isolated` (`WAYSTONE_REGTEST_MODE=isolated`, or unset
+environment is one of the experiment (`REGTEST_ENVIRONMENTS`: `stg`, `dev`, `loc`; never `prd`), the mode is `isolated` (`WAYSTONE_REGTEST_MODE=isolated`, or unset
 on `loc`), and `WAYSTONE_REGTEST_NODE_RPC_PORT` and `WAYSTONE_REGTEST_NODE_COOKIE_PATH` are set; with the feature on and
 either missing, the module warns and has no job.
 
@@ -1117,7 +1372,10 @@ The once-only grant of 10000 sats to the stable live address of a new account (R
 - **Rows.** The sync role reads `waystone_grant` and updates its status, transaction, block, submissions and times,
   reads and inserts `waystone_grant_input`, and reads, inserts and deletes `waystone_incoming`; it cannot insert a
   grant or change its address or amount, and the database allows no amount but 10000 (migration
-  `1799270000000-WaystoneWelcomeGrant`). wallet-api inserts a grant and reads it; it cannot change it.
+  `1799270000000-WaystoneWelcomeGrant`). wallet-api inserts a grant and reads it; it cannot change it. A grant the
+  migration `1799280000000-WaystoneTripleKey` superseded is `failed` and never signed (README.md, "Triple key"); the
+  sync service reads no column of that migration, and in the shared mode new grants go only to triple stable addresses,
+  which never change.
 - **Isolated worker.** The shared mode may run in a worker process of its own that runs only `waystoneModule()` with
   `startSync`, connected as a database role of its own that is no member of `wallet_sync` or of any other role. That
   role needs only the rights the job's statements use, column by column where Postgres allows it (the infrastructure
@@ -1134,6 +1392,7 @@ The once-only grant of 10000 sats to the stable live address of a new account (R
 ## Health and metrics
 
 - `GET /health`, body `{"status":...,"jobs":[...],"checks":[...]}`:
+
   - `unhealthy` (503) while a job has not succeeded within its limit, for example while Electrum is unreachable;
   - `degraded` (200) while a check is not ok: per blockchain `bitcoin.<blockchain>.index` with `indexHeight`,
     `nodeHeight`, and `lagBlocks`, degraded while the index is more than `SYNC_BITCOIN_MAX_INDEX_LAG_BLOCKS` (2) behind
@@ -1203,7 +1462,7 @@ SYNC_TEST_DATABASE_URL=postgres://wallet:wallet@127.0.0.1:55432/wallet_sync_test
 ```
 
 The register test of the Lightning address (`test/sync/spark/lightning-address-register.db-spec.ts`,
-[lightning-address.md](lightning-address.md), step L2) also needs Breez's LNURL server at the sync service's pin with a
+[lightning-address.md](lightning-address.md), sections 3 and 7) also needs Breez's LNURL server at the sync service's pin with a
 Postgres of its own, on regtest (`npm run lnurl:up`: docker-compose.yml, profile `lnurl`, built from the tag by
 `docker/lnurl/Dockerfile`), and reaches it as the sync service does, as `http://dfx.swiss` through a host entry: the
 server listens on port 80 of 127.0.0.1, the variable `SPARK_LNURL_TEST_ADDRESS=127.0.0.1` names that address, and
@@ -1238,10 +1497,12 @@ answers each connection in order; with `serial` it serves all connections in one
   runs the real producer with its own limited login and its private queue at one block per second: funding with
   `site.mjs fund`, the wallet's spend submitted, mined and confirmed by its block, a spend with a forged signature
   rejected for good with the node's reason, and the warning after a reorg that takes a mined payment's block away.
-  The welcome grant (README.md, "Welcome grant") runs in both parts with two published `WaystoneSharedWallet`s over
-  wallet-api's HTTP routes and the real passkey confirmation: the operator reserve funded once (with the real producer
-  a fresh key of the run, funded by `site.mjs fund`), 10000 sats exactly once per wallet, also when it registers twice,
-  3000 from A to B and 2000 back with fees of 1000 sats, balances 8000 and 10000, each transaction read from its block,
+  The welcome grant (README.md, "Welcome grant") runs in both parts with two `WaystoneTripleWallet`s of the triple key
+  (README.md, "Triple key"; DFXswiss/packages#392, with the node that enforces it) over wallet-api's HTTP routes and the
+  real passkey confirmation: the operator reserve funded once (with the real producer a fresh key of the run, funded by
+  `site.mjs fund`), 10000 sats exactly once per wallet, also when it registers twice, 3000 from A to B and 2000 back
+  with the fee of one triple input each (1670 sats), balances 5330 + 2000 and 3000 + 6330, each transaction read from
+  its block,
   and replays of a registration, of a submit with its confirmation (409) and of a transaction to the producer's queue
   that change nothing. It prints only public test values: heights, txids, fees and balances.
 - The opt-in Waystone acceptance of `.github/workflows/wallet-api-heavy.yml` (input `waystone`, by hand only, no

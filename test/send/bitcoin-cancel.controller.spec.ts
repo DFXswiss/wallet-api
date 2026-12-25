@@ -12,6 +12,8 @@ import { WalletFamilies } from '../../src/config/wallet-families';
 import { WalletFeatureGuard } from '../../src/config/wallet-feature.guard';
 import { WALLET_FEATURES, WalletFeature, WalletFeatures } from '../../src/config/wallet-features';
 import { allFamiliesOff, allFamiliesOn } from '../wallet-families.fixtures';
+import { WalletNetworks } from '../../src/config/wallet-networks';
+import { allNetworksOn } from '../wallet-networks.fixtures';
 
 const VALID_TOKEN = 'valid-session-token';
 const TXID = 'a'.repeat(64);
@@ -46,6 +48,7 @@ describe.each<[string, WalletFamilies, boolean, string | null]>([
       controllers: [BitcoinCancelController],
       providers: [
         { provide: WalletFamilies, useValue: families },
+        { provide: WalletNetworks, useValue: allNetworksOn(families) },
         // Every other feature is set to the opposite, so only `bitcoinCancel` decides.
         { provide: WalletFeatures, useValue: new WalletFeatures({ ...allFeatures(!bitcoinCancel), bitcoinCancel }) },
         { provide: SessionAccountService, useValue: accounts },

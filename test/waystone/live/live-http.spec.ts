@@ -15,6 +15,8 @@ import { WAYSTONE_LIVE_WRITES_PER_HOUR, WaystoneRegtestLimiter } from '../../../
 import { WaystoneRegtestModule } from '../../../src/waystone/waystone-regtest.module';
 import { NetworkGuard } from '../../architecture/network-guard';
 import { featuresWith } from '../../wallet-features.fixtures';
+import { WalletNetworks } from '../../../src/config/wallet-networks';
+import { allNetworksOn, networksWith } from '../../wallet-networks.fixtures';
 
 // Two accounts that differ only in the factor that unlocks their secrets on the device: the live routes need no key of
 // the account, so both get exactly the same (CONTRIBUTING.md, "Password accounts are equal to PRF accounts").
@@ -24,9 +26,10 @@ const ACCOUNTS: Record<string, string> = {
 };
 const NODE_ENV = { WAYSTONE_REGTEST_NODE_RPC_PORT: '18443', WAYSTONE_REGTEST_NODE_COOKIE_PATH: '/node/.cookie' };
 const BASE = '/v1/wallet/waystone/regtest/live';
-// The gate of the welcome grant the controller hands to the service (README.md, "Welcome grant").
-const GRANT_ON = { stable: true, grant: true };
-const GRANT_OFF = { stable: false, grant: false };
+// The gate of the welcome grant the controller hands to the service (README.md, "Welcome grant"); the shared mode runs
+// only the triple key (README.md, "Triple key").
+const GRANT_ON = { stable: true, grant: true, tripleOnly: true };
+const GRANT_OFF = { stable: false, grant: false, tripleOnly: false };
 
 type Route = { name: string; method: 'GET' | 'POST'; path: string; body?: unknown; needsNode: boolean };
 const ROUTES: Route[] = [
@@ -71,6 +74,7 @@ function serviceMock(node: 'ok' | 'unavailable') {
 
 async function start(options: {
   enabled?: boolean;
+  networks?: WalletNetworks;
   grant?: boolean;
   environment?: string;
   env?: Record<string, string>;
@@ -89,6 +93,7 @@ async function start(options: {
   const moduleRef = await Test.createTestingModule({
     controllers: [WaystoneLiveController],
     providers: [
+      { provide: WalletNetworks, useValue: options.networks ?? allNetworksOn() },
       {
         provide: WalletFeatures,
         useValue: featuresWith({
@@ -323,12 +328,13 @@ describe('/v1/wallet/waystone/regtest/live (feature waystoneRegtest)', () => {
       expect(service.registerAddress).toHaveBeenCalledWith(account, ROUTES[0].body, GRANT_OFF);
       expect(service.requestFaucet).toHaveBeenCalledWith(account);
       expect(service.account).toHaveBeenCalledWith(account, 'http://127.0.0.1:3002/', 'isolated', GRANT_OFF);
-      expect(service.prepare).toHaveBeenCalledWith(account, ROUTES[3].body);
+      expect(service.prepare).toHaveBeenCalledWith(account, ROUTES[3].body, GRANT_OFF);
       // The session key (SHA-256 of the token) binds the transaction confirmation of a stable payment to the session.
       expect(service.submit).toHaveBeenCalledWith(
         account,
         ROUTES[4].body,
         createHash('sha256').update(token).digest('hex'),
+        GRANT_OFF,
       );
     } finally {
       await app.close();
@@ -382,6 +388,9 @@ describe('/v1/wallet/waystone/regtest/live in the shared mode (WAYSTONE_REGTEST_
         expect(service.requestFaucet).not.toHaveBeenCalled();
         expect(service.account).toHaveBeenCalledWith(account, 'https://waystone.info/', 'shared', GRANT_ON);
         expect(service.registerAddress).toHaveBeenCalledWith(account, ROUTES[0].body, GRANT_ON);
+        // Prepare and submit get the gate of the triple key as well (README.md, "Triple key").
+        expect(service.prepare).toHaveBeenCalledWith(account, ROUTES[3].body, GRANT_ON);
+        expect((service.submit.mock.calls[0] as unknown[])[3]).toEqual(GRANT_ON);
       } finally {
         await app.close();
       }
@@ -395,7 +404,7 @@ describe('/v1/wallet/waystone/regtest/live in the shared mode (WAYSTONE_REGTEST_
       [
         'dev, shared, switch off',
         { grant: false, environment: 'dev', env: SHARED_ENV },
-        { stable: true, grant: false },
+        { stable: true, grant: false, tripleOnly: true },
       ],
       ['loc, isolated, switch on', { environment: 'loc', env: NODE_ENV }, GRANT_OFF],
       ['dev, isolated', { environment: 'dev', env: { ...NODE_ENV, WAYSTONE_REGTEST_MODE: 'isolated' } }, GRANT_OFF],
@@ -510,6 +519,37 @@ describe('/v1/wallet/waystone/regtest/live in the shared mode (WAYSTONE_REGTEST_
       expect(wrong.service.account).toHaveBeenCalledWith(ACCOUNTS['prf-token'], null, 'shared', GRANT_ON);
     } finally {
       await wrong.app.close();
+    }
+  });
+
+  // The network Waystone (README.md, "Wallet networks"): its own switch, apart from BitcoinRegtest.
+  it('refuses the stable address and every live route while the network Waystone is switched off', async () => {
+    const { app, baseUrl, service } = await start({ networks: networksWith({ Waystone: false }) });
+    try {
+      for (const route of ROUTES) {
+        const body = route === ROUTES[0] ? { ...(route.body as object), stableAddress: true } : route.body;
+        const answer = await call(baseUrl, route, 'prf-token', body);
+        expect([route.path, answer.status, answer.body.code]).toEqual([route.path, 403, 'WalletNetworkDisabled']);
+      }
+      expect(service.registerAddress).not.toHaveBeenCalled();
+      expect(service.account).not.toHaveBeenCalled();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('keeps the stable address of a shared DEV account while BitcoinRegtest is switched off', async () => {
+    const { app, baseUrl, service } = await start({
+      environment: 'dev',
+      env: SHARED_ENV,
+      networks: networksWith({ BitcoinRegtest: false, BitcoinMutinynet: false, BitcoinTestnet4: false }),
+    });
+    try {
+      const body = { ...(ROUTES[0].body as object), stableAddress: true };
+      expect((await call(baseUrl, ROUTES[0], 'prf-token', body)).status).toBe(200);
+      expect(service.registerAddress).toHaveBeenCalledWith(ACCOUNTS['prf-token'], body, GRANT_ON);
+    } finally {
+      await app.close();
     }
   });
 });

@@ -21,6 +21,8 @@ import { WALLET_FEATURES, WalletFeatures } from '../../src/config/wallet-feature
 import { configOf, emailLoginConfig } from '../email-login/fixtures';
 import { allFamiliesOn } from '../wallet-families.fixtures';
 import { featuresWith } from '../wallet-features.fixtures';
+import { WalletNetworks } from '../../src/config/wallet-networks';
+import { allNetworksOn } from '../wallet-networks.fixtures';
 
 const TOKEN = 'session-token';
 const SESSION_KEY = createHash('sha256').update(TOKEN).digest('hex');
@@ -50,6 +52,7 @@ describe.each([true, false])('GET /v1/wallet/config with transactionPasskeyConfi
       controllers: [WalletConfigController],
       providers: [
         { provide: WalletFamilies, useValue: allFamiliesOn() },
+        { provide: WalletNetworks, useValue: allNetworksOn(allFamiliesOn()) },
         { provide: WalletFeatures, useValue: featuresWith({ transactionPasskeyConfirmation: on }) },
         // The e-mail login configured, so `emailPasswordLogin` is effectively on as well and only this switch decides.
         { provide: ConfigService, useValue: configOf(emailLoginConfig()) },
@@ -93,6 +96,7 @@ describe('the field confirmation of POST submit over HTTP', () => {
       controllers: [BitcoinSendController, UltraController],
       providers: [
         { provide: WalletFamilies, useValue: allFamiliesOn() },
+        { provide: WalletNetworks, useValue: allNetworksOn(allFamiliesOn()) },
         { provide: WalletFeatures, useValue: featuresWith({}) },
         { provide: SessionAccountService, useValue: { requireAccountId: jest.fn(async () => 'account') } },
         { provide: BitcoinSendService, useValue: send },

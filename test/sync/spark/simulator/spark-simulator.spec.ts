@@ -1,7 +1,10 @@
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { loginChallengeRefusal, parseLoginChallenge } from '../../../../src/sync/spark/login-challenge';
 import type { SdkPayment, SdkUnsignedPackage } from '../../../../src/sync/spark/sdk-port';
+import { claimContext, leafContext, transferLeafIds } from '../../../../src/sync/spark/sign-context';
+import { SIMULATED_REFUND_SEQUENCE } from '../../../support/spark-simulator/simulator-leaves';
 import { sparkErrorCode } from '../../../../src/sync/spark/spark-wallets';
 import { SIMULATOR_ERRORS, SparkSimulatorError } from '../../../support/spark-simulator/simulator-error';
 import {
@@ -135,11 +138,13 @@ describe('Spark simulator: wallets, receives and the faucet', () => {
     await wallet.syncWallet({});
     const logins = device.calls.filter((call) => call.method === 'signAuthenticationChallenge');
     expect(logins).toHaveLength(1);
-    // Binary, as an operator challenge: never a text the proxy or the device could take for an LNURL message.
+    // A `spark_authn.Challenge` issued to this identity now, the only bytes the proxy signer forwards to
+    // `signAuthenticationChallenge`: binary, never a text the proxy or the device could take for an LNURL message.
     const challenge = logins[0].args[0] as Uint8Array;
     expect(challenge).toBeInstanceOf(Uint8Array);
-    expect([...challenge.subarray(0, 2)]).toEqual([0x0a, 0x20]);
-    expect(challenge).toHaveLength(34);
+    expect(challenge).toHaveLength(77);
+    expect(parseLoginChallenge(Buffer.from(challenge))).toMatchObject({ issuer: 'operator' });
+    expect(loginChallengeRefusal(Buffer.from(challenge), device.identity, Date.now())).toBeUndefined();
   });
 
   it('refuses a login whose signature does not verify, and a device without bytes', async () => {
@@ -202,7 +207,7 @@ describe('Spark simulator: wallets, receives and the faucet', () => {
   });
 
   it('pays faucet invoices at the next sync, claimed on the device, within the per-invoice and daily caps', async () => {
-    const { open, advance } = await setup();
+    const { open, advance, simulator } = await setup();
     const device = new FakeDevice(1);
     const wallet = await open(device);
     await receive(wallet, { type: 'bolt11Invoice', description: ' Faucet ', amountSats: 50_000 });
@@ -214,12 +219,19 @@ describe('Spark simulator: wallets, receives and the faucet', () => {
     expect(await balance(wallet)).toBe(50_000);
     const claims = device.calls.filter((call) => call.method === 'prepareClaim');
     expect(claims).toHaveLength(1);
-    expect(claims[0].args[0]).toMatchObject({
+    const claim = claims[0].args[0] as { leaves: { nodeId: { id: string }; leafKeyCiphertext: number[] }[] };
+    expect(claim).toMatchObject({
       senderIdentityPublicKey: [...Buffer.from(MAINNET_SSP_IDENTITY_PUBLIC_KEY, 'hex')],
-      leaves: [],
+      leaves: [{ nodeId: { id: expect.any(String) }, senderSignature: expect.any(Array) }],
       operatorRecipients: SIMULATED_OPERATORS,
       threshold: 2,
     });
+    // One leaf worth the transfer, its key encrypted to this wallet; the wallet holds it once claimed.
+    expect(claim.leaves).toHaveLength(1);
+    const [{ nodeId, leafKeyCiphertext }] = claim.leaves;
+    expect(device.openLeafKey(Uint8Array.from(leafKeyCiphertext))).toHaveLength(32);
+    const held = await simulator.leaves.held(device.identity, [nodeId.id]);
+    expect(leafContext('claim', [nodeId.id], held)?.values).toEqual([50_000]);
     // 50 000 of 80 000 used today: a second 50 000 waits (and expires unpaid), 30 000 still fits.
     await receive(wallet, { type: 'bolt11Invoice', description: 'faucet', amountSats: 50_000 });
     await receive(wallet, { type: 'bolt11Invoice', description: 'faucet', amountSats: 30_000 });
@@ -238,6 +250,35 @@ describe('Spark simulator: wallets, receives and the faucet', () => {
       fees: 0n,
       details: { type: 'lightning', description: ' Faucet ', htlcDetails: { status: 'preimageShared' } },
     });
+  });
+
+  it('hands the sync service the leaf of a claim and claims it again with the same bytes after a refusal', async () => {
+    const { open, simulator } = await setup();
+    const device = new FakeDevice(1);
+    const wallet = await open(device);
+    await receive(wallet, { type: 'bolt11Invoice', description: 'faucet', amountSats: 7_000 });
+    device.refuse.add('prepareClaim');
+    await expect(wallet.syncWallet({})).rejects.toThrow('signer request refused: prepareClaim');
+    expect(await balance(wallet)).toBe(0);
+    const [refused] = device.calls.filter((call) => call.method === 'prepareClaim');
+    const request = refused.args[0] as { leaves: { nodeId: { id: string } }[] };
+    const leafId = request.leaves[0].nodeId.id;
+    // While the transfer is pending, its leaf is what the sync service reads for the claim's sign context.
+    const entries = await simulator.claimLeaves(device.identity, request);
+    expect(claimContext([leafId], entries)?.leaves).toEqual([
+      expect.objectContaining({ leafId, refundSequence: SIMULATED_REFUND_SEQUENCE }),
+    ]);
+    expect(await simulator.claimLeaves(new FakeDevice(2).identity, request)).toEqual(new Map());
+    expect(await simulator.leaves.held(device.identity, [leafId])).toEqual(new Map());
+    // The SDK repeats a claim that did not go through with the same bytes: the device's held leaf rule takes only that.
+    device.refuse.delete('prepareClaim');
+    await wallet.syncWallet({});
+    const claims = device.calls.filter((call) => call.method === 'prepareClaim');
+    expect(claims).toHaveLength(2);
+    expect(claims[1].args[0]).toEqual(request);
+    expect(await balance(wallet)).toBe(7_000);
+    expect(await simulator.claimLeaves(device.identity, request)).toEqual(new Map());
+    expect([...(await simulator.leaves.held(device.identity, [leafId])).keys()]).toEqual([leafId]);
   });
 
   it('leaves a faucet invoice of another wallet, an expired one and one over the daily cap unpaid', async () => {
@@ -262,7 +303,7 @@ describe('Spark simulator: wallets, receives and the faucet', () => {
 
 describe('Spark simulator: sends', () => {
   it('sends Spark address to Spark address between two simulated wallets; the receiver claims at its sync', async () => {
-    const { open } = await setup();
+    const { open, simulator } = await setup();
     const alice = new FakeDevice(1);
     const bob = new FakeDevice(2);
     const a = await open(alice);
@@ -272,6 +313,15 @@ describe('Spark simulator: sends', () => {
     const { unsigned, payment } = await send(a, alice, address, 12_345);
     expectDeviceAccepts(unsigned, address, 12_345);
     expect(unsigned.feeSat).toBe(0);
+    // The package spends one leaf of the sender worth exactly amount plus fee, its key derived from that leaf; once
+    // published, the wallet no longer holds it.
+    const leafIds = transferLeafIds(unsigned.prepareTransfer) as string[];
+    expect(leafIds).toHaveLength(1);
+    expect(leafContext('send', leafIds, await simulator.leaves.nodes(alice.identity, leafIds))?.values).toEqual([
+      12_345,
+    ]);
+    expect(await simulator.leaves.nodes(bob.identity, leafIds)).toEqual(new Map());
+    expect(await simulator.leaves.held(alice.identity, leafIds)).toEqual(new Map());
     expect(payment).toMatchObject({ paymentType: 'send', status: 'completed', method: 'spark', amount: 12_345n });
     expect(payment.details).toEqual({ type: 'spark' });
     expect(await balance(a)).toBe(40_000 - 12_345);
@@ -288,7 +338,7 @@ describe('Spark simulator: sends', () => {
   });
 
   it('pays a BOLT11 invoice of another simulated wallet through the pinned SSP, with the Lightning fee', async () => {
-    const { open } = await setup();
+    const { open, simulator } = await setup();
     const alice = new FakeDevice(1);
     const a = await open(alice);
     const b = await open(new FakeDevice(2));
@@ -297,6 +347,10 @@ describe('Spark simulator: sends', () => {
     const { unsigned, payment } = await send(a, alice, `LIGHTNING:${invoice.toUpperCase()}`);
     expectDeviceAccepts(unsigned, invoice, 20_000);
     expect(unsigned.feeSat).toBe(20);
+    const leafIds = transferLeafIds(unsigned.prepareTransfer) as string[];
+    expect(leafContext('send', leafIds, await simulator.leaves.nodes(alice.identity, leafIds))?.values).toEqual([
+      20_020,
+    ]);
     expect(payment).toMatchObject({ method: 'lightning', amount: 20_000n, fees: 20n });
     expect(payment.details).toMatchObject({ type: 'lightning', invoice, description: 'coffee' });
     expect(await balance(a)).toBe(50_000 - 20_020);

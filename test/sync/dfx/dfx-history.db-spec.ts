@@ -13,6 +13,7 @@ import { MemoryLogger } from '../support/fakes';
 import { freshSchema, testDatabaseUrl } from '../support/database';
 import { ultraAccountKey, ultraAddress, ultraDescriptor } from '../../ultra.fixtures';
 import { CREDENTIAL, TXID, testKeys } from './fixtures';
+import { allNetworksOn } from '../../wallet-networks.fixtures';
 
 const A = '00000000-0000-4000-8000-00000000000a';
 const B = '00000000-0000-4000-8000-00000000000b';
@@ -174,7 +175,7 @@ describe('DFX history on the database', () => {
     sync = SyncDatabase.connect(roleUrl(SYNC_ROLE), new MemoryLogger());
     store = new DfxHistoryStore(api);
     const config = { get: () => keys.publicKey } as unknown as ConfigService;
-    service = new DfxHistoryService(store, config);
+    service = new DfxHistoryService(store, config, allNetworksOn());
 
     await source.query(`INSERT INTO "wallet_account" ("id") VALUES ($1), ($2)`, [A, B]);
     const [descriptor] = await source.query(
@@ -242,6 +243,29 @@ describe('DFX history on the database', () => {
     for (const table of ['dfx_link', 'dfx_transaction', 'wallet_history_entry', 'wallet_history_state']) {
       expect(await asRole(source, API_ROLE, `SELECT * FROM "${table}"`)).toBe('ok');
       expect(await asRole(source, SYNC_ROLE, `SELECT * FROM "${table}"`)).toBe('ok');
+    }
+  });
+
+  it('reads the network parts of a stored detail without them, or not as lists, as empty', async () => {
+    const G = '00000000-0000-4000-8000-000000000010';
+    const entry = (id: string) => JSON.stringify({ id });
+    await source.query(`INSERT INTO "wallet_account" ("id") VALUES ($1)`, [G]);
+    try {
+      await source.query(
+        `INSERT INTO "wallet_history_entry" ("wallet_account_id", "id", "kind", "state", "time", "entry", "detail")
+         VALUES ($1, 'c-1', 'send', 'pending', '2026-12-02T10:00:00Z', $2, '{}'),
+                ($1, 'c-2', 'send', 'pending', '2026-12-01T10:00:00Z', $3, $4)`,
+        [G, entry('c-1'), entry('c-2'), JSON.stringify({ rates: {}, fees: 'none', chainTransactions: 1, spark: 'x' })],
+      );
+      const empty = { rates: [], fees: [], chainTransactions: [], spark: null };
+      expect(await store.page(G, null, 10)).toEqual({
+        entries: [{ id: 'c-1' }, { id: 'c-2' }],
+        networkParts: [empty, empty],
+        matchedAt: null,
+      });
+    } finally {
+      await source.query(`DELETE FROM "wallet_history_entry" WHERE "wallet_account_id" = $1`, [G]);
+      await source.query(`DELETE FROM "wallet_account" WHERE "id" = $1`, [G]);
     }
   });
 

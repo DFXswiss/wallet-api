@@ -1,7 +1,7 @@
 # The light checks: Format, Lint, Build, Test. None of them needs a service, a database, a browser or a Docker build.
 # The heavy suites (Architecture, Sync tests, Spark tests) are in wallet-api-heavy.yml and start only by hand.
 # CI start rule (CONTRIBUTING.md): no CI before Review 1. An ordinary pull request starts no run of this workflow; the
-# Hub of agent.dfx.swiss dispatches it once a Review 1 comment names the current head (workflow_dispatch with the
+# Hub of agent.dfx.swiss dispatches it once a Review 1 record names the current head (workflow_dispatch with the
 # inputs pr and head). A commit pushed between the Hub's check and the dispatch makes every job of the dispatched run
 # fail in its first step, before any checkout: a skipped required check would count as passed, so the race fails
 # closed (it costs a few seconds of a runner, only then). That step has exactly the keys
@@ -213,3 +213,20 @@ jobs:
           cache: npm
       - run: npm ci --no-audit --no-fund
       - run: npm test
+      # Compares code and rows of the head with develop (CONTRIBUTING.md, "Affected tests and response times").
+      - name: Response times of the touched endpoints
+        run: |
+          if [ "${GITHUB_EVENT_NAME}" != "workflow_dispatch" ]; then
+            echo "Only the run of a pull request is checked."
+            exit 0
+          fi
+          git fetch --quiet --no-tags --unshallow origin "${GITHUB_REF}" "+refs/heads/develop:refs/remotes/origin/develop"
+          node scripts/response-times/check.js --base origin/develop
+      # Reads files and starts no test; the step above fetched develop (CONTRIBUTING.md, "Heavy test runs").
+      - name: Results of the touched heavy test runs
+        run: |
+          if [ "${GITHUB_EVENT_NAME}" != "workflow_dispatch" ]; then
+            echo "Only the run of a pull request is checked."
+            exit 0
+          fi
+          node scripts/heavy-runs/check.js --base origin/develop
