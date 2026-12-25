@@ -61,12 +61,13 @@ gap.
 
 ## The Hub's dispatch after Review 1
 
-Since the repository's gate workflow was retired, the Hub of agent.dfx.swiss dispatches `wallet-api-ci.yml` after a
-clean Review 1 comment of a pull request's head into `develop`. Look for a `workflow_dispatch` run on that head created
-at or after the Review 1 comment; the `triggering_actor` of its first attempt tells the Hub's dispatch from a person's
+Since the repository's gate workflow was retired, the Hub of agent.dfx.swiss dispatches `wallet-api-ci.yml` once it
+has stored the Review 1 record of a pull request's head into `develop` without a merge blocker (CONTRIBUTING.md, "CI
+start rule"); draft or not, the label `ci` is no condition. Look for a `workflow_dispatch` run on that head created at
+or after that record; the `triggering_actor` of its first attempt tells the Hub's dispatch from a person's
 (manual). An eligible head without such a run is a **blocker** of its light checks, never evidence that the budget is
-met: a missing run adds no runner time. On 2026-12-19 #222 (head 7e045dc) has no light run since its clean Review 1 of
-2026-12-18 19:39 UTC.
+met: a missing run adds no runner time. On 2026-12-19 #222 (head 7e045dc) had no light run since its clean Review 1 of
+2026-12-18 19:39 UTC (then a comment, before the Review 1 record).
 
 ## Push run instead of the release pull request's run
 

@@ -141,8 +141,6 @@ describe('Hub dispatch after Review 1', () => {
     pr: 9,
     head: 'a'.repeat(40),
     review1At: '2026-12-19T12:00:00Z',
-    draft: false,
-    ciLabel: false,
     lightRuns,
     ...extra,
   });
@@ -155,9 +153,8 @@ describe('Hub dispatch after Review 1', () => {
     expect(dispatchBlockers([head([before])])).toHaveLength(1);
     const after = { createdAt: '2026-12-19T12:00:00Z', triggeringActor: 'dfx-agent[bot]', attempt: 1 };
     expect(dispatchBlockers([head([after])])).toEqual([]);
-    // a draft without the label ci is not eligible
-    expect(dispatchBlockers([head([], { draft: true })])).toEqual([]);
-    expect(dispatchBlockers([head([], { draft: true, ciLabel: true })])).toHaveLength(1);
+    // draft or not, the label ci is no condition: a head is eligible from its Review 1 record on
+    expect(dispatchBlockers([head([], { pr: 10 }), head([], { pr: 11 })])).toHaveLength(2);
   });
 
   it('counts a light run a person started as manual, not as the Hub dispatch', () => {

@@ -262,16 +262,16 @@ export const SCHEDULED: Record<string, Job[]> = {
 };
 
 /**
- * The Hub's dispatch of the light checks after Review 1 (CONTRIBUTING.md, "The Hub starts the light checks"): a head
- * that meets the gate's conditions and has no run of wallet-api-ci.yml created at or after its clean Review 1 comment
- * is a blocker of its light checks. A run a person started counts as manual, not as the Hub's dispatch.
+ * The Hub's dispatch of the light checks after Review 1 (CONTRIBUTING.md, "The Hub starts the light checks"): a head of
+ * a pull request into develop whose Review 1 record the Hub stored without a merge blocker, and that has no run of
+ * wallet-api-ci.yml created at or after that record, is a blocker of its light checks; draft or not, the label ci is
+ * no condition. A run a person started counts as manual, not as the Hub's dispatch.
  */
 export type ReviewedHead = {
   pr: number;
   head: string;
+  /** the time of the head's Review 1 record, stored without a merge blocker */
   review1At: string;
-  draft: boolean;
-  ciLabel: boolean;
   lightRuns: { createdAt: string; triggeringActor: string; attempt: number }[];
 };
 export const HUB_APP = 'dfx-agent[bot]';
@@ -281,7 +281,6 @@ const since = (h: ReviewedHead) => h.lightRuns.filter((r) => seconds(r.createdAt
 /** The eligible heads without any light run created since their Review 1: blockers, never budget evidence. */
 export function dispatchBlockers(heads: ReviewedHead[]): string[] {
   return heads
-    .filter((h) => !h.draft || h.ciLabel)
     .filter((h) => since(h).length === 0)
     .map((h) => `#${h.pr} ${h.head.slice(0, 8)}: no light run since its Review 1 of ${h.review1At}`);
 }
@@ -295,14 +294,12 @@ export function manualDispatches(heads: ReviewedHead[]): string[] {
   );
 }
 
-/** Read 2026-12-19: the open pull requests into develop with a clean Review 1 comment of their head. */
+/** Read 2026-12-19: the open pull requests into develop with a clean Review 1 of their head (then a comment). */
 export const REVIEWED_HEADS: ReviewedHead[] = [
   {
     pr: 222,
     head: '7e045dc013404fb8ae7bf836d3d5dad2c0a76d8c',
     review1At: '2026-12-18T19:39:06Z',
-    draft: false,
-    ciLabel: false,
     lightRuns: [],
   },
 ];
