@@ -52,7 +52,7 @@ export const PrdEnvironment: EnvironmentConfig = {
     ultra: false, // DFX Ultra 2-of-3 multisig account, /v1/wallet/ultra/* (403 while off)
     walletManagement: false, // /v1/wallet/wallets: wallet list, watch-only and private-key wallets
     walletNames: false, // names of watch-only wallets stored here (POST /v1/wallet/wallets/:id/name, name of the list)
-    walletSettings: false, // GET and POST /v1/wallet/settings: the display currency of the account
+    walletSettings: true, // GET and POST /v1/wallet/settings: the display currency of the account
     // waystoneRegtest: the regtest prepare and verify routes and the live regtest path (POST live/*, GET live/account),
     // which also needs WAYSTONE_REGTEST_MODE (isolated: the harness node; shared: the shared DEV network, read only,
     // payments through the producer's queue, no faucet); the switch alone connects no node (README.md).
