@@ -1275,7 +1275,7 @@ Errors:
 taken as the shortest decimal of the stored number (as `GET /v1/wallet/prices` shows it), multiplied with the sats and
 divided by 100,000,000, so a value never shows a binary rounding error. `sourceTime` is the source time of the price of
 the currency, and `stale` is `true` once that price was synced more than 60 seconds ago; it is still answered. The
-passkey app shows it next to the amount a user types in.
+DFX Web Wallet shows it next to the amount a user types in.
 
 `blockchain` (optional) names the Bitcoin blockchain of the sats, as the `:blockchain` of the Bitcoin routes does.
 `testValue` is `true` for a test network (`BitcoinMutinynet`, `BitcoinTestnet4`, `BitcoinRegtest`): their coins have no market value, and `value` uses
@@ -1667,7 +1667,7 @@ value (`testValue: true`).
 Errors have the shape `{ statusCode, code, message }`. For the codes listed below, `message` repeats `code`. The codes that `account`,
 `prepare`, `prepare/:prepareId/cancel`, `submit` and `outgoing/:txid/cancel` raise themselves are in the catalog `src/common/wallet-error-catalog.ts`; on every route that
 raises one of them the answer adds `userMessage` (a sentence meant for the user) and `retryable` (whether the same
-request can succeed when it is sent again); `userMessage` is always a fixed sentence (the passkey app uses it as its
+request can succeed when it is sent again); `userMessage` is always a fixed sentence (the DFX Web Wallet uses it as its
 translation key), and what varies comes as fields of its own (`prepareId` of `PaymentUnresolved`, `min` and `max` of
 `FeeRateOutOfRange`, `min` of `FeeRateTooLow`, `replacedBy` of `PaymentSpedUp`, a txid, `packageFee` of
 `FeeExceedsAmount`, `reason` of `DestinationUnsupported` (`hostNotAllowed`, whose sentence replaces the code's
@@ -2177,7 +2177,7 @@ transaction. It becomes the owner of the input
 addresses for good and the key holder's prepare is refused. This needs the exact shape to match; a payment sent through
 wallet-api is not affected, since the holder's own submit claims first. Closing these needs a proof of key possession
 before the first spend (a signature over a challenge of this service by the address or descriptor key), which needs
-support of the device. The passkey app
+support of the device. The DFX Web Wallet
 registers no descriptor yet and sends its receive addresses, which it asks `account` about before it shows or spends
 them; its first payment from an address claims it. It answers 409
 `AccountSyncPending` while one of `addresses` is not synced yet (new, not synced since the wallet account first
@@ -2197,7 +2197,7 @@ A new prepare replaces the account's earlier prepared payments of the same addre
 before it reads the free outputs, it releases every unsubmitted, unexpired prepared payment of the wallet account on
 this blockchain that spends an output of one of `addresses`, as `POST prepare/:prepareId/cancel` would. It does so
 whichever coins it then selects, also when the earlier payment holds other coins of those addresses. A client that
-names all addresses of a wallet in every prepare, as the passkey app does, therefore has at most one live single-key
+names all addresses of a wallet in every prepare, as the DFX Web Wallet does, therefore has at most one live single-key
 prepared payment of that wallet per blockchain, and of two payments it prepares one after the other only the newer
 can be submitted. So going back from the review, changing the amount or the fee, or leaving the page never keeps the
 coins reserved for the next payment, whether or not the client released the earlier payment, and the selection is
@@ -2240,7 +2240,7 @@ confirmation") does not use this budget: it has one of its own, 10 per minute.
 `PrepareExpired`.
 
 Feature `fiatValues`: while it is on, the answer also carries `fiat`, the values of `amount` and `fee` at the stored
-prices, as the passkey app shows them on its review and confirmation of the payment:
+prices, as the DFX Web Wallet shows them on its review and confirmation of the payment:
 
 ```json
 {
@@ -4485,8 +4485,8 @@ no-store`.
 
 ## Password wallet
 
-The DFX Web Wallet derives the seed of a passkey account on the device from the PRF output of the passkey. Some
-passkeys give no PRF output.
+The DFX Web Wallet derives the seed of an account whose passkey has PRF on the device from the PRF output of the passkey.
+Some passkeys give no PRF output.
 Such a passkey still registers and signs in (this service checks no PRF; it refuses PRF results in a ceremony response,
 400 `PrfResultsRefused`), and the wallet then needs a mandatory personal password: the device draws the seed, encrypts
 it, and stores the ciphertext here; a passkey with PRF stays usable without a password. The rule is CONTRIBUTING.md,
