@@ -27,8 +27,11 @@ The rule, as it applies here (German wording binding, English translation below)
    Stand eines Auftrags) gelangen nie über die DFX API in die Wallet, sie kommen nur von wallet-api (siehe
    „Exceptions“). Zweite Ausnahme (Owner-Entscheide D1 und D2 vom 2026-12-17): die eigenen Anfragen des Geräts beim
    Scannen und Bezahlen, beide nur für eine gescannte Lightning-Zahlung und ohne Login, Wallet-Daten oder Zahlerdaten.
-   D1: "after the user's yes the device fetches the invoice from the DFX API itself, host from its own fixed list, host and link id from the scanned text, signs only on exact match". D2: "Lightning addresses/LNURL-pay of any host: the device fetches pay request and invoice from the scanned host and pays exactly that invoice". Jede andere Anfrage
-   dafür bleibt beim Sync-Dienst (siehe „Exceptions“).
+   D1: after the user's confirmation the device fetches the invoice from the DFX API itself, takes the host from its
+   own fixed list and the host and link id from the scanned text, and signs only on an exact match. D2: for a Lightning
+   address or an LNURL-pay of any host the device fetches the pay request from the scanned host and the invoice from
+   the callback that pay request names, on its origin or on another public https host, and pays exactly that invoice.
+   Every other request for it stays with the sync service (see "Exceptions").
 2. Jeder Endpunkt von wallet-api liest und schreibt ausschliesslich die interne Datenbank von wallet-api. Kein Endpunkt
    greift während einer Anfrage auf einen externen Dienst oder ein anderes Programm zu: kein HTTP, kein RPC, kein
    Websocket, keine Weiterleitung.
@@ -48,7 +51,11 @@ In English:
    data (balances, history, and the state of an order included) never reaches the wallet through the DFX API, it comes
    only from wallet-api (see "Exceptions"). The second exception (owner decisions D1 and D2 of 2026-12-17): the
    device's own requests of scan to pay, both only for a Lightning payment the user scanned and without a login, wallet
-   data or payer data. D1: "after the user's yes the device fetches the invoice from the DFX API itself, host from its own fixed list, host and link id from the scanned text, signs only on exact match". D2: "Lightning addresses/LNURL-pay of any host: the device fetches pay request and invoice from the scanned host and pays exactly that invoice". Every other
+   data or payer data. D1: after the user's confirmation the device fetches the invoice from the DFX API itself, takes
+   the host from its own fixed list and the host and link id from the scanned text, and signs only on an exact match.
+   D2: for a Lightning address or an LNURL-pay of any host the device fetches the pay request from the scanned host and
+   the invoice from the callback that pay request names, on its origin or on another public https host, and pays
+   exactly that invoice. Every other
    request for it stays with the sync service (see "Exceptions").
 2. Every endpoint of wallet-api reads and writes only the internal database of wallet-api. No endpoint reaches an
    external service or another program while it answers a request: no HTTP, no RPC, no websocket, no forwarding.
@@ -110,26 +117,31 @@ item of this list):
   swaps, rewards, unassigned deposits) and its fiat balances with their movements are read only by the sync service,
   with that credential, into the database of wallet-api, and the wallet shows them only from wallet-api (README.md,
   "DFX history" and "Fiat balances"). The app never reads the DFX history or the fiat balances itself for the wallet.
-- **The device's own requests of scan to pay (owner decisions D1 and D2 of 2026-12-17).** Two requests of the device
-  to a host other than wallet-api, both only for a Lightning payment the user scanned, both through the `get` of the
-  app (`lnurlDirectCheck`), never with a login, wallet data or payer data:
-  - **D1, the direct check:** "after the user's yes the device fetches the invoice from the DFX API itself, host from
-    its own fixed list, host and link id from the scanned text, signs only on exact match": exactly one `GET` of the
-    link's callback (`/v1/lnurlp/cb/<id>?amount=&quote=`), host from `SPARK_LNURL_DIRECT_HOSTS` of
-    `@dfx.swiss/wallet` per environment, the answer used only for the comparison with the package.
-  - **D2, Lightning addresses and LNURL-pay of any host:** "the device fetches pay request and invoice from the scanned
-    host and pays exactly that invoice": the `GET` of the pay request at the host named in the scanned text and, once
-    the user entered the amount, the `GET` of its callback with only `amount` on that same host. The invoice is the
-    destination the device hands to wallet-api and the only one it signs. wallet-api makes no request to such a host
-    and stores no lookup of it.
+- **The device's own requests of scan to pay (approved decisions D1 and D2).** Requests of the device to
+  a host other than wallet-api, only for a Lightning payment the user scanned, through the `get` of the app
+  (`lnurlDirectCheck`), never with a login, wallet data or payer data:
+  - **D1, the direct check:** for a lookup the device fetches the invoice from the DFX API itself, takes the host from
+    its own fixed list and the host and link id from the scanned text, and signs only on an exact match; it checks
+    after the user's confirmation, before a confirmed leaf swap and again before the package is signed. For an OpenCryptoPay link each
+    check is one `GET` of the link's callback (`/v1/lnurlp/cb/<id>?amount=&quote=`); for every other lookup the `GET`
+    of the pay request at the URL of the scanned text, then the `GET` of the callback it names, only on the same origin,
+    without user info, and with only `amount` added. Host from `SPARK_LNURL_DIRECT_HOSTS` of `@dfx.swiss/wallet` per environment, the
+    answers used only for the comparison with the package.
+  - **D2, Lightning addresses and LNURL-pay of any host:** the device fetches the pay request from the scanned host,
+    fetches the invoice from the callback that pay request names, and pays exactly that invoice: the `GET` of the pay request at the host named in the scanned text and, once
+    the user entered the amount, the `GET` of the callback it names with only `amount` added, to a callback URL without
+    user info, on the origin of the pay request or on another host that is itself a public name over https on the
+    default port; a local host of `loc` only on the pay request's origin (DFXswiss/packages#399). The invoice is the destination the device hands to wallet-api and the only one it signs.
+    wallet-api makes no request to such a host and stores no lookup of it.
 
-  Every other request for scan to pay (the pay request of a DFX link, a lookup, a renewal) stays with the sync
-  service; a client change that sends one, or that takes host, link id or callback from a server answer, is a
-  violation. Details: [spark-scan-to-pay.md](spark-scan-to-pay.md), section 3, and REVIEW.md, rule 8.
+  Every other request for scan to pay (a lookup, a renewal) stays with the sync service; a client change that sends
+  one, that takes host or link id from a server answer, or that takes a callback from a server answer other than the
+  pay request the device fetched itself, is a violation; the OpenCryptoPay callback is the one the device builds from
+  the scanned link. Details: [spark-scan-to-pay.md](spark-scan-to-pay.md), section 3, and REVIEW.md, rule 8.
 
 Spark has **no exception besides scan to pay** (owner decision of 2026-12-01, narrowed by D1 and D2 of 2026-12-17).
 Its traffic runs through wallet-api and the sync service: the Breez SDK runs in the sync service, and the device only
-signs, through wallet-api, and sends the two requests of scan to pay above. The device still imports the SDK module for
+signs, through wallet-api, and sends the requests of scan to pay above. The device still imports the SDK module for
 its local signers, which open no connection; that loader stays a known violation in the client check of
 DFXswiss/packages (C7). Spark is **behind its switch** `walletFamilies.spark`
 (`src/config/environments/<env>.ts`, which alone says where it is on) and may be switched on only where it follows
