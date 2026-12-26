@@ -1031,6 +1031,12 @@ or in GitHub under Actions -> "Wallet API heavy suites" -> Run workflow, choosin
 branch, and a newer commit of the branch, cancel the older run. Locally they run as `npm run check:architecture`, `npm run test:sync` and
 `npm run test:spark` against a Postgres database (docs/architecture-rule.md, docs/sync-service.md).
 
+Before a heavy suite is started by hand, or a person is asked to start one, the newest run of the same suite without the
+change is checked. If that run is red, the suite starts only when the fixes for its failures are in the exact commit to
+be tested: a fix merged into `develop` that the branch does not contain is no fix, and neither is an open draft.
+Otherwise the run does not start; the fixes go into the branch first. A run whose red result is known in advance proves
+nothing and holds runners that other pull requests wait for.
+
 Release pull requests are opened as drafts by `auto-release-pr.yaml` as `github-actions[bot]`. Their light checks are
 the push run of `wallet-api-ci.yml` of the head branch (`develop` or `staging`) on the head commit, draft or not (no
 label needed): check runs belong to the commit, so Format, Lint, Build and Test of that run are the required checks of
