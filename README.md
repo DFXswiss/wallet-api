@@ -1185,7 +1185,7 @@ list answers what the sync service stored last: `GET /v1/wallet/spark/state` say
 (`wallet.syncedAt`).
 
 While the feature `transactionPasskeyConfirmation` is on (section "Transaction confirmation"), every prepared send is
-confirmed with the passkey before the device signs anything:
+confirmed before the device signs anything, with the passkey or, for an e-mail account, with its wallet password:
 
 1. `POST /v1/wallet/spark/send/:id/confirm/begin` (200; 403 `WalletFamilyDisabled` while `spark` is off, then 403
    `WalletFeatureDisabled` while the feature is off, both before the session check) answers the challenge of `TransactionConfirmations.begin` for the send as it is prepared now, in
@@ -2230,7 +2230,7 @@ Each wallet account may send 10 prepares per minute (a sliding window, in each r
 the session check and the JSON type check uses this budget, also one that then fails. An account that already has 20
 unexpired, unsubmitted prepared payments, not counting those this prepare replaces (above), is refused with 429
 `PrepareRateLimited` after the request checks, and again under the lock, after the release, when the payment is stored.
-The passkey confirmation of a prepared payment (`POST prepare/:prepareId/confirm/begin`, section "Transaction
+The confirmation of a prepared payment (`POST prepare/:prepareId/confirm/begin`, section "Transaction
 confirmation") does not use this budget: it has one of its own, 10 per minute.
 
 `inputs[]` are `{ txid, vout, value, address }` in transaction order; the device signs input `i` with the key of
@@ -2327,8 +2327,9 @@ Errors:
 
 Request: `{ "prepareId": uuid }` and at most one of `transactionHex` (the signed transaction) and `psbt` (the signed
 PSBT in base64, finalized or not; this service finalizes it, which needs no key), and, while the feature
-`transactionPasskeyConfirmation` is on, `confirmation: { challengeId, response }`, the passkey confirmation of exactly
-this prepared payment (section "Transaction confirmation"; ignored while the feature is off).
+`transactionPasskeyConfirmation` is on, `confirmation`, the confirmation of exactly this prepared payment
+(`{ challengeId, response }` with a passkey, `{ challengeId, signature }` for an e-mail account; section "Transaction
+confirmation"; ignored while the feature is off).
 
 Without either, submit answers the stored outcome of the prepared payment, for a client that lost the answer or the
 signed transaction (a reload, a new login): the answers of a repeated submit below, or 409 `PaymentNotSubmitted` when
@@ -4594,7 +4595,7 @@ both 503 `PasskeyNotConfigured` on an instance without a relying party, as on th
 ### Threat model and decisions
 
 - The ciphertext is released only to a session of its own account, and a session needs a passkey sign-in with user
-  verification. Another account's seed is never answered.
+  verification or, for an e-mail account, the e-mail login (section "E-mail login"). Another account's seed is never answered.
 - The one change that could cost the user the seed, the password change, needs a fresh passkey assertion of the
   account in the same session. Storing the seed needs only the session: an attacker who holds the session of a new
   `password` account before its device stored the seed can store one the user cannot open; no funds are at stake then

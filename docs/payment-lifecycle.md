@@ -102,7 +102,7 @@ and `unresolvedPayment` of `POST /v1/wallet/ultra/:blockchain/account`; a client
 `submit`, which answers the queued row's status.
 
 With the feature `transactionPasskeyConfirmation` (README.md, "Transaction confirmation") a signed submit that queues
-the payment carries the passkey confirmation of exactly this prepared payment. A lost answer needs no second ceremony:
+the payment carries the confirmation of exactly this prepared payment. A lost answer needs no second ceremony:
 a repeat of a queued payment and a submit by the prepare id alone answer before the confirmation is checked, and a
 signed submit that never reached wallet-api is sent again with the same confirmation, which is used up only in the
 database transaction that queues the payment. A retry that is sent while the earlier attempt is still running and
