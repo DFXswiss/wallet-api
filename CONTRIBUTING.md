@@ -6,7 +6,7 @@ Changes to Wallet API come through a draft pull request against `develop`. Pull 
 ## Architecture rule
 
 Every endpoint reads and writes only the database of this service; only the separate sync service reaches providers
-and other programs; the passkey wallet talks to this service only, except the DFX login for buy, sell, the banking
+and other programs; the DFX Web Wallet talks to this service only, except the DFX login for buy, sell, the banking
 orders of the fiat balance, and granting the read-only DFX history credential, which the rule names (wallet data,
 balances and history included, never comes through it), and the device's own requests of scan to pay (approved
 decisions D1 and D2: after the user's confirmation the device fetches the invoice from the DFX API itself, takes
@@ -64,8 +64,8 @@ private key reaches it only as device-made ciphertext, section "Seeds: device-en
 
 ## Password accounts are equal to PRF accounts
 
-**A password account is a full passkey wallet account.** This is binding and approved, and every
-review checks it: a password-protected wallet is equal in every respect to a passkey wallet. With a passkey that has
+**A password account is a full DFX Web Wallet account.** This is binding and approved, and every
+review checks it: a password-protected wallet is equal in every respect to the wallet of a passkey account. With a passkey that has
 PRF, the PRF module signs (it unlocks the key material); with a passkey without PRF, the password signs. The same rule is in
 the CONTRIBUTING.md of DFXswiss/app and DFXswiss/packages (`@dfx.swiss/wallet`).
 
@@ -105,7 +105,7 @@ secret are stored this way:
   README.md, section "Imported seeds".
 - The wallet's own seed of an account whose passkey has no PRF (feature `passwordWallet`): the device wraps its data key
   under a key it derives from the user's personal password with Argon2id, and the service stores the ciphertext, the
-  wrapped key, and the public Argon2id parameters. The requirements for the DFX Wallet ask for passkeys without PRF
+  wrapped key, and the public Argon2id parameters. The requirements for the DFX Web Wallet ask for passkeys without PRF
   with a mandatory personal password; this approved extension of the rule came with the pull request that adds the
   feature.
   Routes and format: README.md, section "Password wallet".
@@ -425,7 +425,7 @@ automatically); such a sentence changes only together with its test. A pull requ
 line it adds or changes in line with this rule; older text it does not touch is no defect of that pull request and is
 brought in line when it is next changed.
 
-## Passkey wallet: permanent RP ID and frozen derivations
+## DFX Web Wallet: permanent RP ID and frozen derivations
 
 **Both rules below are binding and approved, and every review checks them.** The seed of a PRF
 wallet exists nowhere but in the PRF output of its passkey, and that output depends on the RP ID and on every input of

@@ -33,8 +33,8 @@ export class BitcoinBalanceHistoryRequestDto {
     format: 'uuid',
     description:
       'An imported seed of the account (M-03 part B) or a wallet of `GET /v1/wallet/wallets`: the history of its ' +
-      'descriptors or addresses only. Without it the history is of the passkey wallet. Not together with `addresses` ' +
-      '(400 `WalletSelectorInvalid`).',
+      "descriptors or addresses only. Without it the history is of the DFX Web Wallet's own wallet. Not together " +
+      'with `addresses` (400 `WalletSelectorInvalid`).',
   })
   @IsAbsentOr()
   @IsString()

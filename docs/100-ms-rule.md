@@ -134,5 +134,5 @@ staff member opened every page of the app: the app called only `GET /v1/wallet/c
 - Open calls: the live account events, `GET /v1/wallet/spark/sign-requests` with `waitSeconds`,
   `GET /v1/wallet/history/export/cointracking`, `GET /v1/wallet/history/:id/receipt` and
   `GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt` (section 3).
-- Not measured: the calls of the passkey wallet, which need a passkey ceremony, production's figures, and a volume like
+- Not measured: the calls of the DFX Web Wallet, which need a passkey ceremony, production's figures, and a volume like
   production's.

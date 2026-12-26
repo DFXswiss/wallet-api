@@ -1,20 +1,20 @@
 # The wallet's own Lightning address
 
 This document belongs to [architecture-rule.md](architecture-rule.md), [spark-spike.md](spark-spike.md) and
-[sync-service.md](sync-service.md) (section "Spark", the Lightning address). It describes how a passkey wallet with
+[sync-service.md](sync-service.md) (section "Spark", the Lightning address). It describes how a DFX Web Wallet account with
 Spark gets a Lightning address `<name>@<address domain>`: who registers it, what the device signs, how the name is
 made, and how the address reaches the wallet.
 
 ## 1. Overview
 
-- **What it is.** Every passkey wallet with Spark gets one Lightning address. Its name is derived from the wallet's
+- **What it is.** Every DFX Web Wallet account with Spark gets one Lightning address. Its name is derived from the wallet's
   Spark identity public key and the address domain (section 5); the user never chooses it.
 - **Who does what.** The sync service registers the name with the environment's LNURL server, Breez's LNURL server
   (`crates/breez-sdk/lnurl` of `breez/spark-sdk`), self-hosted with a database of its own (section 3). The device
   only signs the one register message of its own name (section 4). wallet-api only reads the result from its database
   (section 7). A payment to the address is received while the device is offline and claimed at its next session
   ([spark-spike.md](spark-spike.md), section 5).
-- **The architecture rule.** [architecture-rule.md](architecture-rule.md) covers wallet-api, the passkey wallet in
+- **The architecture rule.** [architecture-rule.md](architecture-rule.md) covers wallet-api, the DFX Web Wallet in
   `DFXswiss/packages` and the app. The LNURL server is a separate program outside that scope: it asks the Spark service
   provider (SSP) for the invoices of the wallets' identities under its own Spark identity and the Breez API key. It
   holds no wallet key, has no access to wallet-api's database and reaches neither wallet-api nor the device. Of a
@@ -167,7 +167,7 @@ about 2^64 hash and key operations.
 **A collision** is handled by refusal, not by a second name: the server's 409 (`name already taken` or `name is
 reserved`) ends the row `failed` with `name-taken`; it is never tried again and logs an error (section 6).
 
-**What the address reveals.** Nothing about balance or history; the domain shows that it is a DFX wallet. Whoever knows a wallet's identity
+**What the address reveals.** Nothing about balance or history; the domain shows that it belongs to the DFX Web Wallet. Whoever knows a wallet's identity
 public key, for example from its Spark address, which contains it, can compute its Lightning address and so link the
 two. The other direction, from a name to the identity, needs the tables of the LNURL server or of DFX. Two wallets
 with different seeds have two identities and two names that the derivation does not link.
