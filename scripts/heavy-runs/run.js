@@ -17,6 +17,10 @@
  *
  * docs/test-results.csv holds the last result of every run, one row per run. A row of zeros with an empty result is a
  * run without a result yet. The duration is that of the test, without what the start makes and removes.
+ *
+ * The last column of this list and of docs/response-times.csv, `ignored_until`, is empty or a time at most 30 days ahead.
+ * Until then the row holds nothing back; its result stays as it is. It is set and removed only by enter.js here and by
+ * scripts/response-times/update.js there. A row without the column is read like one with an empty one.
  */
 
 const crypto = require('node:crypto');
@@ -27,7 +31,9 @@ const { runCommand } = require('./command');
 const { cleanUp, prepare } = require('./prepare');
 
 const ROOT = path.join(__dirname, '..', '..');
-const HEADER = 'test,last_run,duration_seconds,cpu_cores,result';
+const IGNORED = 'ignored_until';
+const HEADER = `test,last_run,duration_seconds,cpu_cores,result,${IGNORED}`;
+const MAX_IGNORE_DAYS = 30;
 const NEVER = '0,0,0,';
 const RESULT = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)Z,\d+(\.\d+)?,[1-9]\d*,(pass|fail)$/;
 const REPORT = 'heavy-run-report ';
@@ -123,20 +129,77 @@ function contentOf(run, runs, tests, root = ROOT) {
   return hash.digest('hex');
 }
 
+// Whether the time without its `Z` exists: Date moves a 30 February.
+function isTime(time) {
+  const date = new Date(`${time}Z`);
+  return !Number.isNaN(date.getTime()) && date.toISOString().startsWith(time);
+}
+
 // Whether the values of a row are a result of a time that exists.
 function isResult(values) {
   const time = RESULT.exec(values)?.[1];
-  const date = new Date(`${time}Z`);
-  return Boolean(time) && !Number.isNaN(date.getTime()) && date.toISOString().startsWith(time);
+  return Boolean(time) && isTime(time);
+}
+
+const isHeader = (line, header) => line === header || `${line},${IGNORED}` === header;
+
+// A row in its parts: its name with the result, and the last column.
+function partsOf(line) {
+  const cells = line.split(',');
+  return { name: cells[0], row: cells.slice(0, 5).join(','), until: cells.slice(5).join(',') };
+}
+
+// Why a time that is not empty is none until which a row can be ignored, or undefined; one that has passed is no error.
+function ignoreProblem(until, now) {
+  const time = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)Z$/.exec(until)?.[1];
+  if (!time || !isTime(time)) return 'is no time like 2027-01-10T00:00:00Z';
+  return Date.parse(until) > now + MAX_IGNORE_DAYS * 86_400_000
+    ? `is more than ${MAX_IGNORE_DAYS} days ahead`
+    : undefined;
+}
+
+// Of rows with `name` and `until`: until when each ignored one is ignored, and what is wrong with the time of another.
+function ignoresOf(rows, now) {
+  const ignored = new Map();
+  const wrong = [];
+  for (const { name, until } of rows.filter((entry) => entry.until)) {
+    const problem = ignoreProblem(until, now);
+    if (problem) wrong.push({ name, problem: `${IGNORED} ${problem}: ${until}` });
+    else if (Date.parse(until) > now) ignored.set(name, until);
+  }
+  return { ignored, wrong };
+}
+
+// What the first line of a check says about it: a green check holds at most until the first of the times.
+function ignoreText({ ignored, wrong }) {
+  const [first] = [...ignored.values()].sort();
+  return [
+    `${ignored.size} ignored${first ? `, the first until ${first}` : ''}`,
+    ...(wrong.length ? [`${wrong.length} with a wrong ${IGNORED}`] : []),
+  ].join('; ');
+}
+
+// The row and its new last column of `--ignore <name> <time>` and `--unignore <name>`; undefined for other arguments.
+function ignoreOf([option, name, until, ...more], now) {
+  if (!['--ignore', '--unignore'].includes(option)) return undefined;
+  const isSet = option === '--ignore';
+  if (!name || Boolean(until) !== isSet || more.length)
+    throw new Error("usage: --ignore '<name>' <time>, or --unignore '<name>'");
+  if (!isSet) return { name, until: '' };
+  const problem = ignoreProblem(until, now) ?? (Date.parse(until) > now ? undefined : 'is not in the future');
+  if (problem) throw new Error(`${IGNORED} ${problem}: ${until}`);
+  return { name, until };
 }
 
 // What is wrong with the text of docs/test-results.csv: it has exactly one readable row per run, in their order.
 function rowProblems(text, names) {
   const [header, ...lines] = text.split('\n');
-  if (header !== HEADER || lines.pop() !== '') return [`the first line is not ${HEADER}, or the last line is cut`];
+  if (!isHeader(header, HEADER) || lines.pop() !== '')
+    return [`the first line is not ${HEADER}, or the last line is cut`];
   const problems = lines
     .filter((line) => {
-      const values = line.slice(line.indexOf(',') + 1);
+      const { name, row } = partsOf(line);
+      const values = row.slice(name.length + 1);
       return values !== NEVER && !isResult(values);
     })
     .map((line) => `unreadable row: ${line}`);
@@ -216,9 +279,14 @@ module.exports = {
   contentOf,
   filesBelow,
   heavyFiles,
+  ignoreOf,
+  ignoreText,
+  ignoresOf,
+  isHeader,
   isInstalled,
   isResult,
   main,
+  partsOf,
   readDefinition,
   rowProblems,
   topicsOf,

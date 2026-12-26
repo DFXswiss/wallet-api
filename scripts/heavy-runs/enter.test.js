@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
-const { enter, main, reportsOf } = require('./enter');
+const { enter, ignore, main, reportsOf } = require('./enter');
 const { HEADER, REPORT, assign, contentOf, heavyFiles, readDefinition } = require('./run');
 
 const NOW = Date.parse('2026-01-31T12:00:00Z');
@@ -23,11 +23,32 @@ const report = (values) => ({
 const options = { names: ['a', 'b'], contentOfRun: (name) => `content of ${name}`, now: NOW };
 
 test('enters a passed and a failed run and leaves every other row as it is', () => {
-  assert.equal(enter(text, [report()], options), `${HEADER}\na,2026-01-31T08:58:08Z,61.5,4,pass\nb,0,0,0,\n`);
+  assert.equal(enter(text, [report()], options), `${HEADER}\na,2026-01-31T08:58:08Z,61.5,4,pass,\nb,0,0,0,,\n`);
   assert.equal(
     enter(text, [report({ test: 'b', result: 'fail', content: 'content of b' })], options),
-    `${HEADER}\na,${OLD},9.0,1,pass\nb,2026-01-31T08:58:08Z,61.5,4,fail\n`,
+    `${HEADER}\na,${OLD},9.0,1,pass,\nb,2026-01-31T08:58:08Z,61.5,4,fail,\n`,
   );
+});
+
+test('a green result ends the ignoring of its row, a red one leaves it, and ignoring leaves the result', () => {
+  const until = '2026-02-01T00:00:00Z';
+  const ignored = ignore(text, { name: 'a', until }, options.names);
+  assert.equal(ignored, `${HEADER}\na,${OLD},9.0,1,pass,${until}\nb,0,0,0,,\n`);
+  assert.equal(
+    enter(ignored, [report({ result: 'fail' })], options),
+    `${HEADER}\na,2026-01-31T08:58:08Z,61.5,4,fail,${until}\nb,0,0,0,,\n`,
+  );
+  assert.equal(enter(ignored, [report()], options), `${HEADER}\na,2026-01-31T08:58:08Z,61.5,4,pass,\nb,0,0,0,,\n`);
+  const later = report({ last_run: '2026-01-31T09:58:08Z', result: 'fail' });
+  assert.equal(
+    enter(ignored, [report(), later], options),
+    `${HEADER}\na,2026-01-31T09:58:08Z,61.5,4,fail,${until}\nb,0,0,0,,\n`,
+  );
+  assert.equal(
+    ignore(ignored, { name: 'a', until: '' }, options.names),
+    `${HEADER}\na,${OLD},9.0,1,pass,\nb,0,0,0,,\n`,
+  );
+  assert.throws(() => ignore(text, { name: 'c', until }, options.names), /no such run: c/);
 });
 
 test('refuses what is no report of this content, and what is not newer than the row', () => {
@@ -66,8 +87,16 @@ test('writes the file only when every report counts', () => {
 
     write(report({ test: runs[0].name, content }));
     main([log], { file, log: () => undefined });
-    assert.ok(fs.readFileSync(file, 'utf8').includes(`\n${runs[0].name},2026-01-31T08:58:08Z,61.5,4,pass\n`));
+    assert.ok(fs.readFileSync(file, 'utf8').includes(`\n${runs[0].name},2026-01-31T08:58:08Z,61.5,4,pass,\n`));
     assert.throws(() => main([], { file }), /usage/);
+
+    fs.writeFileSync(file, empty);
+    const last = runs.at(-1).name;
+    main(['--ignore', last, '2026-02-01T00:00:00Z'], { file, log: () => undefined, now: NOW });
+    assert.ok(fs.readFileSync(file, 'utf8').endsWith(`\n${last},0,0,0,,2026-02-01T00:00:00Z\n`));
+    main(['--unignore', last], { file, log: () => undefined });
+    assert.ok(fs.readFileSync(file, 'utf8').endsWith(`\n${last},0,0,0,,\n`));
+    assert.throws(() => main(['--ignore', last, '2026-03-03T00:00:00Z'], { file, now: NOW }), /more than 30 days/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
