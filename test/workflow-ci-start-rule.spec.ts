@@ -1456,7 +1456,7 @@ describe('CI start rule', () => {
     );
     // where the workflows run from, and the release pull request exception
     expect(prose).toContain('### Where the workflows run from');
-    expect(prose).toContain('run from the default branch (`develop`)');
+    expect(prose).toContain('runs from the default branch (`develop`)');
     expect(prose).toContain('A dispatched light run runs the light workflow of the ref the dispatch names');
     expect(prose).toContain('The cancellers run from the commit of their event');
     expect(prose).toContain(
@@ -1536,8 +1536,9 @@ describe('CI start rule', () => {
     expect(prose).not.toMatch(/required checks never arrive|cannot be merged/);
     // no comment and no light run starts a workflow of this repository: the Hub reads the records
     expect(prose).toContain(
-      'No other workflow runs a job for a comment: the Hub of agent.dfx.swiss reads the records of the review process',
+      'No workflow runs a job for a comment on a pull request, also not for a release record',
     );
+    expect(prose).toContain('The Hub of agent.dfx.swiss reads the records of the review process');
     // an inner `${{` or `}}` is refused
     expect(prose).toContain(
       'A condition that still holds `${{` or `}}` after removing one outer `${{ }}` around the whole value is refused in ' +

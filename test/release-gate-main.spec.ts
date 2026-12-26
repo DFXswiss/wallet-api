@@ -1468,7 +1468,7 @@ describeScript('release gate of main: the script', () => {
     // it waits up to 300 s for its cancel (never longer, whatever CANCEL_WAIT says), inside the job's 6 minutes
     expect(script).toContain('wait_seconds="${CANCEL_WAIT:-300}"');
     expect(script).toContain(
-      'if ! [[ "${wait_seconds}" =~ ^[0-9]{1,3}$ ]] || [ "${wait_seconds}" -gt 300 ]; then\n        wait_seconds=300',
+      'if ! [[ "${wait_seconds}" =~ ^[0-9]{1,3}$ ]] || [ "${wait_seconds}" -gt 300 ]; then\n      wait_seconds=300',
     );
     // a failure fails the job and cancels nothing
     const failed = runGate(NEGATIVE['a record says fail']);
