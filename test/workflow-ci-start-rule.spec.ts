@@ -28,7 +28,6 @@ import {
   LIGHT_JOB_PINS,
   rawConditionAllowed,
   RELEASE_GATE_GROUP,
-  RELEASE_GATE_JUDGE_IF,
   RELEASE_GATE_PR_IF,
   RELEASE_PR_IF,
   RELEASE_STATUS_NAMES,
@@ -63,7 +62,7 @@ export const CONTROL: Record<string, string[]> = {
   'release-source-branch.yml': ['signal'],
   'release-pr-author.yml': ['signal'],
   'release-pr-status.yml': ['status'],
-  'release-gate-main.yml': ['judge', 'verdict'],
+  'release-gate-main.yml': ['verdict'],
   'ensure-branches.yml': ['ensure'],
   'auto-release-pr.yaml': ['create-release-pr'],
 };
@@ -114,7 +113,7 @@ export const NON_CANCELLING: Record<string, Record<string, GroupPin>> = {
   'wallet-api-prd.yml': { promote: 'wallet-api-image-latest' },
   // one sweep group; a signal completion that did not run its job gets a group of its own
   'release-pr-status.yml': { workflow: STATUS_GROUP },
-  // one judgement group; a start with nothing to do gets a group of its own
+  // one group of the release pull request; a start with nothing to do gets a group of its own
   'release-gate-main.yml': { workflow: RELEASE_GATE_GROUP },
   'auto-release-pr.yaml': { workflow: 'auto-release-pr' },
 };
@@ -144,8 +143,8 @@ export const PR_EVENT_TRIGGERS: Record<string, string[]> = {
   'release-source-branch.yml': ['pull_request'],
   'release-pr-author.yml': ['pull_request'],
   'release-pr-status.yml': ['workflow_run'],
-  // the verdict run on the release pull request into main (its job condition), record comments and completions
-  'release-gate-main.yml': ['pull_request', 'issue_comment', 'workflow_run'],
+  // the release pull request into main only (its job condition)
+  'release-gate-main.yml': ['pull_request'],
   // a closed pull request, for the runner-free cancellers (their only job is skipped)
   'cancel-light-wallet-api-ci.yml': ['pull_request'],
   'cancel-heavy-wallet-api-heavy.yml': ['pull_request'],
@@ -157,7 +156,7 @@ export const PR_JOB_IF: Record<string, Record<string, string>> = {
   'release-source-branch.yml': { signal: RELEASE_PR_IF },
   'release-pr-author.yml': { signal: RELEASE_PR_IF },
   'release-pr-status.yml': { status: STATUS_JOB_IF },
-  'release-gate-main.yml': { judge: RELEASE_GATE_JUDGE_IF, verdict: RELEASE_GATE_PR_IF },
+  'release-gate-main.yml': { verdict: RELEASE_GATE_PR_IF },
 };
 // The rule of CONTRIBUTING.md for a draft (decision D1 of the five repositories), pinned word for word.
 export const DRAFT_ORDER_RULE =
@@ -735,13 +734,6 @@ export const TRIGGER_PINS: Record<string, Mapping> = {
   },
   'release-gate-main.yml': {
     pull_request: { ...PR_BASES, types: ['opened', 'synchronize', 'reopened'] },
-    workflow_run: {
-      workflows: ['Wallet API CI', 'Release source branch'],
-      types: ['completed'],
-    },
-    issue_comment: { types: ['created', 'edited', 'deleted'] },
-    schedule: [{ cron: '*/10 * * * *' }],
-    workflow_dispatch: null,
   },
   'auto-release-pr.yaml': { push: { branches: ['develop', 'staging'] }, workflow_dispatch: null },
   'ensure-branches.yml': { push: { branches: ['main'] } },
@@ -776,7 +768,7 @@ export const STABLE_CONTROL_HASHES: Record<string, string> = {
   'release-source-branch.yml': '749ea36e675907d88f4f1319656eeb436b4c1464e052dffca0c2780592b3fe8a',
   'release-pr-author.yml': 'bc7fa295979c51e0d1639df634024b7a107989580a0eaddb334efee4cef150b6',
   'release-pr-status.yml': 'eea2922ee61976e103b4292d650134593397228131354b86374552aa943d604b',
-  'release-gate-main.yml': 'ffacc0aaf889d5c986c087f520022ec52a7efceb4671cfff52ccd8162f54dd8c',
+  'release-gate-main.yml': 'cb9bf1462e74a74b4cd7d24ffe01a1645539fc1b5fa6c102b75152931fd8b871',
 };
 
 const lightWorkflow = (): Mapping => ({
@@ -1176,7 +1168,7 @@ describe('CI start rule', () => {
     for (const [file, name] of [
       ['release-pr-status.yml', 'a38 pr event'],
       ['release-pr-status.yml', 'dfx pr guard'],
-      ['release-gate-main.yml', 'CI after Review 1'],
+      ['release-pr-status.yml', 'CI after Review 1'],
     ]) {
       const workflow = readWorkflow(file);
       const run = (workflow.on as Mapping).workflow_run as Mapping;
@@ -1271,6 +1263,11 @@ describe('CI start rule', () => {
     for (const [file, name, config] of [
       ['wallet-api-ci.yml', 'status', null],
       ['release-gate-main.yml', 'check_suite', { types: ['completed'] }],
+      // nothing but its pull request starts the release gate
+      ['release-gate-main.yml', 'schedule', [{ cron: '*/10 * * * *' }]],
+      ['release-gate-main.yml', 'workflow_run', { workflows: ['Wallet API CI'], types: ['completed'] }],
+      ['release-gate-main.yml', 'issue_comment', { types: ['created'] }],
+      ['release-gate-main.yml', 'workflow_dispatch', null],
       ['release-pr-status.yml', 'check_run', { types: ['completed'] }],
       ['wallet-api-ci.yml', 'merge_group', null],
       ['ensure-branches.yml', 'repository_dispatch', null],
@@ -1293,8 +1290,8 @@ describe('CI start rule', () => {
           ((on.workflow_run as Mapping).workflows = ['Release PR author', 'Release source branch', 'a38 pr event']),
         'workflow_run',
       ],
-      ['release-gate-main.yml', (on) => ((on.schedule as Mapping[])[0].cron = '* * * * *'), 'schedule'],
-      ['release-gate-main.yml', (on) => ((on.issue_comment as Mapping).types = ['created']), 'issue_comment'],
+      ['release-pr-status.yml', (on) => ((on.schedule as Mapping[])[0].cron = '* * * * *'), 'schedule'],
+      ['release-gate-main.yml', (on) => ((on.pull_request as Mapping).types = ['opened']), 'pull_request'],
       ['release-pr-author.yml', (on) => delete (on.pull_request as Mapping).branches, 'pull_request'],
     ];
     for (const [file, change, name] of changed) {
@@ -1326,7 +1323,6 @@ describe('CI start rule', () => {
       ['release-source-branch.yml', 'signal'],
       ['release-pr-author.yml', 'signal'],
       ['release-pr-status.yml', 'status'],
-      ['release-gate-main.yml', 'judge'],
       ['release-gate-main.yml', 'verdict'],
     ]) {
       for (const name of [
@@ -1447,8 +1443,8 @@ describe('CI start rule', () => {
         "with this repository's token and secrets.",
     );
     expect(prose).not.toMatch(/pushing the reviewed head|fork's branch pushed to this repository/);
-    // the section on the runs on comments (the release gate on release records) is there
-    expect(prose).toContain('### Runs on comments are part of the review process');
+    // no comment starts a run
+    expect(prose).toContain('### No run on a comment');
     // a non-release pull request into staging or main has no window to pass on skipped runs
     expect(prose).toContain('There is no window in which such a pull request passes.');
     // old branches: nothing dispatched, the remedy
@@ -1460,7 +1456,7 @@ describe('CI start rule', () => {
     );
     // where the workflows run from, and the release pull request exception
     expect(prose).toContain('### Where the workflows run from');
-    expect(prose).toContain('run from the default branch (`develop`)');
+    expect(prose).toContain('runs from the default branch (`develop`)');
     expect(prose).toContain('A dispatched light run runs the light workflow of the ref the dispatch names');
     expect(prose).toContain('The cancellers run from the commit of their event');
     expect(prose).toContain(
@@ -1539,9 +1535,8 @@ describe('CI start rule', () => {
     );
     expect(prose).not.toMatch(/required checks never arrive|cannot be merged/);
     // no comment and no light run starts a workflow of this repository: the Hub reads the records
-    expect(prose).toContain(
-      'No other workflow runs a job for a comment: the Hub of agent.dfx.swiss reads the records of the review process',
-    );
+    expect(prose).toContain('No workflow runs a job for a comment on a pull request, also not for a release record');
+    expect(prose).toContain('The Hub of agent.dfx.swiss reads the records of the review process');
     // an inner `${{` or `}}` is refused
     expect(prose).toContain(
       'A condition that still holds `${{` or `}}` after removing one outer `${{ }}` around the whole value is refused in ' +
@@ -2133,11 +2128,11 @@ describe('CI start rule', () => {
       'j) job signal can take a runner on pull_request before Review 1',
     ]);
     // a job on every comment, as the retired guard template had it
-    const judge = readWorkflow('release-gate-main.yml');
+    const gate = readWorkflow('release-gate-main.yml');
     const template = "${{ !(github.event_name == 'issue_comment' && github.event.comment.user.type == 'Bot') }}";
-    (judge.jobs as Record<string, Mapping>).judge.if = template;
+    (gate.jobs as Record<string, Mapping>).verdict.if = template;
     expect(
-      startRuleProblems('release-gate-main.yml', judge).filter((problem) => problem.startsWith('j) job judge')),
+      startRuleProblems('release-gate-main.yml', gate).filter((problem) => problem.startsWith('j) job verdict')),
     ).toHaveLength(1);
   });
 

@@ -30,8 +30,8 @@ request of its own, on the order of a person, that changes only the switch line 
 - **Storage.** The descriptor is a row of `btc_wallet_descriptor` (migration `UltraMultisig1799000000000`). Its
   `account_key` is `wsh:` followed by the three account keys (chain code and public key), sorted. The same key set
   registered again is the same registration, whatever the key order or the spelling of the origins. The selectors of
-  the single-key wallets (the passkey wallet and the imported seeds) leave `wsh(` descriptors out. The prepared payments
-  and the outbox rows of an Ultra account carry `multisig_descriptor_id`, and the passkey wallet's outbox view leaves
+  the single-key wallets (the DFX Web Wallet's own wallet and the imported seeds) leave `wsh(` descriptors out. The prepared payments
+  and the outbox rows of an Ultra account carry `multisig_descriptor_id`, and the outbox view of that own wallet leaves
   them out.
 - **Sync.** The sync service parses every stored descriptor with `parseRegisteredDescriptor`
   (`src/bitcoin/chain/registered-descriptor.ts`). It derives, watches, and gap-scans the Ultra addresses like the

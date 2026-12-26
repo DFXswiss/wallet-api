@@ -37,8 +37,8 @@ describe('default CI budget', () => {
       ea495c01: 365,
       caceb5b5: 353,
       '914820f6': 419,
-      '428d2982': 508,
-      ed219b60: 362,
+      '428d2982': 481,
+      ed219b60: 329,
       '4188024d': 338,
       e57e78f7: 279,
     });
@@ -51,7 +51,15 @@ describe('default CI budget', () => {
     ]);
   });
 
-  it('drops only the light pull_request run and the follow-ups of its completion', () => {
+  it('drops every workflow_run start of the release gate, which starts on pull_request alone', () => {
+    const gate = parse(readFileSync(join(ROOT, '.github', 'workflows', 'release-gate-main.yml'), 'utf8'));
+    expect(Object.keys(gate.on)).toEqual(['pull_request']);
+    const runs = CHANGES.flatMap((change) => change.runs).filter((run) => run.workflow === gate.name);
+    expect(runs.filter((run) => !run.dropped).map((run) => run.event)).toEqual(['pull_request', 'pull_request']);
+    expect(runs.filter((run) => run.dropped).every((run) => run.event === 'workflow_run')).toBe(true);
+  });
+
+  it('drops only the light pull_request run, the follow-ups of its completion and the gate follow-ups', () => {
     for (const change of CHANGES) {
       for (const run of change.runs.filter((r) => r.dropped)) {
         const lightPr = run.workflow === 'Wallet API CI' && run.event === 'pull_request';

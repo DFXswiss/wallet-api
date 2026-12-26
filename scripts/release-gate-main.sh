@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The release gate of main (stage 3 of the test and review protocol, CONTRIBUTING.md "Test and review protocol"):
-# judges the head of every open pull request into main and posts on it one commit status per item and the overall
-# status "release gate". No context and no name of the gate carries the protocol's name.
+# judges the head of the release pull request and posts on it one commit status per item and the overall status
+# "release gate". No context and no name of the gate carries the protocol's name.
 #
 # Items (context "release gate / <item>", target URL the run that decides it, or this run):
 # 1. "light checks": the newest `push` or `workflow_dispatch` run of wallet-api-ci.yml of this repository at the head
@@ -33,8 +33,8 @@
 #    fail or a blocked entry -> failure with its fixed reason; no record -> pending;
 # 6. "response times": scripts/response-times/check.js judges docs/response-times.csv and the routes of src/ at the head:
 #    red -> failure, else success; its report is in the log of this run.
-#    The text of 2 and 6 names how many rows are ignored and the first time at which one no longer is: from then on the
-#    next judgement counts that row again.
+#    The text of 2 and 6 names how many rows are ignored and the first time at which one no longer is. Both limits (72
+#    hours, `ignored_until`) are judged at the moment of the run.
 #
 # The overall status "release gate" is success only when every item is success, failure when any item is failure, and
 # pending otherwise. Every read that fails makes its item a failure, never a success.
@@ -62,23 +62,24 @@
 # for another head never counts. A permission lookup that fails otherwise than with exactly HTTP 404 decides nothing:
 # that kind fails, and no older record counts in its place.
 #
-# In the verdict run (EVENT_NAME pull_request, the release pull request staging -> main with PR_HEAD_SHA, PR_HEAD_REF,
-# PR_BASE_REF and PR_HEAD_REPO) the script posts no status (its own concurrency group could finish after a shared run)
-# and ends the run by the overall state of that head: success -> exit 0; failure -> exit 1; pending -> it cancels its
-# own run (RUN_ID, POST actions/runs/<RUN_ID>/cancel) and waits, so the required check shows "cancelled", never
-# success; if the cancel fails or does not take effect, exit 1. Every other run posts the statuses and exits 0.
+# The run is the release pull request's own (staging -> main, PR_NUMBER with PR_HEAD_SHA, PR_HEAD_REF, PR_BASE_REF and
+# PR_HEAD_REPO): it starts when that pull request is opened, reopened or gets a commit, and when a person re-runs it. A run
+# whose pull request is closed or has another head by now fails and posts nothing. After the statuses it ends by the overall state of that head: success -> exit 0; failure -> exit 1; pending -> it cancels its
+# own run (RUN_ID, POST actions/runs/<RUN_ID>/cancel) and waits, so the required check shows "cancelled", never success; if
+# the cancel fails or does not take effect, exit 1. Nothing judges again by itself: once the runs and the records of the
+# head are there, a person re-runs the newest run.
 #
-# The pull requests come from the API (every open pull request into main), never from an event's
-# workflow_run.pull_requests, which is empty for a run of a branch.
+# The pull requests come from the API (the open ones into main at the head of the event; the worst state counts, since a
+# status belongs to the commit), so the state is the one of the moment of the run, also when an older run is re-run.
 #
 # The gate starts nothing: no workflow, no heavy suite, no re-run; its only write besides statuses is the cancel of its
-# own verdict run. It reads GitHub through the API only and runs no code of a pull request: the files of the head are
+# own run. It reads GitHub through the API only and runs no code of a pull request: the files of the head are
 # data for the checks of the default branch, and the TypeScript parser one of them needs is the archive package-lock.json
 # of the default branch names, taken only with the sha512 it states.
 #
 # Environment: REPO (owner/name), GH_TOKEN (for gh), RUN_URL (the target URL of the statuses), RUN_ID (this run),
-# RELEASE_RECORDERS, APP_REPO (default DFXswiss/app), CANCEL_WAIT (seconds the verdict run waits for its cancel,
-# default 300, at most 300), LIST_CHECK_SECONDS (the limit of the check of one list, default 30). Tested by
+# RELEASE_RECORDERS, APP_REPO (default DFXswiss/app), CANCEL_WAIT (seconds the run waits for its cancel,
+# default 120, at most 120), LIST_CHECK_SECONDS (the limit of the check of one list, default 30). Tested by
 # test/release-gate-main.spec.ts with a stand-in gh.
 
 set -euo pipefail
@@ -541,53 +542,42 @@ rank() {
   case "$1" in success) echo 0 ;; pending) echo 1 ;; *) echo 2 ;; esac
 }
 
-# post <sha> <context> <state> <text> <url>: posts the status unless the same state and description are already the
-# newest status of the context. The description is exactly what is posted and compared: printable ASCII only (so a cut
-# never splits a character and GitHub stores it as sent) and at most 140 characters, GitHub's limit. A sweep therefore
-# never re-posts an unchanged status, which keeps a head far below GitHub's cap of 1000 statuses per SHA and context.
-# An entry with a link of its own (a run that decides it) is also compared by its link, so "running (attempt N)" or
-# "failed: ..." never keeps the link of a run that no longer decides; an entry that links this evaluation's run (the
-# overall status, "not started", the records) is not, since that link changes with every run.
+# post <sha> <context> <state> <text> <url>: posts the status. The description is printable ASCII only (so a cut never
+# splits a character) and at most 140 characters, GitHub's limit.
 post() {
-  local sha="$1" context="$2" state="$3" url="${5:-${RUN_URL:-}}" description current current_url own_link=no
+  local sha="$1" context="$2" state="$3" url="${5:-${RUN_URL:-}}" description
   description=$(printf '%s' "$4" | LC_ALL=C tr -cd ' -~')
   description="${description:0:140}"
-  if [ -n "${url}" ] && [ "${url}" != "${RUN_URL:-}" ]; then own_link=yes; fi
-  # the combined status holds the newest status of each context: state, description and link
-  current=$(gh api "repos/${REPO}/commits/${sha}/status?per_page=100" |
-    jq -r --arg context "${context}" --arg sep "${sep}" \
-      '[.statuses[]? | select(.context == $context)] | first // empty
-        | [.state, (.description // ""), (.target_url // "")] | join($sep)') ||
-    current=""
-  current_url=""
-  if [ -n "${current}" ]; then
-    current_url="${current##*"${sep}"}"
-    current="${current%"${sep}"*}"
-  fi
-  if [ "${current}" = "${state}${sep}${description}" ] && { [ "${own_link}" = "no" ] || [ "${current_url}" = "${url}" ]; }; then
-    echo "${sha} ${context}: ${state} (unchanged)"
-    return
-  fi
   gh api -X POST "repos/${REPO}/statuses/${sha}" \
     -f state="${state}" -f context="${context}" -f description="${description}" -f target_url="${url}" > /dev/null
   echo "${sha} ${context}: ${state} (${description})"
 }
 
+# The event first, before anything is judged or posted: a run of anything else, of a closed pull request or for a head
+# that moved posts nothing, so its re-run never replaces the status of the current release head. The pair is compared
+# exactly here, since the job condition compares branch names without letter case.
+if [ "${PR_HEAD_REPO:-}" != "${REPO}" ] || [ "${PR_HEAD_REF:-}" != "staging" ] || [ "${PR_BASE_REF:-}" != "main" ]; then
+  echo "::error::Only the release pull request staging -> main of ${REPO} gets a verdict here."
+  exit 1
+fi
+if ! [[ "${PR_NUMBER:-}" =~ ^[0-9]+$ ]] || ! [[ "${PR_HEAD_SHA:-}" =~ ^[0-9a-f]{40}$ ]]; then
+  echo "::error::The event names no pull request number and head SHA; no verdict."
+  exit 1
+fi
 load_recorders
+# the open pull requests into main at the head of the event: a status belongs to the commit, so all of them count
 prs=$(gh api --paginate "repos/${REPO}/pulls?state=open&base=main&per_page=100" |
-  jq -rs --arg sep "${sep}" '.[][]? | [(.number | tostring), .head.sha] | join($sep)')
-# per head SHA and context: the worst state of the pull requests at that head, its description and URL
-declare -A state_of note_of url_of head_of
-shas=()
+  jq -rs --arg sep "${sep}" --arg sha "${PR_HEAD_SHA}" '.[][]? | select(.head.sha == $sha)
+    | [(.number | tostring), .head.sha] | join($sep)')
+if ! grep -Fxq -- "${PR_NUMBER}${sep}${PR_HEAD_SHA}" <<< "${prs}"; then
+  echo "::error::#${PR_NUMBER} is not open into main at the event's head ${PR_HEAD_SHA}; no verdict and no status."
+  exit 1
+fi
+# per context: the worst state of the pull requests at the head, its description and URL
+declare -A state_of note_of url_of
 while IFS="${sep}" read -r number sha; do
-  [ -n "${number}" ] || continue
-  if ! [[ "${sha}" =~ ^[0-9a-f]{40}$ ]]; then
-    echo "::error::Pull request #${number} has no valid head SHA."
-    exit 1
-  fi
   # </dev/null: the loop reads the pull requests from stdin
   judge "${number}" "${sha}" < /dev/null
-  head_of[${number}]="${sha}"
   # the overall state of this pull request: failure when any item fails, success when all pass, pending otherwise
   overall=success
   first_failure=""
@@ -621,7 +611,6 @@ while IFS="${sep}" read -r number sha; do
     overall_note="Every item of the release gate passes on ${sha:0:12}."
   fi
   echo "#${number} at ${sha}: ${CONTEXT} ${overall}"
-  if [ -z "${state_of[${sha}${sep}${CONTEXT}]:-}" ]; then shas+=("${sha}"); fi
   # merge into the head's statuses: the worse state wins
   for name in "${ITEMS[@]}" ""; do
     if [ -n "${name}" ]; then
@@ -635,7 +624,7 @@ while IFS="${sep}" read -r number sha; do
       note="${overall_note}"
       url="${RUN_URL:-}"
     fi
-    key="${sha}${sep}${context}"
+    key="${context}"
     if [ -z "${state_of[${key}]:-}" ] || [ "$(rank "${state}")" -gt "$(rank "${state_of[${key}]}")" ]; then
       state_of[${key}]="${state}"
       note_of[${key}]="${note}"
@@ -644,74 +633,44 @@ while IFS="${sep}" read -r number sha; do
   done
 done <<< "${prs}"
 
-# The verdict run (its own concurrency group per run) posts no status: it could finish after a shared-group
-# run and post an older success over a newer failure. Only the runs of the shared group post the statuses.
-if [ "${EVENT_NAME:-}" != "pull_request" ]; then
-  for sha in "${shas[@]}"; do
-    for name in "${ITEMS[@]}"; do
-      key="${sha}${sep}${CONTEXT} / ${name}"
-      post "${sha}" "${CONTEXT} / ${name}" "${state_of[${key}]}" "${note_of[${key}]}" "${url_of[${key}]}"
-    done
-    # the overall status last, so it never shows success before its items
-    key="${sha}${sep}${CONTEXT}"
-    post "${sha}" "${CONTEXT}" "${state_of[${key}]}" "${note_of[${key}]}" "${url_of[${key}]}"
-  done
-else
-  echo "Verdict run: no status posted; the shared runs post ${CONTEXT}."
-fi
-if [ "${#shas[@]}" -eq 0 ]; then
-  echo "No open pull request into main."
-fi
+for name in "${ITEMS[@]}"; do
+  key="${CONTEXT} / ${name}"
+  post "${PR_HEAD_SHA}" "${key}" "${state_of[${key}]}" "${note_of[${key}]}" "${url_of[${key}]}"
+done
+# the overall status last, so it never shows success before its items
+key="${CONTEXT}"
+post "${PR_HEAD_SHA}" "${key}" "${state_of[${key}]}" "${note_of[${key}]}" "${url_of[${key}]}"
 
-# The verdict run (the release pull request's own pull_request event into main): the job succeeds only when the gate
-# holds for its head, fails on a real failure, and cancels its own run while the gate is pending. The pair is compared
-# exactly here, since the job condition compares branch names without letter case. Every other trigger ends here with
-# success; it has posted the statuses.
-if [ "${EVENT_NAME:-}" = "pull_request" ]; then
-  if [ "${PR_HEAD_REPO:-}" != "${REPO}" ] || [ "${PR_HEAD_REF:-}" != "staging" ] || [ "${PR_BASE_REF:-}" != "main" ]; then
-    echo "::error::Only the release pull request staging -> main of ${REPO} gets a verdict here."
-    exit 1
-  fi
-  if ! [[ "${PR_HEAD_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || [ -z "${state_of[${PR_HEAD_SHA}${sep}${CONTEXT}]:-}" ]; then
-    echo "::error::The head ${PR_HEAD_SHA:-?} of this pull request is not an open pull request into main; no verdict."
-    exit 1
-  fi
-  # the head judged for this pull request must be the head of the event (github.event.pull_request.head.sha); a push
-  # after the event gets its own run
-  if ! [[ "${PR_NUMBER:-}" =~ ^[0-9]+$ ]] || [ "${head_of[${PR_NUMBER}]:-}" != "${PR_HEAD_SHA}" ]; then
-    echo "::error::The judged head of #${PR_NUMBER:-?} (${head_of[${PR_NUMBER:-0}]:-none}) is not the event's head ${PR_HEAD_SHA}."
-    exit 1
-  fi
-  key="${PR_HEAD_SHA}${sep}${CONTEXT}"
-  case "${state_of[${key}]}" in
-    success)
-      echo "The release gate holds on ${PR_HEAD_SHA}."
-      exit 0
-      ;;
-    pending)
-      # Pending is no verdict: the run cancels itself, so the required check shows "cancelled" and blocks the merge
-      # until a later run of this pull request passes. If the cancel fails or does not take effect, the job fails.
-      echo "The release gate is pending on ${PR_HEAD_SHA}: ${note_of[${key}]}"
-      if ! [[ "${RUN_ID:-}" =~ ^[0-9]+$ ]]; then
-        echo "::error::No run id to cancel; pending is no success."
-        exit 1
-      fi
-      if ! gh api -X POST "repos/${REPO}/actions/runs/${RUN_ID}/cancel" > /dev/null; then
-        echo "::error::The run could not cancel itself; pending is no success."
-        exit 1
-      fi
-      # up to 300 s for the cancel to land; the job's 6 minutes leave room for the judgement before it
-      wait_seconds="${CANCEL_WAIT:-300}"
-      if ! [[ "${wait_seconds}" =~ ^[0-9]{1,3}$ ]] || [ "${wait_seconds}" -gt 300 ]; then
-        wait_seconds=300
-      fi
-      sleep "${wait_seconds}"
-      echo "::error::The run was not cancelled in time; pending is no success."
+# The verdict: the job succeeds only when the gate holds for the head of the release pull request, fails on a real failure,
+# and cancels its own run while the gate is pending.
+case "${state_of[${key}]}" in
+  success)
+    echo "The release gate holds on ${PR_HEAD_SHA}."
+    exit 0
+    ;;
+  pending)
+    # Pending is no verdict: the run cancels itself, so the required check shows "cancelled" and blocks the merge
+    # until a re-run or a newer run passes. If the cancel fails or does not take effect, the job fails.
+    echo "The release gate is pending on ${PR_HEAD_SHA}: ${note_of[${key}]}"
+    if ! [[ "${RUN_ID:-}" =~ ^[0-9]+$ ]]; then
+      echo "::error::No run id to cancel; pending is no success."
       exit 1
-      ;;
-    *)
-      echo "::error::The release gate fails on ${PR_HEAD_SHA}: ${note_of[${key}]}"
+    fi
+    if ! gh api -X POST "repos/${REPO}/actions/runs/${RUN_ID}/cancel" > /dev/null; then
+      echo "::error::The run could not cancel itself; pending is no success."
       exit 1
-      ;;
-  esac
-fi
+    fi
+    # up to 120 s for the cancel to land; the job's 4 minutes leave room for the judgement before it
+    wait_seconds="${CANCEL_WAIT:-120}"
+    if ! [[ "${wait_seconds}" =~ ^[0-9]{1,3}$ ]] || [ "${wait_seconds}" -gt 120 ]; then
+      wait_seconds=120
+    fi
+    sleep "${wait_seconds}"
+    echo "::error::The run was not cancelled in time; pending is no success."
+    exit 1
+    ;;
+  *)
+    echo "::error::The release gate fails on ${PR_HEAD_SHA}: ${note_of[${key}]}"
+    exit 1
+    ;;
+esac

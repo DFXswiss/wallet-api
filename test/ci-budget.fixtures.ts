@@ -14,7 +14,8 @@
 // Each run names its trigger. `dropped` marks the runs the current workflows no longer start: the pull_request run of
 // the light workflow on a release pull request (the push run of the same commit replaced it) and the one follow-up
 // each that its completion started (a guard run; on staging also a release gate run), attributed by the time the run
-// was created after that completion. The runs of the workflows that develop retired in favour of the Hub of
+// was created after that completion. It also marks the other `workflow_run` starts of the release gate: since
+// 2026-12-26 that workflow starts on `pull_request` alone, so only that run of it stays counted. The runs of the workflows that develop retired in favour of the Hub of
 // agent.dfx.swiss (ADR-871 of DFXswiss/agent, phase 3: `ci after review 1`, `dfx pr guard`, `a38 pr event`) are not
 // started any more either (RETIRED_WORKFLOWS). The runs of `Release pull request status` stay counted, also the one a
 // completion of `a38 pr event` started, so the totals after err high. A value is a measurement of one run, never a
@@ -104,8 +105,8 @@ export const CHANGES: Change[] = [
       { runId: 49772241078, workflow: 'a38 pr event', event: 'pull_request', seconds: 2 },
       { runId: 49772240886, workflow: 'Release PR author', event: 'pull_request', seconds: 3 },
       { runId: 49772240463, workflow: 'Release source branch', event: 'pull_request', seconds: 2 },
-      { runId: 49772276420, workflow: 'release gate', event: 'workflow_run', seconds: 15 },
-      { runId: 49772769606, workflow: 'release gate', event: 'workflow_run', seconds: 12 },
+      { runId: 49772276420, workflow: 'release gate', event: 'workflow_run', seconds: 15, dropped: true },
+      { runId: 49772769606, workflow: 'release gate', event: 'workflow_run', seconds: 12, dropped: true },
       { runId: 49772994182, workflow: 'release gate', event: 'workflow_run', seconds: 15, dropped: true },
       { runId: 49772302031, workflow: 'Release pull request status', event: 'workflow_run', seconds: 22 },
       { runId: 49772361319, workflow: 'Release pull request status', event: 'workflow_run', seconds: 10 },
@@ -126,8 +127,8 @@ export const CHANGES: Change[] = [
       { runId: 49662570844, workflow: 'a38 pr event', event: 'pull_request', seconds: 4 },
       { runId: 49662570373, workflow: 'Release PR author', event: 'pull_request', seconds: 2 },
       { runId: 49662570458, workflow: 'Release source branch', event: 'pull_request', seconds: 2 },
-      { runId: 49662693699, workflow: 'release gate', event: 'workflow_run', seconds: 17 },
-      { runId: 49663068882, workflow: 'release gate', event: 'workflow_run', seconds: 16 },
+      { runId: 49662693699, workflow: 'release gate', event: 'workflow_run', seconds: 17, dropped: true },
+      { runId: 49663068882, workflow: 'release gate', event: 'workflow_run', seconds: 16, dropped: true },
       { runId: 49663118204, workflow: 'release gate', event: 'workflow_run', seconds: 10, dropped: true },
       { runId: 49662633249, workflow: 'Release pull request status', event: 'workflow_run', seconds: 12 },
       { runId: 49662693673, workflow: 'Release pull request status', event: 'workflow_run', seconds: 8 },

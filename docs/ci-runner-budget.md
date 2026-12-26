@@ -10,8 +10,7 @@ DFXswiss/app `docs/ci-runner-budget.md`; `test/ci-runner-budget.spec.ts` checks 
 
 1. Identify the event by branch, SHA and time, and trace its chain by event, time, ref and pull request head and base:
    the push runs; the `synchronize` (or `opened`) runs of the release pull request whose head the push moved; and the
-   `workflow_run` follow-ups on the default branch that those completions start (`release-pr-status.yml`, the
-   `judge` of `release-gate-main.yml`). A SHA alone also lists unrelated comments and other branches. Count a run once.
+   `workflow_run` follow-ups on the default branch that those completions start (`release-pr-status.yml`). A SHA alone also lists unrelated comments and other branches. Count a run once.
 2. For each automatic run take its first attempt and every page of its jobs
    (`GET /actions/runs/<id>/attempts/1/jobs?per_page=100`). Count each job ID once. A job counts only when a runner was
    assigned (`runner_id` > 0) and it was not skipped; failures and work up to a cancellation count.
@@ -36,7 +35,9 @@ those means is no budget evidence.
 | Schedule: Release pull request status        | 50450345324: Post release pull request statuses                                                                                                                            |        12 s | pass                   |
 | Schedule: release gate                       | 50450063031: Judge pull requests into main (the verdict job skipped)                                                                                                       |        52 s | pass                   |
 
-`main` has had no push since #219 (2026-12-19); no event of `main` is measured here.
+`main` has had no push since #219 (2026-12-19); no event of `main` is measured here. The release gate lost its job
+`judge` and its schedule on 2026-12-26: the 40 s of its follow-ups and its sweep above no longer arise, so the 365 s of
+staging 7dbbb2e without its second light run (below) are 325 s today.
 
 A verdict is `pass` only when every run of the chain has completed and the total keeps 600 s, `fail` when the counted
 jobs already exceed it, and `blocked` while a run is pending or data is missing. The held runs of #229 add runner time

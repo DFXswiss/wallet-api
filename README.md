@@ -8,7 +8,7 @@ exception for Spark.
 
 **Every endpoint of wallet-api reads and writes only the database of wallet-api. No endpoint reaches an external
 service or another program while it answers a request. Only a separate sync service talks to providers and other
-programs, and the passkey wallet talks to wallet-api only (the two exceptions, the DFX login for buy, sell, the banking
+programs, and the DFX Web Wallet talks to wallet-api only (the two exceptions, the DFX login for buy, sell, the banking
 orders of the fiat balance, and granting the read-only history credential, and the device's own requests of scan to
 pay of the owner decisions D1 and D2 of 2026-12-17, are named in the rule; wallet data, balances and history included,
 never comes through them).**
@@ -144,7 +144,7 @@ The HTTP server listens on `PORT` (default `3000`). Every public route has the p
 
 ### Wallet families
 
-Wallet API decides which chain families the passkey wallet offers. The app shows exactly what
+Wallet API decides which chain families the DFX Web Wallet offers. The app shows exactly what
 `GET /v1/wallet/config` returns. The route needs no session:
 
 ```json
@@ -495,7 +495,7 @@ field or value of a route that stays on refuses it while off as named below, wit
 - `portfolioHistory`: `GET /v1/wallet/portfolio` and `GET /v1/wallet/portfolio/history` (section "Portfolio"), and
   the portfolio job of the sync service, which does not run while the switch is off.
 - `sessionReloadSecret`: `POST /v1/wallet/session/reload-secret`, the per-session secret of a page reload of the
-  passkey wallet (section "Reload secret"). While it is off, sign-out and a passkey revocation still erase a secret
+  DFX Web Wallet (section "Reload secret"). While it is off, sign-out and a passkey revocation still erase a secret
   stored while it was on. The activity signal `POST /v1/wallet/session/activity` belongs to no switch: the idle limit
   of the password seed counts it whatever this switch says.
 - `transactionPasskeyConfirmation`: `POST /v1/wallet/bitcoin/:blockchain/prepare/:prepareId/confirm/begin` and the
@@ -1185,7 +1185,7 @@ list answers what the sync service stored last: `GET /v1/wallet/spark/state` say
 (`wallet.syncedAt`).
 
 While the feature `transactionPasskeyConfirmation` is on (section "Transaction confirmation"), every prepared send is
-confirmed with the passkey before the device signs anything:
+confirmed before the device signs anything, with the passkey or, for an e-mail account, with its wallet password:
 
 1. `POST /v1/wallet/spark/send/:id/confirm/begin` (200; 403 `WalletFamilyDisabled` while `spark` is off, then 403
    `WalletFeatureDisabled` while the feature is off, both before the session check) answers the challenge of `TransactionConfirmations.begin` for the send as it is prepared now, in
@@ -1275,7 +1275,7 @@ Errors:
 taken as the shortest decimal of the stored number (as `GET /v1/wallet/prices` shows it), multiplied with the sats and
 divided by 100,000,000, so a value never shows a binary rounding error. `sourceTime` is the source time of the price of
 the currency, and `stale` is `true` once that price was synced more than 60 seconds ago; it is still answered. The
-passkey app shows it next to the amount a user types in.
+DFX Web Wallet shows it next to the amount a user types in.
 
 `blockchain` (optional) names the Bitcoin blockchain of the sats, as the `:blockchain` of the Bitcoin routes does.
 `testValue` is `true` for a test network (`BitcoinMutinynet`, `BitcoinTestnet4`, `BitcoinRegtest`): their coins have no market value, and `value` uses
@@ -1449,7 +1449,7 @@ answers the same one, and every session has its own. Once the session is ended o
 the session check.
 
 Idle limit (SEC-260): the secret is handed out only while the session was used within the last 15 minutes
-(`WALLET_SESSION_IDLE_SECONDS` in `src/auth/session.service.ts`, the idle lock of the passkey wallet, decision E-07 of
+(`WALLET_SESSION_IDLE_SECONDS` in `src/auth/session.service.ts`, the idle lock of the DFX Web Wallet, decision E-07 of
 the app). The last use is `wallet_session.last_used_at` (migration `1799226000000-SessionLastUse`). The first request
 of any kind after an idle time erases the secret (the session check), so the token check of a page reload
 (`GET /v1/wallet/credentials`) cannot revive it; from then on this route answers 401 `SessionInvalid` for the session,
@@ -1497,7 +1497,7 @@ session "active" therefore only keeps a secret readable that the thief could rea
 limit erased. What the limit protects is a copy of the browser profile, or an abandoned browser, taken more than 15
 minutes after the user's last activity: by then the secret is gone.
 
-What it is for: the passkey wallet of DFXswiss/app keeps the open wallet over a page reload. For a wallet whose seed
+What it is for: the DFX Web Wallet of DFXswiss/app keeps the open wallet over a page reload. For a wallet whose seed
 comes from the passkey it keeps the recovery words encrypted on the device, under a non-extractable key of the browser
 and under this secret, which the device holds only in memory. A copy of the browser profile therefore holds no key that
 opens the words once the session has ended: the browser's own key alone does not open them, and this service no longer
@@ -1667,7 +1667,7 @@ value (`testValue: true`).
 Errors have the shape `{ statusCode, code, message }`. For the codes listed below, `message` repeats `code`. The codes that `account`,
 `prepare`, `prepare/:prepareId/cancel`, `submit` and `outgoing/:txid/cancel` raise themselves are in the catalog `src/common/wallet-error-catalog.ts`; on every route that
 raises one of them the answer adds `userMessage` (a sentence meant for the user) and `retryable` (whether the same
-request can succeed when it is sent again); `userMessage` is always a fixed sentence (the passkey app uses it as its
+request can succeed when it is sent again); `userMessage` is always a fixed sentence (the DFX Web Wallet uses it as its
 translation key), and what varies comes as fields of its own (`prepareId` of `PaymentUnresolved`, `min` and `max` of
 `FeeRateOutOfRange`, `min` of `FeeRateTooLow`, `replacedBy` of `PaymentSpedUp`, a txid, `packageFee` of
 `FeeExceedsAmount`, `reason` of `DestinationUnsupported` (`hostNotAllowed`, whose sentence replaces the code's
@@ -1695,8 +1695,8 @@ service fills it and sends the transactions. They depend on no Esplora upstream.
 
 ### `POST descriptor`
 
-Request: `{ "descriptor": string, "importId"?: string }`. Without `importId` it is the passkey wallet's public BIP-84
-account descriptor for receive and change (with `importId` see the paragraph on imported seeds below):
+Request: `{ "descriptor": string, "importId"?: string }`. Without `importId` it is the public BIP-84 account descriptor
+of the DFX Web Wallet's own wallet for receive and change (with `importId` see the paragraph on imported seeds below):
 `wpkh([fingerprint/84h/coin h/account h]xpub/<0;1>/*)` (`tpub` on testnet and regtest), checksum optional and checked
 when given. The origin is required and is the BIP-84 account path of the network (coin type 0 on `Bitcoin`, 1 on
 `BitcoinMutinynet`, `BitcoinTestnet4` and `BitcoinRegtest`), and the key is at its depth (3). Never a private key. Response 201:
@@ -1710,8 +1710,8 @@ An imported seed (section "Imported seeds") registers its descriptors with `"imp
 imported seeds. Its descriptors may also be `tr([fingerprint/86h/coin h/account h]xpub/<0;1>/*)` (BIP-86, P2TR key path),
 `sh(wpkh([fingerprint/49h/coin h/account h]xpub/<0;1>/*))` (BIP-49, P2SH-P2WPKH), and
 `pkh([fingerprint/44h/coin h/account h]xpub/<0;1>/*)` (BIP-44, P2PKH), with the same rules for origin, depth, and
-checksum; at most one of each type, 4 per import. Without `importId` only the BIP-84 form is accepted (the passkey
-wallet). The sync service derives and watches the addresses of every type with the same gap limit. Deleting the import
+checksum; at most one of each type, 4 per import. Without `importId` only the BIP-84 form is accepted (the DFX Web
+Wallet's own wallet). The sync service derives and watches the addresses of every type with the same gap limit. Deleting the import
 deletes its descriptors and their watched addresses (but for the fixed addresses of wallets, section "Wallets"); the
 sync service ends their Electrum subscriptions within an hour
 (not after a timeout of its run or while it resubscribes; a notification meanwhile finds no row and books nothing).
@@ -1719,19 +1719,19 @@ sync service ends their Electrum subscriptions within an hour
 Errors: 400 `BadRequest` (no string), 400 `DescriptorInvalid`, 400 `ImportIdInvalid` (`importId` not a lower-case UUID),
 404 `EsploraNotConfigured`, 404 `ImportedSeedNotFound` (no imported seed of this account with that id), 409
 `DescriptorRegisteredElsewhere` (another wallet account registered it), 409 `DescriptorRegisteredInAccount` (the same
-account key is already a wallet of this account: the passkey wallet, another import, or an `xpub` wallet of section
+account key is already a wallet of this account: the DFX Web Wallet's own wallet, another import, or an `xpub` wallet of section
 "Wallets"), 409 `DescriptorTypeRegistered`
 (the import has a descriptor of this script type already), 409 `TooManyDescriptors` (5 per account and blockchain for
-the passkey wallet; an import never reaches it, its fifth descriptor repeats a type).
+the DFX Web Wallet's own wallet; an import never reaches it, its fifth descriptor repeats a type).
 
 ### `POST account`
 
 Request: `{ "addresses"?: string[1..50], "receiveAddresses"?: string[1..50], "historyLimit"?: 1..100, "importId"?: string,
 "scriptType"?: string }` (default 50), at most one of `addresses` and `receiveAddresses` (both answer 400
 `AddressInvalid`). Without either the account answers from the addresses of the registered descriptors (`POST
-descriptor`) of one wallet: without `importId` the passkey wallet's, with `importId` only that imported seed's, and with
+descriptor`) of one wallet: without `importId` those of the DFX Web Wallet's own wallet, with `importId` only that imported seed's, and with
 `scriptType` (`wpkh`, `tr`, `sh-wpkh`, `pkh`; only with `importId`) only its descriptor of that type. `importId` may
-also be the id of any other wallet of `GET /v1/wallet/wallets` but the passkey wallet (section "Wallets"): a
+also be the id of any other wallet of `GET /v1/wallet/wallets` but the DFX Web Wallet's own wallet (section "Wallets"): a
 `private-key`, `address`, or `xpub` wallet answers from its fixed addresses (requested like given addresses). Coins of
 different seeds are never answered together. `importId` and `scriptType` do not go with `addresses` or
 `receiveAddresses`.
@@ -1795,7 +1795,7 @@ read-only snapshot of the database, so balances, outputs, history, and tip are o
   transactions exist.
 - `outgoing[]`: the submitted transactions of this blockchain (from the database) of the wallet the view answers
   (with `importId` those of that imported seed or private-key wallet, none for a watch-only wallet, otherwise those of
-  the passkey wallet; the wallet is recorded when the transaction is queued and stays when the import or the
+  the DFX Web Wallet's own wallet; the wallet is recorded when the transaction is queued and stays when the import or the
   private-key wallet is deleted once its payments are final),
   those not final yet and those that became final in the last 7 days, newest first, at most 50: `{ txid, prepareId, status, amount,
 fee, destination, createdAt, broadcastAt, confirmedAt, blockHeight, attempts, reason, replacesTxid, cancellable,
@@ -1817,7 +1817,7 @@ cancellation }`. `status` is `queued` (the
   `broadcast` transaction as pending until `history` has it: its inputs are reserved, and prepare does not spend them.
 - `unresolvedPayment`: the account's oldest `queued` transaction of this blockchain, in the shape of `outgoing[]`, or
   null. While there is one, `prepare` (and `submit` of another prepared payment) answers 409 `PaymentUnresolved`. It may
-  belong to any wallet of the account (the passkey wallet, an imported seed, a private-key wallet or a DFX Ultra
+  belong to any wallet of the account (the DFX Web Wallet's own wallet, an imported seed, a private-key wallet or a DFX Ultra
   account): the refusal is
   account-wide, so the
   view of every wallet names it, while `outgoing` lists the payments of the wallet the view answers.
@@ -1924,11 +1924,11 @@ The PDF receipt of one transaction of the wallet, for download from the transact
 `chainReceipts` (section "Features"): while it is off the route answers 403 `WalletFeatureDisabled`. Request:
 `GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt?currency=chf|eur|usd&language=de|en|fr|it&importId=<id>`
 with the wallet session. `currency` is required; `language` is optional, English without it. `importId` is optional
-and chooses the wallet as for `account`: without it the passkey wallet, with it that imported seed (section "Imported
+and chooses the wallet as for `account`: without it the DFX Web Wallet's own wallet, with it that imported seed (section "Imported
 seeds") or that wallet of section "Wallets", read from its descriptors or its fixed addresses (a fixed address once the
 sync service synced it after the account first asked for it, or at once when an own descriptor of the account derives
 it; an address the account asked for that a `private-key` wallet of section "Wallets" holds spends for that wallet and
-is not one of the passkey wallet's given addresses here, while an address of a watch-only wallet is, as in `account`);
+is not one of the given addresses of the DFX Web Wallet's own wallet here, while an address of a watch-only wallet is, as in `account`);
 coins of different wallets are never answered together, so a payment between two wallets
 of the account is outgoing for the one and incoming for the other. Nothing else of the request is read: no other query parameter, header,
 or body reaches the receipt, and the route needs no key, seed, or password of the wallet and accepts none. `:txid` must be 64 hex digits: a WIF key, an extended key, or a mnemonic in its place
@@ -1967,12 +1967,12 @@ It states:
 - the chain transaction: its id, block, block hash, and confirmations.
 
 The transaction must be one of the chosen wallet's addresses on that blockchain: an address of one of the wallet's
-registered descriptors (of the passkey wallet, or with `importId` of that imported seed); with `importId` of a wallet
+registered descriptors (of the DFX Web Wallet's own wallet, or with `importId` of that imported seed); with `importId` of a wallet
 of section "Wallets", one of its fixed addresses that the sync service synced after the account's first request of it
 or that an own descriptor of the account derives (a private-key wallet's address that an own descriptor derives
 belongs to that descriptor's wallet);
-or, for the passkey wallet only, an address the account asked for (`account`, `balance-history`, `prepare`) that no
-`private-key` wallet of section "Wallets" holds (an address of a watch-only wallet is the passkey wallet's as well, as
+or, for the DFX Web Wallet's own wallet only, an address the account asked for (`account`, `balance-history`, `prepare`) that no
+`private-key` wallet of section "Wallets" holds (an address of a watch-only wallet belongs to that own wallet as well, as
 in `account`), whose request has not expired, and that the sync service synced after the account's first request of
 it; in every case not an address another account owns (`btc_address_owner`). Any other transaction, also one of
 another wallet of the account that none of these rules gives to the chosen wallet, or of another account, answers 404
@@ -2177,7 +2177,7 @@ transaction. It becomes the owner of the input
 addresses for good and the key holder's prepare is refused. This needs the exact shape to match; a payment sent through
 wallet-api is not affected, since the holder's own submit claims first. Closing these needs a proof of key possession
 before the first spend (a signature over a challenge of this service by the address or descriptor key), which needs
-support of the device. The passkey app
+support of the device. The DFX Web Wallet
 registers no descriptor yet and sends its receive addresses, which it asks `account` about before it shows or spends
 them; its first payment from an address claims it. It answers 409
 `AccountSyncPending` while one of `addresses` is not synced yet (new, not synced since the wallet account first
@@ -2197,7 +2197,7 @@ A new prepare replaces the account's earlier prepared payments of the same addre
 before it reads the free outputs, it releases every unsubmitted, unexpired prepared payment of the wallet account on
 this blockchain that spends an output of one of `addresses`, as `POST prepare/:prepareId/cancel` would. It does so
 whichever coins it then selects, also when the earlier payment holds other coins of those addresses. A client that
-names all addresses of a wallet in every prepare, as the passkey app does, therefore has at most one live single-key
+names all addresses of a wallet in every prepare, as the DFX Web Wallet does, therefore has at most one live single-key
 prepared payment of that wallet per blockchain, and of two payments it prepares one after the other only the newer
 can be submitted. So going back from the review, changing the amount or the fee, or leaving the page never keeps the
 coins reserved for the next payment, whether or not the client released the earlier payment, and the selection is
@@ -2230,7 +2230,7 @@ Each wallet account may send 10 prepares per minute (a sliding window, in each r
 the session check and the JSON type check uses this budget, also one that then fails. An account that already has 20
 unexpired, unsubmitted prepared payments, not counting those this prepare replaces (above), is refused with 429
 `PrepareRateLimited` after the request checks, and again under the lock, after the release, when the payment is stored.
-The passkey confirmation of a prepared payment (`POST prepare/:prepareId/confirm/begin`, section "Transaction
+The confirmation of a prepared payment (`POST prepare/:prepareId/confirm/begin`, section "Transaction
 confirmation") does not use this budget: it has one of its own, 10 per minute.
 
 `inputs[]` are `{ txid, vout, value, address }` in transaction order; the device signs input `i` with the key of
@@ -2240,7 +2240,7 @@ confirmation") does not use this budget: it has one of its own, 10 per minute.
 `PrepareExpired`.
 
 Feature `fiatValues`: while it is on, the answer also carries `fiat`, the values of `amount` and `fee` at the stored
-prices, as the passkey app shows them on its review and confirmation of the payment:
+prices, as the DFX Web Wallet shows them on its review and confirmation of the payment:
 
 ```json
 {
@@ -2284,10 +2284,10 @@ Errors:
   three capital letters, an `amount` above zero with at most 2 decimals as a string, and an optional `payoutAccount`
   that is null or masked as section "Sales" says (no other key). Checked with the other 400 checks, before anything is
   read; nothing is stored.
-- 400 `AddressesOfSeveralWallets`: `addresses` belong to more than one wallet of the account (the passkey wallet and
+- 400 `AddressesOfSeveralWallets`: `addresses` belong to more than one wallet of the account (the DFX Web Wallet's own wallet and
   an imported seed, or two imported seeds; an address derived from a descriptor of an imported seed of this account
   belongs to that import, a fixed address of a private-key wallet of the account to that wallet, any other to the
-  passkey wallet, also one another account's descriptor derives). A payment spends one wallet; its outgoing row records
+  DFX Web Wallet's own wallet, also one another account's descriptor derives). A payment spends one wallet; its outgoing row records
   which.
 - 404 `EsploraNotConfigured`: unknown `:blockchain`, or one the environment does not answer (section "Bitcoin networks").
 - 409 `AccountSyncPending` (with `Retry-After`): a spending address is not synced yet or the wallet account may not
@@ -2327,8 +2327,9 @@ Errors:
 
 Request: `{ "prepareId": uuid }` and at most one of `transactionHex` (the signed transaction) and `psbt` (the signed
 PSBT in base64, finalized or not; this service finalizes it, which needs no key), and, while the feature
-`transactionPasskeyConfirmation` is on, `confirmation: { challengeId, response }`, the passkey confirmation of exactly
-this prepared payment (section "Transaction confirmation"; ignored while the feature is off).
+`transactionPasskeyConfirmation` is on, `confirmation`, the confirmation of exactly this prepared payment
+(`{ challengeId, response }` with a passkey, `{ challengeId, signature }` for an e-mail account; section "Transaction
+confirmation"; ignored while the feature is off).
 
 Without either, submit answers the stored outcome of the prepared payment, for a client that lost the answer or the
 signed transaction (a reload, a new login): the answers of a repeated submit below, or 409 `PaymentNotSubmitted` when
@@ -2376,7 +2377,7 @@ While the account has a `queued` payment of this blockchain other than this one,
 Unsubmitted prepared payments are deleted once they expired more than 24 hours ago. The delete runs in every prepare
 and once an hour in each running instance, so such a payment is gone at the latest about 25 hours after it expired even
 without further requests; after that, its `prepareId` answers 404 `PrepareNotFound`. A submitted prepared payment is
-kept, so its outcome is answered by its `prepareId` at any time. This holds for the passkey wallet, the imported
+kept, so its outcome is answered by its `prepareId` at any time. This holds for the DFX Web Wallet's own wallet, the imported
 seeds, and the private-key wallets of section "Wallets": a DFX Ultra prepared payment is not found here (404 `PrepareNotFound`, also when it was sent); its status is in
 `outgoing` and `unresolvedPayment` of `POST /v1/wallet/ultra/:blockchain/account`, or in the answer of a repeated
 Ultra `submit` with its PSBT (section "DFX Ultra").
@@ -2457,7 +2458,9 @@ These codes are in the catalog: the answers add `userMessage` and `retryable`, a
 ### Transaction confirmation
 
 Feature `transactionPasskeyConfirmation` (section "Features"). While it is on, a signed payment is queued only with a
-fresh passkey confirmation of exactly that payment: the owner's order of 2026-12-15 for the passkey wallet ("wenn ich
+fresh confirmation of exactly that payment: a passkey account confirms it with its passkey, an e-mail account, which
+has no passkey, with its wallet password ("E-mail accounts" below). For a passkey account this is the owner's order of
+2026-12-15 for the DFX Web Wallet ("wenn ich
 eine transaktion mache, will ich immer mit passkey bestätigen müssen, bei passkey ohne PRF soll Passkey alleine
 reichen": every transaction is confirmed with the passkey; for a passkey without PRF the passkey alone suffices). It
 covers every route that queues a signed payment: `POST submit` of a payment, of a cancelling replacement ("Cancel a
@@ -3041,7 +3044,7 @@ the session check and the body. Each one answers from the database only.
 
 A Ledger, Trezor, or BitBox02 holds the seed and signs on the device; the private keys never leave it and never reach
 this service. To this service a hardware wallet is a watch-only wallet: the device exports its public account key once,
-the app registers it, and every payment goes through the same `prepare` and `submit` as the passkey wallet, with
+the app registers it, and every payment goes through the same `prepare` and `submit` as the DFX Web Wallet's own wallet, with
 `bip32Derivation: true` (feature `hardwareWallets`, section "Features"). Send, and buy, sell, and swap, which pay the
 deposit address that DFX gives as the `destination`, all use this one path; receive uses the addresses the sync service
 derives from the registered key.
@@ -3067,15 +3070,15 @@ policy on a Ledger (its default policy `wpkh(@0/**)`), nor any setup on Trezor o
 
 What comes back: a PSBT with partial signatures (Ledger, BitBox02 `btcSignPSBT`), finalized or not, as `psbt`, or the
 signed transaction (Trezor `signTransaction`, which takes the paths from the PSBT's derivations and the previous
-transactions from its `nonWitnessUtxo`) as `transactionHex`. `submit` finalizes and checks it exactly as for the passkey
-wallet (section "`POST submit`"): the txid, a complete P2WPKH spend of every prepared input, and a valid signature of
+transactions from its `nonWitnessUtxo`) as `transactionHex`. `submit` finalizes and checks it exactly as for the DFX Web
+Wallet's own wallet (section "`POST submit`"): the txid, a complete P2WPKH spend of every prepared input, and a valid signature of
 each input's key.
 
 Without `bip32Derivation`, or with `false`, the answer is the same as before the feature: no derivation in the PSBT, and
-the passkey wallet signs by address as before.
+the DFX Web Wallet's own wallet signs by address as before.
 
 Registration today is the descriptor route: a hardware wallet registered with `POST descriptor` without `importId`
-counts as a descriptor of the passkey wallet for `account` and `balance-history` without `addresses`. Follow-up: once the
+counts as a descriptor of the DFX Web Wallet's own wallet for `account` and `balance-history` without `addresses`. Follow-up: once the
 wallet management with watch-only `xpub` wallets is on `develop`, an `xpub` wallet becomes the registration of a
 hardware wallet, and the derivation read of `prepare` also takes the derived addresses of such a wallet.
 
@@ -3406,7 +3409,7 @@ request takes its challenge, also a refused one.
 
 ## Imported seeds
 
-A user can add existing BIP-39 seeds (recovery words of other wallets) to the passkey wallet as further wallets
+A user can add existing BIP-39 seeds (recovery words of other wallets) to the DFX Web Wallet as further wallets
 (measure M-03 part B; decision of the product owner of 2026-12-04, rule change approved by the owner on 2026-12-07:
 "alles vollständig und professionell umsetzen"). The rule is CONTRIBUTING.md, section "Seeds: device-encrypted ciphertext only": seeds and
 private keys never reach this service in plaintext; an imported seed is stored only as ciphertext made on the device,
@@ -3415,7 +3418,7 @@ never with its key, and nothing in this service can decrypt it.
 How the device encrypts (DFXswiss/packages, `@dfx.swiss/wallet`): the words, an optional BIP-39 passphrase, and the
 name of the import are encrypted with AES-256-GCM under a random 256-bit data key (`payload`); the data key is wrapped
 with AES-256-GCM once per key slot (`slots`). A `passkey-prf` slot's key is derived on the device with HKDF-SHA-256
-from the PRF output of one passkey of the account, with a PRF input of its own (not the one the passkey wallet derives
+from the PRF output of one passkey of the account, with a PRF input of its own (not the one the DFX Web Wallet's own wallet derives
 its seed from). The associated data binds the format version, the purpose, the wallet account, the import id, and for a
 slot its id, kind, and passkey. The
 device chooses the import id and the slot ids (lower-case UUIDs) before it encrypts. This service never sees a word, a
@@ -3487,7 +3490,7 @@ The addresses of an import are watched by the sync service from its registered d
 `scriptType`). `prepare` spends the wallet addresses the device sends, which today are P2WPKH only: an import spends its
 BIP-84 coins; its BIP-86, BIP-49, and BIP-44 coins are shown, not spent (the device moves them with another wallet
 until spending of those types is built). The login seed check stays on `passkey_address`; imports never write there.
-Buy and sell stay with the passkey wallet.
+Buy and sell stay with the DFX Web Wallet's own wallet.
 
 ## Fiat balances
 
@@ -3620,10 +3623,10 @@ candidate check take a read, every other route a write, and a candidate check th
 403 `WalletFamilyDisabled` while the `bitcoin` family is off and 404 `EsploraNotConfigured` for an unknown
 `blockchain`. Deletes are `POST` routes, because CORS allows no `DELETE`.
 
-- `GET /v1/wallet/wallets?kind=&blockchain=`: `{ items: [Wallet] }`, the passkey wallet first, then the others by
-  creation time. Both query parameters are optional, and an empty one is no filter: `kind` (`passkey`, `seed`,
+- `GET /v1/wallet/wallets?kind=&blockchain=`: `{ items: [Wallet] }`, the DFX Web Wallet's own wallet (kind and id
+  `passkey`) first, then the others by creation time. Both query parameters are optional, and an empty one is no filter: `kind` (`passkey`, `seed`,
   `private-key`, `xpub`, `address`) keeps the wallets of that kind, `blockchain` those whose `blockchains` hold it (a
-  wallet without a descriptor or an address yet, such as a new passkey wallet, holds none). Another `kind` or a repeated
+  wallet without a descriptor or an address yet, such as the own wallet of a new account, holds none). Another `kind` or a repeated
   parameter answers 400 `WalletFilterInvalid`; `blockchain` is checked as on the create routes (403
   `WalletFamilyDisabled`, 404 `EsploraNotConfigured`). The `xpub` wallets are topped up whatever the filter. A
   `Wallet` is `{ id, kind, createdAt, blockchains, watchOnly, spendableScriptTypes, readOnlyReason, syncState,
@@ -3641,7 +3644,7 @@ address, scriptType, descriptor, chain, index, syncing }], secret }`.
     reads no more, visible or not; or an `xpub` wallet whose missing addresses the account's cap of requested addresses
     stops), or `synced`.
   - `descriptor` is the account descriptor of an `xpub` wallet, else null. `descriptors` are the registered descriptors
-    of the passkey wallet and of a `seed`, whose addresses `POST account` reads; a DFX Ultra descriptor (section "DFX
+    of the DFX Web Wallet's own wallet and of a `seed`, whose addresses `POST account` reads; a DFX Ultra descriptor (section "DFX
     Ultra") is none of them and is not listed.
   - `addresses` are the fixed addresses of `private-key`, `address`, and `xpub` wallets; `chain` (0 receive, 1 change)
     and `index` are set for an `xpub` wallet, null otherwise.
@@ -3669,7 +3672,7 @@ address, scriptType, descriptor, chain, index, syncing }], secret }`.
   wallet is added (also when the account is at its limit of wallets), so a device can register its account again and
   check its addresses on the device. The answer is read like the wallet list, so the account's `xpub` wallets are
   topped up to their gap limit first, as on every list. The key with another descriptor (another origin or script
-  type), and a key of the passkey wallet or an imported seed of the account, still answer 409
+  type), and a key of the DFX Web Wallet's own wallet or an imported seed of the account, still answer 409
   `DescriptorRegisteredInAccount` without data. Only the wallets of the calling account are read: another account's
   `xpub` wallet of the same key is neither found nor told, and the key is added for the caller as a wallet of its own.
 - `POST /v1/wallet/wallets/descriptor`: `{ blockchain, descriptor, name? }`, an output descriptor of one account,
@@ -3724,7 +3727,7 @@ scriptType, descriptor, state, txCount, balance: { confirmed, unconfirmed, total
   `{ name: string | null }`, the field required (400 `BadRequest` without it or for another JSON type). Sets the name
   of an `address` or `xpub` wallet of the account, or clears it with null; 200 with the `Wallet`. The name is trimmed
   and must then have 1 to 64 characters (Unicode code points) and no control character, else 400 `WalletNameInvalid`;
-  like every field it must not look like a secret (400 `PlaintextSecretRefused`). The passkey wallet, a `seed`, and a
+  like every field it must not look like a secret (400 `PlaintextSecretRefused`). The DFX Web Wallet's own wallet, a `seed`, and a
   `private-key` wallet of the account answer 409 `WalletNameNotSupported`; another account's id answers 404
   `WalletNotFound` like an unknown one. A write of the account's budget.
 - `POST /v1/wallet/wallets/:id/delete`: 204. Deletes a wallet of the account with its rows: an `address` or `xpub`
@@ -3732,8 +3735,8 @@ scriptType, descriptor, state, txCount, balance: { confirmed, unconfirmed, total
   `seed` with its ciphertext, slots, addresses, and descriptors (refused while one of its payments is live, as for the
   imported seeds). Another account's id answers like an unknown one.
 
-Balances and history: `POST account` and `POST balance-history` take the id of any wallet of the list but the passkey
-wallet as `importId` (the passkey wallet is the answer without `importId`). A `private-key`, `address`, or `xpub` wallet
+Balances and history: `POST account` and `POST balance-history` take the id of any wallet of the list but the DFX Web
+Wallet's own wallet as `importId` (the own wallet is the answer without `importId`). A `private-key`, `address`, or `xpub` wallet
 answers from its fixed addresses of the blockchain (`scriptType` narrows them). A fixed address is answered `syncing`,
 with no balance, until the sync service synced it after the account first asked for it, never as a confirmed zero. The
 account's request of a fixed address is kept while a wallet holds it: it never expires, never starts again after a
@@ -3745,17 +3748,17 @@ coins.
 Spending: `prepare` spends the P2WPKH coins of a `private-key` wallet as that wallet (the payment and its outgoing
 transaction carry the wallet's id, and `outgoing` of `POST account` with its `importId` lists them). An address the
 account's own descriptor derives spends for that descriptor's wallet. The addresses of watch-only wallets have no key
-in any wallet of this service and spend for the passkey wallet, as every other requested address, so a watch-only
+in any wallet of this service and spend for the DFX Web Wallet's own wallet, as every other requested address, so a watch-only
 wallet never blocks a payment of the wallet that holds the key (the client offers no payment from a watch-only
 wallet). An address is in at most one `private-key`, `address`, or `xpub` wallet of an account, and a `private-key`
-wallet is refused an address the passkey wallet or an imported seed of the account derives by its own descriptor. An
+wallet is refused an address the DFX Web Wallet's own wallet or an imported seed of the account derives by its own descriptor. An
 earlier signed spend of the account from the address does not refuse it (it proves only that the account holds the
 key; a `private-key` wallet that spent, was deleted, and is imported again keeps its addresses), and such an address
 then spends for the `private-key` wallet. The list never tells anything about another account, so a `private-key`
 wallet whose address another account owns (`btc_address_owner`) or derives by its descriptor is still listed with
 `spendableScriptTypes` `["wpkh"]`, while `prepare` refuses its coins with 409 `AccountSyncPending`, as it refuses every
 address an account may not spend from (section "`POST prepare`"). When an own descriptor of the account derives an address of a
-`private-key` wallet later (the passkey wallet or a seed registered after the private key), the address belongs to
+`private-key` wallet later (the DFX Web Wallet's own wallet or a seed registered after the private key), the address belongs to
 that descriptor's wallet, where it also spends: the `private-key` wallet no longer lists it, and its account view and
 balance history leave it out.
 
@@ -3780,7 +3783,7 @@ Errors:
 - 403 `WalletFeatureDisabled`, 403 `WalletFamilyDisabled`; 404 `EsploraNotConfigured`.
 - 404 `WalletNotFound`: no wallet of this account with that id (also another account's id). 404 `SlotNotFound`.
 - 409 `TooManyWallets`, 409 `TooManyAddresses` (as for `POST account`), 409 `AddressInOtherWallet`, 409
-  `DescriptorRegisteredInAccount` (the key is the passkey wallet, an imported seed, or an `xpub` wallet with another
+  `DescriptorRegisteredInAccount` (the key is the DFX Web Wallet's own wallet, an imported seed, or an `xpub` wallet with another
   account descriptor of the account on that blockchain already; the same descriptor answers 200 with that wallet), 409 `EncryptedSecretIdTaken`, 409 `SlotExists`, 409 `TooManySlots`, 409
   `LastSlot`, 409 `WalletPaymentPending`, 409 `PasskeyWalletNotRemovable`, 409 `WalletNameNotSupported`.
 - 429 `WalletsRateLimited`.
@@ -3831,7 +3834,7 @@ A password account gets these settings exactly as a PRF account does: they need 
 
 ## Waystone regtest experiment
 
-An experiment for the passkey wallet with P2MR (Pay to Merkle Root, BIP-360) outputs, the output type the Waystone
+An experiment for the DFX Web Wallet with P2MR (Pay to Merkle Root, BIP-360) outputs, the output type the Waystone
 proposal for a post-quantum upgrade builds on. It is regtest only and nothing of it reaches a network. `prepare` and
 `verify` compute in the process: their spend is synthetic and never broadcast, and they store nothing. The live path
 (below) uses an isolated regtest node through the sync service. The device makes a disposable key for each run; the routes need no
@@ -4212,7 +4215,7 @@ How it works, under the architecture rule:
 4. **Answers.** The routes answer the stored entries; they never ask the DFX API or a chain.
 
 Which DFX transactions are the wallet's: a DFX account may serve several wallets and addresses (another wallet, an
-asset such as XMR, an address outside the DFX Wallet), so the history of a wallet account and both CoinTracking exports
+asset such as XMR, an address outside the DFX Web Wallet), so the history of a wallet account and both CoinTracking exports
 take only the business transactions of the wallet (`ownDfxRows`, `src/sync/dfx/history-matcher.ts`): one whose crypto
 input came from an address of the account (`sourceAccount` of the DFX API, stored as `input_address`; DFX may list
 several senders, separated by commas) or whose crypto output went to one (`targetAccount`, the payout address, stored as
@@ -4289,7 +4292,7 @@ transaction names a Spark payment today, so none is merged into a DFX entry.
 
 Every wallet has this history, with or without a registered descriptor. The chain transactions are those of the
 account's addresses, the same address set the portfolio values (`accountAddressesSql`,
-`src/bitcoin/chain/account-addresses.ts`): the addresses of its registered descriptors (the passkey wallet, its
+`src/bitcoin/chain/account-addresses.ts`): the addresses of its registered descriptors (the DFX Web Wallet's own wallet, its
 imported seeds and its DFX Ultra accounts) that no other account owns, and the addresses it asked for (`account`, `balance-history`, `prepare`)
 whose request has not lapsed (`requestLapsed`: expired, and no wallet of section "Wallets" of the account holds the
 address), among them the fixed addresses of the wallets of section "Wallets", which never lapse while a wallet holds
@@ -4436,7 +4439,7 @@ no-store`.
   this order: `currency` (400 `CurrencyInvalid`), `language` (400 `LanguageInvalid`), then the entry: one the account
   does not have, also another account's or a malformed id, answers 404 `HistoryEntryNotFound`. A chain entry (`send`,
   `receive`, `self`) answers the chain receipt of its transaction, of the wallet of the account that holds it (the
-  passkey wallet first, else the imported seed, else the wallet of section "Wallets" that holds it as a fixed address,
+  DFX Web Wallet's own wallet first, else the imported seed, else the wallet of section "Wallets" that holds it as a fixed address,
   as the chain receipt takes its `importId`), with the answers of that route
   (section "`GET transactions/:txid/receipt`") and under its switches: 403 `WalletFamilyDisabled` while the bitcoin
   family is off, 403 `WalletFeatureDisabled` while `chainReceipts` is off. A business transaction of DFX (`buy`, `sell`, `swap`,
@@ -4483,7 +4486,8 @@ no-store`.
 
 ## Password wallet
 
-The passkey wallet derives its seed on the device from the PRF output of the passkey. Some passkeys give no PRF output.
+The DFX Web Wallet derives the seed of an account whose passkey has PRF on the device from the PRF output of the passkey.
+Some passkeys give no PRF output.
 Such a passkey still registers and signs in (this service checks no PRF; it refuses PRF results in a ceremony response,
 400 `PrfResultsRefused`), and the wallet then needs a mandatory personal password: the device draws the seed, encrypts
 it, and stores the ciphertext here; a passkey with PRF stays usable without a password. The rule is CONTRIBUTING.md,
@@ -4591,7 +4595,7 @@ both 503 `PasskeyNotConfigured` on an instance without a relying party, as on th
 ### Threat model and decisions
 
 - The ciphertext is released only to a session of its own account, and a session needs a passkey sign-in with user
-  verification. Another account's seed is never answered.
+  verification or, for an e-mail account, the e-mail login (section "E-mail login"). Another account's seed is never answered.
 - The one change that could cost the user the seed, the password change, needs a fresh passkey assertion of the
   account in the same session. Storing the seed needs only the session: an attacker who holds the session of a new
   `password` account before its device stored the seed can store one the user cannot open; no funds are at stake then

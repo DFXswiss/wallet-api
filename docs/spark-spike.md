@@ -18,7 +18,7 @@ Owner decision of 2026-12-01:
   DFX's own chain data. As built in S2, the SDK's chain service answers tip and fee rates from the rows the Bitcoin
   part of the sync service keeps (DFX's Electrum) and refuses every other lookup, so on-chain deposits and withdrawals
   stay off; see the S2 row of section 7.
-  "Only the sync service" compares it with wallet-api, the passkey wallet and the app, the programs the architecture
+  "Only the sync service" compares it with wallet-api, the DFX Web Wallet and the app, the programs the architecture
   rule covers; the self-hosted LNURL server of the Lightning address is a separate program outside that scope and
   talks to the SSP and Breez itself ([lightning-address.md](lightning-address.md), section 1).
 - **The device signs.** The two signers the SDK gets are proxies: every signer call becomes a row, the device reads it
@@ -507,7 +507,7 @@ swap cannot run while a send is prepared; it follows the user's yes:
 2. **The user confirms** amount, fee and the swap. The device then binds the send (its own rule) and calls
    `POST /v1/wallet/spark/send/:id/confirm` (with `confirmation` while the feature `transactionPasskeyConfirmation`
    is on, README.md, "Spark sends"; else no body). The route only writes the database: `confirmed_at` of the send,
-   once (with the passkey confirmation of the send while the feature is on), and a notification for the sync service.
+   once (with the confirmation of the send while the feature is on), and a notification for the sync service.
 3. **The swap.** The sync service takes the confirmation (`swap_started_at`; a confirmation is taken once, whatever
    happens next) and, while amount and fee are still the confirmed ones, carries out the swap package it kept from the
    prepare (`swap_package`, migration `1799430000000-SparkSwapPackage`) when its leaves are still held, worth exactly
