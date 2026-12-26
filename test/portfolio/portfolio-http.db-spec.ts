@@ -5,6 +5,7 @@ import { SessionAccountService } from '../../src/auth/session-account.service';
 import { SessionGuard } from '../../src/auth/session.guard';
 import { WalletExceptionFilter } from '../../src/common/wallet-exception.filter';
 import { WalletFeatureGuard } from '../../src/config/wallet-feature.guard';
+import { WalletFamilies } from '../../src/config/wallet-families';
 import { WalletFeature, WalletFeatures } from '../../src/config/wallet-features';
 import { PortfolioLimiter, PORTFOLIO_REQUESTS_PER_WINDOW } from '../../src/portfolio/portfolio-limiter';
 import { PortfolioController } from '../../src/portfolio/portfolio.controller';
@@ -18,6 +19,8 @@ import { fixtureAccountKeySql } from '../sync/support/chain-fixtures';
 import { freshSchema, syncDatabase } from '../sync/support/database';
 import { MemoryLogger } from '../sync/support/fakes';
 import { featuresWith } from '../wallet-features.fixtures';
+import { WalletNetworks } from '../../src/config/wallet-networks';
+import { allNetworksOn } from '../wallet-networks.fixtures';
 
 const A = '00000000-0000-4000-8000-0000000000e1';
 const B = '00000000-0000-4000-8000-0000000000e2';
@@ -40,6 +43,7 @@ describe('portfolio routes over HTTP', () => {
     const moduleRef = await Test.createTestingModule({
       controllers: [PortfolioController],
       providers: [
+        { provide: WalletNetworks, useValue: allNetworksOn() },
         PortfolioService,
         PortfolioStore,
         PortfolioLimiter,
@@ -48,6 +52,8 @@ describe('portfolio routes over HTTP', () => {
         { provide: DataSource, useValue: source },
         // Every other feature on, so only the switch of the portfolio decides.
         { provide: WalletFeatures, useValue: featuresWith({ portfolioHistory, ...switches }) },
+        // The Spark wallet in the portfolio has its own tests (portfolio-spark.db-spec.ts); here the family is off.
+        { provide: WalletFamilies, useValue: new WalletFamilies({ bitcoin: true, spark: false, evm: false }) },
         {
           provide: SessionAccountService,
           useValue: { requireAccountId: async (token: string) => token },
@@ -241,8 +247,10 @@ describe('portfolio routes over HTTP', () => {
     await job(Date.now(), true);
     expect((await get('?currency=eur', A)).body).toMatchObject({
       state: 'synced',
-      // 1.5 BTC and EUR 100.00 (available and reserved; the pending 7.00 do not count).
-      total: 75_100,
+      // EUR 100.00 (available and reserved; the pending 7.00 do not count). The 1.5 regtest BTC are a test value,
+      // listed but never added to money (`countedHoldings`), so the total is no test value.
+      total: 100,
+      testValue: false,
       assets: [
         { assetId: 'BitcoinRegtest:BTC', source: 'chain', balance: '150000000', value: 75_000, state: 'synced' },
         { assetId: 'fiat:CHF', source: 'fiat', balance: '0', value: 0, state: 'synced', testValue: false },
@@ -250,7 +258,7 @@ describe('portfolio routes over HTTP', () => {
       ],
     });
     const points = (await get('/history?currency=eur&period=1w', A)).body.points as { value: number }[];
-    expect(points.at(-1)?.value).toBe(75_100);
+    expect(points.at(-1)?.value).toBe(100);
 
     // With either switch off the fiat balances are no part of the portfolio: the link is no wallet of it.
     for (const off of [{ fiatBalances: false }, { dfxHistory: false }]) {

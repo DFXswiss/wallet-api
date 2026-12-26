@@ -89,7 +89,8 @@ export function bitcoinModule(
         const connection = new ElectrumConnection(
           blockchain,
           chain.electrum,
-          chain.genesisHash,
+          // Its genesis hash and, where it has one, its checkpoint (`ChainIdentity`).
+          chain,
           sync,
           log,
           metrics,

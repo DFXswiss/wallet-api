@@ -1,0 +1,138 @@
+# Every API call of app.dfx.swiss within 100 ms
+
+This is the decision record of the rule in this repository. [CONTRIBUTING.md](../CONTRIBUTING.md) states it in its
+section "Every API call within 100 ms", and every review checks it.
+
+## Scope
+
+The 100 ms rule applies to app.dfx.swiss in full, and so to every call of this service that app.dfx.swiss sends. The
+API is built to be fast: the noise of CI runners never excuses a call over the bound.
+
+The rule is the one of agent.dfx.swiss, carried over as it is written there (DFXswiss/agent, rule E-87 and its
+ADR-1191, "every API call answers within 100 ms"). DFXswiss/app holds the same rule for its pages
+(`docs/100-ms-rule.md` there), and front-api holds it for the routes it answers itself (its README).
+
+## Decision
+
+### 1. The rule
+
+No call of this service that app.dfx.swiss sends (`/v1/wallet/*` through front-api) may take longer than 100 ms, for
+every single request of every route. One request over 100 ms breaks the rule. A median, a 95th or a 99th percentile is
+only an aid for reports, never the bound. A database statement behind such a call that alone takes longer than 100 ms
+breaks the rule, also when the call answers in time by chance. The sync service and the other jobs are no calls, but
+they must not hold a connection, a lock or another resource a call needs so long that the call waits beyond the bound.
+
+### 2. What is measured
+
+The measure starts when the service has received the request line and the headers and ends when it has handed the last
+byte of the answer to the transport. Everything in between counts: waiting for the event loop or a database
+connection, receiving the body, the session check, every statement, every call to another system (a chain backend, a
+price source, Spark) and sending the answer.
+
+The service logs this measure per request, when its response closes (`src/common/request-time.ts`):
+
+```text
+response-time 2026-01-31T08:58:08.537Z 3.377ms 200 GET /v1/wallet/history/{id}/receipt
+```
+
+The line holds the time of day the response closed, the duration, the status, the method and the route by its pattern,
+and nothing else the client sent; `unmatched` is a request no route took, also one answered before a route could take it
+(a body the JSON parser refuses, a CORS preflight). A connection that closed before the last byte ends the line with
+`aborted`; when no answer had begun, its status is only the one set so far (200, or that of the route), not one the
+client got. An event stream ends it with `stream`, whoever closed it: the time it stayed open is no answer time. When
+the live account events hand their first event to the transport, they log a line that ends with `opened`; its time is the
+value of their row in `docs/response-times.csv`, and it grants no exemption (section 3). The clock starts when the HTTP parser hands over the request, so a wait in the socket before that, while the event loop is
+busy, is not in the figure, and a request the parser refuses leaves no line.
+
+### 3. Rebuild, never exempt
+
+Work that needs longer is rebuilt so that the call answers within the bound: an index or a better query, a figure the
+sync service keeps up to date in the database, a result prepared in the background and stored, accept and return, or a
+call to another system moved out of the request into a job whose result the request reads.
+
+Not allowed: raising the bound for a route, a client or an environment; a list of exemptions that anyone other than the
+owner fills; measuring something narrower than section 2; dropping data or cutting an answer below what the wallet
+needs.
+
+This decision grants no exemption. Three kinds of call of this service do not end with an answer within 100 ms by
+their nature: the live account events (`text/event-stream`), a channel that stays open; a route that waits on purpose
+for another actor (the long poll `GET /v1/wallet/spark/sign-requests` with `waitSeconds`, up to 25 s); and a route that
+answers a whole file, whose size the file sets (the CoinTracking export `GET /v1/wallet/history/export/cointracking`,
+the PDF receipt `GET /v1/wallet/history/:id/receipt` and the Bitcoin receipt
+`GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt`). Only the owner
+decides an exemption for them; until then each is open. The proposal is that the opening, the preparation of every
+event and the answer once the awaited event is there hold the bound, while the time the channel stays open or the
+route waits does not count; and that a file is small enough to hold the bound, or gets a bound in bytes for the owner
+to decide.
+
+A pull request that adds or changes a call, or a statement behind it, shows that it holds the bound at a volume like
+production's (the rows of the tables it reads, as production has them); a measurement on an empty or small database is
+no proof.
+
+### 4. A violation is a product defect
+
+A call or a statement over the bound is a product defect. It is repaired in a pull request of its own, with the
+figures before and after, measured as section 2 says. It is never repaired behind a feature switch, and the repair
+never waits for another feature. It is never explained with the noise of a CI runner and never answered with a higher
+bound: the calls are made fast enough to stay far under 100 ms on the runners the CI uses.
+
+### 5. What the rule requires of its enforcement
+
+The rule requires the following. The duration of every request is recorded (section 2); the rest are requirements, not
+things that exist:
+
+- A timing test in the normal CI, on the runners the CI uses, that fails when a single request of a call, or a
+  statement behind it, takes longer than 100 ms, measured as section 2 says, at a volume like production's.
+- The service records the duration of every request, per route, as section 2 measures it, and of every statement,
+  without bodies, parameters or secrets; a metric of these durations and an alarm for every single request and
+  statement over the bound; a view of the routes and statements that broke it recently.
+- A statement timeout and pool settings that fit the rule, a bound on every wait for a lock inside a request, and a
+  bound on identical work that runs at the same time.
+- The inventory below lists every call with its measured figures, every known violation with the pull request that
+  repairs it, and the open calls, until it lists none.
+
+## Inventory
+
+Measured 2026-12-17 on `develop` (b1b46a3) in the full-stack harness of DFXswiss/app, while a signed-in customer and a
+staff member opened every page of the app: the app called only `GET /v1/wallet/config`, which answered in 6.1 to
+6.7 ms in the browser through front-api.
+
+- Known violations: `POST /v1/wallet/bitcoin/:blockchain/submit` waits inside the request for the broadcaster, up to
+  `DEFAULT_SUBMIT_TIMING.waitMs` (5,000 ms), for every payment; with the wait set to 300 ms and no broadcaster it took
+  307.0 to 313.8 ms for an ordinary payment, and 5.0 to 6.7 ms with the wait set to 0
+  (`test/send/bitcoin-speed-up-volume.db-spec.ts` on `e32b3b5`, 300,000 rows per table). No pull request repairs it
+  yet: issue #248.
+- Known violations: `POST /v1/wallet/ultra/:blockchain/submit` waits inside the request for the broadcaster of the sync
+  service in the same way (`BitcoinSendService.waitForResult`), for every payment. It took 5,014.3 ms on 2026-12-24
+  (`scripts/response-times/measure.js`, a new database, a work VM of 1 core, no sync service running). This figure
+  shows an outage of the sync service, when the request waits its full 5,000 ms and answers 202 `queued`; the time with
+  the service running is not measured. No pull request repairs it yet.
+- Known violations: `POST /v1/wallet/bitcoin/:blockchain/account` writes on every request (`requestWatchedAddresses`
+  in `src/bitcoin/chain/chain.store.ts` sets `last_requested_at`), so its COMMIT waits for the WAL flush; with
+  `bitcoinSpeedUp` off one request took 137.1 ms, its COMMIT 123.1 ms with 12 ticks of iowait, once in 70 baseline
+  runs (`test/send/bitcoin-speed-up-volume.db-spec.ts` with `SPEED_UP_BASELINE=1` on `1b24cc7`, 300,000 rows per
+  table, a work VM of 1 core). The baseline test holds this request to 100 ms and can fail on it. No pull request
+  repairs it yet: issue #250.
+- Known violations: `POST /v1/wallet/bitcoin/:blockchain/account` with `bitcoinSpeedUp` on took 110.5 ms once, in run
+  15 of 15 (`test/send/bitcoin-speed-up-volume.db-spec.ts` on `952a801`, 300,000 rows per table, a work VM of 1 core and
+  2 GiB shared by the app, the test and Postgres 16); its recorded split: the main thread ran 15.3 ms and waited 89.0 ms
+  for the core, the app's other threads ran 41.2 ms, one major garbage collection of 17.0 ms, the Postgres backend
+  8.0 ms, the test process 0 ms, 4 ticks at nice <= 0, iowait 0, steal 0. On `9381643` the same request with 100 rows
+  x 1 parent of 9,353 bytes took 163.4 ms once, without a split. On the CI's runners (heavy run 51421961995 of
+  `.github/workflows/wallet-api-heavy.yml` on `8011f76`, GitHub-hosted runner, the volume test in the in-band run of
+  the whole sync suite, its first execution there) the same request with 100 rows x 200 confirmed inputs (beyond 1,500
+  lookups) took 113.7 ms once, its split: wall 113.7 ms, the app's process 11.6 ms of CPU, its main thread 11.0 ms.
+  The cause is not established. Missing: repeated runs of the volume test on the CI's runners (at least 15) and a trace
+  of where the wall time beyond the CPU time goes. The volume test can fail on it. No pull request repairs it yet:
+  issue #251.
+- Known violations: `POST /v1/wallet/bitcoin/:blockchain/incoming/:txid/speed-up` of a child of a parent with 24
+  ancestors of 15,987 bytes took 180.7 ms once, in the same heavy run 51421961995 on `8011f76` (GitHub-hosted runner,
+  `test/send/bitcoin-speed-up-volume.db-spec.ts` in the in-band run of the whole sync suite), without a split recorded
+  in figures; the test's output named garbage collection events in it. The cause is not established. Missing:
+  repeated runs of the volume test on the CI's runners (at least 15) with the split of each slow request, and a trace.
+  The volume test can fail on it. No pull request repairs it yet: issue #258.
+- Open calls: the live account events, `GET /v1/wallet/spark/sign-requests` with `waitSeconds`,
+  `GET /v1/wallet/history/export/cointracking`, `GET /v1/wallet/history/:id/receipt` and
+  `GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt` (section 3).
+- Not measured: the calls of the passkey wallet, which need a passkey ceremony, production's figures, and a volume like
+  production's.

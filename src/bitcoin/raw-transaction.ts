@@ -192,6 +192,107 @@ export function parseRawTransaction(raw: Buffer, maxBytes = MAX_RAW_TRANSACTION_
   }
 }
 
+/**
+ * The txids of the inputs of a serialized transaction, in input order: exactly `inputs[].txid` of
+ * {@link parseRawTransaction} for the same bytes, and it throws 400 `TransactionInvalid` in exactly the cases that one
+ * throws. It reads the bytes in place and builds nothing else (no outputs, witnesses, serialization without witness
+ * data or txid, no object per field read), for reads that need only the inputs of many stored transactions.
+ */
+export function inputTxidsOf(raw: Buffer, maxBytes = MAX_RAW_TRANSACTION_BYTES): string[] {
+  if (raw.length === 0 || raw.length > maxBytes) {
+    throw walletError(400, 'TransactionInvalid');
+  }
+  const length = raw.length;
+  let offset = 0;
+  // The checks of `Reader`, on offsets: `take`, `varInt` and `count`.
+  const skip = (bytes: number) => {
+    if (bytes < 0 || bytes > length - offset) {
+      throw walletError(400, 'TransactionInvalid');
+    }
+    offset += bytes;
+  };
+  const varInt = (): number => {
+    skip(1);
+    const first = raw[offset - 1];
+    if (first < 0xfd) {
+      return first;
+    }
+    if (first === 0xfd) {
+      skip(2);
+      return raw.readUInt16LE(offset - 2);
+    }
+    if (first === 0xfe) {
+      skip(4);
+      return raw.readUInt32LE(offset - 4);
+    }
+    skip(8);
+    const value = raw.readBigUInt64LE(offset - 8);
+    if (value > BigInt(Number.MAX_SAFE_INTEGER)) {
+      throw walletError(400, 'TransactionInvalid');
+    }
+    return Number(value);
+  };
+  const count = (minimumItemSize: number): number => {
+    const value = varInt();
+    if (value * minimumItemSize > length - offset) {
+      throw walletError(400, 'TransactionInvalid');
+    }
+    return value;
+  };
+  skip(4);
+  let segwit = false;
+  if (raw[offset] === 0x00) {
+    if (raw[offset + 1] !== 0x01) {
+      throw walletError(400, 'TransactionInvalid');
+    }
+    segwit = true;
+    skip(2);
+  }
+  const inputCount = count(41);
+  if (inputCount === 0) {
+    throw walletError(400, 'TransactionInvalid');
+  }
+  const txids: string[] = [];
+  // Each txid's bytes in display order, then one hex string of them: one string per txid and nothing else.
+  const reversed = Buffer.allocUnsafe(32);
+  for (let index = 0; index < inputCount; index++) {
+    skip(32);
+    for (let byte = 0; byte < 32; byte++) {
+      reversed[byte] = raw[offset - 1 - byte];
+    }
+    txids.push(reversed.toString('hex'));
+    skip(4);
+    skip(count(1));
+    skip(4);
+  }
+  const outputCount = count(9);
+  if (outputCount === 0) {
+    throw walletError(400, 'TransactionInvalid');
+  }
+  for (let index = 0; index < outputCount; index++) {
+    skip(8);
+    skip(count(1));
+  }
+  if (segwit) {
+    let witnessed = false;
+    for (let input = 0; input < inputCount; input++) {
+      const items = count(1);
+      witnessed ||= items > 0;
+      for (let item = 0; item < items; item++) {
+        skip(count(1));
+      }
+    }
+    if (!witnessed) {
+      throw walletError(400, 'TransactionInvalid');
+    }
+  }
+  skip(4);
+  if (offset !== length) {
+    throw walletError(400, 'TransactionInvalid');
+  }
+  return txids;
+}
+
 export function parseTransactionHex(hex: string): Buffer {
   if (typeof hex !== 'string' || hex.length === 0 || hex.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(hex)) {
     throw walletError(400, 'TransactionInvalid');

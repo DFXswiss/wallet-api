@@ -89,7 +89,8 @@ export class ChainService {
    * addresses the sync service does not watch yet are added for it and answered as `syncing` (409
    * `TooManyAddresses` beyond the cap of the account or the waiting-request cap, `MAX_WAITING_REQUESTS`; see
    * `requestWatchedAddresses`). Everything is read in one read-only snapshot, so balances,
-   * outputs, history, and tip are of one moment; `alongside` reads more on the same snapshot (the outbox of step 6).
+   * outputs, history, and tip are of one moment; `alongside` reads more on the same snapshot (the outbox of step 6),
+   * with the view read so far.
    */
   async account<T = undefined>(
     walletAccountId: string,
@@ -101,7 +102,7 @@ export class ChainService {
       importId?: unknown;
       scriptType?: unknown;
     },
-    alongside?: (db: Queryable, wallet: WalletSelector) => Promise<T>,
+    alongside?: (db: Queryable, wallet: WalletSelector, view: ChainAccountView) => Promise<T>,
     now: number = Date.now(),
   ): Promise<ChainAccountView & { alongside: T | undefined; receive?: ReceiveState }> {
     const network = chainNetwork(this.environment, blockchain);
@@ -153,8 +154,8 @@ export class ChainService {
       const rows = await chain.addresses(blockchain, read);
       const utxos = await chain.utxos(blockchain, read);
       const history = await chain.history(blockchain, read, historyLimit + 1);
-      const extra = alongside ? await alongside(db, wallet) : undefined;
       const view = buildChainAccountView({ blockchain, addresses, tip, rows, utxos, history, historyLimit, now });
+      const extra = alongside ? await alongside(db, wallet, view) : undefined;
       return { ...view, alongside: extra };
     });
     if (!ordered) {
@@ -190,7 +191,7 @@ export class ChainService {
 
   /**
    * Fast, normal, and slow fee rates from `btc_fee_estimate`. Estimates older than 2 minutes are answered with
-   * `stale: true`; without estimates the testnet and regtest fallback rates answer outside prd, else 503
+   * `stale: true`; without estimates the fallback rates of a test network answer, in every environment alike, else 503
    * `FeeEstimatesUnavailable`. While the feature `customFeeRate` is on, `custom` adds the bounds of a custom fee rate
    * from the same rates ({@link customFeeRateLimits}); while it is off, the answer is as before the feature.
    */
@@ -204,7 +205,7 @@ export class ChainService {
       const stale = now.getTime() - row.syncedAt.getTime() > FEE_STALE_AFTER_MS;
       return this.withFeatures({ blockchain, source: 'sync', unit: 'sat/vB', rates, syncedAt, stale }, row);
     }
-    if (network.feeFallback && this.environment !== undefined && this.environment !== 'prd') {
+    if (network.feeFallback) {
       return this.withFeatures(
         { blockchain, source: 'fallback', unit: 'sat/vB', rates: { ...network.feeFallback }, syncedAt, stale: false },
         row,

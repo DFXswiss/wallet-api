@@ -2,6 +2,7 @@ import { Body, Controller, HttpCode, HttpException, Optional, Param, Post, Req, 
 import {
   ApiAcceptedResponse,
   ApiBearerAuth,
+  ApiConflictResponse,
   ApiCreatedResponse,
   ApiNoContentResponse,
   ApiOkResponse,
@@ -10,6 +11,7 @@ import {
 } from '@nestjs/swagger';
 import { Response } from 'express';
 import { AuthenticatedRequest, SessionGuard } from '../auth/session.guard';
+import { WalletErrorResponseDto } from '../common/wallet-error.dto';
 import { HistoryIds } from '../dfx-history/history-ids';
 import { BitcoinFamilyGuard } from './bitcoin-family.guard';
 import { BITCOIN_NETWORKS } from './bitcoin-network';
@@ -23,7 +25,9 @@ export const BlockchainParam = () =>
   ApiParam({
     name: 'blockchain',
     enum: Object.keys(BITCOIN_NETWORKS),
-    description: 'A Bitcoin blockchain id; `BitcoinRegtest` not on prd. Others answer 404 `EsploraNotConfigured`.',
+    description:
+      'A Bitcoin blockchain id of the environment: `Bitcoin` or `BitcoinMutinynet`; `BitcoinTestnet4` and `BitcoinRegtest` ' +
+      'only on loc. Others answer 404 `EsploraNotConfigured`.',
   });
 
 /**
@@ -100,6 +104,13 @@ export class BitcoinSendController {
   @BlockchainParam()
   @ApiOkResponse({ type: BitcoinSubmitResponseDto, description: 'Broadcast (or already confirmed).' })
   @ApiAcceptedResponse({ type: BitcoinSubmitResponseDto, description: 'Queued; the sync service keeps trying.' })
+  @ApiConflictResponse({
+    type: WalletErrorResponseDto,
+    description:
+      'Among them 409 `PaymentUnresolved` (with `prepareId`), `PaymentCancelled`, and `PaymentSpedUp` with ' +
+      '`replacedBy`, the txid of the speed-up of the payment that is in a block (feature `bitcoinSpeedUp`, in both ' +
+      'positions of its switch).',
+  })
   async submit(
     @Req() request: AuthenticatedRequest,
     @Param('blockchain') blockchain: string,
@@ -110,7 +121,7 @@ export class BitcoinSendController {
     this.submits.take(request.walletAccountId as string);
     let result: SubmitResult;
     try {
-      result = await this.send.submit(request.walletAccountId, blockchain, dto);
+      result = await this.send.submit(request.walletAccountId, blockchain, dto, request.walletSessionKey);
     } catch (error) {
       retryLater(response, error);
     }

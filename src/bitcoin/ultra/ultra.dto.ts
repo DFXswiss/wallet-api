@@ -1,6 +1,7 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { IsArray, IsBoolean, IsNumber, IsString } from 'class-validator';
+import { Allow, IsArray, IsBoolean, IsNumber, IsString } from 'class-validator';
 import { IsAbsentOr } from '../../common/is-absent-or.decorator';
+import { TransactionConfirmationDto } from '../bitcoin-submit.dto';
 import { DEFAULT_HISTORY_LIMIT, MAX_HISTORY_LIMIT } from '../account-view';
 import {
   BitcoinAddressViewDto,
@@ -219,4 +220,16 @@ export class UltraSubmitRequestDto {
   @ApiProperty({ description: 'A PSBT of the prepared payment with two valid signatures on every input, base64.' })
   @IsString()
   psbt: string;
+
+  @ApiPropertyOptional({
+    type: TransactionConfirmationDto,
+    description:
+      'Feature `transactionPasskeyConfirmation`: the passkey assertion of ' +
+      '`POST /v1/wallet/bitcoin/:blockchain/prepare/:prepareId/confirm/begin` for this prepared payment, as on ' +
+      '`POST /v1/wallet/bitcoin/:blockchain/submit`, with its refusals (403 `TransactionConfirmationRequired`, 400 ' +
+      '`TransactionConfirmationInvalid`, 429 `EmailLoginRateLimited` for an e-mail account). Ignored while the feature ' +
+      'is off.',
+  })
+  @Allow()
+  confirmation?: TransactionConfirmationDto;
 }

@@ -1,26 +1,23 @@
 # The light checks: Format, Lint, Build, Test. None of them needs a service, a database, a browser or a Docker build.
 # The heavy suites (Architecture, Sync tests, Spark tests) are in wallet-api-heavy.yml and start only by hand.
 # CI start rule (CONTRIBUTING.md): no CI before Review 1. An ordinary pull request starts no run of this workflow; the
-# gate ci-after-review-1.yml dispatches it once a Review 1 comment names the current head (workflow_dispatch with the
-# inputs pr and head). A commit pushed between the gate's check and the dispatch makes every job of the dispatched run
+# Hub of agent.dfx.swiss dispatches it once a Review 1 record names the current head (workflow_dispatch with the
+# inputs pr and head). A commit pushed between the Hub's check and the dispatch makes every job of the dispatched run
 # fail in its first step, before any checkout: a skipped required check would count as passed, so the race fails
-# closed (it costs a few seconds of a runner, only then). On a pull request the same step checks the release pair and
-# the head repository by exact names (the job condition compares them without case). That step has exactly the keys
+# closed (it costs a few seconds of a runner, only then). That step has exactly the keys
 # name, env and run, and no job here continues on error, sets defaults, a container, services or needs; job env,
-# runs-on and actions are pinned by the test. The only pull requests with
-# a run of their own are
-# the release pull requests of auto-release-pr.yaml (develop -> staging, staging -> main, head in this repository,
-# opened by github-actions[bot]), which get no review comments. Pushes to develop, staging and main run it as well.
+# runs-on and actions are pinned by the test. Pushes to develop, staging and main run it.
+# No pull_request trigger (default CI budget, CONTRIBUTING.md): the release pull requests of auto-release-pr.yaml
+# (develop -> staging, staging -> main) take the push run of their head commit, the tip of develop or staging, which
+# runs anyway and puts Format, Lint, Build and Test on exactly that commit; a pull_request run checked the same tree a
+# second time. The release pull request branch of the job condition, of the first step and of the concurrency group
+# stays as a fail-closed guard and is pinned by the test with them.
 # Runs on GitHub-hosted runners only and reads no secret; the token is read-only. Keep every run under ten minutes.
 # test/workflow-ci-start-rule.spec.ts (part of npm test) enforces the triggers, the job gate and the concurrency below.
 
 name: Wallet API CI
 
 on:
-  pull_request:
-    # Only the release pull requests: the job gate below checks the pair, the head repository and the author.
-    branches: [staging, main]
-    types: [opened, synchronize, reopened]
   push:
     branches:
       - develop
@@ -41,10 +38,11 @@ permissions:
   contents: read
 
 concurrency:
-  # One group per branch (a release pull request: per pull request number). The canceller
+  # One group per branch (the pull_request key per pull request number stays with the guard above; no trigger of this
+  # workflow uses it any more). The canceller
   # cancel-light-wallet-api-ci.yml joins the group of a branch on every push to it, so a newer commit cancels the run
   # of the older one at once, without a runner.
-  # A release pull request's key `release-pr:<number>` holds a colon, which no branch name can (git check-ref-format),
+  # The unused pull_request key `release-pr:<number>` holds a colon, which no branch name can (git check-ref-format),
   # so it never shares a group with a branch.
   group: light-wallet-api-ci-${{ github.event_name == 'pull_request' && format('release-pr:{0}', github.event.pull_request.number) || github.ref_name }}
   cancel-in-progress: true
@@ -52,8 +50,9 @@ concurrency:
 jobs:
   format:
     name: Format
-    # CI start rule (CONTRIBUTING.md): a push to develop, staging or main, a release pull request, or a dispatch (whose
-    # first step fails when its head is no longer the head of the branch).
+    # CI start rule (CONTRIBUTING.md): a push to develop, staging or main, or a dispatch (whose first step fails when
+    # its head is no longer the head of the branch). The release pull request branch of the condition is a fail-closed
+    # guard only: no trigger of this workflow starts a pull_request run.
     if: (github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/main')) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'github-actions[bot]' && ((github.event.pull_request.head.ref == 'develop' && github.event.pull_request.base.ref == 'staging') || (github.event.pull_request.head.ref == 'staging' && github.event.pull_request.base.ref == 'main'))) || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 8
@@ -214,3 +213,20 @@ jobs:
           cache: npm
       - run: npm ci --no-audit --no-fund
       - run: npm test
+      # Compares code and rows of the head with develop (CONTRIBUTING.md, "Affected tests and response times").
+      - name: Response times of the touched endpoints
+        run: |
+          if [ "${GITHUB_EVENT_NAME}" != "workflow_dispatch" ]; then
+            echo "Only the run of a pull request is checked."
+            exit 0
+          fi
+          git fetch --quiet --no-tags --unshallow origin "${GITHUB_REF}" "+refs/heads/develop:refs/remotes/origin/develop"
+          node scripts/response-times/check.js --base origin/develop
+      # Reads files and starts no test; the step above fetched develop (CONTRIBUTING.md, "Heavy test runs").
+      - name: Results of the touched heavy test runs
+        run: |
+          if [ "${GITHUB_EVENT_NAME}" != "workflow_dispatch" ]; then
+            echo "Only the run of a pull request is checked."
+            exit 0
+          fi
+          node scripts/heavy-runs/check.js --base origin/develop

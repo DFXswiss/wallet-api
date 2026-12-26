@@ -6,75 +6,123 @@
 // CoinTracking export, of the wallets
 // of an account (routes, migration `1799010000000-WalletManagement`), of the fiat balances (endpoint side in
 // test/fiat/, sync side in test/sync/dfx/, migration `1799100000000-FiatBalance`), of the reload secret of a session
-// (route, migration `1799140000000-SessionReloadSecret`), of the settings of an account and the names of its watch-only
-// wallets (routes, migration `1799170000000-WalletSettingsNames`), of the live account events (stream, listener,
-// migration `1799210000000-LiveAccountEvents`), of the speed-up of an unconfirmed transaction (routes, migration
-// `1799220000000-BitcoinSpeedUp`), and of the feature switches and
+// (route, migrations `1799140000000-SessionReloadSecret` and `1799226000000-SessionLastUse`), of the settings of an
+// account and the names of its watch-only wallets (routes, migration `1799170000000-WalletSettingsNames`), of the live
+// account events (stream, listener, migration `1799210000000-LiveAccountEvents`), of the speed-up of an unconfirmed
+// transaction (routes, migration `1799220000000-BitcoinSpeedUp`), of the e-mail login (routes, migration
+// `1799231000000-EmailLogin`), of the Waystone regtest experiment (routes, live path, sync job of its node, migrations
+// `1799240000000-WaystoneRegtest` and `1799250000000-WaystoneSharedMode`), of the destination check (test/destination/),
+// of the LNURL lookups of scan to pay (routes in test/lnurl/, resolver in test/sync/lnurl/, migration
+// `1799400000000-LnurlLookup`), and of the
+// feature switches and
 // their guard (`test/wallet-features.spec.ts`), with 100 % coverage of these modules: `npm run test:sync`. It also runs
 // the passkey database tests (`test/passkey/`), which are not counted in its coverage. The `*.db-spec.ts` tests need a
-// Postgres database that they wipe, named by SYNC_TEST_DATABASE_URL (docs/sync-service.md). `npm test` runs the
-// `*.spec.ts` tests as well, without the database.
+// Postgres database that they wipe, named by SYNC_TEST_DATABASE_URL (docs/sync-service.md). The register test of the
+// Lightning address also needs Breez's LNURL server (SPARK_LNURL_TEST_ADDRESS, `npm run lnurl:up`, docs/sync-service.md,
+// "Tests"). `npm test` runs the `*.spec.ts` tests as well, without the database.
+//
+// The job "Sync tests" of .github/workflows/wallet-api-heavy.yml runs the suite in parts, each on a runner and a
+// Postgres server of its own, named by SYNC_TEST_PART: `shard` (with `--shard=<n>/<total>`) runs every test but the
+// timing tests of the 100 ms rule (VOLUME_SPECS, the longest single test file), `volume` runs only those, so the
+// parts fit the job's time limit. A part writes its raw coverage (coverage/coverage-final.json) and checks no threshold; the job
+// merges the parts and checks the 100 % of coverageThreshold below on the whole (scripts/sync-coverage-merge.mjs).
+// Without SYNC_TEST_PART the whole suite runs in one process and checks the threshold itself.
+const VOLUME_SPECS = ['<rootDir>/test/send/bitcoin-speed-up-volume.db-spec.ts'];
+const PART = process.env.SYNC_TEST_PART;
+if (PART !== undefined && PART !== 'shard' && PART !== 'volume') {
+  throw new Error(`SYNC_TEST_PART must be shard or volume, not ${PART}`);
+}
+const COVERAGE_THRESHOLD = { global: { branches: 100, functions: 100, lines: 100, statements: 100 } };
+
 module.exports = {
   preset: 'ts-jest',
   testEnvironment: 'node',
   roots: ['<rootDir>/test'],
-  testMatch: [
-    '<rootDir>/test/sync/**/*.spec.ts',
-    '<rootDir>/test/sync/**/*.db-spec.ts',
-    '<rootDir>/test/chain/**/*.spec.ts',
-    '<rootDir>/test/chain/**/*.db-spec.ts',
-    '<rootDir>/test/send/**/*.spec.ts',
-    '<rootDir>/test/send/**/*.db-spec.ts',
-    '<rootDir>/test/price-history.spec.ts',
-    '<rootDir>/test/price-history-http.spec.ts',
-    // The fiat values of sats and of a prepared payment (feature fiatValues).
-    '<rootDir>/test/price-value.spec.ts',
-    '<rootDir>/test/wallet-lookups.spec.ts',
-    // A custom fee rate (feature customFeeRate): its bounds in a prepare and in `fees`.
-    '<rootDir>/test/custom-fee-rate.spec.ts',
-    // The next-block fee rate and the wide custom bound (feature nextBlockFee).
-    '<rootDir>/test/next-block-fee.spec.ts',
-    // The passkey database tests: full challenge pools and revocation on Postgres (the passkey modules are covered by
-    // `npm test`, not here).
-    '<rootDir>/test/passkey/**/*.db-spec.ts',
-    // M-03 part B: the encrypted secrets and the imported seeds on top of them.
-    '<rootDir>/test/encrypted-secret/**/*.spec.ts',
-    '<rootDir>/test/encrypted-secret/**/*.db-spec.ts',
-    // The central asset registry and the feature switches.
-    '<rootDir>/test/assets/**/*.db-spec.ts',
-    // The PDF receipts of chain transactions.
-    '<rootDir>/test/receipts/**/*.spec.ts',
-    '<rootDir>/test/receipts/**/*.db-spec.ts',
-    '<rootDir>/test/wallet-features.spec.ts',
-    // The fiat balances of the linked DFX account (endpoint side; the sync side is in test/sync/dfx/).
-    '<rootDir>/test/fiat/**/*.spec.ts',
-    '<rootDir>/test/fiat/**/*.db-spec.ts',
-    // The DFX account link and the merged history (endpoint side; the sync side is under test/sync/dfx/).
-    '<rootDir>/test/dfx-history/**/*.spec.ts',
-    // The pre-computed portfolio (sync job and routes).
-    '<rootDir>/test/portfolio/**/*.spec.ts',
-    '<rootDir>/test/portfolio/**/*.db-spec.ts',
-    // The business receipts of the merged history and its CoinTracking export.
-    '<rootDir>/test/business-receipts/**/*.spec.ts',
-    '<rootDir>/test/business-receipts/**/*.db-spec.ts',
-    // The wallets of an account (README, "Wallets").
-    '<rootDir>/test/wallets/**/*.spec.ts',
-    '<rootDir>/test/wallets/**/*.db-spec.ts',
-    // The reload secret of a wallet session (README, "Reload secret").
-    '<rootDir>/test/session-reload/**/*.spec.ts',
-    '<rootDir>/test/session-reload/**/*.db-spec.ts',
-    // The settings of a wallet account (README, "Wallet settings").
-    '<rootDir>/test/wallet-settings/**/*.spec.ts',
-    '<rootDir>/test/wallet-settings/**/*.db-spec.ts',
-    // The live account events (README, "Live events"): the stream, its listener, and the triggers.
-    '<rootDir>/test/live-events/**/*.spec.ts',
-    '<rootDir>/test/live-events/**/*.db-spec.ts',
-  ],
+  testMatch:
+    PART === 'volume'
+      ? VOLUME_SPECS
+      : [
+          '<rootDir>/test/sync/**/*.spec.ts',
+          '<rootDir>/test/sync/**/*.db-spec.ts',
+          '<rootDir>/test/chain/**/*.spec.ts',
+          '<rootDir>/test/chain/**/*.db-spec.ts',
+          '<rootDir>/test/send/**/*.spec.ts',
+          '<rootDir>/test/send/**/*.db-spec.ts',
+          '<rootDir>/test/price-history.spec.ts',
+          '<rootDir>/test/price-history-http.spec.ts',
+          // The fiat values of sats and of a prepared payment (feature fiatValues).
+          '<rootDir>/test/price-value.spec.ts',
+          '<rootDir>/test/wallet-lookups.spec.ts',
+          // A custom fee rate (feature customFeeRate): its bounds in a prepare and in `fees`.
+          '<rootDir>/test/custom-fee-rate.spec.ts',
+          // The next-block fee rate and the wide custom bound (feature nextBlockFee).
+          '<rootDir>/test/next-block-fee.spec.ts',
+          // The switches of the wallet networks (README.md, "Wallet networks"): the answers of the portfolio, the
+          // history, the receipts, the destination check and the wallet routes while a network is off.
+          '<rootDir>/test/wallet-networks.spec.ts',
+          '<rootDir>/test/wallet-networks-scan-to-pay.spec.ts',
+          '<rootDir>/test/wallet-network-wiring.spec.ts',
+          // The passkey database tests: full challenge pools and revocation on Postgres (the passkey modules are covered by
+          // `npm test`, not here).
+          '<rootDir>/test/passkey/**/*.db-spec.ts',
+          // M-03 part B: the encrypted secrets and the imported seeds on top of them.
+          '<rootDir>/test/encrypted-secret/**/*.spec.ts',
+          '<rootDir>/test/encrypted-secret/**/*.db-spec.ts',
+          // The central asset registry and the feature switches.
+          '<rootDir>/test/assets/**/*.db-spec.ts',
+          // The PDF receipts of chain transactions.
+          '<rootDir>/test/receipts/**/*.spec.ts',
+          '<rootDir>/test/receipts/**/*.db-spec.ts',
+          '<rootDir>/test/wallet-features.spec.ts',
+          // The test profile of a local run (WALLET_LOC_PROFILE): the switches of the sync modules.
+          '<rootDir>/test/loc-profile.spec.ts',
+          // The fiat balances of the linked DFX account (endpoint side; the sync side is in test/sync/dfx/).
+          '<rootDir>/test/fiat/**/*.spec.ts',
+          // The own Lightning address (step L1 of docs/lightning-address.md).
+          '<rootDir>/test/lightning-address/**/*.spec.ts',
+          '<rootDir>/test/lightning-address/**/*.db-spec.ts',
+          '<rootDir>/test/fiat/**/*.db-spec.ts',
+          // The destination check of the send field.
+          '<rootDir>/test/destination/**/*.spec.ts',
+          // The LNURL lookups of scan to pay (endpoint side; the sync side is under test/sync/lnurl/).
+          '<rootDir>/test/lnurl/**/*.spec.ts',
+          // The DFX account link and the merged history (endpoint side; the sync side is under test/sync/dfx/).
+          '<rootDir>/test/dfx-history/**/*.spec.ts',
+          // The pre-computed portfolio (sync job and routes).
+          '<rootDir>/test/portfolio/**/*.spec.ts',
+          '<rootDir>/test/portfolio/**/*.db-spec.ts',
+          // The business receipts of the merged history and its CoinTracking export.
+          '<rootDir>/test/business-receipts/**/*.spec.ts',
+          '<rootDir>/test/business-receipts/**/*.db-spec.ts',
+          // The wallets of an account (README, "Wallets").
+          '<rootDir>/test/wallets/**/*.spec.ts',
+          '<rootDir>/test/wallets/**/*.db-spec.ts',
+          // The reload secret of a wallet session (README, "Reload secret").
+          '<rootDir>/test/session-reload/**/*.spec.ts',
+          '<rootDir>/test/session-reload/**/*.db-spec.ts',
+          // The settings of a wallet account (README, "Wallet settings").
+          '<rootDir>/test/wallet-settings/**/*.spec.ts',
+          '<rootDir>/test/wallet-settings/**/*.db-spec.ts',
+          // The live account events (README, "Live events"): the stream, its listener, and the triggers.
+          '<rootDir>/test/live-events/**/*.spec.ts',
+          '<rootDir>/test/live-events/**/*.db-spec.ts',
+          // The e-mail login (README, "E-mail login"): its routes, keys, throttle, and table.
+          '<rootDir>/test/email-login/**/*.spec.ts',
+          '<rootDir>/test/email-login/**/*.db-spec.ts',
+          // The Waystone regtest experiment (README, "Waystone regtest experiment"): its routes, the live path and its table;
+          // the sync job of its node is under test/sync/waystone/.
+          '<rootDir>/test/waystone/**/*.spec.ts',
+          '<rootDir>/test/waystone/**/*.db-spec.ts',
+        ],
   moduleFileExtensions: ['ts', 'js', 'json'],
   clearMocks: true,
   collectCoverage: true,
   collectCoverageFrom: [
     'src/sync/**/*.ts',
+    // The Spark simulator and the hermetic sync service: test code the default build never compiles (only the Docker
+    // stage `e2e` ships it), held to the same coverage as the sync service.
+    'test/support/spark-simulator/**/*.ts',
+    'test/support/sync-hermetic.ts',
     'src/database/**/*.ts',
     // Steps 3 and 5: the Bitcoin read routes from the database.
     'src/bitcoin/chain/**/*.ts',
@@ -112,6 +160,10 @@ module.exports = {
     'src/bitcoin/bitcoin-send.controller.ts',
     'src/bitcoin/bitcoin-send.service.ts',
     'src/bitcoin/bitcoin-send.store.ts',
+    // The confirmation of each signed payment (feature transactionPasskeyConfirmation).
+    'src/bitcoin/transaction-confirmations.ts',
+    'src/bitcoin/transaction-confirmation.controller.ts',
+    'src/bitcoin/confirmation-begin-limiter.ts',
     // Cancelling a payment with a replacement (feature bitcoinCancel).
     'src/bitcoin/bitcoin-cancel.ts',
     'src/bitcoin/bitcoin-cancel.controller.ts',
@@ -120,6 +172,9 @@ module.exports = {
     'src/bitcoin/bitcoin-speed-up.ts',
     'src/bitcoin/bitcoin-speed-up.controller.ts',
     'src/migrations/1799220000000-BitcoinSpeedUp.ts',
+    // A payment that pays a DFX sale: its sale with the payment, in the account answer and the merged history.
+    'src/bitcoin/bitcoin-sale.ts',
+    'src/migrations/1799230000000-BitcoinSale.ts',
     // Fee rates in 0.1 sat/vB steps in the prepared payments.
     'src/migrations/1799170000000-FractionalFeeRate.ts',
     // The mempool fee histogram of the next-block rate (feature nextBlockFee).
@@ -128,13 +183,17 @@ module.exports = {
     'src/bitcoin/hardware-wallet.ts',
     // Step 4: the price routes (endpoint side).
     'src/prices/**/*.ts',
-    // Step 7: the lookups that wait for their sync.
+    // Step 7: the lookups; the LNURL lookups of scan to pay are answered from `lnurl_lookup`.
     'src/config/wallet-lookups.ts',
-    'src/lnurl/lnurl.service.ts',
+    'src/config/lnurl-hosts.ts',
+    'src/lnurl/**/*.ts',
+    'src/migrations/1799400000000-LnurlLookup.ts',
     'src/ens/ens.service.ts',
     // The central asset registry and the feature switches.
     'src/assets/**/*.ts',
     'src/migrations/1798741200000-AssetRegistry.ts',
+    // Mutinynet, the test network of the hosted environments, in the registry.
+    'src/migrations/1799283000000-BitcoinMutinynet.ts',
     // The PDF receipts of chain transactions (from the database).
     'src/receipts/**/*.ts',
     'src/bitcoin/receipt/**/*.ts',
@@ -143,6 +202,8 @@ module.exports = {
     // The fiat balances: the tables on the DFX link of the DFX history, and the route.
     'src/migrations/1799100000000-FiatBalance.ts',
     'src/fiat/**/*.ts',
+    // The destination check of the send field (its BOLT11 decoder is covered by `npm run test:spark`).
+    'src/destination/**/*.ts',
     // The pre-computed portfolio (endpoint side; the sync job is under src/sync/).
     'src/portfolio/**/*.ts',
     'src/migrations/1798800000000-PortfolioHistory.ts',
@@ -156,17 +217,35 @@ module.exports = {
     // The reload secret of a wallet session.
     'src/session-reload/**/*.ts',
     'src/migrations/1799140000000-SessionReloadSecret.ts',
+    // The last use of a session: the idle limit of its reload secret.
+    'src/migrations/1799226000000-SessionLastUse.ts',
     // The settings of a wallet account and the names of its watch-only wallets.
     'src/wallet-settings/**/*.ts',
     'src/migrations/1799170000000-WalletSettingsNames.ts',
+    // The expert mode and the network mode of a wallet account.
+    'src/migrations/1799284000000-WalletExpertNetworkMode.ts',
     // The opaque ids of the merged history (feature opaqueHistoryIds; the module is under src/dfx-history/).
     'src/migrations/1799172400000-OpaqueHistoryId.ts',
     // The live account events: the stream, its listener, and the triggers that notify.
     'src/live-events/**/*.ts',
     'src/migrations/1799210000000-LiveAccountEvents.ts',
+    // The e-mail login: its routes, keys, throttle, secrets, and table.
+    'src/email-login/**/*.ts',
+    'src/config/email-login-secrets.ts',
+    'src/migrations/1799231000000-EmailLogin.ts',
+    // The Waystone regtest experiment: its routes, the live path, and its tables (the sync job is under src/sync/).
+    'src/waystone/**/*.ts',
+    'src/migrations/1799240000000-WaystoneRegtest.ts',
+    // Its shared DEV mode: the scanned blocks and the submissions of the payments.
+    'src/migrations/1799250000000-WaystoneSharedMode.ts',
+    'src/migrations/1799260000000-WaystoneQueueCheck.ts',
+    // The welcome grant of the shared DEV mode, the stable live address and the incoming outputs.
+    'src/migrations/1799270000000-WaystoneWelcomeGrant.ts',
+    // The triple key of the DFX test network v2: the hard cut of the shared mode.
+    'src/migrations/1799280000000-WaystoneTripleKey.ts',
   ],
   // The regtest integration tests run on their own: `npm run test:sync:regtest`.
-  testPathIgnorePatterns: ['/node_modules/', '<rootDir>/test/sync/regtest/'],
-  coverageReporters: ['text', 'text-summary'],
-  coverageThreshold: { global: { branches: 100, functions: 100, lines: 100, statements: 100 } },
+  testPathIgnorePatterns: ['/node_modules/', '<rootDir>/test/sync/regtest/', ...(PART === 'shard' ? VOLUME_SPECS : [])],
+  coverageReporters: PART === undefined ? ['text', 'text-summary'] : ['json', 'text-summary'],
+  coverageThreshold: PART === undefined ? COVERAGE_THRESHOLD : {},
 };

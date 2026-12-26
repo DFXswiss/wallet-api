@@ -33,10 +33,16 @@ import {
   WatchedStatus,
 } from './bitcoin-send.store';
 import { cancellationState, cancelRefusal, replacementFee, vsizeOf } from './bitcoin-cancel';
+import { BitcoinSale, parseSale, storedSale } from './bitcoin-sale';
 import type { HistoryView, UtxoView } from './account-view';
 import {
+  SpeedUpParents,
   childInputs,
+  historyAncestryUnknown,
+  historyTooManyAncestors,
   historyWithSpeedUp,
+  packageRate,
+  reachedPackageRate,
   parentStateRefusal,
   paysOneOf,
   planChildPaysForParent,
@@ -96,6 +102,7 @@ import {
   parseRawTransaction,
   parseTransactionHex,
 } from './raw-transaction';
+import { BitcoinConfirmationTarget, CheckedConfirmation, TransactionConfirmations } from './transaction-confirmations';
 
 // The tip row must be at most MAX_TIP_AGE_MS old and the index at most MAX_INDEX_LAG_BLOCKS behind its node; more,
 // and its outputs may already be spent. The read routes use the same limits for `complete`.
@@ -126,6 +133,11 @@ export const OUTGOING_RECENT_MS = 7 * 24 * 60 * 60 * 1000;
 
 /** Outgoing transactions in one account view. */
 export const MAX_OUTGOING_IN_VIEW = 50;
+/**
+ * Sales an account answer reads for the `sale` of its history rows (README.md "Sales"): at least as many as history rows
+ * it answers at most ({@link MAX_HISTORY_LIMIT}), so every row of a sale in the answer finds its sale.
+ */
+export const MAX_SALES_IN_VIEW = 1000;
 
 /** How long submit waits on the database for the broadcaster's first result, and how often it looks. */
 export type SubmitTiming = { waitMs: number; pollMs: number };
@@ -163,7 +175,7 @@ export function parseAmount(raw: unknown): number | 'max' {
 }
 
 // The network of a sending route follows the rule of the database read routes (`chainNetwork` of step 3): a known
-// Bitcoin network, `BitcoinRegtest` only on stg, dev, and loc, otherwise 404 `EsploraNotConfigured`. A known network
+// Bitcoin network of the environment (`bitcoinBlockchainsOf`), otherwise 404 `EsploraNotConfigured`. A known network
 // the sync service does not sync has no tip row and answers 503 `ChainSyncStale`. The spending addresses are decoded
 // like the wallet addresses of `account` (`decodeWalletAddresses`).
 
@@ -413,8 +425,9 @@ function speedUpFields(
     replacesTxid: row.replacesTxid ?? null,
     cancelStatus: row.cancelStatus ?? null,
     currentStatus: row.currentStatus ?? row.status,
-    // A live prepared payment of the account on an output of it counts as well, as for the route.
-    hasDescendant: row.hasDescendant === true || row.preparedDescendant === true,
+    // A live prepared payment of the account on an output of it, and a stored mempool spend of an output of its live
+    // version, count as well, as for the route.
+    hasDescendant: row.hasDescendant === true || row.preparedDescendant === true || row.spentOnward === true,
     signals: signalsFromHex(row.signalHex),
   });
   // At the version limit the route refuses the next speed-up (`versionChain`), after the refusals above.
@@ -467,6 +480,7 @@ export function outgoingView(row: OutgoingRow, cancelEnabled = false, speedUpEna
             reason: state === 'failed' ? (row.cancelError ?? null) : null,
           },
     ...(speedUpEnabled ? speedUpFields(row) : {}),
+    sale: storedSale(row.sale),
   };
 }
 
@@ -488,6 +502,8 @@ export class BitcoinSendService {
     private readonly features?: WalletFeatures,
     // The stored prices for `fiat` of prepare (feature `fiatValues`, PricesModule provides it); without it no `fiat`.
     @Optional() private readonly prices?: PriceValueService,
+    // The check of a transaction confirmation (feature `transactionPasskeyConfirmation`, BitcoinModule provides it).
+    @Optional() private readonly confirmationCheck?: TransactionConfirmations,
   ) {
     this.timing = timing ?? DEFAULT_SUBMIT_TIMING;
   }
@@ -516,6 +532,8 @@ export class BitcoinSendService {
       throw walletError(422, 'DestinationIsOwnAddress');
     }
     const amount = parseAmount(dto.amount);
+    // The DFX sale the payment pays (README.md "Sales"), checked before anything is read: 400 `SaleInvalid`.
+    const sale = parseSale(dto.sale);
     // A cheap, unlocked look first; the locked count below stays the binding check. It leaves out the prepares this
     // one replaces, as the locked count runs after their release.
     const replaced = { blockchain, addresses: wallet.map((decoded) => decoded.address) };
@@ -644,6 +662,7 @@ export class BitcoinSendService {
         fee: selection.fee,
         feeRate,
         ttlMs: PREPARE_TTL_MS,
+        sale,
       });
 
       return {
@@ -721,6 +740,33 @@ export class BitcoinSendService {
   }
 
   /**
+   * The prepared payment a transaction confirmation is begun for (feature `transactionPasskeyConfirmation`): any live,
+   * unsubmitted prepared payment of the account on this blockchain, single-key, a cancelling replacement or DFX Ultra.
+   * 404 `PrepareNotFound`, 409 `PrepareAlreadySubmitted`, 410 `PrepareExpired` (also when it was released).
+   */
+  async confirmationTarget(
+    walletAccountId: string,
+    blockchain: string,
+    prepareId: string,
+  ): Promise<BitcoinConfirmationTarget> {
+    chainNetwork(this.environment, blockchain);
+    if (!UUID_PATTERN.test(prepareId)) {
+      throw walletError(404, 'PrepareNotFound');
+    }
+    const record = await this.store.findConfirmable(prepareId, walletAccountId, blockchain);
+    if (!record) {
+      throw walletError(404, 'PrepareNotFound');
+    }
+    if (record.submittedAt) {
+      throw walletError(409, 'PrepareAlreadySubmitted');
+    }
+    if (!record.live) {
+      throw walletError(410, 'PrepareExpired');
+    }
+    return { blockchain, prepareId: record.id, txid: record.txid };
+  }
+
+  /**
    * Checks the signed transaction against the prepared payment and queues it for the broadcaster (one database
    * transaction, under the spend lock). Then waits up to {@link DEFAULT_SUBMIT_TIMING} on the database for the
    * broadcaster's first result: 200 `broadcast` (or `confirmed`), 202 `queued`, 422 `BroadcastRejected`, 502
@@ -729,7 +775,12 @@ export class BitcoinSendService {
    * account answers 409 `PaymentUnresolved`; an input from an out-of-date version of a payment (a replacement of it is
    * out) 410 `PrepareExpired`.
    */
-  async submit(walletAccountId: string, blockchain: string, dto: BitcoinSubmitRequestDto): Promise<SubmitResult> {
+  async submit(
+    walletAccountId: string,
+    blockchain: string,
+    dto: BitcoinSubmitRequestDto,
+    sessionKey?: string,
+  ): Promise<SubmitResult> {
     const network = chainNetwork(this.environment, blockchain);
     // A prepareId that is not a UUID can never name a prepared payment.
     if (typeof dto.prepareId !== 'string' || !UUID_PATTERN.test(dto.prepareId)) {
@@ -783,6 +834,21 @@ export class BitcoinSendService {
         body: { txid: record.txid, prepareId: record.id, status: 'broadcast', alreadySubmitted: true },
       };
     }
+    // Feature `transactionPasskeyConfirmation`: a fresh passkey assertion of this account and session for exactly this
+    // prepared payment, checked after the answers of an already submitted payment above (a retry needs no second
+    // ceremony) and used up below in the transaction that queues it. Null while the feature is off. A retry whose
+    // earlier attempt queued the payment (and used its confirmation up) after the read above is answered like a repeat.
+    const checked = await this.confirmationOrQueued(
+      walletAccountId,
+      sessionKey,
+      { blockchain, prepareId: record.id, txid: record.txid },
+      dto.confirmation,
+    );
+    // `=== true`: without strictNullChecks a truthiness test does not narrow the union.
+    if (checked.queued === true) {
+      return this.answer(blockchain, record, true);
+    }
+    const confirmed = checked.confirmed;
     // Expiry is checked under the locks only: a parallel submit of the same payment that is still queuing it must be
     // answered with its row, never with 410. Under the account's lock too, in the order prepare takes them (account,
     // then blockchain): deleting an imported seed and `cancel` hold that lock while they release unsubmitted prepares,
@@ -827,7 +893,7 @@ export class BitcoinSendService {
         if (!(speedUp ? this.speedUpEnabled : this.cancelEnabled)) {
           throw WalletErrors.walletFeatureDisabled();
         }
-        const payment = await spend.lockOutgoing(locked.replacesTxid, walletAccountId, locked.id);
+        const payment = await spend.lockOutgoing(locked.replacesTxid, walletAccountId, locked.id, speedUp);
         if (payment) {
           await lockPaymentRow(spend, payment, walletAccountId);
         }
@@ -839,7 +905,7 @@ export class BitcoinSendService {
                 replacesTxid: payment.replacesTxid,
                 cancelStatus: payment.cancelStatus,
                 currentStatus: payment.currentStatus as OutgoingStatus,
-                hasDescendant: payment.hasDescendant || payment.preparedDescendant,
+                hasDescendant: payment.hasDescendant || payment.preparedDescendant || payment.spentOnward === true,
                 signals: signalsFromHex(payment.paymentRawHex),
               })
             : cancelRefusal({
@@ -872,6 +938,7 @@ export class BitcoinSendService {
         walletAccountId,
         locked.inputs.map((input) => input.address),
       );
+      await spend.useConfirmation(confirmed);
       const destination = locked.outputs.find((output) => output.kind === 'destination') as BitcoinPreparedOutput;
       return spend.queue({
         blockchain,
@@ -886,6 +953,62 @@ export class BitcoinSendService {
       });
     });
     return this.answer(blockchain, record, !queued);
+  }
+
+  /**
+   * The check of a transaction confirmation (`TransactionConfirmations.check`), for every route that queues a signed
+   * payment (this submit, the Ultra submit, and any later one: call `confirmationOrQueued` after the answers of an
+   * already queued payment, answer `if (checked.queued === true)` like a repeat - `=== true`, because without
+   * strictNullChecks a truthiness test does not narrow the union -, then pass `checked.confirmed` to
+   * `spend.useConfirmation` right before `spend.queue`). A service built without the check (a
+   * test that does not name it) refuses every signed submit while the feature is on, so the check can never be skipped
+   * by leaving it out; while the feature is off it answers null, as without the feature.
+   */
+  async confirmationOf(
+    walletAccountId: string,
+    sessionKey: string | undefined,
+    target: BitcoinConfirmationTarget,
+    confirmation: unknown,
+  ): Promise<CheckedConfirmation | null> {
+    if (this.confirmationCheck) {
+      return this.confirmationCheck.check(walletAccountId, sessionKey, target, confirmation);
+    }
+    if (this.features?.isEnabled('transactionPasskeyConfirmation') === true) {
+      throw walletError(
+        confirmation === undefined || confirmation === null ? 403 : 400,
+        confirmation === undefined || confirmation === null
+          ? 'TransactionConfirmationRequired'
+          : 'TransactionConfirmationInvalid',
+      );
+    }
+    return null;
+  }
+
+  /**
+   * {@link confirmationOf} for a submit that read no outgoing row of its payment before: when the check refuses (403
+   * `TransactionConfirmationRequired`, 400 `TransactionConfirmationInvalid`), the row is read again. An earlier attempt
+   * of the same payment that was still running (a retry after an unknown outcome) may have queued it meanwhile and used
+   * its confirmation up in that transaction; then the payment is queued and the submit answers it like a repeat
+   * (`queued: true`) instead of refusing. Without such a row the refusal stands.
+   */
+  async confirmationOrQueued(
+    walletAccountId: string,
+    sessionKey: string | undefined,
+    target: BitcoinConfirmationTarget,
+    confirmation: unknown,
+  ): Promise<{ queued: true } | { queued: false; confirmed: CheckedConfirmation | null }> {
+    try {
+      return { queued: false, confirmed: await this.confirmationOf(walletAccountId, sessionKey, target, confirmation) };
+    } catch (error) {
+      const code = error instanceof HttpException ? (error.getResponse() as { code?: unknown }).code : undefined;
+      if (
+        (code === 'TransactionConfirmationRequired' || code === 'TransactionConfirmationInvalid') &&
+        (await this.store.outgoingOfPrepare(target.blockchain, target.prepareId, walletAccountId))
+      ) {
+        return { queued: true };
+      }
+      throw error;
+    }
   }
 
   /**
@@ -961,17 +1084,53 @@ export class BitcoinSendService {
   }
 
   /**
+   * Feature `bitcoinSpeedUp`: what the incoming route reads of the unconfirmed history rows of `view` that are not
+   * outgoing, on `db` when given, for {@link historyWithSpeedUp}: `stale`, `tooManyAncestors` and `ancestryUnknown`
+   * ({@link SpeedUpParents}). Undefined, and nothing read, while it is off.
+   */
+  async speedUpParents(
+    blockchain: string,
+    view: { history: readonly HistoryView[] },
+    db?: Queryable,
+  ): Promise<SpeedUpParents | undefined> {
+    if (!this.speedUpEnabled) {
+      return undefined;
+    }
+    const txids = view.history.filter((entry) => !entry.confirmed && entry.direction !== 'outgoing').map((e) => e.txid);
+    const { stale, ancestors, cutOff } = await this.store.speedUpParents(blockchain, txids, MAX_ANCESTOR_COUNT, db);
+    // A walk the store did not finish within the bounds all rows of this answer share is not known in full: the row
+    // says `AncestryUnknown`, unless what it found is beyond the limits already (then it is beyond them in full too);
+    // `historyWithSpeedUp` answers `ParentReplaced` and `OutputAlreadySpent` before either.
+    const unfinished = new Set(cutOff ?? []);
+    return {
+      stale: new Set(stale),
+      tooManyAncestors: new Set(
+        [...ancestors].filter(([, found]) => historyTooManyAncestors(found)).map(([txid]) => txid),
+      ),
+      ancestryUnknown: new Set(
+        [...ancestors]
+          .filter(
+            ([txid, found]) =>
+              historyAncestryUnknown(found) || (unfinished.has(txid) && !historyTooManyAncestors(found)),
+          )
+          .map(([txid]) => txid),
+      ),
+    };
+  }
+
+  /**
    * Feature `bitcoinSpeedUp`: the history rows of an account answer with `speedUp` and `replacementKind`
    * ({@link historyWithSpeedUp}) while it is on, an output in `reserved` ({@link speedUpReservations}) counting as taken
-   * as for the route; while it is off they are answered as they are.
+   * and `parents` ({@link speedUpParents}) read as for the route; while it is off they are answered as they are.
    */
   historyWithSpeedUp<T extends { history: HistoryView[]; utxos: UtxoView[] }>(
     view: T,
     outgoing: readonly BitcoinOutgoingDto[],
     reserved: ReadonlySet<string> = new Set(),
+    parents?: SpeedUpParents,
   ): T {
     return this.speedUpEnabled
-      ? { ...view, history: historyWithSpeedUp(view.history, outgoing, view.utxos, reserved) }
+      ? { ...view, history: historyWithSpeedUp(view.history, outgoing, view.utxos, reserved, parents) }
       : view;
   }
 
@@ -993,8 +1152,18 @@ export class BitcoinSendService {
       MAX_OUTGOING_IN_VIEW,
       importId,
       db,
+      // Feature `bitcoinSpeedUp`: `spentOnward` is read only while it is on.
+      this.speedUpEnabled,
     );
     return rows.map((row) => outgoingView(row, this.cancelEnabled, this.speedUpEnabled));
+  }
+
+  /**
+   * The sales of the account's sent transactions of the blockchain by txid (README.md "Sales"), read on `db` when given
+   * (the read snapshot of `account`), for the `sale` of its history rows.
+   */
+  sales(walletAccountId: string, blockchain: string, db?: Queryable): Promise<Map<string, BitcoinSale>> {
+    return this.store.salesOfAccount(walletAccountId, blockchain, MAX_SALES_IN_VIEW, db);
   }
 
   private get cancelEnabled(): boolean {
@@ -1228,19 +1397,20 @@ export class BitcoinSendService {
     }
 
     const prepared = await this.store.underSpendLock(blockchain, walletAccountId, async (tx) => {
-      const payment = await tx.lockOutgoing(txid, walletAccountId);
+      const payment = await tx.lockOutgoing(txid, walletAccountId, null, true);
       if (!payment) {
         throw walletError(404, 'PaymentNotFound');
       }
       await lockPaymentRow(tx, payment, walletAccountId);
       // A payment of the account prepared on an output of the payment (its change, `includeUnconfirmed`) and not
-      // submitted yet counts as a descendant: the speed-up would leave it without its input. Checked again at submit.
+      // submitted yet counts as a descendant: the speed-up would leave it without its input. So does a stored mempool
+      // transaction that spends an output of the live version (also one sent outside this service). Checked again at submit.
       const refusal = speedUpRefusal({
         status: payment.status,
         replacesTxid: payment.replacesTxid,
         cancelStatus: payment.cancelStatus,
         currentStatus: payment.currentStatus as OutgoingStatus,
-        hasDescendant: payment.hasDescendant || payment.preparedDescendant,
+        hasDescendant: payment.hasDescendant || payment.preparedDescendant || payment.spentOnward === true,
         signals: signalsFromHex(payment.paymentRawHex),
       });
       if (refusal) {
@@ -1276,7 +1446,7 @@ export class BitcoinSendService {
         [...new Set(payment.inputs.map((input) => input.txid))],
         MAX_ANCESTOR_COUNT,
       );
-      // The PSBT carries the previous transaction of every input (Review 2, F2): what the live version's inputs carry
+      // The PSBT carries the previous transaction of every input: what the live version's inputs carry
       // counts against the bound of prepare first, the added coins get the rest.
       const livePrevious = await tx.previousTransactions([...new Set(payment.inputs.map((input) => input.txid))]);
       const liveBytes = payment.inputs.reduce((sum, input) => sum + (livePrevious.get(input.txid)?.length ?? 0) / 2, 0);
@@ -1291,6 +1461,8 @@ export class BitcoinSendService {
         candidates,
         previousBytesBudget: MAX_PREVIOUS_TRANSACTIONS_BYTES - liveBytes,
         ancestors,
+        // Above the bounds of a custom fee rate a prepare answers FeeRateOutOfRange: the search for `min` stops there.
+        maxFeeRate: feeRateLimits.max,
       });
       const inputs: BitcoinPreparedInput[] = [...payment.inputs, ...plan.added].map(
         ({ txid: inputTxid, vout, value, address }) => ({ txid: inputTxid, vout, value, address }),
@@ -1385,9 +1557,12 @@ export class BitcoinSendService {
         changeAddress: plan.change > 0 ? change.address : null,
         changeAddedToFee: plan.changeAddedToFee,
         currentFee,
-        currentFeeRate: feeRateOf(currentFee, currentVsize),
+        // The rate of the live version with the unconfirmed ancestors it pays for, from which `FeeRateTooLow` counts.
+        currentFeeRate: packageRate(currentFee, currentVsize, ancestors),
         fee: plan.fee,
         feeRate: replacementRate,
+        // Rounded down, a rate the replacement reaches; `currentFeeRate` is rounded up.
+        packageFeeRate: reachedPackageRate(plan.fee, plan.vsize, ancestors),
         additionalFee: plan.fee - currentFee,
         remaining: plan.change,
         vsize: plan.vsize,
@@ -1460,6 +1635,11 @@ export class BitcoinSendService {
       if (sent) {
         throw walletError(409, 'ParentIsOutgoingPayment');
       }
+      // An out-of-date version of a payment (one its sender in this service sped up or cancelled) leaves the mempool
+      // once its replacement is accepted, and a child of it with it.
+      if ((await tx.staleInputs([txid])).length > 0) {
+        throw walletError(409, 'ParentReplaced');
+      }
       const unresolved = await tx.unresolved(walletAccountId);
       if (unresolved) {
         throw paymentUnresolved(unresolved);
@@ -1475,17 +1655,19 @@ export class BitcoinSendService {
       if (unspent.length === 0) {
         throw walletError(409, 'OutputAlreadySpent');
       }
-      // The PSBT carries the parent once per input: as many of its outputs as fit the bound of prepare (Review 2, F2).
+      // The PSBT carries the parent once per input: as many of its outputs as fit the bound of prepare.
       const free = childInputs(
         unspent,
         (parent as ParentTransaction).rawHex.length / 2,
         MAX_PREVIOUS_TRANSACTIONS_BYTES,
       );
       const ancestors = await tx.mempoolAncestors([txid], MAX_ANCESTOR_COUNT);
-      if ([...ancestors.values()].some((ancestor) => ancestor.unknownParents === true)) {
-        throw walletError(422, 'AncestryUnknown');
-      }
-      const plan = planChildPaysForParent({ inputValues: free.map((output) => output.value), feeRate, ancestors });
+      const plan = planChildPaysForParent({
+        inputValues: free.map((output) => output.value),
+        feeRate,
+        parentTxid: txid,
+        ancestors,
+      });
       const destination = decodeWalletAddress(network, free[0].address);
       const inputs: BitcoinPreparedInput[] = free.map(({ txid: inputTxid, vout, value, address }) => ({
         txid: inputTxid,
@@ -1550,9 +1732,9 @@ export class BitcoinSendService {
         destination: destination.address,
         amount: plan.value,
         currentFee: plan.currentFee,
-        currentFeeRate: feeRateOf(plan.currentFee, plan.currentVsize),
+        currentFeeRate: plan.currentFeeRate,
         fee: plan.fee,
-        feeRate: feeRateOf(plan.currentFee + plan.fee, plan.currentVsize + plan.vsize),
+        feeRate: plan.feeRate,
         additionalFee: plan.fee,
         remaining: plan.value,
         vsize: plan.vsize,
@@ -1766,8 +1948,8 @@ export class BitcoinSendService {
 
   /**
    * The fee rates from `btc_fee_estimate`: 503 `FeeEstimatesStale` when the row is missing or older than
-   * {@link MAX_FEE_AGE_MS}; without any estimate the fallback rates of regtest and testnet4 outside `prd`, else 503
-   * `FeeEstimatesUnavailable`.
+   * {@link MAX_FEE_AGE_MS}; without any estimate the fallback rates of a test network (Mutinynet, and testnet4 and
+   * regtest on `loc`), in every environment alike, else 503 `FeeEstimatesUnavailable`.
    */
   private async feeRates(network: BitcoinNetwork): Promise<FeeRates> {
     const stored = await this.store.feeEstimates(network.blockchain);
@@ -1778,7 +1960,7 @@ export class BitcoinSendService {
     if (rates) {
       return rates;
     }
-    if (network.feeFallback && this.environment !== undefined && this.environment !== 'prd') {
+    if (network.feeFallback) {
       return { ...network.feeFallback };
     }
     throw walletError(503, 'FeeEstimatesUnavailable');

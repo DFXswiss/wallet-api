@@ -26,6 +26,8 @@ import { WalletSettingsLimiter } from '../src/wallet-settings/wallet-settings.li
 import { WalletSettingsService } from '../src/wallet-settings/wallet-settings.service';
 import { allFamiliesOff, allFamiliesOn } from './wallet-families.fixtures';
 import { featuresWith } from './wallet-features.fixtures';
+import { WalletNetworks } from '../src/config/wallet-networks';
+import { allNetworksOn } from './wallet-networks.fixtures';
 
 // The routes whose answer is `Cache-Control: no-store` (a static `@Header`). Nest sets that header only after the
 // guards pass, so their refusals get it from the exception filter, which sets it on every error answer (README.md,
@@ -73,6 +75,8 @@ const ROUTES: { name: string; method: 'GET' | 'POST'; path: string; off: string 
   { name: 'GET settings', method: 'GET', path: '/v1/wallet/settings', off: 'WalletFeatureDisabled' },
   { name: 'POST settings', method: 'POST', path: '/v1/wallet/settings', off: 'WalletFeatureDisabled' },
 ];
+// The activity signal belongs to no switch (SEC-260): its refusals are the session's only.
+const ACTIVITY = { method: 'POST', path: '/v1/wallet/session/activity' };
 
 type Setup = {
   families: WalletFamilies;
@@ -92,6 +96,7 @@ async function start(setup: Setup): Promise<{ app: INestApplication; baseUrl: st
       WalletSettingsController,
     ],
     providers: [
+      { provide: WalletNetworks, useValue: allNetworksOn() },
       { provide: WalletFamilies, useValue: setup.families },
       { provide: WalletFeatures, useValue: setup.features },
       { provide: SessionAccountService, useValue: setup.accounts ?? {} },
@@ -161,6 +166,23 @@ describe('refusals of the no-store routes carry Cache-Control: no-store', () => 
     await withApp({ families: allFamiliesOn(), features: featuresWith({}), accounts }, async (baseUrl) => {
       expect(await send(baseUrl, route)).toEqual({ status: 401, code: 'SessionRequired', cacheControl: 'no-store' });
       expect(await send(baseUrl, route, { headers: { authorization: 'Bearer not-live' } })).toEqual({
+        status: 401,
+        code: 'SessionInvalid',
+        cacheControl: 'no-store',
+      });
+    });
+  });
+
+  it('POST session/activity: no switch, 401 without a session and with one that is not live, also with all off', async () => {
+    const accounts = {
+      requireAccountId: jest.fn(async () => {
+        throw walletError(401, 'SessionInvalid');
+      }),
+    };
+    const features = featuresWith({ sessionReloadSecret: false });
+    await withApp({ families: allFamiliesOff(), features, accounts }, async (baseUrl) => {
+      expect(await send(baseUrl, ACTIVITY)).toEqual({ status: 401, code: 'SessionRequired', cacheControl: 'no-store' });
+      expect(await send(baseUrl, ACTIVITY, { headers: { authorization: 'Bearer not-live' } })).toEqual({
         status: 401,
         code: 'SessionInvalid',
         cacheControl: 'no-store',

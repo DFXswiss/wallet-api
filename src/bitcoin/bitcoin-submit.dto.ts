@@ -1,9 +1,98 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { IsBoolean, IsString } from 'class-validator';
+import { Allow, IsBoolean, IsString } from 'class-validator';
 import { IsAbsentOr } from '../common/is-absent-or.decorator';
 import type { CancellationState } from './bitcoin-cancel';
-import { BitcoinPreparedInputDto, BitcoinPreparedOutputDto } from './bitcoin-prepare.dto';
+import { BitcoinPreparedInputDto, BitcoinPreparedOutputDto, BitcoinSaleDto } from './bitcoin-prepare.dto';
 import { BitcoinSpeedUpStateDto } from './bitcoin-speed-up.dto';
+
+/**
+ * A transaction confirmation (feature `transactionPasskeyConfirmation`, README.md "Transaction confirmation"): the
+ * `challengeId` of `POST prepare/:prepareId/confirm/begin` and, for a passkey account, the WebAuthn assertion of a
+ * passkey of the account for its challenge (`response`) or, for an e-mail account, the signature in the form of the
+ * e-mail login's provider (`signature`, handed to it unchanged). wallet-api decides the kind of the account from its
+ * database. The service checks every field it defines; the provider checks `signature`.
+ */
+export class TransactionConfirmationDto {
+  @ApiProperty({ format: 'uuid' })
+  challengeId: string;
+
+  @ApiPropertyOptional({
+    type: 'object',
+    additionalProperties: true,
+    description:
+      'Passkey account (required for it): the `PublicKeyCredential` of `navigator.credentials.get` as JSON (WebAuthn ' +
+      'level 3), no PRF results. Not sent by an e-mail account.',
+  })
+  response?: Record<string, unknown>;
+
+  // Opaque: any JSON value. The `oneOf` keeps swagger from writing the reflected `Object` of `unknown` as its type.
+  @ApiPropertyOptional({
+    oneOf: [
+      { type: 'string' },
+      { type: 'number' },
+      { type: 'boolean' },
+      { type: 'array', items: {} },
+      { type: 'object', additionalProperties: true },
+    ],
+    description:
+      'E-mail account (required for it; feature `emailPasswordLogin`): the signature of the challenge in the form ' +
+      'the e-mail login defines, any JSON value, handed to its provider unchanged (README.md, "Transaction ' +
+      'confirmation"). A passkey account that sends it instead of `response` is refused.',
+  })
+  signature?: unknown;
+}
+
+/** The fields of both answers of `POST /v1/wallet/bitcoin/:blockchain/prepare/:prepareId/confirm/begin`. */
+class TransactionConfirmationBeginFieldsDto {
+  @ApiProperty({ format: 'uuid', description: 'Pass as `confirmation.challengeId` to submit.' })
+  challengeId: string;
+
+  @ApiProperty({ format: 'uuid' })
+  prepareId: string;
+
+  @ApiProperty({ description: 'The txid of the prepared payment the challenge is bound to.' })
+  txid: string;
+}
+
+/** The begin answer for a passkey account: WebAuthn request options for its active passkeys. */
+export class TransactionConfirmationBeginResponseDto extends TransactionConfirmationBeginFieldsDto {
+  @ApiProperty({ enum: ['passkey'], description: 'The kind of the answer: a passkey account.' })
+  kind: 'passkey';
+
+  @ApiProperty({ description: 'base64url: 32 random bytes, then the SHA-256 digest of the prepared payment.' })
+  challenge: string;
+
+  @ApiPropertyOptional()
+  rpId?: string;
+
+  @ApiPropertyOptional()
+  timeout?: number;
+
+  @ApiPropertyOptional({ enum: ['required'] })
+  userVerification?: string;
+
+  @ApiPropertyOptional({ type: 'array', items: { type: 'object' }, description: 'The active passkeys of the account.' })
+  allowCredentials?: object[];
+}
+
+/**
+ * The begin answer for an e-mail account: no WebAuthn options. `challenge` and `keyParameters` are the provider's,
+ * passed through as it answers them; the device signs the challenge in the provider's form.
+ */
+export class PasswordConfirmationBeginResponseDto extends TransactionConfirmationBeginFieldsDto {
+  @ApiProperty({ enum: ['password'], description: 'The kind of the answer: an e-mail account (no passkey).' })
+  kind: 'password';
+
+  @ApiProperty({ description: 'The challenge of the e-mail login, as its provider issued it for this payment.' })
+  challenge: string;
+
+  @ApiPropertyOptional({
+    type: 'object',
+    additionalProperties: true,
+    description: 'What the e-mail login hands the device with the challenge, if anything (its provider decides).',
+  })
+  keyParameters?: Record<string, unknown>;
+}
 
 // The decorators check only JSON type and presence (400 `BadRequest`). Format and size are checked by BitcoinService,
 // which answers the documented codes (`PrepareNotFound`, `SubmitPayloadInvalid`, `TransactionInvalid`, ...).
@@ -25,6 +114,23 @@ export class BitcoinSubmitRequestDto {
   @IsAbsentOr()
   @IsString()
   psbt?: string;
+
+  @ApiPropertyOptional({
+    type: TransactionConfirmationDto,
+    description:
+      'Feature `transactionPasskeyConfirmation`: the passkey assertion of `POST prepare/:prepareId/confirm/begin` for ' +
+      'this prepared payment. While the feature is on, a signed submit that queues the payment needs it (403 ' +
+      '`TransactionConfirmationRequired` without it, 400 `TransactionConfirmationInvalid` for one that is not valid ' +
+      'for exactly this payment, account and session, or is used or expired; an e-mail account answers ' +
+      '`{ challengeId, signature }` and gets 429 `EmailLoginRateLimited` while its session holds the limit of wrong ' +
+      'signatures); a repeat of an already queued payment and ' +
+      'a submit without a signed transaction answer without it. While the feature is off it is ignored.',
+  })
+  // Kept by the whitelist but not validated here: while the feature is off the field is ignored whatever it holds, as
+  // before the feature, and while it is on the service answers every malformed value with 400
+  // `TransactionConfirmationInvalid`.
+  @Allow()
+  confirmation?: TransactionConfirmationDto;
 }
 
 export type BitcoinOutgoingStatus = 'queued' | 'broadcast' | 'rejected' | 'failed' | 'confirmed' | 'replaced';
@@ -173,7 +279,8 @@ export class BitcoinOutgoingDto {
       'a replacement and while the feature is off. After a speed-up (feature `bitcoinSpeedUp`) it is false while the ' +
       'speed-up is `queued` (the route answers 409 `PaymentNotBroadcast`) and true again once it is broadcast; the ' +
       'request then names the live version, `currentTxid`, and the payment’s own txid answers 409 `PaymentSpedUp` ' +
-      'with `replacedBy`.',
+      'with `replacedBy`, the live version. While `bitcoinSpeedUp` is off the row carries no `currentTxid`: ' +
+      '`replacedBy` of that refusal is then the way to the live version.',
   })
   cancellable: boolean;
 
@@ -187,7 +294,9 @@ export class BitcoinOutgoingDto {
     type: BitcoinSpeedUpStateDto,
     description:
       'Feature `bitcoinSpeedUp` (only while it is on): whether `POST outgoing/:txid/speed-up` would prepare a ' +
-      'speed-up of this row now, else the code it answers (`reason`). Always false on a replacement.',
+      'speed-up of this row now, else the code it answers (`reason`; `PaymentSpentOnward` also while a stored ' +
+      'mempool transaction spends an output of its live version). Always false on a replacement. What needs the ' +
+      'rate, the funds or the unconfirmed ancestors of the inputs is decided by the route.',
   })
   speedUp?: BitcoinSpeedUpStateDto;
 
@@ -217,6 +326,16 @@ export class BitcoinOutgoingDto {
       'parent), else null.',
   })
   parentTxid?: string | null;
+
+  @ApiProperty({
+    type: BitcoinSaleDto,
+    nullable: true,
+    description:
+      'The DFX sale this payment pays, as named on its `prepare` (README.md "Sales"); a speed-up of it carries the ' +
+      'same. Null for an ordinary payment and for a cancellation. Show such a payment as a sale, never as a payment ' +
+      'to its `destination` (DFX’s deposit address).',
+  })
+  sale: BitcoinSaleDto | null;
 }
 
 /** The optional body of `POST /v1/wallet/bitcoin/:blockchain/outgoing/:txid/cancel`. */

@@ -1,7 +1,9 @@
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { DataSource, EntityManager, QueryFailedError } from 'typeorm';
 import { walletError } from '../common/wallet-error';
+import { UsableConfirmation, useTransactionConfirmation } from '../passkey/transaction-confirmation-use';
 import { BitcoinPreparedInput, BitcoinPreparedOutput } from '../entities/bitcoin-prepared-payment.entity';
+import { BitcoinSale, storedSale } from './bitcoin-sale';
 import {
   MAX_PAYMENT_VERSIONS,
   PREPARE_RETENTION_MS,
@@ -11,7 +13,7 @@ import {
 import { requestWatchedAddresses } from './chain/chain.store';
 import type { StoredDerivation } from './hardware-wallet';
 import type { MempoolAncestor } from './package-fee';
-import { MAX_PREVIOUS_TRANSACTION_BYTES, parseRawTransaction } from './raw-transaction';
+import { inputTxidsOf, MAX_PREVIOUS_TRANSACTION_BYTES, parseRawTransaction } from './raw-transaction';
 
 /** SQLSTATE of a lock wait that ran past `lock_timeout`. */
 const LOCK_NOT_AVAILABLE = '55P03';
@@ -91,6 +93,8 @@ export type NewPrepared = {
   replacementKind?: ReplacementKind;
   /** The unconfirmed incoming transaction this prepared child pays for; absent otherwise. */
   parentTxid?: string;
+  /** The DFX sale this payment pays (README.md "Sales"); absent for an ordinary payment. */
+  sale?: BitcoinSale;
 };
 
 export type PreparedRecord = { id: string; expiresAt: Date };
@@ -138,6 +142,12 @@ export type OutgoingRow = {
    * output of a version of it ({@link preparedDescendantSql}; feature `bitcoinSpeedUp`).
    */
   preparedDescendant?: boolean;
+  /**
+   * A mempool transaction the sync service stored spends an output of its live version ({@link spentOnwardSql}; feature
+   * `bitcoinSpeedUp`): read by `outgoingOfAccount` with `speedUp`, true only for a broadcast payment (not a
+   * replacement); absent otherwise.
+   */
+  spentOnward?: boolean;
   /** With `replacesTxid`: `cancel` or `speedUp`; null for a payment (feature `bitcoinSpeedUp`). */
   replacementKind?: ReplacementKind | null;
   /** A child that pays for this unconfirmed incoming transaction (feature `bitcoinSpeedUp`), or null. */
@@ -158,6 +168,8 @@ export type OutgoingRow = {
    * `bitcoinSpeedUp`), at most {@link MAX_PAYMENT_VERSIONS} + 1; null otherwise.
    */
   versionCount?: number | null;
+  /** The stored `sale` of the row (README.md "Sales"), read with {@link storedSale}; absent where not read (Ultra). */
+  sale?: unknown;
 };
 
 /**
@@ -180,6 +192,11 @@ export type CancelCandidate = {
    * ({@link preparedDescendantSql}): a speed-up would leave that payment without its inputs.
    */
   preparedDescendant: boolean;
+  /**
+   * A mempool transaction the sync service stored spends an output of its live version ({@link spentOnwardSql}): a
+   * speed-up would evict it. Read by `lockOutgoing` with `speedUp`, absent otherwise.
+   */
+  spentOnward?: boolean;
   /** A live, unsubmitted prepared replacement of it exists (other than the one named to `lockOutgoing`). */
   cancelPrepared: boolean;
   /** The change address of its prepared payment, when it had change. */
@@ -239,6 +256,44 @@ const hasDescendantSql = (alias: string) => `EXISTS (
   SELECT 1 FROM "btc_outgoing_transaction" d, jsonb_array_elements(d."inputs") di
   WHERE d."blockchain" = ${alias}."blockchain" AND d."status" IN ('queued', 'broadcast')
     AND di->>'txid' IN (${alias}."txid", s."txid"))`;
+
+/**
+ * The most unconfirmed transactions all statements of {@link SpendTransaction.mempoolAncestorsOfEach} read together
+ * for the history of `account` (feature `bitcoinSpeedUp`), shared by all its rows, served row by row at each level.
+ * Confirmed and unknown inputs do not count. A row whose walk needs one that does not fit is not finished: it says
+ * `AncestryUnknown` when no earlier refusal applies (`ParentReplaced` and `OutputAlreadySpent` come first), or
+ * `TooManyUnconfirmedAncestors` when what it found already exceeds the limits.
+ */
+export const MAX_WALK_UNCONFIRMED = 250;
+
+/**
+ * The most hex characters of unconfirmed transactions all statements of {@link SpendTransaction.mempoolAncestorsOfEach}
+ * read together for `account` (125 kB of transactions), shared by all its rows, served row by row at each level. A row
+ * whose walk needs one that does not fit is not finished: it says `AncestryUnknown` when no earlier refusal applies
+ * (`ParentReplaced` and `OutputAlreadySpent` come first), or `TooManyUnconfirmedAncestors` when what it found already
+ * exceeds the limits.
+ */
+export const MAX_WALK_HEX_CHARS = 250_000;
+
+/**
+ * The most txids all statements of {@link SpendTransaction.mempoolAncestorsOfEach} look up together for `account`,
+ * confirmed and unknown inputs included (one primary-key lookup each), shared by all its rows in row order: 100 rows of
+ * up to 14 confirmed or unknown inputs each. A row whose walk needs more is not finished: it says `AncestryUnknown`
+ * when no earlier refusal applies (`ParentReplaced` and `OutputAlreadySpent` come first), or
+ * `TooManyUnconfirmedAncestors` when what it found already exceeds the limits.
+ */
+export const MAX_WALK_LOOKUPS = 1_500;
+
+/**
+ * SQL: whether an output of the live version of the outbox row `alias` (its live speed-up `s`, else the row itself)
+ * that the sync service stores (`btc_utxo`) has `spent_by_txid`: a stored mempool transaction spends it, also one sent
+ * outside this service, which {@link hasDescendantSql} does not see. A speed-up would evict that transaction (feature
+ * `bitcoinSpeedUp`).
+ */
+const spentOnwardSql = (alias: string) => `EXISTS (
+  SELECT 1 FROM "btc_utxo" su
+  WHERE su."blockchain" = ${alias}."blockchain" AND su."txid" = COALESCE(s."txid", ${alias}."txid")
+    AND su."spent_by_txid" IS NOT NULL)`;
 
 /**
  * SQL: whether a live prepared payment of the account of the outbox row `alias`, not submitted yet, spends an output of
@@ -374,7 +429,15 @@ const OUTGOING_COLUMNS = `o."txid", o."prepare_id" AS "prepareId", o."status", o
     AS "preparedDescendant",
   b."txid" AS "replacedByTxid", b."kind" AS "replacedByKind",
   CASE WHEN o."replaces_txid" IS NULL AND o."status" = 'broadcast' THEN o."raw_hex" END AS "signalHex",
-  CASE WHEN o."replaces_txid" IS NULL AND o."status" = 'broadcast' THEN ${versionCountSql('o')} END AS "versionCount"`;
+  CASE WHEN o."replaces_txid" IS NULL AND o."status" = 'broadcast' THEN ${versionCountSql('o')} END AS "versionCount",
+  o."sale"`;
+
+/**
+ * Feature `bitcoinSpeedUp`: the column `spentOnward` ({@link spentOnwardSql}) for the rows where `condition` holds
+ * (false for the others), added to a read only with `speedUp`; without it the read is the one without the column.
+ */
+const spentOnwardColumn = (speedUp: boolean, condition: string) =>
+  speedUp ? `, CASE WHEN ${condition} THEN ${spentOnwardSql('o')} ELSE false END AS "spentOnward"` : '';
 
 // `live` at the moment of the read (`clock_timestamp()`), not at the start of the transaction (`now()`): a submit that
 // waited for its locks must not queue a payment that expired meanwhile (a delete of its import may have run then), and
@@ -616,6 +679,168 @@ export class SpendTransaction {
     return found;
   }
 
+  /**
+   * Feature `bitcoinSpeedUp`: the walk of {@link mempoolAncestors} for each tip of `tips` alone, with `limit`, all walks
+   * at once. They advance level by level together, and each level reads every stored transaction the walks still ask
+   * for in one statement (a transaction read for one walk serves every other), so the statements do not grow with the
+   * tips: as many as the levels of the longest walk, at most `limit` + 1. Each walk is the map
+   * `mempoolAncestors([tip], limit)` answers on the same rows, under the tip in `walks` (tips in txid order).
+   *
+   * Three bounds, shared by all walks, keep the work of a call small whatever the rows hold. Two count unconfirmed
+   * transactions only (what is read and parsed), never a confirmed or unknown one: all statements together read at most
+   * `maxUnconfirmed` of them and at most `maxHexChars` of their hex. The third counts every txid looked up (one
+   * primary-key lookup each, without the transaction of a confirmed one): all statements together look up at most
+   * `maxLookups`. Each level serves the walks in tip order. A walk takes its lookups (the txids it asks for that were not
+   * looked up before) when all of them fit what is left of that bound; a walk that needs more stops, and a later walk
+   * that needs fewer still takes its own. The statement then reads the unconfirmed transactions it was asked for, in that
+   * order, up to the first one that does not fit what is left of the two other bounds (the window sums run over every
+   * unconfirmed transaction asked for): that one and every later one of the level are answered without their bytes,
+   * also one that would fit, and none of them is asked for again at a later level. A walk that needs a transaction it
+   * cannot have is not finished: it stops there and is named in `cutOff`, with what it found so far. Every level
+   * serves every walk still going, so a deep walk of many tips can use a bound up for all of them (100 tips of 24
+   * unconfirmed transactions each with `maxUnconfirmed` 250: none finishes). Serving a walk to its end before the next
+   * one would need statements per walk, and holding budget back for the first walks would cut walks that need little.
+   */
+  async mempoolAncestorsOfEach(
+    tips: readonly string[],
+    limit: number,
+    maxUnconfirmed: number,
+    maxHexChars: number,
+    maxLookups: number,
+  ): Promise<{ walks: Map<string, Map<string, MempoolAncestor>>; cutOff: string[] }> {
+    type Walk = {
+      found: Map<string, MempoolAncestor>;
+      inputsOf: Map<string, { inputs: string[]; noUnconfirmedParents: boolean }>;
+      seen: Set<string>;
+      missing: Set<string>;
+      next: string[];
+    };
+    // What a statement answered of a txid: null when it is not stored, 'confirmed' for one in a block, 'unread' for
+    // one without a block that did not fit into the bounds.
+    type Read = { fee: number | null; vsize: number; inputs: string[]; noParents: boolean };
+    const read = new Map<string, Read | null | 'confirmed' | 'unread'>();
+    let hexCharsLeft = maxHexChars;
+    let unconfirmedLeft = maxUnconfirmed;
+    const walks = new Map<string, Walk>(
+      [...new Set(tips)]
+        .sort()
+        .map((tip) => [
+          tip,
+          { found: new Map(), inputsOf: new Map(), seen: new Set(), missing: new Set(), next: [tip] },
+        ]),
+    );
+    const cutOff: string[] = [];
+    let lookupsLeft = maxLookups;
+    for (;;) {
+      // The txids to look up, walk by walk in tip order: each walk whose new txids all fit into what is left of
+      // `maxLookups` takes them; one whose do not stops, and a later one may still take its own.
+      const asked = new Set<string>();
+      const advancing: [string, Walk][] = [];
+      for (const [tip, walk] of walks) {
+        if (walk.next.length === 0 || walk.found.size > limit) {
+          continue;
+        }
+        const unread = walk.next.filter((txid) => !read.has(txid) && !asked.has(txid));
+        if (asked.size + unread.length > lookupsLeft) {
+          cutOff.push(tip);
+          walk.next = [];
+          continue;
+        }
+        unread.forEach((txid) => asked.add(txid));
+        advancing.push([tip, walk]);
+      }
+      if (advancing.length === 0) {
+        break;
+      }
+      lookupsLeft -= asked.size;
+      if (asked.size > 0) {
+        // Of a confirmed transaction only that it is in a block; of an unconfirmed one the transaction, while the
+        // number of unconfirmed ones and the sum of their sizes (read from the column's length without reading it), in
+        // the order the walks asked for them (`rank`), fit into what is left of `maxUnconfirmed` and `maxHexChars`. One
+        // primary-key lookup per txid: `LIMIT 1` keeps the planner from scanning the table for a long list.
+        const rows: {
+          txid: string;
+          rawHex: string | null;
+          fee: string | null;
+          vsize: number | null;
+          confirmed: boolean;
+          unconfirmedParents: boolean | null;
+        }[] = await this.runner.query(
+          `SELECT t."txid", t."block_height" IS NOT NULL AS "confirmed",
+             CASE WHEN t."block_height" IS NULL
+               AND count(*) FILTER (WHERE t."block_height" IS NULL) OVER (ORDER BY a."rank") <= $3
+               AND sum(octet_length(t."raw_hex")) FILTER (WHERE t."block_height" IS NULL) OVER (ORDER BY a."rank") <= $4
+               THEN t."raw_hex" END AS "rawHex",
+             CASE WHEN t."block_height" IS NULL THEN t."vsize" END AS "vsize",
+             t."unconfirmed_parents" AS "unconfirmedParents",
+             CASE WHEN t."block_height" IS NULL THEN COALESCE(t."fee", (SELECT o."fee" FROM "btc_outgoing_transaction" o
+               WHERE o."blockchain" = t."blockchain" AND o."txid" = t."txid" ORDER BY o."created_at" DESC LIMIT 1)) END
+               AS "fee"
+           FROM unnest($2::text[]) WITH ORDINALITY AS a("txid", "rank"),
+             LATERAL (SELECT * FROM "btc_transaction" s WHERE s."blockchain" = $1 AND s."txid" = a."txid" LIMIT 1) t`,
+          [this.blockchain, [...asked], unconfirmedLeft, hexCharsLeft],
+        );
+        for (const row of rows) {
+          if (row.confirmed) {
+            read.set(row.txid, 'confirmed');
+            continue;
+          }
+          if (row.rawHex === null) {
+            read.set(row.txid, 'unread');
+            continue;
+          }
+          hexCharsLeft -= row.rawHex.length;
+          unconfirmedLeft -= 1;
+          read.set(row.txid, {
+            fee: row.fee === null ? null : Number(row.fee),
+            vsize: Number(row.vsize),
+            // Only the inputs, read in place (the same txids and the same refusal as `parseRawTransaction`): the walk
+            // needs nothing else of a transaction, and building the rest for every transaction read was most of what
+            // its requests allocated.
+            inputs: [...new Set(inputTxidsOf(Buffer.from(row.rawHex, 'hex'), MAX_PREVIOUS_TRANSACTION_BYTES))],
+            noParents: row.unconfirmedParents === false,
+          });
+        }
+        asked.forEach((txid) => read.has(txid) || read.set(txid, null));
+      }
+      for (const [tip, walk] of advancing) {
+        if (walk.next.some((txid) => read.get(txid) === 'unread')) {
+          cutOff.push(tip);
+          walk.next = [];
+          continue;
+        }
+        walk.next.forEach((txid) => walk.seen.add(txid));
+        const parents = new Set<string>();
+        for (const txid of walk.next) {
+          const stored = read.get(txid) as Read | null | 'confirmed';
+          if (stored === null) {
+            walk.missing.add(txid);
+            continue;
+          }
+          if (stored === 'confirmed') {
+            continue;
+          }
+          walk.found.set(txid, { txid, fee: stored.fee, vsize: stored.vsize, parents: stored.inputs });
+          walk.inputsOf.set(txid, { inputs: stored.inputs, noUnconfirmedParents: stored.noParents });
+          stored.inputs.filter((parent) => !walk.seen.has(parent)).forEach((parent) => parents.add(parent));
+        }
+        walk.next = [...parents];
+      }
+    }
+    // As at the end of `mempoolAncestors`, for each walk.
+    for (const walk of walks.values()) {
+      for (const ancestor of walk.found.values()) {
+        const { inputs, noUnconfirmedParents } = walk.inputsOf.get(ancestor.txid) as {
+          inputs: string[];
+          noUnconfirmedParents: boolean;
+        };
+        ancestor.parents = inputs.filter((txid) => walk.found.has(txid));
+        ancestor.unknownParents = !noUnconfirmedParents && inputs.some((txid) => walk.missing.has(txid));
+      }
+    }
+    return { walks: new Map([...walks].map(([tip, walk]) => [tip, walk.found])), cutOff: cutOff.sort() };
+  }
+
   /** The stored previous transactions (hex, without witness) by txid; missing ones are absent. */
   async previousTransactions(txids: readonly string[]): Promise<Map<string, string>> {
     const rows: { txid: string; rawHex: string }[] = await this.runner.query(
@@ -690,9 +915,9 @@ export class SpendTransaction {
          FROM jsonb_array_elements($5::jsonb) AS "input")
        INSERT INTO "bitcoin_prepared_payment" ("wallet_account_id", "blockchain", "txid", "psbt", "inputs", "outputs",
          "amount", "fee", "fee_rate", "expires_at", "encrypted_secret_id", "replaces_txid", "replacement_kind",
-         "parent_txid")
+         "parent_txid", "sale")
        SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, now() + make_interval(secs => $10::double precision / 1000),
-         (SELECT NULLIF("id", '')::uuid FROM "wallets" LIMIT 1), $11, $12, $13
+         (SELECT NULLIF("id", '')::uuid FROM "wallets" LIMIT 1), $11, $12, $13, $14::jsonb
        WHERE (SELECT count(*) FROM "wallets") <= 1
        RETURNING "id", "expires_at" AS "expiresAt"`,
       [
@@ -709,6 +934,7 @@ export class SpendTransaction {
         payment.replacesTxid ?? null,
         payment.replacementKind ?? null,
         payment.parentTxid ?? null,
+        payment.sale ? JSON.stringify(payment.sale) : null,
       ],
     );
     if (!row) {
@@ -771,12 +997,13 @@ export class SpendTransaction {
    * (wallet-api may not update the outbox): every queue of the blockchain holds the spend lock, so no replacement or
    * payment is queued meanwhile, and the caller locks the payment's prepared row ({@link lockPrepared}); the sync
    * service may confirm the payment meanwhile, which is the race a replacement always runs (the node refuses it, and
-   * the account shows `confirmedFirst`).
+   * the account shows `confirmedFirst`). With `speedUp` (feature `bitcoinSpeedUp`) it also reads `spentOnward`.
    */
   async lockOutgoing(
     txid: string,
     walletAccountId: string,
     exceptPrepareId: string | null = null,
+    speedUp = false,
   ): Promise<CancelCandidate | undefined> {
     const [row] = await this.runner.query(
       `SELECT o."txid", o."status", COALESCE(s."raw_hex", o."raw_hex") AS "rawHex",
@@ -791,7 +1018,7 @@ export class SpendTransaction {
                    AND lp."replaces_txid" = o."txid" AND lp."submitted_at" IS NULL
                    AND lp."expires_at" > clock_timestamp() AND lp."id" IS DISTINCT FROM $4::uuid) AS "cancelPrepared",
          (SELECT po->>'address' FROM "bitcoin_prepared_payment" p, jsonb_array_elements(p."outputs") po
-          WHERE p."id" = COALESCE(s."prepare_id", o."prepare_id") AND po->>'kind' = 'change' LIMIT 1) AS "changeAddress"
+          WHERE p."id" = COALESCE(s."prepare_id", o."prepare_id") AND po->>'kind' = 'change' LIMIT 1) AS "changeAddress"${spentOnwardColumn(speedUp, 'true')}
        FROM ${OUTGOING_FROM}
        WHERE o."blockchain" = $1 AND o."txid" = $2 AND o."wallet_account_id" = $3
          AND o."multisig_descriptor_id" IS NULL
@@ -976,6 +1203,23 @@ export class SpendTransaction {
   }
 
   /**
+   * Uses up a checked transaction confirmation (feature `transactionPasskeyConfirmation`, `TransactionConfirmations`)
+   * in this transaction, right before {@link queue}: deletes its `confirm` challenge of the same account and session
+   * while it is unused and unexpired by the database clock and the passkey that answered it is still an active passkey
+   * of the account (not revoked), as `verifyConfirmation` demanded before the spend lock. The passkey's row is read
+   * `FOR SHARE`: a revocation holds it `FOR UPDATE`, so a passkey revoked between the check and this statement queues
+   * nothing, and one revoked later is revoked after the payment was queued. 400 `TransactionConfirmationInvalid` when
+   * no such row is left (a parallel submit used it, it expired meanwhile, or its passkey was revoked); the error rolls
+   * the transaction back, so nothing is queued. Null (the feature is off) changes nothing.
+   *
+   * The confirmation of an e-mail account (`use`) is used up by its provider in this same transaction (this runner),
+   * and only while the account still has no passkey credential at all, so it never stands in for a passkey.
+   */
+  async useConfirmation(confirmation: UsableConfirmation | null): Promise<void> {
+    return useTransactionConfirmation(this.runner, confirmation);
+  }
+
+  /**
    * Queues the signed transaction, marks the prepared payment submitted, and wakes the broadcaster: the notification
    * is delivered when this transaction commits. A row of another prepared payment with the same txid does not stop it.
    * Answers false, and changes nothing, when the prepared payment has a row already.
@@ -986,13 +1230,21 @@ export class SpendTransaction {
     const inserted = await this.runner.query(
       `INSERT INTO "btc_outgoing_transaction" ("blockchain", "txid", "prepare_id", "wallet_account_id", "raw_hex",
          "inputs", "amount", "fee", "destination", "encrypted_secret_id", "multisig_descriptor_id", "replaces_txid",
-         "replacement_kind", "parent_txid")
+         "replacement_kind", "parent_txid", "sale")
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9,
          (SELECT "encrypted_secret_id" FROM "bitcoin_prepared_payment" WHERE "id" = $3),
          (SELECT "multisig_descriptor_id" FROM "bitcoin_prepared_payment" WHERE "id" = $3),
          (SELECT "replaces_txid" FROM "bitcoin_prepared_payment" WHERE "id" = $3),
          (SELECT "replacement_kind" FROM "bitcoin_prepared_payment" WHERE "id" = $3),
-         (SELECT "parent_txid" FROM "bitcoin_prepared_payment" WHERE "id" = $3))
+         (SELECT "parent_txid" FROM "bitcoin_prepared_payment" WHERE "id" = $3),
+         -- The sale of the payment (README.md "Sales"): its own, or for a speed-up the sale of the payment it speeds up
+         -- (every version of a payment names the payment as \`replaces_txid\`). A cancellation is no sale.
+         (SELECT COALESCE(p."sale", CASE WHEN p."replacement_kind" = 'speedUp' THEN (
+            SELECT r."sale" FROM "btc_outgoing_transaction" r
+            WHERE r."blockchain" = p."blockchain" AND r."wallet_account_id" = p."wallet_account_id"
+              AND r."txid" = p."replaces_txid"
+            ORDER BY r."created_at" LIMIT 1) END)
+          FROM "bitcoin_prepared_payment" p WHERE p."id" = $3))
        ON CONFLICT DO NOTHING RETURNING "id"`,
       [
         outgoing.blockchain,
@@ -1126,6 +1378,24 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
     return row;
   }
 
+  /**
+   * The account's prepared payment of either kind, single-key (a payment or a cancelling replacement) or DFX Ultra, as
+   * the begin of a transaction confirmation needs it: its txid, whether it was submitted, and whether it is live.
+   */
+  async findConfirmable(
+    id: string,
+    walletAccountId: string,
+    blockchain: string,
+  ): Promise<{ id: string; txid: string; submittedAt: Date | null; live: boolean } | undefined> {
+    const [row] = await this.dataSource.query(
+      `SELECT "id", "txid", "submitted_at" AS "submittedAt", "expires_at" > clock_timestamp() AS "live"
+       FROM "bitcoin_prepared_payment"
+       WHERE "id" = $1 AND "wallet_account_id" = $2 AND "blockchain" = $3`,
+      [id, walletAccountId, blockchain],
+    );
+    return row;
+  }
+
   /** How long the transaction of {@link underSpendLock} waits for a lock; tests shorten it. */
   lockTimeoutMs = SPEND_LOCK_TIMEOUT_MS;
 
@@ -1214,6 +1484,40 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
     return rows.map((row) => `${row.txid}:${row.vout}`);
   }
 
+  /**
+   * Feature `bitcoinSpeedUp`: what the incoming route reads of the unconfirmed transactions `txids` (parents a child may
+   * pay for), for `speedUp` of the history: those that are out-of-date versions of a payment (`stale`, as
+   * {@link SpendTransaction.staleInputs}), and the unconfirmed ancestors of each, itself included (`ancestors`, as
+   * {@link SpendTransaction.mempoolAncestors} with `limit`, all in one walk, {@link SpendTransaction.mempoolAncestorsOfEach},
+   * of at most `limit` + 1 statements whatever the number of txids). `cutOff`, only when not empty: the txids whose walk
+   * was not finished because what it needs did not fit into the bounds all walks share (unconfirmed transactions:
+   * `maxUnconfirmed` and `maxHexChars` in all; lookups: `maxLookups` in all; each level serving the rows in row order);
+   * their `ancestors` are what the walk found so far. Read on `runner` when given (the read snapshot of `account`).
+   */
+  async speedUpParents(
+    blockchain: string,
+    txids: readonly string[],
+    limit: number,
+    runner: Runner = this.dataSource,
+    maxUnconfirmed: number = MAX_WALK_UNCONFIRMED,
+    maxHexChars: number = MAX_WALK_HEX_CHARS,
+    maxLookups: number = MAX_WALK_LOOKUPS,
+  ): Promise<{ stale: string[]; ancestors: Map<string, Map<string, MempoolAncestor>>; cutOff?: string[] }> {
+    const distinct = [...new Set(txids)].sort();
+    if (distinct.length === 0) {
+      return { stale: [], ancestors: new Map() };
+    }
+    const read = new SpendTransaction(runner, blockchain);
+    const { walks, cutOff } = await read.mempoolAncestorsOfEach(
+      distinct,
+      limit,
+      maxUnconfirmed,
+      maxHexChars,
+      maxLookups,
+    );
+    return { stale: await read.staleInputs(distinct), ancestors: walks, ...(cutOff.length > 0 ? { cutOff } : {}) };
+  }
+
   /** The account's unresolved payment of the blockchain (its oldest `queued` outbox row), read on `runner` when given. */
   unresolvedOfAccount(
     walletAccountId: string,
@@ -1235,9 +1539,11 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
     limit: number,
     importId: string | null,
     runner: Runner = this.dataSource,
+    speedUp = false,
   ): Promise<OutgoingRow[]> {
+    const spentOnward = spentOnwardColumn(speedUp, `o."replaces_txid" IS NULL AND o."status" = 'broadcast'`);
     return runner.query(
-      `SELECT ${OUTGOING_COLUMNS} FROM ${OUTGOING_FROM}
+      `SELECT ${OUTGOING_COLUMNS}${spentOnward} FROM ${OUTGOING_FROM}
        WHERE o."wallet_account_id" = $1 AND o."blockchain" = $2
          AND (o."status" IN ('queued', 'broadcast')
               OR o."updated_at" > now() - make_interval(secs => $3::double precision / 1000))
@@ -1245,6 +1551,33 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
        ORDER BY o."created_at" DESC, o."txid" LIMIT $4`,
       [walletAccountId, blockchain, recentMs, limit, importId],
     );
+  }
+
+  /**
+   * The sales of the account's sent transactions of the blockchain (README.md "Sales"), by txid: every outbox row with a
+   * `sale` (a payment of a sale and its speed-ups), newest first, at most `limit`. A row whose stored sale does not read
+   * back ({@link storedSale}) is left out.
+   */
+  async salesOfAccount(
+    walletAccountId: string,
+    blockchain: string,
+    limit: number,
+    runner: Runner = this.dataSource,
+  ): Promise<Map<string, BitcoinSale>> {
+    const rows: { txid: string; sale: unknown }[] = await runner.query(
+      `SELECT o."txid", o."sale" FROM "btc_outgoing_transaction" o
+       WHERE o."wallet_account_id" = $1 AND o."blockchain" = $2 AND o."sale" IS NOT NULL
+       ORDER BY o."created_at" DESC, o."txid" LIMIT $3`,
+      [walletAccountId, blockchain, limit],
+    );
+    const sales = new Map<string, BitcoinSale>();
+    for (const row of rows) {
+      const sale = storedSale(row.sale);
+      if (sale) {
+        sales.set(row.txid, sale);
+      }
+    }
+    return sales;
   }
 
   /**

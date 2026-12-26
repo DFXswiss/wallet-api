@@ -75,6 +75,43 @@ services:
     ports:
       - "127.0.0.1:60401:60401"
 
+  # Breez's LNURL server at the sync service's pin of the SDK, with a Postgres of its own, for the register test of the
+  # Lightning address in `npm run test:sync` (test/sync/spark/lightning-address-register.db-spec.ts,
+  # docs/lightning-address.md, step L2). Regtest, no API key, no webhook, no Nostr; it allows the address domain
+  # `dfx.swiss` and one registration per identity and day. It listens on port 80 of 127.0.0.1, which the test reaches
+  # as `http://dfx.swiss` through a host entry `127.0.0.1 dfx.swiss` (SPARK_LNURL_TEST_ADDRESS=127.0.0.1). Test only.
+  lnurl-postgres:
+    profiles: ["lnurl"]
+    image: postgres:16
+    environment:
+      POSTGRES_DB: lnurl
+      POSTGRES_USER: lnurl
+      POSTGRES_PASSWORD: lnurl
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "lnurl"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  lnurl:
+    profiles: ["lnurl"]
+    build: ./docker/lnurl
+    image: wallet-api-lnurl:0.28.3
+    depends_on:
+      lnurl-postgres:
+        condition: service_healthy
+    restart: on-failure
+    command:
+      - --address=0.0.0.0:80
+      - --db-url=postgres://lnurl:lnurl@lnurl-postgres:5432/lnurl
+      - --auto-migrate
+      - --network=regtest
+      - --scheme=https
+      - --domains=dfx.swiss
+      - --max-registrations-per-day=1
+    ports:
+      - "127.0.0.1:80:80"
+
 volumes:
   wallet-postgres-data:
   wallet-regtest-bitcoind:

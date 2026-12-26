@@ -1,7 +1,14 @@
 import { Controller, Get } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { ApiOkResponse, ApiProperty, ApiTags } from '@nestjs/swagger';
+import {
+  EMAIL_LOOKUP_SECRET_VARIABLE,
+  EMAIL_VERIFIER_SECRET_VARIABLE,
+  readEmailLoginSecrets,
+} from './email-login-secrets';
 import { WalletConfigResponse, WalletFamilies } from './wallet-families';
-import { WalletFeature, WalletFeatures } from './wallet-features';
+import { WalletFeature, WalletFeatures, effectiveWalletFeatures } from './wallet-features';
+import { WalletNetwork, WalletNetworks } from './wallet-networks';
 
 class WalletFamiliesDto {
   @ApiProperty({ description: 'Bitcoin on-chain', example: true })
@@ -54,10 +61,24 @@ class WalletFeaturesDto {
   customFeeRate: boolean;
 
   @ApiProperty({
+    description: 'What a scanned or pasted destination is and which family pays it (POST /v1/wallet/destination)',
+    example: false,
+  })
+  destinationCheck: boolean;
+
+  @ApiProperty({
     description: 'DFX account link and merged history (/v1/wallet/dfx-link, /v1/wallet/history)',
     example: false,
   })
   dfxHistory: boolean;
+
+  @ApiProperty({
+    description:
+      'E-mail and password login of a password wallet account (/v1/wallet/email/*). The effective state: true only ' +
+      'while the routes work, its switch and passwordWallet on and the two secrets of the e-mail login set',
+    example: false,
+  })
+  emailPasswordLogin: boolean;
 
   @ApiProperty({ description: 'EUR and CHF balances of the linked DFX account (GET /v1/wallet/fiat)', example: false })
   fiatBalances: boolean;
@@ -76,6 +97,12 @@ class WalletFeaturesDto {
     example: false,
   })
   lastPasskeyConfirmation: boolean;
+
+  @ApiProperty({
+    description: "The wallet's own Lightning address (GET /v1/wallet/spark/lightning-address); needs the spark family",
+    example: false,
+  })
+  lightningAddress: boolean;
 
   @ApiProperty({
     description: 'Live account events as Server-Sent Events (GET /v1/wallet/events)',
@@ -114,6 +141,13 @@ class WalletFeaturesDto {
   })
   sessionReloadSecret: boolean;
 
+  @ApiProperty({
+    description:
+      'Passkey ceremony bound to one prepared payment (POST /v1/wallet/bitcoin/:blockchain/prepare/:prepareId/confirm/begin), required by POST submit',
+    example: false,
+  })
+  transactionPasskeyConfirmation: boolean;
+
   @ApiProperty({ description: 'DFX Ultra 2-of-3 multisig account (/v1/wallet/ultra/:blockchain/*)', example: false })
   ultra: boolean;
 
@@ -135,9 +169,63 @@ class WalletFeaturesDto {
     example: false,
   })
   walletSettings: boolean;
+
+  @ApiProperty({
+    description:
+      'Regtest-only P2MR (BIP-360) experiment of the Waystone proposal: the prepare and verify routes and the live ' +
+      'regtest path (POST /v1/wallet/waystone/regtest/live/*, GET .../live/account), which mines only on the isolated ' +
+      'regtest node and never broadcasts elsewhere',
+    example: false,
+  })
+  waystoneRegtest: boolean;
+
+  @ApiProperty({
+    description:
+      'Once-only 10000 sat welcome grant of the shared Waystone DEV network to the stable live address of a new account ' +
+      '(stableAddress of POST /v1/wallet/waystone/regtest/live/address), paid by the sync service from an operator ' +
+      'test reserve; never on stg or prd',
+    example: false,
+  })
+  waystoneWelcomeGrant: boolean;
 }
 
-export type WalletConfigAnswer = WalletConfigResponse & { features: Record<WalletFeature, boolean> };
+const NETWORK_DESCRIPTION =
+  'Effective: true only while the switch of the network is on and its family, the environment and its feature allow ' +
+  'it. Anything but true grants no access to the network.';
+
+class WalletNetworksDto {
+  @ApiProperty({ description: `Bitcoin mainnet. ${NETWORK_DESCRIPTION}`, example: true })
+  Bitcoin: boolean;
+
+  @ApiProperty({ description: `Bitcoin Mutinynet (signet). ${NETWORK_DESCRIPTION}`, example: false })
+  BitcoinMutinynet: boolean;
+
+  @ApiProperty({ description: `Bitcoin testnet4. ${NETWORK_DESCRIPTION}`, example: false })
+  BitcoinTestnet4: boolean;
+
+  @ApiProperty({ description: `Bitcoin regtest. ${NETWORK_DESCRIPTION}`, example: false })
+  BitcoinRegtest: boolean;
+
+  @ApiProperty({ description: `Spark transfers (family spark). ${NETWORK_DESCRIPTION}`, example: false })
+  Spark: boolean;
+
+  @ApiProperty({ description: `Lightning, paid through Spark (family spark). ${NETWORK_DESCRIPTION}`, example: false })
+  Lightning: boolean;
+
+  @ApiProperty({ description: `Ethereum (family evm). ${NETWORK_DESCRIPTION}`, example: false })
+  Ethereum: boolean;
+
+  @ApiProperty({
+    description: `The chain of the Waystone regtest experiment, not BitcoinRegtest (feature waystoneRegtest). ${NETWORK_DESCRIPTION}`,
+    example: false,
+  })
+  Waystone: boolean;
+}
+
+export type WalletConfigAnswer = WalletConfigResponse & {
+  features: Record<WalletFeature, boolean>;
+  networks: Record<WalletNetwork, boolean>;
+};
 
 class WalletConfigDto implements WalletConfigAnswer {
   @ApiProperty({ type: WalletFamiliesDto })
@@ -145,20 +233,46 @@ class WalletConfigDto implements WalletConfigAnswer {
 
   @ApiProperty({ type: WalletFeaturesDto })
   features: WalletFeaturesDto;
+
+  @ApiProperty({
+    type: WalletNetworksDto,
+    description:
+      'Every network of the wallet by its exact id, each with its effective state, always all of them. The backend ' +
+      'alone decides; a client offers a network only while it is true here.',
+  })
+  networks: WalletNetworksDto;
 }
 
 @ApiTags('config')
 @Controller('wallet/config')
 export class WalletConfigController {
+  /** Whether the two secrets of the e-mail login are set (boot has refused a malformed pair already). */
+  private readonly emailLoginConfigured: boolean;
+
   constructor(
     private readonly families: WalletFamilies,
     private readonly features: WalletFeatures,
-  ) {}
+    config: ConfigService,
+    private readonly networks: WalletNetworks,
+  ) {
+    this.emailLoginConfigured =
+      readEmailLoginSecrets({
+        [EMAIL_LOOKUP_SECRET_VARIABLE]: config.get<string>(EMAIL_LOOKUP_SECRET_VARIABLE),
+        [EMAIL_VERIFIER_SECRET_VARIABLE]: config.get<string>(EMAIL_VERIFIER_SECRET_VARIABLE),
+        WALLET_SESSION_SECRET: config.get<string>('WALLET_SESSION_SECRET'),
+      }) !== undefined;
+  }
 
-  // Public: the app shows exactly the families and features that are true here.
+  // Public: the app shows exactly the families, features and networks that are true here. Each feature is its effective
+  // state (`effectiveWalletFeatures`): `emailPasswordLogin` only while its routes work. Each network is its effective
+  // state (`WalletNetworks`), the one policy the routes and `GET /v1/wallet/assets` follow as well.
   @Get()
   @ApiOkResponse({ type: WalletConfigDto })
   get(): WalletConfigAnswer {
-    return { ...this.families.toResponse(), features: this.features.toResponse() };
+    return {
+      ...this.families.toResponse(),
+      features: effectiveWalletFeatures(this.features.toResponse(), this.emailLoginConfigured),
+      networks: this.networks.toResponse(),
+    };
   }
 }

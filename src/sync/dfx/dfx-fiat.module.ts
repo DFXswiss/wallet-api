@@ -1,4 +1,5 @@
 import type { WalletEnvironment } from '../../config/environment';
+import { switchesOf } from '../config';
 import type { SyncModuleFactory } from '../sync-app';
 import { DfxFiatClient, FetchLike } from './dfx-fiat-client';
 import { readDfxFiatSyncConfig } from './dfx-fiat-config';
@@ -20,7 +21,7 @@ export type DfxFiatModuleDependencies = {
  */
 export function dfxFiatModule(deps: DfxFiatModuleDependencies = {}): SyncModuleFactory {
   return ({ env, config, db, log, trigger }) => {
-    const fiat = readDfxFiatSyncConfig(env, config.environment, deps.enabled);
+    const fiat = readDfxFiatSyncConfig(env, config.environment, deps.enabled, switchesOf(config));
     if (!fiat.enabled) {
       return { jobs: [] };
     }

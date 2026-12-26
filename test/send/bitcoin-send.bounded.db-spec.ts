@@ -42,7 +42,7 @@ describe('prepare under the spend lock (Postgres, role wallet_api)', () => {
     api = new DataSource({ type: 'postgres', url: roleUrl(API_ROLE) });
     await api.initialize();
     store = new BitcoinSendStore(api);
-    service = new BitcoinSendService(isolatedConfig({ ENVIRONMENT: 'stg' }), store, { waitMs: 0, pollMs: 1 });
+    service = new BitcoinSendService(isolatedConfig({ ENVIRONMENT: 'loc' }), store, { waitMs: 0, pollMs: 1 });
   });
 
   afterAll(async () => {

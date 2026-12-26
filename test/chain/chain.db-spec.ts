@@ -2,7 +2,12 @@ import { HttpException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { HDKey } from '@scure/bip32';
 import { DataSource } from 'typeorm';
-import { REGTEST_ENVIRONMENTS, chainNetwork } from '../../src/bitcoin/chain/chain-networks';
+import {
+  HOSTED_BITCOIN_BLOCKCHAINS,
+  REGTEST_ENVIRONMENTS,
+  bitcoinBlockchainsOf,
+  chainNetwork,
+} from '../../src/bitcoin/chain/chain-networks';
 import {
   ChainService,
   FEE_STALE_AFTER_MS,
@@ -99,12 +104,20 @@ describe('the Bitcoin read routes from the database (step 3)', () => {
     );
 
   describe('networks', () => {
-    it('answers known networks, regtest only outside prd', () => {
+    it('answers mainnet and Mutinynet in every environment, testnet4 and regtest only on loc', () => {
+      // The environments of the Waystone experiment are its own and unchanged.
       expect(REGTEST_ENVIRONMENTS).toEqual(['stg', 'dev', 'loc']);
-      expect(chainNetwork('prd', 'Bitcoin').blockchain).toBe('Bitcoin');
-      expect(chainNetwork('stg', 'BitcoinRegtest').blockchain).toBe('BitcoinRegtest');
-      expect(() => chainNetwork('prd', 'BitcoinRegtest')).toThrow(HttpException);
-      expect(() => chainNetwork(undefined, 'BitcoinRegtest')).toThrow(HttpException);
+      expect(HOSTED_BITCOIN_BLOCKCHAINS).toEqual(['Bitcoin', 'BitcoinMutinynet']);
+      for (const environment of ['prd', 'stg', 'dev', undefined]) {
+        expect(bitcoinBlockchainsOf(environment)).toEqual(['Bitcoin', 'BitcoinMutinynet']);
+        expect(chainNetwork(environment, 'Bitcoin').blockchain).toBe('Bitcoin');
+        expect(chainNetwork(environment, 'BitcoinMutinynet').blockchain).toBe('BitcoinMutinynet');
+        expect(() => chainNetwork(environment, 'BitcoinRegtest')).toThrow(HttpException);
+        expect(() => chainNetwork(environment, 'BitcoinTestnet4')).toThrow(HttpException);
+      }
+      expect(bitcoinBlockchainsOf('loc')).toEqual(['Bitcoin', 'BitcoinMutinynet', 'BitcoinTestnet4', 'BitcoinRegtest']);
+      expect(chainNetwork('loc', 'BitcoinRegtest').blockchain).toBe('BitcoinRegtest');
+      expect(chainNetwork('loc', 'BitcoinTestnet4').blockchain).toBe('BitcoinTestnet4');
       expect(() => chainNetwork('loc', 'Litecoin')).toThrow(HttpException);
     });
   });
@@ -281,7 +294,7 @@ describe('the Bitcoin read routes from the database (step 3)', () => {
       expect(await service.fees('BitcoinRegtest', later)).toMatchObject({ stale: true, syncedAt: fresh.syncedAt });
     });
 
-    it('answers the fallback rates outside prd when there is no estimate, else 503', async () => {
+    it('answers the fallback rates of a test network in every environment when there is no estimate, else 503', async () => {
       expect(await service.fees('BitcoinRegtest')).toEqual({
         blockchain: 'BitcoinRegtest',
         source: 'fallback',
@@ -294,8 +307,10 @@ describe('the Bitcoin read routes from the database (step 3)', () => {
       expect(await service.fees('BitcoinRegtest')).toMatchObject({ source: 'fallback', syncedAt: expect.any(String) });
       environment = 'prd';
       expect(await failure(service.fees('Bitcoin'))).toBe('503 FeeEstimatesUnavailable');
+      expect(await service.fees('BitcoinMutinynet')).toMatchObject({ source: 'fallback', rates: { fast: 3 } });
       environment = undefined as unknown as string;
-      expect(await failure(service.fees('BitcoinTestnet4'))).toBe('503 FeeEstimatesUnavailable');
+      expect(await service.fees('BitcoinMutinynet')).toMatchObject({ source: 'fallback', rates: { fast: 3 } });
+      expect(await failure(service.fees('BitcoinTestnet4'))).toBe('404 EsploraNotConfigured');
     });
 
     it('answers nextBlock from the histogram the sync service stored (feature nextBlockFee), none without one', async () => {

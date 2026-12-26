@@ -106,6 +106,9 @@ describe.each(cases)('CORS preflight on %s', (environment, passkeyOrigin, allowe
     const simple = await send(port, 'GET', { Origin: origin });
     expect(simple.status).toBe(200);
     expect(simple.headers['access-control-allow-origin']).toBe(origin);
+    // The app reads the file name of a receipt or an export from Content-Disposition, which a browser hides from a
+    // page of another origin unless the answer exposes it.
+    expect(simple.headers['access-control-expose-headers']).toBe('Content-Disposition');
   });
 
   it.each(refused)('refuses %s', async (origin) => {

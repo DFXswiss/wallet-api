@@ -19,7 +19,7 @@ request of its own, on the order of a person, that changes only the switch line 
   (BIP-48, script type 2: native segwit P2WSH). The rules:
   - an optional BIP-380 checksum is checked when present;
   - exactly three keys and threshold 2;
-  - coin type 0 on `Bitcoin` and 1 on `BitcoinTestnet4` and `BitcoinRegtest`;
+  - coin type 0 on `Bitcoin` and 1 on the test networks (`BitcoinMutinynet`, `BitcoinTestnet4`, `BitcoinRegtest`);
   - every key is an extended public key of the route's network at depth 4;
   - a private key and a key given twice are refused.
 

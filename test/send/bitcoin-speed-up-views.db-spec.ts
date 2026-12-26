@@ -34,6 +34,7 @@ import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 import { MemoryLogger } from '../sync/support/fakes';
 import { allFamiliesOn } from '../wallet-families.fixtures';
 import { featuresWith } from '../wallet-features.fixtures';
+import { allNetworksOn } from '../wallet-networks.fixtures';
 
 // History, balance, portfolio, chain receipts and the CoinTracking export after a speed-up (feature bitcoinSpeedUp,
 // README.md "Speed up a transaction"): every state is written the way the sync service writes it (BitcoinStore,
@@ -337,13 +338,15 @@ describe('history, balance, portfolio, receipts and export after a speed-up (dat
     const account = await accountAnswer();
     await source.query(`UPDATE "wallet_history_state" SET "due" = true WHERE "wallet_account_id" = $1`, [ACCOUNT]);
     await matchJob(new HistoryStore(sync), log, () => undefined).run();
-    const merged = (await new DfxHistoryService(new DfxHistoryStore(api), config).page(ACCOUNT, undefined, undefined))
-      .entries;
+    const merged = (
+      await new DfxHistoryService(new DfxHistoryStore(api), config, allNetworksOn()).page(ACCOUNT, undefined, undefined)
+    ).entries;
     const business = new BusinessReceiptService(
       new BusinessReceiptStore(api),
       new BitcoinReceiptService(config, new BitcoinReceiptStore(api)),
       featuresWith({}),
       allFamiliesOn(),
+      allNetworksOn(),
     );
     const csv = (await business.cointracking(ACCOUNT, 'all', NOW)).csv.split('\r\n').slice(1).filter(Boolean);
     const [holding] = await bitcoinHoldings(sync, ACCOUNT, await readTips(sync, Date.now()), new Set([REGTEST]));
@@ -445,6 +448,47 @@ describe('history, balance, portfolio, receipts and export after a speed-up (dat
     );
   }
 
+  // README.md "Sales": a payment the wallet named as a DFX sale is a sale in every view from the first second.
+  it('shows a payment of a sale as a sale in the account answer and the merged history, unconfirmed and confirmed', async () => {
+    const sale = { currency: 'EUR', amount: '10.53', payoutAccount: 'CH…2957' };
+    const funding = receive([{ address: R0, value: 100_000n }]);
+    tip = 99;
+    mine(funding);
+    const payment = spend(
+      [{ txid: funding.txid, vout: 0 }],
+      [
+        { address: DESTINATION, value: 40_000n },
+        { address: C0, value: 59_718n },
+      ],
+    );
+    await queue(payment, 40_000n, DESTINATION, { sale: JSON.stringify(sale) });
+    broadcast(payment);
+    await syncPass();
+    let now = await views();
+    expect(now.account.history.find((entry) => entry.txid === payment.txid)).toMatchObject({ sale });
+    expect(now.account.history.find((entry) => entry.txid === funding.txid)).not.toHaveProperty('sale');
+    expect(now.account.outgoing.find((row) => row.txid === payment.txid)).toMatchObject({ sale });
+    expect(now.merged).toEqual(
+      [
+        [entryId(payment), 'sell', 'pending'],
+        [entryId(funding), 'receive', 'completed'],
+      ].sort(),
+    );
+    // A sale DFX has not processed is not exported yet; the receive is.
+    expect(now.csv).toHaveLength(1);
+
+    mine(payment);
+    await syncPass();
+    now = await views();
+    expect(now.merged).toEqual(
+      [
+        [entryId(payment), 'sell', 'processing'],
+        [entryId(funding), 'receive', 'completed'],
+      ].sort(),
+    );
+    expect(now.account.history.find((entry) => entry.txid === payment.txid)).toMatchObject({ sale });
+  });
+
   it('counts a payment sped up once as one entry, unconfirmed and after the speed-up confirmed', async () => {
     const { funding, payment } = await paymentSent();
     let now = await views();
@@ -516,6 +560,7 @@ describe('history, balance, portfolio, receipts and export after a speed-up (dat
       new BitcoinReceiptService(config, new BitcoinReceiptStore(api)),
       featuresWith({}),
       allFamiliesOn(),
+      allNetworksOn(),
     );
     const file = await business.receipt(ACCOUNT, entryId(faster), { currency: 'chf', language: 'en' }, NOW);
     expect(Buffer.from(file.pdf.slice(0, 5)).toString()).toBe('%PDF-');
@@ -585,8 +630,8 @@ describe('history, balance, portfolio, receipts and export after a speed-up (dat
     const { funding, payment } = await paymentSent();
     const faster = speedUpOf(funding, 58_590n);
     await queue(faster, 40_000n, DESTINATION, { replaces_txid: payment.txid, replacement_kind: 'speedUp' });
-    // A miner takes the payment before the broadcaster sends the speed-up: the sync service ends the speed-up at once
-    // (Review 2, F1), without sending it to the node.
+    // A miner takes the payment before the broadcaster sends the speed-up: the sync service ends the speed-up at once,
+    // without sending it to the node.
     mine(payment);
     await syncPass();
     expect(
@@ -623,7 +668,7 @@ describe('history, balance, portfolio, receipts and export after a speed-up (dat
     });
   });
 
-  // Review 2, F1: a miner takes the older of two speed-ups while the newer one is out.
+  // A miner takes the older of two speed-ups while the newer one is out.
   it('counts the older speed-up once when a miner takes it while a newer one is out, and says so everywhere', async () => {
     const { funding, payment } = await paymentSent();
     const first = speedUpOf(funding, 58_590n);
@@ -887,7 +932,7 @@ describe('history, balance, portfolio, receipts and export after a speed-up (dat
     expect(child.packageFee.fee).toBe(10 * transfer.vsize - 100);
   });
 
-  // --- preparing again at another rate (Review 2, F2 to F4) --------------------------------------------------------
+  // --- preparing again at another rate, and transactions of another account --------------------------------------
 
   /** What the device does: signs every input of a prepared payment with the key of its address. */
   function signedHex(prepared: { psbt: string; inputs: Array<{ address: string }> }): string {
@@ -911,11 +956,19 @@ describe('history, balance, portfolio, receipts and export after a speed-up (dat
 
   const fees = () =>
     source.query(`INSERT INTO "btc_fee_estimate" VALUES ($1, '{"1": 3, "6": 2, "144": 1}', now())`, [REGTEST]);
-  /** The service of the routes; a submit answers at once (no broadcaster runs here). */
+  /**
+   * The service of the routes; a submit answers at once (no broadcaster runs here). It has no confirmation check, so
+   * transactionPasskeyConfirmation is off (on, it would refuse every signed submit; tested in transaction-confirmation).
+   */
   const sendService = () =>
-    new BitcoinSendService(config, new BitcoinSendStore(api), { waitMs: 0, pollMs: 1 }, featuresWith({}));
+    new BitcoinSendService(
+      config,
+      new BitcoinSendStore(api),
+      { waitMs: 0, pollMs: 1 },
+      featuresWith({ transactionPasskeyConfirmation: false }),
+    );
 
-  it('prepares a speed-up again at another rate with the coin the one it supersedes added, at the cap (F2)', async () => {
+  it('prepares a speed-up again at another rate with the coin the one it supersedes added, at the cap', async () => {
     const funding = receive([{ address: R0, value: 100_000n }]);
     const coin = receive([{ address: R1, value: 50_000n }]);
     tip = 99;
@@ -952,7 +1005,7 @@ describe('history, balance, portfolio, receipts and export after a speed-up (dat
     ).resolves.toMatchObject({ body: { txid: second.txid } });
   });
 
-  it('prepares a child again at another rate, at the cap, and its parent shows it can be sped up (F3)', async () => {
+  it('prepares a child again at another rate, at the cap, and its parent shows it can be sped up', async () => {
     const incoming = receive([{ address: R1, value: 50_000n }]);
     broadcast(incoming);
     await syncPass();
@@ -960,6 +1013,14 @@ describe('history, balance, portfolio, receipts and export after a speed-up (dat
     const send = sendService();
     const child = (feeRateSatPerVb: number) =>
       send.prepareChildPaysForParent(ACCOUNT, REGTEST, incoming.txid, { addresses: [R1], feeRateSatPerVb });
+    // Before the sync service stored the parent's fee, neither the route nor the history row can price the package.
+    expect(await walletCodeAsync(() => child(10))).toEqual({ status: 422, code: 'AncestryUnknown' });
+    expect((await accountAnswer()).history.find((row) => row.txid === incoming.txid)).toMatchObject({
+      speedUp: { possible: false, reason: 'AncestryUnknown' },
+    });
+    // The sync service stores the parent's fee.
+    incoming.fee = 200n;
+    await syncPass();
     const first = await child(10);
     // The account's own child does not take the parent's output from the history: the route would supersede it.
     expect((await accountAnswer()).history.find((row) => row.txid === incoming.txid)).toMatchObject({
@@ -1027,7 +1088,7 @@ describe('history, balance, portfolio, receipts and export after a speed-up (dat
     });
   });
 
-  it('answers a stored transaction of another account exactly as an unknown txid (F4)', async () => {
+  it('answers a stored transaction of another account exactly as an unknown txid', async () => {
     await syncPass();
     await fees();
     const send = sendService();

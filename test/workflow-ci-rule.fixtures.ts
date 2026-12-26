@@ -1,16 +1,17 @@
 // The conditions of the CI start rule "No CI before Review 1" (CONTRIBUTING.md, owner rule) and a small
 // evaluator of GitHub Actions expressions, so the tests can check what a condition does for an event, not only how it
-// is written. Used by test/workflow-ci-start-rule.spec.ts and test/workflow-runners.spec.ts.
+// is written. Used by test/workflow-ci-start-rule.spec.ts and test/release-gate-main.spec.ts. The Hub of
+// agent.dfx.swiss dispatches the light checks after Review 1 and judges A38 with its check run agent/approval; the
+// in-repository gate and guard are retired.
 
 export const REQUIRED_CHECK_NAMES = ['Format', 'Lint', 'Build', 'Test'];
 export const LONG_LIVED_BRANCHES = ['develop', 'staging', 'main'];
-// CONTRIBUTOR as well: an organization member with a private membership shows as CONTRIBUTOR. The gate checks the
-// author's write permission through the API before it dispatches.
+// CONTRIBUTOR as well: an organization member with a private membership shows as CONTRIBUTOR.
 export const TRUSTED_ASSOCIATIONS = ['OWNER', 'MEMBER', 'COLLABORATOR', 'CONTRIBUTOR'];
 export const REVIEW_MARKER = '<!-- A38-REVIEW:v1 -->';
 export const REPORT_MARKER = '<!-- DFX-LOCAL-CI:v1 -->';
-// The title prefixes of a first-run Review comment, any reviewer: `First review with Review session <ID>` from the
-// platform, `First review with <model>` from a local review run; every Review 1 comment the A38 guard counts.
+// The title prefixes of a comment shaped like a first-run review, for the sample comments that must start
+// nothing: Review 1 is the record of the Hub of agent.dfx.swiss (CONTRIBUTING.md, CI start rule), never a comment.
 export const FIRST_REVIEW_TITLES = ['First review with ', 'Erster Review mit '];
 export const FIRST_RUN_LANES = ['conformity-a', 'logic-a'];
 // The zero-defects field as A38 writes it in its compact JSON.
@@ -22,35 +23,26 @@ export const RELEASE_STATUS_NAMES = [
   // the release gate of main: the overall status and one per item
   'release gate',
   'release gate / light checks',
-  'release gate / Architecture',
-  'release gate / Sync tests',
-  'release gate / Spark tests',
+  'release gate / heavy test runs',
   'release gate / Full-stack E2E',
   'release gate / release review',
   'release gate / Cloudflare security review',
+  'release gate / response times',
 ];
 
-// The platform's GitHub App (its login as GitHub shows it; the App `dfx-agent` of DFXswiss/agent): it posts the Review 1
-// of the pull requests it opens, is no collaborator, and its association (NONE, or CONTRIBUTOR once one of its commits is on the default branch) is no
+// The platform's GitHub App (its login as GitHub shows it; the App `dfx-agent` of DFXswiss/agent): its comments are no
+// Review 1 (that is a record of the Hub), it is no collaborator, and its association (NONE, or CONTRIBUTOR once one of its commits is on the default branch) is no
 // proof of anything. Only its current login: the earlier
 // `dfx-agent-ci[bot]` no longer exists, and a login no App holds could be registered by anyone.
 export const PLATFORM_APPS = ['dfx-agent[bot]'];
 export const RETIRED_APP_LOGINS = ['dfx-agent-ci[bot]'];
 // Bots with the associations GitHub gives them (CONTRIBUTOR once one of their commits is on the default branch; MEMBER
-// as well): none of them may start the gate or the guard.
+// as well): no comment of theirs starts anything, and none of them gives a Review 1 record.
 export const BOT_ASSOCIATION_CASES: [string, string][] = [
   'github-actions[bot]',
   'renovate[bot]',
   'dependabot[bot]',
 ].flatMap((login) => ['CONTRIBUTOR', 'MEMBER'].map((association) => [login, association] as [string, string]));
-
-// A person (user.type not Bot) with a listed association, or exactly the platform App. GitHub gives an App or bot
-// account the association CONTRIBUTOR (or MEMBER) once one of its commits is on the default branch, so the association
-// alone never admits a bot.
-const trustedAuthor =
-  "(github.event.comment.user.type != 'Bot' && (" +
-  TRUSTED_ASSOCIATIONS.map((a) => `github.event.comment.author_association == '${a}'`).join(' || ') +
-  ")) || (github.event.comment.user.type == 'Bot' && github.event.comment.user.login == 'dfx-agent[bot]')";
 
 /** A release pull request of auto-release-pr.yaml: develop -> staging or staging -> main, head here, opened by the bot. */
 export const RELEASE_PR_IF =
@@ -59,7 +51,10 @@ export const RELEASE_PR_IF =
   "((github.event.pull_request.head.ref == 'develop' && github.event.pull_request.base.ref == 'staging') || " +
   "(github.event.pull_request.head.ref == 'staging' && github.event.pull_request.base.ref == 'main'))";
 
-/** Every job of a light workflow: a push to a long-lived branch, a release pull request, or a dispatch. */
+/**
+ * Every job of a light workflow: a push to a long-lived branch or a dispatch. The release pull request branch is a
+ * fail-closed guard that no trigger of wallet-api-ci.yml starts (a release pull request takes the push run of its head).
+ */
 export const LIGHT_JOB_IF =
   "(github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/staging' || " +
   "github.ref == 'refs/heads/main')) || " +
@@ -98,10 +93,10 @@ export const HEAD_CHECK_STEP = {
 };
 
 /**
- * The first step of every release-only signal job (a38-pr-event.yml, release-pr-author.yml, release-source-branch.yml):
+ * The first step of every release-only signal job (release-pr-author.yml, release-source-branch.yml):
  * the job condition compares the branch names without letter case, so a same-repo head `Develop` into staging would run
  * the job; this step compares them exactly in bash and fails for anything but develop -> staging or staging -> main of
- * this repository, before anything else (no checkout). The failed run never starts the guard or the status job, which
+ * this repository, before anything else (no checkout). The failed run never starts the status job, which
  * follow only successful completions.
  */
 export const RELEASE_CHECK_STEP = {
@@ -121,7 +116,6 @@ export const RELEASE_CHECK_STEP = {
 };
 // The release-only signal jobs that start with RELEASE_CHECK_STEP.
 export const RELEASE_SIGNAL_JOBS: Record<string, string> = {
-  'a38-pr-event.yml': 'event',
   'release-pr-author.yml': 'signal',
   'release-source-branch.yml': 'signal',
 };
@@ -158,43 +152,6 @@ export function rawConditionAllowed(condition: unknown): boolean {
   const wrapped = /^\$\{\{([\s\S]*)\}\}$/.exec(text);
   return wrapped !== null && !wrapped[1].includes('${{') && !wrapped[1].includes('}}');
 }
-
-/** The job of ci-after-review-1.yml: a person's dispatch, or a Review 1 comment on a pull request by a trusted author. */
-export const GATE_JOB_IF =
-  "github.event_name == 'workflow_dispatch' || (github.event_name == 'issue_comment' && " +
-  `github.event.issue.pull_request && contains(github.event.comment.body, '${REVIEW_MARKER}') && ` +
-  `(${FIRST_REVIEW_TITLES.map((t) => `contains(github.event.comment.body, '${t}')`).join(' || ')}) && ` +
-  `contains(github.event.comment.body, '${ZERO_DEFECTS}') && ` +
-  `(${trustedAuthor}))`;
-
-// The A38 guard: the idle runs of the template of DFXswiss/agent, then the runs the CI start rule sets aside.
-export const GUARD_TEMPLATE_IDLE =
-  "(github.event_name == 'issue_comment' && github.event.comment.user.type == 'Bot' && " +
-  "contains(github.event.comment.body, '<!-- PR-GUARD:')) || (github.event_name == 'workflow_run' && " +
-  "(github.event.workflow_run.conclusion == 'cancelled' || github.event.workflow_run.conclusion == 'skipped' || " +
-  "(github.event.workflow_run.event == 'push' && " +
-  'github.event.workflow_run.head_branch == github.event.repository.default_branch && ' +
-  '!github.event.workflow_run.pull_requests[0])))';
-/** A comment the guard consumes: on a pull request, a Review or local CI report marker, by a trusted author. */
-export const GUARD_COMMENT =
-  `github.event.issue.pull_request && (contains(github.event.comment.body, '${REVIEW_MARKER}') || ` +
-  `contains(github.event.comment.body, '${REPORT_MARKER}')) && (${trustedAuthor})`;
-/**
- * A completed run the guard does not follow: neither a dispatched light run nor a successful pull_request run of a
- * release head (develop or staging of this repository; the branch comparison has no letter case, so a case variant
- * such as `Develop` is held off by its failed first step and the `success` requirement). Cancelled and skipped runs are
- * set aside by the template part.
- */
-export const GUARD_RUN_SET_ASIDE =
-  "!(github.event.workflow_run.event == 'workflow_dispatch' || (github.event.workflow_run.event == 'pull_request' && " +
-  "github.event.workflow_run.conclusion == 'success' && " +
-  'github.event.workflow_run.head_repository.full_name == github.repository && ' +
-  "(github.event.workflow_run.head_branch == 'develop' || github.event.workflow_run.head_branch == 'staging')))";
-export const GUARD_RULE_IDLE =
-  `(github.event_name == 'issue_comment' && !(${GUARD_COMMENT})) || ` +
-  `(github.event_name == 'workflow_run' && ${GUARD_RUN_SET_ASIDE})`;
-export const GUARD_IDLE = `${GUARD_TEMPLATE_IDLE} || ${GUARD_RULE_IDLE}`;
-export const GUARD_JOB_IF = `\${{ !(${GUARD_IDLE}) }}`;
 
 /** release-pr-status.yml: a signal completion that did not run its job has nothing to do. */
 export const STATUS_JOB_IF = "github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'";
@@ -240,10 +197,11 @@ export const RELEASE_GATE_GROUP =
 export const LIGHT_GROUP =
   "light-wallet-api-ci-${{ github.event_name == 'pull_request' && " +
   "format('release-pr:{0}', github.event.pull_request.number) || github.ref_name }}";
-// The key of a canceller run: the pushed branch; for a closed pull request its head branch only when the gate could have
+// The key of a canceller run: the pushed branch; for a closed pull request its head branch only when the Hub could have
 // dispatched for it (head in this repository, base develop, head no long-lived branch); every other closed pull request
 // (a release pull request, a fork's, one with a long-lived head or another base) is keyed by its number,
-// `release-pr:<number>`, the group of its own pull_request runs (a colon no branch name can hold).
+// `release-pr:<number>` (a colon no branch name can hold), the light workflow's key for a pull_request event, which no
+// trigger of it starts any more, so such a close cancels nothing.
 export const CANCEL_KEY =
   "${{ github.event_name != 'pull_request' && github.ref_name || " +
   "(github.event.pull_request.head.repo.full_name == github.repository && github.base_ref == 'develop' && " +
@@ -252,6 +210,8 @@ export const CANCEL_KEY =
 export const LIGHT_CANCEL_GROUP = `light-wallet-api-ci-${CANCEL_KEY}`;
 export const HEAVY_GROUP = 'heavy-wallet-api-heavy-${{ github.ref_name }}';
 export const HEAVY_CANCEL_GROUP = `heavy-wallet-api-heavy-${CANCEL_KEY}`;
+/** The job-level group of every heavy job: at most one runner per branch. */
+export const HEAVY_RUNNER_GROUP = 'heavy-runner-${{ github.head_ref || github.ref_name }}';
 
 /** The event of a closed pull request. */
 export function closedContext(pr: { number: number; head: string; headRepo?: string | null; base?: string }) {
@@ -751,7 +711,10 @@ export function scheduleContext(): Record<string, Value> {
   };
 }
 
-/** A Review 1 comment body as A38 writes it (examples/a38-review-comments.md of DFXswiss/agent). */
+/**
+ * A comment body shaped like a first-run review in the form of examples/a38-review-comments.md of
+ * DFXswiss/agent): a sample comment that must start nothing, because Review 1 is a record of the Hub.
+ */
 export function reviewOneBody(
   head: string,
   defects = 0,

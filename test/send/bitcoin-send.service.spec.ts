@@ -62,23 +62,25 @@ describe('the network of a sending route', () => {
     expect(walletCode(() => chainNetwork('stg', blockchain))).toEqual({ status: 404, code: 'EsploraNotConfigured' });
   });
 
-  it('never sends on regtest on prd, like the read routes', () => {
-    for (const environment of ['prd', undefined, '']) {
-      expect(walletCode(() => chainNetwork(environment, 'BitcoinRegtest'))).toEqual({
-        status: 404,
-        code: 'EsploraNotConfigured',
-      });
+  it('sends on regtest and testnet4 only on loc, and on mainnet and Mutinynet everywhere, like the read routes', () => {
+    for (const environment of ['prd', 'stg', 'dev', undefined, '']) {
+      for (const blockchain of ['BitcoinRegtest', 'BitcoinTestnet4']) {
+        expect(walletCode(() => chainNetwork(environment, blockchain))).toEqual({
+          status: 404,
+          code: 'EsploraNotConfigured',
+        });
+      }
+      for (const blockchain of ['Bitcoin', 'BitcoinMutinynet']) {
+        expect(chainNetwork(environment, blockchain).blockchain).toBe(blockchain);
+      }
     }
-    for (const environment of ['stg', 'dev', 'loc']) {
-      expect(chainNetwork(environment, 'BitcoinRegtest').blockchain).toBe('BitcoinRegtest');
-    }
-    for (const blockchain of ['Bitcoin', 'BitcoinTestnet4']) {
-      expect(chainNetwork('prd', blockchain).blockchain).toBe(blockchain);
+    for (const blockchain of ['Bitcoin', 'BitcoinMutinynet', 'BitcoinTestnet4', 'BitcoinRegtest']) {
+      expect(chainNetwork('loc', blockchain).blockchain).toBe(blockchain);
     }
   });
 
   it('decodes 1 to 50 spending addresses and merges duplicates', () => {
-    const network = chainNetwork('stg', REGTEST);
+    const network = chainNetwork('loc', REGTEST);
     expect(decodeWalletAddresses(network, [RECEIVE, RECEIVE.toUpperCase(), CHANGE]).map((a) => a.address)).toEqual([
       RECEIVE,
       CHANGE,
@@ -384,7 +386,7 @@ describe('prepare from the database', () => {
     await expect(service.prepare(ACCOUNT, REGTEST, prepareDto())).resolves.toMatchObject({ feeRate: 2 });
   });
 
-  it('falls back on test networks without an estimate outside prd, and fails loud on prd', async () => {
+  it('falls back on test networks without an estimate in every environment, and fails loud on mainnet', async () => {
     const dto = prepareDto({ feeRateSatPerVb: undefined, feeRate: 'fast' });
     const { service, store } = funded();
     store.fees = { estimates: {}, ageMs: 0 };
@@ -403,17 +405,32 @@ describe('prepare from the database', () => {
       code: 'FeeEstimatesUnavailable',
     });
 
-    // Without a known environment there is no fallback (testnet4: regtest is refused without one anyway).
-    const unset = new BitcoinSendService(isolatedConfig({}), store as unknown as BitcoinSendStore);
+    // Mutinynet has the fallback on prd, on the other hosted environments and without a known environment alike.
     const testnetDto = {
       ...dto,
       addresses: [p2wpkh(1, TESTNET_PARAMS)],
       changeAddress: p2wpkh(2, TESTNET_PARAMS),
       destination: p2wpkh(3, TESTNET_PARAMS),
     };
+    // The account holds nothing there: the prepare gets past the fee rate (fallback) and stops at the coins.
+    for (const environment of ['prd', 'stg', 'dev', undefined]) {
+      const mutinynet = sendSetup({ environment });
+      mutinynet.store.synced(...testnetDto.addresses, testnetDto.changeAddress);
+      mutinynet.store.fees = { estimates: {}, ageMs: 0 };
+      expect(await walletCodeAsync(() => mutinynet.service.prepare(ACCOUNT, 'BitcoinMutinynet', testnetDto))).toEqual({
+        status: 422,
+        code: 'InsufficientFunds',
+      });
+      mutinynet.store.fees = undefined;
+      expect(await walletCodeAsync(() => mutinynet.service.prepare(ACCOUNT, 'BitcoinMutinynet', testnetDto))).toEqual({
+        status: 503,
+        code: 'FeeEstimatesStale',
+      });
+    }
+    const unset = new BitcoinSendService(isolatedConfig({}), store as unknown as BitcoinSendStore);
     expect(await walletCodeAsync(() => unset.prepare(ACCOUNT, 'BitcoinTestnet4', testnetDto))).toEqual({
-      status: 503,
-      code: 'FeeEstimatesUnavailable',
+      status: 404,
+      code: 'EsploraNotConfigured',
     });
   });
 
@@ -1199,6 +1216,8 @@ describe('outgoing transactions in the account view', () => {
       replacesTxid: null,
       cancellable: false,
       cancellation: null,
+      // README.md "Sales": an ordinary payment pays no sale.
+      sale: null,
     });
     const confirmed = row({
       status: 'confirmed',
