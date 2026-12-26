@@ -73,6 +73,9 @@ describe('runner budget of the recorded events', () => {
     // the light pull_request run of #200 exists only until #219 reaches staging
     const rolledOut = STAGING_7DBBB2E.jobs.filter((j) => !STAGING_ROLLOUT_ONLY_RUNS.includes(j.runId));
     expect(runnerSeconds(rolledOut).total).toBe(365);
+    // the follow-ups of the release gate (job `judge`) exist only until 2026-12-26
+    const today = rolledOut.filter((j) => j.name !== 'Judge pull requests into main');
+    expect(runnerSeconds(today).total).toBe(325);
   });
 
   it('counts each scheduled sweep as an event of its own', () => {

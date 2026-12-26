@@ -36,7 +36,8 @@ those means is no budget evidence.
 | Schedule: release gate                       | 50450063031: Judge pull requests into main (the verdict job skipped)                                                                                                       |        52 s | pass                   |
 
 `main` has had no push since #219 (2026-12-19); no event of `main` is measured here. The release gate lost its job
-`judge` and its schedule on 2026-12-26: the 40 s of its follow-ups and its sweep above no longer arise.
+`judge` and its schedule on 2026-12-26: the 40 s of its follow-ups and its sweep above no longer arise, so the 365 s of
+staging 7dbbb2e without its second light run (below) are 325 s today.
 
 A verdict is `pass` only when every run of the chain has completed and the total keeps 600 s, `fail` when the counted
 jobs already exceed it, and `blocked` while a run is pending or data is missing. The held runs of #229 add runner time
