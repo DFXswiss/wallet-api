@@ -141,9 +141,13 @@ function readCsv(root) {
 
 // The endpoints the working tree of `root` touches since it left `base`, and what of them it has not renewed.
 function judgeChange(root, base, now = Date.now()) {
-  const { touched, central, before } = changeSince(root, base);
+  const { touched, central, before, own } = changeSince(root, base);
   const times = new Map(before.split('\n').map((line) => [line.split(',')[0], timeOf(line.split(',')[2])]));
-  const timeBefore = (endpoint) => times.get(endpoint) || 0; // NaN: the base has no time
+  // A row the branch measured itself stays renewed when it took a newer one of the base in. NaN: the base has no time.
+  const timeBefore = (endpoint) => {
+    const since = own.has(endpoint) ? timeOf(own.get(endpoint).split(',')[2]) - 1 : Infinity;
+    return Math.min(times.get(endpoint) || 0, since);
+  };
   return { ...judge(readCsv(root), touched, now, timeBefore), central };
 }
 
