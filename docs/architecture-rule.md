@@ -1,6 +1,6 @@
 # Architecture rule: wallet-api answers from its own database only
 
-This rule is binding for this repository, for the passkey wallet in
+This rule is binding for this repository, for the DFX Web Wallet in
 [DFXswiss/packages](https://github.com/DFXswiss/packages) (`@dfx.swiss/wallet`), and for the wallet in
 [DFXswiss/app](https://github.com/DFXswiss/app). It takes precedence over every other document of these repositories.
 A text that says otherwise is out of date and is corrected to this rule; until then, this rule applies.
@@ -16,7 +16,7 @@ The owner's instruction of 2026-12-01, verbatim:
 
 The rule, as it applies here (German wording binding, English translation below):
 
-1. Die Passkey-Wallet (App und packages/wallet) spricht ausschliesslich mit wallet-api. Es gibt keinen direkten Aufruf
+1. Die DFX Web Wallet (App und packages/wallet) spricht ausschliesslich mit wallet-api. Es gibt keinen direkten Aufruf
    eines anderen Dienstes aus dem Client: kein Esplora, kein mempool.space, kein CoinGecko, kein RPC. Es gibt genau
    zwei Ausnahmen. Erste Ausnahme (Owner-Entscheide vom 2026-12-01 und vom 2026-12-08): der DFX-Login (`passkey-dfx-account.ts` der App), die
    bestehenden Kauf- und Verkaufsflüsse der App und das Erteilen von Bankaufträgen aus der Wallet (Einzahlungsanweisung,
@@ -38,7 +38,7 @@ The rule, as it applies here (German wording binding, English translation below)
 
 In English:
 
-1. The passkey wallet (the app and packages/wallet) talks to wallet-api only. The client calls no other service
+1. The DFX Web Wallet (the app and packages/wallet) talks to wallet-api only. The client calls no other service
    directly: no Esplora, no mempool.space, no CoinGecko, no RPC. There are exactly two exceptions. The first exception
    (owner decisions of 2026-12-01 and 2026-12-08): the DFX login (`passkey-dfx-account.ts` of the app), the app's existing buy and sell flows, and placing
    banking orders from the wallet (deposit instructions, buy from the balance, sell into the balance, payout, through
@@ -57,7 +57,7 @@ In English:
    into the database, and the sync service takes it out.
 
 ```text
-  passkey wallet            wallet-api                 sync service              outside
+  DFX Web Wallet            wallet-api                 sync service              outside
   (app, @dfx.swiss/wallet)  (HTTP endpoints)           (own process)             (Esplora, prices, ...)
 
         ── HTTPS ──>   endpoint ── SQL ──> database <── SQL ── sync jobs ── HTTP/RPC/WS ──> providers
