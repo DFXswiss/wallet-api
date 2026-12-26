@@ -79,9 +79,18 @@ const HANDLER = 'src/a/a.controller.ts';
 const CALLED = 'src/a/a.service.ts';
 
 // The check after a branch that changed the handler of GET /v1/a/one and measured it on the day `mine` took the base in, which
-// has the endpoint measured on day 20. The merge keeps the row of the day `kept`. `theirs` is a change of the base,
+// has the endpoint measured on day 20. The merge keeps the row of the day `kept`. `ours` is a further change of the branch, `theirs` one of the base,
 // `resolved` what the merge makes of it by hand, and `after` a change of the branch behind it (file -> [from, to]).
-function takeIn({ mine, kept, theirs = {}, resolved = {}, after = {}, isCommitted = true }) {
+function takeIn({
+  mine,
+  duration = '150.0',
+  kept,
+  ours = {},
+  theirs = {},
+  resolved = {},
+  after = {},
+  isCommitted = true,
+}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'response-times-'));
   const git = (...args) =>
     execFileSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@example.com', ...args], {
@@ -109,7 +118,8 @@ function takeIn({ mine, kept, theirs = {}, resolved = {}, after = {}, isCommitte
     commit();
     git('checkout', '-q', '-b', 'change');
     edit({ [HANDLER]: ['limit(1)', 'limit(2)'] });
-    if (mine) measure(mine, '150.0');
+    edit(ours);
+    if (mine) measure(mine, duration);
     commit();
     git('checkout', '-q', 'base');
     edit(theirs);
@@ -128,7 +138,7 @@ function takeIn({ mine, kept, theirs = {}, resolved = {}, after = {}, isCommitte
     const lines = [];
     const code = main(['--root', root, '--base', 'base'], { log: (line) => lines.push(line) });
     // The slow measurement of the branch is named, whatever row stands.
-    assert.equal(lines.join('\n').includes('- GET /v1/a/one: 150.0 ms'), Boolean(mine));
+    assert.equal(lines.join('\n').includes('- GET /v1/a/one: 150.0 ms'), Boolean(mine) && duration === '150.0');
     return code;
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -145,6 +155,10 @@ test('a measurement of the branch counts after it took a newer one of the base i
 test('it counts only when the merge kept the row of the base', () => {
   // The own older row, one between the two and one older than both.
   for (const kept of ['10', '15', '05']) assert.equal(takeIn({ mine: '10', kept }), 1, kept);
+});
+
+test('a measurement nobody can read does not count', () => {
+  for (const duration of ['0', 'x', '']) assert.equal(takeIn({ mine: '10', duration, kept: '20' }), 1, duration);
 });
 
 test('it counts only while the branch changes the endpoint no more', () => {

@@ -87,6 +87,10 @@ function touchedBetween(before, root) {
   return [...codeByEndpoint(root)].filter(([route, code]) => old.get(route) !== code).map(([route]) => route);
 }
 
+// The value of each endpoint, without `ignored_until`.
+const rowsOf = (list) =>
+  new Map(list.split('\n').map((line) => [line.split(',')[0], line.split(',').slice(0, 3).join(',')]));
+
 // The tree of a merge of the two commits. Git writes it also with a conflict, which it answers with exit code 1.
 function mergedTree(git, ours, theirs) {
   try {
@@ -99,9 +103,10 @@ function mergedTree(git, ours, theirs) {
 }
 
 // What the working tree of `root` changed since it left `base`: the touched endpoints, the shared files it changes, the
-// list as the base has it, the rows the branch measured itself, and the touched endpoints whose code is still what the
+// list as the base has it, the rows the branch measured itself, and the touched endpoints that have the row of the base in
+// `text`, the list as it is now, and whose code is still what the
 // branch measured, apart from what the base brought.
-function changeSince(root, base) {
+function changeSince(root, base, { text, isRow }) {
   const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
   const start = git('merge-base', base, 'HEAD').trim();
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'response-times-'));
@@ -119,23 +124,25 @@ function changeSince(root, base) {
     const before = extract(start);
     const changed = git('diff', '--name-only', '--no-renames', '-z', start).split('\0');
     const touched = touchedBetween(before, root);
-    const own = ownRows(git, { base: start, file: CSV, timeAt: 2, columns: 3 });
+    const own = ownRows(git, { base: start, file: CSV, timeAt: 2, columns: 3, isRow });
 
     // The code at the own measurement with the base merged in: where the code now differs, an own change followed, also
     // one that resolved a conflict by hand.
+    const [rows, rowsBefore] = [rowsOf(text), rowsOf(fs.readFileSync(path.join(before, CSV), 'utf8'))];
+    const kept = touched.filter((name) => own.has(name) && rows.get(name) === rowsBefore.get(name));
     const changedSince = new Map();
-    for (const { commit } of touched.filter((name) => own.has(name)).map((name) => own.get(name))) {
+    for (const { commit } of kept.map((name) => own.get(name))) {
       if (!changedSince.has(commit)) {
         changedSince.set(commit, new Set(touchedBetween(extract(mergedTree(git, commit, start)), root)));
       }
     }
-    const isHeld = (name) => own.has(name) && !changedSince.get(own.get(name).commit).has(name);
+    const isHeld = (name) => !changedSince.get(own.get(name).commit).has(name);
     return {
       touched,
       central: changed.filter((file) => CENTRAL.test(file)),
       before: fs.readFileSync(path.join(before, CSV), 'utf8'),
       own: new Map([...own].map(([name, { row }]) => [name, row])),
-      held: new Set(touched.filter(isHeld)),
+      held: new Set(kept.filter(isHeld)),
     };
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });

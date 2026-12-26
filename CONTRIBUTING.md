@@ -761,7 +761,8 @@ The owner's rule, binding for every workflow of this repository: **No CI before 
    No new review is needed there; the light checks must run and be green, and what this file asks for beside the
    reviews stays. A conflict resolved in a code file needs new reviews. A row of
    `docs/test-results.csv` or `docs/response-times.csv` the branch renewed before it took `develop` in stays renewed
-   when the newer row of `develop` replaced it.
+   when the newer row of `develop` replaced it, until the branch touches the run or the endpoint again; its own red test
+   result stays red.
 2. Draft or not, once the Review 1 record for the head exists only the light checks start automatically; the label `ci`
    is no condition.
 3. Heavy suites never start automatically (no push, pull request, comment, label, ready for review, `workflow_run`,
