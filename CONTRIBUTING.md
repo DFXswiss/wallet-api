@@ -282,7 +282,7 @@ The workflows use GitHub-hosted runners only, never self-hosted ones: `test/work
 `npm test`) fails on a `runs-on` that is not one of its GitHub-hosted labels, because a job whose label no runner serves
 waits in the queue without an error. The same test checks that no workflow runs the retired A38 guard action. Pull
 requests from forks get no secret: the checks
-of a pull request read none, its token is read-only, and nothing is built for deployment or published from a pull
+of a pull request read none, its token is read-only (but for the release gate, below), and nothing is built for deployment or published from a pull
 request; images are published only on a push to `develop`, `staging` or `main` or by `workflow_dispatch`. Every action
 from outside this repository is pinned to a full commit SHA.
 
@@ -296,6 +296,11 @@ jobs only for `develop` -> `staging` and `staging` -> `main` from this repositor
 and `release-pr-status.yml` follows their completion through `workflow_run` (below). An ordinary pull request has no
 signal run. The Hub of agent.dfx.swiss reads the review records, the `local_ci` record and the light runs of a pull
 request itself; no workflow of this repository follows them.
+
+The one exception is the release gate: the job of `release-gate-main.yml` runs on `pull_request` with `statuses: write`,
+to post its statuses, and `actions: write`, to cancel its own run. It runs only for `staging` -> `main` from this
+repository, checks out the default branch, never the pull request, and runs the script from there. Its workflow file
+comes from the merge commit of the pull request, whose head `staging` holds only reviewed changes.
 
 The two gates of pull requests into `staging` and `main` are the commit statuses "Release PR from the bot" (the author
 is `github-actions[bot]`) and "Release source branch" (the head is `develop` of this repository for a pull request into
@@ -806,11 +811,12 @@ the sweep of `release-pr-status.yml` on `schedule` belongs to no change):
 A release pull request takes the push run of its head commit as its light checks; the light workflow has no
 `pull_request` trigger. Before that, every release head ran the four light jobs twice on the same tree, and the
 recorded changes of `develop` (611 to 717 runner-seconds) and `staging` (677 and 857) broke the budget. Without the
-runs that no workflow starts any more (the second light run and the follow-ups its completion started, and the runs
-of the gate, the guard and `a38 pr event`, which the Hub replaced), the recorded runs of the same changes add up to
-`develop` 353 to 419, `staging` 508 and 362 and `main` 338 runner-seconds, and a reviewed head of a feature branch to 279 (`test/ci-budget.fixtures.ts` names every run, the method and
+runs that no workflow starts any more (the second light run and the follow-ups its completion started, the runs
+of the gate, the guard and `a38 pr event`, which the Hub replaced, and the runs of the release gate that a completed
+workflow started), the recorded runs of the same changes add up to
+`develop` 353 to 419, `staging` 481 and 329 and `main` 338 runner-seconds, and a reviewed head of a feature branch to 279 (`test/ci-budget.fixtures.ts` names every run, the method and
 what was not read per run; `test/ci-budget.spec.ts` checks the budget, the boundary and that the workflows still
-match). [docs/ci-runner-budget.md](docs/ci-runner-budget.md) measures job by job the first push without the light `pull_request` run, `develop` 229ada7 (357 s counted, blocked while the runs of #229 are held), and `staging` 7dbbb2e (584 s), a push from before #219 reached `staging` whose chain adds up to 365 s without its rollout-only light run. These are
+match). [docs/ci-runner-budget.md](docs/ci-runner-budget.md) measures job by job the first push without the light `pull_request` run, `develop` 229ada7 (357 s counted, blocked while the runs of #229 are held), and `staging` 7dbbb2e (584 s), a push from before #219 reached `staging` whose chain adds up to 325 s without its rollout-only light run and the removed runs of the release gate. These are
 measurements of single runs, no hard maximum: the light job Test alone took 130 to 212 s in them.
 
 ### The Hub starts the light checks
