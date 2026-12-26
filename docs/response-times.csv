@@ -14,7 +14,7 @@ POST /v1/wallet/bitcoin/{blockchain}/outgoing/{txid}/speed-up,9.4,2026-12-24T17:
 POST /v1/wallet/bitcoin/{blockchain}/prepare,8.7,2026-12-24T17:56:21.069Z,
 POST /v1/wallet/bitcoin/{blockchain}/prepare/{prepareId}/cancel,2.1,2026-12-24T17:38:16.966Z,
 POST /v1/wallet/bitcoin/{blockchain}/prepare/{prepareId}/confirm/begin,4.3,2026-12-24T17:38:13.632Z,
-POST /v1/wallet/bitcoin/{blockchain}/submit,5011.5,2026-12-24T17:56:29.386Z,
+POST /v1/wallet/bitcoin/{blockchain}/submit,5011.5,2026-12-24T17:56:29.386Z,2027-01-24T00:00:00Z
 GET /v1/wallet/bitcoin/{blockchain}/transactions/{txid}/receipt,41.4,2026-12-24T17:56:32.869Z,
 GET /v1/wallet/chains,0.5,2026-12-24T17:56:36.144Z,
 GET /v1/wallet/config,0.2,2026-12-24T17:56:39.393Z,
@@ -95,7 +95,7 @@ POST /v1/wallet/ultra/{blockchain}/account,5.2,2026-12-24T18:01:13.421Z,
 POST /v1/wallet/ultra/{blockchain}/combine,10.3,2026-12-24T16:29:33.669Z,
 POST /v1/wallet/ultra/{blockchain}/descriptor,9.6,2026-12-24T18:01:16.787Z,
 POST /v1/wallet/ultra/{blockchain}/prepare,19.3,2026-12-24T18:01:20.147Z,
-POST /v1/wallet/ultra/{blockchain}/submit,5014.3,2026-12-24T16:29:42.607Z,
+POST /v1/wallet/ultra/{blockchain}/submit,5014.3,2026-12-24T16:29:42.607Z,2027-01-24T00:00:00Z
 GET /v1/wallet/wallets,3.8,2026-12-24T18:01:23.666Z,
 POST /v1/wallet/wallets/addresses,14.7,2026-12-24T18:01:27.050Z,
 POST /v1/wallet/wallets/descriptor,9.1,2026-12-24T16:29:53.504Z,

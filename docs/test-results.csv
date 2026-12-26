@@ -10,7 +10,7 @@ bitcoin sync,2026-12-24T20:43:27Z,60.3,1,pass,
 database schema and roles,2026-12-24T20:44:29Z,10.8,1,pass,
 dfx history and fiat balances,2026-12-24T20:44:41Z,19.0,1,pass,
 portfolio and prices,2026-12-24T20:45:02Z,15.9,1,pass,
-spark routes,2026-12-24T20:45:19Z,19.5,1,fail,
+spark routes,2026-12-24T20:45:19Z,19.5,1,fail,2027-01-24T00:00:00Z
 spark sync and lnurl lookups,2026-12-24T20:45:40Z,18.5,1,pass,
 lightning address registration,2026-12-24T20:55:41Z,16.4,7,pass,
 spark device contract,2026-12-24T20:48:25Z,3.1,1,pass,
