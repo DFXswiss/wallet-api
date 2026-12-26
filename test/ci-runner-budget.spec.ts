@@ -85,8 +85,6 @@ describe('runner budget of the recorded events', () => {
     expect(Object.keys(ci.on).sort()).toEqual(['push', 'workflow_dispatch']);
     expect(ci.on.push.branches).toEqual(['develop', 'staging', 'main']);
     // the follow-ups counted here are the ones these triggers start
-    const gate = parse(readFileSync(join(ROOT, '.github', 'workflows', 'release-gate-main.yml'), 'utf8'));
-    expect(gate.on.workflow_run.workflows).toEqual(['Wallet API CI', 'Release source branch']);
     const status = parse(readFileSync(join(ROOT, '.github', 'workflows', 'release-pr-status.yml'), 'utf8'));
     expect(status.on.workflow_run.workflows).toEqual(['Release PR author', 'Release source branch']);
   });

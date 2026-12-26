@@ -1,25 +1,29 @@
 import { spawnSync } from 'child_process';
 import { createHash } from 'crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { parse } from 'yaml';
 import {
-  commentContext,
-  dispatchContext,
   evaluate,
   interpolate,
   pullRequestContext,
   RELEASE_GATE_GROUP,
-  RELEASE_GATE_JOB_IF,
-  RELEASE_GATE_JUDGE_IF,
   RELEASE_GATE_PR_IF,
   RELEASE_RECORD_MARKER,
   RELEASE_STATUS_NAMES,
   REPO,
   REQUIRED_CHECK_NAMES,
-  scheduleContext,
-  workflowRunContext,
 } from './workflow-ci-rule.fixtures';
 
 // The release gate of main (stage 3, CONTRIBUTING.md "Test and review protocol"): release-gate-main.yml runs
@@ -37,7 +41,6 @@ const workflowFile = join(root, '.github', 'workflows', 'release-gate-main.yml')
 const scriptFile = join(root, 'scripts', 'release-gate-main.sh');
 const readYaml = (file: string) => parse(readFileSync(file, 'utf8')) as Mapping;
 const script = readFileSync(scriptFile, 'utf8');
-const workflowText = readFileSync(workflowFile, 'utf8');
 // the two recorder filters of the script: inside jq (so no stranger text leaves it) and in the shell
 const LISTED_JQ = '      | select(listed)\n';
 const RECORDER_SH = '      recorder "${login}" || continue\n';
@@ -80,94 +83,59 @@ function jobNames(file: string): string[] {
 describe('release gate of main: the workflow', () => {
   const workflow = readYaml(workflowFile);
   const jobs = workflow.jobs as Record<string, Mapping>;
-  const judgeJob = jobs.judge;
-  const verdictJob = jobs.verdict;
-  const steps = judgeJob.steps as Mapping[];
-  const verdictSteps = verdictJob.steps as Mapping[];
+  const job = jobs.verdict;
+  const steps = job.steps as Mapping[];
 
-  it('runs from the default branch on the completions, record comments, a sweep and by hand', () => {
+  it('starts only when its pull request is opened, reopened or gets a commit: no schedule, no other start', () => {
     expect(workflow.name).toBe('release gate');
     expect(workflow.on).toEqual({
-      // the verdict run of the release pull request into main
       pull_request: { branches: ['staging', 'main'], types: ['opened', 'synchronize', 'reopened'] },
-      workflow_run: {
-        workflows: ['Wallet API CI', 'Release source branch'],
-        types: ['completed'],
-      },
-      issue_comment: { types: ['created', 'edited', 'deleted'] },
-      schedule: [{ cron: '*/10 * * * *' }],
-      workflow_dispatch: null,
     });
-    // the followed workflows exist under these names
-    for (const [file, name] of [
-      ['wallet-api-ci.yml', 'Wallet API CI'],
-      ['release-source-branch.yml', 'Release source branch'],
-    ]) {
-      expect({ file, name: readYaml(join(root, '.github', 'workflows', file)).name }).toEqual({ file, name });
+    // and no other workflow starts it, follows it or names it
+    const dir = dirname(workflowFile);
+    for (const file of readdirSync(dir).filter((name) => name !== 'release-gate-main.yml')) {
+      const code = readFileSync(join(dir, file), 'utf8').replace(/^\s*#.*$/gm, '');
+      expect({ file, names: /release-gate-main|release gate/i.test(code) }).toEqual({ file, names: false });
     }
   });
 
-  it('posts statuses only from the shared job, and only the verdict job may write Actions (its own cancel)', () => {
-    // no permission at the workflow level; each job names its own
+  it('has one job, which posts the statuses and writes Actions only for its own cancel', () => {
+    // no permission at the workflow level; the job names its own
     expect(workflow.permissions).toEqual({});
-    expect(judgeJob.permissions).toEqual({
-      actions: 'read',
+    expect(Object.keys(jobs)).toEqual(['verdict']);
+    expect(job.permissions).toEqual({
+      actions: 'write',
       contents: 'read',
       issues: 'read',
       'pull-requests': 'read',
       statuses: 'write',
     });
-    expect(verdictJob.permissions).toEqual({
-      actions: 'write',
-      contents: 'read',
-      issues: 'read',
-      'pull-requests': 'read',
-    });
-    expect(Object.keys(jobs).sort()).toEqual(['judge', 'verdict']);
     expect(workflow.concurrency).toEqual({ group: RELEASE_GATE_GROUP, 'cancel-in-progress': false });
-    expect(judgeJob.if).toBe(RELEASE_GATE_JUDGE_IF);
-    expect(verdictJob.if).toBe(RELEASE_GATE_PR_IF);
-    expect(RELEASE_GATE_JOB_IF).toBe(`${RELEASE_GATE_PR_IF} || ${RELEASE_GATE_JUDGE_IF}`);
-    // the shared judgement: 3 minutes, and at most 3 more waiting in its group (6 of the 10 allowed); the verdict run
-    // never waits (a group per run) and lasts at most 6 minutes, the 300 s for its own cancel included
-    expect(judgeJob['timeout-minutes']).toBe(3);
-    expect(verdictJob['timeout-minutes']).toBe(6);
-    expect(judgeJob.name).toBe('Judge pull requests into main');
-    expect(verdictJob.name).toBe('Verdict of the release pull request');
+    expect(job.if).toBe(RELEASE_GATE_PR_IF);
+    // seconds of judging, and up to 300 s for its own cancel
+    expect(job['timeout-minutes']).toBe(6);
+    expect(job.name).toBe('Verdict of the release pull request');
   });
 
   it('names nothing after the protocol and gives no job the name of a status', () => {
-    const names = [String(workflow.name), ...Object.values(jobs).map((job) => String(job.name)), ...CONTEXTS];
+    const names = [String(workflow.name), String(job.name), ...CONTEXTS];
     for (const name of names) expect({ name, a38: /a38/i.test(name) }).toEqual({ name, a38: false });
     // a skipped job named like a required status would stand in for it
-    for (const job of Object.values(jobs)) {
-      expect(CONTEXTS.map((c) => c.toLowerCase())).not.toContain(String(job.name).toLowerCase());
-    }
+    expect(CONTEXTS.map((c) => c.toLowerCase())).not.toContain(String(job.name).toLowerCase());
   });
 
   it('checks out only the default branch, without credentials, and runs the script of that branch', () => {
-    for (const jobSteps of [steps, verdictSteps]) {
-      expect(jobSteps).toHaveLength(2);
-      expect(String(jobSteps[0].uses)).toMatch(/^actions\/checkout@[0-9a-f]{40}$/);
-      // the default branch also on pull_request, where the checkout's default would be the pull request's merge commit
-      expect(jobSteps[0].with).toEqual({
-        ref: '${{ github.event.repository.default_branch }}',
-        'persist-credentials': false,
-      });
-      expect(jobSteps[1].run).toBe('bash scripts/release-gate-main.sh');
-      // who may record: only the repository variable, which only an admin can change
-      expect((jobSteps[1].env as Mapping).RELEASE_RECORDERS).toBe('${{ vars.A38_RELEASE_RECORDERS }}');
-      expect((jobSteps[1].env as Mapping).EVENT_NAME).toBe('${{ github.event_name }}');
-    }
-    expect(Object.keys(steps[1].env as Mapping).sort()).toEqual([
-      'EVENT_NAME',
-      'GH_TOKEN',
-      'RELEASE_RECORDERS',
-      'REPO',
-      'RUN_URL',
-    ]);
-    expect(Object.keys(verdictSteps[1].env as Mapping).sort()).toEqual([
-      'EVENT_NAME',
+    expect(steps).toHaveLength(2);
+    expect(String(steps[0].uses)).toMatch(/^actions\/checkout@[0-9a-f]{40}$/);
+    // the default branch, where the checkout's default on pull_request would be the pull request's merge commit: a pull
+    // request never changes the script that judges it
+    expect(steps[0].with).toEqual({
+      ref: '${{ github.event.repository.default_branch }}',
+      'persist-credentials': false,
+    });
+    expect(steps[1].run).toBe('bash scripts/release-gate-main.sh');
+    const env = steps[1].env as Mapping;
+    expect(Object.keys(env).sort()).toEqual([
       'GH_TOKEN',
       'PR_BASE_REF',
       'PR_HEAD_REF',
@@ -179,9 +147,11 @@ describe('release gate of main: the workflow', () => {
       'RUN_ID',
       'RUN_URL',
     ]);
-    expect((verdictSteps[1].env as Mapping).PR_HEAD_SHA).toBe('${{ github.event.pull_request.head.sha }}');
+    // who may record: only the repository variable, which only an admin can change
+    expect(env.RELEASE_RECORDERS).toBe('${{ vars.A38_RELEASE_RECORDERS }}');
+    expect(env.PR_HEAD_SHA).toBe('${{ github.event.pull_request.head.sha }}');
     // the run that cancels itself is exactly this run
-    expect((verdictSteps[1].env as Mapping).RUN_ID).toBe('${{ github.run_id }}');
+    expect(env.RUN_ID).toBe('${{ github.run_id }}');
     expect(existsSync(join(root, '.github', 'release-recorders.json'))).toBe(false);
   });
 
@@ -214,7 +184,7 @@ describe('release gate of main: the workflow', () => {
       expect({ line, refused: start.test(codeOf(`${script}\n${line}\n`)) }).toEqual({ line, refused: true });
     }
     // what the workflow runs
-    expect([...steps, ...verdictSteps].some((step) => start.test(String(step.run ?? '')))).toBe(false);
+    expect(steps.some((step) => start.test(String(step.run ?? '')))).toBe(false);
     // every write: the statuses, and the cancel of this run (RUN_ID) only
     const writes = code.split('\n').filter((line) => /-X\s+(POST|PUT|PATCH|DELETE)/.test(line));
     expect(writes.map((line) => line.trim())).toEqual([
@@ -249,81 +219,8 @@ describe('release gate of main: the workflow', () => {
 });
 
 describe('release gate of main: when its job runs', () => {
-  const run = (context: Record<string, unknown>) => Boolean(evaluate(RELEASE_GATE_JOB_IF, context));
-  // which job: the shared judgement never on a pull request event, the verdict only on the release pull request
-  const judges = (context: Record<string, unknown>) => Boolean(evaluate(RELEASE_GATE_JUDGE_IF, context));
-  const verdicts = (context: Record<string, unknown>) => Boolean(evaluate(RELEASE_GATE_PR_IF, context));
+  const run = (context: Record<string, unknown>) => Boolean(evaluate(RELEASE_GATE_PR_IF, context));
   const group = (context: Record<string, unknown>) => interpolate(RELEASE_GATE_GROUP, context);
-  const record = `${RELEASE_RECORD_MARKER}{"kind":"release-review","head":"${HEAD}","result":"pass"} -->`;
-
-  // a manual start on another ref (with a run id for its idle group)
-  const dispatchOn = (ref: string) => {
-    const context = dispatchContext(ref, {});
-    (context.github as Mapping).run_id = 96;
-    return context;
-  };
-  // an edit of a comment: the new body, and the old one in changes.body.from
-  const edited = (body: string, from: string) => {
-    const context = commentContext({ body });
-    const event = (context.github as Mapping).event as Mapping;
-    event.action = 'edited';
-    event.changes = { body: { from } };
-    return context;
-  };
-
-  const busy: [string, Record<string, unknown>][] = [
-    ['the sweep', scheduleContext()],
-    ['a manual start on the default branch', dispatchContext('develop', {})],
-    ['an edit that removes a record', edited('withdrawn', `text\n${record}`)],
-    ['an edit that adds a record', edited(record, 'text')],
-    // the marker edited out, even a broken one: the tag alone in the old text re-judges
-    ['an edit that removes a broken marker', edited('withdrawn', 'A38-RELEASE-RECORD:v1 {"kind":')],
-    [
-      'a heavy run on staging',
-      workflowRunContext({ event: 'workflow_dispatch', conclusion: 'success', branch: 'staging' }),
-    ],
-    [
-      'a failed run on staging',
-      workflowRunContext({ event: 'workflow_dispatch', conclusion: 'failure', branch: 'staging' }),
-    ],
-    [
-      'a release pull request run',
-      workflowRunContext({ event: 'pull_request', conclusion: 'success', branch: 'staging' }),
-    ],
-    // a cancelled run now fails its item, so its completion re-judges at once
-    ['a cancelled run', workflowRunContext({ event: 'workflow_dispatch', conclusion: 'cancelled', branch: 'staging' })],
-    ['a record of a user on a pull request', commentContext({ body: `text\n${record}` })],
-  ];
-  const idle: [string, Record<string, unknown>][] = [
-    // a start on another ref would run that ref's workflow file; the default branch's definition refuses it
-    ['a manual start on a feature branch', dispatchOn('feature/x')],
-    ['a manual start on staging', dispatchOn('staging')],
-    ['an edit of a comment without a record', edited('looks better', 'looks good')],
-    ['a skipped signal', workflowRunContext({ event: 'pull_request', conclusion: 'skipped', branch: 'staging' })],
-    ['a run of a feature branch', workflowRunContext({ event: 'workflow_dispatch', conclusion: 'success' })],
-    ['a run of develop', workflowRunContext({ event: 'push', conclusion: 'success', branch: 'develop' })],
-    ['a comment without a record', commentContext({ body: 'looks good' })],
-    ['a record of a bot', commentContext({ body: record, userType: 'Bot', login: 'github-actions[bot]' })],
-    ['a record on an issue', commentContext({ body: record, onPullRequest: false })],
-  ];
-
-  it('runs for the sweep, a manual start, a finished run on staging and a record comment of a user', () => {
-    for (const [name, context] of busy) {
-      expect({
-        name,
-        run: run(context),
-        group: group(context),
-        judges: judges(context),
-        verdicts: verdicts(context),
-      }).toEqual({
-        name,
-        run: true,
-        group: 'release-gate-main',
-        judges: true,
-        verdicts: false,
-      });
-    }
-  });
 
   // a pull_request event (with a run id for an idle group)
   const prEvent = (pr: Parameters<typeof pullRequestContext>[0]) => {
@@ -332,22 +229,14 @@ describe('release gate of main: when its job runs', () => {
     return context;
   };
 
-  it('runs the verdict run for the release pull request into main, in a group of that run, so it never waits', () => {
+  it('runs for the release pull request into main, one run of it at a time', () => {
     // any author: a person's pull request from staging gets a real verdict as well
     for (const author of ['github-actions[bot]', 'someone']) {
       const context = prEvent({ number: 125, head: 'staging', base: 'main', author });
-      expect({
-        author,
-        run: run(context),
-        group: group(context),
-        judges: judges(context),
-        verdicts: verdicts(context),
-      }).toEqual({
+      expect({ author, run: run(context), group: group(context) }).toEqual({
         author,
         run: true,
-        group: 'release-gate-main-pr-125-95',
-        judges: false,
-        verdicts: true,
+        group: 'release-gate-main-pr-125',
       });
     }
   });
@@ -361,37 +250,10 @@ describe('release gate of main: when its job runs', () => {
       ['a deleted head repository', { head: 'staging', base: 'main', headRepo: null }],
     ] as [string, Parameters<typeof pullRequestContext>[0]][]) {
       const context = prEvent(pr);
-      expect({
-        name,
-        run: run(context),
-        group: group(context),
-        judges: judges(context),
-        verdicts: verdicts(context),
-      }).toEqual({
+      expect({ name, run: run(context), group: group(context) }).toEqual({
         name,
         run: false,
         group: 'release-gate-main-idle-95',
-        judges: false,
-        verdicts: false,
-      });
-    }
-  });
-
-  it('takes no runner and joins no shared group for anything else', () => {
-    for (const [name, context] of idle) {
-      const github = context.github as Mapping;
-      expect({
-        name,
-        run: run(context),
-        group: group(context),
-        judges: judges(context),
-        verdicts: verdicts(context),
-      }).toEqual({
-        name,
-        run: false,
-        group: `release-gate-main-idle-${String(github.run_id)}`,
-        judges: false,
-        verdicts: false,
       });
     }
   });
@@ -427,7 +289,6 @@ const fakeGh = [
   '  repos/*/pulls*) answer pulls.json ;;',
   '  repos/*/actions/workflows/wallet-api-ci.yml/runs*) answer light-runs.json ;;',
   '  repos/*/actions/runs/*/jobs*) id="${path#*/actions/runs/}"; answer "jobs-${id%%/*}.json" ;;',
-  '  repos/*/commits/*/status*) answer status.json ;;',
   '  repos/*/commits/*) answer commit.json ;;',
   '  repos/*/issues/*/comments*) answer comments.json ;;',
   // the permission of a login; an error file: that error on stderr and exit 1; no file: gh's exact 404
@@ -534,7 +395,6 @@ interface Fixture {
   // the compare status of an app run's commit with the branch it names, by commit; a missing commit answers 404
   compares: Record<string, string>;
   commitDate: string | null;
-  current: Mapping[];
   // the files of the head, judged by the real check (undefined: the stand-in answers; null: unreadable)
   head?: Buffer | null;
 }
@@ -655,9 +515,20 @@ function base(): Fixture {
     // the run's commit is on staging of the app (staging is ahead of it)
     compares: { [APP_RUN_SHA]: 'ahead' },
     commitDate: '2026-12-12T10:00:00Z',
-    current: [],
   };
 }
+
+// The release pull request's own pull_request event into main.
+const PR_ENV = {
+  PR_NUMBER: '125',
+  PR_HEAD_SHA: HEAD,
+  PR_HEAD_REF: 'staging',
+  PR_BASE_REF: 'main',
+  PR_HEAD_REPO: REPO,
+  RUN_ID: '96',
+  // the stand-in cancels nothing; the run goes on at once and must still end failed
+  CANCEL_WAIT: '0',
+};
 
 function runGate(
   f: Fixture,
@@ -711,7 +582,6 @@ function runGate(
     for (const [commit, status] of Object.entries(f.compares)) write(`compare-${commit}.json`, { status });
     for (const [id, text] of Object.entries(f.logs)) writeFileSync(join(dir, `log-${id}.txt`), text);
     if (f.commitDate) write('commit.json', { commit: { committer: { date: f.commitDate } } });
-    write('status.json', { statuses: f.current });
     writeFileSync(join(dir, 'script.sh'), body);
     const result = spawnSync('bash', [join(dir, 'script.sh')], {
       cwd,
@@ -722,6 +592,7 @@ function runGate(
         REPO,
         GH_TOKEN: 'x',
         RUN_URL: 'https://example.invalid/run',
+        ...PR_ENV,
         ...(f.recorders === undefined ? {} : { RELEASE_RECORDERS: f.recorders }),
         ...extraEnv,
       },
@@ -760,11 +631,12 @@ function statusOf(posted: string[], context = CONTEXT): Posted | undefined {
   return statuses(posted).find((s) => s.sha === HEAD && s.context === context);
 }
 
-/** The overall state the gate posted for the head, or "none". */
+/** The overall state the gate posted for the head. */
 function verdict(f: Fixture, body = script): string {
   const result = runGate(f, body);
-  if (result.status !== 0) throw new Error(`the gate failed: ${result.output}`);
-  return statusOf(result.posted)?.state ?? 'none';
+  const state = statusOf(result.posted)?.state;
+  if (!state) throw new Error(`the gate posted no overall status: ${result.output}`);
+  return state;
 }
 
 function edit(change: (f: Fixture) => void): Fixture {
@@ -1576,40 +1448,21 @@ describeScript('release gate of main: the script', () => {
     expect(verdict(f)).toBe('success');
   });
 
-  // The verdict run: the release pull request's own pull_request event into main.
-  const VERDICT_ENV = {
-    EVENT_NAME: 'pull_request',
-    PR_NUMBER: '125',
-    PR_HEAD_SHA: HEAD,
-    PR_HEAD_REF: 'staging',
-    PR_BASE_REF: 'main',
-    PR_HEAD_REPO: REPO,
-    RUN_ID: '96',
-    // the stand-in cancels nothing; the run goes on at once and must still end failed
-    CANCEL_WAIT: '0',
-  };
-  const verdictRun = (f: Fixture, env: Record<string, string> = {}, body = script) =>
-    runGate(f, body, { ...VERDICT_ENV, ...env });
   const CANCEL = `-X POST repos/${REPO}/actions/runs/96/cancel`;
 
-  it('verdict run: passes only on success, cancels itself while pending, fails on a failure, never posts a status', () => {
-    const pass = verdictRun(base());
-    expect(pass.status).toBe(0);
-    // its own group could finish after a shared run: it must never post (an old success over a newer failure)
-    expect(pass.posted).toEqual([]);
+  it('ends by the state it posted: passes only on success, cancels itself while pending, fails on a failure', () => {
+    expect(runGate(base()).status).toBe(0);
     for (const [name, fixture] of Object.entries(NEGATIVE)) {
-      const state = verdict(fixture);
-      const result = verdictRun(fixture);
-      expect({
+      const result = runGate(fixture);
+      expect({ name, status: result.status, cancelled: result.posted.includes(CANCEL) }).toEqual({
         name,
-        status: result.status,
-        statuses: statuses(result.posted),
-        cancelled: result.posted.includes(CANCEL),
-      }).toEqual({ name, status: 1, statuses: [], cancelled: state === 'pending' });
+        status: 1,
+        cancelled: statusOf(result.posted)?.state === 'pending',
+      });
     }
     // pending: the run cancels exactly itself, then (not cancelled by the stand-in) fails, never succeeds
-    const pending = verdictRun(NEGATIVE['no light run at the head']);
-    expect(pending.posted).toEqual([CANCEL]);
+    const pending = runGate(NEGATIVE['no light run at the head']);
+    expect(pending.posted.filter((line) => !line.includes('/statuses/'))).toEqual([CANCEL]);
     expect(pending.output).toContain('The release gate is pending on');
     expect(pending.output).toContain('The run was not cancelled in time; pending is no success.');
     // it waits up to 300 s for its cancel (never longer, whatever CANCEL_WAIT says), inside the job's 6 minutes
@@ -1618,25 +1471,24 @@ describeScript('release gate of main: the script', () => {
       'if ! [[ "${wait_seconds}" =~ ^[0-9]{1,3}$ ]] || [ "${wait_seconds}" -gt 300 ]; then\n        wait_seconds=300',
     );
     // a failure fails the job and cancels nothing
-    const failed = verdictRun(NEGATIVE['a record says fail']);
-    expect(failed.posted).toEqual([]);
+    const failed = runGate(NEGATIVE['a record says fail']);
+    expect(failed.posted).toHaveLength(CONTEXTS.length);
     expect(failed.output).toContain('::error::The release gate fails on');
-    // without a run id, or when the cancel fails, pending is no success either
-    expect(verdictRun(NEGATIVE['no light run at the head'], { RUN_ID: '' })).toMatchObject({ status: 1, posted: [] });
-    expect(verdictRun(NEGATIVE['no light run at the head'], { RUN_ID: '96; true' })).toMatchObject({
-      status: 1,
-      posted: [],
-    });
-    // every other trigger posts
-    expect(runGate(base()).posted.some((p) => p.includes('state=success'))).toBe(true);
-    // mutation: without the guard, the verdict run posts a success
-    const guard = 'if [ "${EVENT_NAME:-}" != "pull_request" ]; then';
-    expect(script).toContain(guard);
-    const posting = verdictRun(base(), {}, script.split(guard).join('if true; then'));
-    expect(posting.posted.some((p) => p.includes('state=success'))).toBe(true);
+    // without a run id, pending is no success either
+    for (const RUN_ID of ['', '96; true']) {
+      const result = runGate(NEGATIVE['no light run at the head'], script, { RUN_ID });
+      expect({ status: result.status, posted: result.posted.length }).toEqual({ status: 1, posted: CONTEXTS.length });
+    }
   });
 
-  it('verdict run: fails for anything but the release pull request staging -> main of this repository', () => {
+  it('turns green when a person re-runs it after the records, and judges the 72 hours at the moment of the run', () => {
+    expect(runGate(NEGATIVE['no release-review record']).status).toBe(1);
+    expect(runGate(base())).toMatchObject({ status: 0 });
+    // the same head later: a row grew too old
+    expect(runGate(NEGATIVE['a heavy test run is older than 72 hours']).status).toBe(1);
+  });
+
+  it('fails for anything but the release pull request staging -> main of this repository', () => {
     for (const env of [
       { PR_HEAD_REF: 'Staging' },
       { PR_BASE_REF: 'Main' },
@@ -1644,52 +1496,49 @@ describeScript('release gate of main: the script', () => {
       { PR_HEAD_REPO: 'someone/wallet-api' },
       { PR_HEAD_REPO: '' },
     ]) {
-      expect({ env, status: verdictRun(base(), env).status }).toEqual({ env, status: 1 });
+      expect({ env, status: runGate(base(), script, env).status }).toEqual({ env, status: 1 });
     }
     // the event's pull request number must be the pull request whose judged head is the event's head
-    expect(verdictRun(base(), { PR_NUMBER: '126' }).status).toBe(1);
-    expect(verdictRun(base(), { PR_NUMBER: '' }).status).toBe(1);
+    expect(runGate(base(), script, { PR_NUMBER: '126' }).status).toBe(1);
+    expect(runGate(base(), script, { PR_NUMBER: '' }).status).toBe(1);
     // a head that is no open pull request into main gets no verdict
-    expect(verdictRun(base(), { PR_HEAD_SHA: OTHER }).status).toBe(1);
-    expect(verdictRun(base(), { PR_HEAD_SHA: 'not-a-sha' }).status).toBe(1);
-    expect(verdictRun(edit((f) => (f.pulls = []))).status).toBe(1);
+    expect(runGate(base(), script, { PR_HEAD_SHA: OTHER }).status).toBe(1);
+    expect(runGate(base(), script, { PR_HEAD_SHA: 'not-a-sha' }).status).toBe(1);
+    expect(runGate(edit((f) => (f.pulls = []))).status).toBe(1);
     // the pull request was closed after the event (no longer an open pull request into main): fail, never skip green
-    expect(verdictRun(edit((f) => (f.pulls = [{ number: 126, head: { sha: OTHER } }]))).status).toBe(1);
-    // every other trigger ends green, also when the gate does not hold
-    expect(runGate(NEGATIVE['no light run at the head']).status).toBe(0);
-    expect(runGate(NEGATIVE['a record says fail']).status).toBe(0);
+    expect(runGate(edit((f) => (f.pulls = [{ number: 126, head: { sha: OTHER } }]))).status).toBe(1);
   });
 
-  it('mutation proof of the verdict run: each removed check lets a failing case pass', () => {
+  it('mutation proof of the verdict: each removed check lets a failing case pass', () => {
     const cases: [string, string, string, Fixture, Record<string, string>][] = [
       [
         'the verdict',
-        '  case "${state_of[${key}]}" in\n    success)',
-        '  case success in\n    success)',
+        'case "${state_of[${key}]}" in\n  success)',
+        'case success in\n  success)',
         NEGATIVE['a record says fail'],
         {},
       ],
       [
         // pending is no verdict: as success, the required check would pass before the gate holds
         'pending is no success',
-        '    success)\n      echo "The release gate holds',
-        '    success | pending)\n      echo "The release gate holds',
+        '  success)\n    echo "The release gate holds',
+        '  success | pending)\n    echo "The release gate holds',
         NEGATIVE['no light run at the head'],
         {},
       ],
       [
         // a successful cancel request must not end the job green
         'the wait after the cancel ends failed',
-        '      echo "::error::The run was not cancelled in time; pending is no success."\n      exit 1',
-        '      exit 0',
+        '    echo "::error::The run was not cancelled in time; pending is no success."\n    exit 1',
+        '    exit 0',
         NEGATIVE['no light run at the head'],
         {},
       ],
       [
         // pull request 125 moved to OTHER after the event; HEAD is still judged (as the head of another pull request)
         'the judged head of this pull request is the event head',
-        '  if ! [[ "${PR_NUMBER:-}" =~ ^[0-9]+$ ]] || [ "${head_of[${PR_NUMBER}]:-}" != "${PR_HEAD_SHA}" ]; then',
-        '  if false; then',
+        'if ! [[ "${PR_NUMBER:-}" =~ ^[0-9]+$ ]] || [ "${head_of[${PR_NUMBER}]:-}" != "${PR_HEAD_SHA}" ]; then',
+        'if false; then',
         edit(
           (f) =>
             (f.pulls = [
@@ -1701,17 +1550,17 @@ describeScript('release gate of main: the script', () => {
       ],
       [
         'the exact release pair',
-        '  if [ "${PR_HEAD_REPO:-}" != "${REPO}" ] || [ "${PR_HEAD_REF:-}" != "staging" ] || [ "${PR_BASE_REF:-}" != "main" ]; then',
-        '  if false; then',
+        'if [ "${PR_HEAD_REPO:-}" != "${REPO}" ] || [ "${PR_HEAD_REF:-}" != "staging" ] || [ "${PR_BASE_REF:-}" != "main" ]; then',
+        'if false; then',
         base(),
         { PR_HEAD_REF: 'Staging' },
       ],
     ];
     for (const [check, original, replacement, fixture, env] of cases) {
       expect({ check, present: script.includes(original) }).toEqual({ check, present: true });
-      expect({ check, original: verdictRun(fixture, env).status }).toEqual({ check, original: 1 });
+      expect({ check, original: runGate(fixture, script, env).status }).toEqual({ check, original: 1 });
       const mutated = script.split(original).join(replacement);
-      expect({ check, mutated: verdictRun(fixture, env, mutated).status }).toEqual({ check, mutated: 0 });
+      expect({ check, mutated: runGate(fixture, mutated, env).status }).toEqual({ check, mutated: 0 });
     }
   });
 
@@ -1852,15 +1701,13 @@ describeScript('release gate of main: the script', () => {
     expect(script).not.toContain('release-recorders.json');
   });
 
-  it('lists the pull requests into main through the API, never from the event', () => {
+  it('lists the pull requests into main through the API, so a re-run judges the state of its moment', () => {
     const result = runGate(base());
     expect(result.calls).toContain(`gh api --paginate repos/${REPO}/pulls?state=open&base=main&per_page=100`);
-    // the event (and its workflow_run.pull_requests, empty for a run of a branch) is not read
     expect(script).not.toContain('GITHUB_EVENT_PATH');
-    expect(workflowText).not.toContain('pull_requests');
   });
 
-  it('posts at most 140 printable ASCII characters and never re-posts the same status, by mutation too', () => {
+  it('posts at most 140 printable ASCII characters, by mutation too', () => {
     const description = (posted: string[]) => statusOf(posted)?.description ?? '';
     // a reason longer than 140 characters
     const f = NEGATIVE['a newer malformed record of the recorder blocks the older pass'];
@@ -1872,97 +1719,16 @@ describeScript('release gate of main: the script', () => {
       expect(s.description.length).toBeLessThanOrEqual(140);
       expect(/^[ -~]*$/.test(s.description)).toBe(true);
     }
-    // the next sweep finds exactly the posted texts and posts nothing
-    const unchanged = {
-      ...f,
-      current: statuses(firstRun).map((s) => ({
-        context: s.context,
-        state: s.state,
-        description: s.description,
-        target_url: s.url,
-      })),
-    };
-    expect(runGate(unchanged).posted).toEqual([]);
     // without the cut, the description exceeds GitHub's limit
     const cut = '  description="${description:0:140}"';
     expect(script).toContain(cut);
     expect(
       description(runGate(f, script.split(cut).join('  description="${description}"')).posted).length,
     ).toBeGreaterThan(140);
-    // comparing with the text before the cut, every sweep would post again (GitHub caps statuses per SHA)
-    const compare = 'if [ "${current}" = "${state}${sep}${description}" ] && ';
-    expect(script).toContain(compare);
-    const reposting = script.split(compare).join('if [ "${current}" = "${state}${sep}${4}" ] && ');
-    expect(statuses(runGate(unchanged, reposting).posted).map((s) => s.context)).toEqual([CONTEXT]);
   });
 
-  it('posts nothing when there is no pull request into main, and nothing unchanged', () => {
+  it('posts nothing when there is no pull request into main', () => {
     expect(runGate(edit((f) => (f.pulls = []))).posted).toEqual([]);
-    const current = statuses(runGate(base()).posted).map((s) => ({
-      context: s.context,
-      state: s.state,
-      description: s.description,
-      target_url: s.url,
-    }));
-    expect(current).toHaveLength(CONTEXTS.length);
-    expect(runGate(edit((f) => (f.current = current))).posted).toEqual([]);
-    // a changed item posts only that item
-    const changed = current.map((c) =>
-      c.context === 'release gate / heavy test runs' ? { ...c, state: 'pending' } : c,
-    );
-    expect(statuses(runGate(edit((f) => (f.current = changed))).posted).map((s) => s.context)).toEqual([
-      'release gate / heavy test runs',
-    ]);
-  });
-
-  it('re-posts an item whose deciding run changed, but not for a new link to this evaluation, by mutation too', () => {
-    // a newer re-run of a failed light run is queued: same state and description as before, another run decides
-    const f = NEGATIVE['a re-run of a failed newer light run is queued'];
-    const posted = statuses(runGate(f).posted);
-    const OLD_RUN = `https://github.com/${REPO}/actions/runs/20`;
-    const OLD_EVALUATION = 'https://example.invalid/old-run';
-    const current = posted.map((s) => ({
-      context: s.context,
-      state: s.state,
-      description: s.description,
-      // the light checks linked an older run; the entries that link the evaluation link an older evaluation
-      target_url: s.url.startsWith('https://github.com/')
-        ? OLD_RUN
-        : s.url === 'https://example.invalid/run'
-          ? OLD_EVALUATION
-          : s.url,
-    }));
-    const stale = { ...f, current };
-    // the light checks link the run that decides now; the overall status and the records keep their old link
-    const reposted = statuses(runGate(stale).posted);
-    expect(reposted.map((s) => s.context).sort()).toEqual(
-      ['release gate / light checks', 'release gate / Full-stack E2E'].sort(),
-    );
-    for (const s of reposted.filter((p) => p.context !== 'release gate / Full-stack E2E')) {
-      expect({ context: s.context, url: s.url }).toEqual({
-        context: s.context,
-        url: `https://github.com/${REPO}/actions/runs/12`,
-      });
-    }
-    // a "not started" item links this evaluation: a new evaluation link alone posts nothing
-    const notStarted = NEGATIVE['no light run at the head'];
-    const notStartedCurrent = statuses(runGate(notStarted).posted).map((s) => ({
-      context: s.context,
-      state: s.state,
-      description: s.description,
-      target_url: s.url === 'https://example.invalid/run' ? OLD_EVALUATION : s.url,
-    }));
-    expect(runGate({ ...notStarted, current: notStartedCurrent }).posted).toEqual([]);
-    // mutations: without the link comparison the stale run link stays; comparing every link re-posts every sweep
-    const linkCheck = ' && { [ "${own_link}" = "no" ] || [ "${current_url}" = "${url}" ]; }';
-    expect(script).toContain(linkCheck);
-    expect(statuses(runGate(stale, script.split(linkCheck).join('')).posted)).toEqual([]);
-    const ownLink = '  if [ -n "${url}" ] && [ "${url}" != "${RUN_URL:-}" ]; then own_link=yes; fi\n';
-    expect(script).toContain(ownLink);
-    const everyLink = script.split(ownLink).join('  own_link=yes\n');
-    expect(statuses(runGate({ ...notStarted, current: notStartedCurrent }, everyLink).posted).length).toBeGreaterThan(
-      0,
-    );
   });
 
   // The mutation proof: each check of the script, removed, lets its negative case pass.

@@ -1,36 +1,32 @@
-# Release gate of main (stage 3 of the test and review protocol, CONTRIBUTING.md "Test and review protocol"): posts on
-# the head of every open pull request into main one commit status per item ("release gate / light checks", "release
-# gate / heavy test runs", "release gate / Full-stack E2E", "release gate / release review", "release gate / Cloudflare security
-# review", "release gate / response times") and the overall status "release gate": success only when every item is success, failure when any item
-# fails, pending otherwise (a run not started yet or still running, a record not posted yet). The judgement is
-# scripts/release-gate-main.sh, which states the items and the record format. Who may record is the Actions repository
-# variable A38_RELEASE_RECORDERS, which only an admin can change (no file of any branch). No job carries the name of a
-# status: a skipped job of that name would stand in for the status (test/workflow-ci-start-rule.spec.ts).
-# The verdict run (job `verdict`): on the release pull request's own pull_request events into main (opened,
-# synchronize, reopened; head `staging` of this repository) the job succeeds only when the release gate holds for its
-# head, fails on a real failure, and cancels its own run while the gate is pending, so the required check shows
-# "cancelled", never success (if the cancel has not landed within 300 s, the job fails); it posts no status (its own group could finish late and post an old state). Only this
-# job may write Actions (to cancel its own run); it starts nothing. Release pull requests keep their light checks
-# without a Review 1 record (CI start rule, point 5), and so does this run. With the ruleset "Require workflows to
-# pass" pinned to this file on the default branch, that required workflow carries the verdict of the release pull
-# request. For every other pull request into main both jobs are SKIPPED by their conditions (skipped counts as passed
-# for a required workflow); the source-branch workflow is skipped there as well, so only the forgeable statuses hold
-# such a pull request. Unverified and dangerous: a branch at the release head's SHA opened into main gets a skipped
-# (green) run of this required workflow on that SHA; if GitHub matches required runs by SHA and path, that satisfies
-# the release pull request's requirement and bypasses the verdict job. The open owner decision (a fail-closed run of a
-# few seconds on every pull request into main) would close both (CONTRIBUTING.md, "Test and review protocol").
+# Release gate of main (stage 3 of the test and review protocol, CONTRIBUTING.md "Test and review protocol"): an ordinary
+# check of the release pull request `staging` -> `main`. It judges when that pull request is opened or reopened and when a
+# commit is pushed to it (`synchronize`), and when a person re-runs it with GitHub's own button. Nothing else starts it:
+# no schedule, no comment and no finished run. The light checks, the full-stack E2E and the two release records come
+# after the push, so whoever merges re-runs the newest run of this check once they are there.
+# It posts on the head one commit status per item ("release gate / light checks", "release gate / heavy test runs",
+# "release gate / Full-stack E2E", "release gate / release review", "release gate / Cloudflare security review",
+# "release gate / response times") and the overall status "release gate": success only when every item is success, failure
+# when any item fails, pending otherwise (a run not started yet or still running, a record not posted yet). The judgement
+# is scripts/release-gate-main.sh, which states the items and the record format. Who may record is the Actions repository
+# variable A38_RELEASE_RECORDERS, which only an admin can change (no file of any branch). The job does not carry the name
+# of a status: a skipped job of that name would stand in for the status (test/workflow-ci-start-rule.spec.ts).
+# The job succeeds only when the release gate holds for the head, fails on a real failure, and cancels its own run while
+# the gate is pending, so the required check shows "cancelled", never success (if the cancel has not landed within 300 s,
+# the job fails). It may write Actions only to cancel its own run; it starts nothing: no heavy suite, no light check, no
+# re-run. Release pull requests keep their light checks without a Review 1 record (CI start rule, point 5), and so does
+# this run.
+# What judges cannot be changed by the pull request it judges: the checkout is always the default branch (never the pull
+# request), so every run uses the default branch's script. This file is read from the merge commit of the pull request,
+# whose head can only be `staging`, where every change was reviewed. With the ruleset "Require workflows to pass" pinned
+# to this file on the default branch, GitHub runs the file of the default branch as well.
+# For every other pull request into main the job is SKIPPED by its condition (skipped counts as passed for a required
+# workflow); the source-branch workflow is skipped there as well, so only the forgeable statuses hold such a pull request.
+# Unverified and dangerous: a branch at the release head's SHA opened into main gets a skipped (green) run of this required
+# workflow on that SHA; if GitHub matches required runs by SHA and path, that satisfies the release pull request's
+# requirement and bypasses the job. The open owner decision (a fail-closed run of a few seconds on every pull request into
+# main) would close both (CONTRIBUTING.md, "Test and review protocol").
 # pull_request names staging as well, because the CI start rule's test pins every pull_request trigger to exactly the
-# release bases staging and main; the jobs are skipped for staging.
-# It starts nothing: no heavy suite, no light check, no re-run.
-# The checkout is always the default branch (never the pull request), so every run uses the default branch's script.
-# The runs of the shared group (job `judge`) judge every open pull request into main from the current state and post
-# the statuses, so a success is withdrawn by the next shared run after a failed or cancelled run, a deleted or edited
-# record, or a new head:
-# - workflow_run of a run on the branch staging that was not skipped (the light checks of
-#   the push to staging, which are those of the release pull request, the signal "Release source branch"), also a
-#   cancelled one;
-# - issue_comment of a user whose comment holds a release record, or held one before an edit;
-# - schedule every 10 minutes and a manual start on the default branch, so a missed event costs at most one sweep.
+# release bases staging and main; the job is skipped for staging.
 
 name: release gate
 
@@ -43,73 +39,31 @@ on:
       - opened
       - synchronize
       - reopened
-  workflow_run:
-    workflows:
-      - Wallet API CI
-      - Release source branch
-    types: [completed]
-  issue_comment:
-    types: [created, edited, deleted]
-  schedule:
-    - cron: '*/10 * * * *'
-  workflow_dispatch:
 
 permissions: {}
 
-# The judging runs of every trigger but the verdict run share the one group `release-gate-main` (a run judges all pull
-# requests into main at once, so they post in order). One run at a time; a newer start replaces a waiting one, and each
-# run reads the state when it starts; a run lasts at most 3 minutes, so a start ends within 6. The verdict run of a
-# release pull request has a group of its own per run (pull request and run id), so it never waits and a sweep never
-# replaces it (a cancelled required workflow would hold the merge); it lasts at most 6 minutes, the 300 s it waits for
-# its own cancel included. A run for an older head of the same pull request fails on the head check, never passes. A
-# start with nothing to do gets a group of its own, so it never replaces a waiting judgement, and its jobs are skipped
-# (no runner).
+# The runs of the release pull request share one group, so they post in order. One run at a time; a newer start replaces a
+# waiting one, and each run reads the state when it starts. A run lasts seconds, and at most 6 minutes when its own cancel
+# does not land. A run for an older head of the pull request fails on the head check, never passes. A start with nothing
+# to do gets a group of its own, and its job is skipped (no runner).
 concurrency:
-  group: ${{ !((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'staging' && github.event.pull_request.base.ref == 'main') || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) || (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion != 'skipped' && github.event.workflow_run.head_branch == 'staging') || (github.event_name == 'issue_comment' && github.event.issue.pull_request && github.event.comment.user.type == 'User' && (contains(github.event.comment.body, 'A38-RELEASE-RECORD:v1') || contains(github.event.changes.body.from, 'A38-RELEASE-RECORD:v1')))) && format('release-gate-main-idle-{0}', github.run_id) || github.event_name == 'pull_request' && format('release-gate-main-pr-{0}-{1}', github.event.pull_request.number, github.run_id) || 'release-gate-main' }}
+  group: ${{ !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'staging' && github.event.pull_request.base.ref == 'main') && format('release-gate-main-idle-{0}', github.run_id) || format('release-gate-main-pr-{0}', github.event.pull_request.number) }}
   cancel-in-progress: false
 
 jobs:
-  judge:
-    name: Judge pull requests into main
-    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) || (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion != 'skipped' && github.event.workflow_run.head_branch == 'staging') || (github.event_name == 'issue_comment' && github.event.issue.pull_request && github.event.comment.user.type == 'User' && (contains(github.event.comment.body, 'A38-RELEASE-RECORD:v1') || contains(github.event.changes.body.from, 'A38-RELEASE-RECORD:v1')))
-    runs-on: ubuntu-latest
-    timeout-minutes: 3
-    permissions:
-      actions: read
-      contents: read
-      issues: read
-      pull-requests: read
-      statuses: write
-    steps:
-      # The default branch, never a ref of a pull request.
-      - name: Checkout the default branch
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.event.repository.default_branch }}
-          persist-credentials: false
-
-      - name: Judge every open pull request into main and post the statuses
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPO: ${{ github.repository }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          # who may record: a repository variable only an admin can change; unset or malformed lets no record count
-          RELEASE_RECORDERS: ${{ vars.A38_RELEASE_RECORDERS }}
-          EVENT_NAME: ${{ github.event_name }}
-        run: bash scripts/release-gate-main.sh
-
   verdict:
     name: Verdict of the release pull request
     if: (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'staging' && github.event.pull_request.base.ref == 'main')
     runs-on: ubuntu-latest
     # the judgement (seconds) and up to 300 s for its own cancel to land (scripts/release-gate-main.sh, CANCEL_WAIT)
     timeout-minutes: 6
-    # actions: write only to cancel this run while the gate is pending; no statuses
+    # actions: write only to cancel this run while the gate is pending
     permissions:
       actions: write
       contents: read
       issues: read
       pull-requests: read
+      statuses: write
     steps:
       # The default branch, never a ref of a pull request (on pull_request the default would be the merge commit of the
       # pull request).
@@ -119,15 +73,15 @@ jobs:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
 
-      - name: Judge the release pull request
+      - name: Judge the release pull request and post the statuses
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           RUN_ID: ${{ github.run_id }}
+          # who may record: a repository variable only an admin can change; unset or malformed lets no record count
           RELEASE_RECORDERS: ${{ vars.A38_RELEASE_RECORDERS }}
-          # the verdict run: the event and its pull request
-          EVENT_NAME: ${{ github.event_name }}
+          # the pull request of the event
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
