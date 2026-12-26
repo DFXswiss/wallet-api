@@ -439,8 +439,9 @@ explanation goes in `<details>`.
 - `EN:` comes first, then a blank line, then `DE:`. Each label starts its line, once, in bold or plain, with its text
   behind it or on the next line.
 - The `DE:` block says the same as the `EN:` block in natural German with correct umlauts, not word for word.
-- A pull request without both blocks is not ready. The task that owns the pull request adds a missing block on the spot;
-  it is no review finding, and it alone holds no merge.
+- The task that owns the pull request adds a missing block on the spot, before the pull request is ready. A missing block
+  is no review finding, and it alone holds no merge.
+- The release pull requests that `.github/workflows/auto-release-pr.yaml` opens are exempt.
 
 The same rule in the two lines the pull request text checks read:
 
