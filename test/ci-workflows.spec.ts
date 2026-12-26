@@ -64,7 +64,7 @@ describe('docs/ci-workflows.md', () => {
       'cancel-heavy-wallet-api-heavy.yml': 0,
       'cancel-light-wallet-api-ci.yml': 0,
       'ensure-branches.yml': 6,
-      'release-gate-main.yml': 20,
+      'release-gate-main.yml': 0,
       'release-pr-author.yml': 20,
       'release-pr-status.yml': 20,
       'release-source-branch.yml': 20,
@@ -413,9 +413,9 @@ describe('expectedLabels', () => {
     ]);
     expect(expectedLabels('release-gate-main.yml', files['release-gate-main.yml'], 'staging')).toEqual([]);
     expect(expectedLabels('release-gate-main.yml', files['release-gate-main.yml'], 'main')).toEqual(['release PR']);
-    expect(expectedLabels('release-gate-main.yml', files['release-gate-main.yml'], 'develop')).toEqual([
+    expect(expectedLabels('release-gate-main.yml', files['release-gate-main.yml'], 'develop')).toEqual([]);
+    expect(expectedLabels('release-pr-status.yml', files['release-pr-status.yml'], 'develop')).toEqual([
       'schedule',
-      'comment',
       'CI run',
     ]);
   });
