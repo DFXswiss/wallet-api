@@ -2457,7 +2457,9 @@ These codes are in the catalog: the answers add `userMessage` and `retryable`, a
 ### Transaction confirmation
 
 Feature `transactionPasskeyConfirmation` (section "Features"). While it is on, a signed payment is queued only with a
-fresh passkey confirmation of exactly that payment: the owner's order of 2026-12-15 for the DFX Web Wallet ("wenn ich
+fresh confirmation of exactly that payment: a passkey account confirms it with its passkey, an e-mail account, which
+has no passkey, with its wallet password ("E-mail accounts" below). For a passkey account this is the owner's order of
+2026-12-15 for the DFX Web Wallet ("wenn ich
 eine transaktion mache, will ich immer mit passkey bestätigen müssen, bei passkey ohne PRF soll Passkey alleine
 reichen": every transaction is confirmed with the passkey; for a passkey without PRF the passkey alone suffices). It
 covers every route that queues a signed payment: `POST submit` of a payment, of a cancelling replacement ("Cancel a
