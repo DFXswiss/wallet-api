@@ -1535,9 +1535,7 @@ describe('CI start rule', () => {
     );
     expect(prose).not.toMatch(/required checks never arrive|cannot be merged/);
     // no comment and no light run starts a workflow of this repository: the Hub reads the records
-    expect(prose).toContain(
-      'No workflow runs a job for a comment on a pull request, also not for a release record',
-    );
+    expect(prose).toContain('No workflow runs a job for a comment on a pull request, also not for a release record');
     expect(prose).toContain('The Hub of agent.dfx.swiss reads the records of the review process');
     // an inner `${{` or `}}` is refused
     expect(prose).toContain(
