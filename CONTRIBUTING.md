@@ -420,13 +420,45 @@ This section is the single allowed mention of a private repository in this repos
 Everything in this repository is written in English: documentation, rule texts, code comments, commit messages, pull
 request titles and texts. A rule is stated as a rule, in the present tense, with what applies and to whom. It never
 quotes a person, names no speaker and carries no verbatim sentence; the reason and the date of a decision belong in the
-pull request that brings it, not in the rule text. The only exceptions are the user-facing translations of the receipts (the text catalog `src/receipts/receipt-texts.ts`, one
+pull request that brings it, not in the rule text. The only exceptions are the required `DE:` block of a pull request
+text ("Pull request text" below), the user-facing translations of the receipts (the text catalog
+`src/receipts/receipt-texts.ts`, one
 catalog per language, and its samples in `test/receipts/samples/`), and the sentences a test requires word for word:
 those of section "CI start rule" that `test/workflow-ci-start-rule.spec.ts` pins (`CI_RULE_SENTENCES`,
 `DRAFT_ORDER_RULE` and the further sentences it expects, for example the rule sentence on heavy suites that never start
 automatically); such a sentence changes only together with its test. A pull request brings every
 line it adds or changes in line with this rule; older text it does not touch is no defect of that pull request and is
 brought in line when it is next changed.
+
+## Pull request text
+
+Every pull request text starts with a short summary in English and the same summary in German, at most four sentences
+per language. Both blocks are required, also in a draft and in a pull request that changes only Markdown. The full
+explanation goes in `<details>`.
+
+- `EN:` comes first, then a blank line, then `DE:`. Each label starts its line, once, in bold or plain, with its text
+  behind it or on the next line.
+- The `DE:` block says the same as the `EN:` block in natural German with correct umlauts, not word for word.
+- A pull request without both blocks is not ready. The task that owns the pull request adds a missing block on the spot;
+  it is no review finding, and it alone holds no merge.
+
+The same rule in the two lines the pull request text checks read:
+
+Visible summary: at most four sentences of English, then at most four sentences of German, labeled `EN:` / `DE:` on their own lines.
+Required summary: both `EN:` and `DE:`, in every pull request, also a Markdown-only one and a draft.
+
+```
+**EN:** <what the change does, in plain sentences>
+
+**DE:** <the same in German>
+
+<details>
+<summary>Details</summary>
+
+Full explanation.
+
+</details>
+```
 
 ## DFX Web Wallet: permanent RP ID and frozen derivations
 
