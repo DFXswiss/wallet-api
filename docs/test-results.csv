@@ -1,19 +1,19 @@
 test,last_run,duration_seconds,cpu_cores,result,ignored_until
-architecture,2026-12-24T17:42:04Z,31.1,1,pass,2027-01-05T00:00:00Z
-sign-in and sessions,2026-12-24T20:40:23Z,32.1,1,pass,2027-01-05T00:00:00Z
-wallets and settings,2026-12-24T20:41:26Z,26.8,1,pass,2027-01-05T00:00:00Z
-bitcoin payments,2026-12-24T20:42:26Z,27.2,1,pass,2027-01-05T00:00:00Z
-bitcoin speed-up,2026-12-24T20:42:55Z,31.1,1,pass,2027-01-05T00:00:00Z
-bitcoin speed-up at volume,2026-12-24T20:46:29Z,43.1,1,pass,2027-01-05T00:00:00Z
-bitcoin accounts and receipts,2026-12-24T16:59:59Z,15.7,1,pass,2027-01-05T00:00:00Z
-bitcoin sync,2026-12-24T20:43:27Z,60.3,1,pass,2027-01-05T00:00:00Z
-database schema and roles,2026-12-24T20:44:29Z,10.8,1,pass,2027-01-05T00:00:00Z
-dfx history and fiat balances,2026-12-24T20:44:41Z,19.0,1,pass,2027-01-05T00:00:00Z
-portfolio and prices,2026-12-24T20:45:02Z,15.9,1,pass,2027-01-05T00:00:00Z
+architecture,2026-12-24T17:42:04Z,31.1,1,pass,
+sign-in and sessions,2026-12-24T20:40:23Z,32.1,1,pass,
+wallets and settings,2026-12-24T20:41:26Z,26.8,1,pass,
+bitcoin payments,2026-12-24T20:42:26Z,27.2,1,pass,
+bitcoin speed-up,2026-12-24T20:42:55Z,31.1,1,pass,
+bitcoin speed-up at volume,2026-12-24T20:46:29Z,43.1,1,pass,
+bitcoin accounts and receipts,2026-12-24T16:59:59Z,15.7,1,pass,
+bitcoin sync,2026-12-24T20:43:27Z,60.3,1,pass,
+database schema and roles,2026-12-24T20:44:29Z,10.8,1,pass,
+dfx history and fiat balances,2026-12-24T20:44:41Z,19.0,1,pass,
+portfolio and prices,2026-12-24T20:45:02Z,15.9,1,pass,
 spark routes,2026-12-24T20:45:19Z,19.5,1,fail,2027-01-24T00:00:00Z
-spark sync and lnurl lookups,2026-12-24T20:45:40Z,18.5,1,pass,2027-01-05T00:00:00Z
-lightning address registration,2026-12-24T20:55:41Z,16.4,7,pass,2027-01-05T00:00:00Z
-spark device contract,2026-12-24T20:48:25Z,3.1,1,pass,2027-01-05T00:00:00Z
-waystone,2026-12-24T20:46:00Z,27.3,1,pass,2027-01-05T00:00:00Z
-waystone acceptance,2026-12-24T20:58:00Z,27.5,7,pass,2027-01-05T00:00:00Z
-bitcoin regtest,2026-12-24T20:52:04Z,150.0,7,pass,2027-01-05T00:00:00Z
+spark sync and lnurl lookups,2026-12-24T20:45:40Z,18.5,1,pass,
+lightning address registration,2026-12-24T20:55:41Z,16.4,7,pass,
+spark device contract,2026-12-24T20:48:25Z,3.1,1,pass,
+waystone,2026-12-24T20:46:00Z,27.3,1,pass,
+waystone acceptance,2026-12-24T20:58:00Z,27.5,7,pass,
+bitcoin regtest,2026-12-24T20:52:04Z,150.0,7,pass,
