@@ -1185,7 +1185,7 @@ list answers what the sync service stored last: `GET /v1/wallet/spark/state` say
 (`wallet.syncedAt`).
 
 While the feature `transactionPasskeyConfirmation` is on (section "Transaction confirmation"), every prepared send is
-confirmed with the passkey before the device signs anything:
+confirmed before the device signs anything, with the passkey or, for an e-mail account, with its wallet password:
 
 1. `POST /v1/wallet/spark/send/:id/confirm/begin` (200; 403 `WalletFamilyDisabled` while `spark` is off, then 403
    `WalletFeatureDisabled` while the feature is off, both before the session check) answers the challenge of `TransactionConfirmations.begin` for the send as it is prepared now, in
@@ -1275,7 +1275,7 @@ Errors:
 taken as the shortest decimal of the stored number (as `GET /v1/wallet/prices` shows it), multiplied with the sats and
 divided by 100,000,000, so a value never shows a binary rounding error. `sourceTime` is the source time of the price of
 the currency, and `stale` is `true` once that price was synced more than 60 seconds ago; it is still answered. The
-passkey app shows it next to the amount a user types in.
+DFX Web Wallet shows it next to the amount a user types in.
 
 `blockchain` (optional) names the Bitcoin blockchain of the sats, as the `:blockchain` of the Bitcoin routes does.
 `testValue` is `true` for a test network (`BitcoinMutinynet`, `BitcoinTestnet4`, `BitcoinRegtest`): their coins have no market value, and `value` uses
@@ -1667,7 +1667,7 @@ value (`testValue: true`).
 Errors have the shape `{ statusCode, code, message }`. For the codes listed below, `message` repeats `code`. The codes that `account`,
 `prepare`, `prepare/:prepareId/cancel`, `submit` and `outgoing/:txid/cancel` raise themselves are in the catalog `src/common/wallet-error-catalog.ts`; on every route that
 raises one of them the answer adds `userMessage` (a sentence meant for the user) and `retryable` (whether the same
-request can succeed when it is sent again); `userMessage` is always a fixed sentence (the passkey app uses it as its
+request can succeed when it is sent again); `userMessage` is always a fixed sentence (the DFX Web Wallet uses it as its
 translation key), and what varies comes as fields of its own (`prepareId` of `PaymentUnresolved`, `min` and `max` of
 `FeeRateOutOfRange`, `min` of `FeeRateTooLow`, `replacedBy` of `PaymentSpedUp`, a txid, `packageFee` of
 `FeeExceedsAmount`, `reason` of `DestinationUnsupported` (`hostNotAllowed`, whose sentence replaces the code's
@@ -2177,7 +2177,7 @@ transaction. It becomes the owner of the input
 addresses for good and the key holder's prepare is refused. This needs the exact shape to match; a payment sent through
 wallet-api is not affected, since the holder's own submit claims first. Closing these needs a proof of key possession
 before the first spend (a signature over a challenge of this service by the address or descriptor key), which needs
-support of the device. The passkey app
+support of the device. The DFX Web Wallet
 registers no descriptor yet and sends its receive addresses, which it asks `account` about before it shows or spends
 them; its first payment from an address claims it. It answers 409
 `AccountSyncPending` while one of `addresses` is not synced yet (new, not synced since the wallet account first
@@ -2197,7 +2197,7 @@ A new prepare replaces the account's earlier prepared payments of the same addre
 before it reads the free outputs, it releases every unsubmitted, unexpired prepared payment of the wallet account on
 this blockchain that spends an output of one of `addresses`, as `POST prepare/:prepareId/cancel` would. It does so
 whichever coins it then selects, also when the earlier payment holds other coins of those addresses. A client that
-names all addresses of a wallet in every prepare, as the passkey app does, therefore has at most one live single-key
+names all addresses of a wallet in every prepare, as the DFX Web Wallet does, therefore has at most one live single-key
 prepared payment of that wallet per blockchain, and of two payments it prepares one after the other only the newer
 can be submitted. So going back from the review, changing the amount or the fee, or leaving the page never keeps the
 coins reserved for the next payment, whether or not the client released the earlier payment, and the selection is
@@ -2230,7 +2230,7 @@ Each wallet account may send 10 prepares per minute (a sliding window, in each r
 the session check and the JSON type check uses this budget, also one that then fails. An account that already has 20
 unexpired, unsubmitted prepared payments, not counting those this prepare replaces (above), is refused with 429
 `PrepareRateLimited` after the request checks, and again under the lock, after the release, when the payment is stored.
-The passkey confirmation of a prepared payment (`POST prepare/:prepareId/confirm/begin`, section "Transaction
+The confirmation of a prepared payment (`POST prepare/:prepareId/confirm/begin`, section "Transaction
 confirmation") does not use this budget: it has one of its own, 10 per minute.
 
 `inputs[]` are `{ txid, vout, value, address }` in transaction order; the device signs input `i` with the key of
@@ -2240,7 +2240,7 @@ confirmation") does not use this budget: it has one of its own, 10 per minute.
 `PrepareExpired`.
 
 Feature `fiatValues`: while it is on, the answer also carries `fiat`, the values of `amount` and `fee` at the stored
-prices, as the passkey app shows them on its review and confirmation of the payment:
+prices, as the DFX Web Wallet shows them on its review and confirmation of the payment:
 
 ```json
 {
@@ -2327,8 +2327,9 @@ Errors:
 
 Request: `{ "prepareId": uuid }` and at most one of `transactionHex` (the signed transaction) and `psbt` (the signed
 PSBT in base64, finalized or not; this service finalizes it, which needs no key), and, while the feature
-`transactionPasskeyConfirmation` is on, `confirmation: { challengeId, response }`, the passkey confirmation of exactly
-this prepared payment (section "Transaction confirmation"; ignored while the feature is off).
+`transactionPasskeyConfirmation` is on, `confirmation`, the confirmation of exactly this prepared payment
+(`{ challengeId, response }` with a passkey, `{ challengeId, signature }` for an e-mail account; section "Transaction
+confirmation"; ignored while the feature is off).
 
 Without either, submit answers the stored outcome of the prepared payment, for a client that lost the answer or the
 signed transaction (a reload, a new login): the answers of a repeated submit below, or 409 `PaymentNotSubmitted` when
@@ -2457,7 +2458,9 @@ These codes are in the catalog: the answers add `userMessage` and `retryable`, a
 ### Transaction confirmation
 
 Feature `transactionPasskeyConfirmation` (section "Features"). While it is on, a signed payment is queued only with a
-fresh passkey confirmation of exactly that payment: the owner's order of 2026-12-15 for the DFX Web Wallet ("wenn ich
+fresh confirmation of exactly that payment: a passkey account confirms it with its passkey, an e-mail account, which
+has no passkey, with its wallet password ("E-mail accounts" below). For a passkey account this is the owner's order of
+2026-12-15 for the DFX Web Wallet ("wenn ich
 eine transaktion mache, will ich immer mit passkey bestätigen müssen, bei passkey ohne PRF soll Passkey alleine
 reichen": every transaction is confirmed with the passkey; for a passkey without PRF the passkey alone suffices). It
 covers every route that queues a signed payment: `POST submit` of a payment, of a cancelling replacement ("Cancel a
@@ -4483,8 +4486,8 @@ no-store`.
 
 ## Password wallet
 
-The DFX Web Wallet derives the seed of a passkey account on the device from the PRF output of the passkey. Some
-passkeys give no PRF output.
+The DFX Web Wallet derives the seed of an account whose passkey has PRF on the device from the PRF output of the passkey.
+Some passkeys give no PRF output.
 Such a passkey still registers and signs in (this service checks no PRF; it refuses PRF results in a ceremony response,
 400 `PrfResultsRefused`), and the wallet then needs a mandatory personal password: the device draws the seed, encrypts
 it, and stores the ciphertext here; a passkey with PRF stays usable without a password. The rule is CONTRIBUTING.md,
@@ -4592,7 +4595,7 @@ both 503 `PasskeyNotConfigured` on an instance without a relying party, as on th
 ### Threat model and decisions
 
 - The ciphertext is released only to a session of its own account, and a session needs a passkey sign-in with user
-  verification. Another account's seed is never answered.
+  verification or, for an e-mail account, the e-mail login (section "E-mail login"). Another account's seed is never answered.
 - The one change that could cost the user the seed, the password change, needs a fresh passkey assertion of the
   account in the same session. Storing the seed needs only the session: an attacker who holds the session of a new
   `password` account before its device stored the seed can store one the user cannot open; no funds are at stake then

@@ -65,7 +65,7 @@ private key reaches it only as device-made ciphertext, section "Seeds: device-en
 ## Password accounts are equal to PRF accounts
 
 **A password account is a full DFX Web Wallet account.** This is binding and approved, and every
-review checks it: a password-protected wallet is equal in every respect to the wallet of a passkey account. With a passkey that has
+review checks it: a password-protected wallet is equal in every respect to the wallet of a PRF account. With a passkey that has
 PRF, the PRF module signs (it unlocks the key material); with a passkey without PRF, the password signs. The same rule is in
 the CONTRIBUTING.md of DFXswiss/app and DFXswiss/packages (`@dfx.swiss/wallet`).
 

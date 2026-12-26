@@ -507,7 +507,7 @@ swap cannot run while a send is prepared; it follows the user's yes:
 2. **The user confirms** amount, fee and the swap. The device then binds the send (its own rule) and calls
    `POST /v1/wallet/spark/send/:id/confirm` (with `confirmation` while the feature `transactionPasskeyConfirmation`
    is on, README.md, "Spark sends"; else no body). The route only writes the database: `confirmed_at` of the send,
-   once (with the passkey confirmation of the send while the feature is on), and a notification for the sync service.
+   once (with the confirmation of the send while the feature is on), and a notification for the sync service.
 3. **The swap.** The sync service takes the confirmation (`swap_started_at`; a confirmation is taken once, whatever
    happens next) and, while amount and fee are still the confirmed ones, carries out the swap package it kept from the
    prepare (`swap_package`, migration `1799430000000-SparkSwapPackage`) when its leaves are still held, worth exactly
