@@ -758,7 +758,8 @@ The owner's rule, binding for every workflow of this repository: **No CI before 
    A head that only takes `develop` in and leaves the pull request's own change as it was reviewed keeps both reviews:
    the Hub proves that and carries the records over to it
    ([the rule](https://github.com/DFXswiss/agent/blob/develop/docs/platform/adr/2930-a-review-stays-valid-when-the-head-only-takes-develop-in.md)).
-   Only the light checks must run and be green there. A conflict resolved in a code file needs new reviews. A row of
+   No new review is needed there; the light checks must run and be green, and what this file asks for beside the
+   reviews stays. A conflict resolved in a code file needs new reviews. A row of
    `docs/test-results.csv` or `docs/response-times.csv` the branch renewed before it took `develop` in stays renewed
    when the newer row of `develop` replaced it.
 2. Draft or not, once the Review 1 record for the head exists only the light checks start automatically; the label `ci`
