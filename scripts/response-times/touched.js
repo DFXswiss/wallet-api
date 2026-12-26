@@ -14,6 +14,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const ts = require('typescript');
+const { ownRows } = require('../heavy-runs/run');
 const { controllerFiles, handlersOfSource, prefixOf } = require('./routes');
 
 const CSV = 'docs/response-times.csv';
@@ -101,6 +102,7 @@ function changeSince(root, base) {
       touched: touchedBetween(directory, root),
       central: changed.filter((file) => CENTRAL.test(file)),
       before: fs.readFileSync(path.join(directory, CSV), 'utf8'),
+      own: ownRows(git, { base: start, file: CSV, timeAt: 2 }),
     };
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });

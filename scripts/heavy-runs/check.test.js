@@ -137,6 +137,29 @@ test('a result of the base is no result of the pull request', (t) => {
   assert.equal(check('--base', 'develop').code, 1);
 });
 
+test('a result of the pull request counts after it took a newer one of the base in, but a red one does not', (t) => {
+  const row = (ms, result = 'pass') => ({ 'docs/test-results.csv': csv(`a,${ago(ms)},9.0,1,${result}`, 'b,0,0,0,') });
+  for (const [mine, code] of [
+    [row(3000), 0],
+    [row(3000, 'fail'), 1],
+    [{}, 1],
+  ]) {
+    const { check, commit, git } = repository(t);
+    commit({ 'src/a/x.ts': '2', ...mine });
+    git('checkout', '-q', 'develop');
+    commit(row(2000));
+    git('checkout', '-q', 'feature');
+    git('merge', '-q', '--no-commit', '-s', 'ours', 'develop');
+    commit(row(2000));
+    assert.equal(check('--base', 'develop').code, code);
+    // A change after the own result needs a new one, committed or not.
+    commit({ 'src/a/x.ts': '3' }, { isOpen: true });
+    assert.equal(check('--base', 'develop').code, 1);
+    commit({});
+    assert.equal(check('--base', 'develop').code, 1);
+  }
+});
+
 test('an older green result does not replace a newer red one', (t) => {
   const { check, commit, git } = repository(t);
   const row = (ms, result) => ({ 'docs/test-results.csv': csv(`a,${ago(ms)},9.0,1,${result}`, 'b,0,0,0,') });

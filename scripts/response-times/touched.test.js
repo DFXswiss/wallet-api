@@ -75,6 +75,50 @@ test('a change of a handler, or of what it calls itself, touches its endpoint on
   ]);
 });
 
+test('a measurement of the branch counts after it took a newer one of the base in', () => {
+  const row = (day, duration = '5.0') =>
+    `endpoint,duration_ms,measured_at\nGET /v1/a/one,${duration},2026-01-${day}T00:00:00.000Z\n`;
+  for (const [mine, kept, code] of [
+    ['10', '20', 0],
+    ['10', '05', 1],
+    [undefined, '20', 1],
+  ]) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'response-times-'));
+    const git = (...args) =>
+      execFileSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@example.com', ...args], { cwd: root });
+    const write = (file, text) => {
+      fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+      fs.writeFileSync(path.join(root, file), text);
+    };
+    const commit = () => git('add', '.') && git('commit', '-q', '--allow-empty', '-m', 'state');
+    const CSV = 'docs/response-times.csv';
+    try {
+      git('init', '-q', '-b', 'base');
+      for (const [file, text] of Object.entries(FILES)) write(file, text);
+      write(CSV, row('01'));
+      commit();
+      git('checkout', '-q', '-b', 'change');
+      write('src/a/a.controller.ts', FILES['src/a/a.controller.ts'].replace('limit(1)', 'limit(2)'));
+      if (mine) write(CSV, row(mine, '150.0'));
+      commit();
+      git('checkout', '-q', 'base');
+      write(CSV, row('20'));
+      commit();
+      git('checkout', '-q', 'change');
+      git('merge', '-q', '--no-commit', '-s', 'ours', 'base');
+      write(CSV, row(kept));
+      commit();
+      const lines = [];
+      const log = (line) => lines.push(line);
+      assert.equal(main(['--root', root, '--base', 'base'], { log }), code, `${mine} ${kept}`);
+      // The slow measurement of the branch is named, whatever row stands.
+      assert.equal(lines.join('\n').includes('- GET /v1/a/one: 150.0 ms'), Boolean(mine));
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+});
+
 test('a new endpoint is touched', () => {
   const added = change({ 'src/a/a.controller.ts': [`@Get('two')`, `@Get('new') three() {}\n@Get('two')`] });
   assert.deepEqual(added.due, ['GET /v1/a/new']);
