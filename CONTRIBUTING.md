@@ -268,8 +268,9 @@ The time limits keep every run of a pull request or a push, waiting included, un
 - `release-pr-status.yml`: 3 minutes. Its runs share one concurrency group, so a run waits at most 3 minutes for the one
   before it and ends within 6 minutes; signal and status end within 7 minutes after GitHub starts the signal run. Its
   sweep every 10 minutes is no pull request or push run and has the same 3-minute limit.
-- `release-gate-main.yml`: 6 minutes (seconds of judging and up to 300 s for its own cancel), for the release pull
-  request into `main` only, one run of it at a time.
+- `release-gate-main.yml`: 4 minutes (seconds of judging and up to 120 s for its own cancel), for the release pull
+  request into `main` only. Its runs share one concurrency group, so a run waits at most 4 minutes for the one before it
+  and ends within 8 minutes.
 - `wallet-api-dev.yml`, `wallet-api-stg.yml`, `wallet-api-prd.yml`: build 5 minutes, then promote 2 minutes. A promote
   waits for the promote of the same tag in progress (a newer promote replaces a waiting one), so build, wait and promote
   end within 9 minutes.
@@ -662,13 +663,13 @@ security review end or are recorded after the push, so the run of the push is no
 whoever merges re-runs the newest run of the gate (Re-run jobs on the pull request). The same holds when a run fell away, or
 when a row was renewed or a record changed after a run.
 
-A run judges every pull request into `main` from the current state, posts the statuses and then ends by the state of its
-head: it succeeds only when `release gate` holds, fails on a `failure`, and while the gate is `pending` cancels its own
+A run judges the head of its pull request from the current state, posts the statuses there and then ends by that state:
+it succeeds only when `release gate` holds, fails on a `failure`, and while the gate is `pending` cancels its own
 run (the only Actions write of the gate), so the required check shows `cancelled`, never success; if the cancel fails or
-has not landed within 300 s, the job fails. The runs of the release pull request share one concurrency group, so they post
-in order: a run in progress is never cancelled, and the newest waiting run decides; a run for an older head fails on the
-head check. A status description is at most 140 printable ASCII characters. The pull requests into `main` come from the
-API, so a re-run judges the state of its own moment.
+has not landed within 120 s, the job fails. The runs of every release pull request share one concurrency group, so they
+post in order: a run in progress is never cancelled, and the newest waiting run decides. A run whose pull request is
+closed or has another head by now fails before it posts anything, so its re-run never replaces a newer status. A status description is at most 140 printable ASCII characters. The open pull requests into
+`main` at that head come from the API (a status belongs to the commit, so the worst state of them counts), so a re-run judges the state of its own moment.
 
 A pull request cannot change what judges it: the job checks out only the default branch and runs its script, reads the
 head through the API as data and runs no pull request code. The workflow file itself is the one of the pull request's
@@ -726,6 +727,8 @@ Limits:
   - Where the ruleset is unavailable, the gate does not hold against a forged status: only the status and the person
     who merges stand between a forged success and the merge.
   - Before the gate's first status on a new head the required status is missing, which blocks the merge as well.
+  - A release pull request that was open before `staging` got this version of the workflow file runs the older file, which
+    may not post statuses, with the newer script: its run fails. Bring `develop` to `staging` first.
 - Until an admin requires `release gate` on `main`, the status is information only. The former status
   `Release gate (main)` is no longer posted; an admin replaces it by `release gate` in the branch rule of `main` in the
   same step, so the rule never requires a status nobody posts (that would block every merge into `main`, never open

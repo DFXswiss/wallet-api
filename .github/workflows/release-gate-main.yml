@@ -11,7 +11,7 @@
 # variable A38_RELEASE_RECORDERS, which only an admin can change (no file of any branch). The job does not carry the name
 # of a status: a skipped job of that name would stand in for the status (test/workflow-ci-start-rule.spec.ts).
 # The job succeeds only when the release gate holds for the head, fails on a real failure, and cancels its own run while
-# the gate is pending, so the required check shows "cancelled", never success (if the cancel has not landed within 300 s,
+# the gate is pending, so the required check shows "cancelled", never success (if the cancel has not landed within 120 s,
 # the job fails). It may write Actions only to cancel its own run; it starts nothing: no heavy suite, no light check, no
 # re-run. Release pull requests keep their light checks without a Review 1 record (CI start rule, point 5), and so does
 # this run.
@@ -42,12 +42,13 @@ on:
 
 permissions: {}
 
-# The runs of the release pull request share one group, so they post in order. One run at a time; a newer start replaces a
-# waiting one, and each run reads the state when it starts. A run lasts seconds, and at most 6 minutes when its own cancel
-# does not land. A run for an older head of the pull request fails on the head check, never passes. A start with nothing
-# to do gets a group of its own, and its job is skipped (no runner).
+# The runs of every release pull request share one group, so they post in order, also when one was closed and the next one
+# has the same head. One run at a time; a newer start replaces a waiting one, and each run reads the state when it starts.
+# A run lasts seconds, and at most 4 minutes when its own cancel does not land, so waiting and running end within 8
+# minutes. A run for an older head or a closed pull request fails before it posts anything. A start with nothing to do
+# gets a group of its own, and its job is skipped (no runner).
 concurrency:
-  group: ${{ !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'staging' && github.event.pull_request.base.ref == 'main') && format('release-gate-main-idle-{0}', github.run_id) || format('release-gate-main-pr-{0}', github.event.pull_request.number) }}
+  group: ${{ !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'staging' && github.event.pull_request.base.ref == 'main') && format('release-gate-main-idle-{0}', github.run_id) || 'release-gate-main' }}
   cancel-in-progress: false
 
 jobs:
@@ -55,8 +56,8 @@ jobs:
     name: Verdict of the release pull request
     if: (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'staging' && github.event.pull_request.base.ref == 'main')
     runs-on: ubuntu-latest
-    # the judgement (seconds) and up to 300 s for its own cancel to land (scripts/release-gate-main.sh, CANCEL_WAIT)
-    timeout-minutes: 6
+    # the judgement (seconds) and up to 120 s for its own cancel to land (scripts/release-gate-main.sh, CANCEL_WAIT)
+    timeout-minutes: 4
     # actions: write only to cancel this run while the gate is pending
     permissions:
       actions: write

@@ -768,7 +768,7 @@ export const STABLE_CONTROL_HASHES: Record<string, string> = {
   'release-source-branch.yml': '749ea36e675907d88f4f1319656eeb436b4c1464e052dffca0c2780592b3fe8a',
   'release-pr-author.yml': 'bc7fa295979c51e0d1639df634024b7a107989580a0eaddb334efee4cef150b6',
   'release-pr-status.yml': 'eea2922ee61976e103b4292d650134593397228131354b86374552aa943d604b',
-  'release-gate-main.yml': '01f782a4c091f09ae628c77ae92f6b9b9b7c858e071a4ef37de3f4ce4019923b',
+  'release-gate-main.yml': 'cb9bf1462e74a74b4cd7d24ffe01a1645539fc1b5fa6c102b75152931fd8b871',
 };
 
 const lightWorkflow = (): Mapping => ({

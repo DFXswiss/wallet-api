@@ -28,7 +28,7 @@ import {
 
 // The release gate of main (stage 3, CONTRIBUTING.md "Test and review protocol"): release-gate-main.yml runs
 // scripts/release-gate-main.sh, which posts one status per item ("release gate / <item>") and the overall status
-// "release gate" on the head of every open pull request into main. This test pins the workflow, evaluates its
+// "release gate" on the head of the release pull request. This test pins the workflow, evaluates its
 // conditions, and runs the script against recorded GitHub answers through a stand-in `gh` (needs bash and jq, as the
 // GitHub runner has them). Each condition of the gate has a negative case (never success: pending while something is
 // not started, running or not recorded yet, failure otherwise), and each check of the script a mutation: with the
@@ -112,8 +112,10 @@ describe('release gate of main: the workflow', () => {
     });
     expect(workflow.concurrency).toEqual({ group: RELEASE_GATE_GROUP, 'cancel-in-progress': false });
     expect(job.if).toBe(RELEASE_GATE_PR_IF);
-    // seconds of judging, and up to 300 s for its own cancel
-    expect(job['timeout-minutes']).toBe(6);
+    // seconds of judging, and up to 120 s for its own cancel; a run waits for at most one other run, and both together
+    // stay under the ten minutes of CONTRIBUTING.md
+    expect(job['timeout-minutes']).toBe(4);
+    expect(2 * Number(job['timeout-minutes'])).toBeLessThan(10);
     expect(job.name).toBe('Verdict of the release pull request');
   });
 
@@ -236,9 +238,11 @@ describe('release gate of main: when its job runs', () => {
       expect({ author, run: run(context), group: group(context) }).toEqual({
         author,
         run: true,
-        group: 'release-gate-main-pr-125',
+        group: 'release-gate-main',
       });
     }
+    // also the next release pull request: a re-run of a closed one never runs beside it
+    expect(group(prEvent({ number: 126, head: 'staging', base: 'main' }))).toBe('release-gate-main');
   });
 
   it('takes no runner for any other pull request before Review 1', () => {
@@ -1465,10 +1469,10 @@ describeScript('release gate of main: the script', () => {
     expect(pending.posted.filter((line) => !line.includes('/statuses/'))).toEqual([CANCEL]);
     expect(pending.output).toContain('The release gate is pending on');
     expect(pending.output).toContain('The run was not cancelled in time; pending is no success.');
-    // it waits up to 300 s for its cancel (never longer, whatever CANCEL_WAIT says), inside the job's 6 minutes
-    expect(script).toContain('wait_seconds="${CANCEL_WAIT:-300}"');
+    // it waits up to 120 s for its cancel (never longer, whatever CANCEL_WAIT says), inside the job's 4 minutes
+    expect(script).toContain('wait_seconds="${CANCEL_WAIT:-120}"');
     expect(script).toContain(
-      'if ! [[ "${wait_seconds}" =~ ^[0-9]{1,3}$ ]] || [ "${wait_seconds}" -gt 300 ]; then\n      wait_seconds=300',
+      'if ! [[ "${wait_seconds}" =~ ^[0-9]{1,3}$ ]] || [ "${wait_seconds}" -gt 120 ]; then\n      wait_seconds=120',
     );
     // a failure fails the job and cancels nothing
     const failed = runGate(NEGATIVE['a record says fail']);
@@ -1509,6 +1513,32 @@ describeScript('release gate of main: the script', () => {
     expect(runGate(edit((f) => (f.pulls = [{ number: 126, head: { sha: OTHER } }]))).status).toBe(1);
   });
 
+  it('posts no status when its pull request is closed or has another head, also over a newer pull request', () => {
+    for (const [name, pulls] of [
+      // the re-run of a closed release pull request while the next one is open at the same head
+      ['closed, the next one at the same head', [{ number: 126, head: { sha: HEAD } }]],
+      ['closed, the next one at another head', [{ number: 126, head: { sha: OTHER } }]],
+      ['the head moved', [{ number: 125, head: { sha: OTHER } }]],
+    ] as [string, Mapping[]][]) {
+      const { status, posted } = runGate(edit((f) => (f.pulls = pulls)));
+      expect({ name, status, posted }).toEqual({ name, status: 1, posted: [] });
+    }
+    for (const env of [{ PR_HEAD_REF: 'develop' }, { PR_NUMBER: '' }, { PR_HEAD_SHA: 'not-a-sha' }]) {
+      expect({ env, posted: runGate(base(), script, env).posted }).toEqual({ env, posted: [] });
+    }
+  });
+
+  it('posts only on the head of its pull request, whatever else is open into main', () => {
+    const f = edit((g) => g.pulls.push({ number: 127, head: { sha: OTHER } }));
+    const { status, posted } = runGate(f);
+    expect(status).toBe(0);
+    expect([...new Set(statuses(posted).map((s) => s.sha))]).toEqual([HEAD]);
+    // another pull request at the same head is judged as well, since the status belongs to the commit
+    const shared = runGate(edit((g) => g.pulls.push({ number: 128, head: { sha: HEAD } })));
+    expect(shared.output).toContain(`#128 at ${HEAD}: release gate success`);
+    expect(statuses(shared.posted)).toHaveLength(CONTEXTS.length);
+  });
+
   it('mutation proof of the verdict: each removed check lets a failing case pass', () => {
     const cases: [string, string, string, Fixture, Record<string, string>][] = [
       [
@@ -1535,9 +1565,9 @@ describeScript('release gate of main: the script', () => {
         {},
       ],
       [
-        // pull request 125 moved to OTHER after the event; HEAD is still judged (as the head of another pull request)
-        'the judged head of this pull request is the event head',
-        'if ! [[ "${PR_NUMBER:-}" =~ ^[0-9]+$ ]] || [ "${head_of[${PR_NUMBER}]:-}" != "${PR_HEAD_SHA}" ]; then',
+        // pull request 125 moved to OTHER after the event; HEAD is still the head of another open pull request
+        'the pull request of the event is open at the event head',
+        'if ! grep -Fxq -- "${PR_NUMBER}${sep}${PR_HEAD_SHA}" <<< "${prs}"; then',
         'if false; then',
         edit(
           (f) =>

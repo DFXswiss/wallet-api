@@ -159,7 +159,7 @@ export const STATUS_GROUP =
   "${{ github.event_name == 'workflow_run' && github.event.workflow_run.conclusion != 'success' && " +
   "format('release-pr-status-idle-{0}', github.run_id) || 'release-pr-status' }}";
 
-/** The marker of a release record (A38 stage 3), read by release-gate-main.yml and scripts/release-gate-main.sh. */
+/** The marker of a release record (A38 stage 3), read by scripts/release-gate-main.sh. */
 export const RELEASE_RECORD_MARKER = '<!-- A38-RELEASE-RECORD:v1 ';
 /**
  * The run of release-gate-main.yml: a pull_request event of a pull request from this repository's staging into
@@ -168,10 +168,8 @@ export const RELEASE_RECORD_MARKER = '<!-- A38-RELEASE-RECORD:v1 ';
 export const RELEASE_GATE_PR_IF =
   "(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && " +
   "github.event.pull_request.head.ref == 'staging' && github.event.pull_request.base.ref == 'main')";
-/** The runs of the release pull request in order; a start with nothing to do in a group of its own. */
-export const RELEASE_GATE_GROUP =
-  `\${{ !${RELEASE_GATE_PR_IF} && format('release-gate-main-idle-{0}', github.run_id) || ` +
-  "format('release-gate-main-pr-{0}', github.event.pull_request.number) }}";
+/** The runs of every release pull request in order; a start with nothing to do in a group of its own. */
+export const RELEASE_GATE_GROUP = `\${{ !${RELEASE_GATE_PR_IF} && format('release-gate-main-idle-{0}', github.run_id) || 'release-gate-main' }}`;
 
 /** The concurrency groups of the light and heavy workflows and of their cancellers. */
 export const LIGHT_GROUP =
