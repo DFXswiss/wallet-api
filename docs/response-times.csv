@@ -15,7 +15,7 @@ POST /v1/wallet/bitcoin/{blockchain}/prepare,8.7,2026-12-24T17:56:21.069Z,
 POST /v1/wallet/bitcoin/{blockchain}/prepare/{prepareId}/cancel,2.1,2026-12-24T17:38:16.966Z,
 POST /v1/wallet/bitcoin/{blockchain}/prepare/{prepareId}/confirm/begin,4.3,2026-12-24T17:38:13.632Z,
 POST /v1/wallet/bitcoin/{blockchain}/submit,5011.5,2026-12-24T17:56:29.386Z,2027-01-24T00:00:00Z
-GET /v1/wallet/bitcoin/{blockchain}/transactions/{txid}/receipt,41.4,2026-12-24T17:56:32.869Z,
+GET /v1/wallet/bitcoin/{blockchain}/transactions/{txid}/receipt,45.2,2026-12-26T11:15:51.257Z,
 GET /v1/wallet/chains,0.5,2026-12-24T17:56:36.144Z,
 GET /v1/wallet/config,0.2,2026-12-24T17:56:39.393Z,
 GET /v1/wallet/credentials,1.2,2026-12-24T17:56:42.795Z,

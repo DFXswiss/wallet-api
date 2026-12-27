@@ -46,7 +46,9 @@ permissions:
 
 # One sweep at a time; a newer start replaces a waiting one. A run lasts at most 3 minutes, so a start waits at most
 # 3 minutes and ends within 6.
-# CI start rule (CONTRIBUTING.md): no CI before Review 1. The signals run their job only for the release pull requests;
+# CI start rule (CONTRIBUTING.md), defined in the A38 method:
+# https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#start-and-budget-of-the-checks.
+# The signals run their job only for the release pull requests;
 # for any other pull request into staging or main their run is skipped (or cancelled). Such a completion has nothing to
 # do: it gets a concurrency group of its own (so it never replaces a waiting sweep) and its job is skipped, taking no
 # runner; the schedule below judges that pull request within 10 minutes.

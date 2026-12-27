@@ -1,26 +1,26 @@
 # Every API call of app.dfx.swiss within 100 ms
 
-This is the decision record of the rule in this repository. [CONTRIBUTING.md](../CONTRIBUTING.md) states it in its
-section "Every API call within 100 ms", and every review checks it.
+This is the decision record of this repository for the rule that the A38 method defines (section 1). The section "Every
+API call within 100 ms" of [CONTRIBUTING.md](../CONTRIBUTING.md) names its facts here, and every review checks it.
 
 ## Scope
 
 The 100 ms rule applies to app.dfx.swiss in full, and so to every call of this service that app.dfx.swiss sends. The
 API is built to be fast: the noise of CI runners never excuses a call over the bound.
 
-The rule is the one of agent.dfx.swiss, carried over as it is written there (DFXswiss/agent, rule E-87 and its
-ADR-1191, "every API call answers within 100 ms"). DFXswiss/app holds the same rule for its pages
+The history of the rule is rule E-87 and ADR-1191 of DFXswiss/agent. DFXswiss/app holds the same rule for its pages
 (`docs/100-ms-rule.md` there), and front-api holds it for the routes it answers itself (its README).
 
 ## Decision
 
 ### 1. The rule
 
-No call of this service that app.dfx.swiss sends (`/v1/wallet/*` through front-api) may take longer than 100 ms, for
-every single request of every route. One request over 100 ms breaks the rule. A median, a 95th or a 99th percentile is
-only an aid for reports, never the bound. A database statement behind such a call that alone takes longer than 100 ms
-breaks the rule, also when the call answers in time by chance. The sync service and the other jobs are no calls, but
-they must not hold a connection, a lock or another resource a call needs so long that the call waits beyond the bound.
+The rule is defined in the A38 method, chapter
+[Response times](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#response-times). In this repository it holds
+for every call of this service that app.dfx.swiss sends (`/v1/wallet/*` through front-api). A database statement behind
+such a call that alone takes longer than 100 ms breaks the rule, also when the call answers in time by chance. The sync
+service and the other jobs are no calls, but they must not hold a connection, a lock or another resource a call needs so
+long that the call waits beyond the bound.
 
 ### 2. What is measured
 
@@ -41,7 +41,7 @@ and nothing else the client sent; `unmatched` is a request no route took, also o
 `aborted`; when no answer had begun, its status is only the one set so far (200, or that of the route), not one the
 client got. An event stream ends it with `stream`, whoever closed it: the time it stayed open is no answer time. When
 the live account events hand their first event to the transport, they log a line that ends with `opened`; its time is the
-value of their row in `docs/response-times.csv`, and it grants no exemption (section 3). The clock starts when the HTTP parser hands over the request, so a wait in the socket before that, while the event loop is
+value of their row in the list of `docs/response-times.csv` and its [entries](response-times/README.md), and it grants no exemption (section 3). The clock starts when the HTTP parser hands over the request, so a wait in the socket before that, while the event loop is
 busy, is not in the figure, and a request the parser refuses leaves no line.
 
 ### 3. Rebuild, never exempt
@@ -50,9 +50,8 @@ Work that needs longer is rebuilt so that the call answers within the bound: an 
 sync service keeps up to date in the database, a result prepared in the background and stored, accept and return, or a
 call to another system moved out of the request into a job whose result the request reads.
 
-Not allowed: raising the bound for a route, a client or an environment; a list of exemptions that anyone other than the
-owner fills; measuring something narrower than section 2; dropping data or cutting an answer below what the wallet
-needs.
+Besides what the A38 method forbids (section 1), not allowed: a list of exemptions that anyone other than the owner
+fills; measuring something narrower than section 2; dropping data or cutting an answer below what the wallet needs.
 
 This decision grants no exemption. Three kinds of call of this service do not end with an answer within 100 ms by
 their nature: the live account events (`text/event-stream`), a channel that stays open; a route that waits on purpose
@@ -71,10 +70,11 @@ no proof.
 
 ### 4. A violation is a product defect
 
-A call or a statement over the bound is a product defect. It is repaired in a pull request of its own, with the
-figures before and after, measured as section 2 says. It is never repaired behind a feature switch, and the repair
-never waits for another feature. It is never explained with the noise of a CI runner and never answered with a higher
-bound: the calls are made fast enough to stay far under 100 ms on the runners the CI uses.
+What a call over the bound is and that it is repaired is defined in the A38 method (section 1); here the same holds for
+a statement over the bound. It is repaired in a pull request of its own, with the figures before and after, measured as
+section 2 says. It is never repaired behind a feature switch, and the repair never waits for another feature. It is
+never explained with the noise of a CI runner: the calls are made fast enough to stay far under 100 ms on the runners
+the CI uses.
 
 ### 5. What the rule requires of its enforcement
 
@@ -134,5 +134,5 @@ staff member opened every page of the app: the app called only `GET /v1/wallet/c
 - Open calls: the live account events, `GET /v1/wallet/spark/sign-requests` with `waitSeconds`,
   `GET /v1/wallet/history/export/cointracking`, `GET /v1/wallet/history/:id/receipt` and
   `GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt` (section 3).
-- Not measured: the calls of the passkey wallet, which need a passkey ceremony, production's figures, and a volume like
-  production's.
+- Not measured: the calls of the DFX Web Wallet behind a passkey sign-in, which needs a passkey ceremony, production's
+  figures, and a volume like production's.

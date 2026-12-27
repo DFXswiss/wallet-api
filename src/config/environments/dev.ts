@@ -25,10 +25,11 @@ export const DevEnvironment: EnvironmentConfig = {
     lnurl: true, // LNURL-pay and Lightning-address destinations: sync or device per LnurlHostList.reachable
     ens: false, // ENS name and reverse lookup
   },
-  // Features deployed switched off until they are released: 403 WalletFeatureDisabled while off. A new feature is on
-  // for Develop unless point 7 records an exception (CONTRIBUTING.md, "Feature configuration", point 7).
-  // lastPasskeyConfirmation has no route: while off,
-  // revoke/finish revokes the last passkey.
+  // Features deployed switched off until they are released: 403 WalletFeatureDisabled while off. How a new
+  // switch is set here is defined in the A38 method:
+  // https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#feature-switches
+  // CONTRIBUTING.md, "Feature configuration", point 7, records the exceptions of this repository.
+  // lastPasskeyConfirmation has no route: while off, revoke/finish revokes the last passkey.
   walletFeatures: {
     assetList: true, // GET /v1/wallet/assets: the central registry of networks and assets
     bitcoinCancel: true, // cancel an unconfirmed outgoing Bitcoin payment with a replacement (.../outgoing/:txid/cancel)

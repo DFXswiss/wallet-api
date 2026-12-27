@@ -7,28 +7,45 @@ const path = require('node:path');
 const { spawn, spawnSync } = require('node:child_process');
 const { describe, test } = require('node:test');
 const { listEndpoints } = require('./routes');
-const { FILE, ROOT, byPath, formatDuration, main, parseCsv, parseRecords, renew, summarize } = require('./update');
+const {
+  FILE,
+  ROOT,
+  byPath,
+  formatCsv,
+  formatDuration,
+  main,
+  parseCsv,
+  parseRecords,
+  readRows,
+  renew,
+  summarize,
+} = require('./update');
 
 const HEADER = 'endpoint,duration_ms,measured_at,ignored_until';
 const ENDPOINTS = ['POST /v1/b', 'GET /v1/b', 'GET /v1/a/{id}'];
 const T1 = '2026-01-01T00:00:00.001Z';
 const T2 = '2026-01-01T00:00:00.002Z';
 
-// Runs the script on a file of its own and gives its content, output and exit code.
-function run({ before, input, args, endpoints = ENDPOINTS }) {
+const listOf = (file) => formatCsv(readRows(file));
+
+// Runs the script on a list of its own and gives its rows, the text of the CSV file, the output and the exit code.
+function run({ before, input, args, production, endpoints = ENDPOINTS }) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'response-times-'));
   try {
     const file = path.join(directory, 'response-times.csv');
     const log = path.join(directory, 'requests.log');
     if (before !== undefined) fs.writeFileSync(file, before);
     if (input !== undefined) fs.writeFileSync(log, input);
+    if (production !== undefined) fs.writeFileSync(path.join(directory, 'production-values.csv'), production);
     const output = [];
-    const code = main(args ?? (input === undefined ? [] : [log]), {
+    const code = main([...(args ?? []), ...(input === undefined ? [] : [log])], {
       file,
       endpoints,
       log: (line) => output.push(line),
     });
-    return { code, output, text: fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : undefined };
+    const isThere = fs.readdirSync(directory).some((name) => name.startsWith('response-times'));
+    const own = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : undefined;
+    return { code, output, text: isThere ? listOf(file) : undefined, own };
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
   }
@@ -37,9 +54,10 @@ function run({ before, input, args, endpoints = ENDPOINTS }) {
 const csv = (...rows) => `${[HEADER, ...rows.map((row) => `${row},`)].join('\n')}\n`;
 
 describe('docs/response-times.csv', () => {
-  test('has rows the script can read, in order', () => {
-    const text = fs.readFileSync(FILE, 'utf8');
-    const rows = parseCsv(text);
+  test('has rows the script can read, and gives them in order', () => {
+    // The measuring run adds a new row at the end of the file.
+    parseCsv(fs.readFileSync(FILE, 'utf8'));
+    const rows = readRows(FILE);
     const names = [...rows.keys()];
 
     assert.deepEqual(names, [...names].sort(byPath));
@@ -95,13 +113,14 @@ describe('renewing the file', () => {
         `response-time ${T2} 1.0ms 600 POST /v1/b`,
         'response-time 2026-02-30T00:00:00.000Z 1.0ms 200 POST /v1/b',
         'response-time 9999-12-31T23:59:59.999Z 1.0ms 200 POST /v1/b',
+        'response-time 2026-13-01T00:00:00.000Z 1.0ms 200 POST /v1/b',
       ].join('\n'),
     });
 
     assert.equal(text, csv('GET /v1/a/{id},0,0', 'GET /v1/b,0,0', `POST /v1/b,1.0,${T1}`));
     assert.deepEqual(output, [
       '3 endpoints, 1 measured, 0 over 100 ms',
-      '9 records read, not taken: 5 refused, failed, aborted or streamed, 1 without a row, 2 with a time that does not exist or is to come',
+      '10 records read, not taken: 5 refused, failed, aborted or streamed, 1 without a row, 3 with a time that does not exist or is to come',
     ]);
   });
 
@@ -202,12 +221,47 @@ describe('renewing the file', () => {
     }
   });
 
+  test('enters a record of a request long after the start, while the input was still open', (t) => {
+    let calls = 0;
+    t.mock.method(Date, 'now', () => Date.parse(calls++ ? '2026-01-01T00:20:00Z' : '2026-01-01T00:00:00Z'));
+    const measuredAt = '2026-01-01T00:10:00.000Z';
+    const { text } = run({
+      before: csv(`GET /v1/b,7.0,${T1}`),
+      input: `response-time ${measuredAt} 250.0ms 200 GET /v1/b`,
+      endpoints: ['GET /v1/b'],
+    });
+
+    assert.equal(text, csv(`GET /v1/b,250.0,${measuredAt}`));
+  });
+
   test('changes nothing when it runs again', () => {
     const input = `response-time ${T1} 100.04ms 200 GET /v1/b\n`;
     const first = run({ input });
 
     assert.equal(run({ before: first.text, input }).text, first.text);
     assert.equal(first.output[0], '3 endpoints, 1 measured, 1 over 100 ms');
+  });
+});
+
+describe('the list and its entries', () => {
+  test('leaves the CSV file alone, and prints the list', () => {
+    const before = csv('GET /v1/a/{id},0,0', 'GET /v1/b,0,0', 'POST /v1/b,0,0');
+    const input = `response-time ${T1} 5.0ms 200 GET /v1/b`;
+    const { text, own } = run({ before, input });
+
+    assert.equal(own, before);
+    assert.equal(text, csv('GET /v1/a/{id},0,0', `GET /v1/b,5.0,${T1}`, 'POST /v1/b,0,0'));
+    assert.deepEqual(run({ before, args: ['--show'] }).output, [before.trimEnd()]);
+  });
+
+  test('writes the records of the measuring run into the CSV file', () => {
+    const before = csv('GET /v1/a/{id},0,0', 'GET /v1/b,0,0', 'POST /v1/b,0,0');
+    const input = `response-time ${T1} 5.0ms 200 GET /v1/b`;
+    const { text, own } = run({ before, input, args: ['--into-file'] });
+
+    assert.equal(own, csv('GET /v1/a/{id},0,0', `GET /v1/b,5.0,${T1}`, 'POST /v1/b,0,0'));
+    assert.equal(text, own);
+    assert.equal(run({ before, args: ['--new'] }).own, before);
   });
 });
 
@@ -219,6 +273,7 @@ describe('--check', () => {
       code: 0,
       output: ['3 endpoints, 0 measured, 0 over 100 ms'],
       text: before,
+      own: before,
     });
   });
 
@@ -234,6 +289,12 @@ describe('--check', () => {
     assert.equal(withoutFile.code, 1);
     assert.equal(withoutFile.text, undefined);
     assert.match(withoutFile.output[1], /is not current/);
+  });
+
+  test('refuses a row whose month does not exist', () => {
+    const before = csv('GET /v1/a/{id},0,0', 'GET /v1/b,7.0,2026-13-01T00:00:00.000Z', 'POST /v1/b,0,0');
+
+    assert.throws(() => run({ before, args: ['--check'] }), /not a row: GET \/v1\/b/);
   });
 
   test('takes no file', () => {
@@ -368,7 +429,7 @@ test('reads records from stdin', () => {
     const result = spawnSync(process.execPath, ['-e', code, file], { cwd: __dirname, input, encoding: 'utf8' });
 
     assert.equal(result.stderr, '');
-    assert.equal(fs.readFileSync(file, 'utf8'), csv(`GET /v1/b,5.0,${T1}`));
+    assert.equal(listOf(file), csv(`GET /v1/b,5.0,${T1}`));
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
   }
@@ -388,16 +449,102 @@ test('two runs at once each renew their own row', async () => {
       }),
     );
 
-    assert.equal(fs.readFileSync(file, 'utf8'), csv(...endpoints.map((endpoint) => `${endpoint},5.0,${T1}`)));
-    assert.deepEqual(fs.readdirSync(directory), ['response-times.csv']);
+    assert.equal(listOf(file), csv(...endpoints.map((endpoint) => `${endpoint},5.0,${T1}`)));
+    assert.deepEqual(fs.readdirSync(directory), ['response-times']);
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
   }
+});
+
+describe('--keep-production', () => {
+  const args = ['--keep-production'];
+  const endpoints = ['GET /v1/b'];
+  const until = '2027-01-10T00:00:00Z';
+  const held = `${HEADER}\nGET /v1/b,250.0,${T1},${until}\n`;
+  const production = csv(`GET /v1/b,250.0,${T1}`);
+  const input = (ms) => `response-time ${T2} ${ms}ms 200 GET /v1/b`;
+
+  test('keeps a slow value of Production and its ignoring when the test VM was faster, and names both', () => {
+    const { code, text, output } = run({ args, before: held, production, endpoints, input: input('2.000') });
+
+    assert.equal(code, 0);
+    assert.equal(text, held);
+    assert.ok(output.includes('production value kept: GET /v1/b: 250.0 ms, test VM 2.0 ms'), output.join('\n'));
+  });
+
+  test('takes a slower value, and keeps that one too against a faster one', () => {
+    const slower = `${HEADER}\nGET /v1/b,300.0,${T2},${until}\n`;
+    const later = 'response-time 2026-01-01T00:00:00.003Z 2.000ms 200 GET /v1/b';
+
+    assert.equal(run({ args, before: held, production, endpoints, input: input('300.000') }).text, slower);
+    assert.equal(run({ args, before: slower, production, endpoints, input: later }).text, slower);
+  });
+
+  test('keeps the row when the test VM gave the same value after rounding', () => {
+    assert.equal(run({ args, before: held, production, endpoints, input: input('250.040') }).text, held);
+  });
+
+  test('takes a value for a row that was renewed below Production since', () => {
+    const repaired = csv(`GET /v1/b,20.0,${T2}`);
+    const later = 'response-time 2026-01-01T00:00:00.003Z 2.000ms 200 GET /v1/b';
+    const renewed = csv('GET /v1/b,2.0,2026-01-01T00:00:00.003Z');
+
+    assert.equal(run({ args, before: repaired, production, endpoints, input: later }).text, renewed);
+  });
+
+  test('takes a value for a row the list names with a value within the bound', () => {
+    const within = csv(`GET /v1/b,50.0,${T1}`);
+    const renewed = csv(`GET /v1/b,2.0,${T2}`);
+
+    assert.equal(run({ args, before: within, production: within, endpoints, input: input('2.000') }).text, renewed);
+  });
+
+  test('names nothing for a refused request and for a record that is no newer one of the past', () => {
+    const ahead = '2999-01-01T00:00:00.000Z';
+    for (const answered of [`${T2} 2.000ms 401`, `${T1} 2.000ms 200`, `${ahead} 2.000ms 200`]) {
+      const record = `${answered} GET /v1/b`;
+      const { text, output } = run({ args, before: held, production, endpoints, input: `response-time ${record}` });
+
+      assert.equal(text, held);
+      assert.ok(!output.some((line) => line.startsWith('production value kept')), output.join('\n'));
+    }
+  });
+
+  test('keeps the row whenever the clock reaches the time of the record during the run', (t) => {
+    for (let jump = 0; jump < 20; jump += 1) {
+      let calls = 0;
+      t.mock.method(Date, 'now', () => Date.parse(calls++ < jump ? T1 : T2));
+      const { text } = run({ args, before: held, production, endpoints, input: input('2.000') });
+      t.mock.restoreAll();
+
+      assert.equal(text, held, `the clock moved on after ${jump} readings`);
+    }
+  });
+
+  test('is refused together with --check, and named for an unknown option', () => {
+    assert.throws(() => run({ args: ['--check', ...args], before: held, production, endpoints }), /no other option/);
+    assert.throws(() => run({ args: ['--other'], before: held, endpoints }), /--keep-production/);
+  });
+
+  test('takes a faster value for a row that holds no value of Production', () => {
+    const renewed = csv(`GET /v1/b,2.0,${T2}`);
+
+    assert.equal(run({ args, before: held, production: csv(), endpoints, input: input('2.000') }).text, renewed);
+    assert.equal(run({ before: held, production, endpoints, input: input('2.000') }).text, renewed);
+  });
+
+  test('stops without the list of these values', () => {
+    assert.throws(() => run({ args, before: held, endpoints, input: input('2.000') }), /ENOENT/);
+  });
+
+  test('reads the committed list', () => {
+    parseCsv(fs.readFileSync(path.join(path.dirname(FILE), 'production-values.csv'), 'utf8'));
+  });
 });
 
 test('runs from the command line', () => {
   const result = spawnSync(process.execPath, [path.join(__dirname, 'update.js'), '--check', 'x'], { encoding: 'utf8' });
 
   assert.equal(result.status, 1);
-  assert.equal(result.stderr, '--check takes no file\n');
+  assert.equal(result.stderr, '--check takes no file and no other option\n');
 });

@@ -505,7 +505,7 @@ the payment is in a block`, change `superseded`), instead of when the node refus
   fork point is rolled back in one transaction (blocks deleted; transactions, address rows, and outputs back to
   unconfirmed) and the affected addresses are read again.
 - **Gap limit.** `btc_wallet_descriptor` holds public account descriptors, checksum checked when present, a private
-  key refused: the passkey wallet's BIP-84 descriptor (`wpkh([fingerprint/84h/coin h/account h]xpub/<0;1>/*)`) and,
+  key refused: the BIP-84 descriptor of the DFX Web Wallet's own wallet (`wpkh([fingerprint/84h/coin h/account h]xpub/<0;1>/*)`) and,
   for an imported seed (`encrypted_secret_id` set), one descriptor per script type: also
   `tr([fingerprint/86h/coin h/account h]xpub/<0;1>/*)`, `sh(wpkh([fingerprint/49h/coin h/account h]xpub/<0;1>/*))`
   and `pkh([fingerprint/44h/coin h/account h]xpub/<0;1>/*)`; for a DFX Ultra account the 2-of-3 multisig
@@ -1436,7 +1436,8 @@ curl -s 127.0.0.1:3001/health
 Checks run as npm scripts in GitHub Actions on GitHub-hosted runners. `npm test` is the light check "Test" of
 `.github/workflows/wallet-api-ci.yml`. `npm run test:sync` ("Sync tests") and `npm run test:spark` ("Spark tests") need
 a database: they are heavy suites of `.github/workflows/wallet-api-heavy.yml`, start only by hand
-(`gh workflow run wallet-api-heavy.yml --ref <branch>`) and are no required check (CONTRIBUTING.md, "CI start rule").
+(`gh workflow run wallet-api-heavy.yml --ref <branch>`), apart from the nightly measuring run, and are no required check
+(CONTRIBUTING.md, "CI start rule").
 
 - `npm test` runs the unit tests of `test/sync/` with the others, without a database.
 - `npm run test:sync` runs them together with the database tests (`*.db-spec.ts`, the proof of the grants) and

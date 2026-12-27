@@ -28,7 +28,6 @@ import {
   LIGHT_JOB_PINS,
   rawConditionAllowed,
   RELEASE_GATE_GROUP,
-  RELEASE_GATE_JUDGE_IF,
   RELEASE_GATE_PR_IF,
   RELEASE_PR_IF,
   RELEASE_STATUS_NAMES,
@@ -40,14 +39,17 @@ import {
   workflowRunContext,
 } from './workflow-ci-rule.fixtures';
 
-// The CI start rule of CONTRIBUTING.md (owner rule "No CI before Review 1"):
-// 1. on a pull request no run that takes a runner starts before a Review 1 record names its current head; the label
-//    `ci` does not lift this, and a new commit voids it until a Review 1 record names the new head;
-// 2. the Hub of agent.dfx.swiss then dispatches only the light checks (draft or not, without the label `ci`); the
+// The CI start rule of CONTRIBUTING.md. When the checks of a pull request start is defined in the A38 method:
+// https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#start-and-budget-of-the-checks
+// Which head keeps its Review 1 record is defined there as well:
+// https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#review-records
+// What this test checks in the workflows of this repository:
+// 1. no workflow starts a run that takes a runner on an ordinary pull request by itself, and the label `ci` starts none;
+// 2. the light checks take the dispatch of the Hub of agent.dfx.swiss (draft or not, without the label `ci`); the
 //    in-repository gate, the A38 guard and its event signal are retired, the Hub judges A38 with agent/approval;
 // 3. the only exception are the release pull requests of auto-release-pr.yaml (develop -> staging, staging -> main, head
 //    in this repository, opened by github-actions[bot]), which keep their light checks automatically;
-// 4. heavy suites never start automatically, only by hand (workflow_dispatch);
+// 4. the heavy workflow has only the manual start (workflow_dispatch);
 // 5. a newer commit cancels the light and heavy runs of the older one at once (cancellers, without a runner); deploy
 //    workflows keep their serialization.
 // This test reads every workflow and fails when one breaks the rule. It is part of `npm test` (the light check "Test").
@@ -63,7 +65,7 @@ export const CONTROL: Record<string, string[]> = {
   'release-source-branch.yml': ['signal'],
   'release-pr-author.yml': ['signal'],
   'release-pr-status.yml': ['status'],
-  'release-gate-main.yml': ['judge', 'verdict'],
+  'release-gate-main.yml': ['verdict'],
   'ensure-branches.yml': ['ensure'],
   'auto-release-pr.yaml': ['create-release-pr'],
 };
@@ -114,7 +116,7 @@ export const NON_CANCELLING: Record<string, Record<string, GroupPin>> = {
   'wallet-api-prd.yml': { promote: 'wallet-api-image-latest' },
   // one sweep group; a signal completion that did not run its job gets a group of its own
   'release-pr-status.yml': { workflow: STATUS_GROUP },
-  // one judgement group; a start with nothing to do gets a group of its own
+  // one group of the release pull request; a start with nothing to do gets a group of its own
   'release-gate-main.yml': { workflow: RELEASE_GATE_GROUP },
   'auto-release-pr.yaml': { workflow: 'auto-release-pr' },
 };
@@ -144,8 +146,8 @@ export const PR_EVENT_TRIGGERS: Record<string, string[]> = {
   'release-source-branch.yml': ['pull_request'],
   'release-pr-author.yml': ['pull_request'],
   'release-pr-status.yml': ['workflow_run'],
-  // the verdict run on the release pull request into main (its job condition), record comments and completions
-  'release-gate-main.yml': ['pull_request', 'issue_comment', 'workflow_run'],
+  // the release pull request into main only (its job condition)
+  'release-gate-main.yml': ['pull_request'],
   // a closed pull request, for the runner-free cancellers (their only job is skipped)
   'cancel-light-wallet-api-ci.yml': ['pull_request'],
   'cancel-heavy-wallet-api-heavy.yml': ['pull_request'],
@@ -157,7 +159,7 @@ export const PR_JOB_IF: Record<string, Record<string, string>> = {
   'release-source-branch.yml': { signal: RELEASE_PR_IF },
   'release-pr-author.yml': { signal: RELEASE_PR_IF },
   'release-pr-status.yml': { status: STATUS_JOB_IF },
-  'release-gate-main.yml': { judge: RELEASE_GATE_JUDGE_IF, verdict: RELEASE_GATE_PR_IF },
+  'release-gate-main.yml': { verdict: RELEASE_GATE_PR_IF },
 };
 // The rule of CONTRIBUTING.md for a draft (decision D1 of the five repositories), pinned word for word.
 export const DRAFT_ORDER_RULE =
@@ -166,13 +168,9 @@ export const DRAFT_ORDER_RULE =
 
 // The rule sentences of the items of the CI start rule in CONTRIBUTING.md, word for word (whitespace made one space).
 export const CI_RULE_SENTENCES = [
-  'On a pull request no run that takes a runner starts before a Review 1 record for its current head exists',
-  'The label `ci` does not lift this, and a new commit voids it until a Review 1 record names the new head.',
-  'Draft or not, once the Review 1 record for the head exists only the light checks start automatically; the label ' +
-    '`ci` is no condition.',
-  'Heavy suites never start automatically (no push, pull request, comment, label, ready for review, `workflow_run`, ' +
-    'schedule or the CI controller of the Hub).',
-  "They start only by hand, by a person or on a person's explicit order.",
+  'The one exception is the nightly measuring run of agent.dfx.swiss (ADR-2852 of DFXswiss/agent): it renews the rows ' +
+    'of `docs/test-results.csv` for the head of `develop` in test VMs of the platform, never on a runner of GitHub and ' +
+    'never for a pull request.',
   'A newer commit cancels everything of the older one at once (light runs and heavy runs of its branch).',
   'This does not hold in the cases that section "Limits of the cancellers" lists: the close of a conflicted pull ' +
     'request, a newer commit that leaves a release pull request conflicted, a skip instruction (the `[skip ci]` ' +
@@ -735,13 +733,6 @@ export const TRIGGER_PINS: Record<string, Mapping> = {
   },
   'release-gate-main.yml': {
     pull_request: { ...PR_BASES, types: ['opened', 'synchronize', 'reopened'] },
-    workflow_run: {
-      workflows: ['Wallet API CI', 'Release source branch'],
-      types: ['completed'],
-    },
-    issue_comment: { types: ['created', 'edited', 'deleted'] },
-    schedule: [{ cron: '*/10 * * * *' }],
-    workflow_dispatch: null,
   },
   'auto-release-pr.yaml': { push: { branches: ['develop', 'staging'] }, workflow_dispatch: null },
   'ensure-branches.yml': { push: { branches: ['main'] } },
@@ -776,7 +767,7 @@ export const STABLE_CONTROL_HASHES: Record<string, string> = {
   'release-source-branch.yml': '749ea36e675907d88f4f1319656eeb436b4c1464e052dffca0c2780592b3fe8a',
   'release-pr-author.yml': 'bc7fa295979c51e0d1639df634024b7a107989580a0eaddb334efee4cef150b6',
   'release-pr-status.yml': 'eea2922ee61976e103b4292d650134593397228131354b86374552aa943d604b',
-  'release-gate-main.yml': 'ffacc0aaf889d5c986c087f520022ec52a7efceb4671cfff52ccd8162f54dd8c',
+  'release-gate-main.yml': 'cb9bf1462e74a74b4cd7d24ffe01a1645539fc1b5fa6c102b75152931fd8b871',
 };
 
 const lightWorkflow = (): Mapping => ({
@@ -1015,7 +1006,9 @@ describe('CI start rule', () => {
       });
     const moved = check({ EVENT: 'workflow_dispatch', DISPATCHED_HEAD: 'b'.repeat(40), SHA: sha });
     expect(moved.status).toBe(1);
-    expect(moved.stdout).toContain("::error::The branch moved after the gate's check; post Review 1 for the new head.");
+    expect(moved.stdout).toContain(
+      "::error::The branch moved after the gate's check; the new head needs its own dispatch.",
+    );
     expect(check({ EVENT: 'workflow_dispatch', DISPATCHED_HEAD: '', SHA: sha }).status).toBe(1);
     expect(check({ EVENT: 'workflow_dispatch', DISPATCHED_HEAD: sha, SHA: sha }).status).toBe(0);
     expect(check({ EVENT: 'push', DISPATCHED_HEAD: '', SHA: sha }).status).toBe(0);
@@ -1176,7 +1169,7 @@ describe('CI start rule', () => {
     for (const [file, name] of [
       ['release-pr-status.yml', 'a38 pr event'],
       ['release-pr-status.yml', 'dfx pr guard'],
-      ['release-gate-main.yml', 'CI after Review 1'],
+      ['release-pr-status.yml', 'CI after Review 1'],
     ]) {
       const workflow = readWorkflow(file);
       const run = (workflow.on as Mapping).workflow_run as Mapping;
@@ -1271,6 +1264,11 @@ describe('CI start rule', () => {
     for (const [file, name, config] of [
       ['wallet-api-ci.yml', 'status', null],
       ['release-gate-main.yml', 'check_suite', { types: ['completed'] }],
+      // nothing but its pull request starts the release gate
+      ['release-gate-main.yml', 'schedule', [{ cron: '*/10 * * * *' }]],
+      ['release-gate-main.yml', 'workflow_run', { workflows: ['Wallet API CI'], types: ['completed'] }],
+      ['release-gate-main.yml', 'issue_comment', { types: ['created'] }],
+      ['release-gate-main.yml', 'workflow_dispatch', null],
       ['release-pr-status.yml', 'check_run', { types: ['completed'] }],
       ['wallet-api-ci.yml', 'merge_group', null],
       ['ensure-branches.yml', 'repository_dispatch', null],
@@ -1293,8 +1291,8 @@ describe('CI start rule', () => {
           ((on.workflow_run as Mapping).workflows = ['Release PR author', 'Release source branch', 'a38 pr event']),
         'workflow_run',
       ],
-      ['release-gate-main.yml', (on) => ((on.schedule as Mapping[])[0].cron = '* * * * *'), 'schedule'],
-      ['release-gate-main.yml', (on) => ((on.issue_comment as Mapping).types = ['created']), 'issue_comment'],
+      ['release-pr-status.yml', (on) => ((on.schedule as Mapping[])[0].cron = '* * * * *'), 'schedule'],
+      ['release-gate-main.yml', (on) => ((on.pull_request as Mapping).types = ['opened']), 'pull_request'],
       ['release-pr-author.yml', (on) => delete (on.pull_request as Mapping).branches, 'pull_request'],
     ];
     for (const [file, change, name] of changed) {
@@ -1326,7 +1324,6 @@ describe('CI start rule', () => {
       ['release-source-branch.yml', 'signal'],
       ['release-pr-author.yml', 'signal'],
       ['release-pr-status.yml', 'status'],
-      ['release-gate-main.yml', 'judge'],
       ['release-gate-main.yml', 'verdict'],
     ]) {
       for (const name of [
@@ -1447,12 +1444,15 @@ describe('CI start rule', () => {
         "with this repository's token and secrets.",
     );
     expect(prose).not.toMatch(/pushing the reviewed head|fork's branch pushed to this repository/);
-    // the section on the runs on comments (the release gate on release records) is there
-    expect(prose).toContain('### Runs on comments are part of the review process');
+    // no comment starts a run
+    expect(prose).toContain('### No run on a comment');
     // a non-release pull request into staging or main has no window to pass on skipped runs
     expect(prose).toContain('There is no window in which such a pull request passes.');
     // old branches: nothing dispatched, the remedy
-    expect(prose).toContain('The remedy for every old branch is to merge `develop` into it once');
+    expect(prose).toContain(
+      'The remedy for every old branch is to merge `develop` into it once (it then carries the current workflows); ' +
+        'whether its new head needs a new Review 1, the central rule decides (item 1).',
+    );
     // point 1: the review process takes no runner here; the Hub judges A38
     expect(prose).toContain(
       'The review process itself takes no runner of this repository: the Hub of agent.dfx.swiss reads the review ' +
@@ -1460,7 +1460,7 @@ describe('CI start rule', () => {
     );
     // where the workflows run from, and the release pull request exception
     expect(prose).toContain('### Where the workflows run from');
-    expect(prose).toContain('run from the default branch (`develop`)');
+    expect(prose).toContain('runs from the default branch (`develop`)');
     expect(prose).toContain('A dispatched light run runs the light workflow of the ref the dispatch names');
     expect(prose).toContain('The cancellers run from the commit of their event');
     expect(prose).toContain(
@@ -1509,16 +1509,11 @@ describe('CI start rule', () => {
     expect(section).not.toMatch(
       /\b20\d\d-\d\d-\d\d\b|\b\d{1,2} (?:January|February|March|April|May|June|July|August|September|October|November|December) 20\d\d\b/,
     );
-    // the race fails closed and its cost; Review 1 is a record of the Hub, never a comment
+    // the race fails closed and its cost
     expect(prose).toContain(
       'The job never ends skipped there, because a skipped required check counts as passed: the race fails closed. It ' +
         'costs a few seconds of a runner, only in that race.',
     );
-    expect(prose).toContain(
-      'A Review 1 record for the head is the record of the first review run that a session of agent.dfx.swiss gives ' +
-        'with the operation `review.verdict` and its clear half',
-    );
-    expect(prose).toContain('Only a review record counts, never a comment');
     expect(prose).not.toMatch(/every job is skipped|the dispatch skips it/);
     // CONTRIBUTOR comments are never called trusted; the write check is named, decided on `permission`
     expect(contributing).not.toMatch(/\btrusted (?:A38 comments|author|Review)/);
@@ -1539,18 +1534,12 @@ describe('CI start rule', () => {
     );
     expect(prose).not.toMatch(/required checks never arrive|cannot be merged/);
     // no comment and no light run starts a workflow of this repository: the Hub reads the records
-    expect(prose).toContain(
-      'No other workflow runs a job for a comment: the Hub of agent.dfx.swiss reads the records of the review process',
-    );
+    expect(prose).toContain('No workflow runs a job for a comment on a pull request, also not for a release record');
+    expect(prose).toContain('The Hub of agent.dfx.swiss reads the records of the review process');
     // an inner `${{` or `}}` is refused
     expect(prose).toContain(
       'A condition that still holds `${{` or `}}` after removing one outer `${{ }}` around the whole value is refused in ' +
         'every case, also inside quotes',
-    );
-    // no comment is a Review 1, whatever its author or association
-    expect(prose).toContain(
-      'no comment on the pull request, whatever its author, its association or its text (also the ' +
-        'review marker `<!-- A38-REVIEW:v1 -->`), is a Review 1',
     );
     // no claim about the association the bots of this repository show (unverified wording refused)
     const oldClaim = /`?(?:dfx-agent|github-actions)\[bot\]`? (?:and [^.]*)?comment with `?CONTRIBUTOR/;
@@ -1565,9 +1554,6 @@ describe('CI start rule', () => {
     }
     expect(contributing).not.toMatch(/App has the association `NONE`/);
     for (const retired of RETIRED_APP_LOGINS) expect(contributing).not.toContain(retired);
-    // the Review 1 record starts the light checks only without a merge blocker; a second-run record is none
-    expect(prose).toContain('It starts the light checks only without a merge blocker.');
-    expect(prose).toContain('A head has at most one record per review run, and a record of the second run is none.');
     // cancellers also on a closed pull request
     expect(prose).toContain('and both on every closed pull request (`pull_request` with the type `closed`)');
     expect(prose).toContain('`cancel-heavy-wallet-api-heavy.yml` on every push to any branch');
@@ -1578,9 +1564,13 @@ describe('CI start rule', () => {
     );
     expect(all).toContain('An ordinary pull request has no signal run');
     expect(all).not.toMatch(/runs on every pull request event/);
-    // Draft and Ready are the author's, never the Hub's; nothing returns a pull request to draft by itself
-    expect(all).toContain("Draft and Ready are the author's: the Hub moves no pull request between them");
-    expect(all).toContain('a Review 2 with defects blocks the merge instead.');
+    // who takes a pull request out of draft is defined in the A38 method alone; the settings are facts of this repository
+    expect(all).toContain(
+      'Who takes a pull request out of draft is defined in the A38 method, chapter ' +
+        '[Ready and who merges](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#ready-and-who-merges).',
+    );
+    expect(all).toContain('`lifecycle.auto_ready` and `workflow_approval.enabled` are false.');
+    expect(all).not.toMatch(/Draft and Ready are the author's|the author marks/);
     expect(all).not.toMatch(/Hub (?:leaves draft|sets Ready|has taken the pull request out of draft)|which sets Ready/);
     // who approves held runs until the Hub releases them (release_held_runs, ADR-871 phase 2)
     expect(prose).toContain(
@@ -1750,7 +1740,7 @@ describe('CI start rule', () => {
     expect(readFileSync(join(root, 'CONTRIBUTING.md'), 'utf8').replace(/\s+/g, ' ')).toContain(
       'The Hub dispatches exactly the workflows that `lifecycle.light_workflows` of `.github/pr-guard.json` lists, `.github/workflows/wallet-api-ci.yml` and no other, and passes exactly the inputs each declares among `pr`, `head` and `base`.',
     );
-    // Draft and Ready are the author's (ADR-871 phase 3, ADR-1298): no auto-ready, and no workflow approval with it
+    // the settings CONTRIBUTING.md names: no auto-ready, and no workflow approval with it
     expect(guard.lifecycle.enabled).toBe(true);
     expect(guard.lifecycle.auto_ready).toBe(false);
     expect(guard.workflow_approval.enabled).toBe(false);
@@ -2133,11 +2123,11 @@ describe('CI start rule', () => {
       'j) job signal can take a runner on pull_request before Review 1',
     ]);
     // a job on every comment, as the retired guard template had it
-    const judge = readWorkflow('release-gate-main.yml');
+    const gate = readWorkflow('release-gate-main.yml');
     const template = "${{ !(github.event_name == 'issue_comment' && github.event.comment.user.type == 'Bot') }}";
-    (judge.jobs as Record<string, Mapping>).judge.if = template;
+    (gate.jobs as Record<string, Mapping>).verdict.if = template;
     expect(
-      startRuleProblems('release-gate-main.yml', judge).filter((problem) => problem.startsWith('j) job judge')),
+      startRuleProblems('release-gate-main.yml', gate).filter((problem) => problem.startsWith('j) job verdict')),
     ).toHaveLength(1);
   });
 

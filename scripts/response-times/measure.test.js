@@ -6,6 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
 const { main, namePattern } = require('./measure');
+const { formatCsv, readRows } = require('./update');
 
 const ENDPOINTS = ['GET /a', 'GET /a/{id}', 'POST /a'];
 const TIME = '2026-01-31T08:58:08.537Z';
@@ -26,7 +27,7 @@ async function measure(args, runs) {
       return status;
     };
     const code = await main(args, { file, endpoints: ENDPOINTS, log: (line) => lines.push(line), run });
-    return { asked, code, csv: fs.readFileSync(file, 'utf8').split('\n').slice(1, -1), output: lines.join('\n') };
+    return { asked, code, csv: formatCsv(readRows(file)).split('\n').slice(1, -1), output: lines.join('\n') };
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
   }

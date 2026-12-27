@@ -1,7 +1,7 @@
 'use strict';
 
 /*
- * Judges docs/test-results.csv. It reads files only and starts no test.
+ * Judges docs/test-results.csv with the entries beside it (entries.js). It reads files only and starts no test.
  *
  *   node scripts/heavy-runs/check.js [--root <directory>]     the report; exit 0 passed, 1 red, 2 not judged
  *   node scripts/heavy-runs/check.js --base <commit>          the runs the change since <commit> touches
@@ -14,14 +14,16 @@
  */
 
 const { execFileSync } = require('node:child_process');
-const fs = require('node:fs');
 const path = require('node:path');
+const { TESTS, folderOf, isPartOf, listAt, readList } = require('./entries');
 const {
   ROOT,
   assign,
   heavyFiles,
   ignoreText,
   ignoresOf,
+  isResult,
+  ownRows,
   partsOf,
   readDefinition,
   rowProblems,
@@ -30,6 +32,7 @@ const {
 
 const MAX_AGE_HOURS = 72;
 const FILE = 'docs/test-results.csv';
+const isList = isPartOf(FILE);
 const SHARED =
   /^(src|test|docker|patches|config|packages|scripts\/heavy-runs)\/|^(jest\..*|tsconfig.*|package(-lock)?\.json|docker-compose\.yml|Dockerfile)$/;
 
@@ -48,6 +51,12 @@ function redOf(row) {
   if (!row || lastRun === '0') return 'never run';
   return result === 'pass' ? undefined : 'red';
 }
+
+// Whether the line is a row with a result, green or red.
+const isReadable = (line) => {
+  const { name, row } = partsOf(line);
+  return isResult(row.slice(name.length + 1));
+};
 
 // The runs a release finds red, with the reason. `text` has passed rowProblems.
 function judgeAge(text, names, now) {
@@ -87,9 +96,19 @@ function touchedBy(definition, changed) {
 function judgeTouched(definition, text, base, root, now) {
   const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8', maxBuffer: 1 << 28 });
   const list = (output) => output.split('\0').filter(Boolean);
-  // The row at a commit; a commit before the list exists has none.
-  const rowAt = (commit, name) =>
-    git('ls-tree', '--name-only', commit, '--', FILE) ? rowsOf(git('show', `${commit}:${FILE}`)).get(name) : undefined;
+  // The rows of a run at a commit, more than one in a list that holds it twice; a commit before the list exists has none.
+  const lists = new Map();
+  const rowsAt = (commit, name) => {
+    if (!lists.has(commit)) {
+      const text = listAt(TESTS, git, commit, FILE, { isPast: true });
+      lists.set(commit, text.split('\n').map(partsOf));
+    }
+    return lists
+      .get(commit)
+      .filter((it) => it.name === name)
+      .map(({ row }) => row);
+  };
+  const rowAt = (commit, name) => rowsAt(commit, name).at(-1);
   const timeOf = (row) => Date.parse(row?.split(',')[1]) || 0;
 
   const from = git('merge-base', base, 'HEAD').trim();
@@ -107,9 +126,10 @@ function judgeTouched(definition, text, base, root, now) {
     else commits.at(-1).files.push(entry.replace(/^\n/, ''));
   }
   // The commits of the base since then that changed the list.
-  const ofBase = git('log', '--full-history', '--format=%H', `${from}..${base}`, '--', FILE)
+  const ofBase = git('log', '--full-history', '--format=%H', `${from}..${base}`, '--', FILE, folderOf(FILE))
     .split('\n')
     .filter(Boolean);
+  const own = ownRows(git, { form: TESTS, base: from, file: FILE, timeAt: 1, columns: 5, isRow: isReadable, now });
   const isOf = (name) => (file) => runsOf(definition, file).includes(name);
   const open = [...list(git('diff', ...names, 'HEAD')), ...added];
 
@@ -117,17 +137,23 @@ function judgeTouched(definition, text, base, root, now) {
   // result entered again later is still that of the first time, so every commit that entered it must hold them.
   const isRenewed = (name, row) => {
     // A result of the base is no own one, also when it was taken over without a merge.
-    if (timeOf(row) <= timeOf(rowAt(from, name)) || ofBase.some((hash) => rowAt(hash, name) === row)) return false;
+    if (timeOf(row) <= timeOf(rowAt(from, name)) || ofBase.some((hash) => rowsAt(hash, name).includes(row)))
+      return false;
     // An own result stands until a newer one is entered, above all a red one.
-    const earlier = commits.filter(({ files }) => files.includes(FILE)).map(({ hash }) => rowAt(hash, name));
+    const earlier = commits.filter(({ files }) => files.some(isList)).flatMap(({ hash }) => rowsAt(hash, name));
     if (earlier.some((other) => other !== row && timeOf(other) >= timeOf(row) && timeOf(other) <= now)) return false;
     // Not committed yet: it is new unless a commit held it before.
     if (row !== rowAt('HEAD', name)) return !earlier.includes(row);
-    if (open.some(isOf(name))) return false;
+    return !open.some(isOf(name)) && isHeld(name, row);
+  };
+  // Whether every commit that entered the row holds every own change of the run.
+  const isHeld = (name, row) => {
     const changes = commits.filter(({ files }) => files.some(isOf(name)));
     const entered = commits.filter(
       ({ hash, parents, files }) =>
-        files.includes(FILE) && rowAt(hash, name) === row && !parents.some((parent) => rowAt(parent, name) === row),
+        files.some(isList) &&
+        rowsAt(hash, name).includes(row) &&
+        !parents.some((parent) => rowsAt(parent, name).includes(row)),
     );
     const holdsAll = ({ hash }) => {
       const held = git('rev-list', `${from}..${hash}`).split('\n');
@@ -136,18 +162,32 @@ function judgeTouched(definition, text, base, root, now) {
     return entered.length > 0 && entered.every(holdsAll);
   };
 
+  // A merge of the base keeps the newer row of the two. When that is the one of the base, the branch has renewed its row
+  // all the same: with a green result of its own that is no newer and holds every own change, and no red one after it.
+  const isKept = (name, row) => {
+    if (row !== rowAt(from, name) || row !== rowAt('HEAD', name) || open.some(isOf(name))) return false;
+    const mine = own.get(name);
+    if (!mine?.renewal || [mine, mine.renewal].some((it) => redOf(partsOf(it.row).row))) return false;
+    const renewal = partsOf(mine.renewal.row).row;
+    return timeOf(renewal) <= timeOf(row) && isHeld(name, renewal);
+  };
+
   const due = [...touched.keys()].flatMap((name) => {
     const row = rowsOf(text).get(name);
     const reason =
       redOf(row) ??
-      (timeOf(row) > now ? 'in the future' : isRenewed(name, row) ? undefined : 'not renewed after the last change');
+      (timeOf(row) > now
+        ? 'in the future'
+        : isRenewed(name, row) || isKept(name, row)
+          ? undefined
+          : 'not renewed after the last change');
     return reason ? [{ name, reason }] : [];
   });
   return { touched, shared, due };
 }
 
 function readRows(definition, root) {
-  const text = fs.readFileSync(path.join(root, FILE), 'utf8');
+  const text = readList(TESTS, path.join(root, FILE));
   const names = definition.runs.map((run) => run.name);
   const files = heavyFiles(definition.heavy, root);
   const problems = [

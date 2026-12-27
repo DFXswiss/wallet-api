@@ -19,7 +19,7 @@ export class BitcoinDescriptorRequestDto {
     format: 'uuid',
     description:
       'The imported seed (M-03 part B) this descriptor belongs to; one descriptor per script type, at most 4. Without ' +
-      "it the descriptor is the passkey wallet's (BIP-84 only).",
+      "it the descriptor is of the DFX Web Wallet's own wallet (BIP-84 only).",
   })
   @IsAbsentOr()
   @IsString()

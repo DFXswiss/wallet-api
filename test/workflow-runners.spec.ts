@@ -79,8 +79,7 @@ describe('workflow runners', () => {
 });
 
 // The A38 guard is retired (ADR-871 of DFXswiss/agent, phase 3): the gate of the Hub of agent.dfx.swiss judges A38
-// with the check run agent/approval, and Draft and Ready are the author's (lifecycle.auto_ready false), so no workflow
-// here runs the guard action or keeps its file.
+// with the check run agent/approval, so no workflow here runs the guard action or keeps its file.
 const GUARD_ACTION = /DFXswiss\/agent\/\.github\/actions\/a38-guard@/;
 
 describe('A38 guard is retired', () => {
@@ -95,8 +94,8 @@ describe('A38 guard is retired', () => {
     }
   });
 
-  it('still names the pinned A38 standard in CONTRIBUTING.md', () => {
+  it('names the A38 method of DFXswiss/agent in CONTRIBUTING.md', () => {
     const contributing = readFileSync(join(root, 'CONTRIBUTING.md'), 'utf8');
-    expect(contributing).toMatch(/https:\/\/github\.com\/DFXswiss\/agent\/blob\/[0-9a-f]{40}\/docs\/a38\.md/);
+    expect(contributing).toContain('https://github.com/DFXswiss/agent/blob/develop/docs/a38.md');
   });
 });
