@@ -1,0 +1,79 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { describe, test } = require('node:test');
+const { REPORT } = require('./heavy-runs/run');
+const { lineOf } = require('./measuring-time');
+const { FILE } = require('./response-times/update');
+
+const ROOT = path.join(__dirname, '..');
+const { lists, setup } = JSON.parse(fs.readFileSync(path.join(ROOT, '.agent', 'measuring.json'), 'utf8'));
+const TIME = '2026-01-01T00:00:00.001Z';
+const EARLIER = '2026-01-01T00:00:00.000Z';
+
+describe('.agent/measuring.json', () => {
+  test('names the two lists and scripts of this repository', () => {
+    assert.deepEqual(Object.keys(lists), ['test-results', 'response-times']);
+    assert.equal(path.join(ROOT, lists['response-times'].file), FILE);
+    const commands = [setup, ...Object.values(lists).flatMap(({ run, enter }) => [run, enter])];
+    const files = commands.map((command) => command.split(' ')[1]);
+    for (const file of [...files, ...Object.values(lists).map((list) => list.file)]) {
+      assert.ok(fs.existsSync(path.join(ROOT, file)), file);
+    }
+  });
+
+  test('reads the report of a heavy run and its result', () => {
+    const { line, fail } = lists['test-results'];
+    const report = (result) => `${REPORT}${JSON.stringify({ result })}`;
+
+    assert.match(report('pass'), new RegExp(`^(?:${line})`));
+    assert.doesNotMatch(report('pass'), new RegExp(fail));
+    assert.match(report('fail'), new RegExp(fail));
+  });
+
+  test('reads the duration of a record and has the bound of the rule', () => {
+    const { line, milliseconds, over } = lists['response-times'];
+    const record = `response-time ${TIME} 100.040ms 200 GET /v1/a`;
+
+    assert.match(record, new RegExp(`^(?:${line})`));
+    assert.equal(new RegExp(milliseconds).exec(record)[1], '100.040');
+    assert.equal(over, 100);
+  });
+});
+
+describe('measuring-time.js', () => {
+  const record = (ms, rest, time = TIME) => `response-time ${time} ${ms}ms ${rest}`;
+
+  test('finds the record the row was renewed from and no other', () => {
+    const own = record('2.000', '200 GET /v1/a');
+    const lines = [record('1.000', '200 GET /v1/a', EARLIER), own, record('9.000', '200 GET /v1/a/b'), 'text'];
+
+    assert.equal(lineOf(lines.join('\n'), 'GET /v1/a', TIME), own);
+  });
+
+  test('passes over refused requests and the end of a stream of the same millisecond', () => {
+    const opened = record('3.000', '200 GET /v1/wallet/events opened');
+    const others = [record('8.000', '200 GET /v1/wallet/events stream'), record('7.000', '401 GET /v1/wallet/events')];
+
+    assert.equal(lineOf([...others, opened].join('\n'), 'GET /v1/wallet/events', TIME), opened);
+  });
+
+  test('takes the slower of two values of one millisecond, as the row does', () => {
+    const slower = record('5.000', '200 GET /v1/a');
+
+    assert.equal(lineOf([record('4.000', '200 GET /v1/a'), slower].join('\n'), 'GET /v1/a', TIME), slower);
+  });
+
+  test('takes the refusal of an endpoint that refuses on purpose', () => {
+    const refusal = record('1.000', '403 GET /v1/wallet/ens/name');
+
+    assert.equal(lineOf(refusal, 'GET /v1/wallet/ens/name', TIME), refusal);
+  });
+
+  test('finds nothing for a row that was not renewed', () => {
+    assert.equal(lineOf(record('1.000', '200 GET /v1/a'), 'GET /v1/a', EARLIER), undefined);
+    assert.equal(lineOf(record('1.000', '200 GET /v1/a'), 'GET /v1/a', undefined), undefined);
+  });
+});

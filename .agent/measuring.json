@@ -10,11 +10,11 @@
     },
     "response-times": {
       "file": "docs/response-times.csv",
-      "run": "bash scripts/measuring-time.sh \"$ENTRY\"",
+      "run": "node scripts/measuring-time.js \"$ENTRY\"",
       "line": "response-time ",
       "milliseconds": " ([0-9.]+)ms ",
       "over": 100,
-      "enter": "node scripts/response-times/update.js -"
+      "enter": "node scripts/response-times/update.js --keep-production -"
     }
   }
 }

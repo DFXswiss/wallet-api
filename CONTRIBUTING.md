@@ -40,8 +40,11 @@ Here it means:
   only their 403 is measured. Only the owner adds an entry, and an entry goes as soon as its endpoint answers.
 - The rule also says when a row may be ignored until a time (its last column `ignored_until`). Set and end it with
   `node scripts/response-times/update.js --ignore '<endpoint>' 2027-01-10T00:00:00Z` and `--unignore '<endpoint>'`.
-- `.agent/measuring.json` tells the nightly measuring run of agent.dfx.swiss how to renew both lists. It names only the
-  commands above; a change of their output or of what they need changes it and `scripts/measuring-setup.sh` as well.
+- `.agent/measuring.json` tells the nightly measuring run of agent.dfx.swiss how to renew both lists with the
+  commands of this repository. A change of their output or of what they need changes it, `scripts/measuring-setup.sh` and
+  `scripts/measuring-time.js` as well.
+- A value over 100 ms from the log of Production goes into `docs/production-values.csv` too: that run then keeps its row
+  when a test VM was faster (`node scripts/response-times/update.js --keep-production`).
 
 ## Where the logic lives
 
@@ -773,7 +776,9 @@ The owner's rule, binding for every workflow of this repository: **No CI before 
    is no condition.
 3. Heavy suites never start automatically (no push, pull request, comment, label, ready for review, `workflow_run`,
    schedule or the CI controller of the Hub). They start only by hand, by a person or on a person's explicit order. No
-   suite is deleted; each stays runnable by hand.
+   suite is deleted; each stays runnable by hand. The one exception is the nightly measuring run of agent.dfx.swiss
+   (ADR-2852 of DFXswiss/agent): it renews the rows of `docs/test-results.csv` for the head of `develop` in test VMs of
+   the platform, never on a runner of GitHub and never for a pull request.
 4. A newer commit cancels everything of the older one at once (light runs and heavy runs of its branch). The deploy
    workflows keep their serialization: a run in progress is never cancelled, and a newer run replaces a waiting one of
    the same group. This does not hold in the cases that section "Limits of the

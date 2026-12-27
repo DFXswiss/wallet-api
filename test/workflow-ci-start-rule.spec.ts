@@ -172,6 +172,9 @@ export const CI_RULE_SENTENCES = [
   'Heavy suites never start automatically (no push, pull request, comment, label, ready for review, `workflow_run`, ' +
     'schedule or the CI controller of the Hub).',
   "They start only by hand, by a person or on a person's explicit order.",
+  'The one exception is the nightly measuring run of agent.dfx.swiss (ADR-2852 of DFXswiss/agent): it renews the rows ' +
+    'of `docs/test-results.csv` for the head of `develop` in test VMs of the platform, never on a runner of GitHub and ' +
+    'never for a pull request.',
   'A newer commit cancels everything of the older one at once (light runs and heavy runs of its branch).',
   'This does not hold in the cases that section "Limits of the cancellers" lists: the close of a conflicted pull ' +
     'request, a newer commit that leaves a release pull request conflicted, a skip instruction (the `[skip ci]` ' +
