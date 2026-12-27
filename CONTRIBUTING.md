@@ -176,9 +176,8 @@ A38 is the review and local CI standard. The job inventory is `.github/a38.json`
 `.github/pr-guard.json`. The Hub of agent.dfx.swiss enforces A38 on pull requests into `develop`: its gate judges A38
 with the check run `agent/approval`, which replaces `A38 / report`. Who takes a pull request out of draft is defined in
 the A38 method, chapter
-[Ready and who merges](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#ready-and-who-merges). In this
-repository the lifecycle runs without auto-ready (`lifecycle.auto_ready` and `workflow_approval.enabled` are false), and
-nothing returns a pull request to draft by itself.
+[Ready and who merges](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#ready-and-who-merges). In
+`.github/pr-guard.json` of this repository `lifecycle.auto_ready` and `workflow_approval.enabled` are false.
 `staging` and `main` are excluded: their only pull requests are the release pull requests, which carry changes that
 already passed A38 on `develop`, so the bot-opened release pull requests get no review records. The Hub reads
 `.github/pr-guard.json` from the default branch, so the exclusion of `staging` needs the default branch `develop`
@@ -426,13 +425,46 @@ This section is the single allowed mention of a private repository in this repos
 Everything in this repository is written in English: documentation, rule texts, code comments, commit messages, pull
 request titles and texts. A rule is stated as a rule, in the present tense, with what applies and to whom. It never
 quotes a person, names no speaker and carries no verbatim sentence; the reason and the date of a decision belong in the
-pull request that brings it, not in the rule text. The only exceptions are the user-facing translations of the receipts (the text catalog `src/receipts/receipt-texts.ts`, one
+pull request that brings it, not in the rule text. The only exceptions are the required `DE:` block of a pull request
+text ("Pull request text" below), the user-facing translations of the receipts (the text catalog
+`src/receipts/receipt-texts.ts`, one
 catalog per language, and its samples in `test/receipts/samples/`), and the sentences a test requires word for word:
 those of section "CI start rule" that `test/workflow-ci-start-rule.spec.ts` pins (`CI_RULE_SENTENCES`,
 `DRAFT_ORDER_RULE` and the further sentences it expects); such a sentence changes only together with its test. A pull
 request brings every
 line it adds or changes in line with this rule; older text it does not touch is no defect of that pull request and is
 brought in line when it is next changed.
+
+## Pull request text
+
+Every pull request text starts with a short summary in English and the same summary in German, at most four sentences
+per language. Both blocks are required, also in a draft and in a pull request that changes only Markdown. The full
+explanation goes in `<details>`.
+
+- `EN:` comes first, then a blank line, then `DE:`. Each label starts its line, once, in bold or plain, with its text
+  behind it or on the next line.
+- The `DE:` block says the same as the `EN:` block in natural German with correct umlauts, not word for word.
+- The task that owns the pull request adds a missing block on the spot, before the pull request is ready. A missing block
+  is no review finding, and it alone holds no merge.
+- The release pull requests that `.github/workflows/auto-release-pr.yaml` opens are exempt.
+
+The same rule in the two lines the pull request text checks read:
+
+Visible summary: at most four sentences of English, then at most four sentences of German, labeled `EN:` / `DE:` on their own lines.
+Required summary: both `EN:` and `DE:`, in every pull request, also a Markdown-only one and a draft.
+
+```
+**EN:** <what the change does, in plain sentences>
+
+**DE:** <the same in German>
+
+<details>
+<summary>Details</summary>
+
+Full explanation.
+
+</details>
+```
 
 ## DFX Web Wallet: permanent RP ID and frozen derivations
 
@@ -1140,9 +1172,11 @@ hold the facts of this repository. Beside the method:
   reports to a person that the change is ready for
   Production. A failed test stops it: it goes on to no further stage and reports no successful release.
 - To switch a
-  feature on, the agent changes the switch line in `stg.ts` and `prd.ts` (and in `loc.ts` when the order names it),
-  merges into Develop (no new functional
-  test there), merges from Develop into Staging, tests the feature and runs regression tests there, and reports to a
+  feature on, the agent changes the switch line in `stg.ts` and `prd.ts` (and in `loc.ts` when the order names it).
+  Who merges that change into Develop and from Develop into Staging is defined in the chapter
+  [Ready and who merges](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#ready-and-who-merges). Once it is
+  merged into Develop (no new functional
+  test there) and from Develop into Staging, the agent tests the feature and runs regression tests there, and reports to a
   person that it is ready for Production; after a failure it recommends no release.
 - Production is rolled out only after two valid approvals
   from whitelisted keys (section "Production rollout").
