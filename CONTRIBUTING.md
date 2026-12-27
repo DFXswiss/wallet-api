@@ -174,9 +174,8 @@ A38 is the review and local CI standard. The job inventory is `.github/a38.json`
 `.github/pr-guard.json`. The Hub of agent.dfx.swiss enforces A38 on pull requests into `develop`: its gate judges A38
 with the check run `agent/approval`, which replaces `A38 / report`. Who takes a pull request out of draft is defined in
 the A38 method, chapter
-[Ready and who merges](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#ready-and-who-merges). In this
-repository the lifecycle runs without auto-ready (`lifecycle.auto_ready` and `workflow_approval.enabled` are false), and
-nothing returns a pull request to draft by itself.
+[Ready and who merges](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#ready-and-who-merges). In
+`.github/pr-guard.json` of this repository `lifecycle.auto_ready` and `workflow_approval.enabled` are false.
 `staging` and `main` are excluded: their only pull requests are the release pull requests, which carry changes that
 already passed A38 on `develop`, so the bot-opened release pull requests get no review records. The Hub reads
 `.github/pr-guard.json` from the default branch, so the exclusion of `staging` needs the default branch `develop`
@@ -1129,9 +1128,11 @@ hold the facts of this repository. Beside the method:
   reports to a person that the change is ready for
   Production. A failed test stops it: it goes on to no further stage and reports no successful release.
 - To switch a
-  feature on, the agent changes the switch line in `stg.ts` and `prd.ts` (and in `loc.ts` when the order names it),
-  merges into Develop (no new functional
-  test there), merges from Develop into Staging, tests the feature and runs regression tests there, and reports to a
+  feature on, the agent changes the switch line in `stg.ts` and `prd.ts` (and in `loc.ts` when the order names it).
+  Who merges that change into Develop and from Develop into Staging is defined in the chapter
+  [Ready and who merges](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#ready-and-who-merges). Once it is
+  merged into Develop (no new functional
+  test there) and from Develop into Staging, the agent tests the feature and runs regression tests there, and reports to a
   person that it is ready for Production; after a failure it recommends no release.
 - Production is rolled out only after two valid approvals
   from whitelisted keys (section "Production rollout").
