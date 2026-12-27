@@ -29,6 +29,21 @@ byte of the answer to the transport. Everything in between counts: waiting for t
 connection, receiving the body, the session check, every statement, every call to another system (a chain backend, a
 price source, Spark) and sending the answer.
 
+The service logs this measure per request, when its response closes (`src/common/request-time.ts`):
+
+```text
+response-time 2026-01-31T08:58:08.537Z 3.377ms 200 GET /v1/wallet/history/{id}/receipt
+```
+
+The line holds the time of day the response closed, the duration, the status, the method and the route by its pattern,
+and nothing else the client sent; `unmatched` is a request no route took, also one answered before a route could take it
+(a body the JSON parser refuses, a CORS preflight). A connection that closed before the last byte ends the line with
+`aborted`; when no answer had begun, its status is only the one set so far (200, or that of the route), not one the
+client got. An event stream ends it with `stream`, whoever closed it: the time it stayed open is no answer time. When
+the live account events hand their first event to the transport, they log a line that ends with `opened`; its time is the
+value of their row in `docs/response-times.csv`, and it grants no exemption (section 3). The clock starts when the HTTP parser hands over the request, so a wait in the socket before that, while the event loop is
+busy, is not in the figure, and a request the parser refuses leaves no line.
+
 ### 3. Rebuild, never exempt
 
 Work that needs longer is rebuilt so that the call answers within the bound: an index or a better query, a figure the
@@ -63,7 +78,8 @@ bound: the calls are made fast enough to stay far under 100 ms on the runners th
 
 ### 5. What the rule requires of its enforcement
 
-The rule requires the following; this decision states them as requirements, not as things that exist:
+The rule requires the following. The duration of every request is recorded (section 2); the rest are requirements, not
+things that exist:
 
 - A timing test in the normal CI, on the runners the CI uses, that fails when a single request of a call, or a
   statement behind it, takes longer than 100 ms, measured as section 2 says, at a volume like production's.
@@ -86,6 +102,11 @@ staff member opened every page of the app: the app called only `GET /v1/wallet/c
   307.0 to 313.8 ms for an ordinary payment, and 5.0 to 6.7 ms with the wait set to 0
   (`test/send/bitcoin-speed-up-volume.db-spec.ts` on `e32b3b5`, 300,000 rows per table). No pull request repairs it
   yet: issue #248.
+- Known violations: `POST /v1/wallet/ultra/:blockchain/submit` waits inside the request for the broadcaster of the sync
+  service in the same way (`BitcoinSendService.waitForResult`), for every payment. It took 5,014.3 ms on 2026-12-24
+  (`scripts/response-times/measure.js`, a new database, a work VM of 1 core, no sync service running). This figure
+  shows an outage of the sync service, when the request waits its full 5,000 ms and answers 202 `queued`; the time with
+  the service running is not measured. No pull request repairs it yet.
 - Known violations: `POST /v1/wallet/bitcoin/:blockchain/account` writes on every request (`requestWatchedAddresses`
   in `src/bitcoin/chain/chain.store.ts` sets `last_requested_at`), so its COMMIT waits for the WAL flush; with
   `bitcoinSpeedUp` off one request took 137.1 ms, its COMMIT 123.1 ms with 12 ticks of iowait, once in 70 baseline
@@ -97,12 +118,21 @@ staff member opened every page of the app: the app called only `GET /v1/wallet/c
   2 GiB shared by the app, the test and Postgres 16); its recorded split: the main thread ran 15.3 ms and waited 89.0 ms
   for the core, the app's other threads ran 41.2 ms, one major garbage collection of 17.0 ms, the Postgres backend
   8.0 ms, the test process 0 ms, 4 ticks at nice <= 0, iowait 0, steal 0. On `9381643` the same request with 100 rows
-  x 1 parent of 9,353 bytes took 163.4 ms once, without a split. The cause is not established. Missing: the job "Sync
-  tests" of `.github/workflows/wallet-api-heavy.yml`, started by a person on the CI's runners and repeated (at least
-  15 runs), which would also execute the merged volume test for the first time; it needs a time limit that lets the
-  job finish (#249). The volume test can fail on it. No pull request repairs it yet: issue #251.
+  x 1 parent of 9,353 bytes took 163.4 ms once, without a split. On the CI's runners (heavy run 51421961995 of
+  `.github/workflows/wallet-api-heavy.yml` on `8011f76`, GitHub-hosted runner, the volume test in the in-band run of
+  the whole sync suite, its first execution there) the same request with 100 rows x 200 confirmed inputs (beyond 1,500
+  lookups) took 113.7 ms once, its split: wall 113.7 ms, the app's process 11.6 ms of CPU, its main thread 11.0 ms.
+  The cause is not established. Missing: repeated runs of the volume test on the CI's runners (at least 15) and a trace
+  of where the wall time beyond the CPU time goes. The volume test can fail on it. No pull request repairs it yet:
+  issue #251.
+- Known violations: `POST /v1/wallet/bitcoin/:blockchain/incoming/:txid/speed-up` of a child of a parent with 24
+  ancestors of 15,987 bytes took 180.7 ms once, in the same heavy run 51421961995 on `8011f76` (GitHub-hosted runner,
+  `test/send/bitcoin-speed-up-volume.db-spec.ts` in the in-band run of the whole sync suite), without a split recorded
+  in figures; the test's output named garbage collection events in it. The cause is not established. Missing:
+  repeated runs of the volume test on the CI's runners (at least 15) with the split of each slow request, and a trace.
+  The volume test can fail on it. No pull request repairs it yet: issue #258.
 - Open calls: the live account events, `GET /v1/wallet/spark/sign-requests` with `waitSeconds`,
   `GET /v1/wallet/history/export/cointracking`, `GET /v1/wallet/history/:id/receipt` and
   `GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt` (section 3).
-- Not measured: the calls of the passkey wallet, which need a passkey ceremony, production's figures, and a volume like
-  production's.
+- Not measured: the calls of the DFX Web Wallet behind a passkey sign-in, which needs a passkey ceremony, production's
+  figures, and a volume like production's.

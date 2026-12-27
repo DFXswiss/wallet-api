@@ -15,15 +15,18 @@ import type { SyncModuleFactory } from '../sync-app';
 import { ClaimFetch, OperatorClaimLeaves, claimOperators } from './claim-leaves';
 import { SparkSdkLoader } from './sdk-port';
 import { SignBridge, SignRequestStore } from './sign-bridge';
-import { PostgresLeafStore } from './sign-context';
+import { LeafStore, PostgresLeafStore } from './sign-context';
 import { SparkAddressStore } from './spark-address-store';
 import { SparkAddresses } from './spark-addresses';
 import { SparkChainService } from './spark-chain-service';
+import { SparkLeafKeyStore, StoredLeafKeys } from './spark-leaf-key-store';
 import { readSparkSyncConfig } from './spark-config';
 import { SparkSyncStore } from './spark-store';
 import { ClaimLeafSource, SparkWallets } from './spark-wallets';
 
-/** Closed sign requests are purged once an hour. */
+/**
+ * Closed sign requests and leaf keys past their retention (`SPARK_LEAF_KEY_RETENTION_DAYS`) are purged once an hour.
+ */
 export const SPARK_PURGE_INTERVAL_MS = 3_600_000;
 
 export const SPARK_JOBS = {
@@ -52,6 +55,17 @@ export type SparkModuleDependencies = {
   connectStorage?: (url: string, log: SyncLogger) => Queryable & { close(): Promise<void> };
   /** The HTTP call to the coordinator for the leaves of a pending transfer; `fetch` by default. */
   claimFetch?: ClaimFetch;
+  /**
+   * Where the leaves of the wallets are read, in place of the SDK's Postgres leaf store (`PostgresLeafStore`). No
+   * deployed server sets it; the hermetic sync service hands over the leaves of the Spark simulator, which keeps no SDK
+   * storage (test/support/sync-hermetic.ts).
+   */
+  leafStore?: LeafStore;
+  /**
+   * Where the leaves of a pending transfer are read, for every SDK configuration, in place of its coordinator
+   * (`claimLeafSources`). No deployed server sets it; the hermetic sync service hands over the simulator's.
+   */
+  claimLeaves?: ClaimLeafSource;
 };
 
 /**
@@ -92,6 +106,22 @@ export function claimLeafSources(
 }
 
 /**
+ * Where the wallets read leaf data: the sources given in `deps`, else the SDK's leaf store in `storage` and, for a
+ * claim, the coordinator of the operators the SDK instances are built with, asked with the operator session each
+ * instance keeps in the same storage. Without either, no sign context is handed over (`sign-context`).
+ */
+export function leafSources(
+  deps: Pick<SparkModuleDependencies, 'leafStore' | 'claimLeaves' | 'claimFetch'>,
+  storage: Queryable | undefined,
+): { leaves?: LeafStore; claimLeaves?: (sdkConfig: unknown) => ClaimLeafSource | undefined } {
+  const { claimLeaves } = deps;
+  return {
+    leaves: deps.leafStore ?? (storage && new PostgresLeafStore(storage)),
+    claimLeaves: claimLeaves ? () => claimLeaves : storage && claimLeafSources(storage, deps.claimFetch),
+  };
+}
+
+/**
  * The Spark part of the sync service (docs/spark-spike.md, step S2): the Breez SDK in server mode, one instance per live
  * device session, with signers that forward every call to the device through `spark_sign_request`. Off (no jobs, the
  * SDK never loaded) while the spark family of the environment is off (`src/config/environments/<env>.ts`).
@@ -108,14 +138,17 @@ export function sparkModule(deps: SparkModuleDependencies = { loader: new SparkS
     }
     const signRequests = new SignRequestStore(db);
     const store = new SparkSyncStore(db);
+    const leafKeyStore = new SparkLeafKeyStore(db);
     const bridge = new SignBridge(signRequests, {
       signTimeoutMs: spark.signTimeoutMs,
       loginSignTimeoutMs: spark.loginSignTimeoutMs,
     });
     // The sign context of a send and of a leaf swap is read from the SDK's own leaf store, which exists as tables
-    // only in its Postgres storage: a read-only connection of its own to that database.
+    // only in its Postgres storage: a read-only connection of its own to that database. Not opened when both sources
+    // of leaves are given.
+    const ownSources = deps.leafStore !== undefined && deps.claimLeaves !== undefined;
     const storage =
-      spark.storage.kind === 'postgres'
+      spark.storage.kind === 'postgres' && !ownSources
         ? (deps.connectStorage ?? SyncDatabase.connect)(spark.storage.url, log)
         : undefined;
     // The networks Spark and Lightning are switched apart: the session, the sync and the claims of a wallet serve both
@@ -137,12 +170,10 @@ export function sparkModule(deps: SparkModuleDependencies = { loader: new SparkS
       store,
       chain: new SparkChainService(db),
       log,
-      leaves: storage && new PostgresLeafStore(storage),
-      // The leaves of a claim come from the coordinator of the operators the SDK instances are built with, asked with
-      // the operator session each instance keeps in the same storage.
-      claimLeaves: storage && claimLeafSources(storage, deps.claimFetch),
+      ...leafSources(deps, storage),
       addresses,
       networks,
+      leafKeys: new StoredLeafKeys(leafKeyStore, log),
     });
     const listener = new DatabaseListener(
       config.databaseUrl,
@@ -168,7 +199,14 @@ export function sparkModule(deps: SparkModuleDependencies = { loader: new SparkS
             await wallets.requests();
           },
         },
-        { name: SPARK_JOBS.purge, intervalMs: SPARK_PURGE_INTERVAL_MS, run: () => signRequests.purge() },
+        {
+          name: SPARK_JOBS.purge,
+          intervalMs: SPARK_PURGE_INTERVAL_MS,
+          run: async () => {
+            await signRequests.purge();
+            await leafKeyStore.purge();
+          },
+        },
         ...(addresses
           ? [{ name: SPARK_JOBS.address, intervalMs: spark.sessionIntervalMs, run: () => wallets.addresses() }]
           : []),

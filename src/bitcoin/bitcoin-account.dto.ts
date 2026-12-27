@@ -49,7 +49,8 @@ export class BitcoinAccountRequestDto {
     description:
       'An imported seed of the account (M-03 part B, `GET /v1/wallet/imported-seeds`) or a wallet of `GET ' +
       '/v1/wallet/wallets` (private key, extended public key, addresses): answers from its descriptors or addresses ' +
-      'only. Without it the answer is of the passkey wallet. Not together with `addresses` (400 `WalletSelectorInvalid`).',
+      "only. Without it the answer is of the DFX Web Wallet's own wallet. Not together with `addresses` " +
+      '(400 `WalletSelectorInvalid`).',
   })
   @IsAbsentOr()
   @IsString()

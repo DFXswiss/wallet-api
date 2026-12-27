@@ -256,7 +256,7 @@ export class WalletSecretDto {
 }
 
 export class WalletDto {
-  @ApiProperty({ description: '`passkey` for the passkey wallet, else a UUID.' })
+  @ApiProperty({ description: "`passkey` for the DFX Web Wallet's own wallet, else a UUID." })
   id: string;
 
   @ApiProperty({ enum: ['passkey', 'seed', 'private-key', 'xpub', 'address'] })
@@ -285,7 +285,7 @@ export class WalletDto {
 
   @ApiProperty({
     type: [WalletDescriptorDto],
-    description: 'The registered descriptors of the passkey wallet or an imported seed.',
+    description: "The registered descriptors of the DFX Web Wallet's own wallet or an imported seed.",
   })
   descriptors: WalletDescriptorDto[];
 

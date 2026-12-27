@@ -35,10 +35,18 @@ describe('Spark simulator ledger', () => {
       { ...emptyLedger(), payments: [{ id: 'x', identity: 'i', amount: 1.5, fees: 0 }] },
       { ...emptyLedger(), payments: [null] },
       { ...emptyLedger(), invoices: [] },
+      { ...emptyLedger(), leaves: [] },
+      { ...emptyLedger(), leaves: null },
       { ...emptyLedger(), registers: undefined },
     ]) {
       expect(() => parseLedger(value)).toThrow(invalid);
     }
+  });
+
+  it('reads a ledger stored before the simulator kept leaves with no leaf', () => {
+    const before: Record<string, unknown> = { ...emptyLedger() };
+    delete before.leaves;
+    expect(parseLedger(before)).toEqual(emptyLedger());
   });
 
   it('counts completed receives and every published send of the wallet', () => {

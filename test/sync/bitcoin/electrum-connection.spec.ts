@@ -445,7 +445,8 @@ describe('ElectrumConnection (Electrum mock)', () => {
     poison();
     failures.length = 0;
     mock.dropAll();
-    await until(() => mock.connections === 2 && connection.connected && failures.length === 1);
+    // One at a time: 'bad' is refused before 'bb' is even sent, so only the end of the resubscription shows all three.
+    await until(() => mock.connections === 2 && connection.connected && !connection.resubscribing);
     expect(failures).toEqual([['bad', 'history too large']]);
     expect(connection.isSubscribed('aa') && connection.isSubscribed('bb')).toBe(true);
     // No further reconnect: the connection is used for everything else.

@@ -505,7 +505,7 @@ the payment is in a block`, change `superseded`), instead of when the node refus
   fork point is rolled back in one transaction (blocks deleted; transactions, address rows, and outputs back to
   unconfirmed) and the affected addresses are read again.
 - **Gap limit.** `btc_wallet_descriptor` holds public account descriptors, checksum checked when present, a private
-  key refused: the passkey wallet's BIP-84 descriptor (`wpkh([fingerprint/84h/coin h/account h]xpub/<0;1>/*)`) and,
+  key refused: the BIP-84 descriptor of the DFX Web Wallet's own wallet (`wpkh([fingerprint/84h/coin h/account h]xpub/<0;1>/*)`) and,
   for an imported seed (`encrypted_secret_id` set), one descriptor per script type: also
   `tr([fingerprint/86h/coin h/account h]xpub/<0;1>/*)`, `sh(wpkh([fingerprint/49h/coin h/account h]xpub/<0;1>/*))`
   and `pkh([fingerprint/44h/coin h/account h]xpub/<0;1>/*)`; for a DFX Ultra account the 2-of-3 multisig
@@ -763,7 +763,23 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
   ([spark-spike.md](spark-spike.md), section 6.2). The calls the device never signs, in any job (the static deposit
   and watchtower calls, `prepareTokenTransaction`, `signSparkInvoice` and `signLeafRefundSpend`; `NEVER_SIGNED_METHODS`),
   are refused here with the code `never-signed`, without a row. The identity public key comes
-  from the session, leaf public keys are cached; nothing else is signed here. `supportsAdaptorV2` answers `false`, so
+  from the session, leaf public keys are cached (in memory per wallet instance, and in `spark_leaf_key` by account,
+  identity key and leaf id, so after a restart or a reopen the table answers a leaf while its row is stored;
+  `spark.purge` deletes rows older than 30 days, after which a leaf still held is asked for once more; see
+  [spark-spike.md](spark-spike.md), section 4); nothing else is signed here. A claim (SDK `0.28.3`,
+  `sign_claim_refunds`) asks for the key of each of its leaves one after the other, each waiting for the device; its
+  `prepareClaim` names those leaves already. So once the row of a `prepareClaim` of the jobs `claim` or `send` is
+  written, the proxy looks up the keys of its leaves that are neither in memory nor on their way, as a key call does
+  (`spark_leaf_key` first, then the device), labelled with the job of that `prepareClaim`, in rounds of at most
+  `MAX_EARLY_KEY_REQUESTS` (19): the claim and its first round fit into one poll of the device
+  (`SPARK_LIMITS.signRequestBatch`, 20, oldest first, so the claim comes first) when the device sees them together,
+  though a poll may also hand out the claim alone, as soon as its row is visible. The next round starts once the claim
+  and every lookup of the round before are answered. A key call for a leaf whose key is on its way waits for that
+  lookup, so no leaf is asked for twice at once. An early request that fails is not remembered and fails nothing, and
+  the claim starts no further round: after a refusal or a timeout the SDK's own call asks the device as without it,
+  after a stop of the bridge it fails at once with `SignStoppedError`, as without early requests; a `prepareClaim` the proxy
+  refuses itself makes none, and one the device refuses or does not answer starts no round after its first.
+  `supportsAdaptorV2` answers `false`, so
   no FROST job carries the flag `adaptorV2`, which the device signer (SDK `0.28.3`) refuses. The operator login waits at most
   `SPARK_LOGIN_SIGN_TIMEOUT_SECONDS` (operators refuse after one minute), every other call `SPARK_SIGN_TIMEOUT_SECONDS`.
   A waiting call learns of the answer from the notification `spark_sign_answer` (and polls once a second as a
@@ -798,6 +814,25 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
   network `Lightning` is switched on, at the interval of `spark.sessions`) registers the Lightning addresses. Errors are
   stored as short codes, never as SDK text. The database listener runs `spark.sessions` on `spark_session` and
   `spark.requests` on `spark_receive` and `spark_send`.
+- **Order of work.** Each wallet has one queue and runs one piece of work at a time; a running piece, a claim
+  included, is never interrupted (`nextWork` in `spark-wallets.ts`). Receives, the prepare, swap and publish of sends,
+  and the register of the Lightning address run in the order they were queued, before a sync that `spark.sync`
+  queued. A sync also waits while a package of the wallet waits for its signature, or a prepared swap for its
+  confirmation, at most 30 seconds after its prepare, or after the swap that stored the package of a confirmed swap
+  (`SPARK_SYNC_WAIT_MS`); it starts right after the publish of
+  that package, or in the first run of `spark.requests` after that wait. A sync waits at most 30 seconds from when
+  it was queued: then it runs next, after the work that runs, whatever else waits, so sends in a row or a send left
+  open hold back the claims of incoming payments by at most that long, plus the piece that runs and up to one
+  interval of `spark.requests` (`SPARK_REQUEST_INTERVAL_SECONDS`, 2 by default): a wait that ended is found by the
+  next job run. A sync that the outcome of a send waits for
+  waits for no signature: the first sync after an open (which marks interrupted publishes and swaps) and the first
+  after a publish that ended `unknown` or a swap that ended `swap-interrupted`. A sync has two pieces: the claim
+  (`syncWallet`), then what it stores (balance, payments, `settleSends`, read from the SDK at that time), which a send
+  queued during the claim goes before; work queued after the claim ended waits behind it, and no further sync starts
+  before it. The log has a line `spark sync` (the
+  wait in the queue, the claim and the store) for a sync that changed the balance or waited or took a second or
+  more, and a line `spark send step` (`prepare`, `swap`, `publish`: wait and duration) for each step of a send that
+  ran; neither carries an amount or a destination.
 - **Sign context.** The device signs a FROST share only for a refund transaction it built itself, from the data of
   the leaves it signs for, and checks that data again ([spark-spike.md](spark-spike.md), section 6.3). This service
   hands it over (`sign-context.ts`): with the package of a send (`sign_context` of the send, purpose `send`), and with
@@ -960,7 +995,8 @@ last Dockerfile stage and the release workflows).
   its process. It runs exactly the module list of the deployed sync service (`defaultDependencies().modules` of
   `src/sync/sync-app.ts`, in its order: core, prices, Bitcoin, Spark, portfolio, DFX history, DFX fiat balances,
   Waystone, and any module added to that list), each read from its own variables and environment switches as deployed;
-  only the Spark module is replaced (`hermeticModules`): the spark family is on and its loader is the simulator's. What
+  only the Spark module is replaced (`hermeticModules`): the spark family is on, its loader is the simulator's, and its
+  wallets read leaves from the simulator (`leafStore` and `claimLeaves`, see "Leaves" below). What
   the other modules reach is what their variables name; a harness points them at its own mocks or leaves them unset,
   and then they stay off as on a deployed server. It refuses `ENVIRONMENT=prd` and a set
   `SPARK_BREEZ_API_KEY` before any connection and then exits with code 1; its Spark module refuses the same once more.
@@ -990,11 +1026,24 @@ What it does:
   transfer (`prepareClaim`, in a sync), and the signed package of a send (published once).
 - **Mainnet shapes.** Plain mainnet Spark addresses (`spark1…`), BOLT11 invoices on Bitcoin mainnet (`lnbc…`, signed by
   a simulated Lightning node), and transfer packages to the receiver's identity (Spark) or to the pinned mainnet SSP
-  identity (Lightning), with three simulated operators (threshold 2, keys of the simulator) and no leaves. Nothing of
-  them reaches a network; a pasted address or invoice of the real network is paid only inside the simulator's ledger.
+  identity (Lightning), with three simulated operators (threshold 2, under the public keys of the mainnet operators,
+  which the device pins; the simulator holds none of their private keys). Nothing of them reaches a network; a pasted
+  address or invoice of the real network is paid only inside the simulator's ledger.
+- **Leaves.** Claims and packages carry leaves (`simulator-leaves.ts`), so the device checks and signs them as against
+  mainnet. A claim brings one leaf worth the transfer, with its key encrypted to the receiving wallet's identity key
+  (ECIES, the form the SDK's signer opens) and a sender signature of the simulator; a repeated claim carries the same
+  bytes, as the device's held leaf rule asks. A package spends one leaf of the sender worth exactly amount plus fee,
+  made from the wallet's balance when the package is built (as the SDK would after a leaf swap with the service
+  provider, without asking the device), its key derived from that leaf. Each leaf has a node transaction with one input
+  that pays its value to the taproot key of the leaf's verifying key (a key of the simulator by leaf id), and a refund
+  with the first timelock (sequence 2000). The simulator keeps no SDK storage and has no coordinator, so the hermetic
+  sync service reads the leaves of a send and of a claim from the simulator (`leafStore` and `claimLeaves` of
+  `sparkModule`, which no deployed server sets) and hands the device the sign context it checks; the balance stays
+  that of the ledger's payments. The simulator calls no `signFrost` and no leaf renewal.
 - **Ledger.** One document in `SPARK_STORAGE`: the table `spark_simulator_ledger` of its Postgres database (created on
   first use, one row locked per transaction), or the file `spark-simulator-ledger.json` of its directory. It must be a
-  database of its own, never the one of wallet-api or of the sync service.
+  database of its own, never the one of wallet-api or of the sync service. A ledger stored before the simulator kept
+  leaves reads with none; its pending receives get theirs when they are claimed.
 - **Payments.** Spark address to Spark address between simulated wallets; a BOLT11 invoice of a simulated wallet (paid
   once, before it expires after 24 h, never by its own wallet); any other BOLT11 invoice is paid at once to a simulated
   external sink. A send completes when it is published; the receiver's payment is pending until its wallet's next sync

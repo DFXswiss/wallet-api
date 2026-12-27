@@ -1,4 +1,4 @@
-import { INestApplication, ValidationPipe } from '@nestjs/common';
+import { ExecutionContext, INestApplication, ValidationPipe } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { configureWalletApp } from '../../src/app-setup';
 import { SessionAccountService } from '../../src/auth/session-account.service';
@@ -7,6 +7,7 @@ import { WalletExceptionFilter } from '../../src/common/wallet-exception.filter'
 import { WalletFamilies } from '../../src/config/wallet-families';
 import { SparkFamilyGuard } from '../../src/spark/spark-family.guard';
 import { SparkIdentityProof, SparkIdentityProofs } from '../../src/spark/spark-identity-proof';
+import { SparkReceiveNetworkGuard, SparkSendNetworkGuard } from '../../src/spark/spark-network.guard';
 import { SparkController } from '../../src/spark/spark.controller';
 import { SparkService } from '../../src/spark/spark.service';
 import type { SparkStore } from '../../src/spark/spark.store';
@@ -672,6 +673,49 @@ describe.each([
       const refused = await request(baseUrl, 'POST', `/v1/wallet/spark/send/${ID}/refusal`, { code: 'policy' });
       expect(refused.status).toBe(201);
     }
+  });
+});
+
+// The guards of `POST receive` and `POST send` take the network from the body (src/spark/spark-network.guard.ts). A
+// request without a body, or with a body that is no object, names no network: the guard lets it pass, and the
+// validation after it answers as before (400), never 403 `WalletNetworkDisabled`.
+describe.each<[string, Record<string, boolean>]>([
+  ['Spark', { Spark: false }],
+  ['Lightning', { Lightning: false }],
+])('Spark payments without a body while %s is switched off', (_name, off) => {
+  let app: INestApplication;
+  let baseUrl: string;
+  const service = fakeService();
+
+  beforeAll(async () => {
+    ({ app, baseUrl } = await start(allFamiliesOn(), service, undefined, networksWith(off)));
+  });
+
+  afterAll(async () => {
+    await app?.close();
+  });
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+  });
+
+  it('lets a request without a body, or with a body that is no object, pass both guards', () => {
+    const networks = networksWith(off);
+    for (const body of [undefined, null, '', 'sparkAddress', 42, true]) {
+      const context = { switchToHttp: () => ({ getRequest: () => ({ body }) }) } as unknown as ExecutionContext;
+      expect(new SparkReceiveNetworkGuard(networks).canActivate(context)).toBe(true);
+      expect(new SparkSendNetworkGuard(networks).canActivate(context)).toBe(true);
+    }
+  });
+
+  it.each([
+    ['/v1/wallet/spark/receive', 'createReceive'],
+    ['/v1/wallet/spark/send', 'createSend'],
+  ] as const)('answers POST %s without a body with the 400 of the validation', async (path, method) => {
+    const response = await request(baseUrl, 'POST', path);
+    expect(response.status).toBe(400);
+    expect(await response.json()).not.toMatchObject({ code: 'WalletNetworkDisabled' });
+    expect(service[method]).not.toHaveBeenCalled();
   });
 });
 

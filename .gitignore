@@ -4,3 +4,5 @@ dist-e2e/
 coverage/
 .env
 *.log
+docs/response-times.csv.lock
+docs/response-times.csv.new

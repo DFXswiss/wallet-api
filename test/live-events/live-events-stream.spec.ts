@@ -1,5 +1,6 @@
 import { EventEmitter } from 'node:events';
 import type { Response } from 'express';
+import { STREAM_OPENED } from '../../src/common/request-time';
 import { LIVE_STREAM_HEADERS, LIVE_STREAM_MAX_BUFFER, LiveStream } from '../../src/live-events/live-events.stream';
 import { settle } from './live-events.fixtures';
 
@@ -43,7 +44,10 @@ describe('a live events stream', () => {
 
   it('writes the headers, flushes them, and sends ready first', () => {
     const { subject, response } = stream(async () => true);
+    const writtenWhenOpened: number[] = [];
+    response.on(STREAM_OPENED, () => writtenWhenOpened.push(response.written.length));
     subject.start();
+    expect(writtenWhenOpened).toEqual([1]);
     expect(response.head).toEqual([200, LIVE_STREAM_HEADERS]);
     expect(response.flushed).toBe(true);
     expect(response.socket?.setNoDelay).toHaveBeenCalledWith(true);

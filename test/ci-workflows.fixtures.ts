@@ -7,8 +7,8 @@
 // - `push`: a push to that branch;
 // - `PR`: a pull request into that branch (the target branch); `release PR`: only the release pull request into it
 //   (develop -> staging, staging -> main, opened by github-actions[bot]), as its job conditions require;
-// - `PR after Review 1`: a pull request into develop once its Review 1 comment exists (the Hub of agent.dfx.swiss
-//   dispatches wallet-api-ci.yml with the inputs pr and head by itself, so it counts as automatic);
+// - `PR after Review 1`: a pull request into develop once the Review 1 record of its head exists (the Hub of
+//   agent.dfx.swiss dispatches wallet-api-ci.yml with the inputs pr and head by itself, so it counts as automatic);
 // - `schedule`, `comment`, `CI run`: schedule, issue_comment and workflow_run, which GitHub takes from the default
 //   branch's file only, so they belong to the develop cell.
 // Job conditions decide: expectedLabels() evaluates the `if` of every job with the expression reader of
@@ -96,28 +96,8 @@ export const MEASUREMENTS: Record<string, readonly Sample[]> = {
     [48528852083, 'push', 4],
     [48309132916, 'push', 6],
   ],
-  'release-gate-main.yml': [
-    [50154120831, 'schedule', 27],
-    [50103288409, 'schedule', 19],
-    [50028086353, 'schedule', 13],
-    [49965431369, 'schedule', 13],
-    [49926517769, 'schedule', 17],
-    [49838969433, 'schedule', 17],
-    [49772994182, 'workflow_run', 15],
-    [49772769606, 'workflow_run', 12],
-    [49772276420, 'workflow_run', 15],
-    [49722570377, 'schedule', 19],
-    [49663472780, 'workflow_run', 14],
-    [49663118204, 'workflow_run', 10],
-    [49663068882, 'workflow_run', 16],
-    [49662693699, 'workflow_run', 17],
-    [49629033546, 'workflow_run', 17],
-    [49566852414, 'workflow_run', 6],
-    [49561438976, 'workflow_run', 5],
-    [49560776620, 'workflow_run', 7],
-    [49560731887, 'workflow_run', 4],
-    [49560666608, 'workflow_run', 7],
-  ],
+  // its recorded runs were those of its schedule and of finished runs, which it no longer has (2026-12-26)
+  'release-gate-main.yml': [],
   'release-pr-author.yml': [
     [49772240886, 'pull_request', 3],
     [49772186996, 'pull_request', 5],
@@ -273,14 +253,14 @@ export const WORKFLOWS: Record<string, WorkflowEntry> = {
   'cancel-heavy-wallet-api-heavy.yml': { ...OFF, digest: 'ce59d08f786724d5' },
   'cancel-light-wallet-api-ci.yml': { ...OFF, digest: '752eae41d2d750b1' },
   'ensure-branches.yml': { ...cells('push', NONE, NONE), digest: '3373b42b2170f75e' },
-  'release-gate-main.yml': { ...cells('release PR', NONE, 'schedule + comment + CI run'), digest: '3c327c67c9a3f0c8' },
+  'release-gate-main.yml': { ...cells('release PR', NONE, NONE), digest: 'dd7c0427c607a0ad' },
   'release-pr-author.yml': { ...RELEASE, digest: '5fed27fcc1c7527a' },
   'release-pr-status.yml': { ...cells(NONE, NONE, 'schedule + CI run'), digest: '3c244bfc714b8b48' },
   'release-source-branch.yml': { ...RELEASE, digest: 'bcdd0c53563fc784' },
   // No release PR label: a release pull request takes the push run of its head commit (default CI budget).
   'wallet-api-ci.yml': { ...cells('push', 'push', 'push + PR after Review 1'), digest: 'b3bd3ee30e65c854' },
   'wallet-api-dev.yml': { ...cells(NONE, NONE, 'push'), digest: '4938d21d3f35bde5' },
-  'wallet-api-heavy.yml': { ...OFF, digest: '47590c2dc02b5b62' },
+  'wallet-api-heavy.yml': { ...OFF, digest: '7346121198702db1' },
   'wallet-api-prd.yml': { ...cells('push', NONE, NONE), digest: 'be428219addebee5' },
   'wallet-api-stg.yml': { ...cells(NONE, 'push', NONE), digest: 'f829d7b9bb94f0f8' },
 };
