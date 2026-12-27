@@ -2,7 +2,9 @@
 
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
+const { spawnSync } = require('node:child_process');
 const { describe, test } = require('node:test');
 const { REPORT } = require('./heavy-runs/run');
 const { lineOf } = require('./measuring-time');
@@ -75,5 +77,41 @@ describe('measuring-time.js', () => {
   test('finds nothing for a row that was not renewed', () => {
     assert.equal(lineOf(record('1.000', '200 GET /v1/a'), 'GET /v1/a', EARLIER), undefined);
     assert.equal(lineOf(record('1.000', '200 GET /v1/a'), 'GET /v1/a', undefined), undefined);
+  });
+
+  // Runs the command with a stand-in for measure.js that prints `lines` and renews the row at `renewedAt`.
+  function measured(lines, renewedAt) {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'measuring-time-'));
+    try {
+      const file = path.join(directory, 'response-times.csv');
+      const script = path.join(directory, 'measure.js');
+      const row = `endpoint,duration_ms,measured_at,ignored_until\nGET /v1/a,2.0,${renewedAt},\n`;
+      fs.writeFileSync(file, `endpoint,duration_ms,measured_at,ignored_until\nGET /v1/a,1.0,${EARLIER},\n`);
+      fs.writeFileSync(
+        script,
+        `console.log(${JSON.stringify(lines.join('\n'))});
+         console.log(process.argv[2], process.env.ENVIRONMENT);
+         console.error('of the server');
+         require('node:fs').writeFileSync(${JSON.stringify(file)}, ${JSON.stringify(row)});`,
+      );
+      const code = `require('./measuring-time').main('GET /v1/a', JSON.parse(process.argv[1]))`;
+      const options = { cwd: __dirname, encoding: 'utf8' };
+      return spawnSync(process.execPath, ['-e', code, JSON.stringify({ script, file })], options);
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  }
+
+  test('prints the record alone and everything else on the standard error', () => {
+    const own = record('2.000', '200 GET /v1/a');
+    const { status, stdout, stderr } = measured([record('9.000', '401 GET /v1/a'), own], TIME);
+
+    assert.equal(status, 0);
+    assert.equal(stdout, `${own}\n`);
+    for (const line of ['9.000ms 401', 'GET /v1/a loc', 'of the server']) assert.ok(stderr.includes(line), line);
+  });
+
+  test('prints nothing when the row was not renewed', () => {
+    assert.equal(measured([record('2.000', '200 GET /v1/a')], EARLIER).stdout, '');
   });
 });

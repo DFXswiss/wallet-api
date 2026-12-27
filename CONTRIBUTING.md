@@ -197,7 +197,8 @@ Each run stays under ten minutes: make a slow job faster instead of raising its 
 - `npm run build` passes (Build).
 
 The heavy suites need a Postgres database. They are no required check and start only by hand, as jobs of
-`.github/workflows/wallet-api-heavy.yml` (section "CI start rule"); each job starts its own Postgres server:
+`.github/workflows/wallet-api-heavy.yml` (section "CI start rule", which also names the nightly measuring run as its one
+exception); each job starts its own Postgres server:
 
 - `npm run check:architecture` (Architecture; needs `ARCHITECTURE_TEST_DATABASE_URL`, see
   [docs/architecture-rule.md](docs/architecture-rule.md)).
