@@ -15,8 +15,8 @@
  * with the longest path that holds it. The command gets the files of its run appended. A file of src/ belongs to the
  * runs with the longest code entry that holds it; `central` names the rest of src/, which belongs to no topic.
  *
- * docs/test-results.csv holds the last result of every run, one row per run. A row of zeros with an empty result is a
- * run without a result yet. The duration is that of the test, without what the start makes and removes.
+ * docs/test-results.csv with the entries beside it (entries.js) holds the last result of every run, one row per run. A
+ * row of zeros with an empty result is a run without a result yet. The duration is that of the test, without what the start makes and removes.
  *
  * The last column of this list and of docs/response-times.csv, `ignored_until`, is empty or a time at most 30 days ahead.
  * Until then the row holds nothing back; its result stays as it is. It is set and removed only by enter.js here and by
@@ -27,6 +27,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { csvLineOf, folderOf, listAt } = require('./entries');
 const { runCommand } = require('./command');
 const { cleanUp, prepare } = require('./prepare');
 
@@ -191,7 +192,7 @@ function ignoreOf([option, name, until, ...more], now) {
   return { name, until };
 }
 
-// What is wrong with the text of docs/test-results.csv: it has exactly one readable row per run, in their order.
+// What is wrong with the text of the list of test runs: it has exactly one readable row per run.
 function rowProblems(text, names) {
   const [header, ...lines] = text.split('\n');
   if (!isHeader(header, HEADER) || lines.pop() !== '')
@@ -204,7 +205,9 @@ function rowProblems(text, names) {
     })
     .map((line) => `unreadable row: ${line}`);
   const rows = lines.map((line) => line.split(',')[0]);
-  if (rows.join('\n') !== names.join('\n')) problems.push(`the rows are not the runs: ${rows.join(', ')}`);
+  if (rows.sort().join('\n') !== [...names].sort().join('\n')) {
+    problems.push(`the rows are not the runs: ${rows.join(', ')}`);
+  }
   return problems;
 }
 
@@ -269,7 +272,8 @@ async function main(args, options = {}) {
   return code;
 }
 
-// The newest row of each name the branch itself entered into the list `file` since it left `base`, with the commit that
+// The newest row of each name the branch itself entered into the list `file` (its entries included, `form` says which
+// list) since it left `base`, with the commit that
 // entered it first: a row that is not older than the one of any parent of its commit, and none the base ever had. A
 // merge of the base keeps the newer row of the two, so a branch that renewed a row before it took a newer one in has
 // renewed it all the same. Rows are compared without `ignored_until`: two results of the same second are two, and of
@@ -277,9 +281,9 @@ async function main(args, options = {}) {
 // a red one of the same second.
 // `isRow` tells a readable result, `timeAt` is the column of the time, `columns` the number of columns before
 // `ignored_until`, and `git` runs a command of git in the repository.
-function ownRows(git, { base, head = 'HEAD', file, timeAt, columns, isRow }) {
+function ownRows(git, { form, base, head = 'HEAD', file, timeAt, columns, isRow }) {
   const commits = (...args) =>
-    git('log', '--full-history', '--format=%H %P', ...args, '--', file)
+    git('log', '--full-history', '--format=%H %P', ...args, '--', file, folderOf(file))
       .split('\n')
       .filter(Boolean)
       .map((line) => line.trim().split(' '));
@@ -290,9 +294,8 @@ function ownRows(git, { base, head = 'HEAD', file, timeAt, columns, isRow }) {
   const tables = new Map();
   const rowsAt = (commit) => {
     if (!tables.has(commit)) {
-      const text = git('ls-tree', commit, '--', file) ? git('show', `${commit}:${file}`) : '';
       // Of two rows with one name the last of this order stands: the newer one, and a red one of the same second.
-      const rows = text.split('\n').filter(isRow).sort(byAge);
+      const rows = listAt(form, git, commit, file).split('\n').filter(isRow).sort(byAge);
       tables.set(commit, new Map(rows.map((row) => [row.split(',')[0], row])));
     }
     return tables.get(commit);
@@ -323,7 +326,7 @@ function ownRows(git, { base, head = 'HEAD', file, timeAt, columns, isRow }) {
   if (!entered.length) return new Map();
   // The last one stands. The log names the newest commit first, so of equal rows that is the oldest commit.
   entered.sort((a, b) => byAge(a.row, b.row));
-  // Every line a commit of the base ever added to the list, whatever the dates of the commits say.
+  // Every line a commit of the base ever added to the list or in an entry, whatever the dates of the commits say.
   const patches = git(
     'log',
     '--full-history',
@@ -334,13 +337,15 @@ function ownRows(git, { base, head = 'HEAD', file, timeAt, columns, isRow }) {
     '--no-color',
     '--no-ext-diff',
     '--no-textconv',
+    '--no-renames',
     '--format=',
     base,
     '--',
     file,
+    folderOf(file),
   );
   const lines = patches.split('\n').filter((line) => line.startsWith('+'));
-  const ofBase = new Set(lines.map((line) => resultOf(line.slice(1))));
+  const ofBase = new Set(lines.map((line) => resultOf(csvLineOf(form, line.slice(1)))));
   return new Map(
     entered.filter(({ row }) => !ofBase.has(resultOf(row))).map(({ name, row, commit }) => [name, { row, commit }]),
   );

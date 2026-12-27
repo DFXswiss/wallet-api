@@ -32,7 +32,9 @@ removes its entries. Nothing may be added to that list. From step 9 of the plan 
 The rule is defined once, in DFXswiss/agent: [What a pull request tests and measures](https://github.com/DFXswiss/agent/blob/develop/images/harness/RULES.md#what-a-pull-request-tests-and-measures).
 Here it means:
 
-- The list of the endpoints is `docs/response-times.csv`. `node scripts/response-times/check.js` names the rows that are
+- The list of the endpoints is `docs/response-times.csv` with the entries in `docs/response-times/`. A renewed row is a
+  new file there, so two pull requests that renew one row do not conflict ([README](docs/response-times/README.md));
+  `node scripts/response-times/update.js --show` prints the list. `node scripts/response-times/check.js` names the rows that are
   due for a release, with `--base origin/develop` those of a change; the light check `Test` runs the latter and
   `release gate / response times` the former.
 - `node scripts/response-times/measure.js ['<endpoint>' ... | --base <commit>]` measures them on the Postgres server of
@@ -44,7 +46,7 @@ Here it means:
   `node scripts/response-times/update.js --ignore '<endpoint>' 2027-01-10T00:00:00Z` and `--unignore '<endpoint>'`.
 - `.agent/measuring.json` tells the nightly measuring run of agent.dfx.swiss how to renew both lists with the
   commands of this repository. A change of their output or of what they need changes it, `scripts/measuring-setup.sh` and
-  `scripts/measuring-time.js` as well.
+  `scripts/measuring-time.js` as well. That run alone writes the two CSV files (`--into-file`, `--new`).
 - A value over 100 ms from the log of Production goes into `docs/production-values.csv` too: that run then keeps its row
   when a test VM was faster (`node scripts/response-times/update.js --keep-production`).
 
@@ -242,7 +244,10 @@ exception); each job starts its own Postgres server:
 
 The rule stands in [DFXswiss/agent](https://github.com/DFXswiss/agent/blob/develop/images/harness/RULES.md#what-a-pull-request-tests-and-measures). Only here:
 
-- List: `docs/test-results.csv`. Definition of the runs: `test/heavy-runs.json`; the light check Test
+- List: `docs/test-results.csv` with the entries in `docs/test-results/`, which work like those of the response times
+  ([README](docs/test-results/README.md)); `node scripts/heavy-runs/enter.js --show` prints it. Definition of the runs:
+  `test/heavy-runs.json`; after a run is added or removed there, `node scripts/heavy-runs/enter.js --rows` gives the
+  list its rows; the light check Test
   fails when a heavy test belongs to no run or a file of `src/` to no topic
   and is not `central`.
 - Start: `node scripts/heavy-runs/run.js '<name>'`, without a name it lists the runs. It needs `npm ci` and Docker. Enter the result:

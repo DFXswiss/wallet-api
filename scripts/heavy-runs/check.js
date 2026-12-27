@@ -1,7 +1,7 @@
 'use strict';
 
 /*
- * Judges docs/test-results.csv. It reads files only and starts no test.
+ * Judges docs/test-results.csv with the entries beside it (entries.js). It reads files only and starts no test.
  *
  *   node scripts/heavy-runs/check.js [--root <directory>]     the report; exit 0 passed, 1 red, 2 not judged
  *   node scripts/heavy-runs/check.js --base <commit>          the runs the change since <commit> touches
@@ -14,8 +14,8 @@
  */
 
 const { execFileSync } = require('node:child_process');
-const fs = require('node:fs');
 const path = require('node:path');
+const { TESTS, folderOf, isPartOf, listAt, readList } = require('./entries');
 const {
   ROOT,
   assign,
@@ -32,6 +32,7 @@ const {
 
 const MAX_AGE_HOURS = 72;
 const FILE = 'docs/test-results.csv';
+const isList = isPartOf(FILE);
 const SHARED =
   /^(src|test|docker|patches|config|packages|scripts\/heavy-runs)\/|^(jest\..*|tsconfig.*|package(-lock)?\.json|docker-compose\.yml|Dockerfile)$/;
 
@@ -96,8 +97,11 @@ function judgeTouched(definition, text, base, root, now) {
   const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8', maxBuffer: 1 << 28 });
   const list = (output) => output.split('\0').filter(Boolean);
   // The row at a commit; a commit before the list exists has none.
-  const rowAt = (commit, name) =>
-    git('ls-tree', '--name-only', commit, '--', FILE) ? rowsOf(git('show', `${commit}:${FILE}`)).get(name) : undefined;
+  const lists = new Map();
+  const rowAt = (commit, name) => {
+    if (!lists.has(commit)) lists.set(commit, rowsOf(listAt(TESTS, git, commit, FILE)));
+    return lists.get(commit).get(name);
+  };
   const timeOf = (row) => Date.parse(row?.split(',')[1]) || 0;
 
   const from = git('merge-base', base, 'HEAD').trim();
@@ -115,10 +119,10 @@ function judgeTouched(definition, text, base, root, now) {
     else commits.at(-1).files.push(entry.replace(/^\n/, ''));
   }
   // The commits of the base since then that changed the list.
-  const ofBase = git('log', '--full-history', '--format=%H', `${from}..${base}`, '--', FILE)
+  const ofBase = git('log', '--full-history', '--format=%H', `${from}..${base}`, '--', FILE, folderOf(FILE))
     .split('\n')
     .filter(Boolean);
-  const own = ownRows(git, { base: from, file: FILE, timeAt: 1, columns: 5, isRow: isReadable });
+  const own = ownRows(git, { form: TESTS, base: from, file: FILE, timeAt: 1, columns: 5, isRow: isReadable });
   const isOf = (name) => (file) => runsOf(definition, file).includes(name);
   const open = [...list(git('diff', ...names, 'HEAD')), ...added];
 
@@ -128,7 +132,7 @@ function judgeTouched(definition, text, base, root, now) {
     // A result of the base is no own one, also when it was taken over without a merge.
     if (timeOf(row) <= timeOf(rowAt(from, name)) || ofBase.some((hash) => rowAt(hash, name) === row)) return false;
     // An own result stands until a newer one is entered, above all a red one.
-    const earlier = commits.filter(({ files }) => files.includes(FILE)).map(({ hash }) => rowAt(hash, name));
+    const earlier = commits.filter(({ files }) => files.some(isList)).map(({ hash }) => rowAt(hash, name));
     if (earlier.some((other) => other !== row && timeOf(other) >= timeOf(row) && timeOf(other) <= now)) return false;
     // Not committed yet: it is new unless a commit held it before.
     if (row !== rowAt('HEAD', name)) return !earlier.includes(row);
@@ -139,7 +143,7 @@ function judgeTouched(definition, text, base, root, now) {
     const changes = commits.filter(({ files }) => files.some(isOf(name)));
     const entered = commits.filter(
       ({ hash, parents, files }) =>
-        files.includes(FILE) && rowAt(hash, name) === row && !parents.some((parent) => rowAt(parent, name) === row),
+        files.some(isList) && rowAt(hash, name) === row && !parents.some((parent) => rowAt(parent, name) === row),
     );
     const holdsAll = ({ hash }) => {
       const held = git('rev-list', `${from}..${hash}`).split('\n');
@@ -171,7 +175,7 @@ function judgeTouched(definition, text, base, root, now) {
 }
 
 function readRows(definition, root) {
-  const text = fs.readFileSync(path.join(root, FILE), 'utf8');
+  const text = readList(TESTS, path.join(root, FILE));
   const names = definition.runs.map((run) => run.name);
   const files = heavyFiles(definition.heavy, root);
   const problems = [
