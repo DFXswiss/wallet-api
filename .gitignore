@@ -6,3 +6,5 @@ coverage/
 *.log
 docs/response-times.csv.lock
 docs/response-times.csv.new
+docs/response-times/*.new
+docs/test-results/*.new
