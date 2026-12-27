@@ -995,7 +995,7 @@ A skipped light check is never green, although GitHub reports a skipped job as s
 required check. The light workflow has no `pull_request` trigger, so no pull request gets a skipped light run of its
 own; a pull request into `staging` or `main` that is no release pull request (below) has no light run at all. A
 dispatched run whose `head` is no longer the head of the branch never ends skipped: its jobs fail in their first step
-(above), and the commit that moved the branch gets its real run after its own Review 1. A pull request whose newest
+(above), and the commit that moved the branch gets its real run from its own dispatch. A pull request whose newest
 light checks are skipped or failed gets a real `success` run before it is merged; the Hub requires `success` as well.
 
 A pull request into `staging` or `main` that is no release pull request cannot pass on skipped runs. It has no light
