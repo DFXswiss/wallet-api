@@ -165,13 +165,6 @@ export const DRAFT_ORDER_RULE =
 
 // The rule sentences of the items of the CI start rule in CONTRIBUTING.md, word for word (whitespace made one space).
 export const CI_RULE_SENTENCES = [
-  'On a pull request no run that takes a runner starts before a Review 1 record for its current head exists',
-  'The label `ci` does not lift this, and a new commit voids it until a Review 1 record names the new head.',
-  'Draft or not, once the Review 1 record for the head exists only the light checks start automatically; the label ' +
-    '`ci` is no condition.',
-  'Heavy suites never start automatically (no push, pull request, comment, label, ready for review, `workflow_run`, ' +
-    'schedule or the CI controller of the Hub).',
-  "They start only by hand, by a person or on a person's explicit order.",
   'The one exception is the nightly measuring run of agent.dfx.swiss (ADR-2852 of DFXswiss/agent): it renews the rows ' +
     'of `docs/test-results.csv` for the head of `develop` in test VMs of the platform, never on a runner of GitHub and ' +
     'never for a pull request.',
@@ -1508,16 +1501,11 @@ describe('CI start rule', () => {
     expect(section).not.toMatch(
       /\b20\d\d-\d\d-\d\d\b|\b\d{1,2} (?:January|February|March|April|May|June|July|August|September|October|November|December) 20\d\d\b/,
     );
-    // the race fails closed and its cost; Review 1 is a record of the Hub, never a comment
+    // the race fails closed and its cost
     expect(prose).toContain(
       'The job never ends skipped there, because a skipped required check counts as passed: the race fails closed. It ' +
         'costs a few seconds of a runner, only in that race.',
     );
-    expect(prose).toContain(
-      'A Review 1 record for the head is the record of the first review run that a session of agent.dfx.swiss gives ' +
-        'with the operation `review.verdict` and its clear half',
-    );
-    expect(prose).toContain('Only a review record counts, never a comment');
     expect(prose).not.toMatch(/every job is skipped|the dispatch skips it/);
     // CONTRIBUTOR comments are never called trusted; the write check is named, decided on `permission`
     expect(contributing).not.toMatch(/\btrusted (?:A38 comments|author|Review)/);
@@ -1545,11 +1533,6 @@ describe('CI start rule', () => {
       'A condition that still holds `${{` or `}}` after removing one outer `${{ }}` around the whole value is refused in ' +
         'every case, also inside quotes',
     );
-    // no comment is a Review 1, whatever its author or association
-    expect(prose).toContain(
-      'no comment on the pull request, whatever its author, its association or its text (also the ' +
-        'review marker `<!-- A38-REVIEW:v1 -->`), is a Review 1',
-    );
     // no claim about the association the bots of this repository show (unverified wording refused)
     const oldClaim = /`?(?:dfx-agent|github-actions)\[bot\]`? (?:and [^.]*)?comment with `?CONTRIBUTOR/;
     expect(
@@ -1563,9 +1546,6 @@ describe('CI start rule', () => {
     }
     expect(contributing).not.toMatch(/App has the association `NONE`/);
     for (const retired of RETIRED_APP_LOGINS) expect(contributing).not.toContain(retired);
-    // the Review 1 record starts the light checks only without a merge blocker; a second-run record is none
-    expect(prose).toContain('It starts the light checks only without a merge blocker.');
-    expect(prose).toContain('A head has at most one record per review run, and a record of the second run is none.');
     // cancellers also on a closed pull request
     expect(prose).toContain('and both on every closed pull request (`pull_request` with the type `closed`)');
     expect(prose).toContain('`cancel-heavy-wallet-api-heavy.yml` on every push to any branch');
@@ -1578,7 +1558,6 @@ describe('CI start rule', () => {
     expect(all).not.toMatch(/runs on every pull request event/);
     // Draft and Ready are the author's, never the Hub's; nothing returns a pull request to draft by itself
     expect(all).toContain("Draft and Ready are the author's: the Hub moves no pull request between them");
-    expect(all).toContain('a Review 2 with defects blocks the merge instead.');
     expect(all).not.toMatch(/Hub (?:leaves draft|sets Ready|has taken the pull request out of draft)|which sets Ready/);
     // who approves held runs until the Hub releases them (release_held_runs, ADR-871 phase 2)
     expect(prose).toContain(

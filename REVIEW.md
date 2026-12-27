@@ -22,10 +22,10 @@ Check every pull request for each of these points; each one that is not met is a
 4. HTTP, RPC, and socket clients, provider settings, and provider credentials exist only in `src/sync/` and in the sync
    container. Code outside `src/sync/` does not import `src/sync/`. Adding a package or Node.js module to the allow list
    of `test/architecture/no-outbound-clients.spec.ts` needs the same review as a change of the rule.
-5. The light checks of CONTRIBUTING.md passed on the head of the pull request before it is merged. By the CI start rule
-   ("No CI before Review 1") they start only after the Review 1 record for that head, so a review finds none yet and
-   that is no defect; a skipped light check is no evidence that it passed. A pull request whose newest light checks
-   are skipped or missing must not be merged: it first gets a real `success` run. `npm run check:architecture` and
+5. When the light checks of CONTRIBUTING.md start and what a merge needs of them is defined in the A38 method, chapters
+   [Start and budget of the checks](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#start-and-budget-of-the-checks)
+   and [Ready and who merges](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#ready-and-who-merges).
+   `npm run check:architecture` and
    `npm run test:sync` ("Architecture" and "Sync tests" of `.github/workflows/wallet-api-heavy.yml`) are heavy suites
    that start only by hand, apart from the nightly measuring run (CONTRIBUTING.md, "CI start rule"), and are no
    required check; when one was started for the head, a failure is a defect.
@@ -64,21 +64,19 @@ Check every pull request for each of these points; each one that is not met is a
 
 ## Every API call within 100 ms
 
-See CONTRIBUTING.md, "Every API call within 100 ms", and [docs/100-ms-rule.md](docs/100-ms-rule.md). Each of these is a
-defect:
+The rule is defined in the A38 method, chapter
+[Response times](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#response-times); the facts of this
+repository are in CONTRIBUTING.md, "Every API call within 100 ms", and [docs/100-ms-rule.md](docs/100-ms-rule.md). Each of
+these is a defect as well:
 
 1. A pull request that adds or changes a call, or a statement behind it, without figures that show every single request
    holds 100 ms at a volume like production's; figures from an empty or small database are no proof.
-2. A higher bound, an exemption not decided by the owner, or a slow request explained with the test machine.
+2. An exemption not decided by the owner.
 
 ## Switch changes
 
-Switching a feature on or off is a one-line change (CONTRIBUTING.md, "Switch changes"). Each of these is a defect:
-
-1. An activation or deactivation pull request that changes more than the switch line of each environment it switches
-   (in `src/config/environments/<env>.ts`).
-2. A test that pins the shipped value of a real switch: a test that fails when one switch line of an environment file
-   is flipped and nothing else changes. Structural tests that hold whatever the values are (every key in every file,
-   boolean values, an unknown environment refused, `stg.ts` equal to `prd.ts`) are no such pin.
-3. A document, comment or example that states which environment has a switch on or off instead of naming the switch
-   and pointing to its configuration file.
+The rule is defined in the A38 method,
+[Pull request quality rules](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#pull-request-quality-rules),
+rule 6. The switch lines of this repository are in `src/config/environments/<env>.ts` (CONTRIBUTING.md, "Switch
+changes"). Structural tests that hold whatever the values are (every key in every file, boolean values, an unknown
+environment refused, `stg.ts` equal to `prd.ts`) pin no shipped value.

@@ -1,7 +1,8 @@
 # Contributing
 
-Changes to Wallet API come through a draft pull request against `develop`. Pull requests must not target `main` or
-`staging` directly; how a change reaches `staging` and `main` is in the section "Development and release workflow".
+Changes to Wallet API follow the A38 method, the working method of DFX. It is defined only in DFXswiss/agent:
+<https://github.com/DFXswiss/agent/blob/develop/docs/a38.md>. This file and [REVIEW.md](REVIEW.md) hold the facts of
+this repository; how its branches deploy is in the section "Development and release workflow".
 
 ## Architecture rule
 
@@ -172,15 +173,12 @@ A38 is the review and local CI standard. The job inventory is `.github/a38.json`
 `.github/pr-guard.json`. The Hub of agent.dfx.swiss enforces A38 on pull requests into `develop`: its gate judges A38
 with the check run `agent/approval`, which replaces `A38 / report`. Draft and Ready are the author's: the Hub moves no
 pull request between them (the lifecycle runs without auto-ready, `lifecycle.auto_ready` and
-`workflow_approval.enabled` are false), and nothing returns a pull request to draft by itself; a Review 2 with defects
-blocks the merge instead.
+`workflow_approval.enabled` are false), and nothing returns a pull request to draft by itself.
 `staging` and `main` are excluded: their only pull requests are the release pull requests, which carry changes that
 already passed A38 on `develop`, so the bot-opened release pull requests get no review records. The Hub reads
 `.github/pr-guard.json` from the default branch, so the exclusion of `staging` needs the default branch `develop`
 (switch-over steps in the section on the two gates below).
 
-The standard is pinned at
-<https://github.com/DFXswiss/agent/blob/4893350b5f6317a3f04a7a2607b44e03187acc10/docs/a38.md>.
 No A38 guard workflow runs in this repository (ADR-871 of DFXswiss/agent, phase 3).
 
 This is a public repository. The trusted `.github/pr-guard.json` sets `"public_ci_on_github": true`, so a pull request
@@ -387,8 +385,6 @@ request is merged:
 
 Reviews follow [REVIEW.md](REVIEW.md).
 
-Commits must be signed.
-
 Keep changes scoped to this service. Wallet API owns its database and its session tokens; it does not implement customer
 identity verification, purchasing, selling, or banking orders for another service. Its one link to an account of another
 service is the read-only DFX history link (README.md, section "DFX history"; table `dfx_link`): the user grants it, the
@@ -399,21 +395,17 @@ login, the exception of the architecture rule. This rule is approved.
 
 ## Every API call within 100 ms
 
-The 100 ms rule of agent.dfx.swiss applies to app.dfx.swiss and so to every call of this service, in full: the API is
-built to be fast, and the noise of CI runners never excuses a call over the bound. The decision record is
-[docs/100-ms-rule.md](docs/100-ms-rule.md).
+The rule is defined in the A38 method, chapter
+[Response times](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#response-times). Facts of this
+repository:
 
-- **Every call within 100 ms.** No call of this service takes longer than 100 ms, for every single request: from the
-  request line and headers received to the last byte of the answer handed to the transport, every wait inside the
-  service included. One request over 100 ms breaks the rule; a percentile is never the bound.
-- **Every statement within 100 ms.** A database statement behind a call that alone takes longer breaks the rule.
-- **No call to another system inside the request**, as the architecture rule says: the sync service does it, and the
+- It holds for every call of this service. What is measured, the known violations and the open calls are in the decision
+  record [docs/100-ms-rule.md](docs/100-ms-rule.md).
+- A database statement behind a call that alone takes longer than 100 ms breaks the rule as well.
+- No call reaches another system inside the request, as the architecture rule says: the sync service does it, and the
   request reads the stored result.
-- **A violation is a product defect.** It is repaired in a pull request of its own with the figures before and after,
-  never explained with the noise of a CI runner and never answered with a higher bound. Only the owner exempts a call.
-- **Every review checks it** (REVIEW.md, "Every API call within 100 ms"). A pull request that adds or changes a call, or
-  a statement behind it, shows that it holds the rule at a volume like production's; a measurement on an empty or
-  small database is no proof.
+- A pull request that adds or changes a call, or a statement behind it, shows that it holds the rule at a volume like
+  production's; a measurement on an empty or small database is no proof.
 
 ## Internal content belongs in DFXswiss/intern
 
@@ -429,8 +421,8 @@ quotes a person, names no speaker and carries no verbatim sentence; the reason a
 pull request that brings it, not in the rule text. The only exceptions are the user-facing translations of the receipts (the text catalog `src/receipts/receipt-texts.ts`, one
 catalog per language, and its samples in `test/receipts/samples/`), and the sentences a test requires word for word:
 those of section "CI start rule" that `test/workflow-ci-start-rule.spec.ts` pins (`CI_RULE_SENTENCES`,
-`DRAFT_ORDER_RULE` and the further sentences it expects, for example the rule sentence on heavy suites that never start
-automatically); such a sentence changes only together with its test. A pull request brings every
+`DRAFT_ORDER_RULE` and the further sentences it expects); such a sentence changes only together with its test. A pull
+request brings every
 line it adds or changes in line with this rule; older text it does not touch is no defect of that pull request and is
 brought in line when it is next changed.
 
@@ -527,11 +519,8 @@ DFXswiss/app.
 
 ## Test and review protocol
 
-The A38 test and review protocol of the DFX core repositories applies here: section "Test and review protocol" of
-<https://github.com/DFXswiss/agent/blob/1b72cc376872b26da45aa2c7dd8deb73d7aa9293/docs/a38.md> (ADR-1065 of
-DFXswiss/agent; pinned at the head of DFXswiss/agent#1065 until it is merged). It complements the rules of this file
-and replaces none: "No CI before Review 1" and "heavy suites only by hand", with the nightly measuring run as the one
-exception (section "CI start rule"), hold unchanged.
+The protocol is defined in the A38 method, section
+[Test and review protocol](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#test-and-review-protocol).
 This repository's row of its table:
 
 - Light checks of a feature pull request: `Wallet API CI` (`wallet-api-ci.yml`: Format, Lint, Build, Test).
@@ -759,12 +748,12 @@ Where two rules meet (each read so that both hold):
 
 ## CI start rule
 
-The owner's rule, binding for every workflow of this repository: **No CI before Review 1.**
+That no check starts before Review 1 is defined in the A38 method, chapter
+[Start and budget of the checks](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#start-and-budget-of-the-checks).
+In the workflows of this repository it means:
 
-1. On a pull request no run that takes a runner starts before a Review 1 record for its current head exists: no light
-   check, no control or signal workflow (`Release source branch`, `Release PR author`, `Release pull request status`,
-   or any later scanner, review bot, notice or canceller), and nothing the Hub of agent.dfx.swiss dispatches. The label
-   `ci` does not lift this, and a new commit voids it until a Review 1 record names the new head. The review process
+1. The control and signal workflows count as well (`Release source branch`, `Release PR author`,
+   `Release pull request status`, or any later scanner, review bot, notice or canceller). The review process
    itself takes no runner of this repository: the Hub of agent.dfx.swiss reads the review records and judges them with
    its check run `agent/approval` (section "No run on a comment").
    Whether a review stays valid at a later head is decided only by
@@ -774,10 +763,9 @@ The owner's rule, binding for every workflow of this repository: **No CI before 
    `docs/test-results.csv` or `docs/response-times.csv` the branch renewed before it took `develop` in stays renewed
    when the newer row of `develop` replaced it, until the branch touches the run or the endpoint again; its own red test
    result stays red.
-2. Draft or not, once the Review 1 record for the head exists only the light checks start automatically; the label `ci`
-   is no condition.
-3. Heavy suites never start automatically (no push, pull request, comment, label, ready for review, `workflow_run`,
-   schedule or the CI controller of the Hub). They start only by hand, by a person or on a person's explicit order. No
+2. The light checks are the jobs of `.github/workflows/wallet-api-ci.yml`, for a draft as well; the label `ci` is no
+   condition.
+3. The heavy suites are the jobs of `.github/workflows/wallet-api-heavy.yml`, which starts only by hand. No
    suite is deleted; each stays runnable by hand. The one exception is the nightly measuring run of agent.dfx.swiss
    (ADR-2852 of DFXswiss/agent): it renews the rows of `docs/test-results.csv` for the head of `develop` in test VMs of
    the platform, never on a runner of GitHub and never for a pull request.
@@ -792,23 +780,15 @@ The owner's rule, binding for every workflow of this repository: **No CI before 
    they get no review records (section "Merging"), so they keep their light checks automatically, draft or not, and
    the signals of their status (below).
 
-A Review 1 record for the head is the record of the first review run that a session of agent.dfx.swiss gives with the
-operation `review.verdict` and its clear half, naming this repository, the pull request's number and its current
-40-hex head, and that the Hub stores in the Agent database; the Hub accepts it only from a session whose task works on
-the pull request. It starts the light checks only without a merge blocker. A head has at most one record per review
-run, and a record of the second run is none. Only a review record counts, never a comment: no comment on the pull
-request, whatever its author, its association or its text (also the review marker `<!-- A38-REVIEW:v1 -->`), is
-a Review 1, and no workflow of this repository reads a review from a comment.
+What a Review 1 record is and when it counts is defined in the A38 method, section
+[Review records](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#review-records). No workflow of this
+repository reads a review from a comment.
 
 ### Default CI budget
 
-All automatic CI triggered by one push to a branch or one pull request update must use **at most 10 runner-minutes in
-total**. Sum the running time of all jobs across workflows, including parallel jobs and automatic follow-ups. Queue
-time does not count.
-
-Choose automatic checks by the risk of the change, the value of early feedback and the runner time they cost.
-Prioritize fast checks that catch consequential failures and avoid duplicate work. Move all work beyond the budget to
-manually triggered workflows. Required checks remain required even when run manually.
+The budget is defined in the A38 method, chapter
+[Start and budget of the checks](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#start-and-budget-of-the-checks).
+`test/ci-budget.spec.ts` checks it here as 600 runner-seconds.
 
 How to count a change, job by job, and the measured pushes of `develop`, `staging` and `main`:
 [docs/ci-runner-budget.md](docs/ci-runner-budget.md).
@@ -1132,44 +1112,34 @@ check with bash, including a mutation of each of its checks.
 
 ## Development and release workflow
 
-The binding development and release workflow of the DFX team rule set applies to this repository. Its binding core
-(the branches and the release pull requests are in the section "Branch flow and deployments" below):
+The workflow is defined in the A38 method, chapters
+[Branch flow](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#branch-flow),
+[Ready and who merges](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#ready-and-who-merges) and
+[Feature switches](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#feature-switches). The sections below
+hold the facts of this repository. Beside the method:
 
 - Development, deployment, and switching a feature on are separate steps.
-- A new feature is defined explicitly in the versioned configuration files named below: on for Develop, off for Staging
-  and Production. A missing configuration is not allowed. Staging and Production always have the same feature
-  configuration; a difference is a bug, with no exception (section "Staging equals Production").
-- A feature can be merged and deployed safely while it is off, in the frontend, the backend, the API, and background
-  processes; existing behaviour does not change by accident.
 - An AI agent, on its own and within its existing permissions, develops and tests locally, merges its feature pull
   request into Develop and tests the feature there, then merges the release pull request from Develop into Staging
   that the release automation opened, and tests there that the feature is really off and has no unintended effect,
   together with regression tests of the existing functions. Then it reports to a person that the change is ready for
   Production. A failed test stops it: it goes on to no further stage and reports no successful release.
-- Switching an existing feature on or off is a pull request of its own that changes only the line of that switch in
-  each environment file it switches (section "Switch changes"): no test, fixture, document, code change, bug fix,
-  refactoring, or unrelated configuration change. An agent prepares and opens
-  it only after an explicit order of a person and never decides on its own to switch a feature on or off. To switch a
+- To switch a
   feature on, the agent changes the switch line in `stg.ts` and `prd.ts` (and in `loc.ts` when the order names it),
   merges into Develop (no new functional
   test there), merges from Develop into Staging, tests the feature and runs regression tests there, and reports to a
-  person that it is ready for Production; after a failure it recommends no release. Switching a feature off also needs
-  such a pull request and an explicit order of a person, and it too changes the line in `stg.ts` and `prd.ts` together.
-- Only the owner merges into `main`, the branch of Production. Production is rolled out only after two valid approvals
+  person that it is ready for Production; after a failure it recommends no release.
+- Production is rolled out only after two valid approvals
   from whitelisted keys (section "Production rollout").
 
 ### Merging
 
-An AI agent merges a pull request into `develop` itself once every condition of this repository is met on the final
-head of that pull request:
+Who merges and under which conditions is defined in the A38 method, chapter
+[Ready and who merges](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#ready-and-who-merges). Facts of
+this repository:
 
-- every required check is green on that head (the checks of `wallet-api-ci.yml` listed above); a failed, cancelled,
-  skipped, or missing check is not green. The light checks of that head come from the Hub of agent.dfx.swiss after its
-  Review 1 record (section "CI start rule"); a pull request held Ready without them gets them first;
-- the records of both reviews ([REVIEW.md](REVIEW.md), A38) name exactly that head and hold no merge blocker;
-- the `local_ci` record or its waiver covers that head where the Hub requires one (`agent/approval`);
-- the author has marked the pull request Ready (Draft and Ready are the author's, not the Hub's);
-- GitHub reports no conflict with the base;
+- The required checks are the four light checks of `wallet-api-ci.yml` listed above; a skipped or missing one is not
+  green.
 - the branch rule of the base is satisfied, a required approval included: while a rule requires one, the agent merges
   only after a person has given it.
 
@@ -1192,22 +1162,15 @@ request ready for review starts no light check and no heavy suite; it starts onl
 exact first step "Check the release pull request" and an echo), whose completion starts `release-pr-status.yml` to read
 the new state at once. The trigger stays: without it the statuses would wait for their sweep.
 
-For both, it merges with one explicit merge of exactly that head, never with auto-merge, and then checks that the pull request is
-merged and its merge commit is on the base. A release pull request is merged with a merge commit, never squashed or
-rebased. If a condition cannot be met, it does not merge and reports what is
-missing. An AI agent never merges into `main`, the production branch: only the owner merges the release pull request
-into `main`.
-
 ### Branch flow and deployments
 
-Every pull request targets `develop`. The release path is `develop` -> `staging` -> `main`: a push to `develop` deploys DEV and a push to `staging` deploys STG; a push to `main` only publishes the image tag `latest`, and PRD is rolled out only after two valid approvals from whitelisted keys (section "Production rollout"). `.github/workflows/auto-release-pr.yaml` runs after every push to `develop` or `staging` (and by hand) and opens the release pull requests `develop` -> `staging` and `staging` -> `main` whenever the head has commits the base lacks and no such pull request is open; nobody opens a release pull request by hand. The check `Release source branch` fails a pull request into `staging` whose head is not this repository's `develop` and one into `main` whose head is not this repository's `staging`. Release pull requests are merged with a merge commit. An AI agent may merge into `develop` and, under the conditions of this file, the release pull request `develop` -> `staging`; only a person merges `staging` -> `main`.
+The branch flow is defined in the A38 method, chapter [Branch flow](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#branch-flow). The release path is `develop` -> `staging` -> `main`: a push to `develop` deploys DEV and a push to `staging` deploys STG; a push to `main` only publishes the image tag `latest`, and PRD is rolled out only after two valid approvals from whitelisted keys (section "Production rollout"). `.github/workflows/auto-release-pr.yaml` runs after every push to `develop` or `staging` (and by hand) and opens the release pull requests `develop` -> `staging` and `staging` -> `main` whenever the head has commits the base lacks and no such pull request is open. The check `Release source branch` fails a pull request into `staging` whose head is not this repository's `develop` and one into `main` whose head is not this repository's `staging`.
 
 `Release source branch` also fails a pull request into `main` whose `staging` head carries a non-merge commit that is on
 neither `main` nor `develop` (a commit made on `staging`, or a squash or rebase merge of the release).
 
 The rule of this repository, as of every DFX repository:
 
-- A change goes from its feature branch to `develop`, from `develop` to `staging`, and from `staging` to `main`.
 - `develop` deploys the Develop environment (DEV) only. `staging` deploys the Staging environment (STG) only, with the
   feature configuration of Production (`stg.ts`, equal to `prd.ts`). `main` is the branch of Production. No
   environment deploys from another branch, and `staging` never follows `main`.
@@ -1216,10 +1179,6 @@ The rule of this repository, as of every DFX repository:
   environments, Develop and Staging included. Production is rolled out only after two
   valid approvals from whitelisted keys; a merge into `main` is not the production rollout (section
   "Production rollout").
-- The release pull requests from `develop` into `staging` and from `staging` into `main` come only from the release
-  automation: the release workflow of this repository (`auto-release-pr.yaml`) or the release function of the DFX
-  platform. Nobody opens one by hand: no person, and no agent with `gh pr create`, the GitHub API, or an operation that
-  opens a pull request.
 - Host names of the environments have the form `<env>-<service>.<zone>` (for example `stg-app.dfx.swiss`), never
   `<env>.<service>.<zone>`.
 
@@ -1286,7 +1245,9 @@ and `prd` alike, and `BitcoinTestnet4` and `BitcoinRegtest` only on `loc` (`bitc
 `src/bitcoin/chain/chain-networks.ts`, README.md "Bitcoin networks"; which of them the sync service syncs is set by
 `SYNC_BITCOIN_BLOCKCHAINS`). A test on Staging covers the feature configuration of Production, not its servers.
 
-The DFX feature configuration model of the DFX team rule set, and where this repository stands:
+How this repository implements the chapter
+[Feature switches](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#feature-switches) of the A38 method,
+and where it stands:
 
 1. One versioned file per environment (`dev`, `stg`, `prd`, and `loc` for local runs and tests) holds only non-secret
    boolean switches; secrets and connection settings stay in environment variables. Met.
@@ -1308,9 +1269,10 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
    imports an environment file, by a relative path or by a `src/` path. Deviation: three accessor modules instead of
    one. Recommendation: one accessor over the whole `EnvironmentConfig` that the three modules use, in a pull request
    of its own.
-5. A switched-off feature is off everywhere: its routes refuse before validation, database access, and outbound
+5. Off everywhere means here: the routes of a switched-off feature refuse before validation, database access, and
+   outbound
    requests (`PUT /v1/wallet/addresses` after its session check, README.md "Wallet families"), its sync jobs do not
-   run, and nothing calls its client; tests cover both positions. Met for `spark` (the Spark sync runs only while it is
+   run, and nothing calls its client. Met for `spark` (the Spark sync runs only while it is
    on, `src/sync/spark/spark-config.ts`), for `evm` (there is no EVM sync), and for `fiatBalances`
    (`GET /v1/wallet/fiat` answers 403 `WalletFeatureDisabled` before the session check; the fiat balance job
    (`dfx.fiat-balances`) exists only while it and `dfxHistory` are on, `src/sync/dfx/dfx-fiat-config.ts`, and logs
@@ -1438,8 +1400,8 @@ The DFX feature configuration model of the DFX team rule set, and where this rep
 6. Runtime overrides may only switch further off, never on. Met for the switches of the files: there is no runtime
    override; they are read once at boot and do not change while the process runs. The Bitcoin sync of point 5 is the
    exception: a deployment variable starts it whatever the `bitcoin` switch says.
-7. A new feature is on in `dev` and off in `stg` and `prd`; `stg` equals `prd` in every switch (without `loc`), always,
-   and a test checks it (section "Staging equals Production"). Deviation: the families `spark` and `evm` may stay off in `dev`
+7. Each file sets its switches as that chapter says for a new feature and for `stg` and `prd`; a test checks that `stg`
+   equals `prd` (section "Staging equals Production"). Deviation: the families `spark` and `evm` may stay off in `dev`
    against this point, an approved exception, and for Spark by the architecture rule
    ([docs/architecture-rule.md](docs/architecture-rule.md), the section "Where the logic lives" above, and REVIEW.md),
    which comes first. The lookup `lnurl` has its sync and is a switch that needs `spark`; `ens` can be on only once its
@@ -1470,11 +1432,11 @@ A missing configuration does not pass:
 
 ### Staging equals Production
 
-The feature switches of Production (PRD) and Staging (STG) are always identical; a difference between them is a bug.
-This approved rule is defined and implemented as follows.
+That `stg.ts` and `prd.ts` set every switch alike is defined in the A38 method, chapter
+[Feature switches](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#feature-switches). Here:
 
-- Every switch of `stg.ts` has the value it has in `prd.ts`, in every section, `walletFamilies`, `walletLookups` and
-  `walletFeatures`, and in every section or switch added later. A difference between the two files is a bug. There is
+- It holds for every section, `walletFamilies`, `walletLookups` and `walletFeatures`, and for every section or switch
+  added later. There is
   no exception: no allowlist, no skip of the test, no second file, no override that switches a feature on, and no
   environment variable that switches a feature on Staging outside these files. The Bitcoin sync that
   `SYNC_BITCOIN_BLOCKCHAINS` starts whatever the `bitcoin` switch says is an existing deviation named in points 5 and 6
@@ -1570,26 +1532,17 @@ request that added this section changed no behaviour):
 
 ### Switch changes
 
-Switching a feature on or off is a one-line change. This applies to every per-environment on/off value of this
+That switching a feature on or off changes only its switch lines is defined in the A38 method,
+[Pull request quality rules](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#pull-request-quality-rules),
+rule 6. This applies to every per-environment on/off value of this
 repository: `walletFamilies` and `walletFeatures` in `src/config/environments/<env>.ts`, and any comparable
 per-environment switch added later, among them `walletLookups.lnurl`. `walletLookups.ens` is no switch yet: it
 accepts only `false` until its sync exists (README.md, "Lookups"), so switching it on is a code change of its own.
 
-- Switching a feature on or off in an environment is a change of exactly one line of code: the line of that switch for
-  that environment in its versioned configuration file (`src/config/environments/<env>.ts`).
-- Nothing else changes with it: no test, fixture, contract, snapshot or document.
-- Switching the same feature in several environments together is one such line per environment and nothing more.
-  Because `stg.ts` and `prd.ts` are always equal (section "Staging equals Production"), switching a feature in Staging
-  and Production is always the line in both files, in the same pull request.
-- Tests check the mechanism of the switches (structure of the file, behaviour with a switch they set themselves),
-  never the shipped value of a real switch. Structural rules that hold whatever the values are stay tested: every key
+- Structural rules that hold whatever the values are stay tested: every key
   in every file, boolean values, an unknown environment refused, and `stg.ts` equal to `prd.ts`. A test that needs a
   switch in a position sets it itself (`test/wallet-features.fixtures.ts`, `test/wallet-families.fixtures.ts`,
   `test/environment-switches.fixtures.ts`) or compares with the value the file has.
-- Documents, comments and examples name the switch and point to the configuration file; they do not state which
-  environment has it on or off. Describing what a switch does in each position is fine.
-- A pull request that needs more than these lines for a switch change shows a bug, which is fixed in a pull request
-  of its own.
 
 ### Emergency switch-off
 
@@ -1597,12 +1550,6 @@ Switching a process or a feature off at runtime without a pull request, with an 
 switch off, and back to the value of its file, is an explicit emergency exception to this workflow. A configuration
 pull request follows it. Switching a feature on beyond its file always needs a pull request. This repository has no
 such runtime switch today: the switches change only with a pull request and a deploy.
-
-### Configuration pull requests
-
-A pull request that switches a feature on or off changes only the switch line of each environment it switches
-(section "Switch changes"). No test pins the value of a switch and no document states it, so nothing else needs to
-change; if something does, that is a bug, fixed in a pull request of its own.
 
 ### Open points
 
