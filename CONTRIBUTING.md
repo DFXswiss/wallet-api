@@ -199,7 +199,8 @@ Each run stays under ten minutes: make a slow job faster instead of raising its 
 - `npm run build` passes (Build).
 
 The heavy suites need a Postgres database. They are no required check and start only by hand, as jobs of
-`.github/workflows/wallet-api-heavy.yml` (section "CI start rule"); each job starts its own Postgres server:
+`.github/workflows/wallet-api-heavy.yml` (section "CI start rule", which also names the nightly measuring run as its one
+exception); each job starts its own Postgres server:
 
 - `npm run check:architecture` (Architecture; needs `ARCHITECTURE_TEST_DATABASE_URL`, see
   [docs/architecture-rule.md](docs/architecture-rule.md)).
@@ -529,7 +530,8 @@ DFXswiss/app.
 The A38 test and review protocol of the DFX core repositories applies here: section "Test and review protocol" of
 <https://github.com/DFXswiss/agent/blob/1b72cc376872b26da45aa2c7dd8deb73d7aa9293/docs/a38.md> (ADR-1065 of
 DFXswiss/agent; pinned at the head of DFXswiss/agent#1065 until it is merged). It complements the rules of this file
-and replaces none: "No CI before Review 1" and "heavy suites only by hand" (section "CI start rule") hold unchanged.
+and replaces none: "No CI before Review 1" and "heavy suites only by hand", with the nightly measuring run as the one
+exception (section "CI start rule"), hold unchanged.
 This repository's row of its table:
 
 - Light checks of a feature pull request: `Wallet API CI` (`wallet-api-ci.yml`: Format, Lint, Build, Test).

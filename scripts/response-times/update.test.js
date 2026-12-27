@@ -420,6 +420,39 @@ describe('--keep-production', () => {
     assert.equal(run({ args, before: slower, production, endpoints, input: later }).text, slower);
   });
 
+  test('keeps the row when the test VM gave the same value after rounding', () => {
+    assert.equal(run({ args, before: held, production, endpoints, input: input('250.040') }).text, held);
+  });
+
+  test('takes a value for a row that was renewed below Production since', () => {
+    const repaired = csv(`GET /v1/b,20.0,${T2}`);
+    const later = 'response-time 2026-01-01T00:00:00.003Z 2.000ms 200 GET /v1/b';
+    const renewed = csv('GET /v1/b,2.0,2026-01-01T00:00:00.003Z');
+
+    assert.equal(run({ args, before: repaired, production, endpoints, input: later }).text, renewed);
+  });
+
+  test('takes a value for a row the list names with a value within the bound', () => {
+    const within = csv(`GET /v1/b,50.0,${T1}`);
+    const renewed = csv(`GET /v1/b,2.0,${T2}`);
+
+    assert.equal(run({ args, before: within, production: within, endpoints, input: input('2.000') }).text, renewed);
+  });
+
+  test('names nothing for a refused request and for a record that is not newer than the row', () => {
+    for (const record of [`${T2} 2.000ms 401 GET /v1/b`, `${T1} 2.000ms 200 GET /v1/b`]) {
+      const { text, output } = run({ args, before: held, production, endpoints, input: `response-time ${record}` });
+
+      assert.equal(text, held);
+      assert.ok(!output.some((line) => line.startsWith('production value kept')), output.join('\n'));
+    }
+  });
+
+  test('is refused together with --check, and named for an unknown option', () => {
+    assert.throws(() => run({ args: ['--check', ...args], before: held, production, endpoints }), /no other option/);
+    assert.throws(() => run({ args: ['--other'], before: held, endpoints }), /--keep-production/);
+  });
+
   test('takes a faster value for a row that holds no value of Production', () => {
     const renewed = csv(`GET /v1/b,2.0,${T2}`);
 
@@ -440,5 +473,5 @@ test('runs from the command line', () => {
   const result = spawnSync(process.execPath, [path.join(__dirname, 'update.js'), '--check', 'x'], { encoding: 'utf8' });
 
   assert.equal(result.status, 1);
-  assert.equal(result.stderr, '--check takes no file\n');
+  assert.equal(result.stderr, '--check takes no file and no other option\n');
 });

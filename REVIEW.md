@@ -27,8 +27,8 @@ Check every pull request for each of these points; each one that is not met is a
    that is no defect; a skipped light check is no evidence that it passed. A pull request whose newest light checks
    are skipped or missing must not be merged: it first gets a real `success` run. `npm run check:architecture` and
    `npm run test:sync` ("Architecture" and "Sync tests" of `.github/workflows/wallet-api-heavy.yml`) are heavy suites
-   that start only by hand (CONTRIBUTING.md, "CI start rule") and are no required check; when one was started for the
-   head, a failure is a defect.
+   that start only by hand, apart from the nightly measuring run (CONTRIBUTING.md, "CI start rule"), and are no
+   required check; when one was started for the head, a failure is a defect.
 6. `test/architecture/known-violations.ts` only shrinks. An added entry is a defect; an entry whose violation the pull
    request removes is removed in the same pull request (the check fails otherwise).
 7. Every route has a case in `test/architecture/endpoints-offline.spec.ts`, with the status and error code its endpoint
