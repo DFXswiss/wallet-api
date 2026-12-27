@@ -1558,8 +1558,16 @@ describe('CI start rule', () => {
     );
     expect(all).toContain('An ordinary pull request has no signal run');
     expect(all).not.toMatch(/runs on every pull request event/);
-    // Draft and Ready are the author's, never the Hub's; nothing returns a pull request to draft by itself
-    expect(all).toContain("Draft and Ready are the author's: the Hub moves no pull request between them");
+    // who takes a pull request out of draft is defined in the A38 method alone; the settings are facts of this repository
+    expect(all).toContain(
+      'Who takes a pull request out of draft is defined in the A38 method, chapter ' +
+        '[Ready and who merges](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#ready-and-who-merges).',
+    );
+    expect(all).toContain(
+      'the lifecycle runs without auto-ready (`lifecycle.auto_ready` and `workflow_approval.enabled` are false), and ' +
+        'nothing returns a pull request to draft by itself.',
+    );
+    expect(all).not.toMatch(/Draft and Ready are the author's|the author marks/);
     expect(all).not.toMatch(/Hub (?:leaves draft|sets Ready|has taken the pull request out of draft)|which sets Ready/);
     // who approves held runs until the Hub releases them (release_held_runs, ADR-871 phase 2)
     expect(prose).toContain(
@@ -1729,7 +1737,7 @@ describe('CI start rule', () => {
     expect(readFileSync(join(root, 'CONTRIBUTING.md'), 'utf8').replace(/\s+/g, ' ')).toContain(
       'The Hub dispatches exactly the workflows that `lifecycle.light_workflows` of `.github/pr-guard.json` lists, `.github/workflows/wallet-api-ci.yml` and no other, and passes exactly the inputs each declares among `pr`, `head` and `base`.',
     );
-    // Draft and Ready are the author's (ADR-871 phase 3, ADR-1298): no auto-ready, and no workflow approval with it
+    // the settings CONTRIBUTING.md names: no auto-ready, and no workflow approval with it
     expect(guard.lifecycle.enabled).toBe(true);
     expect(guard.lifecycle.auto_ready).toBe(false);
     expect(guard.workflow_approval.enabled).toBe(false);

@@ -4916,14 +4916,15 @@ itself can run as a member of the `wallet_api` role, which may not change the sc
 
 ## Branch model
 
-Feature branch -> `develop` -> `staging` -> `main`, each branch deploying only its own environment, and release pull
-requests only from the release automation (CONTRIBUTING.md, "Branch flow and deployments").
+The branches follow the A38 method, chapters
+[Branch flow](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#branch-flow) and
+[Ready and who merges](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#ready-and-who-merges), each branch
+deploying only its own environment. The release automation of this repository is `auto-release-pr.yaml`
+(CONTRIBUTING.md, "Branch flow and deployments").
 
-- `develop` is the integration branch. Every pull request targets `develop`.
-- `staging` is the pre-production line. It moves only through the release pull request `develop` -> `staging` that
-  `auto-release-pr.yaml` opens; a push to `staging` builds `stg`.
-- `main` is the release line. It moves only through the release pull request `staging` -> `main`, which only a person
-  merges. A push to `main` creates `develop` and `staging` when they are absent.
+- `develop` is the integration branch.
+- `staging` is the pre-production line; a push to `staging` builds `stg`.
+- `main` is the release line. A push to `main` creates `develop` and `staging` when they are absent.
 
 ## Development
 
