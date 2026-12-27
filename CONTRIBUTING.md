@@ -760,6 +760,13 @@ The owner's rule, binding for every workflow of this repository: **No CI before 
    `ci` does not lift this, and a new commit voids it until a Review 1 record names the new head. The review process
    itself takes no runner of this repository: the Hub of agent.dfx.swiss reads the review records and judges them with
    its check run `agent/approval` (section "No run on a comment").
+   Whether a review stays valid at a later head is decided only by
+   [the central rule of DFXswiss/agent](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#review-records): the
+   Hub proves it and carries the records over. The light checks must be green at every head, and what this file asks for
+   beside the reviews stays. A row of
+   `docs/test-results.csv` or `docs/response-times.csv` the branch renewed before it took `develop` in stays renewed
+   when the newer row of `develop` replaced it, until the branch touches the run or the endpoint again; its own red test
+   result stays red.
 2. Draft or not, once the Review 1 record for the head exists only the light checks start automatically; the label `ci`
    is no condition.
 3. Heavy suites never start automatically (no push, pull request, comment, label, ready for review, `workflow_run`,

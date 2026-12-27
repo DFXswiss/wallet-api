@@ -75,6 +75,110 @@ test('a change of a handler, or of what it calls itself, touches its endpoint on
   ]);
 });
 
+const HANDLER = 'src/a/a.controller.ts';
+const CALLED = 'src/a/a.service.ts';
+
+// The check after a branch that changed the handler of GET /v1/a/one and measured it on the day `mine` took the base in,
+// which has the endpoint measured on day 20. The merge keeps the row of the day `kept`. `ours` is a further change of
+// the branch, `theirs` one of the base, `resolved` what the merge makes of it by hand, and `after` a change of the branch
+// behind it (file -> [from, to]). With `isLinear` the branch takes nothing in and only enters that row.
+function takeIn({
+  mine,
+  duration = '150.0',
+  kept,
+  ours = {},
+  theirs = {},
+  resolved = {},
+  after = {},
+  isCommitted = true,
+  isLinear = false,
+}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'response-times-'));
+  const git = (...args) =>
+    execFileSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@example.com', ...args], {
+      cwd: root,
+      stdio: 'pipe',
+    });
+  const write = (file, text) => {
+    fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+    fs.writeFileSync(path.join(root, file), text);
+  };
+  const edit = (edits) => {
+    for (const [file, [from, to]] of Object.entries(edits)) {
+      const text = fs.readFileSync(path.join(root, file), 'utf8');
+      assert.ok(text.includes(from), from);
+      write(file, text.replace(from, to));
+    }
+  };
+  const commit = () => git('add', '.') && git('commit', '-q', '--allow-empty', '-m', 'state');
+  const measure = (day, duration = '5.0') =>
+    write('docs/response-times.csv', `${HEADER}GET /v1/a/one,${duration},2026-01-${day}T00:00:00.000Z\n`);
+  try {
+    git('init', '-q', '-b', 'base');
+    for (const [file, text] of Object.entries(FILES)) write(file, text);
+    measure('01');
+    commit();
+    git('checkout', '-q', '-b', 'change');
+    edit({ [HANDLER]: ['limit(1)', 'limit(2)'] });
+    edit(ours);
+    if (mine) measure(mine, duration);
+    commit();
+    git('checkout', '-q', 'base');
+    edit(theirs);
+    measure('20');
+    commit();
+    git('checkout', '-q', 'change');
+    const merge = () => git('merge', '-q', '--no-commit', 'base');
+    // Exit code 1: both have another row, and both may have changed the same line.
+    if (mine && !isLinear) assert.throws(merge, { status: 1 });
+    else if (!isLinear) merge();
+    for (const [file, text] of Object.entries(resolved)) write(file, text);
+    measure(kept);
+    commit();
+    edit(after);
+    if (isCommitted) commit();
+    const lines = [];
+    const code = main(['--root', root, '--base', 'base'], { log: (line) => lines.push(line) });
+    // The slow measurement of the branch is named, whatever row stands.
+    assert.equal(lines.join('\n').includes('- GET /v1/a/one: 150.0 ms'), Boolean(mine) && duration === '150.0');
+    return code;
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}
+
+test('a measurement of the branch counts after it took a newer one of the base in', () => {
+  assert.equal(takeIn({ mine: '10', kept: '20' }), 0);
+  assert.equal(takeIn({ kept: '20' }), 1);
+  // What the base changed of the same endpoint is no own change.
+  assert.equal(takeIn({ mine: '10', kept: '20', theirs: { [CALLED]: ['return n;', 'return n + 1;'] } }), 0);
+});
+
+test('it counts only when the merge kept the row of the base', () => {
+  // The own older row, one between the two and one older than both.
+  for (const kept of ['10', '15', '05']) assert.equal(takeIn({ mine: '10', kept }), 1, kept);
+  // The row of the base put back in the place of the own newer one.
+  assert.equal(takeIn({ mine: '10', kept: '01', isLinear: true }), 1);
+});
+
+test('a measurement nobody can read does not count', () => {
+  for (const duration of ['0', 'x', '']) assert.equal(takeIn({ mine: '10', duration, kept: '20' }), 1, duration);
+});
+
+test('it counts only while the branch changes the endpoint no more', () => {
+  for (const isCommitted of [true, false]) {
+    for (const after of [{ [HANDLER]: ['limit(2)', 'limit(3)'] }, { [CALLED]: ['return n;', 'return n + 1;'] }]) {
+      assert.equal(takeIn({ mine: '10', kept: '20', after, isCommitted }), 1);
+    }
+    const note = { [CALLED]: ['return n;', '// a note\nreturn n;'] };
+    assert.equal(takeIn({ mine: '10', kept: '20', after: note, isCommitted }), 0);
+  }
+  // What a conflict was resolved to by hand is an own change as well.
+  const resolved = { [HANDLER]: FILES[HANDLER].replace('limit(1)', 'limit(3)') };
+  const theirs = { [HANDLER]: ['limit(1)', 'limit(1) + 1'] };
+  assert.equal(takeIn({ mine: '10', kept: '20', theirs, resolved }), 1);
+});
+
 test('a new endpoint is touched', () => {
   const added = change({ 'src/a/a.controller.ts': [`@Get('two')`, `@Get('new') three() {}\n@Get('two')`] });
   assert.deepEqual(added.due, ['GET /v1/a/new']);
