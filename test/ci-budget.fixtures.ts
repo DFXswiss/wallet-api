@@ -1,8 +1,6 @@
 // The default CI budget is defined in the A38 method:
 // https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#start-and-budget-of-the-checks
-// How this repository counts it: 600 runner-seconds for all automatic CI that one push to a branch or one pull request
-// update starts, summed over every job of every workflow it starts, parallel jobs and automatic follow-ups
-// (workflow_run) included, queue time excluded.
+// This repository counts it in runner-seconds (BUDGET_SECONDS); how, says docs/ci-runner-budget.md, "How to count".
 //
 // CHANGES records real changes of each branch with the runner time of every job GitHub ran for them. Method: GitHub
 // REST API, read on 2026-12-18. For the pushed commit GET /repos/DFXswiss/wallet-api/actions/runs?head_sha=<sha> (the

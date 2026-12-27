@@ -434,14 +434,12 @@ This section is the single allowed mention of a private repository in this repos
 
 ## Language and rule texts
 
-Everything in this repository is written in English: documentation, rule texts, code comments, commit messages, pull
-request titles and texts. A rule is stated as a rule, in the present tense, with what applies and to whom. It never
-quotes a person, names no speaker and carries no verbatim sentence; the reason and the date of a decision belong in the
-pull request that brings it, not in the rule text. The only exceptions are the required `DE:` block of a pull request
-text ("Pull request text" below), the user-facing translations of the receipts (the text catalog
-`src/receipts/receipt-texts.ts`, one
-catalog per language, and its samples in `test/receipts/samples/`), and the sentences a test requires word for word:
-those of section "CI start rule" that `test/workflow-ci-start-rule.spec.ts` pins (`CI_RULE_SENTENCES`,
+The language of everything in this repository and the wording of its rules are defined in the A38 method, chapter
+[Language](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#language). Facts of this repository: the reason
+and the date of a decision belong in the pull request that brings it, not in the rule text. The only exceptions to the
+language and the wording are the required `DE:` block of a pull request text ("Pull request text" below), the
+user-facing translations of the receipts (the text catalog `src/receipts/receipt-texts.ts`, one catalog per language,
+and its samples in `test/receipts/samples/`), and the sentences a test requires word for word: those of section "CI start rule" that `test/workflow-ci-start-rule.spec.ts` pins (`CI_RULE_SENTENCES`,
 `DRAFT_ORDER_RULE` and the further sentences it expects); such a sentence changes only together with its test. A pull
 request brings every
 line it adds or changes in line with this rule; older text it does not touch is no defect of that pull request and is
@@ -812,10 +810,12 @@ In the workflows of this repository it means:
    its check run `agent/approval` (section "No run on a comment").
    Whether a review stays valid at a later head is decided only by
    [the central rule of DFXswiss/agent](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#review-records). The
-   light checks must be green at every head, and what this file asks for beside the reviews stays. A row of
-   `docs/test-results.csv` or `docs/response-times.csv` the branch renewed before it took `develop` in stays renewed
-   for the checks of the two lists when the newer row of `develop` replaced it, until the branch touches the run or the
-   endpoint again; its own red test result stays red. Which row a merge of `develop` may keep is defined in that rule.
+   light checks must be green at every head, and what this file asks for beside the reviews stays. That a row of the two
+   lists stays renewed when the branch takes `develop` in is defined in the A38 method, chapter
+   [Tests, result lists and coverage](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#tests-result-lists-and-coverage).
+   The checks of `docs/test-results.csv` and `docs/response-times.csv` here count such a row only until the branch
+   touches the run or the endpoint again, and its own red test result stays red. Which row a merge of `develop` may keep
+   is defined in the central rule.
 2. The light checks are the jobs of `.github/workflows/wallet-api-ci.yml`, for a draft as well; the label `ci` is no
    condition.
 3. The heavy suites are the jobs of `.github/workflows/wallet-api-heavy.yml`, which starts only by hand. No
@@ -828,10 +828,11 @@ In the workflows of this repository it means:
    cancellers" lists: the close of a conflicted pull request, a newer commit that leaves a release pull request
    conflicted, a skip instruction (the `[skip ci]` markers or the trailer `skip-checks: true`) in a push or in the head
    commit of a pull request, and a branch created before this rule until `develop` is merged into it once.
-5. The only exception: the release pull requests that `auto-release-pr.yaml` opens (`develop` -> `staging` and
-   `staging` -> `main`, head branch in this repository, opened by `github-actions[bot]`). By the rule of this repository
-   they get no review records (section "Merging"), so they keep their light checks automatically, draft or not, and
-   the signals of their status (below).
+5. The exception that workflows of this repository start: the release pull requests that `auto-release-pr.yaml` opens
+   (`develop` -> `staging` and `staging` -> `main`, head branch in this repository, opened by `github-actions[bot]`).
+   They get no review records (section "Merging"), so they keep their light checks automatically, draft or not, and
+   the signals of their status (below). For the other exceptions of the A38 method the Hub starts the light checks
+   (section "The Hub starts the light checks").
 
 What a Review 1 record is and when it counts is defined in the A38 method, section
 [Review records](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#review-records). No workflow of this
@@ -1269,7 +1270,7 @@ conditions on its final head are:
 - the branch rule of `staging` is satisfied, a required approval included: while a rule requires one, the agent merges
   only after a person has given it.
 
-Its light checks start by themselves, draft or not: it is the one exception of the CI start rule (section "CI start
+Its light checks start by themselves, draft or not: it is the exception of point 5 (section "CI start
 rule"; a run held for approval needs the approval of a maintainer with write access first). Once these light checks are green on the head and the
 conditions above are met, the pull request is marked ready for review and merged. Marking a release pull
 request ready for review starts no light check and no heavy suite; it starts only the signal jobs of
@@ -1563,10 +1564,9 @@ That `stg.ts` and `prd.ts` set every switch alike is defined in the A38 method, 
   for the versioned files between the deployment of `staging` and a person's merge into `main`, for the running
   Production until its rollout (section "Production rollout"), and for an emergency switch-off until its follow-up
   configuration pull request (section "Emergency switch-off"). That is how a change is tested on Staging before
-  Production. A difference between `stg.ts` and `prd.ts` themselves is a bug and is fixed in a pull request of its own:
-  because Production is live, the fix normally sets the Staging value to the Production value; where that would switch
-  a feature on or off that no person ordered, or where the Production value is the mistaken one, a person decides which
-  value is right (an agent never decides on its own to switch a feature on or off).
+  Production. How a difference between `stg.ts` and `prd.ts` themselves is repaired is defined in that chapter. Beside
+  it: because Production is live, the fix normally sets the Staging value to the Production value, and where the
+  Production value is the mistaken one, a person decides as well.
 - Properties of an environment that are no feature switches, such as its URLs, networks, database and the test
   networks named above, stay outside these files and may differ.
 - `test/environment-configs.spec.ts`, test "sets every switch of stg to the value it has in prd" (part of `npm test`,
