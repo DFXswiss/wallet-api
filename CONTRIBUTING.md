@@ -19,8 +19,9 @@ request that adds an outbound call (HTTP, RPC, websocket, forwarding) to an endp
 
 `npm run check:architecture` checks the rule; it needs a Postgres database, see the rule. It is a heavy suite of the CI
 start rule (section "CI start rule"): no pull request and no push starts it, it runs by hand as the job "Architecture"
-of the GitHub Actions workflow `.github/workflows/wallet-api-heavy.yml`, and it is no required check. The rule itself
-stays binding, and the reviews check it in the code. Today's violations are listed
+of the GitHub Actions workflow `.github/workflows/wallet-api-heavy.yml` and in the nightly measuring run (the one
+exception of that rule), and it is no required check. The rule itself stays binding, and the reviews check it in the
+code. Today's violations are listed
 in `test/architecture/known-violations.ts`: the check passes with them, fails on every violation that is not listed,
 and fails on every listed one that is gone, so each step of [docs/sync-migration-plan.md](docs/sync-migration-plan.md)
 removes its entries. Nothing may be added to that list. From step 9 of the plan on, the check is part of `npm test`.
@@ -749,8 +750,8 @@ Limits:
 Where two rules meet (each read so that both hold):
 
 - `CONTRIBUTING.md:17-19` and `:121` ("no required check"): the heavy suites stay no required check of any pull request
-  and start only by hand; on `main` the gate's status is required, not a heavy suite; the gate reads the results of the heavy test runs and
-  starts none.
+  and start only by hand, apart from the nightly measuring run (section "CI start rule"); on `main` the gate's status is
+  required, not a heavy suite; the gate reads the results of the heavy test runs and starts none.
 - `CONTRIBUTING.md:100-102` (release pull requests get no review records): the release review and the release
   records are comments people write by hand and no review records, so the Hub of agent.dfx.swiss ignores them for A38.
 - Section "CI start rule", item 1 (no run before Review 1): the gate takes a runner on a pull request only for the

@@ -1436,7 +1436,8 @@ curl -s 127.0.0.1:3001/health
 Checks run as npm scripts in GitHub Actions on GitHub-hosted runners. `npm test` is the light check "Test" of
 `.github/workflows/wallet-api-ci.yml`. `npm run test:sync` ("Sync tests") and `npm run test:spark` ("Spark tests") need
 a database: they are heavy suites of `.github/workflows/wallet-api-heavy.yml`, start only by hand
-(`gh workflow run wallet-api-heavy.yml --ref <branch>`) and are no required check (CONTRIBUTING.md, "CI start rule").
+(`gh workflow run wallet-api-heavy.yml --ref <branch>`), apart from the nightly measuring run, and are no required check
+(CONTRIBUTING.md, "CI start rule").
 
 - `npm test` runs the unit tests of `test/sync/` with the others, without a database.
 - `npm run test:sync` runs them together with the database tests (`*.db-spec.ts`, the proof of the grants) and

@@ -143,12 +143,13 @@ const isCounted = (record) => didItsWork(record) && ['', 'opened'].includes(reco
 
 // The records without those that may not replace a value of Production over the bound: its row still holds that value, or
 // a slower one entered since, and the record is no slower than Production was, both as the file writes them. A record
-// that is not newer than its row replaces nothing anyway, so it is not named either.
+// that is not newer than its row, or whose time lies ahead, replaces nothing anyway, so it is not named either.
 function withoutKept(records, rows, production, log) {
   return records.filter((record) => {
     const row = rows.get(record.endpoint);
     const real = production.get(record.endpoint);
-    if (!row || !(Number(real?.duration) > BOUND_MS) || !isCounted(record)) return true;
+    if (!row || !(Number(real?.duration) > BOUND_MS) || !isCounted(record) || !isPastTime(record.measuredAt))
+      return true;
     const isHeld = row.measuredAt === real.measuredAt || Number(row.duration) > Number(real.duration);
     const duration = formatDuration(record.ms);
     if (!isHeld || record.measuredAt <= row.measuredAt || Number(duration) > Number(real.duration)) return true;

@@ -167,7 +167,8 @@ that keeps other Spark steps on the device is superseded by this one.
 Run the checks of this repository with `npm run check:architecture`. It is a heavy suite of the CI start rule
 (CONTRIBUTING.md, "CI start rule"): no pull request or push starts it; it runs by hand in GitHub Actions on a
 GitHub-hosted runner, as the job "Architecture" of `.github/workflows/wallet-api-heavy.yml` with a Postgres service of
-its own (`gh workflow run wallet-api-heavy.yml --ref <branch>`), and it is no required check. From step 9 of the
+its own (`gh workflow run wallet-api-heavy.yml --ref <branch>`) and in the nightly measuring run, and it is no required
+check. From step 9 of the
 migration plan on it is part of `npm test`. The endpoint test needs a Postgres database that it wipes, named by
 `ARCHITECTURE_TEST_DATABASE_URL`, for example:
 
