@@ -688,8 +688,8 @@ export function headCheckProblems(file: string, workflow: Mapping): string[] {
 
 /**
  * q) A dispatched light run shows on the pull request: every light job posts its commit status, `pending` in the second
- * step and the result in the last one, both exactly as pinned under the job's own name; no other step gets the token,
- * and the token has exactly the pinned rights, for the whole workflow.
+ * step and the result in the last one, both exactly as pinned under the job's own name; no other step names the
+ * token, the checkout does not keep it, and it has exactly the pinned rights, for the whole workflow.
  */
 export function statusStepProblems(file: string, workflow: Mapping): string[] {
   if (!(file in LIGHT)) return [];
@@ -708,6 +708,11 @@ export function statusStepProblems(file: string, workflow: Mapping): string[] {
     }
     if (/github\.token|GITHUB_TOKEN/i.test(JSON.stringify([job.env, steps[0], ...steps.slice(2, -1)]))) {
       problems.push(`q) job ${id} gives the token to another step`);
+    }
+    // the checkout must not leave the token in .git/config, where the code of the head could read it
+    const checkouts = steps.filter((step) => String(step.uses).startsWith('actions/checkout@'));
+    if (checkouts.some((step) => JSON.stringify(step.with) !== JSON.stringify({ 'persist-credentials': false }))) {
+      problems.push(`q) job ${id} has a checkout that is not exactly persist-credentials: false`);
     }
   }
   return problems;
@@ -1052,6 +1057,12 @@ describe('CI start rule', () => {
     expect(mutate((_, steps) => (steps[4].env = { GH_TOKEN: '${{ github.token }}' }))).toEqual([leak]);
     expect(mutate((_, steps) => (steps[4].env = { T: '${{ secrets.GITHUB_TOKEN }}' }))).toEqual([leak]);
     expect(mutate((job) => (job.env = { GH_TOKEN: '${{ github.token }}' }))).toEqual([leak]);
+    // a checkout that keeps the token (true, or the action's default) or takes any other input
+    const kept = 'q) job lint has a checkout that is not exactly persist-credentials: false';
+    for (const inputs of [{ 'persist-credentials': true }, {}, { 'persist-credentials': false, ref: 'develop' }]) {
+      expect(mutate((_, steps) => (steps[2].with = inputs))).toEqual([kept]);
+    }
+    expect(mutate((_, steps) => delete steps[2].with)).toEqual([kept]);
     for (const permissions of [{ contents: 'read' }, { contents: 'write', statuses: 'write' }, 'write-all']) {
       expect(mutate((_, __, workflow) => (workflow.permissions = permissions))).toEqual([
         'q) the permissions of the light workflow are not exactly as pinned',

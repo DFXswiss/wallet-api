@@ -16,7 +16,8 @@
 # status on the head, `Wallet API CI / <job name> (workflow_dispatch)`: `pending` right after the head check, its result
 # in the last step, which runs after a failure and a cancel as well. A push posts none, because its check runs count.
 # Runs on GitHub-hosted runners only and reads no secret; the token may only read the repository and post commit statuses,
-# and only the two status steps receive it. Keep every run under ten minutes.
+# and of the steps that run a command only the two status steps are given it (the pinned checkout and setup-node take it
+# by the default of their input, and the checkout does not keep it). Keep every run under ten minutes.
 # test/workflow-ci-start-rule.spec.ts (part of npm test) enforces the triggers, the job gate and the concurrency below.
 
 name: Wallet API CI
