@@ -171,9 +171,11 @@ repository's `develop` and one into `main` whose head is not this repository's `
 
 A38 is the review and local CI standard. The job inventory is `.github/a38.json`. The branch scope is
 `.github/pr-guard.json`. The Hub of agent.dfx.swiss enforces A38 on pull requests into `develop`: its gate judges A38
-with the check run `agent/approval`, which replaces `A38 / report`. Draft and Ready are the author's: the Hub moves no
-pull request between them (the lifecycle runs without auto-ready, `lifecycle.auto_ready` and
-`workflow_approval.enabled` are false), and nothing returns a pull request to draft by itself.
+with the check run `agent/approval`, which replaces `A38 / report`. Who takes a pull request out of draft is defined in
+the A38 method, chapter
+[Ready and who merges](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#ready-and-who-merges). In this
+repository the lifecycle runs without auto-ready (`lifecycle.auto_ready` and `workflow_approval.enabled` are false), and
+nothing returns a pull request to draft by itself.
 `staging` and `main` are excluded: their only pull requests are the release pull requests, which carry changes that
 already passed A38 on `develop`, so the bot-opened release pull requests get no review records. The Hub reads
 `.github/pr-guard.json` from the default branch, so the exclusion of `staging` needs the default branch `develop`
@@ -183,7 +185,7 @@ No A38 guard workflow runs in this repository (ADR-871 of DFXswiss/agent, phase 
 
 This is a public repository. The trusted `.github/pr-guard.json` sets `"public_ci_on_github": true`, so a pull request
 needs no `local_ci` record: the Hub records the reason `public repository`, and the required light checks of
-`lifecycle.required_checks` are required before the author marks it Ready. The reviews, the required light checks and
+`lifecycle.required_checks` are required before it leaves draft. The reviews, the required light checks and
 a pull request without conflict stay required.
 
 Required before every merge: these npm scripts, the light checks, pass on the head of the pull request. They run in
@@ -761,8 +763,8 @@ In the workflows of this repository it means:
    Hub proves it and carries the records over. The light checks must be green at every head, and what this file asks for
    beside the reviews stays. A row of
    `docs/test-results.csv` or `docs/response-times.csv` the branch renewed before it took `develop` in stays renewed
-   when the newer row of `develop` replaced it, until the branch touches the run or the endpoint again; its own red test
-   result stays red.
+   for the checks of the two lists when the newer row of `develop` replaced it, until the branch touches the run or the
+   endpoint again; its own red test result stays red. Which row a merge of `develop` may keep is defined in that rule.
 2. The light checks are the jobs of `.github/workflows/wallet-api-ci.yml`, for a draft as well; the label `ci` is no
    condition.
 3. The heavy suites are the jobs of `.github/workflows/wallet-api-heavy.yml`, which starts only by hand. No
@@ -992,7 +994,7 @@ minutes of waiting and running) posts the failing status, the required status is
 There is no window in which such a pull request passes.
 
 On a pull request into `develop` the order is: Review 1 (draft or not, without the label `ci`), the Hub's
-dispatch, the light checks, then the Hub's judgement (`agent/approval`); the author marks the pull request Ready,
+dispatch, the light checks, then the Hub's judgement (`agent/approval`); then the pull request leaves draft,
 which starts no run.
 
 A pull request held Ready without a real light run of its head (no Review 1 for that head yet) is not merged. Check
@@ -1119,10 +1121,12 @@ The workflow is defined in the A38 method, chapters
 hold the facts of this repository. Beside the method:
 
 - Development, deployment, and switching a feature on are separate steps.
-- An AI agent, on its own and within its existing permissions, develops and tests locally, merges its feature pull
-  request into Develop and tests the feature there, then merges the release pull request from Develop into Staging
-  that the release automation opened, and tests there that the feature is really off and has no unintended effect,
-  together with regression tests of the existing functions. Then it reports to a person that the change is ready for
+- An AI agent, on its own and within its existing permissions, develops and tests locally. Once its feature pull
+  request is merged into Develop, it tests the feature there. Once the release pull request from Develop into Staging
+  that the release automation opened is merged, it runs regression tests of the existing functions there and, for a
+  feature that has a switch and is off there, tests that it is really off and has no unintended effect. Who merges the
+  two pull requests, and whether a feature has a switch, is defined in the chapters above. Then it
+  reports to a person that the change is ready for
   Production. A failed test stops it: it goes on to no further stage and reports no successful release.
 - To switch a
   feature on, the agent changes the switch line in `stg.ts` and `prd.ts` (and in `loc.ts` when the order names it),
@@ -1143,8 +1147,8 @@ this repository:
 - the branch rule of the base is satisfied, a required approval included: while a rule requires one, the agent merges
   only after a person has given it.
 
-An AI agent also merges the release pull request from `develop` into `staging` itself. That pull request carries only
-changes that already passed the conditions above on `develop`. The Hub leaves it out for A38 (`.github/pr-guard.json`
+The same chapter defines who merges the release pull request from `develop` into `staging`. That pull request
+carries only changes that already passed the conditions above on `develop`. The Hub leaves it out for A38 (`.github/pr-guard.json`
 excludes `staging`), so no review records are given for it. Its
 conditions on its final head are:
 
@@ -1156,7 +1160,7 @@ conditions on its final head are:
 
 Its light checks start by themselves, draft or not: it is the one exception of the CI start rule (section "CI start
 rule"; a run held for approval needs the approval of a maintainer with write access first). Once these light checks are green on the head and the
-conditions above are met, the agent marks the pull request ready for review and merges it. Marking a release pull
+conditions above are met, the pull request is marked ready for review and merged. Marking a release pull
 request ready for review starts no light check and no heavy suite; it starts only the signal jobs of
 `release-pr-author.yml` and `release-source-branch.yml` (their `ready_for_review` trigger, each job a few seconds, its
 exact first step "Check the release pull request" and an echo), whose completion starts `release-pr-status.yml` to read
@@ -1445,7 +1449,7 @@ That `stg.ts` and `prd.ts` set every switch alike is defined in the A38 method, 
 - Interpretation (the owner may correct it): the rule applies to the versioned
   files at every commit of every branch. An activation or deactivation pull request therefore changes the line of the
   switch in `stg.ts` and `prd.ts` together (section "Switch changes"), and the only difference left is one in time:
-  for the versioned files between the deployment of `staging` and the owner's merge into `main`, for the running
+  for the versioned files between the deployment of `staging` and a person's merge into `main`, for the running
   Production until its rollout (section "Production rollout"), and for an emergency switch-off until its follow-up
   configuration pull request (section "Emergency switch-off"). That is how a change is tested on Staging before
   Production. A difference between `stg.ts` and `prd.ts` themselves is a bug and is fixed in a pull request of its own:
