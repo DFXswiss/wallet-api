@@ -1,6 +1,8 @@
 # CI runner budget
 
-The [budget](../CONTRIBUTING.md#default-ci-budget) is 10 runner-minutes (600 seconds) per push to `develop`, `staging`
+The budget is defined in the A38 method, chapter
+[Start and budget of the checks](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#start-and-budget-of-the-checks).
+Here it is counted as 600 seconds per push to `develop`, `staging`
 or `main`, or per update of a pull request into one of them. Count **all automatic jobs** of that event, including its
 release pull request and the follow-ups that run on the default branch (`workflow_run`). Two jobs running side by side
 for three minutes each spend six runner-minutes. Scheduled sweeps are events of their own. The method is the one of

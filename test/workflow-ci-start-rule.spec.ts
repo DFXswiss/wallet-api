@@ -39,14 +39,17 @@ import {
   workflowRunContext,
 } from './workflow-ci-rule.fixtures';
 
-// The CI start rule of CONTRIBUTING.md (owner rule "No CI before Review 1"):
-// 1. on a pull request no run that takes a runner starts before a Review 1 record names its current head; the label
-//    `ci` does not lift this, and a new commit voids it until a Review 1 record names the new head;
-// 2. the Hub of agent.dfx.swiss then dispatches only the light checks (draft or not, without the label `ci`); the
+// The CI start rule of CONTRIBUTING.md. When the checks of a pull request start is defined in the A38 method:
+// https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#start-and-budget-of-the-checks
+// Which head keeps its Review 1 record is defined there as well:
+// https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#review-records
+// What this test checks in the workflows of this repository:
+// 1. no workflow starts a run that takes a runner on an ordinary pull request by itself, and the label `ci` starts none;
+// 2. the light checks take the dispatch of the Hub of agent.dfx.swiss (draft or not, without the label `ci`); the
 //    in-repository gate, the A38 guard and its event signal are retired, the Hub judges A38 with agent/approval;
 // 3. the only exception are the release pull requests of auto-release-pr.yaml (develop -> staging, staging -> main, head
 //    in this repository, opened by github-actions[bot]), which keep their light checks automatically;
-// 4. heavy suites never start automatically, only by hand (workflow_dispatch);
+// 4. the heavy workflow has only the manual start (workflow_dispatch);
 // 5. a newer commit cancels the light and heavy runs of the older one at once (cancellers, without a runner); deploy
 //    workflows keep their serialization.
 // This test reads every workflow and fails when one breaks the rule. It is part of `npm test` (the light check "Test").
@@ -1566,10 +1569,7 @@ describe('CI start rule', () => {
       'Who takes a pull request out of draft is defined in the A38 method, chapter ' +
         '[Ready and who merges](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#ready-and-who-merges).',
     );
-    expect(all).toContain(
-      'the lifecycle runs without auto-ready (`lifecycle.auto_ready` and `workflow_approval.enabled` are false), and ' +
-        'nothing returns a pull request to draft by itself.',
-    );
+    expect(all).toContain('`lifecycle.auto_ready` and `workflow_approval.enabled` are false.');
     expect(all).not.toMatch(/Draft and Ready are the author's|the author marks/);
     expect(all).not.toMatch(/Hub (?:leaves draft|sets Ready|has taken the pull request out of draft)|which sets Ready/);
     // who approves held runs until the Hub releases them (release_held_runs, ADR-871 phase 2)
