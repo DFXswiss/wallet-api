@@ -445,25 +445,29 @@ jobs:
           cache: npm
       - run: npm ci --no-audit --no-fund
       - run: npm test
-      # Reads files only and starts no test. On develop every row that would hold the release into main is red here first,
-      # by the checks of the release gate; a pull request answers only for the rows it touches (CONTRIBUTING.md, "Affected
-      # tests and response times" and "Heavy test runs"). Both lists are judged, also when the first one is red.
+      # Reads files only and starts no test. A change answers only for the rows it touches: a pull request for its change
+      # against develop, develop for what its head brought since its first parent. What is due by its age is judged on the
+      # release into main alone (CONTRIBUTING.md, "Affected tests and response times" and "Heavy test runs"). Both lists
+      # are judged, also when the first one is red.
       - name: The lists of heavy test runs and response times
         run: |
           case "${GITHUB_REF}" in
-            refs/heads/develop) base=() ;;
+            refs/heads/develop)
+              git fetch --quiet --no-tags --depth=2 origin "${GITHUB_SHA}"
+              base=HEAD^1
+              ;;
             refs/heads/staging | refs/heads/main)
               echo "Both lists are judged on the release pull request into main."
               exit 0
               ;;
             *)
               git fetch --quiet --no-tags --unshallow origin "${GITHUB_REF}" "+refs/heads/develop:refs/remotes/origin/develop"
-              base=(--base origin/develop)
+              base=origin/develop
               ;;
           esac
           code=0
-          node scripts/response-times/check.js "${base[@]}" || code=1
-          node scripts/heavy-runs/check.js "${base[@]}" || code=1
+          node scripts/response-times/check.js --base "${base}" || code=1
+          node scripts/heavy-runs/check.js --base "${base}" || code=1
           exit "${code}"
       - name: Report the result of the dispatched run
         if: always() && github.event_name == 'workflow_dispatch'

@@ -1158,7 +1158,7 @@ describe('CI start rule', () => {
     }
   });
 
-  it('judges the whole lists on develop, the touched rows of a pull request, and nothing on staging and main', () => {
+  it('judges the rows a pull request or a push to develop touches, never the whole lists, and nothing on staging and main', () => {
     const job = (readWorkflow('wallet-api-ci.yml').jobs as Record<string, Mapping>).test;
     const run = String(stepsOf(job).find((step) => String(step.name).startsWith('The lists of'))?.run);
     const dir = mkdtempSync(join(tmpdir(), 'light-lists-'));
@@ -1172,21 +1172,25 @@ describe('CI start rule', () => {
       const judge = (ref: string, red = 'none') => {
         rmSync(log, { force: true });
         const { status } = spawnSync('bash', ['-e', '-c', run], {
-          env: { PATH: `${dir}:${process.env.PATH ?? ''}`, CALLS: log, GITHUB_REF: ref, RED: red },
+          env: { PATH: `${dir}:${process.env.PATH ?? ''}`, CALLS: log, GITHUB_REF: ref, GITHUB_SHA: 'abc', RED: red },
         });
         return { status, calls: existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n') : [] };
       };
       const lists = ['scripts/response-times/check.js', 'scripts/heavy-runs/check.js'];
-      const whole = lists.map((script) => `node ${script}`);
+      // on develop what its head brought since its first parent; a row that is due by its age is the release gate's matter
+      const pushed = [
+        'git fetch --quiet --no-tags --depth=2 origin abc',
+        ...lists.map((script) => `node ${script} --base HEAD^1`),
+      ];
       const touched = [
         'git fetch --quiet --no-tags --unshallow origin refs/heads/feature +refs/heads/develop:refs/remotes/origin/develop',
         ...lists.map((script) => `node ${script} --base origin/develop`),
       ];
-      expect(judge('refs/heads/develop')).toEqual({ status: 0, calls: whole });
+      expect(judge('refs/heads/develop')).toEqual({ status: 0, calls: pushed });
       expect(judge('refs/heads/feature')).toEqual({ status: 0, calls: touched });
       // one red list is enough, and the other one is judged all the same
       for (const red of lists) {
-        expect(judge('refs/heads/develop', red)).toEqual({ status: 1, calls: whole });
+        expect(judge('refs/heads/develop', red)).toEqual({ status: 1, calls: pushed });
         expect(judge('refs/heads/feature', red)).toEqual({ status: 1, calls: touched });
       }
       for (const branch of ['staging', 'main']) {

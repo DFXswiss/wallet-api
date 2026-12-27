@@ -36,8 +36,8 @@ Here it means:
 - The list of the endpoints is `docs/response-times.csv` with the entries in `docs/response-times/`. A renewed row is a
   new file there, so two pull requests that renew one row do not conflict ([README](docs/response-times/README.md));
   `node scripts/response-times/update.js --show` prints the list. `node scripts/response-times/check.js` names the rows that are
-  due for a release, with `--base origin/develop` those of a change. The light check `Test` runs the latter on a pull
-  request and the former on `develop`, as `release gate / response times` does for the release into `main`.
+  due for a release, with `--base origin/develop` those of a change; the light check `Test` runs the latter (on `develop`
+  itself with `--base HEAD^1`) and `release gate / response times` the former.
 - `node scripts/response-times/measure.js ['<endpoint>' ... | --base <commit>]` measures them on the Postgres server of
   `ARCHITECTURE_TEST_DATABASE_URL` (its role needs `CREATEDB` and `CREATEROLE`). It names an endpoint whose test cases all end refused:
   its value comes from the log of staging or Production, `node scripts/response-times/update.js <log>`.
@@ -253,8 +253,8 @@ The rule stands in [DFXswiss/agent](https://github.com/DFXswiss/agent/blob/devel
 - Start: `node scripts/heavy-runs/run.js '<name>'`, without a name it lists the runs. It needs `npm ci` and Docker. Enter the result:
   `node scripts/heavy-runs/enter.js <log>`.
 - Check: `node scripts/heavy-runs/check.js` names the runs that are due for a release, with `--base origin/develop`
-  those of a change. The light check `Test` runs the latter on a pull request and the former on `develop`, as
-  `release gate / heavy test runs` does for the release into `main`.
+  those of a change; the light check `Test` runs the latter (on `develop` itself with `--base HEAD^1`) and
+  `release gate / heavy test runs` the former.
 - Ignore a row until a time: `node scripts/heavy-runs/enter.js --ignore '<name>' 2027-01-10T00:00:00Z`, and end it with
   `--unignore '<name>'`.
 - `lightning address registration` needs root for a line in `/etc/hosts`, `waystone acceptance` the tools of a C++ build.
@@ -590,9 +590,8 @@ configuration all run the whole light suite. The heavy tests: section
 "Heavy test runs".
 
 Stage 2, release pull request `develop` -> `staging`: the light checks only, from the push run of its head commit (the
-tip of `develop`; section "Default CI budget"). No review record, no heavy suite. On `develop` the check `Test` judges
-every row of both lists, so a red, missing or outdated row that is not ignored holds this release as well (section "The
-result of the light checks").
+tip of `develop`; section "Default CI budget"). No review record, no heavy suite. A row
+that is due only by its age does not hold this release.
 
 Stage 3, release pull request `staging` -> `main`: before every merge, on exactly its head,
 
@@ -931,16 +930,18 @@ is seen there and never first on a release pull request.
   cancelled, `error` in its last step. A job that was cancelled before it started posts nothing: the head has no status
   then, or keeps the one of an earlier run of the same head. No status and `pending` are not green, and after a
   cancelled run the link of the status tells which run it is from. A push run posts no status, because its check runs count.
-- The check `Test` also judges the two lists, by the scripts of the release gate: on a pull request the rows the change
-  touches, on `develop` every row. A red, missing or outdated row that is not ignored turns `Test` red on `develop`.
-  Renew it as sections "Affected tests and response times" and "Heavy test runs" say. On `staging` and `main` the release
-  gate judges both lists.
+- The check `Test` also judges the two lists, by the scripts of the release gate but only for the rows a change touches:
+  on a pull request its change against `develop`, on `develop` what its head changed since its first parent (a pull
+  request arrives there as one commit). A touched row that is not renewed is red; a row that is due only by its age is
+  not: only the release gate of `main` judges every row. Renew a row as sections "Affected tests and response times" and
+  "Heavy test runs" say. On `develop` such a red run is one of its own push; the next push does not repeat it.
 - The workflow's token may post commit statuses in every light job. Of the steps that run a
   command only the two pinned status steps are given it. The pinned actions `actions/checkout` and `actions/setup-node`
   receive it through the default of their input `token`; the checkout does not keep it (`persist-credentials: false`).
 
 A newer push to `develop` cancels the light run of the older commit, which then keeps cancelled checks; the run of the
-newest commit judges the content of both. Only the result of the current head counts. When the push run of that head was
+newest commit judges the content of both, but of the two lists only what the newest commit brought (the older one was
+judged on its pull request, and the release gate judges every row). Only the result of the current head counts. When the push run of that head was
 cancelled or failed for a reason outside the code (a runner, the network), re-run it:
 
 ```sh
@@ -1193,8 +1194,8 @@ when:
   result in the last one, under its own name), names the token in another step, has a checkout whose inputs are not
   exactly `persist-credentials: false`, or the workflow's permissions are not exactly `contents: read` and
   `statuses: write`;
-- the step of `Test` that judges the two lists does not take the whole lists on `develop`, the touched rows on the
-  branch of a pull request, and nothing on `staging` and `main`;
+- the step of `Test` that judges the two lists does not judge exactly the touched rows on the branch of a pull
+  request and on `develop` (since the first parent of its head), and nothing on `staging` and `main`;
 - a step of a light job has `continue-on-error` in any form;
 - a later step of a light job has an `if:` with a status function that is not exactly `success()` or a top-level
   conjunction starting with `success() &&` (`cancelled()` is refused), and is no exactly pinned cleanup step;
