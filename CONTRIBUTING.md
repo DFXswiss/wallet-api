@@ -738,10 +738,10 @@ Limits:
 
 Where two rules meet (each read so that both hold):
 
-- `CONTRIBUTING.md:20-23` and `:202-203` ("no required check"): the heavy suites stay no required check of any pull request
-  and start only by hand, apart from the nightly measuring run (section "CI start rule"); on `main` the gate's status is
+- Section "Architecture rule" and the list of the heavy suites above section "Heavy test runs" (both say "no required
+  check"): the heavy suites stay no required check of any pull request and start only by hand, apart from the nightly measuring run (section "CI start rule"); on `main` the gate's status is
   required, not a heavy suite; the gate reads the results of the heavy test runs and starts none.
-- `CONTRIBUTING.md:100-102` (release pull requests get no review records): the release review and the release
+- The paragraph on A38 ("the bot-opened release pull requests get no review records"): the release review and the release
   records are comments people write by hand and no review records, so the Hub of agent.dfx.swiss ignores them for A38.
 - Section "CI start rule", item 1 (no run before Review 1): the gate takes a runner on a pull request only for the
   release pull request `staging` -> `main` (the exception of point 5, like its signals; its light checks are the push
