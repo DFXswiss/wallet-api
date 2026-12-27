@@ -681,6 +681,8 @@ export function headCheckProblems(file: string, workflow: Mapping): string[] {
         if (!pinned && !laterStepConditionAllowed(step.if)) {
           problems.push(`n) step ${index + 2} of job ${id} runs after a failure`);
         }
+        // in any form: a red step that lets the job pass hides its result
+        if ('continue-on-error' in step) problems.push(`n) step ${index + 2} of job ${id} continues on error`);
       });
   }
   return problems;
@@ -892,6 +894,12 @@ describe('CI start rule', () => {
         value,
         problems: missing,
       });
+    }
+    // no later step may swallow its failure either, such as the one that judges the two lists
+    for (const value of [true, '${{ true }}', false]) {
+      expect(mutate((_, steps) => (steps[steps.length - 2]['continue-on-error'] = value))).toEqual([
+        expect.stringMatching(/^n\) step \d+ of job test continues on error$/),
+      ]);
     }
     expect(mutate((_, steps) => (steps[0].uses = 'actions/checkout@v4'))).toEqual([
       ...missing,

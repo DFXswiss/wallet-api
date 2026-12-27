@@ -319,8 +319,9 @@ workflow file comes from the merge commit of the pull request, whose head `stagi
 The second exception is the light checks (`wallet-api-ci.yml`): their jobs run the code of the head (`npm ci`, the build,
 the tests) with a token that has `statuses: write`, to post the result of a dispatched run. They read no secret, and no
 command of the head is given the token (section "The result of the light checks"). The residual risk is accepted, as in
-ADR-2111 of DFXswiss/agent: code of the head that got hold of the job's token could post any commit status of this
-repository, `release gate` included. The Hub therefore starts them only after Review 1, and never for a fork.
+ADR-2111 of DFXswiss/agent: code of the head that got hold of the job's token, for example by writing to `GITHUB_ENV` or
+`GITHUB_PATH` and so changing what the last step runs, could post any commit status of this repository, `release gate`
+included. The Hub therefore starts them only after Review 1, and never for a fork.
 
 The two gates of pull requests into `staging` and `main` are the commit statuses "Release PR from the bot" (the author
 is `github-actions[bot]`) and "Release source branch" (the head is `develop` of this repository for a pull request into
@@ -902,15 +903,16 @@ as `success() && ...`; with a status function only exactly `success()` or a top-
 conjunction that starts with `success() &&` (also `success() && (...)`) is allowed. Everything else is refused, such as
 `always()`, `Always()`, `failure()`, `cancelled()` (it runs after the failed check when the run is cancelled),
 `!success()`, `always() == 1` or `always() && 1 == '1'`, unless the step is an exactly pinned one; the only such step is
-the last one of each light job, which posts the result of a dispatched run and runs no code of the head. A condition that still holds `${{` or `}}` after removing one outer
+the last one of each light job, which posts the result of a dispatched run and names no code of the head. A condition that still holds `${{` or `}}` after removing one outer
 `${{ }}` around the whole value is refused in every case, also inside quotes: GitHub splits such a value into a
 `format(...)` of its parts and drops the implicit `success() &&`, so `success() && '${{ always() }}'` would run after
 the failed check.
 
 ### The result of the light checks
 
-The light checks run on the head of every pull request into `develop` and again on `develop` after every merge, so a red
-one is seen there and never first on a release pull request.
+The light checks run on the head of every pull request into `develop` that the Hub dispatches (section "The Hub starts the
+light checks" names the few it does not, such as those from a fork) and again on `develop` after every merge, so a red one
+is seen there and never first on a release pull request.
 
 | Head                                               | Run                 | Result GitHub counts                                                         |
 | -------------------------------------------------- | ------------------- | ---------------------------------------------------------------------------- |
@@ -1184,7 +1186,9 @@ when:
   result in the last one, under its own name), names the token in another step, has a checkout whose inputs are not
   exactly `persist-credentials: false`, or the workflow's permissions are not exactly `contents: read` and
   `statuses: write`;
-- the step of `Test` that judges the two lists does not take the whole lists on `develop` and the touched rows elsewhere;
+- the step of `Test` that judges the two lists does not take the whole lists on `develop`, the touched rows on the
+  branch of a pull request, and nothing on `staging` and `main`;
+- a step of a light job has `continue-on-error` in any form;
 - a later step of a light job has an `if:` with a status function that is not exactly `success()` or a top-level
   conjunction starting with `success() &&` (`cancelled()` is refused), and is no exactly pinned cleanup step;
 - a job outside the light workflow carries a required check name (Format, Lint, Build, Test, in any case), or a job of

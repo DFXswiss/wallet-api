@@ -451,7 +451,7 @@ jobs:
           case "${GITHUB_REF}" in
             refs/heads/develop) base=() ;;
             refs/heads/staging | refs/heads/main)
-              echo "The release gate of main judges both lists of the release."
+              echo "Both lists are judged on the release pull request into main."
               exit 0
               ;;
             *)

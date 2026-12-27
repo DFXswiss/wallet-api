@@ -104,7 +104,7 @@ export const lightStatusContext = (jobName: string) => `Wallet API CI / ${jobNam
  * The two status steps of a light job. GitHub counts no check run of a workflow_dispatch run on a pull request, so a
  * dispatched run reports itself: `pending` right after the head check, the job's result in the last step. The last step
  * is the one step of a light job that runs after a failure or a cancel (also after the failed head check, so a stale
- * dispatch shows as failed on the head it named); it runs no code of the head.
+ * dispatch shows as failed on the head it named); it names no code of the head.
  */
 export function lightStatusSteps(jobName: string) {
   const step = (name: string, condition: string, result: string) => ({
