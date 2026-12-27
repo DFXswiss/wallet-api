@@ -129,24 +129,24 @@ function changeSince(root, base, { text, isRow }) {
     // The code at the own measurement with the base merged in: where the code now differs, an own change followed, also
     // one that resolved a conflict by hand.
     const [rows, rowsBefore] = [rowsOf(text), rowsOf(fs.readFileSync(path.join(before, CSV), 'utf8'))];
-    const kept = touched.filter((name) => own.has(name) && rows.get(name) === rowsBefore.get(name));
+    const kept = touched.filter((name) => own.get(name)?.renewal && rows.get(name) === rowsBefore.get(name));
     const changedSince = new Map();
-    for (const { commit } of kept.map((name) => own.get(name))) {
+    for (const { commit } of kept.map((name) => own.get(name).renewal)) {
       if (!changedSince.has(commit)) {
         changedSince.set(commit, new Set(touchedBetween(extract(mergedTree(git, commit, start)), root)));
       }
     }
-    const isHeld = (name) => !changedSince.get(own.get(name).commit).has(name);
+    const isHeld = (name) => !changedSince.get(own.get(name).renewal.commit).has(name);
     return {
       touched,
       central: changed.filter((file) => CENTRAL.test(file)),
       before: fs.readFileSync(path.join(before, CSV), 'utf8'),
       own: new Map([...own].map(([name, { row }]) => [name, row])),
-      held: new Set(kept.filter(isHeld)),
+      held: new Map(kept.filter(isHeld).map((name) => [name, own.get(name).renewal.row])),
     };
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
   }
 }
 
-module.exports = { changeSince, codeByEndpoint, touchedBetween };
+module.exports = { changeSince, codeByEndpoint, mergedTree, touchedBetween };
