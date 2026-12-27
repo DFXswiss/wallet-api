@@ -145,7 +145,7 @@ function readCsv(root) {
 // The endpoints the working tree of `root` touches since it left `base`, and what of them it has not renewed.
 function judgeChange(root, base, now = Date.now()) {
   const text = readCsv(root);
-  const { touched, central, before, own, held } = changeSince(root, base, { text, isRow: isMeasured });
+  const { touched, central, before, own, held } = changeSince(root, base, { text, isRow: isMeasured, now });
   const rowsOf = (list) => new Map(list.split('\n').map((line) => [line.split(',')[0], line]));
   const rowsBefore = rowsOf(before);
   const timeIn = (row = '') => timeOf(row.split(',')[2]);
