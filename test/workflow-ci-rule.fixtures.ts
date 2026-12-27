@@ -1,8 +1,10 @@
-// The conditions of the CI start rule "No CI before Review 1" (CONTRIBUTING.md, owner rule) and a small
-// evaluator of GitHub Actions expressions, so the tests can check what a condition does for an event, not only how it
-// is written. Used by test/workflow-ci-start-rule.spec.ts and test/release-gate-main.spec.ts. The Hub of
-// agent.dfx.swiss dispatches the light checks after Review 1 and judges A38 with its check run agent/approval; the
-// in-repository gate and guard are retired.
+// The conditions by which the workflows of this repository keep the start rule of the A38 method
+// (https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#start-and-budget-of-the-checks; the facts of this
+// repository are in CONTRIBUTING.md, "CI start rule") and a small evaluator of GitHub Actions expressions, so the tests
+// can check what a condition does for an event, not only how it is written. Used by
+// test/workflow-ci-start-rule.spec.ts and test/release-gate-main.spec.ts. The Hub of agent.dfx.swiss dispatches the
+// light checks after Review 1 and judges A38 with its check run agent/approval; the in-repository gate and guard are
+// retired.
 
 export const REQUIRED_CHECK_NAMES = ['Format', 'Lint', 'Build', 'Test'];
 export const LONG_LIVED_BRANCHES = ['develop', 'staging', 'main'];

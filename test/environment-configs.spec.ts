@@ -165,9 +165,10 @@ describe('environment configuration files', () => {
     expect(keyPaths({ walletFamilies: { bitcoin: 'true' } })).toEqual(['walletFamilies.bitcoin: string']);
   });
 
-  // Staging and Production have the same feature configuration, always: a difference is a bug (owner decision of
-  // 2026-12-14; CONTRIBUTING.md, "Feature configuration", point 7). The whole configuration objects are compared,
-  // so a switch or a section added later is covered without a change here. There is no exception.
+  // That Staging and Production set every switch alike is defined in the A38 method:
+  // https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#feature-switches
+  // Here (CONTRIBUTING.md, "Staging equals Production") the whole configuration objects are compared, so a switch or a
+  // section added later is covered without a change here. There is no exception.
   it('sets every switch of stg to the value it has in prd', () => {
     expect(differingSwitches(StgEnvironment, PrdEnvironment)).toEqual([]);
   });

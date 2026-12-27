@@ -1,7 +1,9 @@
-// The default CI budget (CONTRIBUTING.md, "Default CI budget") against the recorded changes of test/ci-budget.fixtures.ts:
-// every recorded change of develop, staging, main and a feature branch keeps 600 runner-seconds with the current
-// workflows, the same changes broke it while the light workflow also ran on the release pull requests, and the
-// workflows still match the recording (no pull_request run of the light workflow).
+// The default CI budget of the A38 method
+// (https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#start-and-budget-of-the-checks), counted as
+// CONTRIBUTING.md, "Default CI budget", says, against the recorded changes of test/ci-budget.fixtures.ts: every
+// recorded change of develop, staging, main and a feature branch keeps 600 runner-seconds with the current workflows,
+// the same changes broke it while the light workflow also ran on the release pull requests, and the workflows still
+// match the recording (no pull_request run of the light workflow).
 import { readdirSync, readFileSync } from 'fs';
 import { join } from 'path';
 import { parse } from 'yaml';
