@@ -450,6 +450,17 @@ describe('--keep-production', () => {
     }
   });
 
+  test('keeps the row whenever the clock reaches the time of the record during the run', (t) => {
+    for (let jump = 0; jump < 20; jump += 1) {
+      let calls = 0;
+      t.mock.method(Date, 'now', () => Date.parse(calls++ < jump ? T1 : T2));
+      const { text } = run({ args, before: held, production, endpoints, input: input('2.000') });
+      t.mock.restoreAll();
+
+      assert.equal(text, held, `the clock moved on after ${jump} readings`);
+    }
+  });
+
   test('is refused together with --check, and named for an unknown option', () => {
     assert.throws(() => run({ args: ['--check', ...args], before: held, production, endpoints }), /no other option/);
     assert.throws(() => run({ args: ['--other'], before: held, endpoints }), /--keep-production/);

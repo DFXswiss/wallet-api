@@ -749,7 +749,7 @@ Limits:
 
 Where two rules meet (each read so that both hold):
 
-- `CONTRIBUTING.md:17-19` and `:121` ("no required check"): the heavy suites stay no required check of any pull request
+- `CONTRIBUTING.md:20-23` and `:202-203` ("no required check"): the heavy suites stay no required check of any pull request
   and start only by hand, apart from the nightly measuring run (section "CI start rule"); on `main` the gate's status is
   required, not a heavy suite; the gate reads the results of the heavy test runs and starts none.
 - `CONTRIBUTING.md:100-102` (release pull requests get no review records): the release review and the release
@@ -814,8 +814,8 @@ manually triggered workflows. Required checks remain required even when run manu
 How to count a change, job by job, and the measured pushes of `develop`, `staging` and `main`:
 [docs/ci-runner-budget.md](docs/ci-runner-budget.md).
 
-What one change starts by default (manual-only: the heavy suites and every `workflow_dispatch` start by a person;
-the sweep of `release-pr-status.yml` on `schedule` belongs to no change):
+What one change starts by default (manual-only: the heavy suites and every `workflow_dispatch` start by a person, and
+the nightly measuring run, which belongs to no change, runs the heavy suites on no runner of GitHub; the sweep of `release-pr-status.yml` on `schedule` belongs to no change):
 
 - Push to `develop`: the light checks, the DEV deploy, `auto-release-pr.yaml`; on the release pull request into
   `staging` its two signals (`Release PR author`, `Release source branch`), and as follow-up `release-pr-status.yml`.

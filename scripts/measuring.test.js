@@ -114,4 +114,13 @@ describe('measuring-time.js', () => {
   test('prints nothing when the row was not renewed', () => {
     assert.equal(measured([record('2.000', '200 GET /v1/a')], EARLIER).stdout, '');
   });
+
+  test('runs measure.js and reads the list by default, and prints nothing for an endpoint without a row', () => {
+    const script = path.join(__dirname, 'measuring-time.js');
+    const { status, stdout, stderr } = spawnSync(process.execPath, [script, 'GET /v1/none'], { encoding: 'utf8' });
+
+    assert.equal(status, 0);
+    assert.equal(stdout, '');
+    assert.equal(stderr, 'no endpoint of this service: GET /v1/none\n');
+  });
 });

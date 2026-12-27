@@ -109,9 +109,9 @@ function textOf(line) {
 
 // A day that does not exist (30 February) is moved by Date instead of refused; a time in the future could never be
 // replaced by a later record.
-function isPastTime(time) {
+function isPastTime(time, now = Date.now()) {
   const date = new Date(time);
-  return !Number.isNaN(date.getTime()) && date.toISOString() === time && date.getTime() <= Date.now();
+  return !Number.isNaN(date.getTime()) && date.toISOString() === time && date.getTime() <= now;
 }
 
 function parseRecords(text) {
@@ -143,12 +143,13 @@ const isCounted = (record) => didItsWork(record) && ['', 'opened'].includes(reco
 
 // The records without those that may not replace a value of Production over the bound: its row still holds that value, or
 // a slower one entered since, and the record is no slower than Production was, both as the file writes them. A record
-// that is not newer than its row, or whose time lies ahead, replaces nothing anyway, so it is not named either.
-function withoutKept(records, rows, production, log) {
+// that is not newer than its row, or whose time lies ahead of `now`, replaces nothing anyway, so it is not named either;
+// `renew` gets the same `now`, or a record that is ahead here and past there would replace the value.
+function withoutKept(records, rows, production, { now, log }) {
   return records.filter((record) => {
     const row = rows.get(record.endpoint);
     const real = production.get(record.endpoint);
-    if (!row || !(Number(real?.duration) > BOUND_MS) || !isCounted(record) || !isPastTime(record.measuredAt))
+    if (!row || !(Number(real?.duration) > BOUND_MS) || !isCounted(record) || !isPastTime(record.measuredAt, now))
       return true;
     const isHeld = row.measuredAt === real.measuredAt || Number(row.duration) > Number(real.duration);
     const duration = formatDuration(record.ms);
@@ -158,7 +159,7 @@ function withoutKept(records, rows, production, log) {
   });
 }
 
-function renew(rows, endpoints, records) {
+function renew(rows, endpoints, records, now = Date.now()) {
   const next = new Map(
     [...endpoints].sort(byPath).map((e) => [e, rows.get(e) ?? { duration: '', measuredAt: '', until: '' }]),
   );
@@ -168,7 +169,7 @@ function renew(rows, endpoints, records) {
   for (const record of records) {
     const row = next.get(record.endpoint);
     const isComplete = isCounted(record);
-    const isPast = isPastTime(record.measuredAt);
+    const isPast = isPastTime(record.measuredAt, now);
     if (row && isComplete && isPast) {
       // Of two records of one millisecond the slower one counts, whatever the order of the lines.
       const isSameTime = record.measuredAt === row.measuredAt;
@@ -253,7 +254,9 @@ function main(args, { file = FILE, endpoints = listEndpoints(ROOT), log = consol
     // A missing list is an error here, never no value.
     const list = path.join(path.dirname(file), PRODUCTION);
     const production = isKept ? parseCsv(fs.readFileSync(list, 'utf8')) : new Map();
-    const { rows, skipped } = renew(old, endpoints, withoutKept(records, old, production, log));
+    const read = Date.now();
+    const taken = withoutKept(records, old, production, { now: read, log });
+    const { rows, skipped } = renew(old, endpoints, taken, read);
     const after = formatCsv(rows);
     parseCsv(after); // an endpoint whose name the file cannot hold stops the run
     log(summarize(rows));
