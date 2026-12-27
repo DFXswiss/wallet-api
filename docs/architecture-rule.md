@@ -29,7 +29,7 @@ The rule, as it applies here (German wording binding, English translation below)
    Scannen und Bezahlen, beide nur für eine gescannte Lightning-Zahlung und ohne Login, Wallet-Daten oder Zahlerdaten.
    D1: after the user's confirmation the device fetches the invoice from the DFX API itself, takes the host from its
    own fixed list and the host and link id from the scanned text, and signs only on an exact match. D2: for a Lightning
-   address or an LNURL-pay of any host the device fetches the pay request from the scanned host and the invoice from
+   address or an LNURL-pay of a host outside the fixed DFX list the device fetches the pay request from the scanned host and the invoice from
    the callback that pay request names, on its origin or on another public https host, and pays exactly that invoice.
    Every other request for it stays with the sync service (see "Exceptions").
 2. Jeder Endpunkt von wallet-api liest und schreibt ausschliesslich die interne Datenbank von wallet-api. Kein Endpunkt
@@ -53,7 +53,7 @@ In English:
    device's own requests of scan to pay, both only for a Lightning payment the user scanned and without a login, wallet
    data or payer data. D1: after the user's confirmation the device fetches the invoice from the DFX API itself, takes
    the host from its own fixed list and the host and link id from the scanned text, and signs only on an exact match.
-   D2: for a Lightning address or an LNURL-pay of any host the device fetches the pay request from the scanned host and
+   D2: for a Lightning address or an LNURL-pay of a host outside the fixed DFX list the device fetches the pay request from the scanned host and
    the invoice from the callback that pay request names, on its origin or on another public https host, and pays
    exactly that invoice. Every other
    request for it stays with the sync service (see "Exceptions").
@@ -127,7 +127,7 @@ item of this list):
     of the pay request at the URL of the scanned text, then the `GET` of the callback it names, only on the same origin,
     without user info, and with only `amount` added. Host from `SPARK_LNURL_DIRECT_HOSTS` of `@dfx.swiss/wallet` per environment, the
     answers used only for the comparison with the package.
-  - **D2, Lightning addresses and LNURL-pay of any host:** the device fetches the pay request from the scanned host,
+  - **D2, Lightning addresses and LNURL-pay of a host outside the fixed DFX list:** the device fetches the pay request from the scanned host,
     fetches the invoice from the callback that pay request names, and pays exactly that invoice: the `GET` of the pay request at the host named in the scanned text and, once
     the user entered the amount, the `GET` of the callback it names with only `amount` added, to a callback URL without
     user info, on the origin of the pay request or on another host that is itself a public name over https on the

@@ -11,7 +11,7 @@ orders of the fiat balance, and granting the read-only DFX history credential, w
 balances and history included, never comes through it), and the device's own requests of scan to pay (approved
 decisions D1 and D2: after the user's confirmation the device fetches the invoice from the DFX API itself, takes
 the host from its own fixed list and the host and link id from the scanned text, and signs only on an exact match (D1);
-for a Lightning address or an LNURL-pay of any host the device fetches the pay request from the scanned host and the
+for a Lightning address or an LNURL-pay of a host outside the fixed DFX list the device fetches the pay request from the scanned host and the
 invoice from the callback that pay request names, on its origin or on another public https host
 (DFXswiss/packages#399), and pays exactly that invoice (D2)). The rule is
 [docs/architecture-rule.md](docs/architecture-rule.md). It is binding and comes before every other section here. A pull
