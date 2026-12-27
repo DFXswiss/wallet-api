@@ -14,6 +14,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { FILE, ROOT, isCounted, parseCsv, parseRecords } = require('./response-times/update');
 
+const MEASURE = path.join(__dirname, 'response-times', 'measure.js');
+
 // The line of `output` whose record gave the row its value: of two of the same millisecond the slower one.
 function lineOf(output, endpoint, measuredAt) {
   const found = output.split('\n').flatMap((line) =>
@@ -24,25 +26,25 @@ function lineOf(output, endpoint, measuredAt) {
   return found.sort((a, b) => b.ms - a.ms)[0]?.line;
 }
 
-function measure(endpoint) {
+function measure(endpoint, script) {
   const env = {
     ...process.env,
     ENVIRONMENT: 'loc',
     WALLET_SESSION_SECRET: 'measuring-run-test-secret-of-32-characters',
     ARCHITECTURE_TEST_DATABASE_URL: 'postgres://postgres:wallet@127.0.0.1:55432/postgres',
   };
-  const script = path.join(__dirname, 'response-times', 'measure.js');
   const stdio = ['ignore', 'pipe', 'inherit'];
   const { stdout } = spawnSync(process.execPath, [script, endpoint], { cwd: ROOT, encoding: 'utf8', env, stdio });
   process.stderr.write(stdout);
   return stdout;
 }
 
-module.exports = { lineOf };
-
-if (require.main === module) {
-  const endpoint = process.argv[2];
-  const output = measure(endpoint);
-  const line = lineOf(output, endpoint, parseCsv(fs.readFileSync(FILE, 'utf8')).get(endpoint)?.measuredAt);
-  if (line) console.log(line);
+function main(endpoint, { script = MEASURE, file = FILE, log = console.log } = {}) {
+  const output = measure(endpoint, script);
+  const line = lineOf(output, endpoint, parseCsv(fs.readFileSync(file, 'utf8')).get(endpoint)?.measuredAt);
+  if (line) log(line);
 }
+
+module.exports = { lineOf, main };
+
+if (require.main === module) main(process.argv[2]);

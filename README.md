@@ -24,8 +24,8 @@ on); it may be switched on only where it follows the architecture rule (the exce
 that). A lookup of a DFX payment link goes through this service, which answers from its database; only the
 sync service contacts the DFX API for it. A Lightning address or an LNURL-pay of another host is fetched by the device
 itself (D2 of the rule); this service makes no request to such a host.
-`npm run check:architecture` checks the rule; it is a heavy suite that starts only by hand (CONTRIBUTING.md, "CI start
-rule").
+`npm run check:architecture` checks the rule; it is a heavy suite that starts only by hand, apart from the nightly
+measuring run (CONTRIBUTING.md, "CI start rule").
 
 ## Where the logic lives
 

@@ -142,15 +142,17 @@ function didItsWork({ endpoint, status }) {
 const isCounted = (record) => didItsWork(record) && ['', 'opened'].includes(record.end);
 
 // The records without those that may not replace a value of Production over the bound: its row still holds that value, or
-// a slower one entered since, and the record is no slower than Production was.
+// a slower one entered since, and the record is no slower than Production was, both as the file writes them. A record
+// that is not newer than its row replaces nothing anyway, so it is not named either.
 function withoutKept(records, rows, production, log) {
   return records.filter((record) => {
     const row = rows.get(record.endpoint);
     const real = production.get(record.endpoint);
-    if (!row || !real || !isCounted(record)) return true;
+    if (!row || !(Number(real?.duration) > BOUND_MS) || !isCounted(record)) return true;
     const isHeld = row.measuredAt === real.measuredAt || Number(row.duration) > Number(real.duration);
-    if (!isHeld || record.ms > Number(real.duration)) return true;
-    log(`production value kept: ${record.endpoint}: ${row.duration} ms, test VM ${formatDuration(record.ms)} ms`);
+    const duration = formatDuration(record.ms);
+    if (!isHeld || record.measuredAt <= row.measuredAt || Number(duration) > Number(real.duration)) return true;
+    log(`production value kept: ${record.endpoint}: ${row.duration} ms, test VM ${duration} ms`);
     return false;
   });
 }
@@ -238,15 +240,18 @@ function main(args, { file = FILE, endpoints = listEndpoints(ROOT), log = consol
   const sources = args.filter((arg) => !['--check', '--keep-production'].includes(arg));
   const option = sources.find((source) => source.startsWith('-') && source !== '-');
   if (option)
-    throw new Error(`unknown option ${option}: update.js [file ...], update.js --check, --ignore or --unignore`);
-  if (isCheck && (sources.length || isKept)) throw new Error('--check takes no file');
+    throw new Error(
+      `unknown option ${option}: update.js [--keep-production] [file ...], update.js --check, --ignore or --unignore`,
+    );
+  if (isCheck && (sources.length || isKept)) throw new Error('--check takes no file and no other option');
 
   const records = sources.flatMap((source) => parseRecords(fs.readFileSync(source === '-' ? 0 : source, 'utf8')));
   const run = () => {
     const before = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : `${HEADER}\n`;
     const old = parseCsv(before);
     // A missing list is an error here, never no value.
-    const production = isKept ? parseCsv(fs.readFileSync(path.join(path.dirname(file), PRODUCTION), 'utf8')) : new Map();
+    const list = path.join(path.dirname(file), PRODUCTION);
+    const production = isKept ? parseCsv(fs.readFileSync(list, 'utf8')) : new Map();
     const { rows, skipped } = renew(old, endpoints, withoutKept(records, old, production, log));
     const after = formatCsv(rows);
     parseCsv(after); // an endpoint whose name the file cannot hold stops the run
