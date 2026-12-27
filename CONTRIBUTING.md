@@ -40,6 +40,8 @@ Here it means:
   only their 403 is measured. Only the owner adds an entry, and an entry goes as soon as its endpoint answers.
 - The rule also says when a row may be ignored until a time (its last column `ignored_until`). Set and end it with
   `node scripts/response-times/update.js --ignore '<endpoint>' 2027-01-10T00:00:00Z` and `--unignore '<endpoint>'`.
+- `.agent/measuring.json` tells the nightly measuring run of agent.dfx.swiss how to renew both lists. It names only the
+  commands above; a change of their output or of what they need changes it and `scripts/measuring-setup.sh` as well.
 
 ## Where the logic lives
 
