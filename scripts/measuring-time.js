@@ -39,10 +39,10 @@ function measure(endpoint, script) {
   return stdout;
 }
 
-function main(endpoint, { script = MEASURE, file = FILE, log = console.log } = {}) {
+function main(endpoint, { script = MEASURE, file = FILE } = {}) {
   const output = measure(endpoint, script);
   const line = lineOf(output, endpoint, parseCsv(fs.readFileSync(file, 'utf8')).get(endpoint)?.measuredAt);
-  if (line) log(line);
+  if (line) console.log(line);
 }
 
 module.exports = { lineOf, main };

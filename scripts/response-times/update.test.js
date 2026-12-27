@@ -439,12 +439,25 @@ describe('--keep-production', () => {
     assert.equal(run({ args, before: within, production: within, endpoints, input: input('2.000') }).text, renewed);
   });
 
-  test('names nothing for a refused request and for a record that is not newer than the row', () => {
-    for (const record of [`${T2} 2.000ms 401 GET /v1/b`, `${T1} 2.000ms 200 GET /v1/b`]) {
+  test('names nothing for a refused request and for a record that is no newer one of the past', () => {
+    const ahead = '2999-01-01T00:00:00.000Z';
+    for (const answered of [`${T2} 2.000ms 401`, `${T1} 2.000ms 200`, `${ahead} 2.000ms 200`]) {
+      const record = `${answered} GET /v1/b`;
       const { text, output } = run({ args, before: held, production, endpoints, input: `response-time ${record}` });
 
       assert.equal(text, held);
       assert.ok(!output.some((line) => line.startsWith('production value kept')), output.join('\n'));
+    }
+  });
+
+  test('keeps the row whenever the clock reaches the time of the record during the run', (t) => {
+    for (let jump = 0; jump < 20; jump += 1) {
+      let calls = 0;
+      t.mock.method(Date, 'now', () => Date.parse(calls++ < jump ? T1 : T2));
+      const { text } = run({ args, before: held, production, endpoints, input: input('2.000') });
+      t.mock.restoreAll();
+
+      assert.equal(text, held, `the clock moved on after ${jump} readings`);
     }
   });
 
