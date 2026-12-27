@@ -25,6 +25,7 @@ describe('scripts/response-times', () => {
     'check.test.js',
     'measure.test.js',
     'refused.test.js',
+    '../measuring.test.js',
   ])(
     'passes every case of %s',
     (file) => {

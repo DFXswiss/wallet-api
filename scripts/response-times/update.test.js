@@ -15,15 +15,16 @@ const T1 = '2026-01-01T00:00:00.001Z';
 const T2 = '2026-01-01T00:00:00.002Z';
 
 // Runs the script on a file of its own and gives its content, output and exit code.
-function run({ before, input, args, endpoints = ENDPOINTS }) {
+function run({ before, input, args, production, endpoints = ENDPOINTS }) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'response-times-'));
   try {
     const file = path.join(directory, 'response-times.csv');
     const log = path.join(directory, 'requests.log');
     if (before !== undefined) fs.writeFileSync(file, before);
     if (input !== undefined) fs.writeFileSync(log, input);
+    if (production !== undefined) fs.writeFileSync(path.join(directory, 'production-values.csv'), production);
     const output = [];
-    const code = main(args ?? (input === undefined ? [] : [log]), {
+    const code = main([...(args ?? []), ...(input === undefined ? [] : [log])], {
       file,
       endpoints,
       log: (line) => output.push(line),
@@ -393,6 +394,46 @@ test('two runs at once each renew their own row', async () => {
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
   }
+});
+
+describe('--keep-production', () => {
+  const args = ['--keep-production'];
+  const endpoints = ['GET /v1/b'];
+  const until = '2027-01-10T00:00:00Z';
+  const held = `${HEADER}\nGET /v1/b,250.0,${T1},${until}\n`;
+  const production = csv(`GET /v1/b,250.0,${T1}`);
+  const input = (ms) => `response-time ${T2} ${ms}ms 200 GET /v1/b`;
+
+  test('keeps a slow value of Production and its ignoring when the test VM was faster, and names both', () => {
+    const { code, text, output } = run({ args, before: held, production, endpoints, input: input('2.000') });
+
+    assert.equal(code, 0);
+    assert.equal(text, held);
+    assert.ok(output.includes('production value kept: GET /v1/b: 250.0 ms, test VM 2.0 ms'), output.join('\n'));
+  });
+
+  test('takes a slower value, and keeps that one too against a faster one', () => {
+    const slower = `${HEADER}\nGET /v1/b,300.0,${T2},${until}\n`;
+    const later = 'response-time 2026-01-01T00:00:00.003Z 2.000ms 200 GET /v1/b';
+
+    assert.equal(run({ args, before: held, production, endpoints, input: input('300.000') }).text, slower);
+    assert.equal(run({ args, before: slower, production, endpoints, input: later }).text, slower);
+  });
+
+  test('takes a faster value for a row that holds no value of Production', () => {
+    const renewed = csv(`GET /v1/b,2.0,${T2}`);
+
+    assert.equal(run({ args, before: held, production: csv(), endpoints, input: input('2.000') }).text, renewed);
+    assert.equal(run({ before: held, production, endpoints, input: input('2.000') }).text, renewed);
+  });
+
+  test('stops without the list of these values', () => {
+    assert.throws(() => run({ args, before: held, endpoints, input: input('2.000') }), /ENOENT/);
+  });
+
+  test('reads the committed list', () => {
+    parseCsv(fs.readFileSync(path.join(path.dirname(FILE), 'production-values.csv'), 'utf8'));
+  });
 });
 
 test('runs from the command line', () => {
