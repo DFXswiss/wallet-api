@@ -758,9 +758,8 @@ In the workflows of this repository it means:
    itself takes no runner of this repository: the Hub of agent.dfx.swiss reads the review records and judges them with
    its check run `agent/approval` (section "No run on a comment").
    Whether a review stays valid at a later head is decided only by
-   [the central rule of DFXswiss/agent](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#review-records): the
-   Hub proves it and carries the records over. The light checks must be green at every head, and what this file asks for
-   beside the reviews stays. A row of
+   [the central rule of DFXswiss/agent](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#review-records). The
+   light checks must be green at every head, and what this file asks for beside the reviews stays. A row of
    `docs/test-results.csv` or `docs/response-times.csv` the branch renewed before it took `develop` in stays renewed
    when the newer row of `develop` replaced it, until the branch touches the run or the endpoint again; its own red test
    result stays red.
@@ -837,7 +836,7 @@ The Hub dispatches exactly the workflows that `lifecycle.light_workflows` of `.g
 
 Every light job starts with the step "Check the dispatched head", before any checkout. On a dispatch, when `head` is no
 longer the head of the branch (`inputs.head != github.sha`, a commit pushed between the Hub's check and the dispatch),
-it fails with "The branch moved after the gate's check; post Review 1 for the new head." On a `pull_request` run it
+it fails with "The branch moved after the gate's check; the new head needs its own dispatch." On a `pull_request` run it
 compares, in bash and so with letter case, the pair of head and base branch (`develop` -> `staging` or `staging` ->
 `main`) and the head repository with this repository, and fails for anything else: the job condition compares these
 names without letter case, as GitHub's expressions do. The job never ends skipped there, because a skipped required
@@ -979,7 +978,7 @@ A skipped light check is never green, although GitHub reports a skipped job as s
 required check. The light workflow has no `pull_request` trigger, so no pull request gets a skipped light run of its
 own; a pull request into `staging` or `main` that is no release pull request (below) has no light run at all. A
 dispatched run whose `head` is no longer the head of the branch never ends skipped: its jobs fail in their first step
-(above), and the commit that moved the branch gets its real run after its own Review 1. A pull request whose newest
+(above), and the commit that moved the branch gets its real run from its own dispatch. A pull request whose newest
 light checks are skipped or failed gets a real `success` run before it is merged; the Hub requires `success` as well.
 
 A pull request into `staging` or `main` that is no release pull request cannot pass on skipped runs. It has no light
