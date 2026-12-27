@@ -1,15 +1,14 @@
 # Every API call of app.dfx.swiss within 100 ms
 
-This is the decision record of the rule in this repository. [CONTRIBUTING.md](../CONTRIBUTING.md) states it in its
-section "Every API call within 100 ms", and every review checks it.
+This is the decision record of this repository for the rule that the A38 method defines (section 1). The section "Every
+API call within 100 ms" of [CONTRIBUTING.md](../CONTRIBUTING.md) names its facts here, and every review checks it.
 
 ## Scope
 
 The 100 ms rule applies to app.dfx.swiss in full, and so to every call of this service that app.dfx.swiss sends. The
 API is built to be fast: the noise of CI runners never excuses a call over the bound.
 
-The rule is the one of agent.dfx.swiss, carried over as it is written there (DFXswiss/agent, rule E-87 and its
-ADR-1191, "every API call answers within 100 ms"). DFXswiss/app holds the same rule for its pages
+The history of the rule is rule E-87 and ADR-1191 of DFXswiss/agent. DFXswiss/app holds the same rule for its pages
 (`docs/100-ms-rule.md` there), and front-api holds it for the routes it answers itself (its README).
 
 ## Decision
