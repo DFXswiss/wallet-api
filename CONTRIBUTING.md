@@ -870,8 +870,8 @@ the failed check.
 - Required checks on old branches: until the remedy, no light run is dispatched for such a branch. Check runs belong
   to the commit, not to the pull request, so a check run of the same commit from another run may still show on it;
   only a run dispatched by the Hub or started by a person for that head counts. The remedy for every old branch is
-  to merge `develop` into it once (it then carries the current workflows) and give the Review 1 record for the new
-  head.
+  to merge `develop` into it once (it then carries the current workflows); whether its new head needs a new Review 1,
+  the central rule decides (item 1).
 
 - A person can start the light checks of a branch of this repository directly:
 

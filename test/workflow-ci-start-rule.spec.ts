@@ -1446,7 +1446,10 @@ describe('CI start rule', () => {
     // a non-release pull request into staging or main has no window to pass on skipped runs
     expect(prose).toContain('There is no window in which such a pull request passes.');
     // old branches: nothing dispatched, the remedy
-    expect(prose).toContain('The remedy for every old branch is to merge `develop` into it once');
+    expect(prose).toContain(
+      'The remedy for every old branch is to merge `develop` into it once (it then carries the current workflows); ' +
+        'whether its new head needs a new Review 1, the central rule decides (item 1).',
+    );
     // point 1: the review process takes no runner here; the Hub judges A38
     expect(prose).toContain(
       'The review process itself takes no runner of this repository: the Hub of agent.dfx.swiss reads the review ' +
