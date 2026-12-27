@@ -36,8 +36,8 @@ Here it means:
 - The list of the endpoints is `docs/response-times.csv` with the entries in `docs/response-times/`. A renewed row is a
   new file there, so two pull requests that renew one row do not conflict ([README](docs/response-times/README.md));
   `node scripts/response-times/update.js --show` prints the list. `node scripts/response-times/check.js` names the rows that are
-  due for a release, with `--base origin/develop` those of a change; the light check `Test` runs the latter and
-  `release gate / response times` the former.
+  due for a release, with `--base origin/develop` those of a change. The light check `Test` runs the latter on a pull
+  request and the former on `develop`, as `release gate / response times` does for the release into `main`.
 - `node scripts/response-times/measure.js ['<endpoint>' ... | --base <commit>]` measures them on the Postgres server of
   `ARCHITECTURE_TEST_DATABASE_URL` (its role needs `CREATEDB` and `CREATEROLE`). It names an endpoint whose test cases all end refused:
   its value comes from the log of staging or Production, `node scripts/response-times/update.js <log>`.
@@ -253,7 +253,8 @@ The rule stands in [DFXswiss/agent](https://github.com/DFXswiss/agent/blob/devel
 - Start: `node scripts/heavy-runs/run.js '<name>'`, without a name it lists the runs. It needs `npm ci` and Docker. Enter the result:
   `node scripts/heavy-runs/enter.js <log>`.
 - Check: `node scripts/heavy-runs/check.js` names the runs that are due for a release, with `--base origin/develop`
-  those of a change; the light check `Test` runs the latter and `release gate / heavy test runs` the former.
+  those of a change. The light check `Test` runs the latter on a pull request and the former on `develop`, as
+  `release gate / heavy test runs` does for the release into `main`.
 - Ignore a row until a time: `node scripts/heavy-runs/enter.js --ignore '<name>' 2027-01-10T00:00:00Z`, and end it with
   `--unignore '<name>'`.
 - `lightning address registration` needs root for a line in `/etc/hosts`, `waystone acceptance` the tools of a C++ build.
@@ -294,13 +295,14 @@ The workflows use GitHub-hosted runners only, never self-hosted ones: `test/work
 `npm test`) fails on a `runs-on` that is not one of its GitHub-hosted labels, because a job whose label no runner serves
 waits in the queue without an error. The same test checks that no workflow runs the retired A38 guard action. Pull
 requests from forks get no secret: the checks
-of a pull request read none, its token is read-only (but for the release gate, below), and nothing is built for deployment or published from a pull
+of a pull request read none, its token is read-only (but for the release gate, below, and the commit statuses of the
+light checks, section "The result of the light checks"), and nothing is built for deployment or published from a pull
 request; images are published only on a push to `develop`, `staging` or `main` or by `workflow_dispatch`. Every action
 from outside this repository is pinned to a full commit SHA.
 
-No workflow uses `pull_request_target`; `test/workflow-triggers.spec.ts` (part of `npm test`) fails if one does. A check
-of a pull request runs on `pull_request` with a read-only token and reads no secret. Work that needs a write permission
-or a secret is split: an unprivileged `pull_request` workflow only names the event, and a `workflow_run` workflow that
+No workflow uses `pull_request_target`; `test/workflow-triggers.spec.ts` (part of `npm test`) fails if one does. But
+for the two exceptions below, a check of a pull request has a read-only token and reads no secret, and work that needs a
+write permission or a secret is split: an unprivileged `pull_request` workflow only names the event, and a `workflow_run` workflow that
 runs from the default branch and never checks out or runs pull request code does the privileged part. The release
 statuses work this way, within the CI start rule (section "CI start rule"): `release-pr-author.yml` and
 `release-source-branch.yml` run without permissions only for the release pull requests (into `staging` or `main`, their
@@ -309,10 +311,19 @@ and `release-pr-status.yml` follows their completion through `workflow_run` (bel
 signal run. The Hub of agent.dfx.swiss reads the review records, the `local_ci` record and the light runs of a pull
 request itself; no workflow of this repository follows them.
 
-The one exception is the release gate: the job of `release-gate-main.yml` runs on `pull_request` with `statuses: write`,
-to post its statuses, and `actions: write`, to cancel its own run. It runs only for `staging` -> `main` from this
-repository, checks out the default branch, never the pull request, and runs the script from there. Its workflow file
-comes from the merge commit of the pull request, whose head `staging` holds only reviewed changes.
+The first exception is the release gate: the job of `release-gate-main.yml` runs on `pull_request` with
+`statuses: write`, to post its statuses, and `actions: write`, to cancel its own run. It runs only for `staging` ->
+`main` from this repository, checks out the default branch, never the pull request, and runs the script from there. Its
+workflow file comes from the merge commit of the pull request, whose head `staging` holds only reviewed changes.
+
+The second exception is the light checks (`wallet-api-ci.yml`): their jobs run the code of the head (`npm ci`, the build,
+the tests) with a token that has `statuses: write`, to post the result of a dispatched run. They read no secret, and no
+command of the head is given the token (section "The result of the light checks"). The residual risk is accepted, as in
+ADR-2111 of DFXswiss/agent: code of the head that got hold of the job's token, for example by writing to `GITHUB_ENV` or
+`GITHUB_PATH` and so changing what the last step runs, could post any commit status of this repository, `release gate`
+included. Such code need not have been reviewed: the Hub starts the light checks after Review 1, but without one for the
+pull requests that section "The Hub starts the light checks" names, and a person with write access can start them by
+hand. The Hub never starts them for a fork.
 
 The two gates of pull requests into `staging` and `main` are the commit statuses "Release PR from the bot" (the author
 is `github-actions[bot]`) and "Release source branch" (the head is `develop` of this repository for a pull request into
@@ -579,7 +590,9 @@ configuration all run the whole light suite. The heavy tests: section
 "Heavy test runs".
 
 Stage 2, release pull request `develop` -> `staging`: the light checks only, from the push run of its head commit (the
-tip of `develop`; section "Default CI budget"). No review record, no heavy suite.
+tip of `develop`; section "Default CI budget"). No review record, no heavy suite. On `develop` the check `Test` judges
+every row of both lists, so a red, missing or outdated row that is not ignored holds this release as well (section "The
+result of the light checks").
 
 Stage 3, release pull request `staging` -> `main`: before every merge, on exactly its head,
 
@@ -842,7 +855,8 @@ the nightly measuring run, which belongs to no change, runs the heavy suites on 
   `main` its two signals and the run of `release-gate-main.yml`, and as follow-up `release-pr-status.yml`.
 - Push to `main`: the light checks, the PRD deploy, `ensure-branches.yml`.
 - A pull request into `develop`: nothing before Review 1 (the cancellers skip their jobs); per reviewed head the light
-  checks the Hub dispatches.
+  checks the Hub dispatches. Two kinds of pull request get them without a review (section "The Hub starts the light
+  checks").
 
 A release pull request takes the push run of its head commit as its light checks; the light workflow has no
 `pull_request` trigger. Before that, every release head ran the four light jobs twice on the same tree, and the
@@ -858,7 +872,10 @@ measurements of single runs, no hard maximum: the light job Test alone took 130 
 ### The Hub starts the light checks
 
 The Hub of agent.dfx.swiss (its flow) starts the light checks after Review 1; no workflow of this repository does
-(ADR-871 of DFXswiss/agent, phase 3). When it stored the Review 1 record of the head without a merge blocker, it
+(ADR-871 of DFXswiss/agent, phase 3). Without a review it starts them for the pull request of a measuring run and for one
+that no task leads, as the A38 method says in the chapter
+[Start and budget of the checks](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#start-and-budget-of-the-checks).
+For every other pull request: when it stored the Review 1 record of the head without a merge blocker, it
 checks that the pull request is open,
 that its head branch is in this repository, that its base is exactly `develop` (a release pull request takes the push run of
 its head commit, any other base gets none), that its head branch is none of `develop`, `staging` and `main` in any letter
@@ -891,11 +908,51 @@ removed, function names in any letter case), a condition without a status functi
 as `success() && ...`; with a status function only exactly `success()` or a top-level
 conjunction that starts with `success() &&` (also `success() && (...)`) is allowed. Everything else is refused, such as
 `always()`, `Always()`, `failure()`, `cancelled()` (it runs after the failed check when the run is cancelled),
-`!success()`, `always() == 1` or `always() && 1 == '1'`, unless the step is an exactly pinned cleanup step; no light job
-has one. A condition that still holds `${{` or `}}` after removing one outer
+`!success()`, `always() == 1` or `always() && 1 == '1'`, unless the step is an exactly pinned one; the only such step is
+the last one of each light job, which posts the result of a dispatched run and names no code of the head. A condition that still holds `${{` or `}}` after removing one outer
 `${{ }}` around the whole value is refused in every case, also inside quotes: GitHub splits such a value into a
 `format(...)` of its parts and drops the implicit `success() &&`, so `success() && '${{ always() }}'` would run after
 the failed check.
+
+### The result of the light checks
+
+The light checks run on the head of every pull request into `develop` that the Hub dispatches (section "The Hub starts the
+light checks" names the few it does not, such as those from a fork) and again on `develop` after every merge, so a red one
+is seen there and never first on a release pull request.
+
+| Head                                               | Run                 | Result GitHub counts                                                         |
+| -------------------------------------------------- | ------------------- | ---------------------------------------------------------------------------- |
+| pull request into `develop`                        | dispatch by the Hub | commit statuses `Wallet API CI / <check> (workflow_dispatch)`, one per check |
+| `develop`, the release pull request into `staging` | push to `develop`   | check runs `Format`, `Lint`, `Build`, `Test`                                 |
+| `staging`, the release pull request into `main`    | push to `staging`   | check runs `Format`, `Lint`, `Build`, `Test`                                 |
+
+- GitHub does not count the check runs of a `workflow_dispatch` run on a pull request. So each light job of a dispatched
+  run posts a commit status on the head: `pending` right after its head check, `success`, `failure` or, when it was
+  cancelled, `error` in its last step. A job that was cancelled before it started posts nothing: the head has no status
+  then, or keeps the one of an earlier run of the same head. No status and `pending` are not green, and after a
+  cancelled run the link of the status tells which run it is from. A push run posts no status, because its check runs count.
+- The check `Test` also judges the two lists, by the scripts of the release gate: on a pull request the rows the change
+  touches, on `develop` every row. A red, missing or outdated row that is not ignored turns `Test` red on `develop`.
+  Renew it as sections "Affected tests and response times" and "Heavy test runs" say. On `staging` and `main` the release
+  gate judges both lists.
+- The workflow's token may post commit statuses in every light job. Of the steps that run a
+  command only the two pinned status steps are given it. The pinned actions `actions/checkout` and `actions/setup-node`
+  receive it through the default of their input `token`; the checkout does not keep it (`persist-credentials: false`).
+
+A newer push to `develop` cancels the light run of the older commit, which then keeps cancelled checks; the run of the
+newest commit judges the content of both. Only the result of the current head counts. When the push run of that head was
+cancelled or failed for a reason outside the code (a runner, the network), re-run it:
+
+```sh
+head=$(gh api repos/DFXswiss/wallet-api/git/ref/heads/develop --jq .object.sha)
+gh run list --workflow wallet-api-ci.yml --event push --commit "$head"
+gh run rerun <run id>
+```
+
+The re-run renews the check runs that the release pull request counts. A dispatch on `develop`
+(`gh workflow run wallet-api-ci.yml --ref develop -f pr=<release pull request> -f head="$head"`) runs the same checks and
+posts the commit statuses, but it renews no counted check run and cancels a push run in progress; use it only when the
+head has no push run to re-run. A renewed row is a new commit on `develop` and gets a push run of its own.
 
 ### How CI starts
 
@@ -971,7 +1028,8 @@ no `ready_for_review` trigger: neither a label nor leaving draft starts CI. The 
 `light-wallet-api-ci-release-pr:<number>` (no branch name can hold the colon, so the two never collide), stays with
 the job condition as a guard, and no trigger of the light workflow uses it.
 
-Before Review 1 no CI runs on a pull request, and no run on an A38 comment either. What still
+Before Review 1 no CI runs on a pull request (but for the light checks of the two kinds that section "The Hub starts the
+light checks" names), and no run on an A38 comment either. What still
 runs then is no pull request run: the pushes to `develop`,
 `staging` and `main` (light checks, deploys, release automation; light checks 2 to 7 minutes of wall time in the recent push runs, a deploy within 9
 minutes, the release automation within 8), the status
@@ -1131,6 +1189,13 @@ when:
   or the light workflow sets `defaults`, or the light workflow sets `env`;
 - a pinned job condition's raw value is not a single expression (no `${{` at all, or one `${{ }}` around the whole
   value without `${{` or `}}` inside);
+- a light job of a dispatched run does not post its commit status exactly as pinned (`pending` in the second step, the
+  result in the last one, under its own name), names the token in another step, has a checkout whose inputs are not
+  exactly `persist-credentials: false`, or the workflow's permissions are not exactly `contents: read` and
+  `statuses: write`;
+- the step of `Test` that judges the two lists does not take the whole lists on `develop`, the touched rows on the
+  branch of a pull request, and nothing on `staging` and `main`;
+- a step of a light job has `continue-on-error` in any form;
 - a later step of a light job has an `if:` with a status function that is not exactly `success()` or a top-level
   conjunction starting with `success() &&` (`cancelled()` is refused), and is no exactly pinned cleanup step;
 - a job outside the light workflow carries a required check name (Format, Lint, Build, Test, in any case), or a job of

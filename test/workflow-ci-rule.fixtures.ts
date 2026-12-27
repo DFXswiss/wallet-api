@@ -94,6 +94,68 @@ export const HEAD_CHECK_STEP = {
     'fi\n',
 };
 
+// The rights of the light workflow's token: read the repository, post the commit statuses below.
+export const LIGHT_PERMISSIONS = { contents: 'read', statuses: 'write' };
+
+/** The commit status a light job of a dispatched run posts on the head; no required check name and no ` / ` after one. */
+export const lightStatusContext = (jobName: string) => `Wallet API CI / ${jobName} (workflow_dispatch)`;
+
+/**
+ * The two status steps of a light job. GitHub counts no check run of a workflow_dispatch run on a pull request, so a
+ * dispatched run reports itself: `pending` right after the head check, the job's result in the last step. The last step
+ * is the one step of a light job that runs after a failure or a cancel (also after the failed head check, so a stale
+ * dispatch shows as failed on the head it named); it names no code of the head.
+ */
+export function lightStatusSteps(jobName: string) {
+  const step = (name: string, condition: string, result: string) => ({
+    name,
+    if: condition,
+    env: {
+      GH_TOKEN: '${{ github.token }}',
+      CONTEXT: lightStatusContext(jobName),
+      RESULT: result,
+      DISPATCHED_HEAD: '${{ inputs.head }}',
+      SHA: '${{ github.sha }}',
+    },
+    run: LIGHT_STATUS_RUN,
+  });
+  return {
+    pending: step('Report the dispatched run as pending', "github.event_name == 'workflow_dispatch'", 'pending'),
+    result: step(
+      'Report the result of the dispatched run',
+      "always() && github.event_name == 'workflow_dispatch'",
+      '${{ job.status }}',
+    ),
+  };
+}
+
+export const LIGHT_STATUS_RUN = [
+  'case "${RESULT}" in',
+  '  pending) state=pending description=running ;;',
+  '  success) state=success description=passed ;;',
+  '  failure) state=failure description=failed ;;',
+  '  cancelled) state=error description=cancelled ;;',
+  '  *) state=error description="unknown result" ;;',
+  'esac',
+  'sha="${SHA}"',
+  'if [[ "${DISPATCHED_HEAD}" =~ ^[0-9a-f]{40}$ ]]; then sha="${DISPATCHED_HEAD}"; fi',
+  'for try in 1 2 3; do',
+  '  if gh api -X POST "repos/${GITHUB_REPOSITORY}/statuses/${sha}" -f state="${state}" -f context="${CONTEXT}" \\',
+  '    -f description="${description}" \\',
+  '    -f target_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" > /dev/null; then',
+  '    exit 0',
+  '  fi',
+  '  if [ "${try}" -lt 3 ]; then sleep 2; fi',
+  'done',
+  'if [ "${state}" = "pending" ]; then',
+  '  echo "::warning::The commit status ${CONTEXT} (${state}) was not posted."',
+  '  exit 0',
+  'fi',
+  'echo "::error::The commit status ${CONTEXT} (${state}) was not posted; the head may keep a pending status."',
+  'exit 1',
+  '',
+].join('\n');
+
 /**
  * The first step of every release-only signal job (release-pr-author.yml, release-source-branch.yml):
  * the job condition compares the branch names without letter case, so a same-repo head `Develop` into staging would run
