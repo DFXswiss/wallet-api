@@ -107,7 +107,7 @@ function mergedTree(git, ours, theirs) {
 // list as the base has it, the rows the branch measured itself, and the touched endpoints that have the row of the base in
 // `text`, the list as it is now, and whose code is still what the
 // branch measured, apart from what the base brought.
-function changeSince(root, base, { text, isRow }) {
+function changeSince(root, base, { text, isRow, now }) {
   const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
   const start = git('merge-base', base, 'HEAD').trim();
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'response-times-'));
@@ -126,30 +126,30 @@ function changeSince(root, base, { text, isRow }) {
     const before = extract(start);
     const changed = git('diff', '--name-only', '--no-renames', '-z', start).split('\0');
     const touched = touchedBetween(before, root);
-    const own = ownRows(git, { form: TIMES, base: start, file: CSV, timeAt: 2, columns: 3, isRow });
+    const own = ownRows(git, { form: TIMES, base: start, file: CSV, timeAt: 2, columns: 3, isRow, now });
 
     // The code at the own measurement with the base merged in: where the code now differs, an own change followed, also
     // one that resolved a conflict by hand.
     const listBefore = readList(TIMES, path.join(before, CSV));
     const [rows, rowsBefore] = [rowsOf(text), rowsOf(listBefore)];
-    const kept = touched.filter((name) => own.has(name) && rows.get(name) === rowsBefore.get(name));
+    const kept = touched.filter((name) => own.get(name)?.renewal && rows.get(name) === rowsBefore.get(name));
     const changedSince = new Map();
-    for (const { commit } of kept.map((name) => own.get(name))) {
+    for (const { commit } of kept.map((name) => own.get(name).renewal)) {
       if (!changedSince.has(commit)) {
         changedSince.set(commit, new Set(touchedBetween(extract(mergedTree(git, commit, start)), root)));
       }
     }
-    const isHeld = (name) => !changedSince.get(own.get(name).commit).has(name);
+    const isHeld = (name) => !changedSince.get(own.get(name).renewal.commit).has(name);
     return {
       touched,
       central: changed.filter((file) => CENTRAL.test(file)),
       before: listBefore,
       own: new Map([...own].map(([name, { row }]) => [name, row])),
-      held: new Set(kept.filter(isHeld)),
+      held: new Map(kept.filter(isHeld).map((name) => [name, own.get(name).renewal.row])),
     };
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
   }
 }
 
-module.exports = { changeSince, codeByEndpoint, touchedBetween };
+module.exports = { changeSince, codeByEndpoint, mergedTree, touchedBetween };

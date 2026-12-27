@@ -272,37 +272,49 @@ async function main(args, options = {}) {
   return code;
 }
 
-// The newest row of each name the branch itself entered into the list `file` (its entries included, `form` says which
-// list) since it left `base`, with the commit that
-// entered it first: a row that is not older than the one of any parent of its commit, and none the base ever had. A
-// merge of the base keeps the newer row of the two, so a branch that renewed a row before it took a newer one in has
-// renewed it all the same. Rows are compared without `ignored_until`: two results of the same second are two, and of
-// those a red one counts. Only a result counts that is newer than the one the base had when the branch left it last, or
-// a red one of the same second.
+// The newest result of each name the branch itself entered into the list `file` since it left `base`: a row that no
+// parent of its commit holds, and none the base ever had. The entries beside the file count with it, and `form` says
+// which list it is. A list may hold a name twice, so every row is judged by itself. Rows are compared without
+// `ignored_until`: two results of the same time are two, and of those the worse one counts, a red run or the slower
+// measurement. `renewal` is the newest of them, with the commit that entered it first, that is newer than the row the
+// base had when the branch left it last: a merge of the base keeps the newer row of the two, so a branch that renewed a
+// row before it took a newer one in has renewed it all the same. A result that is no newer renews nothing, but it still
+// counts as what the branch found, above all a red run or a slow measurement. A result of the future is none: it
+// neither renews a row nor clears an earlier result.
 // `isRow` tells a readable result, `timeAt` is the column of the time, `columns` the number of columns before
 // `ignored_until`, and `git` runs a command of git in the repository.
-function ownRows(git, { form, base, head = 'HEAD', file, timeAt, columns, isRow }) {
-  const commits = (...args) =>
-    git('log', '--full-history', '--format=%H %P', ...args, '--', file, folderOf(file))
+function ownRows(git, { form, base, head = 'HEAD', file, timeAt, columns, isRow, now = Date.now() }) {
+  // The commits of a log, each as a list of the parts of `format`, the newest first.
+  const commits = (format, ...args) =>
+    git('log', `--format=${format}`, ...args)
       .split('\n')
       .filter(Boolean)
       .map((line) => line.trim().split(' '));
-  const timeOf = (row = '') => row.split(',')[timeAt] ?? '0';
-  const resultOf = (row = '') => row.split(',').slice(0, columns).join(',');
-  const isRed = (row) => Number(resultOf(row).split(',')[4] === 'fail');
-  const byAge = (a, b) => timeOf(a).localeCompare(timeOf(b)) || isRed(a) - isRed(b);
+  const nameOf = (row) => row.split(',')[0];
+  const timeOf = (row) => row.split(',')[timeAt];
+  const resultOf = (row) => row.split(',').slice(0, columns).join(',');
+  // The columns are `test,last_run,duration_seconds,cpu_cores,result` or `endpoint,duration_ms,measured_at`.
+  const badness = (row) => {
+    const cells = row.split(',');
+    return timeAt === 1 ? Number(cells[4] === 'fail') : Number(cells[1]);
+  };
+  const byTime = (a, b) => timeOf(a).localeCompare(timeOf(b));
+
+  // The first commit of a shallow clone hides its parents, so nothing tells which rows the base had before it. Only a
+  // branch that is younger than every such commit cannot have copied one of them; any other cannot be judged.
+  const isCut = (commit) => /^tree .*\nparent /.test(git('cat-file', 'commit', commit));
+  const start = Math.min(...commits('%ct', `${base}..${head}`).map(([time]) => Number(time)));
+  const roots = commits('%H %ct', '--max-parents=0', head);
+  if (roots.some(([commit, time]) => Number(time) >= start && isCut(commit)))
+    throw new Error('the history is cut after the first commit of the branch: run git fetch --unshallow');
+
   const tables = new Map();
   const rowsAt = (commit) => {
     if (!tables.has(commit)) {
-      // Of two rows with one name the last of this order stands: the newer one, and a red one of the same second.
-      const rows = listAt(form, git, commit, file).split('\n').filter(isRow).sort(byAge);
-      tables.set(commit, new Map(rows.map((row) => [row.split(',')[0], row])));
+      tables.set(commit, listAt(form, git, commit, file).split('\n').filter(isRow));
     }
     return tables.get(commit);
   };
-  // The first commit of a shallow clone hides its parents: nothing tells what it entered.
-  const isCut = ([commit, parent]) => !parent && /^tree .*\nparent /.test(git('cat-file', 'commit', commit));
-
   // The rows the base had when the branch left it last; without a common commit nothing tells what is new.
   const leftWith = (commit) => {
     try {
@@ -313,42 +325,29 @@ function ownRows(git, { form, base, head = 'HEAD', file, timeAt, columns, isRow 
   };
 
   const entered = [];
-  for (const [commit, ...parents] of commits(`${base}..${head}`).filter((line) => !isCut(line))) {
+  const lists = [file, folderOf(file)];
+  for (const [commit, ...parents] of commits('%H %P', '--full-history', `${base}..${head}`, '--', ...lists)) {
     const left = leftWith(commit);
-    for (const [name, row] of left ? rowsAt(commit) : []) {
-      if (byAge(row, left.get(name)) <= 0) continue;
-      const olds = parents.map((parent) => rowsAt(parent).get(name));
-      if (olds.every((old) => timeOf(row) >= timeOf(old) && resultOf(row) !== resultOf(old))) {
-        entered.push({ name, row, commit });
-      }
+    const olds = new Set(parents.flatMap(rowsAt).map(resultOf));
+    for (const row of left ? rowsAt(commit) : []) {
+      if (olds.has(resultOf(row)) || Date.parse(timeOf(row)) > now) continue;
+      const isNewer = left.every((old) => nameOf(old) !== nameOf(row) || byTime(row, old) > 0);
+      entered.push({ row, commit, isNewer });
     }
   }
   if (!entered.length) return new Map();
   // The last one stands. The log names the newest commit first, so of equal rows that is the oldest commit.
-  entered.sort((a, b) => byAge(a.row, b.row));
+  entered.sort((a, b) => byTime(a.row, b.row) || badness(a.row) - badness(b.row));
   // Every line a commit of the base ever added to the list or in an entry, whatever the dates of the commits say.
-  const patches = git(
-    'log',
-    '--full-history',
-    '-m',
-    '-p',
-    '--unified=0',
-    '--text',
-    '--no-color',
-    '--no-ext-diff',
-    '--no-textconv',
-    '--no-renames',
-    '--format=',
-    base,
-    '--',
-    file,
-    folderOf(file),
-  );
+  const diff = ['-m', '-p', '--unified=0', '--text', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames'];
+  const patches = git('log', '--full-history', ...diff, '--format=', base, '--', ...lists);
   const lines = patches.split('\n').filter((line) => line.startsWith('+'));
   const ofBase = new Set(lines.map((line) => resultOf(csvLineOf(form, line.slice(1)))));
-  return new Map(
-    entered.filter(({ row }) => !ofBase.has(resultOf(row))).map(({ name, row, commit }) => [name, { row, commit }]),
-  );
+  const own = new Map();
+  for (const { row, commit, isNewer } of entered.filter((entry) => !ofBase.has(resultOf(entry.row)))) {
+    own.set(nameOf(row), { row, renewal: isNewer ? { row, commit } : own.get(nameOf(row))?.renewal });
+  }
+  return own;
 }
 
 module.exports = {

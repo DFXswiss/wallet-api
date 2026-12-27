@@ -143,13 +143,13 @@ const readCsv = (root) => readList(TIMES, path.join(root, 'docs', 'response-time
 // The endpoints the working tree of `root` touches since it left `base`, and what of them it has not renewed.
 function judgeChange(root, base, now = Date.now()) {
   const text = readCsv(root);
-  const { touched, central, before, own, held } = changeSince(root, base, { text, isRow: isMeasured });
+  const { touched, central, before, own, held } = changeSince(root, base, { text, isRow: isMeasured, now });
   const rowsOf = (list) => new Map(list.split('\n').map((line) => [line.split(',')[0], line]));
   const rowsBefore = rowsOf(before);
   const timeIn = (row = '') => timeOf(row.split(',')[2]);
   // A merge of the base keeps the newer row of the two. When that is the one of the base, the branch has renewed its row
   // all the same: with its own measurement, which is no newer and after which it changed the endpoint no more.
-  const isKept = (endpoint) => held.has(endpoint) && timeIn(own.get(endpoint)) <= timeIn(rowsBefore.get(endpoint));
+  const isKept = (endpoint) => held.has(endpoint) && timeIn(held.get(endpoint)) <= timeIn(rowsBefore.get(endpoint));
   // NaN: the base has no time.
   const timeBefore = (endpoint) => (timeIn(rowsBefore.get(endpoint)) || 0) - Number(isKept(endpoint));
   const result = judge(text, touched, now, timeBefore);

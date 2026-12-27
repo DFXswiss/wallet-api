@@ -875,8 +875,8 @@ the failed check.
 - Required checks on old branches: until the remedy, no light run is dispatched for such a branch. Check runs belong
   to the commit, not to the pull request, so a check run of the same commit from another run may still show on it;
   only a run dispatched by the Hub or started by a person for that head counts. The remedy for every old branch is
-  to merge `develop` into it once (it then carries the current workflows) and give the Review 1 record for the new
-  head.
+  to merge `develop` into it once (it then carries the current workflows); whether its new head needs a new Review 1,
+  the central rule decides (item 1).
 
 - A person can start the light checks of a branch of this repository directly:
 
@@ -1026,6 +1026,12 @@ gh workflow run wallet-api-heavy.yml --ref <branch>
 or in GitHub under Actions -> "Wallet API heavy suites" -> Run workflow, choosing the branch. A newer start for the same
 branch, and a newer commit of the branch, cancel the older run. Locally they run as `npm run check:architecture`, `npm run test:sync` and
 `npm run test:spark` against a Postgres database (docs/architecture-rule.md, docs/sync-service.md).
+
+Before a heavy suite is started by hand, or a person is asked to start one, the newest run of the same suite without the
+change is checked. If that run is red, the suite starts only when the fixes for its failures are in the exact commit to
+be tested: a fix merged into `develop` that the branch does not contain is no fix, and neither is an open draft.
+Otherwise the run does not start; the fixes go into the branch first. A run whose red result is known in advance proves
+nothing and holds runners that other pull requests wait for.
 
 Release pull requests are opened as drafts by `auto-release-pr.yaml` as `github-actions[bot]`. Their light checks are
 the push run of `wallet-api-ci.yml` of the head branch (`develop` or `staging`) on the head commit, draft or not (no

@@ -8,7 +8,7 @@ const path = require('node:path');
 const { test } = require('node:test');
 const { main } = require('./check');
 const { listEndpoints } = require('./routes');
-const { codeByEndpoint } = require('./touched');
+const { codeByEndpoint, mergedTree } = require('./touched');
 const { ROOT } = require('./update');
 
 const HEADER = 'endpoint,duration_ms,measured_at\n';
@@ -156,7 +156,8 @@ test('a measurement of the branch counts after it took a newer one of the base i
 
 test('it counts only when the merge kept the row of the base', () => {
   // The own older row, one between the two and one older than both.
-  for (const kept of ['10', '15', '05']) assert.equal(takeIn({ mine: '10', kept }), 1, kept);
+  for (const kept of ['10', '05']) assert.equal(takeIn({ mine: '10', kept }), 1, kept);
+  assert.equal(takeIn({ mine: '10', duration: '6.0', kept: '15' }), 1);
   // The row of the base put back in the place of the own newer one.
   assert.equal(takeIn({ mine: '10', kept: '01', isLinear: true }), 1);
 });
@@ -183,6 +184,16 @@ test('a new endpoint is touched', () => {
   const added = change({ 'src/a/a.controller.ts': [`@Get('two')`, `@Get('new') three() {}\n@Get('two')`] });
   assert.deepEqual(added.due, ['GET /v1/a/new']);
   assert.match(added.text, /GET \/v1\/a\/new: without a row/);
+});
+
+test('a merge git cannot make is an error, one with a conflict is none', () => {
+  const failing = (status, stdout) => () => {
+    throw Object.assign(new Error(`exit code ${status}`), { status, stdout });
+  };
+  const tree = 'a'.repeat(40);
+  assert.equal(mergedTree(failing(1, `${tree}\nCONFLICT\n`), 'ours', 'theirs'), tree);
+  assert.throws(() => mergedTree(failing(128, `${tree}\n`), 'ours', 'theirs'), /exit code 128/);
+  assert.throws(() => mergedTree(failing(1, 'no tree\n'), 'ours', 'theirs'), /exit code 1/);
 });
 
 test('further steps, other functions, comments and layout touch nothing', () => {

@@ -96,12 +96,16 @@ function touchedBy(definition, changed) {
 function judgeTouched(definition, text, base, root, now) {
   const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8', maxBuffer: 1 << 28 });
   const list = (output) => output.split('\0').filter(Boolean);
-  // The row at a commit; a commit before the list exists has none.
+  // The rows of a run at a commit, more than one in a list that holds it twice; a commit before the list exists has none.
   const lists = new Map();
-  const rowAt = (commit, name) => {
-    if (!lists.has(commit)) lists.set(commit, rowsOf(listAt(TESTS, git, commit, FILE)));
-    return lists.get(commit).get(name);
+  const rowsAt = (commit, name) => {
+    if (!lists.has(commit)) lists.set(commit, listAt(TESTS, git, commit, FILE).split('\n').map(partsOf));
+    return lists
+      .get(commit)
+      .filter((it) => it.name === name)
+      .map(({ row }) => row);
   };
+  const rowAt = (commit, name) => rowsAt(commit, name).at(-1);
   const timeOf = (row) => Date.parse(row?.split(',')[1]) || 0;
 
   const from = git('merge-base', base, 'HEAD').trim();
@@ -122,7 +126,7 @@ function judgeTouched(definition, text, base, root, now) {
   const ofBase = git('log', '--full-history', '--format=%H', `${from}..${base}`, '--', FILE, folderOf(FILE))
     .split('\n')
     .filter(Boolean);
-  const own = ownRows(git, { form: TESTS, base: from, file: FILE, timeAt: 1, columns: 5, isRow: isReadable });
+  const own = ownRows(git, { form: TESTS, base: from, file: FILE, timeAt: 1, columns: 5, isRow: isReadable, now });
   const isOf = (name) => (file) => runsOf(definition, file).includes(name);
   const open = [...list(git('diff', ...names, 'HEAD')), ...added];
 
@@ -130,9 +134,10 @@ function judgeTouched(definition, text, base, root, now) {
   // result entered again later is still that of the first time, so every commit that entered it must hold them.
   const isRenewed = (name, row) => {
     // A result of the base is no own one, also when it was taken over without a merge.
-    if (timeOf(row) <= timeOf(rowAt(from, name)) || ofBase.some((hash) => rowAt(hash, name) === row)) return false;
+    if (timeOf(row) <= timeOf(rowAt(from, name)) || ofBase.some((hash) => rowsAt(hash, name).includes(row)))
+      return false;
     // An own result stands until a newer one is entered, above all a red one.
-    const earlier = commits.filter(({ files }) => files.some(isList)).map(({ hash }) => rowAt(hash, name));
+    const earlier = commits.filter(({ files }) => files.some(isList)).flatMap(({ hash }) => rowsAt(hash, name));
     if (earlier.some((other) => other !== row && timeOf(other) >= timeOf(row) && timeOf(other) <= now)) return false;
     // Not committed yet: it is new unless a commit held it before.
     if (row !== rowAt('HEAD', name)) return !earlier.includes(row);
@@ -143,7 +148,9 @@ function judgeTouched(definition, text, base, root, now) {
     const changes = commits.filter(({ files }) => files.some(isOf(name)));
     const entered = commits.filter(
       ({ hash, parents, files }) =>
-        files.some(isList) && rowAt(hash, name) === row && !parents.some((parent) => rowAt(parent, name) === row),
+        files.some(isList) &&
+        rowsAt(hash, name).includes(row) &&
+        !parents.some((parent) => rowsAt(parent, name).includes(row)),
     );
     const holdsAll = ({ hash }) => {
       const held = git('rev-list', `${from}..${hash}`).split('\n');
@@ -153,11 +160,13 @@ function judgeTouched(definition, text, base, root, now) {
   };
 
   // A merge of the base keeps the newer row of the two. When that is the one of the base, the branch has renewed its row
-  // all the same: with its own newest result, which is green and no newer and holds every own change.
+  // all the same: with a green result of its own that is no newer and holds every own change, and no red one after it.
   const isKept = (name, row) => {
     if (row !== rowAt(from, name) || row !== rowAt('HEAD', name) || open.some(isOf(name))) return false;
-    const mine = own.has(name) && partsOf(own.get(name).row).row;
-    return Boolean(mine) && !redOf(mine) && timeOf(mine) <= timeOf(row) && isHeld(name, mine);
+    const mine = own.get(name);
+    if (!mine?.renewal || [mine, mine.renewal].some((it) => redOf(partsOf(it.row).row))) return false;
+    const renewal = partsOf(mine.renewal.row).row;
+    return timeOf(renewal) <= timeOf(row) && isHeld(name, renewal);
   };
 
   const due = [...touched.keys()].flatMap((name) => {
