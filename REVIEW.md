@@ -22,10 +22,10 @@ Check every pull request for each of these points; each one that is not met is a
 4. HTTP, RPC, and socket clients, provider settings, and provider credentials exist only in `src/sync/` and in the sync
    container. Code outside `src/sync/` does not import `src/sync/`. Adding a package or Node.js module to the allow list
    of `test/architecture/no-outbound-clients.spec.ts` needs the same review as a change of the rule.
-5. The light checks of CONTRIBUTING.md passed on the head of the pull request before it is merged. By the CI start rule
-   ("No CI before Review 1") they start only after the Review 1 record for that head, so a review finds none yet and
-   that is no defect; a skipped light check is no evidence that it passed. A pull request whose newest light checks
-   are skipped or missing must not be merged: it first gets a real `success` run. `npm run check:architecture` and
+5. When the light checks of CONTRIBUTING.md start and what a merge needs of them is defined in the A38 method, chapters
+   [Start and budget of the checks](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#start-and-budget-of-the-checks)
+   and [Ready and who merges](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#ready-and-who-merges).
+   `npm run check:architecture` and
    `npm run test:sync` ("Architecture" and "Sync tests" of `.github/workflows/wallet-api-heavy.yml`) are heavy suites
    that start only by hand (CONTRIBUTING.md, "CI start rule") and are no required check; when one was started for the
    head, a failure is a defect.
