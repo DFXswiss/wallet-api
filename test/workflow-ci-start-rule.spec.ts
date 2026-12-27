@@ -708,7 +708,9 @@ export function statusStepProblems(file: string, workflow: Mapping): string[] {
     if (JSON.stringify(steps[steps.length - 1]) !== JSON.stringify(result)) {
       problems.push(`q) job ${id} does not post its result last`);
     }
-    if (/github\.token|GITHUB_TOKEN/i.test(JSON.stringify([job.env, steps[0], ...steps.slice(2, -1)]))) {
+    // by name, by an index (`github['token']`) or with the whole context (`toJSON(github)`)
+    const named = /GITHUB_TOKEN|\b(github|secrets)\s*(\.\s*token\b|\[|\))/i;
+    if (named.test(JSON.stringify([job.env, steps[0], ...steps.slice(2, -1)]))) {
       problems.push(`q) job ${id} gives the token to another step`);
     }
     // the checkout must not leave the token in .git/config, where the code of the head could read it
@@ -1063,7 +1065,17 @@ describe('CI start rule', () => {
     expect(mutate((job) => (job.name = 'Test'))).toEqual([noPending, noResult]);
     const leak = 'q) job lint gives the token to another step';
     expect(mutate((_, steps) => (steps[4].env = { GH_TOKEN: '${{ github.token }}' }))).toEqual([leak]);
-    expect(mutate((_, steps) => (steps[4].env = { T: '${{ secrets.GITHUB_TOKEN }}' }))).toEqual([leak]);
+    for (const value of [
+      '${{ secrets.GITHUB_TOKEN }}',
+      "${{ github['token'] }}",
+      '${{ toJSON(github) }}',
+      '${{ toJSON( secrets ) }}',
+    ]) {
+      expect({ value, problems: mutate((_, steps) => (steps[4].env = { T: value })) }).toEqual({
+        value,
+        problems: [leak],
+      });
+    }
     expect(mutate((job) => (job.env = { GH_TOKEN: '${{ github.token }}' }))).toEqual([leak]);
     // a checkout that keeps the token (true, or the action's default) or takes any other input
     const kept = 'q) job lint has a checkout that is not exactly persist-credentials: false';

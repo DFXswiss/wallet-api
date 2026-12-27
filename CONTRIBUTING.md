@@ -321,7 +321,9 @@ the tests) with a token that has `statuses: write`, to post the result of a disp
 command of the head is given the token (section "The result of the light checks"). The residual risk is accepted, as in
 ADR-2111 of DFXswiss/agent: code of the head that got hold of the job's token, for example by writing to `GITHUB_ENV` or
 `GITHUB_PATH` and so changing what the last step runs, could post any commit status of this repository, `release gate`
-included. The Hub therefore starts them only after Review 1, and never for a fork.
+included. Such code need not have been reviewed: the Hub starts the light checks after Review 1, but without one for the
+pull requests that section "The Hub starts the light checks" names, and a person with write access can start them by
+hand. The Hub never starts them for a fork.
 
 The two gates of pull requests into `staging` and `main` are the commit statuses "Release PR from the bot" (the author
 is `github-actions[bot]`) and "Release source branch" (the head is `develop` of this repository for a pull request into
@@ -853,7 +855,8 @@ the nightly measuring run, which belongs to no change, runs the heavy suites on 
   `main` its two signals and the run of `release-gate-main.yml`, and as follow-up `release-pr-status.yml`.
 - Push to `main`: the light checks, the PRD deploy, `ensure-branches.yml`.
 - A pull request into `develop`: nothing before Review 1 (the cancellers skip their jobs); per reviewed head the light
-  checks the Hub dispatches.
+  checks the Hub dispatches. Two kinds of pull request get them without a review (section "The Hub starts the light
+  checks").
 
 A release pull request takes the push run of its head commit as its light checks; the light workflow has no
 `pull_request` trigger. Before that, every release head ran the four light jobs twice on the same tree, and the
@@ -869,7 +872,10 @@ measurements of single runs, no hard maximum: the light job Test alone took 130 
 ### The Hub starts the light checks
 
 The Hub of agent.dfx.swiss (its flow) starts the light checks after Review 1; no workflow of this repository does
-(ADR-871 of DFXswiss/agent, phase 3). When it stored the Review 1 record of the head without a merge blocker, it
+(ADR-871 of DFXswiss/agent, phase 3). Without a review it starts them for the pull request of a measuring run and for one
+that no task leads, as the A38 method says in the chapter
+[Start and budget of the checks](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#start-and-budget-of-the-checks).
+For every other pull request: when it stored the Review 1 record of the head without a merge blocker, it
 checks that the pull request is open,
 that its head branch is in this repository, that its base is exactly `develop` (a release pull request takes the push run of
 its head commit, any other base gets none), that its head branch is none of `develop`, `staging` and `main` in any letter
@@ -1022,7 +1028,8 @@ no `ready_for_review` trigger: neither a label nor leaving draft starts CI. The 
 `light-wallet-api-ci-release-pr:<number>` (no branch name can hold the colon, so the two never collide), stays with
 the job condition as a guard, and no trigger of the light workflow uses it.
 
-Before Review 1 no CI runs on a pull request, and no run on an A38 comment either. What still
+Before Review 1 no CI runs on a pull request (but for the light checks of the two kinds that section "The Hub starts the
+light checks" names), and no run on an A38 comment either. What still
 runs then is no pull request run: the pushes to `develop`,
 `staging` and `main` (light checks, deploys, release automation; light checks 2 to 7 minutes of wall time in the recent push runs, a deploy within 9
 minutes, the release automation within 8), the status
