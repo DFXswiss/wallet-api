@@ -96,13 +96,14 @@ describe('renewing the file', () => {
         `response-time ${T2} 1.0ms 600 POST /v1/b`,
         'response-time 2026-02-30T00:00:00.000Z 1.0ms 200 POST /v1/b',
         'response-time 9999-12-31T23:59:59.999Z 1.0ms 200 POST /v1/b',
+        'response-time 2026-13-01T00:00:00.000Z 1.0ms 200 POST /v1/b',
       ].join('\n'),
     });
 
     assert.equal(text, csv('GET /v1/a/{id},0,0', 'GET /v1/b,0,0', `POST /v1/b,1.0,${T1}`));
     assert.deepEqual(output, [
       '3 endpoints, 1 measured, 0 over 100 ms',
-      '9 records read, not taken: 5 refused, failed, aborted or streamed, 1 without a row, 2 with a time that does not exist or is to come',
+      '10 records read, not taken: 5 refused, failed, aborted or streamed, 1 without a row, 3 with a time that does not exist or is to come',
     ]);
   });
 
@@ -235,6 +236,12 @@ describe('--check', () => {
     assert.equal(withoutFile.code, 1);
     assert.equal(withoutFile.text, undefined);
     assert.match(withoutFile.output[1], /is not current/);
+  });
+
+  test('refuses a row whose month does not exist', () => {
+    const before = csv('GET /v1/a/{id},0,0', 'GET /v1/b,7.0,2026-13-01T00:00:00.000Z', 'POST /v1/b,0,0');
+
+    assert.throws(() => run({ before, args: ['--check'] }), /not a row: GET \/v1\/b/);
   });
 
   test('takes no file', () => {
