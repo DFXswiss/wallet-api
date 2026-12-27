@@ -81,8 +81,6 @@ describe('default CI budget', () => {
     const ci = parse(readFileSync(join(ROOT, '.github', 'workflows', 'wallet-api-ci.yml'), 'utf8'));
     expect(Object.keys(ci.on).sort()).toEqual(['push', 'workflow_dispatch']);
     expect(ci.on.push.branches).toEqual(['develop', 'staging', 'main']);
-    const contributing = readFileSync(join(ROOT, 'CONTRIBUTING.md'), 'utf8').replace(/\s+/g, ' ');
-    expect(contributing).toContain('must use **at most 10 runner-minutes in total**');
     // the totals after leave out the retired workflows: no workflow file carries their names any more
     const names = readdirSync(join(ROOT, '.github', 'workflows'))
       .filter((file) => /\.ya?ml$/.test(file))

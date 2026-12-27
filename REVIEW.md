@@ -64,21 +64,19 @@ Check every pull request for each of these points; each one that is not met is a
 
 ## Every API call within 100 ms
 
-See CONTRIBUTING.md, "Every API call within 100 ms", and [docs/100-ms-rule.md](docs/100-ms-rule.md). Each of these is a
-defect:
+The rule is defined in the A38 method, chapter
+[Response times](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#response-times); the facts of this
+repository are in CONTRIBUTING.md, "Every API call within 100 ms", and [docs/100-ms-rule.md](docs/100-ms-rule.md). Each of
+these is a defect as well:
 
 1. A pull request that adds or changes a call, or a statement behind it, without figures that show every single request
    holds 100 ms at a volume like production's; figures from an empty or small database are no proof.
-2. A higher bound, an exemption not decided by the owner, or a slow request explained with the test machine.
+2. An exemption not decided by the owner.
 
 ## Switch changes
 
-Switching a feature on or off is a one-line change (CONTRIBUTING.md, "Switch changes"). Each of these is a defect:
-
-1. An activation or deactivation pull request that changes more than the switch line of each environment it switches
-   (in `src/config/environments/<env>.ts`).
-2. A test that pins the shipped value of a real switch: a test that fails when one switch line of an environment file
-   is flipped and nothing else changes. Structural tests that hold whatever the values are (every key in every file,
-   boolean values, an unknown environment refused, `stg.ts` equal to `prd.ts`) are no such pin.
-3. A document, comment or example that states which environment has a switch on or off instead of naming the switch
-   and pointing to its configuration file.
+The rule is defined in the A38 method,
+[Pull request quality rules](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#pull-request-quality-rules),
+rule 6. The switch lines of this repository are in `src/config/environments/<env>.ts` (CONTRIBUTING.md, "Switch
+changes"). Structural tests that hold whatever the values are (every key in every file, boolean values, an unknown
+environment refused, `stg.ts` equal to `prd.ts`) pin no shipped value.
