@@ -80,7 +80,7 @@ export const HEAD_CHECK_STEP = {
   },
   run:
     'if [ "${EVENT}" = "workflow_dispatch" ] && [ "${DISPATCHED_HEAD}" != "${SHA}" ]; then\n' +
-    '  echo "::error::The branch moved after the gate\'s check; post Review 1 for the new head."\n' +
+    '  echo "::error::The branch moved after the gate\'s check; the new head needs its own dispatch."\n' +
     '  exit 1\n' +
     'fi\n' +
     'if [ "${EVENT}" = "pull_request" ]; then\n' +

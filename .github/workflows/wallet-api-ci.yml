@@ -70,7 +70,7 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           if [ "${EVENT}" = "workflow_dispatch" ] && [ "${DISPATCHED_HEAD}" != "${SHA}" ]; then
-            echo "::error::The branch moved after the gate's check; post Review 1 for the new head."
+            echo "::error::The branch moved after the gate's check; the new head needs its own dispatch."
             exit 1
           fi
           if [ "${EVENT}" = "pull_request" ]; then
@@ -110,7 +110,7 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           if [ "${EVENT}" = "workflow_dispatch" ] && [ "${DISPATCHED_HEAD}" != "${SHA}" ]; then
-            echo "::error::The branch moved after the gate's check; post Review 1 for the new head."
+            echo "::error::The branch moved after the gate's check; the new head needs its own dispatch."
             exit 1
           fi
           if [ "${EVENT}" = "pull_request" ]; then
@@ -150,7 +150,7 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           if [ "${EVENT}" = "workflow_dispatch" ] && [ "${DISPATCHED_HEAD}" != "${SHA}" ]; then
-            echo "::error::The branch moved after the gate's check; post Review 1 for the new head."
+            echo "::error::The branch moved after the gate's check; the new head needs its own dispatch."
             exit 1
           fi
           if [ "${EVENT}" = "pull_request" ]; then
@@ -194,7 +194,7 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           if [ "${EVENT}" = "workflow_dispatch" ] && [ "${DISPATCHED_HEAD}" != "${SHA}" ]; then
-            echo "::error::The branch moved after the gate's check; post Review 1 for the new head."
+            echo "::error::The branch moved after the gate's check; the new head needs its own dispatch."
             exit 1
           fi
           if [ "${EVENT}" = "pull_request" ]; then

@@ -1010,7 +1010,7 @@ describe('CI start rule', () => {
       });
     const moved = check({ EVENT: 'workflow_dispatch', DISPATCHED_HEAD: 'b'.repeat(40), SHA: sha });
     expect(moved.status).toBe(1);
-    expect(moved.stdout).toContain("::error::The branch moved after the gate's check; post Review 1 for the new head.");
+    expect(moved.stdout).toContain("::error::The branch moved after the gate's check; the new head needs its own dispatch.");
     expect(check({ EVENT: 'workflow_dispatch', DISPATCHED_HEAD: '', SHA: sha }).status).toBe(1);
     expect(check({ EVENT: 'workflow_dispatch', DISPATCHED_HEAD: sha, SHA: sha }).status).toBe(0);
     expect(check({ EVENT: 'push', DISPATCHED_HEAD: '', SHA: sha }).status).toBe(0);

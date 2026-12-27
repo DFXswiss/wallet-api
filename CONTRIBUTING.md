@@ -854,7 +854,7 @@ The Hub dispatches exactly the workflows that `lifecycle.light_workflows` of `.g
 
 Every light job starts with the step "Check the dispatched head", before any checkout. On a dispatch, when `head` is no
 longer the head of the branch (`inputs.head != github.sha`, a commit pushed between the Hub's check and the dispatch),
-it fails with "The branch moved after the gate's check; post Review 1 for the new head." On a `pull_request` run it
+it fails with "The branch moved after the gate's check; the new head needs its own dispatch." On a `pull_request` run it
 compares, in bash and so with letter case, the pair of head and base branch (`develop` -> `staging` or `staging` ->
 `main`) and the head repository with this repository, and fails for anything else: the job condition compares these
 names without letter case, as GitHub's expressions do. The job never ends skipped there, because a skipped required
