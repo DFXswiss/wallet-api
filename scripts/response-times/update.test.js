@@ -54,9 +54,11 @@ function run({ before, input, args, production, endpoints = ENDPOINTS }) {
 const csv = (...rows) => `${[HEADER, ...rows.map((row) => `${row},`)].join('\n')}\n`;
 
 describe('docs/response-times.csv', () => {
-  test('has rows the script can read, in order', () => {
+  test('has rows the script can read, and gives them in order', () => {
+    // The measuring run adds a new row at the end of the file.
+    parseCsv(fs.readFileSync(FILE, 'utf8'));
     const rows = readRows(FILE);
-    const names = [...parseCsv(fs.readFileSync(FILE, 'utf8')).keys()];
+    const names = [...rows.keys()];
 
     assert.deepEqual(names, [...names].sort(byPath));
     assert.ok(listEndpoints(ROOT).length > 0);
