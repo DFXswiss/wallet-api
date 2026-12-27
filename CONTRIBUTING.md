@@ -36,8 +36,8 @@ Here it means:
 - The list of the endpoints is `docs/response-times.csv` with the entries in `docs/response-times/`. A renewed row is a
   new file there, so two pull requests that renew one row do not conflict ([README](docs/response-times/README.md));
   `node scripts/response-times/update.js --show` prints the list. `node scripts/response-times/check.js` names the rows that are
-  due for a release, with `--base origin/develop` those of a change; the light check `Test` runs the latter and
-  `release gate / response times` the former.
+  due for a release, with `--base origin/develop` those of a change. The light check `Test` runs the latter on a pull
+  request and the former on `develop`, as `release gate / response times` does for the release into `main`.
 - `node scripts/response-times/measure.js ['<endpoint>' ... | --base <commit>]` measures them on the Postgres server of
   `ARCHITECTURE_TEST_DATABASE_URL` (its role needs `CREATEDB` and `CREATEROLE`). It names an endpoint whose test cases all end refused:
   its value comes from the log of staging or Production, `node scripts/response-times/update.js <log>`.
@@ -253,7 +253,8 @@ The rule stands in [DFXswiss/agent](https://github.com/DFXswiss/agent/blob/devel
 - Start: `node scripts/heavy-runs/run.js '<name>'`, without a name it lists the runs. It needs `npm ci` and Docker. Enter the result:
   `node scripts/heavy-runs/enter.js <log>`.
 - Check: `node scripts/heavy-runs/check.js` names the runs that are due for a release, with `--base origin/develop`
-  those of a change; the light check `Test` runs the latter and `release gate / heavy test runs` the former.
+  those of a change. The light check `Test` runs the latter on a pull request and the former on `develop`, as
+  `release gate / heavy test runs` does for the release into `main`.
 - Ignore a row until a time: `node scripts/heavy-runs/enter.js --ignore '<name>' 2027-01-10T00:00:00Z`, and end it with
   `--unignore '<name>'`.
 - `lightning address registration` needs root for a line in `/etc/hosts`, `waystone acceptance` the tools of a C++ build.
@@ -294,7 +295,8 @@ The workflows use GitHub-hosted runners only, never self-hosted ones: `test/work
 `npm test`) fails on a `runs-on` that is not one of its GitHub-hosted labels, because a job whose label no runner serves
 waits in the queue without an error. The same test checks that no workflow runs the retired A38 guard action. Pull
 requests from forks get no secret: the checks
-of a pull request read none, its token is read-only (but for the release gate, below), and nothing is built for deployment or published from a pull
+of a pull request read none, its token is read-only (but for the release gate, below, and the commit statuses of the
+light checks, section "The result of the light checks"), and nothing is built for deployment or published from a pull
 request; images are published only on a push to `develop`, `staging` or `main` or by `workflow_dispatch`. Every action
 from outside this repository is pinned to a full commit SHA.
 
@@ -891,11 +893,47 @@ removed, function names in any letter case), a condition without a status functi
 as `success() && ...`; with a status function only exactly `success()` or a top-level
 conjunction that starts with `success() &&` (also `success() && (...)`) is allowed. Everything else is refused, such as
 `always()`, `Always()`, `failure()`, `cancelled()` (it runs after the failed check when the run is cancelled),
-`!success()`, `always() == 1` or `always() && 1 == '1'`, unless the step is an exactly pinned cleanup step; no light job
-has one. A condition that still holds `${{` or `}}` after removing one outer
+`!success()`, `always() == 1` or `always() && 1 == '1'`, unless the step is an exactly pinned one; the only such step is
+the last one of each light job, which posts the result of a dispatched run and runs no code of the head. A condition that still holds `${{` or `}}` after removing one outer
 `${{ }}` around the whole value is refused in every case, also inside quotes: GitHub splits such a value into a
 `format(...)` of its parts and drops the implicit `success() &&`, so `success() && '${{ always() }}'` would run after
 the failed check.
+
+### The result of the light checks
+
+The light checks run on the head of every pull request into `develop` and again on `develop` after every merge, so a red
+one is seen there and never first on a release pull request.
+
+| Head                                               | Run                 | Result GitHub counts                                                         |
+| -------------------------------------------------- | ------------------- | ---------------------------------------------------------------------------- |
+| pull request into `develop`                        | dispatch by the Hub | commit statuses `Wallet API CI / <check> (workflow_dispatch)`, one per check |
+| `develop`, the release pull request into `staging` | push to `develop`   | check runs `Format`, `Lint`, `Build`, `Test`                                 |
+| `staging`, the release pull request into `main`    | push to `staging`   | check runs `Format`, `Lint`, `Build`, `Test`                                 |
+
+- GitHub does not count the check runs of a `workflow_dispatch` run on a pull request. So each light job of a dispatched
+  run posts a commit status on the head: `pending` right after its head check, `success`, `failure` or, when it was
+  cancelled, `error` in its last step. A job that was cancelled before it started leaves no result of its own; no status
+  and `pending` are not green. A push run posts no status, because its check runs count.
+- The check `Test` also judges the two lists, by the scripts of the release gate: on a pull request the rows the change
+  touches, on `develop` every row. A red, missing or outdated row that is not ignored turns `Test` red on `develop`.
+  Renew it as sections "Affected tests and response times" and "Heavy test runs" say. On `staging` and `main` the release
+  gate judges both lists.
+- The workflow's token may post commit statuses in every light job. Only the two pinned status steps receive it.
+
+A newer push to `develop` cancels the light run of the older commit, which then keeps cancelled checks; the run of the
+newest commit judges the content of both. Only the result of the current head counts. When the push run of that head was
+cancelled or failed for a reason outside the code (a runner, the network), re-run it:
+
+```sh
+head=$(gh api repos/DFXswiss/wallet-api/git/ref/heads/develop --jq .object.sha)
+gh run list --workflow wallet-api-ci.yml --event push --commit "$head"
+gh run rerun <run id>
+```
+
+The re-run renews the check runs that the release pull request counts. A dispatch on `develop`
+(`gh workflow run wallet-api-ci.yml --ref develop -f pr=<release pull request> -f head="$head"`) runs the same checks and
+posts the commit statuses, but it renews no counted check run and cancels a push run in progress; use it only when the
+head has no push run to re-run. A renewed row is a new commit on `develop` and gets a push run of its own.
 
 ### How CI starts
 
@@ -1131,6 +1169,10 @@ when:
   or the light workflow sets `defaults`, or the light workflow sets `env`;
 - a pinned job condition's raw value is not a single expression (no `${{` at all, or one `${{ }}` around the whole
   value without `${{` or `}}` inside);
+- a light job of a dispatched run does not post its commit status exactly as pinned (`pending` in the second step, the
+  result in the last one, under its own name), another step of it receives the token, or the workflow's permissions are
+  not exactly `contents: read` and `statuses: write`;
+- the step of `Test` that judges the two lists does not take the whole lists on `develop` and the touched rows elsewhere;
 - a later step of a light job has an `if:` with a status function that is not exactly `success()` or a top-level
   conjunction starting with `success() &&` (`cancelled()` is refused), and is no exactly pinned cleanup step;
 - a job outside the light workflow carries a required check name (Format, Lint, Build, Test, in any case), or a job of

@@ -1,6 +1,7 @@
 import { spawnSync } from 'child_process';
 import { createHash } from 'crypto';
-import { readdirSync, readFileSync } from 'fs';
+import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
 import { join } from 'path';
 import { parse } from 'yaml';
 import {
@@ -26,6 +27,10 @@ import {
   RELEASE_SIGNAL_JOBS,
   LIGHT_JOB_KEYS,
   LIGHT_JOB_PINS,
+  LIGHT_PERMISSIONS,
+  LIGHT_STATUS_RUN,
+  lightStatusContext,
+  lightStatusSteps,
   rawConditionAllowed,
   RELEASE_GATE_GROUP,
   RELEASE_GATE_PR_IF,
@@ -620,9 +625,10 @@ function canonical(value: unknown): unknown {
 
 // The keys of the head check step, exactly: no if, continue-on-error, shell, timeout-minutes or working-directory.
 const HEAD_CHECK_KEYS = ['env', 'name', 'run'];
-// The cleanup steps of light jobs that may run after a failure, each pinned exactly (name, condition, command). No light
-// job has one; a new one is added here on purpose, in the same reviewed change.
-const PINNED_CLEANUP_STEPS: Mapping[] = [];
+// The steps of light jobs that may run after a failure, each pinned exactly (name, condition, env, command): only the
+// last step of each job, which posts the result of a dispatched run. A new one is added here on purpose, in the same
+// reviewed change.
+const PINNED_CLEANUP_STEPS: Mapping[] = REQUIRED_CHECK_NAMES.map((name) => lightStatusSteps(name).result);
 
 /**
  * n) Fail closed on the race: the first step of every light job is exactly the head check (before any checkout, keys
@@ -665,7 +671,7 @@ export function headCheckProblems(file: string, workflow: Mapping): string[] {
       .sort();
     if (!sameList(uses, [...LIGHT_ACTIONS].sort())) problems.push(`n) job ${id} uses other actions than pinned`);
     // no later step runs after the failed check: no status function that runs a step after a failure or a cancel
-    // (no light job has a cleanup step that would need one)
+    // (but for the pinned step that posts the result of a dispatched run)
     stepsOf(job)
       .slice(1)
       .forEach((step, index) => {
@@ -676,6 +682,33 @@ export function headCheckProblems(file: string, workflow: Mapping): string[] {
           problems.push(`n) step ${index + 2} of job ${id} runs after a failure`);
         }
       });
+  }
+  return problems;
+}
+
+/**
+ * q) A dispatched light run shows on the pull request: every light job posts its commit status, `pending` in the second
+ * step and the result in the last one, both exactly as pinned under the job's own name; no other step gets the token,
+ * and the token has exactly the pinned rights, for the whole workflow.
+ */
+export function statusStepProblems(file: string, workflow: Mapping): string[] {
+  if (!(file in LIGHT)) return [];
+  const problems: string[] = [];
+  if (JSON.stringify(workflow.permissions) !== JSON.stringify(LIGHT_PERMISSIONS)) {
+    problems.push('q) the permissions of the light workflow are not exactly as pinned');
+  }
+  for (const [id, job] of jobsOf(workflow)) {
+    const steps = stepsOf(job);
+    const { pending, result } = lightStatusSteps(String(job.name));
+    if (JSON.stringify(steps[1]) !== JSON.stringify(pending)) {
+      problems.push(`q) job ${id} does not post pending right after the head check`);
+    }
+    if (JSON.stringify(steps[steps.length - 1]) !== JSON.stringify(result)) {
+      problems.push(`q) job ${id} does not post its result last`);
+    }
+    if (/github\.token|GITHUB_TOKEN/i.test(JSON.stringify([job.env, steps[0], ...steps.slice(2, -1)]))) {
+      problems.push(`q) job ${id} gives the token to another step`);
+    }
   }
   return problems;
 }
@@ -870,7 +903,7 @@ describe('CI start rule', () => {
       ['env removed', (job) => delete job.env, ['n) job test env is not exactly as pinned']],
       [
         'another checkout',
-        (_, steps) => (steps[1].uses = 'actions/checkout@v4'),
+        (_, steps) => (steps[2].uses = 'actions/checkout@v4'),
         ['n) job test uses other actions than pinned'],
       ],
       [
@@ -982,12 +1015,10 @@ describe('CI start rule', () => {
         problems: [],
       });
     }
+    // no step has a condition but the two that post the commit status of a dispatched run
     for (const [, job] of jobsOf(readWorkflow('wallet-api-ci.yml'))) {
-      expect(
-        stepsOf(job)
-          .slice(1)
-          .filter((step) => step.if !== undefined),
-      ).toEqual([]);
+      const { pending, result } = lightStatusSteps(String(job.name));
+      expect(stepsOf(job).filter((step) => step.if !== undefined)).toEqual([pending, result]);
     }
     const withDefaults = readWorkflow('wallet-api-ci.yml');
     withDefaults.defaults = { run: { shell: 'true {0}' } };
@@ -995,6 +1026,144 @@ describe('CI start rule', () => {
     // the step never checks out: it is the first step and runs no action
     expect(HEAD_CHECK_STEP).not.toHaveProperty('uses');
     expect(Object.keys(HEAD_CHECK_STEP).sort()).toEqual(HEAD_CHECK_KEYS);
+  });
+
+  it('q) posts the commit status of every light job of a dispatched run, pending first and the result last', () => {
+    const file = 'wallet-api-ci.yml';
+    expect(statusStepProblems(file, readWorkflow(file))).toEqual([]);
+    const mutate = (change: (job: Mapping, steps: Mapping[], workflow: Mapping) => void) => {
+      const workflow = readWorkflow(file);
+      const job = (workflow.jobs as Record<string, Mapping>).lint;
+      change(job, job.steps as Mapping[], workflow);
+      return statusStepProblems(file, workflow);
+    };
+    const noPending = 'q) job lint does not post pending right after the head check';
+    const noResult = 'q) job lint does not post its result last';
+    const last = (steps: Mapping[]) => steps[steps.length - 1];
+    expect(mutate((_, steps) => steps.splice(1, 1))).toEqual([noPending]);
+    expect(mutate((_, steps) => steps.pop())).toEqual([noResult]);
+    // a result step that a failure skips, or a step after it that could still fail
+    expect(mutate((_, steps) => (last(steps).if = "github.event_name == 'workflow_dispatch'"))).toEqual([noResult]);
+    expect(mutate((_, steps) => steps.push({ run: 'exit 1' }))).toContain(noResult);
+    // a result that is not the job's own, and the name of another job
+    expect(mutate((_, steps) => ((last(steps).env as Mapping).RESULT = 'success'))).toEqual([noResult]);
+    expect(mutate((job) => (job.name = 'Test'))).toEqual([noPending, noResult]);
+    const leak = 'q) job lint gives the token to another step';
+    expect(mutate((_, steps) => (steps[4].env = { GH_TOKEN: '${{ github.token }}' }))).toEqual([leak]);
+    expect(mutate((_, steps) => (steps[4].env = { T: '${{ secrets.GITHUB_TOKEN }}' }))).toEqual([leak]);
+    expect(mutate((job) => (job.env = { GH_TOKEN: '${{ github.token }}' }))).toEqual([leak]);
+    for (const permissions of [{ contents: 'read' }, { contents: 'write', statuses: 'write' }, 'write-all']) {
+      expect(mutate((_, __, workflow) => (workflow.permissions = permissions))).toEqual([
+        'q) the permissions of the light workflow are not exactly as pinned',
+      ]);
+    }
+    // the Hub counts a context that starts with a required check name and ` / ` for that check
+    for (const name of REQUIRED_CHECK_NAMES) {
+      expect(REQUIRED_CHECK_NAMES.some((check) => lightStatusContext(name).startsWith(`${check} / `))).toBe(false);
+      expect(REQUIRED_CHECK_NAMES).not.toContain(lightStatusContext(name));
+    }
+  });
+
+  it('q) posts the state of the job on the dispatched head (run by bash with a stand-in gh)', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'light-status-'));
+    try {
+      const log = join(dir, 'calls');
+      // fails the first FAILS calls; `sleep` costs nothing here
+      writeFileSync(
+        join(dir, 'gh'),
+        '#!/bin/bash\nprintf "%s\\n" "$*" >> "$CALLS"\n[ "$(wc -l < "$CALLS")" -gt "$FAILS" ]\n',
+      );
+      writeFileSync(join(dir, 'sleep'), '#!/bin/bash\n');
+      for (const name of ['gh', 'sleep']) chmodSync(join(dir, name), 0o755);
+      const sha = 'a'.repeat(40);
+      const post = (result: string, head: string, fails = 0) => {
+        rmSync(log, { force: true });
+        const run = spawnSync('bash', ['-e', '-c', LIGHT_STATUS_RUN], {
+          encoding: 'utf8',
+          env: {
+            PATH: `${dir}:${process.env.PATH ?? ''}`,
+            CALLS: log,
+            FAILS: String(fails),
+            CONTEXT: lightStatusContext('Lint'),
+            RESULT: result,
+            DISPATCHED_HEAD: head,
+            SHA: sha,
+            GITHUB_REPOSITORY: REPO,
+            GITHUB_SERVER_URL: 'https://github.com',
+            GITHUB_RUN_ID: '5',
+          },
+        });
+        const calls = existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n') : [];
+        return { status: run.status, stdout: run.stdout, calls };
+      };
+      const call = (on: string, state: string, description: string) =>
+        `api -X POST repos/${REPO}/statuses/${on} -f state=${state} -f context=Wallet API CI / Lint (workflow_dispatch) ` +
+        `-f description=${description} -f target_url=https://github.com/${REPO}/actions/runs/5`;
+      for (const [result, state, description] of [
+        ['pending', 'pending', 'running'],
+        ['success', 'success', 'passed'],
+        ['failure', 'failure', 'failed'],
+        ['cancelled', 'error', 'cancelled'],
+        ['', 'error', 'unknown result'],
+      ]) {
+        expect(post(result, sha)).toEqual({ status: 0, stdout: '', calls: [call(sha, state, description)] });
+      }
+      // a stale dispatch reports on the head it named; anything but a full SHA falls back to the commit of the run
+      const old = 'b'.repeat(40);
+      expect(post('failure', old).calls).toEqual([call(old, 'failure', 'failed')]);
+      for (const head of ['', 'main', 'B'.repeat(40), `${old}/../x`]) {
+        expect(post('failure', head).calls).toEqual([call(sha, 'failure', 'failed')]);
+      }
+      // three tries; a result that is not posted fails the job, a missing pending only warns
+      expect(post('success', sha, 2)).toMatchObject({ status: 0, calls: { length: 3 } });
+      const lost = post('success', sha, 3);
+      expect(lost).toMatchObject({ status: 1, calls: { length: 3 } });
+      expect(lost.stdout).toContain('::error::');
+      const quiet = post('pending', sha, 3);
+      expect(quiet).toMatchObject({ status: 0, calls: { length: 3 } });
+      expect(quiet.stdout).toContain('::warning::');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('judges the whole lists on develop, the touched rows of a pull request, and nothing on staging and main', () => {
+    const job = (readWorkflow('wallet-api-ci.yml').jobs as Record<string, Mapping>).test;
+    const run = String(stepsOf(job).find((step) => String(step.name).startsWith('The lists of'))?.run);
+    const dir = mkdtempSync(join(tmpdir(), 'light-lists-'));
+    try {
+      const log = join(dir, 'calls');
+      // `node` fails for the list RED names
+      const stub = '#!/bin/bash\necho "${0##*/} $*" >> "$CALLS"\n';
+      writeFileSync(join(dir, 'git'), stub);
+      writeFileSync(join(dir, 'node'), `${stub}case "$1" in "$RED") exit 1 ;; esac\n`);
+      for (const name of ['git', 'node']) chmodSync(join(dir, name), 0o755);
+      const judge = (ref: string, red = 'none') => {
+        rmSync(log, { force: true });
+        const { status } = spawnSync('bash', ['-e', '-c', run], {
+          env: { PATH: `${dir}:${process.env.PATH ?? ''}`, CALLS: log, GITHUB_REF: ref, RED: red },
+        });
+        return { status, calls: existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n') : [] };
+      };
+      const lists = ['scripts/response-times/check.js', 'scripts/heavy-runs/check.js'];
+      const whole = lists.map((script) => `node ${script}`);
+      const touched = [
+        'git fetch --quiet --no-tags --unshallow origin refs/heads/feature +refs/heads/develop:refs/remotes/origin/develop',
+        ...lists.map((script) => `node ${script} --base origin/develop`),
+      ];
+      expect(judge('refs/heads/develop')).toEqual({ status: 0, calls: whole });
+      expect(judge('refs/heads/feature')).toEqual({ status: 0, calls: touched });
+      // one red list is enough, and the other one is judged all the same
+      for (const red of lists) {
+        expect(judge('refs/heads/develop', red)).toEqual({ status: 1, calls: whole });
+        expect(judge('refs/heads/feature', red)).toEqual({ status: 1, calls: touched });
+      }
+      for (const branch of ['staging', 'main']) {
+        expect(judge(`refs/heads/${branch}`)).toEqual({ status: 0, calls: [] });
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('n) the head check fails exactly a dispatch whose head moved (run by bash as on the runner)', () => {

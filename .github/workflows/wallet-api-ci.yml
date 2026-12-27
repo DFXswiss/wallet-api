@@ -12,7 +12,11 @@
 # runs anyway and puts Format, Lint, Build and Test on exactly that commit; a pull_request run checked the same tree a
 # second time. The release pull request branch of the job condition, of the first step and of the concurrency group
 # stays as a fail-closed guard and is pinned by the test with them.
-# Runs on GitHub-hosted runners only and reads no secret; the token is read-only. Keep every run under ten minutes.
+# GitHub counts no check run of a dispatched run on a pull request, so each job of a dispatched run also posts a commit
+# status on the head, `Wallet API CI / <job name> (workflow_dispatch)`: `pending` right after the head check, its result
+# in the last step, which runs after a failure and a cancel as well. A push posts none, because its check runs count.
+# Runs on GitHub-hosted runners only and reads no secret; the token may only read the repository and post commit statuses,
+# and only the two status steps receive it. Keep every run under ten minutes.
 # test/workflow-ci-start-rule.spec.ts (part of npm test) enforces the triggers, the job gate and the concurrency below.
 
 name: Wallet API CI
@@ -36,6 +40,7 @@ on:
 
 permissions:
   contents: read
+  statuses: write
 
 concurrency:
   # One group per branch (the pull_request key per pull request number stays with the guard above; no trigger of this
@@ -80,6 +85,38 @@ jobs:
               exit 1
             fi
           fi
+      - name: Report the dispatched run as pending
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CONTEXT: Wallet API CI / Format (workflow_dispatch)
+          RESULT: pending
+          DISPATCHED_HEAD: ${{ inputs.head }}
+          SHA: ${{ github.sha }}
+        run: |
+          case "${RESULT}" in
+            pending) state=pending description=running ;;
+            success) state=success description=passed ;;
+            failure) state=failure description=failed ;;
+            cancelled) state=error description=cancelled ;;
+            *) state=error description="unknown result" ;;
+          esac
+          sha="${SHA}"
+          if [[ "${DISPATCHED_HEAD}" =~ ^[0-9a-f]{40}$ ]]; then sha="${DISPATCHED_HEAD}"; fi
+          for try in 1 2 3; do
+            if gh api -X POST "repos/${GITHUB_REPOSITORY}/statuses/${sha}" -f state="${state}" -f context="${CONTEXT}" \
+              -f description="${description}" \
+              -f target_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" > /dev/null; then
+              exit 0
+            fi
+            if [ "${try}" -lt 3 ]; then sleep 2; fi
+          done
+          if [ "${state}" = "pending" ]; then
+            echo "::warning::The commit status ${CONTEXT} (${state}) was not posted."
+            exit 0
+          fi
+          echo "::error::The commit status ${CONTEXT} (${state}) was not posted; the head may keep a pending status."
+          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -89,6 +126,38 @@ jobs:
           cache: npm
       - run: npm ci --no-audit --no-fund
       - run: npm run format:check
+      - name: Report the result of the dispatched run
+        if: always() && github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CONTEXT: Wallet API CI / Format (workflow_dispatch)
+          RESULT: ${{ job.status }}
+          DISPATCHED_HEAD: ${{ inputs.head }}
+          SHA: ${{ github.sha }}
+        run: |
+          case "${RESULT}" in
+            pending) state=pending description=running ;;
+            success) state=success description=passed ;;
+            failure) state=failure description=failed ;;
+            cancelled) state=error description=cancelled ;;
+            *) state=error description="unknown result" ;;
+          esac
+          sha="${SHA}"
+          if [[ "${DISPATCHED_HEAD}" =~ ^[0-9a-f]{40}$ ]]; then sha="${DISPATCHED_HEAD}"; fi
+          for try in 1 2 3; do
+            if gh api -X POST "repos/${GITHUB_REPOSITORY}/statuses/${sha}" -f state="${state}" -f context="${CONTEXT}" \
+              -f description="${description}" \
+              -f target_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" > /dev/null; then
+              exit 0
+            fi
+            if [ "${try}" -lt 3 ]; then sleep 2; fi
+          done
+          if [ "${state}" = "pending" ]; then
+            echo "::warning::The commit status ${CONTEXT} (${state}) was not posted."
+            exit 0
+          fi
+          echo "::error::The commit status ${CONTEXT} (${state}) was not posted; the head may keep a pending status."
+          exit 1
 
   lint:
     name: Lint
@@ -120,6 +189,38 @@ jobs:
               exit 1
             fi
           fi
+      - name: Report the dispatched run as pending
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CONTEXT: Wallet API CI / Lint (workflow_dispatch)
+          RESULT: pending
+          DISPATCHED_HEAD: ${{ inputs.head }}
+          SHA: ${{ github.sha }}
+        run: |
+          case "${RESULT}" in
+            pending) state=pending description=running ;;
+            success) state=success description=passed ;;
+            failure) state=failure description=failed ;;
+            cancelled) state=error description=cancelled ;;
+            *) state=error description="unknown result" ;;
+          esac
+          sha="${SHA}"
+          if [[ "${DISPATCHED_HEAD}" =~ ^[0-9a-f]{40}$ ]]; then sha="${DISPATCHED_HEAD}"; fi
+          for try in 1 2 3; do
+            if gh api -X POST "repos/${GITHUB_REPOSITORY}/statuses/${sha}" -f state="${state}" -f context="${CONTEXT}" \
+              -f description="${description}" \
+              -f target_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" > /dev/null; then
+              exit 0
+            fi
+            if [ "${try}" -lt 3 ]; then sleep 2; fi
+          done
+          if [ "${state}" = "pending" ]; then
+            echo "::warning::The commit status ${CONTEXT} (${state}) was not posted."
+            exit 0
+          fi
+          echo "::error::The commit status ${CONTEXT} (${state}) was not posted; the head may keep a pending status."
+          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -129,6 +230,38 @@ jobs:
           cache: npm
       - run: npm ci --no-audit --no-fund
       - run: npm run lint
+      - name: Report the result of the dispatched run
+        if: always() && github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CONTEXT: Wallet API CI / Lint (workflow_dispatch)
+          RESULT: ${{ job.status }}
+          DISPATCHED_HEAD: ${{ inputs.head }}
+          SHA: ${{ github.sha }}
+        run: |
+          case "${RESULT}" in
+            pending) state=pending description=running ;;
+            success) state=success description=passed ;;
+            failure) state=failure description=failed ;;
+            cancelled) state=error description=cancelled ;;
+            *) state=error description="unknown result" ;;
+          esac
+          sha="${SHA}"
+          if [[ "${DISPATCHED_HEAD}" =~ ^[0-9a-f]{40}$ ]]; then sha="${DISPATCHED_HEAD}"; fi
+          for try in 1 2 3; do
+            if gh api -X POST "repos/${GITHUB_REPOSITORY}/statuses/${sha}" -f state="${state}" -f context="${CONTEXT}" \
+              -f description="${description}" \
+              -f target_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" > /dev/null; then
+              exit 0
+            fi
+            if [ "${try}" -lt 3 ]; then sleep 2; fi
+          done
+          if [ "${state}" = "pending" ]; then
+            echo "::warning::The commit status ${CONTEXT} (${state}) was not posted."
+            exit 0
+          fi
+          echo "::error::The commit status ${CONTEXT} (${state}) was not posted; the head may keep a pending status."
+          exit 1
 
   build:
     name: Build
@@ -160,6 +293,38 @@ jobs:
               exit 1
             fi
           fi
+      - name: Report the dispatched run as pending
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CONTEXT: Wallet API CI / Build (workflow_dispatch)
+          RESULT: pending
+          DISPATCHED_HEAD: ${{ inputs.head }}
+          SHA: ${{ github.sha }}
+        run: |
+          case "${RESULT}" in
+            pending) state=pending description=running ;;
+            success) state=success description=passed ;;
+            failure) state=failure description=failed ;;
+            cancelled) state=error description=cancelled ;;
+            *) state=error description="unknown result" ;;
+          esac
+          sha="${SHA}"
+          if [[ "${DISPATCHED_HEAD}" =~ ^[0-9a-f]{40}$ ]]; then sha="${DISPATCHED_HEAD}"; fi
+          for try in 1 2 3; do
+            if gh api -X POST "repos/${GITHUB_REPOSITORY}/statuses/${sha}" -f state="${state}" -f context="${CONTEXT}" \
+              -f description="${description}" \
+              -f target_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" > /dev/null; then
+              exit 0
+            fi
+            if [ "${try}" -lt 3 ]; then sleep 2; fi
+          done
+          if [ "${state}" = "pending" ]; then
+            echo "::warning::The commit status ${CONTEXT} (${state}) was not posted."
+            exit 0
+          fi
+          echo "::error::The commit status ${CONTEXT} (${state}) was not posted; the head may keep a pending status."
+          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -169,6 +334,38 @@ jobs:
           cache: npm
       - run: npm ci --no-audit --no-fund
       - run: npm run build
+      - name: Report the result of the dispatched run
+        if: always() && github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CONTEXT: Wallet API CI / Build (workflow_dispatch)
+          RESULT: ${{ job.status }}
+          DISPATCHED_HEAD: ${{ inputs.head }}
+          SHA: ${{ github.sha }}
+        run: |
+          case "${RESULT}" in
+            pending) state=pending description=running ;;
+            success) state=success description=passed ;;
+            failure) state=failure description=failed ;;
+            cancelled) state=error description=cancelled ;;
+            *) state=error description="unknown result" ;;
+          esac
+          sha="${SHA}"
+          if [[ "${DISPATCHED_HEAD}" =~ ^[0-9a-f]{40}$ ]]; then sha="${DISPATCHED_HEAD}"; fi
+          for try in 1 2 3; do
+            if gh api -X POST "repos/${GITHUB_REPOSITORY}/statuses/${sha}" -f state="${state}" -f context="${CONTEXT}" \
+              -f description="${description}" \
+              -f target_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" > /dev/null; then
+              exit 0
+            fi
+            if [ "${try}" -lt 3 ]; then sleep 2; fi
+          done
+          if [ "${state}" = "pending" ]; then
+            echo "::warning::The commit status ${CONTEXT} (${state}) was not posted."
+            exit 0
+          fi
+          echo "::error::The commit status ${CONTEXT} (${state}) was not posted; the head may keep a pending status."
+          exit 1
 
   # npm test runs the *.spec.ts files only; the *.db-spec.ts database tests run in wallet-api-heavy.yml.
   test:
@@ -204,6 +401,38 @@ jobs:
               exit 1
             fi
           fi
+      - name: Report the dispatched run as pending
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CONTEXT: Wallet API CI / Test (workflow_dispatch)
+          RESULT: pending
+          DISPATCHED_HEAD: ${{ inputs.head }}
+          SHA: ${{ github.sha }}
+        run: |
+          case "${RESULT}" in
+            pending) state=pending description=running ;;
+            success) state=success description=passed ;;
+            failure) state=failure description=failed ;;
+            cancelled) state=error description=cancelled ;;
+            *) state=error description="unknown result" ;;
+          esac
+          sha="${SHA}"
+          if [[ "${DISPATCHED_HEAD}" =~ ^[0-9a-f]{40}$ ]]; then sha="${DISPATCHED_HEAD}"; fi
+          for try in 1 2 3; do
+            if gh api -X POST "repos/${GITHUB_REPOSITORY}/statuses/${sha}" -f state="${state}" -f context="${CONTEXT}" \
+              -f description="${description}" \
+              -f target_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" > /dev/null; then
+              exit 0
+            fi
+            if [ "${try}" -lt 3 ]; then sleep 2; fi
+          done
+          if [ "${state}" = "pending" ]; then
+            echo "::warning::The commit status ${CONTEXT} (${state}) was not posted."
+            exit 0
+          fi
+          echo "::error::The commit status ${CONTEXT} (${state}) was not posted; the head may keep a pending status."
+          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -213,20 +442,55 @@ jobs:
           cache: npm
       - run: npm ci --no-audit --no-fund
       - run: npm test
-      # Compares code and rows of the head with develop (CONTRIBUTING.md, "Affected tests and response times").
-      - name: Response times of the touched endpoints
+      # Reads files only and starts no test. On develop every row that would hold the release into main is red here first,
+      # by the checks of the release gate; a pull request answers only for the rows it touches (CONTRIBUTING.md, "Affected
+      # tests and response times" and "Heavy test runs"). Both lists are judged, also when the first one is red.
+      - name: The lists of heavy test runs and response times
         run: |
-          if [ "${GITHUB_EVENT_NAME}" != "workflow_dispatch" ]; then
-            echo "Only the run of a pull request is checked."
+          case "${GITHUB_REF}" in
+            refs/heads/develop) base=() ;;
+            refs/heads/staging | refs/heads/main)
+              echo "The release gate of main judges both lists of the release."
+              exit 0
+              ;;
+            *)
+              git fetch --quiet --no-tags --unshallow origin "${GITHUB_REF}" "+refs/heads/develop:refs/remotes/origin/develop"
+              base=(--base origin/develop)
+              ;;
+          esac
+          code=0
+          node scripts/response-times/check.js "${base[@]}" || code=1
+          node scripts/heavy-runs/check.js "${base[@]}" || code=1
+          exit "${code}"
+      - name: Report the result of the dispatched run
+        if: always() && github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CONTEXT: Wallet API CI / Test (workflow_dispatch)
+          RESULT: ${{ job.status }}
+          DISPATCHED_HEAD: ${{ inputs.head }}
+          SHA: ${{ github.sha }}
+        run: |
+          case "${RESULT}" in
+            pending) state=pending description=running ;;
+            success) state=success description=passed ;;
+            failure) state=failure description=failed ;;
+            cancelled) state=error description=cancelled ;;
+            *) state=error description="unknown result" ;;
+          esac
+          sha="${SHA}"
+          if [[ "${DISPATCHED_HEAD}" =~ ^[0-9a-f]{40}$ ]]; then sha="${DISPATCHED_HEAD}"; fi
+          for try in 1 2 3; do
+            if gh api -X POST "repos/${GITHUB_REPOSITORY}/statuses/${sha}" -f state="${state}" -f context="${CONTEXT}" \
+              -f description="${description}" \
+              -f target_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" > /dev/null; then
+              exit 0
+            fi
+            if [ "${try}" -lt 3 ]; then sleep 2; fi
+          done
+          if [ "${state}" = "pending" ]; then
+            echo "::warning::The commit status ${CONTEXT} (${state}) was not posted."
             exit 0
           fi
-          git fetch --quiet --no-tags --unshallow origin "${GITHUB_REF}" "+refs/heads/develop:refs/remotes/origin/develop"
-          node scripts/response-times/check.js --base origin/develop
-      # Reads files and starts no test; the step above fetched develop (CONTRIBUTING.md, "Heavy test runs").
-      - name: Results of the touched heavy test runs
-        run: |
-          if [ "${GITHUB_EVENT_NAME}" != "workflow_dispatch" ]; then
-            echo "Only the run of a pull request is checked."
-            exit 0
-          fi
-          node scripts/heavy-runs/check.js --base origin/develop
+          echo "::error::The commit status ${CONTEXT} (${state}) was not posted; the head may keep a pending status."
+          exit 1
