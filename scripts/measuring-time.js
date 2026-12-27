@@ -10,9 +10,8 @@
  */
 
 const { spawnSync } = require('node:child_process');
-const fs = require('node:fs');
 const path = require('node:path');
-const { FILE, ROOT, isCounted, parseCsv, parseRecords } = require('./response-times/update');
+const { FILE, ROOT, isCounted, parseRecords, readRows } = require('./response-times/update');
 
 const MEASURE = path.join(__dirname, 'response-times', 'measure.js');
 
@@ -41,7 +40,7 @@ function measure(endpoint, script) {
 
 function main(endpoint, { script = MEASURE, file = FILE } = {}) {
   const output = measure(endpoint, script);
-  const line = lineOf(output, endpoint, parseCsv(fs.readFileSync(file, 'utf8')).get(endpoint)?.measuredAt);
+  const line = lineOf(output, endpoint, readRows(file).get(endpoint)?.measuredAt);
   if (line) console.log(line);
 }
 

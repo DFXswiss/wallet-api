@@ -25,7 +25,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { judgeChange, judgeRoot } = require('./check');
 const { listEndpoints } = require('./routes');
-const { FILE, ROOT, main: update, parseCsv, parseRecords } = require('./update');
+const { FILE, ROOT, main: update, parseRecords, readRows } = require('./update');
 
 // The name of a case starts with its route as Express registers it: `GET /v1/wallet/history/:id (label) reaches ...`.
 function namePattern(endpoint) {
@@ -81,7 +81,7 @@ async function measureOne(endpoint, { file, endpoints, log, run }) {
     own.forEach((line) => log(line));
     fs.writeFileSync(recordFile, `${own.join('\n')}\n`);
 
-    const time = () => (fs.existsSync(file) ? parseCsv(fs.readFileSync(file, 'utf8')) : new Map()).get(endpoint);
+    const time = () => readRows(file).get(endpoint);
     const before = time()?.measuredAt ?? '';
     update([recordFile], { file, endpoints, log });
     return time().measuredAt !== before;

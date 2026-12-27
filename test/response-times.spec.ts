@@ -39,7 +39,7 @@ describe('scripts/response-times', () => {
     60_000,
   );
 
-  it('finds exactly one row for every endpoint of the code in docs/response-times.csv', () => {
+  it('finds exactly one row for every endpoint of the code in the list', () => {
     const result = spawnSync(process.execPath, [join(SCRIPTS, 'update.js'), '--check'], { encoding: 'utf8' });
 
     expect({ status: result.status, output: result.status ? result.stdout + result.stderr : '' }).toEqual({
