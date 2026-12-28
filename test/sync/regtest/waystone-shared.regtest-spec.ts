@@ -819,8 +819,17 @@ const describeWithProducer =
     : describe.skip;
 
 /**
+ * The producer login's methods, exactly the pinned producer's own list (DFXswiss/packages lib/network.mjs,
+ * RPC_WHITELIST.producer): getblockhash and getblock find a block whose `generateblock` or `generatetoaddress` answer
+ * the producer's own limit cut off on a slow node; without them it gets 403 and never mines again.
+ */
+const PRODUCER_RPC_WHITELIST =
+  '-rpcwhitelist=producer:' +
+  'getblockchaininfo,getblockhash,getblock,generatetoaddress,generateblock,decoderawtransaction';
+
+/**
  * The same against the producer of DFXswiss/packages (`WAYSTONE_SITE`: its `bin/site.mjs` at the pinned release, with
- * `@noble/hashes` and `@noble/curves` installed next to it): its own login limited to its four methods, its private
+ * `@noble/hashes` and `@noble/curves` installed next to it): its own login limited to its six methods, its private
  * submission queue with a bearer token from `site.mjs submit-token`, one block per second, and the operator's funding
  * with `site.mjs fund`.
  */
@@ -895,10 +904,7 @@ describeWithProducer('the shared Waystone mode against the producer queue of DFX
   beforeAll(async () => {
     producerDir = await mkdtemp(join(tmpdir(), 'waystone-producer-'));
     const auth = siteCommand(['rpcauth', 'producer', join(producerDir, 'rpc.json')]).stdout.trim();
-    node = new Node(1, [
-      `-rpcauth=${auth}`,
-      '-rpcwhitelist=producer:getblockchaininfo,generatetoaddress,generateblock,decoderawtransaction',
-    ]);
+    node = new Node(1, [`-rpcauth=${auth}`, PRODUCER_RPC_WHITELIST]);
     await node.start();
     tokenPath = join(producerDir, 'submit.token');
     siteCommand(['submit-token', tokenPath]);
@@ -984,11 +990,12 @@ describeWithProducer('the shared Waystone mode against the producer queue of DFX
     await runUntil('the confirmation', async () => (await payment(sent.txid)).status === 'confirmed');
     const confirmed = await payment(sent.txid);
     // The producer sets `mined` only once it has the answer of `generateblock`, which may come after the node's block:
-    // its record is read until then, with no deadline of its own (A38); the wait ends with the test.
+    // its record is read while it is `queued`, with no deadline of its own (A38); the wait ends with the test. Any other
+    // status ends it, so a final `rejected` fails at once with the record shown.
     let record: { txid?: string; status?: string; blockhash?: string } = {};
     await pollUntil(async () => {
       record = await queueRecord(sent.txid);
-      return record.status === 'mined';
+      return record.status !== undefined && record.status !== 'queued';
     }, 1000);
     expect(record).toMatchObject({ txid: sent.txid, status: 'mined', blockhash: confirmed.block_hash });
     expect(await node.rpc('getblockhash', confirmed.height)).toBe(confirmed.block_hash);
@@ -1027,7 +1034,7 @@ describeWithProducer('the shared Waystone mode against the producer queue of DFX
 
 /**
  * The acceptance of the welcome grant against the real producer of DFXswiss/packages (`WAYSTONE_SITE`, its
- * `bin/site.mjs`: its own node login limited to its four methods, its private submission queue with a bearer token from
+ * `bin/site.mjs`: its own node login limited to its six methods, its private submission queue with a bearer token from
  * `site.mjs submit-token`, one block per second, and the operator's funding with `site.mjs fund`), with two published
  * `WaystoneTripleWallet`s (the triple key, README.md "Triple key") over wallet-api's HTTP routes and the real passkey
  * confirmation:
@@ -1208,10 +1215,7 @@ describeWithProducer(
     beforeAll(async () => {
       producerDir = await mkdtemp(join(tmpdir(), 'waystone-grant-producer-'));
       const auth = siteCommand(['rpcauth', 'producer', join(producerDir, 'rpc.json')]).stdout.trim();
-      node = new Node(1, [
-        `-rpcauth=${auth}`,
-        '-rpcwhitelist=producer:getblockchaininfo,generatetoaddress,generateblock,decoderawtransaction',
-      ]);
+      node = new Node(1, [`-rpcauth=${auth}`, PRODUCER_RPC_WHITELIST]);
       await node.start();
       tokenPath = join(producerDir, 'submit.token');
       expect(siteCommand(['submit-token', tokenPath]).status).toBe(0);
