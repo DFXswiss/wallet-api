@@ -211,7 +211,9 @@ describe('the reads and requests of the speed-up at a volume like production (Po
   /**
    * An HTTP request to the app's process. One that is not answered within `ASK_TIMEOUT_MS` fails with a message that
    * names it and ends the process (SIGKILL), so every later request and question fails at once instead of waiting.
-   * It is sent with `node:http`, so no shorter limit of the client ends it (see `ASK_TIMEOUT_MS`).
+   * It is sent with `node:http`, so no shorter limit of the client ends it (see `ASK_TIMEOUT_MS`), and on a connection
+   * of its own (`agent: false`): a kept-alive connection that the app's server closes after its idle limit (about 5 s)
+   * would fail the next request with ECONNRESET when the process is slow between two answers.
    */
   async function call(method: string, path: string, json?: unknown): Promise<Answer> {
     if (app.exitCode !== null || app.signalCode !== null) {
@@ -223,6 +225,7 @@ describe('the reads and requests of the speed-up at a volume like production (Po
         `${baseUrl}${path}`,
         {
           method,
+          agent: false,
           headers: {
             authorization: `Bearer ${token}`,
             ...(body === undefined ? {} : { 'content-type': 'application/json', 'content-length': body.length }),
@@ -475,7 +478,9 @@ describe('the reads and requests of the speed-up at a volume like production (Po
     console.log(JSON.stringify(figures, (_key, value) => (typeof value === 'number' ? round(value) : value), 1));
     await api?.destroy();
     await owner?.destroy();
-  }, 30_000);
+    // The timeout of the tests: the two caught 10 s waits and closing the database connections fail nothing however
+    // slowly they run.
+  }, 600_000);
 
   /** Stores the unconfirmed transactions `raws` (fee 300, vsize 110 unless given) and answers their txids. */
   async function unconfirmed(raws: Buffer[], fee = 300, vsize = 110): Promise<string[]> {
