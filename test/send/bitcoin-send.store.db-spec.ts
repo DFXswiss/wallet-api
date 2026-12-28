@@ -141,6 +141,7 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
   it('reads the tip and the fee estimates with their age by the database clock', async () => {
     await expect(store.chainTip(REGTEST)).resolves.toBeUndefined();
     await expect(store.feeEstimates(REGTEST)).resolves.toBeUndefined();
+    const inserted = Date.now();
     await owner.query(`INSERT INTO "btc_chain_tip" VALUES ($1, 105, 'h', 106, now() - interval '10 seconds')`, [
       REGTEST,
     ]);
@@ -150,7 +151,9 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     const tip = await store.chainTip(REGTEST);
     expect(tip).toMatchObject({ height: 105, nodeHeight: 106 });
     expect(tip?.ageMs).toBeGreaterThanOrEqual(10_000);
-    expect(tip?.ageMs).toBeLessThan(20_000);
+    // The age grows only by the time the test itself took since the write, however long that was (A38: a test never
+    // fails for a time); the second covers the clocks of the database and of the test, which are not the same.
+    expect(tip?.ageMs).toBeLessThanOrEqual(10_000 + (Date.now() - inserted) + 1_000);
     const fees = await store.feeEstimates(REGTEST);
     expect(fees?.estimates).toEqual({ '1': 3.5 });
     expect(fees?.ageMs).toBeGreaterThanOrEqual(180_000);

@@ -431,7 +431,12 @@ describe('portfolio routes over HTTP', () => {
     );
     const fresh = (await get('/history?currency=chf&period=1w', A)).body;
     expect(fresh.pricesStale).toBe(false);
-    expect(Date.now() - new Date(fresh.pricesSyncedAt).getTime()).toBeLessThan(60_000);
+    // The write time of the newest point itself, not an age bound (A38: a test never fails for a time).
+    const [newest] = await source.query(
+      `SELECT "synced_at" FROM "price_point" WHERE "currency" = 'chf' AND "resolution" = '1w'
+       ORDER BY "time" DESC LIMIT 1`,
+    );
+    expect(new Date(fresh.pricesSyncedAt).toISOString()).toBe(new Date(newest.synced_at).toISOString());
 
     // The newest point is old: the series is stale, with the age of that point. Neither a fresher write time of an
     // older point of the series nor a fresh point of another series (of the currency, or of the period in another
