@@ -42,8 +42,8 @@ function specifiers(file: string): string[] {
   return found;
 }
 
-// Every deployed server (Develop, Staging, Production) runs the Breez SDK on mainnet while Spark is on. The simulator
-// is a test double under test/support/ that only the hermetic entrypoint and the Docker stage `e2e` reach.
+// Every deployed server (Develop, Staging, Production) runs the Breez SDK on mainnet while Spark is on. The Spark
+// simulator is a test double under test/support/ that only the hermetic entrypoint and the Docker stage `e2e` reach.
 // The price simulator of Develop and Staging (docs/sync-service.md, "Price simulator") is the one simulator of src/: a
 // formula for prices that knows nothing of Spark, reached by the prices module alone.
 const PRICE_SIMULATOR = 'src/sync/prices/price-simulator.ts';
@@ -55,7 +55,11 @@ describe('the default build holds no Spark simulator', () => {
     expect(files.length).toBeGreaterThan(100);
     expect(files.filter((file) => !file.startsWith('src/'))).toEqual([]);
     expect(files.filter((file) => /simulator|hermetic/i.test(file))).toEqual([PRICE_SIMULATOR]);
-    expect(specifiers(join(ROOT, PRICE_SIMULATOR)).filter((specifier) => /spark/i.test(specifier))).toEqual([]);
+    expect(specifiers(join(ROOT, PRICE_SIMULATOR)).sort()).toEqual([
+      '../../config/environment',
+      '../../prices/price-periods',
+      './price-config',
+    ]);
     expect(files).toContain('src/sync/main.ts');
     expect(files).toContain('src/sync/spark/spark-module.ts');
   });
@@ -63,7 +67,7 @@ describe('the default build holds no Spark simulator', () => {
   it('has no simulator import but that of the prices module and no backend switch in src/', () => {
     const offending: string[] = [];
     for (const file of sourceFiles(join(ROOT, 'src'))) {
-      const name = relative(ROOT, file);
+      const name = relative(ROOT, file).split('\\').join('/');
       for (const specifier of specifiers(file)) {
         if (/simulator|hermetic|(^|\/)test\//i.test(specifier)) {
           offending.push(`${name}: imports ${specifier}`);

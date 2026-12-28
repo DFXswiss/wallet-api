@@ -198,8 +198,8 @@ WALLET_PRICE_HISTORY_URL='http://10.206.0.30:8080/coingecko/api/v3/coins/bitcoin
 ```
 
 Without both URLs the service runs its price jobs on the price simulator on `dev` and `stg` (below). On `prd` and `loc`
-it then has no price jobs, keeps no prices, and warns; the price routes of wallet-api answer 503 `PricesNotSynced`. One
-URL without the other stops the start in every environment. Requests carry only the asset, the currency, and the period,
+it then has no price jobs and warns; the price routes of wallet-api answer 503 `PricesNotSynced` while no price is
+stored, and prices stored before go stale. One URL without the other stops the start in every environment. Requests carry only the asset, the currency, and the period,
 never customer data; they follow no redirect and have a time and size limit.
 
 | Job                 | Interval | Writes                                                                                          |
@@ -252,10 +252,22 @@ years for `max`), so the chart and the current price agree. It opens no connecti
 or key. The prices are invented and follow no market. The jobs write them to the same tables, so a new wallet has its
 total within about a minute.
 
-Every amount converted between fiat and sats there uses the invented price. Where Spark runs on mainnet, a payment
-entered in fiat therefore moves real sats whose market value is not the amount entered.
+A simulated price is for display only: the portfolio, the charts, the balances and the receipts value with it. `Bitcoin`
+and Spark are mainnet on `dev` and `stg` too, so an invented price must never decide how many sats of them move.
+`price_quote.simulated` (migration `1799460000000-PriceQuoteSimulated`) is written together with each current price and
+changes only with it, and every path from a fiat amount to real sats treats such a price as missing:
 
-Both price URLs set on `dev` or `stg` turn the simulator off. Points and prices it has already stored stay: `price_tick`
+- `POST /v1/wallet/spark/send` and `POST /v1/wallet/spark/receive` with `amountFiat`: 503 `PricesNotSynced`.
+- `GET /v1/wallet/prices/btc/value`, with which the DFX Web Wallet turns a typed fiat amount into the sats of an on-chain
+  payment: 503 `PricesNotSynced`, except for a `blockchain` that is a test network.
+- `GET /v1/wallet/prices`, the rates themselves: 503 `PricesNotSynced`; the DFX Web Wallet then offers no fiat amount
+  for Spark.
+- `fiat` of a prepared payment on `Bitcoin` is left out.
+
+An amount in sats needs no price and is not affected.
+
+Both price URLs set on `dev` or `stg` turn the simulator off. A simulated current price keeps its mark until a newer price
+of the source replaces it. Points and prices it has already stored stay: `price_tick`
 takes no change, a series keeps its past steps until they leave its period, and the series `all` keeps them for good.
 
 `prd` never runs the simulator (CONTRIBUTING.md: Production must never reach a mock or a simulator).

@@ -16,7 +16,11 @@ type SeriesKey = { currency: string; resolution: string; time: number };
  * only for steps that have no point (`addPoints`). A point of a past step is never changed.
  */
 export class PriceWriter {
-  constructor(private readonly db: TransactionalDb) {}
+  /** `simulated`: the prices of this writer are invented (`PriceSimulator`); `price_quote` keeps that with the price. */
+  constructor(
+    private readonly db: TransactionalDb,
+    private readonly simulated = false,
+  ) {}
 
   /**
    * Stores the current prices, all with the same source time and sync time: as the current price (`price_quote`, which
@@ -24,7 +28,8 @@ export class PriceWriter {
    * price at their source time (`price_tick`; a source time already stored stays as it is), and into the series of
    * every period that has a point (`headWrite`), in one database transaction. A source time ahead of the database's
    * clock is taken as its now, the sync time of the rows: a price is never stored for a time it was not yet known at,
-   * and `price_quote`, which takes only a newer source time, is not held by a time in the future.
+   * and `price_quote`, which takes only a newer source time, is not held by a time in the future. `simulated` always
+   * goes with the price it describes: it changes only when the price does.
    */
   async saveQuotes(quotes: readonly Quote[], sourceTime: Date): Promise<void> {
     const currencies = quotes.map((quote) => quote.currency);
@@ -33,15 +38,17 @@ export class PriceWriter {
       const stored = new Date(Math.min(sourceTime.getTime(), new Date(clock.now).getTime()));
       const time = Math.floor(stored.getTime() / 1000);
       await tx.query(
-        `INSERT INTO "price_quote" ("asset", "currency", "price", "source_time", "synced_at")
-         SELECT $1, q."currency", q."price", $4, now()
+        `INSERT INTO "price_quote" ("asset", "currency", "price", "source_time", "synced_at", "simulated")
+         SELECT $1, q."currency", q."price", $4, now(), $5
          FROM unnest($2::text[], $3::double precision[]) AS q("currency", "price")
          ON CONFLICT ("asset", "currency") DO UPDATE SET
            "price" = CASE WHEN EXCLUDED."source_time" > "price_quote"."source_time" THEN EXCLUDED."price"
              ELSE "price_quote"."price" END,
+           "simulated" = CASE WHEN EXCLUDED."source_time" > "price_quote"."source_time" THEN EXCLUDED."simulated"
+             ELSE "price_quote"."simulated" END,
            "source_time" = greatest("price_quote"."source_time", EXCLUDED."source_time"),
            "synced_at" = EXCLUDED."synced_at"`,
-        [PRICE_ASSET, currencies, quotes.map((quote) => quote.price), stored],
+        [PRICE_ASSET, currencies, quotes.map((quote) => quote.price), stored, this.simulated],
       );
       await tx.query(
         `INSERT INTO "price_tick" ("asset", "currency", "time", "price", "synced_at")

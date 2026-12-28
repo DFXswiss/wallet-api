@@ -210,8 +210,8 @@ exception); each job starts its own Postgres server:
   [docs/architecture-rule.md](docs/architecture-rule.md)).
 - `npm run test:sync` (Sync tests; needs `SYNC_TEST_DATABASE_URL`, see
   [docs/sync-service.md](docs/sync-service.md)): the database tests of the sync service, of sending through the
-  database, of the price routes and the stored current prices (the migration `1799110000000-PriceTick`), of the
-  encrypted secrets (imported seeds and the wallet seed of the password wallet, with the passkey step-up of a password
+  database, of the price routes and the stored current prices (the migrations `1799110000000-PriceTick` and
+  `1799460000000-PriceQuoteSimulated`), of the encrypted secrets (imported seeds and the wallet seed of the password wallet, with the passkey step-up of a password
   change and the migration `1798810000000-PasswordWallet`), of the asset registry with the feature switches
   (`test/wallet-features.spec.ts`), of the receipts of chain transactions, of the pre-computed portfolio (its sync job,
   its routes, and the migrations `1798800000000-PortfolioHistory` and `1799120000000-PortfolioFiatHolding`), of the
@@ -1599,6 +1599,8 @@ Interpretation (the owner may correct it):
   that differs; Staging must reach the mock where Production reaches the real provider.
 - Prices: while neither `WALLET_PRICE_URL` nor `WALLET_PRICE_HISTORY_URL` is set, the sync service of Develop and
   Staging runs its price jobs on the price simulator (docs/sync-service.md, "Price simulator"); Production never runs it.
+  Its current prices are stored as simulated (`price_quote.simulated`). New code that reads a current price to compute or
+  to answer a rate for an amount of a mainnet asset refuses a simulated one with 503 `PricesNotSynced`.
 
 Where this repository still differs from this rule (each deviation is fixed in a pull request of its own; the pull
 request that added this section changed no behaviour):

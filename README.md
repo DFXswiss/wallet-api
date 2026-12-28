@@ -760,7 +760,8 @@ that currency from `price_quote`, and rounds up to the next sat, so the send nev
 (`"10.50"` at a price of 72514.31 is 14480 sats). The conversion is exact: the amount is counted in cents, the price is
 taken as the decimal number it is stored as, and no step uses floating-point arithmetic. A price that is missing, or
 whose last sync is more than 60 seconds ago (what `GET /v1/wallet/prices` calls `stale`), answers 503
-`PricesNotSynced`: a send is never converted with a stale price. The send stores the sats (`amountSats`), the fiat
+`PricesNotSynced`: a send is never converted with a stale price. A price of the price simulator (docs/sync-service.md,
+"Price simulator") answers the same 503: an invented price never decides how many sats move. The send stores the sats (`amountSats`), the fiat
 amount, and the price used; they never change afterwards, also not when the send is renewed.
 
 **Request id.** `clientRequestId` makes the request safe to send again, for example after its answer was lost. The
@@ -1297,7 +1298,9 @@ Checks, in this order:
   without leading zeros or signs (for example `""`, `"01"`, `"1.5"`, `"-1"`).
 - 404 `EsploraNotConfigured`: `blockchain` given but empty, repeated, unknown, or not answered in the environment (the
   rule of the `:blockchain` of the Bitcoin routes, section "Bitcoin networks").
-- 503 `PricesNotSynced`: no price of `currency` is stored.
+- 503 `PricesNotSynced`: no price of `currency` is stored, or only a simulated one (docs/sync-service.md, "Price
+  simulator") and `blockchain` names no test network. The DFX Web Wallet turns an amount typed in fiat into sats with the
+  value of one bitcoin from this route, so an invented price never answers for real bitcoin.
 
 ## Prices
 
@@ -1316,8 +1319,9 @@ Checks, in this order:
 `sourceTime` is the oldest of the source times the currencies hold, each the newest time the price source gave for that
 currency (at most the time of its sync); `syncedAt` the last successful sync of the prices (the oldest of them), also
 one that brought no newer price; `ageSeconds` the seconds since then. `stale` is `true` once the prices are older than
-60 seconds; they are still answered. 503 `PricesNotSynced` while no price is stored. The values of an amount of sats in
-these prices: section "BTC value".
+60 seconds; they are still answered. 503 `PricesNotSynced` while no price is stored; a simulated price
+(docs/sync-service.md, "Price simulator") counts as none here. The values of an amount of sats in these prices: section
+"BTC value".
 
 Passkey relying party settings are strict:
 
@@ -2258,7 +2262,8 @@ prices, as the DFX Web Wallet shows them on its review and confirmation of the p
 ```
 
 Each value is computed like `GET /v1/wallet/prices/btc/value` (section "BTC value") from the sats of the prepared
-payment. A currency without a stored price is left out; `sourceTime` and `stale` are those of the oldest of the prices,
+payment. A currency without a stored price is left out, on `Bitcoin` also one with a simulated price
+(docs/sync-service.md, "Price simulator"); `sourceTime` and `stale` are those of the oldest of the prices,
 as `GET /v1/wallet/prices` names them. `testValue` is `true` on a test network (`BitcoinMutinynet`, `BitcoinTestnet4`, `BitcoinRegtest`): their coins
 have no market value and are valued at the BTC mainnet price, as in `balance-history`; it is `false` on `Bitcoin`.
 Without any stored price, or when the prices cannot be read, `fiat` is left out:
@@ -3361,7 +3366,7 @@ stored as; no floating-point arithmetic).
 (`amountFiat`, `{ "amount": "10.50", "currency": "chf" }`, the form and currencies of a send's `amountFiat`), never
 both (400 `SparkAmountConflict`). An amount in fiat is converted to sats here, once, with the current price of
 `price_quote` (rounded up to the next sat, as for a send; 503 `PricesNotSynced` without a price of the last 60
-seconds), and the invoice the sync service makes asks for exactly those sats. The request keeps the amount and the price
+seconds, or with a simulated one), and the invoice the sync service makes asks for exactly those sats. The request keeps the amount and the price
 (migration `1799420000000-SparkReceiveFiat`; the endpoints insert them and nobody changes them) and answers them as
 `amountFiat` (`{ amount, currency }`, two decimal places) and `rate` (`{ currency, price, time }`, the price of one
 bitcoin and its source time), both `null` for a request in sats or without an amount. A malformed `amountFiat`, one

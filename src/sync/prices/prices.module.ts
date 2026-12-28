@@ -119,8 +119,8 @@ export function priceJobs(
 
 /**
  * The prices part of the sync service. A configured price source is always the one asked. Without one, `dev` and `stg`
- * run the same jobs on the price simulator; `prd` and `loc` have no jobs and warn: the wallet then keeps no prices and
- * the price routes answer 503 `PricesNotSynced`.
+ * run the same jobs on the price simulator, whose prices are stored as simulated; `prd` and `loc` have no jobs and warn:
+ * the price routes answer 503 `PricesNotSynced` while no price is stored, and stored prices go stale.
  */
 export const pricesModule: SyncModuleFactory = ({ env, config, db, log }) => {
   const prices = readPriceSyncConfig(env);
@@ -129,7 +129,7 @@ export const pricesModule: SyncModuleFactory = ({ env, config, db, log }) => {
   }
   if (SIMULATED_PRICE_ENVIRONMENTS.includes(config.environment)) {
     log.warn('prices are simulated: WALLET_PRICE_URL and WALLET_PRICE_HISTORY_URL are unset');
-    return { jobs: priceJobs(SIMULATED_PRICE_CONFIG, new PriceSimulator(), new PriceWriter(db)) };
+    return { jobs: priceJobs(SIMULATED_PRICE_CONFIG, new PriceSimulator(), new PriceWriter(db, true)) };
   }
   log.warn('price sync not configured: WALLET_PRICE_URL and WALLET_PRICE_HISTORY_URL are unset');
   return { jobs: [] };

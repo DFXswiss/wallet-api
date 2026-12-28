@@ -383,11 +383,12 @@ describe('PriceWriter', () => {
   function writerWith(
     answer: (sql: string) => unknown[] = () => [],
     clock: Date | string = new Date((T + 7200) * 1000),
+    simulated?: boolean,
   ) {
     const tx = new RecordingDb((sql) => (sql.includes('SELECT now()') ? [{ now: clock }] : answer(sql)));
     const transaction = jest.fn(async (work: (q: RecordingDb) => Promise<unknown>) => work(tx));
     const db = Object.assign(new RecordingDb(answer), { transaction });
-    return { writer: new PriceWriter(db as never), db, tx, transaction };
+    return { writer: new PriceWriter(db as never, simulated), db, tx, transaction };
   }
   const verbs = (calls: readonly { sql: string }[]) =>
     calls.map((call) => call.sql.trim().split(/\s+/).slice(0, 2).join(' '));
@@ -422,7 +423,7 @@ describe('PriceWriter', () => {
       'INSERT INTO',
     ]);
     expect(tx.calls[1].sql).toContain('ON CONFLICT ("asset", "currency") DO UPDATE');
-    expect(tx.calls[1].params).toEqual(['btc', ['chf', 'usd'], [1, 2], sourceTime]);
+    expect(tx.calls[1].params).toEqual(['btc', ['chf', 'usd'], [1, 2], sourceTime, false]);
     // Every current price is kept for good at its source time; a source time already stored stays.
     expect(tx.calls[2].sql).toContain('INSERT INTO "price_tick"');
     expect(tx.calls[2].sql).toContain('ON CONFLICT ("asset", "currency", "time") DO NOTHING');
@@ -441,6 +442,14 @@ describe('PriceWriter', () => {
       Array(4).fill(T + 120),
       [1, 1, 1, 2],
     ]);
+  });
+
+  it('marks the current prices of the simulator as simulated', async () => {
+    const { writer, tx } = writerWith(undefined, undefined, true);
+    const sourceTime = new Date(T * 1000);
+    await writer.saveQuotes([{ currency: 'chf', price: 1 }], sourceTime);
+    expect(tx.calls[1].sql).toContain('INSERT INTO "price_quote"');
+    expect(tx.calls[1].params).toEqual(['btc', ['chf'], [1], sourceTime, true]);
   });
 
   it("takes a source time ahead of the database's clock as its now, for the price, the tick and the series", async () => {
@@ -875,7 +884,17 @@ describe('pricesModule', () => {
         ['chf', 'eur', 'usd'].map((currency) => ({ currency, price: expect.any(Number) })),
         expect.any(Date),
       );
+      expect(saveQuotes.mock.contexts[0]).toHaveProperty('simulated', true);
       expect(fetchSpy).not.toHaveBeenCalled();
+    });
+
+    it('stores the prices of a configured source as real ones', async () => {
+      jest.spyOn(HttpJsonClient.prototype, 'getJson').mockResolvedValue({ bitcoin: { chf: 1, eur: 2, usd: 3 } });
+      const saveQuotes = jest.spyOn(PriceWriter.prototype, 'saveQuotes').mockResolvedValue(undefined);
+      const { jobs } = await pricesModule(context(ENV, environment).value);
+      await jobs[0].run();
+      expect(saveQuotes).toHaveBeenCalledTimes(1);
+      expect(saveQuotes.mock.contexts[0]).toHaveProperty('simulated', false);
     });
 
     it('asks a configured source instead of the simulator', async () => {
