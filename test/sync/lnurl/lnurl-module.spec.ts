@@ -167,8 +167,9 @@ describe('the LNURL module of the sync service', () => {
       listenOptions: { minBackoffMs: 10, maxBackoffMs: 20 },
     })(context(new RecordingDb(), triggered));
     await module.start?.();
-    for (let i = 0; i < 200 && listen.queries.length < 1; i++) {
-      await new Promise((resolve) => setTimeout(resolve, 5));
+    // No deadline of its own (A38): only the jest timeout ends a hang; the unref'd timer keeps no process alive.
+    while (listen.queries.length < 1) {
+      await new Promise((resolve) => setTimeout(resolve, 5).unref());
     }
     expect(listen.queries).toEqual(['LISTEN "lnurl_lookup"']);
     triggered.length = 0;

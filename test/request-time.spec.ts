@@ -94,7 +94,7 @@ describe('the record of the request time', () => {
   // line that never comes ends the test by its jest timeout.
   async function records(count: number): Promise<{ ms: number; rest: string }[]> {
     while (lines.length < count) {
-      await new Promise((resolve) => setTimeout(resolve, 5));
+      await new Promise((resolve) => setTimeout(resolve, 5).unref());
     }
     expect(lines).toHaveLength(count);
     return lines.map((line) => {

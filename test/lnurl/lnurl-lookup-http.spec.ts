@@ -210,8 +210,9 @@ describe('POST and GET /v1/wallet/lnurl/lookups', () => {
           signal: gone.signal,
         },
       ).catch(() => undefined);
-      for (let i = 0; i < 100 && reads() < 2; i++) {
-        await new Promise((resolve) => setTimeout(resolve, 20));
+      // No deadline of its own (A38): only the jest timeout ends a hang; the unref'd timer keeps no process alive.
+      while (reads() < 2) {
+        await new Promise((resolve) => setTimeout(resolve, 20).unref());
       }
       // The route reads the pending lookup again while it waits.
       expect(reads()).toBeGreaterThanOrEqual(2);

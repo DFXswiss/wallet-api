@@ -246,7 +246,7 @@ describe('GET /v1/wallet/events', () => {
       // The server learns of the closed stream when it learns it, however long that takes; only the jest timeout ends
       // a hang.
       while (context.hub.open !== 0) {
-        await new Promise((resolve) => setTimeout(resolve, 5));
+        await new Promise((resolve) => setTimeout(resolve, 5).unref());
       }
       const later = await context.open('token-b');
       expect(later.status).toBe(200);

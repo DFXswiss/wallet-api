@@ -96,13 +96,14 @@ describe('bitcoinModule', () => {
       listen.emit('notification', { channel: 'btc_outgoing', payload: 'BitcoinRegtest' });
       expect(wakes()).toBe(2);
       // The connection is built with the sync as its handler: a new header triggers the tip job.
+      // No deadline of its own (A38): only the jest timeout ends a hang; the unref'd timer keeps no process alive.
       while (!triggered.includes('bitcoin.BitcoinRegtest.tip')) {
-        await new Promise((resolve) => setTimeout(resolve, 5));
+        await new Promise((resolve) => setTimeout(resolve, 5).unref());
       }
       expect(triggered).toContain('bitcoin.BitcoinRegtest.tip');
       // Three connections: the tip, the fees, and the broadcasts; the confirmed addresses; the addresses on probation.
       while (mock.openConnections < 3) {
-        await new Promise((resolve) => setTimeout(resolve, 5));
+        await new Promise((resolve) => setTimeout(resolve, 5).unref());
       }
       expect(mock.connections).toBe(3);
       mock.notify('aa', 'bb');
@@ -110,10 +111,9 @@ describe('bitcoinModule', () => {
       await expect(module.jobs[0].run()).rejects.toThrow('unknown blockchain.block.headers');
       await expect(module.jobs[1].run()).rejects.toThrow('unknown blockchain.estimatefee');
       // The address job waits for its own connection.
-      const waiting = Date.now();
       let addresses = await module.jobs[2].run().catch((error: Error) => error);
-      while (addresses instanceof Error && Date.now() - waiting < 2000) {
-        await new Promise((resolve) => setTimeout(resolve, 5));
+      while (addresses instanceof Error) {
+        await new Promise((resolve) => setTimeout(resolve, 5).unref());
         addresses = await module.jobs[2].run().catch((error: Error) => error);
       }
       expect(addresses).toBeUndefined();

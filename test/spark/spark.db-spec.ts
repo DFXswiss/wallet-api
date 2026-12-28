@@ -111,10 +111,13 @@ describe('Spark tables, grants and the store of the endpoints (step S1)', () => 
     notifications.length = 0;
   });
 
-  /** Waits until the notifications of the last statements have arrived. */
+  /**
+   * Waits until the notifications of the last statements have arrived. No deadline of its own (A38): notifications that
+   * never come end the test by its jest timeout; the unref'd timer keeps no process alive.
+   */
   async function notified(count: number): Promise<{ channel: string; payload: string | undefined }[]> {
-    for (let i = 0; i < 100 && notifications.length < count; i++) {
-      await new Promise((resolve) => setTimeout(resolve, 10));
+    while (notifications.length < count) {
+      await new Promise((resolve) => setTimeout(resolve, 10).unref());
     }
     return [...notifications];
   }

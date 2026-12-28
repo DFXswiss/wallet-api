@@ -195,8 +195,9 @@ describe('lnurl_lookup: table, grants, the store of the endpoints and of the syn
     expect(await store.create(ACCOUNT, lookup, 2)).toBeUndefined();
     // Another account has its own cap.
     expect(await store.create(OTHER, lookup, 2)).toBeDefined();
-    for (let i = 0; i < 100 && notifications.length < 3; i++) {
-      await new Promise((resolve) => setTimeout(resolve, 10));
+    // No deadline of its own (A38): only the jest timeout ends a hang; the unref'd timer keeps no process alive.
+    while (notifications.length < 3) {
+      await new Promise((resolve) => setTimeout(resolve, 10).unref());
     }
     expect(notifications.map((n) => n.channel)).toEqual([
       LNURL_LOOKUP_CHANNEL,

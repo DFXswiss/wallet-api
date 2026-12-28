@@ -90,7 +90,8 @@ async function freePort(): Promise<number> {
   return port;
 }
 
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+/** Unref'd: a wait of a test that timed out keeps no process alive. */
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms).unref());
 
 /** One patched regtest node in a directory of its own, with the cookie for the harness and a login for the sync. */
 class Node {
@@ -937,7 +938,8 @@ describeWithProducer('the shared Waystone mode against the producer queue of DFX
     // The operator funds the address with one producer coinbase; the operator's harness matures it.
     expect(siteCommand(['fund', own.ownAddress], { PRODUCER_DIR: producerDir }).status).toBe(0);
     let funding: { blockhash: string; height: number } | undefined;
-    for (let n = 0; n < 30 && !funding; n++) {
+    // No deadline of its own (A38): a funding that never comes ends the test by its jest timeout.
+    while (!funding) {
       await sleep(1000);
       funding = await readFile(join(producerDir, 'fund-last.json'), 'utf8')
         .then((text) => JSON.parse(text))
@@ -1261,7 +1263,8 @@ describeWithProducer(
       // The operator funds the fresh reserve with one producer coinbase; the operator's harness matures it.
       expect(siteCommand(['fund', reserve.address], { PRODUCER_DIR: producerDir }).status).toBe(0);
       let funding: { height: number } | undefined;
-      for (let n = 0; n < 30 && !funding; n++) {
+      // No deadline of its own (A38): a funding that never comes ends the test by its jest timeout.
+      while (!funding) {
         await sleep(1000);
         funding = await readFile(join(producerDir, 'fund-last.json'), 'utf8')
           .then((text) => JSON.parse(text))

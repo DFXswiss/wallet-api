@@ -441,7 +441,7 @@ describe('live account events on Postgres', () => {
       hub.onModuleInit();
       // No deadline of its own: a listener that never gets ready ends the test by its jest timeout.
       while (!hub.listening) {
-        await new Promise((resolve) => setTimeout(resolve, 10));
+        await new Promise((resolve) => setTimeout(resolve, 10).unref());
       }
       let delivered: (value: readonly string[]) => void;
       const arrived = new Promise<readonly string[]>((resolve) => (delivered = resolve));

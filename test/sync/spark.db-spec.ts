@@ -663,8 +663,9 @@ describe('Spark sync statements as wallet_sync (step S2)', () => {
     ]);
     const endpoints = new SparkStore(api);
     let pending: Awaited<ReturnType<SparkStore['pendingSignRequests']>> = [];
-    for (let i = 0; i < 100 && pending.length === 0; i++) {
-      await new Promise((resolve) => setTimeout(resolve, 10));
+    // No deadline of its own (A38): a request that never arrives ends the test by its jest timeout.
+    while (pending.length === 0) {
+      await new Promise((resolve) => setTimeout(resolve, 10).unref());
       pending = await endpoints.pendingSignRequests(ACCOUNT, 10);
     }
     expect(pending[0]).toMatchObject({ job: 'claim', request: { args: [{ $bytes: '0102' }] } });
