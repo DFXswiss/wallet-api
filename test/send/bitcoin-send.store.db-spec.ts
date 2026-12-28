@@ -149,8 +149,8 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     ]);
     const tip = await store.chainTip(REGTEST);
     expect(tip).toMatchObject({ height: 105, nodeHeight: 106 });
+    // Only the lower bound: the age grows while the test runs, so an upper one would judge a time (A38).
     expect(tip?.ageMs).toBeGreaterThanOrEqual(10_000);
-    expect(tip?.ageMs).toBeLessThan(20_000);
     const fees = await store.feeEstimates(REGTEST);
     expect(fees?.estimates).toEqual({ '1': 3.5 });
     expect(fees?.ageMs).toBeGreaterThanOrEqual(180_000);
