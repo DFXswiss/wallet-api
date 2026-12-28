@@ -237,8 +237,8 @@ type Context = {
     body?: unknown,
   ) => Promise<unknown>;
   /**
-   * Stores what the sync service writes again every minute (chain tip, fee estimates, state of the Waystone node) and
-   * gives `body`. Only the success cases, which run last, use it: earlier cases need a database without fee estimates.
+   * Stores current fee estimates, as the sync service writes them, and gives `body`. Only the success cases, which run
+   * last, use it: earlier cases need a database without fee estimates.
    */
   synced: (body?: unknown) => Promise<unknown>;
   /** The body of a Waystone submit: a payment prepared for this case with a witness of the right form. */
@@ -1930,8 +1930,6 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     },
     synced: async (body) => {
       const dataSource = app.get(DataSource);
-      await dataSource.query(`UPDATE btc_chain_tip SET synced_at = now()`);
-      await dataSource.query(`UPDATE waystone_node_state SET checked_at = now()`);
       await dataSource.query(
         `INSERT INTO btc_fee_estimate (blockchain, estimates, synced_at)
          VALUES ('BitcoinRegtest', '{"1": 8, "6": 5, "144": 1}', now())
@@ -2067,6 +2065,7 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     '%s reaches nothing outside the database',
     async (name) => {
       const entry = cases(context()).find((item) => `${item.route} (${item.label})` === name) as Case;
+      await refreshStoredState(app.get(DataSource));
       const json = typeof entry.json === 'function' ? await (entry.json as () => Promise<unknown>)() : entry.json;
       guard.take();
       const features = app.get(WalletFeatures);
@@ -2319,6 +2318,18 @@ async function storeSyncedChain(dataSource: DataSource): Promise<void> {
       Buffer.from(decodeWalletAddress(network, RECEIVE).script).toString('hex'),
     ],
   );
+}
+
+/**
+ * Renews, before each case, what the service refuses once it is too old: the chain tip and the state of the Waystone
+ * node (one minute), which the sync service confirms all the time, and the last use of the sessions (15 minutes, asked
+ * by `GET /v1/wallet/seed`), which the app signals. So no case fails because the cases before it ran slowly. It stores
+ * no new row: a case that needs a missing one still finds none.
+ */
+async function refreshStoredState(dataSource: DataSource): Promise<void> {
+  await dataSource.query(`UPDATE btc_chain_tip SET synced_at = now()`);
+  await dataSource.query(`UPDATE waystone_node_state SET checked_at = now()`);
+  await dataSource.query(`UPDATE wallet_session SET last_used_at = now()`);
 }
 
 /**
