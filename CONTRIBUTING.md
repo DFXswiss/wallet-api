@@ -1026,8 +1026,9 @@ the job condition as a guard, and no trigger of the light workflow uses it.
 Before Review 1 no CI runs on a pull request (but for the light checks of the two kinds that section "The Hub starts the
 light checks" names), and no run on an A38 comment either. What still
 runs then is no pull request run: the pushes to `develop`,
-`staging` and `main` (light checks, deploys, release automation; light checks 2 to 7 minutes of wall time in the recent push runs, a deploy within 9
-minutes, the release automation within 8), the status
+`staging` and `main` (light checks, deploys, release automation; light checks 2 to 7 minutes of wall time in the recent push runs, a deploy of the API within 9
+minutes, the release automation within 8; `breez-lnurl-image.yml` takes longer when it builds, see its limits in
+"Heavy test runs"), the status
 sweep every 10 minutes (up to 3 minutes). A push to a branch, and the close of a pull request, starts the cancellers,
 whose jobs are skipped and take no runner; so does a `pull_request` event of the release gate for any pull request but the
 release pull request into `main`.
