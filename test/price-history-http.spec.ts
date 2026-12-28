@@ -32,9 +32,18 @@ describe('price routes over HTTP', () => {
     baseUrl = (await app.getUrl()).replace('[::1]', '127.0.0.1');
   }
 
+  afterEach(() => jest.restoreAllMocks());
+
   afterAll(async () => {
     await app?.close();
   });
+
+  // Stops the clock the routes read: the age of a price stays the same, however long the test takes (A38).
+  function stopClock(): number {
+    const now = Date.now();
+    jest.spyOn(Date, 'now').mockReturnValue(now);
+    return now;
+  }
 
   async function get(path: string) {
     const response = await fetch(`${baseUrl}/v1/wallet/prices${path}`);
@@ -48,11 +57,11 @@ describe('price routes over HTTP', () => {
 
   describe('GET btc/history', () => {
     it('answers the downsampled series, its sync time, and lets the CDN cache it while fresh', async () => {
-      const syncedAt = new Date(Date.now() - 60_000);
+      const syncedAt = new Date(stopClock() - 60_000);
       await start(priceStore({ points: pricePoints(500), syncedAt }));
       const response = await get('/btc/history?currency=chf&period=1d');
       expect(response.status).toBe(200);
-      expect(response.cacheControl).toMatch(/^public, max-age=(23[89]|240)$/);
+      expect(response.cacheControl).toBe('public, max-age=240');
       expect(response.lastModified).toBe(syncedAt.toUTCString());
       expect(response.body).toHaveLength(120);
       expect(response.body[0]).toEqual({ time: 1_700_000_000, price: 100 });
@@ -99,7 +108,7 @@ describe('price routes over HTTP', () => {
 
   describe('GET /', () => {
     it('answers the stored prices with their freshness', async () => {
-      const syncedAt = new Date(Date.now() - 10_000);
+      const syncedAt = new Date(stopClock() - 10_000);
       await start(priceStore(null, [{ currency: 'chf', price: 72_000, sourceTime: syncedAt, syncedAt }]));
       const response = await get('');
       expect(response.status).toBe(200);
@@ -109,7 +118,7 @@ describe('price routes over HTTP', () => {
         syncedAt: syncedAt.toISOString(),
         stale: false,
       });
-      expect(response.body.ageSeconds).toBeGreaterThanOrEqual(10);
+      expect(response.body.ageSeconds).toBe(10);
     });
 
     it('answers 503 PricesNotSynced without rows', async () => {
