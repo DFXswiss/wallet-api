@@ -389,7 +389,8 @@ describe('fiat balances in the database', () => {
       await other.query(change, [B]);
       const failure = new DfxFiatStore(db).recordFailure(b, 'http-500', t('2026-12-07T10:05:00Z'));
       let waited = false;
-      for (let attempt = 0; attempt < 100 && !waited; attempt++) {
+      // No deadline of its own (A38): a write that never waits for the lock ends the test by its jest timeout.
+      while (!waited) {
         const [{ n }] = await source.query(
           `SELECT count(*)::int AS "n" FROM pg_stat_activity
            WHERE "wait_event_type" = 'Lock' AND "query" LIKE '%FROM "dfx_link"%FOR UPDATE%'`,

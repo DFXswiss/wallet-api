@@ -680,8 +680,8 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
         return queued;
       });
       expect(first).toBe(true);
-      const started = Date.now();
-      while (payloads.length < 2 && Date.now() - started < 3_000) {
+      // No deadline of its own: a notification that never comes ends the test by its jest timeout.
+      while (payloads.length < 2) {
         await new Promise((resolve) => setTimeout(resolve, 5));
       }
       expect(payloads).toEqual([undefined, REGTEST]);

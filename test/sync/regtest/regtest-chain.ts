@@ -46,23 +46,25 @@ export function send(address: string, btc: string): string {
   return cli('-rpcwallet=t', '-named', 'sendtoaddress', `address=${address}`, `amount=${btc}`, 'fee_rate=2');
 }
 
-export async function waitFor<T>(
-  what: string,
-  check: () => Promise<T | undefined | null | false>,
-  timeoutMs = 60_000,
-): Promise<T> {
-  const started = Date.now();
-  let last: unknown;
-  while (Date.now() - started < timeoutMs) {
+/**
+ * Polls `check` until it gives a value. It has no deadline of its own (A38: a test never fails for a time): a value
+ * that never comes ends the test by its jest timeout. Each new error of the check is printed with `what`, so a test
+ * that hangs still says what it waited for and why.
+ */
+export async function waitFor<T>(what: string, check: () => Promise<T | undefined | null | false>): Promise<T> {
+  let last = '';
+  for (;;) {
     try {
       const value = await check();
       if (value) {
         return value;
       }
     } catch (error) {
-      last = error;
+      if (String(error) !== last) {
+        last = String(error);
+        console.warn(`still waiting for ${what}: ${last}`);
+      }
     }
-    await new Promise((resolve) => setTimeout(resolve, 250));
+    await new Promise((resolve) => setTimeout(resolve, 250).unref());
   }
-  throw new Error(`timed out waiting for ${what}${last ? `: ${String(last)}` : ''}`);
 }

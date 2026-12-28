@@ -880,7 +880,8 @@ describe('the Bitcoin read routes from the database (step 3)', () => {
         // The wallet comes back while the expiry runs: the expiry starts between the request's two writes and waits.
         let expiry: Promise<string[]> | undefined;
         const waiting = async () => {
-          for (let attempt = 0; attempt < 500; attempt++) {
+          // No deadline of its own (A38): an expiry that never waits ends the test by its jest timeout.
+          for (;;) {
             const [row] = await source.query(
               `SELECT count(*)::int AS "n" FROM pg_stat_activity WHERE "wait_event_type" = 'Lock'`,
             );
@@ -889,7 +890,6 @@ describe('the Bitcoin read routes from the database (step 3)', () => {
             }
             await new Promise((resolve) => setTimeout(resolve, 10));
           }
-          throw new Error('the expiry did not wait for the request');
         };
         const answer = await source.transaction((manager) =>
           requestWatchedAddresses(

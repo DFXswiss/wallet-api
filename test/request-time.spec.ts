@@ -90,9 +90,10 @@ describe('the record of the request time', () => {
     });
   }
 
-  // The response closes on the server a moment after the client has the last byte.
+  // The response closes on the server a moment after the client has the last byte. No deadline of its own (A38): a
+  // line that never comes ends the test by its jest timeout.
   async function records(count: number): Promise<{ ms: number; rest: string }[]> {
-    for (let attempt = 0; attempt < 200 && lines.length < count; attempt++) {
+    while (lines.length < count) {
       await new Promise((resolve) => setTimeout(resolve, 5));
     }
     expect(lines).toHaveLength(count);

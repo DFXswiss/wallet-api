@@ -99,14 +99,14 @@ describe('spending unconfirmed outputs against regtest (wallet-api, sync service
   }
 
   async function patiently<T>(run: () => Promise<T>): Promise<T> {
-    const started = Date.now();
+    // No deadline of its own (A38): a sync service that never catches up ends the test by its jest timeout.
     for (;;) {
       try {
         return await run();
       } catch (error) {
         const answer = error instanceof HttpException ? (error.getResponse() as { code?: string }) : {};
         const later = ['AccountSyncPending', 'ChainSyncStale', 'FeeEstimatesStale'].includes(answer.code as string);
-        if (!later || Date.now() - started > 60_000) {
+        if (!later) {
           throw error;
         }
         await new Promise((resolve) => setTimeout(resolve, 500));
@@ -349,10 +349,8 @@ describe('spending unconfirmed outputs against regtest (wallet-api, sync service
     expect(mempool()).not.toContain(child.txid);
 
     // The payment ends refused (its input is gone) and its view says so; the output of the replacement is spendable.
-    await waitFor(
-      'the payment refused',
-      async () => ['rejected', 'failed'].includes((await outgoing(child.txid))?.status as string),
-      120_000,
+    await waitFor('the payment refused', async () =>
+      ['rejected', 'failed'].includes((await outgoing(child.txid))?.status as string),
     );
     expect((await viewOf(child.txid))?.status).toMatch(/rejected|failed/);
     await synced(bumped, false);

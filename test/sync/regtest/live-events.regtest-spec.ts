@@ -111,7 +111,7 @@ describe('live account events against regtest (bitcoind + electrs)', () => {
 
   /** Waits for the next `changed` with `chain` after `count` events; answers when it arrived (ms since epoch). */
   async function nextChain(count: number): Promise<number> {
-    await waitFor('a changed event with chain', async () => events(stream.text()).length > count, 30_000);
+    await waitFor('a changed event with chain', async () => events(stream.text()).length > count);
     const event = events(stream.text())[count];
     expect(event).toEqual({ event: 'changed', data: { kinds: expect.arrayContaining(['chain']) } });
     return Date.now();

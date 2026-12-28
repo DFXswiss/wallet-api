@@ -86,14 +86,14 @@ describe('cancelling a payment with a replacement against regtest (wallet-api, s
 
   /** Retries the answers that ask to wait for the sync service, as the client does after `Retry-After`. */
   async function patiently<T>(run: () => Promise<T>): Promise<T> {
-    const started = Date.now();
+    // No deadline of its own (A38): a sync service that never catches up ends the test by its jest timeout.
     for (;;) {
       try {
         return await run();
       } catch (error) {
         const body = error instanceof HttpException ? (error.getResponse() as { code?: string }) : {};
         const later = ['AccountSyncPending', 'ChainSyncStale', 'FeeEstimatesStale'].includes(body.code as string);
-        if (!later || Date.now() - started > 60_000) {
+        if (!later) {
           throw error;
         }
         await new Promise((resolve) => setTimeout(resolve, 500));

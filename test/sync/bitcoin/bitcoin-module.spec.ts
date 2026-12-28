@@ -96,8 +96,7 @@ describe('bitcoinModule', () => {
       listen.emit('notification', { channel: 'btc_outgoing', payload: 'BitcoinRegtest' });
       expect(wakes()).toBe(2);
       // The connection is built with the sync as its handler: a new header triggers the tip job.
-      const started = Date.now();
-      while (!triggered.includes('bitcoin.BitcoinRegtest.tip') && Date.now() - started < 2000) {
+      while (!triggered.includes('bitcoin.BitcoinRegtest.tip')) {
         await new Promise((resolve) => setTimeout(resolve, 5));
       }
       expect(triggered).toContain('bitcoin.BitcoinRegtest.tip');

@@ -135,7 +135,8 @@ class Node {
       ],
       { stdio: 'ignore' },
     );
-    for (let attempt = 0; attempt < 120; attempt++) {
+    // No deadline of its own (A38): a node that never answers ends the test by its jest timeout.
+    for (;;) {
       try {
         await this.rpc('getblockcount');
         return;
@@ -143,7 +144,6 @@ class Node {
         await sleep(500);
       }
     }
-    throw new Error('the node did not start');
   }
 
   /** A call of the harness (operator and producer) with the node's cookie. */
@@ -844,16 +844,21 @@ describeWithProducer('the shared Waystone mode against the producer queue of DFX
         [txid],
       )) as { status: string; block_hash: string | null; height: number | null; reason: string | null }[]
     )[0];
-  /** Runs the job once a second until `done` holds. */
-  const runUntil = async (what: string, done: () => Promise<boolean>, seconds = 60) => {
-    for (let n = 0; n < seconds; n++) {
+  /**
+   * Runs the job once a second until `done` holds. No deadline of its own (A38): a state that never comes ends the test
+   * by its jest timeout; every minute it prints what it still waits for.
+   */
+  const runUntil = async (what: string, done: () => Promise<boolean>) => {
+    for (let n = 1; ; n++) {
       await run();
       if (await done()) {
         return;
       }
+      if (n % 60 === 0) {
+        console.warn(`still waiting for ${what}`);
+      }
       await sleep(1000);
     }
-    throw new Error(`timed out waiting for ${what}`);
   };
   const queueRecord = async (txid: string) => {
     const response = await fetch(`http://127.0.0.1:${submitPort}/v1/submit/${txid}`, {
@@ -976,11 +981,8 @@ describeWithProducer('the shared Waystone mode against the producer queue of DFX
     )) as { txid: string; block_hash: string }[];
     await node.rpc('invalidateblock', row.block_hash);
     await runUntil('the payment queued again', async () => (await payment(row.txid)).status === 'queued');
-    await runUntil(
-      'the report',
-      async () =>
-        log.messages('warn').includes('waystone queue reports a payment mined in a block outside the best chain'),
-      20,
+    await runUntil('the report', async () =>
+      log.messages('warn').includes('waystone queue reports a payment mined in a block outside the best chain'),
     );
     expect((await payment(row.txid)).status).toBe('queued');
     expect((await queueRecord(row.txid)).status).toBe('mined');
@@ -1031,16 +1033,21 @@ describeWithProducer(
     const siteCommand = (args: string[], env: Record<string, string> = {}) =>
       spawnSync(process.execPath, [site, ...args], { encoding: 'utf8', env: { ...process.env, ...env } });
 
-    /** Runs the job once a second until `done` holds. */
-    const runUntil = async (what: string, done: () => Promise<boolean>, seconds = 90) => {
-      for (let n = 0; n < seconds; n++) {
+    /**
+     * Runs the job once a second until `done` holds. No deadline of its own (A38): a state that never comes ends the
+     * test by its jest timeout; every minute it prints what it still waits for.
+     */
+    const runUntil = async (what: string, done: () => Promise<boolean>) => {
+      for (let n = 1; ; n++) {
         await run();
         if (await done()) {
           return;
         }
+        if (n % 60 === 0) {
+          console.warn(`still waiting for ${what}`);
+        }
         await sleep(1000);
       }
-      throw new Error(`timed out waiting for ${what}`);
     };
 
     async function http(token: string, method: string, path: string, body?: unknown): Promise<any> {

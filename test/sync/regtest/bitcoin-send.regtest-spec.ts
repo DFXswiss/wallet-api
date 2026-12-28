@@ -131,7 +131,7 @@ describe('sending through the database against regtest (wallet-api, sync service
    * example after a reorg of a test before), it tries again after a pause, as `Retry-After` asks.
    */
   async function prepareFrom(addresses: string[], amount: string): Promise<BitcoinPrepareResponseDto> {
-    const started = Date.now();
+    // No deadline of its own (A38): a sync service that never catches up ends the test by its jest timeout.
     for (;;) {
       try {
         return await service.prepare(ACCOUNT, REGTEST, {
@@ -144,7 +144,7 @@ describe('sending through the database against regtest (wallet-api, sync service
       } catch (error) {
         const body = error instanceof HttpException ? (error.getResponse() as { code?: string }) : {};
         const later = body.code === 'AccountSyncPending' || body.code === 'ChainSyncStale';
-        if (!later || Date.now() - started > 60_000) {
+        if (!later) {
           throw error;
         }
         await new Promise((resolve) => setTimeout(resolve, 500));
@@ -374,7 +374,6 @@ describe('sending through the database against regtest (wallet-api, sync service
     await waitFor(
       'the broadcast after electrs is back',
       async () => (await outgoing(prepared.txid))?.status === 'broadcast',
-      120_000,
     );
     expect(cliJson<string[]>('getrawmempool')).toContain(prepared.txid);
     mine(1, minerAddress);

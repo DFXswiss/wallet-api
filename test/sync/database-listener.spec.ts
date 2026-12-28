@@ -3,13 +3,10 @@ import { DEFAULT_LISTEN_OPTIONS, DatabaseListener, pgListenClient } from '../../
 import { SyncMetrics } from '../../src/sync/metrics';
 import { FakeListenClient, MemoryLogger } from './support/fakes';
 
+/** Polls until the check holds; no deadline of its own (A38): a check that never holds ends the test by its timeout. */
 const until = async (check: () => boolean) => {
-  const started = Date.now();
   while (!check()) {
-    if (Date.now() - started > 2_000) {
-      throw new Error('timed out');
-    }
-    await new Promise((resolve) => setTimeout(resolve, 2));
+    await new Promise((resolve) => setTimeout(resolve, 2).unref());
   }
 };
 
