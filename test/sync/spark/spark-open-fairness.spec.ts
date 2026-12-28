@@ -147,6 +147,5 @@ describe('SparkWallets: a silent device does not hold the shared open limiter', 
       ),
     );
     expect(wallets.openAccounts).toEqual([VICTIM]);
-    // Longer than a login timeout, so a victim held behind a silent device fails on the count above, not on this limit.
-  }, 4 * LOGIN_TIMEOUT_MS);
+  });
 });
