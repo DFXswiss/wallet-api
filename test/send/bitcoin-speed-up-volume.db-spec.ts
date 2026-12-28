@@ -437,8 +437,7 @@ describe('the reads and requests of the speed-up at a volume like production (Po
     if (app && app.exitCode === null && app.signalCode === null) {
       app.kill('SIGKILL');
     }
-    // Every run prints its figures, a failed one too. Rounded to 0.1 ms only here; every assertion compares the
-    // unrounded times.
+    // Every run prints its figures, a failed one too, rounded to 0.1 ms. No assertion compares a time.
     console.log(JSON.stringify(figures, (_key, value) => (typeof value === 'number' ? round(value) : value), 1));
     await api?.destroy();
     await owner?.destroy();

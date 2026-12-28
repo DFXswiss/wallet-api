@@ -317,11 +317,13 @@ describe('selection within the bound', () => {
         status: 422,
         code: 'PsbtTooLarge',
       });
+      expect(selections.mock.calls.length).toBeGreaterThanOrEqual(1);
       expect(selections.mock.calls.length).toBeLessThanOrEqual(2);
       selections.mockClear();
       const { selection, oversized } = selectWithinPreviousBytes(many, request(50_000));
       expect(selection.inputs).toHaveLength(6);
       expect(oversized).toBe(0);
+      expect(selections.mock.calls.length).toBeGreaterThanOrEqual(1);
       expect(selections.mock.calls.length).toBeLessThanOrEqual(2);
     } finally {
       selections.mockRestore();

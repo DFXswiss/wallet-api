@@ -153,8 +153,8 @@ describe('live account events against regtest (bitcoind + electrs)', () => {
         `  mempool payment: ${summary(mempool)} [${mempool.join(', ')}]\n` +
         `  confirmation:    ${summary(confirmation)} [${confirmation.join(', ')}]\n`,
     );
-    for (const value of [...mempool, ...confirmation]) {
-      expect(value).toBeLessThan(10_000);
-    }
+    // Every payment and every confirmation reached the stream. The printed times are information and judge nothing (A38:
+    // a test never judges a time; the measurement of the response times does).
+    expect([mempool.length, confirmation.length]).toEqual([SAMPLES, SAMPLES]);
   });
 });
