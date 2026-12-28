@@ -5,7 +5,8 @@ The budget is defined in the A38 method, chapter
 Here it is counted as 600 seconds per push to `develop`, `staging`
 or `main`, or per update of a pull request into one of them. Count **all automatic jobs** of that event, including its
 release pull request and the follow-ups that run on the default branch (`workflow_run`). Two jobs running side by side
-for three minutes each spend six runner-minutes. Scheduled sweeps are events of their own. The method is the one of
+for three minutes each spend six runner-minutes. Scheduled sweeps are events of their own. A push to `develop` that builds
+a new revision of the Breez LNURL image (`breez-lnurl-image.yml`) is the one exception to the budget. The method is the one of
 DFXswiss/app `docs/ci-runner-budget.md`; `test/ci-runner-budget.spec.ts` checks it.
 
 ## How to count

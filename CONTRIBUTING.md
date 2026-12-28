@@ -264,7 +264,8 @@ The A38 job inventory (`.github/a38.json`) and the required checks of `.github/p
 checks; the three heavy suites are listed as exclusions there. The rule that decides which checks start when is the
 section "CI start rule" below.
 
-The time limits keep every run of a pull request or a push, waiting included, under ten minutes:
+The time limits keep every run of a pull request or a push, waiting included, under ten minutes, except the build of
+`breez-lnurl-image.yml`:
 
 - `wallet-api-ci.yml`: the jobs run in parallel with 8 minutes each. Its concurrency group is the branch, never the
   commit: a newer push to the branch cancels the run of the older commit through
@@ -292,6 +293,9 @@ The time limits keep every run of a pull request or a push, waiting included, un
 - `auto-release-pr.yaml` waits for its own run in progress (a newer run replaces a waiting one): 4 minutes, so wait and
   run end within 8 minutes.
 - `ensure-branches.yml`: 5 minutes; a newer push to `main` cancels the older run, the newer one does the same work.
+- `breez-lnurl-image.yml`: check 5 minutes, build 45 minutes, publish 10 minutes. It compiles the Breez LNURL server with
+  its release profile, only when a push to `develop` changes `docker/breez-lnurl/` or the workflow and the revision tag is
+  not published yet ([docs/release-image.md](docs/release-image.md), "Image of the Breez LNURL server").
 
 The workflows use GitHub-hosted runners only, never self-hosted ones: `test/workflow-runners.spec.ts` (part of
 `npm test`) fails on a `runs-on` that is not one of its GitHub-hosted labels, because a job whose label no runner serves
@@ -840,6 +844,8 @@ the nightly measuring run, which belongs to no change, runs the heavy suites on 
 
 - Push to `develop`: the light checks, the DEV deploy, `auto-release-pr.yaml`; on the release pull request into
   `staging` its two signals (`Release PR author`, `Release source branch`), and as follow-up `release-pr-status.yml`.
+  A push that changes `docker/breez-lnurl/` or `breez-lnurl-image.yml` also starts that workflow. When it builds a new
+  revision it is the one exception to the 600 runner-seconds; otherwise it ends after its job `check`.
 - Push to `staging`: the light checks, the STG deploy, `auto-release-pr.yaml`; on the release pull request into
   `main` its two signals and the run of `release-gate-main.yml`, and as follow-up `release-pr-status.yml`.
 - Push to `main`: the light checks, the PRD deploy, `ensure-branches.yml`.
@@ -1136,6 +1142,7 @@ run"), for a fork's pull request only after its review records exist.
 | `release-gate-main.yml`                                                   | job skipped but for the release pull request | release pull request into `main` (a person re-runs it)                                                       |
 | `auto-release-pr.yaml`, `ensure-branches.yml`                             | nothing                                      | push to `develop`/`staging`, `main`                                                                          |
 | `wallet-api-dev.yml`, `wallet-api-stg.yml`, `wallet-api-prd.yml` (deploy) | nothing                                      | push to their branch, by hand                                                                                |
+| `breez-lnurl-image.yml` (deploy)                                          | nothing                                      | push to `develop` that changes `docker/breez-lnurl/` or the workflow, by hand                                |
 
 Control workflows build and test nothing: `release-pr-author.yml`, `release-source-branch.yml` (one concurrency
 group per pull request, a newer event cancels the older signal), `ensure-branches.yml` (a newer push to `main` cancels
@@ -1146,7 +1153,8 @@ waiting run: with `cancel-in-progress: false` a run in progress is never cancell
 one of the same group, which ends cancelled; the newest run decides. Deploy workflows (`wallet-api-dev.yml`,
 `wallet-api-stg.yml`, `wallet-api-prd.yml`) have no workflow concurrency, so each pushed head is built; their promote
 job is serialized per tag with `cancel-in-progress: false`, so a promote in progress is never cancelled, a newer
-promote replaces a waiting one of the same tag, and the newest head is published.
+promote replaces a waiting one of the same tag, and the newest head is published. The deploy workflow
+`breez-lnurl-image.yml` is serialized as a whole with `cancel-in-progress: false`, so no two runs push one revision tag.
 
 ### The test of the rule
 

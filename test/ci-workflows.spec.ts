@@ -61,6 +61,7 @@ describe('docs/ci-workflows.md', () => {
     const sizes = Object.fromEntries(Object.entries(MEASUREMENTS).map(([file, samples]) => [file, samples.length]));
     expect(sizes).toEqual({
       'auto-release-pr.yaml': 20,
+      'breez-lnurl-image.yml': 0,
       'cancel-heavy-wallet-api-heavy.yml': 0,
       'cancel-light-wallet-api-ci.yml': 0,
       'ensure-branches.yml': 6,

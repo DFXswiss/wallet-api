@@ -1,0 +1,114 @@
+import { spawnSync } from 'child_process';
+import { createPublicKey } from 'crypto';
+import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
+import { parse } from 'yaml';
+
+// The recipe of dfxswiss/breez-lnurl (docker/breez-lnurl) and its workflow: docs/release-image.md, "Image of the Breez
+// LNURL server".
+const ROOT = join(__dirname, '..');
+const RECIPE = join(ROOT, 'docker', 'breez-lnurl');
+const read = (...path: string[]) => readFileSync(join(ROOT, ...path), 'utf8');
+
+function checkRecipe(folder: string): { status: number | null; values: Record<string, string>; stderr: string } {
+  const run = spawnSync('bash', [join(RECIPE, 'bin', 'check-recipe.sh'), folder], { encoding: 'utf8' });
+  const lines = run.stdout.split('\n').filter(Boolean);
+  const values = Object.fromEntries(
+    lines.map((line) => [line.slice(0, line.indexOf('=')), line.slice(line.indexOf('=') + 1)]),
+  );
+  return { status: run.status, values, stderr: run.stderr };
+}
+
+describe('recipe of dfxswiss/breez-lnurl', () => {
+  let copy: string;
+
+  beforeEach(() => {
+    copy = mkdtempSync(join(tmpdir(), 'breez-lnurl-'));
+    cpSync(RECIPE, copy, { recursive: true });
+  });
+  afterEach(() => rmSync(copy, { recursive: true, force: true }));
+
+  it('builds the server of the pinned version of @breeztech/breez-sdk-spark', () => {
+    const { status, values, stderr } = checkRecipe(RECIPE);
+    expect({ status, stderr }).toEqual({ status: 0, stderr: '' });
+    expect(values.tag).toBe(JSON.parse(read('package.json')).dependencies['@breeztech/breez-sdk-spark']);
+    const lock = JSON.parse(read('package-lock.json'));
+    expect(values.tag).toBe(lock.packages['node_modules/@breeztech/breez-sdk-spark'].version);
+    expect(values.revision_tag).toMatch(new RegExp(`^${values.tag}-${values.commit.slice(0, 8)}-r[1-9][0-9]*$`));
+  });
+
+  it.each([
+    ['build.conf', /^TAG=.*$/m, 'TAG=v1'],
+    ['build.conf', /^TAG=.*$/m, 'TAG="0.28.3"'],
+    ['build.conf', /^COMMIT=.*$/m, 'COMMIT=a2732768'],
+    ['build.conf', /^REVISION=.*$/m, 'REVISION=01'],
+    ['build.conf', /^REVISION=.*$/m, 'REVISION=1\nREVISION=2'],
+    ['build.conf', /^REVISION=.*$/m, ''],
+    ['build.conf', /^REPO=.*$/m, 'REPO=https://example.com/spark-sdk.git'],
+    ['build.conf', /^IMAGE=.*$/m, 'IMAGE=dfxswiss/wallet-api'],
+    ['build.conf', /^IMAGE=/m, 'export IMAGE='],
+    ['build.conf', /^IMAGE=/m, 'OTHER=1\nIMAGE='],
+    ['Dockerfile', /(alpine:3\.\d+)@sha256:\w+$/m, '$1'],
+    ['Dockerfile', / --locked/, ''],
+    ['Dockerfile', /^USER .*$/m, 'USER root'],
+  ])('refuses a changed %s (%s -> %s)', (file, from, to) => {
+    const text = readFileSync(join(copy, file), 'utf8');
+    const changed = text.replace(from, to);
+    expect(changed).not.toBe(text);
+    writeFileSync(join(copy, file), changed);
+    const { status, values, stderr } = checkRecipe(copy);
+    expect({ status, values }).toEqual({ status: 1, values: {} });
+    expect(stderr).toContain('ERR: breez-lnurl recipe: ');
+  });
+
+  it('holds an ECDSA P-256 public key or the marked placeholder', () => {
+    const text = read('docker', 'breez-lnurl', 'image-signing.pub');
+    if (text.startsWith('PLACEHOLDER - NOT A KEY.')) {
+      expect(text).not.toContain('BEGIN');
+    } else {
+      expect(createPublicKey(text).asymmetricKeyDetails?.namedCurve).toBe('prime256v1');
+    }
+  });
+});
+
+describe('workflow of dfxswiss/breez-lnurl', () => {
+  type Step = { name?: string; uses?: string; run?: string; env?: Record<string, string>; with?: unknown };
+  type Job = { environment?: string; needs?: string | string[]; if?: string; steps: Step[] };
+  const jobs = parse(read('.github', 'workflows', 'breez-lnurl-image.yml')).jobs as Record<string, Job>;
+  const secretsOf = (value: unknown) =>
+    [...new Set([...JSON.stringify(value).matchAll(/secrets\.(\w+)/g)].map((match) => match[1]))].sort();
+
+  it('gives each secret only to the steps that need it, and none to the job that builds', () => {
+    const uses = Object.entries(jobs).flatMap(([id, { steps, ...job }]) => {
+      expect({ id, secrets: secretsOf(job) }).toEqual({ id, secrets: [] });
+      return steps.filter((step) => secretsOf(step).length > 0).map((step) => [id, step.name, secretsOf(step)]);
+    });
+    const signing = ['BREEZ_LNURL_SIGNING_KEY', 'BREEZ_LNURL_SIGNING_PASSWORD'];
+    expect(uses).toEqual([
+      ['check', 'Check the signing key', signing],
+      ['publish', 'Check the signing key', signing],
+      ['publish', 'Log in to Docker Hub', ['DOCKER_PASSWORD', 'DOCKER_USERNAME']],
+      ['publish', 'Sign the digest', signing],
+    ]);
+    expect(jobs.check.environment).toBe('development');
+    expect(jobs.build.environment).toBeUndefined();
+    expect(jobs.publish.environment).toBe('development');
+  });
+
+  it('checks the branch first and builds and publishes only after the job check', () => {
+    expect(jobs.check.steps[0].env).toEqual({ REF: '${{ github.ref }}' });
+    expect(jobs.check.steps[0].run).toContain('if [ "${REF}" != "refs/heads/develop" ]; then');
+    expect(jobs.build).toMatchObject({ needs: 'check', if: "needs.check.outputs.build == 'true'" });
+    expect(jobs.publish.needs).toEqual(['check', 'build']);
+    expect(jobs.publish.if).toBeUndefined();
+  });
+
+  it('pins every action by commit and every tool image by digest', () => {
+    const actions = Object.values(jobs).flatMap(({ steps }) => steps.flatMap((step) => step.uses ?? []));
+    expect(actions.filter((uses) => !/@[0-9a-f]{40}$/.test(uses))).toEqual([]);
+    const sources = read('docker', 'breez-lnurl', 'bin', 'install-tools.sh').match(/source=\S+\/\S+/g) ?? [];
+    expect(sources).toHaveLength(4);
+    expect(sources.filter((source) => !/@sha256:[0-9a-f]{64}$/.test(source))).toEqual([]);
+  });
+});
