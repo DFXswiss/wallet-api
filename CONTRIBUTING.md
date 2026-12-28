@@ -1,8 +1,9 @@
 # Contributing
 
-Changes to Wallet API follow the A38 method, the working method of DFX. It is defined only in DFXswiss/agent:
-<https://github.com/DFXswiss/agent/blob/develop/docs/a38.md>. This file and [REVIEW.md](REVIEW.md) hold the facts of
-this repository; how its branches deploy is in the section "Development and release workflow".
+Changes to Wallet API follow the A38 method, the working method of DFX. It is defined only in DFXswiss/agent,
+<https://github.com/DFXswiss/agent/blob/develop/docs/a38.md>, and is binding here. This file and
+[REVIEW.md](REVIEW.md) hold the facts of this repository; how its branches deploy is in the section
+"Development and release workflow".
 
 ## Architecture rule
 
