@@ -7,7 +7,11 @@ import {
   connectWith,
   socketConnector,
 } from '../../../src/sync/bitcoin/electrum-client';
+import { pollUntil } from '../../support/poll';
 import { ElectrumMock } from '../support/electrum-mock';
+
+/** Longer than the jest timeout: a test that needs the connection or the answer never fails by this limit. */
+const NO_LIMIT_MS = 30_000;
 
 describe('ElectrumClient over TCP (Electrum mock)', () => {
   let mock: ElectrumMock;
@@ -16,8 +20,11 @@ describe('ElectrumClient over TCP (Electrum mock)', () => {
   beforeEach(async () => {
     mock = new ElectrumMock();
     const port = await mock.listen();
-    client = new ElectrumClient(await socketConnector({ host: '127.0.0.1', port }, 1000), 500);
+    client = new ElectrumClient(await socketConnector({ host: '127.0.0.1', port }, NO_LIMIT_MS), NO_LIMIT_MS);
   });
+
+  /** The server may take the connection after the client has it; a wait in the body ends with its test. */
+  const serverHasConnection = (): Promise<void> => pollUntil(() => mock.openConnections === 1);
 
   afterEach(async () => {
     client.close();
@@ -62,6 +69,8 @@ describe('ElectrumClient over TCP (Electrum mock)', () => {
   });
 
   it('closes on a request without answer and fails every open request', async () => {
+    client.close();
+    client = new ElectrumClient(await socketConnector({ host: '127.0.0.1', port: mock.port }, NO_LIMIT_MS), 500);
     mock.silent.add('slow');
     const closed = jest.fn();
     client.on('close', closed);
@@ -76,6 +85,7 @@ describe('ElectrumClient over TCP (Electrum mock)', () => {
 
   it('closes when the server closes', async () => {
     const closed = new Promise((resolve) => client.on('close', resolve));
+    await serverHasConnection();
     mock.dropAll();
     await closed;
     expect(client.isClosed).toBe(true);
@@ -83,6 +93,7 @@ describe('ElectrumClient over TCP (Electrum mock)', () => {
 
   it('closes on a line that is not JSON', async () => {
     const closed = new Promise((resolve) => client.on('close', resolve));
+    await serverHasConnection();
     mock.broadcast('not json\n');
     await closed;
   });
@@ -123,7 +134,7 @@ describe('socketConnector', () => {
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
     const port = (server.address() as { port: number }).port;
     await new Promise<void>((resolve) => server.close(() => resolve()));
-    await expect(socketConnector({ host: '127.0.0.1', port }, 1000)).rejects.toThrow('ECONNREFUSED');
+    await expect(socketConnector({ host: '127.0.0.1', port }, NO_LIMIT_MS)).rejects.toThrow('ECONNREFUSED');
   });
 
   it('times out on a connection that never completes', async () => {
