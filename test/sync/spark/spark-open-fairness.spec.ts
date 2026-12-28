@@ -137,8 +137,9 @@ describe('SparkWallets: a silent device does not hold the shared open limiter', 
       (store.setWalletState.mock.calls as unknown as [string, { status: string }][]).filter(
         ([account, state]) => account !== VICTIM && state.status === 'failed',
       );
-    await pollUntil(() => wallets.openAccounts.includes(VICTIM) || failedSilent().length > 0, 10);
     try {
+      // Inside the try: a wait that ends with the test still stops the bridge and the wallets.
+      await pollUntil(() => wallets.openAccounts.includes(VICTIM) || failedSilent().length > 0, 10);
       expect(wallets.openAccounts).toEqual([VICTIM]);
       expect(failedSilent()).toEqual([]);
       // Every silent device's login is still waiting, each on its own wallet.

@@ -179,7 +179,10 @@ class Node {
       await this.rpc('stop').catch(() => undefined);
       await new Promise((resolve) => this.process?.once('exit', resolve));
     }
-    await rm(this.dir, { recursive: true, force: true });
+    // A node whose start ended before its folder existed has nothing to remove.
+    if (this.dir) {
+      await rm(this.dir, { recursive: true, force: true });
+    }
   }
 }
 
@@ -443,8 +446,9 @@ describeWithNode('the shared Waystone mode against a patched regtest node', () =
 
   it('refuses a node without the Waystone rules', async () => {
     const vanilla = new Node(0);
-    await vanilla.start();
     try {
+      // Inside the try: a start that ends with the test still stops the node.
+      await vanilla.start();
       const job = waystoneSharedJob(
         db,
         new WaystoneNodeClient(

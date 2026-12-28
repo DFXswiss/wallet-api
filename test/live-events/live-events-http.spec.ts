@@ -256,11 +256,23 @@ describe('GET /v1/wallet/events', () => {
 
   it('ends every stream when the application closes', async () => {
     const context = await start();
-    const stream = await context.open('token-a');
-    await stream.until(hasEvents(1));
-    await context.app.close();
-    await stream.until(() => false);
-    expect(stream.ended()).toBe(true);
-    expect(context.source.released).toHaveLength(1);
+    let closed = false;
+    let stream: Awaited<ReturnType<typeof context.open>> | undefined;
+    try {
+      stream = await context.open('token-a');
+      await stream.until(hasEvents(1));
+      closed = true;
+      await context.app.close();
+      await stream.until(() => false);
+      expect(stream.ended()).toBe(true);
+      expect(context.source.released).toHaveLength(1);
+    } finally {
+      // A wait that ended with the test still closes what the test opened: the application once, the stream always.
+      if (closed) {
+        stream?.close();
+      } else {
+        await context.stop();
+      }
+    }
   });
 });
