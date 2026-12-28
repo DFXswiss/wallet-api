@@ -38,6 +38,8 @@ const ACCOUNT = '00000000-0000-4000-8000-0000000000a1';
 const OTHER = '00000000-0000-4000-8000-0000000000a2';
 const IDENTITY = (decodeSparkAddress(VALID_SPARK_ADDRESS) as { identityPublicKey: string }).identityPublicKey;
 const OTHER_IDENTITY = `03${'11'.repeat(32)}`;
+/** The channel of the test's own marks, apart from every channel of the application. */
+const MARK_CHANNEL = 'spark_db_spec_mark';
 
 /** A connection that acts as `role` for every statement: what the endpoints or the sync service may do. */
 async function asRoleSource(role: string): Promise<DataSource> {
@@ -93,10 +95,15 @@ describe('Spark tables, grants and the store of the endpoints (step S1)', () => 
     store = new SparkStore(api);
     listener = new Client({ connectionString: testDatabaseUrl() });
     await listener.connect();
-    listener.on('notification', (message) =>
-      notifications.push({ channel: message.channel, payload: message.payload }),
-    );
-    for (const channel of Object.values(SPARK_CHANNELS)) {
+    listener.on('notification', (message) => {
+      // A mark never enters the list the tests count; only the mark of the current wait is noted, a late one is dropped.
+      if (message.channel === MARK_CHANNEL) {
+        if (message.payload === currentMark) currentMarkArrived = true;
+        return;
+      }
+      notifications.push({ channel: message.channel, payload: message.payload });
+    });
+    for (const channel of [...Object.values(SPARK_CHANNELS), MARK_CHANNEL]) {
       await listener.query(`LISTEN ${channel}`);
     }
   });
@@ -104,8 +111,11 @@ describe('Spark tables, grants and the store of the endpoints (step S1)', () => 
   // Jest does not stop a hook that timed out: `afterEach` and `afterAll` abort the signal of the hook's run before the
   // teardown, so its wait ends at its next step and never forgets the notifications of a later test.
   let hookRun: AbortController | undefined;
-  // Each mark has a payload of its own, so a late mark never ends or clears the wait of another mark.
+  // Each mark has a payload of its own and goes on a channel of its own: a mark whose statement was still running when
+  // its hook was aborted can arrive later, but it neither ends the wait of another mark nor counts as a notification.
   let marks = 0;
+  let currentMark: string | undefined;
+  let currentMarkArrived = false;
 
   afterAll(async () => {
     hookRun?.abort();
@@ -129,11 +139,13 @@ describe('Spark tables, grants and the store of the endpoints (step S1)', () => 
   async function forgetNotifications(signal: AbortSignal = testEnded()): Promise<void> {
     marks += 1;
     const mark = `mark-${marks}`;
+    currentMark = mark;
+    currentMarkArrived = false;
     throwIfEnded(signal);
-    await owner.query('SELECT pg_notify($1, $2)', [SPARK_CHANNELS.session, mark]);
+    await owner.query('SELECT pg_notify($1, $2)', [MARK_CHANNEL, mark]);
     await pollUntil(() => {
       throwIfEnded(signal);
-      return notifications.some((entry) => entry.payload === mark);
+      return currentMark === mark && currentMarkArrived;
     }, 10);
     throwIfEnded(signal);
     notifications.length = 0;
@@ -1284,7 +1296,7 @@ describe('Spark tables, grants and the store of the endpoints (step S1)', () => 
         expect(await store.send(account, send.id)).toMatchObject({ status: 'prepared', paymentId: 'transfer-1' });
         await forgetNotifications();
         const [{ preparedUpdate }] = await owner.query(
-          'SELECT updated_at AS "preparedUpdate" FROM spark_send_request WHERE id = $1',
+          'SELECT updated_at::text AS "preparedUpdate" FROM spark_send_request WHERE id = $1',
           [send.id],
         );
         expect(await store.renewSend(OTHER, send.id, 10)).toBe(false);
@@ -1308,7 +1320,7 @@ describe('Spark tables, grants and the store of the endpoints (step S1)', () => 
         // timeout restarted exactly at the renewal, however long the work took.
         expect(
           await owner.query(
-            `SELECT updated_at > $2 AS renewed, requested_at = updated_at AS restarted,
+            `SELECT updated_at > $2::timestamptz AS renewed, requested_at = updated_at AS restarted,
                     created_at < now() - interval '23 hours' AS kept, signature IS NULL AS unsigned
              FROM spark_send_request WHERE id = $1`,
             [send.id, preparedUpdate],
