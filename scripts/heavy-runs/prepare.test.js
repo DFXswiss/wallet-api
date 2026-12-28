@@ -97,22 +97,39 @@ test('a stop lets docker make the container, which is then removed', async () =>
 test('a stop ends the step it meets, with everything that step started', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'heavy-runs-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const started = path.join(dir, 'started');
+  const marks = ['one', 'two'].map((name) => path.join(dir, name));
   const stop = new AbortController();
+  t.after(() => stop.abort());
   const undo = [];
-  // Without the stop both sleeps would end with exit code 0 and the step would succeed; how long it took is no part of
-  // this test (A38: a test never judges a time), so the stop comes once the step has started, not after a time.
-  const need = { prepare: `echo > '${started}'; sleep 600 & sleep 600` };
+  // Each child writes its pid once it runs and then waits without end, so only the stop can end the step; how long
+  // anything takes is no part of this test (A38: a test never judges a time), so the stop comes once both have started.
+  const child = (mark) => `sh -c 'echo $$ > "$0.new" && mv "$0.new" "$0" && exec tail -f /dev/null' '${mark}'`;
+  const need = { prepare: `${child(marks[0])} & ${child(marks[1])}` };
   const step = prepare(need, undo, { root: '/', stop: stop.signal });
   const stopped = assert.rejects(step, /failed/);
-  // A step that ends before it wrote the file ends the wait too.
+  // A step that ends before both children started ends the wait too; reading their pids then fails the test.
   const ended = step.then(
     () => true,
     () => true,
   );
-  while (!fs.existsSync(started) && !(await Promise.race([ended, sleep(10)])));
+  while (!marks.every((mark) => fs.existsSync(mark))) {
+    let timer;
+    const isEnded = await Promise.race([ended, new Promise((resolve) => (timer = setTimeout(resolve, 10, false)))]);
+    clearTimeout(timer);
+    if (isEnded) break;
+  }
+  const pids = marks.map((mark) => Number(fs.readFileSync(mark, 'utf8')));
   stop.abort();
   await stopped;
+  const isAlive = (pid) => {
+    try {
+      return process.kill(pid, 0);
+    } catch (error) {
+      return error.code === 'EPERM';
+    }
+  };
+  // Both children are gone; a child the stop missed keeps this wait, and so the test, from ending.
+  for (const pid of pids) while (isAlive(pid)) await sleep(10);
   await assert.rejects(prepare({ prepare: 'true' }, undo, { root: '/', stop: stop.signal }), /aborted/);
   await cleanUp(undo, assert.fail);
 });
