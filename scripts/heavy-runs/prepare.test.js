@@ -6,6 +6,7 @@ const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
+const { setTimeout: sleep } = require('node:timers/promises');
 const { addHost, cleanUp, hold, prepare } = require('./prepare');
 
 const freePort = () =>
@@ -93,13 +94,25 @@ test('a stop lets docker make the container, which is then removed', async () =>
   assert.deepEqual(calls.at(-1), ['rm', undefined]);
 });
 
-test('a stop ends the step it meets, with everything that step started', async () => {
+test('a stop ends the step it meets, with everything that step started', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'heavy-runs-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const started = path.join(dir, 'started');
   const stop = new AbortController();
   const undo = [];
-  setTimeout(() => stop.abort(), 100);
   // Without the stop both sleeps would end with exit code 0 and the step would succeed; how long it took is no part of
-  // this test (A38: a test never judges a time).
-  await assert.rejects(prepare({ prepare: 'sleep 30 & sleep 30' }, undo, { root: '/', stop: stop.signal }), /failed/);
+  // this test (A38: a test never judges a time), so the stop comes once the step has started, not after a time.
+  const need = { prepare: `echo > '${started}'; sleep 600 & sleep 600` };
+  const step = prepare(need, undo, { root: '/', stop: stop.signal });
+  const stopped = assert.rejects(step, /failed/);
+  // A step that ends before it wrote the file ends the wait too.
+  const ended = step.then(
+    () => true,
+    () => true,
+  );
+  while (!fs.existsSync(started) && !(await Promise.race([ended, sleep(10)])));
+  stop.abort();
+  await stopped;
   await assert.rejects(prepare({ prepare: 'true' }, undo, { root: '/', stop: stop.signal }), /aborted/);
   await cleanUp(undo, assert.fail);
 });
