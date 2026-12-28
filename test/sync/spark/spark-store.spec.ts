@@ -135,6 +135,23 @@ describe('SparkSyncStore (statements; the grants are checked in spark.db-spec.ts
     );
   });
 
+  it('reads how long ago each open send became due for its next step, by the time of its status, for the step log', async () => {
+    const db = new RecordingDb(() => [
+      { id: 's1', wallet_account_id: ACCOUNT, destination: 'x', status: 'signed', ready_ago_ms: '4400' },
+      { id: 's2', wallet_account_id: ACCOUNT, destination: 'x', status: 'requested', ready_ago_ms: null },
+    ]);
+    const sends = await new SparkSyncStore(db).openSends([ACCOUNT]);
+    expect(sends.map((send) => [send.id, send.readyAgoMs])).toEqual([
+      ['s1', 4400],
+      ['s2', undefined],
+    ]);
+    expect(sends[1]).not.toHaveProperty('readyAgoMs');
+    expect(db.calls[0].sql).toContain(
+      `CASE "status" WHEN 'requested' THEN "requested_at"
+             WHEN 'signed' THEN "signed_at" ELSE "confirmed_at" END`,
+    );
+  });
+
   it('writes a send that waits for its swap, takes its confirmation once, and stores the package after the swap', async () => {
     const taken = [{ amount_sat: '1000', fee_sat: '3', swap_sats: '1100', swap_package: { type: 'swap' } }];
     const db = new RecordingDb((sql) => (sql.includes('"swap_started_at" = now()') ? taken.splice(0) : []));

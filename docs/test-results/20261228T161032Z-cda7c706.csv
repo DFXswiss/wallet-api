@@ -1,0 +1,8 @@
+cda7c706,2026-12-28T15:45:50Z,31.7,1,pass,,bitcoin accounts and receipts
+cda7c706,2026-12-28T15:48:02Z,41.2,1,pass,,bitcoin payments
+cda7c706,2026-12-28T15:59:28Z,161.8,7,pass,,bitcoin regtest
+cda7c706,2026-12-28T15:43:19Z,70.1,1,pass,,bitcoin sync
+cda7c706,2026-12-28T15:50:12Z,35.5,1,pass,,dfx history and fiat balances
+cda7c706,2026-12-28T15:54:28Z,22.7,1,pass,,spark routes
+cda7c706,2026-12-28T15:56:18Z,24.5,1,pass,,spark sync and lnurl lookups
+cda7c706,2026-12-28T16:08:47Z,35.5,7,pass,,waystone acceptance

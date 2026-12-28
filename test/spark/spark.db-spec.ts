@@ -31,6 +31,7 @@ import {
   SparkReceiveFiat1799420000000,
 } from '../../src/migrations/1799420000000-SparkReceiveFiat';
 import { VALID_SPARK_ADDRESS } from '../spark-address.fixtures';
+import { pollUntil } from '../support/poll';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 
 const ACCOUNT = '00000000-0000-4000-8000-0000000000a1';
@@ -111,11 +112,12 @@ describe('Spark tables, grants and the store of the endpoints (step S1)', () => 
     notifications.length = 0;
   });
 
-  /** Waits until the notifications of the last statements have arrived. */
+  /**
+   * Waits until the notifications of the last statements have arrived. No deadline of its own, and it ends with the
+   * test (test/support/poll.ts).
+   */
   async function notified(count: number): Promise<{ channel: string; payload: string | undefined }[]> {
-    for (let i = 0; i < 100 && notifications.length < count; i++) {
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
+    await pollUntil(() => notifications.length >= count, 10);
     return [...notifications];
   }
 

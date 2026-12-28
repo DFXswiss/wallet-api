@@ -7,6 +7,7 @@ import { SignBridge, SignRequestStore } from '../../src/sync/spark/sign-bridge';
 import { SparkChainService } from '../../src/sync/spark/spark-chain-service';
 import { SparkSyncStore } from '../../src/sync/spark/spark-store';
 import { toStoredPayment } from '../../src/sync/spark/spark-wallets';
+import { pollUntil } from '../support/poll';
 import { freshSchema, testDatabaseUrl } from './support/database';
 
 const ACCOUNT = '00000000-0000-4000-8000-0000000000a1';
@@ -364,6 +365,8 @@ describe('Spark sync statements as wallet_sync (step S2)', () => {
         status: 'requested',
         package: null,
         signature: null,
+        // Counted from the renewal (`requested_at`), for the step log only.
+        readyAgoMs: expect.any(Number),
       },
     ]);
     // Nothing of the old package can be published: there is no signature and nothing to claim.
@@ -374,6 +377,8 @@ describe('Spark sync statements as wallet_sync (step S2)', () => {
     expect(await store.pendingPackages([id])).toEqual(new Set([id]));
     expect(await store.claimPublish(id)).toBe(false);
     expect(await endpoints.signSend(account, id, { type: 'transfer', signed: 'new' })).toBe(true);
+    // The request lies a day before the signature, so an age read from the wrong column would show.
+    await owner.query(`UPDATE spark_send_request SET requested_at = signed_at - interval '1 day' WHERE id = $1`, [id]);
     const [signed] = await store.openSends([account]);
     expect(signed).toMatchObject({
       id,
@@ -381,6 +386,14 @@ describe('Spark sync statements as wallet_sync (step S2)', () => {
       package: { prepareTransfer: { transferId: 'transfer-new' } },
       signature: { signed: 'new' },
     });
+    // How long ago the signature was stored (`signed_at`), by the database's clock, for the step log only.
+    // No time bound: it is at most the age of `signed_at` read after it, which a slow run only makes larger.
+    const [{ age }] = await owner.query(
+      `SELECT round(extract(epoch FROM now() - signed_at) * 1000)::bigint AS age FROM spark_send_request WHERE id = $1`,
+      [id],
+    );
+    expect(signed.readyAgoMs).toBeGreaterThanOrEqual(0);
+    expect(signed.readyAgoMs).toBeLessThanOrEqual(Number(age));
     // Signed: the device can no longer renew it, so the package it signed is the one that is published.
     expect(await endpoints.renewSend(account, id, 10)).toBe(false);
     expect(await store.claimPublish(id)).toBe(true);
@@ -663,15 +676,22 @@ describe('Spark sync statements as wallet_sync (step S2)', () => {
     ]);
     const endpoints = new SparkStore(api);
     let pending: Awaited<ReturnType<SparkStore['pendingSignRequests']>> = [];
-    for (let i = 0; i < 100 && pending.length === 0; i++) {
-      await new Promise((resolve) => setTimeout(resolve, 10));
-      pending = await endpoints.pendingSignRequests(ACCOUNT, 10);
+    try {
+      // No deadline of its own, and it ends with the test (test/support/poll.ts).
+      await pollUntil(async () => {
+        pending = await endpoints.pendingSignRequests(ACCOUNT, 10);
+        return pending.length > 0;
+      }, 10);
+      expect(pending[0]).toMatchObject({ job: 'claim', request: { args: [{ $bytes: '0102' }] } });
+      // The device's answer, written by the endpoint's own statement as wallet_api.
+      expect(await endpoints.closeSignRequest(ACCOUNT, pending[0].id, { answer: { bytes: [7] } })).toBe(true);
+      bridge.wake();
+      await expect(call).resolves.toEqual({ bytes: [7] });
+    } finally {
+      // Also when a wait ended with the test: the bridge stops polling the database, and the call settles.
+      bridge.stop();
+      await call.catch(() => undefined);
     }
-    expect(pending[0]).toMatchObject({ job: 'claim', request: { args: [{ $bytes: '0102' }] } });
-    // The device's answer, written by the endpoint's own statement as wallet_api.
-    expect(await endpoints.closeSignRequest(ACCOUNT, pending[0].id, { answer: { bytes: [7] } })).toBe(true);
-    bridge.wake();
-    await expect(call).resolves.toEqual({ bytes: [7] });
 
     await owner.query(
       `INSERT INTO spark_sign_request (wallet_account_id, job, signer, method, request, expires_at, created_at)

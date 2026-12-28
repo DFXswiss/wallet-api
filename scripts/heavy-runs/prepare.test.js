@@ -114,7 +114,9 @@ test('a removal that fails is named and does not keep the others from running', 
   assert.deepEqual([done, lines], [[3, 1], ['not removed: broken']]);
 });
 
-test('a second start waits until the first one frees what exists once', async () => {
+// node:test has no timeout of its own and jest cannot end the spawnSync that runs this file, so the 60 s only end a hang:
+// the test waits for the line of the second start, however long it takes (A38: a test never judges a time).
+test('a second start waits until the first one frees what exists once', { timeout: 60_000 }, async (t) => {
   const port = await freePort();
   const lines = [];
   const free = await hold(port, assert.fail, 1);
@@ -123,7 +125,12 @@ test('a second start waits until the first one frees what exists once', async ()
     isHeld = true;
     return release;
   });
-  await new Promise((resolve) => setTimeout(resolve, 50));
+  while (lines.length === 0) {
+    if (t.signal.aborted) {
+      throw new Error('the test ended while it still waited');
+    }
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
   assert.equal(isHeld, false);
   assert.equal(lines.length, 1);
   const stop = new AbortController();

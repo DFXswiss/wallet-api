@@ -804,11 +804,13 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
   leaves the SDK selects. What it offers is to keep the wallet's leaves few: `optimizeLeaves` and
   `leafOptimizationConfig` (`multiplicity`) of its configuration, which this service does not call or set today.
 - **Jobs.** The jobs queue work per wallet and return, so a slow device holds up only its own wallet.
-  `spark.sessions` opens and closes instances; `spark.sync` syncs (which claims incoming transfers) and stores balance
-  and payments without preimages: the newest page by page until a payment it already stored as final and every
-  payment stored as pending have been read again, then the older history where the last sync of the open wallet
-  stopped (from the newest page again after each open; at most 20 pages of 50 per sync); `spark.requests`
-  expires overdue sign requests, packages and requests without a session, creates invoices and addresses, prepares send
+  `spark.sessions` opens and closes instances. A wallet is synced once right after it opened (as soon as its state
+  `ready` is stored) and then at every run of `spark.sync`; a run that finds a sync of the wallet queued or running
+  adds none, and after a failed sync, the first one included, the wallet stays open and the next run tries again. A
+  sync claims incoming transfers and stores balance and payments without preimages: the newest page by page until a
+  payment it already stored as final and every payment stored as pending have been read again, then the older history
+  where the last sync of the open wallet stopped (from the newest page again after each open; at most 20 pages of 50
+  per sync). `spark.requests` expires overdue sign requests, packages and requests without a session, creates invoices and addresses, prepares send
   packages (`buildUnsignedTransferPackage`) and publishes the ones the device signed (`publishSignedTransferPackage`);
   `spark.purge` removes closed sign requests after a day; `spark.address` (only while `lightningAddress` is on and the
   network `Lightning` is switched on, at the interval of `spark.sessions`) registers the Lightning addresses. Errors are
@@ -816,8 +818,8 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
   `spark.requests` on `spark_receive` and `spark_send`.
 - **Order of work.** Each wallet has one queue and runs one piece of work at a time; a running piece, a claim
   included, is never interrupted (`nextWork` in `spark-wallets.ts`). Receives, the prepare, swap and publish of sends,
-  and the register of the Lightning address run in the order they were queued, before a sync that `spark.sync`
-  queued. A sync also waits while a package of the wallet waits for its signature, or a prepared swap for its
+  and the register of the Lightning address run in the order they were queued, before a sync that waits, whether the
+  open of the wallet or `spark.sync` queued it. A sync also waits while a package of the wallet waits for its signature, or a prepared swap for its
   confirmation, at most 30 seconds after its prepare, or after the swap that stored the package of a confirmed swap
   (`SPARK_SYNC_WAIT_MS`); it starts right after the publish of
   that package, or in the first run of `spark.requests` after that wait. A sync waits at most 30 seconds from when
@@ -831,8 +833,17 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
   queued during the claim goes before; work queued after the claim ended waits behind it, and no further sync starts
   before it. The log has a line `spark sync` (the
   wait in the queue, the claim and the store) for a sync that changed the balance or waited or took a second or
-  more, and a line `spark send step` (`prepare`, `swap`, `publish`: wait and duration) for each step of a send that
-  ran; neither carries an amount or a destination.
+  more, and a line `spark send step` for each step of a send that ran (`prepare`, `swap`, `publish`); neither carries
+  an amount, a destination or a key. The send step line says where the time of the step went, in milliseconds:
+  `readyMs` from when the send became due (its request or renewal, the user's confirmation of its swap, the stored
+  signature; read as an age at the database's `now()` inside the read of open sends, and placed on this service's
+  clock when that read came back) to the start of the step, which covers the wake-up of the job, its reads before the
+  read of open sends and the wait in the wallet's queue (`waitMs`), but not the rest of that read after its `now()`;
+  `firstSignMs` from the start to the first signer call that went to the device; `signs` such calls and `logins` among
+  them (operator or service provider logins, labelled `session`); `signWaitMs` the time at least one of
+  them was open; `afterSignMs` from the end of the last one to the end of the step; `ms` the whole step. A field is
+  null when it does not apply (no signer call, or one still open at the end). The rest of `ms` is work between calls
+  that waited for no device.
 - **Sign context.** The device signs a FROST share only for a refund transaction it built itself, from the data of
   the leaves it signs for, and checks that data again ([spark-spike.md](spark-spike.md), section 6.3). This service
   hands it over (`sign-context.ts`): with the package of a send (`sign_context` of the send, purpose `send`), and with
@@ -968,7 +979,7 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
 | `SPARK_MAX_PARALLEL_OPENS`         | no                                       | wallets that may build their instance at the same time, 4 (1 to 32)                                                                                                |
 | `SPARK_MAX_OPEN_WALLETS`           | no                                       | SDK instances that may exist at the same time, 200 (1 to 10000)                                                                                                    |
 | `SPARK_SESSION_INTERVAL_SECONDS`   | no                                       | interval of `spark.sessions`, 5                                                                                                                                    |
-| `SPARK_SYNC_INTERVAL_SECONDS`      | no                                       | interval of `spark.sync`, 30                                                                                                                                       |
+| `SPARK_SYNC_INTERVAL_SECONDS`      | no                                       | interval of `spark.sync`, 30; a wallet is also synced right after it opened                                                                                        |
 | `SPARK_REQUEST_INTERVAL_SECONDS`   | no                                       | interval of `spark.requests`, 2                                                                                                                                    |
 | `SPARK_SIGN_TIMEOUT_SECONDS`       | no                                       | wait for the device's answer to a sign request, 60                                                                                                                 |
 | `SPARK_LOGIN_SIGN_TIMEOUT_SECONDS` | no                                       | the same for the operator login, 30 (at most 50)                                                                                                                   |

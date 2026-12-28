@@ -7,6 +7,7 @@ import {
   SUBSCRIPTIONS_AT_ONCE,
 } from '../../../src/sync/bitcoin/electrum-connection';
 import { SyncMetrics } from '../../../src/sync/metrics';
+import { pollUntil } from '../../support/poll';
 import { ElectrumMock, MOCK_GENESIS_HASH } from '../support/electrum-mock';
 import { MemoryLogger } from '../support/fakes';
 
@@ -21,15 +22,8 @@ const SIGNET_GENESIS_HEX =
 const MUTINYNET_2000000_HEX =
   '0000002003bf3f4a8fe0457121ba6bd69026cd47322d39dd5362c262b691ec0f03030000cd1b236461447ff66eeafb81f7416f89cc57fe2961edfcdb0068cb79f730c6afab1df367ae77031ebb152900';
 
-async function until(check: () => boolean, timeoutMs = 3000): Promise<void> {
-  const started = Date.now();
-  while (!check()) {
-    if (Date.now() - started > timeoutMs) {
-      throw new Error('condition not met in time');
-    }
-    await new Promise((resolve) => setTimeout(resolve, 5));
-  }
-}
+/** Polls until the check holds; no deadline of its own, and it ends with the test (test/support/poll.ts). */
+const until = (check: () => boolean) => pollUntil(check);
 
 describe('ElectrumConnection (Electrum mock)', () => {
   let mock: ElectrumMock;
@@ -372,12 +366,16 @@ describe('ElectrumConnection (Electrum mock)', () => {
       const short = build(FAST, socketConnector, mutinynet);
       try {
         short.start();
-        await until(() => mock.connections >= 2);
+        // Waits for the refusal of the missing block, not for the first refusal: on a busy machine an earlier attempt
+        // may be refused by the request timeout instead (A38: a test never fails for a time).
+        const outOfRange = 'Electrum cannot show block 2000000 of BitcoinRegtest: height 2000000 out of range';
+        const refused = () =>
+          refusals()
+            .slice(before)
+            .some((refusal) => refusal.includes(outOfRange));
+        await until(() => mock.connections >= 2 && refused());
         expect(short.connected).toBe(false);
         expect(mock.calls.map((call) => call.method)).not.toContain('blockchain.headers.subscribe');
-        expect(refusals().slice(before)[0]).toContain(
-          'Electrum cannot show block 2000000 of BitcoinRegtest: height 2000000 out of range',
-        );
       } finally {
         await short.stop();
       }
@@ -506,7 +504,7 @@ describe('ElectrumConnection (Electrum mock)', () => {
     // The resubscription of twelve, one at a time, takes four timeouts in all; none times out.
     mock.dropAll();
     await until(() => mock.connections === 2 && connection.connected);
-    await until(() => hashes.every((hash) => connection.isSubscribed(hash)), 12 * FAST.requestTimeoutMs);
+    await until(() => hashes.every((hash) => connection.isSubscribed(hash)));
     expect(failures).toEqual([]);
     expect(mock.connections).toBe(2);
   });

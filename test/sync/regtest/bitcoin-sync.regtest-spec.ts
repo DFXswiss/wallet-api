@@ -243,11 +243,7 @@ describe('Bitcoin sync against regtest (bitcoind + electrs)', () => {
     const txid = send(address, '0.3');
     mine(1, minerAddress);
     compose('start', 'electrs');
-    await waitFor(
-      'the payment made while electrs was down',
-      async () => (await utxos(address))[0]?.txid === txid,
-      120_000,
-    );
+    await waitFor('the payment made while electrs was down', async () => (await utxos(address))[0]?.txid === txid);
     expect(log.messages('warn')).toContain('Electrum connection lost');
     // Three connections (chain, addresses, probe), each connected again.
     expect(log.messages('info').filter((message) => message === 'Electrum connected').length).toBeGreaterThanOrEqual(6);

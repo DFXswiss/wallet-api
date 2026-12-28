@@ -64,9 +64,14 @@ Promise.all([post, get]).then(([post, get]) => {
 });
 `;
 
+/** The client workers still running: a test that timed out leaves its worker, which the teardown ends. */
+const workers = new Set<Worker>();
+
 function runClient(port: number): Promise<Report> {
   return new Promise((resolve, reject) => {
     const worker = new Worker(CLIENT, { eval: true, workerData: { port } });
+    workers.add(worker);
+    worker.once('exit', () => workers.delete(worker));
     worker.once('message', (report: Report) => {
       void worker.terminate();
       resolve(report);
@@ -87,6 +92,8 @@ describe('HTTP pipeline with a deeply nested form body', () => {
   });
 
   afterAll(async () => {
+    // A worker whose request was never answered still holds its socket; ended first, it lets the server close.
+    await Promise.all([...workers].map((worker) => worker.terminate()));
     await app.close();
   });
 

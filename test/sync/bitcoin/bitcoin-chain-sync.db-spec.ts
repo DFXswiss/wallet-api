@@ -43,6 +43,7 @@ import {
 import { freshSchema, testDatabaseUrl } from '../support/database';
 import { ElectrumMock } from '../support/electrum-mock';
 import { MemoryLogger } from '../support/fakes';
+import { pollUntil } from '../../support/poll';
 import { ultraAccountKey, ultraAddress, ultraDescriptor } from '../../ultra.fixtures';
 
 const REGTEST = BITCOIN_NETWORKS.BitcoinRegtest;
@@ -56,15 +57,8 @@ function syncRoleDatabase(): SyncDatabase {
   return SyncDatabase.connect(url.toString(), new MemoryLogger());
 }
 
-async function until(check: () => boolean | Promise<boolean>, timeoutMs = 3000): Promise<void> {
-  const started = Date.now();
-  while (!(await check())) {
-    if (Date.now() - started > timeoutMs) {
-      throw new Error('condition not met in time');
-    }
-    await new Promise((resolve) => setTimeout(resolve, 5));
-  }
-}
+/** Polls until the check holds; no deadline of its own, and it ends with the test (test/support/poll.ts). */
+const until = (check: () => boolean | Promise<boolean>) => pollUntil(check);
 
 describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
   let source: DataSource;
@@ -2138,7 +2132,7 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       mock.dropAll();
       // The three connections are opened again; the address connection resubscribes all six, one at a time.
       await until(() => mock.connections === sockets + 3 && addressConnection.connected && probeConnection.connected);
-      await until(() => addresses.every((_, index) => addressConnection.isSubscribed(hashOf(0, index))), 6 * TIMEOUT);
+      await until(() => addresses.every((_, index) => addressConnection.isSubscribed(hashOf(0, index))));
       // None blamed, no further reconnect.
       await new Promise((resolve) => setTimeout(resolve, 2 * TIMEOUT));
       expect(mock.connections).toBe(sockets + 3);
@@ -2257,10 +2251,7 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       };
       /** Waits until the server has finished every lookup, also abandoned ones, and every connection is open. */
       const idle = () =>
-        until(
-          () => !mock.busy && connection.connected && addressConnection.connected && probeConnection.connected,
-          2 * LOOKUP,
-        );
+        until(() => !mock.busy && connection.connected && addressConnection.connected && probeConnection.connected);
       const subscriptionsOf = (hash: string) =>
         mock.calls.filter((call) => call.method === 'blockchain.scripthash.subscribe' && call.params[0] === hash)
           .length;
