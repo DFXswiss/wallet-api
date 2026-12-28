@@ -172,8 +172,9 @@ The job `build` of `breez-lnurl-image.yml` runs third-party code, so it has no e
 `test/release-workflows.spec.ts` (part of `npm test`) parses every workflow in `.github/workflows/` as YAML (the
 `yaml` package, YAML 1.2; anchors, aliases and merge keys resolved, duplicate keys refused) and fails when a job
 without one of the environments `production`, `staging` or `development` reads a stored secret or may request an
-identity token, when a workflow does so outside its jobs (wherever that stands in the file), when a release job names
-another environment than the table, or when a release workflow loses its branch check. It scans every string of a job,
+identity token, when a workflow does so outside its jobs (wherever that stands in the file), when a release job of
+a `wallet-api-*.yml` row names another environment than the table, or when one of these three workflows loses its branch
+check; `test/breez-lnurl-image.spec.ts` checks both for the row `breez-lnurl-image.yml`. The first test scans every string of a job,
 mapping keys included, so a `#` line inside a `run: |` block (GitHub still evaluates `${{ }}` there), a quoted or
 spaced job id, flow-style jobs and values reused through an alias or a merge key are all seen. A stored secret is any
 use of the `secrets` context in a `${{ }}` expression or an `if:` value (case-insensitive) other than
