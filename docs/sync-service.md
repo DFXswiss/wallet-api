@@ -834,10 +834,11 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
   more, and a line `spark send step` for each step of a send that ran (`prepare`, `swap`, `publish`); neither carries
   an amount, a destination or a key. The send step line says where the time of the step went, in milliseconds:
   `readyMs` from when the send became due (its request or renewal, the user's confirmation of its swap, the stored
-  signature; read from the database's clock as an age and placed on this service's clock when `spark.requests` read
-  it) to the start of the step, which covers the wake-up of the job, its reads and the wait in the wallet's queue
-  (`waitMs`); `firstSignMs` from the start to the first signer call that went to the device; `signs` such calls and
-  `logins` among them (operator or service provider logins, labelled `session`); `signWaitMs` the time at least one of
+  signature; read as an age at the database's `now()` inside the read of open sends, and placed on this service's
+  clock when that read came back) to the start of the step, which covers the wake-up of the job, its reads before the
+  read of open sends and the wait in the wallet's queue (`waitMs`), but not the rest of that read after its `now()`;
+  `firstSignMs` from the start to the first signer call that went to the device; `signs` such calls and `logins` among
+  them (operator or service provider logins, labelled `session`); `signWaitMs` the time at least one of
   them was open; `afterSignMs` from the end of the last one to the end of the step; `ms` the whole step. A field is
   null when it does not apply (no signer call, or one still open at the end). The rest of `ms` is work between calls
   that waited for no device.

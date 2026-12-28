@@ -1149,8 +1149,9 @@ export class SparkWallets {
       );
     }
     const sends = await this.deps.store.openSends(accounts);
-    // The store says how long ago each send became due, by the database's clock; on this service's clock that is
-    // this long before now (the read itself adds its round trip).
+    // The store says how long ago each send became due, by the database's clock at `now()` inside `openSends` (the
+    // start of that statement); on this service's clock that is placed this long before the result came back, so the
+    // rest of that statement and its return are left out of `readyMs`.
     const readAt = this.now();
     for (const request of sends) {
       // A send of a network that is switched off is neither prepared, swapped nor published (it fails or expires).
@@ -1198,7 +1199,8 @@ export class SparkWallets {
    * Logs where the time of a step of a send went, in one line (no amounts, no destinations, no keys), all in
    * milliseconds:
    * - `readyMs`: from when the send became due (`StepTimes.readyAt`) to the start of the step: the wake-up of
-   *   `spark.requests`, its reads and `waitMs`; null when the store did not say;
+   *   `spark.requests`, its reads before `openSends` and `waitMs` (the rest of `openSends` after its `now()` is left
+   *   out); null when the store did not say;
    * - `waitMs`: the wait in the wallet's queue;
    * - `firstSignMs`: from the start to the first signer call that went to the device; null without one;
    * - `signs`, `logins`: the signer calls that went to the device, and how many of them were logins;
