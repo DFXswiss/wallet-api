@@ -389,13 +389,12 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     }
     const waiting = new BitcoinSendStore(api);
     waiting.lockTimeoutMs = 100;
-    const started = Date.now();
     const work = jest.fn();
+    // Without the lock timeout the call would wait for the holder, which is released only below.
     expect(await walletCodeAsync(() => waiting.underSpendLock(REGTEST, ACCOUNT, work))).toEqual({
       status: 503,
       code: 'SpendLockBusy',
     });
-    expect(Date.now() - started).toBeLessThan(2_000);
     expect(work).not.toHaveBeenCalled();
     release();
     await holder;

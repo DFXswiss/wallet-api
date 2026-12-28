@@ -78,6 +78,9 @@ these is a defect as well:
 1. A pull request that adds or changes a call, or a statement behind it, without figures that show every single request
    holds 100 ms at a volume like production's; figures from an empty or small database are no proof.
 2. An exemption not decided by the owner.
+3. A test, or a shared setup of tests, that fails because a request, a statement or other work took longer than a time
+   bound ([A38, Tests, result lists and coverage](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#tests-result-lists-and-coverage)):
+   only the measurement of the response times judges the rule.
 
 ## Switch changes
 
