@@ -21,9 +21,10 @@ describe('ElectrumClient over TCP (Electrum mock)', () => {
     mock = new ElectrumMock();
     const port = await mock.listen();
     client = new ElectrumClient(await socketConnector({ host: '127.0.0.1', port }, NO_LIMIT_MS), NO_LIMIT_MS);
-    // the server may take the connection after the client has it
-    await pollUntil(() => mock.openConnections === 1);
   });
+
+  /** The server may take the connection after the client has it; a wait in the body ends with its test. */
+  const serverHasConnection = (): Promise<void> => pollUntil(() => mock.openConnections === 1);
 
   afterEach(async () => {
     client.close();
@@ -84,6 +85,7 @@ describe('ElectrumClient over TCP (Electrum mock)', () => {
 
   it('closes when the server closes', async () => {
     const closed = new Promise((resolve) => client.on('close', resolve));
+    await serverHasConnection();
     mock.dropAll();
     await closed;
     expect(client.isClosed).toBe(true);
@@ -91,6 +93,7 @@ describe('ElectrumClient over TCP (Electrum mock)', () => {
 
   it('closes on a line that is not JSON', async () => {
     const closed = new Promise((resolve) => client.on('close', resolve));
+    await serverHasConnection();
     mock.broadcast('not json\n');
     await closed;
   });
