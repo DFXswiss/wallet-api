@@ -74,7 +74,7 @@ async function untilBlockedBy(source: DataSource, holder: QueryRunner, count: nu
   }
 }
 
-/** The bank account of the user at DFX:DFX names it as the source of a buy and the target of a sell. */
+/** The bank account of the user at DFX: DFX names it as the source of a buy and the target of a sell. */
 const IBAN = 'CH93 0076 2011 6238 5295 7';
 /** A Monero address of the same DFX account, of no wallet of this service (DFXswiss/wallet-api#166). */
 const XMR_ADDRESS = '48XmrAddressOfAnotherWalletOfTheSameDfxAccount';
@@ -534,11 +534,16 @@ describe('DFX history on the database', () => {
     await runner.startTransaction();
     await runner.query(`UPDATE "dfx_link" SET "failures" = "failures" WHERE "wallet_account_id" = $1`, [A]);
     const match = history.rematch(A, () => ({ entries: [], fingerprint: 'late' }));
+    // the handler is attached at once: the match may fail before the commit below has answered
+    const outcome = match.then(
+      () => 'stored',
+      (error) => error.code,
+    );
     // the match has its snapshot once it waits for the changed link
     await untilBlockedBy(source, runner, 1);
     await runner.commitTransaction();
     await runner.release();
-    await expect(match).rejects.toMatchObject({ code: '40001' });
+    expect(await outcome).toBe('40001');
     expect(await history.dueAccounts(10)).toEqual([A]);
     // the job leaves it for the next run, which matches it
     await matchJob(history, new MemoryLogger(), jest.fn()).run();
@@ -630,6 +635,11 @@ describe('DFX history on the database', () => {
       seen = rows.length;
       return { entries: [], fingerprint: 'chain only' };
     });
+    // the handler is attached at once: the match may fail before the first sync below has answered
+    const outcome = match.then(
+      () => 'stored',
+      (error) => error.code,
+    );
     await untilBlockedBy(source, holder, 1);
     // the first link and its first sync, both after the match's snapshot
     await service.saveLink(B, CREDENTIAL);
@@ -651,12 +661,7 @@ describe('DFX history on the database', () => {
     await holder.release();
     expect(await saved).toBe(true);
     // whichever of the two writes the state row first, the match's result does not stay
-    expect(['stored', '40001']).toContain(
-      await match.then(
-        () => 'stored',
-        (error) => error.code,
-      ),
-    );
+    expect(['stored', '40001']).toContain(await outcome);
     expect(seen).toBe(0);
     // the link's own time stamp does not decide it here
     await source.query(
