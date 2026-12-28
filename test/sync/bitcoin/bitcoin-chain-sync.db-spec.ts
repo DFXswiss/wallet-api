@@ -56,13 +56,14 @@ function syncRoleDatabase(): SyncDatabase {
   return SyncDatabase.connect(url.toString(), new MemoryLogger());
 }
 
-async function until(check: () => boolean | Promise<boolean>, timeoutMs = 3000): Promise<void> {
-  const started = Date.now();
+/**
+ * Polls until the check holds. It has no deadline of its own (A38: a test never fails for a time): a condition that
+ * never holds ends the test by its jest timeout. The poll timer is unref'd, so a test that timed out leaves no loop
+ * that keeps the process alive.
+ */
+async function until(check: () => boolean | Promise<boolean>): Promise<void> {
   while (!(await check())) {
-    if (Date.now() - started > timeoutMs) {
-      throw new Error('condition not met in time');
-    }
-    await new Promise((resolve) => setTimeout(resolve, 5));
+    await new Promise((resolve) => setTimeout(resolve, 5).unref());
   }
 }
 
@@ -2138,7 +2139,7 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       mock.dropAll();
       // The three connections are opened again; the address connection resubscribes all six, one at a time.
       await until(() => mock.connections === sockets + 3 && addressConnection.connected && probeConnection.connected);
-      await until(() => addresses.every((_, index) => addressConnection.isSubscribed(hashOf(0, index))), 6 * TIMEOUT);
+      await until(() => addresses.every((_, index) => addressConnection.isSubscribed(hashOf(0, index))));
       // None blamed, no further reconnect.
       await new Promise((resolve) => setTimeout(resolve, 2 * TIMEOUT));
       expect(mock.connections).toBe(sockets + 3);
@@ -2257,10 +2258,7 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       };
       /** Waits until the server has finished every lookup, also abandoned ones, and every connection is open. */
       const idle = () =>
-        until(
-          () => !mock.busy && connection.connected && addressConnection.connected && probeConnection.connected,
-          2 * LOOKUP,
-        );
+        until(() => !mock.busy && connection.connected && addressConnection.connected && probeConnection.connected);
       const subscriptionsOf = (hash: string) =>
         mock.calls.filter((call) => call.method === 'blockchain.scripthash.subscribe' && call.params[0] === hash)
           .length;

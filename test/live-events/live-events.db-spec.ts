@@ -439,11 +439,10 @@ describe('live account events on Postgres', () => {
     const hub = new LiveEventsHub(featuresWith({}), poolConnectionSource(source));
     try {
       hub.onModuleInit();
-      const deadline = Date.now() + 5_000;
-      while (!hub.listening && Date.now() < deadline) {
+      // No deadline of its own: a listener that never gets ready ends the test by its jest timeout.
+      while (!hub.listening) {
         await new Promise((resolve) => setTimeout(resolve, 10));
       }
-      expect(hub.listening).toBe(true);
       let delivered: (value: readonly string[]) => void;
       const arrived = new Promise<readonly string[]>((resolve) => (delivered = resolve));
       const sink: LiveSink = { ready: jest.fn(), changed: (kinds) => delivered(kinds), close: jest.fn() };

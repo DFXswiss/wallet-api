@@ -105,10 +105,10 @@ describe('GET /v1/wallet/events', () => {
       const anonymous = await context.open(undefined);
       expect(anonymous.status).toBe(401);
       expect(anonymous.headers.get('content-type')).toContain('application/json');
-      expect(JSON.parse(await anonymous.until(() => false, 200))).toMatchObject({ code: 'SessionRequired' });
+      expect(JSON.parse(await anonymous.until(() => false))).toMatchObject({ code: 'SessionRequired' });
       const invalid = await context.open('unknown');
       expect(invalid.status).toBe(401);
-      expect(JSON.parse(await invalid.until(() => false, 200))).toMatchObject({ code: 'SessionInvalid' });
+      expect(JSON.parse(await invalid.until(() => false))).toMatchObject({ code: 'SessionInvalid' });
       expect(context.hub.open).toBe(0);
     } finally {
       await context.stop();
@@ -172,7 +172,7 @@ describe('GET /v1/wallet/events', () => {
       expect(stream.text()).toContain(': hb\n\n');
       expect(stream.ended()).toBe(false);
       context.revoked.add('token-a');
-      await stream.until(() => false, 1_000);
+      await stream.until(() => false);
       expect(stream.ended()).toBe(true);
       expect(context.hub.open).toBe(0);
     } finally {
@@ -184,7 +184,7 @@ describe('GET /v1/wallet/events', () => {
     const context = await start({ timing: { heartbeatMs: 60_000, maxAgeMs: 100 } });
     try {
       const stream = await context.open('token-a');
-      await stream.until(() => false, 1_000);
+      await stream.until(() => false);
       expect(stream.ended()).toBe(true);
       expect(events(stream.text())).toEqual([{ event: 'ready', data: {} }]);
       expect(context.hub.open).toBe(0);
@@ -202,7 +202,7 @@ describe('GET /v1/wallet/events', () => {
       await second.until(hasEvents(1));
       const third = await context.open('token-a');
       await third.until(hasEvents(1));
-      await first.until(() => false, 500);
+      await first.until(() => false);
       expect(first.ended()).toBe(true);
       expect(second.ended()).toBe(false);
       expect(third.ended()).toBe(false);
@@ -221,7 +221,7 @@ describe('GET /v1/wallet/events', () => {
       await b.until(hasEvents(1));
       const replacing = await context.open('token-a2');
       expect(replacing.status).toBe(200);
-      await a.until(() => false, 500);
+      await a.until(() => false);
       expect(a.ended()).toBe(true);
       expect(b.ended()).toBe(false);
       expect(context.hub.open).toBe(2);
@@ -237,14 +237,17 @@ describe('GET /v1/wallet/events', () => {
       await a.until(hasEvents(1));
       const busy = await context.open('token-b');
       expect(busy.status).toBe(503);
-      expect(JSON.parse(await busy.until(() => false, 200))).toEqual({
+      expect(JSON.parse(await busy.until(() => false))).toEqual({
         statusCode: 503,
         code: 'LiveEventsBusy',
         message: 'LiveEventsBusy',
       });
       a.close();
-      await new Promise((resolve) => setTimeout(resolve, 100));
-      expect(context.hub.open).toBe(0);
+      // The server learns of the closed stream when it learns it, however long that takes; only the jest timeout ends
+      // a hang.
+      while (context.hub.open !== 0) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
       const later = await context.open('token-b');
       expect(later.status).toBe(200);
     } finally {
@@ -257,7 +260,7 @@ describe('GET /v1/wallet/events', () => {
     const stream = await context.open('token-a');
     await stream.until(hasEvents(1));
     await context.app.close();
-    await stream.until(() => false, 500);
+    await stream.until(() => false);
     expect(stream.ended()).toBe(true);
     expect(context.source.released).toHaveLength(1);
   });

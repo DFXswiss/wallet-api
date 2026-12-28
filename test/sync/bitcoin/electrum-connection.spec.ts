@@ -21,13 +21,14 @@ const SIGNET_GENESIS_HEX =
 const MUTINYNET_2000000_HEX =
   '0000002003bf3f4a8fe0457121ba6bd69026cd47322d39dd5362c262b691ec0f03030000cd1b236461447ff66eeafb81f7416f89cc57fe2961edfcdb0068cb79f730c6afab1df367ae77031ebb152900';
 
-async function until(check: () => boolean, timeoutMs = 3000): Promise<void> {
-  const started = Date.now();
+/**
+ * Polls until the check holds. It has no deadline of its own (A38: a test never fails for a time): a condition that
+ * never holds ends the test by its jest timeout. The poll timer is unref'd, so a test that timed out leaves no loop
+ * that keeps the process alive.
+ */
+async function until(check: () => boolean): Promise<void> {
   while (!check()) {
-    if (Date.now() - started > timeoutMs) {
-      throw new Error('condition not met in time');
-    }
-    await new Promise((resolve) => setTimeout(resolve, 5));
+    await new Promise((resolve) => setTimeout(resolve, 5).unref());
   }
 }
 
@@ -506,7 +507,7 @@ describe('ElectrumConnection (Electrum mock)', () => {
     // The resubscription of twelve, one at a time, takes four timeouts in all; none times out.
     mock.dropAll();
     await until(() => mock.connections === 2 && connection.connected);
-    await until(() => hashes.every((hash) => connection.isSubscribed(hash)), 12 * FAST.requestTimeoutMs);
+    await until(() => hashes.every((hash) => connection.isSubscribed(hash)));
     expect(failures).toEqual([]);
     expect(mock.connections).toBe(2);
   });

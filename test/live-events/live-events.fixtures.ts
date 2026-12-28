@@ -57,8 +57,12 @@ export type SseReader = {
   status: number;
   headers: Headers;
   text(): string;
-  /** Waits until the text satisfies the predicate (or the stream ended), at most `ms`. */
-  until(predicate: (text: string) => boolean, ms?: number): Promise<string>;
+  /**
+   * Waits until the text satisfies the predicate or the stream ended; `until(() => false)` waits for the end. It has no
+   * deadline of its own (A38: a test never fails for a time): a stream that never gets there ends the test by its jest
+   * timeout.
+   */
+  until(predicate: (text: string) => boolean): Promise<string>;
   ended(): boolean;
   close(): void;
 };
@@ -92,10 +96,9 @@ export async function openSse(url: string, token: string | undefined): Promise<S
     headers: response.headers,
     text: () => text,
     ended: () => done,
-    async until(predicate, ms = 3_000) {
-      const deadline = Date.now() + ms;
-      while (!predicate(text) && !done && Date.now() < deadline) {
-        await new Promise((resolve) => setTimeout(resolve, 5));
+    async until(predicate) {
+      while (!predicate(text) && !done) {
+        await new Promise((resolve) => setTimeout(resolve, 5).unref());
       }
       return text;
     },
