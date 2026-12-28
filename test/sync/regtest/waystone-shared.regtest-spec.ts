@@ -41,12 +41,9 @@ import { WalletFeatures } from '../../../src/config/wallet-features';
 import { testEnded, throwIfEnded } from '../../support/poll';
 import { API_ROLE, SYNC_ROLE } from '../../../src/database/database-roles';
 import { SyncDatabase } from '../../../src/sync/database';
+import type { SyncJob } from '../../../src/sync/job-runner';
 import { GrantReserve } from '../../../src/sync/waystone/waystone-grant-reserve';
-import {
-  NODE_TIMEOUT_MS,
-  WAYSTONE_SHARED_NODE_METHODS,
-  WaystoneNodeClient,
-} from '../../../src/sync/waystone/waystone-node-client';
+import { WAYSTONE_SHARED_NODE_METHODS, WaystoneNodeClient } from '../../../src/sync/waystone/waystone-node-client';
 import { MAX_BLOCKS_PER_RUN, waystoneSharedJob } from '../../../src/sync/waystone/waystone-shared-job';
 import { WaystoneSubmitClient } from '../../../src/sync/waystone/waystone-submit-client';
 import { BURN_ADDRESS, TRIPLE_KEY_TYPE, tripleVsize } from '../../../src/waystone/live/live-keys';
@@ -59,7 +56,9 @@ import { featuresWith } from '../../wallet-features.fixtures';
 import { freshSchema, testDatabaseUrl } from '../support/database';
 import { MemoryLogger } from '../support/fakes';
 
-jest.setTimeout(300_000);
+/** The only limit of this file; the clients of the sync job get it too, so a slow answer never ends a run (A38). */
+const TEST_TIMEOUT_MS = 300_000;
+jest.setTimeout(TEST_TIMEOUT_MS);
 
 /**
  * `WAYSTONE_REGTEST_REQUIRED=1` (the opt-in Waystone job of `.github/workflows/wallet-api-heavy.yml`): every part of this
@@ -93,6 +92,15 @@ async function freePort(): Promise<number> {
 
 /** Unref'd: a wait of a test that timed out keeps no process alive. */
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms).unref());
+
+/**
+ * One run of the sync job, after which the node state it wrote does not age: wallet-api takes a state older than 60 s
+ * for an unavailable node, and how long the test takes until its next call is no part of it (A38).
+ */
+const runOf = (job: SyncJob, owner: DataSource) => async (): Promise<void> => {
+  await job.run();
+  await owner.query(`UPDATE "waystone_node_state" SET "checked_at" = 'infinity'`);
+};
 
 /** One patched regtest node in a directory of its own, with the cookie for the harness and a login for the sync. */
 class Node {
@@ -323,13 +331,13 @@ describeWithNode('the shared Waystone mode against a patched regtest node', () =
         node.syncLoginPath,
         undefined,
         undefined,
-        NODE_TIMEOUT_MS,
+        TEST_TIMEOUT_MS,
         WAYSTONE_SHARED_NODE_METHODS,
       ),
-      new WaystoneSubmitClient(producer.port, producer.tokenPath),
+      new WaystoneSubmitClient(producer.port, producer.tokenPath, undefined, undefined, TEST_TIMEOUT_MS),
       log,
     );
-    run = () => job.run();
+    run = runOf(job, owner);
   });
 
   afterAll(async () => {
@@ -460,10 +468,10 @@ describeWithNode('the shared Waystone mode against a patched regtest node', () =
           vanilla.syncLoginPath,
           undefined,
           undefined,
-          NODE_TIMEOUT_MS,
+          TEST_TIMEOUT_MS,
           WAYSTONE_SHARED_NODE_METHODS,
         ),
-        new WaystoneSubmitClient(producer.port, producer.tokenPath),
+        new WaystoneSubmitClient(producer.port, producer.tokenPath, undefined, undefined, TEST_TIMEOUT_MS),
         log,
       );
       const before = producer.posts.length;
@@ -655,16 +663,16 @@ describeWithNode('the welcome grant and a transfer between two stable wallets on
         node.syncLoginPath,
         undefined,
         undefined,
-        NODE_TIMEOUT_MS,
+        TEST_TIMEOUT_MS,
         WAYSTONE_SHARED_NODE_METHODS,
       ),
-      new WaystoneSubmitClient(producer.port, producer.tokenPath),
+      new WaystoneSubmitClient(producer.port, producer.tokenPath, undefined, undefined, TEST_TIMEOUT_MS),
       log,
       Date.now,
       RESERVE,
     );
-    run = () => job.run();
-  }, 120_000);
+    run = runOf(job, owner);
+  });
 
   afterAll(async () => {
     await app?.close();
@@ -924,13 +932,13 @@ describeWithProducer('the shared Waystone mode against the producer queue of DFX
         node.syncLoginPath,
         undefined,
         undefined,
-        NODE_TIMEOUT_MS,
+        TEST_TIMEOUT_MS,
         WAYSTONE_SHARED_NODE_METHODS,
       ),
-      new WaystoneSubmitClient(submitPort, tokenPath),
+      new WaystoneSubmitClient(submitPort, tokenPath, undefined, undefined, TEST_TIMEOUT_MS),
       log,
     );
-    run = () => job.run();
+    run = runOf(job, owner);
   });
 
   afterAll(async () => {
@@ -1254,17 +1262,17 @@ describeWithProducer(
           node.syncLoginPath,
           undefined,
           undefined,
-          NODE_TIMEOUT_MS,
+          TEST_TIMEOUT_MS,
           WAYSTONE_SHARED_NODE_METHODS,
         ),
-        new WaystoneSubmitClient(submitPort, tokenPath),
+        new WaystoneSubmitClient(submitPort, tokenPath, undefined, undefined, TEST_TIMEOUT_MS),
         log,
         Date.now,
         reserve,
         true,
       );
-      run = () => job.run();
-    }, 180_000);
+      run = runOf(job, owner);
+    });
 
     afterAll(async () => {
       await app?.close();
