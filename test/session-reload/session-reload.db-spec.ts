@@ -1,6 +1,6 @@
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
-import { DataSource } from 'typeorm';
+import { DataSource, EntityManager } from 'typeorm';
 import { LIVE_SESSION_SQL, SessionAccountService } from '../../src/auth/session-account.service';
 import {
   END_ACCOUNT_SESSIONS_SQL,
@@ -183,8 +183,8 @@ describe('reload secrets on Postgres', () => {
     const idOf = async (token: string) => (await sessions.verify(token)).jti;
     // Sets the last use of the token's session to `seconds` before the database's now; the sign-in moves back with it
     // when it was later, as a session is never used before its sign-in.
-    const usedAgo = async (token: string, seconds: number) =>
-      source.query(
+    const usedAgo = async (token: string, seconds: number, manager: EntityManager = source.manager) =>
+      manager.query(
         `UPDATE "wallet_session" SET "last_used_at" = now() - make_interval(secs => $2),
            "issued_at" = LEAST("issued_at", now() - make_interval(secs => $2)) WHERE "id" = $1`,
         [await idOf(token), seconds],
@@ -197,10 +197,25 @@ describe('reload secrets on Postgres', () => {
       )) as { ago: number }[];
       return row.ago;
     };
+    // The database's clock, as text in its full precision.
+    const databaseNow = async () => {
+      const [row] = (await source.query(`SELECT now()::text AS "now"`)) as { now: string }[];
+      return row.now;
+    };
+    // Whether the token's session was last used at or after `since`, a `databaseNow` read before the use: true however
+    // long the work took (A38: no time window).
+    const usedSince = async (token: string, since: string) => {
+      const [row] = (await source.query(
+        `SELECT "last_used_at" >= $2::timestamptz AS "used" FROM "wallet_session" WHERE "id" = $1`,
+        [await idOf(token), since],
+      )) as { used: boolean }[];
+      return row.used;
+    };
 
     it('starts the last use at the sign-in', async () => {
+      const before = await databaseNow();
       const token = await open();
-      expect(await lastUseAgo(token)).toBeLessThan(5);
+      expect(await usedSince(token, before)).toBe(true);
     });
 
     // Moves every time of the token's session `seconds` into the past: as if that much time had passed.
@@ -267,15 +282,17 @@ describe('reload secrets on Postgres', () => {
     it('keeps the secret while the user is active, also under heartbeats, and lets it expire 15 minutes after', async () => {
       const token = await open();
       const first = await reload.secret(token);
+      let beforeSignal = '';
       // 30 minutes with an activity signal every minute and heartbeats in between.
       for (let minute = 1; minute <= 30; minute += 1) {
         for (let beat = 0; beat < 4; beat += 1) {
           await passes(token, 15);
           expect(await heartbeat(token)).toBe(true);
         }
+        beforeSignal = await databaseNow();
         await reload.recordUse(token);
       }
-      expect(await lastUseAgo(token)).toBeLessThan(5);
+      expect(await usedSince(token, beforeSignal)).toBe(true);
       expect(await reload.secret(token)).toEqual(first);
       // The user leaves; the page and its stream stay open.
       for (let beat = 1; beat <= 64; beat += 1) {
@@ -294,8 +311,9 @@ describe('reload secrets on Postgres', () => {
       expect(await stored(token)).toBeNull();
       expect(await lastUseAgo(token)).toBeGreaterThan(IDLE);
       // An activity signal after the limit records the use but never revives the secret.
+      const beforeSignal = await databaseNow();
       await reload.recordUse(token);
-      expect(await lastUseAgo(token)).toBeLessThan(5);
+      expect(await usedSince(token, beforeSignal)).toBe(true);
       expect(await status(reload.secret(token))).toBe('401 SessionInvalid');
       expect(await stored(token)).toBeNull();
       expect(await status(reload.secret(token))).toBe('401 SessionInvalid');
@@ -322,8 +340,9 @@ describe('reload secrets on Postgres', () => {
       await expect(accounts.requireAccountId(token)).resolves.toBe(ACCOUNT);
       expect(await status(accounts.requireReloadLive(token))).toBe('401 SessionInvalid');
       // An activity signal afterwards records the use but never revives the seed or the secret.
+      const beforeSignal = await databaseNow();
       await reload.recordUse(token);
-      expect(await lastUseAgo(token)).toBeLessThan(5);
+      expect(await usedSince(token, beforeSignal)).toBe(true);
       expect(await status(accounts.requireReloadLive(token))).toBe('401 SessionInvalid');
       // A new sign-in is a new session with a live reload; another account's session is not touched.
       await expect(accounts.requireReloadLive(await open())).resolves.toBeUndefined();
@@ -430,10 +449,14 @@ describe('reload secrets on Postgres', () => {
       await usedAgo(token, WALLET_SESSION_TOUCH_SECONDS / 2);
       await reload.recordUse(token);
       expect(await lastUseAgo(token)).toBeGreaterThanOrEqual(WALLET_SESSION_TOUCH_SECONDS / 2);
-      // A use after the step, still within the limit, starts the limit again.
-      await usedAgo(token, IDLE - 1);
-      await reload.recordUse(token);
-      expect(await lastUseAgo(token)).toBeLessThan(5);
+      // A use after the step, still within the limit, starts the limit again. One transaction: now() is the same in both
+      // statements, so the use stays within the limit however long they take.
+      const beforeSignal = await databaseNow();
+      await source.transaction(async (manager) => {
+        await usedAgo(token, IDLE - 1, manager);
+        await new SessionReloadService(sessions, manager as unknown as DataSource).recordUse(token);
+      });
+      expect(await usedSince(token, beforeSignal)).toBe(true);
       // So the secret stays past the limit counted from the sign-in.
       const { jti } = await sessions.verify(token);
       await source.query(
@@ -444,13 +467,14 @@ describe('reload secrets on Postgres', () => {
     });
 
     it('keeps the absolute lifetime: an expired session is refused however recently it was used', async () => {
+      const before = await databaseNow();
       const token = await open();
       await reload.secret(token);
       const { jti } = await sessions.verify(token);
       await source.query(`UPDATE "wallet_session" SET "expires_at" = now() - interval '1 second' WHERE "id" = $1`, [
         jti,
       ]);
-      expect(await lastUseAgo(token)).toBeLessThan(5);
+      expect(await usedSince(token, before)).toBe(true);
       expect(await status(accounts.requireAccountId(token))).toBe('401 SessionInvalid');
       expect(await status(reload.secret(token))).toBe('401 SessionInvalid');
       expect(await stored(token)).toBeNull();
@@ -525,6 +549,7 @@ describe('reload secrets on Postgres', () => {
         expect(await runner.hasColumn('wallet_session', 'last_used_at')).toBe(false);
         expect(await runner.hasColumn('wallet_session', 'reload_ended_at')).toBe(false);
         expect(await runner.hasColumn('wallet_session', 'signalled_at')).toBe(false);
+        const beforeUp = await databaseNow();
         await migration.up(runner);
         expect(await runner.hasColumn('wallet_session', 'last_used_at')).toBe(true);
         expect(await runner.hasColumn('wallet_session', 'reload_ended_at')).toBe(true);
@@ -537,7 +562,7 @@ describe('reload secrets on Postgres', () => {
           [await idOf(token)],
         )) as { signalled_at: Date | null; reload_ended_at: Date | null }[];
         expect(row).toEqual({ signalled_at: null, reload_ended_at: null });
-        expect(await lastUseAgo(token)).toBeLessThan(5);
+        expect(await usedSince(token, beforeUp)).toBe(true);
       } finally {
         await runner.release();
       }
