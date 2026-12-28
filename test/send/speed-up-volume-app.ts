@@ -69,8 +69,8 @@ function roleUrl(role: string): string {
 //   of 0 or below, `nice`: processes at a positive nice, `system`: the kernel). A task that ended inside the window is
 //   missing, one that started inside it counts from its start. Null where /proc has no schedstat.
 // - slowestStatement: of the statements that ended in the window, the one with the longest round trip: its ms and the
-//   first 100 characters of its text, whitespace folded. Recorded for every timed request and read; the spec holds it
-//   to the bound for every timed request.
+//   first 100 characters of its text, whitespace folded. Recorded for every timed request and read; the spec prints it
+//   and fails on no time.
 // The /proc files are read synchronously right after the start and right after the end of the window.
 type Window = {
   start: number;

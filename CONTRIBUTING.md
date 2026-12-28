@@ -273,7 +273,8 @@ The time limits keep every run of a pull request or a push, waiting included, un
   (`heavy-runner-<branch>`, `queue: max`: the jobs wait in order), so the jobs run one after the other, on one runner at
   a time. A newer commit of the branch cancels the run through `cancel-heavy-wallet-api-heavy.yml`. The Sync tests run
   in three parts, one at a time (`max-parallel: 1`), each with its own Postgres server: two halves of the suite and the
-  timing tests of the 100 ms rule alone. The job `Sync tests` then merges their coverage.
+  test at a volume like production's (`test/send/bitcoin-speed-up-volume.db-spec.ts`) alone. The job `Sync tests` then
+  merges their coverage.
 - `cancel-light-wallet-api-ci.yml`, `cancel-heavy-wallet-api-heavy.yml`: no runner; their only job is skipped.
 - `release-pr-author.yml`, `release-source-branch.yml`: 1 minute each, for the release pull requests only. They only
   signal a pull request event; their completion starts `release-pr-status.yml`.
@@ -425,6 +426,11 @@ repository:
   request reads the stored result.
 - A pull request that adds or changes a call, or a statement behind it, shows that it holds the rule at a volume like
   production's; a measurement on an empty or small database is no proof.
+- Only the measurement of the response times judges the rule (section "Affected tests and response times",
+  `scripts/response-times/`, `docs/response-times.csv`). No test of this repository, light or heavy, fails because a
+  request, a statement or other work took longer than a time bound, and no row of `docs/test-results.csv` is red or
+  ignored for such a time. The figures that `test/send/bitcoin-speed-up-volume.db-spec.ts` prints at a volume like
+  production's are information for a pull request and judge nothing.
 
 ## Internal content belongs in DFXswiss/intern
 

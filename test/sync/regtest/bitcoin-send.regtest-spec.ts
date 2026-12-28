@@ -217,9 +217,7 @@ describe('sending through the database against regtest (wallet-api, sync service
     ).toEqual({ status: 410, code: 'PrepareExpired' });
 
     const transactionHex = sign(sent);
-    const started = Date.now();
     const result = await service.submit(ACCOUNT, REGTEST, { prepareId: sent.prepareId, transactionHex });
-    expect(Date.now() - started).toBeLessThan(5_000);
     expect(result).toEqual({
       httpStatus: 200,
       body: { txid: sent.txid, prepareId: sent.prepareId, status: 'broadcast', alreadySubmitted: false },

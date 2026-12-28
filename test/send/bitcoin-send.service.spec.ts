@@ -823,13 +823,13 @@ describe('submit into the outbox', () => {
   });
 
   it('answers as soon as the broadcaster wrote its result', async () => {
-    const { service, store, payment, transactionHex } = await prepared({ timing: { waitMs: 5_000, pollMs: 10 } });
+    // A wait time far beyond the test's own timeout: a submit that waited it out instead of answering on the result
+    // would never end here.
+    const { service, store, payment, transactionHex } = await prepared({ timing: { waitMs: 3_600_000, pollMs: 10 } });
     store.onQueue = (row) => {
       setTimeout(() => Object.assign(row, { status: 'broadcast', attempts: 1 }), 30);
     };
-    const started = Date.now();
     const result = await service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, transactionHex });
-    expect(Date.now() - started).toBeLessThan(1_000);
     expect(result).toMatchObject({ httpStatus: 200, body: { status: 'broadcast' } });
   });
 

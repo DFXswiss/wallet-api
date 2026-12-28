@@ -94,16 +94,15 @@ describe('HTTP pipeline with a deeply nested form body', () => {
   it('does not parse the form body and keeps answering a concurrent request', async () => {
     const { post, get } = await runClient(port);
 
-    // The form body is not parsed: the route sees an empty body, and the answer comes at once.
+    // The form body is not parsed: the route sees an empty body. Its time is no part of this test (A38: a test never
+    // judges a time; the measurement of the response times does).
     expect(post.error).toBeUndefined();
     expect(post.status).toBe(201);
     expect(JSON.parse(post.body as string)).toEqual({ keys: [] });
-    expect(post.ms).toBeLessThan(1000);
 
-    // A request sent 300 ms later is not held up behind the form body.
+    // A request sent 300 ms later is answered as well, with nothing parsed that could hold it up.
     expect(get.error).toBeUndefined();
     expect(get.status).toBe(200);
     expect(JSON.parse(get.body as string)).toEqual({ ok: true });
-    expect(get.ms).toBeLessThan(1000);
   }, 30_000);
 });

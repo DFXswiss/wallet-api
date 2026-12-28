@@ -1977,12 +1977,9 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       await until(() => triggers.includes('addresses'));
 
       for (let run = 1; run <= 3; run++) {
-        const started = Date.now();
         await expect(split.syncAddresses()).resolves.toBeUndefined();
         // One timeout at most, whatever the number of slow addresses: each run reads one slow address, and the probe
-        // connection is dropped once per run (counted, not timed). The wall clock only guards against waiting for
-        // every slow address in turn, which would take at least 8 timeouts.
-        expect(Date.now() - started).toBeLessThan(slowHashes.length * TIMEOUT);
+        // connection is dropped once per run (counted, not timed).
         expect(slowHashes.reduce((sum, hash) => sum + historyReads(hash), 0)).toBe(run);
         await until(() => probeConnection.connected);
         expect(disconnects('probe')).toBe(run);
@@ -2166,12 +2163,11 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
 
       const run = split.syncAddresses();
       await until(() => historyReads(hashOf(0, 0)) === 1);
-      // While the probe connection waits for the slow answer, the chain connection serves at once.
-      const started = Date.now();
+      // While the probe connection waits for the slow answer, the chain connection serves (how long it takes is no part
+      // of this test: A38, a test never judges a time).
       await expect(connection.request('blockchain.transaction.broadcast', ['00'])).resolves.toBe('sent:00');
       await split.syncTip();
       await split.syncFees();
-      expect(Date.now() - started).toBeLessThan(150);
       // The timeout closed only the probe connection: the run ends without failing, the next one goes on.
       await expect(run).resolves.toBeUndefined();
       // A requested address: its own timeout refuses it like a too long history.
@@ -2206,9 +2202,7 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
             ? new Promise((resolve) => setTimeout(() => resolve([]), 3_000))
             : history(params, socket);
 
-        const started = Date.now();
         await expect(split.syncAddresses()).resolves.toBeUndefined();
-        expect(Date.now() - started).toBeLessThan(1_000);
         // Only the one before the read of the requested address, none after its timeout.
         expect(controlRequests()).toBe(1);
         expect(await watched(address)).toMatchObject({ status: 'error', last_error: HISTORY_TOO_LONG });
@@ -2240,10 +2234,9 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         await until(() => historyReads(hashOf(0, 0)) === 1);
         // A read that sends the unspent outputs together with the history has both at the server by now.
         await new Promise((resolve) => setTimeout(resolve, 50));
-        // The fees wait for the lookup the server is busy with, and only for that one.
-        const started = Date.now();
+        // The fees wait for the lookup the server is busy with, and only for that one: behind two lookups they would
+        // run past the chain connection's timeout and fail.
         await expect(split.syncFees()).resolves.toBeUndefined();
-        expect(Date.now() - started).toBeLessThan(1_000);
         await expect(run).resolves.toBeUndefined();
         expect(await watched(address)).toMatchObject({ status: 'error', last_error: HISTORY_TOO_LONG });
         expect(

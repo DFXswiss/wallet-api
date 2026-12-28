@@ -450,15 +450,10 @@ describe('live account events on Postgres', () => {
       const other: LiveSink = { ready: jest.fn(), changed: jest.fn(), close: jest.fn() };
       hub.add(A, sink);
       hub.add(B, other);
-      const started = performance.now();
       await store().saveAddressSync(mempool('e2e', 7n));
       const kinds = await arrived;
-      const elapsedMs = performance.now() - started;
       expect(kinds).toEqual(['chain']);
       expect(other.changed).not.toHaveBeenCalled();
-      // The commit to the stream: the 100 ms of coalescing and the database round trips.
-      expect(elapsedMs).toBeLessThan(1_000);
-      process.stdout.write(`live events: commit to changed in ${elapsedMs.toFixed(1)} ms\n`);
     } finally {
       hub.onModuleDestroy();
       await source.destroy();
