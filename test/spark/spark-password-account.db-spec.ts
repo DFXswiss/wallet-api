@@ -91,7 +91,7 @@ describe('a password account gets every new Spark route exactly as a prf account
     ]);
   });
 
-  it('answers sends in fiat, the unfinished sends, the confirmation, the renewal and receives in fiat alike', async () => {
+  it('answers sends in fiat, the unfinished sends, the wait for a change, the confirmation, the renewal and receives in fiat alike', async () => {
     const service = new SparkService(
       new SparkStore(api),
       featuresWith({ transactionPasskeyConfirmation: true }),
@@ -114,6 +114,12 @@ describe('a password account gets every new Spark route exactly as a prf account
            fee_sat = 3, target = '{"type":"spark"}', payment_id = 'transfer-1', prepared_at = now(),
            expires_at = now() + interval '1 hour', updated_at = now() WHERE id = $1`,
         [(send as { id: string }).id],
+      );
+      // The long poll of `GET send/:id`: at once for a status the device no longer has, and after a wait of 0.
+      const wait = { signal: { aborted: false }, check: () => undefined, recheck: async () => undefined };
+      steps.push(
+        await service.awaitSend(account, (send as { id: string }).id, 'requested', 20, wait),
+        await service.awaitSend(account, (send as { id: string }).id, 'prepared', 0, wait),
       );
       steps.push(await service.beginConfirmation(account, 'session', null, (send as { id: string }).id));
       steps.push(await service.confirmSend(account, (send as { id: string }).id, 'session', { challengeId: 'c' }));
