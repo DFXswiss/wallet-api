@@ -143,10 +143,15 @@ test('a second start waits until the first one frees what exists once', { timeou
   assert.equal(isHeld, false);
   assert.equal(lines.length, 1);
   const stop = new AbortController();
-  const stopped = assert.rejects(
-    hold(port, () => undefined, 60_000, stop.signal),
-    /aborted/,
-  );
+  // Released after the test if it wrongly got the port, which is the failure this checks: its server would keep this
+  // process alive.
+  const third = hold(port, () => undefined, 60_000, stop.signal);
+  t.after(async () => {
+    stop.abort();
+    const release = await third.catch(() => undefined);
+    await release?.();
+  });
+  const stopped = assert.rejects(third, /aborted/);
   setTimeout(() => stop.abort(), 20);
   await stopped;
   const first = free;
