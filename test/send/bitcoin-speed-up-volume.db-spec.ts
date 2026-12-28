@@ -1,5 +1,6 @@
 import { ChildProcess, fork } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { request } from 'node:http';
 import { join } from 'node:path';
 import { DataSource } from 'typeorm';
 import { bitcoinNetwork, decodeWalletAddress } from '../../src/bitcoin/bitcoin-network';
@@ -42,9 +43,17 @@ const RUNS = Number(process.env.SPEED_UP_RUNS ?? 5);
 const BASELINE = process.env.SPEED_UP_BASELINE === '1';
 /**
  * The longest wait for an answer of the app's process or for an HTTP answer of it: the timeout of each test, so it only
- * ends a process that hangs and fails no test for slow work (A38: a test never judges a time).
+ * ends a process that hangs and fails no test for slow work (A38: a test never judges a time). The HTTP requests go
+ * through `node:http`, which has no limit of its own on the wait for an answer; Node's `fetch` (undici) would give up
+ * after 300 s without the answer's headers or between two parts of its body, shorter than this.
  */
 const ASK_TIMEOUT_MS = 600_000;
+/**
+ * The `synced_at` of the seeded chain tip and fee estimates: a day ahead, longer than any run of this test, so the
+ * service, which refuses them one and two minutes after they were synced, never finds them stale however slowly the
+ * test runs (as test/portfolio/portfolio-http.db-spec.ts seeds a sync state in the future).
+ */
+const SYNCED_AHEAD = `now() + interval '1 day'`;
 const SCRIPT = Buffer.from(`0014${'11'.repeat(20)}`, 'hex');
 
 function roleUrl(role: string): string {
@@ -202,35 +211,47 @@ describe('the reads and requests of the speed-up at a volume like production (Po
   /**
    * An HTTP request to the app's process. One that is not answered within `ASK_TIMEOUT_MS` fails with a message that
    * names it and ends the process (SIGKILL), so every later request and question fails at once instead of waiting.
-   * Before each request the chain tip and the fee estimates are confirmed again, as the sync service does all the time:
-   * the service refuses them after one and two minutes, and no slow work before the request may age them that far. The
-   * app's process times only the request itself, so this is in no figure.
+   * It is sent with `node:http`, so no shorter limit of the client ends it (see `ASK_TIMEOUT_MS`).
    */
   async function call(method: string, path: string, json?: unknown): Promise<Answer> {
     if (app.exitCode !== null || app.signalCode !== null) {
       throw new Error(`app process ended (${app.exitCode ?? app.signalCode}): ${method} ${path} not sent`);
     }
-    await owner.query(`UPDATE "btc_chain_tip" SET "synced_at" = now()`);
-    await owner.query(`UPDATE "btc_fee_estimate" SET "synced_at" = now()`);
-    try {
-      const response = await fetch(`${baseUrl}${path}`, {
-        method,
-        headers: {
-          authorization: `Bearer ${token}`,
-          ...(json === undefined ? {} : { 'content-type': 'application/json' }),
+    const body = json === undefined ? undefined : Buffer.from(JSON.stringify(json));
+    const { status, text } = await new Promise<{ status: number; text: string }>((resolve, reject) => {
+      const sent = request(
+        `${baseUrl}${path}`,
+        {
+          method,
+          headers: {
+            authorization: `Bearer ${token}`,
+            ...(body === undefined ? {} : { 'content-type': 'application/json', 'content-length': body.length }),
+          },
         },
-        body: json === undefined ? undefined : JSON.stringify(json),
-        signal: AbortSignal.timeout(ASK_TIMEOUT_MS),
-      });
-      const text = await response.text();
-      return { status: response.status, body: text ? JSON.parse(text) : undefined };
-    } catch (error) {
-      if ((error as Error)?.name === 'TimeoutError') {
+        (response) => {
+          const chunks: Buffer[] = [];
+          response.on('data', (chunk: Buffer) => chunks.push(chunk));
+          response.on('end', () => {
+            clearTimeout(timer);
+            resolve({ status: response.statusCode ?? 0, text: Buffer.concat(chunks).toString('utf8') });
+          });
+          response.on('error', (error) => {
+            clearTimeout(timer);
+            reject(error);
+          });
+        },
+      );
+      const timer = setTimeout(() => {
         app.kill('SIGKILL');
-        throw new Error(`app process did not answer ${method} ${path} within ${ASK_TIMEOUT_MS} ms`);
-      }
-      throw error;
-    }
+        sent.destroy(new Error(`app process did not answer ${method} ${path} within ${ASK_TIMEOUT_MS} ms`));
+      }, ASK_TIMEOUT_MS);
+      sent.on('error', (error) => {
+        clearTimeout(timer);
+        reject(error);
+      });
+      sent.end(body);
+    });
+    return { status, body: text ? JSON.parse(text) : undefined };
   }
 
   /**
@@ -400,6 +421,11 @@ describe('the reads and requests of the speed-up at a volume like production (Po
     baseUrl = started.url;
     const passkey = new TestAuthenticator('localhost', ORIGIN);
     const begin = await call('POST', '/v1/wallet/register/begin', {});
+    // The challenge expires 300 s after the begin (`CHALLENGE_TTL_SECONDS`); a day ahead, no slowness between the two
+    // calls expires it. The finish still checks the challenge, its purpose and the authenticator's answer.
+    await owner.query(`UPDATE "passkey_challenge" SET "expires_at" = now() + interval '1 day' WHERE "id" = $1`, [
+      begin.body.challengeId,
+    ]);
     const finish = await call('POST', '/v1/wallet/register/finish', {
       challengeId: begin.body.challengeId,
       response: passkey.register(begin.body.challenge),
@@ -408,12 +434,12 @@ describe('the reads and requests of the speed-up at a volume like production (Po
     token = finish.body.token;
     accountId = finish.body.accountId;
     await owner.query(
-      `INSERT INTO btc_chain_tip (blockchain, height, hash, node_height, synced_at) VALUES ($1, 200, $2, 200, now())`,
+      `INSERT INTO btc_chain_tip (blockchain, height, hash, node_height, synced_at) VALUES ($1, 200, $2, 200, ${SYNCED_AHEAD})`,
       [REGTEST, '00'.repeat(32)],
     );
     // `fast` 200 sat/vB: the highest custom rate is 1,000 sat/vB (five times `fast`, at most 1,000).
     await owner.query(
-      `INSERT INTO "btc_fee_estimate" ("blockchain", "estimates", "synced_at") VALUES ($1, $2, now())`,
+      `INSERT INTO "btc_fee_estimate" ("blockchain", "estimates", "synced_at") VALUES ($1, $2, ${SYNCED_AHEAD})`,
       [REGTEST, JSON.stringify({ '1': 200, '6': 2, '144': 1 })],
     );
     for (const sql of [
