@@ -96,11 +96,11 @@ test('a stop lets docker make the container, which is then removed', async () =>
 test('a stop ends the step it meets, with everything that step started', async () => {
   const stop = new AbortController();
   const undo = [];
-  const started = Date.now();
   setTimeout(() => stop.abort(), 100);
+  // Without the stop both sleeps would end with exit code 0 and the step would succeed; how long it took is no part of
+  // this test (A38: a test never judges a time).
   await assert.rejects(prepare({ prepare: 'sleep 30 & sleep 30' }, undo, { root: '/', stop: stop.signal }), /failed/);
   await assert.rejects(prepare({ prepare: 'true' }, undo, { root: '/', stop: stop.signal }), /aborted/);
-  assert.ok(Date.now() - started < 10_000);
   await cleanUp(undo, assert.fail);
 });
 
