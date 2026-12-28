@@ -348,12 +348,17 @@ describe('ElectrumConnection (Electrum mock)', () => {
       const other = build(FAST, socketConnector, mutinynet);
       try {
         other.start();
-        await until(() => mock.connections >= 2);
+        // Waits for the refusal of the other block, not for the first refusal: on a busy machine an earlier attempt
+        // may be refused by the request timeout instead (A38: a test never fails for a time).
+        const otherHash = parseHeader('22'.repeat(80)).hash;
+        const anotherChain = `Electrum serves another chain than BitcoinRegtest (block 2000000 ${otherHash})`;
+        const refused = () =>
+          refusals()
+            .slice(before)
+            .some((refusal) => refusal.includes(anotherChain));
+        await until(() => mock.connections >= 2 && refused());
         expect(other.connected).toBe(false);
         expect(mock.calls.map((call) => call.method)).not.toContain('blockchain.headers.subscribe');
-        expect(refusals().slice(before)[0]).toContain(
-          `Electrum serves another chain than BitcoinRegtest (block 2000000 ${parseHeader('22'.repeat(80)).hash})`,
-        );
         await expect(other.request('server.ping')).rejects.toThrow('not connected');
       } finally {
         await other.stop();
