@@ -2,7 +2,8 @@ import { MigrationInterface, QueryRunner } from 'typeorm';
 
 /**
  * Marks a current price as invented: the sync service sets `simulated` with every price of the price simulator
- * (docs/sync-service.md, "Price simulator") and clears it with the next price of a real source. A simulated price is
+ * (docs/sync-service.md, "Price simulator") and of a rate derived from one, and clears it with the next price of a real
+ * source. A simulated price is
  * shown like any other, but no amount in fiat is converted to sats with it (`SparkService.convert`). Every price stored
  * before comes from a real source, so the default is false. The grants of `price_quote` cover the new column.
  */
