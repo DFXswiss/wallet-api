@@ -83,6 +83,8 @@ describe('GET /v1/wallet/spark/send/:id at a volume like production (figures onl
   const served: { start: number; end: number }[] = [];
   /** When the last `SparkStore.sendVersion` of the app started. */
   let lastVersionRead = 0;
+  /** How many `SparkStore.sendVersion` of the app have answered. */
+  let versionReads = 0;
 
   beforeAll(async () => {
     owner = await freshSchema();
@@ -139,9 +141,11 @@ describe('GET /v1/wallet/spark/send/:id at a volume like production (figures onl
     await api.initialize();
     const store = new SparkStore(api);
     const sendVersion = store.sendVersion.bind(store);
-    store.sendVersion = (accountId: string, id: string) => {
+    store.sendVersion = async (accountId: string, id: string) => {
       lastVersionRead = performance.now();
-      return sendVersion(accountId, id);
+      const version = await sendVersion(accountId, id);
+      versionReads++;
+      return version;
     };
     const moduleRef = await Test.createTestingModule({
       controllers: [SparkController],
@@ -243,11 +247,18 @@ describe('GET /v1/wallet/spark/send/:id at a volume like production (figures onl
     for (const name of ['large', 'small'] as const) {
       const answers: number[] = [];
       for (let i = 0; i < 2 + WAIT_RUNS; i++) {
+        const readsBefore = versionReads;
         const answer = get(name, '?waitSeconds=20&knownStatus=prepared');
-        await new Promise((resolve) => setTimeout(resolve, 300 + (i % 5) * 37));
+        // The update starts only once the first version read of the wait has answered, so the wait compares with the
+        // version before it.
+        while (versionReads === readsBefore) {
+          await new Promise((resolve) => setTimeout(resolve, 1));
+        }
+        await new Promise((resolve) => setTimeout(resolve, (i % 5) * 37));
         await owner.query(`UPDATE spark_send_request SET updated_at = now() WHERE id = $1`, [sends[name].id]);
-        const { start, end } = await answer;
-        expect(end - start).toBeLessThan(5_000);
+        const { end } = await answer;
+        // The change ended the wait: a wait of the full 20 s reads the version about 80 times.
+        expect(versionReads - readsBefore).toBeLessThan(40);
         if (i >= 2) answers.push(end - lastVersionRead);
       }
       console.log(figures(`GET send/:id?waitSeconds=20 changed (${name}), version read to finish`, answers));
