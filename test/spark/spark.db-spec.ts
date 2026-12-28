@@ -108,9 +108,23 @@ describe('Spark tables, grants and the store of the endpoints (step S1)', () => 
     await owner?.destroy();
   });
 
-  beforeEach(() => {
+  beforeEach(() => forgetNotifications());
+
+  /**
+   * Forgets the notifications of every statement so far, also those still on their way: PostgreSQL delivers in the
+   * order of the commits, so after the mark none of them can arrive.
+   */
+  async function forgetNotifications(): Promise<void> {
+    await owner.query('SELECT pg_notify($1, $2)', [SPARK_CHANNELS.session, 'mark']);
+    await pollUntil(() => notifications.some((entry) => entry.payload === 'mark'), 10);
     notifications.length = 0;
-  });
+  }
+
+  /** The time of the database's clock. */
+  async function databaseTime(): Promise<number> {
+    const [{ now }] = await owner.query('SELECT clock_timestamp() AS "now"');
+    return now.getTime();
+  }
 
   /**
    * Waits until the notifications of the last statements have arrived. No deadline of its own, and it ends with the
@@ -537,8 +551,11 @@ describe('Spark tables, grants and the store of the endpoints (step S1)', () => 
     const CHALLENGE = 'ab'.repeat(32);
 
     it('takes a challenge once, only for its account, purpose and identity, and only before it expires', async () => {
+      const before = await databaseTime();
       const { expiresAt } = await store.issueIdentityChallenge(ACCOUNT, 'session', IDENTITY, CHALLENGE, 120);
-      expect(expiresAt.getTime()).toBeGreaterThan(Date.now() + 100_000);
+      const after = await databaseTime();
+      expect(expiresAt.getTime()).toBeGreaterThanOrEqual(before + 120_000);
+      expect(expiresAt.getTime()).toBeLessThanOrEqual(after + 120_000);
       expect(await store.takeIdentityChallenge(OTHER, 'session', IDENTITY, CHALLENGE)).toBe(false);
       expect(await store.takeIdentityChallenge(ACCOUNT, 'address', IDENTITY, CHALLENGE)).toBe(false);
       expect(await store.takeIdentityChallenge(ACCOUNT, 'session', IDENTITY, 'cd'.repeat(32))).toBe(false);
@@ -642,7 +659,7 @@ describe('Spark tables, grants and the store of the endpoints (step S1)', () => 
         `UPDATE spark_session SET last_seen_at = now() - interval '2 minutes' WHERE wallet_account_id = $1`,
         [ACCOUNT],
       );
-      notifications.length = 0;
+      await forgetNotifications();
       await store.endStaleSessions(OTHER, IDENTITY, 60);
       expect((await store.session(ACCOUNT))?.endedAt).toBeInstanceOf(Date);
       expect(await notified(1)).toEqual([{ channel: SPARK_CHANNELS.session, payload: ACCOUNT }]);
@@ -1075,7 +1092,8 @@ describe('Spark tables, grants and the store of the endpoints (step S1)', () => 
       expect(await store.unsettledSendTo(ACCOUNT, 'lnbc1')).toBeUndefined();
       expect(await createSend(store, ACCOUNT, 'lnbc1', null, 3)).toBeDefined();
 
-      await notified(5);
+      // Five sends created, one signed and one refused.
+      await notified(7);
       const ids = [send.id, unprepared.id];
       expect(
         notifications
@@ -1245,7 +1263,7 @@ describe('Spark tables, grants and the store of the endpoints (step S1)', () => 
         expect(await store.renewSend(account, send.id, 10)).toBe(false);
         await prepare(send.id);
         expect(await store.send(account, send.id)).toMatchObject({ status: 'prepared', paymentId: 'transfer-1' });
-        notifications.length = 0;
+        await forgetNotifications();
         expect(await store.renewSend(OTHER, send.id, 10)).toBe(false);
         expect(await store.renewSend(account, send.id, 10)).toBe(true);
         expect(await store.send(account, send.id)).toMatchObject({
@@ -1265,7 +1283,7 @@ describe('Spark tables, grants and the store of the endpoints (step S1)', () => 
         });
         expect(
           await owner.query(
-            `SELECT requested_at > now() - interval '1 minute' AS restarted,
+            `SELECT requested_at > created_at + interval '23 hours' AS restarted,
                     created_at < now() - interval '23 hours' AS kept, signature IS NULL AS unsigned
              FROM spark_send_request WHERE id = $1`,
             [send.id],
@@ -1302,7 +1320,7 @@ describe('Spark tables, grants and the store of the endpoints (step S1)', () => 
             response: { code: 'TransactionConfirmationInvalid' },
           });
         }
-        notifications.length = 0;
+        await forgetNotifications();
         await store.confirmSendWith(account, send.id, target, use);
         expect(await store.send(account, send.id)).toMatchObject({
           passkeyConfirmation: { amountSat: 1000, feeSat: 3 },
