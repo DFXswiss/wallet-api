@@ -19,10 +19,27 @@ const bodySignal = new AsyncLocalStorage<AbortController>();
 const outsideBodies = new AbortController();
 let running: AbortController | undefined;
 
-afterEach(() => {
+/** Ends every wait of the test that is over. */
+function endRunning(): void {
   running?.abort();
   running = undefined;
-});
+}
+
+// Jest runs the innermost `afterEach` first, so every `afterEach` of the file first ends the waits of its test: none
+// goes on while a clean-up closes what it uses. Its length stays, for a hook with `done`.
+type Hook = (...args: unknown[]) => unknown;
+type HookApi = (hook: Hook, timeout?: number) => unknown;
+const hooks = globalThis as unknown as { afterEach: HookApi };
+const afterEachOfJest = hooks.afterEach;
+hooks.afterEach = (hook, timeout) => {
+  const wrapped = function (this: unknown, ...args: unknown[]): unknown {
+    endRunning();
+    return hook.apply(this, args);
+  };
+  Object.defineProperty(wrapped, 'length', { value: hook.length });
+  return afterEachOfJest(wrapped, timeout);
+};
+afterEachOfJest(endRunning);
 
 /** The body runs with a signal of its own, which `afterEach` aborts; its length stays, for a test with `done`. */
 function ownSignal(body: Body | undefined): Body | undefined {
