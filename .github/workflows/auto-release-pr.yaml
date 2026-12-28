@@ -113,13 +113,14 @@ jobs:
               tag_line='The tag latest is published when this merge reaches main (PRD).'
             else
               summary='Merging this pull request publishes the staging image tag.'
-              decision='An AI agent may merge it under the conditions of CONTRIBUTING.md.'
+              decision='The conditions of this repository are in CONTRIBUTING.md, section "Merging".'
               tag_line='The tag stg is published when this merge reaches staging (STG).'
             fi
             body=$(printf '%s\n' \
               'EN:' \
               "${summary}" \
               "${decision}" \
+              'Who merges it is defined in the [A38 method](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#ready-and-who-merges).' \
               "This draft only proposes merging ${head} into ${base}." \
               '' \
               '<details>' \
