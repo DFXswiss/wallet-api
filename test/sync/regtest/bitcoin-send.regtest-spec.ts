@@ -190,11 +190,18 @@ describe('sending through the database against regtest (wallet-api, sync service
     }
   }
 
+  /**
+   * A store that waits for its locks as long as the test may run: the spend lock of another request, or a row another
+   * transaction (for example of the sync service) holds longer than usual, never answers 503 `SpendLockBusy` (A38).
+   */
+  function patientStore(): BitcoinSendStore {
+    return Object.assign(new BitcoinSendStore(api), { lockTimeoutMs: TEST_TIMEOUT_MS });
+  }
+
   function newService(timing?: SubmitTiming): BitcoinSendService {
     return new BitcoinSendService(
       { get: (name: string) => (name === 'ENVIRONMENT' ? 'loc' : undefined) } as unknown as ConfigService,
-      // A lock the sync service holds longer than usual is waited for as well.
-      Object.assign(new BitcoinSendStore(api), { lockTimeoutMs: TEST_TIMEOUT_MS }),
+      patientStore(),
       timing,
     );
   }
@@ -229,7 +236,7 @@ describe('sending through the database against regtest (wallet-api, sync service
 
   let sent: BitcoinPrepareResponseDto;
 
-  it('prepares from the synced outputs, broadcasts the signed payment over Electrum, and answers 200',async () => {
+  it('prepares from the synced outputs, broadcasts the signed payment over Electrum, and answers 200', async () => {
     const fundingTxid = await fund(addressOf(0, 0), '0.5');
     // The user reviews a payment of the only output and goes back without sending it; nothing releases it.
     const reviewed = await prepareFrom([addressOf(0, 0), addressOf(1, 0)], '1000000');
@@ -366,7 +373,7 @@ describe('sending through the database against regtest (wallet-api, sync service
 
     // Queued all the same (as before the check), the node refuses it with the wording of Bitcoin Core 30 and later,
     // and the broadcaster takes that as a rejection instead of trying it again for a day.
-    const store = new BitcoinSendStore(api);
+    const store = patientStore();
     await store.underSpendLock(REGTEST, null, async (spend) => {
       const locked = await spend.lockPrepared(prepared.prepareId, ACCOUNT);
       return spend.queue({
