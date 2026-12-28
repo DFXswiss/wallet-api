@@ -364,6 +364,8 @@ describe('Spark sync statements as wallet_sync (step S2)', () => {
         status: 'requested',
         package: null,
         signature: null,
+        // Counted from the renewal (`requested_at`), for the step log only.
+        readyAgoMs: expect.any(Number),
       },
     ]);
     // Nothing of the old package can be published: there is no signature and nothing to claim.
@@ -381,6 +383,9 @@ describe('Spark sync statements as wallet_sync (step S2)', () => {
       package: { prepareTransfer: { transferId: 'transfer-new' } },
       signature: { signed: 'new' },
     });
+    // How long ago the signature was stored (`signed_at`), by the database's clock, for the step log only.
+    expect(signed.readyAgoMs).toBeGreaterThanOrEqual(0);
+    expect(signed.readyAgoMs).toBeLessThan(60_000);
     // Signed: the device can no longer renew it, so the package it signed is the one that is published.
     expect(await endpoints.renewSend(account, id, 10)).toBe(false);
     expect(await store.claimPublish(id)).toBe(true);

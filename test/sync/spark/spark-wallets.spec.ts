@@ -42,6 +42,17 @@ const B = '00000000-0000-4000-8000-0000000000b2';
 const ID_A = `02${'aa'.repeat(32)}`;
 const ID_B = `03${'bb'.repeat(32)}`;
 const NOW = 1_800_000_000_000;
+/** The fields of a `spark send step` line of a step that asked the device nothing, on a clock that stands still. */
+const STEP_TIMES = {
+  readyMs: null,
+  waitMs: 0,
+  firstSignMs: null,
+  signs: 0,
+  logins: 0,
+  signWaitMs: 0,
+  afterSignMs: null,
+  ms: 0,
+};
 
 const CONFIG: Extract<SparkSyncConfig, { enabled: true }> = {
   enabled: true,
@@ -1677,8 +1688,9 @@ describe('SparkWallets jobs', () => {
       expect(sdk.syncWallet).toHaveBeenCalledTimes(1);
       expect(store.settleSends).toHaveBeenCalledWith(A);
       expect(log.entries.filter((entry) => entry.message === 'spark send step').map((entry) => entry.fields)).toEqual([
-        { send: 's1', step: 'swap', waitMs: 0, ms: 0 },
-        { send: 's2', step: 'swap', waitMs: 0, ms: 0 },
+        // Each: the prepare's signer call and the swap's `prepareTransfer`, on a clock that stands still.
+        { ...STEP_TIMES, send: 's1', step: 'swap', firstSignMs: 0, signs: 2, afterSignMs: 0 },
+        { ...STEP_TIMES, send: 's2', step: 'swap', firstSignMs: 0, signs: 2, afterSignMs: 0 },
       ]);
     });
 
@@ -3016,8 +3028,90 @@ describe('SparkWallets jobs', () => {
       expect(sdk.syncWallet).toHaveBeenCalledTimes(1);
       order(sdk.publishSignedTransferPackage, sdk.syncWallet);
       expect(log.entries.filter((entry) => entry.message === 'spark send step').map((entry) => entry.fields)).toEqual([
-        { send: 's1', step: 'prepare', waitMs: 0, ms: 0 },
-        { send: 's1', step: 'publish', waitMs: 0, ms: 0 },
+        { ...STEP_TIMES, send: 's1', step: 'prepare', firstSignMs: 0, signs: 1, afterSignMs: 0 },
+        // The fake SDK publishes without a signer call.
+        { ...STEP_TIMES, send: 's1', step: 'publish' },
+      ]);
+    });
+
+    it('logs in one line where the time of a publish went: before, at and after the device, and since the signature', async () => {
+      const { wallets, store, sdk, clock, log, bridge } = await synced();
+      // Each sign request takes the device 800 ms.
+      bridge.call.mockImplementation(async () => {
+        clock.now += 800;
+        return {};
+      });
+      sdk.publishSignedTransferPackage.mockImplementationOnce(async () => {
+        // Storage reads and the operators before the first signer call; the operators ask for a login first.
+        clock.now += 3000;
+        await sdk.signers?.spark[LOGIN_METHOD](
+          operatorLoginChallenge(ID_A, { timestamp: Math.floor(clock.now / 1000) }),
+        );
+        clock.now += 200;
+        await sdk.signers?.spark.signFrost('x');
+        // The transfer goes to the operators after the last answer.
+        clock.now += 500;
+        return { type: 'paymentSent', payment: payment({ id: 'sent' }) };
+      });
+      // A receive runs when the signature of s1 comes in, stored 1.5 s before the job read it: s1 waits behind it.
+      const receive = deferred();
+      sdk.receivePayment.mockImplementationOnce(async () => {
+        await receive.promise;
+        return { paymentRequest: 'lnbc1' };
+      });
+      store.openReceives.mockResolvedValueOnce([
+        { id: 'r1', accountId: A, method: 'sparkAddress', amountSats: null, description: null },
+      ]);
+      store.openSends.mockResolvedValueOnce([{ ...signed('s1'), readyAgoMs: 1500 }]);
+      await wallets.requests();
+      await flush();
+      clock.now += 2000;
+      receive.resolve();
+      await wallets.idle();
+      expect(store.publishedSend).toHaveBeenCalledWith('s1', 'sent');
+      expect(log.entries.filter((entry) => entry.message === 'spark send step').map((entry) => entry.fields)).toEqual([
+        {
+          send: 's1',
+          step: 'publish',
+          readyMs: 3500,
+          waitMs: 2000,
+          firstSignMs: 3000,
+          signs: 2,
+          logins: 1,
+          signWaitMs: 1600,
+          afterSignMs: 500,
+          ms: 5300,
+        },
+      ]);
+    });
+
+    it('counts overlapping sign requests of a step once in its time with the device, and one still open at its end', async () => {
+      const { wallets, store, sdk, clock, log, bridge } = await synced();
+      const late = deferred<unknown>();
+      bridge.call.mockImplementationOnce(async () => {
+        clock.now += 1000;
+        return {};
+      });
+      // The second request is still open when the third ends, and still open when the step ends.
+      bridge.call.mockImplementationOnce(() => late.promise);
+      bridge.call.mockImplementationOnce(async () => {
+        clock.now += 400;
+        return {};
+      });
+      sdk.publishSignedTransferPackage.mockImplementationOnce(async () => {
+        await sdk.signers?.spark.signFrost('a');
+        void sdk.signers?.spark.signFrost('b');
+        await sdk.signers?.spark.signFrost('c');
+        clock.now += 100;
+        return { type: 'paymentSent', payment: payment({ id: 'sent' }) };
+      });
+      store.openSends.mockResolvedValueOnce([signed('s1')]);
+      await wallets.requests();
+      await wallets.idle();
+      late.resolve({});
+      await flush();
+      expect(log.entries.filter((entry) => entry.message === 'spark send step').map((entry) => entry.fields)).toEqual([
+        { ...STEP_TIMES, send: 's1', step: 'publish', firstSignMs: 0, signs: 3, signWaitMs: 1500, ms: 1500 },
       ]);
     });
 
