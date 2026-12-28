@@ -28,6 +28,8 @@ const REQUESTED_ADDRESS = 'bcrt1qrequested';
 const HELD_ADDRESS = 'bcrt1qheld';
 const TXID = 'a'.repeat(64);
 const RAW = '0200';
+/** The channel of the test's own markers (`settle`). */
+const MARKERS = 'live_events_test_marker';
 
 /** A database connection that acts as one of the two roles, as the deployed processes do. */
 function asRoleDatabase(role: string): SyncDatabase {
@@ -63,6 +65,8 @@ describe('live account events on Postgres', () => {
   let api: SyncDatabase;
   let listen: Client;
   let received: string[] = [];
+  let markersSent = 0;
+  let lastMarker = 0;
 
   beforeAll(async () => {
     owner = await freshSchema();
@@ -70,8 +74,15 @@ describe('live account events on Postgres', () => {
     api = asRoleDatabase(API_ROLE);
     listen = new Client({ connectionString: testDatabaseUrl() });
     await listen.connect();
-    listen.on('notification', (message) => received.push(message.payload ?? ''));
+    listen.on('notification', ({ channel, payload }) => {
+      if (channel === MARKERS) {
+        lastMarker = Number(payload);
+      } else {
+        received.push(payload ?? '');
+      }
+    });
     await listen.query('LISTEN "wallet_account_changed"');
+    await listen.query(`LISTEN "${MARKERS}"`);
   }, 60_000);
 
   afterAll(async () => {
@@ -109,14 +120,19 @@ describe('live account events on Postgres', () => {
        VALUES ($1, $2, $3, $4, 'wpkh')`,
       [wallet.id, C, CHAIN, HELD_ADDRESS],
     );
-    await settle();
-    received = [];
+    // No wait here: a wait in a hook has a signal that no test ends (test/support/poll.ts). `notified` drains the
+    // notifications of this setup inside the test body, before every write it measures.
   });
 
-  /** Waits until the notifications of committed writes arrived on the listening connection. */
+  /**
+   * Waits until the notifications of committed writes arrived on the listening connection: Postgres delivers
+   * notifications in the order of the commits, so they are all there once a marker sent after them is. It has no
+   * deadline of its own and ends with the test (test/support/poll.ts); call it only inside a test body.
+   */
   async function settle(): Promise<void> {
-    await listen.query('SELECT 1');
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    const marker = ++markersSent;
+    await listen.query('SELECT pg_notify($1, $2)', [MARKERS, String(marker)]);
+    await pollUntil(() => lastMarker >= marker);
   }
 
   /** The notifications `write` caused, in order. */
