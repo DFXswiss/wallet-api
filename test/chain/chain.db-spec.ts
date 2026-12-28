@@ -26,6 +26,7 @@ import {
 import { descriptorChecksum } from '../../src/bitcoin/chain/wallet-descriptor';
 import { BitcoinStore } from '../../src/sync/bitcoin/bitcoin-store';
 import { SyncDatabase } from '../../src/sync/database';
+import { pollUntil } from '../support/poll';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 import { MemoryLogger } from '../sync/support/fakes';
 import { TEST_VERSIONS, fundingTx, testAccount } from '../sync/support/chain-fixtures';
@@ -879,18 +880,15 @@ describe('the Bitcoin read routes from the database (step 3)', () => {
         );
         // The wallet comes back while the expiry runs: the expiry starts between the request's two writes and waits.
         let expiry: Promise<string[]> | undefined;
-        const waiting = async () => {
-          for (let attempt = 0; attempt < 500; attempt++) {
+        // No deadline of its own; it ends with the test, and the transaction around it is rolled back
+        // (test/support/poll.ts).
+        const waiting = () =>
+          pollUntil(async () => {
             const [row] = await source.query(
               `SELECT count(*)::int AS "n" FROM pg_stat_activity WHERE "wait_event_type" = 'Lock'`,
             );
-            if (row.n > 0) {
-              return;
-            }
-            await new Promise((resolve) => setTimeout(resolve, 10));
-          }
-          throw new Error('the expiry did not wait for the request');
-        };
+            return row.n > 0;
+          }, 10);
         const answer = await source.transaction((manager) =>
           requestWatchedAddresses(
             {

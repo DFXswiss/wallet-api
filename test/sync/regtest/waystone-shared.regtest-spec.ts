@@ -38,6 +38,7 @@ import { DataSource } from 'typeorm';
 import { REGTEST_PARAMS } from '../../../src/bitcoin/bitcoin-network';
 import { WalletFamilies } from '../../../src/config/wallet-families';
 import { WalletFeatures } from '../../../src/config/wallet-features';
+import { testEnded, throwIfEnded } from '../../support/poll';
 import { API_ROLE, SYNC_ROLE } from '../../../src/database/database-roles';
 import { SyncDatabase } from '../../../src/sync/database';
 import { GrantReserve } from '../../../src/sync/waystone/waystone-grant-reserve';
@@ -90,7 +91,8 @@ async function freePort(): Promise<number> {
   return port;
 }
 
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+/** Unref'd: a wait of a test that timed out keeps no process alive. */
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms).unref());
 
 /** One patched regtest node in a directory of its own, with the cookie for the harness and a login for the sync. */
 class Node {
@@ -135,15 +137,21 @@ class Node {
       ],
       { stdio: 'ignore' },
     );
-    for (let attempt = 0; attempt < 120; attempt++) {
-      try {
-        await this.rpc('getblockcount');
+    // No deadline of its own (A38), and it ends with the test (test/support/poll.ts).
+    const signal = testEnded();
+    for (;;) {
+      throwIfEnded(signal);
+      const up = await this.rpc('getblockcount').then(
+        () => true,
+        () => false,
+      );
+      // Also after the step: a test that is over never goes on with the node.
+      throwIfEnded(signal);
+      if (up) {
         return;
-      } catch {
-        await sleep(500);
       }
+      await sleep(500);
     }
-    throw new Error('the node did not start');
   }
 
   /** A call of the harness (operator and producer) with the node's cookie. */
@@ -175,7 +183,10 @@ class Node {
       await this.rpc('stop').catch(() => undefined);
       await new Promise((resolve) => this.process?.once('exit', resolve));
     }
-    await rm(this.dir, { recursive: true, force: true });
+    // A node whose start ended before its folder existed has nothing to remove.
+    if (this.dir) {
+      await rm(this.dir, { recursive: true, force: true });
+    }
   }
 }
 
@@ -439,8 +450,9 @@ describeWithNode('the shared Waystone mode against a patched regtest node', () =
 
   it('refuses a node without the Waystone rules', async () => {
     const vanilla = new Node(0);
-    await vanilla.start();
     try {
+      // Inside the try: a start that ends with the test still stops the node.
+      await vanilla.start();
       const job = waystoneSharedJob(
         db,
         new WaystoneNodeClient(
@@ -844,16 +856,26 @@ describeWithProducer('the shared Waystone mode against the producer queue of DFX
         [txid],
       )) as { status: string; block_hash: string | null; height: number | null; reason: string | null }[]
     )[0];
-  /** Runs the job once a second until `done` holds. */
-  const runUntil = async (what: string, done: () => Promise<boolean>, seconds = 60) => {
-    for (let n = 0; n < seconds; n++) {
+  /**
+   * Runs the job once a second until `done` holds. No deadline of its own (A38), and it ends with the test
+   * (test/support/poll.ts); every minute it prints what it still waits for.
+   */
+  const runUntil = async (what: string, done: () => Promise<boolean>) => {
+    const signal = testEnded();
+    for (let n = 1; ; n++) {
+      throwIfEnded(signal);
       await run();
-      if (await done()) {
+      const holds = await done();
+      // Also after the step: a test that is over never goes on with what the job did.
+      throwIfEnded(signal);
+      if (holds) {
         return;
+      }
+      if (n % 60 === 0) {
+        console.warn(`still waiting for ${what}`);
       }
       await sleep(1000);
     }
-    throw new Error(`timed out waiting for ${what}`);
   };
   const queueRecord = async (txid: string) => {
     const response = await fetch(`http://127.0.0.1:${submitPort}/v1/submit/${txid}`, {
@@ -932,11 +954,15 @@ describeWithProducer('the shared Waystone mode against the producer queue of DFX
     // The operator funds the address with one producer coinbase; the operator's harness matures it.
     expect(siteCommand(['fund', own.ownAddress], { PRODUCER_DIR: producerDir }).status).toBe(0);
     let funding: { blockhash: string; height: number } | undefined;
-    for (let n = 0; n < 30 && !funding; n++) {
+    // No deadline of its own (A38), and it ends with the test (test/support/poll.ts).
+    const fundingWait = testEnded();
+    while (!funding) {
+      throwIfEnded(fundingWait);
       await sleep(1000);
       funding = await readFile(join(producerDir, 'fund-last.json'), 'utf8')
         .then((text) => JSON.parse(text))
         .catch(() => undefined);
+      throwIfEnded(fundingWait);
     }
     evidence.funding = funding;
     await node.rpc('generatetoaddress', 100, BURN_ADDRESS);
@@ -976,11 +1002,8 @@ describeWithProducer('the shared Waystone mode against the producer queue of DFX
     )) as { txid: string; block_hash: string }[];
     await node.rpc('invalidateblock', row.block_hash);
     await runUntil('the payment queued again', async () => (await payment(row.txid)).status === 'queued');
-    await runUntil(
-      'the report',
-      async () =>
-        log.messages('warn').includes('waystone queue reports a payment mined in a block outside the best chain'),
-      20,
+    await runUntil('the report', async () =>
+      log.messages('warn').includes('waystone queue reports a payment mined in a block outside the best chain'),
     );
     expect((await payment(row.txid)).status).toBe('queued');
     expect((await queueRecord(row.txid)).status).toBe('mined');
@@ -1031,16 +1054,26 @@ describeWithProducer(
     const siteCommand = (args: string[], env: Record<string, string> = {}) =>
       spawnSync(process.execPath, [site, ...args], { encoding: 'utf8', env: { ...process.env, ...env } });
 
-    /** Runs the job once a second until `done` holds. */
-    const runUntil = async (what: string, done: () => Promise<boolean>, seconds = 90) => {
-      for (let n = 0; n < seconds; n++) {
+    /**
+     * Runs the job once a second until `done` holds. No deadline of its own (A38), and it ends with the test
+     * (test/support/poll.ts); every minute it prints what it still waits for.
+     */
+    const runUntil = async (what: string, done: () => Promise<boolean>) => {
+      const signal = testEnded();
+      for (let n = 1; ; n++) {
+        throwIfEnded(signal);
         await run();
-        if (await done()) {
+        const holds = await done();
+        // Also after the step: a test that is over never goes on with what the job did.
+        throwIfEnded(signal);
+        if (holds) {
           return;
+        }
+        if (n % 60 === 0) {
+          console.warn(`still waiting for ${what}`);
         }
         await sleep(1000);
       }
-      throw new Error(`timed out waiting for ${what}`);
     };
 
     async function http(token: string, method: string, path: string, body?: unknown): Promise<any> {
@@ -1254,11 +1287,15 @@ describeWithProducer(
       // The operator funds the fresh reserve with one producer coinbase; the operator's harness matures it.
       expect(siteCommand(['fund', reserve.address], { PRODUCER_DIR: producerDir }).status).toBe(0);
       let funding: { height: number } | undefined;
-      for (let n = 0; n < 30 && !funding; n++) {
+      // No deadline of its own (A38), and it ends with the test (test/support/poll.ts).
+      const fundingWait = testEnded();
+      while (!funding) {
+        throwIfEnded(fundingWait);
         await sleep(1000);
         funding = await readFile(join(producerDir, 'fund-last.json'), 'utf8')
           .then((text) => JSON.parse(text))
           .catch(() => undefined);
+        throwIfEnded(fundingWait);
       }
       expect(funding?.height).toEqual(expect.any(Number));
       await node.rpc('generatetoaddress', 100, BURN_ADDRESS);

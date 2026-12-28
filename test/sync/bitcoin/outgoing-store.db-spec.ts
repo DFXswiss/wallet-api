@@ -8,6 +8,7 @@ import {
 import { OUTGOING_CHANNEL as API_OUTGOING_CHANNEL } from '../../../src/bitcoin/bitcoin-send.store';
 import { SyncDatabase } from '../../../src/sync/database';
 import { freshSchema, testDatabaseUrl } from '../support/database';
+import { pollUntil } from '../../support/poll';
 import { MemoryLogger } from '../support/fakes';
 
 const ACCOUNT = '00000000-0000-4000-8000-0000000000b1';
@@ -615,15 +616,17 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
         await holding;
         return { kind: 'broadcast', nextAttemptMs: 600_000 };
       });
-      while (!firstTook) {
-        await new Promise((resolve) => setTimeout(resolve, 5));
+      try {
+        await pollUntil(() => firstTook !== '');
+        const second = await other.sendNext(async () => ({ kind: 'broadcast', nextAttemptMs: 600_000 }));
+        expect(firstTook).toBe(txid('a'));
+        expect(second?.txid).toBe(txid('b'));
+        await expect(other.sendNext(async () => ({ kind: 'broadcast', nextAttemptMs: 1 }))).resolves.toBeUndefined();
+      } finally {
+        // Also when a wait ended with the test: the first send ends its transaction and frees its row.
+        release();
+        await first;
       }
-      const second = await other.sendNext(async () => ({ kind: 'broadcast', nextAttemptMs: 600_000 }));
-      expect(firstTook).toBe(txid('a'));
-      expect(second?.txid).toBe(txid('b'));
-      await expect(other.sendNext(async () => ({ kind: 'broadcast', nextAttemptMs: 1 }))).resolves.toBeUndefined();
-      release();
-      await first;
     } finally {
       await otherDb.close();
     }

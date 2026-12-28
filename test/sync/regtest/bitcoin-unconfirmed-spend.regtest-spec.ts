@@ -19,6 +19,7 @@ import { fixtureAccountKeySql } from '../support/chain-fixtures';
 import { freshSchema, testDatabaseUrl } from '../support/database';
 import { MemoryLogger } from '../support/fakes';
 import { cli, cliJson, fundedWallet, mine, send as fundAddress, waitFor } from './regtest-chain';
+import { pause, testEnded, throwIfEnded } from '../../support/poll';
 
 /**
  * Spending unconfirmed outputs (`includeUnconfirmed`) against a real regtest chain (`npm run regtest:up`): Bitcoin Core
@@ -99,18 +100,26 @@ describe('spending unconfirmed outputs against regtest (wallet-api, sync service
   }
 
   async function patiently<T>(run: () => Promise<T>): Promise<T> {
-    const started = Date.now();
+    // No deadline of its own (A38), and it ends with the test (test/support/poll.ts).
+    const signal = testEnded();
     for (;;) {
+      throwIfEnded(signal);
+      let value: T;
       try {
-        return await run();
+        value = await run();
       } catch (error) {
         const answer = error instanceof HttpException ? (error.getResponse() as { code?: string }) : {};
         const later = ['AccountSyncPending', 'ChainSyncStale', 'FeeEstimatesStale'].includes(answer.code as string);
-        if (!later || Date.now() - started > 60_000) {
+        if (!later) {
           throw error;
         }
-        await new Promise((resolve) => setTimeout(resolve, 500));
+        throwIfEnded(signal);
+        await pause(500);
+        continue;
       }
+      // Also after a success: a test that is over never goes on with it.
+      throwIfEnded(signal);
+      return value;
     }
   }
 
@@ -349,10 +358,8 @@ describe('spending unconfirmed outputs against regtest (wallet-api, sync service
     expect(mempool()).not.toContain(child.txid);
 
     // The payment ends refused (its input is gone) and its view says so; the output of the replacement is spendable.
-    await waitFor(
-      'the payment refused',
-      async () => ['rejected', 'failed'].includes((await outgoing(child.txid))?.status as string),
-      120_000,
+    await waitFor('the payment refused', async () =>
+      ['rejected', 'failed'].includes((await outgoing(child.txid))?.status as string),
     );
     expect((await viewOf(child.txid))?.status).toMatch(/rejected|failed/);
     await synced(bumped, false);

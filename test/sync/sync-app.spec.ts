@@ -10,6 +10,7 @@ import {
 } from '../../src/sync/sync-app';
 import { portfolioModule } from '../../src/sync/portfolio/portfolio.module';
 import { pricesModule } from '../../src/sync/prices/prices.module';
+import { pollUntil } from '../support/poll';
 import { MemoryLogger } from './support/fakes';
 
 const env = {
@@ -67,7 +68,8 @@ describe('startSync', () => {
       checks: [{ name: 'first.index', status: 'degraded', reason: 'behind' }],
     });
     triggered?.('first');
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    // Polls until the job ran; no deadline of its own, and it ends with the test (test/support/poll.ts).
+    await pollUntil(() => run.mock.calls.length > 0);
     expect(run).toHaveBeenCalled();
     expect(pool.query).toHaveBeenCalledWith('SELECT 1', []);
     await Promise.all([running.stop(), running.stop()]);

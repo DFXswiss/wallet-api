@@ -19,6 +19,7 @@ import { fixtureAccountKeySql } from '../support/chain-fixtures';
 import { freshSchema, testDatabaseUrl } from '../support/database';
 import { MemoryLogger } from '../support/fakes';
 import { cli, cliJson, compose, fundedWallet, mine, send, waitFor } from './regtest-chain';
+import { pause, testEnded, throwIfEnded } from '../../support/poll';
 
 /**
  * Step 6 against a real regtest chain (`npm run regtest:up`): wallet-api's BitcoinSendService on the database as the
@@ -131,10 +132,13 @@ describe('sending through the database against regtest (wallet-api, sync service
    * example after a reorg of a test before), it tries again after a pause, as `Retry-After` asks.
    */
   async function prepareFrom(addresses: string[], amount: string): Promise<BitcoinPrepareResponseDto> {
-    const started = Date.now();
+    // No deadline of its own (A38), and it ends with the test (test/support/poll.ts).
+    const signal = testEnded();
     for (;;) {
+      throwIfEnded(signal);
+      let prepared: Awaited<ReturnType<typeof service.prepare>>;
       try {
-        return await service.prepare(ACCOUNT, REGTEST, {
+        prepared = await service.prepare(ACCOUNT, REGTEST, {
           addresses,
           changeAddress: addressOf(1, 0),
           destination: minerAddress,
@@ -144,11 +148,16 @@ describe('sending through the database against regtest (wallet-api, sync service
       } catch (error) {
         const body = error instanceof HttpException ? (error.getResponse() as { code?: string }) : {};
         const later = body.code === 'AccountSyncPending' || body.code === 'ChainSyncStale';
-        if (!later || Date.now() - started > 60_000) {
+        if (!later) {
           throw error;
         }
-        await new Promise((resolve) => setTimeout(resolve, 500));
+        throwIfEnded(signal);
+        await pause(500);
+        continue;
       }
+      // Also after a success: a test that is over never goes on with it.
+      throwIfEnded(signal);
+      return prepared;
     }
   }
 
@@ -374,7 +383,6 @@ describe('sending through the database against regtest (wallet-api, sync service
     await waitFor(
       'the broadcast after electrs is back',
       async () => (await outgoing(prepared.txid))?.status === 'broadcast',
-      120_000,
     );
     expect(cliJson<string[]>('getrawmempool')).toContain(prepared.txid);
     mine(1, minerAddress);

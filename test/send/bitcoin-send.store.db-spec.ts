@@ -22,6 +22,7 @@ import { BitcoinStore } from '../../src/sync/bitcoin/bitcoin-store';
 import { SyncDatabase } from '../../src/sync/database';
 import { DatabaseListener, pgListenClient } from '../../src/sync/database-listener';
 import { SyncMetrics } from '../../src/sync/metrics';
+import { pollUntil } from '../support/poll';
 import { fixtureAccountKeySql } from '../sync/support/chain-fixtures';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 import { MemoryLogger } from '../sync/support/fakes';
@@ -384,20 +385,22 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
       entered = true;
       await held;
     });
-    while (!entered) {
-      await new Promise((resolve) => setTimeout(resolve, 5));
-    }
     const waiting = new BitcoinSendStore(api);
-    waiting.lockTimeoutMs = 100;
-    const work = jest.fn();
-    // Without the lock timeout the call would wait for the holder, which is released only below.
-    expect(await walletCodeAsync(() => waiting.underSpendLock(REGTEST, ACCOUNT, work))).toEqual({
-      status: 503,
-      code: 'SpendLockBusy',
-    });
-    expect(work).not.toHaveBeenCalled();
-    release();
-    await holder;
+    try {
+      await pollUntil(() => entered);
+      waiting.lockTimeoutMs = 100;
+      const work = jest.fn();
+      // Without the lock timeout the call would wait for the holder, which is released only below.
+      expect(await walletCodeAsync(() => waiting.underSpendLock(REGTEST, ACCOUNT, work))).toEqual({
+        status: 503,
+        code: 'SpendLockBusy',
+      });
+      expect(work).not.toHaveBeenCalled();
+    } finally {
+      // Also when a wait ended with the test: the holder's transaction ends and frees the lock.
+      release();
+      await holder;
+    }
     expect(store.lockTimeoutMs).toBe(SPEND_LOCK_TIMEOUT_MS);
     // Free again: the same store takes the lock. Errors of the work are passed on unchanged.
     await expect(waiting.underSpendLock(REGTEST, null, async () => 'ok')).resolves.toBe('ok');
@@ -667,9 +670,7 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     listener.on(OUTGOING_CHANNEL, (payload) => payloads.push(payload));
     listener.start();
     try {
-      while (!listener.listening) {
-        await new Promise((resolve) => setTimeout(resolve, 5));
-      }
+      await pollUntil(() => listener.listening);
       const record = await store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.insertPrepared(prepared()));
       const first = await store.underSpendLock(REGTEST, null, async (tx) => {
         const locked = await tx.lockPrepared(record.id, ACCOUNT);
@@ -680,10 +681,8 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
         return queued;
       });
       expect(first).toBe(true);
-      const started = Date.now();
-      while (payloads.length < 2 && Date.now() - started < 3_000) {
-        await new Promise((resolve) => setTimeout(resolve, 5));
-      }
+      // No deadline of its own, and it ends with the test (test/support/poll.ts).
+      await pollUntil(() => payloads.length >= 2);
       expect(payloads).toEqual([undefined, REGTEST]);
       await expect(
         store.underSpendLock(REGTEST, null, (tx) => tx.queue(outgoing({ prepareId: record.id }))),
