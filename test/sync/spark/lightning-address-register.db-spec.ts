@@ -13,7 +13,7 @@ import { decodeSparkValue, encodeSparkValue } from '../../../src/sync/spark/spar
 import { lnurlDomainOf } from '../../../src/sync/spark/spark-config';
 import { buildSparkSdk } from '../../../src/sync/spark/spark-sdk-build';
 import { KEY_2G, KEY_3G, KEY_G } from '../../spark-address.fixtures';
-import { pollUntil } from '../../support/poll';
+import { pollUntil, throwIfEnded } from '../../support/poll';
 import { MemoryLogger } from '../support/fakes';
 import { freshSchema, testDatabaseUrl } from '../support/database';
 
@@ -181,22 +181,27 @@ describe('the job spark.address against the LNURL server (step L2, real SDK and 
     return url.toString();
   }
 
-  beforeAll(async () => {
+  // Jest does not stop a hook that timed out: `afterAll` aborts this signal, so the set-up ends at its next step.
+  const setupEnd = new AbortController();
+  let setup: Promise<void> | undefined;
+
+  async function setUp(signal: AbortSignal): Promise<void> {
     const address = serverAddress();
     const resolved = (await lookup(DOMAIN, { all: true })).map((entry) => entry.address);
     if (resolved.length === 0 || resolved.some((entry) => entry !== address)) {
       throw new Error(`${DOMAIN} must resolve to ${address} through a host entry, not to ${resolved.join(', ')}`);
     }
     // The server answers once its migrations ran; the wait has no deadline but that of this hook.
-    await pollUntil(
-      () =>
-        fetch(`http://${DOMAIN}/.well-known/lnurlp/0000000000000000`).then(
-          () => true,
-          () => false,
-        ),
-      500,
-    );
+    await pollUntil(async () => {
+      const answered = await fetch(`http://${DOMAIN}/.well-known/lnurlp/0000000000000000`, { signal }).then(
+        () => true,
+        () => false,
+      );
+      throwIfEnded(signal);
+      return answered;
+    }, 500);
     owner = await freshSchema();
+    throwIfEnded(signal);
     // CONTRIBUTING.md, "Password accounts are equal to PRF accounts", point 5: C is a `password` account, A and B keep
     // the column default `prf`; the job needs no key of the account, so C registers exactly as A does.
     for (const account of Object.keys(WALLETS)) {
@@ -214,6 +219,7 @@ describe('the job spark.address against the LNURL server (step L2, real SDK and 
     } finally {
       await admin.end();
     }
+    throwIfEnded(signal);
     // One connection that acts as wallet_sync for every statement of the job, its store and the signer bridge.
     db = new SyncDatabase(new Pool({ connectionString: testDatabaseUrl(), max: 1 }));
     await db.query(`SET ROLE "${SYNC_ROLE}"`);
@@ -222,6 +228,7 @@ describe('the job spark.address against the LNURL server (step L2, real SDK and 
     addresses = new SparkAddresses({ config, store: new SparkAddressStore(db), log });
     const module = await new SparkSdkLoader().load();
     for (const account of Object.keys(WALLETS) as Account[]) {
+      throwIfEnded(signal);
       const wallet = { sdk: undefined as unknown as SdkInstance, job: SESSION_JOB };
       wallet.sdk = await buildSparkSdk(module, {
         network: 'regtest',
@@ -234,16 +241,25 @@ describe('the job spark.address against the LNURL server (step L2, real SDK and 
       instances.push(wallet.sdk);
       wallets.set(account, wallet);
     }
+    throwIfEnded(signal);
     device = new ScriptedDevice(owner);
     device.start();
+  }
+
+  beforeAll(() => {
+    setup = setUp(setupEnd.signal);
+    return setup;
   }, 120_000);
 
   afterAll(async () => {
+    setupEnd.abort();
+    // The step that was under way ends first, so what it opened is closed below; `beforeAll` reported its error.
+    await setup?.catch(() => undefined);
     device?.stop();
     await Promise.all(instances.map((sdk) => sdk.disconnect().catch(() => undefined)));
     await db?.close();
     await owner?.destroy();
-  });
+  }, 120_000);
 
   /** One run of the job for the account's open wallet, as SparkWallets runs it on the wallet's queue. */
   async function run(account: Account): Promise<void> {
