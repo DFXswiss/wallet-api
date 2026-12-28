@@ -383,11 +383,12 @@ describe('PriceWriter', () => {
   function writerWith(
     answer: (sql: string) => unknown[] = () => [],
     clock: Date | string = new Date((T + 7200) * 1000),
+    simulated?: boolean,
   ) {
     const tx = new RecordingDb((sql) => (sql.includes('SELECT now()') ? [{ now: clock }] : answer(sql)));
     const transaction = jest.fn(async (work: (q: RecordingDb) => Promise<unknown>) => work(tx));
     const db = Object.assign(new RecordingDb(answer), { transaction });
-    return { writer: new PriceWriter(db as never), db, tx, transaction };
+    return { writer: new PriceWriter(db as never, simulated), db, tx, transaction };
   }
   const verbs = (calls: readonly { sql: string }[]) =>
     calls.map((call) => call.sql.trim().split(/\s+/).slice(0, 2).join(' '));
@@ -422,7 +423,7 @@ describe('PriceWriter', () => {
       'INSERT INTO',
     ]);
     expect(tx.calls[1].sql).toContain('ON CONFLICT ("asset", "currency") DO UPDATE');
-    expect(tx.calls[1].params).toEqual(['btc', ['chf', 'usd'], [1, 2], sourceTime]);
+    expect(tx.calls[1].params).toEqual(['btc', ['chf', 'usd'], [1, 2], sourceTime, false]);
     // Every current price is kept for good at its source time; a source time already stored stays.
     expect(tx.calls[2].sql).toContain('INSERT INTO "price_tick"');
     expect(tx.calls[2].sql).toContain('ON CONFLICT ("asset", "currency", "time") DO NOTHING');
@@ -441,6 +442,14 @@ describe('PriceWriter', () => {
       Array(4).fill(T + 120),
       [1, 1, 1, 2],
     ]);
+  });
+
+  it('marks the current prices of the simulator as simulated', async () => {
+    const { writer, tx } = writerWith(undefined, undefined, true);
+    const sourceTime = new Date(T * 1000);
+    await writer.saveQuotes([{ currency: 'chf', price: 1 }], sourceTime);
+    expect(tx.calls[1].sql).toContain('INSERT INTO "price_quote"');
+    expect(tx.calls[1].params).toEqual(['btc', ['chf'], [1], sourceTime, true]);
   });
 
   it("takes a source time ahead of the database's clock as its now, for the price, the tick and the series", async () => {
@@ -843,12 +852,64 @@ describe('pricesModule', () => {
     ]);
   });
 
-  it.each(['loc', 'dev', 'stg', 'prd'])('has no jobs and warns without a source on %s', async (environment) => {
+  it.each(['loc', 'prd'])('has no jobs and warns without a source on %s', async (environment) => {
     const { value, log } = context({}, environment);
     await expect(pricesModule(value)).toEqual({ jobs: [] });
     expect(log.messages('warn')).toEqual([
       'price sync not configured: WALLET_PRICE_URL and WALLET_PRICE_HISTORY_URL are unset',
     ]);
+  });
+
+  describe.each(['dev', 'stg'])('on %s', (environment) => {
+    afterEach(() => jest.restoreAllMocks());
+
+    it('runs the price jobs on the simulator without a source, and says so', async () => {
+      const fetchSpy = jest.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('no network'));
+      const { value, log } = context({}, environment);
+      const saveQuotes = jest.spyOn(PriceWriter.prototype, 'saveQuotes').mockResolvedValue(undefined);
+      const { jobs } = await pricesModule(value);
+      expect(jobs.map((job) => job.name)).toEqual([
+        'price-quotes',
+        'price-history-1d',
+        'price-history-1w',
+        'price-history-1m',
+        'price-history-1y',
+        'price-history-all',
+      ]);
+      expect(log.messages('warn')).toEqual([
+        'prices are simulated: WALLET_PRICE_URL and WALLET_PRICE_HISTORY_URL are unset',
+      ]);
+      await jobs[0].run();
+      expect(saveQuotes).toHaveBeenCalledWith(
+        ['chf', 'eur', 'usd'].map((currency) => ({ currency, price: expect.any(Number) })),
+        expect.any(Date),
+      );
+      expect(saveQuotes.mock.contexts[0]).toHaveProperty('simulated', true);
+      expect(fetchSpy).not.toHaveBeenCalled();
+    });
+
+    it('stores the prices of a configured source as real ones', async () => {
+      jest.spyOn(HttpJsonClient.prototype, 'getJson').mockResolvedValue({ bitcoin: { chf: 1, eur: 2, usd: 3 } });
+      const saveQuotes = jest.spyOn(PriceWriter.prototype, 'saveQuotes').mockResolvedValue(undefined);
+      const { jobs } = await pricesModule(context(ENV, environment).value);
+      await jobs[0].run();
+      expect(saveQuotes).toHaveBeenCalledTimes(1);
+      expect(saveQuotes.mock.contexts[0]).toHaveProperty('simulated', false);
+    });
+
+    it('asks a configured source instead of the simulator', async () => {
+      const fetchSpy = jest.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('no network'));
+      const { value, log } = context(ENV, environment);
+      const { jobs } = await pricesModule(value);
+      await expect(jobs[0].run()).rejects.toThrow('no network');
+      expect(fetchSpy).toHaveBeenCalledWith(QUOTE_URL, expect.anything());
+      expect(log.messages('warn')).toEqual([]);
+    });
+
+    it('refuses one price URL without the other', () => {
+      const { value } = context({ ...ENV, WALLET_PRICE_URL: undefined }, environment);
+      expect(() => pricesModule(value)).toThrow('must be set together');
+    });
   });
 
   it('still refuses one price URL without the other on prd', () => {

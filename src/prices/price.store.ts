@@ -8,6 +8,11 @@ export type PriceQuoteRow = {
   price: number;
   sourceTime: Date;
   syncedAt: Date;
+  /**
+   * An invented price of the price simulator (docs/sync-service.md, "Price simulator"): it never decides or values an
+   * amount of real bitcoin.
+   */
+  simulated: boolean;
 };
 
 export type PriceSeriesRows = {
@@ -31,15 +36,18 @@ export class PriceStore {
   constructor(@Inject(DataSource) private readonly dataSource: Queryable) {}
 
   async quotes(): Promise<PriceQuoteRow[]> {
-    const rows: { currency: string; price: number; source_time: Date; synced_at: Date }[] = await this.dataSource.query(
-      `SELECT "currency", "price", "source_time", "synced_at" FROM "price_quote" WHERE "asset" = $1 ORDER BY "currency"`,
-      [PRICE_ASSET],
-    );
+    const rows: { currency: string; price: number; source_time: Date; synced_at: Date; simulated: boolean }[] =
+      await this.dataSource.query(
+        `SELECT "currency", "price", "source_time", "synced_at", "simulated" FROM "price_quote"
+         WHERE "asset" = $1 ORDER BY "currency"`,
+        [PRICE_ASSET],
+      );
     return rows.map((row) => ({
       currency: row.currency,
       price: Number(row.price),
       sourceTime: new Date(row.source_time),
       syncedAt: new Date(row.synced_at),
+      simulated: row.simulated,
     }));
   }
 

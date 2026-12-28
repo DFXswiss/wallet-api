@@ -109,7 +109,8 @@ describe('price routes over HTTP', () => {
   describe('GET /', () => {
     it('answers the stored prices with their freshness', async () => {
       const syncedAt = new Date(stopClock() - 10_000);
-      await start(priceStore(null, [{ currency: 'chf', price: 72_000, sourceTime: syncedAt, syncedAt }]));
+      const chf = { currency: 'chf', price: 72_000, sourceTime: syncedAt, syncedAt, simulated: false };
+      await start(priceStore(null, [chf]));
       const response = await get('');
       expect(response.status).toBe(200);
       expect(response.body).toMatchObject({

@@ -763,6 +763,32 @@ describe('fiat balances in the database', () => {
     expect(new Date(quotes[3].synced_at).getTime()).toBeGreaterThan(stale.getTime());
   });
 
+  it('marks a derived rate as simulated while one of its two BTC quotes is', async () => {
+    await source.query(`DELETE FROM "price_quote"`);
+    await source.query(
+      `INSERT INTO "price_quote" VALUES ('btc', 'chf', 90000, '2026-12-07T10:00:00Z', now(), true),
+       ('btc', 'eur', 100000, '2026-12-07T10:00:00Z', now(), false)`,
+    );
+    const job = fiatRateJob(db, 60_000);
+    const marks = async () =>
+      (
+        await source.query(
+          `SELECT "asset", "currency", "simulated" FROM "price_quote" WHERE "asset" <> 'btc' ORDER BY 1, 2`,
+        )
+      ).map((row: { asset: string; currency: string; simulated: boolean }) => [row.asset, row.currency, row.simulated]);
+    await job.run();
+    expect(await marks()).toEqual([
+      ['chf', 'chf', true],
+      ['chf', 'eur', true],
+      ['eur', 'chf', true],
+      ['eur', 'eur', false],
+    ]);
+    // A real price in the place of the simulated one clears the mark of the rates as well.
+    await source.query(`UPDATE "price_quote" SET "simulated" = false WHERE "asset" = 'btc'`);
+    await job.run();
+    expect((await marks()).map((row: unknown[]) => row[2])).toEqual([false, false, false, false]);
+  });
+
   it('gives a derived series the oldest synced_at of its two BTC series and rewrites it when that time moves', async () => {
     const job = fiatRateJob(db, 60_000);
     await source.query(

@@ -124,7 +124,7 @@ export type ReceiveRow = {
 /** The fiat amount of a send and the price it was converted with (`price_quote`), as the endpoints store them. */
 export type SendFiat = { amount: string; currency: string; price: number; priceTime: Date };
 
-export type SendQuoteRow = { price: number; sourceTime: Date; syncedAt: Date };
+export type SendQuoteRow = { price: number; sourceTime: Date; syncedAt: Date; simulated: boolean };
 
 /** The lookup a send of a scanned LNURL-pay or OpenCryptoPay link was made from, with its offer as it was then. */
 export type SendLnurl = { lookupId: string; offer: ScanToPayOffer };
@@ -702,11 +702,17 @@ export class SparkStore {
   /** The current price of one bitcoin in `currency` as the sync service keeps it, or undefined when it has none. */
   async quote(currency: string): Promise<SendQuoteRow | undefined> {
     const [row] = await this.db.query(
-      `SELECT "price", "source_time", "synced_at" FROM "price_quote" WHERE "asset" = $1 AND "currency" = $2`,
+      `SELECT "price", "source_time", "synced_at", "simulated" FROM "price_quote"
+       WHERE "asset" = $1 AND "currency" = $2`,
       [PRICE_ASSET, currency],
     );
     return row
-      ? { price: Number(row.price), sourceTime: new Date(row.source_time), syncedAt: new Date(row.synced_at) }
+      ? {
+          price: Number(row.price),
+          sourceTime: new Date(row.source_time),
+          syncedAt: new Date(row.synced_at),
+          simulated: row.simulated,
+        }
       : undefined;
   }
 

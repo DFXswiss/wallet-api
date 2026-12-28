@@ -49,10 +49,20 @@ export type PaymentFiat = Partial<Record<PriceCurrency, PaymentFiatValue>> & {
   testValue: boolean;
 };
 
-/** A stored price that can value an amount: of a known currency, finite and positive. */
-function usable(quote: PriceQuoteRow): quote is PriceQuoteRow & { currency: PriceCurrency } {
-  return (
-    (PRICE_CURRENCIES as readonly string[]).includes(quote.currency) && Number.isFinite(quote.price) && quote.price > 0
+type UsableQuote = PriceQuoteRow & { currency: PriceCurrency };
+
+/**
+ * The stored prices that can value an amount: of a known currency, finite and positive. A simulated price values only
+ * coins of a test network: the app turns a fiat amount into sats with the value of one bitcoin, so for real bitcoin an
+ * invented price is no price.
+ */
+function usable(quotes: readonly PriceQuoteRow[], testValue: boolean): UsableQuote[] {
+  return quotes.filter(
+    (quote): quote is UsableQuote =>
+      (PRICE_CURRENCIES as readonly string[]).includes(quote.currency) &&
+      Number.isFinite(quote.price) &&
+      quote.price > 0 &&
+      (testValue || !quote.simulated),
   );
 }
 
@@ -72,7 +82,8 @@ export class PriceValueService {
   /**
    * `GET /v1/wallet/prices/btc/value`: checks `currency` (400 `CurrencyInvalid`), then `sats` (400 `SatsInvalid`), then
    * the optional `blockchain` like the `:blockchain` of the Bitcoin routes (404 `EsploraNotConfigured`), then reads the
-   * price; 503 `PricesNotSynced` while the currency has no stored price.
+   * price; 503 `PricesNotSynced` while the currency has no stored price, or only a simulated one and the sats are not
+   * named as those of a test network.
    */
   async btcValue(
     rawSats: unknown,
@@ -83,7 +94,7 @@ export class PriceValueService {
     const currency = parseCurrency(rawCurrency);
     const sats = parseSats(rawSats);
     const testValue = rawBlockchain === undefined ? false : isTestValue(this.blockchain(rawBlockchain));
-    const quote = (await this.store.quotes()).filter(usable).find((row) => row.currency === currency);
+    const quote = usable(await this.store.quotes(), testValue).find((row) => row.currency === currency);
     if (!quote) {
       throw walletError(503, 'PricesNotSynced');
     }
@@ -104,7 +115,8 @@ export class PriceValueService {
   /**
    * The fiat values of a prepared payment on `blockchain` (`fiat` of `POST prepare`): `amount` and `fee` in every
    * currency with a stored price, `sourceTime` and `stale` of the oldest of them as `GET /v1/wallet/prices` names them,
-   * and `testValue` for a test network. Undefined without a stored price.
+   * and `testValue` for a test network. Undefined without a stored price; a simulated one values only a payment on a
+   * test network.
    */
   async paymentFiat(
     amountSats: number,
@@ -112,7 +124,8 @@ export class PriceValueService {
     blockchain: string,
     now: number = Date.now(),
   ): Promise<PaymentFiat | undefined> {
-    const quotes = (await this.store.quotes()).filter(usable);
+    const testValue = isTestValue(blockchain);
+    const quotes = usable(await this.store.quotes(), testValue);
     if (quotes.length === 0) {
       return undefined;
     }
@@ -133,7 +146,7 @@ export class PriceValueService {
         QUOTE_FRESH_MS,
         now,
       ).stale,
-      testValue: isTestValue(blockchain),
+      testValue,
     };
   }
 

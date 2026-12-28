@@ -16,7 +16,7 @@ const error = (statusCode: number, code: string) => ({ statusCode, code, message
 
 function quote(currency: string, price: number, syncedAgoMs = 5_000, now = NOW): PriceQuoteRow {
   const syncedAt = new Date(now - syncedAgoMs);
-  return { currency, price, sourceTime: new Date(syncedAt.getTime() - 2_000), syncedAt };
+  return { currency, price, sourceTime: new Date(syncedAt.getTime() - 2_000), syncedAt, simulated: false };
 }
 
 // Stops the clock the service reads: the age of a price stays the same, however long the test takes (A38).
@@ -142,6 +142,31 @@ describe('PriceValueService', () => {
     await expect(
       service([...rows, quote('chf', 72_514.31)]).values.paymentFiat(40_000, 282, 'Bitcoin', NOW),
     ).resolves.toMatchObject({ chf: { amount: '29.01' } });
+  });
+
+  it('values real bitcoin with no simulated price, only coins of a test network', async () => {
+    const simulated = { ...quote('chf', 72_514.31), simulated: true };
+    const { values } = service([simulated, quote('eur', 77_810.2)]);
+    // The app asks the value of one bitcoin to turn a fiat amount into sats: refused, also without a blockchain.
+    for (const blockchain of ['Bitcoin', undefined]) {
+      await expect(values.btcValue('100000000', 'chf', blockchain, NOW)).rejects.toMatchObject({
+        response: error(503, 'PricesNotSynced'),
+      });
+      await expect(values.btcValue('100000000', 'eur', blockchain, NOW)).resolves.toMatchObject({
+        body: { value: '77810.20' },
+      });
+    }
+    await expect(values.btcValue('100000000', 'chf', 'BitcoinMutinynet', NOW)).resolves.toMatchObject({
+      body: { value: '72514.31', testValue: true },
+    });
+    const real = await values.paymentFiat(40_000, 282, 'Bitcoin', NOW);
+    expect(real).toMatchObject({ eur: { amount: '31.12' } });
+    expect(real).not.toHaveProperty('chf');
+    await expect(values.paymentFiat(40_000, 282, 'BitcoinMutinynet', NOW)).resolves.toMatchObject({
+      chf: { amount: '29.01' },
+      testValue: true,
+    });
+    await expect(service([simulated]).values.paymentFiat(40_000, 282, 'Bitcoin', NOW)).resolves.toBeUndefined();
   });
 
   it('reads the clock by default, and values without a blockchain as no test value', async () => {

@@ -1285,8 +1285,10 @@ describe('Spark tables, grants and the store of the endpoints (step S1)', () => 
           price: 72514.31,
           sourceTime: PRICE_TIME,
           syncedAt: new Date(PRICE_TIME.getTime() + 5000),
+          simulated: false,
         });
-        expect((await store.quote('eur'))?.price).toBe(77810.2);
+        await sync.query(`UPDATE price_quote SET simulated = true WHERE asset = 'btc' AND currency = 'eur'`);
+        expect(await store.quote('eur')).toMatchObject({ price: 77810.2, simulated: true });
         // Only the price of bitcoin converts a send.
         expect(await store.quote('usd')).toBeUndefined();
         expect(await tryAs(owner, API_ROLE, `UPDATE price_quote SET price = 1`)).toContain('permission denied');
