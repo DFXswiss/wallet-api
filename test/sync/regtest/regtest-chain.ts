@@ -57,16 +57,19 @@ export async function waitFor<T>(what: string, check: () => Promise<T | undefine
   let last = '';
   for (;;) {
     throwIfEnded(signal);
+    let value: T | undefined | null | false = undefined;
     try {
-      const value = await check();
-      if (value) {
-        return value;
-      }
+      value = await check();
     } catch (error) {
       if (String(error) !== last) {
         last = String(error);
         console.warn(`still waiting for ${what}: ${last}`);
       }
+    }
+    // Also after the step: a test that is over never goes on with what its wait found.
+    throwIfEnded(signal);
+    if (value) {
+      return value;
     }
     await pause(250);
   }

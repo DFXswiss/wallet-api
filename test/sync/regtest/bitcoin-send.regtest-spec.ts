@@ -135,8 +135,10 @@ describe('sending through the database against regtest (wallet-api, sync service
     // No deadline of its own (A38), and it ends with the test (test/support/poll.ts).
     const signal = testEnded();
     for (;;) {
+      throwIfEnded(signal);
+      let prepared: Awaited<ReturnType<typeof service.prepare>>;
       try {
-        return await service.prepare(ACCOUNT, REGTEST, {
+        prepared = await service.prepare(ACCOUNT, REGTEST, {
           addresses,
           changeAddress: addressOf(1, 0),
           destination: minerAddress,
@@ -151,7 +153,11 @@ describe('sending through the database against regtest (wallet-api, sync service
         }
         throwIfEnded(signal);
         await pause(500);
+        continue;
       }
+      // Also after a success: a test that is over never goes on with it.
+      throwIfEnded(signal);
+      return prepared;
     }
   }
 

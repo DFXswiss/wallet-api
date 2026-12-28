@@ -103,8 +103,10 @@ describe('spending unconfirmed outputs against regtest (wallet-api, sync service
     // No deadline of its own (A38), and it ends with the test (test/support/poll.ts).
     const signal = testEnded();
     for (;;) {
+      throwIfEnded(signal);
+      let value: T;
       try {
-        return await run();
+        value = await run();
       } catch (error) {
         const answer = error instanceof HttpException ? (error.getResponse() as { code?: string }) : {};
         const later = ['AccountSyncPending', 'ChainSyncStale', 'FeeEstimatesStale'].includes(answer.code as string);
@@ -113,7 +115,11 @@ describe('spending unconfirmed outputs against regtest (wallet-api, sync service
         }
         throwIfEnded(signal);
         await pause(500);
+        continue;
       }
+      // Also after a success: a test that is over never goes on with it.
+      throwIfEnded(signal);
+      return value;
     }
   }
 

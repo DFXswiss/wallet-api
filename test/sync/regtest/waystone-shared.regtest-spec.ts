@@ -140,13 +140,17 @@ class Node {
     // No deadline of its own (A38), and it ends with the test (test/support/poll.ts).
     const signal = testEnded();
     for (;;) {
-      try {
-        await this.rpc('getblockcount');
+      throwIfEnded(signal);
+      const up = await this.rpc('getblockcount').then(
+        () => true,
+        () => false,
+      );
+      // Also after the step: a test that is over never goes on with the node.
+      throwIfEnded(signal);
+      if (up) {
         return;
-      } catch {
-        throwIfEnded(signal);
-        await sleep(500);
       }
+      await sleep(500);
     }
   }
 
@@ -859,14 +863,17 @@ describeWithProducer('the shared Waystone mode against the producer queue of DFX
   const runUntil = async (what: string, done: () => Promise<boolean>) => {
     const signal = testEnded();
     for (let n = 1; ; n++) {
+      throwIfEnded(signal);
       await run();
-      if (await done()) {
+      const holds = await done();
+      // Also after the step: a test that is over never goes on with what the job did.
+      throwIfEnded(signal);
+      if (holds) {
         return;
       }
       if (n % 60 === 0) {
         console.warn(`still waiting for ${what}`);
       }
-      throwIfEnded(signal);
       await sleep(1000);
     }
   };
@@ -955,6 +962,7 @@ describeWithProducer('the shared Waystone mode against the producer queue of DFX
       funding = await readFile(join(producerDir, 'fund-last.json'), 'utf8')
         .then((text) => JSON.parse(text))
         .catch(() => undefined);
+      throwIfEnded(fundingWait);
     }
     evidence.funding = funding;
     await node.rpc('generatetoaddress', 100, BURN_ADDRESS);
@@ -1053,14 +1061,17 @@ describeWithProducer(
     const runUntil = async (what: string, done: () => Promise<boolean>) => {
       const signal = testEnded();
       for (let n = 1; ; n++) {
+        throwIfEnded(signal);
         await run();
-        if (await done()) {
+        const holds = await done();
+        // Also after the step: a test that is over never goes on with what the job did.
+        throwIfEnded(signal);
+        if (holds) {
           return;
         }
         if (n % 60 === 0) {
           console.warn(`still waiting for ${what}`);
         }
-        throwIfEnded(signal);
         await sleep(1000);
       }
     };
@@ -1284,6 +1295,7 @@ describeWithProducer(
         funding = await readFile(join(producerDir, 'fund-last.json'), 'utf8')
           .then((text) => JSON.parse(text))
           .catch(() => undefined);
+        throwIfEnded(fundingWait);
       }
       expect(funding?.height).toEqual(expect.any(Number));
       await node.rpc('generatetoaddress', 100, BURN_ADDRESS);

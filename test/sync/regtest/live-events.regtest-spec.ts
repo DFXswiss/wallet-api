@@ -125,6 +125,7 @@ describe('live account events against regtest (bitcoind + electrs)', () => {
     for (;;) {
       throwIfEnded(signal);
       await pause(1_500);
+      throwIfEnded(signal);
       const now = events(stream.text()).length;
       if (now === count) {
         return now;
