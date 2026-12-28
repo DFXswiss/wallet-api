@@ -55,7 +55,8 @@ fills; measuring something narrower than section 2; dropping data or cutting an 
 
 This decision grants no exemption. Three kinds of call of this service do not end with an answer within 100 ms by
 their nature: the live account events (`text/event-stream`), a channel that stays open; a route that waits on purpose
-for another actor (the long poll `GET /v1/wallet/spark/sign-requests` with `waitSeconds`, up to 25 s); and a route that
+for another actor (the long polls `GET /v1/wallet/spark/sign-requests` with `waitSeconds`, up to 25 s, and
+`GET /v1/wallet/spark/send/:id` with `waitSeconds` and `knownStatus`, up to 20 s); and a route that
 answers a whole file, whose size the file sets (the CoinTracking export `GET /v1/wallet/history/export/cointracking`,
 the PDF receipt `GET /v1/wallet/history/:id/receipt` and the Bitcoin receipt
 `GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt`). Only the owner
@@ -135,6 +136,7 @@ staff member opened every page of the app: the app called only `GET /v1/wallet/c
   repeated runs of the volume test on the CI's runners (at least 15) with the split of each slow request, and a trace.
   No pull request repairs it yet: issue #258.
 - Open calls: the live account events, `GET /v1/wallet/spark/sign-requests` with `waitSeconds`,
+  `GET /v1/wallet/spark/send/:id` with `waitSeconds` and `knownStatus`,
   `GET /v1/wallet/history/export/cointracking`, `GET /v1/wallet/history/:id/receipt` and
   `GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt` (section 3).
 - Not measured: the calls of the DFX Web Wallet behind a passkey sign-in, which needs a passkey ceremony, production's

@@ -777,6 +777,21 @@ export class SparkStore {
   }
 
   /**
+   * The status of the account's send and the version of its row, or undefined for an unknown id or another account's.
+   * The version is `updated_at` in whole microseconds as text, so two writes within one millisecond still differ; every
+   * write of a send sets `updated_at` anew. The read of a waiting `GET send/:id` (`SparkService.awaitSend`): one row by
+   * its primary key, two small values, never the package.
+   */
+  async sendVersion(accountId: string, id: string): Promise<{ status: string; version: string } | undefined> {
+    const [row] = await this.db.query(
+      `SELECT "status", (extract(epoch FROM "updated_at") * 1000000)::bigint::text AS "version"
+       FROM "spark_send_request" WHERE "id" = $1 AND "wallet_account_id" = $2`,
+      [id, accountId],
+    );
+    return row ? { status: row.status, version: row.version } : undefined;
+  }
+
+  /**
    * Stores the device's signature of a prepared, unexpired package and notifies the sync service. Returns false when
    * the send is not prepared (or has expired), or is prepared without a package (it waits for its leaf swap).
    */

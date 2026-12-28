@@ -15,7 +15,8 @@ import {
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { Response } from 'express';
-import { AuthenticatedRequest, SessionGuard } from '../auth/session.guard';
+import { SessionAccountService } from '../auth/session-account.service';
+import { AuthenticatedRequest, SessionGuard, readBearerToken } from '../auth/session.guard';
 import { RequireWalletNetwork, WalletNetworkGuard } from '../config/wallet-network.guard';
 import { WalletNetwork, WalletNetworks } from '../config/wallet-networks';
 import { SparkFamilyGuard } from './spark-family.guard';
@@ -31,11 +32,24 @@ import {
   SignSparkSendDto,
   SparkIdentityChallengeDto,
   SparkPaymentsQueryDto,
+  SparkSendQueryDto,
   SparkSendsQueryDto,
   StartSparkSessionDto,
   queryNumber,
 } from './spark.dto';
 import { SparkService } from './spark.service';
+
+/** A signal of a long poll that turns `aborted` when the client has gone before the answer was written. */
+function clientGone(response: Response): { aborted: boolean } {
+  const signal = { aborted: false };
+  // `close` also follows a normal answer; only a close before the answer was written means the client has gone.
+  response.on('close', () => {
+    if (!response.writableFinished) {
+      signal.aborted = true;
+    }
+  });
+  return signal;
+}
 
 /**
  * The Spark routes of the device (docs/spark-spike.md, step S1). Every route answers from the database of wallet-api
@@ -55,6 +69,7 @@ export class SparkController {
   constructor(
     private readonly spark: SparkService,
     private readonly networks: WalletNetworks,
+    private readonly sessions: SessionAccountService,
   ) {}
 
   /** 403 `WalletNetworkDisabled` for a stored receive or send of a network that is switched off now. */
@@ -99,14 +114,11 @@ export class SparkController {
     @Res({ passthrough: true }) response: Response,
     @Query() query: SignRequestsQueryDto,
   ) {
-    const signal = { aborted: false };
-    // `close` also follows a normal answer; only a close before the answer was written means the client has gone.
-    response.on('close', () => {
-      if (!response.writableFinished) {
-        signal.aborted = true;
-      }
-    });
-    return this.spark.signRequests(request.walletAccountId as string, queryNumber(query.waitSeconds) ?? 0, signal);
+    return this.spark.signRequests(
+      request.walletAccountId as string,
+      queryNumber(query.waitSeconds) ?? 0,
+      clientGone(response),
+    );
   }
 
   @Post('sign-requests/:id/answer')
@@ -178,11 +190,34 @@ export class SparkController {
     };
   }
 
+  /**
+   * With `waitSeconds` and `knownStatus` a long poll (`SparkService.awaitSend`): it answers as soon as the send changes.
+   * The switches are checked again after every read of the wait and the session once more before an answer that
+   * followed a wait, so a switch turned off, a send that is gone and a session that ended answer as they would at once.
+   */
   @Get('send/:id')
-  async send(@Req() request: AuthenticatedRequest, @Param('id', ParseUUIDPipe) id: string) {
-    const view = await this.spark.send(request.walletAccountId as string, id);
-    this.refuseSwitchedOff(storedSendNetwork(view.destination));
-    return view;
+  async send(
+    @Req() request: AuthenticatedRequest,
+    @Res({ passthrough: true }) response: Response,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Query() query: SparkSendQueryDto,
+  ) {
+    const accountId = request.walletAccountId as string;
+    if (query.waitSeconds === undefined || query.knownStatus === undefined) {
+      const view = await this.spark.send(accountId, id);
+      this.refuseSwitchedOff(storedSendNetwork(view.destination));
+      return view;
+    }
+    return this.spark.awaitSend(accountId, id, query.knownStatus, Number(query.waitSeconds), {
+      signal: clientGone(response),
+      check: (send) => {
+        this.networks.assertServed(SPARK_WALLET_NETWORKS);
+        this.refuseSwitchedOff(storedSendNetwork(send.destination));
+      },
+      recheck: async () => {
+        await this.sessions.requireAccountId(readBearerToken(request) as string);
+      },
+    });
   }
 
   // A prepared send of a network that is switched off now is not signed, so the sync service never publishes it; the

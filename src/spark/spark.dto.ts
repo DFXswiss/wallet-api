@@ -14,6 +14,7 @@ import {
   Min,
   ValidateIf,
 } from 'class-validator';
+import { SPARK_SEND_STATUSES } from '../migrations/1798200000000-SparkWallet';
 
 /** 21 million BTC in sats: no amount can be larger. */
 export const MAX_SATS = 2_100_000_000_000_000;
@@ -65,6 +66,22 @@ export class SignRequestsQueryDto {
   @IsOptional()
   @Matches(/^(?:[0-9]|1[0-9]|2[0-5])$/)
   waitSeconds?: string;
+}
+
+/**
+ * `GET /v1/wallet/spark/send/:id`: with both values the route waits for a change of the send; with none or only one of
+ * them it answers at once. Each is checked whenever it is given.
+ */
+export class SparkSendQueryDto {
+  /** Long poll: how long to wait for a change of the send (0 answers at once), 0 to 20. */
+  @IsOptional()
+  @Matches(/^(?:[0-9]|1[0-9]|20)$/)
+  waitSeconds?: string;
+
+  /** Long poll: the status of the send as the client knows it, one of the statuses the route answers. */
+  @IsOptional()
+  @IsIn([...SPARK_SEND_STATUSES])
+  knownStatus?: string;
 }
 
 export class AnswerSignRequestDto {

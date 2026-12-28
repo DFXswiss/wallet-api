@@ -44,6 +44,8 @@ export const SPARK_LIMITS = {
   maxOpenRequests: 10,
   /** Longest long poll for sign requests. */
   maxWaitSeconds: 25,
+  /** Longest wait of `GET send/:id` for a change of the send. */
+  maxSendWaitSeconds: 20,
   /** How often a long poll reads the database again. */
   pollIntervalMs: 250,
   /** Sign requests handed out per poll. */
@@ -67,6 +69,20 @@ export const SPARK_LIMITS = {
 } as const;
 
 export type SparkSessionView = { live: boolean; startedAt: string; lastSeenAt: string };
+
+/** A send as the routes answer it (`sendView`). */
+export type SparkSendView = ReturnType<typeof sendView>;
+
+/**
+ * What a waiting `GET send/:id` needs of its route (`SparkService.awaitSend`): `signal` turns `aborted` when the client
+ * has gone; `check` refuses a send the route may not answer now (the network switches), with the send's own error;
+ * `recheck` checks the session again before an answer that followed a wait.
+ */
+export type SparkSendWait = {
+  signal: { aborted: boolean };
+  check: (send: SparkSendView) => void;
+  recheck: () => Promise<void>;
+};
 
 export type SparkStateView = {
   session: SparkSessionView | null;
@@ -614,6 +630,57 @@ export class SparkService {
       throw WalletErrors.sparkRequestNotFound();
     }
     return sendView(row);
+  }
+
+  /**
+   * The send of `GET send/:id` with `waitSeconds` and `knownStatus`: answered at once when its status is not
+   * `knownStatus`, else as soon as the send changes, at the latest after `waitSeconds` (at most `maxSendWaitSeconds`)
+   * unchanged, or when the client has gone.
+   *
+   * The send changes when its status does, and also when it changes under the same status: a prepared send that waited
+   * for its leaf swap gets its package, and a send that is renewed or whose swap is offered anew goes back to
+   * `requested` and is prepared again, which may happen between two reads. Status alone cannot tell those apart, so the
+   * wait also ends when the version of the row (`SparkStore.sendVersion`) is no longer the one it read first. The version
+   * is read before the send, so a change between the two reads ends the wait at its first look.
+   *
+   * While it waits it reads only the status and the version, every `pollIntervalMs`; the whole send once at the start
+   * and once more after a change. 404 `SparkRequestNotFound` for a send that is unknown or gone, also during the wait;
+   * `wait.check` runs on the send at the start and after every read, and `wait.recheck` once before an answer that
+   * followed a wait.
+   */
+  async awaitSend(
+    accountId: string,
+    id: string,
+    knownStatus: string,
+    waitSeconds: number,
+    wait: SparkSendWait,
+  ): Promise<SparkSendView> {
+    const deadline = this.now() + Math.min(waitSeconds, SPARK_LIMITS.maxSendWaitSeconds) * 1000;
+    const first = await this.store.sendVersion(accountId, id);
+    let send = await this.send(accountId, id);
+    wait.check(send);
+    if (!first || first.status !== knownStatus || send.status !== knownStatus) {
+      return send;
+    }
+    let waited = false;
+    while (this.now() < deadline && !wait.signal.aborted) {
+      await this.sleep(SPARK_LIMITS.pollIntervalMs);
+      waited = true;
+      const current = await this.store.sendVersion(accountId, id);
+      if (!current) {
+        throw WalletErrors.sparkRequestNotFound();
+      }
+      wait.check(send);
+      if (current.status !== knownStatus || current.version !== first.version) {
+        send = await this.send(accountId, id);
+        wait.check(send);
+        break;
+      }
+    }
+    if (waited) {
+      await wait.recheck();
+    }
+    return send;
   }
 
   /**

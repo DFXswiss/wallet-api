@@ -1280,6 +1280,27 @@ describe('Spark tables, grants and the store of the endpoints (step S1)', () => 
         expect(await store.signSend(account, send.id, { signed: 1 })).toBe(true);
       });
 
+      it('answers the status and the version of a send of the account, which every write changes', async () => {
+        const send = (await createSend(store, account, 'spark1x', 1000, 10)) as SendRow;
+        const requested = await store.sendVersion(account, send.id);
+        expect(requested).toEqual({ status: 'requested', version: expect.stringMatching(/^[0-9]+$/) });
+        expect(await store.sendVersion(OTHER, send.id)).toBeUndefined();
+        expect(await store.sendVersion(account, '00000000-0000-4000-8000-00000000dead')).toBeUndefined();
+        await prepare(send.id);
+        const prepared = (await store.sendVersion(account, send.id)) as { status: string; version: string };
+        expect(prepared.status).toBe('prepared');
+        expect(prepared.version).not.toBe(requested?.version);
+        // A write under the same status one microsecond later, which a JavaScript date would not tell apart.
+        await owner.query(
+          `UPDATE spark_send_request SET updated_at = updated_at + interval '1 microsecond' WHERE id = $1`,
+          [send.id],
+        );
+        expect(await store.sendVersion(account, send.id)).toEqual({
+          status: 'prepared',
+          version: String(BigInt(prepared.version) + 1n),
+        });
+      });
+
       it('confirms a prepared send with the passkey once, signs only its confirmed package, and a renewal clears it', async () => {
         const send = (await createSend(store, account, 'spark1x', 1000, 10)) as SendRow;
         await prepare(send.id);

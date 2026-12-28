@@ -9,7 +9,8 @@ import { SparkFamilyGuard } from '../../src/spark/spark-family.guard';
 import { SparkIdentityProof, SparkIdentityProofs } from '../../src/spark/spark-identity-proof';
 import { SparkReceiveNetworkGuard, SparkSendNetworkGuard } from '../../src/spark/spark-network.guard';
 import { SparkController } from '../../src/spark/spark.controller';
-import { SparkService } from '../../src/spark/spark.service';
+import { SparkSendView, SparkSendWait, SparkService } from '../../src/spark/spark.service';
+import { walletError } from '../../src/common/wallet-error';
 import type { SparkStore } from '../../src/spark/spark.store';
 import { VALID_SPARK_ADDRESS } from '../spark-address.fixtures';
 import { allFamiliesOn, launchFamilies } from '../wallet-families.fixtures';
@@ -41,6 +42,7 @@ function fakeService(): FakeService {
     receive: jest.fn(async () => ({ id: ID })),
     createSend: jest.fn(async () => ({ id: ID })),
     send: jest.fn(async () => ({ id: ID })),
+    awaitSend: jest.fn(async () => ({ id: ID })),
     signSend: jest.fn(async () => ({ id: ID })),
     refuseSend: jest.fn(async () => ({ id: ID })),
     renewSend: jest.fn(async () => ({ id: ID })),
@@ -463,6 +465,59 @@ describe('Spark routes while the spark family is on', () => {
     expect(service.refuseSend).toHaveBeenCalledWith(ACCOUNT, ID, 'user-declined');
   });
 
+  it('reads a send at once without a wait, or with only one of its two values', async () => {
+    for (const query of ['', '?waitSeconds=20', '?knownStatus=prepared', '?waitSeconds=0']) {
+      const response = await request(baseUrl, 'GET', `/v1/wallet/spark/send/${ID}${query}`);
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({ id: ID });
+    }
+    expect(service.send.mock.calls).toEqual([
+      [ACCOUNT, ID],
+      [ACCOUNT, ID],
+      [ACCOUNT, ID],
+      [ACCOUNT, ID],
+    ]);
+    expect(service.awaitSend).not.toHaveBeenCalled();
+  });
+
+  it('waits for a change of a send with both values', async () => {
+    for (const [query, wait, status] of [
+      ['waitSeconds=20&knownStatus=prepared', 20, 'prepared'],
+      ['knownStatus=requested&waitSeconds=0', 0, 'requested'],
+      ['waitSeconds=7&knownStatus=expired', 7, 'expired'],
+    ] as const) {
+      const response = await request(baseUrl, 'GET', `/v1/wallet/spark/send/${ID}?${query}`);
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({ id: ID });
+      expect(service.awaitSend).toHaveBeenLastCalledWith(ACCOUNT, ID, status, wait, {
+        signal: { aborted: false },
+        check: expect.any(Function),
+        recheck: expect.any(Function),
+      });
+    }
+    expect(service.send).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['waitSeconds=21', 'knownStatus=prepared'],
+    ['waitSeconds=-1', 'knownStatus=prepared'],
+    ['waitSeconds=soon', 'knownStatus=prepared'],
+    ['waitSeconds=1.5', 'knownStatus=prepared'],
+    ['waitSeconds=', 'knownStatus=prepared'],
+    ['waitSeconds=5&waitSeconds=6', 'knownStatus=prepared'],
+    ['knownStatus=done', 'waitSeconds=5'],
+    ['knownStatus=Prepared', 'waitSeconds=5'],
+    ['knownStatus=', 'waitSeconds=5'],
+    ['knownStatus=prepared&knownStatus=signed', 'waitSeconds=5'],
+  ])('refuses GET send/:id with %s, alone and with %s', async (invalid, valid) => {
+    for (const query of [invalid, `${invalid}&${valid}`]) {
+      const response = await request(baseUrl, 'GET', `/v1/wallet/spark/send/${ID}?${query}`);
+      expect(response.status).toBe(400);
+    }
+    expect(service.send).not.toHaveBeenCalled();
+    expect(service.awaitSend).not.toHaveBeenCalled();
+  });
+
   it('takes a request id and an amount in fiat with a send request', async () => {
     const REQUEST_ID = '0b9d0b1c-6c1f-4d6e-9d1e-0c5c7b6a5f01';
     let response = await request(baseUrl, 'POST', '/v1/wallet/spark/send', {
@@ -833,6 +888,134 @@ describe('Spark answers and signatures over HTTP within the size limit', () => {
       expectStored(field, largest, 1);
     },
   );
+});
+
+// The long poll of `GET send/:id`: the switches and the session are checked again during the wait through the hooks the
+// route hands to the service, so a send of a network that is off and a session that ended answer as they would at once.
+describe('GET /v1/wallet/spark/send/:id with a wait while Lightning is switched off', () => {
+  let app: INestApplication;
+  let baseUrl: string;
+  const service = fakeService();
+  const accounts = { requireAccountId: jest.fn(async () => ACCOUNT) };
+  const WAIT = `/v1/wallet/spark/send/${ID}?waitSeconds=20&knownStatus=prepared`;
+
+  beforeAll(async () => {
+    ({ app, baseUrl } = await start(allFamiliesOn(), service, accounts, networksWith({ Lightning: false })));
+  });
+  afterAll(() => app?.close());
+  beforeEach(() => jest.clearAllMocks());
+
+  /** The service checks a send of `destination` during its wait and the session before its answer. */
+  function waitsOn(destination: string) {
+    service.awaitSend.mockImplementationOnce(
+      async (_account: string, _id: string, _known: string, _wait: number, hooks: SparkSendWait) => {
+        hooks.check({ id: ID, destination } as SparkSendView);
+        await hooks.recheck();
+        return { id: ID, destination };
+      },
+    );
+  }
+
+  it('answers a send of a network that is on and checks the session of the request again', async () => {
+    waitsOn(VALID_SPARK_ADDRESS);
+    const response = await request(baseUrl, 'GET', WAIT);
+    expect(response.status).toBe(200);
+    expect(accounts.requireAccountId.mock.calls).toEqual([['token'], ['token']]);
+  });
+
+  it('refuses a send of the network that is off with 403 WalletNetworkDisabled', async () => {
+    waitsOn(BOLT11_INVOICE);
+    const response = await request(baseUrl, 'GET', WAIT);
+    expect(response.status).toBe(403);
+    expect(await response.json()).toMatchObject({ code: 'WalletNetworkDisabled' });
+  });
+
+  it('answers 401 when the session ended during the wait', async () => {
+    waitsOn(VALID_SPARK_ADDRESS);
+    accounts.requireAccountId.mockResolvedValueOnce(ACCOUNT).mockRejectedValueOnce(walletError(401, 'SessionInvalid'));
+    const response = await request(baseUrl, 'GET', WAIT);
+    expect(response.status).toBe(401);
+    expect(await response.json()).toMatchObject({ code: 'SessionInvalid' });
+  });
+});
+
+// The long poll of `GET send/:id` with the real service and its real pause between two reads.
+describe('GET /v1/wallet/spark/send/:id with a wait, with the real service', () => {
+  let app: INestApplication;
+  let baseUrl: string;
+  const row = {
+    id: ID,
+    destination: VALID_SPARK_ADDRESS,
+    amountSats: 1000,
+    clientRequestId: null,
+    fiat: null,
+    lnurl: null,
+    status: 'prepared',
+    package: null,
+    signContext: null,
+    swapSats: 500,
+    confirmedAt: new Date(),
+    passkeyConfirmation: null,
+    amountSat: 1000,
+    feeSat: 0,
+    target: null,
+    paymentId: null,
+    errorCode: null,
+    createdAt: new Date(),
+    preparedAt: new Date(),
+    signedAt: null,
+    publishedAt: null,
+    expiresAt: new Date(Date.now() + 60_000),
+    updatedAt: new Date(),
+  };
+  const V1 = { status: 'prepared', version: '1' };
+  const store = { send: jest.fn(), sendVersion: jest.fn() };
+
+  beforeAll(async () => {
+    const service = new SparkService(store as unknown as SparkStore, featuresWith({}));
+    ({ app, baseUrl } = await start(allFamiliesOn(), service as unknown as FakeService));
+  });
+  afterAll(() => app?.close());
+  beforeEach(() => {
+    store.send.mockReset();
+    store.sendVersion.mockReset();
+  });
+
+  it('answers as soon as the prepared swap gets its package, under the same status', async () => {
+    store.sendVersion
+      .mockResolvedValueOnce(V1)
+      .mockResolvedValueOnce(V1)
+      .mockResolvedValue({ status: 'prepared', version: '2' });
+    store.send.mockResolvedValueOnce(row).mockResolvedValue({ ...row, package: { type: 'transfer' } });
+    const response = await request(baseUrl, 'GET', `/v1/wallet/spark/send/${ID}?waitSeconds=20&knownStatus=prepared`);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ id: ID, status: 'prepared', package: { type: 'transfer' } });
+    expect(store.sendVersion).toHaveBeenCalledTimes(3);
+  });
+
+  it('stops reading the database when the client has gone', async () => {
+    store.sendVersion.mockResolvedValue(V1);
+    store.send.mockResolvedValue(row);
+    const controller = new AbortController();
+    const pending = request(
+      baseUrl,
+      'GET',
+      `/v1/wallet/spark/send/${ID}?waitSeconds=20&knownStatus=prepared`,
+      undefined,
+      true,
+      controller.signal,
+    );
+    while (store.sendVersion.mock.calls.length < 3) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    controller.abort();
+    await expect(pending).rejects.toThrow();
+    // At most the read of the pause that was running when the client went.
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    const reads = store.sendVersion.mock.calls.length;
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    expect(store.sendVersion.mock.calls.length).toBe(reads);
+  });
 });
 
 // The routes #218 added to the one Spark wallet: the list of sends, a renewal, a confirmation and a send of an LNURL

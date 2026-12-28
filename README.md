@@ -650,7 +650,7 @@ lookup), then the session (401 without a valid session), then body and parameter
 | `POST /v1/wallet/spark/receive`                   | a receive request (`bolt11` or `sparkAddress`); an invoice's amount in sats or fiat                                                                |
 | `GET /v1/wallet/spark/receive/:id`                | its status and, once ready, the invoice or address                                                                                                 |
 | `POST /v1/wallet/spark/send`                      | a send request (Spark address with amount, or BOLT11 invoice), amount in sats or fiat, with a request id                                           |
-| `GET /v1/wallet/spark/send/:id`                   | its status and, once prepared, the package the device checks and signs with its sign context, or the leaf swap to confirm first                    |
+| `GET /v1/wallet/spark/send/:id`                   | its status and, once prepared, the package the device checks and signs with its sign context, or the leaf swap to confirm first; long poll below   |
 | `POST /v1/wallet/spark/send/:id/confirm/begin`    | the passkey challenge of a prepared send, bound to its id, request id, destination, amount, fee and swap; feature `transactionPasskeyConfirmation` |
 | `POST /v1/wallet/spark/send/:id/confirm`          | stores that the user confirmed a prepared send (with `confirmation` while `transactionPasskeyConfirmation` is on); a leaf swap then runs, once     |
 | `POST /v1/wallet/spark/send/:id/signature`        | stores the device's signature of a prepared, unexpired package (while `transactionPasskeyConfirmation` is on: of a confirmed one)                  |
@@ -847,6 +847,24 @@ Every field is always present; one without a value is `null`.
 
 To show fiat next to the sats and the fee, the client multiplies with `rate.price` when the send has a `rate`, and
 with the price of `GET /v1/wallet/prices` otherwise.
+
+**Waiting for a change.** `GET send/:id?waitSeconds=<0..20>&knownStatus=<status>` is a long poll: `waitSeconds` a
+whole number from 0 to 20, `knownStatus` one of the statuses above, as the client last read it. With both, the route
+answers as soon as the send changes, and after `waitSeconds` with the send unchanged; the body is the send above. It
+answers at once when the status already differs from `knownStatus`. With none of the two, or only one, it answers at
+once. A value outside its range answers 400, also when it comes alone. The send changes when its status differs from
+`knownStatus`, and also when it changes during the wait under the same status: a prepared send whose leaf swap ends
+gets its package (`prepared` before and after), and a send that is renewed or whose swap is offered anew goes back to
+`requested` and is prepared again, which can happen between two reads. Status alone cannot tell such a change, so the
+route also ends the wait when `updated_at` of the send, which every write of a send sets, is no longer the one it read
+first. A change under the same status that lands between an answer and the start of the next wait is not seen by that
+wait; the client reads it after at most `waitSeconds`, and it ends every wait as soon as the status differs. While it
+waits, the route reads the status and `updated_at` of the one row every 250 ms (`SPARK_LIMITS.pollIntervalMs`, as the
+long poll of the sign requests), the whole send at the start and once more after a change, and holds no database
+connection between two reads. The wait ends when the client has gone. 404 `SparkRequestNotFound`, the switches
+(`WalletFamilyDisabled`, `WalletNetworkDisabled` for the network of the send) and the session (401) answer as they do
+without a wait, also when they change during it: the switches are checked after every read, the session once more
+before an answer that followed a wait.
 
 **The sign context.** The device signs a FROST share only for a refund transaction it built itself, so it needs the
 data of the leaves it signs for. The sync service hands it over, and the device checks all of it again
