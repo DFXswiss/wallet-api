@@ -52,9 +52,11 @@ describe('diagnostic quota', () => {
       expect((error as HttpException).getStatus()).toBe(429);
       expect((error as HttpException).getResponse()).toMatchObject({ code: 'DiagnosticRateLimited' });
     }
+    const after = Date.now();
     expect(events).toEqual(['lock', 'sweep', 'count']);
     expect(cutoff).toBeInstanceOf(Date);
-    expect(before - cutoff!.getTime()).toBeGreaterThanOrEqual(DIAGNOSTIC_RETENTION_MS - 50);
-    expect(before - cutoff!.getTime()).toBeLessThanOrEqual(DIAGNOSTIC_RETENTION_MS + 5_000);
+    // The cutoff is the retention before a moment within the call, however long the call took (A38: no time window).
+    expect(cutoff!.getTime()).toBeGreaterThanOrEqual(before - DIAGNOSTIC_RETENTION_MS);
+    expect(cutoff!.getTime()).toBeLessThanOrEqual(after - DIAGNOSTIC_RETENTION_MS);
   });
 });
