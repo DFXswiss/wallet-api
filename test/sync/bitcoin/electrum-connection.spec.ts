@@ -13,7 +13,10 @@ import { MemoryLogger } from '../support/fakes';
 
 type MockHandler = ElectrumMock['handlers'][string];
 
-const FAST = { requestTimeoutMs: 300, pingIntervalMs: 30, minBackoffMs: 10, maxBackoffMs: 40 };
+/** The request timeout never runs by itself: only `letTimePass` ends a request, so no test fails for a time (A38). */
+const FAST = { requestTimeoutMs: 60_000, pingIntervalMs: 30, minBackoffMs: 10, maxBackoffMs: 40 };
+/** Without pings, so the oldest open request is the one the test names. */
+const QUIET = { ...FAST, pingIntervalMs: 60_000 };
 
 /** The genesis header of every signet (BIP-325), as https://mutinynet.com/api/block/<hash>/header answers it. */
 const SIGNET_GENESIS_HEX =
@@ -33,6 +36,22 @@ describe('ElectrumConnection (Electrum mock)', () => {
   const failures: [string, string][] = [];
   const metrics = new SyncMetrics();
   const log = new MemoryLogger();
+  /** The running request timeouts, with the time each has left. */
+  const requestTimers = new Map<unknown, { run: () => void; left: number }>();
+
+  /** Lets `ms` pass for the running request timeouts. */
+  const letTimePass = (ms: number) => {
+    for (const [handle, timer] of [...requestTimers]) {
+      timer.left -= ms;
+      if (timer.left <= 0 && requestTimers.delete(handle)) {
+        timer.run();
+      }
+    }
+  };
+
+  /** The requests of `method` for this scripthash that reached the server. */
+  const asked = (method: string, hash: string) =>
+    mock.calls.filter((call) => call.method === method && call.params[0] === hash).length;
 
   const build = (options = FAST, connector = socketConnector, genesis: string | ChainIdentity = MOCK_GENESIS_HASH) =>
     new ElectrumConnection(
@@ -50,12 +69,12 @@ describe('ElectrumConnection (Electrum mock)', () => {
       connector,
     );
 
-  /** Lets the subscription of `slow` take longer than the request timeout and the server refuse `bad`. */
+  /** Lets the server never answer the subscription of `slow` and refuse the one of `bad`. */
   const poison = () => {
     const original = mock.handlers['blockchain.scripthash.subscribe'];
     mock.handlers['blockchain.scripthash.subscribe'] = (params, socket) => {
       if (params[0] === 'slow') {
-        return new Promise((resolve) => setTimeout(() => resolve('late'), 2 * FAST.requestTimeoutMs));
+        return new Promise(() => undefined);
       }
       if (params[0] === 'bad') {
         throw new Error('history too large');
@@ -68,6 +87,21 @@ describe('ElectrumConnection (Electrum mock)', () => {
     statuses.length = 0;
     headers.length = 0;
     failures.length = 0;
+    requestTimers.clear();
+    const { setTimeout: start, clearTimeout: stop } = global;
+    jest.spyOn(global, 'setTimeout').mockImplementation(((run: () => void, ms?: number) => {
+      if (ms !== FAST.requestTimeoutMs) {
+        return start(run, ms);
+      }
+      const handle = {};
+      requestTimers.set(handle, { run, left: ms });
+      return handle;
+    }) as typeof setTimeout);
+    jest.spyOn(global, 'clearTimeout').mockImplementation((handle) => {
+      if (!requestTimers.delete(handle)) {
+        stop(handle);
+      }
+    });
     mock = new ElectrumMock();
     await mock.listen();
     connection = build();
@@ -76,6 +110,7 @@ describe('ElectrumConnection (Electrum mock)', () => {
   afterEach(async () => {
     await connection.stop();
     await mock.close();
+    jest.restoreAllMocks();
   });
 
   it('says hello with server.version, checks the genesis header, subscribes to headers, and keeps the tip', async () => {
@@ -348,8 +383,6 @@ describe('ElectrumConnection (Electrum mock)', () => {
       const other = build(FAST, socketConnector, mutinynet);
       try {
         other.start();
-        // Waits for the refusal of the other block, not for the first refusal: on a busy machine an earlier attempt
-        // may be refused by the request timeout instead (A38: a test never fails for a time).
         const otherHash = parseHeader('22'.repeat(80)).hash;
         const anotherChain = `Electrum serves another chain than BitcoinRegtest (block 2000000 ${otherHash})`;
         const refused = () =>
@@ -371,8 +404,6 @@ describe('ElectrumConnection (Electrum mock)', () => {
       const short = build(FAST, socketConnector, mutinynet);
       try {
         short.start();
-        // Waits for the refusal of the missing block, not for the first refusal: on a busy machine an earlier attempt
-        // may be refused by the request timeout instead (A38: a test never fails for a time).
         const outOfRange = 'Electrum cannot show block 2000000 of BitcoinRegtest: height 2000000 out of range';
         const refused = () =>
           refusals()
@@ -387,29 +418,24 @@ describe('ElectrumConnection (Electrum mock)', () => {
     });
 
     it('never uses a server that does not answer the checkpoint in time, and connects once it does', async () => {
-      let answer = false;
+      // The server never answers the first request for the checkpoint, and every later one at once.
+      let requests = 0;
       serveHeaders({
         0: () => SIGNET_GENESIS_HEX,
-        2_000_000: () =>
-          answer
-            ? MUTINYNET_2000000_HEX
-            : new Promise((resolve) => setTimeout(() => resolve(MUTINYNET_2000000_HEX), 2 * FAST.requestTimeoutMs)),
+        2_000_000: () => (requests++ === 0 ? new Promise(() => undefined) : MUTINYNET_2000000_HEX),
       });
       const before = refusals().length;
       const slow = build(FAST, socketConnector, mutinynet);
       try {
         slow.start();
-        // Waits for the refusal of the checkpoint, not for the first refusal: on a busy machine an earlier request may
-        // be refused by the request timeout instead (A38: a test never fails for a time).
-        const checkpoint = 'Electrum cannot show block 2000000 of BitcoinRegtest';
-        const refused = () =>
-          refusals()
-            .slice(before)
-            .some((refusal) => refusal.includes(checkpoint));
-        await until(() => refused());
+        await until(() => requests === 1);
         expect(slow.connected).toBe(false);
-        answer = true;
+        letTimePass(FAST.requestTimeoutMs);
         await until(() => slow.connected);
+        const checkpoint = 'Electrum cannot show block 2000000 of BitcoinRegtest';
+        const refused = refusals().slice(before);
+        expect(refused).toHaveLength(1);
+        expect(refused[0]).toContain(checkpoint);
       } finally {
         await slow.stop();
       }
@@ -421,8 +447,6 @@ describe('ElectrumConnection (Electrum mock)', () => {
       const wrong = build(FAST, socketConnector, mutinynet);
       try {
         wrong.start();
-        // Waits for the refusal of the genesis block, not for the first refusal: on a busy machine an earlier request
-        // may be refused by the request timeout instead (A38: a test never fails for a time).
         const genesis = `(genesis ${MOCK_GENESIS_HASH})`;
         const refused = () =>
           refusals()
@@ -471,56 +495,79 @@ describe('ElectrumConnection (Electrum mock)', () => {
   });
 
   it('reconnects once when a resubscription times out, then leaves that scripthash out', async () => {
+    connection = build(QUIET);
     connection.start();
     await until(() => connection.connected);
     await connection.subscribe(['aa', 'slow', 'bb']);
     poison();
     failures.length = 0;
     mock.dropAll();
+    await until(() => asked('blockchain.scripthash.subscribe', 'slow') === 2);
+    letTimePass(FAST.requestTimeoutMs);
     await until(() => failures.length === 1);
     expect(failures).toEqual([['slow', 'Electrum blockchain.scripthash.subscribe timed out']]);
     // The timeout closed the second connection; the third subscribes the others and stays.
     await until(() => mock.connections === 3 && connection.connected && connection.isSubscribed('bb'));
     expect(connection.isSubscribed('aa')).toBe(true);
     expect(connection.isSubscribed('slow')).toBe(false);
-    await new Promise((resolve) => setTimeout(resolve, 3 * FAST.requestTimeoutMs));
+    letTimePass(3 * FAST.requestTimeoutMs);
+    await new Promise((resolve) => setTimeout(resolve, 5 * FAST.maxBackoffMs));
     expect(mock.connections).toBe(3);
     expect(connection.connected).toBe(true);
     await expect(connection.request('blockchain.headers.subscribe')).resolves.toEqual(mock.tip);
   });
 
   it('fails a subscription call whose connection was lost, and keeps those scripthashes for the next connect', async () => {
+    connection = build(QUIET);
     connection.start();
     await until(() => connection.connected);
     poison();
-    await expect(connection.subscribe(['slow', 'aa'])).rejects.toThrow(
+    const lost = expect(connection.subscribe(['slow', 'aa'])).rejects.toThrow(
       '1 of 2 scripthash subscriptions lost with the connection',
     );
+    await until(() => asked('blockchain.scripthash.subscribe', 'slow') === 1);
+    letTimePass(FAST.requestTimeoutMs);
+    await lost;
     expect(failures).toEqual([['slow', 'Electrum blockchain.scripthash.subscribe timed out']]);
     await until(() => connection.connected && connection.isSubscribed('aa'));
     expect(connection.isSubscribed('slow')).toBe(false);
   });
 
   it('times each request from its turn, so requests sent at once that together take longer than the timeout lose none', async () => {
+    connection = build(QUIET);
     connection.start();
     await until(() => connection.connected);
     const hashes = Array.from({ length: 12 }, (_, index) => `h${index}`);
     await connection.subscribe(hashes);
     // The server answers in order, each read and each subscription in a third of the timeout.
+    const served: (() => void)[] = [];
     const delayed =
       (answer: MockHandler): MockHandler =>
       (params, socket) =>
-        new Promise((resolve) => setTimeout(() => resolve(answer(params, socket)), FAST.requestTimeoutMs / 3));
+        new Promise((resolve) => served.push(() => resolve(answer(params, socket))));
+    const answerNext = async () => {
+      await until(() => served.length > 0);
+      letTimePass(FAST.requestTimeoutMs / 3);
+      served.shift()?.();
+    };
     mock.handlers['blockchain.scripthash.get_history'] = delayed(() => []);
     mock.handlers['blockchain.scripthash.subscribe'] = delayed(mock.handlers['blockchain.scripthash.subscribe']);
     // Five reads sent at once take the server five thirds of the timeout; none times out.
     const reads = ['x1', 'x2', 'x3', 'x4', 'x5'].map((hash) =>
       connection.request('blockchain.scripthash.get_history', [hash]),
     );
-    await expect(Promise.all(reads)).resolves.toHaveLength(5);
+    const all = expect(Promise.all(reads)).resolves.toHaveLength(5);
+    for (const read of reads) {
+      await answerNext();
+      // The next read has its turn once this one is answered.
+      await Promise.race([read, all]);
+    }
+    await all;
     // The resubscription of twelve, one at a time, takes four timeouts in all; none times out.
     mock.dropAll();
-    await until(() => mock.connections === 2 && connection.connected);
+    for (let left = hashes.length; left > 0; left--) {
+      await answerNext();
+    }
     await until(() => hashes.every((hash) => connection.isSubscribed(hash)));
     expect(failures).toEqual([]);
     expect(mock.connections).toBe(2);
