@@ -36,8 +36,14 @@ describe('the price simulator', () => {
   });
 
   it('takes the clock by default', async () => {
-    const { sourceTime } = parseSimplePrice(await new PriceSimulator().getJson(SIMULATED_PRICE_CONFIG.quoteUrl));
-    expect(Math.abs(Date.now() - (sourceTime as Date).getTime())).toBeLessThan(120_000);
+    // The clock is stopped: the test judges no time (A38).
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(NOW);
+    try {
+      const { sourceTime } = parseSimplePrice(await new PriceSimulator().getJson(SIMULATED_PRICE_CONFIG.quoteUrl));
+      expect(sourceTime).toEqual(new Date(NOW - 25_000));
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it('keeps every price in its range, in cents, the same for the same time and moving over time', () => {
