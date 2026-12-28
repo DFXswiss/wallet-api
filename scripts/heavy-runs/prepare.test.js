@@ -116,14 +116,23 @@ test('a removal that fails is named and does not keep the others from running', 
 
 // node:test has no timeout of its own and jest cannot end the spawnSync that runs this file, so the 60 s only end a hang:
 // the test waits for the line of the second start, however long it takes (A38: a test never judges a time).
+// Both holds are released after the test also when it fails or the 60 s end it: a listening port would keep this
+// process alive, and the spawnSync that runs this file would never return.
 test('a second start waits until the first one frees what exists once', { timeout: 60_000 }, async (t) => {
   const port = await freePort();
   const lines = [];
-  const free = await hold(port, assert.fail, 1);
+  let free = await hold(port, assert.fail, 1);
+  const ending = new AbortController();
   let isHeld = false;
-  const second = hold(port, (line) => lines.push(line), 1).then((release) => {
+  const second = hold(port, (line) => lines.push(line), 1, ending.signal).then((release) => {
     isHeld = true;
     return release;
+  });
+  t.after(async () => {
+    ending.abort();
+    await free?.();
+    const release = await second.catch(() => undefined);
+    await release?.();
   });
   while (lines.length === 0) {
     if (t.signal.aborted) {
@@ -134,16 +143,21 @@ test('a second start waits until the first one frees what exists once', { timeou
   assert.equal(isHeld, false);
   assert.equal(lines.length, 1);
   const stop = new AbortController();
-  const stopped = assert.rejects(
-    hold(port, () => undefined, 60_000, stop.signal),
-    /aborted/,
-  );
+  // Released after the test if it wrongly got the port, which is the failure this checks: its server would keep this
+  // process alive.
+  const third = hold(port, () => undefined, 60_000, stop.signal);
+  t.after(async () => {
+    stop.abort();
+    const release = await third.catch(() => undefined);
+    await release?.();
+  });
+  const stopped = assert.rejects(third, /aborted/);
   setTimeout(() => stop.abort(), 20);
   await stopped;
-  await free();
-  await (
-    await second
-  )();
+  const first = free;
+  free = undefined;
+  await first();
+  await second;
 });
 
 test('adds a host line once, removes only its own and says when it may not', () => {

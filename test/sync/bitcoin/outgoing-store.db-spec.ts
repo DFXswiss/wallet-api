@@ -75,6 +75,9 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
   const row = async (byte: string) =>
     (await source.query(`SELECT * FROM "btc_outgoing_transaction" WHERE "txid" = $1`, [txid(byte)]))[0];
 
+  /** The database clock: read before an action it bounds what the action stores, however long it takes (A38). */
+  const databaseNow = async (): Promise<Date> => (await source.query('SELECT clock_timestamp() AS "now"'))[0].now;
+
   it('marks a payment replaced once its cancelling replacement is in a block, and back after a reorg', async () => {
     await outgoing('a', { status: 'broadcast' }); // replaced by '1', in a block
     await outgoing('1', { replaces_txid: txid('a') });
@@ -495,7 +498,8 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
       next_attempt_at: new Date(Date.now() + 3_600_000),
       updated_at: new Date(Date.now() - 60_000),
     });
-    await outgoing('2', { status: 'broadcast', next_attempt_at: new Date(Date.now() + 3_600_000) }); // dropped long ago
+    const later = new Date(Date.now() + 3_600_000);
+    await outgoing('2', { status: 'broadcast', next_attempt_at: later }); // dropped long ago
     await outgoing('3', { status: 'confirmed', block_height: 102 }); // unchanged
     await outgoing('4', {}, 'BitcoinTestnet4'); // another blockchain
     await chain('a', 'confirmed', 102);
@@ -509,6 +513,7 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
     await chain('3', 'confirmed', 102);
     await chain('4', 'confirmed', 102);
 
+    const before = await databaseNow();
     await expect(store.followChain(600_000)).resolves.toEqual({
       confirmed: [txid('a'), txid('b'), txid('f')],
       seen: [txid('c'), txid('d')],
@@ -523,13 +528,13 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
     expect((await row('a')).broadcast_at).toBeInstanceOf(Date);
     expect(await row('b')).toMatchObject({ status: 'confirmed', last_error: null });
     expect(await row('c')).toMatchObject({ status: 'broadcast', confirmed_at: null });
-    expect((await row('c')).next_attempt_at.getTime()).toBeGreaterThan(Date.now() + 500_000);
+    expect((await row('c')).next_attempt_at.getTime()).toBeGreaterThanOrEqual(before.getTime() + 600_000);
     expect(await row('d')).toMatchObject({ status: 'broadcast', confirmed_at: null, block_height: null });
     expect(await row('e')).toMatchObject({ status: 'broadcast', confirmed_at: null, block_height: null });
     expect((await row('e')).next_attempt_at.getTime()).toBeLessThanOrEqual(Date.now());
     expect(await row('f')).toMatchObject({ status: 'confirmed', block_height: 103 });
     expect((await row('1')).next_attempt_at.getTime()).toBeLessThanOrEqual(Date.now());
-    expect((await row('2')).next_attempt_at.getTime()).toBeGreaterThan(Date.now());
+    expect((await row('2')).next_attempt_at).toEqual(later);
     expect(await row('4')).toMatchObject({ status: 'queued' });
 
     // Nothing changes on the next run.
@@ -560,6 +565,7 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
       { kind: 'failed', error: 'not accepted by the node within 24 hours' },
     ];
     const seen: string[] = [];
+    const before = await databaseNow();
     for (;;) {
       const sent = await store.sendNext(async (due) => {
         seen.push(due.txid);
@@ -573,7 +579,7 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
     expect(seen).toEqual([txid('a'), txid('b'), txid('c'), txid('d')]);
     expect(await row('a')).toMatchObject({ status: 'broadcast', attempts: 1, last_error: null });
     expect((await row('a')).broadcast_at).toBeInstanceOf(Date);
-    expect((await row('a')).next_attempt_at.getTime()).toBeGreaterThan(Date.now() + 500_000);
+    expect((await row('a')).next_attempt_at.getTime()).toBeGreaterThanOrEqual(before.getTime() + 600_000);
     expect(await row('b')).toMatchObject({ status: 'queued', attempts: 1, last_error: 'timeout', broadcast_at: null });
     expect(await row('c')).toMatchObject({
       status: 'rejected',

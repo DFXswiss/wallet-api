@@ -13,6 +13,7 @@ import { lnurlDomainOf } from '../../../src/sync/spark/spark-config';
 import { type SyncContext, runFromProcess } from '../../../src/sync/sync-app';
 import { SyncMetrics } from '../../../src/sync/metrics';
 import { withSwitchesAsync } from '../../environment-switches.fixtures';
+import { pollUntil } from '../../support/poll';
 import { FakeListenClient, MemoryLogger, RecordingDb } from '../support/fakes';
 
 function context(
@@ -353,24 +354,27 @@ describe('Spark module of the sync service', () => {
       listenOptions: { minBackoffMs: 10, maxBackoffMs: 20 },
     })(context(db, triggered));
     await module.start?.();
-    while (listen.queries.length < 4) {
-      await new Promise((resolve) => setTimeout(resolve, 5));
+    try {
+      // No deadline of its own, and it ends with the test (test/support/poll.ts).
+      await pollUntil(() => listen.queries.length >= 4);
+      expect(urls).toEqual(['postgres://x']);
+      expect(listen.queries).toEqual([
+        'LISTEN "spark_session"',
+        'LISTEN "spark_receive"',
+        'LISTEN "spark_send"',
+        'LISTEN "spark_sign_answer"',
+      ]);
+      triggered.length = 0;
+      listen.emit('notification', { channel: 'spark_session', payload: 'a' });
+      listen.emit('notification', { channel: 'spark_receive', payload: 'r' });
+      listen.emit('notification', { channel: 'spark_send', payload: 's' });
+      // An answer wakes the signer bridge, not a job (the bridge itself is covered in sign-bridge.spec.ts).
+      listen.emit('notification', { channel: 'spark_sign_answer', payload: 'q1' });
+      expect(triggered).toEqual([SPARK_JOBS.sessions, SPARK_JOBS.requests, SPARK_JOBS.requests]);
+    } finally {
+      // A wait that ends with the test still stops the module and its listener.
+      await module.stop?.();
     }
-    expect(urls).toEqual(['postgres://x']);
-    expect(listen.queries).toEqual([
-      'LISTEN "spark_session"',
-      'LISTEN "spark_receive"',
-      'LISTEN "spark_send"',
-      'LISTEN "spark_sign_answer"',
-    ]);
-    triggered.length = 0;
-    listen.emit('notification', { channel: 'spark_session', payload: 'a' });
-    listen.emit('notification', { channel: 'spark_receive', payload: 'r' });
-    listen.emit('notification', { channel: 'spark_send', payload: 's' });
-    // An answer wakes the signer bridge, not a job (the bridge itself is covered in sign-bridge.spec.ts).
-    listen.emit('notification', { channel: 'spark_sign_answer', payload: 'q1' });
-    expect(triggered).toEqual([SPARK_JOBS.sessions, SPARK_JOBS.requests, SPARK_JOBS.requests]);
-    await module.stop?.();
     expect(listen.ended).toBe(true);
   });
 });

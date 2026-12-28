@@ -9,6 +9,7 @@ import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
 import {
   EMAIL_LOGIN_FAILURES_PER_ACCOUNT,
   EMAIL_LOGIN_FAILURES_PER_CLIENT,
+  EMAIL_LOGIN_FAILURE_WINDOW_MS,
   EMAIL_SESSION_FAILURES_PER_SESSION,
   EmailLoginLimiter,
 } from '../../src/email-login/email-login-limiter';
@@ -23,7 +24,11 @@ import { PasskeyCredential } from '../../src/entities/passkey-credential.entity'
 import { PasskeyDiagnostic } from '../../src/entities/passkey-diagnostic.entity';
 import { WalletAccount } from '../../src/entities/wallet-account.entity';
 import { EmailLogin1799231000000 } from '../../src/migrations/1799231000000-EmailLogin';
-import { MAX_LIVE_CHALLENGES_PER_CLIENT, PasskeyService } from '../../src/passkey/passkey.service';
+import {
+  CHALLENGE_TTL_SECONDS,
+  MAX_LIVE_CHALLENGES_PER_CLIENT,
+  PasskeyService,
+} from '../../src/passkey/passkey.service';
 import { SessionReloadService } from '../../src/session-reload/session-reload.service';
 import { b64, failure, kdf, passphraseSlot, payload, uuid } from '../encrypted-secret/fixtures';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
@@ -91,6 +96,14 @@ describe('the e-mail login in the database', () => {
       }
       throw error;
     });
+  /**
+   * Checks a wait in whole seconds that was `windowMs` long at `started` (`Date.now()`) or later: at most the whole
+   * window, at least what is left of it now, however long the work took (A38: no time window).
+   */
+  const expectWait = (wait: number, windowMs: number, started: number) => {
+    expect(wait).toBeGreaterThanOrEqual(Math.ceil((windowMs - (Date.now() - started)) / 1000));
+    expect(wait).toBeLessThanOrEqual(windowMs / 1000);
+  };
 
   beforeAll(async () => {
     owner = await freshSchema();
@@ -355,6 +368,7 @@ describe('the e-mail login in the database', () => {
     });
 
     it('counts as a sign-in begin of the client, in the budget of authenticate/begin', async () => {
+      const started = Date.now();
       for (let n = 0; n < MAX_LIVE_CHALLENGES_PER_CLIENT; n++) {
         await logins.prelogin({ email: `user${n}@example.com` }, client('busy'));
       }
@@ -364,8 +378,7 @@ describe('the e-mail login in the database', () => {
       // The wait until the oldest counted begin of the client leaves the 5-minute window, in whole seconds.
       const refusal = await logins.prelogin({ email: 'one@example.com' }, client('busy')).catch((error) => error);
       const { retryAfter } = refusal.getResponse() as { retryAfter: number };
-      expect(retryAfter).toBeGreaterThanOrEqual(299);
-      expect(retryAfter).toBeLessThanOrEqual(300);
+      expectWait(retryAfter, CHALLENGE_TTL_SECONDS * 1000, started);
       expect(await owner.query(`SELECT count(*)::int AS "n" FROM "passkey_ceremony_begin"`)).toEqual([
         { n: MAX_LIVE_CHALLENGES_PER_CLIENT },
       ]);
@@ -466,12 +479,14 @@ describe('the e-mail login in the database', () => {
       ['an account', 'alice@example.com'],
     ])('holds %s after 10 failures, also for the right proof, whatever client asks', async (_case, email) => {
       await register();
+      const started = Date.now();
       for (let n = 0; n < EMAIL_LOGIN_FAILURES_PER_ACCOUNT; n++) {
         expect(await failure(loginWith(email, proof(9), client(`c${n}`)))).toBe('401 EmailLoginFailed');
       }
       expect(await failure(loginWith(email, proof(1), client('fresh')))).toBe('429 EmailLoginRateLimited');
       expect(await failure(loginWith(email, proof(1), null))).toBe('429 EmailLoginRateLimited');
-      expect(waits).toEqual([900, 900]);
+      expect(waits).toHaveLength(2);
+      waits.forEach((wait) => expectWait(wait, EMAIL_LOGIN_FAILURE_WINDOW_MS, started));
       // Another address is not held.
       expect(await failure(loginWith('carol@example.com', proof(9), client('fresh')))).toBe('401 EmailLoginFailed');
     });
@@ -600,6 +615,7 @@ describe('the e-mail login in the database', () => {
     it('answers 401 EmailLoginFailed for a wrong current proof, changes nothing, and counts it for the session', async () => {
       const { accountId, current, other } = await account();
       const before = await emailRows();
+      const started = Date.now();
       for (let n = 0; n < EMAIL_SESSION_FAILURES_PER_SESSION; n++) {
         expect(await failure(change(accountId, await sessionIdOf(current), { loginProof: proof(7) }))).toBe(
           '401 EmailLoginFailed',
@@ -610,7 +626,8 @@ describe('the e-mail login in the database', () => {
       expect(await accounts.requireAccountId(other)).toBe(accountId);
       // Held for this session, also the right proof; the sign-in of the address and another session are not held.
       expect(await failure(change(accountId, await sessionIdOf(current)))).toBe('429 EmailLoginRateLimited');
-      expect(waits).toEqual([900]);
+      expect(waits).toHaveLength(1);
+      expectWait(waits[0], EMAIL_LOGIN_FAILURE_WINDOW_MS, started);
       expect(limiter.accounts.size).toBe(0);
       expect((await loginWith('alice@example.com', proof(1))).accountId).toBe(accountId);
       expect((await change(accountId, await sessionIdOf(other))).slots).toHaveLength(1);
@@ -756,18 +773,20 @@ describe('the e-mail login in the database', () => {
 
   describe('the sign-in begin of prelogin', () => {
     it('answers the wait of a network at its limit, and 1 second when no key holds its limit any more', async () => {
-      // 500 begins of other clients of one network, the oldest expiring in about 100 seconds.
+      // 500 begins of other clients of one network, the oldest expiring in 101 seconds by the clock of the service.
+      const started = Date.now();
       await owner.query(
         `INSERT INTO "passkey_ceremony_begin" ("client_key", "client_network_key", "expires_at")
-         SELECT 'other-' || n, 'shared-network', now() + make_interval(secs => 100 + n) FROM generate_series(1, 500) n`,
+         SELECT 'other-' || n, 'shared-network', $1::timestamptz + make_interval(secs => 100 + n)
+         FROM generate_series(1, 500) n`,
+        [new Date(started)],
       );
       const refusal = await passkeys
         .takeSignInBegin({ key: 'newcomer', networkKey: 'shared-network' })
         .catch((error) => error);
       expect(refusal.getResponse()).toMatchObject({ code: 'ChallengeRateLimited' });
       const { retryAfter } = refusal.getResponse() as { retryAfter: number };
-      expect(retryAfter).toBeGreaterThanOrEqual(100);
-      expect(retryAfter).toBeLessThanOrEqual(102);
+      expectWait(retryAfter, 101_000, started);
       expect(await (passkeys as any).signInRetryAfter({ key: 'nobody', networkKey: 'no-network' })).toBe(1);
     });
 

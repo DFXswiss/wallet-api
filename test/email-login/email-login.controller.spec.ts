@@ -14,8 +14,16 @@ import { WalletFeature, WalletFeatures } from '../../src/config/wallet-features'
 import { EmailLoginController } from '../../src/email-login/email-login.controller';
 import { EmailLoginService } from '../../src/email-login/email-login.service';
 import { assertNoPlaintextSecret } from '../../src/encrypted-secret/plaintext-secret';
-import { WALLET_SEED_WRITES_PER_HOUR, WalletSeedLimiter } from '../../src/encrypted-secret/wallet-seed-limiter';
-import { REGISTRATIONS_PER_WINDOW, RegistrationLimiter } from '../../src/passkey/registration-limiter';
+import {
+  WALLET_SEED_WINDOW_MS,
+  WALLET_SEED_WRITES_PER_HOUR,
+  WalletSeedLimiter,
+} from '../../src/encrypted-secret/wallet-seed-limiter';
+import {
+  REGISTRATIONS_PER_WINDOW,
+  REGISTRATION_WINDOW_MS,
+  RegistrationLimiter,
+} from '../../src/passkey/registration-limiter';
 import { featuresWith } from '../wallet-features.fixtures';
 import { kdf, passphraseSlot } from '../encrypted-secret/fixtures';
 import { proof } from './fixtures';
@@ -148,12 +156,20 @@ describe('e-mail login routes over HTTP', () => {
     ['password', change()],
   ] as const;
 
+  /** Stops the clock the budgets read, before `start` makes them; the timers of the HTTP server stay real. */
+  const useFakeClock = () =>
+    jest.useFakeTimers({ now: 1_000_000, doNotFake: ['nextTick', 'setImmediate', 'setTimeout', 'setInterval'] });
+
   beforeEach(() => {
     calls.length = 0;
     fail = undefined;
     noClient = false;
     configured = true;
     clientKeys = CLIENT;
+  });
+
+  afterEach(() => {
+    jest.useRealTimers();
   });
 
   afterAll(async () => {
@@ -290,6 +306,7 @@ describe('e-mail login routes over HTTP', () => {
   });
 
   it('charges the registration budget of register/finish per client and its network on creation', async () => {
+    useFakeClock();
     await start();
     for (let n = 0; n < REGISTRATIONS_PER_WINDOW; n++) {
       expect(await call('register', register())).toMatchObject({ status: 200 });
@@ -297,7 +314,7 @@ describe('e-mail login routes over HTTP', () => {
     const limited = await call('register', register());
     expect(limited).toMatchObject({ status: 429, code: 'RegistrationRateLimited' });
     // The wait in whole seconds, in the body and as the header.
-    expect(limited.body.retryAfter).toBeGreaterThan(3500);
+    expect(limited.body.retryAfter).toBe(REGISTRATION_WINDOW_MS / 1000);
     expect(limited.retryAfter).toBe(String(limited.body.retryAfter));
     expect(registrations.networks.size).toBe(1);
     // A request without a public client address is not limited and charges no network.
@@ -308,6 +325,7 @@ describe('e-mail login routes over HTTP', () => {
   });
 
   it('refuses the registration that would pass the budget of its network, with retryAfter', async () => {
+    useFakeClock();
     await start();
     // Ten clients of one network at their limit: 100 accounts.
     for (let n = 0; n < 100; n++) {
@@ -317,7 +335,7 @@ describe('e-mail login routes over HTTP', () => {
     clientKeys = { key: 'eleventh', networkKey: 'shared' };
     const limited = await call('register', register());
     expect(limited).toMatchObject({ status: 429, code: 'RegistrationRateLimited' });
-    expect(limited.body.retryAfter).toBeGreaterThan(3500);
+    expect(limited.body.retryAfter).toBe(REGISTRATION_WINDOW_MS / 1000);
     expect(limited.retryAfter).toBe(String(limited.body.retryAfter));
     // A client whose address is no IP address has no network and is counted per client only.
     clientKeys = { key: 'no-network', networkKey: null };
@@ -359,13 +377,14 @@ describe('e-mail login routes over HTTP', () => {
   });
 
   it('counts the password change in the writes of the wallet seed', async () => {
+    useFakeClock();
     await start();
     for (let n = 0; n < WALLET_SEED_WRITES_PER_HOUR; n++) {
       expect(await call('password', change(), 'good')).toMatchObject({ status: 200 });
     }
     const limited = await call('password', change(), 'good');
     expect(limited).toMatchObject({ status: 429, code: 'WalletSeedRateLimited' });
-    expect(limited.body.retryAfter).toBeGreaterThan(3500);
+    expect(limited.body.retryAfter).toBe(WALLET_SEED_WINDOW_MS / 1000);
     expect(limited.retryAfter).toBe(String(limited.body.retryAfter));
     expect(calls).toHaveLength(WALLET_SEED_WRITES_PER_HOUR);
   });

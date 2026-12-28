@@ -348,12 +348,17 @@ describe('ElectrumConnection (Electrum mock)', () => {
       const other = build(FAST, socketConnector, mutinynet);
       try {
         other.start();
-        await until(() => mock.connections >= 2);
+        // Waits for the refusal of the other block, not for the first refusal: on a busy machine an earlier attempt
+        // may be refused by the request timeout instead (A38: a test never fails for a time).
+        const otherHash = parseHeader('22'.repeat(80)).hash;
+        const anotherChain = `Electrum serves another chain than BitcoinRegtest (block 2000000 ${otherHash})`;
+        const refused = () =>
+          refusals()
+            .slice(before)
+            .some((refusal) => refusal.includes(anotherChain));
+        await until(() => mock.connections >= 2 && refused());
         expect(other.connected).toBe(false);
         expect(mock.calls.map((call) => call.method)).not.toContain('blockchain.headers.subscribe');
-        expect(refusals().slice(before)[0]).toContain(
-          `Electrum serves another chain than BitcoinRegtest (block 2000000 ${parseHeader('22'.repeat(80)).hash})`,
-        );
         await expect(other.request('server.ping')).rejects.toThrow('not connected');
       } finally {
         await other.stop();
@@ -394,9 +399,15 @@ describe('ElectrumConnection (Electrum mock)', () => {
       const slow = build(FAST, socketConnector, mutinynet);
       try {
         slow.start();
-        await until(() => refusals().length > before);
+        // Waits for the refusal of the checkpoint, not for the first refusal: on a busy machine an earlier request may
+        // be refused by the request timeout instead (A38: a test never fails for a time).
+        const checkpoint = 'Electrum cannot show block 2000000 of BitcoinRegtest';
+        const refused = () =>
+          refusals()
+            .slice(before)
+            .some((refusal) => refusal.includes(checkpoint));
+        await until(() => refused());
         expect(slow.connected).toBe(false);
-        expect(refusals()[before]).toContain('Electrum cannot show block 2000000 of BitcoinRegtest');
         answer = true;
         await until(() => slow.connected);
       } finally {
@@ -410,9 +421,15 @@ describe('ElectrumConnection (Electrum mock)', () => {
       const wrong = build(FAST, socketConnector, mutinynet);
       try {
         wrong.start();
-        await until(() => refusals().length > before);
+        // Waits for the refusal of the genesis block, not for the first refusal: on a busy machine an earlier request
+        // may be refused by the request timeout instead (A38: a test never fails for a time).
+        const genesis = `(genesis ${MOCK_GENESIS_HASH})`;
+        const refused = () =>
+          refusals()
+            .slice(before)
+            .some((refusal) => refusal.includes(genesis));
+        await until(() => refused());
         expect(wrong.connected).toBe(false);
-        expect(refusals()[before]).toContain(`(genesis ${MOCK_GENESIS_HASH})`);
         expect(mock.calls).not.toContainEqual({ method: 'blockchain.block.header', params: [2_000_000] });
       } finally {
         await wrong.stop();

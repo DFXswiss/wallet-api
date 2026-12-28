@@ -19,6 +19,15 @@ function quote(currency: string, price: number, syncedAgoMs = 5_000, now = NOW):
   return { currency, price, sourceTime: new Date(syncedAt.getTime() - 2_000), syncedAt, simulated: false };
 }
 
+// Stops the clock the service reads: the age of a price stays the same, however long the test takes (A38).
+function stopClock(): number {
+  const now = Date.now();
+  jest.spyOn(Date, 'now').mockReturnValue(now);
+  return now;
+}
+
+afterEach(() => jest.restoreAllMocks());
+
 function codeOf(work: () => unknown): string | undefined {
   try {
     work();
@@ -161,7 +170,7 @@ describe('PriceValueService', () => {
   });
 
   it('reads the clock by default, and values without a blockchain as no test value', async () => {
-    const { values } = service([quote('chf', 72_514.31, 5_000, Date.now())]);
+    const { values } = service([quote('chf', 72_514.31, 5_000, stopClock())]);
     await expect(values.paymentFiat(1, 1, 'Bitcoin')).resolves.toMatchObject({ stale: false });
     await expect(values.btcValue('1', 'chf')).resolves.toMatchObject({ body: { stale: false, testValue: false } });
   });
@@ -296,11 +305,12 @@ describe('GET /v1/wallet/prices/btc/value', () => {
   );
 
   it('answers the value from the stored price while the feature is on, cacheable while fresh', async () => {
-    const chf = quote('chf', 72_514.31, 5_000, Date.now());
-    await start(true, [quote('eur', 77_810.2, 5_000, Date.now()), chf]);
+    const now = stopClock();
+    const chf = quote('chf', 72_514.31, 5_000, now);
+    await start(true, [quote('eur', 77_810.2, 5_000, now), chf]);
     const response = await get('?sats=150000&currency=chf');
     expect(response.status).toBe(200);
-    expect(response.cacheControl).toMatch(/^public, max-age=5[45]$/);
+    expect(response.cacheControl).toBe('public, max-age=55');
     expect(response.body).toEqual({
       sats: '150000',
       currency: 'chf',

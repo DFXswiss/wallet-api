@@ -13,6 +13,7 @@ import { decodeSparkValue, encodeSparkValue } from '../../../src/sync/spark/spar
 import { lnurlDomainOf } from '../../../src/sync/spark/spark-config';
 import { buildSparkSdk } from '../../../src/sync/spark/spark-sdk-build';
 import { KEY_2G, KEY_3G, KEY_G } from '../../spark-address.fixtures';
+import { pollUntil, throwIfEnded } from '../../support/poll';
 import { MemoryLogger } from '../support/fakes';
 import { freshSchema, testDatabaseUrl } from '../support/database';
 
@@ -167,8 +168,12 @@ describe('the job spark.address against the LNURL server (step L2, real SDK and 
   const instances: SdkInstance[] = [];
   const wallets = new Map<Account, { sdk: SdkInstance; job: SignJob }>();
   const log = new MemoryLogger();
-  // A short wait for the device, so the silent device times out within the test.
-  const SIGN_TIMEOUT_MS = 3000;
+  // The wait for a device that answers is as long as the jest timeout of each test, so a slow answer never ends as a
+  // timeout. The bridge reads these options at every call: the silent device gets a short wait, whose end is what its
+  // test checks.
+  const SIGN_TIMEOUT_MS = 60_000;
+  const SILENT_SIGN_TIMEOUT_MS = 3000;
+  const signOptions = { signTimeoutMs: SIGN_TIMEOUT_MS, loginSignTimeoutMs: SIGN_TIMEOUT_MS, pollMs: 25 };
 
   function storageUrl(): string {
     const url = new URL(testDatabaseUrl());
@@ -176,25 +181,27 @@ describe('the job spark.address against the LNURL server (step L2, real SDK and 
     return url.toString();
   }
 
-  beforeAll(async () => {
+  // Jest does not stop a hook that timed out: `afterAll` aborts this signal, so the set-up ends at its next step.
+  const setupEnd = new AbortController();
+  let setup: Promise<void> | undefined;
+
+  async function setUp(signal: AbortSignal): Promise<void> {
     const address = serverAddress();
     const resolved = (await lookup(DOMAIN, { all: true })).map((entry) => entry.address);
     if (resolved.length === 0 || resolved.some((entry) => entry !== address)) {
       throw new Error(`${DOMAIN} must resolve to ${address} through a host entry, not to ${resolved.join(', ')}`);
     }
-    // The server answers once its migrations ran.
-    for (let waited = 0; ; waited += 500) {
-      try {
-        await fetch(`http://${DOMAIN}/.well-known/lnurlp/0000000000000000`);
-        break;
-      } catch (error) {
-        if (waited >= 60_000) {
-          throw error;
-        }
-        await new Promise((resolve) => setTimeout(resolve, 500));
-      }
-    }
+    // The server answers once its migrations ran; the wait has no deadline but that of this hook.
+    await pollUntil(async () => {
+      const answered = await fetch(`http://${DOMAIN}/.well-known/lnurlp/0000000000000000`, { signal }).then(
+        () => true,
+        () => false,
+      );
+      throwIfEnded(signal);
+      return answered;
+    }, 500);
     owner = await freshSchema();
+    throwIfEnded(signal);
     // CONTRIBUTING.md, "Password accounts are equal to PRF accounts", point 5: C is a `password` account, A and B keep
     // the column default `prf`; the job needs no key of the account, so C registers exactly as A does.
     for (const account of Object.keys(WALLETS)) {
@@ -212,18 +219,16 @@ describe('the job spark.address against the LNURL server (step L2, real SDK and 
     } finally {
       await admin.end();
     }
+    throwIfEnded(signal);
     // One connection that acts as wallet_sync for every statement of the job, its store and the signer bridge.
     db = new SyncDatabase(new Pool({ connectionString: testDatabaseUrl(), max: 1 }));
     await db.query(`SET ROLE "${SYNC_ROLE}"`);
-    const bridge = new SignBridge(new SignRequestStore(db), {
-      signTimeoutMs: SIGN_TIMEOUT_MS,
-      loginSignTimeoutMs: SIGN_TIMEOUT_MS,
-      pollMs: 25,
-    });
+    const bridge = new SignBridge(new SignRequestStore(db), signOptions);
     const config = { domain: DOMAIN, serverAddress: address };
     addresses = new SparkAddresses({ config, store: new SparkAddressStore(db), log });
     const module = await new SparkSdkLoader().load();
     for (const account of Object.keys(WALLETS) as Account[]) {
+      throwIfEnded(signal);
       const wallet = { sdk: undefined as unknown as SdkInstance, job: SESSION_JOB };
       wallet.sdk = await buildSparkSdk(module, {
         network: 'regtest',
@@ -236,16 +241,25 @@ describe('the job spark.address against the LNURL server (step L2, real SDK and 
       instances.push(wallet.sdk);
       wallets.set(account, wallet);
     }
+    throwIfEnded(signal);
     device = new ScriptedDevice(owner);
     device.start();
+  }
+
+  beforeAll(() => {
+    setup = setUp(setupEnd.signal);
+    return setup;
   }, 120_000);
 
   afterAll(async () => {
+    setupEnd.abort();
+    // The step that was under way ends first, so what it opened is closed below; `beforeAll` reported its error.
+    await setup?.catch(() => undefined);
     device?.stop();
     await Promise.all(instances.map((sdk) => sdk.disconnect().catch(() => undefined)));
     await db?.close();
     await owner?.destroy();
-  });
+  }, 120_000);
 
   /** One run of the job for the account's open wallet, as SparkWallets runs it on the wallet's queue. */
   async function run(account: Account): Promise<void> {
@@ -266,12 +280,27 @@ describe('the job spark.address against the LNURL server (step L2, real SDK and 
 
   async function row(account: Account) {
     const [stored] = await owner.query(
-      `SELECT "id", "wallet_account_id", "name", "status", "error_code", "attempts",
-         round(extract(epoch FROM "next_attempt_at" - now()))::int AS "next_in"
+      `SELECT "id", "wallet_account_id", "name", "status", "error_code", "attempts", "next_attempt_at"
        FROM "spark_lightning_address" WHERE "identity_public_key" = $1 AND "domain" = $2`,
       [WALLETS[account].identity, DOMAIN],
     );
     return stored;
+  }
+
+  /** The time of the database's clock, which sets `next_attempt_at`. */
+  async function databaseNow(): Promise<number> {
+    const [{ now }] = await owner.query('SELECT now() AS "now"');
+    return now.getTime();
+  }
+
+  /**
+   * The next attempt lies `seconds` after a moment between `before`, read before the run that set it, and now, however
+   * long the run took (A38: no time bound).
+   */
+  async function expectNextAttempt(nextAttemptAt: Date, seconds: number, before: number): Promise<void> {
+    expect(nextAttemptAt).toBeInstanceOf(Date);
+    expect(nextAttemptAt.getTime()).toBeGreaterThanOrEqual(before + seconds * 1000);
+    expect(nextAttemptAt.getTime()).toBeLessThanOrEqual((await databaseNow()) + seconds * 1000);
   }
 
   async function makeDue(account: Account): Promise<void> {
@@ -299,7 +328,7 @@ describe('the job spark.address against the LNURL server (step L2, real SDK and 
       status: 'registered',
       error_code: null,
       attempts: 1,
-      next_in: null,
+      next_attempt_at: null,
     });
     // One sign request, of the job address, bound to the row, with the register message of the derived name.
     const requests = device.seen.filter((seen) => seen.account === ACCOUNT_A);
@@ -323,24 +352,29 @@ describe('the job spark.address against the LNURL server (step L2, real SDK and 
 
   it('ends a refused register with sign-refused and a silent device with sign-timeout', async () => {
     device.modes.set(ACCOUNT_C, 'refuse');
+    const beforeRefused = await databaseNow();
     await run(ACCOUNT_C);
     const refused = await row(ACCOUNT_C);
     expect(refused).toMatchObject({ status: 'failed', error_code: 'sign-refused' });
-    // The next attempt is set to a minute after the claim, before the call; the round trip has passed since.
-    expect(refused.next_in).toBeGreaterThanOrEqual(55);
-    expect(refused.next_in).toBeLessThanOrEqual(60);
+    // The next attempt is set to a minute after the claim, before the call.
+    await expectNextAttempt(refused.next_attempt_at, 60, beforeRefused);
     // Not due yet: nothing happens.
     await run(ACCOUNT_C);
     expect(device.seen.filter((seen) => seen.account === ACCOUNT_C)).toHaveLength(1);
 
     device.modes.set(ACCOUNT_C, 'silent');
     await makeDue(ACCOUNT_C);
-    await run(ACCOUNT_C);
+    const beforeTimedOut = await databaseNow();
+    signOptions.signTimeoutMs = SILENT_SIGN_TIMEOUT_MS;
+    try {
+      await run(ACCOUNT_C);
+    } finally {
+      signOptions.signTimeoutMs = SIGN_TIMEOUT_MS;
+    }
     const timedOut = await row(ACCOUNT_C);
     expect(timedOut).toMatchObject({ status: 'failed', error_code: 'sign-timeout', attempts: 2 });
-    // Two minutes after the claim, less the wait for the silent device (SIGN_TIMEOUT_MS) and the round trip.
-    expect(timedOut.next_in).toBeGreaterThanOrEqual(120 - SIGN_TIMEOUT_MS / 1000 - 5);
-    expect(timedOut.next_in).toBeLessThanOrEqual(120);
+    // Two minutes after the claim, before the wait for the silent device.
+    await expectNextAttempt(timedOut.next_attempt_at, 120, beforeTimedOut);
     expect(await lookupName(WALLETS[ACCOUNT_C].name)).toMatchObject({ status: 404 });
   }, 60_000);
 
@@ -353,7 +387,7 @@ describe('the job spark.address against the LNURL server (step L2, real SDK and 
     );
     device.modes.set(ACCOUNT_B, 'sign');
     await run(ACCOUNT_B);
-    expect(await row(ACCOUNT_B)).toMatchObject({ status: 'failed', error_code: 'name-taken', next_in: null });
+    expect(await row(ACCOUNT_B)).toMatchObject({ status: 'failed', error_code: 'name-taken', next_attempt_at: null });
     expect(log.entries).toContainEqual({
       level: 'error',
       message: 'spark lightning address name taken',
@@ -386,7 +420,7 @@ describe('the job spark.address against the LNURL server (step L2, real SDK and 
       { id: ACCOUNT_A, seed_protection: 'prf' },
       { id: ACCOUNT_C, seed_protection: 'password' },
     ]);
-    expect(registered).toMatchObject({ wallet_account_id: ACCOUNT_C, error_code: null, next_in: null });
+    expect(registered).toMatchObject({ wallet_account_id: ACCOUNT_C, error_code: null, next_attempt_at: null });
     const lastOfC = device.seen.filter((seen) => seen.account === ACCOUNT_C).at(-1)!;
     expect(lastOfC).toMatchObject({ job: 'address', jobRef: registered.id, method: 'signMessage' });
     expect(lastOfC.message.split('\n').slice(0, 4)).toEqual([
@@ -405,11 +439,13 @@ describe('the job spark.address against the LNURL server (step L2, real SDK and 
          WHERE "identity_public_key" = $1`,
         [WALLETS[ACCOUNT_C].identity, name],
       );
+      const before = await databaseNow();
       await run(ACCOUNT_C);
       const stored = await row(ACCOUNT_C);
       outcomes.push(stored.status === 'registered' ? 'registered' : stored.error_code);
       if (stored.status !== 'registered') {
-        expect(stored).toMatchObject({ status: 'failed', error_code: 'rate-limited', next_in: 24 * 3600 });
+        expect(stored).toMatchObject({ status: 'failed', error_code: 'rate-limited' });
+        await expectNextAttempt(stored.next_attempt_at, 24 * 3600, before);
         break;
       }
     }

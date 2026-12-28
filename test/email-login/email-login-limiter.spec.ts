@@ -30,12 +30,13 @@ describe('the failure throttle of the e-mail login', () => {
   });
 
   it('holds a client after 20 failures, whatever addresses it tried', () => {
+    jest.useFakeTimers({ now: 1_000_000 });
     const limiter = new EmailLoginLimiter();
     for (let n = 0; n < EMAIL_LOGIN_FAILURES_PER_CLIENT; n++) {
       expect(limiter.retryAfter(`address-${n}`, client('guesser'))).toBeUndefined();
       limiter.fail(`address-${n}`, client('guesser'));
     }
-    expect(limiter.retryAfter('new address', client('guesser'))).toBeGreaterThan(890);
+    expect(limiter.retryAfter('new address', client('guesser'))).toBe(EMAIL_LOGIN_FAILURE_WINDOW_MS / 1000);
     expect(limiter.retryAfter('new address', client('someone else'))).toBeUndefined();
     expect(limiter.retryAfter('new address', null)).toBeUndefined();
   });
