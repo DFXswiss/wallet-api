@@ -1335,22 +1335,30 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
       await held;
       order.push('first out');
     });
-    while (order.length === 0) {
-      await new Promise((resolve) => setTimeout(resolve, 5));
+    const started: Promise<unknown>[] = [first];
+    try {
+      // No deadline of its own, and it ends with the test (test/support/poll.ts).
+      await pollUntil(() => order.length > 0);
+      const second = store.underSpendLock(REGTEST, null, async () => {
+        order.push('second');
+      });
+      started.push(second);
+      const otherChain = store.underSpendLock('BitcoinTestnet4', OTHER, async () => {
+        order.push('other blockchain');
+      });
+      started.push(otherChain);
+      await otherChain;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(order).toEqual(['first in', 'other blockchain']);
+      release();
+      await Promise.all([first, second]);
+      expect(order).toEqual(['first in', 'other blockchain', 'first out', 'second']);
+      expect(BITCOIN_SPEND_ADVISORY_LOCK).toBe(481201006);
+    } finally {
+      // A wait that ends with the test still lets the first holder go, so no spend lock stays held.
+      release();
+      await Promise.allSettled(started);
     }
-    const second = store.underSpendLock(REGTEST, null, async () => {
-      order.push('second');
-    });
-    const otherChain = store.underSpendLock('BitcoinTestnet4', OTHER, async () => {
-      order.push('other blockchain');
-    });
-    await otherChain;
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    expect(order).toEqual(['first in', 'other blockchain']);
-    release();
-    await Promise.all([first, second]);
-    expect(order).toEqual(['first in', 'other blockchain', 'first out', 'second']);
-    expect(BITCOIN_SPEND_ADVISORY_LOCK).toBe(481201006);
   });
 
   it('sweeps every interval while the module runs, and logs a failed sweep', async () => {
