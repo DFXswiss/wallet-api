@@ -71,10 +71,10 @@ export const SPARK_WALLET_IDLE_MS = 2 * 60_000;
  */
 export const SPARK_WALLET_LEASE_MS = 5 * 60_000;
 /**
- * The longest a due sync of a wallet waits for its sends: from when `spark.sync` queued it, a sync waits while a send of
- * the wallet is queued or runs, and while a package it prepared waits for its signature or a prepared swap for its
- * confirmation (`signWait`, at most this long after the prepare, or after the swap that stored the package). Once it has waited this long it runs next, after the
- * work that runs, whatever else waits. The queue checks this when a job runs (`schedule`), so a held sync starts at
+ * The longest a due sync of a wallet waits for its sends: from when it was queued (`queueSync`), a sync waits while
+ * a send of the wallet is queued or runs, and while a package it prepared waits for its signature or a prepared swap
+ * for its confirmation (`signWait`, at most this long after the prepare, or after the swap that stored the package).
+ * Once it has waited this long it runs next, after the work that runs, whatever else waits. The queue checks this when a job runs (`schedule`), so a held sync starts at
  * most this long after it was queued, plus the piece that runs and up to one `spark.requests` interval
  * (`SPARK_REQUEST_INTERVAL_SECONDS`). A running piece of work, a claim included, is never interrupted.
  */
@@ -244,7 +244,7 @@ export class Limiter {
 
 /**
  * A piece of work waiting in a wallet's queue. `work` is the user's and the device's work (receive, send, address)
- * and runs in the order it was queued; `sync` is a sync of `spark.sync`, which waits for it (`SPARK_SYNC_WAIT_MS`);
+ * and runs in the order it was queued; `sync` is a sync (`queueSync`), which waits for it (`SPARK_SYNC_WAIT_MS`);
  * `store` is what a sync stores after its claim (`storeSync`), which runs after the work that waits and before any new
  * sync, also on a wallet that is closing.
  */
@@ -394,10 +394,10 @@ type SwapPlan = { unsigned: SdkUnsignedPackage; amountSat: number; feeSat: numbe
  * The order of a wallet's queue (`nextWork`): one piece at a time, never interrupted. The user's work (receives, the
  * prepare, swap and publish of sends) and the address register run in the order they were queued, before a due sync;
  * a sync also waits while a package of the wallet waits for its signature or a swap for its confirmation. A sync waits
- * at most `SPARK_SYNC_WAIT_MS` from when `spark.sync` queued it, then it runs next, so sends in a row or a send left
- * open hold back the claims of incoming payments by at most that long, plus the piece that runs and up to one
- * `spark.requests` interval, the job run that finds the wait over. What a sync stores after its claim is a piece
- * of its own, which a send queued during the claim goes before.
+ * at most `SPARK_SYNC_WAIT_MS` from when it was queued (once the wallet has opened, or by `spark.sync`), then it runs
+ * next, so sends in a row or a send left open hold back the claims of incoming payments by at most that long, plus the
+ * piece that runs and up to one `spark.requests` interval, the job run that finds the wait over. What a sync stores
+ * after its claim is a piece of its own, which a send queued during the claim goes before.
  *
  * Opening is fair across accounts: only building the instance, which asks the device nothing, takes one of the
  * `maxParallelOpens` slots; the steps that wait for the device (the operator login) run on the wallet's own queue. A
@@ -673,6 +673,8 @@ export class SparkWallets {
   /**
    * The steps of an open that may wait for the device, on the wallet's own queue and outside the shared limiter, so a
    * silent device delays only its own wallet. A wallet whose session ended meanwhile keeps its instance only to close it.
+   * Once `ready` is stored, a sync of the wallet is queued (`queueSync`), so what arrived while it was closed is stored
+   * without waiting for `spark.sync`.
    */
   private async finishOpen(wallet: Wallet, sdk: SdkInstance): Promise<void> {
     if (wallet.state === 'closing') {
@@ -695,6 +697,10 @@ export class SparkWallets {
         wallet.heldUntil = wallet.openedAt + this.idleMs;
         wallet.state = 'open';
         await this.deps.store.setWalletState(accountId, { status: 'ready' });
+        // The session may have ended while the state was stored: a wallet that is closing gets no sync.
+        if (this.openWallets().includes(wallet)) {
+          this.queueSync(wallet);
+        }
       }
     } catch (error) {
       await this.openFailed(wallet, error, sdk);
@@ -874,15 +880,20 @@ export class SparkWallets {
     return [...this.wallets.values()].filter((wallet) => wallet.state === 'open');
   }
 
-  /**
-   * Queues a sync (which claims incoming transfers) of every open wallet; a sync holds no wallet longer. A sync waits
-   * for the sends of its wallet, at most `SPARK_SYNC_WAIT_MS` plus the piece that runs and up to one `spark.requests`
-   * interval (`nextWork`).
-   */
+  /** Queues a sync of every open wallet (`queueSync`): the job `spark.sync`. */
   async syncAll(): Promise<void> {
     for (const wallet of this.openWallets()) {
-      this.enqueue(wallet, 'sync', SYNC_JOB, 0, (sdk, waitedMs) => this.sync(wallet, sdk, waitedMs), 'sync');
+      this.queueSync(wallet);
     }
+  }
+
+  /**
+   * Queues a sync (which claims incoming transfers) of an open wallet, unless one is queued or running already; a sync
+   * holds no wallet longer. A sync waits for the sends of its wallet, at most `SPARK_SYNC_WAIT_MS` plus the piece that
+   * runs and up to one `spark.requests` interval (`nextWork`). Called when the wallet has opened and by `spark.sync`.
+   */
+  private queueSync(wallet: Wallet): void {
+    this.enqueue(wallet, 'sync', SYNC_JOB, 0, (sdk, waitedMs) => this.sync(wallet, sdk, waitedMs), 'sync');
   }
 
   /**

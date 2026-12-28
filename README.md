@@ -3153,8 +3153,8 @@ The account's Spark wallet (Lightning) is part of the portfolio while the spark 
 `src/config/environments/<env>.ts`; with `portfolioHistory`): the asset `Spark:BTC` of the registry with the source
 `spark`, a balance in sats, valued like BTC. It is a wallet of the account once the sync service keeps its state
 (`spark_wallet_state`); its balance is the last balance the sync service stored, `syncing` (never 0) before the first.
-The balance changes only with a sync of the wallet, which runs while the device's session is live, and payments to the
-wallet wait for the device to claim them, so the last stored balance is answered as current. Its history counts each
+The balance changes only with a sync of the wallet, which runs right after the wallet opened for the device's session
+and then at an interval while that session is live, and payments to the wallet wait for the device to claim them, so the last stored balance is answered as current. Its history counts each
 completed payment at its time (a receive with its amount, a send with its amount and its fee, every payment method); what
 the payments do not explain opens at the oldest payment, or without payments at the last sync. A sync that changes
 neither the balance nor a payment makes no account due. While the family is off, `spark_wallet_state` and
@@ -3382,8 +3382,9 @@ How the payment is found: the sync service stores every payment the SDK lists in
 Lightning payment the invoice it paid (`details.invoice`). The request is paid when the account has an incoming
 (`direction` `receive`) payment with `status` `completed` whose invoice is the request's `paymentRequest`, compared
 without letter case; of several, the earliest counts. No new column and no new grant is needed: the endpoints only read
-`spark_payment`. `paid` turns `true` with the first sync after the payment (`spark.sync` runs every 30 seconds by default, `SPARK_SYNC_INTERVAL_SECONDS`, while
-the device session is live); a payment the SDK still lists as `pending` does not count. `status` of the request stays
+`spark_payment`. `paid` turns `true` with the first sync after the payment (the wallet is synced right after it opened
+for a live device session, then by `spark.sync` every 30 seconds by default, `SPARK_SYNC_INTERVAL_SECONDS`, while the
+session is live); a payment the SDK still lists as `pending` does not count. `status` of the request stays
 `ready`: it says that the invoice exists, `paid` says that it was paid.
 
 ## Spark addresses
