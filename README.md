@@ -862,9 +862,10 @@ wait; the client reads it after at most `waitSeconds`, and it ends every wait as
 waits, the route reads the status and `updated_at` of the one row every 250 ms (`SPARK_LIMITS.pollIntervalMs`, as the
 long poll of the sign requests), the whole send at the start and once more after a change, and holds no database
 connection between two reads. The wait ends when the client has gone. 404 `SparkRequestNotFound`, the switches
-(`WalletFamilyDisabled`, `WalletNetworkDisabled` for the network of the send) and the session (401) answer as they do
-without a wait, also when they change during it: the switches are checked after every read, the session once more
-before an answer that followed a wait.
+(`WalletFamilyDisabled`, `WalletNetworkDisabled`) and the session (401) answer as they do without a wait, also when
+they change during it. After a wait the checks run in the order of a request without a wait: the switches of the
+route (the family, and the Spark and Lightning networks together) after every read, the session once more before the answer, then the 404 of a send
+that is gone, then the network of the send, which is also checked before the wait.
 
 **The sign context.** The device signs a FROST share only for a refund transaction it built itself, so it needs the
 data of the leaves it signs for. The sync service hands it over, and the device checks all of it again

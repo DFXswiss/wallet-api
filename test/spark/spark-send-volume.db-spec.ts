@@ -1,17 +1,32 @@
 // The figures of the 100 ms rule (docs/100-ms-rule.md, section 3) for `GET /v1/wallet/spark/send/:id` and the
 // statements behind it (`SparkStore.send`, `SparkStore.sendVersion`), with `spark_send_request` at a volume like
-// production's (300,000 rows over 30,000 accounts; `VOLUME_ROWS` changes it). It prints them and judges no time
-// (CONTRIBUTING.md, "Every API call within 100 ms"). Needs SYNC_TEST_DATABASE_URL.
+// production's (300,000 rows over 30,000 accounts, one live session each; `VOLUME_ROWS` changes it). The requests run
+// through the app with the real session check (`SessionAccountService` on `wallet_session`) and are timed in the app as
+// section 2 measures: from the HTTP server's `request` event to the response's `finish` event. An answer that follows a
+// wait (after a change of the send, after `waitSeconds`) is timed from the start of the version read that ended the
+// wait to `finish`: that read, the session check, the read of the send and the answer; the time the route waited on
+// purpose is the open call of section 3. It prints the figures and judges no time (CONTRIBUTING.md, "Every API call
+// within 100 ms"). Needs SYNC_TEST_DATABASE_URL.
 import { INestApplication, ValidationPipe } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { JwtService } from '@nestjs/jwt';
 import { Test } from '@nestjs/testing';
+import { IncomingMessage, Server, ServerResponse } from 'node:http';
 import { performance } from 'node:perf_hooks';
 import { DataSource } from 'typeorm';
 import { SessionAccountService } from '../../src/auth/session-account.service';
 import { SessionGuard } from '../../src/auth/session.guard';
+import { SessionService } from '../../src/auth/session.service';
 import { WalletExceptionFilter } from '../../src/common/wallet-exception.filter';
 import { WalletFamilies } from '../../src/config/wallet-families';
 import { WalletNetworks } from '../../src/config/wallet-networks';
 import { API_ROLE } from '../../src/database/database-roles';
+import { BitcoinPreparedPayment } from '../../src/entities/bitcoin-prepared-payment.entity';
+import { PasskeyAddress } from '../../src/entities/passkey-address.entity';
+import { PasskeyChallenge } from '../../src/entities/passkey-challenge.entity';
+import { PasskeyCredential } from '../../src/entities/passkey-credential.entity';
+import { PasskeyDiagnostic } from '../../src/entities/passkey-diagnostic.entity';
+import { WalletAccount } from '../../src/entities/wallet-account.entity';
 import { SparkFamilyGuard } from '../../src/spark/spark-family.guard';
 import { SparkController } from '../../src/spark/spark.controller';
 import { SparkService } from '../../src/spark/spark.service';
@@ -26,6 +41,8 @@ const ROWS = Number(process.env.VOLUME_ROWS ?? 300_000);
 const ACCOUNTS = Math.max(1, Math.floor(ROWS / 10));
 const STATEMENT_RUNS = 500;
 const REQUEST_RUNS = 200;
+const WAIT_RUNS = 30;
+const SECRET = 'spark-send-volume-db-spec-secret-32-chars';
 
 function figures(label: string, times: number[]): string {
   const sorted = [...times].sort((a, b) => a - b);
@@ -46,6 +63,12 @@ async function timed(runs: number, call: () => Promise<unknown>): Promise<number
   return times;
 }
 
+function roleUrl(role: string): string {
+  const url = new URL(testDatabaseUrl());
+  url.searchParams.set('options', `-c role=${role}`);
+  return url.toString();
+}
+
 jest.setTimeout(30 * 60 * 1000);
 
 describe('GET /v1/wallet/spark/send/:id at a volume like production (figures only)', () => {
@@ -53,14 +76,24 @@ describe('GET /v1/wallet/spark/send/:id at a volume like production (figures onl
   let api: DataSource;
   let app: INestApplication;
   let baseUrl: string;
+  let token: string;
   /** The measured sends of one account: a package of 256 KiB, half the largest a signature may cover, and of 2 KiB. */
   const sends: Record<'large' | 'small', { id: string; account: string }> = {} as never;
+  /** Every answered request, timed in the app from `request` to `finish`. */
+  const served: { start: number; end: number }[] = [];
+  /** When the last `SparkStore.sendVersion` of the app started. */
+  let lastVersionRead = 0;
 
   beforeAll(async () => {
     owner = await freshSchema();
     await owner.query(`INSERT INTO wallet_account (id) SELECT md5(i::text)::uuid FROM generate_series(1, $1) AS i`, [
       ACCOUNTS,
     ]);
+    await owner.query(
+      `INSERT INTO wallet_session (wallet_account_id, expires_at)
+       SELECT md5(i::text)::uuid, now() + interval '1 day' FROM generate_series(1, $1) AS i`,
+      [ACCOUNTS],
+    );
     await owner.query(
       `INSERT INTO spark_send_request (wallet_account_id, destination, amount_sats, status, package, amount_sat,
          fee_sat, created_at, updated_at)
@@ -85,20 +118,41 @@ describe('GET /v1/wallet/spark/send/:id at a volume like production (figures onl
       );
       sends[name] = { id: row.id, account: row.wallet_account_id };
     }
-    await owner.query('VACUUM ANALYZE spark_send_request');
+    const sessions = new SessionService(new JwtService(), new ConfigService({ WALLET_SESSION_SECRET: SECRET }));
+    token = await sessions.issue(sends.large.account, owner.manager);
+    await owner.query('VACUUM ANALYZE spark_send_request, wallet_session, wallet_account');
     const [{ count }] = await owner.query('SELECT count(*)::int AS count FROM spark_send_request');
-    console.log(`spark_send_request rows: ${count}, accounts: ${ACCOUNTS}`);
+    console.log(`spark_send_request rows: ${count}, accounts: ${ACCOUNTS}, live sessions: ${ACCOUNTS + 1}`);
 
-    api = new DataSource({ type: 'postgres', url: testDatabaseUrl(), extra: { max: 4 } });
+    api = new DataSource({
+      type: 'postgres',
+      url: roleUrl(API_ROLE),
+      entities: [
+        WalletAccount,
+        PasskeyCredential,
+        PasskeyChallenge,
+        PasskeyAddress,
+        PasskeyDiagnostic,
+        BitcoinPreparedPayment,
+      ],
+    });
     await api.initialize();
-    await api.query(`SET ROLE "${API_ROLE}"`);
+    const store = new SparkStore(api);
+    const sendVersion = store.sendVersion.bind(store);
+    store.sendVersion = (accountId: string, id: string) => {
+      lastVersionRead = performance.now();
+      return sendVersion(accountId, id);
+    };
     const moduleRef = await Test.createTestingModule({
       controllers: [SparkController],
       providers: [
         { provide: WalletNetworks, useValue: allNetworksOn() },
         { provide: WalletFamilies, useValue: allFamiliesOn() },
-        { provide: SessionAccountService, useValue: { requireAccountId: async () => sends.large.account } },
-        { provide: SparkService, useValue: new SparkService(new SparkStore(api), featuresWith({})) },
+        {
+          provide: SessionAccountService,
+          useValue: new SessionAccountService(sessions, api.getRepository(WalletAccount), api),
+        },
+        { provide: SparkService, useValue: new SparkService(store, featuresWith({})) },
         SessionGuard,
         SparkFamilyGuard,
       ],
@@ -107,6 +161,14 @@ describe('GET /v1/wallet/spark/send/:id at a volume like production (figures onl
     app.setGlobalPrefix('v1');
     app.useGlobalPipes(new ValidationPipe({ whitelist: true, transform: true }));
     app.useGlobalFilters(new WalletExceptionFilter());
+    // The first listener of `request` takes the start, the `finish` listener the end (docs/100-ms-rule.md, section 2).
+    (app.getHttpServer() as Server).prependListener(
+      'request',
+      (_request: IncomingMessage, response: ServerResponse) => {
+        const start = performance.now();
+        response.on('finish', () => served.push({ start, end: performance.now() }));
+      },
+    );
     await app.listen(0, '127.0.0.1');
     baseUrl = (await app.getUrl()).replace('[::1]', '127.0.0.1');
   });
@@ -116,6 +178,19 @@ describe('GET /v1/wallet/spark/send/:id at a volume like production (figures onl
     await api?.destroy();
     await owner?.destroy();
   });
+
+  async function get(name: 'large' | 'small', query: string): Promise<{ start: number; end: number }> {
+    const before = served.length;
+    const response = await fetch(`${baseUrl}/v1/wallet/spark/send/${sends[name].id}${query}`, {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    expect(response.status).toBe(200);
+    await response.arrayBuffer();
+    while (served.length === before) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    return served[served.length - 1];
+  }
 
   it('prints the figures of the statements', async () => {
     const store = new SparkStore(api);
@@ -135,17 +210,47 @@ describe('GET /v1/wallet/spark/send/:id at a volume like production (figures onl
     console.log(plan.map((line: Record<string, string>) => Object.values(line)[0]).join('\n'));
   });
 
-  it('prints the figures of the request, without and with the values of the wait', async () => {
+  it('prints the figures of the request that answers at once, without and with the values of the wait', async () => {
     for (const name of ['large', 'small'] as const) {
       for (const query of ['', '?waitSeconds=20&knownStatus=requested', '?waitSeconds=0&knownStatus=prepared']) {
-        const url = `${baseUrl}/v1/wallet/spark/send/${sends[name].id}${query}`;
-        const times = await timed(REQUEST_RUNS, async () => {
-          const response = await fetch(url, { headers: { authorization: 'Bearer token' } });
-          expect(response.status).toBe(200);
-          await response.arrayBuffer();
-        });
-        console.log(figures(`GET send/:id${query} (${name})`, times));
+        const times: number[] = [];
+        for (let i = 0; i < 20 + REQUEST_RUNS; i++) {
+          const { start, end } = await get(name, query);
+          if (i >= 20) times.push(end - start);
+        }
+        console.log(figures(`GET send/:id${query} (${name}), request to finish`, times));
       }
+    }
+  });
+
+  it('prints the figures of the answer after waitSeconds', async () => {
+    for (const name of ['large', 'small'] as const) {
+      const answers: number[] = [];
+      const totals: number[] = [];
+      for (let i = 0; i < 2 + WAIT_RUNS; i++) {
+        const { start, end } = await get(name, '?waitSeconds=1&knownStatus=prepared');
+        if (i >= 2) {
+          answers.push(end - lastVersionRead);
+          totals.push(end - start);
+        }
+      }
+      console.log(figures(`GET send/:id?waitSeconds=1 (${name}), last version read to finish`, answers));
+      console.log(figures(`GET send/:id?waitSeconds=1 (${name}), request to finish`, totals));
+    }
+  });
+
+  it('prints the figures of the answer after a change under the same status', async () => {
+    for (const name of ['large', 'small'] as const) {
+      const answers: number[] = [];
+      for (let i = 0; i < 2 + WAIT_RUNS; i++) {
+        const answer = get(name, '?waitSeconds=20&knownStatus=prepared');
+        await new Promise((resolve) => setTimeout(resolve, 300 + (i % 5) * 37));
+        await owner.query(`UPDATE spark_send_request SET updated_at = now() WHERE id = $1`, [sends[name].id]);
+        const { start, end } = await answer;
+        expect(end - start).toBeLessThan(5_000);
+        if (i >= 2) answers.push(end - lastVersionRead);
+      }
+      console.log(figures(`GET send/:id?waitSeconds=20 changed (${name}), version read to finish`, answers));
     }
   });
 });

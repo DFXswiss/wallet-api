@@ -135,6 +135,15 @@ staff member opened every page of the app: the app called only `GET /v1/wallet/c
   in figures; the test's output named garbage collection events in it. The cause is not established. Missing:
   repeated runs of the volume test on the CI's runners (at least 15) with the split of each slow request, and a trace.
   No pull request repairs it yet: issue #258.
+- Known violations: `GET /v1/wallet/spark/send/:id` of a prepared send with a package of 256 KiB (half the largest a
+  signature may cover) took up to 268.1 ms without a query (p95 63.0 ms, p99 160.7 ms, 200 requests) and up to 289.5 ms
+  when it answers at once with `waitSeconds` and `knownStatus` (p99 261.4 ms), timed in the app from `request` to
+  `finish` with the real session check; `SparkStore.send` of that send alone took up to 165.9 ms (p99 106.0 ms, 500
+  reads), while a send with 2 KiB answered at once in at most 4.1 ms with the values of the wait and the answer after a
+  wait (after a change or after `waitSeconds`, from the version read that ended it) took at most 12.8 ms with 256 KiB
+  (`test/spark/spark-send-volume.db-spec.ts`, run `tr-59ee826f7022`, 300,002 sends over 30,000 accounts with one live
+  session each, Postgres 16, a test VM of 2 cores shared by the app, the test and Postgres). The cost is reading,
+  parsing and serializing the package, the same on `develop`'s code path. No pull request repairs it yet.
 - Open calls: the live account events, `GET /v1/wallet/spark/sign-requests` with `waitSeconds`,
   `GET /v1/wallet/spark/send/:id` with `waitSeconds` and `knownStatus`,
   `GET /v1/wallet/history/export/cointracking`, `GET /v1/wallet/history/:id/receipt` and
