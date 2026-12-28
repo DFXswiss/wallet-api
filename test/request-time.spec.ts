@@ -10,10 +10,12 @@ import { pollUntil } from './support/poll';
 const SLOW_MS = 60;
 const SECRET = 'secret-4711';
 
-// Sends the head at once and the last byte later: the time of a request ends with the second.
-function answerSlowly(res: Response, type: string): void {
+// Sends the head at once and the last byte later: the time of a request ends with the second. `opened` runs before the
+// timer starts, so at least SLOW_MS lie between what it records and the last byte, however slow the machine is.
+function answerSlowly(res: Response, type: string, opened?: () => void): void {
   res.writeHead(200, { 'Content-Type': type });
   res.write('a');
+  opened?.();
   setTimeout(() => res.end('b'), SLOW_MS);
 }
 
@@ -37,8 +39,7 @@ class ProbeController {
 
   @Get('opened-events')
   openedEvents(@Res() res: Response): void {
-    answerSlowly(res, 'text/event-stream');
-    res.emit(STREAM_OPENED);
+    answerSlowly(res, 'text/event-stream', () => res.emit(STREAM_OPENED));
   }
 
   @Get('hold')
