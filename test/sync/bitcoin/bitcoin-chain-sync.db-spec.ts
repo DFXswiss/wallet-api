@@ -2220,6 +2220,10 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         }
         return history(params, socket);
       };
+      const subscribes = () =>
+        mock.calls.filter((call) => call.method === 'blockchain.scripthash.subscribe' && call.params[0] === hashOf(0, 0))
+          .length;
+      const subscribedBefore = subscribes();
       await expect(split.syncAddresses()).rejects.toThrow('Electrum connection closed');
       const written = await source.query(
         `SELECT "scripthash" FROM "btc_watched_address"
@@ -2228,7 +2232,13 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       );
       expect(written).toHaveLength(1);
       mock.handlers['blockchain.scripthash.get_history'] = history;
-      await until(() => connection.connected && addressConnection.connected && probeConnection.connected);
+      // The connections are open again and the address connection has resubscribed its confirmed address (a
+      // resubscription still open would hold the batch of the next run).
+      await until(
+        () =>
+          subscribes() > subscribedBefore &&
+          [connection, addressConnection, probeConnection].every((electrum) => electrum.connected && !electrum.resubscribing),
+      );
       // Confirmed in the database, so the next run subscribes it; no address stays synced but unsubscribed.
       await split.syncAddresses();
       expect(addressConnection.isSubscribed(written[0].scripthash)).toBe(true);
@@ -2974,9 +2984,15 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         mock.dropAll();
         await until(() => subscriptionsOf(hashOf(0, 0)) === 2 && disconnects('addresses') === 2);
         release();
-        // The subscription timed out, its connection is open again, and the server has answered it meanwhile.
+        // The subscription timed out, its connection is open again and done resubscribing (without the address), and the
+        // server has answered it meanwhile.
         await until(
-          () => !mock.busy && connection.connected && addressConnection.connected && probeConnection.connected,
+          () =>
+            !mock.busy &&
+            connection.connected &&
+            addressConnection.connected &&
+            probeConnection.connected &&
+            !addressConnection.resubscribing,
         );
         expect(disconnects('addresses')).toBe(2);
         expect(addressConnection.isSubscribed(hashOf(0, 0))).toBe(false);
@@ -3007,7 +3023,8 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         expect(await watched(good)).toMatchObject({ status: 'error', last_error: HISTORY_TOO_LONG });
         expect(historyReads(hashOf(0, 0))).toBe(3);
         expect(historyReads(hashOf(0, 1))).toBe(0);
-        await until(() => addressConnection.connected);
+        // The probe reads only once the address connection is open again and done resubscribing.
+        await until(() => addressConnection.connected && !addressConnection.resubscribing);
         await expect(split.syncAddresses()).resolves.toBeUndefined();
         expect(historyReads(hashOf(0, 1))).toBe(1);
       });
@@ -3469,9 +3486,14 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         return history(params, socket);
       };
       sync.onStatus('ab'.repeat(32), 'before');
+      const subscribes = () =>
+        mock.calls.filter((call) => call.method === 'blockchain.scripthash.subscribe' && call.params[0] === hashOf(0, 0))
+          .length;
+      const subscribedBefore = subscribes();
       await expect(sync.syncAddresses()).rejects.toThrow('Electrum connection closed');
       expect(await watched(address)).toMatchObject({ status: 'synced', failed_attempts: 0 });
-      await until(() => connection.connected);
+      // Open again and done resubscribing the address, however long that takes.
+      await until(() => subscribes() > subscribedBefore && connection.connected && !connection.resubscribing);
       await sync.syncAddresses();
       expect(await watched(address)).toMatchObject({ status: 'synced', unconfirmed_balance: '2000' });
     });
