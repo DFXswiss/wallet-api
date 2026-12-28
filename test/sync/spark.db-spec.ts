@@ -7,6 +7,7 @@ import { SignBridge, SignRequestStore } from '../../src/sync/spark/sign-bridge';
 import { SparkChainService } from '../../src/sync/spark/spark-chain-service';
 import { SparkSyncStore } from '../../src/sync/spark/spark-store';
 import { toStoredPayment } from '../../src/sync/spark/spark-wallets';
+import { pollUntil } from '../support/poll';
 import { freshSchema, testDatabaseUrl } from './support/database';
 
 const ACCOUNT = '00000000-0000-4000-8000-0000000000a1';
@@ -663,11 +664,11 @@ describe('Spark sync statements as wallet_sync (step S2)', () => {
     ]);
     const endpoints = new SparkStore(api);
     let pending: Awaited<ReturnType<SparkStore['pendingSignRequests']>> = [];
-    // No deadline of its own (A38): a request that never arrives ends the test by its jest timeout.
-    while (pending.length === 0) {
-      await new Promise((resolve) => setTimeout(resolve, 10).unref());
+    // No deadline of its own, and it ends with the test (test/support/poll.ts).
+    await pollUntil(async () => {
       pending = await endpoints.pendingSignRequests(ACCOUNT, 10);
-    }
+      return pending.length > 0;
+    }, 10);
     expect(pending[0]).toMatchObject({ job: 'claim', request: { args: [{ $bytes: '0102' }] } });
     // The device's answer, written by the endpoint's own statement as wallet_api.
     expect(await endpoints.closeSignRequest(ACCOUNT, pending[0].id, { answer: { bytes: [7] } })).toBe(true);

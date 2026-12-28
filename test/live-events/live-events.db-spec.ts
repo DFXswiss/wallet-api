@@ -14,6 +14,7 @@ import { SyncDatabase } from '../../src/sync/database';
 import { AddressSync, BitcoinStore } from '../../src/sync/bitcoin/bitcoin-store';
 import { fixtureAccountKeySql } from '../sync/support/chain-fixtures';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
+import { pollUntil } from '../support/poll';
 import { MemoryLogger } from '../sync/support/fakes';
 import { featuresWith } from '../wallet-features.fixtures';
 
@@ -439,10 +440,8 @@ describe('live account events on Postgres', () => {
     const hub = new LiveEventsHub(featuresWith({}), poolConnectionSource(source));
     try {
       hub.onModuleInit();
-      // No deadline of its own: a listener that never gets ready ends the test by its jest timeout.
-      while (!hub.listening) {
-        await new Promise((resolve) => setTimeout(resolve, 10).unref());
-      }
+      // No deadline of its own, and it ends with the test (test/support/poll.ts).
+      await pollUntil(() => hub.listening, 10);
       let delivered: (value: readonly string[]) => void;
       const arrived = new Promise<readonly string[]>((resolve) => (delivered = resolve));
       const sink: LiveSink = { ready: jest.fn(), changed: (kinds) => delivered(kinds), close: jest.fn() };

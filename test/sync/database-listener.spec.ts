@@ -1,14 +1,11 @@
 import { Client } from 'pg';
 import { DEFAULT_LISTEN_OPTIONS, DatabaseListener, pgListenClient } from '../../src/sync/database-listener';
 import { SyncMetrics } from '../../src/sync/metrics';
+import { pollUntil } from '../support/poll';
 import { FakeListenClient, MemoryLogger } from './support/fakes';
 
-/** Polls until the check holds; no deadline of its own (A38): a check that never holds ends the test by its timeout. */
-const until = async (check: () => boolean) => {
-  while (!check()) {
-    await new Promise((resolve) => setTimeout(resolve, 2).unref());
-  }
-};
+/** Polls until the check holds; no deadline of its own, and it ends with the test (test/support/poll.ts). */
+const until = (check: () => boolean) => pollUntil(check, 2);
 
 function listener(clients: FakeListenClient[]) {
   const log = new MemoryLogger();

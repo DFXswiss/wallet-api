@@ -1,5 +1,6 @@
 import { EventEmitter } from 'node:events';
 import type { LiveConnection, LiveConnectionSource } from '../../src/live-events/live-events.listener';
+import { pollUntil } from '../support/poll';
 
 /** A `pg` client stand-in: `LISTEN` resolves (or fails), notifications and losses are emitted by the test. */
 export class FakeListenClient extends EventEmitter {
@@ -97,9 +98,7 @@ export async function openSse(url: string, token: string | undefined): Promise<S
     text: () => text,
     ended: () => done,
     async until(predicate) {
-      while (!predicate(text) && !done) {
-        await new Promise((resolve) => setTimeout(resolve, 5).unref());
-      }
+      await pollUntil(() => predicate(text) || done);
       return text;
     },
     close: () => controller.abort(),

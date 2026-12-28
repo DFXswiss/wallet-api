@@ -38,6 +38,7 @@ import { DataSource } from 'typeorm';
 import { REGTEST_PARAMS } from '../../../src/bitcoin/bitcoin-network';
 import { WalletFamilies } from '../../../src/config/wallet-families';
 import { WalletFeatures } from '../../../src/config/wallet-features';
+import { testEnded, throwIfEnded } from '../../support/poll';
 import { API_ROLE, SYNC_ROLE } from '../../../src/database/database-roles';
 import { SyncDatabase } from '../../../src/sync/database';
 import { GrantReserve } from '../../../src/sync/waystone/waystone-grant-reserve';
@@ -136,12 +137,14 @@ class Node {
       ],
       { stdio: 'ignore' },
     );
-    // No deadline of its own (A38): a node that never answers ends the test by its jest timeout.
+    // No deadline of its own (A38), and it ends with the test (test/support/poll.ts).
+    const signal = testEnded();
     for (;;) {
       try {
         await this.rpc('getblockcount');
         return;
       } catch {
+        throwIfEnded(signal);
         await sleep(500);
       }
     }
@@ -846,10 +849,11 @@ describeWithProducer('the shared Waystone mode against the producer queue of DFX
       )) as { status: string; block_hash: string | null; height: number | null; reason: string | null }[]
     )[0];
   /**
-   * Runs the job once a second until `done` holds. No deadline of its own (A38): a state that never comes ends the test
-   * by its jest timeout; every minute it prints what it still waits for.
+   * Runs the job once a second until `done` holds. No deadline of its own (A38), and it ends with the test
+   * (test/support/poll.ts); every minute it prints what it still waits for.
    */
   const runUntil = async (what: string, done: () => Promise<boolean>) => {
+    const signal = testEnded();
     for (let n = 1; ; n++) {
       await run();
       if (await done()) {
@@ -858,6 +862,7 @@ describeWithProducer('the shared Waystone mode against the producer queue of DFX
       if (n % 60 === 0) {
         console.warn(`still waiting for ${what}`);
       }
+      throwIfEnded(signal);
       await sleep(1000);
     }
   };
@@ -938,8 +943,10 @@ describeWithProducer('the shared Waystone mode against the producer queue of DFX
     // The operator funds the address with one producer coinbase; the operator's harness matures it.
     expect(siteCommand(['fund', own.ownAddress], { PRODUCER_DIR: producerDir }).status).toBe(0);
     let funding: { blockhash: string; height: number } | undefined;
-    // No deadline of its own (A38): a funding that never comes ends the test by its jest timeout.
+    // No deadline of its own (A38), and it ends with the test (test/support/poll.ts).
+    const fundingWait = testEnded();
     while (!funding) {
+      throwIfEnded(fundingWait);
       await sleep(1000);
       funding = await readFile(join(producerDir, 'fund-last.json'), 'utf8')
         .then((text) => JSON.parse(text))
@@ -1036,10 +1043,11 @@ describeWithProducer(
       spawnSync(process.execPath, [site, ...args], { encoding: 'utf8', env: { ...process.env, ...env } });
 
     /**
-     * Runs the job once a second until `done` holds. No deadline of its own (A38): a state that never comes ends the
-     * test by its jest timeout; every minute it prints what it still waits for.
+     * Runs the job once a second until `done` holds. No deadline of its own (A38), and it ends with the test
+     * (test/support/poll.ts); every minute it prints what it still waits for.
      */
     const runUntil = async (what: string, done: () => Promise<boolean>) => {
+      const signal = testEnded();
       for (let n = 1; ; n++) {
         await run();
         if (await done()) {
@@ -1048,6 +1056,7 @@ describeWithProducer(
         if (n % 60 === 0) {
           console.warn(`still waiting for ${what}`);
         }
+        throwIfEnded(signal);
         await sleep(1000);
       }
     };
@@ -1263,8 +1272,10 @@ describeWithProducer(
       // The operator funds the fresh reserve with one producer coinbase; the operator's harness matures it.
       expect(siteCommand(['fund', reserve.address], { PRODUCER_DIR: producerDir }).status).toBe(0);
       let funding: { height: number } | undefined;
-      // No deadline of its own (A38): a funding that never comes ends the test by its jest timeout.
+      // No deadline of its own (A38), and it ends with the test (test/support/poll.ts).
+      const fundingWait = testEnded();
       while (!funding) {
+        throwIfEnded(fundingWait);
         await sleep(1000);
         funding = await readFile(join(producerDir, 'fund-last.json'), 'utf8')
           .then((text) => JSON.parse(text))

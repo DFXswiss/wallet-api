@@ -20,6 +20,7 @@ import { fixtureAccountKeySql } from '../support/chain-fixtures';
 import { freshSchema, testDatabaseUrl } from '../support/database';
 import { MemoryLogger } from '../support/fakes';
 import { cli, cliJson, fundedWallet, mine, send as fundAddress, waitFor } from './regtest-chain';
+import { pause, testEnded, throwIfEnded } from '../../support/poll';
 
 /**
  * Speeding up a transaction (feature `bitcoinSpeedUp`) against a real regtest chain (`npm run regtest:up`): Bitcoin
@@ -142,7 +143,8 @@ describe('speeding up a transaction against regtest (wallet-api, sync service, e
 
   /** Retries the answers that ask to wait for the sync service, as the client does after `Retry-After`. */
   async function patiently<T>(run: () => Promise<T>): Promise<T> {
-    // No deadline of its own (A38): a sync service that never catches up ends the test by its jest timeout.
+    // No deadline of its own (A38), and it ends with the test (test/support/poll.ts).
+    const signal = testEnded();
     for (;;) {
       try {
         return await run();
@@ -154,7 +156,8 @@ describe('speeding up a transaction against regtest (wallet-api, sync service, e
         if (!later) {
           throw error;
         }
-        await new Promise((resolve) => setTimeout(resolve, 500));
+        throwIfEnded(signal);
+        await pause(500);
       }
     }
   }

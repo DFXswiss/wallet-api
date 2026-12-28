@@ -21,6 +21,7 @@ import { allFamiliesOn, launchFamilies } from '../wallet-families.fixtures';
 import { LINK } from './lnurl.fixtures';
 import { WalletNetworks } from '../../src/config/wallet-networks';
 import { allNetworksOn } from '../wallet-networks.fixtures';
+import { pollUntil } from '../support/poll';
 
 const ACCOUNT = '00000000-0000-4000-8000-0000000000f1';
 const ID = '00000000-0000-4000-8000-0000000000f2';
@@ -210,10 +211,8 @@ describe('POST and GET /v1/wallet/lnurl/lookups', () => {
           signal: gone.signal,
         },
       ).catch(() => undefined);
-      // No deadline of its own (A38): only the jest timeout ends a hang; the unref'd timer keeps no process alive.
-      while (reads() < 2) {
-        await new Promise((resolve) => setTimeout(resolve, 20).unref());
-      }
+      // No deadline of its own; it ends with the test, and the finally below closes the app (test/support/poll.ts).
+      await pollUntil(() => reads() >= 2, 20);
       // The route reads the pending lookup again while it waits.
       expect(reads()).toBeGreaterThanOrEqual(2);
       gone.abort();

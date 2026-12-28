@@ -9,6 +9,7 @@ import { DEFAULT_BROADCAST_SETTINGS } from '../../../src/sync/bitcoin/bitcoin-br
 import { readSyncConfig } from '../../../src/sync/config';
 import { SyncDatabase } from '../../../src/sync/database';
 import { SyncMetrics } from '../../../src/sync/metrics';
+import { pollUntil } from '../../support/poll';
 import { ElectrumMock } from '../support/electrum-mock';
 import { FakeListenClient, MemoryLogger } from '../support/fakes';
 
@@ -84,9 +85,8 @@ describe('bitcoinModule', () => {
       await module.start?.();
       // The listener uses the sync service's own database URL and wakes the broadcaster: once after it connected,
       // then on every notification for its blockchain.
-      while (!triggered.includes('bitcoin.BitcoinRegtest.broadcast')) {
-        await new Promise((resolve) => setTimeout(resolve, 5));
-      }
+      // The waits of this test have no deadline of their own and end with the test (test/support/poll.ts).
+      await pollUntil(() => triggered.includes('bitcoin.BitcoinRegtest.broadcast'));
       expect(urls).toEqual(['postgres://x@y/z']);
       expect(listen.queries).toEqual(['LISTEN "btc_outgoing"']);
       const wakes = () => triggered.filter((job) => job === 'bitcoin.BitcoinRegtest.broadcast').length;
@@ -96,26 +96,21 @@ describe('bitcoinModule', () => {
       listen.emit('notification', { channel: 'btc_outgoing', payload: 'BitcoinRegtest' });
       expect(wakes()).toBe(2);
       // The connection is built with the sync as its handler: a new header triggers the tip job.
-      // No deadline of its own (A38): only the jest timeout ends a hang; the unref'd timer keeps no process alive.
-      while (!triggered.includes('bitcoin.BitcoinRegtest.tip')) {
-        await new Promise((resolve) => setTimeout(resolve, 5).unref());
-      }
+      await pollUntil(() => triggered.includes('bitcoin.BitcoinRegtest.tip'));
       expect(triggered).toContain('bitcoin.BitcoinRegtest.tip');
       // Three connections: the tip, the fees, and the broadcasts; the confirmed addresses; the addresses on probation.
-      while (mock.openConnections < 3) {
-        await new Promise((resolve) => setTimeout(resolve, 5).unref());
-      }
+      await pollUntil(() => mock.openConnections >= 3);
       expect(mock.connections).toBe(3);
       mock.notify('aa', 'bb');
       // Every job reaches its part of the sync (this mock knows neither headers nor fees).
       await expect(module.jobs[0].run()).rejects.toThrow('unknown blockchain.block.headers');
       await expect(module.jobs[1].run()).rejects.toThrow('unknown blockchain.estimatefee');
       // The address job waits for its own connection.
-      let addresses = await module.jobs[2].run().catch((error: Error) => error);
-      while (addresses instanceof Error) {
-        await new Promise((resolve) => setTimeout(resolve, 5).unref());
+      let addresses: unknown;
+      await pollUntil(async () => {
         addresses = await module.jobs[2].run().catch((error: Error) => error);
-      }
+        return !(addresses instanceof Error);
+      });
       expect(addresses).toBeUndefined();
       expect(value.metrics.get('wallet_sync_bitcoin_failing_addresses', { blockchain: 'BitcoinRegtest' })).toBe(0);
       // The broadcaster sends over the chain connection (this mock does not know the method: tried again later); its

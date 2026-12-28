@@ -12,6 +12,7 @@ import { DfxStore } from '../../../src/sync/dfx/dfx-store';
 import { fiatHoldings } from '../../../src/sync/dfx/fiat-portfolio-source';
 import { SyncDatabase } from '../../../src/sync/database';
 import type { TransactionalDb } from '../../../src/sync/prices/price-writer';
+import { pollUntil } from '../../support/poll';
 import { freshSchema, syncDatabase, testDatabaseUrl } from '../support/database';
 import { MemoryLogger } from '../support/fakes';
 import { testKeys } from './fixtures';
@@ -388,19 +389,15 @@ describe('fiat balances in the database', () => {
     try {
       await other.query(change, [B]);
       const failure = new DfxFiatStore(db).recordFailure(b, 'http-500', t('2026-12-07T10:05:00Z'));
-      let waited = false;
-      // No deadline of its own (A38): a write that never waits for the lock ends the test by its jest timeout.
-      while (!waited) {
+      // No deadline of its own; it ends with the test, and the finally below rolls the other transaction back
+      // (test/support/poll.ts).
+      await pollUntil(async () => {
         const [{ n }] = await source.query(
           `SELECT count(*)::int AS "n" FROM pg_stat_activity
            WHERE "wait_event_type" = 'Lock' AND "query" LIKE '%FROM "dfx_link"%FOR UPDATE%'`,
         );
-        waited = n > 0;
-        if (!waited) {
-          await new Promise((resolve) => setTimeout(resolve, 20));
-        }
-      }
-      expect(waited).toBe(true);
+        return n > 0;
+      }, 20);
       await other.commitTransaction();
       await expect(failure).resolves.toBeUndefined();
     } finally {

@@ -5,6 +5,7 @@ import type { SparkChainService } from '../../../src/sync/spark/spark-chain-serv
 import type { SparkSyncConfig } from '../../../src/sync/spark/spark-config';
 import type { SparkSyncStore } from '../../../src/sync/spark/spark-store';
 import { SparkWallets } from '../../../src/sync/spark/spark-wallets';
+import { pollUntil } from '../../support/poll';
 import { MemoryLogger } from '../support/fakes';
 
 const ATTACKERS = ['a1', 'a2', 'a3'].map((suffix) => `00000000-0000-4000-8000-0000000000${suffix}`);
@@ -136,9 +137,7 @@ describe('SparkWallets: a silent device does not hold the shared open limiter', 
       (store.setWalletState.mock.calls as unknown as [string, { status: string }][]).filter(
         ([account, state]) => account !== VICTIM && state.status === 'failed',
       );
-    while (!wallets.openAccounts.includes(VICTIM) && failedSilent().length === 0) {
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
+    await pollUntil(() => wallets.openAccounts.includes(VICTIM) || failedSilent().length > 0, 10);
     try {
       expect(wallets.openAccounts).toEqual([VICTIM]);
       expect(failedSilent()).toEqual([]);

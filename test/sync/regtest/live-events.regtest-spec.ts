@@ -17,6 +17,7 @@ import { bitcoinModule } from '../../../src/sync/bitcoin/bitcoin-module';
 import { SyncDatabase } from '../../../src/sync/database';
 import { RunningSync, coreModule, startSync } from '../../../src/sync/sync-app';
 import { events, openSse, SseReader } from '../../live-events/live-events.fixtures';
+import { pause, testEnded, throwIfEnded } from '../../support/poll';
 import { featuresWith } from '../../wallet-features.fixtures';
 import { fixtureAccountKeySql } from '../support/chain-fixtures';
 import { freshSchema, testDatabaseUrl } from '../support/database';
@@ -120,8 +121,10 @@ describe('live account events against regtest (bitcoind + electrs)', () => {
   /** Lets the events of earlier writes (other addresses, gap extension) arrive before the next measurement. */
   async function quiet(): Promise<number> {
     let count = events(stream.text()).length;
+    const signal = testEnded();
     for (;;) {
-      await new Promise((resolve) => setTimeout(resolve, 1_500));
+      throwIfEnded(signal);
+      await pause(1_500);
       const now = events(stream.text()).length;
       if (now === count) {
         return now;

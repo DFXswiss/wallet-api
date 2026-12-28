@@ -43,6 +43,7 @@ import {
 import { freshSchema, testDatabaseUrl } from '../support/database';
 import { ElectrumMock } from '../support/electrum-mock';
 import { MemoryLogger } from '../support/fakes';
+import { pollUntil } from '../../support/poll';
 import { ultraAccountKey, ultraAddress, ultraDescriptor } from '../../ultra.fixtures';
 
 const REGTEST = BITCOIN_NETWORKS.BitcoinRegtest;
@@ -56,16 +57,8 @@ function syncRoleDatabase(): SyncDatabase {
   return SyncDatabase.connect(url.toString(), new MemoryLogger());
 }
 
-/**
- * Polls until the check holds. It has no deadline of its own (A38: a test never fails for a time): a condition that
- * never holds ends the test by its jest timeout. The poll timer is unref'd, so a test that timed out leaves no loop
- * that keeps the process alive.
- */
-async function until(check: () => boolean | Promise<boolean>): Promise<void> {
-  while (!(await check())) {
-    await new Promise((resolve) => setTimeout(resolve, 5).unref());
-  }
-}
+/** Polls until the check holds; no deadline of its own, and it ends with the test (test/support/poll.ts). */
+const until = (check: () => boolean | Promise<boolean>) => pollUntil(check);
 
 describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
   let source: DataSource;

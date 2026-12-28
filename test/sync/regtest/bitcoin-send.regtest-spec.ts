@@ -19,6 +19,7 @@ import { fixtureAccountKeySql } from '../support/chain-fixtures';
 import { freshSchema, testDatabaseUrl } from '../support/database';
 import { MemoryLogger } from '../support/fakes';
 import { cli, cliJson, compose, fundedWallet, mine, send, waitFor } from './regtest-chain';
+import { pause, testEnded, throwIfEnded } from '../../support/poll';
 
 /**
  * Step 6 against a real regtest chain (`npm run regtest:up`): wallet-api's BitcoinSendService on the database as the
@@ -131,7 +132,8 @@ describe('sending through the database against regtest (wallet-api, sync service
    * example after a reorg of a test before), it tries again after a pause, as `Retry-After` asks.
    */
   async function prepareFrom(addresses: string[], amount: string): Promise<BitcoinPrepareResponseDto> {
-    // No deadline of its own (A38): a sync service that never catches up ends the test by its jest timeout.
+    // No deadline of its own (A38), and it ends with the test (test/support/poll.ts).
+    const signal = testEnded();
     for (;;) {
       try {
         return await service.prepare(ACCOUNT, REGTEST, {
@@ -147,7 +149,8 @@ describe('sending through the database against regtest (wallet-api, sync service
         if (!later) {
           throw error;
         }
-        await new Promise((resolve) => setTimeout(resolve, 500));
+        throwIfEnded(signal);
+        await pause(500);
       }
     }
   }

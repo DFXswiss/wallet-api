@@ -12,6 +12,7 @@ import { LiveConnectionSource } from '../../src/live-events/live-events.listener
 import { LiveEventsModule } from '../../src/live-events/live-events.module';
 import { LiveStreamTiming } from '../../src/live-events/live-events.stream';
 import { featuresWith } from '../wallet-features.fixtures';
+import { pollUntil } from '../support/poll';
 import { FakeConnectionSource, SseReader, events, openSse } from './live-events.fixtures';
 
 const ACCOUNT_A = '00000000-0000-4000-8000-00000000a001';
@@ -245,9 +246,7 @@ describe('GET /v1/wallet/events', () => {
       a.close();
       // The server learns of the closed stream when it learns it, however long that takes; only the jest timeout ends
       // a hang.
-      while (context.hub.open !== 0) {
-        await new Promise((resolve) => setTimeout(resolve, 5).unref());
-      }
+      await pollUntil(() => context.hub.open === 0);
       const later = await context.open('token-b');
       expect(later.status).toBe(200);
     } finally {

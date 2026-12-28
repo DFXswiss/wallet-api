@@ -22,6 +22,7 @@ import { BitcoinStore } from '../../src/sync/bitcoin/bitcoin-store';
 import { SyncDatabase } from '../../src/sync/database';
 import { DatabaseListener, pgListenClient } from '../../src/sync/database-listener';
 import { SyncMetrics } from '../../src/sync/metrics';
+import { pollUntil } from '../support/poll';
 import { fixtureAccountKeySql } from '../sync/support/chain-fixtures';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 import { MemoryLogger } from '../sync/support/fakes';
@@ -384,9 +385,7 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
       entered = true;
       await held;
     });
-    while (!entered) {
-      await new Promise((resolve) => setTimeout(resolve, 5));
-    }
+    await pollUntil(() => entered);
     const waiting = new BitcoinSendStore(api);
     waiting.lockTimeoutMs = 100;
     const work = jest.fn();
@@ -667,9 +666,7 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     listener.on(OUTGOING_CHANNEL, (payload) => payloads.push(payload));
     listener.start();
     try {
-      while (!listener.listening) {
-        await new Promise((resolve) => setTimeout(resolve, 5));
-      }
+      await pollUntil(() => listener.listening);
       const record = await store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.insertPrepared(prepared()));
       const first = await store.underSpendLock(REGTEST, null, async (tx) => {
         const locked = await tx.lockPrepared(record.id, ACCOUNT);
@@ -680,10 +677,8 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
         return queued;
       });
       expect(first).toBe(true);
-      // No deadline of its own: a notification that never comes ends the test by its jest timeout.
-      while (payloads.length < 2) {
-        await new Promise((resolve) => setTimeout(resolve, 5).unref());
-      }
+      // No deadline of its own, and it ends with the test (test/support/poll.ts).
+      await pollUntil(() => payloads.length >= 2);
       expect(payloads).toEqual([undefined, REGTEST]);
       await expect(
         store.underSpendLock(REGTEST, null, (tx) => tx.queue(outgoing({ prepareId: record.id }))),

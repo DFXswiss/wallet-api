@@ -5,6 +5,7 @@ import { request as httpRequest } from 'node:http';
 import { AddressInfo } from 'node:net';
 import { configureWalletApp } from '../src/app-setup';
 import { STREAM_OPENED } from '../src/common/request-time';
+import { pollUntil } from './support/poll';
 
 const SLOW_MS = 60;
 const SECRET = 'secret-4711';
@@ -90,12 +91,10 @@ describe('the record of the request time', () => {
     });
   }
 
-  // The response closes on the server a moment after the client has the last byte. No deadline of its own (A38): a
-  // line that never comes ends the test by its jest timeout.
+  // The response closes on the server a moment after the client has the last byte. The wait has no deadline of its own
+  // and ends with the test (test/support/poll.ts).
   async function records(count: number): Promise<{ ms: number; rest: string }[]> {
-    while (lines.length < count) {
-      await new Promise((resolve) => setTimeout(resolve, 5).unref());
-    }
+    await pollUntil(() => lines.length >= count);
     expect(lines).toHaveLength(count);
     return lines.map((line) => {
       expect(line).not.toContain(SECRET);
