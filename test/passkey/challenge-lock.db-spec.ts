@@ -14,39 +14,28 @@ import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 
 /** The key of the challenge lock of `PasskeyService`. */
 const CHALLENGE_LOCK = '481201001';
-/** The bound of the wait for the challenge lock, and the margin a test allows on top of it. */
+/** The bound of the wait for the challenge lock (`CHALLENGE_LOCK_TIMEOUT_MS`). */
 const LOCK_BOUND_MS = 2_000;
-const MARGIN_MS = 1_500;
 /** Connections of the test's pool: fewer than the begins it starts, as in the pool exhaustion this guards against. */
 const POOL_SIZE = 3;
 
-type Outcome = { settled: boolean; status?: number; code?: string; error?: unknown; ms: number };
+type Outcome = { status?: number; code?: string; error?: unknown; ms: number };
 
 /**
- * Settles with how `work` ended, or with `settled: false` after `limitMs` while it still waits. The work goes on in
- * the background; the caller releases the lock and awaits it.
+ * How `work` ended, and after how long. No time bound fails a test here (A38: a test never judges a time): work that
+ * waits for the lock held by the test without a bound never ends, and the test's own timeout ends it.
  */
-async function within(limitMs: number, work: Promise<unknown>): Promise<Outcome> {
+function outcomeOf(work: Promise<unknown>): Promise<Outcome> {
   const started = Date.now();
-  let timer: NodeJS.Timeout | undefined;
-  const ended = work.then(
-    () => ({ settled: true, ms: Date.now() - started }),
+  return work.then(
+    () => ({ ms: Date.now() - started }),
     (error: { status?: number; response?: { code?: string } }) => ({
-      settled: true,
       status: error?.status,
       code: error?.response?.code,
       error,
       ms: Date.now() - started,
     }),
   );
-  const waiting = new Promise<Outcome>((resolve) => {
-    timer = setTimeout(() => resolve({ settled: false, ms: Date.now() - started }), limitMs);
-  });
-  try {
-    return await Promise.race([ended, waiting]);
-  } finally {
-    clearTimeout(timer);
-  }
 }
 
 /**
@@ -160,25 +149,24 @@ describe('the passkey challenge lock on Postgres', () => {
     return n;
   }
 
-  it('answers 429 to a client at its limit at once while another session holds the lock', async () => {
+  it('answers 429 to a client at its limit without waiting for the lock another session holds', async () => {
     await fill('over', MAX_LIVE_CHALLENGES_PER_CLIENT);
     await holdLock();
-    const register = await within(MARGIN_MS, begin('register', 'over'));
-    const login = await within(MARGIN_MS, begin('authenticate', 'over'));
+    // A begin that waited for the lock would end with 503 ChallengeLockBusy after the lock timeout, not with 429.
+    const register = await outcomeOf(begin('register', 'over'));
+    const login = await outcomeOf(begin('authenticate', 'over'));
     expect({ register, login }).toMatchObject({
-      register: { settled: true, status: 429, code: 'ChallengeRateLimited' },
-      login: { settled: true, status: 429, code: 'ChallengeRateLimited' },
+      register: { status: 429, code: 'ChallengeRateLimited' },
+      login: { status: 429, code: 'ChallengeRateLimited' },
     });
-    expect(register.ms).toBeLessThan(MARGIN_MS);
-    expect(login.ms).toBeLessThan(MARGIN_MS);
     // A begin refused before the lock records nothing.
     expect(await begins('over')).toBe(MAX_LIVE_CHALLENGES_PER_CLIENT);
   }, 30_000);
 
   it('answers 503 ChallengeLockBusy within the lock timeout while another session holds the lock', async () => {
     await holdLock();
-    const outcome = await within(LOCK_BOUND_MS + MARGIN_MS, begin('register', 'fresh'));
-    expect(outcome).toMatchObject({ settled: true, status: 503, code: 'ChallengeLockBusy' });
+    const outcome = await outcomeOf(begin('register', 'fresh'));
+    expect(outcome).toMatchObject({ status: 503, code: 'ChallengeLockBusy' });
     expect(outcome.ms).toBeGreaterThanOrEqual(LOCK_BOUND_MS - 100);
     // Nothing was written, and the timeout ended with the transaction: the connection waits without a bound again.
     expect(await source.query('SELECT count(*)::int AS "n" FROM "passkey_challenge"')).toEqual([{ n: 0 }]);
@@ -204,12 +192,9 @@ describe('the passkey challenge lock on Postgres', () => {
       }
       await new Promise((resolve) => setTimeout(resolve, 20));
     }
-    // An unrelated read of another route (for example `authenticate/finish` looking up its challenge).
-    const read = await within(
-      LOCK_BOUND_MS + MARGIN_MS,
-      source.getRepository(PasskeyChallenge).findOneBy({ challenge: 'unknown' }),
-    );
-    expect(read).toMatchObject({ settled: true });
+    // An unrelated read of another route (for example `authenticate/finish` looking up its challenge). Were the pooled
+    // connections kept while the lock is held, it would wait until the test ends.
+    const read = await outcomeOf(source.getRepository(PasskeyChallenge).findOneBy({ challenge: 'unknown' }));
     expect(read.error).toBeUndefined();
   }, 30_000);
 

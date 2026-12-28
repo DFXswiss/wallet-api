@@ -15,6 +15,7 @@ import {
   SelectableUtxo,
   selectCoins,
 } from '../../src/bitcoin/coin-selection';
+import * as coinSelection from '../../src/bitcoin/coin-selection';
 import { walletError } from '../../src/common/wallet-error';
 import { FINAL_SEQUENCE, serializeWithoutWitness, txidFromSerialization } from '../../src/bitcoin/psbt-builder';
 import {
@@ -310,15 +311,21 @@ describe('selection within the bound', () => {
       ...utxo('a', 10_000, 93_000),
       vout: index,
     }));
-    const started = Date.now();
-    expect(walletCode(() => selectWithinPreviousBytes(many, request(1_000_000)))).toEqual({
-      status: 422,
-      code: 'PsbtTooLarge',
-    });
-    const { selection, oversized } = selectWithinPreviousBytes(many, request(50_000));
-    expect(selection.inputs).toHaveLength(6);
-    expect(oversized).toBe(0);
-    expect(Date.now() - started).toBeLessThan(1_000);
+    const selections = jest.spyOn(coinSelection, 'selectCoins');
+    try {
+      expect(walletCode(() => selectWithinPreviousBytes(many, request(1_000_000)))).toEqual({
+        status: 422,
+        code: 'PsbtTooLarge',
+      });
+      expect(selections.mock.calls.length).toBeLessThanOrEqual(2);
+      selections.mockClear();
+      const { selection, oversized } = selectWithinPreviousBytes(many, request(50_000));
+      expect(selection.inputs).toHaveLength(6);
+      expect(oversized).toBe(0);
+      expect(selections.mock.calls.length).toBeLessThanOrEqual(2);
+    } finally {
+      selections.mockRestore();
+    }
   });
 });
 

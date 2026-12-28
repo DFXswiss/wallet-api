@@ -121,15 +121,20 @@ describe('SparkWallets: a silent device does not hold the shared open limiter', 
       log: new MemoryLogger(),
     });
 
-    const started = Date.now();
     await wallets.reconcile();
-    // The sessions come in account order, so all three silent devices are ahead of the victim with one open slot.
-    while (!wallets.openAccounts.includes(VICTIM) && Date.now() - started < LOGIN_TIMEOUT_MS / 2) {
+    // The sessions come in account order, so all three silent devices are ahead of the victim with one open slot. The
+    // victim's wallet opens while no silent device has failed yet: a victim that waited behind a silent device would
+    // open only after that device's login timed out and its wallet was marked failed (counted, not timed).
+    const failedSilent = () =>
+      (store.setWalletState.mock.calls as unknown as [string, { status: string }][]).filter(
+        ([account, state]) => account !== VICTIM && state.status === 'failed',
+      );
+    while (!wallets.openAccounts.includes(VICTIM) && failedSilent().length === 0) {
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
     try {
       expect(wallets.openAccounts).toEqual([VICTIM]);
-      expect(Date.now() - started).toBeLessThan(LOGIN_TIMEOUT_MS / 2);
+      expect(failedSilent()).toEqual([]);
       // Every silent device's login is still waiting, each on its own wallet.
       expect(signRows.pendingLogins()).toEqual(ATTACKERS);
     } finally {
@@ -142,5 +147,6 @@ describe('SparkWallets: a silent device does not hold the shared open limiter', 
       ),
     );
     expect(wallets.openAccounts).toEqual([VICTIM]);
-  });
+    // Longer than a login timeout, so a victim held behind a silent device fails on the count above, not on this limit.
+  }, 4 * LOGIN_TIMEOUT_MS);
 });

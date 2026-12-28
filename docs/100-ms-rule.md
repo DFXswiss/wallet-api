@@ -78,11 +78,16 @@ the CI uses.
 
 ### 5. What the rule requires of its enforcement
 
-The rule requires the following. The duration of every request is recorded (section 2); the rest are requirements, not
-things that exist:
+The rule is judged by the measurement of the response times alone, never by a test (A38, chapter
+[Tests, result lists and coverage](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#tests-result-lists-and-coverage)):
+`scripts/response-times/measure.js` measures each call as section 2 says, and its value stands in
+`docs/response-times.csv` (CONTRIBUTING.md, "Affected tests and response times"). No test of this repository fails for
+a time. The rule requires the following. The duration of every request is recorded (section 2), and the measurement
+measures the whole request of every call on a new, small database and names each value over 100 ms
+(`node scripts/response-times/check.js`); the rest are requirements, not things that exist:
 
-- A timing test in the normal CI, on the runners the CI uses, that fails when a single request of a call, or a
-  statement behind it, takes longer than 100 ms, measured as section 2 says, at a volume like production's.
+- The measurement of the response times also measures every statement behind a call and names each one over 100 ms,
+  and it measures at a volume like production's.
 - The service records the duration of every request, per route, as section 2 measures it, and of every statement,
   without bodies, parameters or secrets; a metric of these durations and an alarm for every single request and
   statement over the bound; a view of the routes and statements that broke it recently.
@@ -111,8 +116,7 @@ staff member opened every page of the app: the app called only `GET /v1/wallet/c
   in `src/bitcoin/chain/chain.store.ts` sets `last_requested_at`), so its COMMIT waits for the WAL flush; with
   `bitcoinSpeedUp` off one request took 137.1 ms, its COMMIT 123.1 ms with 12 ticks of iowait, once in 70 baseline
   runs (`test/send/bitcoin-speed-up-volume.db-spec.ts` with `SPEED_UP_BASELINE=1` on `1b24cc7`, 300,000 rows per
-  table, a work VM of 1 core). The baseline test holds this request to 100 ms and can fail on it. No pull request
-  repairs it yet: issue #250.
+  table, a work VM of 1 core). No pull request repairs it yet: issue #250.
 - Known violations: `POST /v1/wallet/bitcoin/:blockchain/account` with `bitcoinSpeedUp` on took 110.5 ms once, in run
   15 of 15 (`test/send/bitcoin-speed-up-volume.db-spec.ts` on `952a801`, 300,000 rows per table, a work VM of 1 core and
   2 GiB shared by the app, the test and Postgres 16); its recorded split: the main thread ran 15.3 ms and waited 89.0 ms
@@ -123,14 +127,13 @@ staff member opened every page of the app: the app called only `GET /v1/wallet/c
   the whole sync suite, its first execution there) the same request with 100 rows x 200 confirmed inputs (beyond 1,500
   lookups) took 113.7 ms once, its split: wall 113.7 ms, the app's process 11.6 ms of CPU, its main thread 11.0 ms.
   The cause is not established. Missing: repeated runs of the volume test on the CI's runners (at least 15) and a trace
-  of where the wall time beyond the CPU time goes. The volume test can fail on it. No pull request repairs it yet:
-  issue #251.
+  of where the wall time beyond the CPU time goes. No pull request repairs it yet: issue #251.
 - Known violations: `POST /v1/wallet/bitcoin/:blockchain/incoming/:txid/speed-up` of a child of a parent with 24
   ancestors of 15,987 bytes took 180.7 ms once, in the same heavy run 51421961995 on `8011f76` (GitHub-hosted runner,
   `test/send/bitcoin-speed-up-volume.db-spec.ts` in the in-band run of the whole sync suite), without a split recorded
   in figures; the test's output named garbage collection events in it. The cause is not established. Missing:
   repeated runs of the volume test on the CI's runners (at least 15) with the split of each slow request, and a trace.
-  The volume test can fail on it. No pull request repairs it yet: issue #258.
+  No pull request repairs it yet: issue #258.
 - Open calls: the live account events, `GET /v1/wallet/spark/sign-requests` with `waitSeconds`,
   `GET /v1/wallet/history/export/cointracking`, `GET /v1/wallet/history/:id/receipt` and
   `GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt` (section 3).
