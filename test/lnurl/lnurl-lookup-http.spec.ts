@@ -203,6 +203,7 @@ describe('POST and GET /v1/wallet/lnurl/lookups', () => {
     const { app, call, store } = await start();
     try {
       const reads = () => store.lookup.mock.calls.length;
+      const lookup = jest.spyOn(app.get(LnurlLookupService), 'lookup');
       const gone = new AbortController();
       const request = fetch(
         `${(await app.getUrl()).replace('[::1]', '127.0.0.1')}/v1/wallet/lnurl/lookups/${ID}?waitSeconds=20`,
@@ -217,7 +218,8 @@ describe('POST and GET /v1/wallet/lnurl/lookups', () => {
       expect(reads()).toBeGreaterThanOrEqual(2);
       gone.abort();
       await request;
-      await new Promise((resolve) => setTimeout(resolve, 600));
+      // The wait ends whenever the server notices the disconnect; one that ignores it goes on past the jest timeout.
+      expect(await lookup.mock.results[0].value).toMatchObject({ id: ID, status: 'pending' });
       const after = reads();
       await new Promise((resolve) => setTimeout(resolve, 600));
       expect(reads()).toBe(after);
