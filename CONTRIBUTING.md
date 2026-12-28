@@ -1597,6 +1597,8 @@ Interpretation (the owner may correct it):
 - A feature switch never differs between `stg.ts` and `prd.ts` for want of a provider (section "Staging equals
   Production"): a provider that is absent on Develop or Staging is covered by its mock or simulator, never by a switch
   that differs; Staging must reach the mock where Production reaches the real provider.
+- Prices: while neither `WALLET_PRICE_URL` nor `WALLET_PRICE_HISTORY_URL` is set, the sync service of Develop and
+  Staging runs its price jobs on the price simulator (docs/sync-service.md, "Price simulator"); Production never runs it.
 
 Where this repository still differs from this rule (each deviation is fixed in a pull request of its own; the pull
 request that added this section changed no behaviour):
@@ -1610,9 +1612,6 @@ request that added this section changed no behaviour):
 - Deviation: while `SYNC_BITCOIN_BLOCKCHAINS` is empty the sync service syncs no blockchain, so where the family
   `bitcoin` is on, the Bitcoin routes have no chain data for want of a configured index. Recommendation: every hosted
   environment syncs `Bitcoin` and `BitcoinMutinynet` (docs/sync-service.md, "Mutinynet").
-- Prices follow the rule: while neither `WALLET_PRICE_URL` nor `WALLET_PRICE_HISTORY_URL` is set, the sync service of
-  Develop and Staging runs its price jobs on the price simulator (docs/sync-service.md, "Price simulator"), and
-  Production, which never runs it, asks the real price source through the price proxy (DFXswiss/pricing-proxy).
 - Approved deviation: Spark runs on mainnet on every deployed server (README.md, "Spark addresses";
   docs/sync-service.md, "Spark"). While `walletFamilies.spark` is on, the sync service of Develop, Staging and
   Production alike runs the Breez SDK on mainnet with `SPARK_BREEZ_API_KEY`, and refuses to start its Spark part

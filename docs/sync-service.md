@@ -250,10 +250,13 @@ instead of a source, and the service logs `prices are simulated`. It answers in 
 the time alone: the current price of the minute in chf, eur, and usd, and a series at the steps of each period (five
 years for `max`), so the chart and the current price agree. It opens no connection, keeps no state, and needs no variable
 or key. The prices are invented and follow no market. The jobs write them to the same tables, so a new wallet has its
-total within a minute of the start of the service.
+total within about a minute.
+
+Every amount converted between fiat and sats there uses the invented price. Where Spark runs on mainnet, a payment
+entered in fiat therefore moves real sats whose market value is not the amount entered.
 
 Both price URLs set on `dev` or `stg` turn the simulator off. Points and prices it has already stored stay: `price_tick`
-takes no change, and a series keeps its past steps until they leave its period.
+takes no change, a series keeps its past steps until they leave its period, and the series `all` keeps them for good.
 
 `prd` never runs the simulator (CONTRIBUTING.md: Production must never reach a mock or a simulator).
 
@@ -1023,7 +1026,8 @@ last Dockerfile stage and the release workflows).
   only the Spark module is replaced (`hermeticModules`): the spark family is on, its loader is the simulator's, and its
   wallets read leaves from the simulator (`leafStore` and `claimLeaves`, see "Leaves" below). What
   the other modules reach is what their variables name; a harness points them at its own mocks or leaves them unset,
-  and then they stay off as on a deployed server. It refuses `ENVIRONMENT=prd` and a set
+  and then they stay off as on a deployed server, except the prices, which run on the price simulator on `dev` and
+  `stg` (section "Price simulator"). It refuses `ENVIRONMENT=prd` and a set
   `SPARK_BREEZ_API_KEY` before any connection and then exits with code 1; its Spark module refuses the same once more.
   `readSparkSyncConfig` keeps requiring the key: the harness itself supplies `HERMETIC_BREEZ_KEY_PLACEHOLDER`, which
   names no key and which the simulator ignores.
