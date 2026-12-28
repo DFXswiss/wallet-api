@@ -1020,6 +1020,55 @@ describe('GET /v1/wallet/spark/send/:id with a wait, with the real service', () 
   });
 });
 
+// A client that goes while the guards still run closes its connection before the route listens for `close`: the route
+// sees the destroyed socket when the wait starts and does not wait.
+describe('GET /v1/wallet/spark/send/:id when the client has gone before the wait starts', () => {
+  let app: INestApplication;
+  let baseUrl: string;
+  const store = { send: jest.fn(), sendVersion: jest.fn() };
+  const sockets: { destroyed: boolean }[] = [];
+  const client = { controller: new AbortController() };
+  // The session check of the guard: the client goes, and the guard ends only once the server's socket is closed.
+  const accounts = {
+    requireAccountId: jest.fn(async () => {
+      client.controller.abort();
+      while (!sockets.every((socket) => socket.destroyed)) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      return ACCOUNT;
+    }),
+  };
+
+  beforeAll(async () => {
+    const service = new SparkService(store as unknown as SparkStore, featuresWith({}));
+    ({ app, baseUrl } = await start(allFamiliesOn(), service as unknown as FakeService, accounts));
+    app.getHttpServer().on('connection', (socket: { destroyed: boolean }) => sockets.push(socket));
+  });
+  afterAll(() => app?.close());
+
+  it('answers at once without reading a version', async () => {
+    const read = new Promise<void>((resolve) =>
+      store.send.mockImplementation(async () => {
+        resolve();
+        return { id: ID, status: 'prepared', destination: VALID_SPARK_ADDRESS };
+      }),
+    );
+    const pending = request(
+      baseUrl,
+      'GET',
+      `/v1/wallet/spark/send/${ID}?waitSeconds=20&knownStatus=prepared`,
+      undefined,
+      true,
+      client.controller.signal,
+    );
+    await expect(pending).rejects.toThrow();
+    await read;
+    expect(accounts.requireAccountId).toHaveBeenCalledTimes(1);
+    expect(store.send).toHaveBeenCalledTimes(1);
+    expect(store.sendVersion).not.toHaveBeenCalled();
+  });
+});
+
 // The routes #218 added to the one Spark wallet: the list of sends, a renewal, a confirmation and a send of an LNURL
 // lookup, each by the network of its send (README.md, "Wallet networks").
 describe.each<[string, Record<string, boolean>]>([

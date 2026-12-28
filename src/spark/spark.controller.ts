@@ -41,7 +41,9 @@ import { SparkService } from './spark.service';
 
 /** A signal of a long poll that turns `aborted` when the client has gone before the answer was written. */
 function clientGone(response: Response): { aborted: boolean } {
-  const signal = { aborted: false };
+  // A client that went while the guards ran closed its connection before this listener existed: its socket is
+  // destroyed already.
+  const signal = { aborted: Boolean(response.socket?.destroyed) };
   // `close` also follows a normal answer; only a close before the answer was written means the client has gone.
   response.on('close', () => {
     if (!response.writableFinished) {
@@ -193,7 +195,8 @@ export class SparkController {
   /**
    * With `waitSeconds` and `knownStatus` a long poll (`SparkService.awaitSend`): it answers as soon as the send changes.
    * After a wait the checks run in the order of the guards and the route without a wait: the switches (after every
-   * read), the session, the send (404), the network of the send; so each answers as it would at once.
+   * read), the session, the send (404), the network of the send; so each answers as it would at once. A client that went
+   * while the guards ran does not wait: the route answers as without the values and polls nothing.
    */
   @Get('send/:id')
   async send(
@@ -203,13 +206,16 @@ export class SparkController {
     @Query() query: SparkSendQueryDto,
   ) {
     const accountId = request.walletAccountId as string;
-    if (query.waitSeconds === undefined || query.knownStatus === undefined) {
+    const signal =
+      query.waitSeconds === undefined || query.knownStatus === undefined ? undefined : clientGone(response);
+    // A client that went while the guards ran gets no wait: the route answers as at once and polls nothing.
+    if (!signal || signal.aborted) {
       const view = await this.spark.send(accountId, id);
       this.refuseSwitchedOff(storedSendNetwork(view.destination));
       return view;
     }
-    return this.spark.awaitSend(accountId, id, query.knownStatus, Number(query.waitSeconds), {
-      signal: clientGone(response),
+    return this.spark.awaitSend(accountId, id, query.knownStatus as string, Number(query.waitSeconds), {
+      signal,
       checkSwitches: () => this.networks.assertServed(SPARK_WALLET_NETWORKS),
       recheck: async () => {
         await this.sessions.requireAccountId(readBearerToken(request) as string);
