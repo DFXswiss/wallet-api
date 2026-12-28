@@ -1069,9 +1069,8 @@ describe('submit into the outbox', () => {
       httpStatus: 202,
       body: { status: 'queued', alreadySubmitted: true },
     });
-    expect((store.prepared.get(payment.prepareId) as { expiresAt: Date }).expiresAt.getTime()).toBeGreaterThan(
-      Date.now(),
-    );
+    // The lookup did not end the payment: its expiry is the one the prepare answered.
+    expect(store.prepared.get(payment.prepareId)?.expiresAt).toEqual(new Date(payment.expiresAt));
   });
 
   it('answers a signed submit 404 when its prepare was swept while it waited for the lock, and queues nothing', async () => {
