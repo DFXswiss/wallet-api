@@ -293,7 +293,7 @@ The time limits keep every run of a pull request or a push, waiting included, un
 - `auto-release-pr.yaml` waits for its own run in progress (a newer run replaces a waiting one): 4 minutes, so wait and
   run end within 8 minutes.
 - `ensure-branches.yml`: 5 minutes; a newer push to `main` cancels the older run, the newer one does the same work.
-- `breez-lnurl-image.yml`: check 5 minutes, build 45 minutes, publish 10 minutes. It compiles the Breez LNURL server with
+- `breez-lnurl-image.yml`: check 5 minutes, build 30 minutes, publish 10 minutes. It compiles the Breez LNURL server with
   its release profile, only when a push to `develop` changes `docker/breez-lnurl/` or the workflow and the revision tag is
   not published yet ([docs/release-image.md](docs/release-image.md), "Image of the Breez LNURL server").
 
