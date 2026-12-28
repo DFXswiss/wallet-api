@@ -1,3 +1,4 @@
+import { Socket } from 'node:net';
 import { DataSource } from 'typeorm';
 import { BITCOIN_NETWORKS } from '../../../src/bitcoin/bitcoin-network';
 import {
@@ -26,7 +27,12 @@ import {
   QUARANTINE_TIMEOUT_SECONDS,
 } from '../../../src/sync/bitcoin/bitcoin-store';
 import { HistoryItem, electrumStatus, scripthash } from '../../../src/sync/bitcoin/chain-data';
-import { ElectrumTimeoutError } from '../../../src/sync/bitcoin/electrum-client';
+import {
+  Connector,
+  ElectrumClient,
+  ElectrumTimeoutError,
+  socketConnector,
+} from '../../../src/sync/bitcoin/electrum-client';
 import { ElectrumConnection, SUBSCRIPTIONS_AT_ONCE } from '../../../src/sync/bitcoin/electrum-connection';
 import { SyncDatabase } from '../../../src/sync/database';
 import { SyncMetrics } from '../../../src/sync/metrics';
@@ -60,6 +66,17 @@ function syncRoleDatabase(): SyncDatabase {
 /** Polls until the check holds; no deadline of its own, and it ends with the test (test/support/poll.ts). */
 const until = (check: () => boolean | Promise<boolean>) => pollUntil(check);
 
+/** What the tests see of a client's request timer. */
+type TimedClient = {
+  pending: Map<number, { method: string; params: readonly unknown[]; timer?: NodeJS.Timeout }>;
+  requestTimeoutMs: number;
+  socket: Socket;
+  startHeadTimer(): void;
+};
+
+/** Connects without the short request timeout of these tests, which bounds the connect as well. */
+const connector: Connector = (endpoint) => socketConnector(endpoint, 60_000);
+
 describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
   let source: DataSource;
   let db: SyncDatabase;
@@ -91,16 +108,87 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       `UPDATE "btc_watched_address" SET "next_retry_at" = now() - interval '1 second' WHERE "address" = $1`,
       [address],
     );
-  /** Seconds from now to the end of the address's quarantine. */
-  const pauseSeconds = async (address: string) =>
-    Number(
-      (
-        await one<{ seconds: string }>(
-          `SELECT extract(epoch FROM "next_retry_at" - now()) AS "seconds" FROM "btc_watched_address" WHERE "address" = $1`,
-          [address],
-        )
-      ).seconds,
-    );
+  /** The time of the database's clock when the test began. */
+  let testStart: Date;
+  /** Whether the quarantine of the address ends `seconds` after a moment of this test. */
+  const quarantinedFor = async (address: string, seconds: number) =>
+    (
+      await one<{ holds: boolean }>(
+        `SELECT "next_retry_at" BETWEEN $2::timestamptz + make_interval(secs => $3)
+           AND clock_timestamp() + make_interval(secs => $3) AS "holds"
+         FROM "btc_watched_address" WHERE "address" = $1`,
+        [address, testStart, seconds],
+      )
+    ).holds;
+
+  /** The connections whose request the server holds back until `release`, and the answers it then gives. */
+  const held = new Set<Socket>();
+  const releases: (() => void)[] = [];
+  /**
+   * An answer the server holds back until `release`: only such a request times out, and, on a serial server, a request
+   * of another connection behind it that the test named with `timesOutBehindHeld`.
+   */
+  const hold = (socket: Socket, answer: () => unknown) =>
+    new Promise((resolve) => {
+      held.add(socket);
+      releases.push(() => {
+        held.delete(socket);
+        resolve(answer());
+      });
+    });
+  const release = () => releases.splice(0).forEach((end) => end());
+  /** Requests (method and scripthash) that time out while they wait behind a held request of another connection. */
+  const behindHeld: { method: string; hash: string }[] = [];
+  const timesOutBehindHeld = (method: string, hash: string) => behindHeld.push({ method, hash });
+  /** While set, no held request times out yet: the test lets it time out by clearing it. */
+  let heldTimeoutsWait = false;
+  /**
+   * Whether the server holds back the oldest open request of the client: the held request itself, or one the test
+   * named behind it. A reconnect handshake or a resubscription that merely queues behind a held request waits.
+   */
+  const holdsBack = (client: TimedClient, head: { method: string; params: readonly unknown[] }) =>
+    mock.silent.has(head.method) ||
+    [...held].some((socket) => !socket.destroyed && socket.remotePort === client.socket.localPort) ||
+    (mock.serial &&
+      held.size > 0 &&
+      behindHeld.some(({ method, hash }) => method === head.method && hash === head.params[0]));
+  /**
+   * Lets the request timeout end only a request the server holds back: one that is merely slow on a busy machine waits
+   * on (A38: a test never fails for a time). Answers that are on their way when the time is up are read first. The
+   * client has no public setting that decides per request whether its timer ends it (only one fixed duration), so this
+   * wraps its head timer.
+   */
+  const timeOnlyHeldRequests = () => {
+    const client = ElectrumClient.prototype as unknown as TimedClient;
+    const startHeadTimer = client.startHeadTimer;
+    return jest.spyOn(client, 'startHeadTimer').mockImplementation(function (this: TimedClient) {
+      const [entry] = this.pending;
+      if (!entry || entry[1].timer) {
+        return;
+      }
+      const [id, head] = entry;
+      const expire = () => {
+        if (this.pending.get(id) !== head) {
+          return;
+        }
+        if (heldTimeoutsWait || !holdsBack(this, head)) {
+          wait(5);
+          return;
+        }
+        // The client's own timer ends the request, now without a further wait.
+        const requestTimeoutMs = this.requestTimeoutMs;
+        head.timer = undefined;
+        this.requestTimeoutMs = 0;
+        startHeadTimer.call(this);
+        this.requestTimeoutMs = requestTimeoutMs;
+      };
+      const wait = (ms: number) => {
+        head.timer = setTimeout(() => setImmediate(expire), ms);
+      };
+      wait(this.requestTimeoutMs);
+    });
+  };
+  let timers: jest.SpyInstance;
 
   /** How many blocks the node behind the mock index is ahead of it. */
   let nodeAhead: number;
@@ -145,6 +233,12 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         '"btc_wallet_descriptor", "btc_block", "btc_chain_tip", "btc_fee_estimate", "btc_address_request", ' +
         '"btc_address_owner", "btc_probe_turn"',
     );
+    testStart = (await one<{ now: Date }>(`SELECT clock_timestamp() AS "now"`)).now;
+    timers = timeOnlyHeldRequests();
+    held.clear();
+    releases.length = 0;
+    behindHeld.length = 0;
+    heldTimeoutsWait = false;
     histories.clear();
     unspent.clear();
     txs.clear();
@@ -194,7 +288,8 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       sync,
       log,
       metrics,
-      { requestTimeoutMs: 1000, pingIntervalMs: 10_000, minBackoffMs: 10, maxBackoffMs: 20 },
+      { requestTimeoutMs: 1000, pingIntervalMs: 60_000, minBackoffMs: 10, maxBackoffMs: 20 },
+      connector,
     );
   });
 
@@ -202,6 +297,7 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
     await connection.stop();
     await mock.close();
     await db.close();
+    timers.mockRestore();
   });
 
   const connect = async () => {
@@ -969,12 +1065,12 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         failed_attempts: 1,
         last_error: 'ElectrumError: history too large',
       });
-      expect(await pauseSeconds(address)).toBeCloseTo(QUARANTINE_MIN_SECONDS, -1);
+      expect(await quarantinedFor(address, QUARANTINE_MIN_SECONDS)).toBe(true);
       // A successful read after the pause does not reset the count: the refused subscription doubles the pause.
       await endQuarantine(address);
       await sync.syncAddresses();
       expect(await watched(address)).toMatchObject({ status: 'error', failed_attempts: 2 });
-      expect(await pauseSeconds(address)).toBeCloseTo(2 * QUARANTINE_MIN_SECONDS, -1);
+      expect(await quarantinedFor(address, 2 * QUARANTINE_MIN_SECONDS)).toBe(true);
       expect(mock.connections).toBe(2);
     });
 
@@ -1069,7 +1165,7 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         last_error: expect.stringContaining('unknown transaction'),
       });
       expect(await watched(other)).toMatchObject({ status: 'synced' });
-      expect(await pauseSeconds(address)).toBeCloseTo(QUARANTINE_MIN_SECONDS, -1);
+      expect(await quarantinedFor(address, QUARANTINE_MIN_SECONDS)).toBe(true);
       expect(
         metrics.get('wallet_sync_bitcoin_address_syncs_total', { blockchain: 'BitcoinRegtest', result: 'error' }),
       ).toBe(1);
@@ -1086,7 +1182,7 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       await endQuarantine(address);
       await sync.syncAddresses();
       expect(await watched(address)).toMatchObject({ failed_attempts: 2 });
-      expect(await pauseSeconds(address)).toBeCloseTo(2 * QUARANTINE_MIN_SECONDS, -1);
+      expect(await quarantinedFor(address, 2 * QUARANTINE_MIN_SECONDS)).toBe(true);
       // A successful sync ends the quarantine.
       histories.set(hashOf(0, 0), []);
       await endQuarantine(address);
@@ -1101,7 +1197,7 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       await source.query(`UPDATE "btc_watched_address" SET "failed_attempts" = 40`);
       histories.set(hashOf(0, 0), [{ tx_hash: 'ab'.repeat(32), height: 0 }]);
       await sync.syncAddresses();
-      expect(await pauseSeconds(address)).toBeCloseTo(QUARANTINE_MAX_SECONDS, -1);
+      expect(await quarantinedFor(address, QUARANTINE_MAX_SECONDS)).toBe(true);
     });
 
     it('fails the run, not the address, when the database fails', async () => {
@@ -1153,20 +1249,36 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       await connect();
       const addresses = [0, 1, 2].map((index) => account.address(0, index));
       await insertAddresses(...addresses);
-      // Each address takes a while at the server.
-      mock.handlers['blockchain.scripthash.get_history'] = () =>
-        new Promise((resolve) => setTimeout(() => resolve([]), 150));
+      // The second address is still read, outside the chain lock, until the tip run is done.
+      let tipDone: () => void = () => undefined;
+      const afterTip = new Promise<void>((resolve) => (tipDone = resolve));
+      const transactions = BitcoinStore.prototype.transactions;
+      let started = 0;
+      const spy = jest.spyOn(BitcoinStore.prototype, 'transactions').mockImplementation(async function (
+        this: BitcoinStore,
+        txids: readonly string[],
+      ) {
+        if (++started === 2) {
+          await afterTip;
+        }
+        return transactions.call(this, txids);
+      });
       const reads = () => mock.calls.filter((call) => call.method === 'blockchain.scripthash.get_history').length;
       let runDone = false;
       const run = sync.syncAddresses().then(() => {
         runDone = true;
       });
-      await until(() => reads() === 1);
-      await sync.syncTip();
-      // The tip waited for one address at most, not for the whole run.
-      expect(runDone).toBe(false);
-      expect(reads()).toBeLessThan(3);
-      expect(await one(`SELECT "height" FROM "btc_chain_tip"`)).toEqual({ height: 100 });
+      try {
+        await until(() => started === 2);
+        await sync.syncTip();
+        // The tip waited for one address at most, not for the whole run.
+        expect(runDone).toBe(false);
+        expect(reads()).toBeLessThan(3);
+        expect(await one(`SELECT "height" FROM "btc_chain_tip"`)).toEqual({ height: 100 });
+      } finally {
+        tipDone();
+        spy.mockRestore();
+      }
       await run;
       for (const address of addresses) {
         expect(await watched(address)).toMatchObject({ status: 'synced' });
@@ -1882,8 +1994,8 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         split,
         log,
         metrics,
-        { requestTimeoutMs, pingIntervalMs: 10_000, minBackoffMs: 10, maxBackoffMs: 20 },
-        undefined,
+        { requestTimeoutMs, pingIntervalMs: 60_000, minBackoffMs: 10, maxBackoffMs: 20 },
+        connector,
         role,
       );
 
@@ -1915,13 +2027,11 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       probeConnection.start();
       await until(() => addressConnection.connected && probeConnection.connected);
     };
-    /** Answers the history of these scripthashes only after the request timeout, like electrs on a huge history. */
+    /** Holds back the history of these scripthashes past the request timeout, like electrs on a huge history. */
     const slow = (...hashes: string[]) => {
       const history = mock.handlers['blockchain.scripthash.get_history'];
       mock.handlers['blockchain.scripthash.get_history'] = (params, socket) =>
-        hashes.includes(params[0] as string)
-          ? new Promise((resolve) => setTimeout(() => resolve([]), 5 * TIMEOUT))
-          : history(params, socket);
+        hashes.includes(params[0] as string) ? hold(socket, () => []) : history(params, socket);
     };
     const historyReads = (hash: string) =>
       mock.calls.filter((call) => call.method.endsWith('get_history') && call.params[0] === hash).length;
@@ -1997,13 +2107,13 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       const slowHashes = Array.from({ length: 3 }, (_, index) => hashOf(0, index));
       await insertAddresses(...slowHashes.map((_, index) => account.address(0, index)));
       slow(...slowHashes);
-      // The refusal is booked only after half a timeout, by when the probe has reconnected (backoff 10 ms).
+      // The refusal is booked only once the probe has reconnected.
       const refuse = BitcoinStore.prototype.refuseAfterHistoryTimeout;
       const later = jest.spyOn(BitcoinStore.prototype, 'refuseAfterHistoryTimeout').mockImplementation(async function (
         this: BitcoinStore,
         address: string,
       ) {
-        await new Promise((resolve) => setTimeout(resolve, TIMEOUT / 2));
+        await until(() => probeConnection.connected);
         return refuse.call(this, address);
       });
       try {
@@ -2037,15 +2147,23 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       }
       const history = mock.handlers['blockchain.scripthash.get_history'];
       slow(hashOf(0, 1));
-      // The timeout reaches the pass only after the address connection has reconnected.
+      // The timeout reaches the pass only after the address connection has reconnected and resubscribed both addresses
+      // (a resubscription still open would hold the next run's decision).
       const request = addressConnection.request.bind(addressConnection);
+      const hash = hashOf(0, 1);
+      const subscribes = () =>
+        mock.calls.filter((call) => call.method === 'blockchain.scripthash.subscribe' && call.params[0] === hash)
+          .length;
+      const subscribedBefore = subscribes();
       const reconnected = jest
         .spyOn(addressConnection, 'request')
         .mockImplementation(async (method: string, params?: readonly unknown[]) => {
           try {
             return await request(method, params);
           } catch (error) {
-            await until(() => addressConnection.connected);
+            await until(
+              () => subscribes() > subscribedBefore && addressConnection.connected && !addressConnection.resubscribing,
+            );
             throw error;
           }
         });
@@ -2103,6 +2221,11 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         }
         return history(params, socket);
       };
+      const hash = hashOf(0, 0);
+      const subscribes = () =>
+        mock.calls.filter((call) => call.method === 'blockchain.scripthash.subscribe' && call.params[0] === hash)
+          .length;
+      const subscribedBefore = subscribes();
       await expect(split.syncAddresses()).rejects.toThrow('Electrum connection closed');
       const written = await source.query(
         `SELECT "scripthash" FROM "btc_watched_address"
@@ -2111,7 +2234,16 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       );
       expect(written).toHaveLength(1);
       mock.handlers['blockchain.scripthash.get_history'] = history;
-      await until(() => connection.connected && addressConnection.connected && probeConnection.connected);
+      // The connections are open again and the address connection has resubscribed its confirmed address (a
+      // resubscription still open would hold the batch of the next run).
+      await until(
+        () =>
+          subscribes() > subscribedBefore &&
+          connection.connected &&
+          addressConnection.connected &&
+          probeConnection.connected &&
+          !addressConnection.resubscribing,
+      );
       // Confirmed in the database, so the next run subscribes it; no address stays synced but unsubscribed.
       await split.syncAddresses();
       expect(addressConnection.isSubscribed(written[0].scripthash)).toBe(true);
@@ -2124,10 +2256,20 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       const addresses = Array.from({ length: 6 }, (_, index) => account.address(0, index));
       await insertAddresses(...addresses);
       await split.syncAddresses();
-      // Each subscription takes half the timeout; one at a time, the six take three timeouts.
+      // Each subscription takes half the timeout; one at a time, the six take three timeouts. When an answer goes out,
+      // the subscriptions that arrived but are not answered yet are counted, this one included.
       const original = mock.handlers['blockchain.scripthash.subscribe'];
+      const arrived = () => mock.calls.filter((call) => call.method === 'blockchain.scripthash.subscribe').length;
+      let answered = arrived();
+      let most = 0;
       mock.handlers['blockchain.scripthash.subscribe'] = (params, socket) =>
-        new Promise((resolve) => setTimeout(() => resolve(original(params, socket)), TIMEOUT / 2));
+        new Promise((resolve) =>
+          setTimeout(() => {
+            most = Math.max(most, arrived() - answered);
+            answered++;
+            resolve(original(params, socket));
+          }, TIMEOUT / 2),
+        );
       const sockets = mock.connections;
       mock.dropAll();
       // The three connections are opened again; the address connection resubscribes all six, one at a time.
@@ -2136,6 +2278,7 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       // None blamed, no further reconnect.
       await new Promise((resolve) => setTimeout(resolve, 2 * TIMEOUT));
       expect(mock.connections).toBe(sockets + 3);
+      expect(most).toBe(1);
       await split.syncAddresses();
       expect(
         await source.query(
@@ -2192,9 +2335,7 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         // on the timeout would wait behind it and time out as well.
         const history = mock.handlers['blockchain.scripthash.get_history'];
         mock.handlers['blockchain.scripthash.get_history'] = (params, socket) =>
-          params[0] === hashOf(0, 0)
-            ? new Promise((resolve) => setTimeout(() => resolve([]), 3_000))
-            : history(params, socket);
+          params[0] === hashOf(0, 0) ? hold(socket, () => []) : history(params, socket);
 
         await expect(split.syncAddresses()).resolves.toBeUndefined();
         // Only the one before the read of the requested address, none after its timeout.
@@ -2206,21 +2347,22 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       });
 
       it('reads a requested address over the history bound with one lookup, so the chain is answered in time', async () => {
-        // A lookup takes 700 ms: one fits into the chain connection's timeout (1000 ms), two do not.
+        // A lookup takes 700 ms; the server holds back a second lookup of the address (its unspent outputs).
         const LOOKUP = 700;
         probeConnection = open('probe', 3 * LOOKUP);
         await connectAll();
         mock.serial = true;
         const address = account.address(0, 0);
         await insertAddresses(address);
-        const lookup = (answer: unknown) => new Promise((resolve) => setTimeout(() => resolve(answer), LOOKUP));
         const tooLong = Array.from({ length: MAX_REQUESTED_ADDRESS_HISTORY + 1 }, () => ({ tx_hash: '00', height: 0 }));
         const history = mock.handlers['blockchain.scripthash.get_history'];
         const listUnspent = mock.handlers['blockchain.scripthash.listunspent'];
         mock.handlers['blockchain.scripthash.get_history'] = (params, socket) =>
-          params[0] === hashOf(0, 0) ? lookup(tooLong) : history(params, socket);
+          params[0] === hashOf(0, 0)
+            ? new Promise((resolve) => setTimeout(() => resolve(tooLong), LOOKUP))
+            : history(params, socket);
         mock.handlers['blockchain.scripthash.listunspent'] = (params, socket) =>
-          params[0] === hashOf(0, 0) ? lookup([]) : listUnspent(params, socket);
+          params[0] === hashOf(0, 0) ? hold(socket, () => []) : listUnspent(params, socket);
 
         const run = split.syncAddresses();
         // Awaited below; a failure before that must not end the test process.
@@ -2228,8 +2370,9 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         await until(() => historyReads(hashOf(0, 0)) === 1);
         // A read that sends the unspent outputs together with the history has both at the server by now.
         await new Promise((resolve) => setTimeout(resolve, 50));
-        // The fees wait for the lookup the server is busy with, and only for that one: behind two lookups they would
-        // run past the chain connection's timeout and fail.
+        // The fees wait for the lookup the server is busy with, and only for that one. Behind the held second lookup
+        // they would never be answered: their request is neither held back nor named, so it does not time out, and the
+        // test would end on its own timeout.
         await expect(split.syncFees()).resolves.toBeUndefined();
         await expect(run).resolves.toBeUndefined();
         expect(await watched(address)).toMatchObject({ status: 'error', last_error: HISTORY_TOO_LONG });
@@ -2239,19 +2382,40 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         expect(disconnects('chain')).toBeUndefined();
       });
 
-      /** A lookup the server needs 3 s for: longer than the address timeouts (200 ms) and the chain's (1000 ms). */
-      const LOOKUP = 3_000;
-      /** Answers `method` for this scripthash only after {@link LOOKUP}; with `serial`, every other request waits too. */
+      /** Holds back `method` for this scripthash until `idle`; with `serial`, every other request waits too. */
       const slowFor = (method: string, hash: string) => {
         const original = mock.handlers[method];
         mock.handlers[method] = (params, socket) =>
-          params[0] === hash
-            ? new Promise((resolve) => setTimeout(() => resolve(original(params, socket)), LOOKUP))
-            : original(params, socket);
+          params[0] === hash ? hold(socket, () => original(params, socket)) : original(params, socket);
       };
-      /** Waits until the server has finished every lookup, also abandoned ones, and every connection is open. */
+      /**
+       * Lets the server finish every lookup, also abandoned ones, and waits until every connection is open and has
+       * resubscribed (a reconnect behind a held request waits for its release).
+       */
       const idle = () =>
-        until(() => !mock.busy && connection.connected && addressConnection.connected && probeConnection.connected);
+        until(() => {
+          release();
+          return (
+            !mock.busy &&
+            connection.connected &&
+            addressConnection.connected &&
+            probeConnection.connected &&
+            !connection.resubscribing &&
+            !addressConnection.resubscribing &&
+            !probeConnection.resubscribing
+          );
+        });
+      /** The server answers the subscriptions of these scripthashes only once the function this answers is called. */
+      const holdSubscriptions = (hashes: string[]) => {
+        const subscribe = mock.handlers['blockchain.scripthash.subscribe'];
+        let open: () => void = () => undefined;
+        const opened = new Promise<void>((resolve) => (open = resolve));
+        mock.handlers['blockchain.scripthash.subscribe'] = (params, socket) =>
+          hashes.includes(params[0] as string)
+            ? opened.then(() => subscribe(params, socket))
+            : subscribe(params, socket);
+        return open;
+      };
       const subscriptionsOf = (hash: string) =>
         mock.calls.filter((call) => call.method === 'blockchain.scripthash.subscribe' && call.params[0] === hash)
           .length;
@@ -2273,6 +2437,7 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         const before = controlRequests();
         expect(before).toBe(2);
         // A payment to the good address while the server is still busy: its read waits behind the lookup and times out.
+        timesOutBehindHeld('blockchain.scripthash.get_history', hashOf(0, 0));
         const funding = fundingTx([[good, 5_000n]]);
         addTx(funding);
         histories.set(hashOf(0, 0), [{ tx_hash: funding.txid, height: 0 }]);
@@ -2316,7 +2481,7 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
           failed_attempts: 1,
           last_error: 'ElectrumTimeoutError: Electrum blockchain.scripthash.subscribe timed out',
         });
-        expect(await pauseSeconds(address)).toBeCloseTo(QUARANTINE_TIMEOUT_SECONDS, -1);
+        expect(await quarantinedFor(address, QUARANTINE_TIMEOUT_SECONDS)).toBe(true);
         await idle();
         await expect(split.syncAddresses()).resolves.toBeUndefined();
         expect(subscriptionsOf(hashOf(0, 0))).toBe(1);
@@ -2333,7 +2498,7 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         slowFor('blockchain.scripthash.subscribe', hashOf(0, 0));
         // The connections are opened again; the address connection's subscription of it times out.
         mock.dropAll();
-        await until(() => subscriptionsOf(hashOf(0, 0)) === 2);
+        await until(() => subscriptionsOf(hashOf(0, 0)) === 2 && disconnects('addresses') === 2);
         await idle();
         expect(addressConnection.isSubscribed(hashOf(0, 0))).toBe(false);
         // The run that handles the timeout makes it a suspect and sends nothing more (the one control request so far came
@@ -2352,7 +2517,7 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
           failed_attempts: 1,
           last_error: 'ElectrumTimeoutError: Electrum blockchain.scripthash.subscribe timed out',
         });
-        expect(await pauseSeconds(address)).toBeCloseTo(QUARANTINE_TIMEOUT_SECONDS, -1);
+        expect(await quarantinedFor(address, QUARANTINE_TIMEOUT_SECONDS)).toBe(true);
         await idle();
         await expect(split.syncAddresses()).resolves.toBeUndefined();
         expect(subscriptionsOf(hashOf(0, 0))).toBe(3);
@@ -2454,17 +2619,18 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         await insertAddresses(first, second);
         mock.serial = true;
         slowFor('blockchain.scripthash.subscribe', slowHash);
-        mock.dropAll();
-        // The address connection is open and still resubscribing when the run starts.
-        await until(
-          () =>
-            subscriptionsOf(slowHash) === 2 &&
-            connection.connected &&
-            addressConnection.connected &&
-            probeConnection.connected,
-        );
+        // The address connection reconnects; the other two stay open, so no handshake waits behind the slow subscription.
+        // That subscription times out only once the run has started, so the address connection is open and still
+        // resubscribing when it starts, however long the way there takes.
+        heldTimeoutsWait = true;
+        await addressConnection.stop();
+        addressConnection.start();
+        await until(() => subscriptionsOf(slowHash) === 2 && addressConnection.resubscribing);
+        expect(addressConnection.connected && connection.connected && probeConnection.connected).toBe(true);
 
-        await expect(split.syncAddresses()).resolves.toBeUndefined();
+        const run = split.syncAddresses();
+        heldTimeoutsWait = false;
+        await expect(run).resolves.toBeUndefined();
         // No probe read is sent while the reconnect resubscribes, so none waits behind its slow subscription; nothing is
         // booked.
         expect(historyReads(hashOf(0, 0))).toBe(0);
@@ -2473,8 +2639,8 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         expect(await watched(first)).not.toMatchObject({ status: 'error' });
         expect(controlRequests()).toBe(0);
         // Once the server is idle and the reconnect after the timeout has resubscribed, the probe reads both.
+        await until(() => disconnects('addresses') === 1);
         await idle();
-        await until(() => !addressConnection.resubscribing);
         await expect(split.syncAddresses()).resolves.toBeUndefined();
         await expect(split.syncAddresses()).resolves.toBeUndefined();
         expect(await watched(first)).toMatchObject({ status: 'synced', failed_attempts: 0 });
@@ -2603,22 +2769,17 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
 
       it('reads no address on probation while a reconnect resubscribes, and books nothing on it', async () => {
         await connectAll();
-        // 100 scripthashes the address connection watches; each subscription takes the server 10 ms.
+        // 100 scripthashes the address connection watches; the server answers their subscriptions after the held run.
         const wanted = Array.from({ length: 100 }, (_, index) => hashOf(1, index));
         await addressConnection.subscribe(wanted);
-        const subscribe = mock.handlers['blockchain.scripthash.subscribe'];
-        mock.handlers['blockchain.scripthash.subscribe'] = (params, socket) =>
-          wanted.includes(params[0] as string)
-            ? new Promise((resolve) => setTimeout(() => resolve(subscribe(params, socket)), 10))
-            : subscribe(params, socket);
+        const answerSubscriptions = holdSubscriptions(wanted);
         const address = account.address(0, 0);
         await insertAddresses(address);
         mock.serial = true;
-        // The address connection reconnects and resubscribes all of them, about 1 s in the server's one queue; each
-        // timer starts at its turn, so none times out.
+        // The address connection reconnects and resubscribes all of them, one at a time in the server's one queue.
         await addressConnection.stop();
         addressConnection.start();
-        await until(() => subscriptionsOf(wanted[1]) === 2);
+        await until(() => subscriptionsOf(wanted[0]) === 2);
 
         await expect(split.syncAddresses()).resolves.toBeUndefined();
         expect(historyReads(hashOf(0, 0))).toBe(0);
@@ -2626,6 +2787,7 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         expect(await watched(address)).not.toMatchObject({ status: 'error' });
         expect(controlRequests()).toBe(0);
         // Once the resubscription is done, the next run reads it.
+        answerSubscriptions();
         await until(() => !mock.busy && wanted.every((hash) => addressConnection.isSubscribed(hash)));
         await expect(split.syncAddresses()).resolves.toBeUndefined();
         expect(await watched(address)).toMatchObject({ status: 'synced', failed_attempts: 0 });
@@ -2636,23 +2798,20 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         await connectAll();
         const wanted = Array.from({ length: 100 }, (_, index) => hashOf(1, index));
         await addressConnection.subscribe(wanted);
-        const subscribe = mock.handlers['blockchain.scripthash.subscribe'];
-        mock.handlers['blockchain.scripthash.subscribe'] = (params, socket) =>
-          wanted.includes(params[0] as string)
-            ? new Promise((resolve) => setTimeout(() => resolve(subscribe(params, socket)), 10))
-            : subscribe(params, socket);
+        const answerSubscriptions = holdSubscriptions(wanted);
         const address = account.address(0, 0);
         await insertAddresses(address);
         await requestedBy(TURN_ACCOUNTS[0], address, 1);
         mock.serial = true;
         await addressConnection.stop();
         addressConnection.start();
-        await until(() => subscriptionsOf(wanted[1]) === 2);
+        await until(() => subscriptionsOf(wanted[0]) === 2);
 
         // Held: not read, so the account keeps its place in the order on probation.
         await expect(split.syncAddresses()).resolves.toBeUndefined();
         expect(historyReads(hashOf(0, 0))).toBe(0);
         expect(await turns()).toEqual([]);
+        answerSubscriptions();
         await until(() => !mock.busy && wanted.every((hash) => addressConnection.isSubscribed(hash)));
         await expect(split.syncAddresses()).resolves.toBeUndefined();
         expect(await watched(address)).toMatchObject({ status: 'synced', failed_attempts: 0 });
@@ -2663,11 +2822,7 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         await connectAll();
         const wanted = Array.from({ length: 100 }, (_, index) => hashOf(1, index));
         await addressConnection.subscribe(wanted);
-        const subscribe = mock.handlers['blockchain.scripthash.subscribe'];
-        mock.handlers['blockchain.scripthash.subscribe'] = (params, socket) =>
-          wanted.includes(params[0] as string)
-            ? new Promise((resolve) => setTimeout(() => resolve(subscribe(params, socket)), 10))
-            : subscribe(params, socket);
+        const answerSubscriptions = holdSubscriptions(wanted);
         // A confirmed address that is not subscribed yet.
         const address = account.address(0, 0);
         await insertAddresses(address);
@@ -2678,7 +2833,7 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         mock.serial = true;
         await addressConnection.stop();
         addressConnection.start();
-        await until(() => subscriptionsOf(wanted[1]) === 2);
+        await until(() => subscriptionsOf(wanted[0]) === 2);
 
         // The resubscription is still running: the run sends no second series of subscriptions beside it.
         expect(addressConnection.resubscribing).toBe(true);
@@ -2687,6 +2842,7 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         expect(addressConnection.isSubscribed(hashOf(0, 0))).toBe(false);
         expect(await watched(address)).toMatchObject({ status: 'synced', failed_attempts: 0 });
         // Once it is done, the next run loads every confirmed address and subscribes this one.
+        answerSubscriptions();
         await until(() => !mock.busy && !addressConnection.resubscribing);
         await expect(split.syncAddresses()).resolves.toBeUndefined();
         expect(subscriptionsOf(hashOf(0, 0))).toBe(1);
@@ -2718,15 +2874,11 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         mock.handlers['blockchain.scripthash.unsubscribe'] = () => true;
         const wanted = Array.from({ length: 100 }, (_, index) => hashOf(1, index));
         await addressConnection.subscribe(wanted);
-        const subscribe = mock.handlers['blockchain.scripthash.subscribe'];
-        mock.handlers['blockchain.scripthash.subscribe'] = (params, socket) =>
-          wanted.includes(params[0] as string)
-            ? new Promise((resolve) => setTimeout(() => resolve(subscribe(params, socket)), 10))
-            : subscribe(params, socket);
+        const answerSubscriptions = holdSubscriptions(wanted);
         mock.serial = true;
         await addressConnection.stop();
         addressConnection.start();
-        await until(() => subscriptionsOf(wanted[1]) === 2);
+        await until(() => subscriptionsOf(wanted[0]) === 2);
         const unsubscribes = () =>
           mock.calls.filter((call) => call.method === 'blockchain.scripthash.unsubscribe').length;
 
@@ -2746,6 +2898,7 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         expect(await watched(expired)).toBeDefined();
         expect(unsubscribes()).toBe(0);
         // Once it is done, a later run expires it.
+        answerSubscriptions();
         await until(() => !mock.busy && !addressConnection.resubscribing);
         await runLater();
         expect(await watched(expired)).toBeUndefined();
@@ -2765,7 +2918,10 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         const address = account.address(0, 0);
         await insertAddresses(address);
         // The read is refused (after the control request before it passed), so the control request decides; its first
-        // request takes 400 ms, and meanwhile a ping of the probe connection times out (200 ms).
+        // request is answered only after a ping of the probe connection has timed out.
+        const probeTimedOut = until(() => disconnects('probe') === 1);
+        // Awaited by the handler below; a failure before that must not end the test process.
+        probeTimedOut.catch(() => undefined);
         const headers = mock.handlers['blockchain.headers.subscribe'];
         const sent = (method: string) => mock.calls.filter((call) => call.method === method).length;
         let idFromPos = 0;
@@ -2781,9 +2937,7 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
               mock.handlers['blockchain.headers.subscribe'] = headers;
               mock.silent.add('server.ping');
               probeConnection.request('server.ping').catch(() => undefined);
-              return new Promise((resolve) =>
-                setTimeout(() => resolve(headers(headerParams, headerSocket)), 2 * TIMEOUT),
-              );
+              return probeTimedOut.then(() => headers(headerParams, headerSocket));
             };
             throw new Error('refused');
           }
@@ -2836,14 +2990,19 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       const subscriptionTimesOut = async () => {
         const subscribe = mock.handlers['blockchain.scripthash.subscribe'];
         mock.handlers['blockchain.scripthash.subscribe'] = (params, socket) =>
-          params[0] === hashOf(0, 0)
-            ? new Promise((resolve) => setTimeout(() => resolve(subscribe(params, socket)), 5 * TIMEOUT))
-            : subscribe(params, socket);
+          params[0] === hashOf(0, 0) ? hold(socket, () => subscribe(params, socket)) : subscribe(params, socket);
         mock.dropAll();
-        await until(() => subscriptionsOf(hashOf(0, 0)) === 2);
-        // The subscription timed out, its connection is open again, and the server has answered it meanwhile.
+        await until(() => subscriptionsOf(hashOf(0, 0)) === 2 && disconnects('addresses') === 2);
+        release();
+        // The subscription timed out, its connection is open again and done resubscribing (without the address), and
+        // the server has answered it meanwhile.
         await until(
-          () => !mock.busy && connection.connected && addressConnection.connected && probeConnection.connected,
+          () =>
+            !mock.busy &&
+            connection.connected &&
+            addressConnection.connected &&
+            probeConnection.connected &&
+            !addressConnection.resubscribing,
         );
         expect(disconnects('addresses')).toBe(2);
         expect(addressConnection.isSubscribed(hashOf(0, 0))).toBe(false);
@@ -2874,7 +3033,8 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         expect(await watched(good)).toMatchObject({ status: 'error', last_error: HISTORY_TOO_LONG });
         expect(historyReads(hashOf(0, 0))).toBe(3);
         expect(historyReads(hashOf(0, 1))).toBe(0);
-        await until(() => addressConnection.connected);
+        // The probe reads only once the address connection is open again and done resubscribing.
+        await until(() => addressConnection.connected && !addressConnection.resubscribing);
         await expect(split.syncAddresses()).resolves.toBeUndefined();
         expect(historyReads(hashOf(0, 1))).toBe(1);
       });
@@ -2906,7 +3066,7 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
           failed_attempts: 1,
           last_error: 'ElectrumError: refused',
         });
-        expect(await pauseSeconds(good)).toBeCloseTo(QUARANTINE_MIN_SECONDS, -1);
+        expect(await quarantinedFor(good, QUARANTINE_MIN_SECONDS)).toBe(true);
       });
 
       it('waits for a later run while its subscription cannot be sent, then is subscribed and read alone', async () => {
@@ -3160,7 +3320,7 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
           failed_attempts: 2,
           last_error: TIMED_OUT_HISTORY,
         });
-        expect(await pauseSeconds(address)).toBeCloseTo(2 * QUARANTINE_TIMEOUT_SECONDS, -1);
+        expect(await quarantinedFor(address, 2 * QUARANTINE_TIMEOUT_SECONDS)).toBe(true);
         expect(refusedAfterTimeouts()).toBeUndefined();
         // Its reads need no control request.
         expect(controlRequests()).toBe(0);
@@ -3173,15 +3333,20 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         await connectAll();
         const address = account.address(0, 0);
         await insertAddresses(address);
-        slow(hashOf(0, 0));
+        // Its lookup is never answered, and times out only once it is held back.
+        const history = mock.handlers['blockchain.scripthash.get_history'];
+        const lookups: Socket[] = [];
+        mock.handlers['blockchain.scripthash.get_history'] = (params, socket) =>
+          params[0] === hashOf(0, 0) ? new Promise(() => void lookups.push(socket)) : history(params, socket);
         const run = split.syncAddresses();
-        await until(() => historyReads(hashOf(0, 0)) === 1);
+        await until(() => lookups.length === 1);
         // The wallet's own descriptor links the address meanwhile: from now on it is always followed.
         const descriptorId = await addDescriptor();
         await source.query(`UPDATE "btc_watched_address" SET "descriptor_id" = $2 WHERE "address" = $1`, [
           address,
           descriptorId,
         ]);
+        held.add(lookups[0]);
         await expect(run).resolves.toBeUndefined();
         expect(await watched(address)).toMatchObject({
           status: 'error',
@@ -3270,9 +3435,7 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         // Its history answers; its unspent outputs time out.
         const listUnspent = mock.handlers['blockchain.scripthash.listunspent'];
         mock.handlers['blockchain.scripthash.listunspent'] = (params, socket) =>
-          params[0] === hashOf(0, 0)
-            ? new Promise((resolve) => setTimeout(() => resolve([]), 5 * TIMEOUT))
-            : listUnspent(params, socket);
+          params[0] === hashOf(0, 0) ? hold(socket, () => []) : listUnspent(params, socket);
         await expect(split.syncAddresses()).resolves.toBeUndefined();
         expect(controlRequests()).toBe(1);
         expect(await watched(address)).toMatchObject({
@@ -3333,9 +3496,15 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         return history(params, socket);
       };
       sync.onStatus('ab'.repeat(32), 'before');
+      const hash = hashOf(0, 0);
+      const subscribes = () =>
+        mock.calls.filter((call) => call.method === 'blockchain.scripthash.subscribe' && call.params[0] === hash)
+          .length;
+      const subscribedBefore = subscribes();
       await expect(sync.syncAddresses()).rejects.toThrow('Electrum connection closed');
       expect(await watched(address)).toMatchObject({ status: 'synced', failed_attempts: 0 });
-      await until(() => connection.connected);
+      // Open again and done resubscribing the address, however long that takes.
+      await until(() => subscribes() > subscribedBefore && connection.connected && !connection.resubscribing);
       await sync.syncAddresses();
       expect(await watched(address)).toMatchObject({ status: 'synced', unconfirmed_balance: '2000' });
     });
