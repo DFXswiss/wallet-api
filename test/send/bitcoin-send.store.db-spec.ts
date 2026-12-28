@@ -385,18 +385,22 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
       entered = true;
       await held;
     });
-    await pollUntil(() => entered);
     const waiting = new BitcoinSendStore(api);
-    waiting.lockTimeoutMs = 100;
-    const work = jest.fn();
-    // Without the lock timeout the call would wait for the holder, which is released only below.
-    expect(await walletCodeAsync(() => waiting.underSpendLock(REGTEST, ACCOUNT, work))).toEqual({
-      status: 503,
-      code: 'SpendLockBusy',
-    });
-    expect(work).not.toHaveBeenCalled();
-    release();
-    await holder;
+    try {
+      await pollUntil(() => entered);
+      waiting.lockTimeoutMs = 100;
+      const work = jest.fn();
+      // Without the lock timeout the call would wait for the holder, which is released only below.
+      expect(await walletCodeAsync(() => waiting.underSpendLock(REGTEST, ACCOUNT, work))).toEqual({
+        status: 503,
+        code: 'SpendLockBusy',
+      });
+      expect(work).not.toHaveBeenCalled();
+    } finally {
+      // Also when a wait ended with the test: the holder's transaction ends and frees the lock.
+      release();
+      await holder;
+    }
     expect(store.lockTimeoutMs).toBe(SPEND_LOCK_TIMEOUT_MS);
     // Free again: the same store takes the lock. Errors of the work are passed on unchanged.
     await expect(waiting.underSpendLock(REGTEST, null, async () => 'ok')).resolves.toBe('ok');

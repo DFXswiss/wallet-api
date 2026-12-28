@@ -168,14 +168,23 @@ describe('the LNURL module of the sync service', () => {
       listenOptions: { minBackoffMs: 10, maxBackoffMs: 20 },
     })(context(new RecordingDb(), triggered));
     await module.start?.();
-    // No deadline of its own, and it ends with the test (test/support/poll.ts).
-    await pollUntil(() => listen.queries.length >= 1);
-    expect(listen.queries).toEqual(['LISTEN "lnurl_lookup"']);
-    triggered.length = 0;
-    listen.emit('notification', { channel: 'lnurl_lookup', payload: 'id' });
-    expect(triggered).toEqual([LNURL_JOBS.lookups]);
-    await module.stop?.();
-    expect(listen.ended).toBe(true);
+    let stopped = false;
+    try {
+      // No deadline of its own, and it ends with the test (test/support/poll.ts).
+      await pollUntil(() => listen.queries.length >= 1);
+      expect(listen.queries).toEqual(['LISTEN "lnurl_lookup"']);
+      triggered.length = 0;
+      listen.emit('notification', { channel: 'lnurl_lookup', payload: 'id' });
+      expect(triggered).toEqual([LNURL_JOBS.lookups]);
+      stopped = true;
+      await module.stop?.();
+      expect(listen.ended).toBe(true);
+    } finally {
+      // Also when a wait ended with the test: the module stops its listener.
+      if (!stopped) {
+        await module.stop?.();
+      }
+    }
   });
 
   it('hands the resolver the target, the amounts and the clock of the row', async () => {

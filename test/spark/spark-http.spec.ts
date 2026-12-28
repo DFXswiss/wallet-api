@@ -356,12 +356,18 @@ describe('Spark routes while the spark family is on', () => {
       true,
       controller.signal,
     );
-    await pollUntil(() => signal !== undefined);
-    expect(signal?.aborted).toBe(false);
-    controller.abort();
-    await expect(pending).rejects.toThrow();
-    await pollUntil(() => signal?.aborted === true);
-    release();
+    try {
+      await pollUntil(() => signal !== undefined);
+      expect(signal?.aborted).toBe(false);
+      controller.abort();
+      await expect(pending).rejects.toThrow();
+      await pollUntil(() => signal?.aborted === true);
+    } finally {
+      // Also when a wait ended with the test: the request ends and the long poll answers, so the application can close.
+      controller.abort();
+      release();
+      await pending.catch(() => undefined);
+    }
   });
 
   it('answers and refuses a sign request', async () => {

@@ -616,13 +616,17 @@ describe('OutgoingStore (Postgres, role wallet_sync)', () => {
         await holding;
         return { kind: 'broadcast', nextAttemptMs: 600_000 };
       });
-      await pollUntil(() => firstTook !== '');
-      const second = await other.sendNext(async () => ({ kind: 'broadcast', nextAttemptMs: 600_000 }));
-      expect(firstTook).toBe(txid('a'));
-      expect(second?.txid).toBe(txid('b'));
-      await expect(other.sendNext(async () => ({ kind: 'broadcast', nextAttemptMs: 1 }))).resolves.toBeUndefined();
-      release();
-      await first;
+      try {
+        await pollUntil(() => firstTook !== '');
+        const second = await other.sendNext(async () => ({ kind: 'broadcast', nextAttemptMs: 600_000 }));
+        expect(firstTook).toBe(txid('a'));
+        expect(second?.txid).toBe(txid('b'));
+        await expect(other.sendNext(async () => ({ kind: 'broadcast', nextAttemptMs: 1 }))).resolves.toBeUndefined();
+      } finally {
+        // Also when a wait ended with the test: the first send ends its transaction and frees its row.
+        release();
+        await first;
+      }
     } finally {
       await otherDb.close();
     }

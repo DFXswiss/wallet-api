@@ -664,16 +664,22 @@ describe('Spark sync statements as wallet_sync (step S2)', () => {
     ]);
     const endpoints = new SparkStore(api);
     let pending: Awaited<ReturnType<SparkStore['pendingSignRequests']>> = [];
-    // No deadline of its own, and it ends with the test (test/support/poll.ts).
-    await pollUntil(async () => {
-      pending = await endpoints.pendingSignRequests(ACCOUNT, 10);
-      return pending.length > 0;
-    }, 10);
-    expect(pending[0]).toMatchObject({ job: 'claim', request: { args: [{ $bytes: '0102' }] } });
-    // The device's answer, written by the endpoint's own statement as wallet_api.
-    expect(await endpoints.closeSignRequest(ACCOUNT, pending[0].id, { answer: { bytes: [7] } })).toBe(true);
-    bridge.wake();
-    await expect(call).resolves.toEqual({ bytes: [7] });
+    try {
+      // No deadline of its own, and it ends with the test (test/support/poll.ts).
+      await pollUntil(async () => {
+        pending = await endpoints.pendingSignRequests(ACCOUNT, 10);
+        return pending.length > 0;
+      }, 10);
+      expect(pending[0]).toMatchObject({ job: 'claim', request: { args: [{ $bytes: '0102' }] } });
+      // The device's answer, written by the endpoint's own statement as wallet_api.
+      expect(await endpoints.closeSignRequest(ACCOUNT, pending[0].id, { answer: { bytes: [7] } })).toBe(true);
+      bridge.wake();
+      await expect(call).resolves.toEqual({ bytes: [7] });
+    } finally {
+      // Also when a wait ended with the test: the bridge stops polling the database, and the call settles.
+      bridge.stop();
+      await call.catch(() => undefined);
+    }
 
     await owner.query(
       `INSERT INTO spark_sign_request (wallet_account_id, job, signer, method, request, expires_at, created_at)
