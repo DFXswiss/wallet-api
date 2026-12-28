@@ -31,7 +31,7 @@ import {
   SparkReceiveFiat1799420000000,
 } from '../../src/migrations/1799420000000-SparkReceiveFiat';
 import { VALID_SPARK_ADDRESS } from '../spark-address.fixtures';
-import { pollUntil } from '../support/poll';
+import { pollUntil, testEnded, throwIfEnded } from '../support/poll';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 
 const ACCOUNT = '00000000-0000-4000-8000-0000000000a1';
@@ -101,22 +101,41 @@ describe('Spark tables, grants and the store of the endpoints (step S1)', () => 
     }
   });
 
+  // Jest does not stop a hook that timed out: `afterEach` and `afterAll` abort the signal of the hook's run before the
+  // teardown, so its wait ends at its next step and never forgets the notifications of a later test.
+  let hookRun: AbortController | undefined;
+  // Each mark has a payload of its own, so a late mark never ends or clears the wait of another mark.
+  let marks = 0;
+
   afterAll(async () => {
+    hookRun?.abort();
     await listener?.end();
     await api?.destroy();
     await sync?.destroy();
     await owner?.destroy();
   });
 
-  beforeEach(() => forgetNotifications());
+  beforeEach(() => {
+    hookRun = new AbortController();
+    return forgetNotifications(hookRun.signal);
+  });
+
+  afterEach(() => hookRun?.abort());
 
   /**
    * Forgets the notifications of every statement so far, also those still on their way: PostgreSQL delivers in the
-   * order of the commits, so after the mark none of them can arrive.
+   * order of the commits, so after the mark none of them can arrive. Ends without forgetting once `signal` is aborted.
    */
-  async function forgetNotifications(): Promise<void> {
-    await owner.query('SELECT pg_notify($1, $2)', [SPARK_CHANNELS.session, 'mark']);
-    await pollUntil(() => notifications.some((entry) => entry.payload === 'mark'), 10);
+  async function forgetNotifications(signal: AbortSignal = testEnded()): Promise<void> {
+    marks += 1;
+    const mark = `mark-${marks}`;
+    throwIfEnded(signal);
+    await owner.query('SELECT pg_notify($1, $2)', [SPARK_CHANNELS.session, mark]);
+    await pollUntil(() => {
+      throwIfEnded(signal);
+      return notifications.some((entry) => entry.payload === mark);
+    }, 10);
+    throwIfEnded(signal);
     notifications.length = 0;
   }
 
@@ -1264,6 +1283,10 @@ describe('Spark tables, grants and the store of the endpoints (step S1)', () => 
         await prepare(send.id);
         expect(await store.send(account, send.id)).toMatchObject({ status: 'prepared', paymentId: 'transfer-1' });
         await forgetNotifications();
+        const [{ preparedUpdate }] = await owner.query(
+          'SELECT updated_at AS "preparedUpdate" FROM spark_send_request WHERE id = $1',
+          [send.id],
+        );
         expect(await store.renewSend(OTHER, send.id, 10)).toBe(false);
         expect(await store.renewSend(account, send.id, 10)).toBe(true);
         expect(await store.send(account, send.id)).toMatchObject({
@@ -1281,14 +1304,16 @@ describe('Spark tables, grants and the store of the endpoints (step S1)', () => 
           signedAt: null,
           expiresAt: null,
         });
+        // The renewal's own statement wrote updated_at, and its trigger requested_at from the same transaction clock: the
+        // timeout restarted exactly at the renewal, however long the work took.
         expect(
           await owner.query(
-            `SELECT requested_at > created_at + interval '23 hours' AS restarted,
+            `SELECT updated_at > $2 AS renewed, requested_at = updated_at AS restarted,
                     created_at < now() - interval '23 hours' AS kept, signature IS NULL AS unsigned
              FROM spark_send_request WHERE id = $1`,
-            [send.id],
+            [send.id, preparedUpdate],
           ),
-        ).toEqual([{ restarted: true, kept: true, unsigned: true }]);
+        ).toEqual([{ renewed: true, restarted: true, kept: true, unsigned: true }]);
         expect((await notified(1)).filter((entry) => entry.channel === SPARK_CHANNELS.send)).toEqual([
           { channel: SPARK_CHANNELS.send, payload: send.id },
         ]);
