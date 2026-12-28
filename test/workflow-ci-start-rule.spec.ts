@@ -52,8 +52,9 @@ import {
 // 1. no workflow starts a run that takes a runner on an ordinary pull request by itself, and the label `ci` starts none;
 // 2. the light checks take the dispatch of the Hub of agent.dfx.swiss (draft or not, without the label `ci`); the
 //    in-repository gate, the A38 guard and its event signal are retired, the Hub judges A38 with agent/approval;
-// 3. the only exception are the release pull requests of auto-release-pr.yaml (develop -> staging, staging -> main, head
-//    in this repository, opened by github-actions[bot]), which keep their light checks automatically;
+// 3. the one exception these workflows start are the release pull requests of auto-release-pr.yaml (develop -> staging,
+//    staging -> main, head in this repository, opened by github-actions[bot]), which keep their light checks
+//    automatically;
 // 4. the heavy workflow has only the manual start (workflow_dispatch);
 // 5. a newer commit cancels the light and heavy runs of the older one at once (cancellers, without a runner); deploy
 //    workflows keep their serialization.
@@ -181,8 +182,10 @@ export const CI_RULE_SENTENCES = [
     'request, a newer commit that leaves a release pull request conflicted, a skip instruction (the `[skip ci]` ' +
     'markers or the trailer `skip-checks: true`) in a push or in the head commit of a pull request, and a branch ' +
     'created before this rule until `develop` is merged into it once.',
-  'The only exception: the release pull requests that `auto-release-pr.yaml` opens (`develop` -> `staging` and ' +
-    '`staging` -> `main`, head branch in this repository, opened by `github-actions[bot]`).',
+  'The exception that workflows of this repository start: the release pull requests that `auto-release-pr.yaml` opens ' +
+    '(`develop` -> `staging` and `staging` -> `main`, head branch in this repository, opened by `github-actions[bot]`).',
+  'For the other exceptions of the A38 method the Hub starts the light checks (section "The Hub starts the light ' +
+    'checks").',
   'so they keep their light checks automatically, draft or not, and the signals of their status (below).',
   'The deploy workflows keep their serialization: a run in progress is never cancelled, and a newer run replaces a ' +
     'waiting one of the same group.',
