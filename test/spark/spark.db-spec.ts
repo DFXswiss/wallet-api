@@ -96,9 +96,11 @@ describe('Spark tables, grants and the store of the endpoints (step S1)', () => 
     listener = new Client({ connectionString: testDatabaseUrl() });
     await listener.connect();
     listener.on('notification', (message) => {
-      // A mark never enters the list the tests count; only the mark of the current wait is noted, a late one is dropped.
+      // A mark never enters the list the tests count. It is noted only in the entry of the wait that sent it, and only
+      // while that wait is still open and its caller not ended; a late or foreign mark is dropped.
       if (message.channel === MARK_CHANNEL) {
-        if (message.payload === currentMark) currentMarkArrived = true;
+        const wait = message.payload === undefined ? undefined : openMarks.get(message.payload);
+        if (wait && !wait.signal.aborted) wait.arrived = true;
         return;
       }
       notifications.push({ channel: message.channel, payload: message.payload });
@@ -111,11 +113,11 @@ describe('Spark tables, grants and the store of the endpoints (step S1)', () => 
   // Jest does not stop a hook that timed out: `afterEach` and `afterAll` abort the signal of the hook's run before the
   // teardown, so its wait ends at its next step and never forgets the notifications of a later test.
   let hookRun: AbortController | undefined;
-  // Each mark has a payload of its own and goes on a channel of its own: a mark whose statement was still running when
-  // its hook was aborted can arrive later, but it neither ends the wait of another mark nor counts as a notification.
+  // Each mark has a payload of its own and goes on a channel of its own, and each wait owns the entry of its own mark: a
+  // mark whose statement was still running when its caller ended can arrive later, but it neither ends the wait of
+  // another mark nor counts as a notification, and no wait ever writes the entry of another.
   let marks = 0;
-  let currentMark: string | undefined;
-  let currentMarkArrived = false;
+  const openMarks = new Map<string, { signal: AbortSignal; arrived: boolean }>();
 
   afterAll(async () => {
     hookRun?.abort();
@@ -134,21 +136,28 @@ describe('Spark tables, grants and the store of the endpoints (step S1)', () => 
 
   /**
    * Forgets the notifications of every statement so far, also those still on their way: PostgreSQL delivers in the
-   * order of the commits, so after the mark none of them can arrive. Ends without forgetting once `signal` is aborted.
+   * order of the commits, so after the mark none of them can arrive. Ends without forgetting once `signal` is aborted:
+   * an ended caller changes no shared state, neither before its first step nor after a step it resumes from.
    */
   async function forgetNotifications(signal: AbortSignal = testEnded()): Promise<void> {
+    throwIfEnded(signal);
     marks += 1;
     const mark = `mark-${marks}`;
-    currentMark = mark;
-    currentMarkArrived = false;
-    throwIfEnded(signal);
-    await owner.query('SELECT pg_notify($1, $2)', [MARK_CHANNEL, mark]);
-    await pollUntil(() => {
+    const wait = { signal, arrived: false };
+    openMarks.set(mark, wait);
+    try {
+      await owner.query('SELECT pg_notify($1, $2)', [MARK_CHANNEL, mark]);
+      await pollUntil(() => {
+        throwIfEnded(signal);
+        return wait.arrived;
+      }, 10);
+      // Checked right before the clearing, with no step between them: an ended caller never clears the list.
       throwIfEnded(signal);
-      return currentMark === mark && currentMarkArrived;
-    }, 10);
-    throwIfEnded(signal);
-    notifications.length = 0;
+      notifications.length = 0;
+    } finally {
+      // Only the entry this wait set: the mark is unique, so no other wait's entry is ever removed.
+      openMarks.delete(mark);
+    }
   }
 
   /** The time of the database's clock. */
