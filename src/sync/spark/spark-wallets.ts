@@ -12,6 +12,7 @@ import {
 import {
   ANSWER_TOO_LARGE_REFUSAL,
   LEAF_LIMIT_REFUSAL,
+  LOGIN_METHOD,
   MAX_SIGN_LEAVES,
   SESSION_JOB,
   SignBridge,
@@ -262,6 +263,37 @@ type QueuedWork = {
 const SYNC_JOB: SignJob = { job: 'claim', jobRef: null };
 
 /**
+ * The signer calls a step of a send hands to the device while it runs, for its log line (`logSendStep`). A call counts
+ * from when the proxy signer hands it to the bridge, which writes its sign request, until it returns or throws; calls
+ * the proxy signer refuses itself never reach the bridge and do not count.
+ */
+type SignTiming = {
+  /** When the first call began; undefined while there was none. */
+  firstAt?: number;
+  /** When the last call that left none open ended; undefined while there was none. */
+  lastEndAt?: number;
+  calls: number;
+  /** Calls that were operator or service provider logins (`signAuthenticationChallenge`, labelled `session`). */
+  logins: number;
+  /** Calls open now, and since when at least one is open. */
+  open: number;
+  openSince: number;
+  /** The time with at least one call open, closed spans only (calls may overlap: the early leaf keys of a claim). */
+  waitMs: number;
+};
+
+/** When a step of a send was queued and when it became due, for its log line (`logSendStep`). */
+type StepTimes = {
+  /** How long the step waited in the wallet's queue. */
+  waitedMs: number;
+  /**
+   * When the send became due for this step, on this service's clock: the request (prepare), the user's confirmation of
+   * its swap (swap), the device's signature (publish). Null when the store did not say.
+   */
+  readyAt: number | null;
+};
+
+/**
  * One wallet: its SDK instance and its work queue. Everything the jobs do with a wallet runs through the queue, one
  * piece at a time, so a sign request always carries the job that runs (`job`), the SDK never runs two operations of
  * one wallet at once, and the wallet is closed only between two pieces of work. Which piece runs next is `nextWork`.
@@ -319,6 +351,8 @@ type Wallet = {
   preparing: number;
   /** The balance the last sync of this open stored, so a sync that changed nothing logs nothing. */
   balanceSats?: number;
+  /** The signer calls of the step of a send that runs now; undefined while no such step runs. */
+  timing?: SignTiming;
 };
 
 /**
@@ -633,7 +667,7 @@ export class SparkWallets {
         this.claimSource = this.deps.claimLeaves?.(sdkConfig) ?? null;
       }
       const signers = proxySigners(
-        this.deps.bridge,
+        this.timedBridge(wallet),
         accountId,
         identityPublicKey,
         () => wallet.job,
@@ -668,6 +702,40 @@ export class SparkWallets {
       await this.openFailed(wallet, error, sdk);
       return undefined;
     }
+  }
+
+  /**
+   * The bridge as the proxy signers of `wallet` use it: each call goes to the bridge unchanged, and while a step of a
+   * send runs (`wallet.timing`) it is counted and timed for the step's log line. Nothing else changes: the same
+   * arguments, the same answer or error, the same order.
+   */
+  private timedBridge(wallet: Wallet): SignBridge {
+    const bridge = this.deps.bridge;
+    const timed: Pick<SignBridge, 'call'> = {
+      call: async (...args: Parameters<SignBridge['call']>) => {
+        const timing = wallet.timing;
+        if (timing) {
+          const now = this.now();
+          timing.firstAt ??= now;
+          timing.calls++;
+          if (args[3] === LOGIN_METHOD) {
+            timing.logins++;
+          }
+          if (timing.open++ === 0) {
+            timing.openSince = now;
+          }
+        }
+        try {
+          return await bridge.call(...args);
+        } finally {
+          if (timing && --timing.open === 0) {
+            timing.lastEndAt = this.now();
+            timing.waitMs += timing.lastEndAt - timing.openSince;
+          }
+        }
+      },
+    };
+    return timed as SignBridge;
   }
 
   /**
@@ -1091,27 +1159,34 @@ export class SparkWallets {
         (sdk) => this.receive(request, sdk),
       );
     }
-    for (const request of await this.deps.store.openSends(accounts)) {
+    const sends = await this.deps.store.openSends(accounts);
+    // The store says how long ago each send became due, by the database's clock at `now()` inside `openSends` (the
+    // start of that statement); on this service's clock that is placed this long before the result came back, so the
+    // rest of that statement and its return are left out of `readyMs`.
+    const readAt = this.now();
+    for (const request of sends) {
       // A send of a network that is switched off is neither prepared, swapped nor published (it fails or expires).
       if (!switchedOn(storedSendNetwork(request.destination) as 'Spark' | 'Lightning' | undefined)) {
         continue;
       }
       const wallet = wallets.get(request.accountId) as Wallet;
+      const readyAt = request.readyAgoMs === undefined ? null : readAt - request.readyAgoMs;
       this.enqueue(
         wallet,
         `send:${request.id}:${request.status}`,
         { job: 'send', jobRef: request.id },
         this.idleMs,
         (sdk, waitedMs) => {
+          const times: StepTimes = { waitedMs, readyAt };
           if (request.status === 'requested') {
-            return this.prepare(wallet, request, sdk, waitedMs);
+            return this.prepare(wallet, request, sdk, times);
           }
           if (request.status === 'confirmed') {
-            return this.swap(wallet, request, sdk, waitedMs);
+            return this.swap(wallet, request, sdk, times);
           }
           // Dropped only once the publish attempt has run to its end; one that threw before (a database error
           // while claiming) keeps the package held, so the next run tries again while the package is pending.
-          return this.publish(wallet, request, sdk, waitedMs).then(() => {
+          return this.publish(wallet, request, sdk, times).then(() => {
             this.dropPackage(wallet, request.id);
           });
         },
@@ -1123,9 +1198,51 @@ export class SparkWallets {
     }
   }
 
-  /** Logs how long a step of a send waited in the queue and took (no amounts, no destinations). */
-  private logSendStep(request: SendRequest, step: 'prepare' | 'swap' | 'publish', waitedMs: number, started: number) {
-    this.deps.log.info('spark send step', { send: request.id, step, waitMs: waitedMs, ms: this.now() - started });
+  /**
+   * From now on the wallet's signer calls are counted for the step of a send that runs (`timedBridge`), until its log
+   * line (`logSendStep`). Called once the step is sure to log, before its first signer call.
+   */
+  private timeSigning(wallet: Wallet): void {
+    wallet.timing = { calls: 0, logins: 0, open: 0, openSince: 0, waitMs: 0 };
+  }
+
+  /**
+   * Logs where the time of a step of a send went, in one line (no amounts, no destinations, no keys), all in
+   * milliseconds:
+   * - `readyMs`: from when the send became due (`StepTimes.readyAt`) to the start of the step: the wake-up of
+   *   `spark.requests`, its reads before `openSends` and `waitMs` (the rest of `openSends` after its `now()` is left
+   *   out); null when the store did not say;
+   * - `waitMs`: the wait in the wallet's queue;
+   * - `firstSignMs`: from the start to the first signer call that went to the device; null without one;
+   * - `signs`, `logins`: the signer calls that went to the device, and how many of them were logins;
+   * - `signWaitMs`: the time at least one of them was open, waiting for the device;
+   * - `afterSignMs`: from the end of the last of them to the end of the step; null without one, or with one still open;
+   * - `ms`: the whole step.
+   * The time before the first call is then `firstSignMs`, and the time between calls that waited for no device is
+   * `ms - firstSignMs - signWaitMs - afterSignMs`.
+   */
+  private logSendStep(
+    wallet: Wallet,
+    request: SendRequest,
+    step: 'prepare' | 'swap' | 'publish',
+    times: StepTimes,
+    started: number,
+  ) {
+    const ended = this.now();
+    const timing = wallet.timing as SignTiming;
+    wallet.timing = undefined;
+    this.deps.log.info('spark send step', {
+      send: request.id,
+      step,
+      readyMs: times.readyAt === null ? null : started - times.readyAt,
+      waitMs: times.waitedMs,
+      firstSignMs: timing.firstAt === undefined ? null : timing.firstAt - started,
+      signs: timing.calls,
+      logins: timing.logins,
+      signWaitMs: timing.waitMs + (timing.open > 0 ? ended - timing.openSince : 0),
+      afterSignMs: timing.lastEndAt === undefined || timing.open > 0 ? null : ended - timing.lastEndAt,
+      ms: ended - started,
+    });
   }
 
   private async receive(request: ReceiveRequest, sdk: SdkInstance): Promise<void> {
@@ -1153,12 +1270,13 @@ export class SparkWallets {
    * another cannot hold such a wallet beyond a prepare that already ran when it was picked and that package: the send
    * stays requested. Other wallets past their lease, which no waiting account needs, go on preparing.
    */
-  private async prepare(wallet: Wallet, request: SendRequest, sdk: SdkInstance, waitedMs: number): Promise<void> {
+  private async prepare(wallet: Wallet, request: SendRequest, sdk: SdkInstance, times: StepTimes): Promise<void> {
     const started = this.now();
     const ends = this.leaseEnds(started);
     if (ends.close.includes(wallet) || ends.held.includes(wallet)) {
       return;
     }
+    this.timeSigning(wallet);
     wallet.preparing++;
     try {
       const prepareResponse = await prepareSendPayment(sdk, request);
@@ -1205,7 +1323,7 @@ export class SparkWallets {
       await this.endSend(request, 'prepare', wallet.refusal ?? sparkErrorCode(error));
     } finally {
       wallet.preparing--;
-      this.logSendStep(request, 'prepare', waitedMs, started);
+      this.logSendStep(wallet, request, 'prepare', times, started);
     }
   }
 
@@ -1415,12 +1533,13 @@ export class SparkWallets {
    * confirmed amount and fee (`swap-incomplete`, `swap-changed`). Any failure ends the send `failed` with its code; a
    * size or context refusal of a signer call names the end, whatever the SDK made of the signer's error.
    */
-  private async swap(wallet: Wallet, request: SendRequest, sdk: SdkInstance, waitedMs: number): Promise<void> {
+  private async swap(wallet: Wallet, request: SendRequest, sdk: SdkInstance, times: StepTimes): Promise<void> {
     const started = this.now();
     const confirmed = await this.deps.store.claimSwap(request.id);
     if (!confirmed) {
       return;
     }
+    this.timeSigning(wallet);
     // The confirmation is taken: the swap runs now, and the signature of the package it ends with is waited for anew.
     wallet.signWait.delete(request.id);
     wallet.preparing++;
@@ -1490,7 +1609,7 @@ export class SparkWallets {
       await this.endSend(request, 'swap', wallet.refusal ?? sparkErrorCode(error));
     } finally {
       wallet.preparing--;
-      this.logSendStep(request, 'swap', waitedMs, started);
+      this.logSendStep(wallet, request, 'swap', times, started);
     }
   }
 
@@ -1501,7 +1620,7 @@ export class SparkWallets {
    * claimed send is never published again. The leaves of the package are named to the proxy signers first: the SDK
    * signs their refunds when it publishes, and that `signFrost` is the package the device signed, no renewal.
    */
-  private async publish(wallet: Wallet, request: SendRequest, sdk: SdkInstance, waitedMs: number): Promise<void> {
+  private async publish(wallet: Wallet, request: SendRequest, sdk: SdkInstance, times: StepTimes): Promise<void> {
     const started = this.now();
     let signedPackage: { unsigned: SdkUnsignedPackage; signature: unknown };
     try {
@@ -1518,6 +1637,7 @@ export class SparkWallets {
     }
     // The signature is in: a sync no longer waits for it, only for this publish (which runs before it).
     wallet.signWait.delete(request.id);
+    this.timeSigning(wallet);
     try {
       const packageLeaves = transferLeafIds(signedPackage.unsigned.prepareTransfer);
       if (packageLeaves) {
@@ -1538,7 +1658,7 @@ export class SparkWallets {
       }
       await this.deps.store.publishedSend(request.id, payment?.id ?? null);
     } finally {
-      this.logSendStep(request, 'publish', waitedMs, started);
+      this.logSendStep(wallet, request, 'publish', times, started);
     }
   }
 }

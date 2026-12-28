@@ -364,6 +364,8 @@ describe('Spark sync statements as wallet_sync (step S2)', () => {
         status: 'requested',
         package: null,
         signature: null,
+        // Counted from the renewal (`requested_at`), for the step log only.
+        readyAgoMs: expect.any(Number),
       },
     ]);
     // Nothing of the old package can be published: there is no signature and nothing to claim.
@@ -374,6 +376,8 @@ describe('Spark sync statements as wallet_sync (step S2)', () => {
     expect(await store.pendingPackages([id])).toEqual(new Set([id]));
     expect(await store.claimPublish(id)).toBe(false);
     expect(await endpoints.signSend(account, id, { type: 'transfer', signed: 'new' })).toBe(true);
+    // The request lies a day before the signature, so an age read from the wrong column would show.
+    await owner.query(`UPDATE spark_send_request SET requested_at = signed_at - interval '1 day' WHERE id = $1`, [id]);
     const [signed] = await store.openSends([account]);
     expect(signed).toMatchObject({
       id,
@@ -381,6 +385,14 @@ describe('Spark sync statements as wallet_sync (step S2)', () => {
       package: { prepareTransfer: { transferId: 'transfer-new' } },
       signature: { signed: 'new' },
     });
+    // How long ago the signature was stored (`signed_at`), by the database's clock, for the step log only.
+    // No time bound: it is at most the age of `signed_at` read after it, which a slow run only makes larger.
+    const [{ age }] = await owner.query(
+      `SELECT round(extract(epoch FROM now() - signed_at) * 1000)::bigint AS age FROM spark_send_request WHERE id = $1`,
+      [id],
+    );
+    expect(signed.readyAgoMs).toBeGreaterThanOrEqual(0);
+    expect(signed.readyAgoMs).toBeLessThanOrEqual(Number(age));
     // Signed: the device can no longer renew it, so the package it signed is the one that is published.
     expect(await endpoints.renewSend(account, id, 10)).toBe(false);
     expect(await store.claimPublish(id)).toBe(true);

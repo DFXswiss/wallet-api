@@ -833,8 +833,17 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
   queued during the claim goes before; work queued after the claim ended waits behind it, and no further sync starts
   before it. The log has a line `spark sync` (the
   wait in the queue, the claim and the store) for a sync that changed the balance or waited or took a second or
-  more, and a line `spark send step` (`prepare`, `swap`, `publish`: wait and duration) for each step of a send that
-  ran; neither carries an amount or a destination.
+  more, and a line `spark send step` for each step of a send that ran (`prepare`, `swap`, `publish`); neither carries
+  an amount, a destination or a key. The send step line says where the time of the step went, in milliseconds:
+  `readyMs` from when the send became due (its request or renewal, the user's confirmation of its swap, the stored
+  signature; read as an age at the database's `now()` inside the read of open sends, and placed on this service's
+  clock when that read came back) to the start of the step, which covers the wake-up of the job, its reads before the
+  read of open sends and the wait in the wallet's queue (`waitMs`), but not the rest of that read after its `now()`;
+  `firstSignMs` from the start to the first signer call that went to the device; `signs` such calls and `logins` among
+  them (operator or service provider logins, labelled `session`); `signWaitMs` the time at least one of
+  them was open; `afterSignMs` from the end of the last one to the end of the step; `ms` the whole step. A field is
+  null when it does not apply (no signer call, or one still open at the end). The rest of `ms` is work between calls
+  that waited for no device.
 - **Sign context.** The device signs a FROST share only for a refund transaction it built itself, from the data of
   the leaves it signs for, and checks that data again ([spark-spike.md](spark-spike.md), section 6.3). This service
   hands it over (`sign-context.ts`): with the package of a send (`sign_context` of the send, purpose `send`), and with
