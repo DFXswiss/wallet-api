@@ -21,6 +21,7 @@ import type { VerifiedPasswordConfirmation } from '../../src/bitcoin/transaction
 type VerifiedEmailConfirmation = VerifiedPasswordConfirmation & { challenge: string; confirmPublicKey: Buffer };
 import {
   EMAIL_LOGIN_FAILURES_PER_ACCOUNT,
+  EMAIL_LOGIN_FAILURE_WINDOW_MS,
   EMAIL_SESSION_FAILURES_PER_SESSION,
   EmailLoginLimiter,
 } from '../../src/email-login/email-login-limiter';
@@ -436,13 +437,19 @@ describe('the transaction confirmation of an e-mail account', () => {
 
     it('holds the session after 10 wrong signatures, also for a right one, but not another session or the sign-in', async () => {
       const { challengeId, challenge } = await begin();
+      const before = Date.now();
       for (let n = 0; n < EMAIL_SESSION_FAILURES_PER_SESSION; n++) {
         expect(await failure(verify(challengeId, sign(challenge, 2), DIGEST, SESSION, client(`c${n}`)))).toBe(
           '400 TransactionConfirmationInvalid',
         );
       }
       const held = await verify(challengeId, sign(challenge), DIGEST, SESSION, client('fresh')).catch((error) => error);
-      expect(held.getResponse()).toMatchObject({ code: 'EmailLoginRateLimited', retryAfter: 900 });
+      const passedMs = Date.now() - before;
+      const { code, retryAfter } = held.getResponse();
+      expect(code).toBe('EmailLoginRateLimited');
+      // The window from the first failure on, less what passed since, however long that took (A38: no time window).
+      expect(retryAfter).toBeLessThanOrEqual(EMAIL_LOGIN_FAILURE_WINDOW_MS / 1000);
+      expect(retryAfter).toBeGreaterThanOrEqual(Math.ceil((EMAIL_LOGIN_FAILURE_WINDOW_MS - passedMs) / 1000));
       // Another session of the account confirms, and the sign-in of the address is not held.
       const other = await begin(DIGEST, 'session-key-b');
       expect((await verify(other.challengeId, sign(other.challenge), DIGEST, 'session-key-b')).challengeId).toBe(
