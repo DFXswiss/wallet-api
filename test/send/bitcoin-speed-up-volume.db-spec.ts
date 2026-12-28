@@ -202,11 +202,16 @@ describe('the reads and requests of the speed-up at a volume like production (Po
   /**
    * An HTTP request to the app's process. One that is not answered within `ASK_TIMEOUT_MS` fails with a message that
    * names it and ends the process (SIGKILL), so every later request and question fails at once instead of waiting.
+   * Before each request the chain tip and the fee estimates are confirmed again, as the sync service does all the time:
+   * the service refuses them after one and two minutes, and no slow work before the request may age them that far. The
+   * app's process times only the request itself, so this is in no figure.
    */
   async function call(method: string, path: string, json?: unknown): Promise<Answer> {
     if (app.exitCode !== null || app.signalCode !== null) {
       throw new Error(`app process ended (${app.exitCode ?? app.signalCode}): ${method} ${path} not sent`);
     }
+    await owner.query(`UPDATE "btc_chain_tip" SET "synced_at" = now()`);
+    await owner.query(`UPDATE "btc_fee_estimate" SET "synced_at" = now()`);
     try {
       const response = await fetch(`${baseUrl}${path}`, {
         method,
