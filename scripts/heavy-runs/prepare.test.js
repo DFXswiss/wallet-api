@@ -96,17 +96,47 @@ test('a stop lets docker make the container, which is then removed', async () =>
 
 test('a stop ends the step it meets, with everything that step started', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'heavy-runs-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const marks = ['one', 'two'].map((name) => path.join(dir, name));
+  const [group, ...marks] = ['group', 'one', 'two'].map((name) => path.join(dir, name));
   const stop = new AbortController();
-  t.after(() => stop.abort());
+  const readPid = (file) => (fs.existsSync(file) ? Number(fs.readFileSync(file, 'utf8')) : 0);
+  // Also when the test fails or a child ended early: ends every process the test has seen and the whole group of the
+  // step directly, without the stop of the step, which no longer reaches its group once the shell has ended.
+  t.after(() => {
+    stop.abort();
+    for (const pid of [-readPid(group), ...marks.map(readPid)].filter(Boolean)) {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        // Already gone.
+      }
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const isAlive = (pid) => {
+    try {
+      return process.kill(pid, 0);
+    } catch (error) {
+      return error.code === 'EPERM';
+    }
+  };
   const undo = [];
   // Each child writes its pid once it runs and then waits without end, so only the stop can end the step; how long
   // anything takes is no part of this test (A38: a test never judges a time), so the stop comes once both have started.
+  // The shell, the leader of the step's group, writes its pid first and gives up the output of the test runner, so no
+  // process of the step can keep the runner waiting; it ends with 0 once both children ended by themselves, and with
+  // 99 only on the SIGTERM of the stop.
   const child = (mark) => `sh -c 'echo $$ > "$0.new" && mv "$0.new" "$0" && exec tail -f /dev/null' '${mark}'`;
-  const need = { prepare: `${child(marks[0])} & ${child(marks[1])}` };
+  const need = {
+    prepare: [
+      'exec > /dev/null 2>&1',
+      `echo $$ > '${group}'`,
+      "trap 'exit 99' TERM",
+      `${child(marks[0])} & ${child(marks[1])} & wait`,
+      'exit 0',
+    ].join('; '),
+  };
   const step = prepare(need, undo, { root: '/', stop: stop.signal });
-  const stopped = assert.rejects(step, /failed/);
+  const stopped = assert.rejects(step, /failed: 99$/);
   // A step that ends before both children started ends the wait too; reading their pids then fails the test.
   const ended = step.then(
     () => true,
@@ -119,17 +149,14 @@ test('a stop ends the step it meets, with everything that step started', async (
     if (isEnded) break;
   }
   const pids = marks.map((mark) => Number(fs.readFileSync(mark, 'utf8')));
+  // Both children still run when the stop comes, so it is the stop that ends them.
+  assert.deepEqual(pids.map(isAlive), [true, true]);
   stop.abort();
   await stopped;
-  const isAlive = (pid) => {
-    try {
-      return process.kill(pid, 0);
-    } catch (error) {
-      return error.code === 'EPERM';
-    }
-  };
   // Both children are gone; a child the stop missed keeps this wait, and so the test, from ending.
   for (const pid of pids) while (isAlive(pid)) await sleep(10);
+  // Nothing of the step is left, so the end of the test signals no pid that may by now belong to another process.
+  for (const file of [group, ...marks]) fs.rmSync(file);
   await assert.rejects(prepare({ prepare: 'true' }, undo, { root: '/', stop: stop.signal }), /aborted/);
   await cleanUp(undo, assert.fail);
 });
