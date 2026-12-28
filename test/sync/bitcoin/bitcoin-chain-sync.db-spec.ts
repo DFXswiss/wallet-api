@@ -2150,8 +2150,9 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       // The timeout reaches the pass only after the address connection has reconnected and resubscribed both addresses
       // (a resubscription still open would hold the next run's decision).
       const request = addressConnection.request.bind(addressConnection);
+      const hash = hashOf(0, 1);
       const subscribes = () =>
-        mock.calls.filter((call) => call.method === 'blockchain.scripthash.subscribe' && call.params[0] === hashOf(0, 1))
+        mock.calls.filter((call) => call.method === 'blockchain.scripthash.subscribe' && call.params[0] === hash)
           .length;
       const subscribedBefore = subscribes();
       const reconnected = jest
@@ -2220,8 +2221,9 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         }
         return history(params, socket);
       };
+      const hash = hashOf(0, 0);
       const subscribes = () =>
-        mock.calls.filter((call) => call.method === 'blockchain.scripthash.subscribe' && call.params[0] === hashOf(0, 0))
+        mock.calls.filter((call) => call.method === 'blockchain.scripthash.subscribe' && call.params[0] === hash)
           .length;
       const subscribedBefore = subscribes();
       await expect(split.syncAddresses()).rejects.toThrow('Electrum connection closed');
@@ -2237,7 +2239,10 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       await until(
         () =>
           subscribes() > subscribedBefore &&
-          [connection, addressConnection, probeConnection].every((electrum) => electrum.connected && !electrum.resubscribing),
+          connection.connected &&
+          addressConnection.connected &&
+          probeConnection.connected &&
+          !addressConnection.resubscribing,
       );
       // Confirmed in the database, so the next run subscribes it; no address stays synced but unsubscribed.
       await split.syncAddresses();
@@ -2342,8 +2347,7 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       });
 
       it('reads a requested address over the history bound with one lookup, so the chain is answered in time', async () => {
-        // A lookup takes 700 ms: one fits into the chain connection's timeout (1000 ms), two do not, so the server
-        // holds back a second one.
+        // A lookup takes 700 ms; the server holds back a second lookup of the address (its unspent outputs).
         const LOOKUP = 700;
         probeConnection = open('probe', 3 * LOOKUP);
         await connectAll();
@@ -2366,8 +2370,9 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         await until(() => historyReads(hashOf(0, 0)) === 1);
         // A read that sends the unspent outputs together with the history has both at the server by now.
         await new Promise((resolve) => setTimeout(resolve, 50));
-        // The fees wait for the lookup the server is busy with, and only for that one: behind two lookups they would
-        // run past the chain connection's timeout and fail.
+        // The fees wait for the lookup the server is busy with, and only for that one. Behind the held second lookup
+        // they would never be answered: their request is neither held back nor named, so it does not time out, and the
+        // test would end on its own timeout.
         await expect(split.syncFees()).resolves.toBeUndefined();
         await expect(run).resolves.toBeUndefined();
         expect(await watched(address)).toMatchObject({ status: 'error', last_error: HISTORY_TOO_LONG });
@@ -2392,7 +2397,12 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
           release();
           return (
             !mock.busy &&
-            [connection, addressConnection, probeConnection].every((electrum) => electrum.connected && !electrum.resubscribing)
+            connection.connected &&
+            addressConnection.connected &&
+            probeConnection.connected &&
+            !connection.resubscribing &&
+            !addressConnection.resubscribing &&
+            !probeConnection.resubscribing
           );
         });
       /** The server answers the subscriptions of these scripthashes only once the function this answers is called. */
@@ -2984,8 +2994,8 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         mock.dropAll();
         await until(() => subscriptionsOf(hashOf(0, 0)) === 2 && disconnects('addresses') === 2);
         release();
-        // The subscription timed out, its connection is open again and done resubscribing (without the address), and the
-        // server has answered it meanwhile.
+        // The subscription timed out, its connection is open again and done resubscribing (without the address), and
+        // the server has answered it meanwhile.
         await until(
           () =>
             !mock.busy &&
@@ -3486,8 +3496,9 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         return history(params, socket);
       };
       sync.onStatus('ab'.repeat(32), 'before');
+      const hash = hashOf(0, 0);
       const subscribes = () =>
-        mock.calls.filter((call) => call.method === 'blockchain.scripthash.subscribe' && call.params[0] === hashOf(0, 0))
+        mock.calls.filter((call) => call.method === 'blockchain.scripthash.subscribe' && call.params[0] === hash)
           .length;
       const subscribedBefore = subscribes();
       await expect(sync.syncAddresses()).rejects.toThrow('Electrum connection closed');
