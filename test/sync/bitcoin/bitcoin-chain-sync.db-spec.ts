@@ -68,7 +68,7 @@ const until = (check: () => boolean | Promise<boolean>) => pollUntil(check);
 
 /** What the tests see of a client's request timer. */
 type TimedClient = {
-  pending: Map<number, { method: string; timer?: NodeJS.Timeout }>;
+  pending: Map<number, { method: string; params: readonly unknown[]; timer?: NodeJS.Timeout }>;
   requestTimeoutMs: number;
   socket: Socket;
   startHeadTimer(): void;
@@ -124,7 +124,10 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
   /** The connections whose request the server holds back until `release`, and the answers it then gives. */
   const held = new Set<Socket>();
   const releases: (() => void)[] = [];
-  /** An answer the server holds back until `release`: only such a request, or one behind it, times out. */
+  /**
+   * An answer the server holds back until `release`: only such a request times out, and, on a serial server, a request
+   * of another connection behind it that the test named with `timesOutBehindHeld`.
+   */
   const hold = (socket: Socket, answer: () => unknown) =>
     new Promise((resolve) => {
       held.add(socket);
@@ -134,15 +137,26 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       });
     });
   const release = () => releases.splice(0).forEach((end) => end());
-  /** Whether the server holds back the oldest open request of the client. */
-  const holdsBack = (client: TimedClient, method: string) =>
-    mock.silent.has(method) ||
-    (mock.serial
-      ? held.size > 0
-      : [...held].some((socket) => !socket.destroyed && socket.remotePort === client.socket.localPort));
+  /** Requests (method and scripthash) that time out while they wait behind a held request of another connection. */
+  const behindHeld: { method: string; hash: string }[] = [];
+  const timesOutBehindHeld = (method: string, hash: string) => behindHeld.push({ method, hash });
+  /** While set, no held request times out yet: the test lets it time out by clearing it. */
+  let heldTimeoutsWait = false;
+  /**
+   * Whether the server holds back the oldest open request of the client: the held request itself, or one the test
+   * named behind it. A reconnect handshake or a resubscription that merely queues behind a held request waits.
+   */
+  const holdsBack = (client: TimedClient, head: { method: string; params: readonly unknown[] }) =>
+    mock.silent.has(head.method) ||
+    [...held].some((socket) => !socket.destroyed && socket.remotePort === client.socket.localPort) ||
+    (mock.serial &&
+      held.size > 0 &&
+      behindHeld.some(({ method, hash }) => method === head.method && hash === head.params[0]));
   /**
    * Lets the request timeout end only a request the server holds back: one that is merely slow on a busy machine waits
-   * on (A38: a test never fails for a time). Answers that are on their way when the time is up are read first.
+   * on (A38: a test never fails for a time). Answers that are on their way when the time is up are read first. The
+   * client has no public setting that decides per request whether its timer ends it (only one fixed duration), so this
+   * wraps its head timer.
    */
   const timeOnlyHeldRequests = () => {
     const client = ElectrumClient.prototype as unknown as TimedClient;
@@ -157,7 +171,7 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         if (this.pending.get(id) !== head) {
           return;
         }
-        if (!holdsBack(this, head.method)) {
+        if (heldTimeoutsWait || !holdsBack(this, head)) {
           wait(5);
           return;
         }
@@ -223,6 +237,8 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
     timers = timeOnlyHeldRequests();
     held.clear();
     releases.length = 0;
+    behindHeld.length = 0;
+    heldTimeoutsWait = false;
     histories.clear();
     unspent.clear();
     txs.clear();
@@ -2131,15 +2147,22 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       }
       const history = mock.handlers['blockchain.scripthash.get_history'];
       slow(hashOf(0, 1));
-      // The timeout reaches the pass only after the address connection has reconnected.
+      // The timeout reaches the pass only after the address connection has reconnected and resubscribed both addresses
+      // (a resubscription still open would hold the next run's decision).
       const request = addressConnection.request.bind(addressConnection);
+      const subscribes = () =>
+        mock.calls.filter((call) => call.method === 'blockchain.scripthash.subscribe' && call.params[0] === hashOf(0, 1))
+          .length;
+      const subscribedBefore = subscribes();
       const reconnected = jest
         .spyOn(addressConnection, 'request')
         .mockImplementation(async (method: string, params?: readonly unknown[]) => {
           try {
             return await request(method, params);
           } catch (error) {
-            await until(() => addressConnection.connected);
+            await until(
+              () => subscribes() > subscribedBefore && addressConnection.connected && !addressConnection.resubscribing,
+            );
             throw error;
           }
         });
@@ -2350,11 +2373,17 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         mock.handlers[method] = (params, socket) =>
           params[0] === hash ? hold(socket, () => original(params, socket)) : original(params, socket);
       };
-      /** Lets the server finish every lookup, also abandoned ones, and waits until every connection is open. */
+      /**
+       * Lets the server finish every lookup, also abandoned ones, and waits until every connection is open and has
+       * resubscribed (a reconnect behind a held request waits for its release).
+       */
       const idle = () =>
         until(() => {
           release();
-          return !mock.busy && connection.connected && addressConnection.connected && probeConnection.connected;
+          return (
+            !mock.busy &&
+            [connection, addressConnection, probeConnection].every((electrum) => electrum.connected && !electrum.resubscribing)
+          );
         });
       /** The server answers the subscriptions of these scripthashes only once the function this answers is called. */
       const holdSubscriptions = (hashes: string[]) => {
@@ -2388,6 +2417,7 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         const before = controlRequests();
         expect(before).toBe(2);
         // A payment to the good address while the server is still busy: its read waits behind the lookup and times out.
+        timesOutBehindHeld('blockchain.scripthash.get_history', hashOf(0, 0));
         const funding = fundingTx([[good, 5_000n]]);
         addTx(funding);
         histories.set(hashOf(0, 0), [{ tx_hash: funding.txid, height: 0 }]);
@@ -2569,17 +2599,18 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         await insertAddresses(first, second);
         mock.serial = true;
         slowFor('blockchain.scripthash.subscribe', slowHash);
-        mock.dropAll();
-        // The address connection is open and still resubscribing when the run starts.
-        await until(
-          () =>
-            subscriptionsOf(slowHash) === 2 &&
-            connection.connected &&
-            addressConnection.connected &&
-            probeConnection.connected,
-        );
+        // The address connection reconnects; the other two stay open, so no handshake waits behind the slow subscription.
+        // That subscription times out only once the run has started, so the address connection is open and still
+        // resubscribing when it starts, however long the way there takes.
+        heldTimeoutsWait = true;
+        await addressConnection.stop();
+        addressConnection.start();
+        await until(() => subscriptionsOf(slowHash) === 2 && addressConnection.resubscribing);
+        expect(addressConnection.connected && connection.connected && probeConnection.connected).toBe(true);
 
-        await expect(split.syncAddresses()).resolves.toBeUndefined();
+        const run = split.syncAddresses();
+        heldTimeoutsWait = false;
+        await expect(run).resolves.toBeUndefined();
         // No probe read is sent while the reconnect resubscribes, so none waits behind its slow subscription; nothing is
         // booked.
         expect(historyReads(hashOf(0, 0))).toBe(0);
@@ -2588,9 +2619,8 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         expect(await watched(first)).not.toMatchObject({ status: 'error' });
         expect(controlRequests()).toBe(0);
         // Once the server is idle and the reconnect after the timeout has resubscribed, the probe reads both.
-        await until(() => disconnects('addresses') === 2);
+        await until(() => disconnects('addresses') === 1);
         await idle();
-        await until(() => !addressConnection.resubscribing);
         await expect(split.syncAddresses()).resolves.toBeUndefined();
         await expect(split.syncAddresses()).resolves.toBeUndefined();
         expect(await watched(first)).toMatchObject({ status: 'synced', failed_attempts: 0 });
