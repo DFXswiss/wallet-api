@@ -9,8 +9,13 @@ import { MemoryLogger } from '../support/fakes';
 
 const ATTACKERS = ['a1', 'a2', 'a3'].map((suffix) => `00000000-0000-4000-8000-0000000000${suffix}`);
 const VICTIM = '00000000-0000-4000-8000-0000000000f1';
-/** The devices' login waits this long; long enough that the victim cannot open behind even one silent device. */
-const LOGIN_TIMEOUT_MS = 5_000;
+/**
+ * The devices' login waits this long: so long that no silent device fails on its own while the test runs, however slow
+ * the machine. `bridge.stop()` ends the silent logins at the end, so the length costs no time.
+ */
+const LOGIN_TIMEOUT_MS = 3_600_000;
+/** Only ends a hang, such as a victim that waits behind a silent device; no assertion compares a time. */
+const HANG_TIMEOUT_MS = 60_000;
 
 type SignRow = { accountId: string; method: string; status: string; answer: unknown; refusal_code: string | null };
 
@@ -95,6 +100,8 @@ const CONFIG: Extract<SparkSyncConfig, { enabled: true }> = {
 };
 
 describe('SparkWallets: a silent device does not hold the shared open limiter', () => {
+  jest.setTimeout(HANG_TIMEOUT_MS);
+
   it('opens the wallet of an answering device while silent devices still wait for their login', async () => {
     const sessions = [...ATTACKERS, VICTIM].map((accountId, index) => ({
       accountId,
@@ -123,8 +130,8 @@ describe('SparkWallets: a silent device does not hold the shared open limiter', 
 
     await wallets.reconcile();
     // The sessions come in account order, so all three silent devices are ahead of the victim with one open slot. The
-    // victim's wallet opens while no silent device has failed yet: a victim that waited behind a silent device would
-    // open only after that device's login timed out and its wallet was marked failed (counted, not timed).
+    // victim's wallet opens while no silent device has failed: a victim that waited behind a silent device would never
+    // open before the test's hang timeout. A silent device that failed is counted, not timed.
     const failedSilent = () =>
       (store.setWalletState.mock.calls as unknown as [string, { status: string }][]).filter(
         ([account, state]) => account !== VICTIM && state.status === 'failed',

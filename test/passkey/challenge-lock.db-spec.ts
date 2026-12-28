@@ -163,7 +163,7 @@ describe('the passkey challenge lock on Postgres', () => {
     expect(await begins('over')).toBe(MAX_LIVE_CHALLENGES_PER_CLIENT);
   }, 30_000);
 
-  it('answers 503 ChallengeLockBusy within the lock timeout while another session holds the lock', async () => {
+  it('answers 503 ChallengeLockBusy after the lock timeout while another session holds the lock', async () => {
     await holdLock();
     const outcome = await outcomeOf(begin('register', 'fresh'));
     expect(outcome).toMatchObject({ status: 503, code: 'ChallengeLockBusy' });
