@@ -16,6 +16,7 @@ import { ImportedSeedSlotRequestDto } from '../../src/encrypted-secret/imported-
 import { WalletSeedController } from '../../src/encrypted-secret/wallet-seed.controller';
 import {
   WALLET_SEED_READS_PER_HOUR,
+  WALLET_SEED_WINDOW_MS,
   WALLET_SEED_WRITES_PER_HOUR,
   WalletSeedLimiter,
 } from '../../src/encrypted-secret/wallet-seed-limiter';
@@ -267,21 +268,28 @@ describe('wallet-seed routes over HTTP', () => {
   });
 
   it('answers 429 with Retry-After once an account used its budget', async () => {
-    await start(true);
-    for (let n = 0; n < WALLET_SEED_WRITES_PER_HOUR; n++) {
-      await call('POST', n % 2 === 0 ? '/password/begin' : '/password', n % 2 === 0 ? {} : change());
+    // The clock of the limiter moves only by hand, so the wait it answers does not depend on how long the calls take.
+    jest.useFakeTimers({ now: 1_000_000, doNotFake: ['nextTick', 'setImmediate', 'setTimeout', 'setInterval'] });
+    try {
+      await start(true);
+      for (let n = 0; n < WALLET_SEED_WRITES_PER_HOUR; n++) {
+        await call('POST', n % 2 === 0 ? '/password/begin' : '/password', n % 2 === 0 ? {} : change());
+      }
+      jest.setSystemTime(1_000_000 + 60_000);
+      expect(await call('POST', '', seed())).toMatchObject({ status: 429, code: 'WalletSeedRateLimited' });
+      const limited = await call('POST', '/password/begin', {});
+      expect(limited).toMatchObject({ status: 429, code: 'WalletSeedRateLimited' });
+      expect(limited.retryAfter).toBe(String((WALLET_SEED_WINDOW_MS - 60_000) / 1000));
+      // The header only: the seed routes send no `retryAfter` in the body.
+      expect(limited.body).not.toHaveProperty('retryAfter');
+      // Reads have a budget of their own.
+      for (let n = 0; n < WALLET_SEED_READS_PER_HOUR; n++) {
+        expect(await call('GET', '')).toMatchObject({ status: 200 });
+      }
+      expect(await call('GET', '')).toMatchObject({ status: 429, code: 'WalletSeedRateLimited' });
+    } finally {
+      jest.useRealTimers();
     }
-    expect(await call('POST', '', seed())).toMatchObject({ status: 429, code: 'WalletSeedRateLimited' });
-    const limited = await call('POST', '/password/begin', {});
-    expect(limited).toMatchObject({ status: 429, code: 'WalletSeedRateLimited' });
-    expect(Number(limited.retryAfter)).toBeGreaterThan(3500);
-    // The header only: the seed routes send no `retryAfter` in the body.
-    expect(limited.body).not.toHaveProperty('retryAfter');
-    // Reads have a budget of their own.
-    for (let n = 0; n < WALLET_SEED_READS_PER_HOUR; n++) {
-      expect(await call('GET', '')).toMatchObject({ status: 200 });
-    }
-    expect(await call('GET', '')).toMatchObject({ status: 429, code: 'WalletSeedRateLimited' });
   });
 });
 
