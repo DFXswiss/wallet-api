@@ -95,6 +95,10 @@ const CONFIG: Extract<SparkSyncConfig, { enabled: true }> = {
 };
 
 describe('SparkWallets: a silent device does not hold the shared open limiter', () => {
+  // Longer than a login timeout, so a victim held behind a silent device fails on the count of failed devices below,
+  // not on the test's timeout, which only ends a hang.
+  jest.setTimeout(4 * LOGIN_TIMEOUT_MS);
+
   it('opens the wallet of an answering device while silent devices still wait for their login', async () => {
     const sessions = [...ATTACKERS, VICTIM].map((accountId, index) => ({
       accountId,

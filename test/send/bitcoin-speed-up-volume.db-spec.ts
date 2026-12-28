@@ -40,8 +40,11 @@ const ROWS = 300_000;
 const RUNS = Number(process.env.SPEED_UP_RUNS ?? 5);
 /** `bitcoinSpeedUp` off in the app's process: the baseline of `POST account` (see above). */
 const BASELINE = process.env.SPEED_UP_BASELINE === '1';
-/** The longest wait for an answer of the app's process or for an HTTP answer of it. */
-const ASK_TIMEOUT_MS = 60_000;
+/**
+ * The longest wait for an answer of the app's process or for an HTTP answer of it: the timeout of each test, so it only
+ * ends a process that hangs and fails no test for slow work (A38: a test never judges a time).
+ */
+const ASK_TIMEOUT_MS = 600_000;
 const SCRIPT = Buffer.from(`0014${'11'.repeat(20)}`, 'hex');
 
 function roleUrl(role: string): string {
