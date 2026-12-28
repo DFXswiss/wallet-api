@@ -38,7 +38,7 @@ import { DataSource } from 'typeorm';
 import { REGTEST_PARAMS } from '../../../src/bitcoin/bitcoin-network';
 import { WalletFamilies } from '../../../src/config/wallet-families';
 import { WalletFeatures } from '../../../src/config/wallet-features';
-import { testEnded, throwIfEnded } from '../../support/poll';
+import { pollUntil, testEnded, throwIfEnded } from '../../support/poll';
 import { API_ROLE, SYNC_ROLE } from '../../../src/database/database-roles';
 import { SyncDatabase } from '../../../src/sync/database';
 import type { SyncJob } from '../../../src/sync/job-runner';
@@ -983,7 +983,13 @@ describeWithProducer('the shared Waystone mode against the producer queue of DFX
     const sent = await own.send({ destination: BURN_ADDRESS, amountSats: 100_000 });
     await runUntil('the confirmation', async () => (await payment(sent.txid)).status === 'confirmed');
     const confirmed = await payment(sent.txid);
-    const record = await queueRecord(sent.txid);
+    // The producer sets `mined` only once it has the answer of `generateblock`, which may come after the node's block:
+    // its record is read until then, with no deadline of its own (A38); the wait ends with the test.
+    let record: { txid?: string; status?: string; blockhash?: string } = {};
+    await pollUntil(async () => {
+      record = await queueRecord(sent.txid);
+      return record.status === 'mined';
+    }, 1000);
     expect(record).toMatchObject({ txid: sent.txid, status: 'mined', blockhash: confirmed.block_hash });
     expect(await node.rpc('getblockhash', confirmed.height)).toBe(confirmed.block_hash);
     evidence.confirmed = { txid: sent.txid, block: confirmed.block_hash, height: confirmed.height, queue: record };
@@ -1113,7 +1119,9 @@ describeWithProducer(
         },
         body: JSON.stringify({ hex }),
       });
-      return { status: response.status, body: (await response.json()) as { txid: string; status: string } };
+      // A 503 may carry no JSON; its body is never read.
+      const body = (await response.json().catch(() => ({}))) as { txid: string; status: string };
+      return { status: response.status, body };
     };
 
     /** A registered passkey account of a fresh seed and its stable wallet; the gate is the established confirmation. */
@@ -1327,7 +1335,16 @@ describeWithProducer(
         await inBlock(grant.txid, grant.height, 10_000, await scriptOf(wallet.accountId));
         grants.push({ txid: grant.txid, height: grant.height, feeSats: Number(grant.fee_sats), amountSats: 10_000 });
         // A replay of the identical grant transaction to the producer's queue: its record, no second transaction.
-        const replay = await queueSubmit(grant.signed_tx);
+        // The producer decodes it at its node with a limit of 30 s of its own and answers 503 when that runs out: the
+        // replay is sent again while it does, with no deadline of its own (A38); the wait ends with the test.
+        const replayWait = testEnded();
+        let replay = await queueSubmit(grant.signed_tx);
+        while (replay.status === 503) {
+          throwIfEnded(replayWait);
+          await sleep(1000);
+          replay = await queueSubmit(grant.signed_tx);
+        }
+        throwIfEnded(replayWait);
         expect(replay.body.txid).toBe(grant.txid);
         expect(replay.status).toBeLessThan(300);
       }
