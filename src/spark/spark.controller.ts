@@ -192,8 +192,8 @@ export class SparkController {
 
   /**
    * With `waitSeconds` and `knownStatus` a long poll (`SparkService.awaitSend`): it answers as soon as the send changes.
-   * The switches are checked again after every read of the wait and the session once more before an answer that
-   * followed a wait, so a switch turned off, a send that is gone and a session that ended answer as they would at once.
+   * After a wait the checks run in the order of the guards and the route without a wait: the switches (after every
+   * read), the session, the send (404), the network of the send; so each answers as it would at once.
    */
   @Get('send/:id')
   async send(
@@ -210,13 +210,11 @@ export class SparkController {
     }
     return this.spark.awaitSend(accountId, id, query.knownStatus, Number(query.waitSeconds), {
       signal: clientGone(response),
-      check: (send) => {
-        this.networks.assertServed(SPARK_WALLET_NETWORKS);
-        this.refuseSwitchedOff(storedSendNetwork(send.destination));
-      },
+      checkSwitches: () => this.networks.assertServed(SPARK_WALLET_NETWORKS),
       recheck: async () => {
         await this.sessions.requireAccountId(readBearerToken(request) as string);
       },
+      checkSend: (send) => this.refuseSwitchedOff(storedSendNetwork(send.destination)),
     });
   }
 

@@ -491,8 +491,9 @@ describe('Spark routes while the spark family is on', () => {
       expect(await response.json()).toEqual({ id: ID });
       expect(service.awaitSend).toHaveBeenLastCalledWith(ACCOUNT, ID, status, wait, {
         signal: { aborted: false },
-        check: expect.any(Function),
+        checkSwitches: expect.any(Function),
         recheck: expect.any(Function),
+        checkSend: expect.any(Function),
       });
     }
     expect(service.send).not.toHaveBeenCalled();
@@ -905,12 +906,13 @@ describe('GET /v1/wallet/spark/send/:id with a wait while Lightning is switched 
   afterAll(() => app?.close());
   beforeEach(() => jest.clearAllMocks());
 
-  /** The service checks a send of `destination` during its wait and the session before its answer. */
+  /** The service checks the switches during its wait, the session, then the network of a send of `destination`. */
   function waitsOn(destination: string) {
     service.awaitSend.mockImplementationOnce(
       async (_account: string, _id: string, _known: string, _wait: number, hooks: SparkSendWait) => {
-        hooks.check({ id: ID, destination } as SparkSendView);
+        hooks.checkSwitches();
         await hooks.recheck();
+        hooks.checkSend({ id: ID, destination } as SparkSendView);
         return { id: ID, destination };
       },
     );

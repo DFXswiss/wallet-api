@@ -513,8 +513,9 @@ describe('SparkService waiting for a change of a send', () => {
   function hooks() {
     return {
       signal: { aborted: false },
-      check: jest.fn(),
+      checkSwitches: jest.fn(),
       recheck: jest.fn(async () => undefined),
+      checkSend: jest.fn(),
     };
   }
 
@@ -528,7 +529,8 @@ describe('SparkService waiting for a change of a send', () => {
     expect(answer.status).toBe('prepared');
     expect(sleeps).toEqual([]);
     expect(store.sendVersion).toHaveBeenCalledWith(ACCOUNT, ID);
-    expect(wait.check).toHaveBeenCalledWith(answer);
+    expect(wait.checkSend).toHaveBeenCalledWith(answer);
+    expect(wait.checkSwitches).not.toHaveBeenCalled();
     expect(wait.recheck).not.toHaveBeenCalled();
   });
 
@@ -566,9 +568,10 @@ describe('SparkService waiting for a change of a send', () => {
     // The whole send at the start and after the change; status and version at the start and after every pause.
     expect(store.send).toHaveBeenCalledTimes(2);
     expect(store.sendVersion).toHaveBeenCalledTimes(4);
-    // The switches at the start, after every read of the wait, and on the changed send.
-    expect(wait.check).toHaveBeenCalledTimes(5);
-    expect(wait.check).toHaveBeenLastCalledWith(answer);
+    // The switches after every read of the wait; the network of the send at the start and on the changed send.
+    expect(wait.checkSwitches).toHaveBeenCalledTimes(3);
+    expect(wait.checkSend).toHaveBeenCalledTimes(2);
+    expect(wait.checkSend).toHaveBeenLastCalledWith(answer);
     expect(wait.recheck).toHaveBeenCalledTimes(1);
   });
 
@@ -652,12 +655,12 @@ describe('SparkService waiting for a change of a send', () => {
     });
   });
 
-  it('ends the wait with the refusal of the check, for a switch turned off during the wait', async () => {
+  it('ends the wait with the refusal of the switches, for a switch turned off during the wait', async () => {
     const { service, store, sleeps } = setup();
     store.sendVersion.mockResolvedValue(V1);
     store.send.mockResolvedValue(sendRow);
     const wait = hooks();
-    wait.check.mockImplementation(() => {
+    wait.checkSwitches.mockImplementation(() => {
       if (sleeps.length === 2) {
         throw WalletErrors.walletNetworkDisabled();
       }
@@ -667,6 +670,68 @@ describe('SparkService waiting for a change of a send', () => {
       code: 'WalletNetworkDisabled',
     });
     expect(sleeps).toHaveLength(2);
+    expect(wait.recheck).not.toHaveBeenCalled();
+  });
+
+  // The order of a request without a wait: the switches, the session, the send (404), the network of the send.
+  it('answers the switches before a send that is gone during the wait', async () => {
+    const { service, store } = setup();
+    store.sendVersion.mockResolvedValueOnce(V1).mockResolvedValue(undefined);
+    store.send.mockResolvedValue(sendRow);
+    const wait = hooks();
+    wait.checkSwitches.mockImplementation(() => {
+      throw WalletErrors.walletFamilyDisabled();
+    });
+    expect(await code(service.awaitSend(ACCOUNT, ID, 'prepared', 20, wait))).toEqual({
+      status: 403,
+      code: 'WalletFamilyDisabled',
+    });
+  });
+
+  it('answers an ended session before a send that is gone during the wait', async () => {
+    const { service, store } = setup();
+    store.sendVersion.mockResolvedValueOnce(V1).mockResolvedValue(undefined);
+    store.send.mockResolvedValue(sendRow);
+    const wait = hooks();
+    wait.recheck.mockRejectedValue(walletError(401, 'SessionInvalid'));
+    expect(await code(service.awaitSend(ACCOUNT, ID, 'prepared', 20, wait))).toEqual({
+      status: 401,
+      code: 'SessionInvalid',
+    });
+  });
+
+  it('answers an ended session before the network of the send that was switched off during the wait', async () => {
+    const { service, store } = setup();
+    store.sendVersion.mockResolvedValue(V1);
+    store.send.mockResolvedValue(sendRow);
+    const wait = hooks();
+    wait.recheck.mockRejectedValue(walletError(401, 'SessionInvalid'));
+    wait.checkSend
+      .mockImplementationOnce(() => undefined)
+      .mockImplementation(() => {
+        throw WalletErrors.walletNetworkDisabled();
+      });
+    expect(await code(service.awaitSend(ACCOUNT, ID, 'prepared', 1, wait))).toEqual({
+      status: 401,
+      code: 'SessionInvalid',
+    });
+  });
+
+  it('answers the network of the send switched off during the wait, after the session', async () => {
+    const { service, store } = setup();
+    store.sendVersion.mockResolvedValue(V1);
+    store.send.mockResolvedValue(sendRow);
+    const wait = hooks();
+    wait.checkSend
+      .mockImplementationOnce(() => undefined)
+      .mockImplementation(() => {
+        throw WalletErrors.walletNetworkDisabled();
+      });
+    expect(await code(service.awaitSend(ACCOUNT, ID, 'prepared', 1, wait))).toEqual({
+      status: 403,
+      code: 'WalletNetworkDisabled',
+    });
+    expect(wait.recheck).toHaveBeenCalledTimes(1);
   });
 
   it('answers the refusal of the session check after a wait', async () => {

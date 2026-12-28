@@ -75,13 +75,16 @@ export type SparkSendView = ReturnType<typeof sendView>;
 
 /**
  * What a waiting `GET send/:id` needs of its route (`SparkService.awaitSend`): `signal` turns `aborted` when the client
- * has gone; `check` refuses a send the route may not answer now (the network switches), with the send's own error;
- * `recheck` checks the session again before an answer that followed a wait.
+ * has gone; `checkSwitches` refuses every request while the route's guards would (family, both networks off);
+ * `recheck` checks the session again before an answer that followed a wait; `checkSend` refuses a send the route may
+ * not answer now (the network of the send switched off). They run in the order of a request without a wait: switches,
+ * session, the send (404), its network.
  */
 export type SparkSendWait = {
   signal: { aborted: boolean };
-  check: (send: SparkSendView) => void;
+  checkSwitches: () => void;
   recheck: () => Promise<void>;
+  checkSend: (send: SparkSendView) => void;
 };
 
 export type SparkStateView = {
@@ -644,9 +647,9 @@ export class SparkService {
    * is read before the send, so a change between the two reads ends the wait at its first look.
    *
    * While it waits it reads only the status and the version, every `pollIntervalMs`; the whole send once at the start
-   * and once more after a change. 404 `SparkRequestNotFound` for a send that is unknown or gone, also during the wait;
-   * `wait.check` runs on the send at the start and after every read, and `wait.recheck` once before an answer that
-   * followed a wait.
+   * and once more after a change. 404 `SparkRequestNotFound` for a send that is unknown or gone, also during the wait.
+   * After a wait the checks run in the order of a request without one: `wait.checkSwitches` after every read,
+   * `wait.recheck` (the session) once, then the 404 of a send that is gone, then `wait.checkSend`.
    */
   async awaitSend(
     accountId: string,
@@ -658,28 +661,35 @@ export class SparkService {
     const deadline = this.now() + Math.min(waitSeconds, SPARK_LIMITS.maxSendWaitSeconds) * 1000;
     const first = await this.store.sendVersion(accountId, id);
     let send = await this.send(accountId, id);
-    wait.check(send);
+    wait.checkSend(send);
     if (!first || first.status !== knownStatus || send.status !== knownStatus) {
       return send;
     }
     let waited = false;
+    let gone = false;
+    let changed = false;
     while (this.now() < deadline && !wait.signal.aborted) {
       await this.sleep(SPARK_LIMITS.pollIntervalMs);
       waited = true;
       const current = await this.store.sendVersion(accountId, id);
-      if (!current) {
-        throw WalletErrors.sparkRequestNotFound();
-      }
-      wait.check(send);
-      if (current.status !== knownStatus || current.version !== first.version) {
-        send = await this.send(accountId, id);
-        wait.check(send);
+      wait.checkSwitches();
+      gone = !current;
+      changed = !gone && (current.status !== knownStatus || current.version !== first.version);
+      if (gone || changed) {
         break;
       }
     }
-    if (waited) {
-      await wait.recheck();
+    if (!waited) {
+      return send;
     }
+    await wait.recheck();
+    if (gone) {
+      throw WalletErrors.sparkRequestNotFound();
+    }
+    if (changed) {
+      send = await this.send(accountId, id);
+    }
+    wait.checkSend(send);
     return send;
   }
 

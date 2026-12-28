@@ -116,7 +116,12 @@ describe('a password account gets every new Spark route exactly as a prf account
         [(send as { id: string }).id],
       );
       // The long poll of `GET send/:id`: at once for a status the device no longer has, and after a wait of 0.
-      const wait = { signal: { aborted: false }, check: () => undefined, recheck: async () => undefined };
+      const wait = {
+        signal: { aborted: false },
+        checkSwitches: () => undefined,
+        recheck: async () => undefined,
+        checkSend: () => undefined,
+      };
       steps.push(
         await service.awaitSend(account, (send as { id: string }).id, 'requested', 20, wait),
         await service.awaitSend(account, (send as { id: string }).id, 'prepared', 0, wait),
