@@ -138,7 +138,8 @@ wallet-api does not read `WALLET_PRICE_URL`, `WALLET_PRICE_HOSTS`, `WALLET_PRICE
 `WALLET_PRICE_HISTORY_URL`: since step 4 of the sync migration the sync service reads them and fills `price_quote` and
 `price_point`, and since its later addition also `price_tick` ([docs/sync-service.md](docs/sync-service.md)); the price
 routes answer from `price_quote` and `price_point`, receipts read `price_tick` first. On `prd` the sync service asks
-CoinGecko through the price proxy (DFXswiss/pricing-proxy), which alone holds the CoinGecko key.
+CoinGecko through the price proxy (DFXswiss/pricing-proxy), which alone holds the CoinGecko key. On `dev` and `stg`
+without these variables it fills the tables with simulated prices (docs/sync-service.md, "Price simulator").
 
 The HTTP server listens on `PORT` (default `3000`). Every public route has the path prefix `/v1/wallet`.
 

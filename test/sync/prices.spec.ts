@@ -843,12 +843,54 @@ describe('pricesModule', () => {
     ]);
   });
 
-  it.each(['loc', 'dev', 'stg', 'prd'])('has no jobs and warns without a source on %s', async (environment) => {
+  it.each(['loc', 'prd'])('has no jobs and warns without a source on %s', async (environment) => {
     const { value, log } = context({}, environment);
     await expect(pricesModule(value)).toEqual({ jobs: [] });
     expect(log.messages('warn')).toEqual([
       'price sync not configured: WALLET_PRICE_URL and WALLET_PRICE_HISTORY_URL are unset',
     ]);
+  });
+
+  describe.each(['dev', 'stg'])('on %s', (environment) => {
+    afterEach(() => jest.restoreAllMocks());
+
+    it('runs the price jobs on the simulator without a source, and says so', async () => {
+      const fetchSpy = jest.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('no network'));
+      const { value, log } = context({}, environment);
+      const saveQuotes = jest.spyOn(PriceWriter.prototype, 'saveQuotes').mockResolvedValue(undefined);
+      const { jobs } = await pricesModule(value);
+      expect(jobs.map((job) => job.name)).toEqual([
+        'price-quotes',
+        'price-history-1d',
+        'price-history-1w',
+        'price-history-1m',
+        'price-history-1y',
+        'price-history-all',
+      ]);
+      expect(log.messages('warn')).toEqual([
+        'prices are simulated: WALLET_PRICE_URL and WALLET_PRICE_HISTORY_URL are unset',
+      ]);
+      await jobs[0].run();
+      expect(saveQuotes).toHaveBeenCalledWith(
+        ['chf', 'eur', 'usd'].map((currency) => ({ currency, price: expect.any(Number) })),
+        expect.any(Date),
+      );
+      expect(fetchSpy).not.toHaveBeenCalled();
+    });
+
+    it('asks a configured source instead of the simulator', async () => {
+      const fetchSpy = jest.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('no network'));
+      const { value, log } = context(ENV, environment);
+      const { jobs } = await pricesModule(value);
+      await expect(jobs[0].run()).rejects.toThrow('no network');
+      expect(fetchSpy).toHaveBeenCalledWith(QUOTE_URL, expect.anything());
+      expect(log.messages('warn')).toEqual([]);
+    });
+
+    it('refuses one price URL without the other', () => {
+      const { value } = context({ ...ENV, WALLET_PRICE_URL: undefined }, environment);
+      expect(() => pricesModule(value)).toThrow('must be set together');
+    });
   });
 
   it('still refuses one price URL without the other on prd', () => {

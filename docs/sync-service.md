@@ -197,10 +197,10 @@ WALLET_PRICE_URL='http://10.206.0.30:8080/coingecko/api/v3/simple/price?ids=bitc
 WALLET_PRICE_HISTORY_URL='http://10.206.0.30:8080/coingecko/api/v3/coins/bitcoin/market_chart?vs_currency={currency}&days={days}'
 ```
 
-Without both URLs, in every environment including
-`prd`, the service has no price jobs, keeps no prices, and warns; the price routes of wallet-api then answer 503
-`PricesNotSynced`. One URL without the other stops the start. Requests carry only the asset, the currency, and the period, never
-customer data; they follow no redirect and have a time and size limit.
+Without both URLs the service runs its price jobs on the price simulator on `dev` and `stg` (below). On `prd` and `loc`
+it then has no price jobs, keeps no prices, and warns; the price routes of wallet-api answer 503 `PricesNotSynced`. One
+URL without the other stops the start in every environment. Requests carry only the asset, the currency, and the period,
+never customer data; they follow no redirect and have a time and size limit.
 
 | Job                 | Interval | Writes                                                                                          |
 | ------------------- | -------- | ----------------------------------------------------------------------------------------------- |
@@ -242,6 +242,20 @@ write of its newest point (a point filled from the source counts at its own time
 every series within its limit (60 s for the price, 5 min, 15 min, and 1 h for the series). A malformed answer stores
 nothing; a failing currency does not keep the others' holes open. wallet-api answers the stored rows with their age
 (`syncedAt`, `ageSeconds`, `stale`, or `Last-Modified`), see README.md.
+
+### Price simulator
+
+On `dev` and `stg` without both price URLs the same jobs ask `PriceSimulator` (`src/sync/prices/price-simulator.ts`)
+instead of a source, and the service logs `prices are simulated`. It answers in the format of CoinGecko from a formula of
+the time alone: the current price of the minute in chf, eur, and usd, and a series at the steps of each period (five
+years for `max`), so the chart and the current price agree. It opens no connection, keeps no state, and needs no variable
+or key. The prices are invented and follow no market. The jobs write them to the same tables, so a new wallet has its
+total within a minute of the start of the service.
+
+Both price URLs set on `dev` or `stg` turn the simulator off. Points and prices it has already stored stay: `price_tick`
+takes no change, and a series keeps its past steps until they leave its period.
+
+`prd` never runs the simulator (CONTRIBUTING.md: Production must never reach a mock or a simulator).
 
 ## Bitcoin
 
