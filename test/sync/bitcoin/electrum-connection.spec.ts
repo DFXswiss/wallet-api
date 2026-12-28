@@ -432,10 +432,13 @@ describe('ElectrumConnection (Electrum mock)', () => {
         expect(slow.connected).toBe(false);
         letTimePass(FAST.requestTimeoutMs);
         await until(() => slow.connected);
-        const checkpoint = 'Electrum cannot show block 2000000 of BitcoinRegtest';
-        const refused = refusals().slice(before);
+        // The log is shared: a connection of an earlier test may still log a refusal now; only this one counts.
+        const timedOut =
+          'Electrum cannot show block 2000000 of BitcoinRegtest: Electrum blockchain.block.header timed out';
+        const refused = refusals()
+          .slice(before)
+          .filter((refusal) => refusal.includes(timedOut));
         expect(refused).toHaveLength(1);
-        expect(refused[0]).toContain(checkpoint);
       } finally {
         await slow.stop();
       }
