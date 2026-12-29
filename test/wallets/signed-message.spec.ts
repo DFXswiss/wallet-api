@@ -11,6 +11,29 @@ describe('a Bitcoin signed message', () => {
     expect(verifySignedMessage(publicKey, CORE.message, CORE.signature)).toBe(true);
   });
 
+  it('accepts the known signature with the BIP-137 header of a P2WPKH key, and only for its key and message', () => {
+    expect(Buffer.from(CORE.signatureP2wpkh, 'base64')[0]).toBe(39);
+    expect(verifySignedMessage(publicKey, CORE.message, CORE.signatureP2wpkh)).toBe(true);
+    expect(verifySignedMessage(deviceKey(0, 1).publicKey, CORE.message, CORE.signatureP2wpkh)).toBe(false);
+    expect(verifySignedMessage(publicKey, `${CORE.message}0`, CORE.signatureP2wpkh)).toBe(false);
+  });
+
+  it('accepts the BIP-137 header of a P2WPKH key with either recovery id', () => {
+    const headers = new Set<number>();
+    for (let index = 0; index < 32; index++) {
+      const message = keyProofMessage(CORE.descriptor, index.toString(16).padStart(32, '0'));
+      const signature = signMessage(privateKey, message, 39);
+      headers.add(Buffer.from(signature, 'base64')[0]);
+      expect(verifySignedMessage(publicKey, message, signature)).toBe(true);
+    }
+    expect([...headers].sort()).toEqual([39, 40]);
+  });
+
+  it('refuses the known signature in hexadecimal', () => {
+    const hex = Buffer.from(CORE.signatureP2wpkh, 'base64').toString('hex');
+    expect(verifySignedMessage(publicKey, CORE.message, hex)).toBe(false);
+  });
+
   it.each([31, 35, 39])('accepts a compact signature with the header of %d', (base) => {
     expect(verifySignedMessage(publicKey, CORE.message, signMessage(privateKey, CORE.message, base))).toBe(true);
   });

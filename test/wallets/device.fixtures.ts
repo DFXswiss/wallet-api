@@ -29,6 +29,11 @@ export const CORE = {
   nonce: '00112233445566778899aabbccddeeff',
   message: 'DFX Web Wallet key proof kuj0z8zn 00112233445566778899aabbccddeeff',
   signature: 'H24QBt09AdBHF8QzKdBMsKZAENfT2olkNb8NRYnZlnatOBs1O2RFnxTHK4hjPTPZehxNFhRDo9pNo09QVRVlEvE=',
+  /**
+   * The same signature as a BitBox02 signer answers it: Bitcoin Core writes the header 31 (27 + 4 + recovery id 0),
+   * BIP-137 writes 39 for a P2WPKH key (39 + recovery id 0). Only the first byte, so the first character, differs.
+   */
+  signatureP2wpkh: 'J24QBt09AdBHF8QzKdBMsKZAENfT2olkNb8NRYnZlnatOBs1O2RFnxTHK4hjPTPZehxNFhRDo9pNo09QVRVlEvE=',
 } as const;
 
 /** The key at `chain/index` of the device account `account` of `seed`. */
