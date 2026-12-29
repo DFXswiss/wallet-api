@@ -9,7 +9,10 @@ export const STREAM_OPENED = 'streamOpened';
 /** What a long poll emits on its response, with the milliseconds of each pause it waited on purpose. */
 export const REQUEST_WAITED = 'requestWaited';
 
-/** What a long poll emits on its response when a pause begins that it will report with `REQUEST_WAITED`. */
+/**
+ * What a long poll emits on its response when a pause begins that it will report with `REQUEST_WAITED`, with the
+ * longest the pause can last in milliseconds.
+ */
 export const REQUEST_WAITING = 'requestWaiting';
 
 /**
@@ -22,16 +25,19 @@ export const REQUEST_WAITING = 'requestWaiting';
  * it, which is no answer time. Such a stream has a line before that one, `opened`: the time to its first event.
  * `waited`: the time a long poll paused on purpose (`REQUEST_WAITED`), which the owner exempted from the rule
  * (docs/100-ms-rule.md, section 3); the line's time leaves it out, and it follows at the end of the line. A pause that
- * still runs when the line is written (`REQUEST_WAITING`, the client went during it) counts up to that moment.
+ * still runs when the line is written (`REQUEST_WAITING`, the client went during it) counts up to that moment, at most
+ * as long as it can last.
  */
 export function recordRequestTime(req: Request, res: Response, next: NextFunction): void {
   const startedAt = process.hrtime.bigint();
   let endedAt: bigint | undefined;
   let waitedMs = 0;
   let waitingSince: bigint | undefined;
+  let waitingMaxMs = 0;
   const log = (at: bigint, end: string) => {
     if (waitingSince !== undefined) {
-      waitedMs += Number(at - waitingSince) / 1e6;
+      // Never past the end the pause can have: what follows it is the request's own time.
+      waitedMs += Math.min(Number(at - waitingSince) / 1e6, waitingMaxMs);
       waitingSince = undefined;
     }
     const duration = Number(at - startedAt) / 1e6 - waitedMs;
@@ -43,8 +49,9 @@ export function recordRequestTime(req: Request, res: Response, next: NextFunctio
       `response-time ${new Date().toISOString()} ${duration.toFixed(3)}ms ${res.statusCode} ${req.method} ${route}${end}${waited}`,
     );
   };
-  res.on(REQUEST_WAITING, () => {
+  res.on(REQUEST_WAITING, (maxMs: number) => {
     waitingSince = process.hrtime.bigint();
+    waitingMaxMs = maxMs;
   });
   let closed = false;
   res.on(REQUEST_WAITED, (ms: number) => {

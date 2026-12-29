@@ -23,11 +23,22 @@ export function scheduledSleep(clock: { now: number }, late: (ms: number) => num
       setImmediate(tick);
     }
   };
-  const sleep = (ms: number) =>
+  // A pause whose `signal` aborts ends at once and leaves no timer.
+  const sleep = (ms: number, signal?: AbortSignal) =>
     new Promise<void>((resolve) => {
       sleeps.push(ms);
-      timers.push({ at: clock.now + ms + late(ms), order: order++, resolve });
+      const timer = { at: clock.now + ms + late(ms), order: order++, resolve };
+      timers.push(timer);
+      signal?.addEventListener('abort', () => {
+        const at = timers.indexOf(timer);
+        if (at >= 0) {
+          timers.splice(at, 1);
+        }
+        resolve();
+      });
       schedule();
     });
-  return { sleep, sleeps };
+  /** The pauses that have not ended. */
+  const pending = () => timers.length;
+  return { sleep, sleeps, pending };
 }

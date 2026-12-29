@@ -85,8 +85,8 @@ export type SparkSendView = ReturnType<typeof sendView>;
  * latest; `signal` aborts when the client has gone; `checkSwitches` refuses every request while the route's guards
  * would (family, both networks off); `recheck` checks the session again after every read of the request; `checkSend`
  * refuses a send the route may not answer now (the network of the send switched off). They run in the order of a
- * request without a wait: switches, session, the send (404), its network. `waiting` is called when the wait begins and
- * `waited` when it has ended, with the milliseconds the request waited for a change, the time the owner exempted.
+ * request without a wait: switches, session, the send (404), its network. `waiting` is called when the wait begins, with
+ * the longest it can last (up to the deadline or the expiry), and `waited` when it has ended, with the milliseconds the request waited for a change, the time the owner exempted.
  */
 export type SparkSendWait = {
   session: string;
@@ -95,7 +95,7 @@ export type SparkSendWait = {
   checkSwitches: () => void;
   recheck: () => Promise<void>;
   checkSend: (send: SparkSendView) => void;
-  waiting: () => void;
+  waiting: (maxMs: number) => void;
   waited: (ms: number) => void;
 };
 
@@ -301,7 +301,15 @@ export class SparkService {
     private readonly store: SparkStore,
     private readonly features: WalletFeatures,
     private readonly now: () => number = Date.now,
-    private readonly sleep: (ms: number) => Promise<void> = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void> = (ms, signal) =>
+      new Promise((resolve) => {
+        // An aborted pause ends at once and leaves no timer behind.
+        const timer = setTimeout(resolve, ms);
+        signal?.addEventListener('abort', () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      }),
     private readonly confirmations?: SparkSendConfirmations,
     liveSessions: SparkLiveSessions = async () => new Set(),
   ) {
@@ -704,7 +712,7 @@ export class SparkService {
       // The token's expiry ends the wait too: the request's own session check then answers 401.
       const end = Math.min(deadline, wait.expiresAt);
       const from = this.now();
-      wait.waiting();
+      wait.waiting(Math.max(0, end - from));
       const ended = await this.sendWatch.until({
         accountId,
         id,

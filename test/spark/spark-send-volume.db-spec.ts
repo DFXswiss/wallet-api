@@ -32,6 +32,7 @@ import { PasskeyDiagnostic } from '../../src/entities/passkey-diagnostic.entity'
 import { WalletAccount } from '../../src/entities/wallet-account.entity';
 import { SparkFamilyGuard } from '../../src/spark/spark-family.guard';
 import { SparkController } from '../../src/spark/spark.controller';
+import { SparkSendWatch } from '../../src/spark/spark-send-watch';
 import { SparkService } from '../../src/spark/spark.service';
 import { SparkStore } from '../../src/spark/spark.store';
 import { VALID_SPARK_ADDRESS } from '../spark-address.fixtures';
@@ -117,7 +118,28 @@ describe('GET /v1/wallet/spark/send/:id at a volume like production (figures onl
   let versionReads = 0;
   /** How many polls of the watch (`SparkStore.sendVersions`) have answered. */
   let polls = 0;
+  /** Every read of the app's store, for the split of a slow request: when it started and how long it took. */
+  const reads: { kind: 'send' | 'version'; start: number; ms: number }[] = [];
+  /** Why each wait of the watch ended: by a poll (a change), or at its deadline. */
+  const ends: ('poll' | 'deadline')[] = [];
   let accounts: SessionAccountService;
+
+  /** The split of a request's logged time: its reads of the whole send, its version reads, and the rest. */
+  function split(label: string, sample: { start: number; end: number; waited: number }): string {
+    const within = reads.filter((read) => read.start >= sample.start && read.start <= sample.end);
+    const sum = (kind: 'send' | 'version') =>
+      within.filter((read) => read.kind === kind).reduce((total, read) => total + read.ms, 0);
+    const logged = sample.end - sample.start - sample.waited;
+    const [send, version] = [sum('send'), sum('version')];
+    return `${label}: logged ${logged.toFixed(2)} = send reads ${send.toFixed(2)} + version reads ${version.toFixed(2)} + rest ${(logged - send - version).toFixed(2)} ms`;
+  }
+  /** The splits of the samples that logged over SLOW_MS, printed with the figures. */
+  const SLOW_MS = 50;
+  function slow(label: string, samples: { start: number; end: number; waited: number }[]): void {
+    for (const sample of samples.filter((s) => s.end - s.start - s.waited > SLOW_MS)) {
+      console.log(split(`slow sample of ${label}`, sample));
+    }
+  }
 
   beforeAll(async () => {
     owner = await freshSchema();
@@ -178,7 +200,15 @@ describe('GET /v1/wallet/spark/send/:id at a volume like production (figures onl
       lastVersionRead = performance.now();
       const version = await sendVersion(accountId, id);
       versionReads++;
+      reads.push({ kind: 'version', start: lastVersionRead, ms: performance.now() - lastVersionRead });
       return version;
+    };
+    const send = store.send.bind(store);
+    store.send = async (accountId: string, id: string) => {
+      const start = performance.now();
+      const row = await send(accountId, id);
+      reads.push({ kind: 'send', start, ms: performance.now() - start });
+      return row;
     };
     const sendVersions = store.sendVersions.bind(store);
     store.sendVersions = async (watched) => {
@@ -190,6 +220,14 @@ describe('GET /v1/wallet/spark/send/:id at a volume like production (figures onl
     const service = new SparkService(store, featuresWith({}), undefined, undefined, undefined, (list) =>
       accounts.liveSessionIds(list),
     );
+    // A wait that a poll ended ends before its deadline; one that ran out ends exactly at it.
+    const watch = (service as unknown as { sendWatch: SparkSendWatch }).sendWatch;
+    const until = watch.until.bind(watch);
+    watch.until = async (watcher) => {
+      const ended = await until(watcher);
+      ends.push(ended < watcher.deadline ? 'poll' : 'deadline');
+      return ended;
+    };
     const moduleRef = await Test.createTestingModule({
       controllers: [SparkController],
       providers: [
@@ -316,11 +354,17 @@ describe('GET /v1/wallet/spark/send/:id at a volume like production (figures onl
     for (const name of ['large', 'small'] as const) {
       for (const query of ['', '?waitSeconds=20&knownStatus=requested', '?waitSeconds=0&knownStatus=prepared']) {
         const times: number[] = [];
+        const samples: { start: number; end: number; waited: number }[] = [];
         for (let i = 0; i < 20 + REQUEST_RUNS; i++) {
-          const { start, end } = await get(name, query);
-          if (i >= 20) times.push(end - start);
+          const sample = await get(name, query);
+          if (i >= 20) {
+            times.push(sample.end - sample.start);
+            samples.push(sample);
+          }
         }
         console.log(figures(`GET send/:id${query} (${name}), request to finish`, times));
+        // The same package on the path of a request without a wait (`develop`'s), for the splits of the waits below.
+        slow(`GET send/:id${query} (${name})`, samples);
       }
     }
   });
@@ -329,15 +373,18 @@ describe('GET /v1/wallet/spark/send/:id at a volume like production (figures onl
     for (const name of ['large', 'small'] as const) {
       const answers: number[] = [];
       const logged: number[] = [];
+      const samples: { start: number; end: number; waited: number }[] = [];
       for (let i = 0; i < 2 + WAIT_RUNS; i++) {
-        const { start, end, waited } = await get(name, '?waitSeconds=1&knownStatus=prepared');
+        const sample = await get(name, '?waitSeconds=1&knownStatus=prepared');
         if (i >= 2) {
-          answers.push(end - lastVersionRead);
-          logged.push(end - start - waited);
+          answers.push(sample.end - lastVersionRead);
+          logged.push(sample.end - sample.start - sample.waited);
+          samples.push(sample);
         }
       }
       console.log(figures(`GET send/:id?waitSeconds=1 (${name}), last version read to finish`, answers));
       console.log(figures(`GET send/:id?waitSeconds=1 (${name}), logged (request to finish - waited)`, logged));
+      slow(`GET send/:id?waitSeconds=1 (${name})`, samples);
     }
   });
 
@@ -345,8 +392,10 @@ describe('GET /v1/wallet/spark/send/:id at a volume like production (figures onl
     for (const name of ['large', 'small'] as const) {
       const answers: number[] = [];
       const logged: number[] = [];
+      const samples: { start: number; end: number; waited: number }[] = [];
       for (let i = 0; i < 2 + WAIT_RUNS; i++) {
         const readsBefore = versionReads;
+        const endsBefore = ends.length;
         const answer = get(name, '?waitSeconds=20&knownStatus=prepared');
         // The update starts only once the first version read of the wait has answered, so the wait compares with the
         // version before it.
@@ -360,18 +409,21 @@ describe('GET /v1/wallet/spark/send/:id at a volume like production (figures onl
           `UPDATE spark_send_request SET fee_sat = fee_sat + 1, updated_at = now() WHERE id = $1 RETURNING fee_sat AS fee`,
           [sends[name].id],
         );
-        const { start, end, waited, body } = await answer;
-        // The answer is the changed send: the wait ended on the change.
-        expect(body.feeSat).toBe(Number(fee));
+        const sample = await answer;
+        // The answer is the changed send, and a poll of the watch ended the wait, not its deadline.
+        expect(sample.body.feeSat).toBe(Number(fee));
+        expect(ends.slice(endsBefore)).toEqual(['poll']);
         if (i >= 2) {
-          answers.push(end - lastVersionRead);
-          logged.push(end - start - waited);
+          answers.push(sample.end - lastVersionRead);
+          logged.push(sample.end - sample.start - sample.waited);
+          samples.push(sample);
         }
       }
       console.log(figures(`GET send/:id?waitSeconds=20 changed (${name}), version read to finish`, answers));
       console.log(
         figures(`GET send/:id?waitSeconds=20 changed (${name}), logged (request to finish - waited)`, logged),
       );
+      slow(`GET send/:id?waitSeconds=20 changed (${name})`, samples);
     }
   });
 
@@ -384,7 +436,11 @@ describe('GET /v1/wallet/spark/send/:id at a volume like production (figures onl
       for (let i = 0; i < FULL_WAIT_RUNS; i++) {
         const readsBefore = versionReads;
         const pollsBefore = polls;
-        const { start, end, waited } = await get(name, '?waitSeconds=20&knownStatus=prepared');
+        const endsBefore = ends.length;
+        const sample = await get(name, '?waitSeconds=20&knownStatus=prepared');
+        const { start, end, waited } = sample;
+        expect(ends.slice(endsBefore)).toEqual(['deadline']);
+        slow(`GET send/:id?waitSeconds=20 unchanged (${name})`, [sample]);
         logged.push(end - start - waited);
         counts.push(`${versionReads - readsBefore} reads of the request, ${polls - pollsBefore} polls of the watch`);
       }

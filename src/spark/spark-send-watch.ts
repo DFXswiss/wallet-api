@@ -27,11 +27,13 @@ type Entry = SparkSendWatcher & { end: (at: number) => void };
  * status and version of every watched send in one statement (`SparkStore.sendVersions`), then checks the session of
  * every watched request in one more (`SparkLiveSessions`), and ends the wait of each request whose send changed or is
  * gone or whose session is no longer live. The sessions are read after the sends, so a change committed after a session
- * ended finds the session ended. The polls keep their beat whatever the deadlines: two statements per interval stand
- * for all waiting requests instead of three per request, and none of them is the work of one request.
+ * ended finds the session ended; waits that ended during the first statement are left out of the second. The polls are
+ * due at a fixed beat from the start of the loop, whatever the deadlines and however long a poll takes (a beat a poll
+ * ran past is skipped): two statements per interval stand for all waiting requests instead of three per request, and
+ * none of them is the work of one request.
  *
  * Each wait also ends at its deadline and as soon as its client has gone, each by its own timer or signal, also while a
- * poll runs. The end a wait gets is a scheduled time where there is one: its deadline, or for a change the time its
+ * poll runs; an early end stops the timer of its deadline, and the last wait stops the pause of the loop. The end a wait gets is a scheduled time where there is one: its deadline, or for a change the time its
  * poll was due; so a timer or a poll that ran late leaves its delay in the request's logged time.
  *
  * The watch only tells a request that its wait has ended; the request then reads and checks on its own, in the order of
@@ -41,12 +43,15 @@ type Entry = SparkSendWatcher & { end: (at: number) => void };
 export class SparkSendWatch {
   private readonly entries = new Set<Entry>();
   private running = false;
+  /** Ends the running pause of the loop once no wait is left. */
+  private pause?: AbortController;
 
+  /** `sleep` ends early, without an error, when its `signal` aborts. */
   constructor(
     private readonly store: Pick<SparkStore, 'sendVersions'>,
     private readonly liveSessions: SparkLiveSessions,
     private readonly now: () => number,
-    private readonly sleep: (ms: number) => Promise<void>,
+    private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>,
     private readonly intervalMs: number,
   ) {}
 
@@ -57,6 +62,7 @@ export class SparkSendWatch {
   until(watcher: SparkSendWatcher): Promise<number> {
     return new Promise((resolve) => {
       const onAbort = () => entry.end(this.now());
+      const timer = new AbortController();
       const entry: Entry = {
         ...watcher,
         // PostgreSQL answers ids in lower case; the route accepts them in either.
@@ -65,6 +71,11 @@ export class SparkSendWatch {
         end: (at) => {
           if (this.entries.delete(entry)) {
             watcher.signal.removeEventListener('abort', onAbort);
+            // An early end stops the timer of the deadline, and the last wait stops the pause of the loop.
+            timer.abort();
+            if (this.entries.size === 0) {
+              this.pause?.abort();
+            }
             resolve(at);
           }
         },
@@ -75,8 +86,9 @@ export class SparkSendWatch {
         return;
       }
       watcher.signal.addEventListener('abort', onAbort);
-      // A timer of a wait that ended earlier runs out without effect.
-      void this.sleep(Math.max(0, watcher.deadline - this.now())).then(() => entry.end(watcher.deadline));
+      void this.sleep(Math.max(0, watcher.deadline - this.now()), timer.signal).then(() =>
+        entry.end(watcher.deadline),
+      );
       if (!this.running) {
         void this.run();
       }
@@ -85,10 +97,19 @@ export class SparkSendWatch {
 
   private async run(): Promise<void> {
     this.running = true;
+    // The polls are due at a fixed beat from the start of the loop; a beat a long poll ran past is skipped.
+    const start = this.now();
+    let beat = 1;
     while (this.entries.size > 0) {
-      const due = this.now() + this.intervalMs;
-      await this.sleep(this.intervalMs);
-      if (this.entries.size > 0) {
+      beat = Math.max(beat, Math.floor((this.now() - start) / this.intervalMs) + 1);
+      const due = start + beat * this.intervalMs;
+      beat += 1;
+      const pause = new AbortController();
+      this.pause = pause;
+      await this.sleep(Math.max(0, due - this.now()), pause.signal);
+      this.pause = undefined;
+      // A pause the last wait ended takes no poll; a wait that came meanwhile waits for the next beat.
+      if (!pause.signal.aborted && this.entries.size > 0) {
         await this.poll([...this.entries], due);
       }
     }
@@ -100,6 +121,11 @@ export class SparkSendWatch {
     let live: ReadonlySet<string>;
     try {
       versions = await this.store.sendVersions(polled);
+      // Waits that ended during the read of the versions are not checked; without any, no session is read.
+      polled = polled.filter((entry) => this.entries.has(entry));
+      if (polled.length === 0) {
+        return;
+      }
       live = await this.liveSessions(polled);
     } catch {
       return;

@@ -7,7 +7,7 @@ const V1 = { status: 'prepared', version: '1' };
 
 function setup(late?: (ms: number) => number) {
   const clock = { now: 0 };
-  const { sleep, sleeps } = scheduledSleep(clock, late);
+  const { sleep, sleeps, pending } = scheduledSleep(clock, late);
   const versions = new Map<string, { status: string; version: string }>([
     ['send-1', V1],
     ['send-2', V1],
@@ -40,16 +40,18 @@ function setup(late?: (ms: number) => number) {
       await new Promise((resolve) => setImmediate(resolve));
     }
   };
-  return { clock, sleeps, versions, live, calls, store, liveSessions, watch, watcher, settle };
+  return { clock, sleeps, pending, versions, live, calls, store, liveSessions, watch, watcher, settle };
 }
 
 describe('SparkSendWatch', () => {
   it('ends a wait at its deadline, the scheduled time, by a timer of its own; the polls keep their beat', async () => {
-    const { watch, watcher, sleeps, store } = setup();
+    const { watch, watcher, sleeps, store, pending } = setup();
     await expect(watch.until(watcher({ deadline: 600 }))).resolves.toBe(600);
     // The timer of the deadline, then the pauses of the polls: none is shortened to the deadline.
     expect(sleeps).toEqual([600, INTERVAL, INTERVAL, INTERVAL]);
     expect(store.sendVersions).toHaveBeenCalledTimes(2);
+    // The last wait stopped the pause to the beat at 750 ms.
+    expect(pending()).toBe(0);
   });
 
   it('polls no more often than every interval while deadlines fall between the polls', async () => {
@@ -184,6 +186,48 @@ describe('SparkSendWatch', () => {
     // Two polls found the send and the session unchanged; the wait ended at its deadline.
     expect(store.sendVersions).toHaveBeenCalledTimes(2);
     expect(store.sendVersions.mock.calls[0][0]).toEqual([expect.objectContaining({ id, sessionId })]);
+  });
+
+  it('stops the timer of the deadline at an early end, and the pause of the loop with the last wait', async () => {
+    const { watch, watcher, versions, pending } = setup();
+    versions.set('send-1', { status: 'signed', version: '2' });
+    await expect(watch.until(watcher())).resolves.toBe(INTERVAL);
+    // The change ended the wait at the first poll: no timer of its 20 s deadline and no pause is left.
+    expect(pending()).toBe(0);
+  });
+
+  it('keeps the beat of the polls when a poll takes longer than an interval, skipping the beat it ran past', async () => {
+    const { watch, watcher, store, sleeps, clock, versions } = setup();
+    // The first poll takes 300 ms: it ends at 550 ms, past the beat at 500 ms.
+    store.sendVersions.mockImplementationOnce(async () => {
+      clock.now += 300;
+      return new Map(versions);
+    });
+    store.sendVersions.mockImplementation(async () => new Map([['send-1', { status: 'signed', version: '2' }]]));
+    await expect(watch.until(watcher())).resolves.toBe(3 * INTERVAL);
+    // The timer of the deadline, the pause to the beat at 250 ms, then the pause to the beat at 750 ms.
+    expect(sleeps).toEqual([20_000, INTERVAL, 200]);
+    expect(store.sendVersions).toHaveBeenCalledTimes(2);
+  });
+
+  it('reads no session when every wait of the poll ended during its read of the versions', async () => {
+    const { watch, watcher, store, liveSessions, settle } = setup();
+    let answer!: () => void;
+    store.sendVersions.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          answer = () => resolve(new Map([['send-1', V1]]));
+        }),
+    );
+    const client = new AbortController();
+    const wait = watch.until(watcher({ signal: client.signal }));
+    await settle(() => answer !== undefined);
+    client.abort();
+    await expect(wait).resolves.toBe(INTERVAL);
+    answer();
+    await settle(() => true);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(liveSessions).not.toHaveBeenCalled();
   });
 
   it('stops when no wait is left and starts again with the next one', async () => {

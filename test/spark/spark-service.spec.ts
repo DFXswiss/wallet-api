@@ -610,7 +610,8 @@ describe('SparkService waiting for a change of a send', () => {
       SPARK_LIMITS.pollIntervalMs,
     ]);
     // The wait begins at the hand-over and ends at the time the third poll was due.
-    expect(wait.waiting).toHaveBeenCalledTimes(1);
+    // The wait can last up to its deadline, which the route's line caps an aborted request's deduction at.
+    expect(wait.waiting.mock.calls).toEqual([[20_000]]);
     expect(wait.waited.mock.calls).toEqual([[3 * SPARK_LIMITS.pollIntervalMs]]);
     // The watch polls after every pause: status and version of the send, and the session of the request.
     expect(store.sendVersions).toHaveBeenCalledTimes(3);
@@ -744,7 +745,7 @@ describe('SparkService waiting for a change of a send', () => {
     store.send.mockResolvedValue(swapRow);
     const sendVersions = store.sendVersions.getMockImplementation() as (sends: unknown[]) => Promise<unknown>;
     let answer: (() => void) | undefined;
-    // The third poll, which begins at 879 ms, has not answered when the deadline comes.
+    // The third poll, which begins at 793 ms, has not answered when the deadline comes.
     store.sendVersions.mockImplementation((sends: unknown[]) =>
       store.sendVersions.mock.calls.length < 3
         ? sendVersions(sends)
@@ -999,6 +1000,17 @@ describe('SparkService waiting for a change of a send', () => {
     expect(wait.recheck).toHaveBeenCalledTimes(1);
   });
 
+  it('pauses by default with a timer that an aborted signal ends at once', async () => {
+    const service = new SparkService(fakeStore() as unknown as SparkStore, CONFIRMATION_OFF);
+    const sleep = (service as unknown as { sleep: (ms: number, signal?: AbortSignal) => Promise<void> }).sleep;
+    await expect(sleep(1)).resolves.toBeUndefined();
+    const timer = new AbortController();
+    // A pause of a minute ends with its signal; the test would time out otherwise.
+    const pause = sleep(60_000, timer.signal);
+    timer.abort();
+    await expect(pause).resolves.toBeUndefined();
+  });
+
   it('counts no session as live without a session check, so a wait ends at the first poll', async () => {
     const clock = { now: NOW };
     const store = fakeStore();
@@ -1027,7 +1039,7 @@ describe('SparkService waiting for a change of a send', () => {
       CONFIRMATION_OFF,
       () => NOW,
       async (ms) => {
-        if (ms !== SPARK_LIMITS.pollIntervalMs) {
+        if (ms > SPARK_LIMITS.pollIntervalMs) {
           // The timer of a deadline: none comes in this test.
           return new Promise<void>(() => undefined);
         }

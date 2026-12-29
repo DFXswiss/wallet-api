@@ -238,7 +238,7 @@ export class SparkController {
       checkSend: (send) => this.refuseSwitchedOff(storedSendNetwork(send.destination)),
       // The wait for a change is the time the owner exempted: the logged response time leaves it out, also the time of a
       // wait that runs when the client goes away.
-      waiting: () => response.emit(REQUEST_WAITING),
+      waiting: (maxMs) => response.emit(REQUEST_WAITING, maxMs),
       waited: (ms) => response.emit(REQUEST_WAITED, ms),
     });
   }

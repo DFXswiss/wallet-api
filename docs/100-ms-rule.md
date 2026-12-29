@@ -48,7 +48,7 @@ of all waits of the process (`SparkSendWatch`) to the end the watch names, a sch
 the poll that saw the change was due, never past the deadline. The request does nothing in that time; the polls of
 the watch serve all waiting requests at once. The request's reads and checks before and after the wait, a timer that
 fired late and the poll that saw the change stay in the duration. A client that goes during the wait gets an `aborted`
-line without the time from the hand-over to the close. The clock starts when the HTTP parser hands over the request, so a wait in the socket before that, while the event loop is
+line without the time from the hand-over to the close, at most up to the deadline. The clock starts when the HTTP parser hands over the request, so a wait in the socket before that, while the event loop is
 busy, is not in the figure, and a request the parser refuses leaves no line.
 
 ### 3. Rebuild, never exempt
@@ -172,7 +172,13 @@ staff member opened every page of the app: the app called only `GET /v1/wallet/c
   `waitSeconds=1` at most 17.02 ms with 2 KiB and 165.15 ms once with 256 KiB (p95 26.21 ms), in a run whose
   `SparkStore.send` of that package took up to 179.70 ms (the known violation above). One poll took at most 10.68 ms
   and 7.49 ms for 1,000 waits, and `liveSessionIds` with all 1,000 sessions idle, each with a reload secret to erase
-  and a reload to mark ended, at most 16.03 ms (p99 9.89 ms; 1.13 ms for 100, 1.01 ms for 1).
+  and a reload to mark ended, at most 16.03 ms (p99 9.89 ms; 1.13 ms for 100, 1.01 ms for 1). Run `tr-2ff3db96dd4c`
+  (same volume, the watch at a fixed beat, the session statement skipping locked rows) prints the split of every
+  sample over 50 ms into reads of the whole send, version reads and the rest: no logged time of a wait went over
+  50 ms (a whole 20 s wait 10.43 ms / 8.72 ms, after a change at most 12.86 ms / 11.88 ms, after `waitSeconds=1` at
+  most 21.52 ms / 19.41 ms, 256 KiB / 2 KiB), while the plain `GET` without a query, `develop`'s path, had samples of
+  57.29 ms (256 KiB) and 89.13 ms (2 KiB) whose time lay outside the reads (rest 56.59 ms and 88.70 ms). The session
+  statement with all 1,000 sessions idle took at most 12.34 ms.
 - Known violations: `GET /v1/wallet/spark/send/:id` without a query of a prepared send with a package of 2 KiB took
   101.67 ms once (p50 1.03 ms, p95 4.66 ms, p99 66.36 ms, 200 requests) in the same run `tr-59ee826f7022`, timed in the
   app from `request` to `finish`; the repeat run `tr-f77484ee8c90` measured it at most 6.39 ms. `SparkStore.send` of

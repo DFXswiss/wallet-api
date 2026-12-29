@@ -40,6 +40,10 @@ SELECT 1 FROM "live"`;
  * {@link LIVE_SESSION_SQL} for many sessions in one statement: `$1` the session ids, `$2` the account of each, `$3` the
  * idle time. It answers the ids of the live sessions and erases the reload secret of an idle one as the single check
  * does. The account itself needs no lookup here: its sessions are deleted with it (`ON DELETE CASCADE`).
+ *
+ * The one watch of the process waits for this statement, so it waits for no row lock: an idle session whose row another
+ * statement holds is skipped (`SKIP LOCKED`) and still answered live; the next poll or the session's own next request
+ * erases its secret.
  */
 export const LIVE_SESSIONS_SQL = `
 WITH "live" AS (
@@ -47,13 +51,17 @@ WITH "live" AS (
   FROM unnest($1::uuid[], $2::uuid[]) AS "w"("id", "wallet_account_id")
   JOIN "wallet_session" AS "s" ON "s"."id" = "w"."id" AND "s"."wallet_account_id" = "w"."wallet_account_id"
   WHERE "s"."revoked_at" IS NULL AND "s"."expires_at" > now()
+), "locked" AS (
+  SELECT "s"."id" FROM "wallet_session" AS "s"
+  WHERE "s"."id" IN (SELECT "id" FROM "live" WHERE "idle")
+    AND ("s"."reload_secret" IS NOT NULL OR ("s"."reload_ended_at" IS NULL AND "s"."signalled_at" IS NOT NULL))
+  FOR UPDATE SKIP LOCKED
 ), "erased" AS (
   UPDATE "wallet_session" AS "s" SET "reload_secret" = NULL,
     "reload_ended_at" = CASE WHEN "s"."signalled_at" IS NOT NULL
       THEN COALESCE("s"."reload_ended_at", now()) ELSE "s"."reload_ended_at" END
-  FROM "live"
-  WHERE "s"."id" = "live"."id" AND "live"."idle"
-    AND ("s"."reload_secret" IS NOT NULL OR ("s"."reload_ended_at" IS NULL AND "s"."signalled_at" IS NOT NULL))
+  FROM "locked"
+  WHERE "s"."id" = "locked"."id"
 )
 SELECT "id" FROM "live"`;
 

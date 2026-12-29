@@ -61,11 +61,11 @@ class ProbeController {
   }
 
   // A long poll on the controlled clock whose client leaves during its pause: WORK_MS of its own work, then a pause of
-  // SLOW_MS that it reports only after the connection has closed.
-  @Get('waiting')
-  waiting(@Res() res: Response): void {
+  // SLOW_MS that it reports only after the connection has closed. `max` is the longest the pause could last.
+  @Get('waiting/:max')
+  waiting(@Param('max') max: string, @Res() res: Response): void {
     advance(WORK_MS);
-    res.emit(REQUEST_WAITING);
+    res.emit(REQUEST_WAITING, Number(max));
     advance(SLOW_MS);
     res.on('close', () => res.emit(REQUEST_WAITED, 10 * SLOW_MS));
     res.writeHead(200);
@@ -176,12 +176,22 @@ describe('the record of the request time', () => {
 
   it('leaves a pause that still runs when the client leaves out of its time, up to the close', async () => {
     jest.spyOn(process.hrtime, 'bigint').mockImplementation(() => clock.ns);
-    await send('GET', '/v1/wallet/probe/waiting', { leave: true });
+    await send('GET', `/v1/wallet/probe/waiting/${10 * SLOW_MS}`, { leave: true });
 
     const { ms, rest } = await record();
     // The pause reported after the close is not counted again.
-    expect(rest).toBe(`200 GET /v1/wallet/probe/waiting aborted waited ${SLOW_MS.toFixed(3)}ms`);
+    expect(rest).toBe(`200 GET /v1/wallet/probe/waiting/{max} aborted waited ${SLOW_MS.toFixed(3)}ms`);
     expect(ms).toBe(WORK_MS);
+  });
+
+  it('leaves out of an aborted line no more than the longest the running pause could last', async () => {
+    jest.spyOn(process.hrtime, 'bigint').mockImplementation(() => clock.ns);
+    // The pause could last 20 ms (its deadline); the client leaves SLOW_MS after it began.
+    await send('GET', '/v1/wallet/probe/waiting/20', { leave: true });
+
+    const { ms, rest } = await record();
+    expect(rest).toBe('200 GET /v1/wallet/probe/waiting/{max} aborted waited 20.000ms');
+    expect(ms).toBe(WORK_MS + SLOW_MS - 20);
   });
 
   it('marks a connection that closed before the last byte', async () => {

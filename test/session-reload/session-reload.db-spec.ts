@@ -534,6 +534,28 @@ describe('reload secrets on Postgres', () => {
       expect(await accounts.liveSessionIds([])).toEqual(new Set());
     });
 
+    // The one watch of the process waits for LIVE_SESSIONS_SQL, so the statement waits for no row lock of another write.
+    it('checks many sessions without waiting for a session row another statement holds, and erases its secret later', async () => {
+      const idle = await open();
+      await reload.secret(idle);
+      await usedAgo(idle, IDLE + 1);
+      const idleId = await idOf(idle);
+      const holder = source.createQueryRunner();
+      await holder.connect();
+      try {
+        await holder.startTransaction();
+        await holder.query('SELECT 1 FROM "wallet_session" WHERE "id" = $1 FOR UPDATE', [idleId]);
+        // While the row is held the check answers at once: the session is live, its secret is left for later.
+        expect(await accounts.liveSessionIds([{ sessionId: idleId, accountId: ACCOUNT }])).toEqual(new Set([idleId]));
+        expect(await stored(idle)).not.toBeNull();
+      } finally {
+        await holder.rollbackTransaction();
+        await holder.release();
+      }
+      expect(await accounts.liveSessionIds([{ sessionId: idleId, accountId: ACCOUNT }])).toEqual(new Set([idleId]));
+      expect(await stored(idle)).toBeNull();
+    });
+
     it('creates a secret only within the limit after the sign-in', async () => {
       const late = await open();
       const { jti } = await sessions.verify(late);

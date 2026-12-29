@@ -9,7 +9,7 @@ import { SparkFamilyGuard } from '../../src/spark/spark-family.guard';
 import { SparkIdentityProof, SparkIdentityProofs } from '../../src/spark/spark-identity-proof';
 import { SparkReceiveNetworkGuard, SparkSendNetworkGuard } from '../../src/spark/spark-network.guard';
 import { SparkController, clientGone } from '../../src/spark/spark.controller';
-import { SPARK_LIMITS, SparkSendView, SparkSendWait, SparkService } from '../../src/spark/spark.service';
+import { SparkSendView, SparkSendWait, SparkService } from '../../src/spark/spark.service';
 import { walletError } from '../../src/common/wallet-error';
 import type { SparkStore } from '../../src/spark/spark.store';
 import { VALID_SPARK_ADDRESS } from '../spark-address.fixtures';
@@ -55,7 +55,8 @@ function fakeService(): FakeService {
 
 /** The session of the token of `request` and its expiry, as `SessionAccountService.session` names them. */
 const SESSION = '00000000-0000-4000-8000-0000000000e1';
-const EXPIRES_AT = Date.parse('2026-12-31T12:00:00.000Z');
+// On the clock the real service of these tests uses (`Date.now`): the token expires 12 hours after the tests start.
+const EXPIRES_AT = Date.now() + 12 * 60 * 60 * 1000;
 const session = () => jest.fn(async () => ({ id: SESSION, expiresAt: EXPIRES_AT }));
 
 async function start(
@@ -1004,10 +1005,13 @@ describe('GET /v1/wallet/spark/send/:id with a wait, with the real service', () 
   // A test that sets `gated` ends each pause itself, so it judges no time window.
   let gated = false;
   const pauses: Array<() => void> = [];
-  // The timer of a deadline (20 s) never comes in these tests; unref'd, it keeps no process alive.
+  // The timer of a deadline (20 s) never comes in these tests; unref'd, it keeps no process alive. A test that sets
+  // `gated` ends each pause of the watch itself.
   const sleep = (ms: number) =>
     new Promise<void>((resolve) => {
-      if (ms !== SPARK_LIMITS.pollIntervalMs) {
+      // The timer of a deadline of 20 s; the pauses of the watch's beat are far shorter, also after a pause the test
+      // ended early.
+      if (ms > 10_000) {
         setTimeout(resolve, ms).unref();
       } else if (gated) {
         pauses.push(resolve);
