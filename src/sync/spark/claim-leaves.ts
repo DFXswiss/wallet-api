@@ -10,6 +10,9 @@ import { MAX_CONTEXT_TX_BYTES, SignLeaf } from './sign-context';
  * operator session the SDK instance of that wallet already holds (`brz_sessions` of its Postgres storage: the token
  * the device's login signature bought). No credential of its own, no login of its own, and nothing is written.
  *
+ * The same reader answers whether a transfer waits for the wallet at all (`waiting`, `query_pending_transfers`): the
+ * check that decides when a wallet is synced (`incoming-checks.ts`).
+ *
  * What comes back is data the device checks again: it rebuilds the refunds from these bytes and signs only hashes it
  * computed. A wrong answer, or a wrong reading of it, yields a refused signature. So nothing here is a security
  * check; the reader is strict only so that a malformed answer is no context instead of a wrong one.
@@ -84,6 +87,23 @@ export function transferFilter(identityPublicKey: string, transferId: string, ne
   ]);
 }
 
+/** The most waiting transfers one check reads: whether one waits is the question, not how many. */
+export const WAITING_PAGE = 10;
+
+/**
+ * `spark.TransferFilter` for the transfers that wait for the wallet: `receiver_identity_public_key` (1), `network` (4)
+ * and `limit` (40), the filter with which the SDK's own claim looks for them (`query_claimable_receiver_transfers`).
+ */
+export function waitingFilter(identityPublicKey: string, network: number): Buffer {
+  return Buffer.concat([
+    bytesField(1, Buffer.from(identityPublicKey, 'hex')),
+    varint(4 * 8),
+    varint(network),
+    varint(40 * 8),
+    varint(WAITING_PAGE),
+  ]);
+}
+
 /** A message in a gRPC-web frame: flag 0, the length in four bytes, the message. */
 export function grpcWebFrame(message: Buffer): Buffer {
   const head = Buffer.alloc(5);
@@ -118,10 +138,11 @@ export function grpcWebFrames(body: Buffer): { messages: Buffer[]; status: strin
 }
 
 /**
- * The length-delimited fields of a protobuf message, by field number, in their order; every other field is skipped.
+ * The length-delimited fields of a protobuf message, by field number, in their order; every other field is skipped,
+ * except that the last value of each varint field is put into `numbers` when it is given.
  * Undefined for bytes that are no message (a field that runs past the end, a wire type that does not exist).
  */
-export function protoFields(message: Buffer): Map<number, Buffer[]> | undefined {
+export function protoFields(message: Buffer, numbers?: Map<number, number>): Map<number, Buffer[]> | undefined {
   const fields = new Map<number, Buffer[]>();
   let offset = 0;
   const readVarint = (): number | undefined => {
@@ -142,9 +163,11 @@ export function protoFields(message: Buffer): Map<number, Buffer[]> | undefined 
     }
     const type = key % 8;
     if (type === 0) {
-      if (readVarint() === undefined) {
+      const value = readVarint();
+      if (value === undefined) {
         return undefined;
       }
+      numbers?.set(Math.floor(key / 8), value);
     } else if (type === 1 || type === 5) {
       offset += type === 1 ? 8 : 4;
     } else if (type === 2) {
@@ -247,7 +270,48 @@ export function transferLeaves(response: Buffer, transferId: string): Map<string
   return leaves;
 }
 
-// --- The query ------------------------------------------------------------------------------------------------------
+/** `spark.TransferType` of the leaves a service provider sends back in a swap: `COUNTER_SWAP` and `COUNTER_SWAP_V3`. */
+const COUNTER_SWAPS: ReadonlySet<number | undefined> = new Set([40, 5]);
+
+/** How old a counter swap must be before the SDK's sync claims it (`COUNTER_SWAP_CLAIM_GRACE_PERIOD_SECS`). */
+export const COUNTER_SWAP_GRACE_SECONDS = 300;
+
+/** The ids of the transfers a sync would claim now, and whether the operators may hold more than the answer names. */
+export type WaitingTransfers = { ids: string[]; more: boolean };
+
+/**
+ * The transfers in a `spark.QueryTransfersResponse` a sync would claim at `nowMs`: `transfers` (1), of each `id` (1),
+ * `created_time` (8, its `seconds` are 1) and `type` (10). A young counter swap is left out, as the SDK's sync leaves
+ * it to the swap that runs. Undefined when the answer, or one transfer in it, cannot be read.
+ */
+export function waitingTransfers(response: Buffer, nowMs: number): WaitingTransfers | undefined {
+  const answer = protoFields(response);
+  if (!answer) {
+    return undefined;
+  }
+  const transfers = answer.get(1) ?? [];
+  const ids: string[] = [];
+  for (const transfer of transfers) {
+    const numbers = new Map<number, number>();
+    const fields = protoFields(transfer, numbers);
+    const id = first(fields, 1)?.toString('utf8') ?? '';
+    if (!TRANSFER_ID.test(id)) {
+      return undefined;
+    }
+    if (COUNTER_SWAPS.has(numbers.get(10))) {
+      const created = new Map<number, number>();
+      protoFields(first(fields, 8) ?? Buffer.alloc(0), created);
+      const createdAt = created.get(1);
+      if (createdAt === undefined || nowMs / 1000 - createdAt <= COUNTER_SWAP_GRACE_SECONDS) {
+        continue;
+      }
+    }
+    ids.push(id);
+  }
+  return { ids, more: transfers.length >= WAITING_PAGE };
+}
+
+// --- The queries ----------------------------------------------------------------------------------------------------
 
 export type ClaimFetch = (url: string, init: RequestInit) => Promise<Response>;
 
@@ -257,10 +321,17 @@ export const MAX_TRANSFER_ANSWER_BYTES = 1024 * 1024;
 /** How long the operator may take to answer. */
 export const CLAIM_QUERY_TIMEOUT_MS = 10_000;
 
-/** The path of the call, as gRPC names it. */
-export const QUERY_ALL_TRANSFERS_PATH = '/spark.SparkService/query_all_transfers';
+/** How long the operator may take to say which transfers wait. */
+export const WAITING_QUERY_TIMEOUT_MS = 5_000;
 
-/** Why the leaves of a transfer could not be read; a short code for the log, never text of an answer. */
+/** The paths of the calls, as gRPC names them. */
+export const QUERY_ALL_TRANSFERS_PATH = '/spark.SparkService/query_all_transfers';
+export const QUERY_PENDING_TRANSFERS_PATH = '/spark.SparkService/query_pending_transfers';
+
+/** The codes that say the operator refuses calls because there are too many: gRPC `RESOURCE_EXHAUSTED` and HTTP 429. */
+export const RATE_LIMIT_CODES: ReadonlySet<string> = new Set(['grpc-8', 'http-429']);
+
+/** Why an operator's answer could not be had; a short code for the log, never text of an answer. */
 export class ClaimLeavesError extends Error {
   constructor(readonly code: string) {
     super(`claim leaves unavailable: ${code}`);
@@ -299,13 +370,43 @@ export class OperatorClaimLeaves {
     if (typeof transferId !== 'string' || !TRANSFER_ID.test(transferId)) {
       throw new ClaimLeavesError('transfer-id');
     }
+    const answer = await this.ask(
+      identityPublicKey,
+      QUERY_ALL_TRANSFERS_PATH,
+      transferFilter(identityPublicKey, transferId, this.operators.network),
+      AbortSignal.timeout(CLAIM_QUERY_TIMEOUT_MS),
+    );
+    return transferLeaves(answer, transferId);
+  }
+
+  /**
+   * The transfers that wait for the wallet, as the coordinator answers them now: one request, which signs nothing and
+   * asks no device. `signal` ends it early. Throws `ClaimLeavesError` like `leaves`.
+   */
+  async waiting(identityPublicKey: string, signal: AbortSignal): Promise<WaitingTransfers> {
+    const answer = await this.ask(
+      identityPublicKey,
+      QUERY_PENDING_TRANSFERS_PATH,
+      waitingFilter(identityPublicKey, this.operators.network),
+      AbortSignal.any([signal, AbortSignal.timeout(WAITING_QUERY_TIMEOUT_MS)]),
+    );
+    const waiting = waitingTransfers(answer, this.now());
+    if (!waiting) {
+      throw new ClaimLeavesError('malformed');
+    }
+    return waiting;
+  }
+
+  /** One call to the coordinator with the operator session of the wallet: the message it answers. */
+  private async ask(identityPublicKey: string, path: string, message: Buffer, signal: AbortSignal): Promise<Buffer> {
     const token = await this.sessionToken(identityPublicKey);
     if (token === undefined) {
       throw new ClaimLeavesError('no-session');
     }
     let response: Response;
+    let body: Buffer;
     try {
-      response = await this.fetchImpl(`${this.operators.coordinator.address}${QUERY_ALL_TRANSFERS_PATH}`, {
+      response = await this.fetchImpl(`${this.operators.coordinator.address}${path}`, {
         method: 'POST',
         headers: {
           'content-type': 'application/grpc-web+proto',
@@ -313,10 +414,12 @@ export class OperatorClaimLeaves {
           'x-grpc-web': '1',
           authorization: token,
         },
-        body: new Uint8Array(grpcWebFrame(transferFilter(identityPublicKey, transferId, this.operators.network))),
+        body: new Uint8Array(grpcWebFrame(message)),
         redirect: 'error',
-        signal: AbortSignal.timeout(CLAIM_QUERY_TIMEOUT_MS),
+        signal,
       });
+      // Read here, so an answer that breaks off or takes too long is no answer.
+      body = Buffer.from(await response.arrayBuffer());
     } catch {
       throw new ClaimLeavesError('unreachable');
     }
@@ -324,7 +427,6 @@ export class OperatorClaimLeaves {
     if (response.status !== 200 || (status !== null && status !== '0')) {
       throw new ClaimLeavesError(response.status !== 200 ? `http-${response.status}` : `grpc-${status}`);
     }
-    const body = Buffer.from(await response.arrayBuffer());
     const frames = body.length <= MAX_TRANSFER_ANSWER_BYTES ? grpcWebFrames(body) : undefined;
     if (frames && frames.status !== undefined && frames.status !== '0') {
       throw new ClaimLeavesError(`grpc-${frames.status}`);
@@ -332,6 +434,6 @@ export class OperatorClaimLeaves {
     if (!frames || frames.messages.length !== 1) {
       throw new ClaimLeavesError('malformed');
     }
-    return transferLeaves(frames.messages[0], transferId);
+    return frames.messages[0];
   }
 }

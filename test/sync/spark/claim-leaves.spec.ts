@@ -1,9 +1,13 @@
 import {
   CLAIM_QUERY_TIMEOUT_MS,
+  COUNTER_SWAP_GRACE_SECONDS,
   ClaimLeavesError,
   MAX_TRANSFER_ANSWER_BYTES,
   OperatorClaimLeaves,
   QUERY_ALL_TRANSFERS_PATH,
+  QUERY_PENDING_TRANSFERS_PATH,
+  WAITING_PAGE,
+  WAITING_QUERY_TIMEOUT_MS,
   claimOperators,
   firstInputSequence,
   grpcWebFrame,
@@ -12,6 +16,8 @@ import {
   transferFilter,
   transferLeaf,
   transferLeaves,
+  waitingFilter,
+  waitingTransfers,
 } from '../../../src/sync/spark/claim-leaves';
 import { MAX_CONTEXT_TX_BYTES } from '../../../src/sync/spark/sign-context';
 import { RecordingDb } from '../support/fakes';
@@ -147,6 +153,13 @@ describe('the bytes of the call', () => {
     expect(tag(60, 2).toString('hex')).toBe('e203');
   });
 
+  it('filters the waiting transfers by the wallet as receiver and the network, one page', () => {
+    expect(waitingFilter(IDENTITY, 2).toString('hex')).toBe(['0a21', IDENTITY, '2002', 'c0020a'].join(''));
+    expect(WAITING_PAGE).toBe(10);
+    // Field 40 with a number: 40 << 3 = 320 as a varint.
+    expect(tag(40, 0).toString('hex')).toBe('c002');
+  });
+
   it('frames a message for gRPC-web and reads frames back, with the status of the trailer', () => {
     const message = Buffer.from('abc');
     expect(grpcWebFrame(message).toString('hex')).toBe('0000000003616263');
@@ -188,6 +201,14 @@ describe('protoFields', () => {
       ]),
     );
     expect(protoFields(Buffer.alloc(0))).toEqual(new Map());
+    const numbers = new Map<number, number>();
+    protoFields(message, numbers);
+    expect(numbers).toEqual(
+      new Map([
+        [1, 300],
+        [9, 2 ** 40],
+      ]),
+    );
   });
 
   it.each([
@@ -308,6 +329,57 @@ describe('transferLeaf and transferLeaves', () => {
   });
 });
 
+/** `spark.Transfer` of a type, made `ageSeconds` before NOW (null: without a time). */
+const typedTransfer = (id: string, type: number, ageSeconds: number | null = 0) =>
+  Buffer.concat([
+    transferBytes(id, [transferLeafBytes('a', 600)]),
+    ...(ageSeconds === null ? [] : [field(8, number(1, NOW / 1000 - ageSeconds))]),
+    number(10, type),
+  ]);
+const idOf = (index: number) => `019c5a1e-0000-7000-8000-${String(index).padStart(12, '0')}`;
+
+describe('waitingTransfers', () => {
+  it('names the transfers a sync would claim, whatever their kind', () => {
+    // PREIMAGE_SWAP (Lightning, 0: left out on the wire), TRANSFER (2), UTXO_SWAP (3).
+    const response = responseBytes([
+      transferBytes(idOf(1), []),
+      typedTransfer(idOf(2), 2),
+      typedTransfer(idOf(3), 3, null),
+    ]);
+    expect(waitingTransfers(response, NOW)).toEqual({ ids: [idOf(1), idOf(2), idOf(3)], more: false });
+    expect(waitingTransfers(Buffer.alloc(0), NOW)).toEqual({ ids: [], more: false });
+    // What the operators answer when nothing waits: `offset` (2) is -1, ten bytes on the wire.
+    expect(waitingTransfers(hex('10ffffffffffffffffff01'), NOW)).toEqual({ ids: [], more: false });
+  });
+
+  it.each([40, 5])('leaves out a counter swap (type %p) as long as the SDK does', (type) => {
+    const response = responseBytes([
+      typedTransfer(idOf(1), type, COUNTER_SWAP_GRACE_SECONDS),
+      typedTransfer(idOf(2), type, COUNTER_SWAP_GRACE_SECONDS + 1),
+      typedTransfer(idOf(3), type, null),
+    ]);
+    expect(waitingTransfers(response, NOW)).toEqual({ ids: [idOf(2)], more: false });
+  });
+
+  it('says that there may be more once the page is full, counted with the transfers left out', () => {
+    const page = (count: number) =>
+      responseBytes(Array.from({ length: count }, (_, index) => typedTransfer(idOf(index), index === 0 ? 5 : 2)));
+    expect(waitingTransfers(page(WAITING_PAGE - 1), NOW)?.more).toBe(false);
+    const full = waitingTransfers(page(WAITING_PAGE), NOW);
+    expect(full?.more).toBe(true);
+    expect(full?.ids).toHaveLength(WAITING_PAGE - 1);
+  });
+
+  it.each([
+    ['no message', Buffer.from([0xff])],
+    ['a transfer that is no message', field(1, Buffer.from([0x0a, 0x09]))],
+    ['a transfer without an id', field(1, number(10, 2))],
+    ['an id that is none', field(1, field(1, 'x'))],
+  ])('reads nothing from %s', (_label, response) => {
+    expect(waitingTransfers(response, NOW)).toBeUndefined();
+  });
+});
+
 describe('OperatorClaimLeaves', () => {
   const OPERATORS = {
     coordinator: { address: 'https://0.operator.example', identityPublicKey: COORDINATOR },
@@ -422,6 +494,63 @@ describe('OperatorClaimLeaves', () => {
     ],
   ])('answers no leaves when %s', async (_label, respond, code) => {
     expect(await setup(respond).codeOf({ transferId: TRANSFER })).toBe(code);
+  });
+
+  it('answers no leaves when the answer breaks off', async () => {
+    const broken = new ReadableStream({ start: (controller) => controller.error(new Error('terminated')) });
+    expect(await setup(async () => new Response(broken)).codeOf({ transferId: TRANSFER })).toBe('unreachable');
+  });
+
+  describe('waiting', () => {
+    const waitingCode = (source: OperatorClaimLeaves, signal = new AbortController().signal) =>
+      source.waiting(IDENTITY, signal).then(
+        () => 'answered',
+        (error: unknown) => (error instanceof ClaimLeavesError ? error.code : `threw ${String(error)}`),
+      );
+
+    it('asks the coordinator once, with the session of the wallet, which transfers wait', async () => {
+      const { db, fetchImpl, source } = setup(async () =>
+        ok(grpcWebFrame(responseBytes([typedTransfer(TRANSFER, 2)]))),
+      );
+      await expect(source.waiting(IDENTITY, new AbortController().signal)).resolves.toEqual({
+        ids: [TRANSFER],
+        more: false,
+      });
+      expect(db.calls).toHaveLength(1);
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
+      const [url, init] = fetchImpl.mock.calls[0];
+      expect(url).toBe(`https://0.operator.example${QUERY_PENDING_TRANSFERS_PATH}`);
+      expect(QUERY_PENDING_TRANSFERS_PATH).toBe('/spark.SparkService/query_pending_transfers');
+      expect((init.headers as Record<string, string>).authorization).toBe('session-token');
+      expect(Buffer.from(init.body as Uint8Array)).toEqual(grpcWebFrame(waitingFilter(IDENTITY, 1)));
+      expect(WAITING_QUERY_TIMEOUT_MS).toBe(5_000);
+    });
+
+    it('asks no operator without a session, and names a limit, an outage and an unreadable answer apart', async () => {
+      const without = setup(undefined, []);
+      expect(await waitingCode(without.source)).toBe('no-session');
+      expect(without.fetchImpl).not.toHaveBeenCalled();
+      const limited = setup(async () => ok(Buffer.alloc(0), { 'grpc-status': '8' }));
+      expect(await waitingCode(limited.source)).toBe('grpc-8');
+      expect(await waitingCode(setup(async () => ok(Buffer.alloc(0), {}, 429)).source)).toBe('http-429');
+      expect(await waitingCode(setup(() => Promise.reject(new Error('down'))).source)).toBe('unreachable');
+      expect(await waitingCode(setup(async () => ok(grpcWebFrame(Buffer.from([0xff])))).source)).toBe('malformed');
+    });
+
+    it('ends the request when it is no longer wanted', async () => {
+      const { fetchImpl, source } = setup();
+      fetchImpl.mockImplementationOnce(
+        (_url, init) =>
+          new Promise((_resolve, reject) =>
+            (init.signal as AbortSignal).addEventListener('abort', () => reject(new Error('aborted'))),
+          ),
+      );
+      const controller = new AbortController();
+      const code = waitingCode(source, controller.signal);
+      await new Promise((resolve) => setImmediate(resolve));
+      controller.abort();
+      expect(await code).toBe('unreachable');
+    });
   });
 
   it('reads an answer of exactly the largest size, and uses fetch and the clock by default', async () => {

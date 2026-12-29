@@ -13,6 +13,7 @@ import { Queryable, SyncDatabase } from '../database';
 import type { SyncLogger } from '../logger';
 import type { SyncModuleFactory } from '../sync-app';
 import { ClaimFetch, OperatorClaimLeaves, claimOperators } from './claim-leaves';
+import type { WaitingSource } from './incoming-checks';
 import { SparkSdkLoader } from './sdk-port';
 import { SignBridge, SignRequestStore } from './sign-bridge';
 import { LeafStore, PostgresLeafStore } from './sign-context';
@@ -32,6 +33,7 @@ export const SPARK_PURGE_INTERVAL_MS = 3_600_000;
 export const SPARK_JOBS = {
   sessions: 'spark.sessions',
   sync: 'spark.sync',
+  incoming: 'spark.incoming',
   requests: 'spark.requests',
   purge: 'spark.purge',
   address: 'spark.address',
@@ -53,7 +55,7 @@ export type SparkModuleDependencies = {
   listenOptions?: ListenOptions;
   /** Opens the connection to the SDK's Postgres storage the leaf data is read from; `SyncDatabase.connect` by default. */
   connectStorage?: (url: string, log: SyncLogger) => Queryable & { close(): Promise<void> };
-  /** The HTTP call to the coordinator for the leaves of a pending transfer; `fetch` by default. */
+  /** The HTTP calls to the coordinator (`claim-leaves.ts`); `fetch` by default. */
   claimFetch?: ClaimFetch;
   /**
    * Where the leaves of the wallets are read, in place of the SDK's Postgres leaf store (`PostgresLeafStore`). No
@@ -102,6 +104,24 @@ export function claimLeafSources(
     }
     const source = new OperatorClaimLeaves(storage, operators, claimFetch);
     return (identityPublicKey, request) => source.leaves(identityPublicKey, request);
+  };
+}
+
+/**
+ * Makes, like `claimLeafSources` and from the same storage and operators, the source that says which transfers wait for
+ * a wallet; undefined for a configuration that names no coordinator it can ask.
+ */
+export function waitingSources(
+  storage: Queryable,
+  claimFetch?: ClaimFetch,
+): (sdkConfig: unknown) => WaitingSource | undefined {
+  return (sdkConfig) => {
+    const operators = claimOperators(sdkConfig);
+    if (!operators) {
+      return undefined;
+    }
+    const source = new OperatorClaimLeaves(storage, operators, claimFetch);
+    return (identityPublicKey, signal) => source.waiting(identityPublicKey, signal);
   };
 }
 
@@ -171,6 +191,7 @@ export function sparkModule(deps: SparkModuleDependencies = { loader: new SparkS
       chain: new SparkChainService(db),
       log,
       ...leafSources(deps, storage),
+      waitingTransfers: storage && waitingSources(storage, deps.claimFetch),
       addresses,
       networks,
       leafKeys: new StoredLeafKeys(leafKeyStore, log),
@@ -190,6 +211,10 @@ export function sparkModule(deps: SparkModuleDependencies = { loader: new SparkS
       jobs: [
         { name: SPARK_JOBS.sessions, intervalMs: spark.sessionIntervalMs, run: () => wallets.reconcile() },
         { name: SPARK_JOBS.sync, intervalMs: spark.syncIntervalMs, run: () => wallets.syncAll() },
+        // The operator session of a wallet is read from the SDK's Postgres storage; without it nobody can be asked.
+        ...(storage
+          ? [{ name: SPARK_JOBS.incoming, intervalMs: spark.checkIntervalMs, run: () => wallets.checkIncoming() }]
+          : []),
         {
           name: SPARK_JOBS.requests,
           intervalMs: spark.requestIntervalMs,

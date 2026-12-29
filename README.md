@@ -3389,8 +3389,8 @@ Lightning payment the invoice it paid (`details.invoice`). The request is paid w
 (`direction` `receive`) payment with `status` `completed` whose invoice is the request's `paymentRequest`, compared
 without letter case; of several, the earliest counts. No new column and no new grant is needed: the endpoints only read
 `spark_payment`. `paid` turns `true` with the first sync after the payment (the wallet is synced right after it opened
-for a live device session, then by `spark.sync` every 30 seconds by default, `SPARK_SYNC_INTERVAL_SECONDS`, while the
-session is live); a payment the SDK still lists as `pending` does not count. `status` of the request stays
+for a live device session; while the session is live, the sync service asks every few seconds whether a transfer waits
+and syncs when one does, docs/sync-service.md, "Checks for incoming transfers"); a payment the SDK still lists as `pending` does not count. `status` of the request stays
 `ready`: it says that the invoice exists, `paid` says that it was paid.
 
 ## Spark addresses

@@ -7,6 +7,7 @@ import {
   leafSources,
   readSparkNetworks,
   sparkModule,
+  waitingSources,
   walletsConfig,
 } from '../../../src/sync/spark/spark-module';
 import { lnurlDomainOf } from '../../../src/sync/spark/spark-config';
@@ -137,6 +138,35 @@ describe('Spark module of the sync service', () => {
     expect(storage.calls[0].params).toEqual([Buffer.from(identity, 'hex'), Buffer.from(coordinator, 'hex')]);
     // A configuration that names no coordinator gives no source: nobody is asked.
     expect(claimLeafSources(storage)({ network: 'regtest' })).toBeUndefined();
+    // The source of the checks asks the same coordinator with the same session.
+    urls.length = 0;
+    const waiting = waitingSources(storage, async (url) => {
+      urls.push(url);
+      return new Response(new Uint8Array(frame(Buffer.alloc(0))), { status: 200 });
+    })(sdkConfig);
+    await expect(waiting?.(identity, new AbortController().signal)).resolves.toEqual({ ids: [], more: false });
+    expect(urls).toEqual(['http://spark-proxy:8535/spark.SparkService/query_pending_transfers']);
+    expect(storage.calls[1].params).toEqual(storage.calls[0].params);
+    expect(waitingSources(storage)({ network: 'regtest' })).toBeUndefined();
+  });
+
+  it('has the job spark.incoming only with the Postgres storage of the SDK, which holds the operator sessions', async () => {
+    const deps = {
+      loader: { load: jest.fn() } as unknown as SparkSdkLoader,
+      sparkEnabled: () => true,
+      lightningAddressEnabled: () => false,
+      connectStorage: () => ({ query: jest.fn(async () => []), close: jest.fn(async () => undefined) }),
+    };
+    const env = { SPARK_BREEZ_API_KEY: 'k', SPARK_STORAGE: 'postgres://spark@db/spark' };
+    const module = await sparkModule(deps)({ ...context(), env });
+    const job = module.jobs.find((candidate) => candidate.name === SPARK_JOBS.incoming);
+    expect(job?.intervalMs).toBe(3000);
+    // No wallet is open, so nobody is asked.
+    await expect(job?.run()).resolves.toBeUndefined();
+    await module.stop?.();
+    const directory = await sparkModule(deps)(context());
+    expect(directory.jobs.map((candidate) => candidate.name)).not.toContain(SPARK_JOBS.incoming);
+    await directory.stop?.();
   });
 
   it('reads leaves from the given sources, else from the storage of the SDK, else from nowhere', () => {

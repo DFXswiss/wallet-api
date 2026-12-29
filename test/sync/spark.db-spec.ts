@@ -308,6 +308,17 @@ describe('Spark sync statements as wallet_sync (step S2)', () => {
     expect(byId[interrupted]).toMatchObject({ status: 'published', payment_id: 'ln-1' });
     expect(byId[notSent]).toMatchObject({ status: 'failed', error_code: 'payment-failed' });
     expect(await store.pendingPaymentIds(ACCOUNT)).toEqual(new Set(['ln-1']));
+
+    // Open until the payment is final; a send whose publish runs or has an unknown outcome is open as well.
+    expect(await store.unsettled(ACCOUNT)).toBe(true);
+    await store.upsertPayments(ACCOUNT, [stored('ln-1', 'send', 'completed', 'lnbc1invoice')]);
+    expect(await store.unsettled(ACCOUNT)).toBe(false);
+    const uncertain = await insert('publishing', soon, ACCOUNT, 'x', 'transfer-open');
+    expect(await store.unsettled(ACCOUNT)).toBe(true);
+    await store.unknownSend(uncertain, 'unknown');
+    expect(await store.unsettled(ACCOUNT)).toBe(true);
+    await owner.query(`DELETE FROM spark_send_request WHERE id = $1`, [uncertain]);
+    expect(await store.unsettled(ACCOUNT)).toBe(false);
   });
 
   it('takes a send the device renewed up again, and publishes it once, only after a new signature', async () => {
