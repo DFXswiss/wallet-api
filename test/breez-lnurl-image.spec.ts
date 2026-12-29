@@ -109,7 +109,7 @@ describe('workflow of dfxswiss/breez-lnurl', () => {
   });
 
   // GitHub drops a job output that contains a secret of the job's environment.
-  it('takes no output from a job with an environment and reads the recipe in each job', () => {
+  it('takes no output from a job with an environment and reads the recipe in build and publish', () => {
     const outputs = Object.entries(jobs).map(([id, job]) => [id, Object.keys(job.outputs ?? {})]);
     expect(outputs).toEqual([
       ['check', ['build']],

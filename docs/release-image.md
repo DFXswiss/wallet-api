@@ -179,7 +179,7 @@ secret or with another key it stops there. To make the key pair, with Docker and
 
 ```bash
 (
-  set -euo pipefail
+  set +x -euo pipefail # +x: a trace would print the password
   keys="$(mktemp -d)"
   echo "Folder of the key pair: $keys"
   COSIGN_PASSWORD="$(openssl rand -base64 32)"
