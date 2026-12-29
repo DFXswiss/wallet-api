@@ -51,6 +51,8 @@ describe('recipe of dfxswiss/breez-lnurl', () => {
     ['build.conf', /^IMAGE=/m, 'OTHER=1\nIMAGE='],
     ['Dockerfile', /(alpine:3\.\d+)@sha256:\w+$/m, '$1'],
     ['Dockerfile', / --locked/, ''],
+    ['Dockerfile', /-p lnurl \\$/m, '-p lnurl && cargo build -p other \\'],
+    ['Dockerfile', /^RUN cargo build .*$/m, 'RUN cargo build -p lnurl # --locked \\'],
     ['Dockerfile', /^USER .*$/m, 'USER root'],
   ])('refuses a changed %s (%s -> %s)', (file, from, to) => {
     const text = readFileSync(join(copy, file), 'utf8');

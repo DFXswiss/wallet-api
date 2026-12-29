@@ -51,10 +51,11 @@ while IFS= read -r l; do
   ref=$(printf '%s\n' "$l" | awk '{ for (i = 2; i <= NF; i++) if ($i !~ /^--/) { print $i; exit } }')
   [[ "$ref" =~ @sha256:[0-9a-f]{64}$ ]] || die "Dockerfile: FROM without a digest: $l"
 done <<<"$froms"
-cargo=$(printf '%s\n' "$instructions" | grep -E 'cargo[[:space:]]+build' || true)
+# One shell command per line, without shell comments.
+cargo=$(printf '%s\n' "$instructions" | sed -E 's/[[:space:]]#.*//' | tr '&;|' '[\n*]' | grep -E 'cargo[[:space:]]+build' || true)
 [ -n "$cargo" ] || die "Dockerfile: no cargo build"
 while IFS= read -r l; do
-  [[ "$l" =~ cargo[[:space:]]+build[^\&\;\|]*--locked ]] || die "Dockerfile: cargo build without --locked: $l"
+  [[ "$l" =~ cargo[[:space:]]+build[[:space:]](.*[[:space:]])?--locked([[:space:]]|$) ]] || die "Dockerfile: cargo build without --locked: $l"
 done <<<"$cargo"
 user=$(printf '%s\n' "$instructions" | grep -i -E '^[[:space:]]*USER[[:space:]]' | tail -n 1 | awk '{ print $2 }' || true)
 [ "$user" = 10001:10001 ] || die "Dockerfile: the last USER is '$user', not 10001:10001"
