@@ -864,8 +864,8 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
     and that the SDK claims in a sync (older than 300 seconds). It does not see tokens, whose balance only a full sync
     reads, nor changes made to the same wallet elsewhere. On-chain deposits are off.
   - **Failure.** A failed check is repeated after 6 seconds, then twice as long each time, at most 5 minutes, and logged
-    once per code (`spark incoming check failed`). Without an operator session nobody is asked. When the operators
-    limit the calls (gRPC status 8 or HTTP 429), no wallet is checked for 30 seconds, twice as long each time in a
+    once per code (`spark incoming check failed`). Without an operator session that is valid for another 35
+    seconds (the time limit of a check and 30 seconds for clocks that differ) nobody is asked. When the operators limit the calls (gRPC status 8 or HTTP 429), no wallet is checked for 30 seconds, twice as long each time in a
     row, at most 10 minutes (`spark incoming checks paused`); the row ends once all checks of a run after the pause
     have ended, at least one with an answer and none with a limit. Without a recent answer `spark.sync` syncs the wallet
     at every run, and a run that left it alone just before the failure is made up for at once.

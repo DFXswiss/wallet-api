@@ -335,6 +335,12 @@ export const CLAIM_QUERY_TIMEOUT_MS = 10_000;
 /** How long the operator may take to say which transfers wait. */
 export const WAITING_QUERY_TIMEOUT_MS = 5_000;
 
+/**
+ * How long the session of such a question must still be valid: past its time limit, and 30 s more for clocks that differ.
+ * With a session that has run out the operator hides the transfers of a private wallet and answers that none waits.
+ */
+export const WAITING_SESSION_MS = WAITING_QUERY_TIMEOUT_MS + 30_000;
+
 /** The paths of the calls, as gRPC names them. */
 export const QUERY_ALL_TRANSFERS_PATH = '/spark.SparkService/query_all_transfers';
 export const QUERY_PENDING_TRANSFERS_PATH = '/spark.SparkService/query_pending_transfers';
@@ -379,16 +385,20 @@ export class OperatorClaimLeaves {
 
   /**
    * The operator session of the wallet's SDK instance with the coordinator: the token the SDK stored after the
-   * device signed the coordinator's login challenge. Undefined when there is none or it has run out; the SDK logs in
-   * again with its next call, and the claim is tried again with the next sync.
+   * device signed the coordinator's login challenge. Undefined when there is none or it runs out within `validForMs`;
+   * the SDK logs in again with its next call, and the claim is tried again with the next sync.
    */
-  private async sessionToken(identityPublicKey: string, signal?: AbortSignal): Promise<string | undefined> {
+  private async sessionToken(
+    identityPublicKey: string,
+    validForMs: number,
+    signal?: AbortSignal,
+  ): Promise<string | undefined> {
     const [row] = await this.storage.query<{ token: string; expiration: string | number }>(
       `SELECT "token", "expiration" FROM "brz_sessions" WHERE "user_id" = $1 AND "service_identity_key" = $2`,
       [Buffer.from(identityPublicKey, 'hex'), Buffer.from(this.operators.coordinator.identityPublicKey, 'hex')],
       signal,
     );
-    return row && Number(row.expiration) * 1000 > this.now() ? row.token : undefined;
+    return row && Number(row.expiration) * 1000 > this.now() + validForMs ? row.token : undefined;
   }
 
   /**
@@ -401,7 +411,7 @@ export class OperatorClaimLeaves {
     if (typeof transferId !== 'string' || !TRANSFER_ID.test(transferId)) {
       throw new ClaimLeavesError('transfer-id');
     }
-    const token = await this.sessionToken(identityPublicKey);
+    const token = await this.sessionToken(identityPublicKey, 0);
     const { answer } = await this.ask(
       token,
       QUERY_ALL_TRANSFERS_PATH,
@@ -419,7 +429,7 @@ export class OperatorClaimLeaves {
   async waiting(identityPublicKey: string, signal: AbortSignal, admit: () => boolean): Promise<WaitingTransfers> {
     const limited = AbortSignal.any([signal, AbortSignal.timeout(WAITING_QUERY_TIMEOUT_MS)]);
     const token = await Promise.race([
-      this.sessionToken(identityPublicKey, limited),
+      this.sessionToken(identityPublicKey, WAITING_SESSION_MS, limited),
       new Promise<never>((_resolve, reject) =>
         limited.addEventListener('abort', () => reject(new ClaimLeavesError('session-timeout')), { once: true }),
       ),

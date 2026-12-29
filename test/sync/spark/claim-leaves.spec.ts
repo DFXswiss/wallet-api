@@ -8,6 +8,7 @@ import {
   QUERY_PENDING_TRANSFERS_PATH,
   WAITING_PAGE,
   WAITING_QUERY_TIMEOUT_MS,
+  WAITING_SESSION_MS,
   claimOperators,
   firstInputSequence,
   grpcWebFrame,
@@ -617,6 +618,18 @@ describe('OperatorClaimLeaves', () => {
       const empty = grpcWebFrame(Buffer.alloc(0));
       expect(await waitingCode(setup(async () => ok(empty, status)).source)).toBe('answered');
       expect(await waitingCode(setup(async () => ok(empty)).source)).toBe('malformed');
+    });
+
+    it('asks no operator with a session that may run out before the answer, which a claim still uses', async () => {
+      const status = { 'grpc-status': '0' };
+      const empty = async () => ok(grpcWebFrame(Buffer.alloc(0)), status);
+      const lasting = (ms: number) => [{ token: 't', expiration: (NOW + ms) / 1000 }];
+      const { fetchImpl, source, codeOf } = setup(empty, lasting(WAITING_SESSION_MS));
+      expect(await waitingCode(source)).toBe('no-session');
+      expect(fetchImpl).not.toHaveBeenCalled();
+      expect(await codeOf({ transferId: TRANSFER })).not.toBe('no-session');
+      expect(await waitingCode(setup(empty, lasting(WAITING_SESSION_MS + 1000)).source)).toBe('answered');
+      expect(WAITING_SESSION_MS).toBe(35_000);
     });
 
     it('asks right before the request whether it may be sent, and sends none otherwise', async () => {

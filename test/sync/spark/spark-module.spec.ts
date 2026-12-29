@@ -102,7 +102,8 @@ describe('Spark module of the sync service', () => {
     expect(close).not.toHaveBeenCalled();
     await module.stop?.();
     expect(close).toHaveBeenCalledTimes(2);
-    // By default they are pools of the sync service's own kind; each connects only with its first query.
+    // By default a pool of the sync service's own kind reads the leaf data, and `CheckStorage` the sessions of the
+    // checks; each connects only with its first query.
     const byDefault = await sparkModule({
       loader: { load: jest.fn() } as unknown as SparkSdkLoader,
       sparkEnabled: () => true,
