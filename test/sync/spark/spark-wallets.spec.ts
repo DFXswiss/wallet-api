@@ -1668,11 +1668,16 @@ describe('SparkWallets jobs', () => {
       const waiting = jest.fn(async (): Promise<WaitingTransfers> => {
         throw new ClaimLeavesError('grpc-8');
       });
-      const { wallets } = await opened({ waiting, ownClock: true });
-      await wallets.checkIncoming();
-      await flush();
-      const wallClock = jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 3_600_000);
+      // Before the wallets are made: they may keep the function itself.
+      const real = Date.now;
+      let ahead = 0;
+      const wallClock = jest.spyOn(Date, 'now').mockImplementation(() => real() + ahead);
       try {
+        const { wallets } = await opened({ waiting, ownClock: true });
+        await wallets.checkIncoming();
+        await flush();
+        expect(waiting).toHaveBeenCalledTimes(1);
+        ahead = 3_600_000;
         await wallets.checkIncoming();
         await flush();
       } finally {
