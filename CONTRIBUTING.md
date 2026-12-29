@@ -264,7 +264,7 @@ The A38 job inventory (`.github/a38.json`) and the required checks of `.github/p
 checks; the three heavy suites are listed as exclusions there. The rule that decides which checks start when is the
 section "CI start rule" below.
 
-The time limits keep every run of a pull request or a push, waiting included, under ten minutes, except the build of
+The time limits keep every run of a pull request or a push, waiting included, under ten minutes, except
 `breez-lnurl-image.yml`:
 
 - `wallet-api-ci.yml`: the jobs run in parallel with 8 minutes each. Its concurrency group is the branch, never the
@@ -296,6 +296,7 @@ The time limits keep every run of a pull request or a push, waiting included, un
 - `breez-lnurl-image.yml`: check 5 minutes, build 30 minutes, publish 10 minutes. It compiles the Breez LNURL server with
   its release profile, only when a push to `develop` changes `docker/breez-lnurl/` or the workflow and the revision tag is
   not published yet ([docs/release-image.md](docs/release-image.md), "Image of the Breez LNURL server").
+  A run also waits for the one in progress, so even one that ends after its check can take longer than ten minutes.
 
 The workflows use GitHub-hosted runners only, never self-hosted ones: `test/workflow-runners.spec.ts` (part of
 `npm test`) fails on a `runs-on` that is not one of its GitHub-hosted labels, because a job whose label no runner serves

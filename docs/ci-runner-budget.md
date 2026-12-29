@@ -43,7 +43,8 @@ those means is no budget evidence.
 staging 7dbbb2e without its second light run (below) are 325 s today.
 
 A verdict is `pass` only when every run of the chain has completed and the total keeps 600 s, `fail` when the counted
-jobs already exceed it, and `blocked` while a run is pending or data is missing. The held runs of #229 add runner time
+jobs already exceed it, and `blocked` while a run is pending or data is missing. For a push to `develop` that builds a new
+revision of the Breez LNURL image, the jobs of `breez-lnurl-image.yml` stay out of the total. The held runs of #229 add runner time
 only once a maintainer approves them; what such runs took before (about 54 s) is an observed estimate, no bound and no
 pass.
 

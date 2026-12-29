@@ -110,5 +110,53 @@ describe('workflow of dfxswiss/breez-lnurl', () => {
     const sources = read('docker', 'breez-lnurl', 'bin', 'install-tools.sh').match(/source=\S+\/\S+/g) ?? [];
     expect(sources).toHaveLength(4);
     expect(sources.filter((source) => !/@sha256:[0-9a-f]{64}$/.test(source))).toEqual([]);
+    const buildx = jobs.build.steps.find((step) => step.uses?.startsWith('docker/setup-buildx-action@'));
+    expect(buildx?.with).toEqual({
+      'driver-opts': expect.stringMatching(/^image=moby\/buildkit:v[\d.]+@sha256:[0-9a-f]{64}$/),
+    });
+  });
+});
+
+describe('lookup of a revision tag', () => {
+  const manifest = 'https://index.docker.io/v2/dfxswiss/breez-lnurl/manifests/1.2.3-abcdef01-r1';
+  const head = (status: string) =>
+    `HEAD request failed, falling back on GET: HEAD ${manifest}: unexpected status code ${status} (HEAD responses have no body, use GET for details)`;
+  const digest = `sha256:${'a'.repeat(64)}`;
+  let bin: string;
+
+  beforeEach(() => (bin = mkdtempSync(join(tmpdir(), 'crane-'))));
+  afterEach(() => rmSync(bin, { recursive: true, force: true }));
+
+  // A stand-in for crane that gives the recorded answer.
+  function lookup(answer: string, exit: number) {
+    writeFileSync(join(bin, 'answer'), `${answer}\n`);
+    writeFileSync(join(bin, 'crane'), `#!/bin/sh\ncat '${join(bin, 'answer')}'\nexit ${exit}\n`, { mode: 0o755 });
+    const script = join(RECIPE, 'bin', 'registry-digest.sh');
+    const { status, stdout } = spawnSync('bash', [script, 'dfxswiss/breez-lnurl:1.2.3-abcdef01-r1'], {
+      encoding: 'utf8',
+      env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+    });
+    return { status, stdout };
+  }
+
+  it('prints the digest of a tag that exists, and nothing for a tag that does not', () => {
+    expect(lookup(digest, 0)).toEqual({ status: 0, stdout: `${digest}\n` });
+    const absent = `${head('404 Not Found')}\nError: GET ${manifest}: MANIFEST_UNKNOWN: manifest unknown; unknown tag=1`;
+    expect(lookup(absent, 1)).toEqual({ status: 0, stdout: '' });
+  });
+
+  it.each([
+    [
+      'missing repository',
+      `${head('401 Unauthorized')}\nError: GET ${manifest}: UNAUTHORIZED: authentication required`,
+    ],
+    ['transport failure', 'Error: Get "https://index.docker.io/v2/": dial tcp: connect: connection refused'],
+    [
+      'mixed error',
+      `${head('404 Not Found')}\nError: GET ${manifest}: multiple errors: MANIFEST_UNKNOWN: manifest unknown; DENIED: denied`,
+    ],
+    ['other status', `${head('503 Service Unavailable')}\nError: GET ${manifest}: MANIFEST_UNKNOWN: manifest unknown`],
+  ])('fails on a %s', (_, answer) => {
+    expect(lookup(answer, 1)).toEqual({ status: 1, stdout: '' });
   });
 });

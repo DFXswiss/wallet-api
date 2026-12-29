@@ -11,7 +11,13 @@ if out=$(crane digest "$1" 2>&1); then
     exit 1
   }
   printf '%s\n' "$digest"
-elif ! grep -q 'MANIFEST_UNKNOWN' <<<"$out"; then
-  echo "::error::The registry did not answer for $1: $out" >&2
-  exit 1
+else
+  # Absent is only a 404 for exactly this tag whose one error code is MANIFEST_UNKNOWN.
+  url="https?://[^ ]+/manifests/${1##*:}: "
+  head="HEAD ${url//./[.]}unexpected status code 404 "
+  get="^Error: GET ${url//./[.]}MANIFEST_UNKNOWN: "
+  [[ "$out" =~ $head && "$(tail -n 1 <<<"$out")" =~ $get ]] || {
+    echo "::error::The registry did not answer for $1: $out" >&2
+    exit 1
+  }
 fi
