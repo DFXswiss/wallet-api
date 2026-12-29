@@ -702,6 +702,27 @@ describe('SparkService waiting for a change of a send', () => {
     expect(clock.now - NOW - 997).toBe(3 + 40 + 3);
   });
 
+  // The finding of Review 1 at 57c69c2: a whole 20 s wait logged about 0.6 s, the sum of its 80 polls. On the clock of
+  // the test (no real time is judged), polls that take as long as measured then leave the logged time unchanged.
+  it('logs a whole 20 s wait under 100 ms however long the polls of the watch take', async () => {
+    const { clock, store, service } = slowSetup();
+    store.send.mockResolvedValue(swapRow);
+    // Each poll of the watch takes 7.5 ms more than its own read, the average poll of run tr-dee941450bfe.
+    const sendVersions = store.sendVersions.getMockImplementation() as (sends: unknown[]) => Promise<unknown>;
+    store.sendVersions.mockImplementation(async (sends: unknown[]) => {
+      clock.now += 7.5;
+      return sendVersions(sends);
+    });
+    const wait = hooks();
+    await service.awaitSend(ACCOUNT, ID, 'prepared', 20, wait);
+    expect(store.sendVersions.mock.calls.length).toBeGreaterThanOrEqual(60);
+    const [[waited]] = wait.waited.mock.calls;
+    const logged = clock.now - NOW - waited;
+    // The first read, the deadline timer 40 ms late, the read after the wait: 46 ms, nothing of the polls.
+    expect(logged).toBe(3 + 40 + 3);
+    expect(logged).toBeLessThan(100);
+  });
+
   it('reports the wait up to the answer of the poll that saw the change', async () => {
     const { clock, store, service } = slowSetup();
     store.sendVersion
