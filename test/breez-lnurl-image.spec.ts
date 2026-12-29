@@ -105,6 +105,18 @@ describe('workflow of dfxswiss/breez-lnurl', () => {
     expect(jobs.publish.if).toBeUndefined();
   });
 
+  it('reads the image name in the job publish, not from a job output that GitHub drops when it contains a secret', () => {
+    expect(JSON.stringify(jobs)).not.toMatch(/needs\.\w+\.outputs\.image\b/);
+    const env = join(mkdtempSync(join(tmpdir(), 'github-env-')), 'env');
+    const step = jobs.publish.steps.find(({ name }) => name === 'Read the image name');
+    const { status } = spawnSync('bash', ['-c', step?.run ?? 'exit 1'], {
+      cwd: ROOT,
+      env: { ...process.env, GITHUB_ENV: env },
+    });
+    expect({ status, env: readFileSync(env, 'utf8') }).toEqual({ status: 0, env: 'IMAGE=dfxswiss/breez-lnurl\n' });
+    rmSync(join(env, '..'), { recursive: true, force: true });
+  });
+
   it('pins every action by commit and every tool image by digest', () => {
     const actions = Object.values(jobs).flatMap(({ steps }) => steps.flatMap((step) => step.uses ?? []));
     expect(actions.filter((uses) => !/@[0-9a-f]{40}$/.test(uses))).toEqual([]);

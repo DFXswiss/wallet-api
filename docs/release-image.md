@@ -140,6 +140,9 @@ image. A run that finds the tag shows only its current digest in the registry.
 - In `publish`, at any step, also when it is not known whether the push reached Docker Hub: use "Re-run failed jobs" on that
   run (`gh run rerun <run id> --failed`), within 30 days. It needs the signing key that belongs to the `image-signing.pub` of
   that run's commit; after a key change it stops at the key check, so raise `REVISION` instead. It
+  also needs the artifact `breez-lnurl-image` of that run, which a shorter artifact retention of the repository or
+  organization deletes before the 30 days; the rerun then fails at the download. Without the artifact, run the workflow
+  again when the revision tag is absent, and raise `REVISION` when it exists. The rerun
   runs only the job `publish` again, which takes the image that run built and looks the revision tag up:
   - the tag has the digest of that image: it signs the digest;
   - the tag is gone: it pushes the same image again and signs it;
@@ -154,8 +157,8 @@ from the registry:
 ```bash
 docker login # an account that can write dfxswiss/breez-lnurl
 cosign sign --key cosign.key --tlog-upload=false dfxswiss/breez-lnurl@sha256:<digest> # asks for the password of the key
-DOCKER_CONFIG="$(mktemp -d)" cosign verify --key image-signing.pub --insecure-ignore-tlog=true \
-  dfxswiss/breez-lnurl@sha256:<digest>
+anonymous="$(mktemp -d)" && DOCKER_CONFIG="$anonymous" cosign verify --key image-signing.pub \
+  --insecure-ignore-tlog=true dfxswiss/breez-lnurl@sha256:<digest> # without the login
 ```
 
 Without that key the digest cannot be verified again: raise `REVISION`, and consumers move their pin to the new digest.

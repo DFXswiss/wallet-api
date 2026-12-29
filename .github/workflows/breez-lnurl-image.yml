@@ -30,7 +30,6 @@ jobs:
       repo: ${{ steps.recipe.outputs.repo }}
       tag: ${{ steps.recipe.outputs.tag }}
       commit: ${{ steps.recipe.outputs.commit }}
-      image: ${{ steps.recipe.outputs.image }}
       revision_tag: ${{ steps.recipe.outputs.revision_tag }}
       build: ${{ steps.registry.outputs.build }}
     steps:
@@ -201,7 +200,6 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 10
     env:
-      IMAGE: ${{ needs.check.outputs.image }}
       REVISION_TAG: ${{ needs.check.outputs.revision_tag }}
       DIGEST: ${{ needs.build.outputs.digest }}
     steps:
@@ -209,6 +207,13 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      # Not an output of the job check: GitHub drops a job output that contains a secret, and the login can be `dfxswiss`.
+      - name: Read the image name
+        run: |
+          set -euo pipefail
+          values="$(bash docker/breez-lnurl/bin/check-recipe.sh)"
+          grep '^image=' <<< "${values}" | sed 's/^image=/IMAGE=/' >> "${GITHUB_ENV}"
 
       - name: Take the built image
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
