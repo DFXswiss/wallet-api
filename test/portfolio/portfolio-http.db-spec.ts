@@ -37,6 +37,7 @@ describe('portfolio routes over HTTP', () => {
   let app: INestApplication;
   let baseUrl: string;
   let work: jest.SpyInstance;
+  let clock: jest.SpyInstance;
 
   async function start(portfolioHistory: boolean, switches: Partial<Record<WalletFeature, boolean>> = {}) {
     await app?.close();
@@ -139,6 +140,10 @@ describe('portfolio routes over HTTP', () => {
   });
 
   beforeEach(async () => {
+    // The clock of the app and of the job stands still in each test: no price, computation or window of the budget
+    // ages while the test runs, however slowly it runs (A38: a test never fails for a time). Every row is written
+    // after this moment with the database's clock, so a row written as current is never older than the held clock.
+    clock = jest.spyOn(Date, 'now').mockReturnValue(Date.now());
     await source.query(
       'TRUNCATE "portfolio_account", "btc_address_request", "btc_address_transaction", "btc_watched_address", ' +
         '"btc_wallet_descriptor", "btc_chain_tip", "price_quote", "price_point", "wallet_account" CASCADE',
@@ -151,6 +156,8 @@ describe('portfolio routes over HTTP', () => {
     );
     await start(true);
   });
+
+  afterEach(() => clock.mockRestore());
 
   it('answers 403 WalletFeatureDisabled while the feature is off, before the session or any other work', async () => {
     await start(false);
