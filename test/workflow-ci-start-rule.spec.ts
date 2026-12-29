@@ -102,7 +102,7 @@ export const DEPLOY: Record<string, string[]> = {
   'wallet-api-dev.yml': ['build-and-push', 'promote'],
   'wallet-api-stg.yml': ['build-and-push', 'promote'],
   'wallet-api-prd.yml': ['build-and-push', 'promote'],
-  'breez-lnurl-image.yml': ['check', 'build', 'publish'],
+  'breez-lnurl-image.yml': ['check', 'key', 'build', 'publish'],
 };
 export const HEAVY_FILE = 'wallet-api-heavy.yml';
 // The workflows the Hub of agent.dfx.swiss replaced (ADR-871 of DFXswiss/agent, phase 3): none of them comes back, and

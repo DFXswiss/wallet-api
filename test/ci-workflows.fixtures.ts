@@ -251,7 +251,7 @@ export const DYNAMIC: Record<string, DynamicEntry> = {};
 // The canonical branch cells and the digest (digestOf) of every workflow file.
 export const WORKFLOWS: Record<string, WorkflowEntry> = {
   'auto-release-pr.yaml': { ...cells(NONE, 'push', 'push'), digest: '1752b9f8c6e0f52b' },
-  'breez-lnurl-image.yml': { ...cells(NONE, NONE, 'push'), digest: '1a52a9a114827349' },
+  'breez-lnurl-image.yml': { ...cells(NONE, NONE, 'push'), digest: '289779ec51497375' },
   'cancel-heavy-wallet-api-heavy.yml': { ...OFF, digest: 'ce59d08f786724d5' },
   'cancel-light-wallet-api-ci.yml': { ...OFF, digest: '752eae41d2d750b1' },
   'ensure-branches.yml': { ...cells('push', NONE, NONE), digest: '3373b42b2170f75e' },

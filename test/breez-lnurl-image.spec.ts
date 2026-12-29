@@ -75,7 +75,7 @@ describe('recipe of dfxswiss/breez-lnurl', () => {
 
 describe('workflow of dfxswiss/breez-lnurl', () => {
   type Step = { name?: string; uses?: string; run?: string; env?: Record<string, string>; with?: unknown };
-  type Job = { environment?: string; needs?: string | string[]; if?: string; steps: Step[] };
+  type Job = { environment?: string; needs?: string; if?: string; outputs?: Record<string, string>; steps: Step[] };
   const jobs = parse(read('.github', 'workflows', 'breez-lnurl-image.yml')).jobs as Record<string, Job>;
   const secretsOf = (value: unknown) =>
     [...new Set([...JSON.stringify(value).matchAll(/secrets\.(\w+)/g)].map((match) => match[1]))].sort();
@@ -87,34 +87,45 @@ describe('workflow of dfxswiss/breez-lnurl', () => {
     });
     const signing = ['BREEZ_LNURL_SIGNING_KEY', 'BREEZ_LNURL_SIGNING_PASSWORD'];
     expect(uses).toEqual([
-      ['check', 'Check the signing key', signing],
+      ['key', 'Check the signing key', signing],
       ['publish', 'Check the signing key', signing],
       ['publish', 'Log in to Docker Hub', ['DOCKER_PASSWORD', 'DOCKER_USERNAME']],
       ['publish', 'Sign the digest', signing],
     ]);
-    expect(jobs.check.environment).toBe('development');
+    expect(jobs.check.environment).toBeUndefined();
+    expect(jobs.key.environment).toBe('development');
     expect(jobs.build.environment).toBeUndefined();
     expect(jobs.publish.environment).toBe('development');
   });
 
-  it('checks the branch first and builds and publishes only after the job check', () => {
+  it('checks the branch first and builds and publishes only after the jobs check and key', () => {
     expect(jobs.check.steps[0].env).toEqual({ REF: '${{ github.ref }}' });
     expect(jobs.check.steps[0].run).toContain('if [ "${REF}" != "refs/heads/develop" ]; then');
-    expect(jobs.build).toMatchObject({ needs: 'check', if: "needs.check.outputs.build == 'true'" });
-    expect(jobs.publish.needs).toEqual(['check', 'build']);
+    expect(jobs.key).toMatchObject({ needs: 'check', if: "needs.check.outputs.build == 'true'" });
+    expect(jobs.build.needs).toBe('key');
+    expect(jobs.build.if).toBeUndefined();
+    expect(jobs.publish.needs).toBe('build');
     expect(jobs.publish.if).toBeUndefined();
   });
 
-  it('reads the image name in the job publish, not from a job output that GitHub drops when it contains a secret', () => {
-    expect(JSON.stringify(jobs)).not.toMatch(/needs\.\w+\.outputs\.image\b/);
-    const env = join(mkdtempSync(join(tmpdir(), 'github-env-')), 'env');
-    const step = jobs.publish.steps.find(({ name }) => name === 'Read the image name');
-    const { status } = spawnSync('bash', ['-c', step?.run ?? 'exit 1'], {
-      cwd: ROOT,
-      env: { ...process.env, GITHUB_ENV: env },
-    });
-    expect({ status, env: readFileSync(env, 'utf8') }).toEqual({ status: 0, env: 'IMAGE=dfxswiss/breez-lnurl\n' });
-    rmSync(join(env, '..'), { recursive: true, force: true });
+  // GitHub drops a job output that contains a secret of the job's environment.
+  it('takes no output from a job with an environment and reads the recipe in each job', () => {
+    const outputs = Object.entries(jobs).map(([id, job]) => [id, Object.keys(job.outputs ?? {})]);
+    expect(outputs).toEqual([
+      ['check', ['build']],
+      ['key', []],
+      ['build', ['digest']],
+      ['publish', []],
+    ]);
+    const { values } = checkRecipe(RECIPE);
+    const expected = Object.entries(values).map(([key, value]) => `${key.toUpperCase()}=${value}\n`);
+    for (const job of [jobs.build, jobs.publish]) {
+      const folder = mkdtempSync(join(tmpdir(), 'github-env-'));
+      const env = { ...process.env, GITHUB_ENV: join(folder, 'env') };
+      const { status } = spawnSync('bash', ['-c', job.steps[1].run ?? 'exit 1'], { cwd: ROOT, env });
+      expect({ status, env: readFileSync(env.GITHUB_ENV, 'utf8') }).toEqual({ status: 0, env: expected.join('') });
+      rmSync(folder, { recursive: true, force: true });
+    }
   });
 
   it('pins every action by commit and every tool image by digest', () => {

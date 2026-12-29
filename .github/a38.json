@@ -201,7 +201,12 @@
     {
       "workflow": ".github/workflows/breez-lnurl-image.yml",
       "job": "check",
-      "reason": "Checks the source tag, the registry and the signing key of the breez-lnurl image in the environment development. It is not an author test."
+      "reason": "Checks the source tag and the registry of the breez-lnurl image and reads no secret. It is not an author test."
+    },
+    {
+      "workflow": ".github/workflows/breez-lnurl-image.yml",
+      "job": "key",
+      "reason": "Checks the signing key of the breez-lnurl image in the environment development. It is not an author test."
     },
     {
       "workflow": ".github/workflows/breez-lnurl-image.yml",

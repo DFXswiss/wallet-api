@@ -136,7 +136,7 @@ image. A run that finds the tag shows only its current digest in the registry.
 
 ### When a run fails
 
-- In `check` or `build`: repair the cause and run the workflow again. Nothing was published.
+- In `check`, `key` or `build`: repair the cause and run the workflow again. Nothing was published.
 - In `publish`, at any step, also when it is not known whether the push reached Docker Hub: use "Re-run failed jobs" on that
   run (`gh run rerun <run id> --failed`), within 30 days. It needs the signing key that belongs to the `image-signing.pub` of
   that run's commit; after a key change it stops at the key check, so raise `REVISION` instead. It
@@ -178,16 +178,29 @@ and again before the push it checks that the key opens and belongs to `image-sig
 secret or with another key it stops there. To make the key pair, with Docker and `gh` as an admin of this repository:
 
 ```bash
-cd "$(mktemp -d)"
-export COSIGN_PASSWORD="$(openssl rand -base64 32)"
-docker run --rm --user "$(id -u):$(id -g)" --env COSIGN_PASSWORD --volume "$PWD:/keys" --workdir /keys \
-  gcr.io/projectsigstore/cosign@sha256:68839b7f13dac5a6744a5d8818e984dd39183374e37855c19e14d623d9bc9037 generate-key-pair
-gh secret set BREEZ_LNURL_SIGNING_KEY --repo DFXswiss/wallet-api --env development < cosign.key
-printf '%s' "$COSIGN_PASSWORD" | gh secret set BREEZ_LNURL_SIGNING_PASSWORD --repo DFXswiss/wallet-api --env development
-cat cosign.pub # the new content of docker/breez-lnurl/image-signing.pub, through a pull request
+(
+  set -euo pipefail
+  keys="$(mktemp -d)"
+  echo "Folder of the key pair: $keys"
+  COSIGN_PASSWORD="$(openssl rand -base64 32)"
+  export COSIGN_PASSWORD
+  printf '%s' "$COSIGN_PASSWORD" > "$keys/password"
+  docker run --rm --user "$(id -u):$(id -g)" --env COSIGN_PASSWORD --volume "$keys:/keys" --workdir /keys \
+    gcr.io/projectsigstore/cosign@sha256:68839b7f13dac5a6744a5d8818e984dd39183374e37855c19e14d623d9bc9037 generate-key-pair
+  test -s "$keys/cosign.key"
+  test -s "$keys/cosign.pub"
+  gh secret set BREEZ_LNURL_SIGNING_KEY --repo DFXswiss/wallet-api --env development < "$keys/cosign.key"
+  gh secret set BREEZ_LNURL_SIGNING_PASSWORD --repo DFXswiss/wallet-api --env development < "$keys/password"
+  cat "$keys/cosign.pub"
+)
 ```
 
-Keep `cosign.key` and the password in the password manager, then delete the folder. The merge of the public key starts the
+The block stops at the first failure and changes no secret before both key files exist. When an upload fails, the two
+secrets may not match: run both `gh secret set` commands again with the files of the printed folder, or with the former
+key and password from the password manager to go back.
+
+The printed `cosign.pub` is the new content of `docker/breez-lnurl/image-signing.pub`, through a pull request. Keep
+`cosign.key` and the password in the password manager, then delete the folder. The merge of the public key starts the
 workflow. A new key pair makes the old signatures fail against the new public key, so consumers of an older digest keep
 the public key it was signed with.
 
@@ -204,9 +217,10 @@ and GitHub releases the environment's secrets only to a run from a branch that t
 | `wallet-api-prd.yml`    | `build-and-push`, `promote` | `production`  | `main`            | `latest`                            |
 | `wallet-api-stg.yml`    | `build-and-push`, `promote` | `staging`     | `staging`         | `stg`                               |
 | `wallet-api-dev.yml`    | `build-and-push`, `promote` | `development` | `develop`         | `beta`                              |
-| `breez-lnurl-image.yml` | `check`, `publish`          | `development` | `develop`         | revision tag `dfxswiss/breez-lnurl` |
+| `breez-lnurl-image.yml` | `key`, `publish`            | `development` | `develop`         | revision tag `dfxswiss/breez-lnurl` |
 
-The job `build` of `breez-lnurl-image.yml` runs third-party code, so it has no environment and reads no secret
+The job `build` of `breez-lnurl-image.yml` runs third-party code, so it has no environment and reads no secret.
+Its job `check` has none either, because GitHub drops a job output that contains a secret of the environment
 (`test/breez-lnurl-image.spec.ts`).
 
 `test/release-workflows.spec.ts` (part of `npm test`) parses every workflow in `.github/workflows/` as YAML (the
