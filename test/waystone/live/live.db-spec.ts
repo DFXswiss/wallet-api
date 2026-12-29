@@ -203,18 +203,24 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
       expect(first).toEqual({ requestId: expect.stringMatching(/^[0-9a-f-]{36}$/), status: 'queued' });
       expect((await service.account(ACCOUNT, null)).faucet).toMatchObject({ remaining: 1, nextAt: null });
       await service.requestFaucet(ACCOUNT);
+      let retryAfter = 0;
+      const before = Date.now();
       try {
         await service.requestFaucet(ACCOUNT);
         throw new Error('Expected a refusal');
       } catch (error) {
         const body = (error as any).getResponse();
         expect([(error as any).getStatus(), body.code]).toEqual([429, 'WaystoneFaucetLimited']);
-        expect(body.retryAfter).toBeGreaterThan(3500);
-        expect(body.retryAfter).toBeLessThanOrEqual(3600);
+        retryAfter = body.retryAfter;
       }
+      const after = Date.now();
       const [{ created }] = await owner.query(
         `SELECT min("created_at") AS "created" FROM "waystone_faucet_request" WHERE "created_at" > now() - interval '1 hour'`,
       );
+      // The seconds until the oldest request is an hour old, at a moment between the two clock reads.
+      const secondsLeft = (at: number) => Math.ceil((created.getTime() + 3_600_000 - at) / 1000);
+      expect(retryAfter).toBeGreaterThanOrEqual(secondsLeft(after));
+      expect(retryAfter).toBeLessThanOrEqual(secondsLeft(before));
       const faucet = (await service.account(ACCOUNT, null)).faucet;
       expect([faucet.remaining, faucet.nextAt]).toEqual([0, new Date(created.getTime() + 3_600_000).toISOString()]);
       expect(faucet.requests.map((request) => request.status)).toEqual(['queued', 'queued', 'queued']);
@@ -435,7 +441,11 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
       await addUtxo('11'.repeat(32), 2000);
       await addUtxo('22'.repeat(32), 5000);
       await addUtxo('33'.repeat(32), 3000);
+      const databaseTime = async (): Promise<number> =>
+        (await owner.query(`SELECT clock_timestamp() AS "now"`))[0].now.getTime();
+      const before = await databaseTime();
       const answer = await service.prepare(ACCOUNT, { destination: DESTINATION, amountSats: 6000 });
+      const after = await databaseTime();
       expect(answer).toMatchObject({
         prevouts: [
           { amountSats: 5000, scriptPubKey: SCRIPT },
@@ -450,9 +460,10 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
         feeSats: LIVE_FEE_SATS,
         changeSats: 1000,
       });
-      const expires = new Date(answer.expiresAt).getTime() - Date.now();
-      expect(expires).toBeGreaterThan(590_000);
-      expect(expires).toBeLessThanOrEqual(600_000);
+      // Ten minutes from a moment between the two reads of the database's clock.
+      const expiresAt = new Date(answer.expiresAt).getTime();
+      expect(expiresAt).toBeGreaterThanOrEqual(before + 600_000);
+      expect(expiresAt).toBeLessThanOrEqual(after + 600_000);
       const tx = parseTransaction(fromHex(answer.unsignedTx));
       expect(
         tx.inputs.map((input) => [toHex(Uint8Array.from(input.txid).reverse()), input.vout, input.sequence]),

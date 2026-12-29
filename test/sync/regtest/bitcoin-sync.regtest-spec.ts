@@ -20,7 +20,8 @@ import { cli, cliJson, compose, fundedWallet, mine, send, waitFor } from './regt
  * transactions, a broadcast through electrs, the gap limit, a reorg, and a reconnect after an electrs restart.
  * `bitcoin-cli` only plays the other side: the miner and the payers.
  */
-jest.setTimeout(180_000);
+const TEST_TIMEOUT_MS = 180_000;
+jest.setTimeout(TEST_TIMEOUT_MS);
 
 const TEST_VERSIONS = { private: 0x04358394, public: 0x043587cf };
 
@@ -71,7 +72,8 @@ describe('Bitcoin sync against regtest (bitcoind + electrs)', () => {
           bitcoinModule({
             connector: socketConnector,
             electrumOptions: {
-              requestTimeoutMs: 10_000,
+              // A slow answer is waited for (A38): a timeout would quarantine an address or lose the node height.
+              requestTimeoutMs: TEST_TIMEOUT_MS,
               pingIntervalMs: 5_000,
               minBackoffMs: 200,
               maxBackoffMs: 1_000,
@@ -91,7 +93,8 @@ describe('Bitcoin sync against regtest (bitcoind + electrs)', () => {
 
   /** Sends a raw transaction the way the sync service will (step 6): `blockchain.transaction.broadcast` at electrs. */
   async function broadcast(hex: string): Promise<string> {
-    const client = new ElectrumClient(await socketConnector({ host: '127.0.0.1', port: 60401 }, 5000), 10_000);
+    const socket = await socketConnector({ host: '127.0.0.1', port: 60401 }, TEST_TIMEOUT_MS);
+    const client = new ElectrumClient(socket, TEST_TIMEOUT_MS);
     try {
       return await client.request<string>('blockchain.transaction.broadcast', [hex]);
     } finally {
@@ -245,14 +248,17 @@ describe('Bitcoin sync against regtest (bitcoind + electrs)', () => {
     compose('start', 'electrs');
     await waitFor('the payment made while electrs was down', async () => (await utxos(address))[0]?.txid === txid);
     expect(log.messages('warn')).toContain('Electrum connection lost');
-    // Three connections (chain, addresses, probe), each connected again.
-    expect(log.messages('info').filter((message) => message === 'Electrum connected').length).toBeGreaterThanOrEqual(6);
-    const health = await fetch(`http://127.0.0.1:${running.port}/metrics`);
-    const text = await health.text();
+    // Three connections (chain, addresses, probe), each connected again; the payment needs only one of them, so the
+    // others may follow later.
     for (const role of ['chain', 'addresses', 'probe']) {
-      expect(text).toMatch(
-        new RegExp(`wallet_sync_electrum_connects_total\\{blockchain="BitcoinRegtest",connection="${role}"\\} [2-9]`),
+      const again = new RegExp(
+        `wallet_sync_electrum_connects_total\\{blockchain="BitcoinRegtest",connection="${role}"\\} [2-9]`,
       );
+      await waitFor(`the connection ${role} again`, async () => {
+        const metrics = await fetch(`http://127.0.0.1:${running.port}/metrics`);
+        return again.test(await metrics.text());
+      });
     }
+    expect(log.messages('info').filter((message) => message === 'Electrum connected').length).toBeGreaterThanOrEqual(6);
   });
 });

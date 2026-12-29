@@ -67,7 +67,8 @@ describe('bitcoinModule', () => {
     const urls: string[] = [];
     const module = await bitcoinModule({
       connector: (await import('../../../src/sync/bitcoin/electrum-client')).socketConnector,
-      electrumOptions: { requestTimeoutMs: 500, pingIntervalMs: 10_000, minBackoffMs: 10, maxBackoffMs: 20 },
+      // The request timeout is longer than the test may take, so no request fails because the work ran slowly.
+      electrumOptions: { requestTimeoutMs: 60_000, pingIntervalMs: 10_000, minBackoffMs: 10, maxBackoffMs: 20 },
       listenClient: (url) => {
         urls.push(url);
         return listen;

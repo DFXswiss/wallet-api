@@ -1,5 +1,6 @@
 // The tests of the sync service, of the routes that read its tables (among them the receipts of chain transactions), of
-// the stored current prices (migration `1799110000000-PriceTick`), of sending through the database, of the central
+// the stored current prices (migrations `1799110000000-PriceTick` and `1799460000000-PriceQuoteSimulated`), of sending
+// through the database, of the central
 // asset registry, of the pre-computed portfolio (sync job, routes, migrations `1798800000000-PortfolioHistory` and
 // `1799120000000-PortfolioFiatHolding`), of the DFX history (migrations `1798950000000-DfxHistory`,
 // `1799130000000-HistoryPayoutKind` and `1799180000000-DfxTransactionAddress`) and its business receipts and
@@ -152,6 +153,8 @@ module.exports = {
     'src/bitcoin/ultra/**/*.ts',
     // Every fetched current price kept for good (sync side).
     'src/migrations/1799110000000-PriceTick.ts',
+    // The mark of a current price that the price simulator invented (sync side).
+    'src/migrations/1799460000000-PriceQuoteSimulated.ts',
     // The kind `payout` of the merged history (the movements of the fiat balances).
     'src/migrations/1799130000000-HistoryPayoutKind.ts',
     // The addresses of the DFX rows: the history shows only the DFX transactions of the wallet's addresses.

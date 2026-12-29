@@ -31,13 +31,15 @@ import {
   SparkReceiveFiat1799420000000,
 } from '../../src/migrations/1799420000000-SparkReceiveFiat';
 import { VALID_SPARK_ADDRESS } from '../spark-address.fixtures';
-import { pollUntil } from '../support/poll';
+import { pollUntil, testEnded, throwIfEnded } from '../support/poll';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 
 const ACCOUNT = '00000000-0000-4000-8000-0000000000a1';
 const OTHER = '00000000-0000-4000-8000-0000000000a2';
 const IDENTITY = (decodeSparkAddress(VALID_SPARK_ADDRESS) as { identityPublicKey: string }).identityPublicKey;
 const OTHER_IDENTITY = `03${'11'.repeat(32)}`;
+/** The channel of the test's own marks, apart from every channel of the application. */
+const MARK_CHANNEL = 'spark_db_spec_mark';
 
 /** A connection that acts as `role` for every statement: what the endpoints or the sync service may do. */
 async function asRoleSource(role: string): Promise<DataSource> {
@@ -93,15 +95,32 @@ describe('Spark tables, grants and the store of the endpoints (step S1)', () => 
     store = new SparkStore(api);
     listener = new Client({ connectionString: testDatabaseUrl() });
     await listener.connect();
-    listener.on('notification', (message) =>
-      notifications.push({ channel: message.channel, payload: message.payload }),
-    );
-    for (const channel of Object.values(SPARK_CHANNELS)) {
+    listener.on('notification', (message) => {
+      // A mark never enters the list the tests count. It is noted only in the entry of the wait that sent it, and only
+      // while that wait is still open and its caller not ended; a late or foreign mark is dropped.
+      if (message.channel === MARK_CHANNEL) {
+        const wait = message.payload === undefined ? undefined : openMarks.get(message.payload);
+        if (wait && !wait.signal.aborted) wait.arrived = true;
+        return;
+      }
+      notifications.push({ channel: message.channel, payload: message.payload });
+    });
+    for (const channel of [...Object.values(SPARK_CHANNELS), MARK_CHANNEL]) {
       await listener.query(`LISTEN ${channel}`);
     }
   });
 
+  // Jest does not stop a hook that timed out: `afterEach` and `afterAll` abort the signal of the hook's run before the
+  // teardown, so its wait ends at its next step and never forgets the notifications of a later test.
+  let hookRun: AbortController | undefined;
+  // Each mark has a payload of its own and goes on a channel of its own, and each wait owns the entry of its own mark: a
+  // mark whose statement was still running when its caller ended can arrive later, but it neither ends the wait of
+  // another mark nor counts as a notification, and no wait ever writes the entry of another.
+  let marks = 0;
+  const openMarks = new Map<string, { signal: AbortSignal; arrived: boolean }>();
+
   afterAll(async () => {
+    hookRun?.abort();
     await listener?.end();
     await api?.destroy();
     await sync?.destroy();
@@ -109,8 +128,43 @@ describe('Spark tables, grants and the store of the endpoints (step S1)', () => 
   });
 
   beforeEach(() => {
-    notifications.length = 0;
+    hookRun = new AbortController();
+    return forgetNotifications(hookRun.signal);
   });
+
+  afterEach(() => hookRun?.abort());
+
+  /**
+   * Forgets the notifications of every statement so far, also those still on their way: PostgreSQL delivers in the
+   * order of the commits, so after the mark none of them can arrive. Ends without forgetting once `signal` is aborted:
+   * an ended caller changes no shared state, neither before its first step nor after a step it resumes from.
+   */
+  async function forgetNotifications(signal: AbortSignal = testEnded()): Promise<void> {
+    throwIfEnded(signal);
+    marks += 1;
+    const mark = `mark-${marks}`;
+    const wait = { signal, arrived: false };
+    openMarks.set(mark, wait);
+    try {
+      await owner.query('SELECT pg_notify($1, $2)', [MARK_CHANNEL, mark]);
+      await pollUntil(() => {
+        throwIfEnded(signal);
+        return wait.arrived;
+      }, 10);
+      // Checked right before the clearing, with no step between them: an ended caller never clears the list.
+      throwIfEnded(signal);
+      notifications.length = 0;
+    } finally {
+      // Only the entry this wait set: the mark is unique, so no other wait's entry is ever removed.
+      openMarks.delete(mark);
+    }
+  }
+
+  /** The time of the database's clock. */
+  async function databaseTime(): Promise<number> {
+    const [{ now }] = await owner.query('SELECT clock_timestamp() AS "now"');
+    return now.getTime();
+  }
 
   /**
    * Waits until the notifications of the last statements have arrived. No deadline of its own, and it ends with the
@@ -537,8 +591,11 @@ describe('Spark tables, grants and the store of the endpoints (step S1)', () => 
     const CHALLENGE = 'ab'.repeat(32);
 
     it('takes a challenge once, only for its account, purpose and identity, and only before it expires', async () => {
+      const before = await databaseTime();
       const { expiresAt } = await store.issueIdentityChallenge(ACCOUNT, 'session', IDENTITY, CHALLENGE, 120);
-      expect(expiresAt.getTime()).toBeGreaterThan(Date.now() + 100_000);
+      const after = await databaseTime();
+      expect(expiresAt.getTime()).toBeGreaterThanOrEqual(before + 120_000);
+      expect(expiresAt.getTime()).toBeLessThanOrEqual(after + 120_000);
       expect(await store.takeIdentityChallenge(OTHER, 'session', IDENTITY, CHALLENGE)).toBe(false);
       expect(await store.takeIdentityChallenge(ACCOUNT, 'address', IDENTITY, CHALLENGE)).toBe(false);
       expect(await store.takeIdentityChallenge(ACCOUNT, 'session', IDENTITY, 'cd'.repeat(32))).toBe(false);
@@ -642,7 +699,7 @@ describe('Spark tables, grants and the store of the endpoints (step S1)', () => 
         `UPDATE spark_session SET last_seen_at = now() - interval '2 minutes' WHERE wallet_account_id = $1`,
         [ACCOUNT],
       );
-      notifications.length = 0;
+      await forgetNotifications();
       await store.endStaleSessions(OTHER, IDENTITY, 60);
       expect((await store.session(ACCOUNT))?.endedAt).toBeInstanceOf(Date);
       expect(await notified(1)).toEqual([{ channel: SPARK_CHANNELS.session, payload: ACCOUNT }]);
@@ -1075,7 +1132,8 @@ describe('Spark tables, grants and the store of the endpoints (step S1)', () => 
       expect(await store.unsettledSendTo(ACCOUNT, 'lnbc1')).toBeUndefined();
       expect(await createSend(store, ACCOUNT, 'lnbc1', null, 3)).toBeDefined();
 
-      await notified(5);
+      // Five sends created, one signed and one refused.
+      await notified(7);
       const ids = [send.id, unprepared.id];
       expect(
         notifications
@@ -1227,8 +1285,10 @@ describe('Spark tables, grants and the store of the endpoints (step S1)', () => 
           price: 72514.31,
           sourceTime: PRICE_TIME,
           syncedAt: new Date(PRICE_TIME.getTime() + 5000),
+          simulated: false,
         });
-        expect((await store.quote('eur'))?.price).toBe(77810.2);
+        await sync.query(`UPDATE price_quote SET simulated = true WHERE asset = 'btc' AND currency = 'eur'`);
+        expect(await store.quote('eur')).toMatchObject({ price: 77810.2, simulated: true });
         // Only the price of bitcoin converts a send.
         expect(await store.quote('usd')).toBeUndefined();
         expect(await tryAs(owner, API_ROLE, `UPDATE price_quote SET price = 1`)).toContain('permission denied');
@@ -1245,7 +1305,11 @@ describe('Spark tables, grants and the store of the endpoints (step S1)', () => 
         expect(await store.renewSend(account, send.id, 10)).toBe(false);
         await prepare(send.id);
         expect(await store.send(account, send.id)).toMatchObject({ status: 'prepared', paymentId: 'transfer-1' });
-        notifications.length = 0;
+        await forgetNotifications();
+        const [{ preparedUpdate }] = await owner.query(
+          'SELECT updated_at::text AS "preparedUpdate" FROM spark_send_request WHERE id = $1',
+          [send.id],
+        );
         expect(await store.renewSend(OTHER, send.id, 10)).toBe(false);
         expect(await store.renewSend(account, send.id, 10)).toBe(true);
         expect(await store.send(account, send.id)).toMatchObject({
@@ -1263,14 +1327,16 @@ describe('Spark tables, grants and the store of the endpoints (step S1)', () => 
           signedAt: null,
           expiresAt: null,
         });
+        // The renewal's own statement wrote updated_at, and its trigger requested_at from the same transaction clock: the
+        // timeout restarted exactly at the renewal, however long the work took.
         expect(
           await owner.query(
-            `SELECT requested_at > now() - interval '1 minute' AS restarted,
+            `SELECT updated_at > $2::timestamptz AS renewed, requested_at = updated_at AS restarted,
                     created_at < now() - interval '23 hours' AS kept, signature IS NULL AS unsigned
              FROM spark_send_request WHERE id = $1`,
-            [send.id],
+            [send.id, preparedUpdate],
           ),
-        ).toEqual([{ restarted: true, kept: true, unsigned: true }]);
+        ).toEqual([{ renewed: true, restarted: true, kept: true, unsigned: true }]);
         expect((await notified(1)).filter((entry) => entry.channel === SPARK_CHANNELS.send)).toEqual([
           { channel: SPARK_CHANNELS.send, payload: send.id },
         ]);
@@ -1302,7 +1368,7 @@ describe('Spark tables, grants and the store of the endpoints (step S1)', () => 
             response: { code: 'TransactionConfirmationInvalid' },
           });
         }
-        notifications.length = 0;
+        await forgetNotifications();
         await store.confirmSendWith(account, send.id, target, use);
         expect(await store.send(account, send.id)).toMatchObject({
           passkeyConfirmation: { amountSat: 1000, feeSat: 3 },

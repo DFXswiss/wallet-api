@@ -194,7 +194,10 @@ describe('prepare from the database', () => {
     const elsewhere = p2wpkh(7, REGTEST_PARAMS);
     store.fund(100_000, 'b', elsewhere);
     store.fund(100_000, 'd', CHANGE);
-    const later = new Date(Date.now() + 60_000);
+    // The store's clock stands still: the rows stay live however slowly the test runs (A38).
+    const now = Date.now();
+    store.now = () => now;
+    const later = new Date(now + 60_000);
     /** A stored prepared payment of the account with an input of RECEIVE. */
     const row = (id: string, change: Record<string, unknown>) =>
       store.prepared.set(id, {
@@ -587,6 +590,9 @@ describe('prepare from the database', () => {
 
   it('refuses at the live limit, first unlocked and again under the lock', async () => {
     const { service, store } = funded();
+    // The store's clock stands still: the rows stay live however slowly the test runs (A38).
+    const now = Date.now();
+    store.now = () => now;
     for (let index = 0; index < MAX_LIVE_PREPARES; index++) {
       // Live prepares of another blockchain count as well.
       store.prepared.set(`row-${index}`, {
@@ -595,7 +601,7 @@ describe('prepare from the database', () => {
         blockchain: 'BitcoinTestnet4',
         inputs: [],
         submittedAt: null,
-        expiresAt: new Date(Date.now() + 60_000),
+        expiresAt: new Date(now + 60_000),
       } as any);
     }
     await expect(service.prepare(OTHER_ACCOUNT, REGTEST, prepareDto())).resolves.toMatchObject({ amount: 40_000 });
@@ -616,6 +622,9 @@ describe('prepare from the database', () => {
 
   it('does not count the prepare it replaces against the live limit, unlocked or under the lock', async () => {
     const { service, store, funding } = funded();
+    // The store's clock stands still: the rows stay live however slowly the test runs (A38).
+    const now = Date.now();
+    store.now = () => now;
     for (let index = 0; index < MAX_LIVE_PREPARES - 1; index++) {
       store.prepared.set(`row-${index}`, {
         id: `row-${index}`,
@@ -623,7 +632,7 @@ describe('prepare from the database', () => {
         blockchain: 'BitcoinTestnet4',
         inputs: [],
         submittedAt: null,
-        expiresAt: new Date(Date.now() + 60_000),
+        expiresAt: new Date(now + 60_000),
       } as any);
     }
     // The 20th live prepare: the review the user went back from.
@@ -958,15 +967,18 @@ describe('submit into the outbox', () => {
 
   it('refuses an expired prepared payment, also when it expires just before the lock', async () => {
     const { service, store, payment, transactionHex } = await prepared();
+    // The store's clock stands still: the row read live stays live however slowly the test runs (A38).
+    const now = Date.now();
+    store.now = () => now;
     const row = store.prepared.get(payment.prepareId) as { expiresAt: Date };
-    row.expiresAt = new Date(Date.now() - 1);
+    row.expiresAt = new Date(now - 1);
     expect(
       await walletCodeAsync(() => service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, transactionHex })),
     ).toEqual({ status: 410, code: 'PrepareExpired' });
-    row.expiresAt = new Date(Date.now() + 60_000);
+    row.expiresAt = new Date(now + 60_000);
     const live = await store.findPrepared(payment.prepareId, ACCOUNT, REGTEST);
     jest.spyOn(store, 'findPrepared').mockResolvedValueOnce(live);
-    row.expiresAt = new Date(Date.now() - 1);
+    row.expiresAt = new Date(now - 1);
     expect(
       await walletCodeAsync(() => service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, transactionHex })),
     ).toEqual({ status: 410, code: 'PrepareExpired' });
@@ -1069,9 +1081,8 @@ describe('submit into the outbox', () => {
       httpStatus: 202,
       body: { status: 'queued', alreadySubmitted: true },
     });
-    expect((store.prepared.get(payment.prepareId) as { expiresAt: Date }).expiresAt.getTime()).toBeGreaterThan(
-      Date.now(),
-    );
+    // The lookup did not end the payment: its expiry is the one the prepare answered.
+    expect(store.prepared.get(payment.prepareId)?.expiresAt).toEqual(new Date(payment.expiresAt));
   });
 
   it('answers a signed submit 404 when its prepare was swept while it waited for the lock, and queues nothing', async () => {

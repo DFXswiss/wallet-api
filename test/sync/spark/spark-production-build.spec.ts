@@ -42,22 +42,32 @@ function specifiers(file: string): string[] {
   return found;
 }
 
-// Every deployed server (Develop, Staging, Production) runs the Breez SDK on mainnet while Spark is on. The simulator
-// is a test double under test/support/ that only the hermetic entrypoint and the Docker stage `e2e` reach.
+// Every deployed server (Develop, Staging, Production) runs the Breez SDK on mainnet while Spark is on. The Spark
+// simulator is a test double under test/support/ that only the hermetic entrypoint and the Docker stage `e2e` reach.
+// The price simulator of Develop and Staging (docs/sync-service.md, "Price simulator") is the one simulator of src/: a
+// formula for prices that knows nothing of Spark, reached by the prices module alone.
+const PRICE_SIMULATOR = 'src/sync/prices/price-simulator.ts';
+const PRICE_SIMULATOR_IMPORT = 'src/sync/prices/prices.module.ts: imports ./price-simulator';
+
 describe('the default build holds no Spark simulator', () => {
-  it('compiles src/ only: nothing of test/, no simulator, no hermetic entrypoint', () => {
+  it('compiles src/ only: nothing of test/, no simulator but that of the prices, no hermetic entrypoint', () => {
     const files = buildFiles();
     expect(files.length).toBeGreaterThan(100);
     expect(files.filter((file) => !file.startsWith('src/'))).toEqual([]);
-    expect(files.filter((file) => /simulator|hermetic/i.test(file))).toEqual([]);
+    expect(files.filter((file) => /simulator|hermetic/i.test(file))).toEqual([PRICE_SIMULATOR]);
+    expect(specifiers(join(ROOT, PRICE_SIMULATOR)).sort()).toEqual([
+      '../../config/environment',
+      '../../prices/price-periods',
+      './price-config',
+    ]);
     expect(files).toContain('src/sync/main.ts');
     expect(files).toContain('src/sync/spark/spark-module.ts');
   });
 
-  it('has no simulator import and no backend switch in src/', () => {
+  it('has no simulator import but that of the prices module and no backend switch in src/', () => {
     const offending: string[] = [];
     for (const file of sourceFiles(join(ROOT, 'src'))) {
-      const name = relative(ROOT, file);
+      const name = relative(ROOT, file).split('\\').join('/');
       for (const specifier of specifiers(file)) {
         if (/simulator|hermetic|(^|\/)test\//i.test(specifier)) {
           offending.push(`${name}: imports ${specifier}`);
@@ -76,7 +86,7 @@ describe('the default build holds no Spark simulator', () => {
         }
       }
     }
-    expect(offending).toEqual([]);
+    expect(offending).toEqual([PRICE_SIMULATOR_IMPORT]);
   });
 
   it('releases the last Dockerfile stage, which holds nothing of the test stage e2e', () => {

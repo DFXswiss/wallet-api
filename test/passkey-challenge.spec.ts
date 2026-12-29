@@ -125,17 +125,20 @@ describe('single-use passkey challenges', () => {
     const openService = storeService(
       challengeRepository(accepted, saved, { register: MAX_LIVE_REGISTER_CHALLENGES - 1 }),
     );
+    const before = Date.now();
     await expect(
       (openService as any).storeChallenge('abc', 'register', null, CLIENT_A, 'preset-id'),
     ).resolves.toMatchObject({ id: 'preset-id', clientKey: KEY_A, clientNetworkKey: null, walletAccountId: null });
+    const after = Date.now();
     expect(accepted).toEqual(['pre-count:client', 'lock', 'sweep', 'count:client', 'count:pool', 'save']);
     expect(saved).toHaveLength(1);
     expect(saved[0].id).toBe('preset-id');
     // A challenge outlives the 60-second WebAuthn timeout hint, for passkey sheets that stay open longer.
     expect(CHALLENGE_TTL_SECONDS).toBe(300);
-    const lifetime = (saved[0].expiresAt?.getTime() ?? 0) - Date.now();
-    expect(lifetime).toBeLessThanOrEqual(CHALLENGE_TTL_SECONDS * 1000);
-    expect(lifetime).toBeGreaterThan(CHALLENGE_TTL_SECONDS * 1000 - 5000);
+    // It expires the lifetime after a moment within the call, however long the call took (A38: no time window).
+    const expiresAt = saved[0].expiresAt?.getTime() ?? 0;
+    expect(expiresAt).toBeGreaterThanOrEqual(before + CHALLENGE_TTL_SECONDS * 1000);
+    expect(expiresAt).toBeLessThanOrEqual(after + CHALLENGE_TTL_SECONDS * 1000);
   });
 
   it('stores a login while registrations fill their pool, and refuses one at its own full pool', async () => {

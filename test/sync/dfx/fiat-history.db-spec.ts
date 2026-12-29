@@ -10,6 +10,7 @@ import { DfxStore, DueLink } from '../../../src/sync/dfx/dfx-store';
 import { fiatEntryId } from '../../../src/sync/dfx/history-matcher';
 import { HistoryStore } from '../../../src/sync/dfx/history-store';
 import { SyncDatabase } from '../../../src/sync/database';
+import { pollUntil } from '../../support/poll';
 import { freshSchema, syncDatabase } from '../support/database';
 import { MemoryLogger } from '../support/fakes';
 import { testKeys } from './fixtures';
@@ -320,9 +321,21 @@ describe('fiat balance movements in the merged history on the database', () => {
       seen = movements.length;
       return { entries: [], fingerprint: 'stale' };
     });
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    await holder.rollbackTransaction();
-    await holder.release();
+    try {
+      // The match waits for the open write, so it has read its snapshot. No deadline of its own; it ends with the test,
+      // and the finally below rolls the open write back (test/support/poll.ts).
+      const [{ pid }] = await holder.query(`SELECT pg_backend_pid() AS "pid"`);
+      await pollUntil(async () => {
+        const [{ n }] = await source.query(
+          `SELECT count(*)::int AS "n" FROM pg_stat_activity WHERE $1::int = ANY(pg_blocking_pids("pid"))`,
+          [pid],
+        );
+        return n > 0;
+      });
+    } finally {
+      await holder.rollbackTransaction();
+      await holder.release();
+    }
     // the store of C's first movement, after the match's snapshot: it waits for the match's lock of the link
     const stored = fiat().save(
       await account(C),

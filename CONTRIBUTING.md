@@ -37,7 +37,7 @@ Here it means:
 - The list of the endpoints is `docs/response-times.csv` with the entries in `docs/response-times/`. A renewed row is a
   new file there, so two pull requests that renew one row do not conflict ([README](docs/response-times/README.md));
   `node scripts/response-times/update.js --show` prints the list. `node scripts/response-times/check.js` names the rows that are
-  due for a release, with `--base origin/develop` those of a change. The light check `Test` runs the latter on a pull
+  due for a release, with `--base origin/develop` those of a change. The light check `Result lists` runs the latter on a pull
   request and the former on `develop`, as `release gate / response times` does for the release into `main`.
 - `node scripts/response-times/measure.js ['<endpoint>' ... | --base <commit>]` measures them on the Postgres server of
   `ARCHITECTURE_TEST_DATABASE_URL` (its role needs `CREATEDB` and `CREATEROLE`). It names an endpoint whose test cases all end refused:
@@ -202,6 +202,11 @@ Each run stays under ten minutes: make a slow job faster instead of raising its 
 - `npm test` passes (Test; the `*.spec.ts` files, without the `*.db-spec.ts` database tests).
 - `npm run build` passes (Build).
 
+The fifth light check, `Result lists`, judges the lists of response times and heavy test runs. On a pull request it is
+red for the response times alone. The rows of the heavy runs a pull request touches are the commit status
+`heavy test rows`: it is no light check, stays red until each touched run is entered green or ignored, and holds Ready
+and the merge. So the light checks can be fully green before a heavy run starts.
+
 The heavy suites need a Postgres database. They are no required check and start only by hand, as jobs of
 `.github/workflows/wallet-api-heavy.yml` (section "CI start rule", which also names the nightly measuring run as its one
 exception); each job starts its own Postgres server:
@@ -210,8 +215,8 @@ exception); each job starts its own Postgres server:
   [docs/architecture-rule.md](docs/architecture-rule.md)).
 - `npm run test:sync` (Sync tests; needs `SYNC_TEST_DATABASE_URL`, see
   [docs/sync-service.md](docs/sync-service.md)): the database tests of the sync service, of sending through the
-  database, of the price routes and the stored current prices (the migration `1799110000000-PriceTick`), of the
-  encrypted secrets (imported seeds and the wallet seed of the password wallet, with the passkey step-up of a password
+  database, of the price routes and the stored current prices (the migrations `1799110000000-PriceTick` and
+  `1799460000000-PriceQuoteSimulated`), of the encrypted secrets (imported seeds and the wallet seed of the password wallet, with the passkey step-up of a password
   change and the migration `1798810000000-PasswordWallet`), of the asset registry with the feature switches
   (`test/wallet-features.spec.ts`), of the receipts of chain transactions, of the pre-computed portfolio (its sync job,
   its routes, and the migrations `1798800000000-PortfolioHistory` and `1799120000000-PortfolioFiatHolding`), of the
@@ -254,14 +259,15 @@ The rule stands in [DFXswiss/agent](https://github.com/DFXswiss/agent/blob/devel
 - Start: `node scripts/heavy-runs/run.js '<name>'`, without a name it lists the runs. It needs `npm ci` and Docker. Enter the result:
   `node scripts/heavy-runs/enter.js <log>`.
 - Check: `node scripts/heavy-runs/check.js` names the runs that are due for a release, with `--base origin/develop`
-  those of a change. The light check `Test` runs the latter on a pull request and the former on `develop`, as
-  `release gate / heavy test runs` does for the release into `main`.
+  those of a change. The job `Result lists` runs the latter on a pull request, with its verdict as the status
+  `heavy test rows`, and the former on `develop`, as `release gate / heavy test runs` does for the release into `main`.
 - Ignore a row until a time: `node scripts/heavy-runs/enter.js --ignore '<name>' 2027-01-10T00:00:00Z`, and end it with
   `--unignore '<name>'`.
 - `lightning address registration` needs root for a line in `/etc/hosts`, `waystone acceptance` the tools of a C++ build.
 
-The A38 job inventory (`.github/a38.json`) and the required checks of `.github/pr-guard.json` cover only the four light
-checks; the three heavy suites are listed as exclusions there. The rule that decides which checks start when is the
+The A38 job inventory (`.github/a38.json`) and the required checks of `.github/pr-guard.json` name only the light
+checks Format, Lint, Build and Test; `Result lists` counts through the required workflow, whose whole run has to
+succeed. It and the three heavy suites are listed as exclusions in the inventory. The rule that decides which checks start when is the
 section "CI start rule" below.
 
 The time limits keep every run of a pull request or a push, waiting included, under ten minutes:
@@ -561,7 +567,7 @@ The protocol is defined in the A38 method, section
 [Test and review protocol](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#test-and-review-protocol).
 This repository's row of its table:
 
-- Light checks of a feature pull request: `Wallet API CI` (`wallet-api-ci.yml`: Format, Lint, Build, Test).
+- Light checks of a feature pull request: `Wallet API CI` (`wallet-api-ci.yml`: Format, Lint, Build, Test, Result lists).
 - Mandatory before every merge into `main`: a current green result of every heavy test run (section "Heavy test runs"),
   and the `Full-stack E2E` of DFXswiss/app, started by hand with this repository at the head of the release pull
   request. No run of `Wallet API heavy suites` is asked for.
@@ -576,7 +582,7 @@ configuration all run the whole light suite. The heavy tests: section
 "Heavy test runs".
 
 Stage 2, release pull request `develop` -> `staging`: the light checks only, from the push run of its head commit (the
-tip of `develop`; section "Default CI budget"). No review record, no heavy suite. On `develop` the check `Test` judges
+tip of `develop`; section "Default CI budget"). No review record, no heavy suite. On `develop` the check `Result lists` judges
 every row of both lists, so a red, missing or outdated row that is not ignored holds this release as well (section "The
 result of the light checks").
 
@@ -625,7 +631,7 @@ failure. The judgement is `scripts/release-gate-main.sh`:
   cancelled or skipped is a `failure`, in any attempt (the jobs of a run run independently, so one may have failed
   before the cancel). Neither re-running nor cancelling a failed run lets an older success count; a run cancelled by
   the concurrency group always has a newer run that decides. A new run started by hand lifts it. The item needs
-  the run's `success` and that of all four jobs. Only runs of this repository (`head_repository`) count, and only
+  the run's `success`, which every job of it decides, and by name that of Format, Lint, Build and Test. Only runs of this repository (`head_repository`) count, and only
   `push` (the push to `staging`) and `workflow_dispatch` runs. A `pull_request` run at the same head SHA runs the
   workflow file of its merge commit (the base's) and never counts, also when it is newer and green.
 - 3: the app's runs, read through the API: the runs of `.github/workflows/full-stack-e2e.yml` in DFXswiss/app,
@@ -912,20 +918,23 @@ is seen there and never first on a release pull request.
 | Head                                               | Run                 | Result GitHub counts                                                         |
 | -------------------------------------------------- | ------------------- | ---------------------------------------------------------------------------- |
 | pull request into `develop`                        | dispatch by the Hub | commit statuses `Wallet API CI / <check> (workflow_dispatch)`, one per check |
-| `develop`, the release pull request into `staging` | push to `develop`   | check runs `Format`, `Lint`, `Build`, `Test`                                 |
-| `staging`, the release pull request into `main`    | push to `staging`   | check runs `Format`, `Lint`, `Build`, `Test`                                 |
+| `develop`, the release pull request into `staging` | push to `develop`   | check runs `Format`, `Lint`, `Build`, `Test`, `Result lists`                 |
+| `staging`, the release pull request into `main`    | push to `staging`   | check runs `Format`, `Lint`, `Build`, `Test`, `Result lists`                 |
 
 - GitHub does not count the check runs of a `workflow_dispatch` run on a pull request. So each light job of a dispatched
   run posts a commit status on the head: `pending` right after its head check, `success`, `failure` or, when it was
   cancelled, `error` in its last step. A job that was cancelled before it started posts nothing: the head has no status
   then, or keeps the one of an earlier run of the same head. No status and `pending` are not green, and after a
   cancelled run the link of the status tells which run it is from. A push run posts no status, because its check runs count.
-- The check `Test` also judges the two lists, by the scripts of the release gate: on a pull request the rows the change
-  touches, on `develop` every row. A red, missing or outdated row that is not ignored turns `Test` red on `develop`.
+- The check `Result lists` judges the two lists, by the scripts of the release gate: on a pull request the rows the
+  change touches, on `develop` every row. A red, missing or outdated row that is not ignored turns it red on `develop`.
   Renew it as sections "Affected tests and response times" and "Heavy test runs" say. On `staging` and `main` the release
   gate judges both lists.
+- On a pull request the rows of the heavy runs never turn `Result lists` red: it posts their verdict as the commit
+  status `heavy test rows`, `failure` while a touched run has no renewed green row. It fails when it cannot judge
+  the list or post that status, so green light checks always come with it.
 - The workflow's token may post commit statuses in every light job. Of the steps that run a
-  command only the two pinned status steps are given it. The pinned actions `actions/checkout` and `actions/setup-node`
+  command only the pinned status steps are given it: two in each job, and in `Result lists` the one of `heavy test rows`. The pinned actions `actions/checkout` and `actions/setup-node`
   receive it through the default of their input `token`; the checkout does not keep it (`persist-credentials: false`).
 
 A newer push to `develop` cancels the light run of the older commit, which then keeps cancelled checks; the run of the
@@ -1005,8 +1014,9 @@ dispatches the light checks after Review 1.
 
 ### What runs when
 
-Light checks (`.github/workflows/wallet-api-ci.yml`): Format, Lint, Build and Test, the required checks. They need no
-service, database, browser or Docker build. In the changes recorded in `test/ci-budget.fixtures.ts` one light run
+Light checks (`.github/workflows/wallet-api-ci.yml`): Format, Lint, Build and Test, the required checks, and Result
+lists. They need no service, database, browser or Docker build. In the changes recorded in
+`test/ci-budget.fixtures.ts`, from before Result lists was a job of its own, one light run
 took 218 to 296 runner-seconds for its four jobs, Test alone 130 to 201 s (212 s in the push of develop 229ada7); Format, Lint and Build stay under a minute
 each. They start on `workflow_dispatch` (by the Hub of agent.dfx.swiss or a person, inputs `pr`
 and `head`) and on a push to `develop`, `staging` or `main`. They have no `pull_request` trigger: a release pull
@@ -1182,8 +1192,9 @@ when:
   result in the last one, under its own name), names the token in another step, has a checkout whose inputs are not
   exactly `persist-credentials: false`, or the workflow's permissions are not exactly `contents: read` and
   `statuses: write`;
-- the step of `Test` that judges the two lists does not take the whole lists on `develop`, the touched rows on the
-  branch of a pull request, and nothing on `staging` and `main`;
+- a job other than `Result lists` judges the two lists, or its step does not take the whole lists on `develop`, the
+  touched rows on the branch of a pull request, and nothing on `staging` and `main`;
+- `Result lists` fails for a row of a heavy run on a pull request, or does not post `heavy test rows` exactly as pinned;
 - a step of a light job has `continue-on-error` in any form;
 - a later step of a light job has an `if:` with a status function that is not exactly `success()` or a top-level
   conjunction starting with `success() &&` (`cancelled()` is refused), and is no exactly pinned cleanup step;
@@ -1242,8 +1253,8 @@ Who merges and under which conditions is defined in the A38 method, chapter
 [Ready and who merges](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#ready-and-who-merges). Facts of
 this repository:
 
-- The required checks are the four light checks of `wallet-api-ci.yml` listed above; a skipped or missing one is not
-  green.
+- The required checks are the light checks Format, Lint, Build and Test of `wallet-api-ci.yml`; a skipped or missing
+  one is not green. `Result lists` and `heavy test rows` hold the merge through the Hub.
 - the branch rule of the base is satisfied, a required approval included: while a rule requires one, the agent merges
   only after a person has given it.
 
@@ -1597,6 +1608,10 @@ Interpretation (the owner may correct it):
 - A feature switch never differs between `stg.ts` and `prd.ts` for want of a provider (section "Staging equals
   Production"): a provider that is absent on Develop or Staging is covered by its mock or simulator, never by a switch
   that differs; Staging must reach the mock where Production reaches the real provider.
+- Prices: while neither `WALLET_PRICE_URL` nor `WALLET_PRICE_HISTORY_URL` is set, the sync service of Develop and
+  Staging runs its price jobs on the price simulator (docs/sync-service.md, "Price simulator"); Production never runs it.
+  Its current prices are stored as simulated (`price_quote.simulated`). New code that reads a current price to compute or
+  to answer a rate for an amount of a mainnet asset refuses a simulated one with 503 `PricesNotSynced`.
 
 Where this repository still differs from this rule (each deviation is fixed in a pull request of its own; the pull
 request that added this section changed no behaviour):
@@ -1610,11 +1625,6 @@ request that added this section changed no behaviour):
 - Deviation: while `SYNC_BITCOIN_BLOCKCHAINS` is empty the sync service syncs no blockchain, so where the family
   `bitcoin` is on, the Bitcoin routes have no chain data for want of a configured index. Recommendation: every hosted
   environment syncs `Bitcoin` and `BitcoinMutinynet` (docs/sync-service.md, "Mutinynet").
-- Deviation: the sync service reads prices from the real price source through the price proxy (DFXswiss/pricing-proxy,
-  docs/sync-service.md), and there is no price mock for a deployed environment. While neither `WALLET_PRICE_URL` nor
-  `WALLET_PRICE_HISTORY_URL` is set, the sync service writes no prices, and while no price is stored the price routes,
-  `fiatValues` and the portfolio answer 503 `PricesNotSynced`. Recommendation: a price simulator for Develop and
-  Staging.
 - Approved deviation: Spark runs on mainnet on every deployed server (README.md, "Spark addresses";
   docs/sync-service.md, "Spark"). While `walletFamilies.spark` is on, the sync service of Develop, Staging and
   Production alike runs the Breez SDK on mainnet with `SPARK_BREEZ_API_KEY`, and refuses to start its Spark part
