@@ -120,8 +120,8 @@ describe('live account events on Postgres', () => {
        VALUES ($1, $2, $3, $4, 'wpkh')`,
       [wallet.id, C, CHAIN, HELD_ADDRESS],
     );
-    // No wait here: a wait in a hook has a signal that no test ends (test/support/poll.ts). `notified` drains the
-    // notifications of this setup inside the test body, before every write it measures.
+    // No wait here: `notified` drains the notifications of this setup inside the test body, before every write it
+    // measures.
   });
 
   /**

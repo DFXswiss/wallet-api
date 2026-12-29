@@ -19,7 +19,7 @@ import { fixtureAccountKeySql } from '../support/chain-fixtures';
 import { freshSchema, testDatabaseUrl } from '../support/database';
 import { MemoryLogger } from '../support/fakes';
 import { cli, cliJson, fundedWallet, mine, send as fundAddress, waitFor } from './regtest-chain';
-import { pause, testEnded, throwIfEnded } from '../../support/poll';
+import { observe, pause, testEnded, throwIfEnded } from '../../support/poll';
 
 /**
  * Cancelling a payment (feature `bitcoinCancel`) against a real regtest chain (`npm run regtest:up`): Bitcoin Core 31
@@ -287,7 +287,8 @@ describe('cancelling a payment with a replacement against regtest (wallet-api, s
       ]);
       return row?.status === 'dropped';
     });
-    await new Promise((resolve) => setTimeout(resolve, 3_000));
+    // Ends with the test: a test that is over mines no block after it.
+    await observe(3_000);
     expect(mempool()).not.toContain(payment.txid);
     expect(await outgoing(payment.txid)).toMatchObject({ status: 'broadcast', last_error: null });
 
