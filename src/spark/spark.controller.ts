@@ -229,9 +229,8 @@ export class SparkController {
         await this.sessions.requireAccountId(readBearerToken(request) as string);
       },
       checkSend: (send) => this.refuseSwitchedOff(storedSendNetwork(send.destination)),
-      // The rounds of the wait are the wait the owner exempted: the logged response time leaves them out and names the
-      // longest poll.
-      waited: (ms, pollMs) => response.emit(REQUEST_WAITED, ms, pollMs),
+      // The pauses are the wait the owner exempted: the logged response time leaves them out.
+      waited: (ms) => response.emit(REQUEST_WAITED, ms),
     });
   }
 

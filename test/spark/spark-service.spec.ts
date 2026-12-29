@@ -624,9 +624,8 @@ describe('SparkService waiting for a change of a send', () => {
     const start = clock.now;
     const wait = hooks();
     await service.awaitSend(ACCOUNT, ID, 'prepared', 1, wait);
-    // Each round is reported as the time waited on purpose, which the logged response time leaves out; on this clock a
-    // poll takes no time.
-    expect(wait.waited.mock.calls).toEqual(sleeps.map((ms) => [ms, 0]));
+    // Each pause is reported as the time waited on purpose, which the logged response time leaves out.
+    expect(wait.waited.mock.calls).toEqual(sleeps.map((ms) => [ms]));
     expect(sleeps).toEqual([
       SPARK_LIMITS.pollIntervalMs,
       SPARK_LIMITS.pollIntervalMs,
@@ -636,11 +635,12 @@ describe('SparkService waiting for a change of a send', () => {
     expect(clock.now - start).toBe(1000);
   });
 
-  it('reports each round with its poll, the read, the checks and a timer that fired late', async () => {
+  it('reports only the scheduled pause as waited, not the read nor a timer that fired late', async () => {
     const clock = { now: NOW };
     const store = fakeStore();
     const sleeps: number[] = [];
-    // Each timer fires 40 ms late, as on a busy event loop, and each version read takes 3 ms: the poll of a round.
+    // Each timer fires 40 ms late, as on a busy event loop, and each version read takes 3 ms: both stay in the logged
+    // response time.
     const service = new SparkService(
       store as unknown as SparkStore,
       CONFIRMATION_OFF,
@@ -658,7 +658,7 @@ describe('SparkService waiting for a change of a send', () => {
     const wait = hooks();
     await service.awaitSend(ACCOUNT, ID, 'prepared', 1, wait);
     expect(sleeps.length).toBeGreaterThan(0);
-    expect(wait.waited.mock.calls).toEqual(sleeps.map((ms) => [ms + 43, 43]));
+    expect(wait.waited.mock.calls).toEqual(sleeps.map((ms) => [ms]));
   });
 
   // Status alone cannot express these: each ends the wait on the version of the row.
@@ -758,6 +758,8 @@ describe('SparkService waiting for a change of a send', () => {
     expect(sleeps).toHaveLength(2);
     // The session after the first read only: the switches refuse the second read before it.
     expect(wait.recheck).toHaveBeenCalledTimes(1);
+    // The pause before the refused poll is reported as well, so the refusal's logged time leaves it out.
+    expect(wait.waited.mock.calls).toEqual(sleeps.map((ms) => [ms]));
   });
 
   // The order of a request without a wait: the switches, the session, the send (404), the network of the send.
@@ -822,7 +824,7 @@ describe('SparkService waiting for a change of a send', () => {
   });
 
   it('answers the refusal of the session check after a wait', async () => {
-    const { service, store } = setup();
+    const { service, store, sleeps } = setup();
     store.sendVersion.mockResolvedValue(V1);
     store.send.mockResolvedValue(sendRow);
     const wait = hooks();
@@ -831,6 +833,9 @@ describe('SparkService waiting for a change of a send', () => {
       status: 401,
       code: 'SessionInvalid',
     });
+    // The pause before the refused poll is reported, so the refusal's logged time leaves it out.
+    expect(sleeps).toHaveLength(1);
+    expect(wait.waited.mock.calls).toEqual([[sleeps[0]]]);
   });
 
   it('ends the wait with 401 at the first read after the session ended, while the send stays unchanged', async () => {

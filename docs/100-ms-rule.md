@@ -42,9 +42,9 @@ and nothing else the client sent; `unmatched` is a request no route took, also o
 client got. An event stream ends it with `stream`, whoever closed it: the time it stayed open is no answer time. When
 the live account events hand their first event to the transport, they log a line that ends with `opened`; its time is the
 value of their row in the list of `docs/response-times.csv` and its [entries](response-times/README.md), and it grants no exemption (section 3). The long poll of
-`GET /v1/wallet/spark/send/:id` leaves the rounds of its wait (each a pause and the poll after it), the wait the owner
-exempted (section 3), out of its duration and names them at the end of the line with its longest poll
-(`waited 1004.000ms poll 2.000ms`). The clock starts when the HTTP parser hands over the request, so a wait in the socket before that, while the event loop is
+`GET /v1/wallet/spark/send/:id` leaves the scheduled time it paused on purpose, the wait the owner exempted (section 3),
+out of its duration and names it at the end of the line (`waited 1000.000ms`); the reads and checks between the pauses
+and a timer that fired late stay in the duration. The clock starts when the HTTP parser hands over the request, so a wait in the socket before that, while the event loop is
 busy, is not in the figure, and a request the parser refuses leaves no line.
 
 ### 3. Rebuild, never exempt
@@ -156,12 +156,13 @@ staff member opened every page of the app: the app called only `GET /v1/wallet/c
   16.59 ms with 256 KiB (10.54 ms with 2 KiB) and after `waitSeconds` at most 26.29 ms, from the version read that ended
   the wait to `finish`. The cost is reading, parsing and serializing the package, the same on `develop`'s code path. No
   pull request repairs it yet.
-- Measured: the time the request-time line logs for `GET /v1/wallet/spark/send/:id` with `waitSeconds` and
-  `knownStatus` (request to `finish` without the rounds of the wait, each a pause and the poll after it) and each poll
-  (a version read, the switch and session checks and the lateness of its timer, in whole milliseconds of the service's
-  clock). Run `tr-27e12df57a2e` measured the logged time at most 5.68 ms for a wait that ends on a change (256 KiB;
-  4.36 ms with 2 KiB) and 5.16 ms for a wait that runs its whole 20 s (3.27 ms with 2 KiB), and each poll of the whole
-  waits at most 12 ms (256 KiB) and 14 ms (2 KiB), 158 polls each.
+- Known violations: the time the request-time line logs for `GET /v1/wallet/spark/send/:id` with `waitSeconds` and
+  `knownStatus` (request to `finish` without the scheduled pauses) is the work before the wait and every poll of it (a
+  version read, the switch and session checks and the lateness of its timer). Run `tr-dee941450bfe` measured it at most
+  15.83 ms for a wait that ends on a change (256 KiB; 13.14 ms with 2 KiB), and 569.72 ms (256 KiB) and 601.05 ms
+  (2 KiB) for a wait that runs its whole 20 s, 79 polls. A whole wait would log about 0.6 s; the list's row of this
+  route is replaced once such a line is its newest counted record. No owner decision names the polls of the wait as
+  part of the exempted wait, and no pull request repairs it yet.
 - Known violations: `GET /v1/wallet/spark/send/:id` without a query of a prepared send with a package of 2 KiB took
   101.67 ms once (p50 1.03 ms, p95 4.66 ms, p99 66.36 ms, 200 requests) in the same run `tr-59ee826f7022`, timed in the
   app from `request` to `finish`; the repeat run `tr-f77484ee8c90` measured it at most 6.39 ms. `SparkStore.send` of
@@ -171,7 +172,7 @@ staff member opened every page of the app: the app called only `GET /v1/wallet/c
   `GET /v1/wallet/history/export/cointracking`, `GET /v1/wallet/history/:id/receipt` and
   `GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt` (section 3).
 - Exempt by owner decision: the wait of `GET /v1/wallet/spark/send/:id` with `waitSeconds` and `knownStatus` (section
-  3), its rounds of a pause and a poll; its work before and after the wait stays under the rule (the known violation of
-  a 256 KiB package above), and so does each poll (measured above).
+  3), its scheduled pauses; its work before, during and after the wait stays under the rule (the known violations of a
+  256 KiB package and of the logged time of a whole wait above).
 - Not measured: the calls of the DFX Web Wallet behind a passkey sign-in, which needs a passkey ceremony, production's
   figures, and a volume like production's.

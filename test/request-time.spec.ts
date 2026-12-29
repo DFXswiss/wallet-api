@@ -49,13 +49,12 @@ class ProbeController {
     answerSlowly(res, 'text/event-stream', () => res.emit(STREAM_OPENED));
   }
 
-  // A long poll on the controlled clock: two rounds of its wait (polls of 2 and 3 ms), and WORK_MS of its own work
-  // before it answers.
+  // A long poll on the controlled clock: two pauses on purpose, and WORK_MS of its own work before it answers.
   @Get('waited')
   waited(@Res() res: Response): void {
-    for (let round = 0; round < 2; round++) {
+    for (let pause = 0; pause < 2; pause++) {
       advance(SLOW_MS);
-      res.emit(REQUEST_WAITED, SLOW_MS, 2 + round);
+      res.emit(REQUEST_WAITED, SLOW_MS);
     }
     advance(WORK_MS);
     res.end('a');
@@ -158,7 +157,7 @@ describe('the record of the request time', () => {
     await send('GET', '/v1/wallet/probe/waited');
 
     const { ms, rest } = await record();
-    expect(rest).toBe(`200 GET /v1/wallet/probe/waited waited ${(2 * SLOW_MS).toFixed(3)}ms poll 3.000ms`);
+    expect(rest).toBe(`200 GET /v1/wallet/probe/waited waited ${(2 * SLOW_MS).toFixed(3)}ms`);
     // 2 × SLOW_MS + WORK_MS passed on the clock; the line logs only the work.
     expect(ms).toBe(WORK_MS);
   });
