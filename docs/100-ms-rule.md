@@ -134,6 +134,21 @@ staff member opened every page of the app: the app called only `GET /v1/wallet/c
   in figures; the test's output named garbage collection events in it. The cause is not established. Missing:
   repeated runs of the volume test on the CI's runners (at least 15) with the split of each slow request, and a trace.
   No pull request repairs it yet: issue #258.
+- Known violations: `POST /v1/wallet/bitcoin/:blockchain/prepare` with 20,000 live prepared payments on the blockchain
+  took 168.7 ms once in 30 requests with one input (the fastest 81.6 ms), and 143.8 to 155.0 ms in all 15 requests with
+  about 90 inputs. The cause that grows with this number: `SpendTransaction.spendableOutputs`
+  (`src/bitcoin/bitcoin-send.store.ts`) reads every live prepared payment of the blockchain, whichever account made it;
+  the statement alone took up to 72.1 ms. Measured on 2026-12-29 (150,000 rows per table read, a wallet of 940 addresses
+  and 1,000 coins, a test VM of 4 cores shared by the app, the test and Postgres 16) while the PSBT was still written
+  with the library, which alone took the requests with about 90 inputs to 102.1 to 111.0 ms at 300 live prepared
+  payments; with the PSBT written directly (`src/bitcoin/psbt-builder.ts`) it is not measured at 20,000. At 300 live
+  prepared payments and otherwise the same volume the call holds the bound with it: at most 76.2 ms with one input and
+  93.8 ms with 198 inputs. Production's number of live prepared payments was not read. No pull request repairs it yet.
+- Known violations: `POST /v1/wallet/wallets/descriptor` took 136.1 ms and 118.3 ms once each, in one of the two requests
+  of two runs on 2026-12-29 at the volume of the entry above (20,000 and 300 live prepared payments). In two later runs
+  at 300 live prepared payments, after the key of a chain was derived only once per account key
+  (`src/bitcoin/chain/wallet-descriptor.ts`), the slowest of the two requests took 75.0 ms and 73.7 ms. The cause is not
+  established. Missing: repeated runs of this call at that volume. No pull request repairs it yet.
 - Open calls: the live account events, `GET /v1/wallet/spark/sign-requests` with `waitSeconds`,
   `GET /v1/wallet/history/export/cointracking`, `GET /v1/wallet/history/:id/receipt` and
   `GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt` (section 3).
