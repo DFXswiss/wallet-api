@@ -1,7 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { randomBytes } from 'node:crypto';
 import { DataSource, EntityManager } from 'typeorm';
-import { BITCOIN_PREPARE_ADVISORY_LOCK, spendLockedTransaction } from '../bitcoin/bitcoin-send.store';
 import { refusedForHistory } from '../bitcoin/chain/address-request';
 import {
   CHAIN_DESCRIPTOR_ADVISORY_LOCK,
@@ -10,7 +9,8 @@ import {
   requestWatchedAddresses,
 } from '../bitcoin/chain/chain.store';
 import { bindDeviceAccount } from '../bitcoin/chain/device-account';
-import { lockWallets, topUpXpubWallet } from '../bitcoin/chain/xpub-wallet';
+import { fillXpubGap, lockWallets, topUpXpubWallet } from '../bitcoin/chain/xpub-wallet';
+import { BITCOIN_PREPARE_ADVISORY_LOCK, spendLockedTransaction } from '../bitcoin/spend-lock';
 import { readSnapshot } from '../database/read-snapshot';
 import type { FixedAddress } from './wallet-keys';
 
@@ -91,13 +91,6 @@ export type WalletRefusal = 'too-many' | 'too-many-addresses' | 'address-in-wall
 
 const UNIQUE_VIOLATION = '23505';
 
-/**
- * SQL: an own descriptor of the account (`f."wallet_account_id"`) derives the address of the fixed address `f` (its
- * watch row `w`, joined on blockchain and address).
- */
-const OWN_DESCRIPTOR_DERIVES = `EXISTS (SELECT 1 FROM "btc_wallet_descriptor" od
-  WHERE od."id" = w."descriptor_id" AND od."wallet_account_id" = f."wallet_account_id")`;
-
 /** Ends a transaction of this store with a refusal, so nothing it wrote stays. */
 class Refused extends Error {
   constructor(readonly refusal: WalletRefusal) {
@@ -173,25 +166,32 @@ export class WalletsStore {
    * account's first request of it, as in `POST account` (an address the account's own descriptor derives is visible at
    * once, like there). An address of a private-key wallet that an own descriptor of the account derives (the passkey
    * wallet or a seed registered after the private key) belongs to that descriptor's wallet, as it spends there
-   * (`spendWallet`), and is left out.
+   * (`spendWallet`), and is left out. One primary-key lookup per address in each table: `LIMIT 1` keeps the planner from
+   * reading a whole table for an account of many addresses.
    */
   async addresses(walletAccountId: string): Promise<WalletAddressRow[]> {
     const rows: WalletAddressRow[] = await this.dataSource.query(
       `SELECT f."wallet_id" AS "wallet", f."blockchain", f."address", f."script_type" AS "scriptType", f."descriptor",
          f."chain", f."derivation_index" AS "index", w."status",
-         (COALESCE(w."synced_at" >= r."first_requested_at", false)
-           OR EXISTS (SELECT 1 FROM "btc_wallet_descriptor" d
-                      WHERE d."id" = w."descriptor_id" AND d."wallet_account_id" = f."wallet_account_id")) AS "visible",
-         COALESCE(${refusedForHistory('w')}, false) AS "refused",
-         EXISTS (SELECT 1 FROM "btc_address_transaction" t
-                 WHERE t."blockchain" = f."blockchain" AND t."address" = f."address") AS "used"
+         (COALESCE(w."synced_at" >= r."first_requested_at", false) OR w."own_descriptor") IS TRUE AS "visible",
+         COALESCE(${refusedForHistory('w')}, false) AS "refused", t."used" IS NOT NULL AS "used"
        FROM "account_wallet_address" f
        JOIN "account_wallet" a ON a."id" = f."wallet_id"
-       LEFT JOIN "btc_watched_address" w ON w."blockchain" = f."blockchain" AND w."address" = f."address"
-       LEFT JOIN "btc_address_request" r
-         ON r."blockchain" = f."blockchain" AND r."wallet_account_id" = f."wallet_account_id" AND r."address" = f."address"
+       LEFT JOIN LATERAL (
+         SELECT s."status", s."last_error", s."synced_at",
+           (SELECT d."wallet_account_id" FROM "btc_wallet_descriptor" d WHERE d."id" = s."descriptor_id")
+             = f."wallet_account_id" AS "own_descriptor"
+         FROM "btc_watched_address" s
+         WHERE s."blockchain" = f."blockchain" AND s."address" = f."address" LIMIT 1) w ON true
+       LEFT JOIN LATERAL (
+         SELECT s."first_requested_at" FROM "btc_address_request" s
+         WHERE s."blockchain" = f."blockchain" AND s."wallet_account_id" = f."wallet_account_id"
+           AND s."address" = f."address" LIMIT 1) r ON true
+       LEFT JOIN LATERAL (
+         SELECT true AS "used" FROM "btc_address_transaction" s
+         WHERE s."blockchain" = f."blockchain" AND s."address" = f."address" LIMIT 1) t ON true
        WHERE f."wallet_account_id" = $1
-         AND NOT (a."kind" = 'private-key' AND ${OWN_DESCRIPTOR_DERIVES})
+         AND NOT (a."kind" = 'private-key' AND w."own_descriptor" IS TRUE)
        ORDER BY f."wallet_id", f."blockchain", f."chain" NULLS FIRST, f."derivation_index", f."address"`,
       [walletAccountId],
     );
@@ -301,7 +301,7 @@ export class WalletsStore {
   }
 
   /**
-   * Keeps the gap limit of every `xpub` wallet of the account (`topUpXpubWallet`), each in a transaction of its own,
+   * Keeps the gap limit of every `xpub` wallet of the account (`fillXpubGap`), each in a transaction of its own,
    * as far as the account's cap of requested addresses allows: a wallet the cap stops keeps the addresses it has, and
    * its id is answered.
    */
@@ -312,7 +312,7 @@ export class WalletsStore {
     );
     const stopped = new Set<string>();
     for (const { id } of rows) {
-      const added = await this.dataSource.transaction((manager) => topUpXpubWallet(manager, walletAccountId, id, cap));
+      const added = await fillXpubGap(this.dataSource, walletAccountId, id, cap);
       if (added === 'too-many-addresses') {
         stopped.add(id);
       }

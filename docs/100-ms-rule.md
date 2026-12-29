@@ -134,21 +134,22 @@ staff member opened every page of the app: the app called only `GET /v1/wallet/c
   in figures; the test's output named garbage collection events in it. The cause is not established. Missing:
   repeated runs of the volume test on the CI's runners (at least 15) with the split of each slow request, and a trace.
   No pull request repairs it yet: issue #258.
-- Known violations: `POST /v1/wallet/bitcoin/:blockchain/prepare` with 20,000 live prepared payments on the blockchain
-  took 168.7 ms once in 30 requests with one input (the fastest 81.6 ms), and 143.8 to 155.0 ms in all 15 requests with
-  about 90 inputs. The cause that grows with this number: `SpendTransaction.spendableOutputs`
-  (`src/bitcoin/bitcoin-send.store.ts`) reads every live prepared payment of the blockchain, whichever account made it;
-  the statement alone took up to 72.1 ms. Measured on 2026-12-29 (150,000 rows per table read, a wallet of 940 addresses
-  and 1,000 coins, a test VM of 4 cores shared by the app, the test and Postgres 16) while the PSBT was still written
-  with the library, which alone took the requests with about 90 inputs to 102.1 to 111.0 ms at 300 live prepared
-  payments; with the PSBT written directly (`src/bitcoin/psbt-builder.ts`) it is not measured at 20,000. At 300 live
-  prepared payments and otherwise the same volume the call holds the bound with it: at most 76.2 ms with one input and
-  93.8 ms with 198 inputs. Production's number of live prepared payments was not read. No pull request repairs it yet.
-- Known violations: `POST /v1/wallet/wallets/descriptor` took 136.1 ms and 118.3 ms once each, in one of the two requests
-  of two runs on 2026-12-29 at the volume of the entry above (20,000 and 300 live prepared payments). In two later runs
-  at 300 live prepared payments, after the key of a chain was derived only once per account key
-  (`src/bitcoin/chain/wallet-descriptor.ts`), the slowest of the two requests took 75.0 ms and 73.7 ms. The cause is not
-  established. Missing: repeated runs of this call at that volume. No pull request repairs it yet.
+- Known violations: `POST /v1/wallet/bitcoin/:blockchain/prepare` with 20,000 live prepared payments on the blockchain.
+  The cause is one statement, `SpendTransaction.spendableOutputs` (`src/bitcoin/bitcoin-send.store.ts`): it reads every
+  live prepared payment of the blockchain, whichever account made it, and took up to 130.4 ms alone. Measured on
+  2026-12-29 (150,000 rows per table read, the app in a process of its own on a test VM of 1 core it shares with the
+  test and Postgres 16, three runs): with 50 given addresses and one input 43.3 to 207.2 ms, 2 of 90 requests over
+  100 ms; with the `importId` of a wallet of 940 addresses and 1,000 coins 55.0 to 92.1 ms with one input (none of 180
+  over), 67.8 to 132.2 ms with about 90 inputs (3 of 90) and 81.2 to 129.4 ms with 198 inputs (15 of 90). Without the
+  time of this statement, recorded for each request, the slowest took 21.2 ms with given addresses and 71.3 ms with
+  `importId`. Production's number of live prepared payments was not read. No pull request repairs it yet.
+- Known violations: a request that writes waits in its COMMIT for the WAL flush, as `account` does above (issue #250).
+  Measured on 2026-12-29 in the same way with 300 live prepared payments: `POST /v1/wallet/bitcoin/:blockchain/prepare`
+  took 152.1 ms once, its COMMIT 97 ms with 90 ms of iowait, and `POST /v1/wallet/wallets/:id/device` took 152.1 ms
+  once in 1,932 requests, its COMMIT 132 ms. Of the 2,750 requests of `prepare` in these nine runs five more were over
+  100 ms (116.5 to 235.7 ms): in three of them the test process held the only core for 80 to 171 ms while the service
+  waited for it; for the other two (205 and 235.7 ms, 35 and 50 ms of CPU of the service, no statement over 10 ms) this
+  was not recorded. All others took at most 81.7 ms. No pull request repairs it yet.
 - Open calls: the live account events, `GET /v1/wallet/spark/sign-requests` with `waitSeconds`,
   `GET /v1/wallet/history/export/cointracking`, `GET /v1/wallet/history/:id/receipt` and
   `GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt` (section 3).

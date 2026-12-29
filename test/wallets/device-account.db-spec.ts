@@ -19,6 +19,7 @@ import { PASSKEY_WALLET_ID, WalletView, WalletsService } from '../../src/wallets
 import { p2wpkh } from '../bitcoin-fixtures';
 import { DESTINATION, previousTransaction } from '../bitcoin-service.fixtures';
 import { b64, failure, payload, slot, uuid } from '../encrypted-secret/fixtures';
+import { pollUntil } from '../support/poll';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 import { allFamiliesOff, allFamiliesOn } from '../wallet-families.fixtures';
 import { featuresWith } from '../wallet-features.fixtures';
@@ -487,6 +488,132 @@ describe('the device account (Postgres, role wallet_api)', () => {
       expect((await owners()).get(later)).toEqual({ account: ACCOUNT, wallet: id });
     });
 
+    it('releases what a former owner or the account of a descriptor prepared, and no other payment', async () => {
+      const [owned, derived, elsewhere] = [deviceAddress(0, 0), deviceAddress(0, 1), p2wpkh(41, REGTEST_PARAMS)];
+      const third = '00000000-0000-4000-8000-0000000000d3';
+      await owner.query(`INSERT INTO "wallet_account" ("id") VALUES ($1)`, [third]);
+      await owner.query(
+        `INSERT INTO "btc_address_owner" ("blockchain", "address", "wallet_account_id") VALUES ($1, $2, $3)`,
+        [REGTEST, owned, OTHER],
+      );
+      const [{ id: descriptorId }] = await owner.query(
+        `INSERT INTO "btc_wallet_descriptor" ("blockchain", "wallet_account_id", "descriptor", "account_key")
+         VALUES ($1, $2, 'wpkh(key)', $3) RETURNING "id"`,
+        [REGTEST, third, 'ab'.repeat(65)],
+      );
+      await owner.query(
+        `INSERT INTO "btc_watched_address" ("blockchain", "address", "descriptor_id", "chain", "derivation_index")
+         VALUES ($1, $2, $3, 0, 1)`,
+        [REGTEST, derived, descriptorId],
+      );
+      for (const [account, address] of [
+        [OTHER, owned],
+        [third, derived],
+        [OTHER, elsewhere],
+        [third, elsewhere],
+      ]) {
+        await owner.query(
+          `INSERT INTO "bitcoin_prepared_payment" ("wallet_account_id", "blockchain", "txid", "psbt", "inputs", "outputs",
+             "amount", "fee", "fee_rate", "expires_at")
+           VALUES ($1, $2, $3, 'x', $4, '[]', 1, 1, 1, now() + interval '5 minutes')`,
+          [account, REGTEST, randomUUID().replace(/-/g, '').repeat(2), JSON.stringify([{ address }])],
+        );
+      }
+      const { id } = await watch();
+      await bind(ACCOUNT, id);
+      expect((await prepares()).map((row) => [row.account, row.live])).toEqual([
+        [OTHER, false],
+        [third, false],
+        [OTHER, true],
+        [third, true],
+      ]);
+    });
+
+    it('changes only under the spend lock when a bound wallet gains addresses, so no payment slips in between', async () => {
+      const { id } = await device();
+      const later = deviceAddress(0, XPUB_GAP_LIMIT + 2);
+      const sends = new BitcoinSendStore(api);
+      let release: () => void = () => undefined;
+      const held = new Promise<void>((resolve) => (release = resolve));
+      let stored: () => void = () => undefined;
+      const inserted = new Promise<void>((resolve) => (stored = resolve));
+      // Another account has prepared from an address the wallet does not have yet; its transaction is still open.
+      const preparing = sends.underSpendLock(REGTEST, OTHER, async (tx) => {
+        await tx.insertPrepared({
+          walletAccountId: OTHER,
+          blockchain: REGTEST,
+          txid: 'aa'.repeat(32),
+          psbt: 'cHNidP8B',
+          inputs: [{ txid: 'bb'.repeat(32), vout: 0, value: 1000, address: later }],
+          outputs: [],
+          amount: 500,
+          fee: 500,
+          feeRate: 2,
+          ttlMs: 60_000,
+        } as NewPrepared);
+        stored();
+        await held;
+      });
+      try {
+        await new ChainStore(api).requestAddresses(REGTEST, OTHER, [later], 1_000);
+        await inserted;
+        await transaction(deviceAddress(0, 5), 'a5'.repeat(32));
+        const listing = listed(id);
+        // The top-up waits for the lock of that transaction.
+        await pollUntil(async () => {
+          const [{ waiting }] = await owner.query(
+            `SELECT count(*)::int AS "waiting" FROM pg_locks WHERE "locktype" = 'advisory' AND NOT "granted"`,
+          );
+          return waiting > 0;
+        });
+        expect((await owners()).has(later)).toBe(false);
+        release();
+        await preparing;
+        expect((await listing).addresses.some((row) => row.address === later)).toBe(true);
+      } finally {
+        release();
+        await preparing;
+      }
+      expect((await owners()).get(later)).toEqual({ account: ACCOUNT, wallet: id });
+      expect((await prepares()).map((row) => [row.account, row.live])).toEqual([[OTHER, false]]);
+    });
+
+    it('needs the spend lock only for an address the binding does not own yet', async () => {
+      const held = await service.createAddressWallet(ACCOUNT, {
+        blockchain: REGTEST,
+        addresses: [deviceAddress(0, 3)],
+      });
+      const { id } = await device();
+      expect((await owners()).get(deviceAddress(0, 3))).toEqual({ account: ACCOUNT, wallet: id });
+      const statements = jest.spyOn(api, 'transaction');
+      // The address of the other wallet is missing in this one on every list, and is its own already.
+      await listed(id);
+      expect(statements).toHaveBeenCalledTimes(1);
+      await service.remove(ACCOUNT, held.id);
+      statements.mockClear();
+      expect((await listed(id)).addresses).toHaveLength(2 * XPUB_GAP_LIMIT);
+      expect(statements).toHaveBeenCalledTimes(1);
+      statements.mockRestore();
+    });
+
+    it('stores the addresses of a top-up with one statement', async () => {
+      const { id } = await watch();
+      await owner.query(`DELETE FROM "account_wallet_address" WHERE "wallet_id" = $1`, [id]);
+      const queries: string[] = [];
+      const runner = {
+        query: (sql: string, params?: unknown[]) => {
+          queries.push(sql);
+          return owner.query(sql, params);
+        },
+      };
+      expect(await topUpXpubWallet(runner as never, ACCOUNT, id, 1_000)).toBe(2 * XPUB_GAP_LIMIT);
+      expect(queries.filter((sql) => sql.includes('INSERT INTO "account_wallet_address"'))).toHaveLength(1);
+      const addresses = (await listed(id)).addresses;
+      expect(addresses.map((row) => row.address)).toEqual(
+        [0, 1].flatMap((chain) => Array.from({ length: XPUB_GAP_LIMIT }, (_v, index) => deviceAddress(chain, index))),
+      );
+    });
+
     it('is checked where a payment is stored, so no other route prepares from a bound address', async () => {
       await device();
       const payment = (account: string): NewPrepared =>
@@ -670,6 +797,46 @@ describe('the device account (Postgres, role wallet_api)', () => {
         [deviceAddress(1, 2)],
       );
       expect((await send.prepare(ACCOUNT, REGTEST, pay(id))).changeAddress).toBe(deviceAddress(1, 3));
+    });
+
+    it('goes on with its change address when another wallet pays to it, prepared, queued or broadcast', async () => {
+      const { id } = await device();
+      await fund(deviceAddress(0, 0), 100_000, '1');
+      const next = deviceAddress(1, 0);
+      const [foreign, foreignChange, own] = [50, 51, 52].map((n) => p2wpkh(n, REGTEST_PARAMS));
+      const chain = new ChainStore(api);
+      await chain.requestAddresses(REGTEST, OTHER, [foreign, foreignChange], 1_000);
+      await chain.requestAddresses(REGTEST, ACCOUNT, [own, foreignChange], 1_000);
+      await coin(foreign, 100_000, '2');
+      await coin(own, 100_000, '3');
+      await syncPass();
+      // Whoever knows the key names every free change address of its holder.
+      const paid = await send.prepare(OTHER, REGTEST, { ...fromAddress(foreign, foreignChange), destination: next });
+      await send.prepare(ACCOUNT, REGTEST, { ...fromAddress(own, foreignChange), destination: next });
+      expect((await send.prepare(ACCOUNT, REGTEST, pay(id))).changeAddress).toBe(next);
+      for (const status of ['queued', 'broadcast']) {
+        await owner.query(`DELETE FROM "btc_outgoing_transaction"`);
+        await owner.query(
+          `INSERT INTO "btc_outgoing_transaction" ("blockchain", "txid", "prepare_id", "wallet_account_id", "raw_hex",
+             "inputs", "amount", "fee", "destination", "status") VALUES ($1, $2, $3, $4, '00', '[]', 1, 1, $5, $6)`,
+          [REGTEST, paid.txid, paid.prepareId, OTHER, next, status],
+        );
+        expect((await send.prepare(ACCOUNT, REGTEST, pay(id))).changeAddress).toBe(next);
+      }
+      // Seen in the mempool, the payment has used the address.
+      await transaction(next, 'c0'.repeat(32), null);
+      await settle();
+      expect((await send.prepare(ACCOUNT, REGTEST, pay(id))).changeAddress).toBe(deviceAddress(1, 1));
+    });
+
+    it('has no change address while every one of the wallet is read no more', async () => {
+      const { id } = await device();
+      await fund(deviceAddress(0, 0));
+      await owner.query(
+        `UPDATE "btc_watched_address" SET "status" = 'error', "last_error" = 'history too long' WHERE "address" = ANY($1)`,
+        [Array.from({ length: XPUB_GAP_LIMIT }, (_v, index) => deviceAddress(1, index))],
+      );
+      expect(await failure(send.prepare(ACCOUNT, REGTEST, pay(id)))).toBe('409 AccountSyncPending');
     });
 
     it('leaves an address read no more out and pays from the others', async () => {

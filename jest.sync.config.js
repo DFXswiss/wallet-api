@@ -166,6 +166,7 @@ module.exports = {
     'src/bitcoin/bitcoin-send.controller.ts',
     'src/bitcoin/bitcoin-send.service.ts',
     'src/bitcoin/bitcoin-send.store.ts',
+    'src/bitcoin/spend-lock.ts',
     // The confirmation of each signed payment (feature transactionPasskeyConfirmation).
     'src/bitcoin/transaction-confirmations.ts',
     'src/bitcoin/transaction-confirmation.controller.ts',

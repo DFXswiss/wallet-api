@@ -400,6 +400,10 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
         status: 503,
         code: 'SpendLockBusy',
       });
+      // Every route that takes the lock names the wait, in the body and as `Retry-After`.
+      await expect(waiting.underSpendLock(REGTEST, null, work)).rejects.toMatchObject({
+        response: { code: 'SpendLockBusy', retryAfter: 5 },
+      });
       expect(work).not.toHaveBeenCalled();
     } finally {
       // Also when a wait ended with the test: the holder's transaction ends and frees the lock.

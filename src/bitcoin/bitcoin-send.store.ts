@@ -1,5 +1,5 @@
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
-import { DataSource, EntityManager, QueryFailedError } from 'typeorm';
+import { DataSource, EntityManager } from 'typeorm';
 import { walletError } from '../common/wallet-error';
 import { UsableConfirmation, useTransactionConfirmation } from '../passkey/transaction-confirmation-use';
 import { BitcoinPreparedInput, BitcoinPreparedOutput } from '../entities/bitcoin-prepared-payment.entity';
@@ -13,19 +13,13 @@ import {
 } from './bitcoin-limits';
 import { requestWatchedAddresses } from './chain/chain.store';
 import { refusedForHistory } from './chain/address-request';
-import { topUpXpubWallet } from './chain/xpub-wallet';
+import { fillXpubGap } from './chain/xpub-wallet';
 import type { StoredDerivation } from './hardware-wallet';
 import type { MempoolAncestor } from './package-fee';
 import { inputTxidsOf, MAX_PREVIOUS_TRANSACTION_BYTES, parseRawTransaction } from './raw-transaction';
+import { spendLockedTransaction } from './spend-lock';
 
-/** SQLSTATE of a lock wait that ran past `lock_timeout`. */
-const LOCK_NOT_AVAILABLE = '55P03';
-
-/** Advisory lock of the prepared payments of one wallet account (the cap of live prepares). */
-export const BITCOIN_PREPARE_ADVISORY_LOCK = 481201003;
-
-/** Advisory lock of the spendable outputs of one blockchain: prepare reserves and submit queues under it. */
-export const BITCOIN_SPEND_ADVISORY_LOCK = 481201006;
+export { BITCOIN_PREPARE_ADVISORY_LOCK, BITCOIN_SPEND_ADVISORY_LOCK } from './spend-lock';
 
 /** The channel the broadcaster of the sync service listens on; the payload is the blockchain. */
 export const OUTGOING_CHANNEL = 'btc_outgoing';
@@ -572,65 +566,39 @@ async function foreignAddressesOn(
 }
 
 /**
- * The addresses of the bound device account `walletId` of the wallet account, by chain and index; none when the account
- * has no such bound wallet on the blockchain.
+ * The addresses of the bound device account `walletId` of the wallet account, by chain and index, or with `changeFrom`
+ * only those of the change chain from that index on; none when the account has no such bound wallet on the blockchain.
+ * One primary-key lookup per address of the wallet in each table: `LIMIT 1` keeps the planner from reading a whole table
+ * for a wallet of many addresses.
  */
 async function deviceAddressesOn(
   runner: Runner,
   blockchain: string,
   walletAccountId: string,
   walletId: string,
+  changeFrom: number | null = null,
 ): Promise<DeviceAddress[]> {
   return runner.query(
     `SELECT f."address", f."chain", f."derivation_index" AS "index",
        COALESCE(w."status" = 'synced' AND w."synced_at" >= r."first_requested_at", false) AS "synced",
-       COALESCE(${refusedForHistory('w')}, false) AS "refused",
-       EXISTS (SELECT 1 FROM "btc_address_transaction" t
-               WHERE t."blockchain" = f."blockchain" AND t."address" = f."address") AS "used"
+       COALESCE(${refusedForHistory('w')}, false) AS "refused", t."used" IS NOT NULL AS "used"
      FROM "account_wallet_binding" b
      JOIN "account_wallet_address" f ON f."wallet_id" = b."wallet_id"
-     LEFT JOIN "btc_watched_address" w ON w."blockchain" = f."blockchain" AND w."address" = f."address"
-     LEFT JOIN "btc_address_request" r
-       ON r."blockchain" = f."blockchain" AND r."wallet_account_id" = f."wallet_account_id" AND r."address" = f."address"
+     LEFT JOIN LATERAL (
+       SELECT s."status", s."last_error", s."synced_at" FROM "btc_watched_address" s
+       WHERE s."blockchain" = f."blockchain" AND s."address" = f."address" LIMIT 1) w ON true
+     LEFT JOIN LATERAL (
+       SELECT s."first_requested_at" FROM "btc_address_request" s
+       WHERE s."blockchain" = f."blockchain" AND s."wallet_account_id" = f."wallet_account_id"
+         AND s."address" = f."address" LIMIT 1) r ON true
+     LEFT JOIN LATERAL (
+       SELECT true AS "used" FROM "btc_address_transaction" s
+       WHERE s."blockchain" = f."blockchain" AND s."address" = f."address" LIMIT 1) t ON true
      WHERE b."wallet_id" = $3 AND b."wallet_account_id" = $2 AND b."blockchain" = $1
+       AND ($4::int IS NULL OR (f."chain" = 1 AND f."derivation_index" >= $4))
      ORDER BY f."chain", f."derivation_index"`,
-    [blockchain, walletAccountId, walletId],
+    [blockchain, walletAccountId, walletId, changeFrom],
   );
-}
-
-/**
- * Runs `work` in one database transaction under the spend lock of the blockchain, and first under the lock of the
- * account when one is named. A lock that is not free within `lockTimeoutMs` answers 503 `SpendLockBusy`, and nothing is
- * written.
- */
-export async function spendLockedTransaction<T>(
-  dataSource: DataSource,
-  blockchain: string,
-  walletAccountId: string | null,
-  work: (manager: EntityManager) => Promise<T>,
-  lockTimeoutMs = SPEND_LOCK_TIMEOUT_MS,
-): Promise<T> {
-  try {
-    return await dataSource.transaction(async (manager) => {
-      await manager.query(`SELECT set_config('lock_timeout', $1, true)`, [`${lockTimeoutMs}ms`]);
-      if (walletAccountId !== null) {
-        await manager.query('SELECT pg_advisory_xact_lock($1::integer, hashtext($2))', [
-          BITCOIN_PREPARE_ADVISORY_LOCK,
-          walletAccountId,
-        ]);
-      }
-      await manager.query('SELECT pg_advisory_xact_lock($1::integer, hashtext($2))', [
-        BITCOIN_SPEND_ADVISORY_LOCK,
-        blockchain,
-      ]);
-      return work(manager);
-    });
-  } catch (error) {
-    if (error instanceof QueryFailedError && (error.driverError as { code?: string }).code === LOCK_NOT_AVAILABLE) {
-      throw walletError(503, 'SpendLockBusy');
-    }
-    throw error;
-  }
 }
 
 /** The work done under the spend lock of a blockchain, in one database transaction. */
@@ -960,27 +928,34 @@ export class SpendTransaction {
     );
   }
 
-  /** The addresses of a bound device account ({@link deviceAddressesOn}), read under the lock. */
-  deviceAddresses(walletAccountId: string, walletId: string): Promise<DeviceAddress[]> {
-    return deviceAddressesOn(this.runner, this.blockchain, walletAccountId, walletId);
+  /**
+   * The addresses of the change chain of a bound device account from `index` on ({@link deviceAddressesOn}), read under
+   * the lock.
+   */
+  changeAddresses(walletAccountId: string, walletId: string, index: number): Promise<DeviceAddress[]> {
+    return deviceAddressesOn(this.runner, this.blockchain, walletAccountId, walletId, index);
   }
 
   /**
-   * The addresses of `addresses` that an output of a payment pays which is prepared and can still be submitted, or is
-   * queued or broadcast: a new payment takes none of them for its change.
+   * The addresses the payments of the account's device account `walletId` pay which are prepared and can still be
+   * submitted, or are queued or broadcast: its next payment takes none of them for its change. A payment of any other
+   * wallet or account does not count: it pays the wallet like everybody else, and anybody who knows the key could
+   * otherwise block the change addresses of its holder.
    */
-  async addressesInPayments(addresses: readonly string[]): Promise<Set<string>> {
+  async addressesInPayments(walletAccountId: string, walletId: string): Promise<Set<string>> {
     const rows: { address: string }[] = await this.runner.query(
       `SELECT o->>'address' AS "address"
        FROM "bitcoin_prepared_payment" p, jsonb_array_elements(p."outputs") o
-       WHERE p."blockchain" = $1 AND p."submitted_at" IS NULL AND p."expires_at" > now()
-         AND o->>'address' = ANY($2::text[])
+       WHERE p."wallet_account_id" = $2 AND p."encrypted_secret_id" = $3 AND p."blockchain" = $1
+         AND p."submitted_at" IS NULL AND p."expires_at" > now()
        UNION
        SELECT o->>'address'
-       FROM "btc_outgoing_transaction" t
-       JOIN "bitcoin_prepared_payment" p ON p."id" = t."prepare_id", jsonb_array_elements(p."outputs") o
-       WHERE t."blockchain" = $1 AND t."status" IN ('queued', 'broadcast') AND o->>'address' = ANY($2::text[])`,
-      [this.blockchain, addresses],
+       FROM "btc_outgoing_transaction" t,
+         LATERAL (SELECT q."outputs" FROM "bitcoin_prepared_payment" q WHERE q."id" = t."prepare_id" LIMIT 1) p,
+         jsonb_array_elements(p."outputs") o
+       WHERE t."wallet_account_id" = $2 AND t."encrypted_secret_id" = $3 AND t."blockchain" = $1
+         AND t."status" IN ('queued', 'broadcast')`,
+      [this.blockchain, walletAccountId, walletId],
     );
     return new Set(rows.map((row) => row.address));
   }
@@ -1024,7 +999,7 @@ export class SpendTransaction {
   async insertPrepared(payment: NewPrepared): Promise<PreparedRecord> {
     const bound: unknown[] = await this.runner.query(
       `SELECT 1 FROM "btc_address_owner" WHERE "blockchain" = $1 AND "address" = ANY($2::text[])
-         AND "wallet_account_id" <> $3 AND "account_wallet_id" IS NOT NULL LIMIT 1`,
+         AND "wallet_account_id" <> $3 AND "account_wallet_id" IS NOT NULL`,
       [payment.blockchain, payment.inputs.map((input) => input.address), payment.walletAccountId],
     );
     if (bound.length > 0) {
@@ -1565,9 +1540,7 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
 
   /** The addresses of a bound device account ({@link deviceAddressesOn}), after its gap was topped up. */
   async deviceAddresses(blockchain: string, walletAccountId: string, walletId: string): Promise<DeviceAddress[]> {
-    await this.dataSource.transaction((manager) =>
-      topUpXpubWallet(manager, walletAccountId, walletId, MAX_REQUESTED_ADDRESSES_PER_ACCOUNT),
-    );
+    await fillXpubGap(this.dataSource, walletAccountId, walletId, MAX_REQUESTED_ADDRESSES_PER_ACCOUNT);
     return deviceAddressesOn(this.dataSource, blockchain, walletAccountId, walletId);
   }
 

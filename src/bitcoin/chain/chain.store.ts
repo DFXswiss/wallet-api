@@ -286,7 +286,7 @@ export class ChainStore {
   constructor(@Inject(DataSource) private readonly db: Queryable) {}
 
   /** The DataSource for writes in a transaction and for snapshots; a store on a snapshot has none. */
-  private dataSource(): DataSource {
+  dataSource(): DataSource {
     return this.db as DataSource;
   }
 
@@ -388,11 +388,6 @@ export class ChainStore {
       [blockchain, walletAccountId, wallet.importId, descriptorPrefix(wallet.scriptType)],
     );
     return number(row.count);
-  }
-
-  /** Runs `work` in one transaction of the DataSource. */
-  inTransaction<T>(work: (runner: Queryable) => Promise<T>): Promise<T> {
-    return this.dataSource().transaction((manager) => work(manager));
   }
 
   /**

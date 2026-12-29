@@ -581,7 +581,9 @@ export class BitcoinSendService {
       // staying reserved until they expire, whether or not the client released them. In this transaction, so a refused
       // prepare leaves them as they were.
       await tx.releaseReplacedPrepares(walletAccountId, [...scripts.keys()]);
-      const change = givenChange ?? (await this.deviceChange(tx, network, walletAccountId, deviceId as string));
+      const change =
+        givenChange ??
+        (await this.deviceChange(tx, network, walletAccountId, deviceId as string, device as DeviceAddress[]));
       const utxos = (
         await tx.spendableOutputs([...scripts.keys()], includeUnconfirmed, MAX_SPENDABLE_OUTPUTS_READ)
       ).map((output): BudgetedUtxo => ({
@@ -739,23 +741,28 @@ export class BitcoinSendService {
 
   /**
    * The change address of a payment of a bound device account: the first address of chain 1 without a transaction that
-   * no payment uses which can still be submitted, is queued or is broadcast. Read under the spend lock, so two payments
-   * never take the same one. 409 `ProofRequired` when the wallet lost its binding meanwhile, 409 `AccountSyncPending`
-   * while there is no such address the sync service has read.
+   * no payment of the wallet itself pays which can still be submitted, is queued or is broadcast
+   * (`SpendTransaction.addressesInPayments`). Read under the spend lock, so two payments never take the same one; of the
+   * addresses read before the lock (`device`) only those that can still be the one are read again. 409 `ProofRequired`
+   * when the wallet lost its binding meanwhile, 409 `AccountSyncPending` while there is no such address the sync service
+   * has read.
    */
   private async deviceChange(
     tx: SpendTransaction,
     network: BitcoinNetwork,
     walletAccountId: string,
     walletId: string,
+    device: readonly DeviceAddress[],
   ): Promise<DecodedAddress> {
-    const rows = await tx.deviceAddresses(walletAccountId, walletId);
+    const free = (row: DeviceAddress) => row.chain === 1 && !row.used && !row.refused;
+    // The gap was filled before the lock, so the change chain never ends before its first free address; were every
+    // address refused, index 0 reads the chain again.
+    const rows = await tx.changeAddresses(walletAccountId, walletId, device.find(free)?.index ?? 0);
     if (rows.length === 0) {
       throw walletError(409, 'ProofRequired');
     }
-    const unused = rows.filter((row) => row.chain === 1 && !row.used && !row.refused);
-    const taken = await tx.addressesInPayments(unused.map((row) => row.address));
-    const change = unused.find((row) => !taken.has(row.address));
+    const taken = await tx.addressesInPayments(walletAccountId, walletId);
+    const change = rows.find((row) => free(row) && !taken.has(row.address));
     if (!change?.synced) {
       throw walletError(409, 'AccountSyncPending');
     }

@@ -38,22 +38,64 @@ export function keyProofMessage(descriptor: string, nonce: string): string {
 
 /**
  * Releases every prepared payment of the blockchain, of any account, that was never submitted, is still live and spends
- * an output of one of `addresses`: a submit of it answers 410 `PrepareExpired`. A DFX Ultra payment spends no such
- * address.
+ * an output of one of `addresses`: a submit of it answers 410 `PrepareExpired`. Only an account that owned an address
+ * (`owners`), asked for it or registered the descriptor that derives it can have prepared from it (`foreignAddressesOn`
+ * of the send store), so only the payments of these accounts are read, not every live one of the blockchain. A DFX Ultra
+ * payment spends no such address. The accounts are read first: with their number known, the planner reads the payments of
+ * these few accounts instead of compiling a plan (JIT) for the thousands it expects of a join.
  */
-async function releasePrepares(runner: Queryable, blockchain: string, addresses: readonly string[]): Promise<void> {
-  await runner.query(
-    `UPDATE "bitcoin_prepared_payment" p SET "expires_at" = now()
-     WHERE p."blockchain" = $1 AND p."submitted_at" IS NULL AND p."expires_at" > now()
-       AND EXISTS (SELECT 1 FROM jsonb_array_elements(p."inputs") AS i WHERE i->>'address' = ANY($2::text[]))`,
+async function releasePrepares(
+  runner: Queryable,
+  blockchain: string,
+  addresses: readonly string[],
+  owners: readonly string[],
+): Promise<void> {
+  const accounts: { id: string }[] = await runner.query(
+    `SELECT r."wallet_account_id" AS "id" FROM unnest($2::text[]) AS a("address"), LATERAL (
+       SELECT s."wallet_account_id" FROM "btc_address_request" s
+       WHERE s."blockchain" = $1 AND s."address" = a."address" OFFSET 0) r
+     UNION
+     SELECT d."wallet_account_id" FROM unnest($2::text[]) AS a("address"), LATERAL (
+       SELECT s."descriptor_id" FROM "btc_watched_address" s
+       WHERE s."blockchain" = $1 AND s."address" = a."address" LIMIT 1) w, LATERAL (
+       SELECT s."wallet_account_id" FROM "btc_wallet_descriptor" s WHERE s."id" = w."descriptor_id" LIMIT 1) d`,
     [blockchain, addresses],
   );
+  const rows: { id: string }[] = await runner.query(
+    `SELECT p."id" FROM "bitcoin_prepared_payment" p
+     WHERE p."wallet_account_id" = ANY($3::uuid[]) AND p."blockchain" = $1 AND p."submitted_at" IS NULL
+       AND p."expires_at" > now()
+       AND EXISTS (SELECT 1 FROM jsonb_array_elements(p."inputs") AS i WHERE i->>'address' = ANY($2::text[]))`,
+    [blockchain, addresses, [...new Set([...owners, ...accounts.map((row) => row.id)])]],
+  );
+  if (rows.length > 0) {
+    await runner.query(`UPDATE "bitcoin_prepared_payment" SET "expires_at" = now() WHERE "id" = ANY($1::uuid[])`, [
+      rows.map((row) => row.id),
+    ]);
+  }
+}
+
+/** The addresses of `addresses` the binding of the wallet does not own yet. */
+export async function unclaimedAddresses(
+  runner: Queryable,
+  blockchain: string,
+  walletId: string,
+  addresses: readonly string[],
+): Promise<string[]> {
+  const rows: { address: string }[] = await runner.query(
+    `SELECT a."address" FROM unnest($3::text[]) AS a("address")
+     WHERE NOT EXISTS (SELECT 1 FROM "btc_address_owner" o
+                       WHERE o."blockchain" = $1 AND o."address" = a."address" AND o."account_wallet_id" = $2)`,
+    [blockchain, walletId, addresses],
+  );
+  return rows.map((row) => row.address);
 }
 
 /**
  * Makes the wallet account the owner of `addresses` by the binding of its wallet, in place of any other owner, and
- * releases what was prepared from the addresses whose ownership changed. Inside the caller's transaction, in address
- * order.
+ * releases what was prepared from the addresses whose ownership changed. Inside the caller's transaction, which holds
+ * the spend lock of the blockchain: so no payment is stored between a check of the owner (`insertPrepared`) and this
+ * change. In address order.
  */
 export async function claimBoundAddresses(
   runner: Queryable,
@@ -62,13 +104,15 @@ export async function claimBoundAddresses(
   walletId: string,
   addresses: readonly string[],
 ): Promise<void> {
-  const claimed: { address: string }[] = await runner.query(
+  // The subquery of RETURNING reads the state before this statement: the owner that is replaced, null without one.
+  const claimed: { address: string; previous: string | null }[] = await runner.query(
     `INSERT INTO "btc_address_owner" AS o ("blockchain", "address", "wallet_account_id", "account_wallet_id")
      SELECT $1, address, $2, $3 FROM unnest($4::text[]) AS address ORDER BY address
      ON CONFLICT ("blockchain", "address") DO UPDATE
        SET "wallet_account_id" = EXCLUDED."wallet_account_id", "account_wallet_id" = EXCLUDED."account_wallet_id"
        WHERE o."account_wallet_id" IS DISTINCT FROM EXCLUDED."account_wallet_id"
-     RETURNING "address"`,
+     RETURNING o."address", (SELECT b."wallet_account_id" FROM "btc_address_owner" b
+                             WHERE b."blockchain" = $1 AND b."address" = o."address") AS "previous"`,
     [blockchain, walletAccountId, walletId, addresses],
   );
   if (claimed.length > 0) {
@@ -76,6 +120,7 @@ export async function claimBoundAddresses(
       runner,
       blockchain,
       claimed.map((row) => row.address),
+      [...new Set(claimed.flatMap((row) => (row.previous === null ? [] : [row.previous])))],
     );
   }
 }

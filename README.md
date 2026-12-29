@@ -1692,7 +1692,7 @@ translation key), and what varies comes as fields of its own (`prepareId` of `Pa
 `userMessage`), and `retryAfter`, the whole seconds to wait, also sent as the `Retry-After` header: `retryAfter`
 comes on the refusals whose throw site sets it, and the sections of the routes name them (those of the password
 confirmation of an e-mail account, on every route that checks one, section "E-mail login", "Transaction
-confirmation"); the fields are those of `WalletErrorResponseDto`, `src/common/wallet-error.dto.ts`). `BadRequest`, `PayloadTooLarge`, the session codes,
+confirmation"), and 503 `SpendLockBusy` carries it on every route (5); the fields are those of `WalletErrorResponseDto`, `src/common/wallet-error.dto.ts`). `BadRequest`, `PayloadTooLarge`, the session codes,
 `WalletFamilyDisabled` and `WalletFeatureDisabled` are not in the catalog. The life cycle of a payment is
 [docs/payment-lifecycle.md](docs/payment-lifecycle.md). The
 request body is checked in two steps. First, the JSON types: a missing required field, or a field of the wrong JSON
@@ -3141,15 +3141,21 @@ place of any other owner and ahead of every other account that asked for one or 
 prepare`"). The payments another account had prepared from them are released (`submit` answers 410 `PrepareExpired`). In
 the wallet list the wallet is no longer watch-only: `watchOnly` false, `spendableScriptTypes` `["wpkh"]`,
 `readOnlyReason` null. Its addresses no longer count toward the account's cap of requested addresses, so the cap never
-hides a coin of it. When the key was bound to another wallet account, the binding and the ownership move, the earlier
+hides a coin of it. When a later top-up adds an address the account does not own yet, it takes the spend lock of the
+blockchain first, so no other account's payment from it is stored in between: that one request of the wallet list,
+`POST account`, `POST balance-history`, or `prepare` can answer 503 `SpendLockBusy`; every other one takes no lock of
+the blockchain for it. When the key was bound to another wallet account, the binding and the ownership move, the earlier
 account's prepared payments are released, and its wallet stays, watch-only. A later proof of the earlier account moves
 it back. A wallet that is bound already stays as it is after another proof.
 
 **A payment of a device account** names the wallet: `POST prepare` with `importId`, `bip32Derivation: true`, and neither
 `addresses` nor `changeAddress` (any other combination answers 400 `WalletSelectorInvalid`). It spends the coins of all
 addresses of the wallet, whose gap it fills up first, and carries the derivation of every input and of the change. Its
-change address is the first one of the change chain that has no transaction and is in no live prepared, queued, or
-broadcast payment, chosen under the spend lock. As for given addresses, it waits until every address is synced (409
+change address is the first one of the change chain that has no transaction and that no live prepared, queued, or
+broadcast payment of the wallet itself pays, chosen under the spend lock. A payment of another account, or of another
+wallet of the account, to such an address does not count: it is a payment to the wallet like any other and makes the
+address used once it is seen in the mempool or in a block. Otherwise anybody who knows the public key could prepare
+payments to the free change addresses and so block the payments of the key's holder. As for given addresses, it waits until every address is synced (409
 `AccountSyncPending` with `Retry-After`), except those the sync service reads no more for their long history: these are
 left out, and their coins are not spent. A new payment of the wallet releases the account's earlier prepared one from the
 same addresses. 400 `ImportIdInvalid` for an id that is no UUID, 404 `WalletNotFound` for a wallet the account does not
@@ -3893,7 +3899,7 @@ Errors:
   account descriptor of the account on that blockchain already; the same descriptor answers 200 with that wallet), 409 `EncryptedSecretIdTaken`, 409 `SlotExists`, 409 `TooManySlots`, 409
   `LastSlot`, 409 `WalletPaymentPending`, 409 `PasskeyWalletNotRemovable`, 409 `WalletNameNotSupported`.
 - 400 `ProofInvalid`, 409 `WalletNotDeviceAccount`, 429 `ProofRateLimited`, 503 `SpendLockBusy`: the proof of a device
-  account.
+  account. The last one also for a request of the list that adds an address to a device account.
 - 429 `WalletsRateLimited`.
 
 ## Wallet settings

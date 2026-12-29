@@ -1,9 +1,11 @@
+import { DataSource } from 'typeorm';
 import { walletError } from '../../common/wallet-error';
 import { Queryable } from '../../database/read-snapshot';
 import { MAX_REQUESTED_ADDRESSES_PER_ACCOUNT } from '../bitcoin-limits';
 import { bitcoinNetwork } from '../bitcoin-network';
+import { spendLockedTransaction } from '../spend-lock';
 import { ChainStore, WalletSelector, requestWatchedAddresses } from './chain.store';
-import { claimBoundAddresses, lockBinding } from './device-account';
+import { claimBoundAddresses, lockBinding, unclaimedAddresses } from './device-account';
 import { AddressChain, DESCRIPTOR_SCRIPT_TYPES, deriveAddress, parseWalletDescriptor } from './wallet-descriptor';
 
 /**
@@ -53,6 +55,9 @@ async function visiblyUsed(
   return new Set(rows.map((row) => row.address));
 }
 
+/** The number of addresses a top-up added, or that a cap stopped it. */
+export type TopUp = number | 'too-many-addresses';
+
 /**
  * Adds the missing addresses of an `xpub` wallet of the account, inside the caller's transaction and under the
  * account's wallet lock: on each chain (receive 0, change 1) up to {@link XPUB_GAP_LIMIT} unused ones after the last one
@@ -62,14 +67,17 @@ async function visiblyUsed(
  * else the number added. An address another wallet of the account holds is left to that wallet
  * and added by the next top-up after that wallet is deleted (every missing index up to the target is derived).
  * A wallet that is not an `xpub` wallet of the account adds nothing. The addresses of a bound device account are not
- * capped, and the account owns each of them, also one another wallet of the account holds (`claimBoundAddresses`).
+ * capped, and the account owns each of them, also one another wallet of the account holds (`claimBoundAddresses`). An
+ * ownership changes only under the spend lock: when one is missing and the caller's transaction does not hold that lock
+ * (`spendLocked`), it adds nothing and answers the blockchain whose lock it needs ({@link fillXpubGap} takes it).
  */
 export async function topUpXpubWallet(
   runner: Queryable,
   walletAccountId: string,
   walletId: string,
   cap: number,
-): Promise<number | 'too-many-addresses'> {
+  spendLocked = false,
+): Promise<TopUp | { spendLockOf: string }> {
   await lockWallets(runner, walletAccountId);
   const [wallet]: { blockchain: string; descriptor: string }[] = await runner.query(
     `SELECT "blockchain", "descriptor" FROM "account_wallet"
@@ -82,18 +90,23 @@ export async function topUpXpubWallet(
   const bound = await lockBinding(runner, walletId);
   // An address counts as used only once it is visible to the account (synced after the account first asked for it,
   // as `POST account` answers it): rows another account's watch brought earlier tell this account nothing, so the
-  // number of addresses never tells whether someone else watches the key.
+  // number of addresses never tells whether someone else watches the key. `LIMIT 1`: one primary-key lookup per address in
+  // each table, never a read of a whole table for a wallet of many addresses.
   const chains: { chain: number; have: number[]; used: number | null }[] = await runner.query(
     `SELECT f."chain", array_agg(f."derivation_index") AS "have",
-       max(f."derivation_index") FILTER (WHERE EXISTS (
-         SELECT 1 FROM "btc_address_transaction" a WHERE a."blockchain" = f."blockchain" AND a."address" = f."address")
-         AND EXISTS (
-         SELECT 1 FROM "btc_watched_address" w
-         JOIN "btc_address_request" r
-           ON r."blockchain" = w."blockchain" AND r."address" = w."address" AND r."wallet_account_id" = f."wallet_account_id"
-         WHERE w."blockchain" = f."blockchain" AND w."address" = f."address" AND w."synced_at" >= r."first_requested_at"))
-         AS "used"
-     FROM "account_wallet_address" f WHERE f."wallet_id" = $1 GROUP BY f."chain"`,
+       max(f."derivation_index") FILTER (WHERE a."used" AND w."synced_at" >= r."first_requested_at") AS "used"
+     FROM "account_wallet_address" f
+     LEFT JOIN LATERAL (
+       SELECT true AS "used" FROM "btc_address_transaction" s
+       WHERE s."blockchain" = f."blockchain" AND s."address" = f."address" LIMIT 1) a ON true
+     LEFT JOIN LATERAL (
+       SELECT s."synced_at" FROM "btc_watched_address" s
+       WHERE s."blockchain" = f."blockchain" AND s."address" = f."address" LIMIT 1) w ON true
+     LEFT JOIN LATERAL (
+       SELECT s."first_requested_at" FROM "btc_address_request" s
+       WHERE s."blockchain" = f."blockchain" AND s."wallet_account_id" = f."wallet_account_id"
+         AND s."address" = f."address" LIMIT 1) r ON true
+     WHERE f."wallet_id" = $1 GROUP BY f."chain"`,
     [walletId],
   );
   // The descriptor was checked when the wallet was stored, on its blockchain; one of `POST wallets/descriptor` may
@@ -137,20 +150,22 @@ export async function topUpXpubWallet(
     }
     derived.push(...missing);
   }
-  if (bound && derived.length > 0) {
-    await claimBoundAddresses(
-      runner,
-      wallet.blockchain,
-      walletAccountId,
-      walletId,
-      derived.map((entry) => entry.address),
-    );
+  if (derived.length === 0) {
+    return 0;
+  }
+  const addresses = derived.map((entry) => entry.address);
+  const unclaimed = bound ? await unclaimedAddresses(runner, wallet.blockchain, walletId, addresses) : [];
+  if (unclaimed.length > 0) {
+    if (!spendLocked) {
+      return { spendLockOf: wallet.blockchain };
+    }
+    await claimBoundAddresses(runner, wallet.blockchain, walletAccountId, walletId, unclaimed);
   }
   const free: { address: string }[] = await runner.query(
     `SELECT a."address" FROM unnest($3::text[]) AS a("address")
      WHERE NOT EXISTS (SELECT 1 FROM "account_wallet_address" f
                        WHERE f."wallet_account_id" = $1 AND f."blockchain" = $2 AND f."address" = a."address")`,
-    [walletAccountId, wallet.blockchain, derived.map((entry) => entry.address)],
+    [walletAccountId, wallet.blockchain, addresses],
   );
   const adding = derived.filter((entry) => free.some((row) => row.address === entry.address));
   if (adding.length === 0) {
@@ -166,23 +181,47 @@ export async function topUpXpubWallet(
   if (!requested) {
     return 'too-many-addresses';
   }
-  for (const entry of adding) {
-    await runner.query(
-      `INSERT INTO "account_wallet_address" ("wallet_id", "wallet_account_id", "blockchain", "address", "script_type",
-         "descriptor", "chain", "derivation_index") VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-      [
-        walletId,
-        walletAccountId,
-        wallet.blockchain,
-        entry.address,
-        descriptor.scriptType,
-        wallet.descriptor,
-        entry.chain,
-        entry.index,
-      ],
-    );
-  }
+  await runner.query(
+    `INSERT INTO "account_wallet_address" ("wallet_id", "wallet_account_id", "blockchain", "address", "script_type",
+       "descriptor", "chain", "derivation_index")
+     SELECT $1, $2, $3, a."address", $4, $5, a."chain", a."index"
+     FROM unnest($6::text[], $7::smallint[], $8::int[]) AS a("address", "chain", "index")`,
+    [
+      walletId,
+      walletAccountId,
+      wallet.blockchain,
+      descriptor.scriptType,
+      wallet.descriptor,
+      adding.map((entry) => entry.address),
+      adding.map((entry) => entry.chain),
+      adding.map((entry) => entry.index),
+    ],
+  );
   return adding.length;
+}
+
+/**
+ * {@link topUpXpubWallet} in a transaction of its own, and in a second one under the spend lock of the blockchain when a
+ * bound wallet gains an address it does not own yet: a payment another account prepares from that address at the same
+ * time is either stored first and released, or refused. Only such a top-up waits for that lock (503 `SpendLockBusy`), and
+ * it takes it before the lock of the account's wallets, as the binding does.
+ */
+export async function fillXpubGap(
+  dataSource: DataSource,
+  walletAccountId: string,
+  walletId: string,
+  cap: number,
+): Promise<TopUp> {
+  const added = await dataSource.transaction((manager) => topUpXpubWallet(manager, walletAccountId, walletId, cap));
+  if (typeof added !== 'object') {
+    return added;
+  }
+  return spendLockedTransaction(
+    dataSource,
+    added.spendLockOf,
+    null,
+    (manager) => topUpXpubWallet(manager, walletAccountId, walletId, cap, true) as Promise<TopUp>,
+  );
 }
 
 /**
@@ -202,9 +241,7 @@ export async function walletFixedAddresses(
   if (id === null) {
     return null;
   }
-  const added = await store.inTransaction((runner) =>
-    topUpXpubWallet(runner, walletAccountId, id, MAX_REQUESTED_ADDRESSES_PER_ACCOUNT),
-  );
+  const added = await fillXpubGap(store.dataSource(), walletAccountId, id, MAX_REQUESTED_ADDRESSES_PER_ACCOUNT);
   if (added === 'too-many-addresses') {
     // Coins on the addresses it cannot derive would be missing: no answer that looks complete.
     throw walletError(409, 'TooManyAddresses');
