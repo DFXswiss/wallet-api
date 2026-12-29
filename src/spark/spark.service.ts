@@ -46,6 +46,11 @@ export const SPARK_LIMITS = {
   maxWaitSeconds: 25,
   /** Longest wait of `GET send/:id` for a change of the send. */
   maxSendWaitSeconds: 20,
+  /**
+   * Waiting `GET send/:id` of one account that poll at once in this process, one for each open send; a request beyond
+   * them answers at once.
+   */
+  maxSendWaitsPerAccount: 10,
   /** How often a long poll reads the database again. */
   pollIntervalMs: 250,
   /** Sign requests handed out per poll. */
@@ -76,7 +81,7 @@ export type SparkSendView = ReturnType<typeof sendView>;
 /**
  * What a waiting `GET send/:id` needs of its route (`SparkService.awaitSend`): `signal` turns `aborted` when the client
  * has gone; `checkSwitches` refuses every request while the route's guards would (family, both networks off);
- * `recheck` checks the session again before an answer that followed a wait; `checkSend` refuses a send the route may
+ * `recheck` checks the session again after every read of the wait; `checkSend` refuses a send the route may
  * not answer now (the network of the send switched off). They run in the order of a request without a wait: switches,
  * session, the send (404), its network.
  */
@@ -280,6 +285,8 @@ function confirmedAsPrepared(row: SendRow): boolean {
  */
 export class SparkService {
   private readonly proofs: SparkIdentityProofs;
+  /** The waits of `awaitSend` that poll now, per account (`maxSendWaitsPerAccount`). */
+  private readonly sendWaits = new Map<string, number>();
 
   constructor(
     private readonly store: SparkStore,
@@ -648,8 +655,10 @@ export class SparkService {
    *
    * While it waits it reads only the status and the version, every `pollIntervalMs`; the whole send once at the start
    * and once more after a change. 404 `SparkRequestNotFound` for a send that is unknown or gone, also during the wait.
-   * After a wait the checks run in the order of a request without one: `wait.checkSwitches` after every read,
-   * `wait.recheck` (the session) once, then the 404 of a send that is gone, then `wait.checkSend`.
+   * The checks run in the order of a request without a wait: after every read `wait.checkSwitches` and `wait.recheck`
+   * (the session, so a session that ended ends the wait with 401 whether the send changes or not), then the 404 of a
+   * send that is gone, then `wait.checkSend`. At most `maxSendWaitsPerAccount` waits of one account poll at once; a
+   * request beyond them answers at once with the send it read.
    */
   async awaitSend(
     accountId: string,
@@ -662,35 +671,51 @@ export class SparkService {
     const first = await this.store.sendVersion(accountId, id);
     let send = await this.send(accountId, id);
     wait.checkSend(send);
-    if (!first || first.status !== knownStatus || send.status !== knownStatus) {
+    const running = this.sendWaits.get(accountId) ?? 0;
+    if (
+      !first ||
+      first.status !== knownStatus ||
+      send.status !== knownStatus ||
+      running >= SPARK_LIMITS.maxSendWaitsPerAccount
+    ) {
       return send;
     }
-    let waited = false;
-    let gone = false;
-    let changed = false;
-    while (this.now() < deadline && !wait.signal.aborted) {
-      await this.sleep(SPARK_LIMITS.pollIntervalMs);
-      waited = true;
-      const current = await this.store.sendVersion(accountId, id);
-      wait.checkSwitches();
-      gone = !current;
-      changed = !gone && (current.status !== knownStatus || current.version !== first.version);
-      if (gone || changed) {
-        break;
+    this.sendWaits.set(accountId, running + 1);
+    try {
+      let waited = false;
+      let gone = false;
+      let changed = false;
+      while (this.now() < deadline && !wait.signal.aborted) {
+        await this.sleep(SPARK_LIMITS.pollIntervalMs);
+        waited = true;
+        const current = await this.store.sendVersion(accountId, id);
+        wait.checkSwitches();
+        await wait.recheck();
+        gone = !current;
+        changed = !gone && (current.status !== knownStatus || current.version !== first.version);
+        if (gone || changed) {
+          break;
+        }
+      }
+      if (!waited) {
+        return send;
+      }
+      if (gone) {
+        throw WalletErrors.sparkRequestNotFound();
+      }
+      if (changed) {
+        send = await this.send(accountId, id);
+      }
+      wait.checkSend(send);
+      return send;
+    } finally {
+      const left = (this.sendWaits.get(accountId) as number) - 1;
+      if (left > 0) {
+        this.sendWaits.set(accountId, left);
+      } else {
+        this.sendWaits.delete(accountId);
       }
     }
-    if (!waited) {
-      return send;
-    }
-    await wait.recheck();
-    if (gone) {
-      throw WalletErrors.sparkRequestNotFound();
-    }
-    if (changed) {
-      send = await this.send(accountId, id);
-    }
-    wait.checkSend(send);
-    return send;
   }
 
   /**

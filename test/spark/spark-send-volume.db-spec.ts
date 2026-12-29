@@ -4,8 +4,8 @@
 // through the app with the real session check (`SessionAccountService` on `wallet_session`) and are timed in the app as
 // section 2 measures: from the HTTP server's `request` event to the response's `finish` event. An answer that follows a
 // wait (after a change of the send, after `waitSeconds`) is timed from the start of the version read that ended the
-// wait to `finish`: that read, the session check, the read of the send and the answer; the time the route waited on
-// purpose is the open call of section 3. It prints the figures and judges no time (CONTRIBUTING.md, "Every API call
+// wait to `finish`: that read, the session check, the read of the send after a change, and the answer; the time the
+// route waited on purpose is the open call of section 3. It prints the figures and judges no time (CONTRIBUTING.md, "Every API call
 // within 100 ms"). Needs SYNC_TEST_DATABASE_URL.
 import { INestApplication, ValidationPipe } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -183,17 +183,20 @@ describe('GET /v1/wallet/spark/send/:id at a volume like production (figures onl
     await owner?.destroy();
   });
 
-  async function get(name: 'large' | 'small', query: string): Promise<{ start: number; end: number }> {
+  async function get(
+    name: 'large' | 'small',
+    query: string,
+  ): Promise<{ start: number; end: number; body: { feeSat: number } }> {
     const before = served.length;
     const response = await fetch(`${baseUrl}/v1/wallet/spark/send/${sends[name].id}${query}`, {
       headers: { authorization: `Bearer ${token}` },
     });
     expect(response.status).toBe(200);
-    await response.arrayBuffer();
+    const body = (await response.json()) as { feeSat: number };
     while (served.length === before) {
       await new Promise((resolve) => setImmediate(resolve));
     }
-    return served[served.length - 1];
+    return { ...served[served.length - 1], body };
   }
 
   it('prints the figures of the statements', async () => {
@@ -255,10 +258,15 @@ describe('GET /v1/wallet/spark/send/:id at a volume like production (figures onl
           await new Promise((resolve) => setTimeout(resolve, 1));
         }
         await new Promise((resolve) => setTimeout(resolve, (i % 5) * 37));
-        await owner.query(`UPDATE spark_send_request SET updated_at = now() WHERE id = $1`, [sends[name].id]);
-        const { end } = await answer;
-        // The change ended the wait: a wait of the full 20 s reads the version about 80 times.
-        expect(versionReads - readsBefore).toBeLessThan(40);
+        // A change the answer shows, under the same status.
+        // TypeORM answers an UPDATE as [rows, affected].
+        const [[{ fee }]] = await owner.query(
+          `UPDATE spark_send_request SET fee_sat = fee_sat + 1, updated_at = now() WHERE id = $1 RETURNING fee_sat AS fee`,
+          [sends[name].id],
+        );
+        const { end, body } = await answer;
+        // The answer is the changed send: the wait ended on the change.
+        expect(body.feeSat).toBe(Number(fee));
         if (i >= 2) answers.push(end - lastVersionRead);
       }
       console.log(figures(`GET send/:id?waitSeconds=20 changed (${name}), version read to finish`, answers));

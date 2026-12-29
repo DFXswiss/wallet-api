@@ -40,10 +40,17 @@ import {
 import { SparkService } from './spark.service';
 
 /** A signal of a long poll that turns `aborted` when the client has gone before the answer was written. */
-function clientGone(response: Response): { aborted: boolean } {
-  // A client that went while the guards ran closed its connection before this listener existed: its socket is
-  // destroyed already.
-  const signal = { aborted: Boolean(response.socket?.destroyed) };
+export function clientGone(response: Response): { aborted: boolean } {
+  // A client that went while the guards ran closed its connection before this listener existed: the response or its
+  // socket is destroyed already (as `LiveEventsStream.start` checks). A pipelined request whose response still waits in
+  // the queue has no socket of its own yet, so the socket of its request counts too.
+  const signal = {
+    aborted:
+      response.destroyed ||
+      response.writableEnded ||
+      Boolean(response.socket?.destroyed) ||
+      Boolean(response.req?.socket?.destroyed),
+  };
   // `close` also follows a normal answer; only a close before the answer was written means the client has gone.
   response.on('close', () => {
     if (!response.writableFinished) {
@@ -194,8 +201,8 @@ export class SparkController {
 
   /**
    * With `waitSeconds` and `knownStatus` a long poll (`SparkService.awaitSend`): it answers as soon as the send changes.
-   * After a wait the checks run in the order of the guards and the route without a wait: the switches (after every
-   * read), the session, the send (404), the network of the send; so each answers as it would at once. A client that went
+   * During a wait the checks run in the order of the guards and the route without a wait: the switches and the session
+   * (after every read), the send (404), the network of the send; so each answers as it would at once. A client that went
    * while the guards ran does not wait: the route answers as without the values and polls nothing.
    */
   @Get('send/:id')

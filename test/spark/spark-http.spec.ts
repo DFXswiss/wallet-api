@@ -8,7 +8,7 @@ import { WalletFamilies } from '../../src/config/wallet-families';
 import { SparkFamilyGuard } from '../../src/spark/spark-family.guard';
 import { SparkIdentityProof, SparkIdentityProofs } from '../../src/spark/spark-identity-proof';
 import { SparkReceiveNetworkGuard, SparkSendNetworkGuard } from '../../src/spark/spark-network.guard';
-import { SparkController } from '../../src/spark/spark.controller';
+import { SparkController, clientGone } from '../../src/spark/spark.controller';
 import { SparkSendView, SparkSendWait, SparkService } from '../../src/spark/spark.service';
 import { walletError } from '../../src/common/wallet-error';
 import type { SparkStore } from '../../src/spark/spark.store';
@@ -1017,6 +1017,36 @@ describe('GET /v1/wallet/spark/send/:id with a wait, with the real service', () 
     const reads = store.sendVersion.mock.calls.length;
     await new Promise((resolve) => setTimeout(resolve, 600));
     expect(store.sendVersion.mock.calls.length).toBe(reads);
+  });
+});
+
+// The signal of a long poll starts from what is already closed when the route runs, as `LiveEventsStream.start` checks.
+describe('clientGone', () => {
+  const response = (state: Record<string, unknown>) =>
+    ({
+      destroyed: false,
+      writableEnded: false,
+      writableFinished: false,
+      socket: { destroyed: false },
+      req: { socket: { destroyed: false } },
+      on: jest.fn(),
+      ...state,
+    }) as unknown as Parameters<typeof clientGone>[0];
+
+  it.each<[string, Record<string, unknown>, boolean]>([
+    ['a live request', {}, false],
+    ['a destroyed response', { destroyed: true }, true],
+    ['an ended response', { writableEnded: true }, true],
+    ['a destroyed socket', { socket: { destroyed: true } }, true],
+    // A pipelined request whose response waits in the queue has no socket of its own yet.
+    [
+      'a queued response whose request socket is destroyed',
+      { socket: null, req: { socket: { destroyed: true } } },
+      true,
+    ],
+    ['a queued response of a live request', { socket: null }, false],
+  ])('starts the signal right for %s', (_label, state, aborted) => {
+    expect(clientGone(response(state)).aborted).toBe(aborted);
   });
 });
 

@@ -859,13 +859,16 @@ gets its package (`prepared` before and after), and a send that is renewed or wh
 route also ends the wait when `updated_at` of the send, which every write of a send sets, is no longer the one it read
 first. A change under the same status that lands between an answer and the start of the next wait is not seen by that
 wait; the client reads it after at most `waitSeconds`, and it ends every wait as soon as the status differs. While it
-waits, the route reads the status and `updated_at` of the one row every 250 ms (`SPARK_LIMITS.pollIntervalMs`, as the
-long poll of the sign requests), the whole send at the start and once more after a change, and holds no database
+waits, the route reads the status and `updated_at` of the one row and checks the session every 250 ms
+(`SPARK_LIMITS.pollIntervalMs`, as the long poll of the sign requests), reads the whole send at the start and once
+more after a change, and holds no database
 connection between two reads. The wait ends when the client has gone. 404 `SparkRequestNotFound`, the switches
 (`WalletFamilyDisabled`, `WalletNetworkDisabled`) and the session (401) answer as they do without a wait, also when
 they change during it. After a wait the checks run in the order of a request without a wait: the switches of the
-route (the family, and the Spark and Lightning networks together) after every read, the session once more before the answer, then the 404 of a send
-that is gone, then the network of the send, which is also checked before the wait.
+route (the family, and the Spark and Lightning networks together) and the session after every read, so a session
+that ended ends the wait with 401 whether the send changes or not; then the 404 of a send that is gone, then the
+network of the send, which is also checked before the wait. At most 10 waits of one account
+(`SPARK_LIMITS.maxSendWaitsPerAccount`) poll at once in one process; a further one answers at once.
 
 **The sign context.** The device signs a FROST share only for a refund transaction it built itself, so it needs the
 data of the leaves it signs for. The sync service hands it over, and the device checks all of it again
