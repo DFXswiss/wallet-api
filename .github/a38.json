@@ -109,6 +109,11 @@
   ],
   "exclusions": [
     {
+      "workflow": ".github/workflows/wallet-api-ci.yml",
+      "job": "lists",
+      "reason": "Judges the lists of response times and heavy test runs from files: every row on develop, the touched rows on the head of a pull request, where the verdict on the heavy runs is the commit status heavy test rows. It starts no test and is not an author test."
+    },
+    {
       "workflow": ".github/workflows/wallet-api-heavy.yml",
       "job": "architecture",
       "reason": "Heavy suite of the CI start rule: runs npm run check:architecture against a Postgres service container that the job starts. It starts only by hand (workflow_dispatch) and is no required check."

@@ -7,6 +7,10 @@
 // retired.
 
 export const REQUIRED_CHECK_NAMES = ['Format', 'Lint', 'Build', 'Test'];
+// The light job that judges the lists of heavy test runs and response times. Its name is not in `required_checks` of
+// .github/pr-guard.json: the Hub and the release gate require the whole run of the light workflow, which it is part of.
+export const LISTS_JOB_NAME = 'Result lists';
+export const LIGHT_JOB_NAMES = [...REQUIRED_CHECK_NAMES, LISTS_JOB_NAME];
 export const LONG_LIVED_BRANCHES = ['develop', 'staging', 'main'];
 // CONTRIBUTOR as well: an organization member with a private membership shows as CONTRIBUTOR.
 export const TRUSTED_ASSOCIATIONS = ['OWNER', 'MEMBER', 'COLLABORATOR', 'CONTRIBUTOR'];
@@ -157,6 +161,48 @@ export const LIGHT_STATUS_RUN = [
 ].join('\n');
 
 /**
+ * The step of the job Result lists that posts the verdict on the rows of the touched heavy runs. The Hub leaves exactly
+ * this context out of the light checks (`HEAVY_ROWS` of DFXswiss/agent, ADR-3478). It takes a missing status as green, so
+ * a verdict that is not posted fails the job.
+ */
+export const HEAVY_ROWS_CONTEXT = 'heavy test rows';
+export const HEAVY_ROWS_STEP = {
+  name: 'Report the rows of the heavy test runs',
+  if: "github.event_name == 'workflow_dispatch'",
+  env: {
+    GH_TOKEN: '${{ github.token }}',
+    CONTEXT: HEAVY_ROWS_CONTEXT,
+    ROWS: '${{ steps.lists.outputs.heavy_rows }}',
+    SHA: '${{ github.sha }}',
+  },
+  run: [
+    'case "${ROWS}" in',
+    '  none)',
+    '    echo "Not the branch of a pull request: no verdict on touched rows."',
+    '    exit 0',
+    '    ;;',
+    '  success) state=success description="every touched heavy run has a renewed row that passed or is ignored" ;;',
+    '  failure) state=failure description="a touched heavy run needs a renewed row that passed; see the job Result lists" ;;',
+    '  *)',
+    '    echo "::error::The rows of the heavy test runs have no verdict."',
+    '    exit 1',
+    '    ;;',
+    'esac',
+    'for try in 1 2 3; do',
+    '  if gh api -X POST "repos/${GITHUB_REPOSITORY}/statuses/${SHA}" -f state="${state}" -f context="${CONTEXT}" \\',
+    '    -f description="${description}" \\',
+    '    -f target_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" > /dev/null; then',
+    '    exit 0',
+    '  fi',
+    '  if [ "${try}" -lt 3 ]; then sleep 2; fi',
+    'done',
+    'echo "::error::The commit status ${CONTEXT} (${state}) was not posted; re-run this job."',
+    'exit 1',
+    '',
+  ].join('\n'),
+};
+
+/**
  * The first step of every release-only signal job (release-pr-author.yml, release-source-branch.yml):
  * the job condition compares the branch names without letter case, so a same-repo head `Develop` into staging would run
  * the job; this step compares them exactly in bash and fails for anything but develop -> staging or staging -> main of
@@ -202,6 +248,7 @@ export const LIGHT_JOB_PINS: Record<string, { 'runs-on': string; env: Record<str
     'runs-on': 'ubuntu-latest',
     env: { ENVIRONMENT: 'loc', WALLET_SESSION_SECRET: 'wallet-api-ci-test-secret-32-characters' },
   },
+  lists: { 'runs-on': 'ubuntu-latest', env: undefined },
 };
 
 /**
