@@ -1,57 +1,71 @@
-import { Pool, QueryResultRow } from 'pg';
+import { Socket } from 'net';
+import { Client, QueryResultRow } from 'pg';
 import type { SyncLogger } from '../logger';
-import { SessionStorage, WAITING_QUERY_TIMEOUT_MS } from './claim-leaves';
+import type { SessionStorage } from './claim-leaves';
+import { Limiter } from './limiter';
+
+type Connection = { client: Client; socket: Socket };
 
 /**
  * The connections the checks read the operator sessions over: two of their own, so that stalled reads take none from
- * the sign context of a send or a claim. The signal of a read covers the wait for a connection and the query: once it
- * is aborted, the read holds no connection any more.
+ * the sign context of a send or a claim. They are no `Pool`, which cannot end a wait for a connection or a login that
+ * stalls: here the signal of a read closes its connection at once, whether it still connects or runs the query, and a
+ * read whose signal is aborted before its turn takes none.
  */
 export class CheckStorage implements SessionStorage {
-  private readonly pool: Pool;
+  private readonly limiter = new Limiter(2);
+  private readonly idle: Connection[] = [];
 
-  constructor(url: string, log: SyncLogger) {
-    this.pool = new Pool({
-      connectionString: url,
-      application_name: 'wallet-sync',
-      max: 2,
-      connectionTimeoutMillis: WAITING_QUERY_TIMEOUT_MS,
-    });
-    // As in `SyncDatabase.connect`: without a listener an idle connection that breaks would end the process.
-    this.pool.on('error', (error) => log.error('database connection lost', { error }));
-  }
+  constructor(
+    private readonly url: string,
+    private readonly log: SyncLogger,
+  ) {}
 
-  async query<R extends QueryResultRow>(
-    sql: string,
-    params: readonly unknown[] = [],
-    signal?: AbortSignal,
-  ): Promise<R[]> {
-    const client = await this.pool.connect();
-    let held = true;
-    const release = (close: boolean) => {
-      if (held) {
-        held = false;
-        client.release(close);
-      }
-    };
-    // Closes the connection, which ends a query that runs on it.
-    const end = () => release(true);
-    client.on('error', end);
-    signal?.addEventListener('abort', end, { once: true });
-    try {
+  query<R extends QueryResultRow>(sql: string, params: readonly unknown[] = [], signal?: AbortSignal): Promise<R[]> {
+    return this.limiter.run(async () => {
       signal?.throwIfAborted();
-      return (await client.query<R>(sql, [...params])).rows;
-    } catch (error) {
-      end();
-      throw error;
-    } finally {
-      signal?.removeEventListener('abort', end);
-      client.removeListener('error', end);
-      release(false);
-    }
+      const kept = this.idle.pop();
+      const connection = kept ?? this.create();
+      const end = () => void connection.socket.destroy();
+      signal?.addEventListener('abort', end, { once: true });
+      try {
+        if (!kept) {
+          await connection.client.connect();
+        }
+        const { rows } = await connection.client.query(sql, [...params]);
+        signal?.throwIfAborted();
+        this.idle.push(connection);
+        return rows as R[];
+      } catch (error) {
+        end();
+        throw error;
+      } finally {
+        signal?.removeEventListener('abort', end);
+      }
+    });
   }
 
-  close(): Promise<void> {
-    return this.pool.end();
+  /** Closes the connections; the checks, and with them their reads, have ended before. */
+  async close(): Promise<void> {
+    await Promise.all(this.idle.splice(0).map(({ client }) => client.end()));
+  }
+
+  private create(): Connection {
+    const socket = new Socket();
+    const client = new Client({
+      connectionString: this.url,
+      application_name: 'wallet-sync',
+      stream: () => socket,
+    });
+    const connection = { client, socket };
+    // Without a listener a connection that breaks would end the process. A read that runs on it fails by itself.
+    client.on('error', (error: Error) => {
+      const index = this.idle.indexOf(connection);
+      if (index >= 0) {
+        this.idle.splice(index, 1);
+        this.log.error('database connection lost', { error });
+      }
+    });
+    return connection;
   }
 }

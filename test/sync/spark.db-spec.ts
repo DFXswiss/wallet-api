@@ -831,13 +831,12 @@ describe('Spark sync statements as wallet_sync (step S2)', () => {
         log: new MemoryLogger(),
         waitingTransfers: () => waiting,
       });
-      /** One run of `spark.incoming`, then one of `spark.sync`, each to its end. */
-      const run = async () => {
+      /** One run of `spark.incoming`, to the end of the sync it may start. */
+      const check = async () => {
         await wallets.checkIncoming();
         for (let turn = 0; turn < 10; turn++) {
           await new Promise((resolve) => setImmediate(resolve));
         }
-        await wallets.syncAll();
         await wallets.idle();
       };
       try {
@@ -846,10 +845,14 @@ describe('Spark sync statements as wallet_sync (step S2)', () => {
         expect(wallets.openAccounts).toEqual([account]);
         // The sync right after the open.
         expect(sdk.syncWallet).toHaveBeenCalledTimes(1);
-        await run();
+        // Nothing waits: neither the check nor the run of `spark.sync` after it syncs the wallet.
+        await check();
+        await wallets.syncAll();
+        await wallets.idle();
         expect(sdk.syncWallet).toHaveBeenCalledTimes(1);
+        // One waits: the check alone starts the sync.
         waiting.mockResolvedValueOnce({ ids: ['t1'], more: false });
-        await run();
+        await check();
         expect(sdk.syncWallet).toHaveBeenCalledTimes(2);
         expect(waiting.mock.calls.map(([asked]) => asked)).toEqual([identity, identity]);
       } finally {

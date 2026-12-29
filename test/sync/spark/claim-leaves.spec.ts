@@ -542,6 +542,8 @@ describe('OperatorClaimLeaves', () => {
   it.each<[string, ResponseInit, string]>([
     ['HTTP 429', { status: 429 }, 'http-429'],
     ['gRPC status 8', { headers: { 'grpc-status': '8' } }, 'grpc-8'],
+    ['gRPC status 8 with HTTP 503', { status: 503, headers: { 'grpc-status': '8' } }, 'grpc-8'],
+    ['HTTP 429 with gRPC status 14', { status: 429, headers: { 'grpc-status': '14' } }, 'http-429'],
   ])('takes %s from the headers, whether the body stalls, breaks off or is missing', async (_label, init, code) => {
     const cancel = jest.fn();
     const stalled = new ReadableStream({ cancel });
@@ -608,6 +610,9 @@ describe('OperatorClaimLeaves', () => {
       const status = { 'grpc-status': '0' };
       const unreadable = grpcWebFrame(Buffer.from([0xff]));
       expect(await waitingCode(setup(async () => ok(unreadable, status)).source)).toBe('malformed');
+      // No field has the number 0: such a message is no empty list of transfers.
+      const numberZero = grpcWebFrame(field(0, 'x'));
+      expect(await waitingCode(setup(async () => ok(numberZero, status)).source)).toBe('malformed');
       // An empty message says that nothing waits only when the operator says that the call succeeded.
       const empty = grpcWebFrame(Buffer.alloc(0));
       expect(await waitingCode(setup(async () => ok(empty, status)).source)).toBe('answered');

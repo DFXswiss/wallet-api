@@ -140,8 +140,8 @@ export function grpcWebFrames(body: Buffer): { messages: Buffer[]; status: strin
 /**
  * The length-delimited fields of a protobuf message, by field number, in their order; every other field is skipped,
  * except that the last value of each varint field is put into `numbers` when it is given.
- * Undefined for bytes that are no message (a field that runs past the end, a wire type that does not exist), and for a
- * field of another wire type than `wireTypes` names for its number.
+ * Undefined for bytes that are no message (a field that runs past the end, a wire type that does not exist, the field
+ * number 0), and for a field of another wire type than `wireTypes` names for its number.
  */
 export function protoFields(
   message: Buffer,
@@ -167,7 +167,8 @@ export function protoFields(
       return undefined;
     }
     const type = key % 8;
-    if ((wireTypes[Math.floor(key / 8)] ?? type) !== type) {
+    // No field has the number 0.
+    if (key < 8 || (wireTypes[Math.floor(key / 8)] ?? type) !== type) {
       return undefined;
     }
     if (type === 0) {
@@ -470,11 +471,15 @@ export class OperatorClaimLeaves {
     } catch {
       throw new ClaimLeavesError('unreachable');
     }
-    // A refusal counts as soon as the headers say it; its body is not waited for.
+    // A refusal counts as soon as the headers say it; its body is not waited for. A limit goes before any other code.
     const status = response.headers.get('grpc-status');
-    if (response.status !== 200 || (status !== null && status !== '0')) {
+    const refusals = [
+      ...(response.status !== 200 ? [`http-${response.status}`] : []),
+      ...(status !== null && status !== '0' ? [`grpc-${status}`] : []),
+    ];
+    if (refusals.length > 0) {
       void response.body?.cancel().catch(() => undefined);
-      throw new ClaimLeavesError(response.status !== 200 ? `http-${response.status}` : `grpc-${status}`);
+      throw new ClaimLeavesError(refusals.find((code) => RATE_LIMIT_CODES.has(code)) ?? refusals[0]);
     }
     let body: Buffer | undefined;
     try {

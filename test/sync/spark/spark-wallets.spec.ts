@@ -1,4 +1,5 @@
 import { ClaimLeavesError, WaitingTransfers } from '../../../src/sync/spark/claim-leaves';
+import { MAX_CHECKS_PER_MINUTE } from '../../../src/sync/spark/incoming-checks';
 import { Limiter } from '../../../src/sync/spark/limiter';
 import type { SdkInstance, SdkPayment, SparkSdkLoader } from '../../../src/sync/spark/sdk-port';
 import {
@@ -147,7 +148,7 @@ function setup(
     /** False: the configuration names no operator to ask; `none`: the wallets are given no source at all. */
     claimSource?: false | 'none';
     /** What the operators answer when asked which transfers wait for a wallet; absent: they cannot be asked. */
-    waiting?: (identity: string, signal: AbortSignal) => Promise<WaitingTransfers>;
+    waiting?: (identity: string, signal: AbortSignal, admit: () => boolean) => Promise<WaitingTransfers>;
     lightningAddress?: typeof CONFIG.lightningAddress;
     addresses?: SparkAddresses;
     /** The switches of the networks Spark and Lightning; absent: both run. */
@@ -1664,26 +1665,39 @@ describe('SparkWallets jobs', () => {
       expect(sdk.syncWallet).toHaveBeenCalledTimes(1);
     });
 
-    it('keeps its pause when the wall clock is set forward', async () => {
-      const waiting = jest.fn(async (): Promise<WaitingTransfers> => {
-        throw new ClaimLeavesError('grpc-8');
-      });
+    it.each([
+      ['pause', 1],
+      ['limit of requests a minute', MAX_CHECKS_PER_MINUTE],
+    ])('keeps its %s when the wall clock is set forward', async (limit, requests) => {
+      let sent = 0;
+      const waiting = async (_identity: string, _signal: AbortSignal, admit: () => boolean) => {
+        if (!admit()) {
+          throw new ClaimLeavesError('held-back');
+        }
+        sent++;
+        if (limit === 'pause') {
+          throw new ClaimLeavesError('grpc-8');
+        }
+        return { ids: [], more: false };
+      };
       // Before the wallets are made: they may keep the function itself.
       const real = Date.now;
       let ahead = 0;
       const wallClock = jest.spyOn(Date, 'now').mockImplementation(() => real() + ahead);
       try {
         const { wallets } = await opened({ waiting, ownClock: true });
-        await wallets.checkIncoming();
-        await flush();
-        expect(waiting).toHaveBeenCalledTimes(1);
+        for (let run = 0; run < requests; run++) {
+          await wallets.checkIncoming();
+          await flush();
+        }
+        expect(sent).toBe(requests);
         ahead = 3_600_000;
         await wallets.checkIncoming();
         await flush();
       } finally {
         wallClock.mockRestore();
       }
-      expect(waiting).toHaveBeenCalledTimes(1);
+      expect(sent).toBe(requests);
     });
 
     it('syncs a wallet for which nothing waits after the full sync interval', async () => {

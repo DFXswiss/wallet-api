@@ -142,6 +142,22 @@ describe('IncomingChecks', () => {
     expect(tick()).toBe(true);
   });
 
+  it('takes the answer to a request sent after a sync that ran while the session was read', async () => {
+    const { source, sync, run, queueSync } = setup();
+    let read!: () => void;
+    const session = new Promise<void>((resolve) => (read = resolve));
+    source.mockImplementationOnce(async (_identity, _signal, admit) => {
+      await session;
+      expect(admit()).toBe(true);
+      return waits('arrived-after-the-sync');
+    });
+    await run();
+    sync();
+    read();
+    await flush();
+    expect(queueSync).toHaveBeenCalledTimes(1);
+  });
+
   describe('a transfer whose claim fails', () => {
     it('is tried again by spark.sync at every run, never by the checks, and a new transfer starts a sync at once', async () => {
       const { source, sync, run, queueSync, tick } = setup();
@@ -187,28 +203,20 @@ describe('IncomingChecks', () => {
       expect(tick()).toBe(true);
     });
 
-    it('is remembered up to a limit, beyond which full pages queue no sync and spark.sync goes on', async () => {
-      const { wallet, source, syncing, sync, run, queueSync, tick } = setup();
-      let page = 0;
-      source.mockImplementation(async () => {
-        page++;
-        return { ids: Array.from({ length: 9 }, (_, index) => `${page}-${index}`), more: true };
-      });
-      for (let round = 0; round < 150; round++) {
+    it('is remembered up to a limit, which drops the oldest: new ones on full pages still start a sync', async () => {
+      const { wallet, source, sync, run, queueSync, tick } = setup();
+      for (let page = 1; page <= 150; page++) {
+        const ids = ['stuck', ...Array.from({ length: 9 }, (_, index) => `${page}-${index}`)];
+        source.mockResolvedValue({ ids, more: true });
         await run(CHECK);
-        if (syncing.has(wallet)) {
-          sync();
-        }
+        expect(queueSync).toHaveBeenCalledTimes(page);
+        sync();
       }
-      expect(page).toBe(150);
-      expect(queueSync).toHaveBeenCalledTimes(Math.ceil(MAX_TRIED / 9));
       expect(wallet.checks.tried.size).toBe(MAX_TRIED);
-      expect(tick()).toBe(true);
-      // An answer that is no full page names everything that waits: the rest is forgotten, and a new transfer counts.
-      source.mockResolvedValue(waits('new'));
+      // The page is known as a whole, also the one that has been on it from the start.
       await run(CHECK);
-      expect(queueSync).toHaveBeenCalledTimes(Math.ceil(MAX_TRIED / 9) + 1);
-      expect(wallet.checks.tried.size).toBe(0);
+      expect(queueSync).toHaveBeenCalledTimes(150);
+      expect(tick()).toBe(true);
     });
   });
 
