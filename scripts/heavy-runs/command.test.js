@@ -51,15 +51,47 @@ test('a stop waits for what the command started, not only for the command', asyn
 test('a stop kills what does not end in time', async (t) => {
   // The child ignores the TERM and never ends by itself: only the kill ends it.
   const child = `trap '' TERM; echo $$ > "$DIR/group"; while :; do sleep 0.1; done`;
-  const kill = t.mock.method(process, 'kill');
+  const realKill = process.kill.bind(process);
+  // What each probe of a group (signal 0) after the kill answered runCommand: alive (true) or gone (false).
+  const probes = [];
+  let killed = false;
+  const kill = t.mock.method(process, 'kill', (pid, signal) => {
+    if (pid < 0 && signal === 'SIGKILL' && !killed) {
+      killed = true;
+      // From the kill on no time passes for runCommand, so its wait after the kill can end only with the group, never
+      // by its own bound (A38: a test never judges a time).
+      const now = Date.now();
+      t.mock.method(Date, 'now', () => now);
+    }
+    if (pid < 0 && signal === 0 && killed) {
+      // The first two probes answer alive whatever the system says: a wait that is not awaited, or that does not poll
+      // again, settles the promise before the third probe.
+      if (probes.length < 2) {
+        probes.push(true);
+        return true;
+      }
+      try {
+        const alive = realKill(pid, 0);
+        probes.push(alive);
+        return alive;
+      } catch (error) {
+        probes.push(false);
+        throw error;
+      }
+    }
+    return realKill(pid, signal);
+  });
   const { group } = await stopOnceStarted(t, `(${child}) > /dev/null 2>&1 & wait`, 200);
-  // What runCommand sent to the group until its promise settled.
+  // What runCommand sent to the group, and what the probes answered, until its promise settled.
   const sent = kill.mock.calls.filter((call) => call.arguments[0] === -group).map((call) => call.arguments[1]);
-  kill.mock.restore();
-  const killed = sent.indexOf('SIGKILL');
+  const answered = [...probes];
+  t.mock.restoreAll();
+  const killedAt = sent.indexOf('SIGKILL');
   assert.equal(sent[0], 'SIGTERM');
-  assert.ok(killed > 0, 'the group is killed after the TERM');
-  assert.ok(sent.slice(killed + 1).includes(0), 'the promise waits for the killed group to end before it settles');
+  assert.ok(killedAt > 0, 'the group is killed after the TERM');
+  assert.deepEqual(answered.slice(0, 2), [true, true]);
+  assert.ok(answered.length > 2, 'the promise waits through the probes that answer alive');
+  assert.equal(answered.at(-1), false, 'the promise settles only once a probe found the killed group gone');
   // How long the system takes to end a killed group is no part of this test (A38: a test never judges a time).
   while (isAlive(group)) await sleep(10);
 });
