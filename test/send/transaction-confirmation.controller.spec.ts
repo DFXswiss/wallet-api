@@ -42,6 +42,7 @@ function setup(
         kind: 'passkey',
         options: { challenge: 'c', rpId: 'localhost' },
         challengeId: 'challenge-id',
+        expiresAt: new Date('2026-12-29T12:05:00.000Z'),
       })),
   };
   Object.assign(passkeys, { begin: passkeys.beginConfirmation });
@@ -98,6 +99,7 @@ describe('POST prepare/:prepareId/confirm/begin of a stable Waystone payment (RE
       challenge: 'c',
       rpId: 'localhost',
       challengeId: 'challenge-id',
+      expiresAt: '2026-12-29T12:05:00.000Z',
       prepareId: 'w',
       txid: 'wt',
     });
@@ -237,6 +239,7 @@ describe('POST prepare/:prepareId/confirm/begin', () => {
       challenge: 'c',
       rpId: 'localhost',
       challengeId: 'challenge-id',
+      expiresAt: '2026-12-29T12:05:00.000Z',
       prepareId: 'p',
       txid: 't',
     });

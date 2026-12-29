@@ -89,7 +89,7 @@ export type CheckedConfirmation = VerifiedConfirmation | PasswordConfirmationUse
 
 /** `POST prepare/:prepareId/confirm/begin`: WebAuthn options for a passkey account, the provider's challenge else. */
 export type ConfirmationBegin =
-  | (AuthenticateBeginResult & { kind: 'passkey' })
+  | (AuthenticateBeginResult & { kind: 'passkey'; expiresAt: Date })
   | { kind: 'password'; challenge: string; challengeId: string; keyParameters?: Record<string, unknown> };
 
 /**

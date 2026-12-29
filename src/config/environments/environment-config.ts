@@ -1,6 +1,7 @@
 import type { WalletFamily } from '../wallet-families';
 import type { WalletFeature } from '../wallet-features';
 import type { WalletLookupSwitches } from '../wallet-lookups';
+import type { WalletLifetimeSeconds } from '../wallet-lifetimes';
 import type { WalletNetwork } from '../wallet-networks';
 
 // The configuration of one environment that belongs in the repository. Secrets and deployment wiring stay in
@@ -24,9 +25,13 @@ import type { WalletNetwork } from '../wallet-networks';
 // false = off, so one network can be switched off without its family. A network is offered only while its switch is
 // on and its family, the environment and, for Waystone, the feature `waystoneRegtest` allow it as well. Like the
 // families, every network must be set.
+//
+// `walletLifetimes`: the lifetimes of short-lived challenges in whole seconds (src/config/wallet-lifetimes.ts), the one
+// section of settings, not of switches. On `loc` alone an environment variable may change one for a test.
 export interface EnvironmentConfig {
   walletFamilies: Record<WalletFamily, boolean>;
   walletNetworks: Record<WalletNetwork, boolean>;
   walletLookups: WalletLookupSwitches;
   walletFeatures: Record<WalletFeature, boolean>;
+  walletLifetimes: WalletLifetimeSeconds;
 }

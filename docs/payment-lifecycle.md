@@ -24,7 +24,8 @@ broadcast ──its cancelling replacement in a block──> replaced ──reor
 - `expired`: it was not submitted within 10 minutes, or a submit by its prepare id alone answered 409
   `PaymentNotSubmitted` and ended it (see "Lost answers"), or it was cancelled (`POST prepare/:prepareId/cancel`), or
   a new prepare of the account from one of its input addresses replaced it (a single-key payment only, whichever
-  coins that prepare selects; README, `POST prepare`), or its imported seed was deleted. Its inputs are free again. A
+  coins that prepare selects; README, `POST prepare`), or its imported seed was deleted, or another wallet account
+  proved the key of one of its input addresses (README, "Hardware wallets"). Its inputs are free again. A
   submit answers 410 `PrepareExpired` for 24 hours, then the row is deleted and a submit answers 404
   `PrepareNotFound`. Nothing was sent.
 - `queued`: `POST submit` stored the signed transaction in the outbox (`btc_outgoing_transaction`); the broadcaster of

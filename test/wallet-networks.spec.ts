@@ -47,6 +47,7 @@ import { VALID_SPARK_ADDRESS } from './spark-address.fixtures';
 import { acceptingSparkProofs } from './spark-identity-proof.fixtures';
 import { allFamiliesOff, allFamiliesOn, launchFamilies } from './wallet-families.fixtures';
 import { allFeaturesOn, featuresWith } from './wallet-features.fixtures';
+import { lifetimesWith } from './wallet-lifetimes.fixtures';
 import { networkSwitches, networksWith } from './wallet-networks.fixtures';
 
 const BASE_ENV = {
@@ -891,8 +892,19 @@ describe('the wallet list by network', () => {
           descriptor: XPUB_DESCRIPTOR,
           createdAt: CREATED,
           name: null,
+          scannedAt: null,
+          bound: false,
         },
-        { id: W_MAIN, kind: 'address', blockchain: 'Bitcoin', descriptor: null, createdAt: CREATED, name: null },
+        {
+          id: W_MAIN,
+          kind: 'address',
+          blockchain: 'Bitcoin',
+          descriptor: null,
+          createdAt: CREATED,
+          name: null,
+          scannedAt: null,
+          bound: false,
+        },
         {
           id: W_TEST,
           kind: 'address',
@@ -900,10 +912,13 @@ describe('the wallet list by network', () => {
           descriptor: null,
           createdAt: CREATED,
           name: null,
+          scannedAt: null,
+          bound: false,
         },
       ],
       descriptors: async () => [descriptor('d1', 'Bitcoin'), descriptor('d2', 'BitcoinMutinynet')],
       rename: async () => true,
+      markScanned: async () => undefined,
       addresses: async () => [address(W_MAIN, 'Bitcoin', BC1), address(W_TEST, 'BitcoinMutinynet', TB1)],
     };
     const secrets = { list: async () => [] };
@@ -915,6 +930,7 @@ describe('the wallet list by network', () => {
       secrets as unknown as EncryptedSecretStore,
       featuresWith({ walletNames: false }),
       networks,
+      lifetimesWith(),
     );
   }
 

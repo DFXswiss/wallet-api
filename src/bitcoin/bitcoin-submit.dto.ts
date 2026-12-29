@@ -73,6 +73,9 @@ export class TransactionConfirmationBeginResponseDto extends TransactionConfirma
 
   @ApiPropertyOptional({ type: 'array', items: { type: 'object' }, description: 'The active passkeys of the account.' })
   allowCredentials?: object[];
+
+  @ApiProperty({ format: 'date-time', description: 'The end of the challenge; a submit after it needs a new one.' })
+  expiresAt: string;
 }
 
 /**

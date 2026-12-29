@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
+import { randomBytes } from 'node:crypto';
 import { DataSource, EntityManager } from 'typeorm';
-import { BITCOIN_PREPARE_ADVISORY_LOCK } from '../bitcoin/bitcoin-send.store';
+import { BITCOIN_PREPARE_ADVISORY_LOCK, spendLockedTransaction } from '../bitcoin/bitcoin-send.store';
 import { refusedForHistory } from '../bitcoin/chain/address-request';
 import {
   CHAIN_DESCRIPTOR_ADVISORY_LOCK,
@@ -8,6 +9,7 @@ import {
   newAddressRequests,
   requestWatchedAddresses,
 } from '../bitcoin/chain/chain.store';
+import { bindDeviceAccount } from '../bitcoin/chain/device-account';
 import { lockWallets, topUpXpubWallet } from '../bitcoin/chain/xpub-wallet';
 import { readSnapshot } from '../database/read-snapshot';
 import type { FixedAddress } from './wallet-keys';
@@ -24,7 +26,20 @@ export type WalletRow = {
   createdAt: Date;
   /** The name of an `xpub` or `address` wallet (feature `walletNames`), else null. */
   name: string | null;
+  /** When the first scan of an `xpub` wallet ended; null before that and for the other kinds. */
+  scannedAt: Date | null;
+  /** True for an `xpub` wallet a proof of its key bound to the account (`account_wallet_binding`). */
+  bound: boolean;
 };
+
+/** An `xpub` wallet of the account as its proof needs it. */
+export type XpubWalletRow = { id: string; blockchain: string; descriptor: string; accountKey: string };
+
+/** An open challenge of a proof; a client signs the message made of its nonce. */
+export type ProofChallenge = { id: string; nonce: string; expiresAt: Date };
+
+/** Open challenges one wallet account may hold. */
+export const MAX_OPEN_PROOF_CHALLENGES = 5;
 
 /** A registered descriptor of the account (passkey wallet or imported seed) with the sync state of its addresses. */
 export type WalletDescriptorRow = {
@@ -57,6 +72,8 @@ export type WalletAddressRow = FixedAddress & {
    * nothing about another account; a failure of another kind stays `syncing` until the address is visible.
    */
   refused: boolean;
+  /** True when it is visible and has a transaction, in the mempool or in a block. */
+  used: boolean;
 };
 
 /** What the account sees of one candidate's addresses (`WalletsStore.candidateStates`); amounts in satoshis. */
@@ -111,8 +128,10 @@ export class WalletsStore {
   /** The account's rows of `account_wallet`, oldest first. */
   async wallets(walletAccountId: string): Promise<WalletRow[]> {
     return this.dataSource.query(
-      `SELECT "id", "kind", "blockchain", "descriptor", "created_at" AS "createdAt", "name" FROM "account_wallet"
-       WHERE "wallet_account_id" = $1 ORDER BY "created_at", "id"`,
+      `SELECT a."id", a."kind", a."blockchain", a."descriptor", a."created_at" AS "createdAt", a."name",
+         a."scanned_at" AS "scannedAt",
+         EXISTS (SELECT 1 FROM "account_wallet_binding" b WHERE b."wallet_id" = a."id") AS "bound"
+       FROM "account_wallet" a WHERE a."wallet_account_id" = $1 ORDER BY a."created_at", a."id"`,
       [walletAccountId],
     );
   }
@@ -157,13 +176,15 @@ export class WalletsStore {
    * (`spendWallet`), and is left out.
    */
   async addresses(walletAccountId: string): Promise<WalletAddressRow[]> {
-    return this.dataSource.query(
+    const rows: WalletAddressRow[] = await this.dataSource.query(
       `SELECT f."wallet_id" AS "wallet", f."blockchain", f."address", f."script_type" AS "scriptType", f."descriptor",
          f."chain", f."derivation_index" AS "index", w."status",
          (COALESCE(w."synced_at" >= r."first_requested_at", false)
            OR EXISTS (SELECT 1 FROM "btc_wallet_descriptor" d
                       WHERE d."id" = w."descriptor_id" AND d."wallet_account_id" = f."wallet_account_id")) AS "visible",
-         COALESCE(${refusedForHistory('w')}, false) AS "refused"
+         COALESCE(${refusedForHistory('w')}, false) AS "refused",
+         EXISTS (SELECT 1 FROM "btc_address_transaction" t
+                 WHERE t."blockchain" = f."blockchain" AND t."address" = f."address") AS "used"
        FROM "account_wallet_address" f
        JOIN "account_wallet" a ON a."id" = f."wallet_id"
        LEFT JOIN "btc_watched_address" w ON w."blockchain" = f."blockchain" AND w."address" = f."address"
@@ -174,6 +195,109 @@ export class WalletsStore {
        ORDER BY f."wallet_id", f."blockchain", f."chain" NULLS FIRST, f."derivation_index", f."address"`,
       [walletAccountId],
     );
+    // What another account's watch brought before the account sees the address tells it nothing.
+    return rows.map((row) => ({ ...row, used: row.used && row.visible }));
+  }
+
+  /** Stores that the first scan of these `xpub` wallets ended; an earlier mark stays. */
+  async markScanned(walletAccountId: string, ids: readonly string[]): Promise<void> {
+    await this.dataSource.query(
+      `UPDATE "account_wallet" SET "scanned_at" = now()
+       WHERE "wallet_account_id" = $1 AND "id" = ANY($2::uuid[]) AND "scanned_at" IS NULL`,
+      [walletAccountId, ids],
+    );
+  }
+
+  /** The `xpub` wallet of the account with that id, or undefined (also for another account's id). */
+  async xpubWallet(walletAccountId: string, id: string): Promise<XpubWalletRow | undefined> {
+    const [row] = await this.dataSource.query(
+      `SELECT "id", "blockchain", "descriptor", "account_key" AS "accountKey" FROM "account_wallet"
+       WHERE "id" = $1 AND "wallet_account_id" = $2 AND "kind" = 'xpub'`,
+      [id, walletAccountId],
+    );
+    return row;
+  }
+
+  /**
+   * Stores a new challenge for a proof of the registration `descriptor`, valid for `lifetimeSeconds` by the database
+   * clock. With {@link MAX_OPEN_PROOF_CHALLENGES} open ones it stores nothing and answers the seconds until the first of
+   * them expires. Under the account's lock of its wallets, so parallel requests cannot pass the limit.
+   */
+  async createProofChallenge(
+    walletAccountId: string,
+    blockchain: string,
+    descriptor: string,
+    lifetimeSeconds: number,
+  ): Promise<ProofChallenge | { retryAfter: number }> {
+    return this.dataSource.transaction(async (manager) => {
+      await lockWallets(manager, walletAccountId);
+      await manager.query(
+        `DELETE FROM "key_proof_challenge" WHERE "wallet_account_id" = $1 AND "expires_at" <= clock_timestamp()`,
+        [walletAccountId],
+      );
+      const [open]: { count: number; seconds: number }[] = await manager.query(
+        `SELECT count(*)::int AS "count",
+           ceil(extract(epoch FROM min("expires_at") - clock_timestamp()))::int AS "seconds"
+         FROM "key_proof_challenge" WHERE "wallet_account_id" = $1`,
+        [walletAccountId],
+      );
+      if (open.count >= MAX_OPEN_PROOF_CHALLENGES) {
+        return { retryAfter: Math.max(1, open.seconds) };
+      }
+      const [row]: ProofChallenge[] = await manager.query(
+        `INSERT INTO "key_proof_challenge" ("wallet_account_id", "blockchain", "descriptor", "nonce", "expires_at")
+         VALUES ($1, $2, $3, $4, clock_timestamp() + make_interval(secs => $5::int))
+         RETURNING "id", "nonce", "expires_at" AS "expiresAt"`,
+        [walletAccountId, blockchain, descriptor, randomBytes(16).toString('hex'), lifetimeSeconds],
+      );
+      return row;
+    });
+  }
+
+  /** The nonce of an open challenge of the account for exactly this registration, or undefined. */
+  async proofNonce(walletAccountId: string, wallet: XpubWalletRow, challengeId: string): Promise<string | undefined> {
+    const [row]: { nonce: string }[] = await this.dataSource.query(
+      `SELECT "nonce" FROM "key_proof_challenge"
+       WHERE "id" = $1 AND "wallet_account_id" = $2 AND "blockchain" = $3 AND "descriptor" = $4
+         AND "expires_at" > clock_timestamp()`,
+      [challengeId, walletAccountId, wallet.blockchain, wallet.descriptor],
+    );
+    return row?.nonce;
+  }
+
+  /**
+   * Uses up the challenge of a verified proof and binds the wallet (`bindDeviceAccount`), in one transaction under the
+   * account's prepare lock, the spend lock of the blockchain and the account's wallet lock, so no payment of its
+   * addresses is prepared or queued meanwhile. `challenge-invalid` when the challenge was used or expired meanwhile,
+   * `not-found` when the wallet was deleted meanwhile; neither changes anything. 503 `SpendLockBusy`.
+   */
+  async bindDevice(
+    walletAccountId: string,
+    wallet: XpubWalletRow,
+    challengeId: string,
+  ): Promise<true | 'challenge-invalid' | 'not-found'> {
+    return spendLockedTransaction(this.dataSource, wallet.blockchain, walletAccountId, async (manager) => {
+      await lockWallets(manager, walletAccountId);
+      const found: unknown[] = await manager.query(
+        `SELECT 1 FROM "account_wallet" WHERE "id" = $1 AND "wallet_account_id" = $2`,
+        [wallet.id, walletAccountId],
+      );
+      if (found.length === 0) {
+        return 'not-found';
+      }
+      // TypeORM answers a DELETE on Postgres as [rows, count].
+      const [, used]: [unknown[], number] = await manager.query(
+        `DELETE FROM "key_proof_challenge"
+         WHERE "id" = $1 AND "wallet_account_id" = $2 AND "blockchain" = $3 AND "descriptor" = $4
+           AND "expires_at" > clock_timestamp()`,
+        [challengeId, walletAccountId, wallet.blockchain, wallet.descriptor],
+      );
+      if (used === 0) {
+        return 'challenge-invalid';
+      }
+      await bindDeviceAccount(manager, { ...wallet, walletAccountId });
+      return true;
+    });
   }
 
   /**
@@ -466,8 +590,10 @@ export class WalletsStore {
   /**
    * Deletes a watch-only wallet of the account (`xpub` or `address`) with its addresses, under the prepare lock of the
    * account, like the delete of an imported seed. The account's requests of the fixed addresses stay and expire as usual.
+   * A bound device account goes with its binding and the ownership of its addresses, and is refused (`payment-pending`)
+   * while a payment of it is prepared and can still be submitted, or is queued.
    */
-  async removeWatchWallet(walletAccountId: string, id: string): Promise<boolean> {
+  async removeWatchWallet(walletAccountId: string, id: string): Promise<boolean | 'payment-pending'> {
     return this.dataSource.transaction(async (manager) => {
       await manager.query('SELECT pg_advisory_xact_lock($1::integer, hashtext($2))', [
         BITCOIN_PREPARE_ADVISORY_LOCK,
@@ -476,6 +602,19 @@ export class WalletsStore {
       // The wallet lock as well, which a top-up of an xpub wallet holds while it adds addresses (no path takes the two
       // in the other order).
       await lockWallets(manager, walletAccountId);
+      const pending: unknown[] = await manager.query(
+        `SELECT 1 FROM "account_wallet_binding" b
+         WHERE b."wallet_id" = $1 AND b."wallet_account_id" = $2
+           AND (EXISTS (SELECT 1 FROM "bitcoin_prepared_payment" p
+                        WHERE p."wallet_account_id" = $2 AND p."encrypted_secret_id" = $1
+                          AND p."submitted_at" IS NULL AND p."expires_at" > clock_timestamp())
+                OR EXISTS (SELECT 1 FROM "btc_outgoing_transaction" o
+                           WHERE o."wallet_account_id" = $2 AND o."encrypted_secret_id" = $1 AND o."status" = 'queued'))`,
+        [id, walletAccountId],
+      );
+      if (pending.length > 0) {
+        return 'payment-pending';
+      }
       // TypeORM answers a DELETE on Postgres as [rows, count].
       const [, count]: [unknown[], number] = await manager.query(
         `DELETE FROM "account_wallet" WHERE "id" = $1 AND "wallet_account_id" = $2 AND "kind" IN ('xpub', 'address')`,

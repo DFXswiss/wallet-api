@@ -250,8 +250,10 @@ export class BitcoinStore {
    * before (without descriptor) is linked to the descriptor; one refused for its long history is synced again. An
    * address another wallet account owns (`btc_address_owner`) is neither added nor linked: a descriptor proves no
    * control of its keys, so registering another wallet's public descriptor must not take over addresses that wallet
-   * spends from already. Under the shared lock of the descriptor's watch rows, which the delete of an imported seed
-   * takes exclusively, so wallet-api never misses a fixed wallet address linked in the meantime (README, "Wallets").
+   * spends from already. An address another account owns by the binding of a device account is linked: the descriptor's
+   * account sees it and cannot prepare from it (README, "Hardware wallets"). Under the shared lock of the descriptor's
+   * watch rows, which the delete of an imported seed takes exclusively, so wallet-api never misses a fixed wallet
+   * address linked in the meantime (README, "Wallets").
    */
   async addDerived(descriptorId: string, rows: readonly NewWatchedAddress[], next: [number, number]): Promise<void> {
     await this.db.transaction(async (tx) => {
@@ -263,7 +265,8 @@ export class BitcoinStore {
            SELECT $1::text, $2::text, $3::uuid, $4::uuid, $5::smallint, $6::integer, $7::text
            WHERE NOT EXISTS (
              SELECT 1 FROM "btc_address_owner" o
-             WHERE o."blockchain" = $1::text AND o."address" = $2::text AND o."wallet_account_id" IS DISTINCT FROM $3::uuid)
+             WHERE o."blockchain" = $1::text AND o."address" = $2::text AND o."wallet_account_id" IS DISTINCT FROM $3::uuid
+               AND o."account_wallet_id" IS NULL)
            ON CONFLICT ("blockchain", "address") DO UPDATE SET "descriptor_id" = $4, "chain" = $5,
              "derivation_index" = $6, "scripthash" = $7,
              "wallet_account_id" = COALESCE("btc_watched_address"."wallet_account_id", $3),

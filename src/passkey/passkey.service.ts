@@ -1,4 +1,4 @@
-import { HttpException, Inject, Injectable } from '@nestjs/common';
+import { HttpException, Inject, Injectable, Optional } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { randomUUID } from 'node:crypto';
 import { DataSource, EntityManager, IsNull, Not, QueryFailedError, Repository } from 'typeorm';
@@ -14,6 +14,7 @@ import { ClientKeys } from '../common/client-key.service';
 import { walletError } from '../common/wallet-error';
 import { RelyingPartyService } from '../config/relying-party.service';
 import { WalletFeatures } from '../config/wallet-features';
+import { WalletLifetimes } from '../config/wallet-lifetimes';
 import { EncryptedSecretStore } from '../encrypted-secret/encrypted-secret.store';
 import { PasskeyChallenge, PasskeyChallengePurpose } from '../entities/passkey-challenge.entity';
 import { PasskeyCredential } from '../entities/passkey-credential.entity';
@@ -30,7 +31,8 @@ import { ConfirmationTarget, challengeConfirms, confirmationChallenge } from './
 
 /**
  * Lifetime of a challenge. The WebAuthn timeout of 60 seconds is only a hint to the browser, and a platform passkey
- * sheet may stay open longer; five minutes leave room for that and for the finish request.
+ * sheet may stay open longer; five minutes leave room for that and for the finish request. The challenge of a transaction
+ * confirmation has the lifetime of the deployment instead (`WalletLifetimes`, `transactionConfirmationSeconds`).
  */
 export const CHALLENGE_TTL_SECONDS = 300;
 /**
@@ -264,7 +266,16 @@ export class PasskeyService {
     @Inject(WEBAUTHN_VERIFIER)
     private readonly verifier: WebAuthnVerifier,
     private readonly features: WalletFeatures,
+    // Provided by WalletConfigModule; a service built without it gives a confirmation the lifetime of every challenge.
+    @Optional() private readonly lifetimes?: WalletLifetimes,
   ) {}
+
+  /** The lifetime of a challenge: that of the deployment for a transaction confirmation, of either kind of account. */
+  private lifetimeSeconds(purpose: PasskeyChallengePurpose): number {
+    return purpose === 'confirm' || purpose === 'password-confirm'
+      ? (this.lifetimes?.seconds('transactionConfirmationSeconds') ?? CHALLENGE_TTL_SECONDS)
+      : CHALLENGE_TTL_SECONDS;
+  }
 
   /** `client` holds the per-client keys of the caller (`ClientKeyService`); null counts in the pool only. */
   async beginRegistration(client: ClientKeys | null, origin?: string): Promise<RegisterBeginResult> {
@@ -577,7 +588,8 @@ export class PasskeyService {
   /**
    * The begin of a transaction confirmation (feature `transactionPasskeyConfirmation`): a step-up ceremony of this
    * session whose challenge carries the digest of exactly one prepared payment (`target`, see
-   * `transaction-confirmation.ts`). It counts like a revoke challenge, under its own purpose `confirm`.
+   * `transaction-confirmation.ts`). It counts like a revoke challenge, under its own purpose `confirm`. `expiresAt` is
+   * the end of the challenge.
    */
   async beginConfirmation(
     walletAccountId: string,
@@ -585,7 +597,7 @@ export class PasskeyService {
     client: ClientKeys | null,
     target: ConfirmationTarget,
     origin?: string,
-  ): Promise<AuthenticateBeginResult> {
+  ): Promise<AuthenticateBeginResult & { expiresAt: Date }> {
     return this.beginAccountCeremony(
       'confirm',
       walletAccountId,
@@ -672,8 +684,9 @@ export class PasskeyService {
   /**
    * Stores the challenge of a transaction confirmation of an e-mail account (`challenge`, base64url: a nonce and the
    * digest of the payment, `EmailConfirmations`) under the purpose `password-confirm`, bound to the account and the
-   * session, for 5 minutes, with the limits of a revoke challenge under its own purpose (429 `ChallengeRateLimited`, 503
-   * `ChallengeLockBusy`). Answers its id. No passkey is involved: the account has none.
+   * session, for the lifetime of a transaction confirmation, with the limits of a revoke challenge under its own
+   * purpose (429 `ChallengeRateLimited`, 503 `ChallengeLockBusy`). Answers its id. No passkey is involved: the account
+   * has none.
    */
   async storePasswordConfirmation(
     walletAccountId: string,
@@ -700,7 +713,7 @@ export class PasskeyService {
     client: ClientKeys | null,
     origin?: string,
     challengeBytes?: Uint8Array<ArrayBuffer>,
-  ): Promise<AuthenticateBeginResult> {
+  ): Promise<AuthenticateBeginResult & { expiresAt: Date }> {
     const rp = this.relyingParty.assertConfigured(origin);
     const credentials = await this.credentials.findBy({ walletAccountId });
     const active = credentials.filter((credential) => !credential.revokedAt);
@@ -726,7 +739,7 @@ export class PasskeyService {
       randomUUID(),
       sessionKey,
     );
-    return { options, challengeId: stored.id };
+    return { options, challengeId: stored.id, expiresAt: stored.expiresAt };
   }
 
   /**
@@ -974,7 +987,7 @@ export class PasskeyService {
         clientKey,
         clientNetworkKey,
         sessionKey: revoke ? sessionKey : null,
-        expiresAt: new Date(now.getTime() + CHALLENGE_TTL_SECONDS * 1000),
+        expiresAt: new Date(now.getTime() + this.lifetimeSeconds(purpose) * 1000),
         usedAt: null,
       });
       return challenges.save(record);

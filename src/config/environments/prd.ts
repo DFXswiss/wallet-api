@@ -25,6 +25,11 @@ export const PrdEnvironment: EnvironmentConfig = {
     lnurl: false, // LNURL-pay and Lightning-address destinations: sync or device per LnurlHostList.reachable
     ens: false, // ENS name and reverse lookup
   },
+  // Lifetimes in seconds, settings and no switches (README.md, "Configuration").
+  walletLifetimes: {
+    transactionConfirmationSeconds: 300, // the challenge of confirm/begin: passkey and password alike
+    keyProofChallengeSeconds: 300, // the challenge a key signs to bind its registration
+  },
   // Features deployed switched off until they are released. While off, the routes of a feature answer 403
   // WalletFeatureDisabled; lastPasskeyConfirmation has no route: while off, revoke/finish revokes the last passkey.
   walletFeatures: {

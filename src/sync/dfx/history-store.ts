@@ -119,11 +119,11 @@ type SparkPaymentRow = {
  * The sync service's side of the merged history: what the matching job reads (the account's chain transactions and its
  * DFX rows) and writes (`wallet_history_entry`, `wallet_history_state`). The chain transactions of an account are those
  * of its addresses ({@link accountAddressesSql}, the address set the portfolio values): the addresses of its registered
- * descriptors that no other account owns (`btc_address_owner`, the rule of the Bitcoin routes) and the addresses it
- * asked for whose request has not lapsed (`requestLapsed`: the fixed address a wallet of the account holds never lapses),
- * once the sync service synced them after its first request (the rule of `account`),
- * so a wallet without a descriptor has a history as well. They are summed per
- * transaction, so a transfer between two of its addresses is one transaction.
+ * descriptors that no other account owns by a signed spend (`btc_address_owner`, the rule of the Bitcoin routes) and the
+ * addresses it asked for whose request has not lapsed (`requestLapsed`: the fixed address a wallet of the account holds
+ * never lapses), once the sync service synced them after its first request (the rule of `account`), so a wallet without
+ * a descriptor has a history as well. They are summed per transaction, so a transfer between two of its addresses is
+ * one transaction.
  */
 export class HistoryStore {
   /**

@@ -134,14 +134,18 @@ describe('sync schema and database roles', () => {
     );
     expect(await asRole(source, SYNC_ROLE, `DELETE FROM "btc_address_request"`)).toBe('ok');
 
-    // The owner of an address: wallet-api records the account of the first signed spend submit verified, once; nobody
-    // changes or deletes it.
+    // The owner of an address: wallet-api records the account of the first signed spend submit verified, and the proof
+    // of a key replaces it (`1799470000000-DeviceAccounts`); nobody deletes it but with its wallet, whose foreign key
+    // cascades.
     const insertOwner = `INSERT INTO "btc_address_owner" ("blockchain", "address", "wallet_account_id")
       VALUES ('BitcoinRegtest', 'bcrt1qowned', '00000000-0000-4000-8000-0000000000e1')`;
     expect(await asRole(source, API_ROLE, insertOwner)).toBe('ok');
     expect(await asRole(source, API_ROLE, 'SELECT * FROM "btc_address_owner"')).toBe('ok');
+    const moveOwner = `UPDATE "btc_address_owner" SET "wallet_account_id" = "wallet_account_id"`;
+    expect(await asRole(source, API_ROLE, moveOwner)).toBe('ok');
+    expect(await asRole(source, SYNC_ROLE, moveOwner)).toContain('permission denied');
     for (const role of [API_ROLE, SYNC_ROLE]) {
-      expect(await asRole(source, role, `UPDATE "btc_address_owner" SET "wallet_account_id" = NULL`)).toContain(
+      expect(await asRole(source, role, `UPDATE "btc_address_owner" SET "address" = 'x'`)).toContain(
         'permission denied',
       );
       expect(await asRole(source, role, `DELETE FROM "btc_address_owner"`)).toContain('permission denied');

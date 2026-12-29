@@ -522,6 +522,16 @@ describe('portfolio job (sync service)', () => {
     await run();
     expect((await holdings(A))[0].balance).toBe('1100');
     expect((await holdings(B))[0].balance).toBe('1000');
+    // An ownership by the proof of a key takes no address out of the descriptor: A still sees it.
+    const [wallet] = await source.query(
+      `INSERT INTO "account_wallet" ("wallet_account_id", "kind", "blockchain", "descriptor", "account_key")
+       VALUES ($1, 'xpub', $2, 'wpkh(key)', 'key') RETURNING "id"`,
+      [B, CHAIN],
+    );
+    await source.query(`UPDATE "btc_address_owner" SET "account_wallet_id" = $1`, [wallet.id]);
+    await run(NOW + 60);
+    expect((await holdings(A))[0].balance).toBe('1300');
+    await source.query(`DELETE FROM "account_wallet" WHERE "id" = $1`, [wallet.id]);
   });
 
   it('counts the addresses of a DFX Ultra account like those of every other descriptor', async () => {

@@ -59,6 +59,7 @@ import { SparkSwapPackage1799430000000 } from '../migrations/1799430000000-Spark
 import { SparkSendConfirmation1799440000000 } from '../migrations/1799440000000-SparkSendConfirmation';
 import { SparkLeafKey1799450000000 } from '../migrations/1799450000000-SparkLeafKey';
 import { PriceQuoteSimulated1799460000000 } from '../migrations/1799460000000-PriceQuoteSimulated';
+import { DeviceAccounts1799470000000 } from '../migrations/1799470000000-DeviceAccounts';
 
 /** Every migration, in order. The data source of the migration CLI and the tests use this list. */
 export const WALLET_MIGRATIONS = [
@@ -123,4 +124,5 @@ export const WALLET_MIGRATIONS = [
   SparkSendConfirmation1799440000000,
   SparkLeafKey1799450000000,
   PriceQuoteSimulated1799460000000,
+  DeviceAccounts1799470000000,
 ];

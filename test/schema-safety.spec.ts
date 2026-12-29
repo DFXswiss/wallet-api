@@ -35,6 +35,7 @@ const migrations = [
   'src/migrations/1799380000000-SparkSendRenew.ts',
   'src/migrations/1799390000000-SparkSendSignContext.ts',
   'src/migrations/1799460000000-PriceQuoteSimulated.ts',
+  'src/migrations/1799470000000-DeviceAccounts.ts',
 ];
 const files = [
   ...migrations,
@@ -110,6 +111,8 @@ describe('wallet schema safety', () => {
       'portfolio_total_point',
       'account_wallet',
       'account_wallet_address',
+      'account_wallet_binding',
+      'key_proof_challenge',
       'dfx_link',
       'fiat_sync_state',
       'fiat_balance',

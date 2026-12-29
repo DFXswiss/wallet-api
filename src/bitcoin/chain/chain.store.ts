@@ -77,6 +77,16 @@ const ownWalletAddress = (address: string) => `EXISTS (
   WHERE own_fixed."blockchain" = $1 AND own_fixed."wallet_account_id" = $2 AND own_fixed."address" = ${address})`;
 
 /**
+ * SQL: `address` (an SQL expression) is an address of a bound device account of the account `$2` on the blockchain `$1`
+ * (`account_wallet_binding`). Like the address of a registered descriptor it does not count toward the account's cap of
+ * requested addresses. The subquery's aliases (`own_bound`, `own_binding`) are used nowhere else.
+ */
+const ownBoundAddress = (address: string) => `EXISTS (
+  SELECT 1 FROM "account_wallet_address" own_bound
+  JOIN "account_wallet_binding" own_binding ON own_binding."wallet_id" = own_bound."wallet_id"
+  WHERE own_bound."blockchain" = $1 AND own_bound."wallet_account_id" = $2 AND own_bound."address" = ${address})`;
+
+/**
  * The LIKE pattern of the DFX Ultra descriptors (`wsh(sortedmulti(2,...))`, `src/bitcoin/ultra/`). They are wallets of
  * their own: the selectors of the single-key wallets (passkey wallet, imported seeds) never include them.
  */
@@ -113,12 +123,14 @@ export type RequestedAddress = { address: string; status: AddressRow['status']; 
  * than the wallet account `$2`. An owner submitted a transaction validly signed by the address key, a descriptor proves
  * nothing: a descriptor of one account may still be linked to an address another account owns (when the owner's signed
  * submit came after the link), and that address is not the descriptor account's. The subquery's own alias (`own_owner`)
- * is used nowhere else, so it never shadows a table of the caller.
+ * is used nowhere else, so it never shadows a table of the caller. An ownership that comes from the binding of a device
+ * account (`account_wallet_id`, ./device-account) does not count here: the descriptor's account still sees such an
+ * address, it only cannot prepare from it (`foreignAddressesOn`).
  */
 export const notOwnedByOther = (watched: string) => `NOT EXISTS (
   SELECT 1 FROM "btc_address_owner" own_owner
   WHERE own_owner."blockchain" = ${watched}."blockchain" AND own_owner."address" = ${watched}."address"
-    AND own_owner."wallet_account_id" <> $2)`;
+    AND own_owner."wallet_account_id" <> $2 AND own_owner."account_wallet_id" IS NULL)`;
 
 /**
  * SQL: `address` (a column of the caller) is an address of the account's own registered descriptors, derived by the
@@ -165,7 +177,8 @@ export async function newAddressRequests(
  * writes nothing when the account's new requests would take it over `cap` addresses of the blockchain requested within
  * the last `REQUESTED_ADDRESSES_WINDOW_DAYS` (counted from the last request). The count is the account's own
  * (`btc_address_request`): every address it asks for counts, whether or not another account or a descriptor has it
- * watched already; only the addresses of its own registered descriptors do not count. It also answers `undefined` and
+ * watched already; only the addresses of its own registered descriptors and of its bound device accounts do not count.
+ * With `cap` null (the addresses of a bound device account) neither this cap nor the next one applies. It also answers `undefined` and
  * writes nothing when the new requests would take the requests of all accounts waiting for their first sync over
  * `MAX_WAITING_REQUESTS` and one of them is the account's; that count reads requests and sync times only, never an
  * owner (`btc_address_owner`). So, for an address no descriptor of the account derives, neither the refusal nor the
@@ -186,15 +199,15 @@ export async function requestWatchedAddresses(
   blockchain: string,
   walletAccountId: string,
   addresses: readonly string[],
-  cap: number,
+  cap: number | null,
 ): Promise<RequestedAddress[] | undefined> {
   const sorted = [...addresses].sort();
   await runner.query(LOCK_ACCOUNT_REQUESTS, [blockchain, walletAccountId]);
   const fresh = await newAddressRequests(runner, blockchain, walletAccountId, sorted);
-  if (fresh.length > 0) {
+  if (fresh.length > 0 && cap !== null) {
     const [counts] = await runner.query(
       `SELECT count(*) AS "requested" FROM "btc_address_request" r
-       WHERE ${current('$3')} AND NOT ${ownDescriptorAddress('r."address"')}`,
+       WHERE ${current('$3')} AND NOT ${ownDescriptorAddress('r."address"')} AND NOT ${ownBoundAddress('r."address"')}`,
       [blockchain, walletAccountId, REQUESTED_ADDRESSES_WINDOW_DAYS],
     );
     if (number(counts.requested) + fresh.length > cap) {

@@ -52,7 +52,9 @@ may read); wallet-api inserts requests and renews their times only, and detaches
 from the descriptors of an imported seed it deletes (an expired request
 starts again with a new `first_requested_at`, except the kept request of a fixed address of the account's own wallet). wallet-api records the owner of an address once, the account whose
 submit of a signed spend of it passed the signature check first (`btc_address_owner`); the sync service only reads it,
-and nobody changes or deletes it. The one-time migration `ProvenAddressOwner1798480000000` deleted the owner rows of
+and nobody changes or deletes it, except a proof of the key: the binding of a device account (README.md, "Hardware
+wallets") sets its account as the owner with `account_wallet_id`, in place of any other, and such a row goes with the
+wallet. The one-time migration `ProvenAddressOwner1798480000000` deleted the owner rows of
 the earlier rule (the first account that asked) unless a transaction of their account that spends from the address has
 the status `broadcast` or `confirmed` (`btc_outgoing_transaction`). These statuses follow the txid, not the stored
 witness: the broadcaster counts the node's "already known" answers as broadcast, and the chain sync sets them when a
@@ -544,7 +546,8 @@ the payment is in a block`, change `superseded`), instead of when the node refus
   ones follow the last used one, and sets `scanned_at` once all of them are synced. An address wallet-api added before
   is linked to its descriptor, unless another wallet account owns it (`btc_address_owner`, the account that submitted
   a signed spend of it first): such an address is neither added nor linked, since a descriptor proves no control of
-  its keys.
+  its keys. An owner by a binding (`account_wallet_id`) does not count here: the other account goes on seeing the address
+  and only cannot prepare from it.
 - The tip and an address write of a blockchain never run at the same time, so a rollback never interleaves with an
   address write.
 
@@ -583,8 +586,8 @@ asset of one source, so nothing is counted twice. Each value is a column per cur
 
 **Sources.** `chain` (`bitcoin-portfolio-source.ts`): per Bitcoin blockchain on which the account registered a
 descriptor or asked for an address, one holding of BTC (`<blockchain>:BTC`) over the addresses of its descriptors
-(the `wsh(` descriptors of its DFX Ultra accounts included; without the addresses another account owns,
-`btc_address_owner`) and the addresses it asked for whose request has not lapsed (`requestLapsed`: not expired, or a
+(the `wsh(` descriptors of its DFX Ultra accounts included; without the addresses another account owns by a signed
+spend, `btc_address_owner`) and the addresses it asked for whose request has not lapsed (`requestLapsed`: not expired, or a
 fixed address a wallet of the account holds, `account_wallet_address`), each address once. Its current balance is the
 confirmed plus unconfirmed balance of the addresses;
 its history is the net change per confirmed transaction of these addresses together (a transaction between two of

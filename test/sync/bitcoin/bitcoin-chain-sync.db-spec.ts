@@ -1124,6 +1124,36 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       });
     });
 
+    // README.md of wallet-api, "Hardware wallets": the proof of the key moves the ownership; the account of the
+    // descriptor goes on watching.
+    it('links an address another account owns by a proof of its key', async () => {
+      const [holder, registrant] = ['00000000-0000-4000-8000-0000000000a7', '00000000-0000-4000-8000-0000000000a8'];
+      await source.query(`INSERT INTO "wallet_account" ("id") VALUES ($1), ($2) ON CONFLICT DO NOTHING`, [
+        holder,
+        registrant,
+      ]);
+      const wallet = await one(
+        `INSERT INTO "account_wallet" ("wallet_account_id", "kind", "blockchain", "descriptor", "account_key")
+         VALUES ($1, 'xpub', 'BitcoinRegtest', $2, 'key') RETURNING "id"`,
+        [holder, account.descriptor],
+      );
+      const address = account.address(0, 0);
+      await source.query(
+        `INSERT INTO "btc_address_owner" ("blockchain", "address", "wallet_account_id", "account_wallet_id")
+         VALUES ('BitcoinRegtest', $1, $2, $3)`,
+        [address, holder, wallet.id],
+      );
+      const descriptor = await one(
+        `INSERT INTO "btc_wallet_descriptor" ("blockchain", "wallet_account_id", "descriptor", "account_key")
+         VALUES ('BitcoinRegtest', $1, $2, ${fixtureAccountKeySql('$2')}) RETURNING "id"`,
+        [registrant, account.descriptor],
+      );
+      await connect();
+      await sync.syncAddresses();
+      expect(await watched(address)).toMatchObject({ descriptor_id: descriptor.id, chain: 0, derivation_index: 0 });
+      await source.query(`DELETE FROM "account_wallet" WHERE "id" = $1`, [wallet.id]);
+    });
+
     it('extends the gap at most MAX_GAP_ROUNDS times per run, then triggers itself', async () => {
       await addDescriptor();
       const addresses = Array.from({ length: GAP * (MAX_GAP_ROUNDS + 2) }, (_, index) => account.address(0, index));

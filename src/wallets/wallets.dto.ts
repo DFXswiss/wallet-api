@@ -245,6 +245,53 @@ export class WalletAddressDto {
 
   @ApiProperty()
   syncing: boolean;
+
+  @ApiPropertyOptional({
+    description:
+      'Only in an xpub wallet: whether the account sees a transaction of the address, in the mempool or in a block.',
+  })
+  used?: boolean;
+}
+
+export class ReceiveAddressDto {
+  @ApiProperty({ description: 'The index of the address on chain 0.' })
+  index: number;
+
+  @ApiProperty()
+  address: string;
+}
+
+export class DeviceBindingDto {
+  @ApiProperty({ description: 'Whether a proof of the key bound the wallet to this wallet account.' })
+  bound: boolean;
+}
+
+export class DeviceChallengeDto {
+  @ApiProperty({ format: 'uuid' })
+  challengeId: string;
+
+  @ApiProperty({
+    description: 'The text the hardware wallet signs: `DFX Web Wallet key proof <checksum> <nonce>`.',
+    example: 'DFX Web Wallet key proof 8zl0zxma 00112233445566778899aabbccddeeff',
+  })
+  message: string;
+
+  @ApiProperty({ description: 'ISO 8601.' })
+  expiresAt: string;
+}
+
+export class DeviceProofRequestDto {
+  @ApiProperty({ format: 'uuid' })
+  @IsString()
+  challengeId: string;
+
+  @ApiProperty({
+    description:
+      'The Bitcoin signed message over `message` in the compact 65-byte form, base64, by the P2WPKH key at ' +
+      '`<account path>/0/0`.',
+  })
+  @IsString()
+  signature: string;
 }
 
 export class WalletSecretDto {
@@ -294,6 +341,22 @@ export class WalletDto {
     description: 'The fixed addresses of a private-key, address, or xpub wallet.',
   })
   addresses: WalletAddressDto[];
+
+  @ApiPropertyOptional({
+    type: ReceiveAddressDto,
+    nullable: true,
+    description: 'Only an xpub wallet: the next receive address; null with the reason in receiveMissing.',
+  })
+  receive?: ReceiveAddressDto | null;
+
+  @ApiPropertyOptional({ enum: ['scanning', 'address-cap', 'sync-error'], nullable: true })
+  receiveMissing?: string | null;
+
+  @ApiPropertyOptional({
+    type: DeviceBindingDto,
+    description: 'Only an xpub wallet that can be a device account (README.md "Hardware wallets").',
+  })
+  device?: DeviceBindingDto;
 
   @ApiProperty({ type: WalletSecretDto, nullable: true })
   secret: WalletSecretDto | null;

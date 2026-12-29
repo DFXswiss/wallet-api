@@ -79,7 +79,8 @@ const accountKeysSql = (filter: string, fiat: boolean, nowParam: string, spark: 
     SELECT d."wallet_account_id", false, concat_ws(',', 'w', w."blockchain", w."address", w."status",
       extract(epoch FROM w."synced_at"), w."confirmed_balance", w."unconfirmed_balance",
       EXISTS (SELECT 1 FROM "btc_address_owner" o WHERE o."blockchain" = w."blockchain"
-              AND o."address" = w."address" AND o."wallet_account_id" <> d."wallet_account_id"))
+              AND o."address" = w."address" AND o."wallet_account_id" <> d."wallet_account_id"
+              AND o."account_wallet_id" IS NULL))
     FROM "btc_wallet_descriptor" d JOIN "btc_watched_address" w ON w."descriptor_id" = d."id"
     WHERE d."wallet_account_id" ${filter}
     UNION ALL

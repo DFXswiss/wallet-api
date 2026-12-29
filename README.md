@@ -101,6 +101,10 @@ Optional variables:
   Unset or empty: no profile. Any other value stops boot (`WALLET_LOC_PROFILE must be dev or stg`), and so does any
   value on `dev`, `stg`, or `prd` (`WALLET_LOC_PROFILE is allowed only when ENVIRONMENT is loc`): a hosted environment
   never runs with a profile.
+- `WALLET_CONFIRMATION_LIFETIME_SECONDS` and `WALLET_KEY_PROOF_LIFETIME_SECONDS` (`loc` only): the lifetimes of a
+  transaction confirmation and of the challenge of a key proof in whole seconds, 10 to 3600, for a local or isolated
+  stack that wants to see one expire. Unset or empty: the value of `walletLifetimes` below. Any other value stops boot,
+  and so does any value on `dev`, `stg`, or `prd`.
 - `PORT`: listening port, default `3000`.
 - `PASSKEY_RP_ID` and `PASSKEY_ORIGIN`: the WebAuthn relying party pair. Passkey routes return 503 until it is valid.
 - `PASSKEY_LOCAL_ORIGIN` (`stg` and `dev` only): a second relying party for the app run on a developer's machine
@@ -140,6 +144,11 @@ wallet-api does not read `WALLET_PRICE_URL`, `WALLET_PRICE_HOSTS`, `WALLET_PRICE
 routes answer from `price_quote` and `price_point`, receipts read `price_tick` first. On `prd` the sync service asks
 CoinGecko through the price proxy (DFXswiss/pricing-proxy), which alone holds the CoinGecko key. On `dev` and `stg`
 without these variables it fills the tables with simulated prices (docs/sync-service.md, "Price simulator").
+
+The section `walletLifetimes` of `src/config/environments/<env>.ts` holds two settings in whole seconds, no switches:
+`transactionConfirmationSeconds`, the lifetime of the challenge of `confirm/begin` for a passkey and an e-mail account
+alike (section "Transaction confirmation"; a Spark send takes the same), and `keyProofChallengeSeconds`, the lifetime of
+the challenge of a device account (section "Hardware wallets"). Both are 300 in every environment.
 
 The HTTP server listens on `PORT` (default `3000`). Every public route has the path prefix `/v1/wallet`.
 
@@ -455,11 +464,14 @@ field or value of a route that stays on refuses it while off as named below, wit
   `POST /v1/wallet/bitcoin/:blockchain/prepare` (section "`POST prepare`"), both from the stored prices. While it is
   off, the route answers 403 `WalletFeatureDisabled` before its query is checked, and prepare reads no price and
   answers exactly as before the feature.
-- `hardwareWallets`: `bip32Derivation: true` of `POST /v1/wallet/bitcoin/:blockchain/prepare` (section "Hardware
-  wallets"). While it is off, `bip32Derivation: true` answers 403 `WalletFeatureDisabled` after the family check, the
-  session check, the JSON type check, and the prepare budget (429 `PrepareRateLimited`), before every check of the
-  payment and before any database read of it; a prepare without it, or with `false`, is the same as
-  before the feature.
+- `hardwareWallets`: `bip32Derivation: true` and `importId` of `POST /v1/wallet/bitcoin/:blockchain/prepare`, and the
+  two routes that bind a device account, `POST /v1/wallet/wallets/:id/device/challenge` and
+  `POST /v1/wallet/wallets/:id/device`, which need `walletManagement` as well (section "Hardware wallets"). While it is
+  off, the two routes answer 403 `WalletFeatureDisabled` before the session check, and `bip32Derivation: true` or an
+  `importId` answers it after the family check, the session check, the JSON type check, and the prepare budget (429
+  `PrepareRateLimited`), before every check of the payment and before any database read of it; a prepare without
+  either, or with `bip32Derivation: false`, is the same as before the feature. A binding made while it was on stays: the
+  wallet list still answers it, the wallet can be removed, and its coins move again once the feature is on.
 - `lastPasskeyConfirmation`: `POST /v1/wallet/revoke/finish` refuses the last active passkey without `confirmLast`
   (the revocation notes of the passkey routes, measure M-05). It has no route of its own; while it is off, the last
   passkey is revoked as any other. The app's full-stack E2E (DFXswiss/app,
@@ -2091,6 +2103,9 @@ Request:
 - `addresses`: the wallet addresses whose UTXOs may be spent, 1 to 50; duplicates are merged. Each must belong to the
   wallet account (see below).
 - `changeAddress`: a P2WPKH address on the network.
+- `importId`, in place of `addresses` and `changeAddress` and only with `bip32Derivation: true`: the id of a bound device
+  account (section "Hardware wallets", "A payment of a device account"). This service then spends the coins of all of the
+  wallet's addresses and chooses the change address. Feature `hardwareWallets`, as `bip32Derivation` below.
 - `destination`: a P2PKH, P2SH, P2WPKH, P2WSH, or P2TR address on the network.
 - `amount`: integer sats as a decimal string, or `"max"`.
 - Exactly one of `feeRate` (`fast`, `normal`, `slow`) and `feeRateSatPerVb` (sat/vB in steps of 0.1, 0.1 to 1000;
@@ -2109,7 +2124,8 @@ Request:
   then carries `packageFee` (`fee`, the sats of `fee` added for them; `ancestorCount`; `ancestorVsize`, the vB they
   pay for), and `fee` is `feeRate × vsize + changeAddedToFee + packageFee.fee`. More than 25 transactions or 101 kvB in
   the ancestor set (Bitcoin Core's default policy) answers 422 `TooManyUnconfirmedAncestors`.
-- `allowOwnDestination` (default `false`): allow a destination that is one of `addresses` or `changeAddress`.
+- `allowOwnDestination` (default `false`): allow a destination that is one of `addresses` or `changeAddress`, or with
+  `importId` any address of the wallet.
 - `bip32Derivation` (default `false`): for a hardware wallet, add the BIP-32 derivation of every input and of the change
   output to the PSBT (section "Hardware wallets"). Feature `hardwareWallets`: while it is off, `true` answers 403
   `WalletFeatureDisabled` before every check below and before any database read of the payment; the family check, the
@@ -2139,7 +2155,8 @@ of the addresses (`btc_utxo`), their previous transactions (`btc_transaction`), 
 wallet account must be allowed to spend from each of `addresses`:
 
 - An address with an owner (`btc_address_owner`) is its owner's only. The owner is the first account whose `submit` of
-  a payment with an input of that address passed the signature check: it presented a transaction validly signed by
+  a payment with an input of that address passed the signature check, unless a proof of the key says otherwise (the next
+  point): it presented a transaction validly signed by
   the address key (which is not always a proof that it holds the key, see "What remains"). Asking for an address (`account`, `balance-history`, or `prepare`), naming it as `changeAddress`, and a
   prepare (refused or not) make no account its owner. Ownership is durable: it survives the sync service's expiry of
   the address. The owner decides also when a descriptor of another account derives the address, since a descriptor
@@ -2150,6 +2167,12 @@ wallet account must be allowed to spend from each of `addresses`:
   account from the address has the status `broadcast` or `confirmed` (these follow the txid, so this shows a
   transaction with that txid and the key's signature reached the network, not that the account holds the key); all API containers of the earlier image must be stopped before it runs (deploy
   condition and what happens otherwise: docs/sync-service.md).
+- An address of a bound device account (section "Hardware wallets") is the account's that proved the key, now and for
+  every address the wallet derives later. The proof goes ahead of all other rules here: it replaces an owner by a
+  submitted payment, and an account that asked for the address or registered a descriptor that derives it cannot
+  prepare from it any more. Such an account still sees the address, and what it had prepared from it is released when
+  the proof binds. A payment is stored only after this was checked under the spend lock, whichever route prepares it
+  (`prepare`, a cancellation, a speed-up, a child).
 - An address without owner that a registered descriptor (`POST descriptor`) derives is the descriptor's account's
   only. The sync service does not derive or link an address that another account owns into a descriptor, so
   registering another wallet's public descriptor does not take over the addresses that wallet has spent from.
@@ -2161,7 +2184,8 @@ descriptor of the caller derives, the first answer of prepare does not tell whet
 after one sync pass it does, and for an address of the caller's own descriptor it does at once (see "What remains"
 below).
 
-What remains: a descriptor proves nothing yet, and an address is claimed only once its key holder has submitted a
+What remains concerns every address that no proof of its key binds (a device account has none of it): a descriptor
+proves nothing, and such an address is claimed only once its key holder has submitted a
 payment from it. Until then any account that asked for an unclaimed address may prepare from it and so reserve its
 outputs for the life of the prepared payment (10 minutes, again and again; it cannot sign them), a descriptor
 registered by another account takes it (its key holder's next prepare is then refused; a payment the key holder
@@ -2181,9 +2205,8 @@ outside this service (the same seed in another wallet) after a few prepares (abo
 transaction is publicly visible and its inputs still count as unspent here, and then submit the holder's signed
 transaction. It becomes the owner of the input
 addresses for good and the key holder's prepare is refused. This needs the exact shape to match; a payment sent through
-wallet-api is not affected, since the holder's own submit claims first. Closing these needs a proof of key possession
-before the first spend (a signature over a challenge of this service by the address or descriptor key), which needs
-support of the device. The DFX Web Wallet
+wallet-api is not affected, since the holder's own submit claims first. A proof of the key before the first spend closes
+these, as a device account gives it; the wallets of a passkey, a seed, or a private key have none. The DFX Web Wallet
 registers no descriptor yet and sends its receive addresses, which it asks `account` about before it shows or spends
 them; its first payment from an address claims it. It answers 409
 `AccountSyncPending` while one of `addresses` is not synced yet (new, not synced since the wallet account first
@@ -2485,8 +2508,11 @@ prepared by their own routes and queued by `POST submit`, each with a confirmati
    `SHA-256("dfx-wallet-transaction-confirmation:v1\n" + blockchain + "\n" + prepareId + "\n" + txid)` (lower-case
    `prepareId` and `txid`, base64url as a whole), so the passkey signs client data that commits to the prepared payment
    itself; the txid commits to every input and output (destination, amount, change and fee). The challenge is bound to
-   the account and the session of the request, lives 5 minutes, and counts like a revocation challenge (per session and
-   account) under its own purpose `confirm`. Errors: 403 `WalletFamilyDisabled`, 403 `WalletFeatureDisabled` while the
+   the account and the session of the request, lives as long as `transactionConfirmationSeconds` of `walletLifetimes`
+   says (section "Configuration", 5 minutes), and counts like a revocation challenge (per session and
+   account) under its own purpose `confirm`. The answer of a passkey account names its end as `expiresAt` (ISO 8601), so
+   a client that waits for a hardware wallet asks for a new one in time; the answer of an e-mail account has no
+   `expiresAt`, and its challenge lives as long. Errors: 403 `WalletFamilyDisabled`, 403 `WalletFeatureDisabled` while the
    feature is off (before the session check and any database access), 401 without a valid session, 404
    `EsploraNotConfigured`, 404 `PrepareNotFound`, 404 `PasskeyCredentialNotFound` (no active passkey), 409
    `PrepareAlreadySubmitted`, 409 `ConfirmationKeyMissing` (an e-mail account without a stored confirmation key: it
@@ -3050,28 +3076,31 @@ the session check and the body. Each one answers from the database only.
 ## Hardware wallets
 
 A Ledger, Trezor, or BitBox02 holds the seed and signs on the device; the private keys never leave it and never reach
-this service. To this service a hardware wallet is a watch-only wallet: the device exports its public account key once,
-the app registers it, and every payment goes through the same `prepare` and `submit` as the DFX Web Wallet's own wallet, with
-`bip32Derivation: true` (feature `hardwareWallets`, section "Features"). Send, and buy, sell, and swap, which pay the
+this service. The device exports its public account key once, the app registers it, and every payment goes through the
+same `prepare` and `submit` as the DFX Web Wallet's own wallet, with `bip32Derivation: true` (feature `hardwareWallets`,
+section "Features"). An account key is registered in one of two ways: as an `xpub` wallet that a proof of the key binds,
+a device account (below), or with the descriptor route. Send, and buy, sell, and swap, which pay the
 deposit address that DFX gives as the `destination`, all use this one path; receive uses the addresses the sync service
 derives from the registered key.
 
 What the service needs from the device, once: the BIP-84 account key with its origin, as the descriptor
 `wpkh([fingerprint/84h/coin h/account h]xpub/<0;1>/*)` (`tpub` on the test networks): the master key fingerprint and the
 account extended public key at `m/84'/coin'/account'` (Ledger: `getMasterFingerprint` and `getExtendedPubkey`; Trezor:
-`getPublicKey`; BitBox02: `rootFingerprint` and `btcXpub`). It is registered with `POST descriptor` (section "`POST
-descriptor`"); the origin is required there, so every address the sync service derives from it has a known fingerprint
-and path. A private key, an `xprv`, or a seed is refused there and accepted nowhere else; `prepare` drops unknown fields
+`getPublicKey`; BitBox02: `rootFingerprint` and `btcXpub`). A device account is registered as an `xpub` wallet
+(`POST /v1/wallet/wallets/descriptor` or `/xpub`, section "Wallets"), which needs the origin to become one; the other way
+is `POST descriptor` (section "`POST descriptor`"), where the origin is required, so every address the sync service
+derives from it has a known fingerprint and path. A private key, an `xprv`, or a seed is refused there and accepted nowhere else; `prepare` drops unknown fields
 and stores nothing of them.
 
 What the device gets: the PSBT of `prepare` with `bip32Derivation: true`. Every input carries `witnessUtxo`,
 `nonWitnessUtxo` (so the device checks the amount against the previous transaction), and `bip32Derivation`: its
 compressed public key with the master fingerprint and the full path `m/84'/coin'/account'/chain/index`. The change
 output carries its derivation the same way, so the device recognises it as its own and shows only the destination as
-the payment; the destination never carries one. The derivation comes from the stored descriptor and the stored `chain`
+the payment; the destination never carries one. The derivation comes from the stored descriptor or the account key of a
+bound `xpub` wallet and the stored `chain`
 and index of each address, and each one is checked by deriving the address again from the public account key. All
-inputs and the change must come from one registered descriptor of the account (one account on the device); else 422
-`DerivationUnknown`. Use a change address of the change chain (`/1/*`): devices treat an address of the receive chain
+inputs and the change must come from one registered descriptor or one bound wallet of the account (one account on the
+device); else 422 `DerivationUnknown`. Use a change address of the change chain (`/1/*`): devices treat an address of the receive chain
 as their own address, but some show it like a payment. A standard single-key BIP-84 account needs no registered wallet
 policy on a Ledger (its default policy `wpkh(@0/**)`), nor any setup on Trezor or BitBox02.
 
@@ -3084,10 +3113,58 @@ each input's key.
 Without `bip32Derivation`, or with `false`, the answer is the same as before the feature: no derivation in the PSBT, and
 the DFX Web Wallet's own wallet signs by address as before.
 
-Registration today is the descriptor route: a hardware wallet registered with `POST descriptor` without `importId`
-counts as a descriptor of the DFX Web Wallet's own wallet for `account` and `balance-history` without `addresses`. Follow-up: once the
-wallet management with watch-only `xpub` wallets is on `develop`, an `xpub` wallet becomes the registration of a
-hardware wallet, and the derivation read of `prepare` also takes the derived addresses of such a wallet.
+**A device account** is an `xpub` wallet whose key proved itself. Until then the wallet is watch-only, whoever registered
+it. It can be one when its account descriptor is `wpkh` of a key at the BIP-84 account path of its network with a real
+master fingerprint; the wallet list then carries `device: { bound }`. The proof takes two routes, both of the features
+`walletManagement` and `hardwareWallets`, both a write of the wallets' budget (429 `WalletsRateLimited`):
+
+- `POST /v1/wallet/wallets/:id/device/challenge` (no body): 200 with `{ challengeId, message, expiresAt }`. `message` has
+  one fixed form, `DFX Web Wallet key proof <checksum> <nonce>`: the eight characters of the checksum of the wallet's
+  descriptor and 32 lower-case hexadecimal characters. It is no text of a sign-in, and the device shows it. The
+  challenge belongs to this wallet account, this blockchain, and this registration, binds once, and lives as long as
+  `keyProofChallengeSeconds` of `walletLifetimes` says (section "Configuration", 5 minutes). An account holds at most five
+  open ones over all of its wallets; the sixth answers 429 `ProofRateLimited` with `Retry-After` until the first expires.
+- `POST /v1/wallet/wallets/:id/device`: `{ challengeId, signature }`, the Bitcoin signed message over `message` by the
+  P2WPKH key at `<account path>/0/0`, in the compact 65-byte form as base64. This service derives that public key from the
+  registered account key and recovers the signer from the signature; the header may be the one of any compressed key (31
+  to 42). 200 with the `Wallet`. 400 `ProofInvalid` for a wrong signature and for a challenge that is unknown, expired,
+  used, or of another account or wallet; a wrong signature leaves the challenge usable for the right one.
+
+Both answer 404 `WalletNotFound` for an id the account does not hold, 409 `WalletNotDeviceAccount` for a wallet that can be
+no device account (another kind, another script type or path, a key without its origin), and 403 `WalletFamilyDisabled` or
+`WalletNetworkDisabled` while its network is off. The binding takes the spend lock of the blockchain, so 503
+`SpendLockBusy` with `Retry-After` is possible.
+
+What the proof changes, in one database transaction: the wallet is bound to the account (`account_wallet_binding`; a key
+is bound to one wallet account at a time), and the account owns every address the wallet derives, now and later, in
+place of any other owner and ahead of every other account that asked for one or registered a descriptor (section "`POST
+prepare`"). The payments another account had prepared from them are released (`submit` answers 410 `PrepareExpired`). In
+the wallet list the wallet is no longer watch-only: `watchOnly` false, `spendableScriptTypes` `["wpkh"]`,
+`readOnlyReason` null. Its addresses no longer count toward the account's cap of requested addresses, so the cap never
+hides a coin of it. When the key was bound to another wallet account, the binding and the ownership move, the earlier
+account's prepared payments are released, and its wallet stays, watch-only. A later proof of the earlier account moves
+it back. A wallet that is bound already stays as it is after another proof.
+
+**A payment of a device account** names the wallet: `POST prepare` with `importId`, `bip32Derivation: true`, and neither
+`addresses` nor `changeAddress` (any other combination answers 400 `WalletSelectorInvalid`). It spends the coins of all
+addresses of the wallet, whose gap it fills up first, and carries the derivation of every input and of the change. Its
+change address is the first one of the change chain that has no transaction and is in no live prepared, queued, or
+broadcast payment, chosen under the spend lock. As for given addresses, it waits until every address is synced (409
+`AccountSyncPending` with `Retry-After`), except those the sync service reads no more for their long history: these are
+left out, and their coins are not spent. A new payment of the wallet releases the account's earlier prepared one from the
+same addresses. 400 `ImportIdInvalid` for an id that is no UUID, 404 `WalletNotFound` for a wallet the account does not
+hold on this blockchain, 409 `ProofRequired` for
+one that is not bound (any more). `walletManagement` does not decide here, so switching it off strands no coins.
+
+**Removal.** `POST /v1/wallet/wallets/:id/delete` answers 409 `WalletPaymentPending` while a payment of a bound wallet is
+prepared and can still be submitted, or is queued. Else it ends the binding and the ownership and deletes the wallet with
+its addresses. The coins stay on the chain: whoever registers the key next starts without a proof.
+
+A password account binds, pays, and removes exactly like a passkey account: the device signs the proof and the payment,
+and no step uses the account's own seed.
+
+The descriptor route stays: a hardware wallet registered with `POST descriptor` without `importId`
+counts as a descriptor of the DFX Web Wallet's own wallet for `account` and `balance-history` without `addresses`.
 
 Device access from the web (the app is a PWA in the browser):
 
@@ -3593,12 +3670,13 @@ addresses, and extended public keys; several wallets per account). The kinds:
   name inside the ciphertext). Only its public key arrives in plaintext; this service derives and watches its
   addresses: P2WPKH, P2TR (key path, BIP-86 tweak), P2SH-P2WPKH, and P2PKH of a compressed key, P2PKH only of an
   uncompressed one, each with its single-key descriptor (`wpkh(K)`, `tr(X)`, `sh(wpkh(K))`, `pkh(K)`).
-- `xpub`: an account extended public key, watch-only. This service derives its addresses from the account descriptor
+- `xpub`: an account extended public key, watch-only until a proof of its key binds it as a device account (section
+  "Hardware wallets"). This service derives its addresses from the account descriptor
   (pure computation) and keeps 20 unused ones after the last used one on each chain (receive and change), as the sync
   service does for a registered descriptor (an address counts as used once the account sees its transaction, after its
   first sync for the account); the wallet list, `POST account`, and `POST balance-history` add the missing
-  ones as far as the account's 1000 requested addresses allow. It registers no descriptor (`POST descriptor`): a
-  watch-only key reserves nothing, so any number of accounts may watch the same key, nobody learns that another account
+  ones, for a watch-only one as far as the account's 1000 requested addresses allow. It registers no descriptor
+  (`POST descriptor`): a watch-only key reserves nothing, so any number of accounts may watch the same key, nobody learns that another account
   holds it, and its holder registers and spends it as before.
 - `address`: 1 to 50 addresses of any standard type, watch-only.
 
@@ -3639,10 +3717,25 @@ candidate check take a read, every other route a write, and a candidate check th
   `WalletFamilyDisabled`, 404 `EsploraNotConfigured`). The `xpub` wallets are topped up whatever the filter. A
   `Wallet` is `{ id, kind, createdAt, blockchains, watchOnly, spendableScriptTypes, readOnlyReason, syncState,
 descriptor, descriptors: [{ descriptorId, blockchain, descriptor, scriptType, scannedAt }], addresses: [{ blockchain,
-address, scriptType, descriptor, chain, index, syncing }], secret }`.
+address, scriptType, descriptor, chain, index, syncing }], secret }`; an `xpub` wallet carries `receive`,
+  `receiveMissing`, and `used` in each address as well, and `device` where it can be a device account.
+  - `receive` of an `xpub` wallet is its next receive address, `{ index, address }`: chain 0 at the first index after the
+    highest one with a transaction, 0 without one. A transaction counts once the sync service has seen it for the account,
+    in the mempool or in a block, also at an index whose address another wallet of the account holds; after a payment
+    that was replaced or dropped the index goes back. It is null where none can be named, and `receiveMissing` says why
+    (null otherwise): `scanning` until the first scan ended, that is until the 20 addresses after the last used one of
+    chain 0 were synced for the first time (stored in `account_wallet.scanned_at`; a gap that grows later does not bring
+    it back); `address-cap` for a watch-only wallet whose next address the account's cap of requested addresses stops;
+    `sync-error` when the sync service could not read one of the addresses from that index on, or reads one no more for
+    its long history, and while the wallet's network is switched off. For a watch-only wallet a failed read of an address
+    the account does not see yet counts as unread, as in `syncState`.
+  - `used` in each address of an `xpub` wallet: whether the account sees a transaction of it. Other wallets carry none of
+    these fields.
+  - `device` is `{ bound }` for an `xpub` wallet that can be a device account (section "Hardware wallets"); absent for
+    every other one, and while its network is switched off.
   - `spendableScriptTypes` is `["wpkh"]` where `POST prepare` can spend the wallet's coins (the device signs P2WPKH
-    inputs only), else empty. `readOnlyReason` is null when every address and descriptor of the wallet is P2WPKH,
-    `WatchOnly` for `xpub` and `address`, and `ScriptTypeNotSpendable` when the wallet has addresses or descriptors of
+    inputs only), a bound device account included, else empty. `readOnlyReason` is null when every address and
+    descriptor of the wallet is P2WPKH, `WatchOnly` for `address` and an `xpub` wallet that is not bound, and `ScriptTypeNotSpendable` when the wallet has addresses or descriptors of
     other script types, whatever their coins: those coins are shown and not spent (the device moves them with another
     wallet until spending of those types is built).
   - `syncState`: `none` (no descriptor and no address yet), `syncing` (a descriptor not scanned, or an address of a
@@ -3738,8 +3831,12 @@ scriptType, descriptor, state, txCount, balance: { confirmed, unconfirmed, total
   like every field it must not look like a secret (400 `PlaintextSecretRefused`). The DFX Web Wallet's own wallet, a `seed`, and a
   `private-key` wallet of the account answer 409 `WalletNameNotSupported`; another account's id answers 404
   `WalletNotFound` like an unknown one. A write of the account's budget.
+- `POST /v1/wallet/wallets/:id/device/challenge` and `POST /v1/wallet/wallets/:id/device` (feature `hardwareWallets` as
+  well; 403 `WalletFeatureDisabled` while either is off): the proof that binds an `xpub` wallet as a device account,
+  section "Hardware wallets".
 - `POST /v1/wallet/wallets/:id/delete`: 204. Deletes a wallet of the account with its rows: an `address` or `xpub`
-  wallet with its addresses (the account's requests of them stay and expire as usual), a `private-key` wallet or a
+  wallet with its addresses (the account's requests of them stay and expire as usual), a bound `xpub` wallet also with its
+  binding and the ownership of its addresses (409 `WalletPaymentPending` while a payment of it is prepared or queued), a `private-key` wallet or a
   `seed` with its ciphertext, slots, addresses, and descriptors (refused while one of its payments is live, as for the
   imported seeds). Another account's id answers like an unknown one.
 
@@ -3749,13 +3846,14 @@ answers from its fixed addresses of the blockchain (`scriptType` narrows them). 
 with no balance, until the sync service synced it after the account first asked for it, never as a confirmed zero. The
 account's request of a fixed address is kept while a wallet holds it: it never expires, never starts again after a
 pause, and never counts as a new request against the caps, and the sync service never stops watching the address
-(docs/sync-service.md), like the addresses of a descriptor. When the cap stops the top-up of an `xpub` wallet,
+(docs/sync-service.md), like the addresses of a descriptor. When the cap stops the top-up of a watch-only `xpub` wallet,
 `POST account` and `POST balance-history` of it answer 409 `TooManyAddresses` instead of an answer that would miss
 coins.
 
 Spending: `prepare` spends the P2WPKH coins of a `private-key` wallet as that wallet (the payment and its outgoing
 transaction carry the wallet's id, and `outgoing` of `POST account` with its `importId` lists them). An address the
-account's own descriptor derives spends for that descriptor's wallet. The addresses of watch-only wallets have no key
+account's own descriptor derives spends for that descriptor's wallet. A bound device account spends as its own wallet
+(`importId` of `prepare`, section "Hardware wallets"). The addresses of watch-only wallets have no key
 in any wallet of this service and spend for the DFX Web Wallet's own wallet, as every other requested address, so a watch-only
 wallet never blocks a payment of the wallet that holds the key (the client offers no payment from a watch-only
 wallet). An address is in at most one `private-key`, `address`, or `xpub` wallet of an account, and a `private-key`
@@ -3794,6 +3892,8 @@ Errors:
   `DescriptorRegisteredInAccount` (the key is the DFX Web Wallet's own wallet, an imported seed, or an `xpub` wallet with another
   account descriptor of the account on that blockchain already; the same descriptor answers 200 with that wallet), 409 `EncryptedSecretIdTaken`, 409 `SlotExists`, 409 `TooManySlots`, 409
   `LastSlot`, 409 `WalletPaymentPending`, 409 `PasskeyWalletNotRemovable`, 409 `WalletNameNotSupported`.
+- 400 `ProofInvalid`, 409 `WalletNotDeviceAccount`, 429 `ProofRateLimited`, 503 `SpendLockBusy`: the proof of a device
+  account.
 - 429 `WalletsRateLimited`.
 
 ## Wallet settings
@@ -4778,7 +4878,8 @@ the digest, so the signature covers the challenge and the digest. This service v
   credential, not even a revoked one; decided from the database, whatever the switches say.
 - `beginConfirmation({ accountId, sessionKey, client, digest })`, in `confirm/begin` after #176 checked the prepared
   payment: stores the challenge, 32 random bytes followed by `digest`, as a `passkey_challenge` row of purpose
-  `password-confirm`, bound to the account and the session, 5 minutes, single use, with the limits of a revoke
+  `password-confirm`, bound to the account and the session, as long as `transactionConfirmationSeconds` of
+  `walletLifetimes` says (5 minutes), single use, with the limits of a revoke
   challenge under its own purpose (5 live per session, the oldest replaced; 20 per account and client; 100 per account
   and network). It answers `{ challengeId, challenge, keyParameters }` with `keyParameters` =
   `{ kdf, algorithm: "Ed25519", keyInfo: "dfx-wallet-email-confirm-v1" }` (`kdf` the account's `auth_kdf` in canonical

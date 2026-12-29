@@ -3,6 +3,7 @@ import { Queryable } from '../../database/read-snapshot';
 import { MAX_REQUESTED_ADDRESSES_PER_ACCOUNT } from '../bitcoin-limits';
 import { bitcoinNetwork } from '../bitcoin-network';
 import { ChainStore, WalletSelector, requestWatchedAddresses } from './chain.store';
+import { claimBoundAddresses, lockBinding } from './device-account';
 import { AddressChain, DESCRIPTOR_SCRIPT_TYPES, deriveAddress, parseWalletDescriptor } from './wallet-descriptor';
 
 /**
@@ -60,7 +61,8 @@ async function visiblyUsed(
  * nothing when that would pass `cap` or the waiting-request cap (also as soon as more indexes are missing than `cap`),
  * else the number added. An address another wallet of the account holds is left to that wallet
  * and added by the next top-up after that wallet is deleted (every missing index up to the target is derived).
- * A wallet that is not an `xpub` wallet of the account adds nothing.
+ * A wallet that is not an `xpub` wallet of the account adds nothing. The addresses of a bound device account are not
+ * capped, and the account owns each of them, also one another wallet of the account holds (`claimBoundAddresses`).
  */
 export async function topUpXpubWallet(
   runner: Queryable,
@@ -77,6 +79,7 @@ export async function topUpXpubWallet(
   if (!wallet) {
     return 0;
   }
+  const bound = await lockBinding(runner, walletId);
   // An address counts as used only once it is visible to the account (synced after the account first asked for it,
   // as `POST account` answers it): rows another account's watch brought earlier tell this account nothing, so the
   // number of addresses never tells whether someone else watches the key.
@@ -117,7 +120,7 @@ export async function topUpXpubWallet(
       missing.push(...fresh);
       // More missing addresses than the cap allows can never be added: refused at once, before more work, so the
       // answer is never one that would miss coins.
-      if (missing.length > cap) {
+      if (!bound && missing.length > cap) {
         return 'too-many-addresses';
       }
       if (fresh.length === 0) {
@@ -134,6 +137,15 @@ export async function topUpXpubWallet(
     }
     derived.push(...missing);
   }
+  if (bound && derived.length > 0) {
+    await claimBoundAddresses(
+      runner,
+      wallet.blockchain,
+      walletAccountId,
+      walletId,
+      derived.map((entry) => entry.address),
+    );
+  }
   const free: { address: string }[] = await runner.query(
     `SELECT a."address" FROM unnest($3::text[]) AS a("address")
      WHERE NOT EXISTS (SELECT 1 FROM "account_wallet_address" f
@@ -149,7 +161,7 @@ export async function topUpXpubWallet(
     wallet.blockchain,
     walletAccountId,
     adding.map((entry) => entry.address),
-    cap,
+    bound ? null : cap,
   );
   if (!requested) {
     return 'too-many-addresses';
