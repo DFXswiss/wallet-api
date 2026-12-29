@@ -4,9 +4,9 @@
 // through the app with the real session check (`SessionAccountService` on `wallet_session`) and are timed in the app as
 // section 2 measures: from the HTTP server's `request` event to the response's `finish` event. An answer that follows a
 // wait (after a change of the send, after `waitSeconds`) is timed from the start of the version read that ended the
-// wait to `finish`: that read, the session check, the read of the send after a change, and the answer; the time the
-// route waited on purpose is the open call of section 3. It prints the figures and judges no time (CONTRIBUTING.md, "Every API call
-// within 100 ms"). Needs SYNC_TEST_DATABASE_URL.
+// wait to `finish`: that read, the session check, the read of the send after a change, and the answer, which stay under
+// the rule; the time the route waited on purpose is the owner's exemption in section 3. It prints the figures and judges
+// no time (CONTRIBUTING.md, "Every API call within 100 ms"). Needs SYNC_TEST_DATABASE_URL.
 import { INestApplication, ValidationPipe } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
