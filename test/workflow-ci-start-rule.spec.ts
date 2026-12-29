@@ -121,7 +121,7 @@ export const NON_CANCELLING: Record<string, Record<string, GroupPin>> = {
   'wallet-api-dev.yml': { promote: 'wallet-api-image-beta' },
   'wallet-api-stg.yml': { promote: 'wallet-api-image-stg' },
   'wallet-api-prd.yml': { promote: 'wallet-api-image-latest' },
-  'breez-lnurl-image.yml': { workflow: 'breez-lnurl-image' },
+  'breez-lnurl-image.yml': { workflow: 'breez-lnurl-image-${{ github.ref }}' },
   // one sweep group; a signal completion that did not run its job gets a group of its own
   'release-pr-status.yml': { workflow: STATUS_GROUP },
   // one group of the release pull request; a start with nothing to do gets a group of its own

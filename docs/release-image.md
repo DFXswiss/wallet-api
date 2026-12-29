@@ -91,6 +91,10 @@ runs on a push to `develop` that changes the recipe or the workflow, and by hand
 
 ### Publish a new version
 
+Before the first run, the repository `dfxswiss/breez-lnurl` must exist on Docker Hub and be public, because the workflow
+looks the tag up and verifies the signature without a login, and the login of the environment `development` must be able to
+write it.
+
 1. Change `docker/breez-lnurl/build.conf` in a pull request:
    - with a new version of `@breeztech/breez-sdk-spark`, set `TAG` to that version, `COMMIT` to the commit the tag points
      to (`git ls-remote https://github.com/breez/spark-sdk.git 'refs/tags/<TAG>*'`; for an annotated tag the line with
@@ -132,9 +136,9 @@ image. A run that finds the tag shows only its current digest in the registry.
 
 ### When a run fails
 
-- Before the push: repair the cause and run the workflow again. Nothing was published.
-- After the push, also when only the verification or the summary failed: use "Re-run failed jobs" on that run
-  (`gh run rerun <run id> --failed`), within 30 days. It needs the signing key that belongs to the `image-signing.pub` of
+- In `check` or `build`: repair the cause and run the workflow again. Nothing was published.
+- In `publish`, at any step, also when it is not known whether the push reached Docker Hub: use "Re-run failed jobs" on that
+  run (`gh run rerun <run id> --failed`), within 30 days. It needs the signing key that belongs to the `image-signing.pub` of
   that run's commit; after a key change it stops at the key check, so raise `REVISION` instead. It
   runs only the job `publish` again, which takes the image that run built and looks the revision tag up:
   - the tag has the digest of that image: it signs the digest;
@@ -142,6 +146,19 @@ image. A run that finds the tag shows only its current digest in the registry.
   - the tag has another digest, so another writer moved it: it stops and signs nothing. Raise `REVISION`.
 - "Re-run all jobs", a new run, or a rerun after 30 days cannot replace that: while the tag exists, such a run builds and
   signs nothing, writes no summary "Published and signed", and warns when the signature is missing. Raise `REVISION` then.
+
+When the signature of a published image was deleted or replaced later, a holder of the key that belongs to the
+`image-signing.pub` of the publishing run signs the same digest again. Take the digest from the summary of that run, never
+from the registry:
+
+```bash
+docker login # an account that can write dfxswiss/breez-lnurl
+cosign sign --key cosign.key --tlog-upload=false dfxswiss/breez-lnurl@sha256:<digest> # asks for the password of the key
+DOCKER_CONFIG="$(mktemp -d)" cosign verify --key image-signing.pub --insecure-ignore-tlog=true \
+  dfxswiss/breez-lnurl@sha256:<digest>
+```
+
+Without that key the digest cannot be verified again: raise `REVISION`, and consumers move their pin to the new digest.
 
 ### Signing key
 
