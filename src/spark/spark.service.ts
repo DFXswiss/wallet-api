@@ -686,7 +686,8 @@ export class SparkService {
       let gone = false;
       let changed = false;
       while (this.now() < deadline && !wait.signal.aborted) {
-        await this.sleep(SPARK_LIMITS.pollIntervalMs);
+        // The last pause ends at the deadline, so the wait never outlasts `waitSeconds`.
+        await this.sleep(Math.min(SPARK_LIMITS.pollIntervalMs, deadline - this.now()));
         waited = true;
         const current = await this.store.sendVersion(accountId, id);
         wait.checkSwitches();
@@ -704,7 +705,14 @@ export class SparkService {
         throw WalletErrors.sparkRequestNotFound();
       }
       if (changed) {
-        send = await this.send(accountId, id);
+        // The read of the changed send is checked like every other read of the wait.
+        const row = await this.store.send(accountId, id);
+        wait.checkSwitches();
+        await wait.recheck();
+        if (!row) {
+          throw WalletErrors.sparkRequestNotFound();
+        }
+        send = sendView(row);
       }
       wait.checkSend(send);
       return send;

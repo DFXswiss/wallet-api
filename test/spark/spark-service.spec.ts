@@ -568,12 +568,62 @@ describe('SparkService waiting for a change of a send', () => {
     // The whole send at the start and after the change; status and version at the start and after every pause.
     expect(store.send).toHaveBeenCalledTimes(2);
     expect(store.sendVersion).toHaveBeenCalledTimes(4);
-    // The switches after every read of the wait; the network of the send at the start and on the changed send.
-    expect(wait.checkSwitches).toHaveBeenCalledTimes(3);
+    // The switches after every read of the wait, the read of the changed send included; the network of the send at the
+    // start and on the changed send.
+    expect(wait.checkSwitches).toHaveBeenCalledTimes(4);
     expect(wait.checkSend).toHaveBeenCalledTimes(2);
     expect(wait.checkSend).toHaveBeenLastCalledWith(answer);
     // The session after every read of the wait, too.
-    expect(wait.recheck).toHaveBeenCalledTimes(3);
+    expect(wait.recheck).toHaveBeenCalledTimes(4);
+  });
+
+  it('answers 401 for a session that ended during the read of the changed send', async () => {
+    const { service, store } = setup();
+    store.sendVersion.mockResolvedValueOnce(V1).mockResolvedValue({ status: 'signed', version: '2' });
+    store.send.mockResolvedValueOnce(sendRow).mockResolvedValue({ ...sendRow, status: 'signed', signedAt: AT });
+    const wait = hooks();
+    wait.recheck.mockResolvedValueOnce(undefined).mockRejectedValue(walletError(401, 'SessionInvalid'));
+    expect(await code(service.awaitSend(ACCOUNT, ID, 'prepared', 20, wait))).toEqual({
+      status: 401,
+      code: 'SessionInvalid',
+    });
+    expect(store.send).toHaveBeenCalledTimes(2);
+    expect(wait.checkSend).toHaveBeenCalledTimes(1);
+  });
+
+  it('answers the switches before a changed send that is gone at its read', async () => {
+    const { service, store } = setup();
+    store.sendVersion.mockResolvedValueOnce(V1).mockResolvedValue({ status: 'signed', version: '2' });
+    store.send.mockResolvedValueOnce(sendRow).mockResolvedValue(undefined);
+    const wait = hooks();
+    wait.checkSwitches
+      .mockImplementationOnce(() => undefined)
+      .mockImplementation(() => {
+        throw WalletErrors.walletNetworkDisabled();
+      });
+    expect(await code(service.awaitSend(ACCOUNT, ID, 'prepared', 20, wait))).toEqual({
+      status: 403,
+      code: 'WalletNetworkDisabled',
+    });
+  });
+
+  it('ends the last pause at the deadline when the time left is shorter than an interval', async () => {
+    const { service, store, sleeps, clock } = setup();
+    store.sendVersion.mockResolvedValue(V1);
+    // The first read takes 100 ms, so 900 ms of a 1 s wait are left: three full pauses and one of 150 ms.
+    store.send.mockImplementationOnce(async () => {
+      clock.now += 100;
+      return swapRow;
+    });
+    const start = clock.now;
+    await service.awaitSend(ACCOUNT, ID, 'prepared', 1, hooks());
+    expect(sleeps).toEqual([
+      SPARK_LIMITS.pollIntervalMs,
+      SPARK_LIMITS.pollIntervalMs,
+      SPARK_LIMITS.pollIntervalMs,
+      1000 - 100 - 3 * SPARK_LIMITS.pollIntervalMs,
+    ]);
+    expect(clock.now - start).toBe(1000);
   });
 
   // Status alone cannot express these: each ends the wait on the version of the row.
