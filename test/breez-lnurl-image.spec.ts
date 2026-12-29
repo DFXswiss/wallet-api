@@ -88,7 +88,7 @@ describe('workflow of dfxswiss/breez-lnurl', () => {
     expect(uses).toEqual([
       ['check', 'Check the signing key', signing],
       ['publish', 'Check the signing key', signing],
-      ['publish', 'Log in to Docker Hub', ['DOCKER_PASSWORD', 'DOCKER_USERNAME']],
+      ['publish', 'Log in to Docker Hub', ['BREEZ_LNURL_DOCKER_PASSWORD', 'BREEZ_LNURL_DOCKER_USERNAME']],
       ['publish', 'Sign the digest', signing],
     ]);
     expect(jobs.check.environment).toBe('development');

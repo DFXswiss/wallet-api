@@ -294,8 +294,9 @@ The time limits keep every run of a pull request or a push, waiting included, un
   run end within 8 minutes.
 - `ensure-branches.yml`: 5 minutes; a newer push to `main` cancels the older run, the newer one does the same work.
 - `breez-lnurl-image.yml`: check 5 minutes, build 30 minutes, publish 10 minutes. It compiles the Breez LNURL server with
-  its release profile, only when a push to `develop` changes `docker/breez-lnurl/` or the workflow and the revision tag is
-  not published yet ([docs/release-image.md](docs/release-image.md), "Image of the Breez LNURL server").
+  its release profile, only when the revision tag is not published yet, after a push to `develop` that changes
+  `docker/breez-lnurl/` or the workflow, or a start by hand on `develop`
+  ([docs/release-image.md](docs/release-image.md), "Image of the Breez LNURL server").
   A run also waits for the one in progress, so even one that ends after its check can take longer than ten minutes.
 
 The workflows use GitHub-hosted runners only, never self-hosted ones: `test/workflow-runners.spec.ts` (part of

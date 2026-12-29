@@ -212,18 +212,18 @@ or `develop` starts one:
 2. Put `DOCKER_USERNAME` and `DOCKER_PASSWORD` into each of the three environments as environment secrets, and
    `DISPATCH_TOKEN` and `DISPATCH_REPO` into `production` and `development` (the two workflows that send the
    dispatch). `BREEZ_LNURL_SIGNING_KEY` and `BREEZ_LNURL_SIGNING_PASSWORD` go into `development` only ("Signing key"
-   above), and the Docker Hub credentials of `development` also need write access to `dfxswiss/breez-lnurl`. So the job
-   `publish` of `breez-lnurl-image.yml` can also write the wallet-api repository of `development`, and the DEV deploy
-   the Breez LNURL image; consumers of that image pin the digest and check the signature. On Docker Hub, make the
-   revision tags of `dfxswiss/breez-lnurl` immutable (Settings > General > Tag mutability settings, specific tags):
+   above), and so do `BREEZ_LNURL_DOCKER_USERNAME` and `BREEZ_LNURL_DOCKER_PASSWORD`: a Docker Hub credential of its own
+   for `breez-lnurl-image.yml`, of a kind that step 4 allows, that can write only `dfxswiss/breez-lnurl`. The
+   `DOCKER_USERNAME` of `development` gets no access to that repository. On Docker Hub, make the revision tags of
+   `dfxswiss/breez-lnurl` immutable (Settings > General > Tag mutability settings, specific tags):
    `^[0-9]+\.[0-9]+\.[0-9]+-[0-9a-f]+-r[0-9]+$`. The signature tags (`sha256-….sig`) stay mutable, so a rerun can sign.
 3. Delete the same secrets at repository level (Settings > Secrets and variables > Actions > Repository secrets) and
    make sure no organization secret of the same name is available to this repository. A repository or organization
    secret would still be readable by any job, with or without an environment.
 4. Separate credentials per environment, so that the `staging` and `development` credentials cannot write `latest`.
    Docker Hub: for each of `production`, `staging` and `development` either a Docker Hub account of its own whose
-   rights cover only what that environment publishes to (`development`: also `dfxswiss/breez-lnurl`), or an
-   organization access token scoped to it. A personal access token is no option: it has one permission level for every repository its account can
+   rights cover only the repository that environment publishes to, or an organization access token scoped to that
+   repository. A personal access token is no option: it has one permission level for every repository its account can
    reach. Neither kind is scoped to tags: in one repository `dfxswiss/wallet-api`, credentials that can push `beta` or
    `stg` can also push `latest`. Separate credentials therefore protect `latest` only when `stg` and `beta` are
    published to other repositories than `latest` (for example `dfxswiss/wallet-api-stg` and `dfxswiss/wallet-api-dev`,
