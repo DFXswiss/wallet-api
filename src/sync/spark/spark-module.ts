@@ -1,3 +1,4 @@
+import { Pool, PoolConfig } from 'pg';
 import type { WalletEnvironment } from '../../config/environment';
 import { readWalletNetworks } from '../../config/wallet-networks';
 import { SPARK_CHANNELS } from '../../spark/spark.store';
@@ -12,7 +13,7 @@ import { switchesOf } from '../config';
 import { Queryable, SyncDatabase } from '../database';
 import type { SyncLogger } from '../logger';
 import type { SyncModuleFactory } from '../sync-app';
-import { ClaimFetch, OperatorClaimLeaves, claimOperators } from './claim-leaves';
+import { ClaimFetch, OperatorClaimLeaves, WAITING_QUERY_TIMEOUT_MS, claimOperators } from './claim-leaves';
 import type { WaitingSource } from './incoming-checks';
 import { SparkSdkLoader } from './sdk-port';
 import { SignBridge, SignRequestStore } from './sign-bridge';
@@ -53,7 +54,10 @@ export type SparkModuleDependencies = {
   /** The `LISTEN` connection that wakes the jobs and the signer bridge; `pg` by default. */
   listenClient?: ListenClientFactory;
   listenOptions?: ListenOptions;
-  /** Opens the connection to the SDK's Postgres storage the leaf data is read from; `SyncDatabase.connect` by default. */
+  /**
+   * Opens the connections to the SDK's Postgres storage: one for the leaf data (`SyncDatabase.connect` by default) and
+   * one for the checks (`connectCheckStorage` by default).
+   */
   connectStorage?: (url: string, log: SyncLogger) => Queryable & { close(): Promise<void> };
   /** The HTTP calls to the coordinator (`claim-leaves.ts`); `fetch` by default. */
   claimFetch?: ClaimFetch;
@@ -121,8 +125,21 @@ export function waitingSources(
       return undefined;
     }
     const source = new OperatorClaimLeaves(storage, operators, claimFetch);
-    return (identityPublicKey, signal) => source.waiting(identityPublicKey, signal);
+    return (identityPublicKey, signal, admit) => source.waiting(identityPublicKey, signal, admit);
   };
+}
+
+/**
+ * The connections the checks read the operator sessions over: two of their own, so that stalled reads take none from
+ * the sign context of a send or a claim, and each read ends with the time limit of a check.
+ */
+export function connectCheckStorage(
+  url: string,
+  log: SyncLogger,
+  createPool: (config: PoolConfig) => Pool = (config) => new Pool(config),
+): SyncDatabase {
+  const limits = { max: 2, connectionTimeoutMillis: WAITING_QUERY_TIMEOUT_MS, query_timeout: WAITING_QUERY_TIMEOUT_MS };
+  return SyncDatabase.connect(url, log, (config) => createPool({ ...config, ...limits }));
 }
 
 /**
@@ -171,6 +188,10 @@ export function sparkModule(deps: SparkModuleDependencies = { loader: new SparkS
       spark.storage.kind === 'postgres' && !ownSources
         ? (deps.connectStorage ?? SyncDatabase.connect)(spark.storage.url, log)
         : undefined;
+    const checkStorage =
+      spark.storage.kind === 'postgres' && !ownSources
+        ? (deps.connectStorage ?? connectCheckStorage)(spark.storage.url, log)
+        : undefined;
     // The networks Spark and Lightning are switched apart: the session, the sync and the claims of a wallet serve both
     // and run while the spark family is on; what belongs to one network runs only while its switch is on.
     const networks = (deps.networks ?? readSparkNetworks)(config.environment);
@@ -191,7 +212,7 @@ export function sparkModule(deps: SparkModuleDependencies = { loader: new SparkS
       chain: new SparkChainService(db),
       log,
       ...leafSources(deps, storage),
-      waitingTransfers: storage && waitingSources(storage, deps.claimFetch),
+      waitingTransfers: checkStorage && waitingSources(checkStorage, deps.claimFetch),
       addresses,
       networks,
       leafKeys: new StoredLeafKeys(leafKeyStore, log),
@@ -212,7 +233,7 @@ export function sparkModule(deps: SparkModuleDependencies = { loader: new SparkS
         { name: SPARK_JOBS.sessions, intervalMs: spark.sessionIntervalMs, run: () => wallets.reconcile() },
         { name: SPARK_JOBS.sync, intervalMs: spark.syncIntervalMs, run: () => wallets.syncAll() },
         // The operator session of a wallet is read from the SDK's Postgres storage; without it nobody can be asked.
-        ...(storage
+        ...(checkStorage
           ? [{ name: SPARK_JOBS.incoming, intervalMs: spark.checkIntervalMs, run: () => wallets.checkIncoming() }]
           : []),
         {
@@ -240,10 +261,12 @@ export function sparkModule(deps: SparkModuleDependencies = { loader: new SparkS
         listener.start();
       },
       stop: async () => {
+        // Before anything is waited for: an answer that comes in meanwhile starts no sync.
+        wallets.stopChecks();
         await listener.stop();
         bridge.stop();
         await wallets.closeAll();
-        await storage?.close();
+        await Promise.all([storage?.close(), checkStorage?.close()]);
       },
     };
   };

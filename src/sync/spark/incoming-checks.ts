@@ -11,10 +11,17 @@ import { Limiter } from './limiter';
  * A check is one request beside the wallet's queue. It signs nothing, asks no device and holds up no send.
  */
 
-/** Asks the operators which transfers wait for the wallet `identityPublicKey`; throws `ClaimLeavesError`. */
-export type WaitingSource = (identityPublicKey: string, signal: AbortSignal) => Promise<WaitingTransfers>;
+/**
+ * Asks the operators which transfers wait for the wallet `identityPublicKey`; throws `ClaimLeavesError`. It calls `admit`
+ * right before it sends the request, and sends none when that says no.
+ */
+export type WaitingSource = (
+  identityPublicKey: string,
+  signal: AbortSignal,
+  admit: () => boolean,
+) => Promise<WaitingTransfers>;
 
-/** The most checks of all wallets together per minute; with more open wallets each one is asked less often. */
+/** The most requests of all wallets together in any 60 seconds; with more open wallets each is asked less often. */
 export const MAX_CHECKS_PER_MINUTE = 800;
 /** The most checks that run at the same time. */
 export const MAX_PARALLEL_CHECKS = 5;
@@ -84,6 +91,9 @@ export type IncomingChecksDependencies<W> = {
   now: () => number;
 };
 
+/** The checks one run started: how many have not ended, whether one was answered, and the pause they came after. */
+type CheckRun = { open: number; answered: boolean; pausedUntil: number };
+
 export class IncomingChecks<W extends CheckedWallet> {
   /** Without a source no wallet is checked, and `spark.sync` syncs every wallet at every run. */
   source?: WaitingSource;
@@ -91,6 +101,9 @@ export class IncomingChecks<W extends CheckedWallet> {
   /** Until when no wallet is checked because the operators limit the calls, and how many such pauses came in a row. */
   private pausedUntil = 0;
   private pauses = 0;
+  /** When the requests of the last 60 seconds were sent. */
+  private sent: number[] = [];
+  private stopped = false;
 
   constructor(private readonly deps: IncomingChecksDependencies<W>) {}
 
@@ -100,7 +113,7 @@ export class IncomingChecks<W extends CheckedWallet> {
    */
   run(): void {
     const { source } = this;
-    if (!source) {
+    if (!source || this.stopped) {
       return;
     }
     const now = this.deps.now();
@@ -119,12 +132,25 @@ export class IncomingChecks<W extends CheckedWallet> {
       .filter((wallet) => !wallet.checks.running && !this.deps.syncing(wallet) && now >= wallet.checks.nextAt)
       .sort((a, b) => a.checks.askedAt - b.checks.askedAt)
       .slice(0, Math.floor((MAX_CHECKS_PER_MINUTE * this.deps.checkIntervalMs) / 60_000));
+    const run: CheckRun = { open: due.length, answered: false, pausedUntil: this.pausedUntil };
     for (const wallet of due) {
       const controller = new AbortController();
+      const { askedAt } = wallet.checks;
       wallet.checks.running = controller;
       wallet.checks.askedAt = now;
-      void this.limiter.run(() => this.check(wallet, source, controller.signal));
+      void this.limiter.run(() => this.check(wallet, source, controller.signal, run, askedAt));
     }
+  }
+
+  /** Whether a request may be sent now; it is counted then. */
+  private admit(): boolean {
+    const now = this.deps.now();
+    this.sent = this.sent.filter((at) => now - at < 60_000);
+    if (now < this.pausedUntil || this.sent.length >= MAX_CHECKS_PER_MINUTE) {
+      return false;
+    }
+    this.sent.push(now);
+    return true;
   }
 
   /** Whether `spark.sync` may leave the wallet alone this time: nothing waits, and nothing else needs a sync. */
@@ -163,26 +189,59 @@ export class IncomingChecks<W extends CheckedWallet> {
     checks.running?.abort();
   }
 
-  /** One check; never throws. `signal` is aborted when the wallet closes. */
-  private async check(wallet: W, source: WaitingSource, signal: AbortSignal): Promise<void> {
+  /** The service stops: every check ends without an effect and no other starts. */
+  stopAll(): void {
+    this.stopped = true;
+    this.deps.openWallets().forEach((wallet) => this.stop(wallet));
+  }
+
+  /**
+   * One check of `run`; never throws. `signal` is aborted when the wallet closes. A check whose request may not be sent
+   * (`admit`) has no effect, and the wallet keeps its place in the order (`askedBefore`).
+   */
+  private async check(
+    wallet: W,
+    source: WaitingSource,
+    signal: AbortSignal,
+    run: CheckRun,
+    askedBefore: number,
+  ): Promise<void> {
     const { checks } = wallet;
     const started = this.deps.now();
     const { syncs } = checks;
+    let heldBack = false;
+    const admit = () => {
+      heldBack = !this.admit();
+      return !heldBack;
+    };
     try {
       // It may have waited for its turn: the wallet closed, a sync was queued, or the operators limit the calls.
       if (signal.aborted || this.deps.syncing(wallet) || started < this.pausedUntil) {
         return;
       }
-      const waiting = await source(wallet.identityPublicKey, signal);
+      const waiting = await source(wallet.identityPublicKey, signal, admit);
       if (!signal.aborted) {
+        run.answered = true;
         this.answered(wallet, waiting, started, syncs);
       }
     } catch (error) {
-      if (!signal.aborted) {
+      if (heldBack) {
+        checks.askedAt = askedBefore;
+      } else if (!signal.aborted) {
         this.failed(wallet, error instanceof ClaimLeavesError ? error.code : 'unknown');
       }
     } finally {
       checks.running = undefined;
+      run.open--;
+      this.resumed(run);
+    }
+  }
+
+  /** The pauses are over once every check of a run after the last one has ended, one with an answer, none with a limit. */
+  private resumed(run: CheckRun): void {
+    if (this.pauses > 0 && run.open === 0 && run.answered && run.pausedUntil === this.pausedUntil) {
+      this.pauses = 0;
+      this.deps.log.info('spark incoming checks resumed');
     }
   }
 
@@ -194,10 +253,6 @@ export class IncomingChecks<W extends CheckedWallet> {
     checks.loggedCode = null;
     checks.failures = 0;
     checks.nextAt = 0;
-    if (this.pauses > 0 && started >= this.pausedUntil) {
-      this.pauses = 0;
-      this.deps.log.info('spark incoming checks resumed');
-    }
     if (checks.syncs !== syncs) {
       // A sync began after the question, so the answer may name what that sync claims. The next check tells.
       return;

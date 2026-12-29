@@ -965,6 +965,11 @@ export class SparkWallets {
     this.incoming.run();
   }
 
+  /** The service stops: the running checks end without an effect and no other starts. */
+  stopChecks(): void {
+    this.incoming.stopAll();
+  }
+
   /**
    * Queues a sync (which claims incoming transfers) of an open wallet, unless one is queued or running already; a sync
    * holds no wallet longer. A sync waits for the sends of its wallet, at most `SPARK_SYNC_WAIT_MS` plus the piece that

@@ -25,7 +25,7 @@ const flush = async () => {
   }
 };
 
-function setup(count = 1) {
+function setup(count = 1, checkIntervalMs = CHECK) {
   const clock = { now: 1_800_000_000_000 };
   const log = new MemoryLogger();
   const open: CheckedWallet[] = Array.from({ length: count }, (_, index) => ({
@@ -36,7 +36,7 @@ function setup(count = 1) {
   const syncing = new Set<CheckedWallet>();
   const queueSync = jest.fn((wallet: CheckedWallet) => void syncing.add(wallet));
   const checks = new IncomingChecks<CheckedWallet>({
-    checkIntervalMs: CHECK,
+    checkIntervalMs,
     syncIntervalMs: SYNC,
     fullSyncIntervalMs: FULL,
     openWallets: () => open,
@@ -45,8 +45,24 @@ function setup(count = 1) {
     log,
     now: () => clock.now,
   });
-  const source = jest.fn(async (_identity: string, _signal: AbortSignal): Promise<WaitingTransfers> => NONE);
+  /** Every request that was sent: whom it asked for, and when. */
+  const sent: { identity: string; at: number }[] = [];
+  const send = async (identity: string, admit: () => boolean): Promise<WaitingTransfers> => {
+    if (!admit()) {
+      throw new ClaimLeavesError('held-back');
+    }
+    sent.push({ identity, at: clock.now });
+    return NONE;
+  };
+  const source = jest.fn((identity: string, _signal: AbortSignal, admit: () => boolean) => send(identity, admit));
   checks.source = source;
+  /** The next check waits for the session of its wallet until the returned function is called; then it sends. */
+  const stall = () => {
+    let release!: () => void;
+    const session = new Promise<void>((resolve) => (release = resolve));
+    source.mockImplementationOnce((identity, _signal, admit) => session.then(() => send(identity, admit)));
+    return release;
+  };
   /** A sync of the wallet from its start to its end; `settled` as its store step found it. */
   const sync = (wallet: CheckedWallet = open[0], settled = true) => {
     checks.syncStarted(wallet);
@@ -61,7 +77,7 @@ function setup(count = 1) {
   /** One run of `spark.sync` for the wallet: whether it queues a sync. */
   const tick = (wallet: CheckedWallet = open[0]) => !checks.rests(wallet);
   const fails = (code: string) => source.mockRejectedValueOnce(new ClaimLeavesError(code));
-  return { clock, log, open, wallet: open[0], syncing, queueSync, checks, source, sync, run, tick, fails };
+  return { clock, log, open, wallet: open[0], syncing, queueSync, checks, source, sent, stall, sync, run, tick, fails };
 }
 
 describe('IncomingChecks', () => {
@@ -321,6 +337,33 @@ describe('IncomingChecks', () => {
       expect(log.entries.at(-1)?.fields).toEqual({ code, pauseMs: CHECK_PAUSE_MS });
     });
 
+    it.each(['answer', 'limit'])('pause longer when a resumed run is limited in part, the %s first', async (first) => {
+      const { log, source, run, fails } = setup(2);
+      fails('grpc-8');
+      await run();
+      if (first === 'answer') {
+        source.mockResolvedValueOnce(NONE);
+      }
+      fails('grpc-8');
+      await run(CHECK_PAUSE_MS);
+      expect(source).toHaveBeenCalledTimes(4);
+      expect(log.messages('info')).toEqual([]);
+      expect(log.entries.at(-1)?.fields).toEqual({ code: 'grpc-8', pauseMs: 2 * CHECK_PAUSE_MS });
+    });
+
+    it('get no request of a check that was still reading its session when the pause began', async () => {
+      const { log, sent, stall, run, fails } = setup(2);
+      const release = stall();
+      fails('grpc-8');
+      await run();
+      release();
+      await flush();
+      expect(sent).toEqual([]);
+      expect(log.messages('warn')).toEqual(['spark incoming checks paused']);
+      await run(CHECK_PAUSE_MS);
+      expect(sent.map(({ identity }) => identity)).toEqual(['identity-0', 'identity-1']);
+    });
+
     it('are asked again after ten minutes at the latest', async () => {
       const { log, run, fails } = setup();
       for (let pause = 0; pause < 7; pause++) {
@@ -364,6 +407,40 @@ describe('IncomingChecks', () => {
       expect(await asked(0)).toEqual(range(0, 40));
       expect(await asked(CHECK)).toEqual(range(40, 80));
       expect(await asked(CHECK)).toEqual([80, ...range(0, 39)]);
+    });
+
+    it.each([3, 7, 8, 9])('get at most 800 requests in any 60 seconds, checked every %p seconds', async (seconds) => {
+      const { log, sent, run } = setup(1000, seconds * 1000);
+      for (let passed = 0; passed <= 120; passed += seconds) {
+        await run(seconds * 1000);
+      }
+      const inMinuteFrom = (start: number) => sent.filter(({ at }) => at >= start && at < start + 60_000).length;
+      const times = [...new Set(sent.map(({ at }) => at))];
+      expect(Math.max(...times.map(inMinuteFrom))).toBe(MAX_CHECKS_PER_MINUTE);
+      expect(log.entries).toEqual([]);
+    });
+
+    it('count when the request is sent: a check that waited too long sends none and goes first in the next run', async () => {
+      const { log, sent, stall, run } = setup(1000);
+      const releases = Array.from({ length: MAX_PARALLEL_CHECKS - 1 }, stall);
+      await run();
+      expect(sent).toHaveLength(PER_RUN - releases.length);
+      for (let passed = CHECK; passed <= 60_000; passed += CHECK) {
+        await run(CHECK);
+      }
+      const before = sent.length;
+      expect(before).toBe(PER_RUN - releases.length + MAX_CHECKS_PER_MINUTE);
+      releases.forEach((release) => release());
+      await flush();
+      expect(sent).toHaveLength(before);
+      expect(log.entries).toEqual([]);
+      await run(CHECK);
+      expect(sent.slice(before, before + releases.length).map(({ identity }) => identity)).toEqual([
+        'identity-0',
+        'identity-1',
+        'identity-2',
+        'identity-3',
+      ]);
     });
 
     it('are asked at most five at a time; one that is synced, closed or paused while it waits is not asked', async () => {

@@ -1626,12 +1626,12 @@ describe('SparkWallets jobs', () => {
 
   describe('checks whether a transfer waits (incoming-checks.ts)', () => {
     /** An open wallet synced once, whose operators answer what `waiting` is set to. */
-    async function checked() {
+    async function checked(options: Parameters<typeof setup>[0] = {}) {
       const waiting = jest.fn(async (_identity: string, _signal: AbortSignal): Promise<WaitingTransfers> => ({
         ids: [],
         more: false,
       }));
-      const context = await opened({ waiting });
+      const context = await opened({ ...options, waiting });
       const check = async () => {
         context.clock.now += CONFIG.checkIntervalMs;
         await context.wallets.checkIncoming();
@@ -1645,21 +1645,26 @@ describe('SparkWallets jobs', () => {
       return { ...context, waiting, check, tick };
     }
 
-    it('starts one sync when one waits and none when none does, and the device is asked only by that sync', async () => {
-      const { waiting, check, tick, sdk, labels } = await checked();
-      await check();
-      await tick();
-      expect(waiting.mock.calls.map(([identity]) => identity)).toEqual([ID_A]);
-      expect(sdk.syncWallet).not.toHaveBeenCalled();
-      expect(labels).toEqual([]);
-      waiting.mockResolvedValueOnce({ ids: ['t1'], more: false });
-      await check();
-      expect(sdk.syncWallet).toHaveBeenCalledTimes(1);
-      expect(labels).toEqual([{ account: A, job: { job: 'claim', jobRef: null }, method: 'signFrost' }]);
-      await check();
-      await tick();
-      expect(sdk.syncWallet).toHaveBeenCalledTimes(1);
-    });
+    // An account with `seedProtection` `prf` and one with `password` are checked and synced alike: the check needs no key.
+    it.each(['prf', 'password'])(
+      'starts one sync when one waits and none when none does, which alone asks the device (%s)',
+      async (seedProtection) => {
+        const session = { accountId: A, identityPublicKey: ID_A, seedProtection };
+        const { waiting, check, tick, sdk, labels } = await checked({ sessions: [session] });
+        await check();
+        await tick();
+        expect(waiting.mock.calls.map(([identity]) => identity)).toEqual([ID_A]);
+        expect(sdk.syncWallet).not.toHaveBeenCalled();
+        expect(labels).toEqual([]);
+        waiting.mockResolvedValueOnce({ ids: ['t1'], more: false });
+        await check();
+        expect(sdk.syncWallet).toHaveBeenCalledTimes(1);
+        expect(labels).toEqual([{ account: A, job: { job: 'claim', jobRef: null }, method: 'signFrost' }]);
+        await check();
+        await tick();
+        expect(sdk.syncWallet).toHaveBeenCalledTimes(1);
+      },
+    );
 
     it('syncs a wallet for which nothing waits after the full sync interval', async () => {
       const { clock, check, tick, sdk } = await checked();

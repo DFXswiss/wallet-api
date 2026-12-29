@@ -866,10 +866,14 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
   - **Failure.** A failed check is repeated after 6 seconds, then twice as long each time, at most 5 minutes, and logged
     once per code (`spark incoming check failed`). Without an operator session nobody is asked. When the operators
     limit the calls (gRPC status 8 or HTTP 429), no wallet is checked for 30 seconds, twice as long each time in a
-    row, at most 10 minutes (`spark incoming checks paused`). Without a recent answer `spark.sync` syncs the wallet at
-    every run, and a run that left it alone just before the failure is made up for at once.
-  - **Many wallets.** All wallets together are checked at most 800 times a minute, five at a time, the one asked longest
-    ago first: up to 40 open wallets every 3 seconds, 200 every 15 seconds.
+    row, at most 10 minutes (`spark incoming checks paused`); the row ends once all checks of a run after the pause
+    have ended, at least one with an answer and none with a limit. Without a recent answer `spark.sync` syncs the wallet
+    at every run, and a run that left it alone just before the failure is made up for at once.
+  - **Many wallets.** All wallets together send at most 800 of these requests in any 60 seconds, five at a time, the
+    one asked longest ago first: up to 40 open wallets every 3 seconds, 200 every 15 seconds. This limit and the pause
+    are applied right before a request is sent.
+  - **Database.** The checks read the operator sessions over two connections of their own to `SPARK_STORAGE`, so a
+    stalled read holds up no send or claim. A check, that read included, ends after five seconds.
   - **Without checks.** With a directory as `SPARK_STORAGE` there is no operator session to read: the job does not exist
     and every run of `spark.sync` syncs every open wallet.
 - **Order of work.** Each wallet has one queue and runs one piece of work at a time; a running piece, a claim

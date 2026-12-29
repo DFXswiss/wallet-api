@@ -300,7 +300,9 @@ export function waitingTransfers(response: Buffer, nowMs: number): WaitingTransf
     }
     if (COUNTER_SWAPS.has(numbers.get(10))) {
       const created = new Map<number, number>();
-      protoFields(first(fields, 8) ?? Buffer.alloc(0), created);
+      if (!protoFields(first(fields, 8) ?? Buffer.alloc(0), created)) {
+        return undefined;
+      }
       const createdAt = created.get(1);
       if (createdAt === undefined || nowMs / 1000 - createdAt <= COUNTER_SWAP_GRACE_SECONDS) {
         continue;
@@ -338,6 +340,20 @@ export class ClaimLeavesError extends Error {
   }
 }
 
+/** The body as far as it may be read; undefined as soon as it is larger than any answer (the rest is not read). */
+async function readAnswer(body: Response['body']): Promise<Buffer | undefined> {
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for await (const chunk of (body ?? []) as AsyncIterable<Uint8Array>) {
+    size += chunk.length;
+    if (size > MAX_TRANSFER_ANSWER_BYTES) {
+      return undefined;
+    }
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks);
+}
+
 export class OperatorClaimLeaves {
   constructor(
     /** The SDK's Postgres storage, read only. */
@@ -370,41 +386,60 @@ export class OperatorClaimLeaves {
     if (typeof transferId !== 'string' || !TRANSFER_ID.test(transferId)) {
       throw new ClaimLeavesError('transfer-id');
     }
-    const answer = await this.ask(
-      identityPublicKey,
+    const signal = AbortSignal.timeout(CLAIM_QUERY_TIMEOUT_MS);
+    const { answer } = await this.ask(
+      await this.sessionToken(identityPublicKey),
       QUERY_ALL_TRANSFERS_PATH,
       transferFilter(identityPublicKey, transferId, this.operators.network),
-      AbortSignal.timeout(CLAIM_QUERY_TIMEOUT_MS),
+      signal,
     );
     return transferLeaves(answer, transferId);
   }
 
   /**
    * The transfers that wait for the wallet, as the coordinator answers them now: one request, which signs nothing and
-   * asks no device. `signal` ends it early. Throws `ClaimLeavesError` like `leaves`.
+   * asks no device. `signal` ends it early, and the time limit covers the read of the session too. `admit` is asked
+   * right before the request; when it says no, nothing is sent. Throws `ClaimLeavesError` like `leaves`.
    */
-  async waiting(identityPublicKey: string, signal: AbortSignal): Promise<WaitingTransfers> {
-    const answer = await this.ask(
-      identityPublicKey,
+  async waiting(identityPublicKey: string, signal: AbortSignal, admit: () => boolean): Promise<WaitingTransfers> {
+    const limited = AbortSignal.any([signal, AbortSignal.timeout(WAITING_QUERY_TIMEOUT_MS)]);
+    const token = await Promise.race([
+      this.sessionToken(identityPublicKey),
+      new Promise<never>((_resolve, reject) =>
+        limited.addEventListener('abort', () => reject(new ClaimLeavesError('session-timeout')), { once: true }),
+      ),
+    ]);
+    if (token !== undefined && !admit()) {
+      throw new ClaimLeavesError('held-back');
+    }
+    const { answer, confirmed } = await this.ask(
+      token,
       QUERY_PENDING_TRANSFERS_PATH,
       waitingFilter(identityPublicKey, this.operators.network),
-      AbortSignal.any([signal, AbortSignal.timeout(WAITING_QUERY_TIMEOUT_MS)]),
+      limited,
     );
-    const waiting = waitingTransfers(answer, this.now());
+    // Without the operator's own word that the call succeeded, an empty message does not say that nothing waits.
+    const waiting = confirmed ? waitingTransfers(answer, this.now()) : undefined;
     if (!waiting) {
       throw new ClaimLeavesError('malformed');
     }
     return waiting;
   }
 
-  /** One call to the coordinator with the operator session of the wallet: the message it answers. */
-  private async ask(identityPublicKey: string, path: string, message: Buffer, signal: AbortSignal): Promise<Buffer> {
-    const token = await this.sessionToken(identityPublicKey);
+  /**
+   * One call to the coordinator with the operator session `token` of the wallet: the message it answers, and whether
+   * the answer names the gRPC status 0.
+   */
+  private async ask(
+    token: string | undefined,
+    path: string,
+    message: Buffer,
+    signal: AbortSignal,
+  ): Promise<{ answer: Buffer; confirmed: boolean }> {
     if (token === undefined) {
       throw new ClaimLeavesError('no-session');
     }
     let response: Response;
-    let body: Buffer;
     try {
       response = await this.fetchImpl(`${this.operators.coordinator.address}${path}`, {
         method: 'POST',
@@ -418,22 +453,29 @@ export class OperatorClaimLeaves {
         redirect: 'error',
         signal,
       });
-      // Read here, so an answer that breaks off or takes too long is no answer.
-      body = Buffer.from(await response.arrayBuffer());
     } catch {
       throw new ClaimLeavesError('unreachable');
     }
+    // A refusal counts as soon as the headers say it; its body is not waited for.
     const status = response.headers.get('grpc-status');
     if (response.status !== 200 || (status !== null && status !== '0')) {
+      void response.body?.cancel().catch(() => undefined);
       throw new ClaimLeavesError(response.status !== 200 ? `http-${response.status}` : `grpc-${status}`);
     }
-    const frames = body.length <= MAX_TRANSFER_ANSWER_BYTES ? grpcWebFrames(body) : undefined;
+    let body: Buffer | undefined;
+    try {
+      body = await readAnswer(response.body);
+    } catch {
+      // The answer broke off or took too long.
+      throw new ClaimLeavesError('unreachable');
+    }
+    const frames = body && grpcWebFrames(body);
     if (frames && frames.status !== undefined && frames.status !== '0') {
       throw new ClaimLeavesError(`grpc-${frames.status}`);
     }
     if (!frames || frames.messages.length !== 1) {
       throw new ClaimLeavesError('malformed');
     }
-    return frames.messages[0];
+    return { answer: frames.messages[0], confirmed: (frames.status ?? status) === '0' };
   }
 }

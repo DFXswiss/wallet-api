@@ -375,6 +375,10 @@ describe('waitingTransfers', () => {
     ['a transfer that is no message', field(1, Buffer.from([0x0a, 0x09]))],
     ['a transfer without an id', field(1, number(10, 2))],
     ['an id that is none', field(1, field(1, 'x'))],
+    [
+      'a counter swap with an unreadable time',
+      field(1, Buffer.concat([field(1, idOf(1)), field(8, Buffer.from([0x08])), number(10, 40)])),
+    ],
   ])('reads nothing from %s', (_label, response) => {
     expect(waitingTransfers(response, NOW)).toBeUndefined();
   });
@@ -499,20 +503,54 @@ describe('OperatorClaimLeaves', () => {
   it('answers no leaves when the answer breaks off', async () => {
     const broken = new ReadableStream({ start: (controller) => controller.error(new Error('terminated')) });
     expect(await setup(async () => new Response(broken)).codeOf({ transferId: TRANSFER })).toBe('unreachable');
+    expect(await setup(async () => new Response(null)).codeOf({ transferId: TRANSFER })).toBe('malformed');
+  });
+
+  it.each<[string, ResponseInit, string]>([
+    ['HTTP 429', { status: 429 }, 'http-429'],
+    ['gRPC status 8', { headers: { 'grpc-status': '8' } }, 'grpc-8'],
+  ])('takes %s from the headers, whether the body stalls, breaks off or is missing', async (_label, init, code) => {
+    const cancel = jest.fn();
+    const stalled = new ReadableStream({ cancel });
+    expect(await setup(async () => new Response(stalled, init)).codeOf({ transferId: TRANSFER })).toBe(code);
+    expect(cancel).toHaveBeenCalledTimes(1);
+    const broken = new ReadableStream({ start: (controller) => controller.error(new Error('terminated')) });
+    expect(await setup(async () => new Response(broken, init)).codeOf({ transferId: TRANSFER })).toBe(code);
+    expect(await setup(async () => new Response(null, init)).codeOf({ transferId: TRANSFER })).toBe(code);
+  });
+
+  it('stops reading an answer once it is too large', async () => {
+    const cancel = jest.fn();
+    let read = 0;
+    const endless = new ReadableStream({
+      pull: (controller) => {
+        read++;
+        controller.enqueue(new Uint8Array(MAX_TRANSFER_ANSWER_BYTES / 4));
+      },
+      cancel,
+    });
+    expect(await setup(async () => new Response(endless)).codeOf({ transferId: TRANSFER })).toBe('malformed');
+    expect(cancel).toHaveBeenCalledTimes(1);
+    // Five parts are more than the limit; the stream may have made one more ready.
+    expect(read).toBeLessThanOrEqual(6);
   });
 
   describe('waiting', () => {
-    const waitingCode = (source: OperatorClaimLeaves, signal = new AbortController().signal) =>
-      source.waiting(IDENTITY, signal).then(
+    const waitingCode = (
+      source: OperatorClaimLeaves,
+      signal = new AbortController().signal,
+      admit: () => boolean = () => true,
+    ) =>
+      source.waiting(IDENTITY, signal, admit).then(
         () => 'answered',
         (error: unknown) => (error instanceof ClaimLeavesError ? error.code : `threw ${String(error)}`),
       );
 
     it('asks the coordinator once, with the session of the wallet, which transfers wait', async () => {
       const { db, fetchImpl, source } = setup(async () =>
-        ok(grpcWebFrame(responseBytes([typedTransfer(TRANSFER, 2)]))),
+        ok(Buffer.concat([grpcWebFrame(responseBytes([typedTransfer(TRANSFER, 2)])), trailer('grpc-status:0\r\n')])),
       );
-      await expect(source.waiting(IDENTITY, new AbortController().signal)).resolves.toEqual({
+      await expect(source.waiting(IDENTITY, new AbortController().signal, () => true)).resolves.toEqual({
         ids: [TRANSFER],
         more: false,
       });
@@ -534,7 +572,40 @@ describe('OperatorClaimLeaves', () => {
       expect(await waitingCode(limited.source)).toBe('grpc-8');
       expect(await waitingCode(setup(async () => ok(Buffer.alloc(0), {}, 429)).source)).toBe('http-429');
       expect(await waitingCode(setup(() => Promise.reject(new Error('down'))).source)).toBe('unreachable');
-      expect(await waitingCode(setup(async () => ok(grpcWebFrame(Buffer.from([0xff])))).source)).toBe('malformed');
+      const status = { 'grpc-status': '0' };
+      const unreadable = grpcWebFrame(Buffer.from([0xff]));
+      expect(await waitingCode(setup(async () => ok(unreadable, status)).source)).toBe('malformed');
+      // An empty message says that nothing waits only when the operator says that the call succeeded.
+      const empty = grpcWebFrame(Buffer.alloc(0));
+      expect(await waitingCode(setup(async () => ok(empty, status)).source)).toBe('answered');
+      expect(await waitingCode(setup(async () => ok(empty)).source)).toBe('malformed');
+    });
+
+    it('asks right before the request whether it may be sent, and sends none otherwise', async () => {
+      const admit = jest.fn(() => false);
+      const { db, fetchImpl, source } = setup();
+      expect(await waitingCode(source, undefined, admit)).toBe('held-back');
+      expect(db.calls).toHaveLength(1);
+      expect(admit).toHaveBeenCalledTimes(1);
+      expect(fetchImpl).not.toHaveBeenCalled();
+      expect(await waitingCode(setup(undefined, []).source, undefined, admit)).toBe('no-session');
+      expect(admit).toHaveBeenCalledTimes(1);
+    });
+
+    it.each(['the wallet closes', 'the time is over'])('ends a stalled read of the session when %s', async (reason) => {
+      const { db, fetchImpl, source } = setup();
+      jest.spyOn(db, 'query').mockReturnValue(new Promise<never>(() => undefined));
+      const [close, time] = [new AbortController(), new AbortController()];
+      const timeout = jest.spyOn(AbortSignal, 'timeout').mockReturnValue(time.signal);
+      try {
+        const code = waitingCode(source, close.signal);
+        (reason === 'the wallet closes' ? close : time).abort();
+        expect(await code).toBe('session-timeout');
+        expect(timeout).toHaveBeenCalledWith(WAITING_QUERY_TIMEOUT_MS);
+        expect(fetchImpl).not.toHaveBeenCalled();
+      } finally {
+        timeout.mockRestore();
+      }
     });
 
     it('ends the request when it is no longer wanted', async () => {

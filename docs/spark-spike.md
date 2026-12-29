@@ -485,7 +485,7 @@ same session, but with `spark.SparkService/query_pending_transfers` and a `Trans
 network and a page of ten. It is the query with which the SDK's own claim finds its transfers
 (`query_claimable_receiver_transfers`). Of the answer only the id, the type and the creation time of each transfer are
 read; a counter swap of at most 300 seconds is left out, as the SDK's sync does not claim it. The answer has five
-seconds. The operators answer this call also without a valid session, then without the transfers of a wallet in
+seconds and counts only with the gRPC status 0. The operators answer this call also without a valid session, then without the transfers of a wallet in
 private mode, so an empty answer is no proof that nothing waits. When the calls are made, and what follows from an
 answer, is in [sync-service.md](sync-service.md), "Checks for incoming transfers".
 
