@@ -1118,10 +1118,14 @@ describeWithProducer(
     }
 
     const queueSubmit = async (hex: string) => {
+      const signal = testEnded();
+      const token = (await readFile(tokenPath, 'utf8')).trim();
+      // A test that ended while the token was read sends nothing (test/support/poll.ts).
+      throwIfEnded(signal);
       const response = await fetch(`http://127.0.0.1:${submitPort}/v1/submit`, {
         method: 'POST',
         headers: {
-          authorization: `Bearer ${(await readFile(tokenPath, 'utf8')).trim()}`,
+          authorization: `Bearer ${token}`,
           'content-type': 'application/json',
         },
         body: JSON.stringify({ hex }),
