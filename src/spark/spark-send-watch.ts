@@ -86,9 +86,7 @@ export class SparkSendWatch {
         return;
       }
       watcher.signal.addEventListener('abort', onAbort);
-      void this.sleep(Math.max(0, watcher.deadline - this.now()), timer.signal).then(() =>
-        entry.end(watcher.deadline),
-      );
+      void this.sleep(Math.max(0, watcher.deadline - this.now()), timer.signal).then(() => entry.end(watcher.deadline));
       if (!this.running) {
         void this.run();
       }
