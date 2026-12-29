@@ -5,7 +5,9 @@
 // section 2 measures: from the HTTP server's `request` event to the response's `finish` event. An answer that follows a
 // wait (after a change of the send, after `waitSeconds`) is timed from the start of the version read that ended the
 // wait to `finish`: that read, the session check, the read of the send after a change, and the answer, which stay under
-// the rule; the time the route waited on purpose is the owner's exemption in section 3. It prints the figures and judges
+// the rule; the time the route waited on purpose is the owner's exemption in section 3. For a wait that ends on a change
+// and one that runs its whole 20 s it also prints the time the request-time line logs: request to `finish` without the
+// pauses the route emitted as waited, so the work before the wait and every poll. It prints the figures and judges
 // no time (CONTRIBUTING.md, "Every API call within 100 ms"). Needs SYNC_TEST_DATABASE_URL.
 import { INestApplication, ValidationPipe } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -17,6 +19,7 @@ import { DataSource } from 'typeorm';
 import { SessionAccountService } from '../../src/auth/session-account.service';
 import { SessionGuard } from '../../src/auth/session.guard';
 import { SessionService } from '../../src/auth/session.service';
+import { REQUEST_WAITED } from '../../src/common/request-time';
 import { WalletExceptionFilter } from '../../src/common/wallet-exception.filter';
 import { WalletFamilies } from '../../src/config/wallet-families';
 import { WalletNetworks } from '../../src/config/wallet-networks';
@@ -42,6 +45,8 @@ const ACCOUNTS = Math.max(1, Math.floor(ROWS / 10));
 const STATEMENT_RUNS = 500;
 const REQUEST_RUNS = 200;
 const WAIT_RUNS = 30;
+/** Waits that run their whole 20 s without a change, per send (each 81 polls); few, to keep the heavy job short. */
+const FULL_WAIT_RUNS = 2;
 const SECRET = 'spark-send-volume-db-spec-secret-32-chars';
 
 function figures(label: string, times: number[]): string {
@@ -79,8 +84,11 @@ describe('GET /v1/wallet/spark/send/:id at a volume like production (figures onl
   let token: string;
   /** The measured sends of one account: a package of 256 KiB, half the largest a signature may cover, and of 2 KiB. */
   const sends: Record<'large' | 'small', { id: string; account: string }> = {} as never;
-  /** Every answered request, timed in the app from `request` to `finish`. */
-  const served: { start: number; end: number }[] = [];
+  /**
+   * Every answered request, timed in the app from `request` to `finish`, with the pauses it emitted as waited
+   * (`REQUEST_WAITED`): the logged time of the request (`src/common/request-time.ts`) is `end - start - waited`.
+   */
+  const served: { start: number; end: number; waited: number }[] = [];
   /** When the last `SparkStore.sendVersion` of the app started. */
   let lastVersionRead = 0;
   /** How many `SparkStore.sendVersion` of the app have answered. */
@@ -170,7 +178,11 @@ describe('GET /v1/wallet/spark/send/:id at a volume like production (figures onl
       'request',
       (_request: IncomingMessage, response: ServerResponse) => {
         const start = performance.now();
-        response.on('finish', () => served.push({ start, end: performance.now() }));
+        let waited = 0;
+        response.on(REQUEST_WAITED, (ms: number) => {
+          waited += ms;
+        });
+        response.on('finish', () => served.push({ start, end: performance.now(), waited }));
       },
     );
     await app.listen(0, '127.0.0.1');
@@ -186,7 +198,7 @@ describe('GET /v1/wallet/spark/send/:id at a volume like production (figures onl
   async function get(
     name: 'large' | 'small',
     query: string,
-  ): Promise<{ start: number; end: number; body: { feeSat: number } }> {
+  ): Promise<{ start: number; end: number; waited: number; body: { feeSat: number } }> {
     const before = served.length;
     const response = await fetch(`${baseUrl}/v1/wallet/spark/send/${sends[name].id}${query}`, {
       headers: { authorization: `Bearer ${token}` },
@@ -249,6 +261,7 @@ describe('GET /v1/wallet/spark/send/:id at a volume like production (figures onl
   it('prints the figures of the answer after a change under the same status', async () => {
     for (const name of ['large', 'small'] as const) {
       const answers: number[] = [];
+      const logged: number[] = [];
       for (let i = 0; i < 2 + WAIT_RUNS; i++) {
         const readsBefore = versionReads;
         const answer = get(name, '?waitSeconds=20&knownStatus=prepared');
@@ -264,12 +277,37 @@ describe('GET /v1/wallet/spark/send/:id at a volume like production (figures onl
           `UPDATE spark_send_request SET fee_sat = fee_sat + 1, updated_at = now() WHERE id = $1 RETURNING fee_sat AS fee`,
           [sends[name].id],
         );
-        const { end, body } = await answer;
+        const { start, end, waited, body } = await answer;
         // The answer is the changed send: the wait ended on the change.
         expect(body.feeSat).toBe(Number(fee));
-        if (i >= 2) answers.push(end - lastVersionRead);
+        if (i >= 2) {
+          answers.push(end - lastVersionRead);
+          logged.push(end - start - waited);
+        }
       }
       console.log(figures(`GET send/:id?waitSeconds=20 changed (${name}), version read to finish`, answers));
+      console.log(
+        figures(`GET send/:id?waitSeconds=20 changed (${name}), logged (request to finish - waited)`, logged),
+      );
+    }
+  });
+
+  // The time the request-time line logs for a whole wait: the work before it and every poll (a version read and a
+  // session check), without the scheduled pauses.
+  it('prints the logged time of a wait that runs its whole 20 s', async () => {
+    for (const name of ['large', 'small'] as const) {
+      const logged: number[] = [];
+      const polls: number[] = [];
+      for (let i = 0; i < FULL_WAIT_RUNS; i++) {
+        const readsBefore = versionReads;
+        const { start, end, waited } = await get(name, '?waitSeconds=20&knownStatus=prepared');
+        logged.push(end - start - waited);
+        polls.push(versionReads - readsBefore);
+      }
+      console.log(
+        figures(`GET send/:id?waitSeconds=20 unchanged (${name}), logged (request to finish - waited)`, logged),
+      );
+      console.log(`GET send/:id?waitSeconds=20 unchanged (${name}), version reads per wait: ${polls.join(', ')}`);
     }
   });
 });

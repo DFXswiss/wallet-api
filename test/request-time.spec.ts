@@ -8,6 +8,13 @@ import { REQUEST_WAITED, STREAM_OPENED } from '../src/common/request-time';
 import { pollUntil } from './support/poll';
 
 const SLOW_MS = 60;
+const WORK_MS = 7;
+
+// The clock of the request-time record while a test controls it (`process.hrtime.bigint`), in nanoseconds.
+const clock = { ns: 0n };
+const advance = (ms: number) => {
+  clock.ns += BigInt(ms * 1e6);
+};
 const SECRET = 'secret-4711';
 
 // Sends the head at once and the last byte later: the time of a request ends with the second. `opened` runs before the
@@ -42,13 +49,14 @@ class ProbeController {
     answerSlowly(res, 'text/event-stream', () => res.emit(STREAM_OPENED));
   }
 
-  // A long poll that pauses twice on purpose, then answers.
+  // A long poll on the controlled clock: two pauses on purpose, and WORK_MS of its own work before it answers.
   @Get('waited')
-  async waited(@Res() res: Response): Promise<void> {
+  waited(@Res() res: Response): void {
     for (let pause = 0; pause < 2; pause++) {
-      await new Promise((resolve) => setTimeout(resolve, SLOW_MS));
+      advance(SLOW_MS);
       res.emit(REQUEST_WAITED, SLOW_MS);
     }
+    advance(WORK_MS);
     res.end('a');
   }
 
@@ -145,12 +153,13 @@ describe('the record of the request time', () => {
   });
 
   it('leaves the time a long poll waited on purpose out of its time and names it at the end', async () => {
+    jest.spyOn(process.hrtime, 'bigint').mockImplementation(() => clock.ns);
     await send('GET', '/v1/wallet/probe/waited');
 
     const { ms, rest } = await record();
     expect(rest).toBe(`200 GET /v1/wallet/probe/waited waited ${(2 * SLOW_MS).toFixed(3)}ms`);
-    // A timer never ends before its time, so what is left is the work around the pauses.
-    expect(ms).toBeGreaterThanOrEqual(0);
+    // 2 × SLOW_MS + WORK_MS passed on the clock; the line logs only the work.
+    expect(ms).toBe(WORK_MS);
   });
 
   it('marks a connection that closed before the last byte', async () => {

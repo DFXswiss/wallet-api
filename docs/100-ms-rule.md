@@ -155,6 +155,13 @@ staff member opened every page of the app: the app called only `GET /v1/wallet/c
   16.59 ms with 256 KiB (10.54 ms with 2 KiB) and after `waitSeconds` at most 26.29 ms, from the version read that ended
   the wait to `finish`. The cost is reading, parsing and serializing the package, the same on `develop`'s code path. No
   pull request repairs it yet.
+- Known violations: the time the request-time line logs for `GET /v1/wallet/spark/send/:id` with `waitSeconds` and
+  `knownStatus` (request to `finish` without the scheduled pauses) is the work before the wait and every poll of it.
+  Run `tr-dee941450bfe` measured it at most 15.83 ms for a wait that ends on a change (256 KiB; 13.14 ms with 2 KiB), and
+  569.72 ms (256 KiB) and 601.05 ms (2 KiB) for a wait that runs its whole 20 s: 79 polls of a version read, the switch
+  and session checks and the lateness of their timer, about 7.5 ms each on average. Each poll stays under the bound; their
+  sum over a whole wait does not, so the list's value of this route shows a full wait over 100 ms. No pull request
+  repairs it yet.
 - Known violations: `GET /v1/wallet/spark/send/:id` without a query of a prepared send with a package of 2 KiB took
   101.67 ms once (p50 1.03 ms, p95 4.66 ms, p99 66.36 ms, 200 requests) in the same run `tr-59ee826f7022`, timed in the
   app from `request` to `finish`; the repeat run `tr-f77484ee8c90` measured it at most 6.39 ms. `SparkStore.send` of
@@ -164,6 +171,7 @@ staff member opened every page of the app: the app called only `GET /v1/wallet/c
   `GET /v1/wallet/history/export/cointracking`, `GET /v1/wallet/history/:id/receipt` and
   `GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt` (section 3).
 - Exempt by owner decision: the wait of `GET /v1/wallet/spark/send/:id` with `waitSeconds` and `knownStatus` (section
-  3); its work before and after the wait stays under the rule (the known violation of a 256 KiB package above).
+  3); its work before and after the wait stays under the rule (the known violations of a 256 KiB package and of the
+  logged time of a whole wait above).
 - Not measured: the calls of the DFX Web Wallet behind a passkey sign-in, which needs a passkey ceremony, production's
   figures, and a volume like production's.
