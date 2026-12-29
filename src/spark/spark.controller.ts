@@ -16,6 +16,7 @@ import {
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { Response } from 'express';
 import { SessionAccountService } from '../auth/session-account.service';
+import { REQUEST_WAITED } from '../common/request-time';
 import { AuthenticatedRequest, SessionGuard, readBearerToken } from '../auth/session.guard';
 import { RequireWalletNetwork, WalletNetworkGuard } from '../config/wallet-network.guard';
 import { WalletNetwork, WalletNetworks } from '../config/wallet-networks';
@@ -228,6 +229,8 @@ export class SparkController {
         await this.sessions.requireAccountId(readBearerToken(request) as string);
       },
       checkSend: (send) => this.refuseSwitchedOff(storedSendNetwork(send.destination)),
+      // The pauses are the wait the owner exempted: the logged response time leaves them out.
+      waited: (ms) => response.emit(REQUEST_WAITED, ms),
     });
   }
 

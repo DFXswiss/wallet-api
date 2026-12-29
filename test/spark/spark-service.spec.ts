@@ -516,6 +516,7 @@ describe('SparkService waiting for a change of a send', () => {
       checkSwitches: jest.fn(),
       recheck: jest.fn(async () => undefined),
       checkSend: jest.fn(),
+      waited: jest.fn(),
     };
   }
 
@@ -616,7 +617,10 @@ describe('SparkService waiting for a change of a send', () => {
       return swapRow;
     });
     const start = clock.now;
-    await service.awaitSend(ACCOUNT, ID, 'prepared', 1, hooks());
+    const wait = hooks();
+    await service.awaitSend(ACCOUNT, ID, 'prepared', 1, wait);
+    // Each pause is reported as the time waited on purpose, which the logged response time leaves out.
+    expect(wait.waited.mock.calls.map(([ms]) => ms)).toEqual(sleeps);
     expect(sleeps).toEqual([
       SPARK_LIMITS.pollIntervalMs,
       SPARK_LIMITS.pollIntervalMs,

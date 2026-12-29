@@ -6,6 +6,9 @@ const logger = new Logger('RequestTime');
 /** What a route emits on its response once it handed the first event of a stream to the transport. */
 export const STREAM_OPENED = 'streamOpened';
 
+/** What a long poll emits on its response, with the milliseconds of each pause it waited on purpose. */
+export const REQUEST_WAITED = 'requestWaited';
+
 /**
  * Logs one line per request when its response closes: the time from the request line and headers received to the last
  * byte of the answer handed to the transport (docs/100-ms-rule.md, section 2). It names the route by its pattern
@@ -14,19 +17,26 @@ export const STREAM_OPENED = 'streamOpened';
  *
  * `aborted`: the connection closed before the last byte. `stream`: the time an event stream stayed open, whoever closed
  * it, which is no answer time. Such a stream has a line before that one, `opened`: the time to its first event.
+ * `waited`: the time a long poll paused on purpose (`REQUEST_WAITED`), which the owner exempted from the rule
+ * (docs/100-ms-rule.md, section 3); the line's time leaves it out, and it follows at the end of the line.
  */
 export function recordRequestTime(req: Request, res: Response, next: NextFunction): void {
   const startedAt = process.hrtime.bigint();
   let endedAt: bigint | undefined;
+  let waitedMs = 0;
   const log = (at: bigint, end: string) => {
-    const duration = Number(at - startedAt) / 1e6;
+    const duration = Number(at - startedAt) / 1e6 - waitedMs;
     // Express also takes a pattern or a list as a path; an error thrown here would end the process.
     const path: unknown = req.route?.path;
     const route = typeof path === 'string' ? path.replace(/:(\w+)/g, '{$1}') : 'unmatched';
+    const waited = waitedMs > 0 ? ` waited ${waitedMs.toFixed(3)}ms` : '';
     logger.log(
-      `response-time ${new Date().toISOString()} ${duration.toFixed(3)}ms ${res.statusCode} ${req.method} ${route}${end}`,
+      `response-time ${new Date().toISOString()} ${duration.toFixed(3)}ms ${res.statusCode} ${req.method} ${route}${end}${waited}`,
     );
   };
+  res.on(REQUEST_WAITED, (ms: number) => {
+    waitedMs += ms;
+  });
   res.once(STREAM_OPENED, () => log(process.hrtime.bigint(), ' opened'));
   res.once('finish', () => {
     endedAt = process.hrtime.bigint();

@@ -41,7 +41,9 @@ and nothing else the client sent; `unmatched` is a request no route took, also o
 `aborted`; when no answer had begun, its status is only the one set so far (200, or that of the route), not one the
 client got. An event stream ends it with `stream`, whoever closed it: the time it stayed open is no answer time. When
 the live account events hand their first event to the transport, they log a line that ends with `opened`; its time is the
-value of their row in the list of `docs/response-times.csv` and its [entries](response-times/README.md), and it grants no exemption (section 3). The clock starts when the HTTP parser hands over the request, so a wait in the socket before that, while the event loop is
+value of their row in the list of `docs/response-times.csv` and its [entries](response-times/README.md), and it grants no exemption (section 3). The long poll of
+`GET /v1/wallet/spark/send/:id` leaves the time it paused on purpose, the wait the owner exempted (section 3), out of
+its duration and names it at the end of the line (`waited 1000.000ms`). The clock starts when the HTTP parser hands over the request, so a wait in the socket before that, while the event loop is
 busy, is not in the figure, and a request the parser refuses leaves no line.
 
 ### 3. Rebuild, never exempt

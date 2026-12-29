@@ -4,7 +4,7 @@ import type { Response } from 'express';
 import { request as httpRequest } from 'node:http';
 import { AddressInfo } from 'node:net';
 import { configureWalletApp } from '../src/app-setup';
-import { STREAM_OPENED } from '../src/common/request-time';
+import { REQUEST_WAITED, STREAM_OPENED } from '../src/common/request-time';
 
 const SLOW_MS = 60;
 const SECRET = 'secret-4711';
@@ -38,6 +38,16 @@ class ProbeController {
   openedEvents(@Res() res: Response): void {
     answerSlowly(res, 'text/event-stream');
     res.emit(STREAM_OPENED);
+  }
+
+  // A long poll that pauses twice on purpose, then answers.
+  @Get('waited')
+  async waited(@Res() res: Response): Promise<void> {
+    for (let pause = 0; pause < 2; pause++) {
+      await new Promise((resolve) => setTimeout(resolve, SLOW_MS));
+      res.emit(REQUEST_WAITED, SLOW_MS);
+    }
+    res.end('a');
   }
 
   @Get('hold')
@@ -131,6 +141,15 @@ describe('the record of the request time', () => {
       '200 GET /v1/wallet/probe/opened-events stream',
     ]);
     expect(closed.ms - opened.ms).toBeGreaterThanOrEqual(SLOW_MS - 5);
+  });
+
+  it('leaves the time a long poll waited on purpose out of its time and names it at the end', async () => {
+    await send('GET', '/v1/wallet/probe/waited');
+
+    const { ms, rest } = await record();
+    expect(rest).toBe(`200 GET /v1/wallet/probe/waited waited ${(2 * SLOW_MS).toFixed(3)}ms`);
+    // A timer never ends before its time, so what is left is the work around the pauses.
+    expect(ms).toBeGreaterThanOrEqual(0);
   });
 
   it('marks a connection that closed before the last byte', async () => {

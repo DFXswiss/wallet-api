@@ -494,6 +494,7 @@ describe('Spark routes while the spark family is on', () => {
         checkSwitches: expect.any(Function),
         recheck: expect.any(Function),
         checkSend: expect.any(Function),
+        waited: expect.any(Function),
       });
     }
     expect(service.send).not.toHaveBeenCalled();

@@ -121,6 +121,7 @@ describe('a password account gets every new Spark route exactly as a prf account
         checkSwitches: () => undefined,
         recheck: async () => undefined,
         checkSend: () => undefined,
+        waited: () => undefined,
       };
       steps.push(
         await service.awaitSend(account, (send as { id: string }).id, 'requested', 20, wait),
