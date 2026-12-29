@@ -44,9 +44,11 @@ the live account events hand their first event to the transport, they log a line
 value of their row in the list of `docs/response-times.csv` and its [entries](response-times/README.md), and it grants no exemption (section 3). The long poll of
 `GET /v1/wallet/spark/send/:id` leaves the time it waited for a change, the wait the owner exempted (section 3), out of
 its duration and names it at the end of the line (`waited 1000.000ms`): the time from handing its wait to the one watch
-of all waits of the process (`SparkSendWatch`) to the end the watch names, for the deadline the scheduled end. The
-request does nothing in that time; the polls of the watch serve all waiting requests at once. The request's reads and
-checks before and after the wait and a timer of its deadline that fired late stay in the duration. The clock starts when the HTTP parser hands over the request, so a wait in the socket before that, while the event loop is
+of all waits of the process (`SparkSendWatch`) to the end the watch names, a scheduled time: the deadline, or the time
+the poll that saw the change was due, never past the deadline. The request does nothing in that time; the polls of
+the watch serve all waiting requests at once. The request's reads and checks before and after the wait, a timer that
+fired late and the poll that saw the change stay in the duration. A client that goes during the wait gets an `aborted`
+line without the time from the hand-over to the close. The clock starts when the HTTP parser hands over the request, so a wait in the socket before that, while the event loop is
 busy, is not in the figure, and a request the parser refuses leaves no line.
 
 ### 3. Rebuild, never exempt
@@ -164,7 +166,13 @@ staff member opened every page of the app: the app called only `GET /v1/wallet/c
   (256 KiB; 4.93 ms with 2 KiB), at most 26.38 ms after `waitSeconds=1` (13.33 ms with 2 KiB), and 11.34 ms (256 KiB)
   and 4.87 ms (2 KiB) for a wait that runs its whole 20 s, during which the watch of all waits polled 78 times. One
   poll of the watch, both statements, took at most 2.44 ms and 0.58 ms for 1 wait, 4.55 ms and 3.48 ms for 100 waits,
-  and 4.12 ms and 6.18 ms for 1,000 waits (`SparkStore.sendVersions`, `SessionAccountService.liveSessionIds`).
+  and 4.12 ms and 6.18 ms for 1,000 waits (`SparkStore.sendVersions`, `SessionAccountService.liveSessionIds`). Run
+  `tr-22a7ceb39732` (same volume, after the watch ends each wait by its own timer) measured a whole 20 s wait at
+  8.40 ms (256 KiB) and 5.16 ms (2 KiB), a wait that ends on a change at most 17.56 ms (10.08 ms), after
+  `waitSeconds=1` at most 17.02 ms with 2 KiB and 165.15 ms once with 256 KiB (p95 26.21 ms), in a run whose
+  `SparkStore.send` of that package took up to 179.70 ms (the known violation above). One poll took at most 10.68 ms
+  and 7.49 ms for 1,000 waits, and `liveSessionIds` with all 1,000 sessions idle, each with a reload secret to erase
+  and a reload to mark ended, at most 16.03 ms (p99 9.89 ms; 1.13 ms for 100, 1.01 ms for 1).
 - Known violations: `GET /v1/wallet/spark/send/:id` without a query of a prepared send with a package of 2 KiB took
   101.67 ms once (p50 1.03 ms, p95 4.66 ms, p99 66.36 ms, 200 requests) in the same run `tr-59ee826f7022`, timed in the
   app from `request` to `finish`; the repeat run `tr-f77484ee8c90` measured it at most 6.39 ms. `SparkStore.send` of
