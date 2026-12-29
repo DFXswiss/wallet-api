@@ -59,20 +59,29 @@ describe('startSync', () => {
     });
     const dependencies = deps([coreModule, first, second], db);
     const running = await startSync(env, dependencies);
-    expect(running.runner.health().map((job) => job.job)).toEqual(['database', 'first']);
-    const health = await fetch(`http://127.0.0.1:${running.port}/health`);
-    expect(health.status).toBe(200);
-    // The checks of the modules reach /health.
-    expect(await health.json()).toMatchObject({
-      status: 'degraded',
-      checks: [{ name: 'first.index', status: 'degraded', reason: 'behind' }],
-    });
-    triggered?.('first');
-    // Polls until the job ran; no deadline of its own, and it ends with the test (test/support/poll.ts).
-    await pollUntil(() => run.mock.calls.length > 0);
-    expect(run).toHaveBeenCalled();
-    expect(pool.query).toHaveBeenCalledWith('SELECT 1', []);
-    await Promise.all([running.stop(), running.stop()]);
+    let stopped = false;
+    try {
+      expect(running.runner.health().map((job) => job.job)).toEqual(['database', 'first']);
+      const health = await fetch(`http://127.0.0.1:${running.port}/health`);
+      expect(health.status).toBe(200);
+      // The checks of the modules reach /health.
+      expect(await health.json()).toMatchObject({
+        status: 'degraded',
+        checks: [{ name: 'first.index', status: 'degraded', reason: 'behind' }],
+      });
+      triggered?.('first');
+      // Polls until the job ran; no deadline of its own, and it ends with the test (test/support/poll.ts).
+      await pollUntil(() => run.mock.calls.length > 0);
+      expect(run).toHaveBeenCalled();
+      expect(pool.query).toHaveBeenCalledWith('SELECT 1', []);
+      stopped = true;
+      await Promise.all([running.stop(), running.stop()]);
+    } finally {
+      // Also when a wait ended with the test or a check failed before: the server and the job runner are closed.
+      if (!stopped) {
+        await running.stop();
+      }
+    }
     expect(order).toEqual(['start first', 'stop second', 'stop first']);
     expect(pool.end).toHaveBeenCalledTimes(1);
     expect(dependencies.log.messages()).toEqual([
