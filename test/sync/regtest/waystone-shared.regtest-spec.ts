@@ -1340,12 +1340,15 @@ describeWithProducer(
         grants.push({ txid: grant.txid, height: grant.height, feeSats: Number(grant.fee_sats), amountSats: 10_000 });
         // A replay of the identical grant transaction to the producer's queue: its record, no second transaction.
         // The producer decodes it at its node with a limit of 30 s of its own and answers 503 when that runs out: the
-        // replay is sent again while it does, with no deadline of its own (A38); the wait ends with the test.
+        // replay is sent again while it does, with no deadline of its own (A38); the wait ends with the test, and a
+        // test that is over sends no further replay: the check comes right before each submission, after the pause.
         const replayWait = testEnded();
+        throwIfEnded(replayWait);
         let replay = await queueSubmit(grant.signed_tx);
         while (replay.status === 503) {
           throwIfEnded(replayWait);
           await sleep(1000);
+          throwIfEnded(replayWait);
           replay = await queueSubmit(grant.signed_tx);
         }
         throwIfEnded(replayWait);
