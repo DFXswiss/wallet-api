@@ -17,6 +17,7 @@ import { parse } from 'yaml';
 import {
   evaluate,
   interpolate,
+  LIGHT_JOB_NAMES,
   pullRequestContext,
   RELEASE_GATE_GROUP,
   RELEASE_GATE_PR_IF,
@@ -198,8 +199,9 @@ describe('release gate of main: the workflow', () => {
   it('requires every light check by name and no run of a heavy suite', () => {
     expect(script).not.toContain('wallet-api-heavy');
     expect(script).toContain("RUNS_ITEM='heavy test runs'");
-    expect(scriptArray('LIGHT_JOBS')).toEqual(jobNames('wallet-api-ci.yml'));
     expect(scriptArray('LIGHT_JOBS')).toEqual(REQUIRED_CHECK_NAMES);
+    // Result lists counts through the success of the whole run, which the item needs as well; it judges nothing on staging
+    expect(jobNames('wallet-api-ci.yml')).toEqual(LIGHT_JOB_NAMES);
     expect(scriptArray('KINDS')).toEqual(['release-review', 'cloudflare-security-review']);
     expect(script).toContain("E2E_WORKFLOW='full-stack-e2e.yml'");
     expect(script).toContain("CONTEXT='release gate'");
