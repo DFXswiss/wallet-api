@@ -1,0 +1,3 @@
+4432d719,2026-12-29T20:06:16.923Z,2.0,,GET /v1/wallet/wallets
+4432d719,0,0,new,POST /v1/wallet/wallets/{id}/device
+4432d719,0,0,new,POST /v1/wallet/wallets/{id}/device/challenge
