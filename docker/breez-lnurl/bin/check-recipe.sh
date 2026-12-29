@@ -51,11 +51,12 @@ while IFS= read -r l; do
   ref=$(printf '%s\n' "$l" | awk '{ for (i = 2; i <= NF; i++) if ($i !~ /^--/) { print $i; exit } }')
   [[ "$ref" =~ @sha256:[0-9a-f]{64}$ ]] || die "Dockerfile: FROM without a digest: $l"
 done <<<"$froms"
-# One shell command per line, without shell comments.
-cargo=$(printf '%s\n' "$instructions" | sed -E 's/[[:space:]]#.*//' | tr '&;|' '[\n*]' | grep -E 'cargo[[:space:]]+build' || true)
+# One shell command per line. Whatever names cargo must be a plain `cargo build` with --locked; any other form is refused.
+cargo=$(printf '%s\n' "$instructions" | tr '&;|' '[\n*]' | grep cargo || true)
 [ -n "$cargo" ] || die "Dockerfile: no cargo build"
 while IFS= read -r l; do
-  [[ "$l" =~ cargo[[:space:]]+build[[:space:]](.*[[:space:]])?--locked([[:space:]]|$) ]] || die "Dockerfile: cargo build without --locked: $l"
+  [[ "$l" =~ ^[[:space:]]*(RUN[[:space:]]+)?cargo[[:space:]]+build([[:space:]]+[A-Za-z0-9=._-]+)*[[:space:]]*$ &&
+    "$l" =~ [[:space:]]--locked([[:space:]]|$) ]] || die "Dockerfile: not a plain cargo build with --locked: $l"
 done <<<"$cargo"
 user=$(printf '%s\n' "$instructions" | grep -i -E '^[[:space:]]*USER[[:space:]]' | tail -n 1 | awk '{ print $2 }' || true)
 [ "$user" = 10001:10001 ] || die "Dockerfile: the last USER is '$user', not 10001:10001"

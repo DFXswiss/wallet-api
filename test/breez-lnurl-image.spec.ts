@@ -53,6 +53,9 @@ describe('recipe of dfxswiss/breez-lnurl', () => {
     ['Dockerfile', / --locked/, ''],
     ['Dockerfile', /-p lnurl \\$/m, '-p lnurl && cargo build -p other \\'],
     ['Dockerfile', /^RUN cargo build .*$/m, 'RUN cargo build -p lnurl # --locked \\'],
+    ['Dockerfile', /-p lnurl \\$/m, '-p lnurl && cargo +1.95.0 build -p lnurl \\'],
+    ['Dockerfile', /-p lnurl \\$/m, '-p lnurl && echo "$(cargo build -p lnurl) --locked" \\'],
+    ['Dockerfile', /^RUN cargo build /m, 'RUN ["cargo", "build", "-p", "lnurl"]\nRUN cargo build '],
     ['Dockerfile', /^USER .*$/m, 'USER root'],
   ])('refuses a changed %s (%s -> %s)', (file, from, to) => {
     const text = readFileSync(join(copy, file), 'utf8');
