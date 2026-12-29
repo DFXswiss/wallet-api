@@ -49,6 +49,7 @@ import { allFamiliesOff, allFamiliesOn, launchFamilies } from './wallet-families
 import { allFeaturesOn, featuresWith } from './wallet-features.fixtures';
 import { lifetimesWith } from './wallet-lifetimes.fixtures';
 import { networkSwitches, networksWith } from './wallet-networks.fixtures';
+import { CORE } from './wallets/device.fixtures';
 
 const BASE_ENV = {
   DATABASE_URL: 'postgres://wallet:wallet@127.0.0.1:5432/wallet',
@@ -855,8 +856,7 @@ describe('the wallet list by network', () => {
   const W_MAIN = '00000000-0000-4000-8000-0000000000a1';
   const W_TEST = '00000000-0000-4000-8000-0000000000a2';
   const W_XPUB = '00000000-0000-4000-8000-0000000000a3';
-  const XPUB_DESCRIPTOR =
-    'wpkh([0f056943/84h/1h/0h]tpubDC8msFGeGuwnKG9Upg7DM2b4DaRqg3CUZa5g8v2SRQ6K4NSkxUgd7HsL2XVWbVm39yBA4LAxysQAm397zwQSQoQgewGiYZqrA9DsP4zbQ1M/0/*)';
+  const XPUB_DESCRIPTOR = CORE.descriptor;
   const CREATED = new Date('2026-12-01T00:00:00Z');
   const descriptor = (id: string, blockchain: string) => ({
     id,
@@ -970,9 +970,10 @@ describe('the wallet list by network', () => {
     const { items } = await wallets(off).list('a');
     const xpub = items.find((item) => item.id === W_XPUB);
     expect(xpub).toMatchObject({ kind: 'xpub', blockchains: [], descriptor: null, descriptors: [], addresses: [] });
+    expect(xpub).toMatchObject({ receive: null, receiveMissing: 'sync-error' });
     // Its state comes from what is shown: nothing, so `none`.
     expect(xpub?.syncState).toBe('none');
-    expect(JSON.stringify(items)).not.toContain('tpubDC8ms');
+    expect(JSON.stringify(items)).not.toContain('tpubDDPRy5');
     const renamed = await wallets(off).rename('a', W_XPUB, { name: 'Cold' });
     expect(renamed.descriptor).toBeNull();
     const on = await wallets(networksWith()).list('a');

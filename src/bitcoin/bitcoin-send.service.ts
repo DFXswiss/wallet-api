@@ -1920,9 +1920,9 @@ export class BitcoinSendService {
   /**
    * The BIP-32 derivation of every input address and of the change address (when the payment has change) for a
    * hardware wallet, from the registered descriptor or the bound device account that derives them
-   * (`hardware-wallet.ts`). 422
-   * `DerivationUnknown` when one of them has none or they come from more than one descriptor: a device could not sign
-   * such a payment, or would show its own change as a payment to someone else. Nothing is stored then.
+   * (`hardware-wallet.ts`). 422 `DerivationUnknown` when one of them has none or they come from more than one
+   * descriptor: a device could not sign such a payment, or would show its own change as a payment to someone else.
+   * Nothing is stored then.
    */
   private async paymentDerivations(
     tx: SpendTransaction,

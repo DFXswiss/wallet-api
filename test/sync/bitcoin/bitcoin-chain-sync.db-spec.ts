@@ -1132,7 +1132,7 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
         holder,
         registrant,
       ]);
-      const wallet = await one(
+      const wallet = await one<{ id: string }>(
         `INSERT INTO "account_wallet" ("wallet_account_id", "kind", "blockchain", "descriptor", "account_key")
          VALUES ($1, 'xpub', 'BitcoinRegtest', $2, 'key') RETURNING "id"`,
         [holder, account.descriptor],
@@ -1143,7 +1143,7 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
          VALUES ('BitcoinRegtest', $1, $2, $3)`,
         [address, holder, wallet.id],
       );
-      const descriptor = await one(
+      const descriptor = await one<{ id: string }>(
         `INSERT INTO "btc_wallet_descriptor" ("blockchain", "wallet_account_id", "descriptor", "account_key")
          VALUES ('BitcoinRegtest', $1, $2, ${fixtureAccountKeySql('$2')}) RETURNING "id"`,
         [registrant, account.descriptor],

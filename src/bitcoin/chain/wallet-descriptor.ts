@@ -285,11 +285,25 @@ export type DerivedAddress = {
 };
 
 /**
+ * The keys of chain 0 and 1 of an account key, derived once: every address of a chain starts from the same one, and a
+ * wallet derives hundreds of them in one request.
+ */
+const CHAIN_KEYS = new WeakMap<HDKey, Map<AddressChain, HDKey>>();
+
+function chainKey(accountKey: HDKey, chain: AddressChain): HDKey {
+  const keys = CHAIN_KEYS.get(accountKey) ?? new Map<AddressChain, HDKey>();
+  CHAIN_KEYS.set(accountKey, keys);
+  const key = keys.get(chain) ?? accountKey.deriveChild(chain);
+  keys.set(chain, key);
+  return key;
+}
+
+/**
  * The address of `chain/index` below the account key, of the descriptor's script type: P2WPKH, P2TR with the BIP-86
  * key-path tweak (no script tree), P2SH-P2WPKH, or P2PKH.
  */
 export function deriveAddress(descriptor: WalletDescriptor, chain: AddressChain, index: number): DerivedAddress {
-  const child = descriptor.key.deriveChild(chain).deriveChild(index);
+  const child = chainKey(descriptor.key, chain).deriveChild(index);
   const publicKey = child.publicKey as Uint8Array;
   const params = descriptor.network.params;
   let payment: { address?: string; script: Uint8Array };

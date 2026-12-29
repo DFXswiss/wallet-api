@@ -538,9 +538,9 @@ async function countLivePrepares(runner: Runner, walletAccountId: string, except
 
 /**
  * The addresses of `addresses` the wallet account may not spend from, read on `runner`. An address with an owner
- * (`btc_address_owner`, backed by a validly signed spend it submitted or by the proof of a device account) belongs to that account only, whatever descriptor derives it: a
- * descriptor proves no control of its keys. An address without owner that a registered descriptor derives belongs to
- * the account of that descriptor only. An address with neither belongs to no account yet: an account that asked the
+ * (`btc_address_owner`, backed by a validly signed spend it submitted or by the proof of a device account) belongs to
+ * that account only, whatever descriptor derives it: a descriptor proves no control of its keys. An address without
+ * owner that a registered descriptor derives belongs to the account of that descriptor only. An address with neither belongs to no account yet: an account that asked the
  * sync service to watch it (`btc_address_request`) may prepare from it, and its first submit with a valid signature of
  * an input of the address makes it the owner ({@link SpendTransaction.claimOwnership}). An address nobody asked for and
  * nobody owns belongs to none. Ownership is durable: it survives the sync service's expiry of the watch row.
@@ -1032,10 +1032,10 @@ export class SpendTransaction {
     }
     // The wallet the payment spends from is decided here, once, from the selected inputs and in the spend transaction
     // ({@link spendWallet}): the imported seed whose descriptor of this account derived them, the private-key wallet or
-    // the bound device account of the account that holds their address, or null for the passkey wallet (also for an address another account's
-    // descriptor derives: that descriptor never makes the payment another account's). Inputs of two wallets store
-    // nothing and answer 400 `AddressesOfSeveralWallets` (also when the sync service linked an address or a wallet was
-    // added meanwhile).
+    // the bound device account of the account that holds their address, or null for the passkey wallet (also for an
+    // address another account's descriptor derives: that descriptor never makes the payment another account's). Inputs of
+    // two wallets store nothing and answer 400 `AddressesOfSeveralWallets` (also when the sync service linked an address
+    // or a wallet was added meanwhile).
     const [row] = await this.runner.query(
       `WITH "wallets" AS (
          SELECT DISTINCT ${spendWallet('$2', '$1', `"input"->>'address'`)} AS "id"
