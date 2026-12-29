@@ -122,8 +122,8 @@ export function historyUrl(template: string, currency: string, days: string): st
 }
 
 /**
- * The price source, or null when neither URL is set (then the sync service keeps no prices and the price routes answer
- * 503 `PricesNotSynced`). One URL without the other, or a value that breaks the rules above, stops the start.
+ * The price source, or null when neither URL is set (`pricesModule` says what runs then). One URL without the other, or
+ * a value that breaks the rules above, stops the start.
  */
 export function readPriceSyncConfig(env: Env): PriceSyncConfig | null {
   const quote = env.WALLET_PRICE_URL?.trim();

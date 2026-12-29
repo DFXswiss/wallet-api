@@ -22,6 +22,7 @@ import { BitcoinStore } from '../../src/sync/bitcoin/bitcoin-store';
 import { SyncDatabase } from '../../src/sync/database';
 import { DatabaseListener, pgListenClient } from '../../src/sync/database-listener';
 import { SyncMetrics } from '../../src/sync/metrics';
+import { pollUntil } from '../support/poll';
 import { fixtureAccountKeySql } from '../sync/support/chain-fixtures';
 import { freshSchema, testDatabaseUrl } from '../sync/support/database';
 import { MemoryLogger } from '../sync/support/fakes';
@@ -104,6 +105,9 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     await owner.query('INSERT INTO "wallet_account" ("id") VALUES ($1), ($2)', [ACCOUNT, OTHER]);
   });
 
+  /** The database clock: read before an action it bounds what the action stores, however long it takes (A38). */
+  const databaseNow = async (): Promise<Date> => (await owner.query('SELECT clock_timestamp() AS "now"'))[0].now;
+
   /** A synced output of a watched address (written as the owner, the way the sync service would). */
   async function utxo(
     byte: string,
@@ -149,8 +153,8 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     ]);
     const tip = await store.chainTip(REGTEST);
     expect(tip).toMatchObject({ height: 105, nodeHeight: 106 });
+    // Only the lower bound: the age grows while the test runs, so an upper one would judge a time (A38).
     expect(tip?.ageMs).toBeGreaterThanOrEqual(10_000);
-    expect(tip?.ageMs).toBeLessThan(20_000);
     const fees = await store.feeEstimates(REGTEST);
     expect(fees?.estimates).toEqual({ '1': 3.5 });
     expect(fees?.ageMs).toBeGreaterThanOrEqual(180_000);
@@ -162,6 +166,7 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
       VALUES ($1, $2, 'synced', now() - interval '1 day')`,
       [REGTEST, ADDRESS],
     );
+    const before = await databaseNow();
     // Both are new to the account (ADDRESS is watched, but the account never asked for it): a cap of 1 refuses them
     // and writes nothing, a cap of 2 lets them in, and both are answered pending the first time.
     expect(await store.watch(REGTEST, ACCOUNT, [ADDRESS, CHANGE], 1)).toBeUndefined();
@@ -184,8 +189,9 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
       ]),
     );
     const rows = await owner.query(
-      `SELECT "address", "wallet_account_id", "last_requested_at" > now() - interval '1 minute' AS "fresh"
+      `SELECT "address", "wallet_account_id", "last_requested_at" >= $1 AS "fresh"
        FROM "btc_watched_address" ORDER BY "address"`,
+      [before],
     );
     expect(rows).toEqual([
       { address: ADDRESS, wallet_account_id: null, fresh: true },
@@ -384,20 +390,22 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
       entered = true;
       await held;
     });
-    while (!entered) {
-      await new Promise((resolve) => setTimeout(resolve, 5));
-    }
     const waiting = new BitcoinSendStore(api);
-    waiting.lockTimeoutMs = 100;
-    const work = jest.fn();
-    // Without the lock timeout the call would wait for the holder, which is released only below.
-    expect(await walletCodeAsync(() => waiting.underSpendLock(REGTEST, ACCOUNT, work))).toEqual({
-      status: 503,
-      code: 'SpendLockBusy',
-    });
-    expect(work).not.toHaveBeenCalled();
-    release();
-    await holder;
+    try {
+      await pollUntil(() => entered);
+      waiting.lockTimeoutMs = 100;
+      const work = jest.fn();
+      // Without the lock timeout the call would wait for the holder, which is released only below.
+      expect(await walletCodeAsync(() => waiting.underSpendLock(REGTEST, ACCOUNT, work))).toEqual({
+        status: 503,
+        code: 'SpendLockBusy',
+      });
+      expect(work).not.toHaveBeenCalled();
+    } finally {
+      // Also when a wait ended with the test: the holder's transaction ends and frees the lock.
+      release();
+      await holder;
+    }
     expect(store.lockTimeoutMs).toBe(SPEND_LOCK_TIMEOUT_MS);
     // Free again: the same store takes the lock. Errors of the work are passed on unchanged.
     await expect(waiting.underSpendLock(REGTEST, null, async () => 'ok')).resolves.toBe('ok');
@@ -511,6 +519,7 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
   });
 
   it('stores prepared payments, counts the live ones per account, and sweeps those past retention', async () => {
+    const before = await databaseNow();
     const record = await store.underSpendLock(REGTEST, ACCOUNT, async (tx) => {
       expect(await tx.countLive(ACCOUNT)).toBe(0);
       const inserted = await tx.insertPrepared(prepared());
@@ -519,7 +528,7 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
       expect(await tx.countLive(ACCOUNT)).toBe(1);
       return inserted;
     });
-    expect(record.expiresAt.getTime()).toBeGreaterThan(Date.now() + 50_000);
+    expect(record.expiresAt.getTime()).toBeGreaterThanOrEqual(before.getTime() + prepared().ttlMs);
     await expect(store.countLive(ACCOUNT)).resolves.toBe(1);
     const found = await store.findPrepared(record.id, ACCOUNT, REGTEST);
     expect(found).toMatchObject({
@@ -667,9 +676,7 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     listener.on(OUTGOING_CHANNEL, (payload) => payloads.push(payload));
     listener.start();
     try {
-      while (!listener.listening) {
-        await new Promise((resolve) => setTimeout(resolve, 5));
-      }
+      await pollUntil(() => listener.listening);
       const record = await store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.insertPrepared(prepared()));
       const first = await store.underSpendLock(REGTEST, null, async (tx) => {
         const locked = await tx.lockPrepared(record.id, ACCOUNT);
@@ -680,10 +687,8 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
         return queued;
       });
       expect(first).toBe(true);
-      const started = Date.now();
-      while (payloads.length < 2 && Date.now() - started < 3_000) {
-        await new Promise((resolve) => setTimeout(resolve, 5));
-      }
+      // No deadline of its own, and it ends with the test (test/support/poll.ts).
+      await pollUntil(() => payloads.length >= 2);
       expect(payloads).toEqual([undefined, REGTEST]);
       await expect(
         store.underSpendLock(REGTEST, null, (tx) => tx.queue(outgoing({ prepareId: record.id }))),
@@ -897,11 +902,13 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
   });
 
   it('judges a prepared payment live at the time of the read, not at the start of the transaction', async () => {
-    const record = await store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.insertPrepared(prepared({ ttlMs: 2_000 })));
-    // A submit that waited for its locks past the expiry: its transaction began while the payment was live.
+    const record = await store.underSpendLock(REGTEST, ACCOUNT, (tx) => tx.insertPrepared(prepared()));
+    // A submit that waited for its locks past the expiry: its transaction began while the payment was live. The expiry
+    // is set to the clock between the two reads, so it lies after the start of the transaction and before the second
+    // read, however long each step takes (A38: no wait for a short lifetime).
     const live = await store.underSpendLock(REGTEST, ACCOUNT, async (tx) => {
       const before = (await tx.lockPrepared(record.id, ACCOUNT))?.live;
-      await new Promise((resolve) => setTimeout(resolve, 2_200));
+      expect(await tx.endPrepared(record.id)).toBe(true);
       return [before, (await tx.lockPrepared(record.id, ACCOUNT))?.live];
     });
     expect(live).toEqual([true, false]);
@@ -1336,22 +1343,30 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
       await held;
       order.push('first out');
     });
-    while (order.length === 0) {
-      await new Promise((resolve) => setTimeout(resolve, 5));
+    const started: Promise<unknown>[] = [first];
+    try {
+      // No deadline of its own, and it ends with the test (test/support/poll.ts).
+      await pollUntil(() => order.length > 0);
+      const second = store.underSpendLock(REGTEST, null, async () => {
+        order.push('second');
+      });
+      started.push(second);
+      const otherChain = store.underSpendLock('BitcoinTestnet4', OTHER, async () => {
+        order.push('other blockchain');
+      });
+      started.push(otherChain);
+      await otherChain;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(order).toEqual(['first in', 'other blockchain']);
+      release();
+      await Promise.all([first, second]);
+      expect(order).toEqual(['first in', 'other blockchain', 'first out', 'second']);
+      expect(BITCOIN_SPEND_ADVISORY_LOCK).toBe(481201006);
+    } finally {
+      // A wait that ends with the test still lets the first holder go, so no spend lock stays held.
+      release();
+      await Promise.allSettled(started);
     }
-    const second = store.underSpendLock(REGTEST, null, async () => {
-      order.push('second');
-    });
-    const otherChain = store.underSpendLock('BitcoinTestnet4', OTHER, async () => {
-      order.push('other blockchain');
-    });
-    await otherChain;
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    expect(order).toEqual(['first in', 'other blockchain']);
-    release();
-    await Promise.all([first, second]);
-    expect(order).toEqual(['first in', 'other blockchain', 'first out', 'second']);
-    expect(BITCOIN_SPEND_ADVISORY_LOCK).toBe(481201006);
   });
 
   it('sweeps every interval while the module runs, and logs a failed sweep', async () => {

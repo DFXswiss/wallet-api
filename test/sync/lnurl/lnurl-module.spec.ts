@@ -13,6 +13,7 @@ import { SyncMetrics } from '../../../src/sync/metrics';
 import type { SyncContext } from '../../../src/sync/sync-app';
 import { withSwitchesAsync } from '../../environment-switches.fixtures';
 import { CALLBACK, LINK, NOW, SATS, dfxInvoice, ocpPayRequest, plainPayRequest } from '../../lnurl/lnurl.fixtures';
+import { pollUntil } from '../../support/poll';
 import { FakeListenClient, MemoryLogger, RecordingDb } from '../support/fakes';
 
 function context(db = new RecordingDb(), triggered: string[] = [], env: Record<string, string> = {}): SyncContext {
@@ -167,15 +168,23 @@ describe('the LNURL module of the sync service', () => {
       listenOptions: { minBackoffMs: 10, maxBackoffMs: 20 },
     })(context(new RecordingDb(), triggered));
     await module.start?.();
-    for (let i = 0; i < 200 && listen.queries.length < 1; i++) {
-      await new Promise((resolve) => setTimeout(resolve, 5));
+    let stopped = false;
+    try {
+      // No deadline of its own, and it ends with the test (test/support/poll.ts).
+      await pollUntil(() => listen.queries.length >= 1);
+      expect(listen.queries).toEqual(['LISTEN "lnurl_lookup"']);
+      triggered.length = 0;
+      listen.emit('notification', { channel: 'lnurl_lookup', payload: 'id' });
+      expect(triggered).toEqual([LNURL_JOBS.lookups]);
+      stopped = true;
+      await module.stop?.();
+      expect(listen.ended).toBe(true);
+    } finally {
+      // Also when a wait ended with the test: the module stops its listener.
+      if (!stopped) {
+        await module.stop?.();
+      }
     }
-    expect(listen.queries).toEqual(['LISTEN "lnurl_lookup"']);
-    triggered.length = 0;
-    listen.emit('notification', { channel: 'lnurl_lookup', payload: 'id' });
-    expect(triggered).toEqual([LNURL_JOBS.lookups]);
-    await module.stop?.();
-    expect(listen.ended).toBe(true);
   });
 
   it('hands the resolver the target, the amounts and the clock of the row', async () => {

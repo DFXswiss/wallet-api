@@ -15,7 +15,7 @@
  *
  * The first line of the report is a message of at most 140 characters that holds only fixed words, counts and a time; the rest
  * is Markdown. scripts/release-gate-main.sh runs this check for a release into main, with --root on the files of the
- * release's head; the light check `Test` runs it as it is on develop and with --base for a pull request.
+ * release's head; the light check `Result lists` runs it as it is on develop and with --base for a pull request.
  */
 
 const path = require('node:path');

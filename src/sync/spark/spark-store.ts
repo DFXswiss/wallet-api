@@ -39,6 +39,12 @@ export type SendRequest = {
   status: 'requested' | 'confirmed' | 'signed';
   package: unknown;
   signature: unknown;
+  /**
+   * How long ago, by the database's clock at the read, the send became due for what the sync service does next: when
+   * it last became `requested` (`requested_at`), when the user confirmed its swap (`confirmed_at`), when the device's
+   * signature was stored (`signed_at`). Only for the log of a send step; absent when the read did not name it.
+   */
+  readyAgoMs?: number;
 };
 
 /**
@@ -188,7 +194,9 @@ export class SparkSyncStore {
     const rows = await this.db.query<any>(
       fairWindow(
         `SELECT "id", "wallet_account_id", "destination", "amount_sats", "package", "signature", "created_at",
-           CASE WHEN "status" = 'prepared' THEN 'confirmed' ELSE "status" END AS "status"
+           CASE WHEN "status" = 'prepared' THEN 'confirmed' ELSE "status" END AS "status",
+           round(extract(epoch FROM now() - CASE "status" WHEN 'requested' THEN "requested_at"
+             WHEN 'signed' THEN "signed_at" ELSE "confirmed_at" END) * 1000)::bigint AS "ready_ago_ms"
          FROM "spark_send_request"
          WHERE "wallet_account_id" = ANY($1::uuid[])
            AND ("status" = 'requested' OR ("status" = 'signed' AND "expires_at" > now())
@@ -205,6 +213,7 @@ export class SparkSyncStore {
       status: row.status,
       package: row.package,
       signature: row.signature,
+      ...(row.ready_ago_ms === null || row.ready_ago_ms === undefined ? {} : { readyAgoMs: Number(row.ready_ago_ms) }),
     }));
   }
 

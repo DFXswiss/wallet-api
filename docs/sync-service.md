@@ -197,10 +197,10 @@ WALLET_PRICE_URL='http://10.206.0.30:8080/coingecko/api/v3/simple/price?ids=bitc
 WALLET_PRICE_HISTORY_URL='http://10.206.0.30:8080/coingecko/api/v3/coins/bitcoin/market_chart?vs_currency={currency}&days={days}'
 ```
 
-Without both URLs, in every environment including
-`prd`, the service has no price jobs, keeps no prices, and warns; the price routes of wallet-api then answer 503
-`PricesNotSynced`. One URL without the other stops the start. Requests carry only the asset, the currency, and the period, never
-customer data; they follow no redirect and have a time and size limit.
+Without both URLs the service runs its price jobs on the price simulator on `dev` and `stg` (below). On `prd` and `loc`
+it then has no price jobs and warns; the price routes of wallet-api answer 503 `PricesNotSynced` while no price is
+stored, and prices stored before go stale. One URL without the other stops the start in every environment. Requests carry only the asset, the currency, and the period,
+never customer data; they follow no redirect and have a time and size limit.
 
 | Job                 | Interval | Writes                                                                                          |
 | ------------------- | -------- | ----------------------------------------------------------------------------------------------- |
@@ -242,6 +242,35 @@ write of its newest point (a point filled from the source counts at its own time
 every series within its limit (60 s for the price, 5 min, 15 min, and 1 h for the series). A malformed answer stores
 nothing; a failing currency does not keep the others' holes open. wallet-api answers the stored rows with their age
 (`syncedAt`, `ageSeconds`, `stale`, or `Last-Modified`), see README.md.
+
+### Price simulator
+
+On `dev` and `stg` without both price URLs the same jobs ask `PriceSimulator` (`src/sync/prices/price-simulator.ts`)
+instead of a source, and the service logs `prices are simulated`. It answers in the format of CoinGecko from a formula of
+the time alone: the current price of the minute in chf, eur, and usd, and a series at the steps of each period (five
+years for `max`), so the chart and the current price agree. It opens no connection, keeps no state, and needs no variable
+or key. The prices are invented and follow no market. The jobs write them to the same tables, so a new wallet has its
+total within about a minute.
+
+A simulated price is for display only: the portfolio, the charts, the balances and the receipts value with it. `Bitcoin`
+and Spark are mainnet on `dev` and `stg` too, so an invented price must never decide how many sats of them move.
+`price_quote.simulated` (migration `1799460000000-PriceQuoteSimulated`) is written together with each current price and
+changes only with it, and every path from a fiat amount to real sats treats such a price as missing:
+
+- `POST /v1/wallet/spark/send` and `POST /v1/wallet/spark/receive` with `amountFiat`: 503 `PricesNotSynced`.
+- `GET /v1/wallet/prices/btc/value`, with which the DFX Web Wallet turns a typed fiat amount into the sats of an on-chain
+  payment: 503 `PricesNotSynced`, except for a `blockchain` that is a test network.
+- `GET /v1/wallet/prices`, the rates themselves: 503 `PricesNotSynced`; the DFX Web Wallet then offers no fiat amount
+  for Spark.
+- `fiat` of a prepared payment on `Bitcoin` is left out.
+
+An amount in sats needs no price and is not affected.
+
+Both price URLs set on `dev` or `stg` turn the simulator off. A simulated current price keeps its mark until a newer price
+of the source replaces it. Points and prices it has already stored stay: `price_tick`
+takes no change, a series keeps its past steps until they leave its period, and the series `all` keeps them for good.
+
+`prd` never runs the simulator (CONTRIBUTING.md: Production must never reach a mock or a simulator).
 
 ## Bitcoin
 
@@ -804,11 +833,13 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
   leaves the SDK selects. What it offers is to keep the wallet's leaves few: `optimizeLeaves` and
   `leafOptimizationConfig` (`multiplicity`) of its configuration, which this service does not call or set today.
 - **Jobs.** The jobs queue work per wallet and return, so a slow device holds up only its own wallet.
-  `spark.sessions` opens and closes instances; `spark.sync` syncs (which claims incoming transfers) and stores balance
-  and payments without preimages: the newest page by page until a payment it already stored as final and every
-  payment stored as pending have been read again, then the older history where the last sync of the open wallet
-  stopped (from the newest page again after each open; at most 20 pages of 50 per sync); `spark.requests`
-  expires overdue sign requests, packages and requests without a session, creates invoices and addresses, prepares send
+  `spark.sessions` opens and closes instances. A wallet is synced once right after it opened (as soon as its state
+  `ready` is stored) and then at every run of `spark.sync`; a run that finds a sync of the wallet queued or running
+  adds none, and after a failed sync, the first one included, the wallet stays open and the next run tries again. A
+  sync claims incoming transfers and stores balance and payments without preimages: the newest page by page until a
+  payment it already stored as final and every payment stored as pending have been read again, then the older history
+  where the last sync of the open wallet stopped (from the newest page again after each open; at most 20 pages of 50
+  per sync). `spark.requests` expires overdue sign requests, packages and requests without a session, creates invoices and addresses, prepares send
   packages (`buildUnsignedTransferPackage`) and publishes the ones the device signed (`publishSignedTransferPackage`);
   `spark.purge` removes closed sign requests after a day; `spark.address` (only while `lightningAddress` is on and the
   network `Lightning` is switched on, at the interval of `spark.sessions`) registers the Lightning addresses. Errors are
@@ -816,8 +847,8 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
   `spark.requests` on `spark_receive` and `spark_send`.
 - **Order of work.** Each wallet has one queue and runs one piece of work at a time; a running piece, a claim
   included, is never interrupted (`nextWork` in `spark-wallets.ts`). Receives, the prepare, swap and publish of sends,
-  and the register of the Lightning address run in the order they were queued, before a sync that `spark.sync`
-  queued. A sync also waits while a package of the wallet waits for its signature, or a prepared swap for its
+  and the register of the Lightning address run in the order they were queued, before a sync that waits, whether the
+  open of the wallet or `spark.sync` queued it. A sync also waits while a package of the wallet waits for its signature, or a prepared swap for its
   confirmation, at most 30 seconds after its prepare, or after the swap that stored the package of a confirmed swap
   (`SPARK_SYNC_WAIT_MS`); it starts right after the publish of
   that package, or in the first run of `spark.requests` after that wait. A sync waits at most 30 seconds from when
@@ -831,8 +862,17 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
   queued during the claim goes before; work queued after the claim ended waits behind it, and no further sync starts
   before it. The log has a line `spark sync` (the
   wait in the queue, the claim and the store) for a sync that changed the balance or waited or took a second or
-  more, and a line `spark send step` (`prepare`, `swap`, `publish`: wait and duration) for each step of a send that
-  ran; neither carries an amount or a destination.
+  more, and a line `spark send step` for each step of a send that ran (`prepare`, `swap`, `publish`); neither carries
+  an amount, a destination or a key. The send step line says where the time of the step went, in milliseconds:
+  `readyMs` from when the send became due (its request or renewal, the user's confirmation of its swap, the stored
+  signature; read as an age at the database's `now()` inside the read of open sends, and placed on this service's
+  clock when that read came back) to the start of the step, which covers the wake-up of the job, its reads before the
+  read of open sends and the wait in the wallet's queue (`waitMs`), but not the rest of that read after its `now()`;
+  `firstSignMs` from the start to the first signer call that went to the device; `signs` such calls and `logins` among
+  them (operator or service provider logins, labelled `session`); `signWaitMs` the time at least one of
+  them was open; `afterSignMs` from the end of the last one to the end of the step; `ms` the whole step. A field is
+  null when it does not apply (no signer call, or one still open at the end). The rest of `ms` is work between calls
+  that waited for no device.
 - **Sign context.** The device signs a FROST share only for a refund transaction it built itself, from the data of
   the leaves it signs for, and checks that data again ([spark-spike.md](spark-spike.md), section 6.3). This service
   hands it over (`sign-context.ts`): with the package of a send (`sign_context` of the send, purpose `send`), and with
@@ -968,7 +1008,7 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
 | `SPARK_MAX_PARALLEL_OPENS`         | no                                       | wallets that may build their instance at the same time, 4 (1 to 32)                                                                                                |
 | `SPARK_MAX_OPEN_WALLETS`           | no                                       | SDK instances that may exist at the same time, 200 (1 to 10000)                                                                                                    |
 | `SPARK_SESSION_INTERVAL_SECONDS`   | no                                       | interval of `spark.sessions`, 5                                                                                                                                    |
-| `SPARK_SYNC_INTERVAL_SECONDS`      | no                                       | interval of `spark.sync`, 30                                                                                                                                       |
+| `SPARK_SYNC_INTERVAL_SECONDS`      | no                                       | interval of `spark.sync`, 30; a wallet is also synced right after it opened                                                                                        |
 | `SPARK_REQUEST_INTERVAL_SECONDS`   | no                                       | interval of `spark.requests`, 2                                                                                                                                    |
 | `SPARK_SIGN_TIMEOUT_SECONDS`       | no                                       | wait for the device's answer to a sign request, 60                                                                                                                 |
 | `SPARK_LOGIN_SIGN_TIMEOUT_SECONDS` | no                                       | the same for the operator login, 30 (at most 50)                                                                                                                   |
@@ -998,7 +1038,8 @@ last Dockerfile stage and the release workflows).
   only the Spark module is replaced (`hermeticModules`): the spark family is on, its loader is the simulator's, and its
   wallets read leaves from the simulator (`leafStore` and `claimLeaves`, see "Leaves" below). What
   the other modules reach is what their variables name; a harness points them at its own mocks or leaves them unset,
-  and then they stay off as on a deployed server. It refuses `ENVIRONMENT=prd` and a set
+  and then they stay off as on a deployed server, except the prices, which run on the price simulator on `dev` and
+  `stg` (section "Price simulator"). It refuses `ENVIRONMENT=prd` and a set
   `SPARK_BREEZ_API_KEY` before any connection and then exits with code 1; its Spark module refuses the same once more.
   `readSparkSyncConfig` keeps requiring the key: the harness itself supplies `HERMETIC_BREEZ_KEY_PLACEHOLDER`, which
   names no key and which the simulator ignores.
@@ -1120,7 +1161,8 @@ warns once, and the route then answers `notSynced` for every linked account.
   `price_point` rows of the assets `eur` and `chf`. No further source is asked. A derived quote carries the older
   `source_time` and `synced_at` of its two BTC quotes, and every point of a derived series the oldest `synced_at` of its
   two BTC series, so a rate never looks fresher than the BTC prices it comes from; a series is written again when its
-  points or that time change. They value the fiat holdings of the pre-computed portfolio, and on the business receipts
+  points or that time change. A derived quote is marked `simulated` while one of its two BTC quotes is (section "Price
+  simulator"). They value the fiat holdings of the pre-computed portfolio, and on the business receipts
   and in the CoinTracking export an amount in EUR or CHF in the other currency (README.md, "Business receipts"). The
   portfolio job keys on every stored price series, so these rows would make it compute every account again without any
   holding using them;
@@ -1482,9 +1524,9 @@ answers each connection in order; with `serial` it serves all connections in one
   `SYNC_TEST_DATABASE_URL`): the tip and the node height through electrs, `/health` ok, fees, payments in the mempool
   and in blocks, a spend sent with `blockchain.transaction.broadcast`, the gap limit, a reorg with `invalidateblock`,
   and an electrs restart. `bitcoin-send.regtest-spec.ts` sends through the database end to end (step 6): prepare as
-  the role `wallet_api` from the synced outputs, the device's signature, submit, the broadcaster over electrs (200
-  within 5 s), the confirmation, a reorg that takes it out of its block and back, a double spend (422
-  `BroadcastRejected`), a payment queued while electrs is down, and one queued while the sync service is stopped.
+  the role `wallet_api` from the synced outputs, the device's signature, submit, the broadcaster over electrs (200),
+  the confirmation, a reorg that takes it out of its block and back, a double spend (422 `BroadcastRejected`),
+  a payment queued while electrs is down, and one queued while the sync service is stopped.
   `npm run regtest:down` removes the chain.
 - `waystone-shared.regtest-spec.ts` (same command; skipped unless `WAYSTONE_BITCOIND` and `WAYSTONE_WALLET_BUNDLE`
   are set, its header says how to make them) runs the shared Waystone mode against a real patched node it starts

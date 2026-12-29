@@ -13,6 +13,7 @@ import { SparkSendView, SparkSendWait, SparkService } from '../../src/spark/spar
 import { walletError } from '../../src/common/wallet-error';
 import type { SparkStore } from '../../src/spark/spark.store';
 import { VALID_SPARK_ADDRESS } from '../spark-address.fixtures';
+import { pollUntil } from '../support/poll';
 import { allFamiliesOn, launchFamilies } from '../wallet-families.fixtures';
 import { featuresWith } from '../wallet-features.fixtures';
 import { BOLT11_INVOICE } from './bolt11.fixtures';
@@ -357,16 +358,18 @@ describe('Spark routes while the spark family is on', () => {
       true,
       controller.signal,
     );
-    while (!signal) {
-      await new Promise((resolve) => setTimeout(resolve, 5));
+    try {
+      await pollUntil(() => signal !== undefined);
+      expect(signal?.aborted).toBe(false);
+      controller.abort();
+      await expect(pending).rejects.toThrow();
+      await pollUntil(() => signal?.aborted === true);
+    } finally {
+      // Also when a wait ended with the test: the request ends and the long poll answers, so the application can close.
+      controller.abort();
+      release();
+      await pending.catch(() => undefined);
     }
-    expect(signal.aborted).toBe(false);
-    controller.abort();
-    await expect(pending).rejects.toThrow();
-    while (!signal.aborted) {
-      await new Promise((resolve) => setTimeout(resolve, 5));
-    }
-    release();
   });
 
   it('answers and refuses a sign request', async () => {

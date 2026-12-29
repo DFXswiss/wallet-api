@@ -110,19 +110,21 @@ describe('passkey begins counted over the challenge lifetime on Postgres', () =>
 
   it('gives the budget back once the begins are older than the challenge lifetime, and deletes their records', async () => {
     const back = client('back', 'net-d');
+    const before = Date.now();
     for (let index = 0; index < MAX_LIVE_CHALLENGES_PER_CLIENT; index += 1) {
       await begin('authenticate', back);
     }
+    const after = Date.now();
     await expect(begin('authenticate', back)).resolves.toEqual({ status: 429 });
     const records: { expires_at: Date }[] = await source.query(
       `SELECT "expires_at" FROM "passkey_ceremony_begin" WHERE "client_key" = 'back-key'`,
     );
     expect(records).toHaveLength(MAX_LIVE_CHALLENGES_PER_CLIENT);
-    // Each record counts as long as its challenge lives.
+    // Each record counts as long as its challenge lives: it expires the lifetime after a moment within the begins,
+    // however long they took (A38: no time window).
     for (const record of records) {
-      const seconds = (record.expires_at.getTime() - Date.now()) / 1000;
-      expect(seconds).toBeGreaterThan(CHALLENGE_TTL_SECONDS - 60);
-      expect(seconds).toBeLessThanOrEqual(CHALLENGE_TTL_SECONDS);
+      expect(record.expires_at.getTime()).toBeGreaterThanOrEqual(before + CHALLENGE_TTL_SECONDS * 1000);
+      expect(record.expires_at.getTime()).toBeLessThanOrEqual(after + CHALLENGE_TTL_SECONDS * 1000);
     }
     // The lifetime passes for the begins and their challenges.
     for (const table of ['passkey_challenge', 'passkey_ceremony_begin']) {

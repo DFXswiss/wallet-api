@@ -599,11 +599,12 @@ export class SparkService {
   /**
    * Converts a fiat amount to sats with the current price the sync service keeps. A missing price, or one older than
    * the price routes call fresh, answers 503 `PricesNotSynced`, the code of those routes: a send or a receive is never
-   * converted with a stale price.
+   * converted with a stale price. Neither is it with a simulated one (docs/sync-service.md, "Price simulator"): the sats
+   * are real where Spark runs on mainnet, the price is invented.
    */
   private async convert(amountFiat: FiatAmount): Promise<{ amountSats: number; stored: SendFiat }> {
     const quote = await this.store.quote(amountFiat.currency);
-    if (!quote || priceFreshness(quote.syncedAt, QUOTE_FRESH_MS, this.now()).stale) {
+    if (!quote || quote.simulated || priceFreshness(quote.syncedAt, QUOTE_FRESH_MS, this.now()).stale) {
       throw WalletErrors.pricesNotSynced();
     }
     const amountSats = fiatToSats(amountFiat.amount, quote.price);

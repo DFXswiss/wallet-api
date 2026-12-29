@@ -28,7 +28,12 @@ const IDENTITY = (decodeSparkAddress(VALID_SPARK_ADDRESS) as { identityPublicKey
 const NOW = Date.parse('2026-12-01T12:00:00.000Z');
 const AT = new Date(NOW - 1000);
 /** The price of one bitcoin in CHF as the sync service keeps it, synced five seconds ago. */
-const QUOTE = { price: 72514.31, sourceTime: new Date(NOW - 10_000), syncedAt: new Date(NOW - 5000) };
+const QUOTE = {
+  price: 72514.31,
+  sourceTime: new Date(NOW - 10_000),
+  syncedAt: new Date(NOW - 5000),
+  simulated: false,
+};
 
 type FakeStore = { [K in keyof SparkStore]: jest.Mock };
 
@@ -1144,6 +1149,19 @@ describe('SparkService payments, receive and send', () => {
       expect(store.createReceive).not.toHaveBeenCalled();
     });
 
+    it('answers 503 PricesNotSynced for a simulated price, however fresh, and still takes an amount in sats', async () => {
+      const { service, store } = setup();
+      store.quote.mockResolvedValue({ ...QUOTE, simulated: true });
+      store.createReceive.mockResolvedValue(receiveRow);
+      expect(await code(service.createReceive(ACCOUNT, { method: 'bolt11', amountFiat: FIAT }))).toEqual({
+        status: 503,
+        code: 'PricesNotSynced',
+      });
+      expect(store.createReceive).not.toHaveBeenCalled();
+      await service.createReceive(ACCOUNT, { method: 'bolt11', amountSats: 1000 });
+      expect(store.createReceive).toHaveBeenCalledTimes(1);
+    });
+
     it('refuses an amount worth more than all bitcoin at the current price', async () => {
       const { service, store } = setup();
       store.quote.mockResolvedValue({ ...QUOTE, price: 0.01 });
@@ -1508,6 +1526,16 @@ describe('SparkService payments, receive and send', () => {
       clock.now = QUOTE.syncedAt.getTime() + 60_000;
       store.createSend.mockResolvedValue({ row: sendRow, created: true });
       await expect(service.createSend(ACCOUNT, request)).resolves.toMatchObject({ id: ID });
+    });
+
+    it('answers 503 PricesNotSynced for a simulated price, however fresh, and still takes an amount in sats', async () => {
+      const { service, store } = setup();
+      store.quote.mockResolvedValue({ ...QUOTE, simulated: true });
+      store.createSend.mockResolvedValue({ row: sendRow, created: true });
+      expect(await code(service.createSend(ACCOUNT, request))).toEqual({ status: 503, code: 'PricesNotSynced' });
+      expect(store.createSend).not.toHaveBeenCalled();
+      await service.createSend(ACCOUNT, { destination: VALID_SPARK_ADDRESS, amountSats: 1000 });
+      expect(store.createSend).toHaveBeenCalledTimes(1);
     });
 
     it('answers 400 SparkAmountConflict for an amount in sats and in fiat at once', async () => {

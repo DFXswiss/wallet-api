@@ -37,6 +37,9 @@ describe('portfolio routes over HTTP', () => {
   let app: INestApplication;
   let baseUrl: string;
   let work: jest.SpyInstance;
+  let clock: jest.SpyInstance;
+  /** The held clock of the test, for rows that must be exactly so old against it (`$1::timestamptz - interval …`). */
+  const held = (): Date => new Date(Date.now());
 
   async function start(portfolioHistory: boolean, switches: Partial<Record<WalletFeature, boolean>> = {}) {
     await app?.close();
@@ -139,6 +142,10 @@ describe('portfolio routes over HTTP', () => {
   });
 
   beforeEach(async () => {
+    // The clock of the app and of the job stands still in each test: no price, computation or window of the budget
+    // ages while the test runs, however slowly it runs (A38: a test never fails for a time). Every row is written
+    // after this moment with the database's clock, so a row written as current is never older than the held clock.
+    clock = jest.spyOn(Date, 'now').mockReturnValue(Date.now());
     await source.query(
       'TRUNCATE "portfolio_account", "btc_address_request", "btc_address_transaction", "btc_watched_address", ' +
         '"btc_wallet_descriptor", "btc_chain_tip", "price_quote", "price_point", "wallet_account" CASCADE',
@@ -151,6 +158,8 @@ describe('portfolio routes over HTTP', () => {
     );
     await start(true);
   });
+
+  afterEach(() => clock.mockRestore());
 
   it('answers 403 WalletFeatureDisabled while the feature is off, before the session or any other work', async () => {
     await start(false);
@@ -395,7 +404,9 @@ describe('portfolio routes over HTTP', () => {
     await prices();
     await wallet(A, 'a1', 100_000_000);
     await job(Date.now());
-    await source.query(`UPDATE "portfolio_account" SET "checked_at" = now() - interval '10 minutes'`);
+    await source.query(`UPDATE "portfolio_account" SET "checked_at" = $1::timestamptz - interval '10 minutes'`, [
+      held(),
+    ]);
     // The answer and each asset: a balance not looked at in time is never answered as current.
     expect((await get('?currency=chf', A)).body).toMatchObject({
       state: 'stale',
@@ -404,18 +415,20 @@ describe('portfolio routes over HTTP', () => {
     });
     expect((await get('/history?currency=chf&period=1d', A)).body.state).toBe('stale');
 
-    await source.query(`UPDATE "portfolio_account" SET "checked_at" = now()`);
+    await source.query(`UPDATE "portfolio_account" SET "checked_at" = $1`, [held()]);
     await source.query(`UPDATE "portfolio_holding" SET "state" = 'stale'`);
     expect((await get('?currency=chf', A)).body).toMatchObject({ state: 'stale', total: 50_000 });
     // Both at once: the stale asset stays stale.
-    await source.query(`UPDATE "portfolio_account" SET "checked_at" = now() - interval '10 minutes'`);
+    await source.query(`UPDATE "portfolio_account" SET "checked_at" = $1::timestamptz - interval '10 minutes'`, [
+      held(),
+    ]);
     expect((await get('?currency=chf', A)).body).toMatchObject({
       state: 'stale',
       assets: [expect.objectContaining({ state: 'stale', balance: '100000000' })],
     });
 
     // Old prices are answered with their age.
-    await source.query(`UPDATE "price_quote" SET "synced_at" = now() - interval '1 hour'`);
+    await source.query(`UPDATE "price_quote" SET "synced_at" = $1::timestamptz - interval '1 hour'`, [held()]);
     expect((await get('?currency=chf', A)).body.pricesStale).toBe(true);
   });
 
@@ -431,14 +444,19 @@ describe('portfolio routes over HTTP', () => {
     );
     const fresh = (await get('/history?currency=chf&period=1w', A)).body;
     expect(fresh.pricesStale).toBe(false);
-    expect(Date.now() - new Date(fresh.pricesSyncedAt).getTime()).toBeLessThan(60_000);
+    // The write time of the newest point, read from the table: no time window (A38: a test never fails for a time).
+    const [newest] = await source.query(
+      `SELECT max("synced_at") AS "synced_at" FROM "price_point" WHERE "currency" = 'chf' AND "resolution" = '1w'`,
+    );
+    expect(new Date(fresh.pricesSyncedAt).getTime()).toBe(new Date(newest.synced_at).getTime());
 
     // The newest point is old: the series is stale, with the age of that point. Neither a fresher write time of an
     // older point of the series nor a fresh point of another series (of the currency, or of the period in another
     // currency) makes it current.
     await source.query(
-      `UPDATE "price_point" SET "synced_at" = now() - interval '1 hour'
+      `UPDATE "price_point" SET "synced_at" = $1::timestamptz - interval '1 hour'
        WHERE "currency" = 'chf' AND "resolution" = '1w' AND "time" > now() - interval '1 day'`,
+      [held()],
     );
     await source.query(
       `UPDATE "price_point" SET "synced_at" = now()
@@ -450,7 +468,13 @@ describe('portfolio routes over HTTP', () => {
     );
     const old = (await get('/history?currency=chf&period=1w', A)).body;
     expect(old.pricesStale).toBe(true);
-    expect(Date.now() - new Date(old.pricesSyncedAt).getTime()).toBeGreaterThan(3_000_000);
+    // Exactly the hour written against the held clock, read from the table (A38: no age that grows while the test runs).
+    const [stale] = await source.query(
+      `SELECT max("synced_at") AS "synced_at" FROM "price_point" WHERE "currency" = 'chf' AND "resolution" = '1w'
+         AND "time" > now() - interval '1 day'`,
+    );
+    expect(new Date(old.pricesSyncedAt).getTime()).toBe(new Date(stale.synced_at).getTime());
+    expect(Date.now() - new Date(old.pricesSyncedAt).getTime()).toBe(3_600_000);
   });
 
   it('answers the last confirmation of a chain tip that is behind as syncedAt, not the computation', async () => {

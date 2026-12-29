@@ -5,14 +5,17 @@ import { request as httpRequest } from 'node:http';
 import { AddressInfo } from 'node:net';
 import { configureWalletApp } from '../src/app-setup';
 import { REQUEST_WAITED, STREAM_OPENED } from '../src/common/request-time';
+import { pollUntil } from './support/poll';
 
 const SLOW_MS = 60;
 const SECRET = 'secret-4711';
 
-// Sends the head at once and the last byte later: the time of a request ends with the second.
-function answerSlowly(res: Response, type: string): void {
+// Sends the head at once and the last byte later: the time of a request ends with the second. `opened` runs before the
+// timer starts, so at least SLOW_MS lie between what it records and the last byte, however slow the machine is.
+function answerSlowly(res: Response, type: string, opened?: () => void): void {
   res.writeHead(200, { 'Content-Type': type });
   res.write('a');
+  opened?.();
   setTimeout(() => res.end('b'), SLOW_MS);
 }
 
@@ -36,8 +39,7 @@ class ProbeController {
 
   @Get('opened-events')
   openedEvents(@Res() res: Response): void {
-    answerSlowly(res, 'text/event-stream');
-    res.emit(STREAM_OPENED);
+    answerSlowly(res, 'text/event-stream', () => res.emit(STREAM_OPENED));
   }
 
   // A long poll that pauses twice on purpose, then answers.
@@ -100,11 +102,10 @@ describe('the record of the request time', () => {
     });
   }
 
-  // The response closes on the server a moment after the client has the last byte.
+  // The response closes on the server a moment after the client has the last byte. The wait has no deadline of its own
+  // and ends with the test (test/support/poll.ts).
   async function records(count: number): Promise<{ ms: number; rest: string }[]> {
-    for (let attempt = 0; attempt < 200 && lines.length < count; attempt++) {
-      await new Promise((resolve) => setTimeout(resolve, 5));
-    }
+    await pollUntil(() => lines.length >= count);
     expect(lines).toHaveLength(count);
     return lines.map((line) => {
       expect(line).not.toContain(SECRET);

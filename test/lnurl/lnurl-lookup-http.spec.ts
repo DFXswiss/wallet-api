@@ -21,6 +21,7 @@ import { allFamiliesOn, launchFamilies } from '../wallet-families.fixtures';
 import { LINK } from './lnurl.fixtures';
 import { WalletNetworks } from '../../src/config/wallet-networks';
 import { allNetworksOn } from '../wallet-networks.fixtures';
+import { pollUntil } from '../support/poll';
 
 const ACCOUNT = '00000000-0000-4000-8000-0000000000f1';
 const ID = '00000000-0000-4000-8000-0000000000f2';
@@ -202,6 +203,7 @@ describe('POST and GET /v1/wallet/lnurl/lookups', () => {
     const { app, call, store } = await start();
     try {
       const reads = () => store.lookup.mock.calls.length;
+      const lookup = jest.spyOn(app.get(LnurlLookupService), 'lookup');
       const gone = new AbortController();
       const request = fetch(
         `${(await app.getUrl()).replace('[::1]', '127.0.0.1')}/v1/wallet/lnurl/lookups/${ID}?waitSeconds=20`,
@@ -210,14 +212,14 @@ describe('POST and GET /v1/wallet/lnurl/lookups', () => {
           signal: gone.signal,
         },
       ).catch(() => undefined);
-      for (let i = 0; i < 100 && reads() < 2; i++) {
-        await new Promise((resolve) => setTimeout(resolve, 20));
-      }
+      // No deadline of its own; it ends with the test, and the finally below closes the app (test/support/poll.ts).
+      await pollUntil(() => reads() >= 2, 20);
       // The route reads the pending lookup again while it waits.
       expect(reads()).toBeGreaterThanOrEqual(2);
       gone.abort();
       await request;
-      await new Promise((resolve) => setTimeout(resolve, 600));
+      // The wait ends whenever the server notices the disconnect; one that ignores it goes on past the jest timeout.
+      expect(await lookup.mock.results[0].value).toMatchObject({ id: ID, status: 'pending' });
       const after = reads();
       await new Promise((resolve) => setTimeout(resolve, 600));
       expect(reads()).toBe(after);

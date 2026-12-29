@@ -20,11 +20,12 @@ class ProbeController {
 @Module({ controllers: [ProbeController] })
 class ProbeModule {}
 
-type Answer = { status?: number; body?: string; error?: string; ms: number };
+type Answer = { status?: number; body?: string; error?: string };
 type Report = { post: Answer; get: Answer };
 
-// The client runs in a worker thread: while the server blocks the main thread, the worker keeps its own clock and its
-// own sockets, so it measures how long the server really took and whether a concurrent request got through.
+// The client runs in a worker thread: while the server blocks the main thread, the worker keeps its own sockets, so it
+// sees whether a concurrent request got through. No request has a deadline of its own; a server that never answers
+// ends the test by its timeout.
 //
 // Each request uses a keep-alive connection of its own. The server answers the form body without reading it; on a
 // keep-alive connection Node then reads and discards the rest of the body. With "Connection: close" Node closes the
@@ -37,7 +38,6 @@ const http = require('node:http');
 const agents = [];
 
 function send(method, path, headers, payload) {
-  const started = Date.now();
   const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
   agents.push(agent);
   return new Promise((resolve) => {
@@ -45,10 +45,9 @@ function send(method, path, headers, payload) {
       let body = '';
       res.setEncoding('utf8');
       res.on('data', (chunk) => (body += chunk));
-      res.on('end', () => resolve({ status: res.statusCode, body, ms: Date.now() - started }));
+      res.on('end', () => resolve({ status: res.statusCode, body }));
     });
-    req.setTimeout(15000, () => req.destroy(new Error('timeout')));
-    req.on('error', (error) => resolve({ error: error.code || error.message, ms: Date.now() - started }));
+    req.on('error', (error) => resolve({ error: error.code || error.message }));
     req.end(payload);
   });
 }
@@ -65,9 +64,14 @@ Promise.all([post, get]).then(([post, get]) => {
 });
 `;
 
+/** The client workers still running: a test that timed out leaves its worker, which the teardown ends. */
+const workers = new Set<Worker>();
+
 function runClient(port: number): Promise<Report> {
   return new Promise((resolve, reject) => {
     const worker = new Worker(CLIENT, { eval: true, workerData: { port } });
+    workers.add(worker);
+    worker.once('exit', () => workers.delete(worker));
     worker.once('message', (report: Report) => {
       void worker.terminate();
       resolve(report);
@@ -88,14 +92,16 @@ describe('HTTP pipeline with a deeply nested form body', () => {
   });
 
   afterAll(async () => {
+    // A worker whose request was never answered still holds its socket; ended first, it lets the server close.
+    await Promise.all([...workers].map((worker) => worker.terminate()));
     await app.close();
   });
 
   it('does not parse the form body and keeps answering a concurrent request', async () => {
     const { post, get } = await runClient(port);
 
-    // The form body is not parsed: the route sees an empty body. Its time is no part of this test (A38: a test never
-    // judges a time; the measurement of the response times does).
+    // The form body is not parsed: the route sees an empty body. No time is part of this test (A38: a test never judges
+    // a time; the measurement of the response times does).
     expect(post.error).toBeUndefined();
     expect(post.status).toBe(201);
     expect(JSON.parse(post.body as string)).toEqual({ keys: [] });

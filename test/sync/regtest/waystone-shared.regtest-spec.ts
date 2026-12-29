@@ -38,14 +38,12 @@ import { DataSource } from 'typeorm';
 import { REGTEST_PARAMS } from '../../../src/bitcoin/bitcoin-network';
 import { WalletFamilies } from '../../../src/config/wallet-families';
 import { WalletFeatures } from '../../../src/config/wallet-features';
+import { pollUntil, testEnded, throwIfEnded } from '../../support/poll';
 import { API_ROLE, SYNC_ROLE } from '../../../src/database/database-roles';
 import { SyncDatabase } from '../../../src/sync/database';
+import type { SyncJob } from '../../../src/sync/job-runner';
 import { GrantReserve } from '../../../src/sync/waystone/waystone-grant-reserve';
-import {
-  NODE_TIMEOUT_MS,
-  WAYSTONE_SHARED_NODE_METHODS,
-  WaystoneNodeClient,
-} from '../../../src/sync/waystone/waystone-node-client';
+import { WAYSTONE_SHARED_NODE_METHODS, WaystoneNodeClient } from '../../../src/sync/waystone/waystone-node-client';
 import { MAX_BLOCKS_PER_RUN, waystoneSharedJob } from '../../../src/sync/waystone/waystone-shared-job';
 import { WaystoneSubmitClient } from '../../../src/sync/waystone/waystone-submit-client';
 import { BURN_ADDRESS, TRIPLE_KEY_TYPE, tripleVsize } from '../../../src/waystone/live/live-keys';
@@ -58,7 +56,9 @@ import { featuresWith } from '../../wallet-features.fixtures';
 import { freshSchema, testDatabaseUrl } from '../support/database';
 import { MemoryLogger } from '../support/fakes';
 
-jest.setTimeout(300_000);
+/** The only limit of this file; the clients of the sync job get it too, so a slow answer never ends a run (A38). */
+const TEST_TIMEOUT_MS = 300_000;
+jest.setTimeout(TEST_TIMEOUT_MS);
 
 /**
  * `WAYSTONE_REGTEST_REQUIRED=1` (the opt-in Waystone job of `.github/workflows/wallet-api-heavy.yml`): every part of this
@@ -90,7 +90,17 @@ async function freePort(): Promise<number> {
   return port;
 }
 
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+/** Unref'd: a wait of a test that timed out keeps no process alive. */
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms).unref());
+
+/**
+ * One run of the sync job, after which the node state it wrote does not age: wallet-api takes a state older than 60 s
+ * for an unavailable node, and how long the test takes until its next call is no part of it (A38).
+ */
+const runOf = (job: SyncJob, owner: DataSource) => async (): Promise<void> => {
+  await job.run();
+  await owner.query(`UPDATE "waystone_node_state" SET "checked_at" = 'infinity'`);
+};
 
 /** One patched regtest node in a directory of its own, with the cookie for the harness and a login for the sync. */
 class Node {
@@ -135,15 +145,21 @@ class Node {
       ],
       { stdio: 'ignore' },
     );
-    for (let attempt = 0; attempt < 120; attempt++) {
-      try {
-        await this.rpc('getblockcount');
+    // No deadline of its own (A38), and it ends with the test (test/support/poll.ts).
+    const signal = testEnded();
+    for (;;) {
+      throwIfEnded(signal);
+      const up = await this.rpc('getblockcount').then(
+        () => true,
+        () => false,
+      );
+      // Also after the step: a test that is over never goes on with the node.
+      throwIfEnded(signal);
+      if (up) {
         return;
-      } catch {
-        await sleep(500);
       }
+      await sleep(500);
     }
-    throw new Error('the node did not start');
   }
 
   /** A call of the harness (operator and producer) with the node's cookie. */
@@ -175,7 +191,10 @@ class Node {
       await this.rpc('stop').catch(() => undefined);
       await new Promise((resolve) => this.process?.once('exit', resolve));
     }
-    await rm(this.dir, { recursive: true, force: true });
+    // A node whose start ended before its folder existed has nothing to remove.
+    if (this.dir) {
+      await rm(this.dir, { recursive: true, force: true });
+    }
   }
 }
 
@@ -312,13 +331,13 @@ describeWithNode('the shared Waystone mode against a patched regtest node', () =
         node.syncLoginPath,
         undefined,
         undefined,
-        NODE_TIMEOUT_MS,
+        TEST_TIMEOUT_MS,
         WAYSTONE_SHARED_NODE_METHODS,
       ),
-      new WaystoneSubmitClient(producer.port, producer.tokenPath),
+      new WaystoneSubmitClient(producer.port, producer.tokenPath, undefined, undefined, TEST_TIMEOUT_MS),
       log,
     );
-    run = () => job.run();
+    run = runOf(job, owner);
   });
 
   afterAll(async () => {
@@ -439,8 +458,9 @@ describeWithNode('the shared Waystone mode against a patched regtest node', () =
 
   it('refuses a node without the Waystone rules', async () => {
     const vanilla = new Node(0);
-    await vanilla.start();
     try {
+      // Inside the try: a start that ends with the test still stops the node.
+      await vanilla.start();
       const job = waystoneSharedJob(
         db,
         new WaystoneNodeClient(
@@ -448,10 +468,10 @@ describeWithNode('the shared Waystone mode against a patched regtest node', () =
           vanilla.syncLoginPath,
           undefined,
           undefined,
-          NODE_TIMEOUT_MS,
+          TEST_TIMEOUT_MS,
           WAYSTONE_SHARED_NODE_METHODS,
         ),
-        new WaystoneSubmitClient(producer.port, producer.tokenPath),
+        new WaystoneSubmitClient(producer.port, producer.tokenPath, undefined, undefined, TEST_TIMEOUT_MS),
         log,
       );
       const before = producer.posts.length;
@@ -643,16 +663,16 @@ describeWithNode('the welcome grant and a transfer between two stable wallets on
         node.syncLoginPath,
         undefined,
         undefined,
-        NODE_TIMEOUT_MS,
+        TEST_TIMEOUT_MS,
         WAYSTONE_SHARED_NODE_METHODS,
       ),
-      new WaystoneSubmitClient(producer.port, producer.tokenPath),
+      new WaystoneSubmitClient(producer.port, producer.tokenPath, undefined, undefined, TEST_TIMEOUT_MS),
       log,
       Date.now,
       RESERVE,
     );
-    run = () => job.run();
-  }, 120_000);
+    run = runOf(job, owner);
+  });
 
   afterAll(async () => {
     await app?.close();
@@ -799,8 +819,17 @@ const describeWithProducer =
     : describe.skip;
 
 /**
+ * The producer login's methods, exactly the pinned producer's own list (DFXswiss/packages lib/network.mjs,
+ * RPC_WHITELIST.producer): getblockhash and getblock find a block whose `generateblock` or `generatetoaddress` answer
+ * the producer's own limit cut off on a slow node; without them it gets 403 and never mines again.
+ */
+const PRODUCER_RPC_WHITELIST =
+  '-rpcwhitelist=producer:' +
+  'getblockchaininfo,getblockhash,getblock,generatetoaddress,generateblock,decoderawtransaction';
+
+/**
  * The same against the producer of DFXswiss/packages (`WAYSTONE_SITE`: its `bin/site.mjs` at the pinned release, with
- * `@noble/hashes` and `@noble/curves` installed next to it): its own login limited to its four methods, its private
+ * `@noble/hashes` and `@noble/curves` installed next to it): its own login limited to its six methods, its private
  * submission queue with a bearer token from `site.mjs submit-token`, one block per second, and the operator's funding
  * with `site.mjs fund`.
  */
@@ -844,16 +873,26 @@ describeWithProducer('the shared Waystone mode against the producer queue of DFX
         [txid],
       )) as { status: string; block_hash: string | null; height: number | null; reason: string | null }[]
     )[0];
-  /** Runs the job once a second until `done` holds. */
-  const runUntil = async (what: string, done: () => Promise<boolean>, seconds = 60) => {
-    for (let n = 0; n < seconds; n++) {
+  /**
+   * Runs the job once a second until `done` holds. No deadline of its own (A38), and it ends with the test
+   * (test/support/poll.ts); every minute it prints what it still waits for.
+   */
+  const runUntil = async (what: string, done: () => Promise<boolean>) => {
+    const signal = testEnded();
+    for (let n = 1; ; n++) {
+      throwIfEnded(signal);
       await run();
-      if (await done()) {
+      const holds = await done();
+      // Also after the step: a test that is over never goes on with what the job did.
+      throwIfEnded(signal);
+      if (holds) {
         return;
+      }
+      if (n % 60 === 0) {
+        console.warn(`still waiting for ${what}`);
       }
       await sleep(1000);
     }
-    throw new Error(`timed out waiting for ${what}`);
   };
   const queueRecord = async (txid: string) => {
     const response = await fetch(`http://127.0.0.1:${submitPort}/v1/submit/${txid}`, {
@@ -865,10 +904,7 @@ describeWithProducer('the shared Waystone mode against the producer queue of DFX
   beforeAll(async () => {
     producerDir = await mkdtemp(join(tmpdir(), 'waystone-producer-'));
     const auth = siteCommand(['rpcauth', 'producer', join(producerDir, 'rpc.json')]).stdout.trim();
-    node = new Node(1, [
-      `-rpcauth=${auth}`,
-      '-rpcwhitelist=producer:getblockchaininfo,generatetoaddress,generateblock,decoderawtransaction',
-    ]);
+    node = new Node(1, [`-rpcauth=${auth}`, PRODUCER_RPC_WHITELIST]);
     await node.start();
     tokenPath = join(producerDir, 'submit.token');
     siteCommand(['submit-token', tokenPath]);
@@ -902,13 +938,13 @@ describeWithProducer('the shared Waystone mode against the producer queue of DFX
         node.syncLoginPath,
         undefined,
         undefined,
-        NODE_TIMEOUT_MS,
+        TEST_TIMEOUT_MS,
         WAYSTONE_SHARED_NODE_METHODS,
       ),
-      new WaystoneSubmitClient(submitPort, tokenPath),
+      new WaystoneSubmitClient(submitPort, tokenPath, undefined, undefined, TEST_TIMEOUT_MS),
       log,
     );
-    run = () => job.run();
+    run = runOf(job, owner);
   });
 
   afterAll(async () => {
@@ -932,11 +968,15 @@ describeWithProducer('the shared Waystone mode against the producer queue of DFX
     // The operator funds the address with one producer coinbase; the operator's harness matures it.
     expect(siteCommand(['fund', own.ownAddress], { PRODUCER_DIR: producerDir }).status).toBe(0);
     let funding: { blockhash: string; height: number } | undefined;
-    for (let n = 0; n < 30 && !funding; n++) {
+    // No deadline of its own (A38), and it ends with the test (test/support/poll.ts).
+    const fundingWait = testEnded();
+    while (!funding) {
+      throwIfEnded(fundingWait);
       await sleep(1000);
       funding = await readFile(join(producerDir, 'fund-last.json'), 'utf8')
         .then((text) => JSON.parse(text))
         .catch(() => undefined);
+      throwIfEnded(fundingWait);
     }
     evidence.funding = funding;
     await node.rpc('generatetoaddress', 100, BURN_ADDRESS);
@@ -949,7 +989,14 @@ describeWithProducer('the shared Waystone mode against the producer queue of DFX
     const sent = await own.send({ destination: BURN_ADDRESS, amountSats: 100_000 });
     await runUntil('the confirmation', async () => (await payment(sent.txid)).status === 'confirmed');
     const confirmed = await payment(sent.txid);
-    const record = await queueRecord(sent.txid);
+    // The producer sets `mined` only once it has the answer of `generateblock`, which may come after the node's block:
+    // its record is read while it is `queued`, with no deadline of its own (A38); the wait ends with the test. Any other
+    // status ends it, so a final `rejected` fails at once with the record shown.
+    let record: { txid?: string; status?: string; blockhash?: string } = {};
+    await pollUntil(async () => {
+      record = await queueRecord(sent.txid);
+      return record.status !== undefined && record.status !== 'queued';
+    }, 1000);
     expect(record).toMatchObject({ txid: sent.txid, status: 'mined', blockhash: confirmed.block_hash });
     expect(await node.rpc('getblockhash', confirmed.height)).toBe(confirmed.block_hash);
     evidence.confirmed = { txid: sent.txid, block: confirmed.block_hash, height: confirmed.height, queue: record };
@@ -976,11 +1023,8 @@ describeWithProducer('the shared Waystone mode against the producer queue of DFX
     )) as { txid: string; block_hash: string }[];
     await node.rpc('invalidateblock', row.block_hash);
     await runUntil('the payment queued again', async () => (await payment(row.txid)).status === 'queued');
-    await runUntil(
-      'the report',
-      async () =>
-        log.messages('warn').includes('waystone queue reports a payment mined in a block outside the best chain'),
-      20,
+    await runUntil('the report', async () =>
+      log.messages('warn').includes('waystone queue reports a payment mined in a block outside the best chain'),
     );
     expect((await payment(row.txid)).status).toBe('queued');
     expect((await queueRecord(row.txid)).status).toBe('mined');
@@ -990,7 +1034,7 @@ describeWithProducer('the shared Waystone mode against the producer queue of DFX
 
 /**
  * The acceptance of the welcome grant against the real producer of DFXswiss/packages (`WAYSTONE_SITE`, its
- * `bin/site.mjs`: its own node login limited to its four methods, its private submission queue with a bearer token from
+ * `bin/site.mjs`: its own node login limited to its six methods, its private submission queue with a bearer token from
  * `site.mjs submit-token`, one block per second, and the operator's funding with `site.mjs fund`), with two published
  * `WaystoneTripleWallet`s (the triple key, README.md "Triple key") over wallet-api's HTTP routes and the real passkey
  * confirmation:
@@ -1031,16 +1075,26 @@ describeWithProducer(
     const siteCommand = (args: string[], env: Record<string, string> = {}) =>
       spawnSync(process.execPath, [site, ...args], { encoding: 'utf8', env: { ...process.env, ...env } });
 
-    /** Runs the job once a second until `done` holds. */
-    const runUntil = async (what: string, done: () => Promise<boolean>, seconds = 90) => {
-      for (let n = 0; n < seconds; n++) {
+    /**
+     * Runs the job once a second until `done` holds. No deadline of its own (A38), and it ends with the test
+     * (test/support/poll.ts); every minute it prints what it still waits for.
+     */
+    const runUntil = async (what: string, done: () => Promise<boolean>) => {
+      const signal = testEnded();
+      for (let n = 1; ; n++) {
+        throwIfEnded(signal);
         await run();
-        if (await done()) {
+        const holds = await done();
+        // Also after the step: a test that is over never goes on with what the job did.
+        throwIfEnded(signal);
+        if (holds) {
           return;
+        }
+        if (n % 60 === 0) {
+          console.warn(`still waiting for ${what}`);
         }
         await sleep(1000);
       }
-      throw new Error(`timed out waiting for ${what}`);
     };
 
     async function http(token: string, method: string, path: string, body?: unknown): Promise<any> {
@@ -1064,15 +1118,21 @@ describeWithProducer(
     }
 
     const queueSubmit = async (hex: string) => {
+      const signal = testEnded();
+      const token = (await readFile(tokenPath, 'utf8')).trim();
+      // A test that ended while the token was read sends nothing (test/support/poll.ts).
+      throwIfEnded(signal);
       const response = await fetch(`http://127.0.0.1:${submitPort}/v1/submit`, {
         method: 'POST',
         headers: {
-          authorization: `Bearer ${(await readFile(tokenPath, 'utf8')).trim()}`,
+          authorization: `Bearer ${token}`,
           'content-type': 'application/json',
         },
         body: JSON.stringify({ hex }),
       });
-      return { status: response.status, body: (await response.json()) as { txid: string; status: string } };
+      // A 503 may carry no JSON; its body is never read.
+      const body = (await response.json().catch(() => ({}))) as { txid: string; status: string };
+      return { status: response.status, body };
     };
 
     /** A registered passkey account of a fresh seed and its stable wallet; the gate is the established confirmation. */
@@ -1159,10 +1219,7 @@ describeWithProducer(
     beforeAll(async () => {
       producerDir = await mkdtemp(join(tmpdir(), 'waystone-grant-producer-'));
       const auth = siteCommand(['rpcauth', 'producer', join(producerDir, 'rpc.json')]).stdout.trim();
-      node = new Node(1, [
-        `-rpcauth=${auth}`,
-        '-rpcwhitelist=producer:getblockchaininfo,generatetoaddress,generateblock,decoderawtransaction',
-      ]);
+      node = new Node(1, [`-rpcauth=${auth}`, PRODUCER_RPC_WHITELIST]);
       await node.start();
       tokenPath = join(producerDir, 'submit.token');
       expect(siteCommand(['submit-token', tokenPath]).status).toBe(0);
@@ -1221,17 +1278,17 @@ describeWithProducer(
           node.syncLoginPath,
           undefined,
           undefined,
-          NODE_TIMEOUT_MS,
+          TEST_TIMEOUT_MS,
           WAYSTONE_SHARED_NODE_METHODS,
         ),
-        new WaystoneSubmitClient(submitPort, tokenPath),
+        new WaystoneSubmitClient(submitPort, tokenPath, undefined, undefined, TEST_TIMEOUT_MS),
         log,
         Date.now,
         reserve,
         true,
       );
-      run = () => job.run();
-    }, 180_000);
+      run = runOf(job, owner);
+    });
 
     afterAll(async () => {
       await app?.close();
@@ -1254,11 +1311,15 @@ describeWithProducer(
       // The operator funds the fresh reserve with one producer coinbase; the operator's harness matures it.
       expect(siteCommand(['fund', reserve.address], { PRODUCER_DIR: producerDir }).status).toBe(0);
       let funding: { height: number } | undefined;
-      for (let n = 0; n < 30 && !funding; n++) {
+      // No deadline of its own (A38), and it ends with the test (test/support/poll.ts).
+      const fundingWait = testEnded();
+      while (!funding) {
+        throwIfEnded(fundingWait);
         await sleep(1000);
         funding = await readFile(join(producerDir, 'fund-last.json'), 'utf8')
           .then((text) => JSON.parse(text))
           .catch(() => undefined);
+        throwIfEnded(fundingWait);
       }
       expect(funding?.height).toEqual(expect.any(Number));
       await node.rpc('generatetoaddress', 100, BURN_ADDRESS);
@@ -1282,7 +1343,19 @@ describeWithProducer(
         await inBlock(grant.txid, grant.height, 10_000, await scriptOf(wallet.accountId));
         grants.push({ txid: grant.txid, height: grant.height, feeSats: Number(grant.fee_sats), amountSats: 10_000 });
         // A replay of the identical grant transaction to the producer's queue: its record, no second transaction.
-        const replay = await queueSubmit(grant.signed_tx);
+        // The producer decodes it at its node with a limit of 30 s of its own and answers 503 when that runs out: the
+        // replay is sent again while it does, with no deadline of its own (A38); the wait ends with the test, and a
+        // test that is over sends no further replay: the check comes right before each submission, after the pause.
+        const replayWait = testEnded();
+        throwIfEnded(replayWait);
+        let replay = await queueSubmit(grant.signed_tx);
+        while (replay.status === 503) {
+          throwIfEnded(replayWait);
+          await sleep(1000);
+          throwIfEnded(replayWait);
+          replay = await queueSubmit(grant.signed_tx);
+        }
+        throwIfEnded(replayWait);
         expect(replay.body.txid).toBe(grant.txid);
         expect(replay.status).toBeLessThan(300);
       }

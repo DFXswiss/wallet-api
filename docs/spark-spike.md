@@ -300,8 +300,8 @@ funds), and the two SSP challenges the SDK pins in its own source.
 piece of work runs, which is only the open of a wallet (`updateUserSettings`). In the capture above that open asked
 for one operator login and nothing else; the three further logins came during the first sync (job `claim`) and were
 labelled `session` as logins. In server mode the SDK does no work of its own between two pieces of work, so no
-`signFrost` and no `signLeafRefundSpend` is issued under `session`: a sync runs as `claim`, a receive as `receive`, a
-send as `send`. A device that refuses both in the job `session` refuses nothing the sync service asks for today.
+`signFrost` and no `signLeafRefundSpend` is issued under `session`: a sync runs as `claim`, also the one queued right
+after the open, a receive as `receive`, a send as `send`. A device that refuses both in the job `session` refuses nothing the sync service asks for today.
 
 #### The claim message
 
