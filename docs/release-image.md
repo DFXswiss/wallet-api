@@ -127,19 +127,21 @@ cosign verify --key image-signing.pub --insecure-ignore-tlog=true dfxswiss/breez
 The option is needed because the signature has no entry in a transparency log.
 
 Take the digest from the summary "Published and signed" of the run that published the revision you want. The signature
-proves that this workflow signed the image, not which revision it is: a moved revision tag can point to an older signed
+proves that a holder of the signing key signed the digest, not which revision it is: a moved revision tag can point to an older signed
 image. A run that finds the tag shows only its current digest in the registry.
 
 ### When a run fails
 
 - Before the push: repair the cause and run the workflow again. Nothing was published.
-- Between push and signature: use "Re-run failed jobs" on that run (`gh run rerun <run id> --failed`), within 30 days. It
+- After the push, also when only the verification or the summary failed: use "Re-run failed jobs" on that run
+  (`gh run rerun <run id> --failed`), within 30 days. It needs the signing key that belongs to the `image-signing.pub` of
+  that run's commit; after a key change it stops at the key check, so raise `REVISION` instead. It
   runs only the job `publish` again, which takes the image that run built and looks the revision tag up:
   - the tag has the digest of that image: it signs the digest;
   - the tag is gone: it pushes the same image again and signs it;
   - the tag has another digest, so another writer moved it: it stops and signs nothing. Raise `REVISION`.
-- "Re-run all jobs", a new run, or a rerun after 30 days cannot sign it: while the tag exists, such a run builds nothing
-  and warns that the signature is missing. Raise `REVISION` then.
+- "Re-run all jobs", a new run, or a rerun after 30 days cannot replace that: while the tag exists, such a run builds and
+  signs nothing, writes no summary "Published and signed", and warns when the signature is missing. Raise `REVISION` then.
 
 ### Signing key
 

@@ -120,11 +120,13 @@ describe('workflow of dfxswiss/breez-lnurl', () => {
 
 describe('lookup of a revision tag', () => {
   const manifest = 'https://index.docker.io/v2/dfxswiss/breez-lnurl/manifests/1.2.3-abcdef01-r1';
-  // The lines of `crane digest -v` that name the status of the HEAD and the GET, and its last line.
-  const answers = (head: number, get: number, error: string, url = manifest) =>
+  // The lines of `crane digest -v` that name the HEAD, the GET and their status, and its last line.
+  const answers = (head: number, get: number | undefined, error: string, url = manifest) =>
     [
+      `2026/12/29 14:08:10 --> HEAD ${url}`,
       `2026/12/29 14:08:10 <-- ${head} ${url} (101.697042ms)`,
-      `2026/12/29 14:08:11 <-- ${get} ${url} (233.090584ms)`,
+      `2026/12/29 14:08:11 --> GET ${url}`,
+      ...(get ? [`2026/12/29 14:08:11 <-- ${get} ${url} (233.090584ms)`] : []),
       `Error: GET ${url}: ${error}`,
     ].join('\n');
   const unknown = 'MANIFEST_UNKNOWN: manifest unknown; unknown tag=1.2.3-abcdef01-r1';
@@ -159,6 +161,7 @@ describe('lookup of a revision tag', () => {
     ['mixed error', answers(404, 404, 'multiple errors: MANIFEST_UNKNOWN: manifest unknown; DENIED: denied')],
     ['HEAD with another status', answers(503, 404, unknown)],
     ['GET with another status', answers(404, 403, unknown)],
+    ['GET without a status', answers(404, undefined, unknown)],
     ['404 of another repository', answers(404, 404, unknown, manifest.replace('breez-lnurl', 'wallet-api'))],
   ])('fails on a %s', (_, answer) => {
     expect(lookup(answer, 1)).toEqual({ status: 1, stdout: '' });
