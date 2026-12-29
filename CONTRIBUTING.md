@@ -1157,7 +1157,8 @@ one of the same group, which ends cancelled; the newest run decides. Deploy work
 `wallet-api-stg.yml`, `wallet-api-prd.yml`) have no workflow concurrency, so each pushed head is built; their promote
 job is serialized per tag with `cancel-in-progress: false`, so a promote in progress is never cancelled, a newer
 promote replaces a waiting one of the same tag, and the newest head is published. The deploy workflow
-`breez-lnurl-image.yml` is serialized as a whole with `cancel-in-progress: false`, so no two runs push one revision tag.
+`breez-lnurl-image.yml` is serialized as a whole with `cancel-in-progress: false`, so no two
+runs of it push at the same time.
 
 ### The test of the rule
 

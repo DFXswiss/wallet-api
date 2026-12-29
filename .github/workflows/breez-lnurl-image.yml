@@ -95,7 +95,7 @@ jobs:
           fi
           {
             echo "### \`${IMAGE}:${REVISION_TAG}\` exists already, nothing was built"
-            echo "- Digest: \`${digest}\`"
+            echo "- Current digest in the registry (for a pin, take the digest of the run that published it): \`${digest}\`"
             echo "- Signature: ${signature}"
           } >> "${GITHUB_STEP_SUMMARY}"
 

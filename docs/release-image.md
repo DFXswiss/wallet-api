@@ -108,7 +108,9 @@ scan covers the Alpine packages of the image. The Rust crates are linked into th
 
 The workflow shares the Docker Hub login of the DEV deploy (`DOCKER_USERNAME` and `DOCKER_PASSWORD` of the environment
 `development`), so whoever holds that login can write both `dfxswiss/wallet-api` and `dfxswiss/breez-lnurl`. This is
-accepted because the image is consumed only pinned by digest with a verified signature ("Verify the image").
+accepted because the image is consumed only pinned by digest with a verified signature ("Verify the image"). What the
+signature does not prevent: whoever can write `dfxswiss/breez-lnurl` can replace or delete a signature tag, also with the
+tag rule below, and then the verification of a pinned image fails until its digest is signed again.
 
 Optional hardening: make the revision tags immutable on Docker Hub (`dfxswiss/breez-lnurl`, Settings > General > Tag
 mutability settings, specific tags): `^[0-9]+\.[0-9]+\.[0-9]+-[0-9a-f]+-r[0-9]+$`. The signature tags (`sha256-….sig`)
@@ -124,14 +126,20 @@ cosign verify --key image-signing.pub --insecure-ignore-tlog=true dfxswiss/breez
 
 The option is needed because the signature has no entry in a transparency log.
 
+Take the digest from the summary "Published and signed" of the run that published the revision you want. The signature
+proves that this workflow signed the image, not which revision it is: a moved revision tag can point to an older signed
+image. A run that finds the tag shows only its current digest in the registry.
+
 ### When a run fails
 
 - Before the push: repair the cause and run the workflow again. Nothing was published.
 - Between push and signature: use "Re-run failed jobs" on that run (`gh run rerun <run id> --failed`), within 30 days. It
-  runs only the job `publish` again, which takes the image that run built, finds its digest under the revision tag and
-  signs it.
-- "Re-run all jobs", a new run, or a rerun after 30 days cannot sign it: such a run finds the tag, builds nothing and
-  warns that the signature is missing. Raise `REVISION` then.
+  runs only the job `publish` again, which takes the image that run built and looks the revision tag up:
+  - the tag has the digest of that image: it signs the digest;
+  - the tag is gone: it pushes the same image again and signs it;
+  - the tag has another digest, so another writer moved it: it stops and signs nothing. Raise `REVISION`.
+- "Re-run all jobs", a new run, or a rerun after 30 days cannot sign it: while the tag exists, such a run builds nothing
+  and warns that the signature is missing. Raise `REVISION` then.
 
 ### Signing key
 

@@ -120,8 +120,14 @@ describe('workflow of dfxswiss/breez-lnurl', () => {
 
 describe('lookup of a revision tag', () => {
   const manifest = 'https://index.docker.io/v2/dfxswiss/breez-lnurl/manifests/1.2.3-abcdef01-r1';
-  const head = (status: string) =>
-    `HEAD request failed, falling back on GET: HEAD ${manifest}: unexpected status code ${status} (HEAD responses have no body, use GET for details)`;
+  // The lines of `crane digest -v` that name the status of the HEAD and the GET, and its last line.
+  const answers = (head: number, get: number, error: string, url = manifest) =>
+    [
+      `2026/12/29 14:08:10 <-- ${head} ${url} (101.697042ms)`,
+      `2026/12/29 14:08:11 <-- ${get} ${url} (233.090584ms)`,
+      `Error: GET ${url}: ${error}`,
+    ].join('\n');
+  const unknown = 'MANIFEST_UNKNOWN: manifest unknown; unknown tag=1.2.3-abcdef01-r1';
   const digest = `sha256:${'a'.repeat(64)}`;
   let bin: string;
 
@@ -131,7 +137,9 @@ describe('lookup of a revision tag', () => {
   // A stand-in for crane that gives the recorded answer.
   function lookup(answer: string, exit: number) {
     writeFileSync(join(bin, 'answer'), `${answer}\n`);
-    writeFileSync(join(bin, 'crane'), `#!/bin/sh\ncat '${join(bin, 'answer')}'\nexit ${exit}\n`, { mode: 0o755 });
+    const stream = exit === 0 ? 1 : 2;
+    const crane = `#!/bin/sh\ncat '${join(bin, 'answer')}' >&${stream}\nexit ${exit}\n`;
+    writeFileSync(join(bin, 'crane'), crane, { mode: 0o755 });
     const script = join(RECIPE, 'bin', 'registry-digest.sh');
     const { status, stdout } = spawnSync('bash', [script, 'dfxswiss/breez-lnurl:1.2.3-abcdef01-r1'], {
       encoding: 'utf8',
@@ -142,21 +150,16 @@ describe('lookup of a revision tag', () => {
 
   it('prints the digest of a tag that exists, and nothing for a tag that does not', () => {
     expect(lookup(digest, 0)).toEqual({ status: 0, stdout: `${digest}\n` });
-    const absent = `${head('404 Not Found')}\nError: GET ${manifest}: MANIFEST_UNKNOWN: manifest unknown; unknown tag=1`;
-    expect(lookup(absent, 1)).toEqual({ status: 0, stdout: '' });
+    expect(lookup(answers(404, 404, unknown), 1)).toEqual({ status: 0, stdout: '' });
   });
 
   it.each([
-    [
-      'missing repository',
-      `${head('401 Unauthorized')}\nError: GET ${manifest}: UNAUTHORIZED: authentication required`,
-    ],
+    ['missing repository', answers(401, 401, 'UNAUTHORIZED: authentication required')],
     ['transport failure', 'Error: Get "https://index.docker.io/v2/": dial tcp: connect: connection refused'],
-    [
-      'mixed error',
-      `${head('404 Not Found')}\nError: GET ${manifest}: multiple errors: MANIFEST_UNKNOWN: manifest unknown; DENIED: denied`,
-    ],
-    ['other status', `${head('503 Service Unavailable')}\nError: GET ${manifest}: MANIFEST_UNKNOWN: manifest unknown`],
+    ['mixed error', answers(404, 404, 'multiple errors: MANIFEST_UNKNOWN: manifest unknown; DENIED: denied')],
+    ['HEAD with another status', answers(503, 404, unknown)],
+    ['GET with another status', answers(404, 403, unknown)],
+    ['404 of another repository', answers(404, 404, unknown, manifest.replace('breez-lnurl', 'wallet-api'))],
   ])('fails on a %s', (_, answer) => {
     expect(lookup(answer, 1)).toEqual({ status: 1, stdout: '' });
   });
