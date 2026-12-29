@@ -1,2 +1,4 @@
-PLACEHOLDER - NOT A KEY. Replace this whole file with the cosign.pub of docs/release-image.md, "Signing key".
-Until then .github/workflows/breez-lnurl-image.yml stops before the build and publishes nothing.
+-----BEGIN PUBLIC KEY-----
+MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEforfYF9HuDYnBj2En4KhbSk6MB2W
+GMEgNDvwbjTnMMystAQehrcFuUD2ARkujyz4UO/pEIyYxFoJO0Qcno5VfQ==
+-----END PUBLIC KEY-----

@@ -6,7 +6,7 @@ set -euo pipefail
 PUB="$(cd "$(dirname "$0")/.." && pwd)/image-signing.pub"
 
 [ "$(head -n 1 "$PUB")" = '-----BEGIN PUBLIC KEY-----' ] || {
-  echo "::error::image-signing.pub is no public key (still the placeholder?): docs/release-image.md, \"Signing key\""
+  echo "::error::image-signing.pub is no public key: docs/release-image.md, \"Signing key\""
   exit 1
 }
 if [ -z "${COSIGN_PRIVATE_KEY:-}" ] || [ -z "${COSIGN_PASSWORD:-}" ]; then

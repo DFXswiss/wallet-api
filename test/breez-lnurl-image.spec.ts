@@ -67,13 +67,9 @@ describe('recipe of dfxswiss/breez-lnurl', () => {
     expect(stderr).toContain('ERR: breez-lnurl recipe: ');
   });
 
-  it('holds an ECDSA P-256 public key or the marked placeholder', () => {
+  it('holds an ECDSA P-256 public key', () => {
     const text = read('docker', 'breez-lnurl', 'image-signing.pub');
-    if (text.startsWith('PLACEHOLDER - NOT A KEY.')) {
-      expect(text).not.toContain('BEGIN');
-    } else {
-      expect(createPublicKey(text).asymmetricKeyDetails?.namedCurve).toBe('prime256v1');
-    }
+    expect(createPublicKey(text).asymmetricKeyDetails?.namedCurve).toBe('prime256v1');
   });
 });
 

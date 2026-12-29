@@ -129,14 +129,14 @@ The option is needed because the signature has no entry in a transparency log.
 
 The environment `development` holds the key pair's private half in two secrets, and the repository the public half:
 
-| Name                                   | Content                                                                              |
-| -------------------------------------- | ------------------------------------------------------------------------------------ |
-| Secret `BREEZ_LNURL_SIGNING_KEY`       | the text of `cosign.key`: PEM, `ENCRYPTED SIGSTORE PRIVATE KEY`, ECDSA P-256         |
-| Secret `BREEZ_LNURL_SIGNING_PASSWORD`  | the password that opens it, not empty                                                |
-| `docker/breez-lnurl/image-signing.pub` | the text of `cosign.pub`: PEM, `PUBLIC KEY`; a marked placeholder until a key exists |
+| Name                                   | Content                                                                      |
+| -------------------------------------- | ---------------------------------------------------------------------------- |
+| Secret `BREEZ_LNURL_SIGNING_KEY`       | the text of `cosign.key`: PEM, `ENCRYPTED SIGSTORE PRIVATE KEY`, ECDSA P-256 |
+| Secret `BREEZ_LNURL_SIGNING_PASSWORD`  | the password that opens it, not empty                                        |
+| `docker/breez-lnurl/image-signing.pub` | the text of `cosign.pub`: PEM, `PUBLIC KEY`                                  |
 
 The workflow hands both secrets to cosign in the environment of the step and writes neither to a file. Before the build
-and again before the push it checks that the key opens and belongs to `image-signing.pub`; with the placeholder, without a
+and again before the push it checks that the key opens and belongs to `image-signing.pub`; without a
 secret or with another key it stops there. To make the key pair, with Docker and `gh` as an admin of this repository:
 
 ```bash
