@@ -1071,6 +1071,11 @@ export class SparkWallets {
       balanceSats,
       ...(refusal ? { errorCode: claimRefusalCode(refusal) } : {}),
     });
+    // What only another sync finishes keeps `spark.sync` syncing the wallet at every run: a refused claim, older
+    // history left to read, a send that ended after the claim, a payment still pending or a send of unknown outcome.
+    if (this.incoming.source && !refusal && wallet.backfillOffset === null && wallet.checks.sends === claim.sends) {
+      wallet.checks.settled = !(await this.deps.store.unsettled(wallet.accountId));
+    }
     const storeMs = this.now() - started;
     const balanceChanged = wallet.balanceSats !== balanceSats;
     wallet.balanceSats = balanceSats;
@@ -1084,11 +1089,6 @@ export class SparkWallets {
         storeMs,
         balanceChanged,
       });
-    }
-    // What only another sync finishes keeps `spark.sync` syncing the wallet at every run: a refused claim, older
-    // history left to read, a send that ended after the claim, a payment still pending or a send of unknown outcome.
-    if (this.incoming.source && !refusal && wallet.backfillOffset === null && wallet.checks.sends === claim.sends) {
-      wallet.checks.settled = !(await this.deps.store.unsettled(wallet.accountId));
     }
   }
 

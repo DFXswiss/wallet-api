@@ -3609,6 +3609,18 @@ describe('SparkWallets jobs', () => {
       });
       expect(JSON.stringify(log.entries)).not.toContain('2500');
     });
+
+    it('counts the question what is unsettled to the store time of a sync', async () => {
+      const { wallets, store, clock, log } = await opened({ waiting: async () => ({ ids: [], more: false }) });
+      store.unsettled.mockImplementationOnce(async () => {
+        clock.now += 1200;
+        return false;
+      });
+      await wallets.syncAll();
+      await wallets.idle();
+      const last = log.entries.filter((entry) => entry.message === 'spark sync').at(-1);
+      expect(last?.fields).toMatchObject({ claimMs: 0, storeMs: 1200, balanceChanged: false });
+    });
   });
 });
 
