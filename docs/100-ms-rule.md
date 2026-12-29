@@ -134,22 +134,20 @@ staff member opened every page of the app: the app called only `GET /v1/wallet/c
   in figures; the test's output named garbage collection events in it. The cause is not established. Missing:
   repeated runs of the volume test on the CI's runners (at least 15) with the split of each slow request, and a trace.
   No pull request repairs it yet: issue #258.
-- Known violations: `POST /v1/wallet/bitcoin/:blockchain/prepare` with 20,000 live prepared payments on the blockchain.
-  The cause is one statement, `SpendTransaction.spendableOutputs` (`src/bitcoin/bitcoin-send.store.ts`): it reads every
-  live prepared payment of the blockchain, whichever account made it, and took up to 130.4 ms alone. Measured on
-  2026-12-29 (150,000 rows per table read, the app in a process of its own on a test VM of 1 core it shares with the
-  test and Postgres 16, three runs): with 50 given addresses and one input 43.3 to 207.2 ms, 2 of 90 requests over
-  100 ms; with the `importId` of a wallet of 940 addresses and 1,000 coins 55.0 to 92.1 ms with one input (none of 180
-  over), 67.8 to 132.2 ms with about 90 inputs (3 of 90) and 81.2 to 129.4 ms with 198 inputs (15 of 90). Without the
-  time of this statement, recorded for each request, the slowest took 21.2 ms with given addresses and 71.3 ms with
-  `importId`. Production's number of live prepared payments was not read. No pull request repairs it yet.
+- Known violations: `POST /v1/wallet/bitcoin/:blockchain/prepare` with given `addresses` and 20,000 live prepared payments
+  on the blockchain. The statement `SpendTransaction.spendableOutputs` (`src/bitcoin/bitcoin-send.store.ts`) reads every
+  live prepared payment of the blockchain, whichever account made it: 36.2 to 122.1 ms, under the spend lock, so a second
+  `prepare` waits for it as well. Measured on 2026-12-29 with 50 addresses (150,000 rows per table read, the app in a
+  process of its own on a test VM of 1 core it shares with the test and Postgres 16): one request at a time 41.4 to
+  80.3 ms (120 requests), the first one of a new process 70.4 to 148.2 ms (1 of 20 over 100 ms, 122.1 ms of it this
+  statement), two at once 43.6 to 121.3 ms (3 of 240 over, 37 to 41 ms of each the wait for the lock and 45 to 65 ms this
+  statement). With 300 live prepared payments the same requests took at most 44.1 ms. With the `importId` of a device
+  account the statement reads only the live prepared payments of the account. Production's number of live prepared
+  payments was not read. No pull request repairs it yet.
 - Known violations: a request that writes waits in its COMMIT for the WAL flush, as `account` does above (issue #250).
   Measured on 2026-12-29 in the same way with 300 live prepared payments: `POST /v1/wallet/bitcoin/:blockchain/prepare`
   took 152.1 ms once, its COMMIT 97 ms with 90 ms of iowait, and `POST /v1/wallet/wallets/:id/device` took 152.1 ms
-  once in 1,659 requests, its COMMIT 132 ms. Of the 2,750 requests of `prepare` in these nine runs five more were over
-  100 ms (116.5 to 235.7 ms): in three of them the test process held the only core for 80 to 171 ms while the service
-  waited for it; for the other two (205 and 235.7 ms, 35 and 50 ms of CPU of the service, no statement over 10 ms) this
-  was not recorded. All others took at most 81.7 ms. No pull request repairs it yet.
+  once in 1,659 requests, its COMMIT 132 ms. No pull request repairs it yet.
 - Open calls: the live account events, `GET /v1/wallet/spark/sign-requests` with `waitSeconds`,
   `GET /v1/wallet/history/export/cointracking`, `GET /v1/wallet/history/:id/receipt` and
   `GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt` (section 3).

@@ -6,7 +6,7 @@ import { bitcoinNetwork } from '../bitcoin-network';
 import { spendLockedTransaction } from '../spend-lock';
 import { ChainStore, WalletSelector, requestWatchedAddresses } from './chain.store';
 import { claimBoundAddresses, lockBinding, unclaimedAddresses } from './device-account';
-import { AddressChain, DESCRIPTOR_SCRIPT_TYPES, deriveAddress, parseWalletDescriptor } from './wallet-descriptor';
+import { DESCRIPTOR_SCRIPT_TYPES, DerivedAddress, deriveAddress, parseWalletDescriptor } from './wallet-descriptor';
 
 /**
  * The addresses of an `xpub` wallet (README, "Wallets"): this service derives them from the wallet's account
@@ -113,21 +113,21 @@ export async function topUpXpubWallet(
   // carry any origin path.
   const network = bitcoinNetwork(wallet.blockchain) as NonNullable<ReturnType<typeof bitcoinNetwork>>;
   const descriptor = parseWalletDescriptor(wallet.descriptor, network, DESCRIPTOR_SCRIPT_TYPES, { anyOrigin: true });
-  const derived: { address: string; chain: AddressChain; index: number }[] = [];
+  const derived: DerivedAddress[] = [];
   for (const chain of [0, 1] as const) {
     const row = chains.find((entry) => Number(entry.chain) === chain);
     // Every index up to the target the wallet lacks, also below its highest one: an index left to another wallet of
     // the account comes to this wallet once that wallet is gone, so no coins of the key are missed.
     const have = new Set((row?.have ?? []).map(Number));
     let used = row?.used === null || row?.used === undefined ? -1 : Number(row.used);
-    const missing: { address: string; chain: AddressChain; index: number }[] = [];
+    const missing: DerivedAddress[] = [];
     // Each index is derived and checked once: every round widens the window from where the last one ended.
     let next = 0;
     for (;;) {
-      const fresh: { address: string; chain: AddressChain; index: number }[] = [];
+      const fresh: DerivedAddress[] = [];
       for (; next <= used + XPUB_GAP_LIMIT; next++) {
         if (!have.has(next)) {
-          fresh.push({ address: deriveAddress(descriptor, chain, next).address, chain, index: next });
+          fresh.push(deriveAddress(descriptor, chain, next));
         }
       }
       missing.push(...fresh);
@@ -181,11 +181,12 @@ export async function topUpXpubWallet(
   if (!requested) {
     return 'too-many-addresses';
   }
+  // With its public key, so a payment of the bound wallet names the keys of its inputs without deriving them again.
   await runner.query(
     `INSERT INTO "account_wallet_address" ("wallet_id", "wallet_account_id", "blockchain", "address", "script_type",
-       "descriptor", "chain", "derivation_index")
-     SELECT $1, $2, $3, a."address", $4, $5, a."chain", a."index"
-     FROM unnest($6::text[], $7::smallint[], $8::int[]) AS a("address", "chain", "index")`,
+       "descriptor", "chain", "derivation_index", "public_key")
+     SELECT $1, $2, $3, a."address", $4, $5, a."chain", a."index", a."key"
+     FROM unnest($6::text[], $7::smallint[], $8::int[], $9::text[]) AS a("address", "chain", "index", "key")`,
     [
       walletId,
       walletAccountId,
@@ -195,9 +196,28 @@ export async function topUpXpubWallet(
       adding.map((entry) => entry.address),
       adding.map((entry) => entry.chain),
       adding.map((entry) => entry.index),
+      adding.map((entry) => Buffer.from(entry.publicKey).toString('hex')),
     ],
   );
   return adding.length;
+}
+
+/**
+ * Whether a top-up ({@link topUpXpubWallet}) of a wallet with these addresses adds none: each chain has every index up to
+ * {@link XPUB_GAP_LIMIT} after its last one with a transaction visible to the account (`visiblyUsed`).
+ */
+export function hasFullGap(rows: readonly { chain: number; index: number; visiblyUsed: boolean }[]): boolean {
+  return [0, 1].every((chain) => {
+    const own = rows.filter((row) => row.chain === chain);
+    const have = new Set(own.map((row) => row.index));
+    const used = own.reduce((last, row) => (row.visiblyUsed ? Math.max(last, row.index) : last), -1);
+    for (let index = 0; index <= used + XPUB_GAP_LIMIT; index++) {
+      if (!have.has(index)) {
+        return false;
+      }
+    }
+    return true;
+  });
 }
 
 /**

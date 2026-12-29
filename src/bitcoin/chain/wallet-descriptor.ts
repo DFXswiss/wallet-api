@@ -239,11 +239,26 @@ export function parseWalletDescriptor(
   if (key.depth !== 3) {
     throw new Error(`descriptor key is not at the depth of a BIP-${PURPOSE[scriptType]} account key`);
   }
-  const origin: KeyOrigin = {
+  return { key, network, scriptType, origin: accountOrigin(scriptType, match) };
+}
+
+/**
+ * The origin of a stored account descriptor (the account path of its script type), or undefined for any other text. Its
+ * checksum and its key are not checked again: {@link parseWalletDescriptor} did when it was stored.
+ */
+export function storedOrigin(descriptor: string): KeyOrigin | undefined {
+  const [body] = descriptor.split('#');
+  const scriptType = descriptorScriptType(body);
+  const match = scriptType && PATTERNS[scriptType].exec(body);
+  return match ? accountOrigin(scriptType, match) : undefined;
+}
+
+/** The origin a match of {@link PATTERNS} names. */
+function accountOrigin(scriptType: DescriptorScriptType, match: RegExpExecArray): KeyOrigin {
+  return {
     fingerprint: parseInt(match[1], 16),
     path: [PURPOSE[scriptType], Number(match[2]), Number(match[3])].map((step) => step + HARDENED_OFFSET),
   };
-  return { key, network, scriptType, origin };
 }
 
 /**

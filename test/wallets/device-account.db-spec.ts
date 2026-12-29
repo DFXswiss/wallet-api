@@ -8,12 +8,14 @@ import { BitcoinPrepareRequestDto } from '../../src/bitcoin/bitcoin-prepare.dto'
 import { BitcoinSendService } from '../../src/bitcoin/bitcoin-send.service';
 import { BitcoinSendStore, NewPrepared } from '../../src/bitcoin/bitcoin-send.store';
 import { ChainStore } from '../../src/bitcoin/chain/chain.store';
+import * as walletDescriptor from '../../src/bitcoin/chain/wallet-descriptor';
 import { XPUB_GAP_LIMIT, topUpXpubWallet } from '../../src/bitcoin/chain/xpub-wallet';
 import { txidFromSerialization } from '../../src/bitcoin/psbt-builder';
 import { WALLET_FEATURES, WalletFeature, WalletFeatures } from '../../src/config/wallet-features';
 import { API_ROLE } from '../../src/database/database-roles';
 import { parsePayload, parseSlots } from '../../src/encrypted-secret/encrypted-secret.format';
 import { EncryptedSecretStore } from '../../src/encrypted-secret/encrypted-secret.store';
+import { fillAddressKeys } from '../../src/sync/bitcoin/address-keys';
 import { MAX_OPEN_PROOF_CHALLENGES, WalletsStore } from '../../src/wallets/wallets.store';
 import { PASSKEY_WALLET_ID, WalletView, WalletsService } from '../../src/wallets/wallets.service';
 import { p2wpkh } from '../bitcoin-fixtures';
@@ -608,6 +610,13 @@ describe('the device account (Postgres, role wallet_api)', () => {
       };
       expect(await topUpXpubWallet(runner as never, ACCOUNT, id, 1_000)).toBe(2 * XPUB_GAP_LIMIT);
       expect(queries.filter((sql) => sql.includes('INSERT INTO "account_wallet_address"'))).toHaveLength(1);
+      // Each with its public key.
+      const rows: { chain: 0 | 1; index: number; key: string }[] = await owner.query(
+        `SELECT "chain", "derivation_index" AS "index", "public_key" AS "key" FROM "account_wallet_address"`,
+      );
+      expect(rows.map((row) => row.key)).toEqual(
+        rows.map((row) => Buffer.from(deviceKey(row.chain, row.index).publicKey).toString('hex')),
+      );
       const addresses = (await listed(id)).addresses;
       expect(addresses.map((row) => row.address)).toEqual(
         [0, 1].flatMap((chain) => Array.from({ length: XPUB_GAP_LIMIT }, (_v, index) => deviceAddress(chain, index))),
@@ -775,6 +784,93 @@ describe('the device account (Postgres, role wallet_api)', () => {
       expect((await prepares()).map((row) => row.wallet)).toEqual([id]);
     });
 
+    it('derives no key in the request, neither for the payment nor for its cancellation', async () => {
+      const { id } = await device();
+      await fund(deviceAddress(0, 0), 30_000, '1');
+      await fund(deviceAddress(0, 1), 30_000, '2');
+      const derive = jest.spyOn(walletDescriptor, 'deriveAddress');
+      const prepared = await send.prepare(ACCOUNT, REGTEST, pay(id));
+      expect(prepared.inputs).toHaveLength(2);
+      expect(derive).not.toHaveBeenCalled();
+      await send.submit(ACCOUNT, REGTEST, { prepareId: prepared.prepareId, transactionHex: signed(prepared) });
+      await owner.query(`UPDATE "btc_outgoing_transaction" SET "status" = 'broadcast'`);
+      await owner.query(
+        `INSERT INTO "btc_fee_estimate" ("blockchain", "estimates", "synced_at")
+         VALUES ($1, '{"1": 8, "6": 5, "144": 1}', now())
+         ON CONFLICT ("blockchain") DO UPDATE SET "estimates" = excluded."estimates", "synced_at" = now()`,
+        [REGTEST],
+      );
+      const cancel = await new BitcoinSendService(
+        config,
+        new BitcoinSendStore(api),
+        { waitMs: 0, pollMs: 1 },
+        featuresWith({ hardwareWallets: true, bitcoinCancel: true, transactionPasskeyConfirmation: false }),
+      ).prepareCancel(ACCOUNT, REGTEST, prepared.txid, { bip32Derivation: true });
+      expect(derive).not.toHaveBeenCalled();
+      derive.mockRestore();
+      const tx = btc.Transaction.fromPSBT(new Uint8Array(Buffer.from(cancel.psbt, 'base64')));
+      expect([0, 1].map((index) => tx.getInput(index).bip32Derivation?.length)).toEqual([1, 1]);
+      expect(cancel.refundAddress).toBe(prepared.changeAddress);
+    });
+
+    it('waits for the public key of an address stored without one, which the sync service adds', async () => {
+      const { id } = await device();
+      await fund(deviceAddress(0, 0));
+      const forget = (address: string) =>
+        owner.query(`UPDATE "account_wallet_address" SET "public_key" = NULL WHERE "address" = $1`, [address]);
+      await forget(deviceAddress(0, 0));
+      expect(await failure(send.prepare(ACCOUNT, REGTEST, pay(id)))).toBe('409 AccountSyncPending');
+      await fillAddressKeys(owner, BITCOIN_NETWORKS.BitcoinRegtest);
+      await expect(send.prepare(ACCOUNT, REGTEST, pay(id))).resolves.toMatchObject({ amount: 40_000 });
+      // One read no more for its long history is in no payment, with or without its key.
+      await owner.query(
+        `UPDATE "btc_watched_address" SET "status" = 'error', "last_error" = 'history too long' WHERE "address" = $1`,
+        [deviceAddress(0, 9)],
+      );
+      await forget(deviceAddress(0, 9));
+      await expect(send.prepare(ACCOUNT, REGTEST, pay(id))).resolves.toMatchObject({ amount: 40_000 });
+    });
+
+    it('refuses a stored public key that is not the one of the address', async () => {
+      const { id } = await device();
+      await fund(deviceAddress(0, 0));
+      await owner.query(`UPDATE "account_wallet_address" SET "public_key" = $1 WHERE "address" = $2`, [
+        COMPRESSED_G,
+        deviceAddress(0, 0),
+      ]);
+      expect(await failure(send.prepare(ACCOUNT, REGTEST, pay(id)))).toBe('422 DerivationUnknown');
+      expect(await prepares()).toEqual([]);
+    });
+
+    it('reads the stored public key also of an address a registered descriptor of the account derives', async () => {
+      const { id } = await device();
+      const [address, loose] = [deviceAddress(0, 0), p2wpkh(53, REGTEST_PARAMS)];
+      const [{ id: descriptorId }] = await owner.query(
+        `INSERT INTO "btc_wallet_descriptor" ("blockchain", "wallet_account_id", "descriptor", "account_key")
+         VALUES ($1, $2, $3, $4) RETURNING "id"`,
+        [REGTEST, ACCOUNT, CORE.descriptor, 'ab'.repeat(65)],
+      );
+      await owner.query(
+        `UPDATE "btc_watched_address" SET "descriptor_id" = $1, "chain" = 0, "derivation_index" = 0 WHERE "address" = $2`,
+        [descriptorId, address],
+      );
+      const read = async () => {
+        const rows = await new BitcoinSendStore(api).underSpendLock(REGTEST, ACCOUNT, (tx) =>
+          tx.derivations(ACCOUNT, [address, deviceAddress(0, 1), loose]),
+        );
+        return rows.map((row) => [row.address, row.descriptorId, row.publicKey, row.keyMissing]);
+      };
+      const key = (index: number) => Buffer.from(deviceKey(0, index).publicKey).toString('hex');
+      const bothWith = (first: string | null, second: string | null) =>
+        [
+          [address, descriptorId, first, first === null],
+          [deviceAddress(0, 1), id, second, second === null],
+        ].sort((a, b) => ((a[0] as string) < (b[0] as string) ? -1 : 1));
+      expect(await read()).toEqual(bothWith(key(0), key(1)));
+      await owner.query(`UPDATE "account_wallet_address" SET "public_key" = NULL`);
+      expect(await read()).toEqual(bothWith(null, null));
+    });
+
     it('uses the first change address no transaction, no live and no queued payment has', async () => {
       const { id } = await device();
       await fund(deviceAddress(0, 0), 100_000, '1');
@@ -896,6 +992,12 @@ describe('the device account (Postgres, role wallet_api)', () => {
         ]),
       ).toBe('409 AccountSyncPending');
       await syncPass();
+      expect(
+        await underLock(`UPDATE "account_wallet_address" SET "public_key" = NULL WHERE "address" = $1`, [
+          deviceAddress(1, 0),
+        ]),
+      ).toBe('409 AccountSyncPending');
+      await fillAddressKeys(owner, BITCOIN_NETWORKS.BitcoinRegtest);
       expect(await underLock(`DELETE FROM "account_wallet_binding" WHERE "wallet_id" = $1`, [id])).toBe(
         '409 ProofRequired',
       );

@@ -50,8 +50,11 @@ const PSBT_OUT_BIP32_DERIVATION = 0x02;
 const PSBT_MAP_END = Buffer.from([0]);
 
 export type UnsignedPayment = {
-  /** BIP-174 PSBT (version 0), base64, for the device: every input with `witnessUtxo` and `nonWitnessUtxo`. */
-  psbt: string;
+  /**
+   * BIP-174 PSBT (version 0), base64, for the device: every input with `witnessUtxo` and `nonWitnessUtxo`. Written when
+   * it is read, as it holds every previous transaction: the caller reads it once, after it released the spend lock.
+   */
+  readonly psbt: string;
   /** The same PSBT without `nonWitnessUtxo`, to store: the previous transactions are only needed for signing. */
   storedPsbt: string;
   /** The txid of the transaction; for P2WPKH inputs it does not change when the device signs. */
@@ -118,7 +121,9 @@ function psbtOf(unsigned: Buffer, inputs: PsbtInput[], outputs: PsbtOutput[], wi
 export function buildUnsignedPayment(inputs: PsbtInput[], outputs: PsbtOutput[], sequence: number): UnsignedPayment {
   const unsigned = serializeWithoutWitness(inputs, outputs, sequence);
   return {
-    psbt: psbtOf(unsigned, inputs, outputs, true),
+    get psbt() {
+      return psbtOf(unsigned, inputs, outputs, true);
+    },
     storedPsbt: psbtOf(unsigned, inputs, outputs, false),
     txid: unsignedTxid(inputs, outputs, sequence),
   };

@@ -11,6 +11,7 @@ import {
   OutgoingRow,
   ParentOutput,
   ParentTransaction,
+  PaymentDerivationRow,
   PreparedRecord,
   PreparedRow,
   ReplacedBy,
@@ -260,7 +261,7 @@ export class MemorySendStore {
   readonly imports = new Map<string, string>();
 
   /** Addresses a registered descriptor derives, by wallet account, as `SpendTransaction.derivations` reads them. */
-  readonly derived = new Map<string, StoredDerivation[]>();
+  readonly derived = new Map<string, (StoredDerivation & { keyMissing?: boolean })[]>();
   /** The addresses each derivation read asked for. */
   readonly derivationReads: string[][] = [];
 
@@ -614,9 +615,11 @@ class MemorySpendTransaction {
     return this.store.countLive(walletAccountId);
   }
 
-  async derivations(walletAccountId: string, addresses: readonly string[]): Promise<StoredDerivation[]> {
+  async derivations(walletAccountId: string, addresses: readonly string[]): Promise<PaymentDerivationRow[]> {
     this.store.derivationReads.push([...addresses]);
-    return (this.store.derived.get(walletAccountId) ?? []).filter((row) => addresses.includes(row.address));
+    return (this.store.derived.get(walletAccountId) ?? [])
+      .filter((row) => addresses.includes(row.address))
+      .map((row) => ({ keyMissing: false, ...row }));
   }
 
   unresolved(walletAccountId: string): Promise<OutgoingRow | undefined> {

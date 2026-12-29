@@ -1914,6 +1914,10 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
         }
       };
       expect(await asRole(SYNC_ROLE, `SELECT * FROM "account_wallet_address"`)).toBe('ok');
+      // Of them it adds only the public key (migration `1799470000000-DeviceAccounts`).
+      expect(await asRole(SYNC_ROLE, `UPDATE "account_wallet_address" SET "address" = 'x'`)).toContain(
+        'permission denied',
+      );
       expect(await asRole(SYNC_ROLE, `SELECT * FROM "account_wallet"`)).toContain('permission denied');
       expect(await asRole(API_ROLE, `UPDATE "account_wallet" SET "kind" = 'xpub'`)).toContain('permission denied');
       // Of a wallet, the endpoints update only its name (migration `1799170000000-WalletSettingsNames`).

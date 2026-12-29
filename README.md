@@ -2321,8 +2321,9 @@ Errors:
   which.
 - 404 `EsploraNotConfigured`: unknown `:blockchain`, or one the environment does not answer (section "Bitcoin networks").
 - 409 `AccountSyncPending` (with `Retry-After`): a spending address is not synced yet or the wallet account may not
-  spend from it (see above; prepare no longer answers 403 `AddressNotOwned`), or a stored previous transaction does
-  not match its output.
+  spend from it (see above; prepare no longer answers 403 `AddressNotOwned`), a stored previous transaction does
+  not match its output, or an address of a device account still lacks its stored public key (section "Hardware
+  wallets").
 - 409 `PaymentUnresolved` (with `Retry-After` and `prepareId`): the account has a `queued` payment on this blockchain
   (`unresolvedPayment` of `account`); its outcome is not known yet. Checked under the spend lock.
 - 409 `TooManyAddresses`: as for `account` (prepare asks the sync service to watch its addresses as well).
@@ -3098,7 +3099,11 @@ compressed public key with the master fingerprint and the full path `m/84'/coin'
 output carries its derivation the same way, so the device recognises it as its own and shows only the destination as
 the payment; the destination never carries one. The derivation comes from the stored descriptor or the account key of a
 bound `xpub` wallet and the stored `chain`
-and index of each address, and each one is checked by deriving the address again from the public account key. All
+and index of each address. The key of an address of a registered descriptor is derived from the public account key again
+and checked against the address. The public key of an address of a bound wallet is stored with it when it is derived
+(`account_wallet_address.public_key`) and checked by its hash, which the address holds, so `prepare` and its replacements
+derive none of up to 200 keys. An address stored without its key gets it from the sync service within seconds; until then
+a payment of the wallet, its cancellation, or its speed-up answers 409 `AccountSyncPending` with `Retry-After`. All
 inputs and the change must come from one registered descriptor or one bound wallet of the account (one account on the
 device); else 422 `DerivationUnknown`. Use a change address of the change chain (`/1/*`): devices treat an address of the receive chain
 as their own address, but some show it like a payment. A standard single-key BIP-84 account needs no registered wallet

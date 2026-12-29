@@ -1,7 +1,7 @@
 import { HDKey } from '@scure/bip32';
 import * as btc from '@scure/btc-signer';
 import { HttpException } from '@nestjs/common';
-import { BITCOIN_NETWORKS, REGTEST_PARAMS } from '../../src/bitcoin/bitcoin-network';
+import { BITCOIN_NETWORKS, REGTEST_PARAMS, decodeWalletAddress } from '../../src/bitcoin/bitcoin-network';
 import { HARDENED_OFFSET } from '../../src/bitcoin/chain/wallet-descriptor';
 import { StoredDerivation, paymentDerivations } from '../../src/bitcoin/hardware-wallet';
 import { WalletFeatures } from '../../src/config/wallet-features';
@@ -443,6 +443,23 @@ describe('cancelling a payment of a hardware wallet (bitcoinCancel)', () => {
     ]);
   });
 
+  it('waits for the sync service while a device account holds an address without its public key', async () => {
+    const { service, store, prepared } = await sentByDevice();
+    const derived = store.derived.get(ACCOUNT) ?? [];
+    store.derived.set(
+      ACCOUNT,
+      derived.map((entry) => ({ ...entry, keyMissing: entry.address === RECEIVE_1 })),
+    );
+    expect(await refusal(service.prepareCancel(ACCOUNT, REGTEST, prepared.txid, { bip32Derivation: true }))).toEqual([
+      409,
+      'AccountSyncPending',
+    ]);
+    store.derived.set(ACCOUNT, derived);
+    await expect(
+      service.prepareCancel(ACCOUNT, REGTEST, prepared.txid, { bip32Derivation: true }),
+    ).resolves.toMatchObject({ refundAddress: CHANGE_0 });
+  });
+
   it('refuses the derivations while hardwareWallets is off, before anything else', async () => {
     const { service } = hardwareSetup(OFF);
     expect(await refusal(service.prepareCancel(ACCOUNT, 'Litecoin', 'nope', { bip32Derivation: true }))).toEqual([
@@ -459,16 +476,34 @@ describe('cancelling a payment of a hardware wallet (bitcoinCancel)', () => {
 
 describe('paymentDerivations', () => {
   const rows = [row(RECEIVE_0, 0, 0), row(RECEIVE_1, 0, 1), row(CHANGE_0, 1, 0)];
+  const scripts = (...addresses: string[]) =>
+    new Map(addresses.map((address) => [address, decodeWalletAddress(regtest, address).script]));
+  const hex = (chain: 0 | 1, index: number) => Buffer.from(device.key(chain, index).publicKey).toString('hex');
 
-  it('derives each address once, also when it is named twice', () => {
-    const derivations = paymentDerivations(regtest, rows, [RECEIVE_0, RECEIVE_0, CHANGE_0]);
+  it('takes a stored public key without deriving it', () => {
+    // At a wrong index, which only a derivation would notice: the device finds no such key there and does not sign.
+    const stored = [{ ...row(RECEIVE_0, 0, 7), publicKey: hex(0, 0) }];
+    expect(paymentDerivations(regtest, stored, scripts(RECEIVE_0))?.get(RECEIVE_0)).toEqual({
+      publicKey: Buffer.from(device.key(0, 0).publicKey),
+      fingerprint: device.fingerprint,
+      path: [H(84), H(1), H(0), 0, 7],
+    });
+  });
+
+  it('answers undefined for a stored public key that is not the key of the address', () => {
+    const stored = [{ ...row(RECEIVE_0, 0, 0), publicKey: hex(0, 1) }];
+    expect(paymentDerivations(regtest, stored, scripts(RECEIVE_0))).toBeUndefined();
+  });
+
+  it('derives each address without a stored public key', () => {
+    const derivations = paymentDerivations(regtest, rows, scripts(RECEIVE_0, CHANGE_0));
     expect([...(derivations?.keys() ?? [])]).toEqual([RECEIVE_0, CHANGE_0]);
     expect(derivations?.get(CHANGE_0)).toEqual({
       publicKey: device.key(1, 0).publicKey,
       fingerprint: device.fingerprint,
       path: [H(84), H(1), H(0), 1, 0],
     });
-    expect(paymentDerivations(regtest, rows, [])).toEqual(new Map());
+    expect(paymentDerivations(regtest, rows, new Map())).toEqual(new Map());
   });
 
   it.each([
@@ -483,7 +518,7 @@ describe('paymentDerivations', () => {
     ['a stored index that derives another address', [RECEIVE_0], [row(RECEIVE_0, 0, 1)]],
     ['a stored chain that derives another address', [CHANGE_0], [row(CHANGE_0, 0, 0)]],
   ])('answers undefined for %s', (_case, addresses, stored) => {
-    expect(paymentDerivations(regtest, stored, addresses)).toBeUndefined();
+    expect(paymentDerivations(regtest, stored, scripts(...addresses))).toBeUndefined();
   });
 });
 

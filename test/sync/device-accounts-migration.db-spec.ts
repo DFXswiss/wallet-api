@@ -12,7 +12,8 @@ const present = async (source: DataSource) => {
             to_regclass('key_proof_challenge') IS NOT NULL AS "challenge",
             (SELECT count(*)::int FROM information_schema.columns
              WHERE ("table_name", "column_name") IN (('account_wallet', 'scanned_at'),
-               ('btc_address_owner', 'account_wallet_id'))) AS "columns"`,
+               ('btc_address_owner', 'account_wallet_id'), ('account_wallet_address', 'public_key'))) AS "columns",
+            to_regclass('"IDX_account_wallet_address_key_missing"') IS NOT NULL AS "index"`,
   );
   return row;
 };
@@ -25,12 +26,13 @@ const privileges = (source: DataSource, role: string, table: string): Promise<st
     )
     .then((rows: { p: string }[]) => rows.map((row) => row.p));
 
-const columnUpdate = async (source: DataSource, table: string, column: string): Promise<boolean> => {
-  const [row] = await source.query(`SELECT has_column_privilege($1, $2, $3, 'UPDATE') AS "may"`, [
-    API_ROLE,
-    table,
-    column,
-  ]);
+const columnUpdate = async (
+  source: DataSource,
+  table: string,
+  column: string,
+  role: string = API_ROLE,
+): Promise<boolean> => {
+  const [row] = await source.query(`SELECT has_column_privilege($1, $2, $3, 'UPDATE') AS "may"`, [role, table, column]);
   return row.may;
 };
 
@@ -69,6 +71,27 @@ describe('migration DeviceAccounts1799470000000', () => {
     expect(await columnUpdate(source, 'btc_address_owner', 'address')).toBe(false);
   });
 
+  it('lets the sync service alone add the public key of an address, and nothing else of the row', async () => {
+    expect(await columnUpdate(source, 'account_wallet_address', 'public_key', SYNC_ROLE)).toBe(true);
+    expect(await columnUpdate(source, 'account_wallet_address', 'address', SYNC_ROLE)).toBe(false);
+    expect(await columnUpdate(source, 'account_wallet_address', 'public_key')).toBe(false);
+    expect(await privileges(source, SYNC_ROLE, 'account_wallet_address')).toEqual(['SELECT']);
+  });
+
+  it('takes only a compressed public key in lower-case hex, or none', async () => {
+    const insert = (address: string, key: string | null) =>
+      source.query(
+        `INSERT INTO "account_wallet_address" ("wallet_id", "wallet_account_id", "blockchain", "address", "script_type",
+           "public_key") VALUES ($1, $2, 'BitcoinRegtest', $3, 'wpkh', $4)`,
+        [WALLET, ACCOUNT, address, key],
+      );
+    await insert('keyed', `02${'ab'.repeat(32)}`);
+    await insert('keyless', null);
+    for (const key of [`02${'AB'.repeat(32)}`, `04${'ab'.repeat(32)}`, `02${'ab'.repeat(31)}`]) {
+      await expect(insert('refused', key)).rejects.toThrow('CHK_account_wallet_address_public_key');
+    }
+  });
+
   it('takes only a nonce of 32 lower-case hex characters', async () => {
     const insert = (nonce: string) =>
       source.query(
@@ -89,11 +112,12 @@ describe('migration DeviceAccounts1799470000000', () => {
     const runner = source.createQueryRunner();
     try {
       await new DeviceAccounts1799470000000().down(runner);
-      expect(await present(source)).toEqual({ binding: false, challenge: false, columns: 0 });
+      expect(await present(source)).toEqual({ binding: false, challenge: false, columns: 0, index: false });
       expect(await owned(source)).toEqual(['spent']);
       expect(await columnUpdate(source, 'btc_address_owner', 'wallet_account_id')).toBe(false);
       await new DeviceAccounts1799470000000().up(runner);
-      expect(await present(source)).toEqual({ binding: true, challenge: true, columns: 2 });
+      expect(await present(source)).toEqual({ binding: true, challenge: true, columns: 3, index: true });
+      expect(await columnUpdate(source, 'account_wallet_address', 'public_key', SYNC_ROLE)).toBe(true);
       expect(await owned(source)).toEqual(['spent']);
     } finally {
       await runner.release();

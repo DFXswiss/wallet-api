@@ -254,6 +254,14 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
       tx.spendableOutputs([ADDRESS, CHANGE], false, 10),
     );
     expect(confirmed.map((output) => output.txid)).toEqual([txid('a'), txid('c')]);
+    // For addresses a binding owns: of the live prepares only those of the owner reserve; every queued or broadcast
+    // transaction still does.
+    const ofOwner = (ownerId: string) =>
+      store
+        .underSpendLock(REGTEST, null, (tx) => tx.spendableOutputs([ADDRESS, CHANGE], false, 10, ownerId))
+        .then((rows) => rows.map((output) => `${output.txid[0]}:${output.vout}`));
+    expect(await ofOwner(ACCOUNT)).toEqual(['a:1', 'c:2']);
+    expect(await ofOwner(OTHER)).toEqual(['a:0', 'a:1', 'c:2']);
   });
 
   it('releases a cancelled prepare at once: its outputs are spendable again and it is no longer live', async () => {
@@ -1112,10 +1120,11 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     const rows = await store.underSpendLock(REGTEST, ACCOUNT, (tx) =>
       tx.derivations(ACCOUNT, [...asked, 'bcrt1qreceive', 'bcrt1qunknown']),
     );
+    const registered = { descriptorId: own.id, descriptor: own.descriptor, publicKey: null, keyMissing: false };
     expect(rows).toEqual([
-      { address: 'bcrt1qchange', descriptorId: own.id, descriptor: own.descriptor, chain: 1, index: 3 },
-      { address: 'bcrt1qclaimed', descriptorId: own.id, descriptor: own.descriptor, chain: 0, index: 1 },
-      { address: 'bcrt1qreceive', descriptorId: own.id, descriptor: own.descriptor, chain: 0, index: 0 },
+      { address: 'bcrt1qchange', ...registered, chain: 1, index: 3 },
+      { address: 'bcrt1qclaimed', ...registered, chain: 0, index: 1 },
+      { address: 'bcrt1qreceive', ...registered, chain: 0, index: 0 },
     ]);
     const theirs = await store.underSpendLock(REGTEST, OTHER, (tx) => tx.derivations(OTHER, asked));
     expect(theirs.map((row) => row.address)).toEqual(['bcrt1qtheirs']);

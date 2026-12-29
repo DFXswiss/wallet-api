@@ -13,7 +13,7 @@ import {
 } from './bitcoin-limits';
 import { requestWatchedAddresses } from './chain/chain.store';
 import { refusedForHistory } from './chain/address-request';
-import { fillXpubGap } from './chain/xpub-wallet';
+import { fillXpubGap, hasFullGap } from './chain/xpub-wallet';
 import type { StoredDerivation } from './hardware-wallet';
 import type { MempoolAncestor } from './package-fee';
 import { inputTxidsOf, MAX_PREVIOUS_TRANSACTION_BYTES, parseRawTransaction } from './raw-transaction';
@@ -47,7 +47,14 @@ export type DeviceAddress = {
   refused: boolean;
   /** It has a transaction, in the mempool or in a block. */
   used: boolean;
+  /** `used`, and read since the account first asked for it: the gap of the wallet runs from it (`hasFullGap`). */
+  visiblyUsed: boolean;
+  /** Its public key (hex); null until the sync service added it to a row stored without one. */
+  publicKey: string | null;
 };
+
+/** {@link StoredDerivation} of `derivations`; `keyMissing`: a bound device account holds it, still without its key. */
+export type PaymentDerivationRow = StoredDerivation & { keyMissing: boolean };
 
 /** The fee estimates of the sync service (target blocks to sat/vB), with their age by the database clock. */
 export type StoredFeeEstimates = { estimates: Record<string, number>; ageMs: number };
@@ -569,7 +576,8 @@ async function foreignAddressesOn(
  * The addresses of the bound device account `walletId` of the wallet account, by chain and index, or with `changeFrom`
  * only those of the change chain from that index on; none when the account has no such bound wallet on the blockchain.
  * One primary-key lookup per address of the wallet in each table: `LIMIT 1` keeps the planner from reading a whole table
- * for a wallet of many addresses.
+ * for a wallet of many addresses. Answered as one JSON value: the driver reads a row of its own for each address much
+ * slower, above all in the first request of a process.
  */
 async function deviceAddressesOn(
   runner: Runner,
@@ -578,10 +586,12 @@ async function deviceAddressesOn(
   walletId: string,
   changeFrom: number | null = null,
 ): Promise<DeviceAddress[]> {
-  return runner.query(
-    `SELECT f."address", f."chain", f."derivation_index" AS "index",
+  const [{ addresses }] = await runner.query(
+    `SELECT COALESCE(json_agg(x ORDER BY x."chain", x."index"), '[]') AS "addresses" FROM (
+     SELECT f."address", f."chain", f."derivation_index" AS "index", f."public_key" AS "publicKey",
        COALESCE(w."status" = 'synced' AND w."synced_at" >= r."first_requested_at", false) AS "synced",
-       COALESCE(${refusedForHistory('w')}, false) AS "refused", t."used" IS NOT NULL AS "used"
+       COALESCE(${refusedForHistory('w')}, false) AS "refused", t."used" IS NOT NULL AS "used",
+       COALESCE(t."used" AND w."synced_at" >= r."first_requested_at", false) AS "visiblyUsed"
      FROM "account_wallet_binding" b
      JOIN "account_wallet_address" f ON f."wallet_id" = b."wallet_id"
      LEFT JOIN LATERAL (
@@ -595,10 +605,10 @@ async function deviceAddressesOn(
        SELECT true AS "used" FROM "btc_address_transaction" s
        WHERE s."blockchain" = f."blockchain" AND s."address" = f."address" LIMIT 1) t ON true
      WHERE b."wallet_id" = $3 AND b."wallet_account_id" = $2 AND b."blockchain" = $1
-       AND ($4::int IS NULL OR (f."chain" = 1 AND f."derivation_index" >= $4))
-     ORDER BY f."chain", f."derivation_index"`,
+       AND ($4::int IS NULL OR (f."chain" = 1 AND f."derivation_index" >= $4))) x`,
     [blockchain, walletAccountId, walletId, changeFrom],
   );
+  return addresses;
 }
 
 /** The work done under the spend lock of a blockchain, in one database transaction. */
@@ -614,18 +624,22 @@ export class SpendTransaction {
    * queued or broadcast outgoing transaction, unconfirmed outputs of an out-of-date version of a payment
    * ({@link staleVersionSql}: they vanish with it, until the chain sync removes them), and, unless `includeUnconfirmed`,
    * unconfirmed outputs are left out. Each carries the size of its stored previous transaction (0 when none is stored),
-   * read from the column's length without reading the transaction.
+   * read from the column's length without reading the transaction. With `ownerId` only the live prepares of that account
+   * are read, not those of the whole blockchain: for addresses it owns by the binding of a device account, which no other
+   * account can have a live prepare of ({@link insertPrepared} refuses it, `claimBoundAddresses` released the earlier ones).
    */
   async spendableOutputs(
     addresses: readonly string[],
     includeUnconfirmed: boolean,
     limit: number,
+    ownerId: string | null = null,
   ): Promise<SpendableOutput[]> {
     const rows = await this.runner.query(
       `WITH "reserved" AS (
          SELECT i->>'txid' AS "txid", (i->>'vout')::int AS "vout"
          FROM "bitcoin_prepared_payment" p, jsonb_array_elements(p."inputs") i
          WHERE p."blockchain" = $1 AND p."submitted_at" IS NULL AND p."expires_at" > now()
+           AND ($5::uuid IS NULL OR p."wallet_account_id" = $5::uuid)
          UNION
          SELECT i->>'txid', (i->>'vout')::int
          FROM "btc_outgoing_transaction" o, jsonb_array_elements(o."inputs") i
@@ -641,7 +655,7 @@ export class SpendTransaction {
          AND (u."block_height" IS NOT NULL OR NOT ${staleVersionSql('u."blockchain"', 'u."txid"')})
        ORDER BY (u."block_height" IS NULL), u."value" DESC, u."txid", u."vout"
        LIMIT $4`,
-      [this.blockchain, addresses, includeUnconfirmed, limit],
+      [this.blockchain, addresses, includeUnconfirmed, limit, ownerId],
     );
     return rows.map((row: SpendableOutput & { value: string }) => ({
       ...row,
@@ -903,20 +917,29 @@ export class SpendTransaction {
    * hardware wallet needs to find the key (README, "Hardware wallets"). An address another account owns
    * (`btc_address_owner`) is left out, whatever descriptor derives it, as for prepare's spending check; so is an address
    * without stored derivation. An address of both is answered with the registered descriptor, as it spends there
-   * ({@link spendWallet}).
+   * ({@link spendWallet}), with the public key the device account stores for it.
    */
-  async derivations(walletAccountId: string, addresses: readonly string[]): Promise<StoredDerivation[]> {
+  async derivations(walletAccountId: string, addresses: readonly string[]): Promise<PaymentDerivationRow[]> {
     // `chain` (smallint) and `derivation_index` (integer) arrive as numbers.
     return this.runner.query(
-      `SELECT DISTINCT ON (x."address") x."address", x."descriptorId", x."descriptor", x."chain", x."index" FROM (
+      `SELECT DISTINCT ON (x."address") x."address", x."descriptorId", x."descriptor", x."chain", x."index",
+         x."publicKey", x."keyMissing"
+       FROM (
          SELECT w."address", d."id" AS "descriptorId", d."descriptor", w."chain", w."derivation_index" AS "index",
+           k."public_key" AS "publicKey", COALESCE(k."held" AND k."public_key" IS NULL, false) AS "keyMissing",
            0 AS "rank"
          FROM "btc_watched_address" w
          JOIN "btc_wallet_descriptor" d ON d."id" = w."descriptor_id" AND d."wallet_account_id" = $2::uuid
+         LEFT JOIN LATERAL (
+           SELECT true AS "held", s."public_key" FROM "account_wallet_address" s
+           JOIN "account_wallet_binding" t ON t."wallet_id" = s."wallet_id"
+           WHERE s."wallet_account_id" = $2::uuid AND s."blockchain" = w."blockchain" AND s."address" = w."address"
+           LIMIT 1) k ON true
          WHERE w."blockchain" = $1 AND w."address" = ANY($3::text[])
            AND w."chain" IS NOT NULL AND w."derivation_index" IS NOT NULL
          UNION ALL
-         SELECT f."address", a."id", a."descriptor", f."chain", f."derivation_index", 1
+         SELECT f."address", a."id", a."descriptor", f."chain", f."derivation_index", f."public_key",
+           f."public_key" IS NULL, 1
          FROM "account_wallet_address" f
          JOIN "account_wallet" a ON a."id" = f."wallet_id"
          JOIN "account_wallet_binding" b ON b."wallet_id" = a."id"
@@ -1528,9 +1551,9 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
     blockchain: string,
     walletAccountId: string,
     walletId: string,
-  ): Promise<{ bound: boolean } | undefined> {
+  ): Promise<{ descriptor: string; bound: boolean } | undefined> {
     const [row] = await this.dataSource.query(
-      `SELECT EXISTS (SELECT 1 FROM "account_wallet_binding" b WHERE b."wallet_id" = a."id") AS "bound"
+      `SELECT a."descriptor", EXISTS (SELECT 1 FROM "account_wallet_binding" b WHERE b."wallet_id" = a."id") AS "bound"
        FROM "account_wallet" a
        WHERE a."id" = $3 AND a."wallet_account_id" = $2 AND a."blockchain" = $1 AND a."kind" = 'xpub'`,
       [blockchain, walletAccountId, walletId],
@@ -1538,8 +1561,15 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
     return row;
   }
 
-  /** The addresses of a bound device account ({@link deviceAddressesOn}), after its gap was topped up. */
+  /**
+   * The addresses of a bound device account ({@link deviceAddressesOn}). When its gap is not full it is topped up first;
+   * a full one needs no second look at every address.
+   */
   async deviceAddresses(blockchain: string, walletAccountId: string, walletId: string): Promise<DeviceAddress[]> {
+    const stored = await deviceAddressesOn(this.dataSource, blockchain, walletAccountId, walletId);
+    if (hasFullGap(stored)) {
+      return stored;
+    }
     await fillXpubGap(this.dataSource, walletAccountId, walletId, MAX_REQUESTED_ADDRESSES_PER_ACCOUNT);
     return deviceAddressesOn(this.dataSource, blockchain, walletAccountId, walletId);
   }

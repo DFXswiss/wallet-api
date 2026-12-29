@@ -7,6 +7,7 @@ import {
 } from '../database-listener';
 import type { SyncJob } from '../job-runner';
 import type { SyncModuleFactory } from '../sync-app';
+import { ADDRESS_KEYS_INTERVAL_MS, fillAddressKeys } from './address-keys';
 import { readBitcoinSyncConfig } from './bitcoin-config';
 import { BitcoinBroadcaster, BroadcastSettings, DEFAULT_BROADCAST_SETTINGS } from './bitcoin-broadcaster';
 import { BitcoinChainSync } from './bitcoin-chain-sync';
@@ -31,9 +32,9 @@ export type BitcoinModuleDependencies = {
   broadcast?: BroadcastSettings;
 };
 
-export type BitcoinJobKind = 'tip' | 'fees' | 'addresses' | 'broadcast';
+export type BitcoinJobKind = 'tip' | 'fees' | 'addresses' | 'broadcast' | 'keys';
 
-/** The job names of a blockchain: `bitcoin.<blockchain>.tip`, `.fees`, `.addresses`, `.broadcast`. */
+/** The job names of a blockchain: `bitcoin.<blockchain>.tip`, `.fees`, `.addresses`, `.broadcast`, `.keys`. */
 export function bitcoinJobName(blockchain: string, kind: BitcoinJobKind): string {
   return `bitcoin.${blockchain}.${kind}`;
 }
@@ -41,9 +42,10 @@ export function bitcoinJobName(blockchain: string, kind: BitcoinJobKind): string
 /**
  * The Bitcoin part of the sync service: per configured blockchain three Electrum connections to its one server (its
  * only chain source), for the tip, fees, and broadcasts, for the confirmed addresses, and for the addresses on
- * probation, the jobs tip (with reorgs and the index lag), fees, addresses, and broadcast (the outbox of wallet-api), and the
- * index check of `/health`. One database listener wakes the broadcaster of a blockchain when wallet-api queued a
- * transaction. No blockchain configured: no jobs.
+ * probation, the jobs tip (with reorgs and the index lag), fees, addresses, broadcast (the outbox of wallet-api), and
+ * keys (missing public keys of wallet addresses, from the database alone), and the index check of `/health`. One
+ * database listener wakes the broadcaster of a blockchain when wallet-api queued a transaction. No blockchain
+ * configured: no jobs.
  */
 export function bitcoinModule(
   deps: BitcoinModuleDependencies = { connector: socketConnector, electrumOptions: DEFAULT_ELECTRUM_OPTIONS },
@@ -127,6 +129,11 @@ export function bitcoinModule(
           run: () => sync.syncAddresses(),
         },
         { name: broadcastJob, intervalMs: bitcoin.broadcastIntervalMs, run: () => broadcaster.run() },
+        {
+          name: bitcoinJobName(blockchain, 'keys'),
+          intervalMs: ADDRESS_KEYS_INTERVAL_MS,
+          run: () => fillAddressKeys(db, chain.network),
+        },
       );
     }
     return {

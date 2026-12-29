@@ -82,6 +82,7 @@ describe('bitcoinModule', () => {
         ['bitcoin.BitcoinRegtest.fees', 60000],
         ['bitcoin.BitcoinRegtest.addresses', 5000],
         ['bitcoin.BitcoinRegtest.broadcast', 5000],
+        ['bitcoin.BitcoinRegtest.keys', 5000],
       ]);
       await module.start?.();
       // The listener uses the sync service's own database URL and wakes the broadcaster: once after it connected,
@@ -118,6 +119,8 @@ describe('bitcoinModule', () => {
       // batch of one is full, so it wakes itself for the rest.
       await expect(module.jobs[3].run()).resolves.toEqual({ lagSeconds: 0 });
       expect(wakes()).toBe(3);
+      // The job of the public keys needs the database alone.
+      await expect(module.jobs[4].run()).resolves.toBeUndefined();
       expect(module.checks?.()).toEqual([
         { name: 'bitcoin.BitcoinRegtest.index', status: 'degraded', reason: 'index not reached yet' },
       ]);
