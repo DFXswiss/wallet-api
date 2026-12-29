@@ -146,7 +146,7 @@ staff member opened every page of the app: the app called only `GET /v1/wallet/c
 - Known violations: a request that writes waits in its COMMIT for the WAL flush, as `account` does above (issue #250).
   Measured on 2026-12-29 in the same way with 300 live prepared payments: `POST /v1/wallet/bitcoin/:blockchain/prepare`
   took 152.1 ms once, its COMMIT 97 ms with 90 ms of iowait, and `POST /v1/wallet/wallets/:id/device` took 152.1 ms
-  once in 1,932 requests, its COMMIT 132 ms. Of the 2,750 requests of `prepare` in these nine runs five more were over
+  once in 1,659 requests, its COMMIT 132 ms. Of the 2,750 requests of `prepare` in these nine runs five more were over
   100 ms (116.5 to 235.7 ms): in three of them the test process held the only core for 80 to 171 ms while the service
   waited for it; for the other two (205 and 235.7 ms, 35 and 50 ms of CPU of the service, no statement over 10 ms) this
   was not recorded. All others took at most 81.7 ms. No pull request repairs it yet.
