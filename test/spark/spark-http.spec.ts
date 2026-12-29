@@ -972,15 +972,28 @@ describe('GET /v1/wallet/spark/send/:id with a wait, with the real service', () 
   };
   const V1 = { status: 'prepared', version: '1' };
   const store = { send: jest.fn(), sendVersion: jest.fn() };
+  // A test that sets `gated` ends each pause itself, so it judges no time window.
+  let gated = false;
+  const pauses: Array<() => void> = [];
+  const sleep = (ms: number) =>
+    new Promise<void>((resolve) => (gated ? pauses.push(resolve) : setTimeout(resolve, ms)));
+  const until = async (done: () => boolean) => {
+    while (!done()) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  };
+
+  const service = new SparkService(store as unknown as SparkStore, featuresWith({}), Date.now, sleep);
 
   beforeAll(async () => {
-    const service = new SparkService(store as unknown as SparkStore, featuresWith({}));
     ({ app, baseUrl } = await start(allFamiliesOn(), service as unknown as FakeService));
   });
   afterAll(() => app?.close());
   beforeEach(() => {
     store.send.mockReset();
     store.sendVersion.mockReset();
+    gated = false;
+    pauses.length = 0;
   });
 
   it('answers as soon as the prepared swap gets its package, under the same status', async () => {
@@ -998,6 +1011,14 @@ describe('GET /v1/wallet/spark/send/:id with a wait, with the real service', () 
   it('stops reading the database when the client has gone', async () => {
     store.sendVersion.mockResolvedValue(V1);
     store.send.mockResolvedValue(row);
+    gated = true;
+    const awaitSend = jest.spyOn(service, 'awaitSend');
+    let closed: Promise<unknown> | undefined;
+    const server = app.getHttpServer();
+    const onRequest = (_req: unknown, res: { once(event: 'close', listener: () => void): void }) => {
+      closed = new Promise<void>((resolve) => res.once('close', resolve));
+    };
+    server.on('request', onRequest);
     const controller = new AbortController();
     const pending = request(
       baseUrl,
@@ -1007,16 +1028,23 @@ describe('GET /v1/wallet/spark/send/:id with a wait, with the real service', () 
       true,
       controller.signal,
     );
-    while (store.sendVersion.mock.calls.length < 3) {
-      await new Promise((resolve) => setTimeout(resolve, 10));
+    // The first read, then two pauses each followed by a read; the third pause is running.
+    for (let pause = 0; pause < 2; pause += 1) {
+      await until(() => pauses.length > pause);
+      pauses[pause]();
     }
+    await until(() => pauses.length === 3);
+    expect(store.sendVersion).toHaveBeenCalledTimes(3);
     controller.abort();
     await expect(pending).rejects.toThrow();
-    // At most the read of the pause that was running when the client went.
-    await new Promise((resolve) => setTimeout(resolve, 600));
-    const reads = store.sendVersion.mock.calls.length;
-    await new Promise((resolve) => setTimeout(resolve, 600));
-    expect(store.sendVersion.mock.calls.length).toBe(reads);
+    await closed;
+    server.off('request', onRequest);
+    // The pause that was running when the client went ends with one more read, and no pause follows it.
+    pauses[2]();
+    await expect(awaitSend.mock.results[0].value).resolves.toMatchObject({ id: ID });
+    awaitSend.mockRestore();
+    expect(pauses).toHaveLength(3);
+    expect(store.sendVersion).toHaveBeenCalledTimes(4);
   });
 });
 
