@@ -1,4 +1,3 @@
-import { Pool, PoolConfig } from 'pg';
 import type { WalletEnvironment } from '../../config/environment';
 import { readWalletNetworks } from '../../config/wallet-networks';
 import { SPARK_CHANNELS } from '../../spark/spark.store';
@@ -13,7 +12,8 @@ import { switchesOf } from '../config';
 import { Queryable, SyncDatabase } from '../database';
 import type { SyncLogger } from '../logger';
 import type { SyncModuleFactory } from '../sync-app';
-import { ClaimFetch, OperatorClaimLeaves, WAITING_QUERY_TIMEOUT_MS, claimOperators } from './claim-leaves';
+import { CheckStorage } from './check-storage';
+import { ClaimFetch, OperatorClaimLeaves, SessionStorage, claimOperators } from './claim-leaves';
 import type { WaitingSource } from './incoming-checks';
 import { SparkSdkLoader } from './sdk-port';
 import { SignBridge, SignRequestStore } from './sign-bridge';
@@ -56,7 +56,7 @@ export type SparkModuleDependencies = {
   listenOptions?: ListenOptions;
   /**
    * Opens the connections to the SDK's Postgres storage: one for the leaf data (`SyncDatabase.connect` by default) and
-   * one for the checks (`connectCheckStorage` by default).
+   * one for the checks (`CheckStorage` by default).
    */
   connectStorage?: (url: string, log: SyncLogger) => Queryable & { close(): Promise<void> };
   /** The HTTP calls to the coordinator (`claim-leaves.ts`); `fetch` by default. */
@@ -116,7 +116,7 @@ export function claimLeafSources(
  * a wallet; undefined for a configuration that names no coordinator it can ask.
  */
 export function waitingSources(
-  storage: Queryable,
+  storage: SessionStorage,
   claimFetch?: ClaimFetch,
 ): (sdkConfig: unknown) => WaitingSource | undefined {
   return (sdkConfig) => {
@@ -127,19 +127,6 @@ export function waitingSources(
     const source = new OperatorClaimLeaves(storage, operators, claimFetch);
     return (identityPublicKey, signal, admit) => source.waiting(identityPublicKey, signal, admit);
   };
-}
-
-/**
- * The connections the checks read the operator sessions over: two of their own, so that stalled reads take none from
- * the sign context of a send or a claim, and each read ends with the time limit of a check.
- */
-export function connectCheckStorage(
-  url: string,
-  log: SyncLogger,
-  createPool: (config: PoolConfig) => Pool = (config) => new Pool(config),
-): SyncDatabase {
-  const limits = { max: 2, connectionTimeoutMillis: WAITING_QUERY_TIMEOUT_MS, query_timeout: WAITING_QUERY_TIMEOUT_MS };
-  return SyncDatabase.connect(url, log, (config) => createPool({ ...config, ...limits }));
 }
 
 /**
@@ -190,7 +177,7 @@ export function sparkModule(deps: SparkModuleDependencies = { loader: new SparkS
         : undefined;
     const checkStorage =
       spark.storage.kind === 'postgres' && !ownSources
-        ? (deps.connectStorage ?? connectCheckStorage)(spark.storage.url, log)
+        ? (deps.connectStorage?.(spark.storage.url, log) ?? new CheckStorage(spark.storage.url, log))
         : undefined;
     // The networks Spark and Lightning are switched apart: the session, the sync and the claims of a wallet serve both
     // and run while the spark family is on; what belongs to one network runs only while its switch is on.
@@ -260,9 +247,9 @@ export function sparkModule(deps: SparkModuleDependencies = { loader: new SparkS
       start: async () => {
         listener.start();
       },
+      // An answer that comes in while the service stops starts no sync.
+      stopping: () => wallets.stopChecks(),
       stop: async () => {
-        // Before anything is waited for: an answer that comes in meanwhile starts no sync.
-        wallets.stopChecks();
         await listener.stop();
         bridge.stop();
         await wallets.closeAll();

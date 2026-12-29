@@ -6,9 +6,11 @@ import { SyncDatabase } from '../../src/sync/database';
 import { SignBridge, SignRequestStore } from '../../src/sync/spark/sign-bridge';
 import { SparkChainService } from '../../src/sync/spark/spark-chain-service';
 import { SparkSyncStore } from '../../src/sync/spark/spark-store';
-import { toStoredPayment } from '../../src/sync/spark/spark-wallets';
+import type { SparkSdkLoader } from '../../src/sync/spark/sdk-port';
+import { SparkWallets, toStoredPayment } from '../../src/sync/spark/spark-wallets';
 import { pollUntil } from '../support/poll';
 import { freshSchema, testDatabaseUrl } from './support/database';
+import { MemoryLogger } from './support/fakes';
 
 const ACCOUNT = '00000000-0000-4000-8000-0000000000a1';
 const OTHER = '00000000-0000-4000-8000-0000000000b2';
@@ -773,4 +775,87 @@ describe('Spark sync statements as wallet_sync (step S2)', () => {
       expect(new Set(window.slice(0, 12).map((request) => request.accountId))).toEqual(new Set(accounts));
     }
   });
+
+  // CONTRIBUTING.md, "Password accounts are equal to PRF accounts": the check needs no key of the account.
+  it.each([
+    ['prf', '00000000-0000-4000-8000-0000000006e1', `02${'e1'.repeat(32)}`],
+    ['password', '00000000-0000-4000-8000-0000000006e2', `02${'e2'.repeat(32)}`],
+  ])(
+    'checks a stored %s account for incoming transfers, and syncs it only when one waits',
+    async (seedProtection, account, identity) => {
+      await owner.query('INSERT INTO wallet_account (id, seed_protection) VALUES ($1, $2)', [account, seedProtection]);
+      await owner.query(
+        `INSERT INTO spark_session (wallet_account_id, identity_public_key, last_seen_at) VALUES ($1, $2, now())`,
+        [account, identity],
+      );
+      const sdk = {
+        updateUserSettings: async () => undefined,
+        getInfo: async () => ({ identityPubkey: identity, balanceSats: 0n }),
+        syncWallet: jest.fn(async () => ({})),
+        listPayments: async () => ({ payments: [] }),
+        disconnect: async () => undefined,
+      };
+      const builder: Record<string, unknown> = { build: async () => sdk };
+      for (const step of ['withChainService', 'withFiatService', 'withLnurlClient', 'withStorageBackend']) {
+        builder[step] = () => builder;
+      }
+      const sdkModule = {
+        defaultServerConfig: () => ({}),
+        defaultPostgresStorageConfig: () => ({}),
+        postgresStorage: () => ({}),
+        SdkBuilder: { newWithSigner: () => builder },
+      };
+      const waiting = jest.fn(async (_identity: string) => ({ ids: [] as string[], more: false }));
+      const wallets = new SparkWallets({
+        config: {
+          enabled: true,
+          apiKey: 'k',
+          storage: { kind: 'postgres', url: 'postgres://spark@db/spark' },
+          sessionLiveSeconds: 60,
+          sessionIntervalMs: 5000,
+          syncIntervalMs: 30_000,
+          checkIntervalMs: 3000,
+          fullSyncIntervalMs: 300_000,
+          requestIntervalMs: 2000,
+          signTimeoutMs: 60_000,
+          loginSignTimeoutMs: 30_000,
+          packageLifetimeMs: 300_000,
+          requestTimeoutMs: 600_000,
+          maxParallelOpens: 4,
+          maxOpenWallets: 200,
+        },
+        loader: { load: async () => sdkModule } as unknown as SparkSdkLoader,
+        bridge: new SignBridge(signRequests, { signTimeoutMs: 1000, loginSignTimeoutMs: 1000 }),
+        store,
+        chain: new SparkChainService(db),
+        log: new MemoryLogger(),
+        waitingTransfers: () => waiting,
+      });
+      /** One run of `spark.incoming`, then one of `spark.sync`, each to its end. */
+      const run = async () => {
+        await wallets.checkIncoming();
+        for (let turn = 0; turn < 10; turn++) {
+          await new Promise((resolve) => setImmediate(resolve));
+        }
+        await wallets.syncAll();
+        await wallets.idle();
+      };
+      try {
+        await wallets.reconcile();
+        await wallets.idle();
+        expect(wallets.openAccounts).toEqual([account]);
+        // The sync right after the open.
+        expect(sdk.syncWallet).toHaveBeenCalledTimes(1);
+        await run();
+        expect(sdk.syncWallet).toHaveBeenCalledTimes(1);
+        waiting.mockResolvedValueOnce({ ids: ['t1'], more: false });
+        await run();
+        expect(sdk.syncWallet).toHaveBeenCalledTimes(2);
+        expect(waiting.mock.calls.map(([asked]) => asked)).toEqual([identity, identity]);
+      } finally {
+        await wallets.closeAll();
+        await owner.query('DELETE FROM spark_session WHERE wallet_account_id = $1', [account]);
+      }
+    },
+  );
 });

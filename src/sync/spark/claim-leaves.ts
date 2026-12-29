@@ -1,4 +1,4 @@
-import type { Queryable } from '../database';
+import type { QueryResultRow } from 'pg';
 import { MAX_CONTEXT_TX_BYTES, SignLeaf } from './sign-context';
 
 /**
@@ -140,9 +140,14 @@ export function grpcWebFrames(body: Buffer): { messages: Buffer[]; status: strin
 /**
  * The length-delimited fields of a protobuf message, by field number, in their order; every other field is skipped,
  * except that the last value of each varint field is put into `numbers` when it is given.
- * Undefined for bytes that are no message (a field that runs past the end, a wire type that does not exist).
+ * Undefined for bytes that are no message (a field that runs past the end, a wire type that does not exist), and for a
+ * field of another wire type than `wireTypes` names for its number.
  */
-export function protoFields(message: Buffer, numbers?: Map<number, number>): Map<number, Buffer[]> | undefined {
+export function protoFields(
+  message: Buffer,
+  numbers?: Map<number, number>,
+  wireTypes: Record<number, number> = {},
+): Map<number, Buffer[]> | undefined {
   const fields = new Map<number, Buffer[]>();
   let offset = 0;
   const readVarint = (): number | undefined => {
@@ -162,6 +167,9 @@ export function protoFields(message: Buffer, numbers?: Map<number, number>): Map
       return undefined;
     }
     const type = key % 8;
+    if ((wireTypes[Math.floor(key / 8)] ?? type) !== type) {
+      return undefined;
+    }
     if (type === 0) {
       const value = readVarint();
       if (value === undefined) {
@@ -285,7 +293,7 @@ export type WaitingTransfers = { ids: string[]; more: boolean };
  * it to the swap that runs. Undefined when the answer, or one transfer in it, cannot be read.
  */
 export function waitingTransfers(response: Buffer, nowMs: number): WaitingTransfers | undefined {
-  const answer = protoFields(response);
+  const answer = protoFields(response, undefined, { 1: 2 });
   if (!answer) {
     return undefined;
   }
@@ -293,14 +301,14 @@ export function waitingTransfers(response: Buffer, nowMs: number): WaitingTransf
   const ids: string[] = [];
   for (const transfer of transfers) {
     const numbers = new Map<number, number>();
-    const fields = protoFields(transfer, numbers);
+    const fields = protoFields(transfer, numbers, { 1: 2, 8: 2, 10: 0 });
     const id = first(fields, 1)?.toString('utf8') ?? '';
     if (!TRANSFER_ID.test(id)) {
       return undefined;
     }
     if (COUNTER_SWAPS.has(numbers.get(10))) {
       const created = new Map<number, number>();
-      if (!protoFields(first(fields, 8) ?? Buffer.alloc(0), created)) {
+      if (!protoFields(first(fields, 8) ?? Buffer.alloc(0), created, { 1: 0 })) {
         return undefined;
       }
       const createdAt = created.get(1);
@@ -354,10 +362,15 @@ async function readAnswer(body: Response['body']): Promise<Buffer | undefined> {
   return Buffer.concat(chunks);
 }
 
+/** Where the operator sessions are read; `signal` ends a read early where the storage can do so (`CheckStorage`). */
+export type SessionStorage = {
+  query<R extends QueryResultRow>(sql: string, params?: readonly unknown[], signal?: AbortSignal): Promise<R[]>;
+};
+
 export class OperatorClaimLeaves {
   constructor(
     /** The SDK's Postgres storage, read only. */
-    private readonly storage: Queryable,
+    private readonly storage: SessionStorage,
     private readonly operators: ClaimOperators,
     private readonly fetchImpl: ClaimFetch = (url, init) => fetch(url, init),
     private readonly now: () => number = Date.now,
@@ -368,10 +381,11 @@ export class OperatorClaimLeaves {
    * device signed the coordinator's login challenge. Undefined when there is none or it has run out; the SDK logs in
    * again with its next call, and the claim is tried again with the next sync.
    */
-  private async sessionToken(identityPublicKey: string): Promise<string | undefined> {
+  private async sessionToken(identityPublicKey: string, signal?: AbortSignal): Promise<string | undefined> {
     const [row] = await this.storage.query<{ token: string; expiration: string | number }>(
       `SELECT "token", "expiration" FROM "brz_sessions" WHERE "user_id" = $1 AND "service_identity_key" = $2`,
       [Buffer.from(identityPublicKey, 'hex'), Buffer.from(this.operators.coordinator.identityPublicKey, 'hex')],
+      signal,
     );
     return row && Number(row.expiration) * 1000 > this.now() ? row.token : undefined;
   }
@@ -386,12 +400,12 @@ export class OperatorClaimLeaves {
     if (typeof transferId !== 'string' || !TRANSFER_ID.test(transferId)) {
       throw new ClaimLeavesError('transfer-id');
     }
-    const signal = AbortSignal.timeout(CLAIM_QUERY_TIMEOUT_MS);
+    const token = await this.sessionToken(identityPublicKey);
     const { answer } = await this.ask(
-      await this.sessionToken(identityPublicKey),
+      token,
       QUERY_ALL_TRANSFERS_PATH,
       transferFilter(identityPublicKey, transferId, this.operators.network),
-      signal,
+      AbortSignal.timeout(CLAIM_QUERY_TIMEOUT_MS),
     );
     return transferLeaves(answer, transferId);
   }
@@ -404,7 +418,7 @@ export class OperatorClaimLeaves {
   async waiting(identityPublicKey: string, signal: AbortSignal, admit: () => boolean): Promise<WaitingTransfers> {
     const limited = AbortSignal.any([signal, AbortSignal.timeout(WAITING_QUERY_TIMEOUT_MS)]);
     const token = await Promise.race([
-      this.sessionToken(identityPublicKey),
+      this.sessionToken(identityPublicKey, limited),
       new Promise<never>((_resolve, reject) =>
         limited.addEventListener('abort', () => reject(new ClaimLeavesError('session-timeout')), { once: true }),
       ),

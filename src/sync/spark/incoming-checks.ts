@@ -32,6 +32,9 @@ export const CHECK_PAUSE_MS = 30_000;
 /** The longest such pause. */
 export const CHECK_PAUSE_MAX_MS = 10 * 60_000;
 
+/** The most tried transfers remembered of one wallet; they are forgotten with the next answer that is no full page. */
+export const MAX_TRIED = 1000;
+
 /** What the checks know of one open wallet. */
 export type WalletChecks = {
   /** The check that is queued or runs. */
@@ -170,7 +173,11 @@ export class IncomingChecks<W extends CheckedWallet> {
 
   /** A sync of the wallet begins: it tries to claim every transfer known to wait. */
   syncStarted({ checks }: W): void {
-    checks.waiting.forEach((id) => checks.tried.add(id));
+    for (const id of checks.waiting) {
+      if (checks.tried.size < MAX_TRIED) {
+        checks.tried.add(id);
+      }
+    }
     checks.quietAt = null;
     checks.skippedAt = null;
     checks.syncedAt = this.deps.now();
@@ -197,7 +204,7 @@ export class IncomingChecks<W extends CheckedWallet> {
 
   /**
    * One check of `run`; never throws. `signal` is aborted when the wallet closes. A check whose request may not be sent
-   * (`admit`) has no effect, and the wallet keeps its place in the order (`askedBefore`).
+   * (`admit`), or that finds so before, has no effect, and the wallet keeps its place in the order (`askedBefore`).
    */
   private async check(
     wallet: W,
@@ -211,12 +218,14 @@ export class IncomingChecks<W extends CheckedWallet> {
     const { syncs } = checks;
     let heldBack = false;
     const admit = () => {
-      heldBack = !this.admit();
+      // The session was read meanwhile: the wallet may have closed or a sync may have been queued.
+      heldBack = signal.aborted || this.deps.syncing(wallet) || !this.admit();
       return !heldBack;
     };
     try {
       // It may have waited for its turn: the wallet closed, a sync was queued, or the operators limit the calls.
       if (signal.aborted || this.deps.syncing(wallet) || started < this.pausedUntil) {
+        checks.askedAt = askedBefore;
         return;
       }
       const waiting = await source(wallet.identityPublicKey, signal, admit);
@@ -265,7 +274,9 @@ export class IncomingChecks<W extends CheckedWallet> {
         return;
       }
     }
-    if (ids.some((id) => !checks.tried.has(id))) {
+    // Once no more ids are remembered, a full page no longer tells what is new: `spark.sync` alone syncs the wallet.
+    const lost = more && checks.tried.size >= MAX_TRIED;
+    if (!lost && ids.some((id) => !checks.tried.has(id))) {
       checks.quietAt = null;
       this.deps.queueSync(wallet);
     } else {

@@ -458,7 +458,8 @@ export class SparkWallets {
       syncing: (wallet) => wallet.queued.has('sync'),
       queueSync: (wallet) => this.queueSync(wallet),
       log: deps.log,
-      now: this.now,
+      // Only durations are measured there, so a step of the wall clock must not move them.
+      now: deps.now ?? (() => performance.now()),
     });
     this.idleMs = Math.max(SPARK_WALLET_IDLE_MS, 2 * deps.config.syncIntervalMs);
     this.leaseMs = Math.max(SPARK_WALLET_LEASE_MS, this.idleMs);

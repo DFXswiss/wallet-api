@@ -7,6 +7,7 @@ import {
   IncomingChecks,
   MAX_CHECKS_PER_MINUTE,
   MAX_PARALLEL_CHECKS,
+  MAX_TRIED,
   newWalletChecks,
 } from '../../../src/sync/spark/incoming-checks';
 import { MemoryLogger } from '../support/fakes';
@@ -184,6 +185,30 @@ describe('IncomingChecks', () => {
       source.mockResolvedValue({ ids: [], more: true });
       await run(CHECK);
       expect(tick()).toBe(true);
+    });
+
+    it('is remembered up to a limit, beyond which full pages queue no sync and spark.sync goes on', async () => {
+      const { wallet, source, syncing, sync, run, queueSync, tick } = setup();
+      let page = 0;
+      source.mockImplementation(async () => {
+        page++;
+        return { ids: Array.from({ length: 9 }, (_, index) => `${page}-${index}`), more: true };
+      });
+      for (let round = 0; round < 150; round++) {
+        await run(CHECK);
+        if (syncing.has(wallet)) {
+          sync();
+        }
+      }
+      expect(page).toBe(150);
+      expect(queueSync).toHaveBeenCalledTimes(Math.ceil(MAX_TRIED / 9));
+      expect(wallet.checks.tried.size).toBe(MAX_TRIED);
+      expect(tick()).toBe(true);
+      // An answer that is no full page names everything that waits: the rest is forgotten, and a new transfer counts.
+      source.mockResolvedValue(waits('new'));
+      await run(CHECK);
+      expect(queueSync).toHaveBeenCalledTimes(Math.ceil(MAX_TRIED / 9) + 1);
+      expect(wallet.checks.tried.size).toBe(0);
     });
   });
 
@@ -364,6 +389,16 @@ describe('IncomingChecks', () => {
       expect(sent.map(({ identity }) => identity)).toEqual(['identity-0', 'identity-1']);
     });
 
+    it('are asked first for the wallets whose checks the pause kept from starting', async () => {
+      const { source, run, fails } = setup(80);
+      fails('grpc-8');
+      await run();
+      expect(source).toHaveBeenCalledTimes(MAX_PARALLEL_CHECKS);
+      source.mockClear();
+      await run(CHECK_PAUSE_MS);
+      expect(source.mock.calls[0][0]).toBe(`identity-${MAX_PARALLEL_CHECKS}`);
+    });
+
     it('are asked again after ten minutes at the latest', async () => {
       const { log, run, fails } = setup();
       for (let pause = 0; pause < 7; pause++) {
@@ -461,6 +496,24 @@ describe('IncomingChecks', () => {
       expect(paused.source).toHaveBeenCalledTimes(MAX_PARALLEL_CHECKS);
     });
   });
+
+  it.each(['a sync is queued', 'the wallet closes'])(
+    'sends no request when %s while the check still reads its session',
+    async (event) => {
+      const { log, wallet, syncing, checks, sent, stall, run } = setup();
+      const release = stall();
+      await run();
+      if (event === 'the wallet closes') {
+        checks.stop(wallet);
+      } else {
+        syncing.add(wallet);
+      }
+      release();
+      await flush();
+      expect(sent).toEqual([]);
+      expect(log.entries).toEqual([]);
+    },
+  );
 
   it('ends the check of a wallet that closes, and neither its answer nor its failure has an effect', async () => {
     for (const outcome of ['answer', 'failure'] as const) {

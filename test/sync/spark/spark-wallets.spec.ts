@@ -152,6 +152,8 @@ function setup(
     addresses?: SparkAddresses;
     /** The switches of the networks Spark and Lightning; absent: both run. */
     networks?: { spark: boolean; lightning: boolean };
+    /** True: the wallets are given no clock and use their own, as in production. */
+    ownClock?: boolean;
   } = {},
 ) {
   // The wallets' own leaves and their values; `leaf-a` is the one leaf of the fake SDK's package (1000 + 3 sats).
@@ -268,7 +270,7 @@ function setup(
     ...(options.leafStore === false ? {} : { leaves }),
     ...(options.claimSource === 'none' ? {} : { claimLeaves: claimSourceFor }),
     ...(options.waiting ? { waitingTransfers: () => options.waiting } : {}),
-    now: () => clock.now,
+    ...(options.ownClock ? {} : { now: () => clock.now }),
   });
   return {
     wallets,
@@ -1645,26 +1647,39 @@ describe('SparkWallets jobs', () => {
       return { ...context, waiting, check, tick };
     }
 
-    // An account with `seedProtection` `prf` and one with `password` are checked and synced alike: the check needs no key.
-    it.each(['prf', 'password'])(
-      'starts one sync when one waits and none when none does, which alone asks the device (%s)',
-      async (seedProtection) => {
-        const session = { accountId: A, identityPublicKey: ID_A, seedProtection };
-        const { waiting, check, tick, sdk, labels } = await checked({ sessions: [session] });
-        await check();
-        await tick();
-        expect(waiting.mock.calls.map(([identity]) => identity)).toEqual([ID_A]);
-        expect(sdk.syncWallet).not.toHaveBeenCalled();
-        expect(labels).toEqual([]);
-        waiting.mockResolvedValueOnce({ ids: ['t1'], more: false });
-        await check();
-        expect(sdk.syncWallet).toHaveBeenCalledTimes(1);
-        expect(labels).toEqual([{ account: A, job: { job: 'claim', jobRef: null }, method: 'signFrost' }]);
-        await check();
-        await tick();
-        expect(sdk.syncWallet).toHaveBeenCalledTimes(1);
-      },
-    );
+    // That accounts with `seed_protection` `prf` and `password` are checked alike is tested in `../spark.db-spec.ts`.
+    it('starts one sync when one waits and none when none does, which alone asks the device', async () => {
+      const { waiting, check, tick, sdk, labels } = await checked();
+      await check();
+      await tick();
+      expect(waiting.mock.calls.map(([identity]) => identity)).toEqual([ID_A]);
+      expect(sdk.syncWallet).not.toHaveBeenCalled();
+      expect(labels).toEqual([]);
+      waiting.mockResolvedValueOnce({ ids: ['t1'], more: false });
+      await check();
+      expect(sdk.syncWallet).toHaveBeenCalledTimes(1);
+      expect(labels).toEqual([{ account: A, job: { job: 'claim', jobRef: null }, method: 'signFrost' }]);
+      await check();
+      await tick();
+      expect(sdk.syncWallet).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps its pause when the wall clock is set forward', async () => {
+      const waiting = jest.fn(async (): Promise<WaitingTransfers> => {
+        throw new ClaimLeavesError('grpc-8');
+      });
+      const { wallets } = await opened({ waiting, ownClock: true });
+      await wallets.checkIncoming();
+      await flush();
+      const wallClock = jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 3_600_000);
+      try {
+        await wallets.checkIncoming();
+        await flush();
+      } finally {
+        wallClock.mockRestore();
+      }
+      expect(waiting).toHaveBeenCalledTimes(1);
+    });
 
     it('syncs a wallet for which nothing waits after the full sync interval', async () => {
       const { clock, check, tick, sdk } = await checked();

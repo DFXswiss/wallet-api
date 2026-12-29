@@ -1,11 +1,9 @@
-import type { Pool, PoolConfig } from 'pg';
 import type { SparkSdkLoader } from '../../../src/sync/spark/sdk-port';
 import { PostgresLeafStore } from '../../../src/sync/spark/sign-context';
 import {
   SPARK_JOBS,
   SPARK_PURGE_INTERVAL_MS,
   claimLeafSources,
-  connectCheckStorage,
   leafSources,
   readSparkNetworks,
   sparkModule,
@@ -13,7 +11,7 @@ import {
   walletsConfig,
 } from '../../../src/sync/spark/spark-module';
 import { lnurlDomainOf } from '../../../src/sync/spark/spark-config';
-import { type SyncContext, runFromProcess } from '../../../src/sync/sync-app';
+import { type SyncContext, runFromProcess, startSync } from '../../../src/sync/sync-app';
 import { SyncMetrics } from '../../../src/sync/metrics';
 import { withSwitchesAsync } from '../../environment-switches.fixtures';
 import { pollUntil } from '../../support/poll';
@@ -112,23 +110,7 @@ describe('Spark module of the sync service', () => {
     await expect(byDefault.stop?.()).resolves.toBeUndefined();
   });
 
-  it('gives the checks two connections, whose reads end with the time limit of a check', () => {
-    const createPool = jest.fn((_config: PoolConfig) => ({ on: jest.fn() }) as unknown as Pool);
-    connectCheckStorage('postgres://spark@db/spark', new MemoryLogger(), createPool);
-    expect(createPool.mock.calls).toEqual([
-      [
-        {
-          connectionString: 'postgres://spark@db/spark',
-          application_name: 'wallet-sync',
-          max: 2,
-          connectionTimeoutMillis: 5000,
-          query_timeout: 5000,
-        },
-      ],
-    ]);
-  });
-
-  it('ends the running checks before it waits for anything when it stops, so a late answer starts no sync', async () => {
+  it('ends the running checks before the service waits for a job when it stops, so a late answer starts no sync', async () => {
     const identity = `02${'ab'.repeat(32)}`;
     const operator = {
       identifier: '01',
@@ -159,44 +141,62 @@ describe('Spark module of the sync service', () => {
       sql.includes('FROM "spark_session"') ? [{ wallet_account_id: 'account', identity_public_key: identity }] : [],
     );
     const asked: { signal: AbortSignal; answer: (response: Response) => void }[] = [];
-    const listen = new FakeListenClient();
-    let listenerEnds!: () => void;
-    listen.end = () => new Promise((resolve) => (listenerEnds = resolve));
-    const module = await sparkModule({
+    const spark = sparkModule({
       loader: { load: async () => sdkModule } as unknown as SparkSdkLoader,
       sparkEnabled: () => true,
       lightningAddressEnabled: () => false,
-      listenClient: () => listen,
+      listenClient: () => new FakeListenClient(),
       connectStorage: () => ({
         query: (async () => [{ token: 't', expiration: Date.now() / 1000 + 60 }]) as SyncContext['db']['query'],
         close: async () => undefined,
       }),
       claimFetch: (_url, init) => new Promise((answer) => asked.push({ signal: init.signal as AbortSignal, answer })),
-    })({ ...context(sessions), env: { SPARK_BREEZ_API_KEY: 'k', SPARK_STORAGE: 'postgres://spark@db/spark' } });
-    const job = (name: string) => module.jobs.find((candidate) => candidate.name === name);
-    await module.start?.();
-    await pollUntil(() => listen.queries.length >= 4);
-    await job(SPARK_JOBS.sessions)?.run();
-    // The first check follows the sync right after the open.
-    await pollUntil(() => {
-      void job(SPARK_JOBS.incoming)?.run();
-      return asked.length > 0;
     });
-    expect(sdk.syncWallet).toHaveBeenCalledTimes(1);
-
-    const stopped = module.stop?.();
-    expect(asked[0].signal.aborted).toBe(true);
-    const transfer = `\x0a\x26\x0a\x24019c5a1e-3d2b-7a90-8f4e-6b1c2d3e4f50`;
-    const body = Buffer.from(`\0\0\0\0${String.fromCharCode(transfer.length)}${transfer}`, 'latin1');
-    asked[0].answer(new Response(new Uint8Array(body), { headers: { 'grpc-status': '0' } }));
-    for (let turn = 0; turn < 10; turn++) {
-      await new Promise((resolve) => setImmediate(resolve));
+    // A job of another part that does not end holds up the stop of the service.
+    let jobEnds: (() => void) | undefined;
+    const slow = () => ({
+      jobs: [{ name: 'slow', intervalMs: 60_000, run: () => new Promise<void>((resolve) => (jobEnds = resolve)) }],
+    });
+    const running = await startSync(
+      {
+        ENVIRONMENT: 'loc',
+        SYNC_DATABASE_URL: 'postgres://x',
+        SYNC_HEALTH_HOST: '127.0.0.1',
+        SYNC_HEALTH_PORT: '0',
+        SPARK_BREEZ_API_KEY: 'k',
+        SPARK_STORAGE: 'postgres://spark@db/spark',
+      },
+      {
+        connect: () => Object.assign(sessions, { close: async () => undefined }) as unknown as SyncContext['db'],
+        log: new MemoryLogger(),
+        modules: [spark, slow],
+      },
+    );
+    try {
+      // The first check follows the sync right after the open.
+      await pollUntil(() => {
+        running.runner.trigger(SPARK_JOBS.incoming);
+        return asked.length > 0 && jobEnds !== undefined;
+      });
+      const syncs = sdk.syncWallet.mock.calls.length;
+      expect(syncs).toBeGreaterThan(0);
+      const stopped = running.stop();
+      expect(asked[0].signal.aborted).toBe(true);
+      const transfer = `\x0a\x26\x0a\x24019c5a1e-3d2b-7a90-8f4e-6b1c2d3e4f50`;
+      const body = Buffer.from(`\0\0\0\0${String.fromCharCode(transfer.length)}${transfer}`, 'latin1');
+      asked[0].answer(new Response(new Uint8Array(body), { headers: { 'grpc-status': '0' } }));
+      for (let turn = 0; turn < 10; turn++) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      expect(sdk.syncWallet).toHaveBeenCalledTimes(syncs);
+      jobEnds?.();
+      await stopped;
+      expect(sdk.syncWallet).toHaveBeenCalledTimes(syncs);
+      expect(asked).toHaveLength(1);
+    } finally {
+      jobEnds?.();
+      await running.stop();
     }
-    await job(SPARK_JOBS.incoming)?.run();
-    expect(sdk.syncWallet).toHaveBeenCalledTimes(1);
-    listenerEnds();
-    await stopped;
-    expect(asked).toHaveLength(1);
   });
 
   it('makes the source of claim leaves from the storage and the coordinator of the SDK configuration', async () => {

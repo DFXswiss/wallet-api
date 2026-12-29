@@ -379,6 +379,17 @@ describe('waitingTransfers', () => {
       'a counter swap with an unreadable time',
       field(1, Buffer.concat([field(1, idOf(1)), field(8, Buffer.from([0x08])), number(10, 40)])),
     ],
+    // Fields whose number is known but whose wire type is not theirs.
+    ['transfers that are a number', number(1, 5)],
+    ['a type with a length', field(1, Buffer.concat([field(1, idOf(1)), field(10, 'x')]))],
+    [
+      'a counter swap whose time is a number',
+      field(1, Buffer.concat([field(1, idOf(1)), number(8, 5), number(10, 40)])),
+    ],
+    [
+      'a counter swap whose seconds have a length',
+      field(1, Buffer.concat([field(1, idOf(1)), field(8, field(1, 'x')), number(10, 40)])),
+    ],
   ])('reads nothing from %s', (_label, response) => {
     expect(waitingTransfers(response, NOW)).toBeUndefined();
   });
@@ -439,6 +450,28 @@ describe('OperatorClaimLeaves', () => {
     expect(Buffer.from(init.body as Uint8Array)).toEqual(grpcWebFrame(transferFilter(IDENTITY, TRANSFER, 1)));
     expect(init.signal).toBeInstanceOf(AbortSignal);
     expect(CLAIM_QUERY_TIMEOUT_MS).toBe(10_000);
+  });
+
+  it('counts the time limit of a claim from the request, not from the read of the session', async () => {
+    const timeout = jest.spyOn(AbortSignal, 'timeout');
+    try {
+      const started: number[] = [];
+      const db = new RecordingDb(() => {
+        started.push(timeout.mock.calls.length);
+        return [{ token: 't', expiration: NOW / 1000 + 60 }];
+      });
+      const source = new OperatorClaimLeaves(
+        db,
+        OPERATORS,
+        async () => ok(answer()),
+        () => NOW,
+      );
+      await source.leaves(IDENTITY, { transferId: TRANSFER });
+      expect(started).toEqual([0]);
+      expect(timeout.mock.calls).toEqual([[CLAIM_QUERY_TIMEOUT_MS]]);
+    } finally {
+      timeout.mockRestore();
+    }
   });
 
   it('reads an answer whose status arrives as a header, and one without a trailer', async () => {

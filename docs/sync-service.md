@@ -854,7 +854,8 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
     the service stops, its check ends without an effect.
   - **Yes.** A waiting transfer that no sync has tried yet queues a sync, which waits for the sends of its wallet like
     every sync. A transfer that still waits after a sync began for it (its claim failed) queues none; `spark.sync` tries
-    it again at every run.
+    it again at every run. At most 1000 such transfers are remembered of a wallet; beyond that, a full page of ten
+    queues no sync and leaves the wallet to `spark.sync`.
   - **No.** `spark.sync` leaves the wallet alone while the last answer is no and younger than
     `SPARK_SYNC_INTERVAL_SECONDS`, up to `SPARK_FULL_SYNC_INTERVAL_SECONDS` (300) after the wallet's last sync plus one
     run. It syncs the wallet at every run all the same while something needs a sync: a refused claim, older history left
@@ -873,7 +874,8 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
     one asked longest ago first: up to 40 open wallets every 3 seconds, 200 every 15 seconds. This limit and the pause
     are applied right before a request is sent.
   - **Database.** The checks read the operator sessions over two connections of their own to `SPARK_STORAGE`, so a
-    stalled read holds up no send or claim. A check, that read included, ends after five seconds.
+    stalled read holds up no send or claim. A check, that read included, ends after five seconds,
+    and a read that is ended closes its connection.
   - **Without checks.** With a directory as `SPARK_STORAGE` there is no operator session to read: the job does not exist
     and every run of `spark.sync` syncs every open wallet.
 - **Order of work.** Each wallet has one queue and runs one piece of work at a time; a running piece, a claim
