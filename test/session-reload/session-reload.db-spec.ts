@@ -505,6 +505,33 @@ describe('reload secrets on Postgres', () => {
       }
     });
 
+    // The session check of the one watch of all waiting `GET /v1/wallet/spark/send/:id` (LIVE_SESSIONS_SQL).
+    it('checks many sessions in one statement as the single check does: the live ones, and an idle secret erased', async () => {
+      const live = await open();
+      const idle = await open();
+      const ended = await open();
+      const foreign = await open(OTHER_ACCOUNT);
+      await reload.secret(live);
+      await reload.secret(idle);
+      await usedAgo(idle, IDLE + 1);
+      await accounts.endSession(ended);
+      const [liveId, idleId, endedId, foreignId] = await Promise.all([live, idle, ended, foreign].map(idOf));
+      const answer = await accounts.liveSessionIds([
+        { sessionId: liveId, accountId: ACCOUNT },
+        { sessionId: idleId, accountId: ACCOUNT },
+        { sessionId: endedId, accountId: ACCOUNT },
+        // A session of another account named with this one, and a session named twice (two waits of one session).
+        { sessionId: foreignId, accountId: ACCOUNT },
+        { sessionId: liveId, accountId: ACCOUNT },
+      ]);
+      // An idle session stays live; the check ends only its reload secret, as `requireAccountId` does.
+      expect(answer).toEqual(new Set([liveId, idleId]));
+      expect(await stored(idle)).toBeNull();
+      expect(await stored(live)).not.toBeNull();
+      expect(await accounts.sessionId(live)).toBe(liveId);
+      expect(await accounts.liveSessionIds([])).toEqual(new Set());
+    });
+
     it('creates a secret only within the limit after the sign-in', async () => {
       const late = await open();
       const { jti } = await sessions.verify(late);

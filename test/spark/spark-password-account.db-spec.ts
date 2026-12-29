@@ -117,6 +117,7 @@ describe('a password account gets every new Spark route exactly as a prf account
       );
       // The long poll of `GET send/:id`: at once for a status the device no longer has, and after a wait of 0.
       const wait = {
+        session: '00000000-0000-4000-8000-0000000000e1',
         signal: { aborted: false },
         checkSwitches: () => undefined,
         recheck: async () => undefined,

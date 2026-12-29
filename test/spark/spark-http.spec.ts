@@ -53,10 +53,13 @@ function fakeService(): FakeService {
   };
 }
 
+/** The session of the token of `request`, as `SessionAccountService.sessionId` names it. */
+const SESSION = '00000000-0000-4000-8000-0000000000e1';
+
 async function start(
   families: WalletFamilies,
   service: FakeService,
-  accounts = { requireAccountId: jest.fn(async () => ACCOUNT) },
+  accounts: object = { requireAccountId: jest.fn(async () => ACCOUNT), sessionId: jest.fn(async () => SESSION) },
   networks: WalletNetworks = allNetworksOn(),
 ) {
   const moduleRef = await Test.createTestingModule({
@@ -493,6 +496,7 @@ describe('Spark routes while the spark family is on', () => {
       expect(response.status).toBe(200);
       expect(await response.json()).toEqual({ id: ID });
       expect(service.awaitSend).toHaveBeenLastCalledWith(ACCOUNT, ID, status, wait, {
+        session: SESSION,
         signal: { aborted: false },
         checkSwitches: expect.any(Function),
         recheck: expect.any(Function),
@@ -901,7 +905,7 @@ describe('GET /v1/wallet/spark/send/:id with a wait while Lightning is switched 
   let app: INestApplication;
   let baseUrl: string;
   const service = fakeService();
-  const accounts = { requireAccountId: jest.fn(async () => ACCOUNT) };
+  const accounts = { requireAccountId: jest.fn(async () => ACCOUNT), sessionId: jest.fn(async () => SESSION) };
   const WAIT = `/v1/wallet/spark/send/${ID}?waitSeconds=20&knownStatus=prepared`;
 
   beforeAll(async () => {
@@ -975,7 +979,21 @@ describe('GET /v1/wallet/spark/send/:id with a wait, with the real service', () 
     updatedAt: new Date(),
   };
   const V1 = { status: 'prepared', version: '1' };
-  const store = { send: jest.fn(), sendVersion: jest.fn() };
+  const store = {
+    send: jest.fn(),
+    sendVersion: jest.fn(),
+    // The read of the watch: each watched send as `sendVersion` answers it.
+    sendVersions: jest.fn(async (sends: { accountId: string; id: string }[]) => {
+      const versions = new Map<string, unknown>();
+      for (const send of sends) {
+        const version = await store.sendVersion(send.accountId, send.id);
+        if (version) {
+          versions.set(send.id, version);
+        }
+      }
+      return versions;
+    }),
+  };
   // A test that sets `gated` ends each pause itself, so it judges no time window.
   let gated = false;
   const pauses: Array<() => void> = [];
@@ -987,7 +1005,14 @@ describe('GET /v1/wallet/spark/send/:id with a wait, with the real service', () 
     }
   };
 
-  const service = new SparkService(store as unknown as SparkStore, featuresWith({}), Date.now, sleep);
+  const service = new SparkService(
+    store as unknown as SparkStore,
+    featuresWith({}),
+    Date.now,
+    sleep,
+    undefined,
+    async () => new Set([SESSION]),
+  );
 
   beforeAll(async () => {
     ({ app, baseUrl } = await start(allFamiliesOn(), service as unknown as FakeService));
@@ -1009,7 +1034,9 @@ describe('GET /v1/wallet/spark/send/:id with a wait, with the real service', () 
     const response = await request(baseUrl, 'GET', `/v1/wallet/spark/send/${ID}?waitSeconds=20&knownStatus=prepared`);
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({ id: ID, status: 'prepared', package: { type: 'transfer' } });
-    expect(store.sendVersion).toHaveBeenCalledTimes(3);
+    // The request's first read, the two polls of the watch, the request's read after the wait.
+    expect(store.sendVersion).toHaveBeenCalledTimes(4);
+    expect(store.sendVersions).toHaveBeenCalledTimes(2);
   });
 
   it('stops reading the database when the client has gone', async () => {
@@ -1032,7 +1059,7 @@ describe('GET /v1/wallet/spark/send/:id with a wait, with the real service', () 
       true,
       controller.signal,
     );
-    // The first read, then two pauses each followed by a read; the third pause is running.
+    // The request's first read, then two pauses of the watch each followed by a poll; the third pause is running.
     for (let pause = 0; pause < 2; pause += 1) {
       await until(() => pauses.length > pause);
       pauses[pause]();
@@ -1043,12 +1070,12 @@ describe('GET /v1/wallet/spark/send/:id with a wait, with the real service', () 
     await expect(pending).rejects.toThrow();
     await closed;
     server.off('request', onRequest);
-    // The pause that was running when the client went ends with one more read, and no pause follows it.
+    // The pause that was running when the client went ends the wait: no poll and no read of the request follow it.
     pauses[2]();
     await expect(awaitSend.mock.results[0].value).resolves.toMatchObject({ id: ID });
     awaitSend.mockRestore();
     expect(pauses).toHaveLength(3);
-    expect(store.sendVersion).toHaveBeenCalledTimes(4);
+    expect(store.sendVersion).toHaveBeenCalledTimes(3);
   });
 });
 

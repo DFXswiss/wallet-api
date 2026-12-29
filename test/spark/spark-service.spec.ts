@@ -38,6 +38,22 @@ const QUOTE = {
 type FakeStore = { [K in keyof SparkStore]: jest.Mock };
 
 function fakeStore(): FakeStore {
+  const store = fakeStoreWithoutWatch();
+  // The read of the watch of the waiting `GET send/:id`: each watched send as `sendVersion` answers it, in turn.
+  store.sendVersions.mockImplementation(async (sends: { accountId: string; id: string }[]) => {
+    const versions = new Map<string, unknown>();
+    for (const send of sends) {
+      const version = await store.sendVersion(send.accountId, send.id);
+      if (version) {
+        versions.set(send.id, version);
+      }
+    }
+    return versions;
+  });
+  return store;
+}
+
+function fakeStoreWithoutWatch(): FakeStore {
   // The challenges as SparkStore keeps them: one per account and purpose, taken by the first proof that names it.
   const challenges = new Map<string, { identity: string; challenge: string; expired: boolean }>();
   return {
@@ -70,6 +86,7 @@ function fakeStore(): FakeStore {
     createSend: jest.fn(),
     send: jest.fn(async () => undefined),
     sendVersion: jest.fn(async () => undefined),
+    sendVersions: jest.fn(async () => new Map()),
     signSend: jest.fn(async () => true),
     refuseSend: jest.fn(async () => true),
     renewSend: jest.fn(async () => true),
@@ -86,9 +103,14 @@ function fakeStore(): FakeStore {
 // The Spark send while `transactionPasskeyConfirmation` is off; every other feature on, so only that switch decides.
 const CONFIRMATION_OFF = featuresWith({ transactionPasskeyConfirmation: false });
 
+/** The session of the request that waits for a change of a send. */
+const SESSION = '00000000-0000-4000-8000-0000000000e1';
+
 function setup(clock: { now: number } = { now: NOW }, features: WalletFeatures = CONFIRMATION_OFF) {
   const store = fakeStore();
   const sleeps: number[] = [];
+  // The session check of the watch: the session of the request stays live unless a test ends it.
+  const liveSessions = jest.fn(async (): Promise<ReadonlySet<string>> => new Set([SESSION]));
   const service = new SparkService(
     store as unknown as SparkStore,
     features,
@@ -97,8 +119,10 @@ function setup(clock: { now: number } = { now: NOW }, features: WalletFeatures =
       sleeps.push(ms);
       clock.now += ms;
     },
+    undefined,
+    liveSessions,
   );
-  return { store, service, sleeps, clock };
+  return { store, service, sleeps, clock, liveSessions };
 }
 
 async function code(promise: Promise<unknown>): Promise<{ status: number; code: string }> {
@@ -517,6 +541,7 @@ describe('SparkService waiting for a change of a send', () => {
 
   function hooks() {
     return {
+      session: SESSION,
       signal: { aborted: false },
       checkSwitches: jest.fn(),
       recheck: jest.fn(async () => undefined),
@@ -559,8 +584,8 @@ describe('SparkService waiting for a change of a send', () => {
     });
   });
 
-  it('waits on the database until the status changes, reading only status and version meanwhile', async () => {
-    const { service, store, sleeps } = setup();
+  it('waits in the watch until the status changes, which polls only status, version and session meanwhile', async () => {
+    const { service, store, sleeps, liveSessions } = setup();
     store.sendVersion
       .mockResolvedValueOnce(V1)
       .mockResolvedValueOnce(V1)
@@ -571,16 +596,23 @@ describe('SparkService waiting for a change of a send', () => {
     const answer = await service.awaitSend(ACCOUNT, ID, 'prepared', 20, wait);
     expect(answer).toMatchObject({ status: 'signed', signedAt: AT.toISOString() });
     expect(sleeps).toEqual([SPARK_LIMITS.pollIntervalMs, SPARK_LIMITS.pollIntervalMs, SPARK_LIMITS.pollIntervalMs]);
-    // The whole send at the start and after the change; status and version at the start and after every pause.
+    // The watch polls after every pause: status and version of the send, and the session of the request.
+    expect(store.sendVersions).toHaveBeenCalledTimes(3);
+    expect(store.sendVersions).toHaveBeenLastCalledWith([expect.objectContaining({ accountId: ACCOUNT, id: ID })]);
+    expect(liveSessions).toHaveBeenCalledTimes(3);
+    expect(liveSessions).toHaveBeenLastCalledWith([
+      expect.objectContaining({ sessionId: SESSION, accountId: ACCOUNT }),
+    ]);
+    // The request reads the whole send at the start and after the change; status and version at the start and once
+    // after the wait.
     expect(store.send).toHaveBeenCalledTimes(2);
-    expect(store.sendVersion).toHaveBeenCalledTimes(4);
-    // The switches after every read of the wait, the read of the changed send included; the network of the send at the
-    // start and on the changed send.
-    expect(wait.checkSwitches).toHaveBeenCalledTimes(4);
+    expect(store.sendVersion).toHaveBeenCalledTimes(1 + 3 + 1);
+    // The switches and the session after each read of the request after the wait, the read of the changed send
+    // included; the network of the send at the start and on the changed send.
+    expect(wait.checkSwitches).toHaveBeenCalledTimes(2);
+    expect(wait.recheck).toHaveBeenCalledTimes(2);
     expect(wait.checkSend).toHaveBeenCalledTimes(2);
     expect(wait.checkSend).toHaveBeenLastCalledWith(answer);
-    // The session after every read of the wait, too.
-    expect(wait.recheck).toHaveBeenCalledTimes(4);
   });
 
   it('answers 401 for a session that ended during the read of the changed send', async () => {
@@ -624,8 +656,6 @@ describe('SparkService waiting for a change of a send', () => {
     const start = clock.now;
     const wait = hooks();
     await service.awaitSend(ACCOUNT, ID, 'prepared', 1, wait);
-    // Each pause is reported as the time waited on purpose, which the logged response time leaves out.
-    expect(wait.waited.mock.calls).toEqual(sleeps.map((ms) => [ms]));
     expect(sleeps).toEqual([
       SPARK_LIMITS.pollIntervalMs,
       SPARK_LIMITS.pollIntervalMs,
@@ -633,32 +663,63 @@ describe('SparkService waiting for a change of a send', () => {
       1000 - 100 - 3 * SPARK_LIMITS.pollIntervalMs,
     ]);
     expect(clock.now - start).toBe(1000);
+    // The wait from the hand-over to the deadline is reported once, which the logged response time leaves out; the
+    // first read is not part of it.
+    expect(wait.waited.mock.calls).toEqual([[900]]);
   });
 
-  it('reports only the scheduled pause as waited, not the read nor a timer that fired late', async () => {
+  // The logged response time of a wait is the request's own work: its reads before and after the wait, and the delay of
+  // a timer of its deadline that fired late. The polls of the watch serve every waiting request at once.
+  function slowSetup() {
     const clock = { now: NOW };
     const store = fakeStore();
-    const sleeps: number[] = [];
-    // Each timer fires 40 ms late, as on a busy event loop, and each version read takes 3 ms: both stay in the logged
-    // response time.
+    // Each timer fires 40 ms late, as on a busy event loop, and each version read takes 3 ms.
     const service = new SparkService(
       store as unknown as SparkStore,
       CONFIRMATION_OFF,
       () => clock.now,
       async (ms) => {
-        sleeps.push(ms);
         clock.now += ms + 40;
       },
+      undefined,
+      async () => new Set([SESSION]),
     );
     store.sendVersion.mockImplementation(async () => {
       clock.now += 3;
       return V1;
     });
+    return { clock, store, service };
+  }
+
+  it('reports the wait up to the scheduled deadline: the reads and a deadline timer that fired late stay logged', async () => {
+    const { clock, store, service } = slowSetup();
     store.send.mockResolvedValue(swapRow);
     const wait = hooks();
     await service.awaitSend(ACCOUNT, ID, 'prepared', 1, wait);
-    expect(sleeps.length).toBeGreaterThan(0);
-    expect(wait.waited.mock.calls).toEqual(sleeps.map((ms) => [ms]));
+    // From the hand-over after the first read (3 ms) to the deadline at 1000 ms.
+    expect(wait.waited.mock.calls).toEqual([[997]]);
+    // Logged: the first read (3 ms), the 40 ms the deadline timer fired late, the read after the wait (3 ms).
+    expect(clock.now - NOW - 997).toBe(3 + 40 + 3);
+  });
+
+  it('reports the wait up to the answer of the poll that saw the change', async () => {
+    const { clock, store, service } = slowSetup();
+    store.sendVersion
+      .mockImplementationOnce(async () => {
+        clock.now += 3;
+        return V1;
+      })
+      .mockImplementation(async () => {
+        clock.now += 3;
+        return { status: 'signed', version: '2' };
+      });
+    store.send.mockResolvedValueOnce(sendRow).mockResolvedValue({ ...sendRow, status: 'signed', signedAt: AT });
+    const wait = hooks();
+    await service.awaitSend(ACCOUNT, ID, 'prepared', 20, wait);
+    // From the hand-over (3 ms) to the answer of the first poll: its pause, 40 ms late, and its read of 3 ms.
+    expect(wait.waited.mock.calls).toEqual([[250 + 40 + 3]]);
+    // Logged: the first read and the read after the wait (3 ms each); the read of the changed send takes no time here.
+    expect(clock.now - NOW - (250 + 40 + 3)).toBe(3 + 3);
   });
 
   // Status alone cannot express these: each ends the wait on the version of the row.
@@ -692,8 +753,12 @@ describe('SparkService waiting for a change of a send', () => {
     const answer = await service.awaitSend(ACCOUNT, ID, 'prepared', waitSeconds, wait);
     expect(answer).toMatchObject({ status: 'prepared', package: null, swap: { sats: 500 } });
     expect(sleeps.reduce((sum, ms) => sum + ms, 0)).toBe(waitedMs);
+    expect(wait.waited.mock.calls).toEqual([[waitedMs]]);
+    // The watch polls after every pause but the last, which ends at the deadline.
+    expect(store.sendVersions).toHaveBeenCalledTimes(sleeps.length - 1);
     expect(store.send).toHaveBeenCalledTimes(1);
-    expect(wait.recheck).toHaveBeenCalledTimes(sleeps.length);
+    // The request checks the session once after its read after the wait.
+    expect(wait.recheck).toHaveBeenCalledTimes(1);
   });
 
   it('answers at once with a wait of 0, without checking the session again', async () => {
@@ -707,7 +772,7 @@ describe('SparkService waiting for a change of a send', () => {
     expect(wait.recheck).not.toHaveBeenCalled();
   });
 
-  it('stops waiting when the client has gone', async () => {
+  it('stops waiting when the client has gone, after the pause that runs, and reads nothing more', async () => {
     const { service, store, sleeps } = setup();
     const wait = hooks();
     store.sendVersion.mockImplementation(async () => {
@@ -718,7 +783,13 @@ describe('SparkService waiting for a change of a send', () => {
     });
     store.send.mockResolvedValue(sendRow);
     await service.awaitSend(ACCOUNT, ID, 'prepared', 20, wait);
-    expect(sleeps).toHaveLength(2);
+    // The client went during the second poll; the watch sees it after the next pause and polls no more.
+    expect(sleeps).toHaveLength(3);
+    expect(store.sendVersions).toHaveBeenCalledTimes(2);
+    // The first read and the two polls; the request reads and checks nothing after the wait.
+    expect(store.sendVersion).toHaveBeenCalledTimes(3);
+    expect(wait.recheck).not.toHaveBeenCalled();
+    expect(wait.waited.mock.calls).toEqual([[3 * SPARK_LIMITS.pollIntervalMs]]);
   });
 
   it('answers 404 SparkRequestNotFound for a send that is gone during the wait', async () => {
@@ -741,25 +812,22 @@ describe('SparkService waiting for a change of a send', () => {
     });
   });
 
-  it('ends the wait with the refusal of the switches, for a switch turned off during the wait', async () => {
-    const { service, store, sleeps } = setup();
+  it('answers the refusal of the switches after the wait, before the session', async () => {
+    const { service, store } = setup();
     store.sendVersion.mockResolvedValue(V1);
     store.send.mockResolvedValue(sendRow);
     const wait = hooks();
     wait.checkSwitches.mockImplementation(() => {
-      if (sleeps.length === 2) {
-        throw WalletErrors.walletNetworkDisabled();
-      }
+      throw WalletErrors.walletNetworkDisabled();
     });
-    expect(await code(service.awaitSend(ACCOUNT, ID, 'prepared', 20, wait))).toEqual({
+    expect(await code(service.awaitSend(ACCOUNT, ID, 'prepared', 1, wait))).toEqual({
       status: 403,
       code: 'WalletNetworkDisabled',
     });
-    expect(sleeps).toHaveLength(2);
-    // The session after the first read only: the switches refuse the second read before it.
-    expect(wait.recheck).toHaveBeenCalledTimes(1);
-    // The pause before the refused poll is reported as well, so the refusal's logged time leaves it out.
-    expect(wait.waited.mock.calls).toEqual(sleeps.map((ms) => [ms]));
+    // The switches refuse the read after the wait before its session check.
+    expect(wait.recheck).not.toHaveBeenCalled();
+    // The wait is reported before the read that refuses, so the refusal's logged time leaves it out.
+    expect(wait.waited.mock.calls).toEqual([[1000]]);
   });
 
   // The order of a request without a wait: the switches, the session, the send (404), the network of the send.
@@ -820,39 +888,58 @@ describe('SparkService waiting for a change of a send', () => {
       status: 403,
       code: 'WalletNetworkDisabled',
     });
-    expect(wait.recheck).toHaveBeenCalledTimes(1000 / SPARK_LIMITS.pollIntervalMs);
+    expect(wait.recheck).toHaveBeenCalledTimes(1);
   });
 
-  it('answers the refusal of the session check after a wait', async () => {
-    const { service, store, sleeps } = setup();
+  it('ends the wait with 401 at the first poll after the session ended, while the send stays unchanged', async () => {
+    const { service, store, sleeps, liveSessions } = setup();
     store.sendVersion.mockResolvedValue(V1);
     store.send.mockResolvedValue(sendRow);
+    // The watch finds the session live at its first poll and ended at its second.
+    liveSessions.mockResolvedValueOnce(new Set([SESSION])).mockResolvedValue(new Set());
     const wait = hooks();
     wait.recheck.mockRejectedValue(walletError(401, 'SessionInvalid'));
-    expect(await code(service.awaitSend(ACCOUNT, ID, 'prepared', 1, wait))).toEqual({
-      status: 401,
-      code: 'SessionInvalid',
-    });
-    // The pause before the refused poll is reported, so the refusal's logged time leaves it out.
-    expect(sleeps).toHaveLength(1);
-    expect(wait.waited.mock.calls).toEqual([[sleeps[0]]]);
-  });
-
-  it('ends the wait with 401 at the first read after the session ended, while the send stays unchanged', async () => {
-    const { service, store, sleeps } = setup();
-    store.sendVersion.mockResolvedValue(V1);
-    store.send.mockResolvedValue(sendRow);
-    const wait = hooks();
-    wait.recheck.mockResolvedValueOnce(undefined).mockRejectedValue(walletError(401, 'SessionInvalid'));
     expect(await code(service.awaitSend(ACCOUNT, ID, 'prepared', 20, wait))).toEqual({
       status: 401,
       code: 'SessionInvalid',
     });
     expect(sleeps).toHaveLength(2);
     expect(store.send).toHaveBeenCalledTimes(1);
+    // The request's own session check answers the 401; the wait up to that poll is reported before it.
+    expect(wait.recheck).toHaveBeenCalledTimes(1);
+    expect(wait.waited.mock.calls).toEqual([[2 * SPARK_LIMITS.pollIntervalMs]]);
   });
 
-  it('polls at most maxSendWaitsPerAccount waits of one account at once and answers a further one at once', async () => {
+  it('answers an unchanged send at once when the watch ended the wait for a session the request still finds live', async () => {
+    const { service, store, sleeps, liveSessions } = setup();
+    store.sendVersion.mockResolvedValue(V1);
+    store.send.mockResolvedValue(sendRow);
+    liveSessions.mockResolvedValue(new Set());
+    const wait = hooks();
+    await expect(service.awaitSend(ACCOUNT, ID, 'prepared', 20, wait)).resolves.toMatchObject({ status: 'prepared' });
+    expect(sleeps).toHaveLength(1);
+    expect(wait.recheck).toHaveBeenCalledTimes(1);
+  });
+
+  it('counts no session as live without a session check, so a wait ends at the first poll', async () => {
+    const clock = { now: NOW };
+    const store = fakeStore();
+    const service = new SparkService(
+      store as unknown as SparkStore,
+      CONFIRMATION_OFF,
+      () => clock.now,
+      async (ms) => {
+        clock.now += ms;
+      },
+    );
+    store.sendVersion.mockResolvedValue(V1);
+    store.send.mockResolvedValue(sendRow);
+    const wait = hooks();
+    await service.awaitSend(ACCOUNT, ID, 'prepared', 20, wait);
+    expect(wait.waited.mock.calls).toEqual([[SPARK_LIMITS.pollIntervalMs]]);
+  });
+
+  it('watches at most maxSendWaitsPerAccount waits of one account at once, all in one poll, and answers a further one at once', async () => {
     const store = fakeStore();
     store.sendVersion.mockResolvedValue(V1);
     store.send.mockResolvedValue(sendRow);
@@ -867,34 +954,43 @@ describe('SparkService waiting for a change of a send', () => {
         pauses++;
         await gate;
       },
+      undefined,
+      async () => new Set([SESSION]),
     );
-    const settle = async (count: number) => {
-      while (pauses < count) {
+    // Each request reads the whole send once before it hands its wait to the watch.
+    const settle = async (reads: number) => {
+      while (store.send.mock.calls.length < reads) {
         await new Promise((resolve) => setImmediate(resolve));
       }
+      await new Promise((resolve) => setImmediate(resolve));
     };
     const cap = SPARK_LIMITS.maxSendWaitsPerAccount;
     const waits = Array.from({ length: cap }, () => service.awaitSend(ACCOUNT, ID, 'prepared', 20, hooks()));
     await settle(cap);
-    // One more of the same account answers the send it read, without a pause.
+    // One pause of the watch for all waits.
+    expect(pauses).toBe(1);
+    // One more of the same account answers the send it read, without waiting.
     await expect(service.awaitSend(ACCOUNT, ID, 'prepared', 20, hooks())).resolves.toMatchObject({
       status: 'prepared',
     });
-    expect(pauses).toBe(cap);
     // Another account still waits.
     const other = service.awaitSend('account-2', ID, 'prepared', 20, hooks());
-    await settle(cap + 1);
+    await settle(cap + 2);
     store.sendVersion.mockResolvedValue({ status: 'signed', version: '2' });
     store.send.mockResolvedValue({ ...sendRow, status: 'signed', signedAt: AT });
     open();
     await Promise.all([...waits, other]);
-    // Every end of a wait gives its place back: a new wait of the account polls again.
+    // One poll read the versions of all watched waits at once.
+    expect(store.sendVersions).toHaveBeenCalledTimes(1);
+    expect(store.sendVersions.mock.calls[0][0]).toHaveLength(cap + 1);
+    expect(pauses).toBe(1);
+    // Every end of a wait gives its place back: a new wait of the account is watched again.
     store.sendVersion.mockResolvedValueOnce(V1).mockResolvedValue({ status: 'signed', version: '2' });
     store.send.mockResolvedValueOnce(sendRow);
     await expect(service.awaitSend(ACCOUNT, ID, 'prepared', 20, hooks())).resolves.toMatchObject({
       status: 'signed',
     });
-    expect(pauses).toBe(cap + 2);
+    expect(pauses).toBe(2);
   });
 });
 

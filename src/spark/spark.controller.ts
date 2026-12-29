@@ -203,7 +203,8 @@ export class SparkController {
   /**
    * With `waitSeconds` and `knownStatus` a long poll (`SparkService.awaitSend`): it answers as soon as the send changes.
    * During a wait the checks run in the order of the guards and the route without a wait: the switches and the session
-   * (after every read), the send (404), the network of the send; so each answers as it would at once. A client that went
+   * (after every read of the request; the watch of all waits checks the session with every poll), the send (404), the
+   * network of the send; so each answers as it would at once. A client that went
    * while the guards ran does not wait: the route answers as without the values and polls nothing.
    */
   @Get('send/:id')
@@ -222,14 +223,16 @@ export class SparkController {
       this.refuseSwitchedOff(storedSendNetwork(view.destination));
       return view;
     }
+    const token = readBearerToken(request) as string;
     return this.spark.awaitSend(accountId, id, query.knownStatus as string, Number(query.waitSeconds), {
+      session: await this.sessions.sessionId(token),
       signal,
       checkSwitches: () => this.networks.assertServed(SPARK_WALLET_NETWORKS),
       recheck: async () => {
-        await this.sessions.requireAccountId(readBearerToken(request) as string);
+        await this.sessions.requireAccountId(token);
       },
       checkSend: (send) => this.refuseSwitchedOff(storedSendNetwork(send.destination)),
-      // The pauses are the wait the owner exempted: the logged response time leaves them out.
+      // The wait for a change is the time the owner exempted: the logged response time leaves it out.
       waited: (ms) => response.emit(REQUEST_WAITED, ms),
     });
   }

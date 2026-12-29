@@ -1369,6 +1369,27 @@ describe('Spark tables, grants and the store of the endpoints (step S1)', () => 
         });
       });
 
+      it('answers the status and the version of many sends in one read, each only with its own account', async () => {
+        const first = (await createSend(store, account, 'spark1x', 1000, 10)) as SendRow;
+        const second = (await createSend(store, account, 'spark1y', 1000, 10)) as SendRow;
+        await prepare(second.id);
+        const versions = await store.sendVersions([
+          { accountId: account, id: first.id },
+          { accountId: account, id: second.id },
+          // The same send twice (two waits of it), another account's view of it, and an unknown id.
+          { accountId: account, id: second.id },
+          { accountId: OTHER, id: first.id },
+          { accountId: account, id: '00000000-0000-4000-8000-00000000dead' },
+        ]);
+        expect(versions).toEqual(
+          new Map([
+            [first.id, await store.sendVersion(account, first.id)],
+            [second.id, await store.sendVersion(account, second.id)],
+          ]),
+        );
+        expect(await store.sendVersions([])).toEqual(new Map());
+      });
+
       it('confirms a prepared send with the passkey once, signs only its confirmed package, and a renewal clears it', async () => {
         const send = (await createSend(store, account, 'spark1x', 1000, 10)) as SendRow;
         await prepare(send.id);

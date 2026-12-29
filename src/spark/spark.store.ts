@@ -798,6 +798,23 @@ export class SparkStore {
   }
 
   /**
+   * {@link sendVersion} of many sends in one statement, by send id; a send that is unknown or not of the account named
+   * with it is missing. The read of the one watch of all waiting `GET send/:id` of the process (`SparkSendWatch`): one
+   * primary-key lookup per send, two small values each, never the package.
+   */
+  async sendVersions(
+    sends: readonly { accountId: string; id: string }[],
+  ): Promise<Map<string, { status: string; version: string }>> {
+    const rows: { id: string; status: string; version: string }[] = await this.db.query(
+      `SELECT "r"."id", "r"."status", (extract(epoch FROM "r"."updated_at") * 1000000)::bigint::text AS "version"
+       FROM unnest($1::uuid[], $2::uuid[]) AS "w"("id", "wallet_account_id")
+       JOIN "spark_send_request" AS "r" ON "r"."id" = "w"."id" AND "r"."wallet_account_id" = "w"."wallet_account_id"`,
+      [sends.map((send) => send.id), sends.map((send) => send.accountId)],
+    );
+    return new Map(rows.map((row) => [row.id, { status: row.status, version: row.version }]));
+  }
+
+  /**
    * Stores the device's signature of a prepared, unexpired package and notifies the sync service. Returns false when
    * the send is not prepared (or has expired), or is prepared without a package (it waits for its leaf swap).
    */

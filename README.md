@@ -861,17 +861,23 @@ gets its package (`prepared` before and after), and a send that is renewed or wh
 route also ends the wait when `updated_at` of the send, which every write of a send sets, is no longer the one it read
 first. A change under the same status that lands between an answer and the start of the next wait is not seen by that
 wait; the client reads it in the answer that follows the deadline `waitSeconds` (after the last read, the checks and
-the answer), and it ends every wait as soon as the status differs. While it waits, the route pauses 250 ms
-(`SPARK_LIMITS.pollIntervalMs`, as the long poll of the sign requests) between two reads, and after each pause reads
-the status and `updated_at` of the one row and checks the session; it reads the whole send at the start and once
-more after a change, and holds no database
-connection between two reads. The wait ends when the client has gone. 404 `SparkRequestNotFound`, the switches
-(`WalletFamilyDisabled`, `WalletNetworkDisabled`) and the session (401) answer as they do without a wait, also when
-they change during it. After a wait the checks run in the order of a request without a wait: the switches of the
-route (the family, and the Spark and Lightning networks together) and the session after every read, so a session
-that ended ends the wait with 401 whether the send changes or not; then the 404 of a send that is gone, then the
-network of the send, which is also checked before the wait. At most 10 waits of one account
-(`SPARK_LIMITS.maxSendWaitsPerAccount`) poll at once in one process; a further one answers at once.
+the answer), and it ends every wait as soon as the status differs. The route reads the status and `updated_at` and
+the whole send at the start, then hands its wait to the one watch of the process (`SparkSendWatch`): every 250 ms
+(`SPARK_LIMITS.pollIntervalMs`, as the long poll of the sign requests) the watch reads the status and `updated_at`
+of every waiting send in one statement and checks the session of every waiting request in one more, and ends the
+wait of each request whose send changed or is gone or whose session ended. A wait also ends at its deadline (the
+watch shortens a pause to it) and when the client has gone (seen after the pause that runs). The request does
+nothing while it waits and holds no database connection; after the wait it reads the status and `updated_at` again,
+and the whole send once more after a change. 404 `SparkRequestNotFound`, the switches (`WalletFamilyDisabled`,
+`WalletNetworkDisabled`) and the session (401) answer as they do without a wait, also when they change during it.
+After a wait the checks run in the order of a request without a wait: the switches of the route (the family, and the
+Spark and Lightning networks together) and the session after each read of the request, so a session that ended ends
+the wait with 401 whether the send changes or not; then the 404 of a send that is gone, then the network of the
+send, which is also checked before the wait. The switches are read when the service starts, so they do not change
+during a wait. At most 10 waits of one account (`SPARK_LIMITS.maxSendWaitsPerAccount`) are watched at once in one
+process; a further one answers at once. The logged response time (`response-time …`) leaves out the time from the
+hand-over to the end the watch names (for the deadline the scheduled end) and names it at the end of the line
+(`waited <ms>`).
 
 **The sign context.** The device signs a FROST share only for a refund transaction it built itself, so it needs the
 data of the leaves it signs for. The sync service hands it over, and the device checks all of it again
