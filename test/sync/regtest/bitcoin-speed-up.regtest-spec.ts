@@ -20,7 +20,7 @@ import { fixtureAccountKeySql } from '../support/chain-fixtures';
 import { freshSchema, testDatabaseUrl } from '../support/database';
 import { MemoryLogger } from '../support/fakes';
 import { cli, cliJson, fundedWallet, mine, send as fundAddress, waitFor } from './regtest-chain';
-import { pause, testEnded, throwIfEnded } from '../../support/poll';
+import { observe, pause, testEnded, throwIfEnded } from '../../support/poll';
 
 /**
  * Speeding up a transaction (feature `bitcoinSpeedUp`) against a real regtest chain (`npm run regtest:up`): Bitcoin
@@ -435,8 +435,9 @@ describe('speeding up a transaction against regtest (wallet-api, sync service, e
     expect(mempool()).toContain(cancel.txid);
     expect(mempool()).not.toContain(second.txid);
     expect(await code(() => speedUp(payment.txid, 20))).toEqual({ status: 409, code: 'CancelPending' });
-    // While the cancellation is out, no older version is sent again.
-    await new Promise((resolve) => setTimeout(resolve, 3_000));
+    // While the cancellation is out, no older version is sent again. The pause ends with the test: a test that is over
+    // mines no block after it.
+    await observe(3_000);
     expect(mempool()).not.toContain(payment.txid);
     expect(mempool()).not.toContain(second.txid);
 
