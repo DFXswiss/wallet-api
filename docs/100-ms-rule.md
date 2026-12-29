@@ -149,8 +149,11 @@ staff member opened every page of the app: the app called only `GET /v1/wallet/c
   reads), while a send with 2 KiB answered at once in at most 4.1 ms with the values of the wait and the answer after a
   wait (after a change or after `waitSeconds`, from the version read that ended it) took at most 12.8 ms with 256 KiB
   (`test/spark/spark-send-volume.db-spec.ts`, run `tr-59ee826f7022`, 300,002 sends over 30,000 accounts with one live
-  session each, Postgres 16, a test VM of 2 cores shared by the app, the test and Postgres). The cost is reading,
-  parsing and serializing the package, the same on `develop`'s code path. No pull request repairs it yet.
+  session each, Postgres 16, a test VM of 2 cores shared by the app, the test and Postgres). With the switch and session
+  checks after the read of the changed send as well, run `tr-2e510f4df2fc` measured the answer after a change at most
+  16.59 ms with 256 KiB (10.54 ms with 2 KiB) and after `waitSeconds` at most 26.29 ms, from the version read that ended
+  the wait to `finish`. The cost is reading, parsing and serializing the package, the same on `develop`'s code path. No
+  pull request repairs it yet.
 - Known violations: `GET /v1/wallet/spark/send/:id` without a query of a prepared send with a package of 2 KiB took
   101.67 ms once (p50 1.03 ms, p95 4.66 ms, p99 66.36 ms, 200 requests) in the same run `tr-59ee826f7022`, timed in the
   app from `request` to `finish`; the repeat run `tr-f77484ee8c90` measured it at most 6.39 ms. `SparkStore.send` of
