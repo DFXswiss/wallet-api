@@ -55,8 +55,7 @@ fills; measuring something narrower than section 2; dropping data or cutting an 
 
 This decision grants no exemption. Three kinds of call of this service do not end with an answer within 100 ms by
 their nature: the live account events (`text/event-stream`), a channel that stays open; a route that waits on purpose
-for another actor (the long polls `GET /v1/wallet/spark/sign-requests` with `waitSeconds`, up to 25 s, and
-`GET /v1/wallet/spark/send/:id` with `waitSeconds` and `knownStatus`, up to 20 s); and a route that
+for another actor (the long poll `GET /v1/wallet/spark/sign-requests` with `waitSeconds`, up to 25 s); and a route that
 answers a whole file, whose size the file sets (the CoinTracking export `GET /v1/wallet/history/export/cointracking`,
 the PDF receipt `GET /v1/wallet/history/:id/receipt` and the Bitcoin receipt
 `GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt`). Only the owner
@@ -64,6 +63,14 @@ decides an exemption for them; until then each is open. The proposal is that the
 event and the answer once the awaited event is there hold the bound, while the time the channel stays open or the
 route waits does not count; and that a file is small enough to hold the bound, or gets a bound in bytes for the owner
 to decide.
+
+Exemption decided by the owner
+([owner decision of 2026-12-29](https://github.com/DFXswiss/wallet-api/pull/323#issuecomment-8189562199)): the wait
+of the long poll `GET /v1/wallet/spark/send/:id` with `waitSeconds` and `knownStatus`, up to 20 s, does not count.
+Reason: the wait is the feature, the device gets the next status of a send instead of asking for it every second, and
+removing the wait would remove the feature. Exempt is only the time the route waits for a change of the send: its own
+work before the wait and after it (the reads, the checks and the answer) stays under the rule and is measured as
+section 2 says, and the wait ends early when the client goes away.
 
 A pull request that adds or changes a call, or a statement behind it, shows that it holds the bound at a volume like
 production's (the rows of the tables it reads, as production has them); a measurement on an empty or small database is
@@ -150,8 +157,9 @@ staff member opened every page of the app: the app called only `GET /v1/wallet/c
   that send took at most 2.74 ms in the same run, so the package is not the cause; the cause is not established and no
   split was recorded. Missing: repeated runs with the split of each slow request. No pull request repairs it yet.
 - Open calls: the live account events, `GET /v1/wallet/spark/sign-requests` with `waitSeconds`,
-  `GET /v1/wallet/spark/send/:id` with `waitSeconds` and `knownStatus`,
   `GET /v1/wallet/history/export/cointracking`, `GET /v1/wallet/history/:id/receipt` and
   `GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt` (section 3).
+- Exempt by owner decision: the wait of `GET /v1/wallet/spark/send/:id` with `waitSeconds` and `knownStatus` (section
+  3); its work before and after the wait stays under the rule (the known violation of a 256 KiB package above).
 - Not measured: the calls of the DFX Web Wallet behind a passkey sign-in, which needs a passkey ceremony, production's
   figures, and a volume like production's.
