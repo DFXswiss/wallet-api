@@ -154,10 +154,14 @@ describe('runFromProcess', () => {
     const handlers = new Map<string, () => void>();
     const proc = { env, once: (signal: string, handler: () => void) => handlers.set(signal, handler) };
     const running = await runFromProcess(proc, deps([]));
-    expect(running).toBeDefined();
-    expect([...handlers.keys()]).toEqual(['SIGTERM', 'SIGINT']);
-    handlers.get('SIGTERM')?.();
-    await running?.stop();
+    // The service is stopped in finally, so a failed expectation does not leave its jobs running after the test.
+    try {
+      expect(running).toBeDefined();
+      expect([...handlers.keys()]).toEqual(['SIGTERM', 'SIGINT']);
+      handlers.get('SIGTERM')?.();
+    } finally {
+      await running?.stop();
+    }
   });
 
   it('sets the exit code when the start fails', async () => {
