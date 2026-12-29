@@ -1388,6 +1388,8 @@ describe('Spark tables, grants and the store of the endpoints (step S1)', () => 
           ]),
         );
         expect(await store.sendVersions([])).toEqual(new Map());
+        // A send named only with another account is not answered.
+        expect(await store.sendVersions([{ accountId: OTHER, id: second.id }])).toEqual(new Map());
       });
 
       it('confirms a prepared send with the passkey once, signs only its confirmed package, and a renewal clears it', async () => {

@@ -2,8 +2,8 @@
 // statements behind it (`SparkStore.send`, `SparkStore.sendVersion`, and the two statements of the watch of all waits,
 // `SparkStore.sendVersions` and `SessionAccountService.liveSessionIds`), with `spark_send_request` at a volume like
 // production's (300,000 rows over 30,000 accounts, one live session each and one more for the measured account;
-// `VOLUME_ROWS` changes it). The requests run through the app with the real session check (`SessionAccountService` on
-// `wallet_session`) and are timed in the app as section 2 measures: from the HTTP server's `request` event to the
+// `VOLUME_ROWS` changes it); `liveSessionIds` also with all its sessions idle, holding a reload secret to erase. The
+// requests run through the app with the real session check (`SessionAccountService` on `wallet_session`) and are timed in the app as section 2 measures: from the HTTP server's `request` event to the
 // response's `finish` event. An answer that follows a wait (after a change of the send, after `waitSeconds`) is also
 // timed from the start of the request's version read after the wait to `finish`. For every wait it prints the time the
 // request-time line logs: request to `finish` without the time the route emitted as waited (the time from the hand-over
@@ -63,6 +63,26 @@ async function timed(runs: number, call: () => Promise<unknown>): Promise<number
   }
   const times: number[] = [];
   for (let i = 0; i < runs; i++) {
+    const start = performance.now();
+    await call();
+    times.push(performance.now() - start);
+  }
+  return times;
+}
+
+/** {@link timed} with `prepare` before every call, outside the time. */
+async function timedAfter(
+  runs: number,
+  prepare: () => Promise<unknown>,
+  call: () => Promise<unknown>,
+): Promise<number[]> {
+  for (let i = 0; i < 20; i++) {
+    await prepare();
+    await call();
+  }
+  const times: number[] = [];
+  for (let i = 0; i < runs; i++) {
+    await prepare();
     const start = performance.now();
     await call();
     times.push(performance.now() - start);
@@ -263,6 +283,30 @@ describe('GET /v1/wallet/spark/send/:id at a volume like production (figures onl
         figures(
           `SessionAccountService.liveSessionIds (${count} waits)`,
           await timed(STATEMENT_RUNS, () => accounts.liveSessionIds(watched)),
+        ),
+      );
+      // The same sessions idle, each with a reload secret to erase and a reload to mark ended: the statement's update
+      // (with its row locks) runs for every one of them in every call. The state is set again before each call.
+      const sessionIds = watched.map((wait) => wait.sessionId);
+      const idle = () =>
+        owner.query(
+          `UPDATE wallet_session SET last_used_at = now() - interval '1 hour', signalled_at = now(),
+             reload_secret = decode(repeat('00', 32), 'hex'), reload_ended_at = NULL
+           WHERE id = ANY($1::uuid[])`,
+          [sessionIds],
+        );
+      await idle();
+      expect((await accounts.liveSessionIds(watched)).size).toBe(count);
+      const [{ erased }] = await owner.query(
+        `SELECT count(*)::int AS erased FROM wallet_session
+         WHERE id = ANY($1::uuid[]) AND reload_secret IS NULL AND reload_ended_at IS NOT NULL`,
+        [sessionIds],
+      );
+      expect(erased).toBe(count);
+      console.log(
+        figures(
+          `SessionAccountService.liveSessionIds (${count} waits, all idle with a reload secret)`,
+          await timedAfter(STATEMENT_RUNS, idle, () => accounts.liveSessionIds(watched)),
         ),
       );
     }

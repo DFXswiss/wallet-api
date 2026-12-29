@@ -528,7 +528,9 @@ describe('reload secrets on Postgres', () => {
       expect(answer).toEqual(new Set([liveId, idleId]));
       expect(await stored(idle)).toBeNull();
       expect(await stored(live)).not.toBeNull();
-      expect(await accounts.sessionId(live)).toBe(liveId);
+      // The session of a token and the expiry it was signed with (`exp`), where a wait of the watch ends at the latest.
+      const { exp } = JSON.parse(Buffer.from(live.split('.')[1], 'base64url').toString()) as { exp: number };
+      expect(await accounts.session(live)).toEqual({ id: liveId, expiresAt: exp * 1000 });
       expect(await accounts.liveSessionIds([])).toEqual(new Set());
     });
 

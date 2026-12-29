@@ -864,10 +864,11 @@ wait; the client reads it in the answer that follows the deadline `waitSeconds` 
 the answer), and it ends every wait as soon as the status differs. The route reads the status and `updated_at` and
 the whole send at the start, then hands its wait to the one watch of the process (`SparkSendWatch`): every 250 ms
 (`SPARK_LIMITS.pollIntervalMs`, as the long poll of the sign requests) the watch reads the status and `updated_at`
-of every waiting send in one statement and checks the session of every waiting request in one more, and ends the
-wait of each request whose send changed or is gone or whose session ended. A wait also ends at its deadline (the
-watch shortens a pause to it) and when the client has gone (seen after the pause that runs). The request does
-nothing while it waits and holds no database connection; after the wait it reads the status and `updated_at` again,
+of every waiting send in one statement, then checks the session of every waiting request in one more, and ends the
+wait of each request whose send changed or is gone or whose session ended; a poll that fails ends no wait. A wait
+also ends at its deadline, at the expiry of the request's token if that comes first, and as soon as the client has
+gone, each by its own timer or signal, also while a poll runs; the polls keep their beat. The request does nothing
+while it waits and holds no database connection; after the wait it reads the status and `updated_at` again,
 and the whole send once more after a change. 404 `SparkRequestNotFound`, the switches (`WalletFamilyDisabled`,
 `WalletNetworkDisabled`) and the session (401) answer as they do without a wait, also when they change during it.
 After a wait the checks run in the order of a request without a wait: the switches of the route (the family, and the
@@ -876,8 +877,9 @@ the wait with 401 whether the send changes or not; then the 404 of a send that i
 send, which is also checked before the wait. The switches are read when the service starts, so they do not change
 during a wait. At most 10 waits of one account (`SPARK_LIMITS.maxSendWaitsPerAccount`) are watched at once in one
 process; a further one answers at once. The logged response time (`response-time …`) leaves out the time from the
-hand-over to the end the watch names (for the deadline the scheduled end) and names it at the end of the line
-(`waited <ms>`).
+hand-over to the end the watch names (a scheduled time: the deadline, or the time the poll that saw the change was
+due; never past the deadline) and names it at the end of the line (`waited <ms>`); for a client that went during the
+wait, the time from the hand-over to the close.
 
 **The sign context.** The device signs a FROST share only for a refund transaction it built itself, so it needs the
 data of the leaves it signs for. The sync service hands it over, and the device checks all of it again

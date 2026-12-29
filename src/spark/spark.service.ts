@@ -81,18 +81,21 @@ export type SparkSendView = ReturnType<typeof sendView>;
 
 /**
  * What a waiting `GET send/:id` needs of its route (`SparkService.awaitSend`): `session` is the id of the request's
- * session, which the watch checks with every poll; `signal` turns `aborted` when the client has gone; `checkSwitches`
- * refuses every request while the route's guards would (family, both networks off); `recheck` checks the session again
- * after every read of the request; `checkSend` refuses a send the route may not answer now (the network of the send
- * switched off). They run in the order of a request without a wait: switches, session, the send (404), its network.
- * `waited` gets the milliseconds the request waited for a change, the time the owner exempted.
+ * session, which the watch checks with every poll, and `expiresAt` the expiry of its token, where the wait ends at the
+ * latest; `signal` aborts when the client has gone; `checkSwitches` refuses every request while the route's guards
+ * would (family, both networks off); `recheck` checks the session again after every read of the request; `checkSend`
+ * refuses a send the route may not answer now (the network of the send switched off). They run in the order of a
+ * request without a wait: switches, session, the send (404), its network. `waiting` is called when the wait begins and
+ * `waited` when it has ended, with the milliseconds the request waited for a change, the time the owner exempted.
  */
 export type SparkSendWait = {
   session: string;
-  signal: { aborted: boolean };
+  expiresAt: number;
+  signal: AbortSignal;
   checkSwitches: () => void;
   recheck: () => Promise<void>;
   checkSend: (send: SparkSendView) => void;
+  waiting: () => void;
   waited: (ms: number) => void;
 };
 
@@ -665,14 +668,15 @@ export class SparkService {
    *
    * The request reads the version and the whole send at the start, then hands its wait to the watch of the process
    * (`SparkSendWatch`), which polls the status and version of all waiting sends and the sessions of all waiting requests
-   * every `pollIntervalMs` and ends the wait on a change, a send that is gone, a session that ended, the deadline or a
-   * client that has gone. After the wait the request reads the version again, and the whole send once more after a
+   * every `pollIntervalMs` and ends the wait on a change, a send that is gone, a session that ended, the deadline (or the
+   * expiry of the token, if earlier) or a client that has gone. After the wait the request reads the version again, and the whole send once more after a
    * change. 404 `SparkRequestNotFound` for a send that is unknown or gone, also during the wait. The checks run in the
    * order of a request without a wait: after every read of the request `wait.checkSwitches` and `wait.recheck` (the
    * session, so a session that ended ends the wait with 401 whether the send changes or not), then the 404 of a send
    * that is gone, then `wait.checkSend`. At most `maxSendWaitsPerAccount` waits of one account are watched at once; a
    * request beyond them answers at once with the send it read. `wait.waited` gets the time from the hand-over to the end
-   * the watch names (for the deadline the scheduled one), so the logged time is the request's own work.
+   * the watch names (a scheduled time: the deadline, or the time the poll that saw the change was due), never past the
+   * deadline, so the logged time is the request's own work.
    */
   async awaitSend(
     accountId: string,
@@ -697,19 +701,22 @@ export class SparkService {
     }
     this.sendWaits.set(accountId, running + 1);
     try {
+      // The token's expiry ends the wait too: the request's own session check then answers 401.
+      const end = Math.min(deadline, wait.expiresAt);
       const from = this.now();
+      wait.waiting();
       const ended = await this.sendWatch.until({
         accountId,
         id,
         sessionId: wait.session,
         knownStatus,
         version: first.version,
-        deadline,
+        deadline: end,
         signal: wait.signal,
       });
       // The request did nothing from the hand-over to the end the watch names: that is the wait for a change. Its reads
-      // and checks before and after stay in the logged time, and so does a timer of the deadline that fired late.
-      wait.waited(Math.max(0, ended - from));
+      // and checks before and after stay in the logged time, and so does a timer or a poll that ran late.
+      wait.waited(Math.max(0, Math.min(ended, end) - from));
       if (wait.signal.aborted) {
         return send;
       }

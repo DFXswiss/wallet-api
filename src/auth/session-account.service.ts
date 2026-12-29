@@ -3,7 +3,7 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, Repository } from 'typeorm';
 import { walletError } from '../common/wallet-error';
 import { WalletAccount } from '../entities/wallet-account.entity';
-import { SessionService, WALLET_SESSION_IDLE_SECONDS } from './session.service';
+import { SessionService, WALLET_SESSION_IDLE_SECONDS, WALLET_SESSION_TTL_SECONDS } from './session.service';
 
 /**
  * Whether the session row of a token is live: it belongs to the token's account, is not ended and has not expired, all
@@ -104,9 +104,14 @@ export class SessionAccountService {
     return account.id;
   }
 
-  /** The session id (`jti`) of a token; 401 `SessionInvalid` for a token that does not verify. */
-  async sessionId(token: string): Promise<string> {
-    return (await this.sessions.verify(token)).jti;
+  /**
+   * The session id (`jti`) of a token and the token's expiry in ms since the epoch (`iat` plus
+   * {@link WALLET_SESSION_TTL_SECONDS}, the `exp` it was signed with); 401 `SessionInvalid` for a token that does not
+   * verify.
+   */
+  async session(token: string): Promise<{ id: string; expiresAt: number }> {
+    const claims = await this.sessions.verify(token);
+    return { id: claims.jti, expiresAt: (claims.iat + WALLET_SESSION_TTL_SECONDS) * 1000 };
   }
 
   /**

@@ -16,7 +16,7 @@ import {
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { Response } from 'express';
 import { SessionAccountService } from '../auth/session-account.service';
-import { REQUEST_WAITED } from '../common/request-time';
+import { REQUEST_WAITED, REQUEST_WAITING } from '../common/request-time';
 import { AuthenticatedRequest, SessionGuard, readBearerToken } from '../auth/session.guard';
 import { RequireWalletNetwork, WalletNetworkGuard } from '../config/wallet-network.guard';
 import { WalletNetwork, WalletNetworks } from '../config/wallet-networks';
@@ -40,25 +40,27 @@ import {
 } from './spark.dto';
 import { SparkService } from './spark.service';
 
-/** A signal of a long poll that turns `aborted` when the client has gone before the answer was written. */
-export function clientGone(response: Response): { aborted: boolean } {
+/** A signal of a long poll that aborts when the client has gone before the answer was written. */
+export function clientGone(response: Response): AbortSignal {
+  const controller = new AbortController();
   // A client that went while the guards ran closed its connection before this listener existed: the response or its
   // socket is destroyed already (as `LiveEventsStream.start` checks). A pipelined request whose response still waits in
   // the queue has no socket of its own yet, so the socket of its request counts too.
-  const signal = {
-    aborted:
-      response.destroyed ||
-      response.writableEnded ||
-      Boolean(response.socket?.destroyed) ||
-      Boolean(response.req?.socket?.destroyed),
-  };
+  if (
+    response.destroyed ||
+    response.writableEnded ||
+    Boolean(response.socket?.destroyed) ||
+    Boolean(response.req?.socket?.destroyed)
+  ) {
+    controller.abort();
+  }
   // `close` also follows a normal answer; only a close before the answer was written means the client has gone.
   response.on('close', () => {
     if (!response.writableFinished) {
-      signal.aborted = true;
+      controller.abort();
     }
   });
-  return signal;
+  return controller.signal;
 }
 
 /**
@@ -224,15 +226,19 @@ export class SparkController {
       return view;
     }
     const token = readBearerToken(request) as string;
+    const session = await this.sessions.session(token);
     return this.spark.awaitSend(accountId, id, query.knownStatus as string, Number(query.waitSeconds), {
-      session: await this.sessions.sessionId(token),
+      session: session.id,
+      expiresAt: session.expiresAt,
       signal,
       checkSwitches: () => this.networks.assertServed(SPARK_WALLET_NETWORKS),
       recheck: async () => {
         await this.sessions.requireAccountId(token);
       },
       checkSend: (send) => this.refuseSwitchedOff(storedSendNetwork(send.destination)),
-      // The wait for a change is the time the owner exempted: the logged response time leaves it out.
+      // The wait for a change is the time the owner exempted: the logged response time leaves it out, also the time of a
+      // wait that runs when the client goes away.
+      waiting: () => response.emit(REQUEST_WAITING),
       waited: (ms) => response.emit(REQUEST_WAITED, ms),
     });
   }

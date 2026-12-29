@@ -9,7 +9,7 @@ import { SparkFamilyGuard } from '../../src/spark/spark-family.guard';
 import { SparkIdentityProof, SparkIdentityProofs } from '../../src/spark/spark-identity-proof';
 import { SparkReceiveNetworkGuard, SparkSendNetworkGuard } from '../../src/spark/spark-network.guard';
 import { SparkController, clientGone } from '../../src/spark/spark.controller';
-import { SparkSendView, SparkSendWait, SparkService } from '../../src/spark/spark.service';
+import { SPARK_LIMITS, SparkSendView, SparkSendWait, SparkService } from '../../src/spark/spark.service';
 import { walletError } from '../../src/common/wallet-error';
 import type { SparkStore } from '../../src/spark/spark.store';
 import { VALID_SPARK_ADDRESS } from '../spark-address.fixtures';
@@ -53,13 +53,15 @@ function fakeService(): FakeService {
   };
 }
 
-/** The session of the token of `request`, as `SessionAccountService.sessionId` names it. */
+/** The session of the token of `request` and its expiry, as `SessionAccountService.session` names them. */
 const SESSION = '00000000-0000-4000-8000-0000000000e1';
+const EXPIRES_AT = Date.parse('2026-12-31T12:00:00.000Z');
+const session = () => jest.fn(async () => ({ id: SESSION, expiresAt: EXPIRES_AT }));
 
 async function start(
   families: WalletFamilies,
   service: FakeService,
-  accounts: object = { requireAccountId: jest.fn(async () => ACCOUNT), sessionId: jest.fn(async () => SESSION) },
+  accounts: object = { requireAccountId: jest.fn(async () => ACCOUNT), session: session() },
   networks: WalletNetworks = allNetworksOn(),
 ) {
   const moduleRef = await Test.createTestingModule({
@@ -332,7 +334,8 @@ describe('Spark routes while the spark family is on', () => {
 
   it('polls sign requests with and without a wait', async () => {
     await request(baseUrl, 'GET', '/v1/wallet/spark/sign-requests');
-    expect(service.signRequests).toHaveBeenLastCalledWith(ACCOUNT, 0, { aborted: false });
+    expect(service.signRequests).toHaveBeenLastCalledWith(ACCOUNT, 0, expect.any(AbortSignal));
+    expect((service.signRequests.mock.calls.at(-1) as unknown as [string, number, AbortSignal])[2].aborted).toBe(false);
     await request(baseUrl, 'GET', '/v1/wallet/spark/sign-requests?waitSeconds=25');
     expect(service.signRequests).toHaveBeenLastCalledWith(ACCOUNT, 25, expect.anything());
   });
@@ -497,12 +500,16 @@ describe('Spark routes while the spark family is on', () => {
       expect(await response.json()).toEqual({ id: ID });
       expect(service.awaitSend).toHaveBeenLastCalledWith(ACCOUNT, ID, status, wait, {
         session: SESSION,
-        signal: { aborted: false },
+        expiresAt: EXPIRES_AT,
+        signal: expect.any(AbortSignal),
         checkSwitches: expect.any(Function),
         recheck: expect.any(Function),
         checkSend: expect.any(Function),
+        waiting: expect.any(Function),
         waited: expect.any(Function),
       });
+      const hooks = (service.awaitSend.mock.calls.at(-1) as unknown as unknown[])[4] as SparkSendWait;
+      expect(hooks.signal.aborted).toBe(false);
     }
     expect(service.send).not.toHaveBeenCalled();
   });
@@ -905,7 +912,7 @@ describe('GET /v1/wallet/spark/send/:id with a wait while Lightning is switched 
   let app: INestApplication;
   let baseUrl: string;
   const service = fakeService();
-  const accounts = { requireAccountId: jest.fn(async () => ACCOUNT), sessionId: jest.fn(async () => SESSION) };
+  const accounts = { requireAccountId: jest.fn(async () => ACCOUNT), session: session() };
   const WAIT = `/v1/wallet/spark/send/${ID}?waitSeconds=20&knownStatus=prepared`;
 
   beforeAll(async () => {
@@ -997,8 +1004,17 @@ describe('GET /v1/wallet/spark/send/:id with a wait, with the real service', () 
   // A test that sets `gated` ends each pause itself, so it judges no time window.
   let gated = false;
   const pauses: Array<() => void> = [];
+  // The timer of a deadline (20 s) never comes in these tests; unref'd, it keeps no process alive.
   const sleep = (ms: number) =>
-    new Promise<void>((resolve) => (gated ? pauses.push(resolve) : setTimeout(resolve, ms)));
+    new Promise<void>((resolve) => {
+      if (ms !== SPARK_LIMITS.pollIntervalMs) {
+        setTimeout(resolve, ms).unref();
+      } else if (gated) {
+        pauses.push(resolve);
+      } else {
+        setTimeout(resolve, ms);
+      }
+    });
   const until = async (done: () => boolean) => {
     while (!done()) {
       await new Promise((resolve) => setTimeout(resolve, 10));
@@ -1070,10 +1086,12 @@ describe('GET /v1/wallet/spark/send/:id with a wait, with the real service', () 
     await expect(pending).rejects.toThrow();
     await closed;
     server.off('request', onRequest);
-    // The pause that was running when the client went ends the wait: no poll and no read of the request follow it.
-    pauses[2]();
+    // The wait ends when the client goes, while the third pause still runs: no read of the request follows it.
     await expect(awaitSend.mock.results[0].value).resolves.toMatchObject({ id: ID });
     awaitSend.mockRestore();
+    // The pause that ran ends without a poll: the watch has nothing left to watch.
+    pauses[2]();
+    await new Promise((resolve) => setImmediate(resolve));
     expect(pauses).toHaveLength(3);
     expect(store.sendVersion).toHaveBeenCalledTimes(3);
   });

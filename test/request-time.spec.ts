@@ -4,7 +4,7 @@ import type { Response } from 'express';
 import { request as httpRequest } from 'node:http';
 import { AddressInfo } from 'node:net';
 import { configureWalletApp } from '../src/app-setup';
-import { REQUEST_WAITED, STREAM_OPENED } from '../src/common/request-time';
+import { REQUEST_WAITED, REQUEST_WAITING, STREAM_OPENED } from '../src/common/request-time';
 import { pollUntil } from './support/poll';
 
 const SLOW_MS = 60;
@@ -58,6 +58,18 @@ class ProbeController {
     }
     advance(WORK_MS);
     res.end('a');
+  }
+
+  // A long poll on the controlled clock whose client leaves during its pause: WORK_MS of its own work, then a pause of
+  // SLOW_MS that it reports only after the connection has closed.
+  @Get('waiting')
+  waiting(@Res() res: Response): void {
+    advance(WORK_MS);
+    res.emit(REQUEST_WAITING);
+    advance(SLOW_MS);
+    res.on('close', () => res.emit(REQUEST_WAITED, 10 * SLOW_MS));
+    res.writeHead(200);
+    res.write('a');
   }
 
   @Get('hold')
@@ -159,6 +171,16 @@ describe('the record of the request time', () => {
     const { ms, rest } = await record();
     expect(rest).toBe(`200 GET /v1/wallet/probe/waited waited ${(2 * SLOW_MS).toFixed(3)}ms`);
     // 2 × SLOW_MS + WORK_MS passed on the clock; the line logs only the work.
+    expect(ms).toBe(WORK_MS);
+  });
+
+  it('leaves a pause that still runs when the client leaves out of its time, up to the close', async () => {
+    jest.spyOn(process.hrtime, 'bigint').mockImplementation(() => clock.ns);
+    await send('GET', '/v1/wallet/probe/waiting', { leave: true });
+
+    const { ms, rest } = await record();
+    // The pause reported after the close is not counted again.
+    expect(rest).toBe(`200 GET /v1/wallet/probe/waiting aborted waited ${SLOW_MS.toFixed(3)}ms`);
     expect(ms).toBe(WORK_MS);
   });
 
