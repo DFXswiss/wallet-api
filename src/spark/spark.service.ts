@@ -83,14 +83,15 @@ export type SparkSendView = ReturnType<typeof sendView>;
  * has gone; `checkSwitches` refuses every request while the route's guards would (family, both networks off);
  * `recheck` checks the session again after every read of the wait; `checkSend` refuses a send the route may
  * not answer now (the network of the send switched off). They run in the order of a request without a wait: switches,
- * session, the send (404), its network. `waited` gets the scheduled milliseconds of each pause, the time the owner exempted.
+ * session, the send (404), its network. `waited` gets the milliseconds of each round of the wait (its pause and its poll), the time the owner exempted, and
+ * those of the poll alone (the read, the checks and a timer that fired late).
  */
 export type SparkSendWait = {
   signal: { aborted: boolean };
   checkSwitches: () => void;
   recheck: () => Promise<void>;
   checkSend: (send: SparkSendView) => void;
-  waited: (ms: number) => void;
+  waited: (ms: number, pollMs: number) => void;
 };
 
 export type SparkStateView = {
@@ -689,14 +690,17 @@ export class SparkService {
       let changed = false;
       while (this.now() < deadline && !wait.signal.aborted) {
         // The last pause ends at the deadline, so the wait never outlasts `waitSeconds`.
-        // Only the scheduled pause counts as waited: a timer that fires late leaves its delay in the logged time.
-        const pause = Math.min(SPARK_LIMITS.pollIntervalMs, deadline - this.now());
+        const roundAt = this.now();
+        const pause = Math.min(SPARK_LIMITS.pollIntervalMs, deadline - roundAt);
         await this.sleep(pause);
-        wait.waited(pause);
         waited = true;
         const current = await this.store.sendVersion(accountId, id);
         wait.checkSwitches();
         await wait.recheck();
+        // A round of the wait, its pause and its poll, is the wait the owner exempted; the poll (the read, the checks and
+        // a timer that fired late) is reported apart, so each poll stays visible against the bound.
+        const roundMs = this.now() - roundAt;
+        wait.waited(roundMs, roundMs - pause);
         gone = !current;
         changed = !gone && (current.status !== knownStatus || current.version !== first.version);
         if (gone || changed) {

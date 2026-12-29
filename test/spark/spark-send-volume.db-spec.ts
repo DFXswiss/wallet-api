@@ -7,7 +7,8 @@
 // wait to `finish`: that read, the session check, the read of the send after a change, and the answer, which stay under
 // the rule; the time the route waited on purpose is the owner's exemption in section 3. For a wait that ends on a change
 // and one that runs its whole 20 s it also prints the time the request-time line logs: request to `finish` without the
-// pauses the route emitted as waited, so the work before the wait and every poll. It prints the figures and judges
+// rounds of the wait the route emitted as waited, so the work before and after the wait; and the time of each poll
+// of a whole wait. It prints the figures and judges
 // no time (CONTRIBUTING.md, "Every API call within 100 ms"). Needs SYNC_TEST_DATABASE_URL.
 import { INestApplication, ValidationPipe } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -45,7 +46,7 @@ const ACCOUNTS = Math.max(1, Math.floor(ROWS / 10));
 const STATEMENT_RUNS = 500;
 const REQUEST_RUNS = 200;
 const WAIT_RUNS = 30;
-/** Waits that run their whole 20 s without a change, per send (each 81 polls); few, to keep the heavy job short. */
+/** Waits that run their whole 20 s without a change, per send (each up to 81 polls); few, to keep the heavy job short. */
 const FULL_WAIT_RUNS = 2;
 const SECRET = 'spark-send-volume-db-spec-secret-32-chars';
 
@@ -85,10 +86,11 @@ describe('GET /v1/wallet/spark/send/:id at a volume like production (figures onl
   /** The measured sends of one account: a package of 256 KiB, half the largest a signature may cover, and of 2 KiB. */
   const sends: Record<'large' | 'small', { id: string; account: string }> = {} as never;
   /**
-   * Every answered request, timed in the app from `request` to `finish`, with the pauses it emitted as waited
-   * (`REQUEST_WAITED`): the logged time of the request (`src/common/request-time.ts`) is `end - start - waited`.
+   * Every answered request, timed in the app from `request` to `finish`, with the rounds of its wait it emitted as
+   * waited (`REQUEST_WAITED`) and the poll of each: the logged time of the request (`src/common/request-time.ts`) is
+   * `end - start - waited`.
    */
-  const served: { start: number; end: number; waited: number }[] = [];
+  const served: { start: number; end: number; waited: number; polls: number[] }[] = [];
   /** When the last `SparkStore.sendVersion` of the app started. */
   let lastVersionRead = 0;
   /** How many `SparkStore.sendVersion` of the app have answered. */
@@ -179,10 +181,12 @@ describe('GET /v1/wallet/spark/send/:id at a volume like production (figures onl
       (_request: IncomingMessage, response: ServerResponse) => {
         const start = performance.now();
         let waited = 0;
-        response.on(REQUEST_WAITED, (ms: number) => {
+        const polls: number[] = [];
+        response.on(REQUEST_WAITED, (ms: number, poll: number) => {
           waited += ms;
+          polls.push(poll);
         });
-        response.on('finish', () => served.push({ start, end: performance.now(), waited }));
+        response.on('finish', () => served.push({ start, end: performance.now(), waited, polls }));
       },
     );
     await app.listen(0, '127.0.0.1');
@@ -198,7 +202,7 @@ describe('GET /v1/wallet/spark/send/:id at a volume like production (figures onl
   async function get(
     name: 'large' | 'small',
     query: string,
-  ): Promise<{ start: number; end: number; waited: number; body: { feeSat: number } }> {
+  ): Promise<{ start: number; end: number; waited: number; polls: number[]; body: { feeSat: number } }> {
     const before = served.length;
     const response = await fetch(`${baseUrl}/v1/wallet/spark/send/${sends[name].id}${query}`, {
       headers: { authorization: `Bearer ${token}` },
@@ -292,22 +296,25 @@ describe('GET /v1/wallet/spark/send/:id at a volume like production (figures onl
     }
   });
 
-  // The time the request-time line logs for a whole wait: the work before it and every poll (a version read and a
-  // session check), without the scheduled pauses.
-  it('prints the logged time of a wait that runs its whole 20 s', async () => {
+  // The time the request-time line logs for a whole wait, without its rounds, and the time of each poll of the wait (a
+  // version read, the switch and session checks, and the lateness of its timer).
+  it('prints the logged time and the polls of a wait that runs its whole 20 s', async () => {
     for (const name of ['large', 'small'] as const) {
       const logged: number[] = [];
-      const polls: number[] = [];
+      const pollTimes: number[] = [];
+      const reads: number[] = [];
       for (let i = 0; i < FULL_WAIT_RUNS; i++) {
         const readsBefore = versionReads;
-        const { start, end, waited } = await get(name, '?waitSeconds=20&knownStatus=prepared');
+        const { start, end, waited, polls } = await get(name, '?waitSeconds=20&knownStatus=prepared');
         logged.push(end - start - waited);
-        polls.push(versionReads - readsBefore);
+        pollTimes.push(...polls);
+        reads.push(versionReads - readsBefore);
       }
       console.log(
         figures(`GET send/:id?waitSeconds=20 unchanged (${name}), logged (request to finish - waited)`, logged),
       );
-      console.log(`GET send/:id?waitSeconds=20 unchanged (${name}), version reads per wait: ${polls.join(', ')}`);
+      console.log(figures(`GET send/:id?waitSeconds=20 unchanged (${name}), each poll`, pollTimes));
+      console.log(`GET send/:id?waitSeconds=20 unchanged (${name}), version reads per wait: ${reads.join(', ')}`);
     }
   });
 });

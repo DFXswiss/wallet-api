@@ -624,8 +624,9 @@ describe('SparkService waiting for a change of a send', () => {
     const start = clock.now;
     const wait = hooks();
     await service.awaitSend(ACCOUNT, ID, 'prepared', 1, wait);
-    // Each pause is reported as the time waited on purpose, which the logged response time leaves out.
-    expect(wait.waited.mock.calls.map(([ms]) => ms)).toEqual(sleeps);
+    // Each round is reported as the time waited on purpose, which the logged response time leaves out; on this clock a
+    // poll takes no time.
+    expect(wait.waited.mock.calls).toEqual(sleeps.map((ms) => [ms, 0]));
     expect(sleeps).toEqual([
       SPARK_LIMITS.pollIntervalMs,
       SPARK_LIMITS.pollIntervalMs,
@@ -635,11 +636,11 @@ describe('SparkService waiting for a change of a send', () => {
     expect(clock.now - start).toBe(1000);
   });
 
-  it('reports only the scheduled pause as waited when a timer fires late', async () => {
+  it('reports each round with its poll, the read, the checks and a timer that fired late', async () => {
     const clock = { now: NOW };
     const store = fakeStore();
     const sleeps: number[] = [];
-    // Each timer fires 40 ms late, as on a busy event loop: that delay stays in the logged response time.
+    // Each timer fires 40 ms late, as on a busy event loop, and each version read takes 3 ms: the poll of a round.
     const service = new SparkService(
       store as unknown as SparkStore,
       CONFIRMATION_OFF,
@@ -649,12 +650,15 @@ describe('SparkService waiting for a change of a send', () => {
         clock.now += ms + 40;
       },
     );
-    store.sendVersion.mockResolvedValue(V1);
+    store.sendVersion.mockImplementation(async () => {
+      clock.now += 3;
+      return V1;
+    });
     store.send.mockResolvedValue(swapRow);
     const wait = hooks();
     await service.awaitSend(ACCOUNT, ID, 'prepared', 1, wait);
     expect(sleeps.length).toBeGreaterThan(0);
-    expect(wait.waited.mock.calls.map(([ms]) => ms)).toEqual(sleeps);
+    expect(wait.waited.mock.calls).toEqual(sleeps.map((ms) => [ms + 43, 43]));
   });
 
   // Status alone cannot express these: each ends the wait on the version of the row.
