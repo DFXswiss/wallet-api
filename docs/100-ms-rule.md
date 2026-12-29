@@ -67,10 +67,9 @@ route waits does not count; and that a file is small enough to hold the bound, o
 to decide.
 
 Exemption decided by the owner
-([owner decision of 2026-12-29](https://github.com/DFXswiss/wallet-api/pull/323#issuecomment-8189562199)): the wait
-of the long poll `GET /v1/wallet/spark/send/:id` with `waitSeconds` and `knownStatus`, up to 20 s, does not count.
-Reason: the wait is the feature, the device gets the next status of a send instead of asking for it every second, and
-removing the wait would remove the feature. Exempt is only the time the route waits for a change of the send: its own
+([owner decision](https://github.com/DFXswiss/wallet-api/pull/323#issuecomment-8189562199)): the wait of the long
+poll `GET /v1/wallet/spark/send/:id` with `waitSeconds` and `knownStatus`, up to 20 s, does not count. Exempt is only
+the time the route waits for a change of the send: its own
 work before the wait and after it (the reads, the checks and the answer) stays under the rule and is measured as
 section 2 says, and the wait ends early when the client goes away.
 

@@ -635,6 +635,28 @@ describe('SparkService waiting for a change of a send', () => {
     expect(clock.now - start).toBe(1000);
   });
 
+  it('reports only the scheduled pause as waited when a timer fires late', async () => {
+    const clock = { now: NOW };
+    const store = fakeStore();
+    const sleeps: number[] = [];
+    // Each timer fires 40 ms late, as on a busy event loop: that delay stays in the logged response time.
+    const service = new SparkService(
+      store as unknown as SparkStore,
+      CONFIRMATION_OFF,
+      () => clock.now,
+      async (ms) => {
+        sleeps.push(ms);
+        clock.now += ms + 40;
+      },
+    );
+    store.sendVersion.mockResolvedValue(V1);
+    store.send.mockResolvedValue(swapRow);
+    const wait = hooks();
+    await service.awaitSend(ACCOUNT, ID, 'prepared', 1, wait);
+    expect(sleeps.length).toBeGreaterThan(0);
+    expect(wait.waited.mock.calls.map(([ms]) => ms)).toEqual(sleeps);
+  });
+
   // Status alone cannot express these: each ends the wait on the version of the row.
   it.each([
     ['a prepared swap that gets its package', swapRow, sendRow],

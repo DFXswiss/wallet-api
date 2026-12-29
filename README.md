@@ -860,9 +860,10 @@ gets its package (`prepared` before and after), and a send that is renewed or wh
 `requested` and is prepared again, which can happen between two reads. Status alone cannot tell such a change, so the
 route also ends the wait when `updated_at` of the send, which every write of a send sets, is no longer the one it read
 first. A change under the same status that lands between an answer and the start of the next wait is not seen by that
-wait; the client reads it after at most `waitSeconds`, and it ends every wait as soon as the status differs. While it
-waits, the route reads the status and `updated_at` of the one row and checks the session every 250 ms
-(`SPARK_LIMITS.pollIntervalMs`, as the long poll of the sign requests), reads the whole send at the start and once
+wait; the client reads it in the answer that follows the deadline `waitSeconds` (after the last read, the checks and
+the answer), and it ends every wait as soon as the status differs. While it waits, the route pauses 250 ms
+(`SPARK_LIMITS.pollIntervalMs`, as the long poll of the sign requests) between two reads, and after each pause reads
+the status and `updated_at` of the one row and checks the session; it reads the whole send at the start and once
 more after a change, and holds no database
 connection between two reads. The wait ends when the client has gone. 404 `SparkRequestNotFound`, the switches
 (`WalletFamilyDisabled`, `WalletNetworkDisabled`) and the session (401) answer as they do without a wait, also when

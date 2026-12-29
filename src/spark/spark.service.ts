@@ -83,7 +83,7 @@ export type SparkSendView = ReturnType<typeof sendView>;
  * has gone; `checkSwitches` refuses every request while the route's guards would (family, both networks off);
  * `recheck` checks the session again after every read of the wait; `checkSend` refuses a send the route may
  * not answer now (the network of the send switched off). They run in the order of a request without a wait: switches,
- * session, the send (404), its network. `waited` gets the milliseconds of each pause, the time the owner exempted.
+ * session, the send (404), its network. `waited` gets the scheduled milliseconds of each pause, the time the owner exempted.
  */
 export type SparkSendWait = {
   signal: { aborted: boolean };
@@ -689,9 +689,10 @@ export class SparkService {
       let changed = false;
       while (this.now() < deadline && !wait.signal.aborted) {
         // The last pause ends at the deadline, so the wait never outlasts `waitSeconds`.
-        const pausedAt = this.now();
-        await this.sleep(Math.min(SPARK_LIMITS.pollIntervalMs, deadline - pausedAt));
-        wait.waited(this.now() - pausedAt);
+        // Only the scheduled pause counts as waited: a timer that fires late leaves its delay in the logged time.
+        const pause = Math.min(SPARK_LIMITS.pollIntervalMs, deadline - this.now());
+        await this.sleep(pause);
+        wait.waited(pause);
         waited = true;
         const current = await this.store.sendVersion(accountId, id);
         wait.checkSwitches();
