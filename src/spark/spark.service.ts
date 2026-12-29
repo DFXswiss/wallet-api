@@ -725,18 +725,28 @@ export class SparkService {
       // The request did nothing from the hand-over to the end the watch names: that is the wait for a change. Its reads
       // and checks before and after stay in the logged time, and so does a timer or a poll that ran late.
       wait.waited(Math.max(0, Math.min(ended, end) - from));
+      // A client that has gone, also during a step after the wait, gets nothing more read for it.
       if (wait.signal.aborted) {
         return send;
       }
       const current = await this.store.sendVersion(accountId, id);
+      if (wait.signal.aborted) {
+        return send;
+      }
       wait.checkSwitches();
       await wait.recheck();
+      if (wait.signal.aborted) {
+        return send;
+      }
       if (!current) {
         throw WalletErrors.sparkRequestNotFound();
       }
       if (current.status !== knownStatus || current.version !== first.version) {
         // The read of the changed send is checked like every other read of the wait.
         const row = await this.store.send(accountId, id);
+        if (wait.signal.aborted) {
+          return send;
+        }
         wait.checkSwitches();
         await wait.recheck();
         if (!row) {

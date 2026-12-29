@@ -217,8 +217,11 @@ export class SparkController {
     @Query() query: SparkSendQueryDto,
   ) {
     const accountId = request.walletAccountId as string;
+    // Express hands `HEAD` to this handler too; only a `GET` waits.
     const signal =
-      query.waitSeconds === undefined || query.knownStatus === undefined ? undefined : clientGone(response);
+      request.method !== 'GET' || query.waitSeconds === undefined || query.knownStatus === undefined
+        ? undefined
+        : clientGone(response);
     // A client that went while the guards ran gets no wait: the route answers as at once and polls nothing.
     if (!signal || signal.aborted) {
       const view = await this.spark.send(accountId, id);

@@ -28,8 +28,8 @@ type Entry = SparkSendWatcher & { end: (at: number) => void };
  * every watched request in one more (`SparkLiveSessions`), and ends the wait of each request whose send changed or is
  * gone or whose session is no longer live. The sessions are read after the sends, so a change committed after a session
  * ended finds the session ended; waits that ended during the first statement are left out of the second. The polls are
- * due at a fixed beat from the start of the loop, whatever the deadlines and however long a poll takes (a beat a poll
- * ran past is skipped): two statements per interval stand for all waiting requests instead of three per request, and
+ * due at a fixed beat of the process from the creation of the watch, whatever the deadlines, the other waits and however
+ * long a poll takes (a beat a poll ran past is skipped): two statements per interval stand for all waiting requests instead of three per request, and
  * none of them is the work of one request.
  *
  * Each wait also ends at its deadline and as soon as its client has gone, each by its own timer or signal, also while a
@@ -45,6 +45,8 @@ export class SparkSendWatch {
   private running = false;
   /** Ends the running pause of the loop once no wait is left. */
   private pause?: AbortController;
+  /** The start of the beat of the polls: so the first poll of a wait tells nothing about other waits of the process. */
+  private readonly origin: number;
 
   /** `sleep` ends early, without an error, when its `signal` aborts. */
   constructor(
@@ -53,7 +55,9 @@ export class SparkSendWatch {
     private readonly now: () => number,
     private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>,
     private readonly intervalMs: number,
-  ) {}
+  ) {
+    this.origin = now();
+  }
 
   /**
    * Waits until the wait of `watcher` ends and answers when it ended: its deadline, the time its client was seen gone,
@@ -95,13 +99,10 @@ export class SparkSendWatch {
 
   private async run(): Promise<void> {
     this.running = true;
-    // The polls are due at a fixed beat from the start of the loop; a beat a long poll ran past is skipped.
-    const start = this.now();
-    let beat = 1;
     while (this.entries.size > 0) {
-      beat = Math.max(beat, Math.floor((this.now() - start) / this.intervalMs) + 1);
-      const due = start + beat * this.intervalMs;
-      beat += 1;
+      // The polls are due at the fixed beat of the process, counted from the creation of the watch, whether other waits
+      // run or not; a beat a long poll ran past is skipped.
+      const due = this.origin + (Math.floor((this.now() - this.origin) / this.intervalMs) + 1) * this.intervalMs;
       const pause = new AbortController();
       this.pause = pause;
       await this.sleep(Math.max(0, due - this.now()), pause.signal);

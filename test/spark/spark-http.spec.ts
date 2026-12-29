@@ -515,6 +515,13 @@ describe('Spark routes while the spark family is on', () => {
     expect(service.send).not.toHaveBeenCalled();
   });
 
+  it('answers HEAD send/:id with both values at once, without a wait', async () => {
+    const response = await request(baseUrl, 'HEAD', `/v1/wallet/spark/send/${ID}?waitSeconds=20&knownStatus=prepared`);
+    expect(response.status).toBe(200);
+    expect(service.send.mock.calls).toEqual([[ACCOUNT, ID]]);
+    expect(service.awaitSend).not.toHaveBeenCalled();
+  });
+
   it.each([
     ['waitSeconds=21', 'knownStatus=prepared'],
     ['waitSeconds=-1', 'knownStatus=prepared'],

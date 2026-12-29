@@ -217,15 +217,40 @@ describe('GET /v1/wallet/spark/send/:id at a volume like production (figures onl
       return versions;
     };
     accounts = new SessionAccountService(sessions, api.getRepository(WalletAccount), api);
-    const service = new SparkService(store, featuresWith({}), undefined, undefined, undefined, (list) =>
+    // The pause of the service, which marks whether the timer of a wait's deadline fired (the first pause `until` asks
+    // for); an early end aborts that timer.
+    let deadlineTimer: { fired: boolean } | undefined;
+    let nextIsDeadline = false;
+    const sleep = (ms: number, signal?: AbortSignal) => {
+      const timer: { fired: boolean } | undefined = nextIsDeadline ? (deadlineTimer = { fired: false }) : undefined;
+      nextIsDeadline = false;
+      return new Promise<void>((resolve) => {
+        const handle = setTimeout(() => {
+          if (timer) {
+            timer.fired = true;
+          }
+          resolve();
+        }, ms);
+        signal?.addEventListener('abort', () => {
+          clearTimeout(handle);
+          resolve();
+        });
+      });
+    };
+    const service = new SparkService(store, featuresWith({}), undefined, sleep, undefined, (list) =>
       accounts.liveSessionIds(list),
     );
-    // A wait that a poll ended ends before its deadline; one that ran out ends exactly at it.
+    // Why each wait ended, taken from its deadline timer itself: the timer fired, or a poll ended the wait first (no
+    // client of this spec goes away), also when the end a poll names is capped at the deadline.
     const watch = (service as unknown as { sendWatch: SparkSendWatch }).sendWatch;
     const until = watch.until.bind(watch);
     watch.until = async (watcher) => {
-      const ended = await until(watcher);
-      ends.push(ended < watcher.deadline ? 'poll' : 'deadline');
+      deadlineTimer = undefined;
+      nextIsDeadline = true;
+      const pending = until(watcher);
+      const timer = deadlineTimer as { fired: boolean } | undefined;
+      const ended = await pending;
+      ends.push(timer?.fired ? 'deadline' : 'poll');
       return ended;
     };
     const moduleRef = await Test.createTestingModule({

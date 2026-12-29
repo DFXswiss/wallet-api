@@ -210,6 +210,19 @@ describe('SparkSendWatch', () => {
     expect(store.sendVersions).toHaveBeenCalledTimes(2);
   });
 
+  it('polls on the beat of the process, whether other waits run or not', async () => {
+    for (const other of [false, true]) {
+      const { watch, watcher, versions, clock } = setup();
+      if (other) {
+        void watch.until(watcher({ id: 'send-2', sessionId: 'session-2', deadline: 1000 }));
+      }
+      // A wait that begins at 100 ms gets its first poll at the beat at 250 ms either way.
+      clock.now = 100;
+      versions.set('send-1', { status: 'signed', version: '2' });
+      await expect(watch.until(watcher())).resolves.toBe(INTERVAL);
+    }
+  });
+
   it('reads no session when every wait of the poll ended during its read of the versions', async () => {
     const { watch, watcher, store, liveSessions, settle } = setup();
     let answer!: () => void;

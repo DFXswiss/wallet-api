@@ -43,7 +43,8 @@ SELECT 1 FROM "live"`;
  *
  * The one watch of the process waits for this statement, so it waits for no row lock: an idle session whose row another
  * statement holds is skipped (`SKIP LOCKED`) and still answered live; the next poll or the session's own next request
- * erases its secret.
+ * erases its secret. The idle time is checked again on the locked row, so an activity committed after the statement
+ * began keeps the secret.
  */
 export const LIVE_SESSIONS_SQL = `
 WITH "live" AS (
@@ -54,6 +55,7 @@ WITH "live" AS (
 ), "locked" AS (
   SELECT "s"."id" FROM "wallet_session" AS "s"
   WHERE "s"."id" IN (SELECT "id" FROM "live" WHERE "idle")
+    AND "s"."last_used_at" <= now() - make_interval(secs => $3)
     AND ("s"."reload_secret" IS NOT NULL OR ("s"."reload_ended_at" IS NULL AND "s"."signalled_at" IS NOT NULL))
   FOR UPDATE SKIP LOCKED
 ), "erased" AS (

@@ -866,12 +866,15 @@ the whole send at the start, then hands its wait to the one watch of the process
 (`SPARK_LIMITS.pollIntervalMs`, as the long poll of the sign requests) the watch reads the status and `updated_at`
 of every waiting send in one statement, then checks the session of every waiting request in one more, and ends the
 wait of each request whose send changed or is gone or whose session ended; a poll that fails ends no wait, and the
-session check waits for no row another statement holds (it erases that idle secret at a later poll). A wait
+session check waits for no row another statement holds (it erases that idle secret at a later poll) and checks the
+idle time again on each row it locks. A wait
 also ends at its deadline, at the expiry of the request's token if that comes first, and as soon as the client has
-gone, each by its own timer or signal, also while a poll runs; the polls keep a fixed beat (a beat a long poll ran
-past is skipped), and an early end stops the timer of its deadline. The request does nothing
+gone, each by its own timer or signal, also while a poll runs; the polls keep the fixed beat of the process, whether
+other requests wait or not (a beat a long poll ran past is skipped), and an early end stops the timer of its
+deadline. The request does nothing
 while it waits and holds no database connection; after the wait it reads the status and `updated_at` again,
-and the whole send once more after a change. 404 `SparkRequestNotFound`, the switches (`WalletFamilyDisabled`,
+and the whole send once more after a change, and reads nothing more once the client has gone. A `HEAD` request
+answers at once, also with both values. 404 `SparkRequestNotFound`, the switches (`WalletFamilyDisabled`,
 `WalletNetworkDisabled`) and the session (401) answer as they do without a wait, also when they change during it.
 After a wait the checks run in the order of a request without a wait: the switches of the route (the family, and the
 Spark and Lightning networks together) and the session after each read of the request, so a session that ended ends

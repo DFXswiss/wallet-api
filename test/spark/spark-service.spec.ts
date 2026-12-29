@@ -665,7 +665,8 @@ describe('SparkService waiting for a change of a send', () => {
   it('ends the wait at the deadline by its own timer, between two polls', async () => {
     const { service, store, sleeps, clock } = setup();
     store.sendVersion.mockResolvedValue(V1);
-    // The first read takes 100 ms, so 900 ms of a 1 s wait are left: polls at 350, 600 and 850 ms, the end at 1000 ms.
+    // The first read takes 100 ms, so 900 ms of a 1 s wait are left: polls on the beat of the watch at 250, 500 and
+    // 750 ms, the end at 1000 ms.
     store.send.mockImplementationOnce(async () => {
       clock.now += 100;
       return swapRow;
@@ -675,7 +676,7 @@ describe('SparkService waiting for a change of a send', () => {
     await service.awaitSend(ACCOUNT, ID, 'prepared', 1, wait);
     expect(sleeps).toEqual([
       900,
-      SPARK_LIMITS.pollIntervalMs,
+      SPARK_LIMITS.pollIntervalMs - 100,
       SPARK_LIMITS.pollIntervalMs,
       SPARK_LIMITS.pollIntervalMs,
       SPARK_LIMITS.pollIntervalMs,
@@ -745,7 +746,7 @@ describe('SparkService waiting for a change of a send', () => {
     store.send.mockResolvedValue(swapRow);
     const sendVersions = store.sendVersions.getMockImplementation() as (sends: unknown[]) => Promise<unknown>;
     let answer: (() => void) | undefined;
-    // The third poll, which begins at 793 ms, has not answered when the deadline comes.
+    // The third poll, which begins at 790 ms, has not answered when the deadline comes.
     store.sendVersions.mockImplementation((sends: unknown[]) =>
       store.sendVersions.mock.calls.length < 3
         ? sendVersions(sends)
@@ -777,11 +778,11 @@ describe('SparkService waiting for a change of a send', () => {
     store.send.mockResolvedValueOnce(sendRow).mockResolvedValue({ ...sendRow, status: 'signed', signedAt: AT });
     const wait = hooks();
     await service.awaitSend(ACCOUNT, ID, 'prepared', 20, wait);
-    // From the hand-over (3 ms) to the time the first poll was due, one interval later.
-    expect(wait.waited.mock.calls).toEqual([[250]]);
+    // From the hand-over (3 ms) to the time the first poll was due, on the beat of the watch at 250 ms.
+    expect(wait.waited.mock.calls).toEqual([[247]]);
     // Logged: the first read, the 40 ms the poll's timer fired late, the poll's read and the read after the wait (3 ms
     // each); the read of the changed send takes no time here.
-    expect(clock.now - NOW - 250).toBe(3 + 40 + 3 + 3);
+    expect(clock.now - NOW - 247).toBe(3 + 40 + 3 + 3);
   });
 
   // Status alone cannot express these: each ends the wait on the version of the row.
@@ -853,6 +854,37 @@ describe('SparkService waiting for a change of a send', () => {
     expect(wait.recheck).not.toHaveBeenCalled();
     // The wait ends the moment the client went, while the second poll ran.
     expect(wait.waited.mock.calls).toEqual([[2 * SPARK_LIMITS.pollIntervalMs]]);
+  });
+
+  it('reads and checks nothing more when the client goes during a step after the wait', async () => {
+    const changed = { status: 'signed', version: '2' };
+    for (const step of ['version', 'session', 'send'] as const) {
+      const { service, store } = setup();
+      const wait = hooks();
+      store.sendVersion.mockImplementation(async () => {
+        // The read after the wait, not a poll of the watch.
+        if (wait.waited.mock.calls.length > 0 && step === 'version') {
+          wait.leave();
+        }
+        return store.sendVersion.mock.calls.length === 1 ? V1 : changed;
+      });
+      store.send.mockImplementation(async () => {
+        if (store.send.mock.calls.length > 1 && step === 'send') {
+          wait.leave();
+        }
+        return sendRow;
+      });
+      wait.recheck.mockImplementation(async () => {
+        if (step === 'session') {
+          wait.leave();
+        }
+      });
+      await expect(service.awaitSend(ACCOUNT, ID, 'prepared', 20, wait)).resolves.toMatchObject({ status: 'prepared' });
+      expect(wait.checkSwitches).toHaveBeenCalledTimes(step === 'version' ? 0 : 1);
+      expect(wait.recheck).toHaveBeenCalledTimes(step === 'version' ? 0 : 1);
+      expect(store.send).toHaveBeenCalledTimes(step === 'send' ? 2 : 1);
+      expect(wait.checkSend).toHaveBeenCalledTimes(1);
+    }
   });
 
   it('ends the wait at the expiry of the token when it comes before waitSeconds, and the session check answers 401', async () => {
@@ -1003,12 +1035,24 @@ describe('SparkService waiting for a change of a send', () => {
   it('pauses by default with a timer that an aborted signal ends at once', async () => {
     const service = new SparkService(fakeStore() as unknown as SparkStore, CONFIRMATION_OFF);
     const sleep = (service as unknown as { sleep: (ms: number, signal?: AbortSignal) => Promise<void> }).sleep;
-    await expect(sleep(1)).resolves.toBeUndefined();
-    const timer = new AbortController();
-    // A pause of a minute ends with its signal; the test would time out otherwise.
-    const pause = sleep(60_000, timer.signal);
-    timer.abort();
-    await expect(pause).resolves.toBeUndefined();
+    jest.useFakeTimers();
+    try {
+      let ended = false;
+      void sleep(1).then(() => (ended = true));
+      await jest.advanceTimersByTimeAsync(1);
+      expect(ended).toBe(true);
+      // A pause of a minute ends with its signal, without any time passing, and leaves no timer behind.
+      const timer = new AbortController();
+      ended = false;
+      void sleep(60_000, timer.signal).then(() => (ended = true));
+      expect(jest.getTimerCount()).toBe(1);
+      timer.abort();
+      await Promise.resolve();
+      expect(ended).toBe(true);
+      expect(jest.getTimerCount()).toBe(0);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it('counts no session as live without a session check, so a wait ends at the first poll', async () => {
