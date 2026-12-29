@@ -101,10 +101,18 @@ runs on a push to `develop` that changes the recipe or the workflow, and by hand
    scans it (a critical finding stops the run), pushes it as `<TAG>-<first 8 of COMMIT>-r<REVISION>` and signs its digest.
    The run keeps the SBOM as the artifact `breez-lnurl-sbom`; its summary shows image, revision tag and digest.
 
-A revision tag is never overwritten and there is no `latest`: when the tag exists, the run ends green without a build. The
-workflow looks the tag up before it pushes; against another writer in between, only the tag rule on Docker Hub protects
-("GitHub settings of the release workflows", step 2). The
+There is no `latest`, and the workflow does not overwrite a revision tag it finds: when the tag exists, the run ends green
+without a build. It looks the tag up before it pushes, but it cannot stop another writer between lookup and push, nor one
+that moves the tag later. The
 scan covers the Alpine packages of the image. The Rust crates are linked into the binary, where it does not see them.
+
+The workflow shares the Docker Hub login of the DEV deploy (`DOCKER_USERNAME` and `DOCKER_PASSWORD` of the environment
+`development`), so whoever holds that login can write both `dfxswiss/wallet-api` and `dfxswiss/breez-lnurl`. This is
+accepted because the image is consumed only pinned by digest with a verified signature ("Verify the image").
+
+Optional hardening: make the revision tags immutable on Docker Hub (`dfxswiss/breez-lnurl`, Settings > General > Tag
+mutability settings, specific tags): `^[0-9]+\.[0-9]+\.[0-9]+-[0-9a-f]+-r[0-9]+$`. The signature tags (`sha256-….sig`)
+stay mutable, so a rerun can sign.
 
 ### Verify the image
 
@@ -212,18 +220,15 @@ or `develop` starts one:
 2. Put `DOCKER_USERNAME` and `DOCKER_PASSWORD` into each of the three environments as environment secrets, and
    `DISPATCH_TOKEN` and `DISPATCH_REPO` into `production` and `development` (the two workflows that send the
    dispatch). `BREEZ_LNURL_SIGNING_KEY` and `BREEZ_LNURL_SIGNING_PASSWORD` go into `development` only ("Signing key"
-   above), and so do `BREEZ_LNURL_DOCKER_USERNAME` and `BREEZ_LNURL_DOCKER_PASSWORD`: a Docker Hub credential of its own
-   for `breez-lnurl-image.yml`, of a kind that step 4 allows, that can write only `dfxswiss/breez-lnurl`. The
-   `DOCKER_USERNAME` of `development` gets no access to that repository. On Docker Hub, make the revision tags of
-   `dfxswiss/breez-lnurl` immutable (Settings > General > Tag mutability settings, specific tags):
-   `^[0-9]+\.[0-9]+\.[0-9]+-[0-9a-f]+-r[0-9]+$`. The signature tags (`sha256-….sig`) stay mutable, so a rerun can sign.
+   above).
 3. Delete the same secrets at repository level (Settings > Secrets and variables > Actions > Repository secrets) and
    make sure no organization secret of the same name is available to this repository. A repository or organization
    secret would still be readable by any job, with or without an environment.
 4. Separate credentials per environment, so that the `staging` and `development` credentials cannot write `latest`.
    Docker Hub: for each of `production`, `staging` and `development` either a Docker Hub account of its own whose
    rights cover only the repository that environment publishes to, or an organization access token scoped to that
-   repository. A personal access token is no option: it has one permission level for every repository its account can
+   repository. The one exception is `dfxswiss/breez-lnurl`: the credential of `development` can write it as well ("Image
+   of the Breez LNURL server"). A personal access token is no option: it has one permission level for every repository its account can
    reach. Neither kind is scoped to tags: in one repository `dfxswiss/wallet-api`, credentials that can push `beta` or
    `stg` can also push `latest`. Separate credentials therefore protect `latest` only when `stg` and `beta` are
    published to other repositories than `latest` (for example `dfxswiss/wallet-api-stg` and `dfxswiss/wallet-api-dev`,
