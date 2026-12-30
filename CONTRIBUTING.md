@@ -1255,11 +1255,11 @@ hold the facts of this repository. Beside the method:
 
 ### Which reviews a pull request needs
 
-A pull request into `develop` gets Review 1 and then Review 2. The rule is defined in the A38 method, chapter
+A pull request into `develop` gets Review 1 and then Review 2. Which of them Ready and a merge need, and who decides that,
+is defined in the A38 method, chapter
 [Which reviews Ready and a merge need](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#which-reviews-ready-and-a-merge-need).
-When the Hub takes the pull request out of draft and merges it is decided by the organization's merge setting per
-repository and base. `agent-platform repo merge-rule list --org <org>` and the page `/o/<org>/settings/merge-rules` of
-agent.dfx.swiss show its value, and only an admin of the organization changes it.
+The value of the organization's merge setting for this repository and base is on the page
+`/o/<org>/settings/merge-rules` of agent.dfx.swiss and in `agent-platform repo merge-rule list --org <org>`.
 
 The list `one_review_authors` of `.github/pr-guard.json` waives no review on the platform: the Hub's decision on Ready
 and the merge does not ask it. For this repository only the local `agent` CLI acts on it: there a task whose pull request
