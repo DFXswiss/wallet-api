@@ -327,8 +327,8 @@ type Wallet = {
   /** Prepares running now: each may still store a package, so it holds the wallet like one (`leaseEnds`). */
   preparing: number;
   /**
-   * The balance the last sync of this open stored, so a sync that changed nothing logs nothing and starts no job;
-   * unknown until the first sync of this open.
+   * The balance the last sync of this open stored, to tell whether the next one changed it; unknown until the first
+   * sync of this open.
    */
   balanceSats?: number;
   /**
@@ -390,7 +390,8 @@ export type SparkWalletsDependencies = {
   /**
    * Called after a sync that changed the stored balance (the first one included) or a stored payment, once the payments
    * and the balance are stored: the total and the history of the account can be computed again (the jobs `portfolio`
-   * and `history.match`). The first sync after an open always calls it.
+   * and `history.match`). A sync that finds nothing changed calls it as well while something stored before was not
+   * reported (`unreported`): after an open, a publish, or a store step that failed.
    */
   balanceOrPaymentsChanged?: () => void;
   now?: () => number;

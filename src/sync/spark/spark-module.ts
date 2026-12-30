@@ -205,8 +205,9 @@ export function sparkModule(deps: SparkModuleDependencies = { loader: new SparkS
       addresses,
       networks,
       leafKeys: new StoredLeafKeys(leafKeyStore, log),
-      // The total with its graph and the merged history are computed at once and together, not each at the next interval
-      // of its job. A job that is switched off is unknown to the runner, which ignores its trigger.
+      // Starts the jobs of the total with its graph and of the merged history at the same point, not each at its next
+      // interval; each runs at once, or right after its current run. A job that is switched off is unknown to the
+      // runner, which ignores its trigger.
       balanceOrPaymentsChanged: () => {
         trigger(PORTFOLIO_JOB);
         trigger(MATCH_JOB);

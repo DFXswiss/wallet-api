@@ -112,6 +112,8 @@ export class SparkSyncStore {
   /**
    * Stores the payments; one stored before gets its new status, fee and details. Answers true when a payment is new or
    * one of these three changed, false when every payment was stored like this already (a sync reads the newest again).
+   * The answer holds for one writer per account at a time, which the work queue of its wallet ensures: a row another
+   * writer changes during the statement is compared as it was at the start of the statement.
    */
   async upsertPayments(accountId: string, payments: StoredPayment[]): Promise<boolean> {
     let changed = false;

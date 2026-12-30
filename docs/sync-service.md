@@ -890,12 +890,12 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
   `SPARK_SIGN_TIMEOUT_SECONDS` when the device has left; without that order the first balance, until which the total of a
   new wallet is `syncing`, waited behind it. A sync that becomes due while the register runs waits until it ends. Once
   a sync has stored its payments and then its balance, and the balance (the first one of an account included) or a
-  payment changed, the jobs `portfolio` and `history.match` run at once, so the total, its graph and the history change
-  together; their intervals stay the fallback. A payment counts as changed when it is new or its status, fee or details
+  payment changed, it starts the jobs `portfolio` and `history.match` at the same point; each runs at once, or right after
+  its current run, and ends on its own. Their intervals stay the fallback. A payment counts as changed when it is new or its status, fee or details
   changed, also with the same balance: a pending send that becomes final changes its entry of the history and the ledger
-  of the graph. The first sync after a wallet opened starts both jobs in any case, since the balance stored before is not
-  known then, and so does the first sync after a publish, which stores its payment itself, or after a sync that failed
-  while it stored. Any other sync that changed nothing starts neither. A sync that fails before its balance is stored
+  of the graph. The first sync that stores all of this after a wallet opened starts both jobs in any case, since the
+  balance stored before is not known then, and so does the first such sync after a publish, which stores its payment
+  itself, or after a sync that failed while it stored. Any other sync that changed nothing starts neither. A sync that fails before its balance is stored
   starts neither; one that fails only after that has already started them if they were due. A sync also waits while a
   package of the wallet waits for its signature, or a prepared swap for its confirmation, at most 30 seconds after its prepare, or after the swap that stored the package of a confirmed swap
   (`SPARK_SYNC_WAIT_MS`); it starts right after the publish of
