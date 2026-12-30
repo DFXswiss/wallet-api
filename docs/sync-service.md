@@ -27,7 +27,7 @@ below describe the intervals as they are today. These paths are defects against 
 - a newly requested Bitcoin address, which no `NOTIFY` announces, and the status of an outgoing Bitcoin payment, which
   follows a change of the chain only with the next run of the broadcaster;
 - the Spark tables, whose changes send no notification to the open app;
-- every safety net that does not log an event it finds as a defect of the event path.
+- every safety net that picks up a lost event without logging that the event path failed.
 
 The pull request that repairs a path removes it from this list.
 

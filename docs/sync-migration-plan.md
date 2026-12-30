@@ -165,7 +165,7 @@ event, and point 7 of the rule applies where a source offers none.
   rows, the status columns and its own `btc_probe_turn`; `wallet_api` writes requests (watched addresses, lookups, outgoing transactions) and
   reads everything except the sync service's own `btc_probe_turn`. The grants make a write of the wrong side fail.
 - **Wake-up.** Endpoints have to send `NOTIFY` on new requests. The interval of a job may only be the safety net for a
-  lost notification, never the way a request or an event arrives
+  lost notification; no request and no event may have to wait for it
   ([CONTRIBUTING.md](../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)). A newly
   requested Bitcoin address sends no `NOTIFY` today, which is a defect ([sync-service.md](sync-service.md), "Process").
 - **Chain source.** For Bitcoin one Electrum client against DFX's own Electrum index, for everything: tip and headers,

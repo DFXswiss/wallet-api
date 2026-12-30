@@ -4,10 +4,10 @@ Wallet logic, data preparation, and calculations belong in this service.
 [DFXswiss/app](https://github.com/DFXswiss/app) stays a thin client. Device steps are named below; there is no
 exception for Spark.
 
-> **Hard rule: every event reaches the user in under one second, event-based.** Whatever concerns what the user sees must
-> be passed on as an event from the source through this service to the open app; a cron job, a timer or a polling loop
-> must never be the way it arrives. Several paths still use timers or polling today: they are defects, not precedents. The
-> binding text is in
+> **Hard rule: every event reaches the user in under one second, event-based.** News for the user must be
+> pushed along the whole way, from the source through this service into the open app, and must not wait for the next run
+> of a timer. Several paths still work with timers or polling today; each of them is a defect to repair. The binding text
+> is in
 > [CONTRIBUTING.md](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based).
 
 ## Architecture rule (binding)
