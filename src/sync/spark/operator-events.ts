@@ -132,7 +132,8 @@ export type OperatorSessions = (identityPublicKey: string) => Promise<string | u
 
 /**
  * Opens the stream of a wallet and hands over its events. Throws `ClaimLeavesError` with a short code: `no-session`,
- * `unreachable`, `silent` (no byte for `EVENT_SILENCE_MS`, none at all for `EVENT_CONNECT_MS`), `malformed`, or the refusal (`grpc-…`, `http-…`).
+ * `unreachable`, `silent` (no byte for `EVENT_SILENCE_MS`, none at all for `EVENT_CONNECT_MS`), `malformed`, or the
+ * refusal (`grpc-…`, `http-…`).
  */
 export function followEvents(
   operators: ClaimOperators,

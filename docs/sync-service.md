@@ -905,9 +905,10 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
 - **Refresh.** `POST /v1/wallet/spark/refresh` inserts a row `running` into `spark_refresh` and notifies
   `spark_refresh`; `spark.requests` gives it to the wallet. The quick comparison shows the balance and what waits at
   once. A sync that starts afterwards carries the refresh out (one that is queued already is enough, one that runs is
-  followed by another), and only once its balance, payments and sends are stored it ends the row `done`, or `failed` with the code of the wallet or of the sync. A row survives a restart: the
-  next open of the wallet takes it up. `spark.requests` ends rows without a live session (`no-session`) and those older
-  than 90 seconds (`timeout`); `spark.purge` removes ended ones after a day, except the last one of an account.
+  followed by another), and only once its balance, payments and sends are stored it ends the row `done`, or `failed`
+  with the code of the wallet or of the sync. A row survives a restart: the next open of the wallet takes it up.
+  `spark.requests` ends rows without a live session (`no-session`) and those older than 90 seconds (`timeout`);
+  `spark.purge` removes ended ones after a day, except the last one of an account.
 - **Checks for incoming transfers** (`incoming-checks.ts`), the safety net of the events. A full sync takes seconds also
   when nothing waits, so the job `spark.incoming` asks first: every `SPARK_CHECK_INTERVAL_SECONDS` (3), for each open wallet, one request to the
   coordinator which transfers wait for it (`query_pending_transfers`, [spark-spike.md](spark-spike.md), section 6.3).
