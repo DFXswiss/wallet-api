@@ -181,6 +181,8 @@ extensions of 2026-12-08 and 2026-12-30, and the device's own requests of scan t
   one, that takes host or link id from a server answer, or that takes a callback from a server answer other than the
   pay request the device fetched itself, is a violation; the OpenCryptoPay callback is the one the device builds from
   the scanned link. Details: [spark-scan-to-pay.md](spark-scan-to-pay.md), section 3, and REVIEW.md, rule 8.
+  An OpenCryptoPay payment over Bitcoin is covered by neither: the sync service alone asks the provider for the address
+  and hands it the signed transaction, and the device sends no request of its own (README.md, "OpenCryptoPay").
 
 Spark has **no exception besides scan to pay** (owner decision of 2026-12-01, narrowed by D1 and D2 of 2026-12-17).
 Its traffic runs through wallet-api and the sync service: the Breez SDK runs in the sync service, and the device only

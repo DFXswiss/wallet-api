@@ -12,7 +12,7 @@ import type {
   OpenCryptoPayOffer,
   SeenOffer,
 } from './open-crypto-pay';
-import { lockOpenCryptoPay } from './open-crypto-pay-guard';
+import { lockOpenCryptoPay, sparkSendOutcomeSql, sparkSendPaymentJoin } from './open-crypto-pay-guard';
 
 /** Anything that runs SQL: the TypeORM DataSource in the service, a recording fake in the tests. */
 export interface OpenCryptoPayDb {
@@ -45,7 +45,7 @@ export type OpenCryptoPayRow = {
   createdAt: Date;
   updatedAt: Date;
   handover: HandoverState | null;
-  /** The status of the Spark send of the lookup: the one that pays, else the newest; null without one. */
+  /** The outcome (`sparkSendOutcomeSql`) of the Spark send of the lookup: the one that pays, else the newest; or null. */
   sendStatus: string | null;
 };
 
@@ -62,10 +62,12 @@ const READ = `SELECT p."id", p."link", p."seen", p."offer_status" AS "offerStatu
     WHERE o."open_crypto_pay_id" = p."id" AND o."handover_until" IS NOT NULL
     ORDER BY o."created_at" DESC, o."id" DESC LIMIT 1) h ON true
   LEFT JOIN LATERAL (
-    SELECT r."status", r."updated_at" FROM "spark_send_request" r
+    SELECT o."status", GREATEST(r."updated_at", sp."updated_at") AS "updated_at"
+    FROM "spark_send_request" r ${sparkSendPaymentJoin('r', 'sp')}
+      CROSS JOIN LATERAL (SELECT ${sparkSendOutcomeSql('r', 'sp')} AS "status") o
     WHERE p."lookup_id" IS NOT NULL AND r."wallet_account_id" = p."wallet_account_id"
       AND r."lnurl_lookup_id" = p."lookup_id"
-    ORDER BY r."status" = 'completed' DESC, r."status" IN ('signed', 'publishing', 'unknown') DESC,
+    ORDER BY o."status" = 'completed' DESC, o."status" IN ('signed', 'publishing', 'unknown') DESC,
       r."created_at" DESC, r."id" DESC LIMIT 1) s ON true`;
 
 export function toOpenCryptoPayRow(row: any): OpenCryptoPayRow {

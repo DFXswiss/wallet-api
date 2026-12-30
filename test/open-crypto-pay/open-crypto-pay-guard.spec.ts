@@ -1,4 +1,10 @@
-import { OPEN_CRYPTO_PAY_ADVISORY_LOCK, lookupPaymentKey } from '../../src/open-crypto-pay/open-crypto-pay-guard';
+import { SPARK_SEND_STATUSES } from '../../src/migrations/1798200000000-SparkWallet';
+import {
+  OPEN_CRYPTO_PAY_ADVISORY_LOCK,
+  lookupPaymentKey,
+  sparkSendOutcomeSql,
+  sparkSendPays,
+} from '../../src/open-crypto-pay/open-crypto-pay-guard';
 import { NewSend, SparkDb, SparkStore } from '../../src/spark/spark.store';
 import { walletCodeAsync } from '../bitcoin-fixtures';
 import { ACCOUNT } from '../bitcoin-service.fixtures';
@@ -56,6 +62,23 @@ describe('the guard of a Lightning payment against its Bitcoin payment', () => {
     expect(calls.every(({ inTransaction }) => inTransaction)).toBe(true);
     expect(calls[0].params).toEqual([OPEN_CRYPTO_PAY_ADVISORY_LOCK, ACCOUNT]);
     expect(calls[calls.length - 1]).toBe(writes()[0]);
+  });
+
+  it('reads every status a Spark send can have, a published one from its stored payment', async () => {
+    const known = /"outcome" IN \(([^)]*)\)/g;
+    let sql = '';
+    await sparkSendPays({ query: async (text) => ((sql = text), [{ pays: true }]) }, ACCOUNT, {
+      link: LINK,
+      paymentId: 'plp_1',
+    });
+    const named = [...sql.matchAll(known)].flatMap(([, list]) => list.split(', ').map((status) => status.slice(1, -1)));
+    // `completed` is the status of a payment, every other one that of a send.
+    expect(named.filter((status) => status !== 'completed' && !SPARK_SEND_STATUSES.includes(status as never))).toEqual([]);
+    expect(SPARK_SEND_STATUSES).not.toContain('completed');
+    expect(sparkSendOutcomeSql('s', 'p')).toBe(
+      `CASE WHEN s."status" <> 'published' THEN s."status" ` +
+        `WHEN p."status" IN ('completed', 'failed') THEN p."status" ELSE 'unknown' END`,
+    );
   });
 
   it('asks nothing for any other send', async () => {

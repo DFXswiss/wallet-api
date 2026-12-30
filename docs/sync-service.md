@@ -354,7 +354,7 @@ the payment is in a block`, change `superseded`), instead of when the node refus
      doubling up to 5 min); a row never accepted within 24 h is `failed` (`last_error`
      `not accepted by the node within 24 hours`). A broadcast row that the chain sync does not
      see is sent again every 10 min, except while a cancelling replacement of it is `broadcast` or `confirmed`: then it
-     is not sent again at all.
+     is not sent again at all. A row with `handover_until` is never sent here (section "OpenCryptoPay").
      The sync service writes only the status columns of the outbox; wallet-api only inserts (`test/send/` checks the
      grants).
 - **Addresses.** A new or changed address is read with `blockchain.scripthash.get_history`, then, once the history
@@ -1154,6 +1154,38 @@ What it does not cover: real Spark leaves, FROST signing rounds and leaf swaps; 
 transfer signature (only its shape); on-chain deposits and withdrawals; token payments and Spark invoices; LNURL
 description hashes; pending or failed sends. The directory ledger is safe for one process only, the Postgres ledger for
 more.
+
+## OpenCryptoPay
+
+The part `src/sync/open-crypto-pay/` (README.md, "OpenCryptoPay") runs only while the feature `openCryptoPay` is on and at
+least one of the networks `Lightning` and `Bitcoin` is, with its family; otherwise it has no job, no listener and no
+request. It asks only hosts of the environment's list (`src/config/lnurl-hosts.ts`), without a login and without payer
+data. The job `openCryptoPay.payments` is woken by `NOTIFY open_crypto_pay`, `openCryptoPay.handovers` by
+`NOTIFY btc_outgoing`; both also run every 2 seconds.
+
+- `openCryptoPay.payments` reads the pending links (merchant, amount, quote, ways of paying) and activates a chosen
+  Bitcoin payment (`GET` of the link's callback with `quote`, `method` and `asset`). It writes a result only while the row
+  still waits for it. After 60 seconds without one the link or the chosen way ends `unreachable`; a 429 of the provider
+  stores nothing and is tried again.
+- `openCryptoPay.handovers` hands a signed transaction to the provider (`GET /v1/lnurlp/tx/<id>` with `quote`, `method` and
+  `hex`), which checks and broadcasts it. The Bitcoin broadcaster never sends such a row (`handover_until`) and does not
+  count it as its lag. The hand-over is recorded (`handover_sent_at`) before the request, so a crash never hides one:
+
+  | Outcome                                                                                                 | The row                                                                   |
+  | ------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
+  | the provider answers with this txid                                                                     | `broadcast`                                                               |
+  | the first hand-over is refused with a 400 whose message does not begin `Failed to handle hex payment`   | `rejected`, its inputs free                                               |
+  | the connection was never made, or a 429                                                                 | `queued`, as before the hand-over; tried again                            |
+  | anything else: no answer, a 404, a 5xx, another txid, every refusal after an earlier hand-over          | `queued`, unknown; tried again after 5 s doubling to 60 s until the quote ends |
+
+  After the end of the quote nothing is handed over. The Bitcoin job then ends a row the provider never had (`rejected`),
+  also while the feature is off; one it may have waits for the chain or the user's recovery. The log names the txid and
+  the kind of outcome, never the transaction or the link.
+
+- `openCryptoPay.purge` removes payments without a transaction after 24 hours, once an hour.
+
+**Deploy condition.** A sync container of an image without this part broadcasts a hand-over row itself. The feature is
+switched on in an environment only once its sync container runs an image with it.
 
 ## Fiat balances
 

@@ -496,9 +496,12 @@ field or value of a route that stays on refuses it while off as named below, wit
   its txid, those routes and the receipt of an entry take only that id, and the history rows and payments of the
   Bitcoin and Ultra `account` routes and the answers of both `submit` routes carry it as `historyId`. While it is off,
   every answer is exactly as before the feature: the old ids, no `historyId`, and nothing is written.
-- `openCryptoPay`: paying an OpenCryptoPay link of the DFX API (section "Lookups" says which links these are). It is a
+- `openCryptoPay`: paying an OpenCryptoPay link of the DFX API over Lightning or Bitcoin,
+  `/v1/wallet/open-crypto-pay/payments` (section "OpenCryptoPay"; section "Lookups" says which links these are). It is a
   feature of its own, independent of the lookup `lnurl` and of the `evm` family; paying over Lightning needs the `spark`
-  family and the network `Lightning`. While it is off, the lookup routes answer 403 for such a link
+  family and the network `Lightning`, paying on-chain the `bitcoin` family and the network `Bitcoin`. While it is off,
+  its routes answer 403 `WalletFeatureDisabled` before the session check, the sync service has none of its jobs, the
+  lookup routes answer 403 for such a link
   (`WalletFeatureDisabled`; `LookupDisabled` before the session check while `lnurl` is off as well),
   `POST /v1/wallet/destination` answers it `DestinationUnsupported`, `POST /v1/wallet/spark/send` makes no send of a
   lookup of one (403 `WalletFeatureDisabled`), and the sync service requests nothing for it. A send made while it was on
@@ -633,7 +636,9 @@ routes connect the two through the database of wallet-api only: they read and wr
 `1799440000000-SparkSendConfirmation`, read the Lightning-address table of `1799240000000-SparkLightningAddress`, the
 lookups of `1799400000000-LnurlLookup` (for a send with `lookupId`) and the current price the sync service
 keeps (`price_quote`, for a send amount in fiat), use the challenges of the transaction confirmations for the
-confirmation of a send (section "Transaction confirmation"), and reach nothing else. The wallet's own Lightning address
+confirmation of a send (section "Transaction confirmation"), read `open_crypto_pay_payment` and
+`btc_outgoing_transaction` for a send of an OpenCryptoPay link (section "OpenCryptoPay", "Never paid twice"), and reach
+nothing else. The wallet's own Lightning address
 is described in [docs/lightning-address.md](docs/lightning-address.md).
 
 A Spark identity is bound to an account only when the device proves that it holds the identity key: storing the Spark
@@ -1094,7 +1099,8 @@ Response 200 (the route stores nothing, so it does not answer 201):
 | Field           | Type    | Present                                                                      | Meaning                                                                                                                                                                                                   |
 | --------------- | ------- | ---------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `kind`          | string  | always                                                                       | `bolt11`, `sparkAddress`, `bitcoinAddress`, and while the switch of the target is on (`openCryptoPay` or the lookup `lnurl`) `lnurlPay` or `lightningAddress`                                             |
-| `family`        | string  | always                                                                       | the wallet family that pays it: `spark` for `bolt11`, `sparkAddress`, `lnurlPay` and `lightningAddress`, `bitcoin` for `bitcoinAddress`                                                                   |
+| `family`        | string  | always                                                                       | the wallet family that pays it: `spark` for `bolt11`, `sparkAddress`, `lnurlPay` and `lightningAddress`, `bitcoin` for `bitcoinAddress` and for an OpenCryptoPay link that only Bitcoin can pay            |
+| `openCryptoPay` | boolean | `true` on an OpenCryptoPay link, absent otherwise                            | the link is paid through `POST /v1/wallet/open-crypto-pay/payments` (section "OpenCryptoPay")                                                                                                             |
 | `resolver`      | string  | for `lnurlPay` and `lightningAddress`                                        | `service`: a pay request of a listed DFX API host, resolved by the sync service in a lookup; `device`: a third-party server, whose invoice the device fetches itself (only a `lnurlPay` can be `service`) |
 | `normalized`    | string  | always                                                                       | the destination as the send routes take it: the invoice in lower case without a prefix, the Spark address, or the Bitcoin address in its canonical form (bech32 in lower case)                            |
 | `blockchain`    | string  | for `bitcoinAddress`                                                         | the blockchain id for `/v1/wallet/bitcoin/:blockchain/prepare`: the request's, or `Bitcoin`                                                                                                               |
@@ -1270,6 +1276,109 @@ confirmed before the device signs anything, with the passkey or, for an e-mail a
 3. `POST /v1/wallet/spark/send/:id/signature` stores only the signature of a package whose `amountSat` and `feeSat` are
    exactly the confirmed ones (403 `TransactionConfirmationRequired` otherwise, nothing stored). A renewal clears the
    confirmation: a send prepared anew is confirmed again.
+
+## OpenCryptoPay
+
+The feature `openCryptoPay` pays an OpenCryptoPay link of the DFX API (section "Lookups" says which links these are) with
+every way of paying the link offers and this wallet serves (`OPEN_CRYPTO_PAY_METHODS`,
+`src/open-crypto-pay/open-crypto-pay.ts`):
+
+| `id`            | Family    | Network     | Asset         | Carried out by                                                                |
+| --------------- | --------- | ----------- | ------------- | ----------------------------------------------------------------------------- |
+| `Lightning:BTC` | `spark`   | `Lightning` | `Spark:BTC`   | an LNURL lookup and a Spark send (sections "Lookups" and "Spark sends")       |
+| `Bitcoin:BTC`   | `bitcoin` | `Bitcoin`   | `Bitcoin:BTC` | a Bitcoin payment the device signs and the **provider** broadcasts (below)     |
+
+A further asset or network is one more entry of that list: the routes, the payment and the table name a way of paying
+only by its `id`, family, network, asset and decimals. A way the link offers and the list does not have is left out.
+
+The routes read and write only the database; the sync service asks the provider ([docs/sync-service.md](docs/sync-service.md),
+"OpenCryptoPay"). They are the same for a passkey account and a password account.
+
+**Guard order.** 403 `WalletFeatureDisabled` while the feature is off; 403 `WalletFamilyDisabled` while `spark` and
+`bitcoin` are both off, 403 `WalletNetworkDisabled` while `Lightning` and `Bitcoin` are both switched off; the session
+(401); the body (400); the budget (429 `OpenCryptoPayRateLimited`: 20 opened, renewed or selected payments per account
+and minute in each running instance; the Bitcoin steps take the budgets of `POST prepare` and `POST submit`). The Bitcoin
+steps also need the family `bitcoin` and its network. A payment of another account is 404 `OpenCryptoPayNotFound`.
+
+| Route (`/v1/wallet/open-crypto-pay/payments`) | Body                                                                                                 | Answer                                                                                                |
+| --------------------------------------------- | ---------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| `POST /`                                      | `input`: the scanned text (1 to 2048 characters)                                                     | 201, the payment, `resolving`                                                                         |
+| `GET /:id?waitSeconds=0..20`                  |                                                                                                      | 200, the payment; waits on the database while it is `resolving`, `selecting` or `submitted`           |
+| `POST /:id/renew`                             |                                                                                                      | 201, a new payment of the same link with a fresh quote; one still `resolving` or `selecting` as it is |
+| `POST /:id/select`                            | `methodId`                                                                                           | 200, the payment                                                                                      |
+| `POST /:id/prepare`                           | `addresses`, `changeAddress`, `feeRate` or `feeRateSatPerVb`, `includeUnconfirmed`, `bip32Derivation` | 201, the answer of the Bitcoin `POST prepare` and `paymentId`                                         |
+| `POST /:id/submit`                            | as the Bitcoin `POST submit`                                                                         | 202, the answer of the Bitcoin `POST submit` and `paymentId`                                          |
+| `POST /:id/recover/prepare`                   | `changeAddress`, `feeRate` or `feeRateSatPerVb`                                                      | 201, as `prepare`                                                                                     |
+| `POST /:id/recover/submit`                    | as the Bitcoin `POST submit`                                                                         | 202, as `submit`                                                                                      |
+
+A prepared payment is confirmed with the passkey and released through the Bitcoin routes
+(`POST /v1/wallet/bitcoin/Bitcoin/prepare/:prepareId/confirm/begin` and `…/cancel`).
+
+**The payment.** `id`, `status`, `errorCode`, `link`, `merchant` (`displayName`, `recipientName`), `description`,
+`requested` (`currency`, `amount`), `quote` (`id`, `expiresAt`), `methods` (`id`, `family`, `network`, `assetId`,
+`symbol`, `decimals`, `amount` in base units, `available`, and `reason` `networkOff` or `providerUnavailable`),
+`selectedMethodId`, `amountChanged` (a renewal asks for something else than the user saw), `lightning` (`lookupId`),
+`bitcoin` (`address`, `amountSats`, `minFeeRateSatPerVb`, `txid`, `outcomeUnknown`, `recoverableAt`), `createdAt`,
+`updatedAt`.
+
+| `status`     | Meaning                                                                                                                        |
+| ------------ | ------------------------------------------------------------------------------------------------------------------------------ |
+| `resolving`  | the sync service reads the link                                                                                                |
+| `offered`    | read: the user chooses a way of paying                                                                                         |
+| `selecting`  | chosen: the sync service asks the provider for the address                                                                     |
+| `ready`      | can be paid: through the lookup `lightning.lookupId`, or `prepare`                                                             |
+| `submitted`  | signed and stored; its outcome is not known                                                                                    |
+| `accepted`   | the provider broadcast the Bitcoin transaction                                                                                 |
+| `confirmed`  | the Lightning payment went through, or the transaction is in a block                                                           |
+| `failed`     | `errorCode` `unreachable`, `malformedAnswer`, `nothingToPay`, `alreadyPaid`, `noMethod`, `amountMismatch` or `refused`         |
+| `expired`    | the quote ran out before it was paid                                                                                           |
+| `rejected`   | nothing left the wallet: the provider refused the transaction (`refused`), or never got it before the quote ran out (`expired`) |
+| `recovered`  | the coins were taken back                                                                                                      |
+
+**Lightning.** `select` writes an LNURL lookup of the link at the offered amount; from `lightning.lookupId` on the
+payment is a Spark send like every other of a lookup, the device's direct check included
+([docs/spark-scan-to-pay.md](docs/spark-scan-to-pay.md), section 3). A `published` send is `submitted` until its stored
+payment (`spark_payment`) went through (`confirmed`); one that came back leaves the payment `ready` again.
+
+**Bitcoin.**
+
+1. `select` has the sync service ask the provider for the address. It is taken only as a mainnet address with exactly the
+   offered amount (`amountMismatch` otherwise). Selecting Bitcoin again after another way answers the stored address.
+2. `prepare` pays that address and amount; the client names neither. It lives no longer than the quote, spends at most 25
+   outputs, so the signed transaction fits the provider's request, and pays at least the provider's lowest fee rate: a
+   chosen speed is raised to it, a typed rate below it answers 422 `FeeRateOutOfRange`.
+3. `submit` checks the signed transaction as the Bitcoin `POST submit` does and stores it in the outbox with
+   `handover_until`, the end of the quote. The sync service hands it to the provider. **wallet-api never broadcasts it**:
+   its broadcaster leaves out every row with `handover_until`. It can be neither cancelled nor sped up (409
+   `PaymentNotCancellable`, `speedUp.possible` `false`).
+4. The inputs stay reserved until the outcome is known. After an answer that never came (`outcomeUnknown`), it is handed
+   over again until the quote runs out; after that the chain settles it once the transaction is in the mempool or a block.
+5. Recovery: from `recoverableAt` on (one hour after the last hand-over, and only while neither the mempool nor a block
+   has the transaction), `recover/prepare` answers a transaction that spends every input of the payment back to an
+   address of the wallet, at a fee that replaces it, so at most one of the two is ever in a block. This service
+   broadcasts it; the payment is then `recovered`. Before that 409 `OpenCryptoPayNotRecoverable`.
+
+**Never paid twice.** The submit of the Bitcoin payment and the creation and signing of the Spark send take one lock per
+account and ask each other (`src/open-crypto-pay/open-crypto-pay-guard.ts`): 409 `OpenCryptoPayUnresolved` while a
+payment of the same link has no known outcome, or one of the same payment of the provider went through, whichever way.
+A payment in one of the states `submitted`, `accepted` and `confirmed` is neither renewed nor paid another way.
+
+Errors of the feature's own: 400 `DestinationUnrecognized` and `DestinationUnsupported` for text that is no OpenCryptoPay
+link of a listed host, 404 `OpenCryptoPayNotFound`, 409 `OpenCryptoPayNotReady`, `OpenCryptoPayMethodUnavailable`,
+`OpenCryptoPayUnresolved` and `OpenCryptoPayNotRecoverable`, 410 `OpenCryptoPayExpired`, 429 `OpenCryptoPayRateLimited`
+(also while the account has 5 payments that are not read yet). The Bitcoin steps add the codes of `POST prepare` and
+`POST submit`.
+
+**Storage.** `open_crypto_pay_payment` (migration `1799520000000-OpenCryptoPay`) holds the link, the offer, the choice and
+the address. The endpoints may insert the link and write the choice, the sync service writes the offer and the address;
+neither may write the other's columns. A payment without a transaction is removed after 24 hours. While the feature is
+off nothing is handed over and no link is read; a signed payment the provider never got ends `rejected` when its quote
+runs out, whatever the switch says, and one with an unknown outcome keeps its inputs reserved until the chain settles it
+or the feature is on again and the user takes them back.
+
+**What the device cannot check.** The address and amount of a Bitcoin payment reach the device through the sync service.
+The device checks that it signs exactly what the user saw, not that the provider named it; for Lightning the direct check
+closes this gap. A client shows address and amount before it signs.
 
 ## Esplora proxy
 

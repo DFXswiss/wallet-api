@@ -90,7 +90,7 @@ describe('the state of an OpenCryptoPay payment', () => {
 
   it('follows the Spark send of a Lightning payment once the device signed it', () => {
     for (const [sendStatus, status] of [
-      ['created', 'ready'],
+      ['requested', 'ready'],
       ['prepared', 'ready'],
       ['failed', 'ready'],
       ['signed', 'submitted'],

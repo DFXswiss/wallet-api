@@ -48,6 +48,18 @@ export async function handoverPays(tx: Runner, accountId: string, key: OpenCrypt
 }
 
 /**
+ * The stored payment of a Spark send, and the send's outcome from both: a `published` send went to the operators, and only
+ * its payment says whether it went through (`completed`), came back (`failed`), or is on its way (`unknown`, also while no
+ * payment is stored). Every other send has its own status.
+ */
+export const sparkSendPaymentJoin = (send: string, payment: string) =>
+  `LEFT JOIN "spark_payment" ${payment} ON ${payment}."wallet_account_id" = ${send}."wallet_account_id" ` +
+  `AND ${payment}."id" = ${send}."payment_id"`;
+export const sparkSendOutcomeSql = (send: string, payment: string) =>
+  `CASE WHEN ${send}."status" <> 'published' THEN ${send}."status" ` +
+  `WHEN ${payment}."status" IN ('completed', 'failed') THEN ${payment}."status" ELSE 'unknown' END`;
+
+/**
  * Whether a Spark send stands against paying `key` again: one of the same link the device signed and whose outcome is not
  * known, or one of the same payment that went through. A send that is not signed moved nothing; signing it asks
  * {@link handoverPays} first.
@@ -55,10 +67,11 @@ export async function handoverPays(tx: Runner, accountId: string, key: OpenCrypt
 export async function sparkSendPays(tx: Runner, accountId: string, key: OpenCryptoPayKey): Promise<boolean> {
   const [row] = await tx.query(
     `SELECT EXISTS (
-       SELECT 1 FROM "spark_send_request" s
+       SELECT 1 FROM "spark_send_request" s ${sparkSendPaymentJoin('s', 'sp')}
+         CROSS JOIN LATERAL (SELECT ${sparkSendOutcomeSql('s', 'sp')} AS "outcome") r
        WHERE s."wallet_account_id" = $1::uuid AND s."lnurl_offer"->>'kind' = 'openCryptoPay'
-         AND ((s."status" IN ('signed', 'publishing', 'unknown') AND s."lnurl_offer"->>'link' = $2)
-           OR (s."status" IN ('signed', 'publishing', 'unknown', 'completed')
+         AND ((r."outcome" IN ('signed', 'publishing', 'unknown') AND s."lnurl_offer"->>'link' = $2)
+           OR (r."outcome" IN ('signed', 'publishing', 'unknown', 'completed')
              AND COALESCE(s."lnurl_offer"#>>'{quote,paymentId}', s."lnurl_offer"#>>'{quote,id}') = $3))) AS "pays"`,
     [accountId, key.link, key.paymentId],
   );

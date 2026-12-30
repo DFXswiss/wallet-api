@@ -529,6 +529,17 @@ describe('OpenCryptoPay payments (Postgres)', () => {
       return { id, offer: lnurl as never };
     }
 
+    /** The payment of a Spark send, as the sync service stores it. */
+    async function sparkPayment(send: string, status: string): Promise<void> {
+      await owner.query(
+        `INSERT INTO spark_payment (wallet_account_id, id, direction, method, status, amount_sats, paid_at)
+         VALUES ($1, 'spark-payment', 'send', 'lightning', $2, $3, now())
+         ON CONFLICT (wallet_account_id, id) DO UPDATE SET status = excluded.status`,
+        [PRF, status, SATS],
+      );
+      await owner.query(`UPDATE spark_send_request SET payment_id = 'spark-payment' WHERE id = $1`, [send]);
+    }
+
     it('refuses the signature of a Lightning payment once the same payment is paid with Bitcoin', async () => {
       const spark = new SparkStore(api);
       const send = await sparkSend('prepared');
@@ -546,16 +557,42 @@ describe('OpenCryptoPay payments (Postgres)', () => {
       const id = await activated(PRF);
       const prepared = await service.prepare(PRF, id, prepareBody(PRF));
       const { id: send } = await sparkSend('prepared');
-      for (const status of ['unknown', 'completed']) {
-        await owner.query('UPDATE spark_send_request SET status = $2 WHERE id = $1', [send, status]);
+      const refuses = async () =>
         expect(await walletCodeAsync(() => service.submit(PRF, id, signed(PRF, prepared)))).toEqual({
           status: 409,
           code: 'OpenCryptoPayUnresolved',
         });
+      for (const status of ['unknown', 'published']) {
+        await owner.query('UPDATE spark_send_request SET status = $2 WHERE id = $1', [send, status]);
+        await refuses();
       }
+      await sparkPayment(send, 'pending');
+      await refuses();
+      await sparkPayment(send, 'completed');
+      await refuses();
       expect(await outgoingOf(id)).toEqual([]);
-      await owner.query(`UPDATE spark_send_request SET status = 'failed' WHERE id = $1`, [send]);
+      // The operators took it, but it came back: nothing was paid.
+      await sparkPayment(send, 'failed');
       expect(await service.submit(PRF, id, signed(PRF, prepared))).toMatchObject({ status: 'queued' });
+    });
+
+    it('shows a Lightning payment paid only once its stored payment went through', async () => {
+      const { id } = await service.create(PRF, LINK);
+      await run(OPEN_CRYPTO_PAY_JOBS.payments);
+      const { lightning } = await service.select(PRF, id, LIGHTNING_METHOD_ID);
+      const { id: send } = await sparkSend('prepared');
+      await owner.query('UPDATE spark_send_request SET lnurl_lookup_id = $2 WHERE id = $1', [send, lightning.lookupId]);
+      expect(await statusOf(PRF, id)).toBe('ready');
+      await owner.query(`UPDATE spark_send_request SET status = 'published' WHERE id = $1`, [send]);
+      expect(await statusOf(PRF, id)).toBe('submitted');
+      for (const [payment, status] of [
+        ['pending', 'submitted'],
+        ['failed', 'ready'],
+        ['completed', 'confirmed'],
+      ]) {
+        await sparkPayment(send, payment);
+        expect([payment, await statusOf(PRF, id)]).toEqual([payment, status]);
+      }
     });
   });
 

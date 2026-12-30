@@ -1,0 +1,7 @@
+c0f67e56,0,0,new,POST /v1/wallet/open-crypto-pay/payments
+c0f67e56,0,0,new,POST /v1/wallet/open-crypto-pay/payments/{id}/prepare
+c0f67e56,0,0,new,POST /v1/wallet/open-crypto-pay/payments/{id}/recover/prepare
+c0f67e56,0,0,new,POST /v1/wallet/open-crypto-pay/payments/{id}/recover/submit
+c0f67e56,0,0,new,POST /v1/wallet/open-crypto-pay/payments/{id}/renew
+c0f67e56,0,0,new,POST /v1/wallet/open-crypto-pay/payments/{id}/select
+c0f67e56,0,0,new,POST /v1/wallet/open-crypto-pay/payments/{id}/submit

@@ -45,7 +45,7 @@ export const OPEN_CRYPTO_PAY_STANDING: ReadonlySet<OpenCryptoPayStatus> = new Se
 
 export type OpenCryptoPayState = { status: OpenCryptoPayStatus; errorCode: OpenCryptoPayFailure | null };
 
-/** The statuses of a Spark send the device signed and whose outcome is not known. */
+/** The outcomes (`sparkSendOutcomeSql`) of a Spark send the device signed that may still go through. */
 const SEND_UNRESOLVED = new Set(['signed', 'publishing', 'unknown']);
 
 function state(status: OpenCryptoPayStatus, errorCode: OpenCryptoPayFailure | null = null): OpenCryptoPayState {
