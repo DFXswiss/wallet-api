@@ -150,6 +150,14 @@ export const WALLET_FEATURES = [
 
 export type WalletFeature = (typeof WALLET_FEATURES)[number];
 
+/**
+ * What `features` of `GET /v1/wallet/config` answers besides the switches: features this service has in every
+ * environment. They are signals, no switches: a constant of the code that no environment file and no variable changes,
+ * so a client can tell this service from an older one that lacks the routes (an absent key counts as off).
+ * - `contacts`: `/v1/wallet/contacts`, the contact book of the account (README.md, "Contacts").
+ */
+export const WALLET_FEATURE_SIGNALS = Object.freeze({ contacts: true } as const);
+
 export type WalletFeatureSwitches = Readonly<Record<WalletFeature, boolean>>;
 
 export function isWalletFeature(value: unknown): value is WalletFeature {
@@ -194,15 +202,17 @@ export function readWalletFeatures(environment: WalletEnvironment): WalletFeatur
  * further switch (`walletNames`, `businessReceipts`) are reported as their own switch. `emailPasswordLogin` is true only
  * while its routes work: its switch and `passwordWallet` are on and the two secrets of the e-mail login are set
  * (`emailLoginConfigured`); otherwise they answer 403 `WalletFeatureDisabled` or 503 `EmailLoginNotConfigured`.
- * `dEUROFrankencoin` is true only while its switch and the wallet family `evm` are on.
+ * `dEUROFrankencoin` is true only while its switch and the wallet family `evm` are on. The constant signals
+ * (`WALLET_FEATURE_SIGNALS`) stand beside the switches.
  */
 export function effectiveWalletFeatures(
   switches: Record<WalletFeature, boolean>,
   emailLoginConfigured: boolean,
   families: Readonly<Record<WalletFamily, boolean>>,
-): Record<WalletFeature, boolean> {
+): Record<WalletFeature, boolean> & typeof WALLET_FEATURE_SIGNALS {
   return {
     ...switches,
+    ...WALLET_FEATURE_SIGNALS,
     dEUROFrankencoin: switches.dEUROFrankencoin && families.evm,
     emailPasswordLogin: switches.emailPasswordLogin && switches.passwordWallet && emailLoginConfigured,
   };

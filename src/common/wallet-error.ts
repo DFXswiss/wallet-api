@@ -44,6 +44,10 @@ export type WalletErrorBody = {
   sendId?: string;
   /** For `DestinationUnsupported` of a scan-to-pay target: why it is refused (`hostNotAllowed`). */
   reason?: WalletErrorReason;
+  /** For a refusal about one address of a contact: its position in `addresses` of the request, from 0. */
+  index?: number;
+  /** For `ContactAddressDuplicate`: the contact of the same account that holds the address already. */
+  contact?: { id: string; name: string };
 };
 
 /** The reasons of a code that has a sentence of its own for one of them (`WALLET_ERROR_REASONS`). */
@@ -53,8 +57,9 @@ export type WalletErrorReason = keyof typeof WALLET_ERROR_REASONS;
  * Fields an error may carry besides its code: `prepareId` (`PaymentUnresolved`), `min` and `max` of
  * `FeeRateOutOfRange` (`min` also of `FeeRateTooLow`), `replacedBy` of `PaymentSpedUp` (submit: the speed-up in a
  * block; cancel: the live version), `packageFee` of `FeeExceedsAmount`, `retryAfter`, `sendId` (`SparkInvoiceSendOpen`:
- * the Spark send that holds the invoice) and `reason` (a reason of `WALLET_ERROR_REASONS`, whose sentence replaces
- * the code's).
+ * the Spark send that holds the invoice), `reason` (a reason of `WALLET_ERROR_REASONS`, whose sentence replaces
+ * the code's), `index` (the refused address of a contact) and `contact` (`ContactAddressDuplicate`: the contact of the
+ * account that holds the address).
  */
 export type WalletErrorDetails = {
   prepareId?: string;
@@ -65,6 +70,8 @@ export type WalletErrorDetails = {
   retryAfter?: number;
   sendId?: string;
   reason?: WalletErrorReason;
+  index?: number;
+  contact?: { id: string; name: string };
 };
 
 export function walletError(status: number, code: string, details: WalletErrorDetails = {}): HttpException {
