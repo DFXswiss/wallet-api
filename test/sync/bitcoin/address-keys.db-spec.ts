@@ -250,7 +250,9 @@ describe('the keys of wallet addresses (Postgres, role wallet_sync)', () => {
     const tables = ['btc_utxo', 'btc_address_transaction'];
     const before = await Promise.all(tables.map(places));
     const written = async () =>
-      (await Promise.all(tables.map(places))).map((rows, table) => rows.map((place, row) => place !== before[table][row]));
+      (await Promise.all(tables.map(places))).map((rows, table) =>
+        rows.map((place, row) => place !== before[table][row]),
+      );
     await saveSync(address, 3);
     expect(await written()).toEqual([
       [false, false, false],
@@ -264,7 +266,9 @@ describe('the keys of wallet addresses (Postgres, role wallet_sync)', () => {
     await saveSync(address, 3);
     expect(await marked()).toEqual([3, 3]);
     for (const table of tables) {
-      expect(await owner.query(`SELECT DISTINCT "block_height" AS "height" FROM "${table}"`)).toEqual([{ height: 100 }]);
+      expect(await owner.query(`SELECT DISTINCT "block_height" AS "height" FROM "${table}"`)).toEqual([
+        { height: 100 },
+      ]);
     }
     expect(await written()).toEqual([
       [true, true, false],
