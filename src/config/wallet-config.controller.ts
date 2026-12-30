@@ -61,6 +61,14 @@ class WalletFeaturesDto {
   customFeeRate: boolean;
 
   @ApiProperty({
+    description:
+      'Native exchange of ZCHF, FPS and WFPS and dEURO savings on Ethereum mainnet. The effective state: true only ' +
+      'while its switch and the wallet family evm are on',
+    example: false,
+  })
+  dEUROFrankencoin: boolean;
+
+  @ApiProperty({
     description: 'What a scanned or pasted destination is and which family pays it (POST /v1/wallet/destination)',
     example: false,
   })
@@ -271,14 +279,16 @@ export class WalletConfigController {
   }
 
   // Public: the app shows exactly the families, features and networks that are true here. Each feature is its effective
-  // state (`effectiveWalletFeatures`): `emailPasswordLogin` only while its routes work. Each network is its effective
-  // state (`WalletNetworks`), the one policy the routes and `GET /v1/wallet/assets` follow as well.
+  // state (`effectiveWalletFeatures`): `emailPasswordLogin` only while its routes work, `dEUROFrankencoin` only while the
+  // family `evm` is on. Each network is its effective state (`WalletNetworks`), the one policy the routes and
+  // `GET /v1/wallet/assets` follow as well.
   @Get()
   @ApiOkResponse({ type: WalletConfigDto })
   get(): WalletConfigAnswer {
+    const { families } = this.families.toResponse();
     return {
-      ...this.families.toResponse(),
-      features: effectiveWalletFeatures(this.features.toResponse(), this.emailLoginConfigured),
+      families,
+      features: effectiveWalletFeatures(this.features.toResponse(), this.emailLoginConfigured, families),
       networks: this.networks.toResponse(),
     };
   }
