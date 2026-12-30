@@ -950,7 +950,9 @@ function ownSwapRows(
   swap: SwapMatch,
 ): DfxRow[] {
   const own = new Set(ownRows.map((row) => row.uid));
-  const orders = new Set([...chainTxs, ...payments].flatMap((payment) => (payment.swap ? [payment.swap.orderUid] : [])));
+  const orders = new Set(
+    [...chainTxs, ...payments].flatMap((payment) => (payment.swap ? [payment.swap.orderUid] : [])),
+  );
   return allRows.filter(
     (row) =>
       row.kind === 'swap' &&

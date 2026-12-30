@@ -67,9 +67,7 @@ export function storedSwap(value: unknown): PaymentSwap | null {
 
 /** Whether two payments name the same swap, or both none. */
 export function sameSwap(a: PaymentSwap | null, b: PaymentSwap | null): boolean {
-  return (
-    a?.orderUid === b?.orderUid && a?.targetAssetId === b?.targetAssetId && a?.targetAmount === b?.targetAmount
-  );
+  return a?.orderUid === b?.orderUid && a?.targetAssetId === b?.targetAssetId && a?.targetAmount === b?.targetAmount;
 }
 
 /** The rows of the account answer's history with the swap of their payment (`swaps`, by txid), others unchanged. */

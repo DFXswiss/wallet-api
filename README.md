@@ -693,13 +693,13 @@ While the feature is off, these fields are absent.
 While the features `dfxSwap` and `dfxHistory` are both on, the payment of a swap is an entry of the kind `swap` from the
 first second, never a `send`, and stays one entry until its end:
 
-| `state`      | When                                                                              | `legs`                                                                                                   |
-| ------------ | --------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
-| `pending`    | the Bitcoin payment waits for a block, or the Spark payment is not completed      | the coins paid `out`, and `targetAmount` `in` with `estimated: true`                                     |
-| `processing` | the payment is made and DFX has not finished                                      | the same, with DFX's amount instead of the estimate once DFX names one                                   |
-| `completed`  | DFX paid out                                                                      | the coins paid `out` and the coins received `in`, both as DFX names them                                 |
-| `failed`     | the payment failed, or DFX stopped the swap                                       | what was paid and what came back; a payment that failed before anything moved shows no leg               |
-| `returned`   | DFX sent the deposit back                                                         | the coins paid `out` and what came back `in`                                                             |
+| `state`      | When                                                                         | `legs`                                                                                     |
+| ------------ | ---------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| `pending`    | the Bitcoin payment waits for a block, or the Spark payment is not completed | the coins paid `out`, and `targetAmount` `in` with `estimated: true`                       |
+| `processing` | the payment is made and DFX has not finished                                 | the same, with DFX's amount instead of the estimate once DFX names one                     |
+| `completed`  | DFX paid out                                                                 | the coins paid `out` and the coins received `in`, both as DFX names them                   |
+| `failed`     | the payment failed, or DFX stopped the swap                                  | what was paid and what came back; a payment that failed before anything moved shows no leg |
+| `returned`   | DFX sent the deposit back                                                    | the coins paid `out` and what came back `in`                                               |
 
 DFX's transaction and the payment are joined by the order (`orderUid`), for Lightning also by the payment hash and for
 Spark by the id of the transfer, so the deposit has no entry of its own next to the swap. The payout and the returned

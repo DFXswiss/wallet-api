@@ -455,7 +455,9 @@ const PREPARED_COLUMNS = `"id", "wallet_account_id" AS "walletAccountId", "block
   "parent_txid" AS "parentTxid"`;
 
 /** SQL of `queue`: the purpose `column` of the prepared payment `$3`, or for a speed-up that of the payment it speeds up. */
-const purposeSql = (column: 'sale' | 'swap') => `(SELECT COALESCE(p."${column}", CASE WHEN p."replacement_kind" = 'speedUp' THEN (
+const purposeSql = (
+  column: 'sale' | 'swap',
+) => `(SELECT COALESCE(p."${column}", CASE WHEN p."replacement_kind" = 'speedUp' THEN (
             SELECT r."${column}" FROM "btc_outgoing_transaction" r
             WHERE r."blockchain" = p."blockchain" AND r."wallet_account_id" = p."wallet_account_id"
               AND r."txid" = p."replaces_txid"
