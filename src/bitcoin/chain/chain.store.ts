@@ -151,6 +151,20 @@ const current = (days: string) => `r."blockchain" = $1 AND r."wallet_account_id"
   AND (r."last_requested_at" > now() - make_interval(days => ${days}::int) OR ${ownWalletAddress('r."address"')})`;
 
 /**
+ * SQL: one row per request `r` of the blockchain `$1` that waits for its first sync, made within the last `$3` hours.
+ * The address of each request is looked up on its own (`LATERAL` with `LIMIT 1`; the primary key makes it one row): as
+ * a plain join Postgres reads the whole of `btc_watched_address` once it is large, for a few requests of one day. The
+ * lookups use the hash index on the address (migration `1799480000000-WatchedAddressLookup`).
+ */
+const WAITING_REQUESTS = `SELECT 1 FROM "btc_address_request" r
+  CROSS JOIN LATERAL (
+    SELECT watched."synced_at" FROM "btc_watched_address" watched
+    WHERE watched."blockchain" = r."blockchain" AND watched."address" = r."address" LIMIT 1
+  ) w
+  WHERE r."blockchain" = $1 AND r."first_requested_at" > now() - make_interval(hours => $3::int)
+    AND NOT COALESCE(w."synced_at" >= r."first_requested_at", false)`;
+
+/**
  * The addresses of `addresses` that would be new requests of the account in {@link requestWatchedAddresses}: no
  * current request of the account and no address of its own descriptor. Read only; `POST wallets/xpub/candidates` uses
  * it to charge a write, on top of its read, only to a call that adds requests.
@@ -214,16 +228,15 @@ export async function requestWatchedAddresses(
     // The backlog of first syncs of all accounts (`MAX_WAITING_REQUESTS`); an account with nothing waiting is not
     // refused, so a flood of other accounts cannot lock it out. A request waits while its address was not synced after
     // it (the rule of the answers), within the window: never by the current state of the address's row (in error, for
-    // example), which another account's watch could decide.
-    const [waiting] = await runner.query(
-      `SELECT count(*) AS "total", count(*) FILTER (WHERE r."wallet_account_id" = $2) AS "own"
-       FROM "btc_address_request" r
-       JOIN "btc_watched_address" w ON w."blockchain" = r."blockchain" AND w."address" = r."address"
-       WHERE r."blockchain" = $1 AND r."first_requested_at" > now() - make_interval(hours => $3::int)
-         AND NOT COALESCE(w."synced_at" >= r."first_requested_at", false)`,
-      [blockchain, walletAccountId, WAITING_REQUESTS_WINDOW_HOURS],
+    // example), which another account's watch could decide. The requests of all accounts are read only when one of the
+    // account's own waits, and counted up to the cap: at least one new request comes on top, so more change nothing.
+    const [row] = await runner.query(
+      `SELECT CASE WHEN EXISTS (${WAITING_REQUESTS} AND r."wallet_account_id" = $2)
+         THEN (SELECT count(*) FROM (${WAITING_REQUESTS} LIMIT $4) AS "bounded") ELSE 0 END AS "waiting"`,
+      [blockchain, walletAccountId, WAITING_REQUESTS_WINDOW_HOURS, MAX_WAITING_REQUESTS],
     );
-    if (number(waiting.own) > 0 && number(waiting.total) + fresh.length > MAX_WAITING_REQUESTS) {
+    const waiting = number(row.waiting);
+    if (waiting > 0 && waiting + fresh.length > MAX_WAITING_REQUESTS) {
       return undefined;
     }
   }
