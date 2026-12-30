@@ -469,8 +469,7 @@ export type EvmTransactionPage = {
 };
 
 export type EvmGasPrice =
-  | { type: 'eip1559'; maxFeePerGas: Amount; maxPriorityFeePerGas: Amount }
-  | { type: 'legacy'; gasPrice: Amount };
+  { type: 'eip1559'; maxFeePerGas: Amount; maxPriorityFeePerGas: Amount } | { type: 'legacy'; gasPrice: Amount };
 /** `transferCost`: the fee ceiling of a native transfer at this price. */
 export type EvmFees = Record<EvmFeeChoice, EvmGasPrice & { transferCost: Amount }> & { syncedAt: string };
 
