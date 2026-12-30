@@ -482,7 +482,7 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     retryable: false,
   },
   WaystoneKeyTypeRetired: {
-    userMessage: 'This key type is no longer used on the shared test network. Please update the app.',
+    userMessage: 'This key type is no longer used on the test network. Please update the app.',
     retryable: false,
   },
   WaystoneStableAddressRequired: {

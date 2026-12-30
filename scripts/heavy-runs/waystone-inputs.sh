@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Builds the three inputs of the run "waystone acceptance" into the folder $1: the patched node (bitcoind), the wallet
-# (wallet.cjs) and the producer (site.mjs), all from the commit of DFXswiss/packages pinned here.
+# Builds the three inputs of the run "waystone acceptance" into the folder $1: the patched node (bitcoind) and the
+# producer (site.mjs) from the commit of waystoneinfo/waystone.info, and the wallet (wallet.cjs) from the commit of
+# DFXswiss/packages, both pinned here.
 set -euo pipefail
 
 dir=$1
@@ -10,27 +11,31 @@ for tool in git cmake make g++ pkg-config python3; do
     exit 1
   }
 done
-# The reviewed source of the Waystone acceptance: the release commit of DFXswiss/packages#392 on its develop (its
-# triple-key node patch, wallet and producer), the gitHead of the published @dfx.swiss/wallet 1.2.0-beta.8,
-# @dfx.swiss/core 1.2.0-beta.6 and @dfx.swiss/waystone 0.2.0-beta.2; a direct child of the merge commit 4c0cea84
-# that changes only versions and changelogs.
-ref=d13cfca693b9ba01c41ce532ce6d0ec42f066166
+# The node and the producer of rules generation 3: waystoneinfo/waystone.info#5.
+site_ref=89f5a28ee2ebe58ba18c4890c98afc627eba05d4
+# The wallet of rules generation 3: DFXswiss/packages#459.
+packages_ref=7078a42e467afcee3d28b4e7eaf3525016a30a74
 
-git init -q "$dir/packages"
-cd "$dir/packages"
-git fetch -q --depth 1 https://github.com/DFXswiss/packages.git "$ref"
-git checkout -q FETCH_HEAD
+fetch() { # REPOSITORY COMMIT FOLDER
+  git init -q "$dir/$3"
+  git -C "$dir/$3" fetch -q --depth 1 "https://github.com/$1.git" "$2"
+  git -C "$dir/$3" checkout -q FETCH_HEAD
+}
+fetch waystoneinfo/waystone.info "$site_ref" site
+fetch DFXswiss/packages "$packages_ref" packages
 
+cd "$dir/site"
 export WAYSTONE_HARNESS=1 WAYSTONE_CORE_DIR="$dir/core" CMAKE_BUILD_TYPE=Debug
-bash packages/waystone/harness/regtest-node/run.sh build
+bash harness/regtest-node/run.sh build
 cp "$dir/core/bitcoin-31.3/build/bin/bitcoind" "$dir/bitcoind"
+npm ci --no-audit --no-fund
+npx --yes esbuild@0.25.0 harness/site/bin/site.mjs --bundle --platform=node --format=esm --outfile="$dir/site.mjs"
 
+cd "$dir/packages"
 npm ci --no-audit --no-fund
 npx lerna run build --scope @dfx.swiss/core --scope @dfx.swiss/waystone --scope @dfx.swiss/wallet
 printf '%s\n' \
-  "export { WaystoneLiveWallet, WaystoneTripleWallet, KeyRing } from '@dfx.swiss/wallet';" \
+  "export { WaystoneTripleWallet, KeyRing } from '@dfx.swiss/wallet';" \
   "export { generateMnemonic } from '@scure/bip39';" \
   "export { wordlist } from '@scure/bip39/wordlists/english';" >waystone-entry.mjs
 npx --yes esbuild@0.25.0 waystone-entry.mjs --bundle --platform=node --format=cjs --outfile="$dir/wallet.cjs"
-npx --yes esbuild@0.25.0 packages/waystone/harness/site/bin/site.mjs --bundle --platform=node --format=esm \
-  --outfile="$dir/site.mjs"

@@ -1333,8 +1333,15 @@ either missing, the module warns and has no job.
   call, 30 s per call. Only `getblockchaininfo`, `getblockcount`, `getblockhash`, `getblock` (verbosity 2),
   `generatetoaddress`, `generateblock`, `scantxoutset` (only `start` with `raw(<stored script>)`) and
   `getrawtransaction` can be called.
-- **Each run.** `getblockchaininfo` must answer `chain` `regtest` and `waystone_experimental` `true`; otherwise the job
-  records the node as unavailable with the reason and does nothing else. Then it pays the queued faucet requests
+- **The rules generation.** Before anything else, `getblockchaininfo` must answer `chain` `regtest` and
+  `waystone_rules_version` 3, and `getblockhash 0` the genesis block of generation 3 (docs/waystone-rules.md,
+  "Generations"). Otherwise, also for the node of an earlier generation, the job records the node as unavailable with the
+  reason and does nothing else: no payment, grant, faucet request, block or output changes. The state it writes carries
+  the generation (`rules_version`) and the time of a check of this generation (`rules_checked_at`), and wallet-api takes
+  only such a state for a usable node. Every read and write of the job names generation 3, so the rows of an earlier
+  chain, kept as history (README.md, "Rules generations"), are never queued, submitted, confirmed or rolled back, also
+  when the new chain starts below their heights with other blocks.
+- **Each run.** After that check it pays the queued faucet requests
   (`generatetoaddress(1, address)`, then 100 blocks to the burn address so the coinbase output matures; `paid`, or
   `failed` with the node's reason when it refused to mine, or with `subsidy exhausted, reset the regtest chain` when
   the coinbase pays nothing), mines each queued payment alone with `generateblock(<burn address>, [<signed
@@ -1353,7 +1360,8 @@ transaction>])` (`confirmed`, or `rejected` with the node's reason), replaces `w
   the node as unavailable (keeping the last height), and requests and payments stay queued for the next run. The
   routes answer 503 `WaystoneNodeUnavailable` once the last `ok` is older than a minute.
 - **Rows.** The sync role reads only the scripts of `waystone_live_address`, the queued faucet requests and payments,
-  and writes their results, `waystone_utxo` and `waystone_node_state` (migration `1799240000000-WaystoneRegtest`).
+  and writes their results, `waystone_utxo` and `waystone_node_state` (migrations `1799240000000-WaystoneRegtest` and
+  `1799534000000-WaystoneRulesVersion`).
 
 ### Shared mode
 
@@ -1370,14 +1378,14 @@ registers the job `waystone.shared` (every 10 s, `src/sync/waystone/waystone-sha
   `sendrawtransaction`. The node's `rpcwhitelist` of that login should name the same methods.
 - **The submission queue.** The block producer's private queue on `127.0.0.1`, with the bearer token of its file
   (`src/sync/waystone/waystone-submit-client.ts`, 30 s per call; the interface of the producer's queue in
-  DFXswiss/packages, `packages/waystone/harness/site`, "Private submission queue"): `POST /v1/submit` with `{ hex }`
+  waystoneinfo/waystone.info, `harness/site`, "Private submission queue"): `POST /v1/submit` with `{ hex }`
   (202 `{ txid, wtxid, status }`, 200 with its record for a txid it knows; 400 or 413 refuse the transaction itself)
   and `GET /v1/submit/<txid>` (200 `{ status: queued | mined | rejected, blockhash, height, reason }`, 404 for an
   unknown txid). A 429 (`queue-full`, `rate-limited`) stops the run's submissions, and no call goes to the queue
   before its `Retry-After` has passed (whole seconds, 1 to 600; 30 without a usable value). An answer for another txid
   or with another status, 401, 503 and every other HTTP status are treated as an unreachable queue.
-- **Each run.** `getblockchaininfo` must answer `chain` `regtest` and `waystone_experimental` `true`, else the node is
-  unavailable and nothing else happens. The rest runs in one database transaction under the advisory lock
+- **Each run.** The node must be one of generation 3, checked as in the isolated mode, else it is unavailable and nothing
+  else happens. The rest runs in one database transaction under the advisory lock
   `7249000002` (`pg_try_advisory_xact_lock`); a second process that finds it held skips the run. It fails queued faucet
   requests (`the shared network has no faucet`), then:
   1. **Best chain.** The scanned blocks are stored in `waystone_chain_block` (height, hash). When the highest one is no
@@ -1458,16 +1466,17 @@ The once-only grant of 10000 sats to the stable live address of a new account (R
 - **Rows.** The sync role reads `waystone_grant` and updates its status, transaction, block, submissions and times,
   reads and inserts `waystone_grant_input`, and reads, inserts and deletes `waystone_incoming`; it cannot insert a
   grant or change its address or amount, and the database allows no amount but 10000 (migration
-  `1799270000000-WaystoneWelcomeGrant`). wallet-api inserts a grant and reads it; it cannot change it. A grant the
-  migration `1799280000000-WaystoneTripleKey` superseded is `failed` and never signed (README.md, "Triple key"); the
-  sync service reads no column of that migration, and in the shared mode new grants go only to triple stable addresses,
-  which never change.
+  `1799270000000-WaystoneWelcomeGrant`). wallet-api inserts a grant and reads it; it cannot change it. Grants go only to
+  stable addresses, which never change within a rules generation, and only those of generation 3 are signed, submitted or
+  confirmed; the grants signed within the hour count together for every generation.
 - **Isolated worker.** The shared mode may run in a worker process of its own that runs only `waystoneModule()` with
   `startSync`, connected as a database role of its own that is no member of `wallet_sync` or of any other role. That
   role needs only the rights the job's statements use, column by column where Postgres allows it (the infrastructure
   grants them, no migration does): `USAGE` on the schema `public`, and the columns of the job state, the node state,
   the scripts of the live addresses, the faucet requests it fails, the payments and grants it submits and confirms, the
-  scanned blocks, the UTXOs (insert and delete only), the incoming outputs and the reserve inputs of the grants;
+  scanned blocks, the UTXOs (insert and delete only), the incoming outputs and the reserve inputs of the grants, each
+  with its `rules_version` (and `rules_checked_at` of the node state): a worker without the rights on these columns fails
+  its run and changes nothing;
   nothing of the accounts, of Bitcoin, Spark, the portfolio or the DFX history. The one exception is the job state:
   its statements need only `SELECT` of `job`, but the worker's existing role holds `SELECT`, `INSERT` and `UPDATE` of
   its six columns, and the test grants exactly that. `test/sync/waystone/waystone-grant.db-spec.ts`
@@ -1574,26 +1583,26 @@ answers each connection in order; with `serial` it serves all connections in one
 - `waystone-shared.regtest-spec.ts` (same command; skipped unless `WAYSTONE_BITCOIND` and `WAYSTONE_WALLET_BUNDLE`
   are set, its header says how to make them) runs the shared Waystone mode against a real patched node it starts
   itself, with a sync login limited by `rpcwhitelist`, and plays the operator and the block producer outside
-  wallet-api: one coinbase funds a `WaystoneLiveWallet` of `@dfx.swiss/wallet`, whose spend the node's mempool refuses
+  wallet-api: one coinbase funds a `WaystoneTripleWallet` of `@dfx.swiss/wallet`, whose spend the node's mempool refuses
   (`bad-txns-nonstandard-inputs`, recorded), goes to a stand-in of the submission queue, is mined with
   `generateblock` by the producer and confirmed by its block; then a reorg with `invalidateblock` (queued again,
   identical hex submitted again, confirmed in the new block), a bounded catch-up over 120 blocks, and the refusal of a
   node without `-waystoneexperimental`. With `WAYSTONE_SITE` (the `bin/site.mjs` of the producer of
-  `packages/waystone/harness/site` in DFXswiss/packages, with `@noble/hashes` and `@noble/curves` next to it) it also
+  `harness/site` in waystoneinfo/waystone.info, with `@noble/hashes` and `@noble/curves` next to it) it also
   runs the real producer with its own limited login and its private queue at one block per second: funding with
   `site.mjs fund`, the wallet's spend submitted, mined and confirmed by its block, a spend with a forged signature
-  rejected for good with the node's reason, and the warning after a reorg that takes a mined payment's block away.
-  The welcome grant (README.md, "Welcome grant") runs in both parts with two `WaystoneTripleWallet`s of the triple key
-  (README.md, "Triple key"; DFXswiss/packages#392, with the node that enforces it) over wallet-api's HTTP routes and the
+  refused by wallet-api and, stored past that check, rejected for good with the node's reason, and the warning after a reorg that takes a mined payment's block away.
+  The welcome grant (README.md, "Welcome grant") runs in both parts with two `WaystoneTripleWallet`s
+  (README.md, "The key") over wallet-api's HTTP routes and the
   real passkey confirmation: the operator reserve funded once (with the real producer a fresh key of the run, funded by
   `site.mjs fund`), 10000 sats exactly once per wallet, also when it registers twice, 3000 from A to B and 2000 back
-  with the fee of one triple input each (1670 sats), balances 5330 + 2000 and 3000 + 6330, each transaction read from
+  with the fee of one input each (1670 sats), balances 5330 + 2000 and 3000 + 6330, each transaction read from
   its block,
   and replays of a registration, of a submit with its confirmation (409) and of a transaction to the producer's queue
   that change nothing. It prints only public test values: heights, txids, fees and balances.
 - The heavy run `waystone acceptance` (`node scripts/heavy-runs/run.js 'waystone acceptance'`) runs the shared Waystone
   file with `WAYSTONE_REGTEST_REQUIRED=1`: a missing input fails the
   suite instead of skipping it, and `scripts/waystone-acceptance-check.mjs` fails the run unless nothing was pending,
-  skipped or failed and both scenario tests passed. The patched node (the harness build of DFXswiss/packages, without
-  optimisation), the wallet bundle and the producer site come from the commit pinned in
+  skipped or failed and both scenario tests passed. The patched node (built without optimisation) and the producer site
+  come from the commit of waystoneinfo/waystone.info, the wallet bundle from the commit of DFXswiss/packages pinned in
   `scripts/heavy-runs/waystone-inputs.sh`; no secret, no token beyond read access, no live network.

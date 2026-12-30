@@ -10,7 +10,7 @@ export const WAYSTONE_JOB = 'waystone.regtest';
 export const WAYSTONE_INTERVAL_MS = 10_000;
 /** Blocks mined to the burn address after a faucet payment, so its coinbase output can be spent. */
 export const FAUCET_MATURING_BLOCKS = 100;
-/** The reason of a faucet request whose coinbase pays nothing: regtest halves the subsidy every 150 blocks. */
+/** The reason of a faucet request whose coinbase pays nothing: the subsidy halves to nothing in the end. */
 export const SUBSIDY_EXHAUSTED = 'subsidy exhausted, reset the regtest chain';
 
 /**
