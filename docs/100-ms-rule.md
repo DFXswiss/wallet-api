@@ -141,20 +141,21 @@ staff member opened every page of the app: the app called only `GET /v1/wallet/c
   read, the app in a process of its own on a test VM of 1 core it shares with the test and Postgres 16): one request at
   a time 41.4 to 80.3 ms (120 requests), the first one of a new process 70.4 to 148.2 ms (1 of 20 over 100 ms, 122.1 ms
   of it this statement), two at once 43.6 to 121.3 ms (3 of 240 over, 37 to 41 ms of each the wait for the lock and 45
-  to 65 ms this statement). With 300 live prepared payments the same requests took at most 44.1 ms. The plan of
-  2026-12-30 (`EXPLAIN (ANALYZE, BUFFERS)`, 20,000 live, the same on `develop` and with the device accounts): a
-  sequential scan of `bitcoin_prepared_payment`, a sort of its 40,000 inputs on disk (33 to 35 ms), and 118 functions
-  compiled (JIT, 21.9 ms), because the estimated cost of 424,000 is above `jit_above_cost` (100,000). With 300 live the
-  cost is 6,800 and nothing is compiled. With the `importId` of a device account another statement runs
+  to 65 ms this statement). With 300 live prepared payments the same requests took at most 44.1 ms. On 2026-12-30, one
+  request at a time: 60.3 to 116.6 ms on `develop` (3 of 100 over) and 64.3 to 129.4 ms with the device accounts (6 of
+  160 over). The plan of that day (`EXPLAIN (ANALYZE, BUFFERS)`, 20,000 live, the same on `develop` and with the device
+  accounts): a sequential scan of `bitcoin_prepared_payment`, a sort of its 40,000 inputs on disk (33 to 35 ms), and 118
+  functions compiled (JIT, 21.9 ms), because the estimated cost of 424,000 is above `jit_above_cost` (100,000). With 300
+  live the cost is 6,800 and nothing is compiled. With the `importId` of a device account another statement runs
   (`walletOutputs`): it reads the coins by the key of the wallet and only the live prepared payments of the account, at
   the same cost whatever the size of the wallet. Production's number of live prepared payments was not read. No pull
   request repairs it yet.
 - Known violations: a request that writes waits in its COMMIT for the WAL flush, as `account` does above (issue #250).
   Measured on 2026-12-29 in the same way with 300 live prepared payments: `POST /v1/wallet/bitcoin/:blockchain/prepare`
   took 152.1 ms once, its COMMIT 97 ms with 90 ms of iowait, and `POST /v1/wallet/wallets/:id/device` took 152.1 ms once
-  in 1,659 requests, its COMMIT 132 ms. Measured on 2026-12-30: 4 of 3,240 `prepare` of a device account took more than
-  100 ms, the three whose split was kept 130.4, 117.8 and 105.1 ms, their COMMIT 85.8, 98.6 and 67.3 ms; in the first
-  one the disk needed 85 ms for the 92 KiB written. No pull request repairs it yet.
+  in 1,659 requests, its COMMIT 132 ms. Measured on 2026-12-30: in 6,140 `prepare` of a device account the COMMIT took
+  three over 100 ms, 130.4, 117.8 and 105.1 ms with a COMMIT of 85.8, 98.6 and 67.3 ms; in the first one the disk needed
+  85 ms for the 92 KiB written. No pull request repairs it yet.
 - Known violations: `GET /v1/wallet/wallets` of an account with 20 `xpub` wallets that reached the cap of 1,000
   requested addresses (`MAX_REQUESTED_ADDRESSES_PER_ACCOUNT`). Every request tries again to add the addresses the
   wallets lack (`topUpXpubWallet` in `src/bitcoin/chain/xpub-wallet.ts`), derives them and then meets the cap, so
