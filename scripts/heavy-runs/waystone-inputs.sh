@@ -12,9 +12,9 @@ for tool in git cmake make g++ pkg-config python3; do
   }
 done
 # The node and the producer of rules generation 3: waystoneinfo/waystone.info#5.
-site_ref=89f5a28ee2ebe58ba18c4890c98afc627eba05d4
+site_ref=c3b140e2b3068506d3287375ebe08b7b14de402c
 # The wallet of rules generation 3: DFXswiss/packages#459.
-packages_ref=7078a42e467afcee3d28b4e7eaf3525016a30a74
+packages_ref=d344e10026011ee75d6baa75f9e27bf3a35e700b
 
 fetch() { # REPOSITORY COMMIT FOLDER
   git init -q "$dir/$3"
