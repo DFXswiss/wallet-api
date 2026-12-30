@@ -1456,10 +1456,10 @@ and where it stands:
    Recommendation: keep it so, for the same reason. Deviation: three changes of `bitcoinSpeedUp` hold whatever the
    switch says, so prepare, submit and cancel do not answer exactly as before it while it is off: `POST prepare` does
    not offer an unconfirmed output of an out-of-date version of a payment and `POST submit` refuses a payment that
-   spends one (410 `PrepareExpired`); a cancellation prepared again ends the one prepared before and not submitted; and a payment with a speed-up queued while the feature was
-   on answers 409 `PaymentSpedUp` with `replacedBy` (cancel of a version that is out of date, submit once its speed-up
-   is in a block) (README.md, "Features" and "Speed up a transaction"; docs/payment-lifecycle.md). Recommendation: keep
-   it so; the outputs of an out-of-date version are gone whatever the switch says, a payment cancelled while the
+   spends one (410 `PrepareExpired`); a cancellation prepared again ends the one prepared before and not submitted;
+   and a payment with a speed-up queued while the feature was on answers 409 `PaymentSpedUp` with
+   `replacedBy` (cancel of a version that is out of date, submit once its speed-up is in a block) (README.md,
+   "Features" and "Speed up a transaction"; docs/payment-lifecycle.md). Recommendation: keep it so; the outputs of an out-of-date version are gone whatever the switch says, a payment cancelled while the
    feature was on can still be replaced by its versions, and the client finds the live version without the fields of
    the feature. Deviation: `GET /v1/wallet/history/:id/receipt` (on while `businessReceipts` and
    `dfxHistory` are on) answers a chain entry with the chain receipt, and refuses it while `chainReceipts` is off (403
