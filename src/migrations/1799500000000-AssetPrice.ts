@@ -1,0 +1,158 @@
+import { MigrationInterface, QueryRunner } from 'typeorm';
+import { API_ROLE, SYNC_ROLE, requireRoleSql } from '../database/database-roles';
+
+/**
+ * Asset, id at the market data provider (CoinGecko), base price of the price simulator in USD. An asset is stored in
+ * the price tables under its own key; `BTC` is not in the list, its rows have always had the key `btc`.
+ */
+const MARKET: readonly [asset: string, marketId: string, simulatedUsd: number][] = [
+  // Coins.
+  ['ETH', 'ethereum', 3000],
+  ['BNB', 'binancecoin', 800],
+  ['POL', 'polygon-ecosystem-token', 0.2],
+  // Stablecoins and gold.
+  ['USDC', 'usd-coin', 1],
+  ['USDC.e', 'bridged-usdc-polygon-pos-bridge', 1],
+  ['USDbC', 'bridged-usd-coin-base', 1],
+  ['USDT', 'tether', 1],
+  ['EURC', 'euro-coin', 1.17],
+  ['EURS', 'stasis-eurs', 1.17],
+  ['ZCHF', 'frankencoin', 1.25],
+  ['dEURO', 'decentralized-euro', 1.17],
+  ['XAUt', 'tether-gold', 4000],
+  // Wrapped Bitcoin, each an asset of its own.
+  ['WBTC', 'wrapped-bitcoin', 88_000],
+  ['BTCB', 'binance-bitcoin', 88_000],
+  ['BBTC', 'binance-wrapped-btc', 88_000],
+  ['kBTC', 'kraken-wrapped-btc', 88_000],
+  // Tokens.
+  ['1INCH', '1inch', 0.2],
+  ['AAVE', 'aave', 200],
+  ['APE', 'apecoin', 0.4],
+  ['ARB', 'arbitrum', 0.3],
+  ['AXS', 'axie-infinity', 1.5],
+  ['BAT', 'basic-attention-token', 0.2],
+  ['CHZ', 'chiliz', 0.04],
+  ['COMP', 'compound-governance-token', 40],
+  ['CRV', 'curve-dao-token', 0.5],
+  ['GMX', 'gmx', 10],
+  ['GRT', 'the-graph', 0.06],
+  ['LINK', 'chainlink', 15],
+  ['MANA', 'decentraland', 0.2],
+  ['MKR', 'maker', 1500],
+  ['ONDO', 'ondo-finance', 0.7],
+  ['QNT', 'quant-network', 90],
+  ['RPL', 'rocket-pool', 4],
+  ['SAND', 'the-sandbox', 0.2],
+  ['SNX', 'havven', 0.7],
+  ['SUSHI', 'sushi', 0.5],
+  ['UNI', 'uniswap', 7],
+];
+
+/**
+ * Asset, stored key, address of `price()` on Ethereum, the answer without equity or shares, the asset the answer is
+ * counted in, base price of the price simulator in USD. `WFPS` and `DEPS` wrap their share one to one, so they have its
+ * price.
+ */
+const CONTRACT: readonly [
+  asset: string,
+  priceAsset: string,
+  address: string,
+  emptyPrice: string,
+  quoteAsset: string,
+  simulatedUsd: number,
+][] = [
+  ['FPS', 'FPS', '0x1bA26788dfDe592fec8bcB0Eaff472a42BE341B2', '1000000000000000000', 'ZCHF', 1600],
+  ['WFPS', 'FPS', '0x1bA26788dfDe592fec8bcB0Eaff472a42BE341B2', '1000000000000000000', 'ZCHF', 1600],
+  ['nDEPS', 'nDEPS', '0xc71104001A3CCDA1BEf1177d765831Bd1bfE8eE6', '100000000000000', 'dEURO', 0.002],
+  ['DEPS', 'nDEPS', '0xc71104001A3CCDA1BEf1177d765831Bd1bfE8eE6', '100000000000000', 'dEURO', 0.002],
+];
+
+/** Assets the provider does not list: it has other coins under these symbols, and none for the contracts DFX lists. */
+const WITHOUT_SOURCE: readonly string[] = ['DGC', 'DSC'];
+
+/**
+ * Where the price of each asset comes from (docs/asset-prices.md). `price_source` has one row per asset that is listed
+ * for prices and is written by migrations only. `price_contract_quote` holds the newest answer of each price contract,
+ * `price_request_day` counts the history requests of each UTC day for the budget of the sync service.
+ *
+ * `down` also drops the current prices and series of every asset but Bitcoin (and the fiat currencies, which are
+ * derived from it): the code before this migration keeps none of them current.
+ */
+export class AssetPrice1799500000000 implements MigrationInterface {
+  name = 'AssetPrice1799500000000';
+
+  async up(queryRunner: QueryRunner): Promise<void> {
+    await queryRunner.query(requireRoleSql(API_ROLE));
+    await queryRunner.query(requireRoleSql(SYNC_ROLE));
+    await queryRunner.query(`CREATE TABLE "price_source" (
+      "asset" text PRIMARY KEY CHECK ("asset" ~ '^(test:)?[A-Za-z0-9][A-Za-z0-9.]{0,15}$'),
+      "test_value" boolean NOT NULL DEFAULT false,
+      "price_asset" text CHECK ("price_asset" NOT IN ('eur', 'chf')),
+      "source" text,
+      "market_id" text CHECK ("market_id" ~ '^[a-z0-9][a-z0-9-]{0,63}$'),
+      "contract_network" text,
+      "contract_address" text CHECK ("contract_address" ~ '^0x[0-9a-fA-F]{40}$'),
+      "contract_decimals" smallint CHECK ("contract_decimals" BETWEEN 0 AND 36),
+      "empty_price" numeric(78, 0),
+      "quote_asset" text REFERENCES "price_source" ("asset"),
+      "simulated_usd" double precision CHECK ("simulated_usd" > 0),
+      CONSTRAINT "CHK_price_source_columns" CHECK (CASE
+        WHEN "source" IS NULL THEN num_nonnulls("price_asset", "market_id", "contract_network", "contract_address",
+          "contract_decimals", "empty_price", "quote_asset", "simulated_usd") = 0
+        WHEN "source" = 'market' THEN num_nulls("price_asset", "market_id", "simulated_usd") = 0
+          AND num_nonnulls("contract_network", "contract_address", "contract_decimals", "empty_price", "quote_asset") = 0
+        WHEN "source" = 'contract' THEN "market_id" IS NULL AND num_nulls("price_asset", "contract_network",
+          "contract_address", "contract_decimals", "empty_price", "quote_asset", "simulated_usd") = 0
+        ELSE false
+      END)
+    )`);
+    await queryRunner.query(`CREATE TABLE "price_contract_quote" (
+      "price_asset" text PRIMARY KEY,
+      "price" numeric NOT NULL CHECK ("price" > 0),
+      "source_time" timestamptz NOT NULL,
+      "synced_at" timestamptz NOT NULL,
+      "simulated" boolean NOT NULL DEFAULT false
+    )`);
+    await queryRunner.query(`CREATE TABLE "price_request_day" (
+      "day" date PRIMARY KEY,
+      "count" integer NOT NULL CHECK ("count" > 0)
+    )`);
+    await queryRunner.query(`GRANT SELECT ON "price_source" TO "${API_ROLE}", "${SYNC_ROLE}"`);
+    await queryRunner.query(`GRANT SELECT ON "price_contract_quote" TO "${API_ROLE}"`);
+    await queryRunner.query(`GRANT SELECT, INSERT, UPDATE ON "price_contract_quote" TO "${SYNC_ROLE}"`);
+    await queryRunner.query(`GRANT SELECT, INSERT, UPDATE ON "price_request_day" TO "${SYNC_ROLE}"`);
+    // Bitcoin's stored prices keep their key `btc`; a test coin shows the price of the real one.
+    await queryRunner.query(`INSERT INTO "price_source"
+      ("asset", "test_value", "price_asset", "source", "market_id", "simulated_usd") VALUES
+      ('BTC', false, 'btc', 'market', 'bitcoin', 88000), ('test:BTC', true, 'btc', 'market', 'bitcoin', 88000)`);
+    for (const row of MARKET) {
+      await queryRunner.query(
+        `INSERT INTO "price_source" ("asset", "price_asset", "source", "market_id", "simulated_usd")
+         VALUES ($1::text, $1::text, 'market', $2, $3)`,
+        [...row],
+      );
+    }
+    for (const row of CONTRACT) {
+      await queryRunner.query(
+        `INSERT INTO "price_source" ("asset", "price_asset", "source", "contract_network", "contract_address",
+           "contract_decimals", "empty_price", "quote_asset", "simulated_usd")
+         VALUES ($1, $2, 'contract', 'Ethereum', $3, 18, $4, $5, $6)`,
+        [...row],
+      );
+    }
+    for (const asset of WITHOUT_SOURCE) {
+      await queryRunner.query(`INSERT INTO "price_source" ("asset") VALUES ($1)`, [asset]);
+    }
+  }
+
+  async down(queryRunner: QueryRunner): Promise<void> {
+    for (const table of ['price_quote', 'price_point']) {
+      await queryRunner.query(`DELETE FROM "${table}" WHERE "asset" IN (
+        SELECT "price_asset" FROM "price_source" WHERE "price_asset" <> 'btc')`);
+    }
+    await queryRunner.query(`DROP TABLE "price_request_day"`);
+    await queryRunner.query(`DROP TABLE "price_contract_quote"`);
+    await queryRunner.query(`DROP TABLE "price_source"`);
+  }
+}

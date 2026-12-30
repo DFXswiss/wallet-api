@@ -26,21 +26,62 @@ export type PriceSeriesRows = {
   syncedAt: Date;
 };
 
+/** Where the price of an asset comes from, a row of `price_source` (docs/asset-prices.md). */
+export type PriceSourceRow = {
+  /** The key of its rows in the price tables; null, like `source`, for an asset without a price source. */
+  priceAsset: string | null;
+  source: 'market' | 'contract' | null;
+  /** The asset a contract's answer is counted in. */
+  quoteAsset: string | null;
+  /** A test coin, which shows the price of the real one. */
+  testValue: boolean;
+};
+
+/** The newest answer of a price contract, as an exact decimal in its quote asset. */
+export type ContractQuoteRow = { price: string; sourceTime: Date; simulated: boolean };
+
 /**
  * Reads the prices that the sync service keeps in `price_quote` and `price_point` (docs/sync-migration-plan.md, step
- * 4). The endpoints only read these tables; the database role `wallet_api` may not write them. Built on the
- * DataSource, or on the query runner of a read snapshot (`readSnapshot`, used by `balance-history`).
+ * 4) and `price_contract_quote`, and the list of the priced assets, `price_source`. The endpoints only read these
+ * tables; the database role `wallet_api` may not write them. Built on the DataSource, or on the query runner of a read
+ * snapshot (`readSnapshot`, used by `balance-history`). `priceAsset` is the key of the price tables, Bitcoin's without
+ * one.
  */
 @Injectable()
 export class PriceStore {
   constructor(@Inject(DataSource) private readonly dataSource: Queryable) {}
 
-  async quotes(): Promise<PriceQuoteRow[]> {
+  /** The price source of an asset, or null when the asset is not listed for prices. */
+  async source(asset: string): Promise<PriceSourceRow | null> {
+    const [row]: {
+      price_asset: string | null;
+      source: PriceSourceRow['source'];
+      quote_asset: string | null;
+      test_value: boolean;
+    }[] = await this.dataSource.query(
+      `SELECT "price_asset", "source", "quote_asset", "test_value" FROM "price_source" WHERE "asset" = $1`,
+      [asset],
+    );
+    return row
+      ? { priceAsset: row.price_asset, source: row.source, quoteAsset: row.quote_asset, testValue: row.test_value }
+      : null;
+  }
+
+  /** The newest answer of the price contract of `priceAsset`, or null while none is stored. */
+  async contractQuote(priceAsset: string): Promise<ContractQuoteRow | null> {
+    const [row]: { price: string; source_time: Date; simulated: boolean }[] = await this.dataSource.query(
+      `SELECT "price"::text AS "price", "source_time", "simulated" FROM "price_contract_quote" WHERE "price_asset" = $1`,
+      [priceAsset],
+    );
+    return row ? { price: row.price, sourceTime: new Date(row.source_time), simulated: row.simulated } : null;
+  }
+
+  async quotes(priceAsset: string = PRICE_ASSET): Promise<PriceQuoteRow[]> {
     const rows: { currency: string; price: number; source_time: Date; synced_at: Date; simulated: boolean }[] =
       await this.dataSource.query(
         `SELECT "currency", "price", "source_time", "synced_at", "simulated" FROM "price_quote"
          WHERE "asset" = $1 ORDER BY "currency"`,
-        [PRICE_ASSET],
+        [priceAsset],
       );
     return rows.map((row) => ({
       currency: row.currency,
@@ -52,11 +93,15 @@ export class PriceStore {
   }
 
   /** The stored series of (currency, period), or null while the sync service has not written it. */
-  async series(currency: PriceCurrency, period: PricePeriod): Promise<PriceSeriesRows | null> {
+  async series(
+    currency: PriceCurrency,
+    period: PricePeriod,
+    priceAsset: string = PRICE_ASSET,
+  ): Promise<PriceSeriesRows | null> {
     const rows: { time: string | number; price: number; synced_at: Date }[] = await this.dataSource.query(
       `SELECT extract(epoch FROM "time")::bigint AS "time", "price", "synced_at" FROM "price_point"
        WHERE "asset" = $1 AND "currency" = $2 AND "resolution" = $3 ORDER BY "time"`,
-      [PRICE_ASSET, currency, period],
+      [priceAsset, currency, period],
     );
     if (rows.length === 0) {
       return null;

@@ -1,0 +1,196 @@
+import { Injectable } from '@nestjs/common';
+import { walletError } from '../common/wallet-error';
+import type { AssetPriceChangeDto, AssetPriceDto, AssetPriceHistoryDto, AssetPriceReason } from './asset-price.dto';
+import { PriceFreshness, priceFreshness } from './price-freshness';
+import { PERIOD_SECONDS, PriceHistoryPeriod, PricePoint, downsample, parseCurrency, parsePeriod } from './price-history';
+import {
+  CONTRACT_QUOTE_FRESH_MS,
+  PERIOD_FRESH_MS,
+  PriceCurrency,
+  QUOTE_FRESH_MS,
+  SOURCE_FRESH_MS,
+  SOURCE_OUTDATED_MS,
+} from './price-periods';
+import { ContractQuoteRow, PriceQuoteRow, PriceSourceRow, PriceStore } from './price.store';
+
+/** The keys `price_source` can hold; anything else is no asset and is not looked up. */
+const ASSET_KEY = /^(test:)?[A-Za-z0-9][A-Za-z0-9.]{0,15}$/;
+
+/** A history that starts at most this share of its period late covers the whole period: points are some steps apart. */
+const WHOLE_PERIOD_TOLERANCE = 1 / 50;
+
+export type CurrentAssetPrice = {
+  price: AssetPriceDto;
+  /** Seconds the answer may be cached; 0 unless the price is known. */
+  maxAgeSeconds: number;
+};
+
+export type AssetPriceHistory = {
+  history: AssetPriceHistoryDto;
+  /** The freshness of the series, or null without points. */
+  freshness: PriceFreshness | null;
+};
+
+/**
+ * The price and the price history of every asset listed in `price_source` (docs/asset-prices.md), from the database
+ * only. A price that is not known is null with its reason, never 0.
+ */
+@Injectable()
+export class AssetPriceService {
+  constructor(private readonly store: PriceStore) {}
+
+  /**
+   * The current price of one unit of `asset` in every currency. Every code that needs a current price of an asset reads
+   * it here. The current price of a real asset is `unknown` while only a simulated one is stored: an amount could be
+   * computed with it. Answers 404 `AssetNotFound` for an asset that is not listed.
+   */
+  async current(asset: string, now: number = Date.now()): Promise<CurrentAssetPrice> {
+    const listed = await this.listed(asset);
+    const { priceAsset, source, testValue } = listed;
+    const rows = priceAsset === null ? [] : await this.store.quotes(priceAsset);
+    const contract = priceAsset !== null && source === 'contract' ? await this.store.contractQuote(priceAsset) : null;
+    const contractPrice = this.contractPrice(listed, contract, now);
+
+    const allowed = rows.filter((row) => testValue || !row.simulated);
+    const usable = allowed.filter((row) => now - row.sourceTime.getTime() <= SOURCE_OUTDATED_MS);
+    const priceIn = (currency: PriceCurrency) => usable.find((row) => row.currency === currency)?.price ?? null;
+    // The times of the prices, or of those too old to be answered.
+    const timed = usable.length > 0 ? usable : allowed;
+    const syncedAt = oldest(timed.map((row) => row.syncedAt));
+    const sourceTime = oldest(timed.map((row) => row.sourceTime));
+
+    let maxAgeSeconds = 0;
+    let fresh = false;
+    if (usable.length > 0 && syncedAt !== null && sourceTime !== null) {
+      const synced = priceFreshness(syncedAt, source === 'contract' ? CONTRACT_QUOTE_FRESH_MS : QUOTE_FRESH_MS, now);
+      const traded = priceFreshness(sourceTime, SOURCE_FRESH_MS, now);
+      fresh = !synced.stale && !traded.stale;
+      maxAgeSeconds = fresh ? Math.min(synced.maxAgeSeconds, traded.maxAgeSeconds) : 0;
+    }
+    const reason = usable.length > 0 ? null : unknownReason(listed, rows, allowed, contractPrice !== null);
+    return {
+      price: {
+        asset,
+        state: reason !== null ? 'unknown' : fresh ? 'known' : 'stale',
+        reason,
+        source,
+        chf: priceIn('chf'),
+        eur: priceIn('eur'),
+        usd: priceIn('usd'),
+        contractPrice,
+        sourceTime: sourceTime?.toISOString() ?? null,
+        syncedAt: syncedAt?.toISOString() ?? null,
+        simulated: (usable.length > 0 ? usable : rows).some((row) => row.simulated),
+        testValue,
+      },
+      maxAgeSeconds,
+    };
+  }
+
+  /**
+   * The stored history of `asset`, downsampled, and its change from the first to the last stored point. A simulated
+   * history is answered and marked: a chart computes no amount. `simulated` follows the stored current price, whose
+   * source is that of the newest points.
+   */
+  async history(
+    asset: string,
+    rawCurrency: unknown,
+    rawPeriod: unknown,
+    now: number = Date.now(),
+  ): Promise<AssetPriceHistory> {
+    const currency = parseCurrency(rawCurrency);
+    const period = parsePeriod(rawPeriod);
+    const { priceAsset, source, testValue } = await this.listed(asset);
+    const base = { asset, currency, period, source, testValue };
+    const series = priceAsset === null ? null : await this.store.series(currency, period, priceAsset);
+    if (priceAsset === null || series === null) {
+      const reason = priceAsset === null ? 'no_source' : 'not_synced';
+      return {
+        history: { ...base, state: 'unknown', reason, points: [], change: null, simulated: false },
+        freshness: null,
+      };
+    }
+    const quotes = await this.store.quotes(priceAsset);
+    const freshness = priceFreshness(series.syncedAt, PERIOD_FRESH_MS[period], now);
+    return {
+      history: {
+        ...base,
+        state: freshness.stale ? 'stale' : 'known',
+        reason: null,
+        points: downsample(series.points),
+        change: changeOf(series.points, period, Math.floor(now / 1000)),
+        simulated: quotes.some((row) => row.simulated),
+      },
+      freshness,
+    };
+  }
+
+  private async listed(asset: string): Promise<PriceSourceRow> {
+    const listed = ASSET_KEY.test(asset) ? await this.store.source(asset) : null;
+    if (!listed) {
+      throw walletError(404, 'AssetNotFound');
+    }
+    return listed;
+  }
+
+  /** The answer of the contract in its quote asset, under the same rules as the prices in fiat. */
+  private contractPrice(
+    { quoteAsset, testValue }: PriceSourceRow,
+    contract: ContractQuoteRow | null,
+    now: number,
+  ): AssetPriceDto['contractPrice'] {
+    if (
+      contract === null ||
+      quoteAsset === null ||
+      (contract.simulated && !testValue) ||
+      now - contract.sourceTime.getTime() > SOURCE_OUTDATED_MS
+    ) {
+      return null;
+    }
+    return { price: contract.price, asset: quoteAsset };
+  }
+}
+
+const oldest = (times: readonly Date[]): Date | null =>
+  times.length > 0 ? new Date(Math.min(...times.map((time) => time.getTime()))) : null;
+
+/** Why no price can be answered: `rows` are the stored ones, `allowed` those that are not a withheld simulated price. */
+function unknownReason(
+  listed: PriceSourceRow,
+  rows: readonly PriceQuoteRow[],
+  allowed: readonly PriceQuoteRow[],
+  contractKnown: boolean,
+): AssetPriceReason {
+  if (listed.source === null) {
+    return 'no_source';
+  }
+  if (contractKnown) {
+    return 'quote_unknown';
+  }
+  if (rows.length === 0) {
+    return 'not_synced';
+  }
+  return allowed.length === 0 ? 'simulated' : 'outdated';
+}
+
+/** The change over a stored series (oldest first); null with fewer than two points. */
+export function changeOf(
+  points: readonly PricePoint[],
+  period: PriceHistoryPeriod,
+  nowSeconds: number,
+): AssetPriceChangeDto | null {
+  if (points.length < 2) {
+    return null;
+  }
+  const first = points[0];
+  const last = points[points.length - 1];
+  const length = PERIOD_SECONDS[period];
+  return {
+    // Without the digits only the binary subtraction adds.
+    absolute: Number((last.price - first.price).toPrecision(12)),
+    percent: Math.round((last.price / first.price - 1) * 10_000) / 100,
+    from: first.time,
+    to: last.time,
+    wholePeriod: length === null || first.time <= nowSeconds - length * (1 - WHOLE_PERIOD_TOLERANCE),
+  };
+}

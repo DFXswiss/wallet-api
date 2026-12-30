@@ -6,7 +6,9 @@ import type { Env } from '../config';
  *
  * - `WALLET_PRICE_URL`: the current price, a CoinGecko `simple/price` URL for `bitcoin`, for example
  *   `https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=chf,eur,usd&include_last_updated_at=true`.
- * - `WALLET_PRICE_HISTORY_URL`: the series, a CoinGecko `market_chart` URL template with `{currency}` and `{days}`.
+ *   The jobs put the ids of every market asset into `ids` (`quoteUrlOf`).
+ * - `WALLET_PRICE_HISTORY_URL`: the series, a CoinGecko `market_chart` URL template with `{currency}` and `{days}`. Its
+ *   path segment `/coins/bitcoin/` stands for the coin asked (`historyUrl`).
  * - `WALLET_PRICE_HOSTS`: the HTTPS hosts both may name, comma-separated.
  * - `WALLET_PRICE_PROXY_ORIGIN`: the origin of the internal price proxy (DFXswiss/pricing-proxy), for example
  *   `http://10.206.0.30:8080`. The proxy holds the CoinGecko key; the URLs may name this one origin over plain HTTP.
@@ -116,9 +118,37 @@ export function checkPriceUrl(value: string, name: string, access: PriceAccess):
   return url;
 }
 
-/** Fills `{currency}` and `{days}` into the history template. */
-export function historyUrl(template: string, currency: string, days: string): string {
-  return template.split('{currency}').join(currency).split('{days}').join(days);
+/** The id of Bitcoin at the source, and its place in both configured URLs. */
+export const BITCOIN_MARKET_ID = 'bitcoin';
+const HISTORY_COIN = `/coins/${BITCOIN_MARKET_ID}/`;
+const QUOTE_IDS = /([?&]ids=)[^&]*/;
+
+/** Whether both URLs name the coin at the place the jobs put another one; else they serve Bitcoin only. */
+export function servesEveryCoin(config: PriceSyncConfig): boolean {
+  return QUOTE_IDS.test(config.quoteUrl.search) && config.historyTemplate.includes(HISTORY_COIN);
+}
+
+/** The quote URL with `ids` naming the coins `marketIds`; the rest of the URL stays as configured. */
+export function quoteUrlOf(url: URL, marketIds: readonly string[]): URL {
+  const asked = new URL(url);
+  asked.search = asked.search.replace(QUOTE_IDS, (_match, name: string) => name + marketIds.join(','));
+  return asked;
+}
+
+/** Fills `{currency}` and `{days}` into the history template; the coin takes the place of `/coins/bitcoin/`. */
+export function historyUrl(
+  template: string,
+  currency: string,
+  days: string,
+  marketId: string = BITCOIN_MARKET_ID,
+): string {
+  return template
+    .split(HISTORY_COIN)
+    .join(`/coins/${marketId}/`)
+    .split('{currency}')
+    .join(currency)
+    .split('{days}')
+    .join(days);
 }
 
 /**

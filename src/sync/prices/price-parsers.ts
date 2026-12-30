@@ -22,21 +22,29 @@ function isPrice(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value > 0;
 }
 
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
 /**
- * A CoinGecko `simple/price` answer for `bitcoin`: `{ "bitcoin": { "chf": 72514.31, ..., "last_updated_at": 1764288000 } }`.
- * Keeps the currencies of the wallet that the answer has; at least one is required. A known currency with a value that
- * is not a positive number makes the whole answer malformed, so no half-checked price is stored.
+ * The prices of the coin `marketId` in a CoinGecko `simple/price` answer, which has one entry per coin asked:
+ * `{ "bitcoin": { "chf": 72514.31, ..., "last_updated_at": 1764288000 }, "ethereum": { ... } }`. Null when the answer
+ * has no price of the coin: no entry, or no currency of the wallet with a price in it. A currency with a value that is
+ * neither null nor a positive number makes the prices of this coin malformed, so no half-checked price is stored.
  */
-export function parseSimplePrice(body: unknown): ParsedQuotes {
-  const coin =
-    body && typeof body === 'object' && !Array.isArray(body) ? (body as Record<string, unknown>).bitcoin : undefined;
-  if (!coin || typeof coin !== 'object' || Array.isArray(coin)) {
+export function parseSimplePrice(body: unknown, marketId: string): ParsedQuotes | null {
+  if (!isRecord(body)) {
     malformed('price answer');
   }
-  const record = coin as Record<string, unknown>;
+  if (!Object.hasOwn(body, marketId)) {
+    return null;
+  }
+  const record = body[marketId];
+  if (!isRecord(record)) {
+    malformed('price answer');
+  }
   const quotes: Quote[] = [];
   for (const currency of PRICE_CURRENCIES) {
-    if (!Object.hasOwn(record, currency)) {
+    if (!Object.hasOwn(record, currency) || record[currency] === null) {
       continue;
     }
     const price = record[currency];
@@ -46,7 +54,7 @@ export function parseSimplePrice(body: unknown): ParsedQuotes {
     quotes.push({ currency, price });
   }
   if (quotes.length === 0) {
-    malformed('price answer');
+    return null;
   }
   const updated = record.last_updated_at;
   let sourceTime: Date | null = null;
@@ -61,15 +69,16 @@ export function parseSimplePrice(body: unknown): ParsedQuotes {
 
 /**
  * A CoinGecko `market_chart` answer, `{ "prices": [[<unix ms>, <price>], ...] }`, as points in Unix seconds, oldest
- * first, one per second (the later entry wins). Any malformed entry, a price that is not a positive finite number, or
- * an empty series makes the whole answer malformed: no partial series is stored.
+ * first, one per second (the later entry wins). Any malformed entry or a price that is not a positive finite number
+ * makes the whole answer malformed: no partial series is stored. So does an empty series, unless `mayBeEmpty`: the
+ * source has no points of a coin without trades in the period.
  */
-export function parseMarketChart(body: unknown): SeriesPoint[] {
-  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+export function parseMarketChart(body: unknown, mayBeEmpty = false): SeriesPoint[] {
+  if (!isRecord(body)) {
     malformed('price history');
   }
-  const prices = (body as Record<string, unknown>).prices;
-  if (!Array.isArray(prices) || prices.length === 0) {
+  const prices = body.prices;
+  if (!Array.isArray(prices) || (prices.length === 0 && !mayBeEmpty)) {
     malformed('price history');
   }
   const bySecond = new Map<number, number>();
