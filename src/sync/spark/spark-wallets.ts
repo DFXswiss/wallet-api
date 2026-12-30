@@ -333,8 +333,9 @@ type Wallet = {
   balanceSats?: number;
   /**
    * True while something may be stored that `balanceOrPaymentsChanged` was not called for yet: from the open (what an
-   * earlier open stored last is not known), from a publish, which stores its payment outside a sync, and from the start
-   * of a store step, so one that fails halfway is made up for by the next. False once a sync has stored everything.
+   * earlier open stored last is not known), from a publish, which may store a payment outside a sync, and from right
+   * before a sync stores its payments, so one that fails from there on is made up for by the next. False once a sync has
+   * stored its payments and the balance.
    */
   unreported: boolean;
   /** The signer calls of the step of a send that runs now; undefined while no such step runs. */
@@ -391,7 +392,7 @@ export type SparkWalletsDependencies = {
    * Called after a sync that changed the stored balance (the first one included) or a stored payment, once the payments
    * and the balance are stored: the total and the history of the account can be computed again (the jobs `portfolio`
    * and `history.match`). A sync that finds nothing changed calls it as well while something may have been stored
-   * before that was not reported (`unreported`): after an open, a publish, or a store step that failed.
+   * before that was not reported (`unreported`): after an open, a publish, or a sync that failed while it stored.
    */
   balanceOrPaymentsChanged?: () => void;
   now?: () => number;
@@ -1714,7 +1715,7 @@ export class SparkWallets {
     }
     // The signature is in: a sync no longer waits for it, only for this publish (which runs before it).
     wallet.signWait.delete(request.id);
-    // The payment is stored here, so the next sync finds it stored already; it reports it all the same.
+    // A payment may be stored below, which the next sync would then find unchanged; it reports it all the same.
     wallet.unreported = true;
     this.timeSigning(wallet);
     try {
