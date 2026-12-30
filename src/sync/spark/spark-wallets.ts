@@ -390,8 +390,8 @@ export type SparkWalletsDependencies = {
   /**
    * Called after a sync that changed the stored balance (the first one included) or a stored payment, once the payments
    * and the balance are stored: the total and the history of the account can be computed again (the jobs `portfolio`
-   * and `history.match`). A sync that finds nothing changed calls it as well while something stored before was not
-   * reported (`unreported`): after an open, a publish, or a store step that failed.
+   * and `history.match`). A sync that finds nothing changed calls it as well while something may have been stored
+   * before that was not reported (`unreported`): after an open, a publish, or a store step that failed.
    */
   balanceOrPaymentsChanged?: () => void;
   now?: () => number;
@@ -1083,7 +1083,7 @@ export class SparkWallets {
    * that ran between the claim and this step is safe: everything here is read from the SDK now, so the payments of that
    * send are among those stored, `settleSends` runs after them as before, and the balance is the one after the send.
    * Once all of it is stored, `balanceOrPaymentsChanged` is called when the balance or a payment changed. A payment can
-   * change without the balance: a pending send that becomes final took its amount from the balance before, but only now
+   * change without the balance: a pending send that becomes completed took its amount from the balance before, but only now
    * shows as completed in the history and counts in the ledger of the portfolio.
    * Logs the sync once it changed the balance, or waited or took `SPARK_SYNC_LOG_MS` or longer (no amounts).
    */
