@@ -69,6 +69,27 @@ Check every pull request for each of these points; each one that is not met is a
    OpenCryptoPay callback is the one the device builds from the scanned link.
 9. A document that contradicts the rule is corrected in the same pull request.
 
+## Every event in under one second, event-based
+
+The rule is in CONTRIBUTING.md,
+["Hard rule: every event reaches the user in under one second, event-based"](CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based).
+Ask of every diff: **does it add or change a path by which an event the user sees reaches the system or the user, and is
+that path a cron job, a timer or a polling loop instead of an event?** If yes, it is a blocking defect, never a hint, and
+an existing path of the same kind is no precedent. Each of these is a blocking defect as well:
+
+1. A path added or changed by the diff that stores a change the user sees and does not tell the open app at once over
+   `GET /v1/wallet/events`, or that leaves the sync service to find a request at its next interval instead of waking it
+   with a `NOTIFY`.
+2. A reload that only reads what was stored last, or that does not show that the comparison is running.
+3. A subscription or stream that does not reconnect by itself or does not catch up at once on what was missed.
+4. A periodic comparison without an event path beside it, or one that does not log an event it finds as a defect of the
+   event path.
+5. A source called one without events while the pull request does not name the source, the evidence and the fastest
+   possible way, or while the owner has not decided.
+
+A diff that only touches a file with an existing violation, without adding or changing such a path, is not blocked by
+it; name the violation as a defect to be repaired.
+
 ## Every API call within the maximum of its endpoint
 
 The rule is defined in the A38 method, chapter

@@ -15,6 +15,22 @@ document describes how it is built and run; the migration in steps is [sync-migr
   second instance would write the same rows again (the writes are idempotent) and only double the load. There is no
   leader election between instances.
 
+**Hard rule on events.** An event the user sees comes in by a subscription, a stream, a webhook or a database
+notification and is passed on at once; the interval of a job is only the safety net beside it
+([CONTRIBUTING.md](../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)). The
+subscriptions of the Bitcoin address sync and the `NOTIFY` that wakes the broadcaster follow it. The sections below
+describe the intervals as they are today. These paths are defects against the rule, to be repaired and never copied:
+
+- jobs whose interval is the only or the usual way an event comes in: `dfx.links`, `history.match`, `dfx.fiat-balances`,
+  `dfx.fiat-rates`, the prices, the portfolio, the Bitcoin fees, `spark.incoming`, `spark.sync`, and the job of the
+  Waystone regtest node;
+- a newly requested Bitcoin address, which no `NOTIFY` announces, and the status of an outgoing Bitcoin payment, which
+  follows a change of the chain only with the next run of the broadcaster;
+- the Spark tables, whose changes send no notification to the open app;
+- every safety net that does not log an event it finds as a defect of the event path.
+
+The pull request that repairs a path removes it from this list.
+
 ## Database roles
 
 Two group roles without login (`src/database/database-roles.ts`). **They must exist before the migration

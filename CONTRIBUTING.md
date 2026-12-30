@@ -27,6 +27,40 @@ in `test/architecture/known-violations.ts`: the check passes with them, fails on
 and fails on every listed one that is gone, so each step of [docs/sync-migration-plan.md](docs/sync-migration-plan.md)
 removes its entries. Nothing may be added to that list.
 
+## Hard rule: every event reaches the user in under one second, event-based
+
+This rule is binding for every change in this repository. It has no silent exceptions.
+
+1. **Instant experience.** Whatever happens that concerns what the user sees (a transaction, a new status of a
+   transaction, a balance, a message, an approval) is visible in the open app in less than 1 second after our systems
+   can know of it.
+2. **Event-based from end to end.** The source reports the event (subscription, stream, webhook, database
+   notification), the service passes it on at once, and the app receives it over an open connection (for example
+   server-sent events or a WebSocket) and shows it.
+3. **Forbidden.** A cron job, a timer or a polling loop is never the way a real event, such as a new transaction or a
+   status change, reaches the system or the user. A comparison once a minute is never good enough, and neither is a
+   shorter interval chosen in place of an available event.
+4. **Reload is a real comparison.** The user can ask for the current state at any time. Reload triggers a real
+   comparison with the source at once, not only a read of what was stored last, and shows that it is running until the
+   result is there.
+5. **Reconnect and catch up.** A lost connection reconnects by itself and catches up on what was missed at once.
+6. **A periodic comparison is only a safety net.** It may exist only in addition, to find events that were lost. It
+   never replaces the event path, a user never depends on it, and every event it finds is logged as a defect of the
+   event path.
+7. **A source without events is no silent exception.** When a source demonstrably offers no events, the pull request
+   names the source, the evidence and the fastest possible way, and the owner decides before the merge.
+8. **Existing violations are defects.** Existing code that breaks this rule is a defect to be repaired, not a
+   precedent. A new or changed path that breaks it is a blocking defect in every review.
+
+**What this means in this repository.** wallet-api is a service with an API, and its sync service is the only part that
+reaches a source. The sync service subscribes to its sources and stores an event at once; the database notifies
+wallet-api in the same transaction; wallet-api passes it on over the open connection it offers to the app,
+`GET /v1/wallet/events` ([README.md](README.md#live-events)). An endpoint that needs work of the sync service, a reload
+included, writes its request row and wakes the sync service with a `NOTIFY`; it never calls a source itself. The existing
+rules stay in force: the architecture rule above, the authority of the app, the connections that are allowed, and the
+maximum response time of every endpoint. An event stream is opened only through the API the app may use, so the app
+never connects to a provider or to the sync service for it.
+
 ## Affected tests and response times
 
 The rule is defined once, in DFXswiss/agent: [What a pull request tests and measures](https://github.com/DFXswiss/agent/blob/develop/images/harness/RULES.md#what-a-pull-request-tests-and-measures).

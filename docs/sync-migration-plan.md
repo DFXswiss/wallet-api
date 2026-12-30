@@ -159,7 +159,10 @@ older data is answered with its `syncedAt` and marked stale, or refused where mo
 - **Database.** The same Postgres database. Two roles: `wallet_api` and `wallet_sync`. `wallet_sync` writes the synced
   rows, the status columns and its own `btc_probe_turn`; `wallet_api` writes requests (watched addresses, lookups, outgoing transactions) and
   reads everything except the sync service's own `btc_probe_turn`. The grants make a write of the wrong side fail.
-- **Wake-up.** Endpoints send `NOTIFY` on new requests; jobs also poll, so a lost notification only delays.
+- **Wake-up.** Endpoints send `NOTIFY` on new requests. The interval of a job is only the safety net for a lost
+  notification, never the way a request or an event arrives
+  ([CONTRIBUTING.md](../CONTRIBUTING.md#hard-rule-every-event-reaches-the-user-in-under-one-second-event-based)); a request
+  that sends no `NOTIFY` yet is a defect ([sync-service.md](sync-service.md), "Process").
 - **Chain source.** For Bitcoin one Electrum client against DFX's own Electrum index, for everything: tip and headers,
   `blockchain.scripthash.*` with subscriptions, transactions, fees, and broadcast (2.2). No RPC client for Bitcoin
   Core. For EVM an external RPC provider (D2 in 2.5). Nothing in wallet-api or in the clients depends on which servers
