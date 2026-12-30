@@ -203,7 +203,9 @@ staff member opened every page of the app: the app called only `GET /v1/wallet/c
   another measurement of that day `prepare` with 20,000 coins took up to 2,020.9 ms on `develop`. A later one recorded
   what the slowest requests with the device accounts spent their time on: 1,865.1 ms, of it 1,841.2 ms
   `spendableOutputs`; and 1,252.5 ms, of it 535.8 ms its COMMIT, while the sync stored its coins and the disk was busy
-  for 555 ms with 206 MiB (the WAL flush of issue #250; the request holds the row of the address as long). With the
+  for 555 ms with 206 MiB (the WAL flush of issue #250; the request holds the row of the address as long). On
+  `develop` such a COMMIT took up to 388.9 ms. A sync writes 13 to 18 % more WAL with the device accounts, because each
+  coin carries its key: 96.6 instead of 85.6 MiB for 20,000 new coins, 51 instead of 43 MiB for known ones. With the
   `importId` of a device account `prepare` reads at most 1,000 coins. No pull request repairs it yet.
 
 - Known violations: `POST /v1/wallet/wallets/descriptor` of a key whose addresses the service knows from earlier, when
