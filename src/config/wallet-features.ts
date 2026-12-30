@@ -1,6 +1,7 @@
 import { WalletErrors } from '../common/wallet-error';
 import type { WalletEnvironment } from './environment';
 import { ENVIRONMENT_CONFIGS } from './environments';
+import type { WalletFamily } from './wallet-families';
 
 // The features of wallet-api that are deployed switched off until they are released, one boolean switch each:
 // - `assetList`: `GET /v1/wallet/assets`, the central registry of networks and assets (README.md, "Assets").
@@ -20,6 +21,9 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 //   check of `feeRateSatPerVb` in `POST /v1/wallet/bitcoin/:blockchain/prepare` (422 `FeeRateOutOfRange`, and
 //   `feeRateLimits` in its answer; README.md, "GET fees" and "POST prepare"); while off, both routes answer as before
 //   the feature (BitcoinSendService.prepare, ChainService.fees).
+// - `dEUROFrankencoin`: the native exchange of ZCHF, FPS and WFPS and the dEURO savings, both on Ethereum mainnet
+//   (README.md, "Features"). It takes effect only together with the wallet family `evm`: while the family is off, the
+//   switch changes nothing.
 // - `destinationCheck`: `POST /v1/wallet/destination`, what the text of a QR code, a paste or a manual entry is and
 //   which family pays it (README.md, "Destination").
 // - `dfxHistory`: the DFX account link and the merged history of chain and DFX business transactions
@@ -107,9 +111,9 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 //
 // Every environment file sets every switch to `true` or `false`; a missing switch, another value, or an unknown key
 // stops boot. While a feature is off, its routes answer 403 `WalletFeatureDisabled` before any other work
-// (WalletFeatureGuard). `GET /v1/wallet/config` answers every switch under `features`, `emailPasswordLogin` as its
-// effective state (`effectiveWalletFeatures`: `true` only while it and `passwordWallet` are on and the two secrets of
-// the e-mail login are set).
+// (WalletFeatureGuard). `GET /v1/wallet/config` answers every switch under `features`, two of them as their effective
+// state (`effectiveWalletFeatures`): `emailPasswordLogin` is `true` only while it and `passwordWallet` are on and the
+// two secrets of the e-mail login are set, `dEUROFrankencoin` only while it and the wallet family `evm` are on.
 export const WALLET_FEATURES = [
   'assetList',
   'bitcoinCancel',
@@ -117,6 +121,7 @@ export const WALLET_FEATURES = [
   'businessReceipts',
   'chainReceipts',
   'customFeeRate',
+  'dEUROFrankencoin',
   'destinationCheck',
   'dfxHistory',
   'dfxSwap',
@@ -181,19 +186,22 @@ export function readWalletFeatures(environment: WalletEnvironment): WalletFeatur
 }
 
 /**
- * `features` of GET /v1/wallet/config: every switch as it is, except `emailPasswordLogin`, which is reported as its
- * effective state, so a client that reads only this answer (the app; a wallet feature has no switch of its own there,
- * absent counts as off) never offers an e-mail login the routes refuse. Other features that need a further switch
- * (`walletNames`, `businessReceipts`) are reported as their own switch. `emailPasswordLogin` is true only while its routes
- * work: its switch and `passwordWallet` are on and the two secrets of the e-mail login are set
+ * `features` of GET /v1/wallet/config: every switch as it is, except `emailPasswordLogin` and `dEUROFrankencoin`, which
+ * are reported as their effective state, so a client that reads only this answer (the app; a wallet feature has no
+ * switch of its own there, absent counts as off) never offers what the service refuses. Other features that need a
+ * further switch (`walletNames`, `businessReceipts`) are reported as their own switch. `emailPasswordLogin` is true only
+ * while its routes work: its switch and `passwordWallet` are on and the two secrets of the e-mail login are set
  * (`emailLoginConfigured`); otherwise they answer 403 `WalletFeatureDisabled` or 503 `EmailLoginNotConfigured`.
+ * `dEUROFrankencoin` is true only while its switch and the wallet family `evm` are on.
  */
 export function effectiveWalletFeatures(
   switches: Record<WalletFeature, boolean>,
   emailLoginConfigured: boolean,
+  families: Readonly<Record<WalletFamily, boolean>>,
 ): Record<WalletFeature, boolean> {
   return {
     ...switches,
+    dEUROFrankencoin: switches.dEUROFrankencoin && families.evm,
     emailPasswordLogin: switches.emailPasswordLogin && switches.passwordWallet && emailLoginConfigured,
   };
 }

@@ -36,7 +36,7 @@ function allFeatures(flag: boolean): Record<WalletFeature, boolean> {
 }
 
 describe('wallet feature configuration', () => {
-  it('knows exactly the twenty-eight wallet features, in alphabetical order', () => {
+  it('knows exactly these wallet features', () => {
     expect([...WALLET_FEATURES]).toEqual([
       'assetList',
       'bitcoinCancel',
@@ -44,6 +44,7 @@ describe('wallet feature configuration', () => {
       'businessReceipts',
       'chainReceipts',
       'customFeeRate',
+      'dEUROFrankencoin',
       'destinationCheck',
       'dfxHistory',
       'dfxSwap',
@@ -74,6 +75,7 @@ describe('wallet feature configuration', () => {
     expect(isWalletFeature('businessReceipts')).toBe(true);
     expect(isWalletFeature('chainReceipts')).toBe(true);
     expect(isWalletFeature('customFeeRate')).toBe(true);
+    expect(isWalletFeature('dEUROFrankencoin')).toBe(true);
     expect(isWalletFeature('destinationCheck')).toBe(true);
     expect(isWalletFeature('dfxHistory')).toBe(true);
     expect(isWalletFeature('dfxSwap')).toBe(true);
