@@ -560,9 +560,9 @@ of it for the chart, so that `GET /v1/wallet/portfolio` and `GET /v1/wallet/port
 job, the tables stay as they are, and the routes answer 403. It reads only the database: the Bitcoin rows the chain
 sync keeps and the prices of the price jobs. `SYNC_PORTFOLIO_INTERVAL_SECONDS` (optional, 5 to 30, default 30) is
 the pause between two runs of the job `portfolio`; at most 30, because the routes answer an account `stale` after 2
-minutes without a look of the job, which allows four missed runs. The job also runs at once after a sync of a
-Spark wallet that changed its stored balance (the first one, until which the total of a new wallet is unknown, included)
-or a stored payment ("Order of work" below).
+minutes without a look of the job, which allows four missed runs. A sync of a Spark wallet that changed its
+stored balance (the first one, until which the total of a new wallet is unknown, included) or a stored payment also
+requests a run ("Order of work" below).
 
 Tables (migration `1798800000000-PortfolioHistory`; only the sync service writes them, wallet-api reads them):
 
@@ -891,7 +891,10 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
   new wallet is `syncing`, waited behind it. A sync that becomes due while the register runs waits until it ends. Once
   a sync has stored its payments and then its balance, and the balance (the first one of an account included) or a
   payment changed, it requests the jobs `portfolio` and `history.match` at the same point; each that is on runs at once,
-  or right after its current run, and ends on its own; one that is switched off does not run. Their intervals stay the fallback. A payment counts as changed when it is new or its status, fee or details
+  or right after its current run, and ends on its own; one that is switched off does not run. Their intervals stay the fallback. An
+  extra run writes what a run by the interval writes: two updates of its row in `sync_job_state`, and `checked_at` of
+  every account found current (`portfolio`) or the state of up to 50 due accounts (`history.match`); requests during a
+  run become one more run, so the length of a run bounds their number. A payment counts as changed when it is new or its status, fee or details
   changed, also with the same balance: a pending send that becomes completed changes its entry of the history and the
   ledger of the graph. The first sync that stores all of this after a wallet opened requests both jobs also when it finds
   nothing changed, since the balance stored before is not known then, and so does the first such sync after a publish or
@@ -1258,8 +1261,8 @@ again.
 | `dfx.links`     | 10 s     | First the unlinked accounts (`revoking`): revokes the credential at the DFX API (`DELETE /v1/historyGrant/current`), then deletes it and the account's DFX rows. Then up to 20 due links (`active`): reads `GET /v1/historyGrant/transactions` with the credential (header `DFX-HISTORY-TOKEN`) and replaces the account's `dfx_transaction` rows in one transaction. |
 | `history.match` | 10 s     | Up to 50 due accounts: reads the account's chain transactions, DFX rows and addresses on one snapshot, keeps only the DFX rows of the wallet (README.md "Which DFX transactions are the wallet's"), and replaces its `wallet_history_entry` rows when the result changed.                                                                                             |
 
-- **At once.** A run of `dfx.links` that changed something requests a run of `history.match`, and so does a sync of a
-  Spark wallet that changed its stored balance or a stored payment ("Order of work" above). It runs at once, or right
+- **At once.** A run of `dfx.links` that ended a link or saved its history requests a run of `history.match`, and so
+  does a sync of a Spark wallet that changed its stored balance or a stored payment ("Order of work" above). It runs at once, or right
   after its current run.
 - **Schedule.** A link is read again after 30 s while one of its business transactions created within the last day is
   open, else after 5 minutes (an unassigned deposit, or a transaction that waits longer, for KYC for example).

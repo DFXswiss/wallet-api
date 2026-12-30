@@ -1715,7 +1715,8 @@ export class SparkWallets {
     }
     // The signature is in: a sync no longer waits for it, only for this publish (which runs before it).
     wallet.signWait.delete(request.id);
-    // A payment may be stored below, which the next sync would then find unchanged; it reports it all the same.
+    // A payment may be stored below that a later sync finds unchanged; the first sync that stores its payments and the
+    // balance reports in either case.
     wallet.unreported = true;
     this.timeSigning(wallet);
     try {
