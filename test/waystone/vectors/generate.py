@@ -241,31 +241,30 @@ def spend(name, key, hash_type=1, tree=False, annex=None, other_annex=None):
     }
 
 
-def wallet_payment(key):
-    """The payment of the live path: two inputs of the wallet's triple key, one payment, the change, SIGHASH_ALL."""
+def wallet_payment(key, coins, amount):
+    """A payment of the live path: inputs of the wallet's triple key, one payment, the change, SIGHASH_ALL."""
     script = push(key.public) + b"\xac"
     own = script_pubkey(leaf_hash(script))
     destination = script_pubkey(leaf_hash(b"\x51"))
-    coins = [("11" * 32, 0, 20000), ("22" * 32, 1, 15000)]
-    amount = 25000
+    total = sum(sats for _, _, sats in coins)
 
     def build(fee):
         return {
             "version": 2,
             "inputs": [(bytes.fromhex(txid)[::-1], vout, 0xFFFFFFFD) for txid, vout, _ in coins],
-            "outputs": [(amount, destination), (35000 - amount - fee, own)],
+            "outputs": [(amount, destination), (total - amount - fee, own)],
             "lock_time": 0,
         }
 
     # The fee is the virtual size, 1 sat/vB: from the real serialization with a witness of the known sizes.
-    sized = [[bytes(5973), script, b"\xc2"]] * 2
+    sized = [[bytes(5973), script, b"\xc2"]] * len(coins)
     weight = 3 * len(serialize(build(0))) + len(serialize(build(0), sized))
     fee = (weight + 3) // 4
     tx = build(fee)
     prevouts = [(sats, own) for _, _, sats in coins]
     witnesses = []
-    for index in range(2):
-        message = signature_message(tx, prevouts, [None, None], index, 1, script, b"", key.public)
+    for index in range(len(coins)):
+        message = signature_message(tx, prevouts, [None] * len(coins), index, 1, script, b"", key.public)
         witnesses.append([key.sign(tagged("TapSighash", b"\x01" + message)) + b"\x01", script, b"\xc2"])
     assert [len(element) for element in witnesses[0]] == [5973, 150, 1]
     return {
@@ -275,11 +274,44 @@ def wallet_payment(key):
         "utxos": [{"txid": txid, "vout": vout, "amountSats": sats} for txid, vout, sats in coins],
         "amountSats": amount,
         "feeSats": fee,
-        "changeSats": 35000 - amount - fee,
+        "changeSats": total - amount - fee,
         "unsignedTx": serialize(tx).hex(),
         "signedTx": serialize(tx, witnesses).hex(),
         "txid": sha256(sha256(serialize(tx)))[::-1].hex(),
         "wtxid": sha256(sha256(serialize(tx, witnesses)))[::-1].hex(),
+    }
+
+
+def synthetic_spend(key):
+    """The answer of POST /v1/wallet/waystone/regtest/prepare for a key (README.md, "Waystone regtest experiment")."""
+    scripts = [push(key.public) + b"\xac", b"\x02\x90\x00\xb2\x75" + push(key.public) + b"\xac"]
+    hashes = [leaf_hash(script) for script in scripts]
+    root = branch(*hashes)
+    own = script_pubkey(root)
+    tx = {
+        "version": 2,
+        "inputs": [(sha256(b"dfx.swiss/waystone-regtest/synthetic-prevout/v1" + root), 0, 0xFFFFFFFD)],
+        "outputs": [(99000, own), (0, b"\x6a\x1fdfx-waystone-regtest-experiment")],
+        "lock_time": 0,
+    }
+    message = signature_message(tx, [(100000, own)], [None], 0, 1, scripts[0], hashes[1], key.public)
+    sig_hash = tagged("TapSighash", b"\x01" + message)
+    return {
+        "publicKey": key.public.hex(),
+        "leaves": [
+            {
+                "leafVersion": 0xC2,
+                "script": script.hex(),
+                "leafHash": hashes[index].hex(),
+                "controlBlock": "c2" + hashes[1 - index].hex(),
+            }
+            for index, script in enumerate(scripts)
+        ],
+        "merkleRoot": root.hex(),
+        "scriptPubKey": own.hex(),
+        "unsignedTx": serialize(tx).hex(),
+        "sigHash": sig_hash.hex(),
+        "signature": (key.sign(sig_hash) + b"\x01").hex(),
     }
 
 
@@ -346,5 +378,14 @@ spends = [
     spend("all three, SHRINCS stateful, ALL", triple_stateful),
     spend("all three, SHRINCS stateless, ALL, two leaves", triple, tree=True),
 ]
-write("wayscript.json", {"spends": spends, "walletPayment": wallet_payment(triple)})
+write(
+    "wayscript.json",
+    {
+        "spends": spends,
+        "walletPayment": wallet_payment(triple, [("11" * 32, 0, 20000), ("22" * 32, 1, 15000)], 25000),
+        # Eight inputs, the most one payment has; 11000 sats and the fee need every one of them.
+        "largestPayment": wallet_payment(triple, [(f"{index:02x}" * 32, 0, 3000) for index in range(1, 9)], 11000),
+        "syntheticSpend": synthetic_spend(triple),
+    },
+)
 print("wayscript.json", flush=True)

@@ -32,8 +32,5 @@ export const WAYSTONE_DRAFTS = {
  */
 export const WAYSTONE_RULES_VERSION = 3;
 
-/** The generation of every row of the first chain, also of the demo keys of generation 1 that shared it. */
-export const WAYSTONE_EARLIER_RULES_VERSION = 2;
-
 /** The genesis block of the chain of generation 3. The first chain had the standard regtest genesis block. */
 export const WAYSTONE_GENESIS_HASH = '4afd0e6341011a3e8157a2d3f29bda85344e8e16a7037236317e07e515b6f87a';
