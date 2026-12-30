@@ -117,6 +117,13 @@ describe('Spark live events and refresh on Postgres', () => {
       expect(await notified(() => store.setIncoming(A, { count: 1, sats: 700 }))).toEqual([]);
       // Claimed: the balance and what waits change in one statement, so the wallet never shows the sats twice.
       expect(await notified(() => ready(3200))).toEqual(SPARK);
+      await store.setIncoming(A, { count: 2, sats: 100 });
+      expect(await notified(() => store.setClaimed(A, { count: 1, sats: 40 }, 3260))).toEqual(SPARK);
+      expect(await endpoints.walletState(A)).toMatchObject({
+        balanceSats: 3260,
+        incoming: { count: 1, amountSats: 40 },
+      });
+      expect(await notified(() => store.setClaimed(A, null, 3300))).toEqual(SPARK);
       expect(await notified(() => store.setBalance(A, 2600))).toEqual(SPARK);
       expect(await notified(() => store.setBalance(A, 2600))).toEqual([]);
       expect(await notified(() => store.setWalletState(A, { status: 'ready', errorCode: 'claim-leaf-limit' }))).toEqual(

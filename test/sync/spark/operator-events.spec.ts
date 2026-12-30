@@ -257,7 +257,7 @@ describe('EventStream', () => {
       RECONNECT_MS,
       2 * RECONNECT_MS,
       4 * RECONNECT_MS,
-      32 * RECONNECT_MS,
+      RECONNECT_MAX_MS,
       RECONNECT_MAX_MS,
       RECONNECT_MAX_MS,
     ]);

@@ -165,6 +165,16 @@ export class SparkSyncStore {
     );
   }
 
+  /** Stores that a waiting transfer was claimed: what still waits and the balance with it, in one statement. */
+  async setClaimed(accountId: string, incoming: Incoming | null, balanceSats: number): Promise<void> {
+    await this.db.query(
+      `UPDATE "spark_wallet_state"
+       SET "incoming_count" = $2, "incoming_sats" = $3, "balance_sats" = $4, "updated_at" = now()
+       WHERE "wallet_account_id" = $1 AND "status" = 'ready'`,
+      [accountId, incoming?.count ?? null, incoming?.sats ?? null, balanceSats],
+    );
+  }
+
   /**
    * Stores a payment that leaves the wallet as an event names it, before a sync reads it from the SDK. Amount and fee
    * come from the account's own send of that transfer when there is one; for a payment another wallet with the same seed

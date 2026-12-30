@@ -881,14 +881,17 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
     with the sync.
   - **Break.** The coordinator sends a heartbeat every 5 seconds; a stream silent for 12 seconds counts as broken. A
     stream that had lasted 30 seconds is opened again at once, the next attempts wait 250 ms, then twice as long each
-    time, at most 10 seconds, and at least 30 seconds after an answer that calls are limited. The stream outlives the
+    time, at most 2 seconds, and at least 30 seconds after an answer that calls are limited. The stream outlives the
     token it was opened with. `spark events lost` (with a code) and `spark events connected again` say when; without a
     valid operator session a sync is queued, with which the SDK logs in.
   - **Gaps.** Checks and periodic syncs are only the safety net. When a sync finds a payment or a balance that no event
     had named, although the stream had been open since before the sync before, it logs `spark event gap` with the
     account, `found` (`payment` or `balance`) and `count`, without ids and amounts: a defect to look into.
-  - **No event.** When another wallet with the same seed claims a transfer, the operators send none. The next check sees
-    that the transfer no longer waits, and the quick comparison stores the balance; a sync adds the payment.
+  - **No event.** The operators send none when a claim ends, neither one of this service nor one of another wallet with
+    the same seed. While a transfer waits, the coordinator is therefore asked whether it still does, 500 ms after each
+    answer and at most 60 times after the last arrival. Once it does not, and the balance the coordinator answers
+    contains its sats, balance and `incoming` are stored in one statement; the sync adds the payment. After those
+    questions, and when one is not answered, the checks and the syncs tell.
   - **Without a stream.** With a directory as `SPARK_STORAGE` there is no operator session to read and no stream; every
     change is then found by `spark.sync`.
 - **Refresh.** `POST /v1/wallet/spark/refresh` inserts a row `running` into `spark_refresh` and notifies

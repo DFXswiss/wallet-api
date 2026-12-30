@@ -17,8 +17,10 @@ import { encodeSparkValue } from '../../../src/sync/spark/spark-codec';
 import type { SparkSyncConfig } from '../../../src/sync/spark/spark-config';
 import type { SendRequest, SparkSyncStore } from '../../../src/sync/spark/spark-store';
 import {
+  CLAIM_FOLLOW_MS,
   LeafLimitError,
   MAX_ANNOUNCED,
+  MAX_CLAIM_FOLLOWS,
   NAMED_REFUSALS,
   OperatorEventSource,
   SIZE_REFUSALS,
@@ -228,6 +230,7 @@ function setup(
     setWalletState: jest.fn(async () => undefined),
     setIncoming: jest.fn(async () => undefined),
     setBalance: jest.fn(async () => undefined),
+    setClaimed: jest.fn(async () => undefined),
     announcePayment: jest.fn(async () => undefined),
     upsertPayments: jest.fn(async () => []),
     expireRefreshes: jest.fn(async () => undefined),
@@ -3117,7 +3120,8 @@ describe('SparkWallets jobs', () => {
 
   it('claims a signed package, publishes it decoded once and stores its payment', async () => {
     const { wallets, store, sdk } = await opened();
-    store.openSends.mockResolvedValue([signed('s1'), signed('s2'), signed('s3')]);
+    const withFee = { ...signed('s2'), package: { ...signed('s2').package, feeSat: 3 } };
+    store.openSends.mockResolvedValue([signed('s1'), withFee, signed('s3')]);
     sdk.publishSignedTransferPackage.mockResolvedValueOnce({ type: 'paymentSent', payment: payment({ id: 'sent' }) });
     sdk.publishSignedTransferPackage.mockResolvedValueOnce({
       type: 'paymentsSent',
@@ -3140,7 +3144,11 @@ describe('SparkWallets jobs', () => {
       ['s2', 'batch'],
       ['s3', null],
     ]);
-    expect(store.upsertPayments).toHaveBeenCalledTimes(2);
+    // The SDK names no fee right after the publish; the package does when it carries one.
+    expect(store.upsertPayments.mock.calls).toEqual([
+      [A, [expect.objectContaining({ id: 'sent', feeSats: 0 })]],
+      [A, [expect.objectContaining({ id: 'batch', feeSats: 3 })]],
+    ]);
   });
 
   it('names the leaves of a signed package before it publishes it: their refunds go to the device as no renewal', async () => {
@@ -3937,7 +3945,7 @@ describe('SparkWallets: the events of the operators and the refresh (docs/sync-s
     streams[0].say(payment);
     await wallets.idle();
     expect(store.announcePayment.mock.calls).toEqual([
-      [A, { id: 't1', method: 'lightning', status: 'pending', totalSats: 600, paidAt: new Date(NOW - 200) }],
+      [A, { id: 't1', method: 'lightning', status: 'pending', totalSats: 600, paidAt: new Date(NOW - 1000) }],
     ]);
     expect(store.setBalance.mock.calls).toEqual([[A, 1900]]);
     expect(balance).toHaveBeenCalledTimes(1);
@@ -3956,7 +3964,7 @@ describe('SparkWallets: the events of the operators and the refresh (docs/sync-s
     await wallets.idle();
     expect(store.announcePayment).toHaveBeenCalledWith(
       A,
-      expect.objectContaining({ status: 'failed', paidAt: new Date(NOW + 20) }),
+      expect.objectContaining({ status: 'failed', paidAt: new Date(NOW) }),
     );
   });
 
@@ -4148,6 +4156,156 @@ describe('SparkWallets: the events of the operators and the refresh (docs/sync-s
       expect(store.setIncoming).not.toHaveBeenCalled();
       expect(store.setBalance).not.toHaveBeenCalled();
       expect(store.endRefresh).toHaveBeenLastCalledWith('f3', null);
+    });
+  });
+
+  describe('the end of a claim, which has no event', () => {
+    beforeEach(() => {
+      jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick', 'queueMicrotask', 'Date', 'performance'] });
+    });
+    afterEach(() => {
+      jest.useRealTimers();
+    });
+
+    /** Lets one question go by. */
+    const next = async () => {
+      jest.advanceTimersByTime(CLAIM_FOLLOW_MS);
+      await flush();
+    };
+
+    /** A transfer of 700 sats waits, and the sync that claims it takes its time (`claim`). */
+    async function waitingTransfer() {
+      const context = await followed();
+      const claim = deferred();
+      context.sdk.syncWallet.mockImplementationOnce(async () => {
+        await claim.promise;
+        return {};
+      });
+      context.streams[0].say(transfer());
+      await flush();
+      context.waits.mockResolvedValue({ ids: ['t1'], more: false });
+      return { ...context, claim };
+    }
+
+    it('stores the claimed balance as soon as the transfer no longer waits, before the sync ends', async () => {
+      const { wallets, store, sdk, waits, balance, claim } = await waitingTransfer();
+      await next();
+      expect(waits).toHaveBeenCalledTimes(1);
+      expect(balance).not.toHaveBeenCalled();
+      // An answer that is not complete says nothing about a transfer it does not name.
+      waits.mockResolvedValueOnce({ ids: [], more: true });
+      await next();
+      expect(balance).not.toHaveBeenCalled();
+      waits.mockResolvedValue({ ids: [], more: false });
+      balance.mockResolvedValue(3200);
+      await next();
+      expect(store.setClaimed.mock.calls).toEqual([[A, null, 3200]]);
+      expect(store.setWalletState).not.toHaveBeenCalled();
+      // Nothing waits any more, so nobody asks.
+      await next();
+      expect(waits).toHaveBeenCalledTimes(3);
+      store.finalPaymentIds.mockResolvedValue(new Set(['t1']));
+      sdk.getInfo.mockResolvedValue({ identityPubkey: ID_A, balanceSats: 3200 });
+      claim.resolve();
+      await wallets.idle();
+      expect(store.setWalletState.mock.calls).toEqual([[A, { status: 'ready', balanceSats: 3200 }]]);
+      expect(sdk.syncWallet).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not store the older balance of a sync that does not know the claim, and syncs once more', async () => {
+      const { wallets, store, sdk, waits, balance, claim } = await waitingTransfer();
+      waits.mockResolvedValue({ ids: [], more: false });
+      balance.mockResolvedValue(3200);
+      await next();
+      claim.resolve();
+      await flush();
+      await wallets.idle();
+      expect(store.setWalletState.mock.calls[0]).toEqual([A, { status: 'ready', incoming: null }]);
+      expect(sdk.syncWallet).toHaveBeenCalledTimes(2);
+      expect(store.setWalletState).toHaveBeenCalledTimes(2);
+    });
+
+    it('queues a sync when another wallet with the same seed claims while none runs', async () => {
+      const { wallets, store, sdk, waits, balance, claim } = await waitingTransfer();
+      claim.resolve();
+      await wallets.idle();
+      expect(sdk.syncWallet).toHaveBeenCalledTimes(1);
+      waits.mockResolvedValue({ ids: [], more: false });
+      balance.mockResolvedValue(3200);
+      await next();
+      await wallets.idle();
+      expect(store.setClaimed.mock.calls).toEqual([[A, null, 3200]]);
+      expect(sdk.syncWallet).toHaveBeenCalledTimes(2);
+    });
+
+    it('keeps the transfer while the balance lacks its sats, or a payment left meanwhile', async () => {
+      const { wallets, store, streams, waits, balance, clock, claim } = await waitingTransfer();
+      waits.mockResolvedValue({ ids: [], more: false });
+      balance.mockResolvedValue(3199);
+      await next();
+      const answer = deferred<number>();
+      balance.mockImplementationOnce(() => answer.promise);
+      await next();
+      clock.now += 10;
+      streams[0].say(transfer({ kind: 'outgoing', id: 't2', sats: 1, status: PENDING }));
+      answer.resolve(3200);
+      await flush();
+      expect(store.setClaimed).not.toHaveBeenCalled();
+      claim.resolve();
+      await wallets.idle();
+    });
+
+    it('asks nothing before the first sync of the open has stored a balance', async () => {
+      const waits = jest.fn(async (): Promise<WaitingTransfers> => ({ ids: ['t1'], more: false }));
+      const streams: ((event: OperatorEvent) => void)[] = [];
+      const follow: FollowEvents = (_identity, _signal, onEvent) => new Promise(() => void streams.push(onEvent));
+      const { wallets, sdks } = setup({ events: { follow, balance: jest.fn(async () => 3200), waiting: waits } });
+      const claim = deferred();
+      (sdks.get(ID_A) as FakeSdk).syncWallet.mockImplementationOnce(async () => {
+        await claim.promise;
+        return {};
+      });
+      await wallets.reconcile();
+      await flush();
+      streams[0](transfer());
+      await flush();
+      await next();
+      expect(waits).not.toHaveBeenCalled();
+      claim.resolve();
+      await wallets.idle();
+      await next();
+      expect(waits).toHaveBeenCalledTimes(1);
+      await wallets.idle();
+    });
+
+    it('ends without an answer, after MAX_CLAIM_FOLLOWS questions, and with the wallet or the service', async () => {
+      const silent = await waitingTransfer();
+      silent.waits.mockRejectedValueOnce(new ClaimLeavesError('grpc-8'));
+      await next();
+      await next();
+      expect(silent.waits).toHaveBeenCalledTimes(1);
+      silent.claim.resolve();
+      await silent.wallets.idle();
+
+      const long = await waitingTransfer();
+      for (let asked = 0; asked < MAX_CLAIM_FOLLOWS + 2; asked++) {
+        await next();
+      }
+      expect(long.waits).toHaveBeenCalledTimes(MAX_CLAIM_FOLLOWS);
+      long.claim.resolve();
+      await long.wallets.idle();
+
+      const stopped = await waitingTransfer();
+      stopped.wallets.stopChecks();
+      const closed = await waitingTransfer();
+      closed.store.liveSessions.mockResolvedValue([]);
+      await closed.wallets.reconcile();
+      await next();
+      for (const { waits, wallets, claim } of [stopped, closed]) {
+        expect(waits).not.toHaveBeenCalled();
+        claim.resolve();
+        await wallets.idle();
+      }
     });
   });
 

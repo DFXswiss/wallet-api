@@ -204,8 +204,8 @@ export function followEvents(
 export const STABLE_STREAM_MS = 30_000;
 /** The wait before the second attempt after a break; twice as long after each further one. */
 export const RECONNECT_MS = 250;
-/** The longest wait between two attempts. */
-export const RECONNECT_MAX_MS = 10_000;
+/** The longest wait between two attempts: how late a wallet may notice that the operators answer again. */
+export const RECONNECT_MAX_MS = 2_000;
 /** The shortest wait after an answer that calls are limited. */
 export const RECONNECT_LIMITED_MS = 30_000;
 
