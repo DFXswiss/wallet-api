@@ -11,6 +11,8 @@ import {
 } from '../../../src/sync/spark/spark-module';
 import { lnurlDomainOf } from '../../../src/sync/spark/spark-config';
 import { PORTFOLIO_JOB } from '../../../src/sync/portfolio/portfolio.module';
+import { JobRunner } from '../../../src/sync/job-runner';
+import { JobStateStore } from '../../../src/sync/job-state.store';
 import { type SyncContext, runFromProcess } from '../../../src/sync/sync-app';
 import { SyncMetrics } from '../../../src/sync/metrics';
 import { withSwitchesAsync } from '../../environment-switches.fixtures';
@@ -339,13 +341,21 @@ describe('Spark module of the sync service', () => {
     });
   });
 
-  it('runs the portfolio job once the first balance of a new wallet is stored', async () => {
+  /** A sync service with one live session of a new, empty wallet; `stored` tells whether its balance is stored. */
+  async function newWallet(trigger: (job: string) => void) {
     const identity = `02${'aa'.repeat(32)}`;
-    const db = new RecordingDb((sql) => {
+    let stored = false;
+    const db = new RecordingDb((sql, params) => {
       if (sql.includes('FROM "spark_session"')) {
         return [{ wallet_account_id: '00000000-0000-4000-8000-0000000000a1', identity_public_key: identity }];
       }
-      return sql.includes('INSERT INTO "spark_wallet_state"') ? [{ first_balance: sql.includes('RETURNING') }] : [];
+      if (!sql.includes('INSERT INTO "spark_wallet_state"')) {
+        return [];
+      }
+      // $5: the statement stores a balance.
+      const first = params[4] === true && !stored;
+      stored ||= first;
+      return sql.includes('RETURNING') ? [{ first_balance: first }] : [];
     });
     const sdk = {
       getInfo: async () => ({ identityPubkey: identity, balanceSats: 0n }),
@@ -362,18 +372,65 @@ describe('Spark module of the sync service', () => {
       defaultServerConfig: (network: string) => ({ network }),
       SdkBuilder: { newWithSigner: () => builder },
     };
-    const triggered: string[] = [];
     const module = await sparkModule({
       loader: { load: async () => sdkModule } as unknown as SparkSdkLoader,
       sparkEnabled: () => true,
       lightningAddressEnabled: () => false,
-    })(context(db, triggered));
+    })({ ...context(db), trigger });
+    return {
+      openSessions: async () => module.jobs.find((job) => job.name === SPARK_JOBS.sessions)?.run(),
+      stop: async () => module.stop?.(),
+      stored: () => stored,
+    };
+  }
+
+  it('runs the portfolio job once the first balance of a new wallet is stored', async () => {
+    const triggered: string[] = [];
+    const wallet = await newWallet((job) => triggered.push(job));
     try {
-      await module.jobs.find((job) => job.name === SPARK_JOBS.sessions)?.run();
+      await wallet.openSessions();
       await pollUntil(() => triggered.length > 0);
       expect(triggered).toEqual([PORTFOLIO_JOB]);
     } finally {
-      await module.stop?.();
+      await wallet.stop();
+    }
+  });
+
+  // Regression, the order of the live check on dev of 2026-12-30, 08:31: the job `portfolio` ran just before the first
+  // balance was stored (08:31:07.8) and pauses for 30 s after a run, while the page read the portfolio for the last time
+  // within the test 24.1 s after the store (08:31:31.9). Every read was answered `syncing`.
+  it('has computed the portfolio of a new wallet at every read of the page after the first balance', async () => {
+    jest.useFakeTimers();
+    const computed: boolean[] = [];
+    const runner = new JobRunner(
+      [{ name: PORTFOLIO_JOB, intervalMs: 30_000, run: async () => void computed.push(wallet.stored()) }],
+      new JobStateStore(new RecordingDb()),
+      new SyncMetrics(),
+      new MemoryLogger(),
+      120_000,
+    );
+    const wallet = await newWallet((job) => runner.trigger(job));
+    try {
+      runner.start();
+      await jest.advanceTimersByTimeAsync(1_000);
+      expect(computed).toEqual([false]);
+      await wallet.openSessions();
+      await jest.advanceTimersByTimeAsync(0);
+      expect(wallet.stored()).toBe(true);
+      // The reads of the page after the store, in milliseconds since the store.
+      const reads = [5_600, 8_100, 11_900, 17_100, 24_100];
+      const answers: boolean[] = [];
+      let at = 0;
+      for (const read of reads) {
+        await jest.advanceTimersByTimeAsync(read - at);
+        at = read;
+        answers.push(computed.includes(true));
+      }
+      expect(answers).toEqual(reads.map(() => true));
+    } finally {
+      jest.useRealTimers();
+      await runner.stop();
+      await wallet.stop();
     }
   });
 

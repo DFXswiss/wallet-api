@@ -3551,6 +3551,31 @@ describe('SparkWallets: the job spark.address (docs/lightning-address.md, sectio
     await wallets.idle();
     expect(addresses.run).toHaveBeenCalledTimes(1);
   });
+
+  // The device refuses the claim with a code the wallet state does not name: every sync may end so, and the wallet must
+  // still get its address. A device that does not answer keeps the register back: it would only wait for it again.
+  it.each([
+    ['a refusal without a name of its own', new SignRefusedError('policy'), 1],
+    ['a signature that timed out', new SignTimeoutError(), 0],
+  ])('registers the address or keeps it back after a first claim that ended by %s', async (_case, error, runs) => {
+    const addresses = { run: jest.fn(async () => undefined) };
+    const { wallets, store, sdks, bridge } = setup({
+      lightningAddress: LIGHTNING,
+      addresses: addresses as unknown as SparkAddresses,
+    });
+    const sdk = sdks.get(ID_A) as FakeSdk;
+    sdk.syncWallet.mockImplementationOnce(async () => {
+      bridge.call.mockRejectedValueOnce(error);
+      return (sdk.signers as Signers).spark.prepareClaim({ transferId: 't0', leaves: [requestLeaf('leaf-0')] });
+    });
+    await wallets.reconcile();
+    await wallets.idle();
+    expect(bridge.call.mock.calls.filter((call) => call[3] === 'prepareClaim')).toHaveLength(1);
+    expect(store.setWalletState).not.toHaveBeenCalledWith(A, expect.objectContaining({ balanceSats: 2500 }));
+    await wallets.addresses();
+    await wallets.idle();
+    expect(addresses.run).toHaveBeenCalledTimes(runs);
+  });
 });
 
 describe('SparkWallets defaults', () => {

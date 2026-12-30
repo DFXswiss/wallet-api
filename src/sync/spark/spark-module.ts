@@ -175,7 +175,7 @@ export function sparkModule(deps: SparkModuleDependencies = { loader: new SparkS
       addresses,
       networks,
       leafKeys: new StoredLeafKeys(leafKeyStore, log),
-      // The total of a new wallet is known now: computed at once, not at the next interval of the job.
+      // The Spark part of a new wallet's total is known now: computed at once, not at the next interval of the job.
       firstBalanceStored: () => trigger(PORTFOLIO_JOB),
     });
     const listener = new DatabaseListener(

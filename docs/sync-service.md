@@ -774,7 +774,7 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
   sync service's container (a host entry). Before each register the job checks that the domain resolves to exactly
   `SPARK_LNURL_SERVER_ADDRESS` and registers nothing otherwise. The name is derived from the domain and the identity
   (`src/sync/spark/lightning-address-name.ts`, section 5). The row of `spark_lightning_address` is inserted
-  `requested` at the first session, moved to the session's account when the identity is bound to another, and becomes
+  `requested` once a sync of an open wallet stored the balance or its claim was refused ("Order of work" below), moved to the session's account when the identity is bound to another, and becomes
   `registered` when the server answers exactly `<name>@<domain>`; otherwise `failed` with `sign-refused`,
   `sign-timeout`, `unreachable`, `server-error`, `rate-limited` (the server's 429) or `name-taken` (its 409 for a name
   taken or reserved), tried again after a minute, twice as long after each further attempt, at most after 30 minutes;
@@ -850,9 +850,10 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
   included, is never interrupted (`nextWork` in `spark-wallets.ts`). Receives and the prepare, swap and publish of sends
   run in the order they were queued, before a sync that waits, whether the
   open of the wallet or `spark.sync` queued it. The register of the Lightning address runs last, only when nothing else
-  waits, and is queued only once a sync of the open wallet stored the balance (or its claim met a named refusal): it
-  waits for a signature for up to `SPARK_SIGN_TIMEOUT_SECONDS` when the device has left, and the first balance, without
-  which the total of a new wallet is `syncing`, never waits behind it. Once the first balance ever of an account is
+  waits, and is queued only once a sync of the open wallet stored the balance, or a refused signer call stopped its
+  claim (a claim refused in every sync must not leave the wallet without an address). It waits for a signature for up to
+  `SPARK_SIGN_TIMEOUT_SECONDS` when the device has left; without that order the first balance, until which the total of
+  a new wallet is `syncing`, waited behind it. Only after a refused claim can a later sync still wait for it. Once the first balance ever of an account is
   stored, the job `portfolio` runs at once. A sync also waits while a package of the wallet waits for its signature, or a prepared swap for its
   confirmation, at most 30 seconds after its prepare, or after the swap that stored the package of a confirmed swap
   (`SPARK_SYNC_WAIT_MS`); it starts right after the publish of
