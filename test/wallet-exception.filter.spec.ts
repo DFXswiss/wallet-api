@@ -189,6 +189,44 @@ describe('wallet exception filter', () => {
     }
   });
 
+  it('passes on the index and the contact of ContactAddressDuplicate, the contact as id and name alone', () => {
+    const contact = { id: '00000000-0000-4000-8000-0000000000c1', name: 'Alice' };
+    const sentence = WALLET_ERROR_CATALOG.ContactAddressDuplicate;
+    const body = { statusCode: 409, code: 'ContactAddressDuplicate', message: 'ContactAddressDuplicate', ...sentence };
+    expect(respond(walletError(409, 'ContactAddressDuplicate', { index: 0, contact }))).toEqual({
+      status: 409,
+      body: { ...body, index: 0, contact },
+    });
+    expect(respond(walletError(409, 'ContactAddressDuplicate', { index: 3 }))).toEqual({
+      status: 409,
+      body: { ...body, index: 3 },
+    });
+    // Whatever else the contact carries stays here.
+    const wide = { code: 'Odd', message: 'x', contact: { ...contact, address: 'secret' } };
+    expect(respond(new HttpException(wide, 409)).body).toEqual({
+      statusCode: 409,
+      code: 'Odd',
+      message: 'Odd',
+      contact,
+    });
+    for (const odd of [
+      { index: -1 },
+      { index: 1.5 },
+      { index: '1' },
+      { index: null },
+      { contact: null },
+      { contact: 'Alice' },
+      { contact: { id: contact.id } },
+      { contact: { name: 'Alice' } },
+      { contact: { id: 7, name: 'Alice' } },
+    ]) {
+      expect(respond(new HttpException({ code: 'Odd', message: 'x', ...odd }, 409))).toEqual({
+        status: 409,
+        body: { statusCode: 409, code: 'Odd', message: 'Odd' },
+      });
+    }
+  });
+
   it('maps entity.parse.failed with status 400 to BadRequest', () => {
     const body = { statusCode: 400, code: 'BadRequest', message: 'BadRequest' };
     expect(respond({ type: 'entity.parse.failed', status: 400, message: 'invalid json' })).toEqual({
