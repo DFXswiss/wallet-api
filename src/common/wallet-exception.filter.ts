@@ -13,6 +13,7 @@ type ExceptionBody = {
   packageFee?: unknown;
   replacedBy?: unknown;
   retryAfter?: unknown;
+  sendId?: unknown;
   reason?: unknown;
   index?: unknown;
   contact?: unknown;
@@ -20,6 +21,9 @@ type ExceptionBody = {
 
 /** A Bitcoin txid as the service stores and answers it: 64 lower-case hex digits. */
 const TXID = /^[0-9a-f]{64}$/;
+
+/** A UUID as the database answers it: lower-case hex digits in groups of 8, 4, 4, 4 and 12. */
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 /** `retryAfter` of an error body when it is whole seconds (at least 1), else undefined. */
 function retryAfterOf(body: ExceptionBody): number | undefined {
@@ -40,9 +44,9 @@ function contactOf(body: ExceptionBody): { id: string; name: string } | undefine
  * 0.1, such as 0.1), the
  * `packageFee` of `FeeExceedsAmount` (whole sats), `replacedBy` of `PaymentSpedUp` (a txid: on submit the speed-up in
  * a block, on cancel the live version to cancel instead), `retryAfter` (whole seconds; the filter also sends it as
- * the `Retry-After` header), the `reason` of a code answered with one (`WALLET_ERROR_REASONS`), the `index` of the
- * refused address of a contact, and the `contact` of `ContactAddressDuplicate` are passed on when `walletError` set
- * them, each only in its own shape.
+ * the `Retry-After` header), `sendId` of `SparkInvoiceSendOpen` (a UUID: the account's send that holds the invoice),
+ * the `reason` of a code answered with one (`WALLET_ERROR_REASONS`), the `index` of the refused address of a contact,
+ * and the `contact` of `ContactAddressDuplicate` are passed on when `walletError` set them, each only in its own shape.
  */
 function codedBody(status: number, body: ExceptionBody & { code: string }): Record<string, unknown> {
   const contact = contactOf(body);
@@ -60,6 +64,7 @@ function codedBody(status: number, body: ExceptionBody & { code: string }): Reco
       : {}),
     ...(typeof body.replacedBy === 'string' && TXID.test(body.replacedBy) ? { replacedBy: body.replacedBy } : {}),
     ...(retryAfterOf(body) !== undefined ? { retryAfter: retryAfterOf(body) } : {}),
+    ...(typeof body.sendId === 'string' && UUID.test(body.sendId) ? { sendId: body.sendId } : {}),
     ...(typeof body.reason === 'string' ? { reason: body.reason } : {}),
     ...(typeof body.index === 'number' && Number.isSafeInteger(body.index) && body.index >= 0
       ? { index: body.index }
