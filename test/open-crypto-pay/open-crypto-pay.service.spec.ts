@@ -265,13 +265,7 @@ describe('choosing the way of paying', () => {
     const failed = setup([bitcoinRow({ lookupId: 'failed', lookupError: 'unreachable' }), lightningRow()]);
     await failed.service.select(ACCOUNT, PAYMENT, LIGHTNING_METHOD_ID);
     expect(failed.lookups.create).toHaveBeenCalledTimes(1);
-    expect(failed.store.select).toHaveBeenCalledWith(
-      ACCOUNT,
-      PAYMENT,
-      BITCOIN_METHOD_ID,
-      LIGHTNING_METHOD_ID,
-      LOOKUP,
-    );
+    expect(failed.store.select).toHaveBeenCalledWith(ACCOUNT, PAYMENT, BITCOIN_METHOD_ID, LIGHTNING_METHOD_ID, LOOKUP);
   });
 
   it('neither renews, changes nor prepares a Bitcoin payment whose earlier Lightning send is signed', async () => {
