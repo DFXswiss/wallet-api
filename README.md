@@ -3169,9 +3169,11 @@ account owns, as in `account`) and the addresses it asked for whose request has 
 and no wallet of section "Wallets" of the account holds the address; a fixed wallet address counts for as long as a
 wallet holds it), each address once. A transaction
 between two of these addresses counts once, with its fee. The descriptors of the account's DFX Ultra accounts (section
-"DFX Ultra") count like every other descriptor, although the Bitcoin routes leave them out. Each asset of each source
-is one holding (`assetId`, the key of the asset registry, and `source`, `chain`, or `fiat` for the EUR and CHF balances
-of the linked DFX account, below); a further asset or source adds holdings, never a second count of the same wallet.
+"DFX Ultra") count like every other descriptor, although the Bitcoin routes leave them out. The answer has one
+holding per `assetId` and `source`. A coin's holding carries the id `<network>:<symbol>` of its registry entry; the EUR
+and CHF balances of the linked DFX account (below) are the holdings `fiat:EUR` and `fiat:CHF` of the source `fiat`,
+which are no registry entries. That a coin has a holding per network is the known deviation from the rule in "Balances
+by asset, never by blockchain" below; no wallet is counted twice.
 Only the blockchains the sync service of the environment syncs are valued (`SYNC_BITCOIN_BLOCKCHAINS`,
 docs/sync-service.md; on `prd` only `Bitcoin`): the balance of a wallet on another blockchain is never known there, so
 it is not part of the portfolio and the answer has no asset for it.
@@ -3206,6 +3208,35 @@ completed payment at its time (a receive with its amount, a send with its amount
 the payments do not explain opens at the oldest payment, or without payments at the last sync. A sync that changes
 neither the balance nor a payment makes no account due. While the family is off, `spark_wallet_state` and
 `spark_payment` are not read and the portfolio is the same as without them.
+
+### Balances by asset, never by blockchain
+
+The rule (owner's decision):
+
+- In the portfolio overview of the DFX Web Wallet each asset has exactly one row, with its balance and its value summed
+  over all networks. There is never a row, group, section or subtotal per blockchain there.
+- It holds always, for every asset and every family, and does not depend on a feature switch.
+
+How the rule is applied (derived from it, not the owner's words):
+
+- This service does the summing and answers the portfolio by asset; the app only shows it (section
+  ["Where the logic lives"](#where-the-logic-lives)).
+- Which registry entries are the same asset is stated explicitly in the asset registry (section "Assets"), never guessed
+  from the symbol while answering. The fiat balances `fiat:EUR` and `fiat:CHF` are no registry entries; each is an asset
+  of its own. Assets that DFX lists as different assets stay different, for example WBTC and BTC,
+  or USDC.e and USDC. Amounts with different decimals per network are normalised before they are summed.
+- The network appears where the user needs it to act or to check: Send, Receive, the details of an asset, a transaction.
+- Test coins never add to real money (`countedHoldings`), and an unknown part never yields a partial sum shown as
+  complete. Because test coins never add to real money, a test network's coin is never the same asset as the real coin
+  and never adds to its row; whether the coins of several test networks are one asset is stated in the registry, as for
+  every other asset.
+
+**Known deviation.** At wallet-api `develop` 7cd69a8 and app `develop` 6c7cf58 the portfolio answers one holding per
+asset id and source, and a coin's holding carries the id `<network>:<symbol>` of its registry entry. `assetRows` of the
+app (`src/components/home/wallet/passkey-portfolio.ts`) makes one row per holding, so `Bitcoin:BTC` and `Spark:BTC` are
+separate rows. Beside them the app's wallet home also shows a separate row "Lightning (Spark)" with its own balance
+(`passkey-spark.tsx`). The registry does not state yet which of its entries are the same asset. The correction is a
+separate order and is not built yet.
 
 ### `GET portfolio`
 
