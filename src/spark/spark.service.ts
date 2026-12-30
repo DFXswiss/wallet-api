@@ -14,6 +14,7 @@ import { SparkInput, readSparkDestination, readSparkInput, sparkDestinationKind 
 import { FiatAmount, fiatToSats, readFiatAmount, sameFiatAmount } from './spark-fiat';
 import { SparkIdentityProof, SparkIdentityProofs, SparkIdentityPurpose } from './spark-identity-proof';
 import { receiveStatus } from './spark-receive';
+import { SparkRefreshView, refreshView } from './spark-refresh';
 import { SparkLiveSessions, SparkSendWatch } from './spark-send-watch';
 import { SPARK_SESSION_LIVE_SECONDS } from './spark-session';
 import {
@@ -22,6 +23,7 @@ import {
   SendFiat,
   SendLnurl,
   SendRow,
+  SessionRow,
   SignRequestRow,
   SparkStore,
   isOpenIdentityConflict,
@@ -108,8 +110,12 @@ export type SparkStateView = {
     balanceSats: number | null;
     /** The value of the balance in chf, eur and usd at the current prices; null while there is no balance. */
     balanceFiat: BalanceFiat | null;
+    /** Transfers on their way in that are not claimed yet: no part of `balanceSats`; null when none is known. */
+    incoming: { count: number; amountSats: number } | null;
     syncedAt: string | null;
   };
+  /** The account's newest refresh, kept until the next one starts; null when it never started one. */
+  refresh: SparkRefreshView | null;
 };
 
 function iso(date: Date | null): string | null {
@@ -361,19 +367,46 @@ export class SparkService {
     await this.store.endSession(accountId);
   }
 
+  /** A session the device has not ended and was seen on within `sessionLiveSeconds`. */
+  private isLive(session: SessionRow | undefined): boolean {
+    return (
+      !!session &&
+      session.endedAt === null &&
+      this.now() - new Date(session.lastSeenAt).getTime() <= SPARK_LIMITS.sessionLiveSeconds * 1000
+    );
+  }
+
+  /**
+   * Starts a full comparison of the wallet with the Spark network, or joins the one that runs: the sync service carries
+   * it out, also when nothing seems to have changed, and the state answers what became of it (`refresh`). It needs the
+   * live session of a device, because what arrived is claimed with that device's signature (409 `SparkSessionRequired`
+   * without one). 429 `SparkRefreshRateLimited` with `retryAfter` at the limit of started refreshes.
+   */
+  async startRefresh(accountId: string): Promise<{ refresh: SparkRefreshView; joined: boolean }> {
+    if (!this.isLive(await this.store.session(accountId))) {
+      throw WalletErrors.sparkSessionRequired();
+    }
+    const started = await this.store.startRefresh(accountId);
+    if ('retryAfter' in started) {
+      throw WalletErrors.sparkRefreshRateLimited(started.retryAfter);
+    }
+    return { refresh: refreshView(started.row, this.now()), joined: started.joined };
+  }
+
   async state(accountId: string): Promise<SparkStateView> {
-    const [session, wallet, quotes] = await Promise.all([
+    const [session, wallet, quotes, refresh] = await Promise.all([
       this.store.session(accountId),
       this.store.walletState(accountId),
       this.store.priceQuotes(),
+      this.store.latestRefresh(accountId),
     ]);
-    const live =
-      !!session &&
-      session.endedAt === null &&
-      this.now() - new Date(session.lastSeenAt).getTime() <= SPARK_LIMITS.sessionLiveSeconds * 1000;
     return {
       session: session
-        ? { live, startedAt: iso(session.startedAt) as string, lastSeenAt: iso(session.lastSeenAt) as string }
+        ? {
+            live: this.isLive(session),
+            startedAt: iso(session.startedAt) as string,
+            lastSeenAt: iso(session.lastSeenAt) as string,
+          }
         : null,
       wallet: wallet
         ? {
@@ -381,9 +414,11 @@ export class SparkService {
             errorCode: wallet.errorCode,
             balanceSats: wallet.balanceSats,
             balanceFiat: wallet.balanceSats === null ? null : balanceFiat(wallet.balanceSats, quotes, this.now()),
+            incoming: wallet.incoming,
             syncedAt: iso(wallet.syncedAt),
           }
-        : { status: 'idle', errorCode: null, balanceSats: null, balanceFiat: null, syncedAt: null },
+        : { status: 'idle', errorCode: null, balanceSats: null, balanceFiat: null, incoming: null, syncedAt: null },
+      refresh: refresh ? refreshView(refresh, this.now()) : null,
     };
   }
 

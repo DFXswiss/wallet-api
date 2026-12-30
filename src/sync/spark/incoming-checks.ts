@@ -93,6 +93,8 @@ export type IncomingChecksDependencies<W> = {
   syncing: (wallet: W) => boolean;
   /** Queues a sync of the wallet, unless one is queued or runs. */
   queueSync: (wallet: W) => void;
+  /** Told every answer that no sync outdated: the transfers that wait for the wallet now. */
+  answered?: (wallet: W, waiting: WaitingTransfers) => void;
   log: SyncLogger;
   now: () => number;
 };
@@ -258,7 +260,8 @@ export class IncomingChecks<W extends CheckedWallet> {
     }
   }
 
-  private answered(wallet: W, { ids, more }: WaitingTransfers, started: number, syncs: number): void {
+  private answered(wallet: W, waiting: WaitingTransfers, started: number, syncs: number): void {
+    const { ids, more } = waiting;
     const { checks } = wallet;
     if (checks.loggedCode !== null) {
       this.deps.log.info('spark incoming check recovered', { account: wallet.accountId });
@@ -271,6 +274,7 @@ export class IncomingChecks<W extends CheckedWallet> {
       return;
     }
     checks.waiting = ids;
+    this.deps.answered?.(wallet, waiting);
     if (!more) {
       checks.tried = new Set(ids.filter((id) => checks.tried.has(id)));
       if (ids.length === 0) {

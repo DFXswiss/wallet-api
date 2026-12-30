@@ -1,12 +1,17 @@
+import { SPARK_REFRESH_TIMEOUT_CODE, SPARK_REFRESH_TIMEOUT_SECONDS } from '../../spark/spark-refresh';
 import type { Queryable } from '../database';
 
 /**
- * The Spark tables as the sync service writes them (migration 1798200000000-SparkWallet): the wallet state and payments
- * from the SDK, and the result columns of receive and send requests. Writes name only the columns `wallet_sync` may
+ * The Spark tables as the sync service writes them (migrations 1798200000000-SparkWallet and
+ * 1799512000000-SparkLiveEvents): the wallet state and payments from the SDK and from the operators' events, the result
+ * columns of receive and send requests, and the outcome of refreshes. Writes name only the columns `wallet_sync` may
  * write.
  */
 
 export type LiveSession = { accountId: string; identityPublicKey: string };
+
+/** The transfers that wait at the operators for a wallet and are not claimed yet: how many, and their sats together. */
+export type Incoming = { count: number; sats: number };
 
 export type StoredPayment = {
   id: string;
@@ -91,41 +96,120 @@ export class SparkSyncStore {
   }
 
   /**
-   * Stores the state of the account's wallet; a state without a balance keeps the stored one. Answers true when this is
-   * the first balance ever stored for the account: until then its portfolio is syncing (`sparkHoldings`).
+   * Stores the state of the account's wallet; a state without a balance keeps the stored one, and one without `incoming`
+   * keeps the stored transfers that wait. Answers true when this is the first balance ever stored for the account: until
+   * then its portfolio is syncing (`sparkHoldings`).
    */
   async setWalletState(
     accountId: string,
-    state: { status: 'connecting' | 'ready' | 'failed' | 'closed'; errorCode?: string | null; balanceSats?: number },
+    state: {
+      status: 'connecting' | 'ready' | 'failed' | 'closed';
+      errorCode?: string | null;
+      balanceSats?: number;
+      incoming?: Incoming | null;
+    },
   ): Promise<boolean> {
     const synced = state.balanceSats !== undefined;
+    const { incoming } = state;
     // The subquery of RETURNING reads the row as it was before this statement.
     const [row] = await this.db.query<{ first_balance: boolean }>(
-      `INSERT INTO "spark_wallet_state" ("wallet_account_id", "status", "error_code", "balance_sats", "synced_at", "updated_at")
-       VALUES ($1, $2, $3, $4, CASE WHEN $5 THEN now() END, now())
+      `INSERT INTO "spark_wallet_state" ("wallet_account_id", "status", "error_code", "balance_sats", "synced_at",
+         "updated_at", "incoming_count", "incoming_sats")
+       VALUES ($1, $2, $3, $4, CASE WHEN $5 THEN now() END, now(), $7, $8)
        ON CONFLICT ("wallet_account_id") DO UPDATE SET
          "status" = EXCLUDED."status",
          "error_code" = EXCLUDED."error_code",
          "balance_sats" = CASE WHEN $5 THEN EXCLUDED."balance_sats" ELSE "spark_wallet_state"."balance_sats" END,
          "synced_at" = CASE WHEN $5 THEN EXCLUDED."synced_at" ELSE "spark_wallet_state"."synced_at" END,
-         "updated_at" = now()
+         "updated_at" = now(),
+         "incoming_count" = CASE WHEN $6 THEN EXCLUDED."incoming_count" ELSE "spark_wallet_state"."incoming_count" END,
+         "incoming_sats" = CASE WHEN $6 THEN EXCLUDED."incoming_sats" ELSE "spark_wallet_state"."incoming_sats" END
        RETURNING $5 AND NOT EXISTS (
          SELECT 1 FROM "spark_wallet_state" stored
          WHERE stored."wallet_account_id" = $1 AND stored."balance_sats" IS NOT NULL
        ) AS "first_balance"`,
-      [accountId, state.status, state.errorCode ?? null, synced ? state.balanceSats : null, synced],
+      [
+        accountId,
+        state.status,
+        state.errorCode ?? null,
+        synced ? state.balanceSats : null,
+        synced,
+        incoming !== undefined,
+        incoming?.count ?? null,
+        incoming?.sats ?? null,
+      ],
     );
     return row?.first_balance === true;
   }
 
-  async upsertPayments(accountId: string, payments: StoredPayment[]): Promise<void> {
+  /** Stores the transfers that wait at the operators for the account's wallet, or null for none. */
+  async setIncoming(accountId: string, incoming: Incoming | null): Promise<void> {
+    await this.db.query(
+      `UPDATE "spark_wallet_state" SET "incoming_count" = $2, "incoming_sats" = $3, "updated_at" = now()
+       WHERE "wallet_account_id" = $1
+         AND ("incoming_count" IS DISTINCT FROM $2::integer OR "incoming_sats" IS DISTINCT FROM $3::bigint)`,
+      [accountId, incoming?.count ?? null, incoming?.sats ?? null],
+    );
+  }
+
+  /**
+   * Stores the balance the operators answered right after an event. It is no sync (`synced_at` stays), and a wallet
+   * without a balance waits for its first sync.
+   */
+  async setBalance(accountId: string, balanceSats: number): Promise<void> {
+    await this.db.query(
+      `UPDATE "spark_wallet_state" SET "balance_sats" = $2, "updated_at" = now()
+       WHERE "wallet_account_id" = $1 AND "status" = 'ready' AND "balance_sats" <> $2::bigint`,
+      [accountId, balanceSats],
+    );
+  }
+
+  /**
+   * Stores a payment that leaves the wallet as an event names it, before a sync reads it from the SDK. Amount and fee
+   * come from the account's own send of that transfer when there is one; for a payment another wallet with the same seed
+   * made, the event says only what leaves in all, so that is the amount until the sync stores the two apart. A payment
+   * stored already keeps what it has; only a pending one takes the final status.
+   */
+  async announcePayment(
+    accountId: string,
+    payment: Pick<StoredPayment, 'id' | 'method' | 'status' | 'paidAt'> & { totalSats: number },
+  ): Promise<void> {
+    await this.db.query(
+      `INSERT INTO "spark_payment"
+         ("wallet_account_id", "id", "direction", "method", "status", "amount_sats", "fee_sats", "paid_at", "details", "updated_at")
+       SELECT $1::uuid, $2::text, 'send', $3::text, $4::text, coalesce(own."amount_sat", $5::bigint),
+         coalesce(own."fee_sat", 0), $6::timestamptz, jsonb_build_object('type', $3::text), now()
+       FROM (SELECT 1) AS one LEFT JOIN LATERAL (
+         SELECT "amount_sat", "fee_sat" FROM "spark_send_request"
+         WHERE "wallet_account_id" = $1::uuid AND "payment_id" = $2::text AND "amount_sat" + "fee_sat" = $5::bigint
+         LIMIT 1
+       ) AS own ON true
+       ON CONFLICT ("wallet_account_id", "id") DO UPDATE SET "status" = EXCLUDED."status", "updated_at" = now()
+       WHERE "spark_payment"."status" = 'pending' AND EXCLUDED."status" <> 'pending'`,
+      [accountId, payment.id, payment.method, payment.status, payment.totalSats, payment.paidAt],
+    );
+  }
+
+  /**
+   * Stores the payments as the SDK lists them, and answers the ids of those that were new or changed their status. A
+   * final status never goes back to pending: an event may have stored it before the SDK's list says so.
+   */
+  async upsertPayments(accountId: string, payments: StoredPayment[]): Promise<string[]> {
+    const changed: string[] = [];
     for (const payment of payments) {
-      await this.db.query(
+      // The subquery of RETURNING reads the row as it was before this statement.
+      const [row] = await this.db.query<{ changed: boolean }>(
         `INSERT INTO "spark_payment"
            ("wallet_account_id", "id", "direction", "method", "status", "amount_sats", "fee_sats", "paid_at", "details", "updated_at")
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now())
          ON CONFLICT ("wallet_account_id", "id") DO UPDATE SET
-           "status" = EXCLUDED."status", "fee_sats" = EXCLUDED."fee_sats", "details" = EXCLUDED."details", "updated_at" = now()`,
+           "status" = CASE WHEN EXCLUDED."status" = 'pending' THEN "spark_payment"."status" ELSE EXCLUDED."status" END,
+           "amount_sats" = EXCLUDED."amount_sats", "fee_sats" = EXCLUDED."fee_sats", "paid_at" = EXCLUDED."paid_at",
+           "details" = EXCLUDED."details", "updated_at" = now()
+         RETURNING "status" IS DISTINCT FROM (
+           SELECT stored."status" FROM "spark_payment" AS stored
+           WHERE stored."wallet_account_id" = $1 AND stored."id" = $2
+         ) AS "changed"`,
         [
           accountId,
           payment.id,
@@ -138,7 +222,11 @@ export class SparkSyncStore {
           JSON.stringify(payment.details),
         ],
       );
+      if (row?.changed) {
+        changed.push(payment.id);
+      }
     }
+    return changed;
   }
 
   /** The ids among `ids` that are stored with a final status (completed or failed): payments already known. */
@@ -471,6 +559,67 @@ export class SparkSyncStore {
       [accountId],
     );
     return rows.length > 0;
+  }
+
+  /**
+   * Ends the refreshes that can no longer succeed: those past their time (`timeout`), and those of an account whose
+   * device session ended or was not seen within `liveSeconds` (`no-session`).
+   */
+  async expireRefreshes(liveSeconds: number): Promise<void> {
+    await this.db.query(
+      `UPDATE "spark_refresh" SET "status" = 'failed', "finished_at" = now(), "error_code" = $2
+       WHERE "status" = 'running' AND "requested_at" <= now() - make_interval(secs => $1)`,
+      [SPARK_REFRESH_TIMEOUT_SECONDS, SPARK_REFRESH_TIMEOUT_CODE],
+    );
+    await this.db.query(
+      `UPDATE "spark_refresh" AS r SET "status" = 'failed', "finished_at" = now(), "error_code" = 'no-session'
+       WHERE r."status" = 'running' AND NOT EXISTS (
+         SELECT 1 FROM "spark_session" AS s
+         WHERE s."wallet_account_id" = r."wallet_account_id" AND s."ended_at" IS NULL
+           AND s."last_seen_at" > now() - make_interval(secs => $1)
+       )`,
+      [liveSeconds],
+    );
+  }
+
+  /** The running refreshes of the given (open) wallets; an account has at most one. */
+  async runningRefreshes(accountIds: string[]): Promise<{ id: string; accountId: string }[]> {
+    const rows = await this.db.query<{ id: string; wallet_account_id: string }>(
+      `SELECT "id", "wallet_account_id" FROM "spark_refresh"
+       WHERE "status" = 'running' AND "wallet_account_id" = ANY($1::uuid[])`,
+      [accountIds],
+    );
+    return rows.map((row) => ({ id: row.id, accountId: row.wallet_account_id }));
+  }
+
+  /** Ends a refresh: `done`, or `failed` with a code. One that ended already (its time was over) stays as it is. */
+  async endRefresh(id: string, errorCode: string | null): Promise<void> {
+    await this.db.query(
+      `UPDATE "spark_refresh" SET "status" = CASE WHEN $2::text IS NULL THEN 'done' ELSE 'failed' END,
+         "finished_at" = now(), "error_code" = $2::text
+       WHERE "id" = $1 AND "status" = 'running'`,
+      [id, errorCode],
+    );
+  }
+
+  /** Fails the running refresh of an account whose wallet could not be opened. */
+  async failRefresh(accountId: string, errorCode: string): Promise<void> {
+    await this.db.query(
+      `UPDATE "spark_refresh" SET "status" = 'failed', "finished_at" = now(), "error_code" = $2
+       WHERE "wallet_account_id" = $1 AND "status" = 'running'`,
+      [accountId, errorCode],
+    );
+  }
+
+  /** Deletes ended refreshes older than a day; the newest of every account stays, because the state answers it. */
+  async purgeRefreshes(): Promise<void> {
+    await this.db.query(
+      `DELETE FROM "spark_refresh" AS r
+       WHERE r."status" <> 'running' AND r."requested_at" < now() - interval '1 day' AND EXISTS (
+         SELECT 1 FROM "spark_refresh" AS newer
+         WHERE newer."wallet_account_id" = r."wallet_account_id" AND newer."requested_at" > r."requested_at"
+       )`,
+    );
   }
 
   /**

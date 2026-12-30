@@ -68,6 +68,7 @@ export type SdkUnsignedPackage = Record<string, unknown> & {
 
 export interface SdkInstance {
   getInfo(request: { ensureSynced?: boolean }): Promise<{ identityPubkey: string; balanceSats: bigint | number }>;
+  /** An error of the sync's reads is answered in `lastSyncError`, not thrown (SDK 0.28.3, `SyncWalletResponse`). */
   syncWallet(request: Record<string, never>): Promise<unknown>;
   listPayments(request: {
     offset?: number;

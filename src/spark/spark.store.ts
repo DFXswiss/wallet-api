@@ -1,8 +1,8 @@
 /**
  * The SQL of the Spark endpoints (docs/spark-spike.md, step S1). Every statement reads or writes only the Spark tables
  * of migrations 1798200000000-SparkWallet, 1798360000000-SparkIdentityProof, 1799380000000-SparkSendRenew,
- * 1799410000000-SparkSendLookup and 1799440000000-SparkSendConfirmation, the account's stored Spark address and its LNURL
- * lookups (`lnurl_lookup`), reads the current price the sync service keeps (`price_quote`), and uses up the passkey
+ * 1799410000000-SparkSendLookup, 1799440000000-SparkSendConfirmation and 1799512000000-SparkLiveEvents (the refreshes),
+ * the account's stored Spark address and its LNURL lookups (`lnurl_lookup`), reads the current price the sync service keeps (`price_quote`), and uses up the passkey
  * challenge of a confirmation (`confirmSendWith`, `useTransactionConfirmation`); nothing here reaches Spark, Breez or
  * the SSP. Writes name only the columns the `wallet_api` role may write.
  */
@@ -14,6 +14,13 @@ import { LnurlLookupRow, toLookup } from '../lnurl/lnurl-lookup.store';
 import type { ScanToPayOffer } from '../lnurl/lnurl-offer';
 import type { SparkIdentityPurpose } from './spark-identity-proof';
 import type { BalanceQuote } from './spark-balance-fiat';
+import {
+  RefreshRow,
+  SPARK_REFRESH_LIMIT,
+  SPARK_REFRESH_TIMEOUT_CODE,
+  SPARK_REFRESH_TIMEOUT_SECONDS,
+  SPARK_REFRESH_WINDOW_SECONDS,
+} from './spark-refresh';
 
 /** True for the error of a session on an identity that another account's open session holds already. */
 export function isOpenIdentityConflict(error: unknown): boolean {
@@ -40,6 +47,7 @@ export const SPARK_CHANNELS = {
   signAnswer: 'spark_sign_answer',
   receive: 'spark_receive',
   send: 'spark_send',
+  refresh: 'spark_refresh',
 } as const;
 
 export type SessionRow = {
@@ -53,6 +61,8 @@ export type WalletStateRow = {
   status: string;
   errorCode: string | null;
   balanceSats: number | null;
+  /** The transfers that wait at the operators and are not claimed yet, or null when none is known. */
+  incoming: { count: number; amountSats: number } | null;
   syncedAt: Date | null;
   updatedAt: Date;
 };
@@ -192,6 +202,18 @@ const SEND_COLUMNS = `"id", "destination", "amount_sats", "client_request_id", "
 const OPEN_SEND_STATUSES = `('requested', 'prepared', 'signed', 'publishing')`;
 /** The sends that are not final: the open ones, and those whose publish has no certain outcome yet. */
 const UNFINISHED_SEND_STATUSES = `('requested', 'prepared', 'signed', 'publishing', 'unknown')`;
+
+const REFRESH_COLUMNS = `"id", "status", "requested_at", "finished_at", "error_code"`;
+
+function toRefresh(row: any): RefreshRow {
+  return {
+    id: row.id,
+    status: row.status,
+    requestedAt: row.requested_at,
+    finishedAt: row.finished_at,
+    errorCode: row.error_code,
+  };
+}
 
 function toSignRequest(row: any): SignRequestRow {
   return {
@@ -429,7 +451,7 @@ export class SparkStore {
 
   async walletState(accountId: string): Promise<WalletStateRow | undefined> {
     const [row] = await this.db.query(
-      `SELECT "status", "error_code", "balance_sats", "synced_at", "updated_at"
+      `SELECT "status", "error_code", "balance_sats", "incoming_count", "incoming_sats", "synced_at", "updated_at"
        FROM "spark_wallet_state" WHERE "wallet_account_id" = $1`,
       [accountId],
     );
@@ -438,10 +460,71 @@ export class SparkStore {
           status: row.status,
           errorCode: row.error_code,
           balanceSats: sats(row.balance_sats),
+          // Both columns are set or none (the check of migration 1799512000000-SparkLiveEvents).
+          incoming: row.incoming_count
+            ? { count: row.incoming_count, amountSats: sats(row.incoming_sats) as number }
+            : null,
           syncedAt: row.synced_at,
           updatedAt: row.updated_at,
         }
       : undefined;
+  }
+
+  /** The account's newest refresh, or undefined when it never started one. */
+  async latestRefresh(accountId: string): Promise<RefreshRow | undefined> {
+    const [row] = await this.db.query(
+      `SELECT ${REFRESH_COLUMNS} FROM "spark_refresh" WHERE "wallet_account_id" = $1
+       ORDER BY "requested_at" DESC LIMIT 1`,
+      [accountId],
+    );
+    return row ? toRefresh(row) : undefined;
+  }
+
+  /**
+   * Starts a refresh of the account and notifies the sync service, or joins the one that runs. Under the account's
+   * request lock, so two requests at once start one refresh, and the refreshes of the window are counted in the
+   * database: every process sees the same limit and a restart forgets nothing. A refresh past its time is ended first
+   * (`timeout`), so it holds up no new one. Answers the seconds until the next start is allowed at the limit.
+   */
+  async startRefresh(accountId: string): Promise<{ row: RefreshRow; joined: boolean } | { retryAfter: number }> {
+    return this.underRequestLock(accountId, async (tx) => {
+      await tx.query(
+        `WITH ended AS (
+           UPDATE "spark_refresh" SET "status" = 'failed', "finished_at" = now(), "error_code" = $2
+           WHERE "wallet_account_id" = $1 AND "status" = 'running'
+             AND "requested_at" <= now() - make_interval(secs => $3)
+           RETURNING "id"
+         )
+         SELECT "id" FROM ended`,
+        [accountId, SPARK_REFRESH_TIMEOUT_CODE, SPARK_REFRESH_TIMEOUT_SECONDS],
+      );
+      const [running] = await tx.query(
+        `SELECT ${REFRESH_COLUMNS} FROM "spark_refresh" WHERE "wallet_account_id" = $1 AND "status" = 'running'`,
+        [accountId],
+      );
+      if (running) {
+        return { row: toRefresh(running), joined: true };
+      }
+      // The start that leaves the window first makes room for the next one.
+      const [full] = await tx.query(
+        `SELECT ceil(extract(epoch FROM "requested_at" + make_interval(secs => $2) - now()))::integer AS "retry_after"
+         FROM "spark_refresh"
+         WHERE "wallet_account_id" = $1 AND "requested_at" > now() - make_interval(secs => $2)
+         ORDER BY "requested_at" DESC OFFSET $3 LIMIT 1`,
+        [accountId, SPARK_REFRESH_WINDOW_SECONDS, SPARK_REFRESH_LIMIT - 1],
+      );
+      if (full) {
+        return { retryAfter: Math.max(1, full.retry_after) };
+      }
+      const [row] = await tx.query(
+        `WITH created AS (
+           INSERT INTO "spark_refresh" ("wallet_account_id") VALUES ($1::uuid) RETURNING ${REFRESH_COLUMNS}
+         )
+         SELECT created.*, pg_notify($2, $1::uuid::text) IS NULL AS "notified" FROM created`,
+        [accountId, SPARK_CHANNELS.refresh],
+      );
+      return { row: toRefresh(row), joined: false };
+    });
   }
 
   /** The current prices of one bitcoin as the sync service keeps them (`price_quote`), one per currency it has. */

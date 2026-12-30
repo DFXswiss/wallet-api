@@ -10,7 +10,7 @@ export type LiveEventsLimits = {
   perAccount: number;
   /** Open streams of the process; a further one is refused with 503 `LiveEventsBusy`. */
   perProcess: number;
-  /** Notifications of one account within this window go out as one `changed`. */
+  /** After a `changed` of an account, its notifications within this window go out as one further `changed`. */
   coalesceMs: number;
 };
 
@@ -25,8 +25,9 @@ export const LIVE_EVENTS_LIMITS_TOKEN = 'LIVE_EVENTS_LIMITS';
 
 /**
  * The open streams of this process by account, and the one `LISTEN` connection that feeds them (only while the
- * feature `liveUpdates` is on). A notification of an account reaches only that account's streams; the notifications
- * of one account within `coalesceMs` are merged into one `changed` with the union of their kinds.
+ * feature `liveUpdates` is on). A notification of an account reaches only that account's streams. The first one goes out
+ * at once; those that follow within `coalesceMs` are merged into one `changed` with the union of their kinds at the end
+ * of that window, so a single change waits for no timer and a burst sends at most one `changed` per window.
  */
 @Injectable()
 export class LiveEventsHub implements OnModuleInit, OnModuleDestroy {
@@ -106,16 +107,23 @@ export class LiveEventsHub implements OnModuleInit, OnModuleDestroy {
       kinds.forEach((kind) => entry.kinds.add(kind));
       return;
     }
-    const pending = new Set(kinds);
-    const timer = setTimeout(() => this.flush(accountId, pending), this.limits.coalesceMs);
-    this.pending.set(accountId, { kinds: pending, timer });
+    this.send(accountId, kinds);
   }
 
-  private flush(accountId: string, pending: Set<LiveEventKind>): void {
-    this.pending.delete(accountId);
-    const kinds = [...pending].sort();
-    // A pending change exists only while the account has a stream: the removal of its last stream drops it.
-    (this.streams.get(accountId) as LiveSink[]).forEach((sink) => sink.changed(kinds));
+  /** Sends `changed` now and opens the window that joins what follows. */
+  private send(accountId: string, changed: readonly LiveEventKind[]): void {
+    const kinds = [...changed].sort();
+    const following = new Set<LiveEventKind>();
+    const timer = setTimeout(() => {
+      this.pending.delete(accountId);
+      if (following.size > 0) {
+        this.send(accountId, [...following]);
+      }
+    }, this.limits.coalesceMs);
+    this.pending.set(accountId, { kinds: following, timer });
+    // A window exists only while the account has a stream: the removal of its last stream ends it. A sink that closes
+    // while it is written to changes the list, so a copy is walked.
+    [...(this.streams.get(accountId) as LiveSink[])].forEach((sink) => sink.changed(kinds));
   }
 
   /** After the listener was reconnected: notifications may be lost, so every stream tells its client to reload. */

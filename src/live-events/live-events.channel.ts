@@ -13,9 +13,12 @@ export const LIVE_EVENTS_CHANNEL = 'wallet_account_changed';
  *   an address finished its sync, or an outgoing payment was queued or changed its status;
  * - `history`: the merged history of chain and DFX transactions, or the DFX link;
  * - `fiat`: the fiat balances of the linked DFX account and their movements;
- * - `portfolio`: the pre-computed portfolio value.
+ * - `portfolio`: the pre-computed portfolio value;
+ * - `spark`: the Spark wallet: its status, error code, balance or waiting transfers, a payment, a send, a receive, or
+ *   the status of a refresh (the triggers of the migration `1799512000000-SparkLiveEvents`). Its notifications name no
+ *   other kind, because a process that does not know a kind ignores the whole payload.
  */
-export const LIVE_EVENT_KINDS = ['chain', 'history', 'fiat', 'portfolio'] as const;
+export const LIVE_EVENT_KINDS = ['chain', 'history', 'fiat', 'portfolio', 'spark'] as const;
 
 export type LiveEventKind = (typeof LIVE_EVENT_KINDS)[number];
 

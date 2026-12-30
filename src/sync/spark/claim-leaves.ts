@@ -11,7 +11,8 @@ import { MAX_CONTEXT_TX_BYTES, SignLeaf } from './sign-context';
  * the device's login signature bought). No credential of its own, no login of its own, and nothing is written.
  *
  * The same reader answers whether a transfer waits for the wallet at all (`waiting`, `query_pending_transfers`): the
- * check that decides when a wallet is synced (`incoming-checks.ts`).
+ * check that decides when a wallet is synced (`incoming-checks.ts`). And it answers the wallet's balance
+ * (`balance`, `query_balance`), which the sync service stores right after an event (`operator-events.ts`).
  *
  * What comes back is data the device checks again: it rebuilds the refunds from these bytes and signs only hashes it
  * computed. A wrong answer, or a wrong reading of it, yields a refused signature. So nothing here is a security
@@ -280,17 +281,20 @@ export function transferLeaves(response: Buffer, transferId: string): Map<string
 }
 
 /** `spark.TransferType` of the leaves a service provider sends back in a swap: `COUNTER_SWAP` and `COUNTER_SWAP_V3`. */
-const COUNTER_SWAPS: ReadonlySet<number | undefined> = new Set([40, 5]);
+export const COUNTER_SWAPS: ReadonlySet<number | undefined> = new Set([40, 5]);
 
 /** How old a counter swap must be before the SDK's sync claims it (`COUNTER_SWAP_CLAIM_GRACE_PERIOD_SECS`). */
 export const COUNTER_SWAP_GRACE_SECONDS = 300;
 
-/** The ids of the transfers a sync would claim now, and whether the operators may hold more than the answer names. */
-export type WaitingTransfers = { ids: string[]; more: boolean };
+/**
+ * The ids of the transfers a sync would claim now, what each is worth in sats, and whether the operators may hold more
+ * than the answer names.
+ */
+export type WaitingTransfers = { ids: string[]; sats?: ReadonlyMap<string, number>; more: boolean };
 
 /**
  * The transfers in a `spark.QueryTransfersResponse` a sync would claim at `nowMs`: `transfers` (1), of each `id` (1),
- * `created_time` (8, its `seconds` are 1) and `type` (10). A young counter swap is left out, as the SDK's sync leaves
+ * `total_value` (5), `created_time` (8, its `seconds` are 1) and `type` (10). A young counter swap is left out, as the SDK's sync leaves
  * it to the swap that runs. Undefined when the answer, or one transfer in it, cannot be read.
  */
 export function waitingTransfers(response: Buffer, nowMs: number): WaitingTransfers | undefined {
@@ -300,9 +304,10 @@ export function waitingTransfers(response: Buffer, nowMs: number): WaitingTransf
   }
   const transfers = answer.get(1) ?? [];
   const ids: string[] = [];
+  const sats = new Map<string, number>();
   for (const transfer of transfers) {
     const numbers = new Map<number, number>();
-    const fields = protoFields(transfer, numbers, { 1: 2, 8: 2, 10: 0 });
+    const fields = protoFields(transfer, numbers, { 1: 2, 5: 0, 8: 2, 10: 0 });
     const id = first(fields, 1)?.toString('utf8') ?? '';
     if (!TRANSFER_ID.test(id)) {
       return undefined;
@@ -318,8 +323,20 @@ export function waitingTransfers(response: Buffer, nowMs: number): WaitingTransf
       }
     }
     ids.push(id);
+    sats.set(id, numbers.get(5) ?? 0);
   }
-  return { ids, more: transfers.length >= WAITING_PAGE };
+  return { ids, sats, more: transfers.length >= WAITING_PAGE };
+}
+
+/** `spark.QueryBalanceRequest`: the wallet's `identity_public_key` (1) and `network` (2). */
+export function balanceRequest(identityPublicKey: string, network: number): Buffer {
+  return Buffer.concat([bytesField(1, Buffer.from(identityPublicKey, 'hex')), varint(2 * 8), varint(network)]);
+}
+
+/** `balance` (1) of a `spark.QueryBalanceResponse` in sats, 0 when the field is left out; undefined for no message. */
+export function balanceSats(response: Buffer): number | undefined {
+  const numbers = new Map<number, number>();
+  return protoFields(response, numbers, { 1: 0 }) && (numbers.get(1) ?? 0);
 }
 
 // --- The queries ----------------------------------------------------------------------------------------------------
@@ -344,6 +361,14 @@ export const WAITING_SESSION_MS = WAITING_QUERY_TIMEOUT_MS + 30_000;
 /** The paths of the calls, as gRPC names them. */
 export const QUERY_ALL_TRANSFERS_PATH = '/spark.SparkService/query_all_transfers';
 export const QUERY_PENDING_TRANSFERS_PATH = '/spark.SparkService/query_pending_transfers';
+export const QUERY_BALANCE_PATH = '/spark.SparkService/query_balance';
+
+/** The headers of every call to an operator, besides the operator session. */
+export const OPERATOR_HEADERS = {
+  'content-type': 'application/grpc-web+proto',
+  accept: 'application/grpc-web+proto',
+  'x-grpc-web': '1',
+} as const;
 
 /** The codes that say the operator refuses calls because there are too many: gRPC `RESOURCE_EXHAUSTED` and HTTP 429. */
 export const RATE_LIMIT_CODES: ReadonlySet<string> = new Set(['grpc-8', 'http-429']);
@@ -388,7 +413,7 @@ export class OperatorClaimLeaves {
    * device signed the coordinator's login challenge. Undefined when there is none or it runs out within `validForMs`;
    * the SDK logs in again with its next call, and the claim is tried again with the next sync.
    */
-  private async sessionToken(
+  async sessionToken(
     identityPublicKey: string,
     validForMs: number,
     signal?: AbortSignal,
@@ -452,6 +477,27 @@ export class OperatorClaimLeaves {
   }
 
   /**
+   * The balance of the wallet as the coordinator answers it now: the leaves the wallet holds, without what still waits
+   * to be claimed and without what it is sending. One request, which signs nothing and asks no device. Throws
+   * `ClaimLeavesError` like `leaves`.
+   */
+  async balance(identityPublicKey: string, signal: AbortSignal): Promise<number> {
+    const limited = AbortSignal.any([signal, AbortSignal.timeout(WAITING_QUERY_TIMEOUT_MS)]);
+    const token = await this.sessionToken(identityPublicKey, WAITING_SESSION_MS, limited);
+    const { answer, confirmed } = await this.ask(
+      token,
+      QUERY_BALANCE_PATH,
+      balanceRequest(identityPublicKey, this.operators.network),
+      limited,
+    );
+    const sats = confirmed ? balanceSats(answer) : undefined;
+    if (sats === undefined) {
+      throw new ClaimLeavesError('malformed');
+    }
+    return sats;
+  }
+
+  /**
    * One call to the coordinator with the operator session `token` of the wallet: the message it answers, and whether
    * the answer names the gRPC status 0.
    */
@@ -468,12 +514,7 @@ export class OperatorClaimLeaves {
     try {
       response = await this.fetchImpl(`${this.operators.coordinator.address}${path}`, {
         method: 'POST',
-        headers: {
-          'content-type': 'application/grpc-web+proto',
-          accept: 'application/grpc-web+proto',
-          'x-grpc-web': '1',
-          authorization: token,
-        },
+        headers: { ...OPERATOR_HEADERS, authorization: token },
         body: new Uint8Array(grpcWebFrame(message)),
         redirect: 'error',
         signal,
