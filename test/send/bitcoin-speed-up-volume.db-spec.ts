@@ -40,8 +40,9 @@ import {
 // slowest run, the plans' execution times, the app's heap) as information for a pull request that changes these
 // calls. `SPEED_UP_BASELINE=1` with `-t 'answers POST account'` times the same `POST account` cases with
 // `bitcoinSpeedUp` off in the app's process (develop's answer for the same history rows), the share of the time that is
-// not this feature's. The submit of the DFX Ultra route is timed here too: it is no part of the feature, but it queues
-// its payment in the same outbox.
+// not this feature's. The submits of an ordinary payment and of the DFX Ultra route are timed here too, with 1 input and
+// with the most inputs a payment has: they are no part of the feature, but they queue their payments in the same
+// outbox. A CPU profile of one more of each request says where its time goes.
 
 const REGTEST = 'BitcoinRegtest';
 const BITCOIN = `/v1/wallet/bitcoin/${REGTEST}`;
@@ -307,6 +308,19 @@ describe('the reads and requests of the speed-up at a volume like production (Po
       slowestStatementMs: statementMsOf(byStatement),
       slowestStatementSplit: byStatement,
     };
+  }
+
+  /**
+   * Where the main thread of the app's process spends its time in one more request, sent after `before` and not timed
+   * (its figures: test/send/speed-up-volume-app.ts, `profileFigures`).
+   */
+  async function profiled(send: () => Promise<Answer>, status: number, before: () => Promise<unknown>) {
+    await before();
+    await ask('profile start');
+    const answer = await send();
+    const { profile } = await ask('profile stop');
+    expect(answer.status).toBe(status);
+    return profile;
   }
 
   const network = bitcoinNetwork(REGTEST) as NonNullable<ReturnType<typeof bitcoinNetwork>>;
@@ -1017,6 +1031,58 @@ describe('the reads and requests of the speed-up at a volume like production (Po
       }
     }, 600_000);
 
+    /** Stores one confirmed output of 1,000,000 sat per input, each of a previous transaction of its own. */
+    async function coinsOf(address: string, script: Uint8Array): Promise<void> {
+      const coins = Array.from({ length: MAX_INPUTS }, (_, index) =>
+        previousTransactionTo(script, 1_000_000, index + 1),
+      );
+      await owner.query(
+        `INSERT INTO "btc_transaction" ("blockchain", "txid", "raw_hex", "block_height", "fee", "vsize", "status",
+           "synced_at", "unconfirmed_parents")
+         SELECT $1, t.txid, t.raw, 150, 200, 110, 'confirmed', now(), false FROM unnest($2::text[], $3::text[]) AS t(txid, raw)`,
+        [REGTEST, coins.map(({ txid }) => txid), coins.map(({ hex }) => hex)],
+      );
+      await owner.query(
+        `INSERT INTO "btc_utxo" ("blockchain", "txid", "vout", "address", "value", "script", "block_height", "synced_at")
+         SELECT $1, txid, 0, $2, 1000000, $3, 150, now() FROM unnest($4::text[]) AS txid`,
+        [REGTEST, address, Buffer.from(script).toString('hex'), coins.map(({ txid }) => txid)],
+      );
+      await owner.query(`ANALYZE "btc_utxo"`);
+    }
+
+    const dropPayments = async () => {
+      await owner.query(`DELETE FROM "btc_outgoing_transaction" WHERE "wallet_account_id" = $1`, [accountId]);
+      await owner.query(`DELETE FROM "bitcoin_prepared_payment" WHERE "wallet_account_id" = $1`, [accountId]);
+    };
+
+    it('submits Bitcoin payments of 1 input and of the most inputs a payment has', async () => {
+      await clean();
+      await coinsOf(RECEIVE, scriptOf(RECEIVE));
+      for (const [inputs, amount] of [
+        [1, '40000'],
+        [MAX_INPUTS, 'max'],
+      ] as const) {
+        // Each run a new payment, prepared and signed before (not timed); the one before is taken out.
+        let body: { prepareId: string; transactionHex: string } | undefined;
+        const submit = () => call('POST', `${BITCOIN}/submit`, body);
+        const next = async () => {
+          await dropPayments();
+          const prepared = await call('POST', `${BITCOIN}/prepare`, {
+            addresses: [RECEIVE, CHANGE],
+            changeAddress: CHANGE,
+            destination: DESTINATION,
+            amount,
+            feeRateSatPerVb: 2,
+          });
+          expect([prepared.status, prepared.body.inputs?.length]).toEqual([201, inputs]);
+          body = { prepareId: prepared.body.prepareId, transactionHex: signedHex(prepared.body) };
+        };
+        const name = `POST submit of a Bitcoin payment, inputs: ${inputs}`;
+        figures[name] = only(await timed(submit, 202, next));
+        figures[`${name}, CPU profile of one more`] = await profiled(submit, 202, next);
+      }
+    }, 600_000);
+
     it('submits DFX Ultra payments of 1 input and of the most inputs a payment has', async () => {
       await clean();
       const descriptor = ultraDescriptor();
@@ -1034,22 +1100,7 @@ describe('the reads and requests of the speed-up at a volume like production (Po
           [REGTEST, ultraAddress(chain, 0).address, accountId, id, chain],
         );
       }
-      // One confirmed output of 1,000,000 sat per input, each of a previous transaction of its own.
-      const coins = Array.from({ length: MAX_INPUTS }, (_, index) =>
-        previousTransactionTo(receive.script, 1_000_000, index + 1),
-      );
-      await owner.query(
-        `INSERT INTO "btc_transaction" ("blockchain", "txid", "raw_hex", "block_height", "fee", "vsize", "status",
-           "synced_at", "unconfirmed_parents")
-         SELECT $1, t.txid, t.raw, 150, 200, 110, 'confirmed', now(), false FROM unnest($2::text[], $3::text[]) AS t(txid, raw)`,
-        [REGTEST, coins.map(({ txid }) => txid), coins.map(({ hex }) => hex)],
-      );
-      await owner.query(
-        `INSERT INTO "btc_utxo" ("blockchain", "txid", "vout", "address", "value", "script", "block_height", "synced_at")
-         SELECT $1, txid, 0, $2, 1000000, $3, 150, now() FROM unnest($4::text[]) AS txid`,
-        [REGTEST, receive.address, receive.script.toString('hex'), coins.map(({ txid }) => txid)],
-      );
-      await owner.query(`ANALYZE "btc_utxo"`);
+      await coinsOf(receive.address, receive.script);
       const [a, b] = cosigners();
       for (const [inputs, amount] of [
         [1, { amount: '40000' }],
@@ -1057,23 +1108,21 @@ describe('the reads and requests of the speed-up at a volume like production (Po
       ] as const) {
         // Each run a new payment, prepared and signed by two keys before (not timed); the one before is taken out.
         let body: { preparedId: string; psbt: string } | undefined;
-        const submitted = await timed(
-          () => call('POST', `${ULTRA}/submit`, body),
-          202,
-          async () => {
-            await owner.query(`DELETE FROM "btc_outgoing_transaction" WHERE "wallet_account_id" = $1`, [accountId]);
-            await owner.query(`DELETE FROM "bitcoin_prepared_payment" WHERE "wallet_account_id" = $1`, [accountId]);
-            const prepared = await call('POST', `${ULTRA}/prepare`, {
-              id,
-              destination: DESTINATION,
-              feeRate: 2,
-              ...amount,
-            });
-            expect([prepared.status, prepared.body.inputs?.length]).toEqual([201, inputs]);
-            body = { preparedId: prepared.body.preparedId, psbt: cosign(cosign(prepared.body.psbt, a), b) };
-          },
-        );
-        figures[`POST ultra submit, inputs: ${inputs}`] = only(submitted);
+        const submit = () => call('POST', `${ULTRA}/submit`, body);
+        const next = async () => {
+          await dropPayments();
+          const prepared = await call('POST', `${ULTRA}/prepare`, {
+            id,
+            destination: DESTINATION,
+            feeRate: 2,
+            ...amount,
+          });
+          expect([prepared.status, prepared.body.inputs?.length]).toEqual([201, inputs]);
+          body = { preparedId: prepared.body.preparedId, psbt: cosign(cosign(prepared.body.psbt, a), b) };
+        };
+        const name = `POST ultra submit, inputs: ${inputs}`;
+        figures[name] = only(await timed(submit, 202, next));
+        figures[`${name}, CPU profile of one more`] = await profiled(submit, 202, next);
       }
     }, 600_000);
   });

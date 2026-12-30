@@ -2,7 +2,10 @@ import { ConfigService } from '@nestjs/config';
 import { Test } from '@nestjs/testing';
 import { readdirSync, readFileSync } from 'node:fs';
 import { IncomingMessage, Server, ServerResponse } from 'node:http';
+import type { Profiler } from 'node:inspector';
+import { Session } from 'node:inspector/promises';
 import { createRequire } from 'node:module';
+import { relative } from 'node:path';
 import { constants as perfConstants, performance, PerformanceObserver } from 'node:perf_hooks';
 import { DataSource } from 'typeorm';
 import { BitcoinSendService } from '../../src/bitcoin/bitcoin-send.service';
@@ -358,6 +361,63 @@ function timeStatements(): void {
   }).observe({ entryTypes: ['gc'] });
 }
 
+/** Where a function of a CPU profile comes from: its npm package, `node`, the file of this repository, or `V8`. */
+function placeOf(url: string): string {
+  const packages = url.split('/node_modules/');
+  if (packages.length > 1) {
+    const [scope, name] = packages[packages.length - 1].split('/');
+    return scope.startsWith('@') ? `${scope}/${name}` : scope;
+  }
+  if (url === '' || url.startsWith('node:')) {
+    return url === '' ? 'V8' : 'node';
+  }
+  return relative(process.cwd(), url.replace(/^file:\/\//, ''));
+}
+
+/**
+ * A CPU profile of the main thread as figures in ms: its busy time, its idle time, the busy time by the place the
+ * running function comes from (`selfMs`, the 12 longest), and the 60 named functions with the longest time on the stack, the
+ * functions they call included (`onStackMs`; a function that calls itself counts once, and the figures overlap). The
+ * line is the package's file's; a function of this repository has none (ts-node's lines are not the source's). The
+ * start of the profiler itself (`startProfile`) is left out.
+ */
+function profileFigures({ nodes, samples = [], timeDeltas = [] }: Profiler.Profile): Record<string, unknown> {
+  const own = new Map<number, number>();
+  samples.forEach((id, index) => own.set(id, (own.get(id) ?? 0) + timeDeltas[index] / 1000));
+  const byId = new Map(nodes.map((node) => [node.id, node]));
+  const selfMs = new Map<string, number>();
+  const onStackMs = new Map<string, number>();
+  const add = (to: Map<string, number>, key: string, ms: number) => to.set(key, (to.get(key) ?? 0) + ms);
+  let idleMs = 0;
+  const walk = (node: Profiler.ProfileNode, open: ReadonlySet<string>): number => {
+    const { functionName, url, lineNumber } = node.callFrame;
+    let ms = own.get(node.id) ?? 0;
+    if (functionName === 'startProfile') {
+      return 0;
+    }
+    if (functionName === '(idle)') {
+      idleMs += ms;
+      return 0;
+    }
+    const place = placeOf(url);
+    // V8 names its own work in brackets: `(garbage collector)`, `(program)`.
+    add(selfMs, place === 'V8' && functionName.startsWith('(') ? functionName : place, ms);
+    const name = `${functionName} ${url.includes('/node_modules/') ? `${place}:${lineNumber + 1}` : place}`;
+    const inside = new Set(open).add(name);
+    for (const child of node.children ?? []) {
+      ms += walk(byId.get(child) as Profiler.ProfileNode, inside);
+    }
+    if (functionName !== '' && !open.has(name)) {
+      add(onStackMs, name, ms);
+    }
+    return ms;
+  };
+  const busyMs = walk(nodes[0], new Set());
+  const longest = (of: Map<string, number>, count: number) =>
+    Object.fromEntries([...of].sort(([, a], [, b]) => b - a).slice(0, count));
+  return { busyMs, idleMs, selfMs: longest(selfMs, 12), onStackMs: longest(onStackMs, 60) };
+}
+
 async function main(): Promise<void> {
   // The spec's process went away (ended, killed), also while this one still boots: this one ends too, with its server
   // and its database sessions.
@@ -470,6 +530,21 @@ async function main(): Promise<void> {
     return { statements, times, statementTimes, splits: windows.map(withCollections) };
   }
 
+  // The CPU profile of one request that is not timed (sampling slows it a little), every 0.5 ms.
+  let profiler: Session | undefined;
+  async function startProfile(): Promise<void> {
+    profiler = new Session();
+    profiler.connect();
+    await profiler.post('Profiler.enable');
+    await profiler.post('Profiler.setSamplingInterval', { interval: 500 });
+    await profiler.post('Profiler.start');
+  }
+  async function stopProfile(): Promise<Record<string, unknown>> {
+    const { profile } = await (profiler as Session).post('Profiler.stop');
+    profiler?.disconnect();
+    return profileFigures(profile);
+  }
+
   const answer = (id: number, body: Record<string, unknown>) => process.send?.({ id, ...body });
   process.on('message', (message: Message) => {
     void (async () => {
@@ -482,6 +557,13 @@ async function main(): Promise<void> {
           }
           case 'measure':
             answer(message.id, await measure(message.read as string, message.args, message.runs as number));
+            break;
+          case 'profile start':
+            await startProfile();
+            answer(message.id, {});
+            break;
+          case 'profile stop':
+            answer(message.id, { profile: await stopProfile() });
             break;
           case 'heap':
             sampleHeap();

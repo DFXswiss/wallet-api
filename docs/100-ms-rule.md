@@ -139,12 +139,22 @@ staff member opened every page of the app: the app called only `GET /v1/wallet/c
   repeated runs of the volume test on the CI's runners (at least 15) with the split of each slow request, and a trace.
   No pull request repairs it yet: issue #258.
 - Known violations: `POST /v1/wallet/ultra/:blockchain/submit` of a payment with 200 inputs, the most a payment has, took
-  627.3 to 922.7 ms in 5 of 5 runs; with 1 input it took 8.2 to 10.3 ms (`test/send/bitcoin-speed-up-volume.db-spec.ts`,
-  test run tr-f33ca8484cfd, 300,000 rows per table, a test VM of 1 core). In the slowest run the app's process used
-  624.2 ms of CPU; the other about 298 ms of that run are not explained. The slowest statement of all runs took 7.7 ms.
-  The cause is not established: from reading the code, the likely one is the check of two signatures per input inside
-  the request (`src/bitcoin/ultra/ultra-psbt.ts`). Missing: a CPU profile, and a measurement of `combine`, which checks
-  signatures in the same way. No pull request repairs it yet.
+  627.3 to 1,316.4 ms in 15 of 15 runs; with 1 input it took 8.2 to 19.1 ms
+  (`test/send/bitcoin-speed-up-volume.db-spec.ts`, test runs tr-f33ca8484cfd, tr-8435ae41cb3a and tr-020892f3d6ef,
+  300,000 rows per table, a test VM of 1 core shared by the app, the test and Postgres). The cause is the PSBT library
+  validating public keys: in a CPU profile of one more request (tr-020892f3d6ef) the main thread was busy for 941.5 ms,
+  664.4 ms of it (71 %) in `validatePubkey` of `@scure/btc-signer`, which it calls for the keys of every input each time
+  it decodes, updates or encodes the PSBT; the check of the two signatures per input took 66.8 ms (7 %).
+  `combineMultisigPsbts` took 711.3 ms, `finalizeMultisigPayment` 182.6 ms (`src/bitcoin/ultra/ultra-psbt.ts`). In the
+  slowest run of tr-020892f3d6ef (1,277.2 ms) the main thread ran for 795.7 ms and waited 478.1 ms for the one core,
+  on which the test's process ran for 420.6 ms. The slowest statement of all runs took 14.4 ms. The repair has to
+  validate each key of a payment once, or to combine and finalize without decoding and encoding the PSBT again for each
+  step; faster signature checks alone would not do. Missing: a measurement of `combine`, which goes through the same
+  `combineMultisigPsbts`. No pull request repairs it yet.
+- Measured: `POST /v1/wallet/bitcoin/:blockchain/submit` of a payment with 200 inputs, the most a payment has, took 69.9
+  to 84.5 ms in 10 runs, and 8.2 to 17.0 ms with 1 input (same test, runs tr-8435ae41cb3a and tr-020892f3d6ef, the
+  switch `transactionPasskeyConfirmation` off, so without the check of a confirmation). In a CPU profile of one more
+  request with 200 inputs the check of the signatures took 45.9 ms of 65.1 ms.
 - Known violations: `GET /v1/wallet/spark/send/:id` of a prepared send with a package of 256 KiB (half the largest a
   signature may cover) took up to 268.1 ms without a query (p95 63.0 ms, p99 160.7 ms, 200 requests) and up to 289.5 ms
   when it answers at once with `waitSeconds` and `knownStatus` (p99 261.4 ms), timed in the app from `request` to
