@@ -1172,12 +1172,13 @@ describe('the device account (Postgres, role wallet_api)', () => {
 
   describe('the account view and the balance history (`importId`)', () => {
     const chain = () => new ChainService(config, new ChainStore(api), allFamiliesOn());
-    const history = (request: Record<string, unknown>) =>
-      new ChainBalanceHistoryService(config, new ChainStore(api)).balanceHistory(ACCOUNT, REGTEST, {
-        currency: 'chf',
-        period: '1w',
-        ...request,
-      });
+    const history = (request: Record<string, unknown>, now?: number) =>
+      new ChainBalanceHistoryService(config, new ChainStore(api)).balanceHistory(
+        ACCOUNT,
+        REGTEST,
+        { currency: 'chf', period: '1w', ...request },
+        now,
+      );
 
     beforeEach(async () => {
       await owner.query(`DELETE FROM "price_point"`);
@@ -1247,10 +1248,8 @@ describe('the device account (Postgres, role wallet_api)', () => {
       expect(view.utxos.map((output) => output.value)).toEqual([20_000, 90_000, 30_000]);
       expect(view.history.map((entry) => entry.confirmed)).toEqual([false, true, true, true]);
       expect(view.history.map((entry) => entry.netAmount).sort()).toEqual([1_000, 1_000, 1_000, 600]);
-      expect(await history({ importId: id })).toEqual({ ...(await history({ addresses })), points: expect.any(Array) });
-      const values = async (request: Record<string, unknown>) =>
-        (await history(request)).points.map((point) => ({ ...point, time: 0 }));
-      expect(await values({ importId: id })).toEqual(await values({ addresses }));
+      // At one moment: a point of the series one second later can be on the other side of a payment.
+      expect(await history({ importId: id }, now)).toEqual(await history({ addresses }, now));
       // The same for a wallet with every key.
       await fillAddressKeys(owner, BITCOIN_NETWORKS.BitcoinRegtest);
       expect(await chain().account(ACCOUNT, REGTEST, { importId: id }, undefined, now)).toEqual(

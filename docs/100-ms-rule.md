@@ -184,6 +184,34 @@ staff member opened every page of the app: the app called only `GET /v1/wallet/c
   Two `importId` payments at once with 1,000 such coins took up to 404.2 ms, 188.1 ms of it the wait for the spend lock.
   The function is the same on `develop` and with the device accounts. No pull request repairs it yet.
 
+- Known violations: `POST /v1/wallet/bitcoin/:blockchain/prepare` and `.../account` with given `addresses`, one of which
+  has many coins. `SpendTransaction.spendableOutputs` (`src/bitcoin/bitcoin-send.store.ts`) and the newest transactions
+  of the account view (`src/bitcoin/chain/chain.store.ts`) read every coin and transaction of the address, and the
+  answer names every coin, so both grow with them. Nothing bounds the coins of a registered descriptor's address; the
+  sync follows 5,000 transactions of a requested one. Measured on 2026-12-30 while a sync wrote the same address (150,000
+  rows per table, the app in a process of its own on a test VM of 1 core it shares with the sync, the test and Postgres
+  16), fastest, median and slowest in ms and how many took over 100 ms:
+
+  | Request, coins of the address | `develop` (`4219257`)            | Device accounts                    |
+  | ----------------------------- | -------------------------------- | ---------------------------------- |
+  | `prepare`, 5,000              | 49.7 / 97.2 / 241.2 (27 of 69)   | 58.6 / 97.7 / 152.3 (37 of 82)     |
+  | `account`, 5,000              | 60.7 / 126.8 / 196.1 (45 of 54)  | 69 / 129.1 / 195.3 (55 of 62)      |
+  | `prepare`, 20,000             | 173.7 / 303.1 / 457.2 (90 of 90) | 221.3 / 317.8 / 2,193.8 (69 of 69) |
+  | `account`, 20,000             | 204.7 / 475.5 / 696.6 (58 of 58) | 272.1 / 479.6 / 699.8 (67 of 67)   |
+
+  The sync is not the cause: the requests waited for the row of the address it writes for at most 32.9 ms. In another
+  measurement of that day `prepare` with 20,000 coins took up to 2,020.9 ms on `develop`. What the slowest requests spent
+  their time on was not recorded. With the `importId` of a device account `prepare` reads at most 1,000
+  coins. No pull request repairs it yet.
+
+- Known violations: `POST /v1/wallet/wallets/descriptor` of a key whose addresses the service knows from earlier, when
+  many of them are used: an account that registers it again after it removed the wallet. One request derives and stores
+  every address up to the end of the gap (`topUpXpubWallet` in `src/bitcoin/chain/xpub-wallet.ts`). Measured on 2026-12-30
+  in the same way with 940 addresses: every request over 100 ms, the slowest 687.4 ms on `develop` (12 requests) and
+  412.4 ms with the device accounts (18). In one of 400.1 ms the main thread, which derives the addresses, took 262.1 ms,
+  and 127 statements 150.9 ms, the slowest 50.1 ms. The request holds the rows of these addresses for up to 79.0 ms on
+  `develop` and 74.5 ms with the device accounts. A new key took at most 86.1 ms in 200 requests. No pull request repairs
+  it yet.
 - Known violations: `GET /v1/wallet/wallets` of an account with 20 `xpub` wallets that reached the cap of 1,000
   requested addresses (`MAX_REQUESTED_ADDRESSES_PER_ACCOUNT`). Every request tries again to add the addresses the
   wallets lack (`topUpXpubWallet` in `src/bitcoin/chain/xpub-wallet.ts`), derives them and then meets the cap, so
