@@ -219,8 +219,8 @@ unknown price as `null`.
 Every current price of Bitcoin is also kept for good in `price_tick`, one row per currency and source time (of another
 asset the first price of each hour): CoinGecko's
 `last_updated_at`, which the job always asks for (`include_last_updated_at=true`, also when `WALLET_PRICE_URL` lacks it);
-a price without it is malformed. A source time ahead of the database's clock is taken as its
-now, so no price is stored for a time it was not yet known at. With the proxy's 60 s cache that is about one row a minute
+a price without it is malformed, and so is one with a time before 2009 or more than an hour ahead. Any other source time
+ahead of the database's clock is taken as its now, so no price is stored for a time it was not yet known at. With the proxy's 60 s cache that is about one row a minute
 per currency. A source time already stored stays as it is, and the sync service may only add rows there,
 never change or delete one. Receipts read a price there first (docs/receipts.md); the series below keep one point per
 step and drop what is older than their period.
@@ -247,7 +247,8 @@ for again only after a restart of the sync service or once the holes change. Eac
 before the start of its period, except the newest of them when it is at most three steps older (a start lost in a stop
 is a hole), before the check and after a fill; the newest point of a series always stays, and `all` keeps everything.
 
-The quotes and the series points of one run are written in one database transaction. A series counts as fresh by the
+The quotes and the series points of Bitcoin of one run are written in one database transaction, those of the other
+assets after it in one of their own. A series counts as fresh by the
 write of its newest point (a point filled from the source counts at its own time), so the 30 s of the current price keep
 every series within its limit (60 s for the price, 5 min, 15 min, and 1 h for the series). A malformed answer stores
 nothing; a failing currency does not keep the others' holes open. wallet-api answers the stored rows with their age
@@ -279,8 +280,10 @@ changes only with it, and every path from a fiat amount to real sats treats such
 An amount in sats needs no price and is not affected.
 
 Both price URLs set on `dev` or `stg` turn the simulator off. A simulated current price keeps its mark until a newer price
-of the source replaces it. Points and prices it has already stored stay: `price_tick`
+of the source replaces it. Points and prices of Bitcoin it has already stored stay: `price_tick`
 takes no change, a series keeps its past steps until they leave its period, and the series `all` keeps them for good.
+`price_point.simulated` marks these points. The simulated series of the other assets are dropped and filled from the
+source ([asset-prices.md](asset-prices.md), "Simulator").
 
 `prd` never runs the simulator (CONTRIBUTING.md: Production must never reach a mock or a simulator).
 

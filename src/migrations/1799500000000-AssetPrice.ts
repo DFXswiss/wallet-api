@@ -79,6 +79,11 @@ const WITHOUT_SOURCE: readonly string[] = ['dEURO', 'DGC', 'DSC'];
  * `price_request_day` counts the history requests of each UTC day, and holds the times of those of the last minute, for
  * the budget of the sync service.
  *
+ * `price_point.simulated` marks a point that the price simulator invented, as `price_quote.simulated` marks a current
+ * price; the grants of `price_point` cover it. The points stored before are real where the current price of Bitcoin is,
+ * so on every environment with a price source, and simulated where that is. The rows of the assets `eur` and `chf`,
+ * which are derived from Bitcoin, are never marked.
+ *
  * `down` also drops the current prices, the ticks and the series of every asset but Bitcoin (and the fiat currencies,
  * which are derived from it): the code before this migration keeps none of them.
  */
@@ -122,6 +127,9 @@ export class AssetPrice1799500000000 implements MigrationInterface {
       "count" integer NOT NULL CHECK ("count" > 0),
       "recent" timestamptz[] NOT NULL DEFAULT '{}'
     )`);
+    await queryRunner.query(`ALTER TABLE "price_point" ADD COLUMN "simulated" boolean NOT NULL DEFAULT false`);
+    await queryRunner.query(`UPDATE "price_point" SET "simulated" = true WHERE "asset" = 'btc'
+      AND EXISTS (SELECT 1 FROM "price_quote" WHERE "asset" = 'btc' AND "simulated")`);
     await queryRunner.query(`GRANT SELECT ON "price_source" TO "${API_ROLE}", "${SYNC_ROLE}"`);
     await queryRunner.query(`GRANT SELECT ON "price_contract_quote" TO "${API_ROLE}"`);
     await queryRunner.query(`GRANT SELECT, INSERT, UPDATE ON "price_contract_quote" TO "${SYNC_ROLE}"`);
@@ -156,6 +164,7 @@ export class AssetPrice1799500000000 implements MigrationInterface {
       await queryRunner.query(`DELETE FROM "${table}" WHERE "asset" IN (
         SELECT "price_asset" FROM "price_source" WHERE "price_asset" <> 'btc')`);
     }
+    await queryRunner.query(`ALTER TABLE "price_point" DROP COLUMN "simulated"`);
     await queryRunner.query(`DROP TABLE "price_request_day"`);
     await queryRunner.query(`DROP TABLE "price_contract_quote"`);
     await queryRunner.query(`DROP TABLE "price_source"`);

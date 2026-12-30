@@ -27,15 +27,33 @@ function isPrice(value: unknown): value is number {
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
+/** The first block of Bitcoin, Unix seconds: no price of a coin is older. */
+export const SOURCE_TIME_MIN = 1_231_006_505;
+
+/**
+ * How far a source time may be ahead of this clock, in seconds: the clocks may differ, and the writer takes such a time
+ * as its now. Anything later is no time of a price.
+ */
+export const SOURCE_TIME_AHEAD = 60 * 60;
+
+const isSourceTime = (value: unknown, nowMs: number): value is number =>
+  typeof value === 'number' && value >= SOURCE_TIME_MIN && value <= nowMs / 1000 + SOURCE_TIME_AHEAD;
+
 /**
  * The prices of the coin `marketId` in a CoinGecko `simple/price` answer, which has one entry per coin asked:
  * `{ "bitcoin": { "chf": 72514.31, ..., "last_updated_at": 1764288000 }, "ethereum": { ... } }`. Null when the answer
  * has no price of the coin: no entry, or no currency of the wallet with a price in it. A currency with a value that is
  * not a positive number makes the prices of this coin malformed, so no half-checked price is stored; with `mayBeNull`,
  * for a coin the source may have no price of, a null is a missing price instead. A price without the time the jobs ask
- * for (`quoteUrlOf`) is malformed as well: the time of the request would make an old price look current.
+ * for (`quoteUrlOf`), or with one no price can have, is malformed as well: the time of the request would make an old
+ * price look current, and the database refuses a time out of its range together with everything written beside it.
  */
-export function parseSimplePrice(body: unknown, marketId: string, mayBeNull = false): ParsedQuotes | null {
+export function parseSimplePrice(
+  body: unknown,
+  marketId: string,
+  mayBeNull = false,
+  nowMs: number = Date.now(),
+): ParsedQuotes | null {
   if (!isRecord(body)) {
     malformed('price answer');
   }
@@ -63,8 +81,8 @@ export function parseSimplePrice(body: unknown, marketId: string, mayBeNull = fa
     return null;
   }
   const updated = record.last_updated_at;
-  if (typeof updated !== 'number' || !Number.isFinite(updated) || updated <= 0) {
-    malformed('price answer: no source time');
+  if (!isSourceTime(updated, nowMs)) {
+    malformed('price answer: no valid source time');
   }
   return { quotes, sourceTime: new Date(updated * 1000), missing };
 }

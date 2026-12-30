@@ -12,6 +12,9 @@ export type TransactionalDb = Queryable & { transaction<T>(work: (tx: Queryable)
 
 type SeriesKey = { asset: string; currency: string; resolution: string; time: number };
 
+/** The newest point of a series. */
+type SeriesHead = { asset: string; currency: string; resolution: string; time: string | number; simulated: boolean };
+
 /** One price the jobs keep: its key in the price tables, its coin at the source, and the base price of the simulator. */
 export type PriceSource = { asset: string; marketId: string; simulatedUsd: number };
 
@@ -25,9 +28,16 @@ export type AssetQuotes = { asset: string; quotes: readonly Quote[]; sourceTime:
  *
  * A series is kept, not fetched again: the current price extends every series (`saveQuotes`), and the source is asked
  * only for steps that have no point (`addPoints`). A point of a past step is never changed.
+ *
+ * Every point says whether the simulator invented it (`price_point.simulated`). A series of an asset other than Bitcoin
+ * never holds both kinds: once an environment changes its source, the series of the former one is dropped, and the
+ * history job fills it from the new one. The points of Bitcoin stay, as the routes of Bitcoin have always read them.
  */
 export class PriceWriter {
-  /** `simulated`: the prices of this writer are invented (`PriceSimulator`); `price_quote` keeps that with the price. */
+  /**
+   * `simulated`: the prices of this writer are invented (`PriceSimulator`); `price_quote` and `price_point` keep that
+   * with the price.
+   */
   constructor(
     private readonly db: TransactionalDb,
     private readonly simulated = false,
@@ -88,11 +98,11 @@ export class PriceWriter {
    * as the current price (`price_quote`, which takes only a newer source time and otherwise keeps its price and only
    * refreshes its sync time), for good as the price at their source time (`price_tick`; a source time already stored
    * stays as it is), and into the series of every period that has a point (`headWrite`), in one database transaction.
-   * `price_tick` takes every price of Bitcoin, which the receipts read, and the first price of each hour of the other
-   * assets. A source time ahead of the database's clock is taken as its now, the sync time of the rows: a price is
-   * never stored for a time it was not yet known at, and `price_quote`, which takes only a newer source time, is not
-   * held by a time in the future. `simulated` always goes with the price it describes: it changes only when the price
-   * does.
+   * `price_tick` takes every price of Bitcoin, which the receipts read, and the first real price of each hour of the
+   * other assets: it has no mark for a simulated one and nothing is ever deleted there. A source time ahead of the
+   * database's clock is taken as its now, the sync time of the rows: a price is never stored for a time it was not yet
+   * known at, and `price_quote`, which takes only a newer source time, is not held by a time in the future. `simulated`
+   * always goes with the price it describes: it changes only when the price does.
    */
   async saveQuotes(prices: readonly AssetQuotes[]): Promise<void> {
     await this.db.transaction(async (tx) => {
@@ -124,29 +134,46 @@ export class PriceWriter {
          SELECT q."asset", q."currency", q."time", q."price", now()
          FROM unnest($1::text[], $2::text[], $3::double precision[], $4::timestamptz[])
            AS q("asset", "currency", "price", "time")
-         WHERE q."asset" = $5 OR NOT EXISTS (
+         WHERE q."asset" = $5 OR (NOT $6::boolean AND NOT EXISTS (
            SELECT 1 FROM "price_tick" AS t
            WHERE t."asset" = q."asset" AND t."currency" = q."currency"
              AND t."time" >= date_bin('1 hour', q."time", 'epoch')
              AND t."time" < date_bin('1 hour', q."time", 'epoch') + interval '1 hour'
-         )
+         ))
          ON CONFLICT ("asset", "currency", "time") DO NOTHING`,
-        [...current, PRICE_ASSET],
+        [...current, PRICE_ASSET, this.simulated],
       );
       // One lookup of the primary key per series, never a scan of the points.
-      const heads: { asset: string; currency: string; resolution: string; time: string | number }[] = await tx.query(
-        `SELECT k."asset", k."currency", r."resolution", extract(epoch FROM p."time")::bigint AS "time"
+      const heads: SeriesHead[] = await tx.query(
+        `SELECT k."asset", k."currency", r."resolution", extract(epoch FROM p."time")::bigint AS "time", p."simulated"
          FROM unnest($1::text[], $2::text[]) AS k("asset", "currency")
          CROSS JOIN unnest($3::text[]) AS r("resolution")
          CROSS JOIN LATERAL (
-           SELECT h."time" FROM "price_point" AS h
+           SELECT h."time", h."simulated" FROM "price_point" AS h
            WHERE h."asset" = k."asset" AND h."currency" = k."currency" AND h."resolution" = r."resolution"
            ORDER BY h."time" DESC LIMIT 1
          ) AS p`,
         [assets, currencies, PRICE_PERIODS],
       );
+      // The newest point tells the source of the whole series of an asset other than Bitcoin.
+      const isOther = (head: SeriesHead) => head.asset !== PRICE_ASSET && head.simulated !== this.simulated;
+      const others = heads.filter(isOther);
+      if (others.length > 0) {
+        await tx.query(
+          `DELETE FROM "price_point" AS p
+           USING unnest($1::text[], $2::text[], $3::text[]) AS s("asset", "currency", "resolution")
+           WHERE p."asset" = s."asset" AND p."currency" = s."currency" AND p."resolution" = s."resolution"`,
+          [
+            others.map((head) => head.asset),
+            others.map((head) => head.currency),
+            others.map((head) => head.resolution),
+          ],
+        );
+      }
       const newest = new Map(
-        heads.map((head) => [`${head.asset}/${head.currency}/${head.resolution}`, Number(head.time)]),
+        heads
+          .filter((head) => !isOther(head))
+          .map((head) => [`${head.asset}/${head.currency}/${head.resolution}`, Number(head.time)]),
       );
       const removals: SeriesKey[] = [];
       const writes: (SeriesKey & { price: number })[] = [];
@@ -179,12 +206,12 @@ export class PriceWriter {
       }
       if (writes.length > 0) {
         await tx.query(
-          `INSERT INTO "price_point" ("asset", "currency", "resolution", "time", "price", "synced_at")
-           SELECT w."asset", w."currency", w."resolution", to_timestamp(w."time"), w."price", now()
+          `INSERT INTO "price_point" ("asset", "currency", "resolution", "time", "price", "synced_at", "simulated")
+           SELECT w."asset", w."currency", w."resolution", to_timestamp(w."time"), w."price", now(), $6::boolean
            FROM unnest($1::text[], $2::text[], $3::text[], $4::bigint[], $5::double precision[])
              AS w("asset", "currency", "resolution", "time", "price")
            ON CONFLICT ("asset", "currency", "resolution", "time") DO UPDATE SET "synced_at" = EXCLUDED."synced_at"`,
-          [...columns(writes), writes.map((write) => write.price)],
+          [...columns(writes), writes.map((write) => write.price), this.simulated],
         );
       }
     });
@@ -218,8 +245,8 @@ export class PriceWriter {
       return;
     }
     await this.db.query(
-      `INSERT INTO "price_point" ("asset", "currency", "resolution", "time", "price", "synced_at")
-       SELECT $1, $2, $3, to_timestamp(s."time"), s."price", least(now(), to_timestamp(s."time"))
+      `INSERT INTO "price_point" ("asset", "currency", "resolution", "time", "price", "synced_at", "simulated")
+       SELECT $1, $2, $3, to_timestamp(s."time"), s."price", least(now(), to_timestamp(s."time")), $7::boolean
        FROM unnest($4::bigint[], $5::double precision[]) AS s("time", "price")
        WHERE NOT EXISTS (
          SELECT 1 FROM "price_point" AS p
@@ -228,7 +255,30 @@ export class PriceWriter {
            AND p."time" < to_timestamp((floor(s."time" / $6::double precision) + 1) * $6::double precision)
        )
        ON CONFLICT ("asset", "currency", "resolution", "time") DO NOTHING`,
-      [asset, currency, period, points.map((point) => point.time), points.map((point) => point.price), step],
+      [
+        asset,
+        currency,
+        period,
+        points.map((point) => point.time),
+        points.map((point) => point.price),
+        step,
+        this.simulated,
+      ],
+    );
+  }
+
+  /**
+   * Drops the points of the simulator from a series of a real source, and the other way round, so a series never mixes
+   * the two after an environment changed its source. The points of Bitcoin stay.
+   */
+  async dropOtherSource(asset: string, currency: PriceCurrency, period: PricePeriod): Promise<void> {
+    if (asset === PRICE_ASSET) {
+      return;
+    }
+    await this.db.query(
+      `DELETE FROM "price_point"
+       WHERE "asset" = $1 AND "currency" = $2 AND "resolution" = $3 AND "simulated" <> $4`,
+      [asset, currency, period, this.simulated],
     );
   }
 

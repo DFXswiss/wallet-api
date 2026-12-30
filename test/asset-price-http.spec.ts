@@ -77,7 +77,7 @@ describe('asset price routes over HTTP', () => {
     expect(store.source).toHaveBeenLastCalledWith('test:BTC');
   });
 
-  it('answers a history with its write time and lets the CDN cache it while it is fresh', async () => {
+  it('answers a history without a Last-Modified and lets the CDN cache it while it is fresh', async () => {
     const syncedAt = new Date(stopClock() - 60_000);
     const chf = { currency: 'chf', price: 1, sourceTime: syncedAt, syncedAt, simulated: false };
     await start(assetStore({}, { series: { points: pricePoints(500), syncedAt }, quotes: [chf] }));
@@ -85,10 +85,33 @@ describe('asset price routes over HTTP', () => {
     expect(response).toMatchObject({
       status: 200,
       cacheControl: 'public, max-age=240',
-      lastModified: syncedAt.toUTCString(),
+      lastModified: null,
       body: { asset: 'ETH', currency: 'chf', period: '1d', state: 'known' },
     });
     expect(response.body.points).toHaveLength(120);
+  });
+
+  it('answers a conditional request with 304 only while the state is the same', async () => {
+    const now = stopClock();
+    const syncedAt = new Date(now - 60_000);
+    // Two minutes later its source time is more than an hour old; the series has no new point.
+    const chf = { currency: 'chf', price: 1, sourceTime: new Date(now - 59 * 60_000), syncedAt, simulated: false };
+    await start(assetStore({}, { series: { points: pricePoints(2), syncedAt }, quotes: [chf] }));
+    const url = `${baseUrl}/v1/wallet/assets/ETH/price/history?currency=chf&period=1d`;
+    // Without a Cache-Control of its own `fetch` would add `no-cache`, which never gets a 304.
+    const conditional = (headers: Record<string, string>) =>
+      fetch(url, { headers: { 'cache-control': 'max-age=0', ...headers } });
+    const first = await fetch(url);
+    await expect(first.json()).resolves.toMatchObject({ state: 'known' });
+    const ifNoneMatch = { 'if-none-match': first.headers.get('etag')! };
+    expect((await conditional(ifNoneMatch)).status).toBe(304);
+
+    jest.spyOn(Date, 'now').mockReturnValue(now + 120_000);
+    for (const headers of [ifNoneMatch, { 'if-modified-since': new Date(now + 120_000).toUTCString() }]) {
+      const response = await conditional(headers);
+      expect(response.status).toBe(200);
+      await expect(response.json()).resolves.toMatchObject({ state: 'stale' });
+    }
   });
 
   it('answers a stale history and one without points with no-cache', async () => {
@@ -97,7 +120,7 @@ describe('asset price routes over HTTP', () => {
     await expect(get('ETH/price/history?currency=chf&period=1d')).resolves.toMatchObject({
       status: 200,
       cacheControl: 'no-cache',
-      lastModified: syncedAt.toUTCString(),
+      lastModified: null,
       body: { state: 'stale' },
     });
     // Written a moment ago, but the source has no newer price for two hours.

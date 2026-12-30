@@ -36,7 +36,7 @@ describe('the price simulator', () => {
   });
 
   it('answers the current price of every currency at the start of the minute', async () => {
-    const parsed = parseSimplePrice(await simulator.getJson(SIMULATED_PRICE_CONFIG.quoteUrl), 'bitcoin');
+    const parsed = parseSimplePrice(await simulator.getJson(SIMULATED_PRICE_CONFIG.quoteUrl), 'bitcoin', false, NOW);
     expect(parsed).toEqual({
       quotes: PRICE_CURRENCIES.map((currency) => ({ currency, price: simulatedPrice(currency, NOW_S - 25) })),
       sourceTime: new Date(NOW - 25_000),
@@ -48,7 +48,7 @@ describe('the price simulator', () => {
     const url = quoteUrlOf(SIMULATED_PRICE_CONFIG.quoteUrl, ['bitcoin', 'the-graph', 'unknown-coin']);
     const answer = (await simulator.getJson(url)) as Record<string, unknown>;
     expect(Object.keys(answer)).toEqual(['bitcoin', 'the-graph']);
-    expect(parseSimplePrice(answer, 'the-graph')?.quotes).toEqual(
+    expect(parseSimplePrice(answer, 'the-graph', false, NOW)?.quotes).toEqual(
       PRICE_CURRENCIES.map((currency) => ({ currency, price: simulatedPrice(currency, NOW_S - 25, GRT) })),
     );
     await expect(simulator.getJson(new URL('/simple/price', url))).resolves.toEqual({});
@@ -137,6 +137,7 @@ describe('the price simulator', () => {
         stored.set(`${currency}/${period}`, [...points]);
       }),
       prune: jest.fn(async () => undefined),
+      dropOtherSource: jest.fn(async () => undefined),
     };
     const asked = jest.spyOn(simulator, 'getJson');
     const tools = { budget: UNLIMITED, log: new MemoryLogger(), retry: jest.fn(), now: () => NOW };

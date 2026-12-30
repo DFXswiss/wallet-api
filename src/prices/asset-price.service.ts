@@ -96,10 +96,10 @@ export class AssetPriceService {
 
   /**
    * The stored history of `asset`, downsampled, and its change from the first to the last stored point. A simulated
-   * history is answered and marked: a chart computes no amount. `simulated` follows the stored current price, whose
-   * source is that of the newest points. The history is stale by the write time of its newest point, and by the source
-   * time under the limit of `current`: the sync service writes the last price of a coin again and again, also when the
-   * source has no newer one.
+   * history is answered and marked: a chart computes no amount. `simulated` is that of the stored points, and set as soon
+   * as one of them is; a series that holds both kinds has no change, because its two ends say nothing about each other.
+   * The history is stale by the write time of its newest point, and by the source time under the limit of `current`: the
+   * sync service writes the last price of a coin again and again, also when the source has no newer one.
    */
   async history(
     asset: string,
@@ -119,9 +119,11 @@ export class AssetPriceService {
         freshness: null,
       };
     }
+    const simulated = series.simulated !== undefined;
     const quotes = await this.store.quotes(priceAsset);
+    // A current price of the other source says nothing about these points.
     const sourceTime =
-      quotes.find((row) => row.currency === currency)?.sourceTime ??
+      quotes.find((row) => row.currency === currency && row.simulated === simulated)?.sourceTime ??
       new Date(series.points[series.points.length - 1].time * 1000);
     const synced = priceFreshness(series.syncedAt, PERIOD_FRESH_MS[period], now);
     const traded = priceFreshness(sourceTime, SOURCE_FRESH_MS, now);
@@ -136,8 +138,8 @@ export class AssetPriceService {
         state: freshness.stale ? 'stale' : 'known',
         reason: null,
         points: downsample(series.points),
-        change: changeOf(series.points, period, Math.floor(now / 1000)),
-        simulated: quotes.some((row) => row.simulated),
+        change: series.simulated === 'some' ? null : changeOf(series.points, period, Math.floor(now / 1000)),
+        simulated,
       },
       freshness,
     };

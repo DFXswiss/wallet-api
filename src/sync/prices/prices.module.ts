@@ -67,7 +67,7 @@ export const QUOTE_JOB = 'price-quotes';
 export const historyJobName = (period: PricePeriod) => `price-history-${period}`;
 
 type Client = Pick<HttpJsonClient, 'getJson'>;
-type Writer = Pick<PriceWriter, 'sources' | 'saveQuotes' | 'series' | 'addPoints' | 'prune'>;
+type Writer = Pick<PriceWriter, 'sources' | 'saveQuotes' | 'series' | 'addPoints' | 'prune' | 'dropOtherSource'>;
 
 /** What the price jobs use besides the source and the database. */
 export type PriceJobTools = {
@@ -99,7 +99,8 @@ const isBitcoin = (source: PriceSource) => source.marketId === BITCOIN_MARKET_ID
  * The price jobs: the current prices of every asset in one request, which also extend the series of every period, and
  * one job per chart period that drops points older than the period and fills the holes of its series from the source,
  * Bitcoin first. The job state is that of Bitcoin: another coin that the source fails for or no longer lists keeps its
- * stored price, which grows old, is logged, and stops no other.
+ * stored price, which grows old, is logged, and stops no other. The prices of Bitcoin are written in a transaction of
+ * their own, so no row of another asset can undo them.
  */
 export function priceJobs(config: PriceSyncConfig, client: Client, writer: Writer, tools: PriceJobTools): SyncJob[] {
   const now = tools.now ?? Date.now;
@@ -110,10 +111,32 @@ export function priceJobs(config: PriceSyncConfig, client: Client, writer: Write
 
   // What was logged last per asset without a price: each trouble once, not every 30 s.
   const reported = new Map<string, string>();
-  const report = (asset: string, trouble: string) => {
-    if (reported.get(asset) !== trouble) {
-      reported.set(asset, trouble);
-      tools.log.warn('no current price of an asset', { asset, error: trouble });
+  const report = (sources: readonly PriceSource[], troubles: ReadonlyMap<string, string>) => {
+    for (const { asset } of sources) {
+      const trouble = troubles.get(asset);
+      if (trouble === undefined) {
+        reported.delete(asset);
+      } else if (reported.get(asset) !== trouble) {
+        reported.set(asset, trouble);
+        tools.log.warn('no current price of an asset', { asset, error: trouble });
+      }
+    }
+  };
+  /** Stores the prices of the assets but Bitcoin together, and one by one when that fails: one stops no other. */
+  const saveOthers = async (prices: readonly AssetQuotes[], troubles: Map<string, string>) => {
+    if (prices.length === 0) {
+      return;
+    }
+    try {
+      await writer.saveQuotes(prices);
+    } catch {
+      for (const price of prices) {
+        try {
+          await writer.saveQuotes([price]);
+        } catch (error) {
+          troubles.set(price.asset, messageOf(error));
+        }
+      }
     }
   };
   const quotes: SyncJob = {
@@ -126,36 +149,35 @@ export function priceJobs(config: PriceSyncConfig, client: Client, writer: Write
         sources.map((source) => source.marketId),
       );
       const body = await client.getJson(url, config.access, QUOTE_MAX_BYTES);
-      const prices: AssetQuotes[] = [];
-      let bitcoinTime: number | null = null;
+      const troubles = new Map<string, string>();
+      const bitcoin: AssetQuotes[] = [];
+      const others: AssetQuotes[] = [];
       for (const source of sources) {
+        const { asset, marketId } = source;
         try {
-          const parsed = parseSimplePrice(body, source.marketId, !isBitcoin(source));
+          const parsed = parseSimplePrice(body, marketId, !isBitcoin(source), now());
           if (!parsed) {
-            report(source.asset, 'the price source has no price');
+            troubles.set(asset, 'the price source has no price');
             continue;
           }
           // The writer takes a source time ahead of the database's clock as its now.
-          prices.push({ asset: source.asset, quotes: parsed.quotes, sourceTime: parsed.sourceTime });
+          (isBitcoin(source) ? bitcoin : others).push({ asset, quotes: parsed.quotes, sourceTime: parsed.sourceTime });
           if (parsed.missing.length > 0) {
-            report(source.asset, `the price source has no price in ${parsed.missing.join(', ')}`);
-          } else {
-            reported.delete(source.asset);
-          }
-          if (isBitcoin(source)) {
-            bitcoinTime = parsed.sourceTime.getTime();
+            troubles.set(asset, `the price source has no price in ${parsed.missing.join(', ')}`);
           }
         } catch (error) {
-          report(source.asset, messageOf(error));
+          troubles.set(asset, messageOf(error));
         }
       }
-      if (prices.length > 0) {
-        await writer.saveQuotes(prices);
+      if (bitcoin.length > 0) {
+        await writer.saveQuotes(bitcoin);
       }
-      if (bitcoinTime === null) {
+      await saveOthers(others, troubles);
+      report(sources, troubles);
+      if (bitcoin.length === 0) {
         throw new Error('malformed price answer');
       }
-      return { lagSeconds: lag(now(), Math.min(bitcoinTime, now()) / 1000) };
+      return { lagSeconds: lag(now(), Math.min(bitcoin[0].sourceTime.getTime(), now()) / 1000) };
     },
   };
 
@@ -196,6 +218,8 @@ export function priceJobs(config: PriceSyncConfig, client: Client, writer: Write
     const step = PERIOD_STEP_SECONDS[period];
     const nowSeconds = Math.floor(now() / 1000);
     const from = keepFrom(period, nowSeconds);
+    // Before the holes are looked for: a series of the simulator has none, and is filled anew from a real source.
+    await writer.dropOtherSource(asset, currency, period);
     if (from !== null) {
       await writer.prune(asset, currency, period, from, HOLE_STEPS * step);
     }

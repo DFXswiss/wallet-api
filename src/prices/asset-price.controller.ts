@@ -9,7 +9,9 @@ import { PRICE_HISTORY_CURRENCIES, PRICE_HISTORY_PERIODS } from './price-history
 // for every caller. The routes stand under `wallet/assets` because paths match without regard to case, so
 // `wallet/prices/BTC/history` is the route of `PriceHistoryController`. A base feature: they have no switch, unlike the
 // asset list on `wallet/assets` itself. A known price may be cached for what is left of its freshness limit, any other
-// answer is sent with `no-cache`, an error with `no-store`.
+// answer is sent with `no-cache`, an error with `no-store`. No answer has a `Last-Modified`: its state changes with the
+// time alone, and a 304 for a history without a new point would keep an expired `known`. The `ETag` of Express covers
+// the whole answer, its state included.
 @ApiTags('prices')
 @Controller('wallet/assets/:asset/price')
 export class AssetPriceController {
@@ -43,9 +45,6 @@ export class AssetPriceController {
       'Cache-Control',
       freshness && !freshness.stale ? `public, max-age=${freshness.maxAgeSeconds}` : 'no-cache',
     );
-    if (freshness) {
-      response.setHeader('Last-Modified', new Date(freshness.syncedAt).toUTCString());
-    }
     return history;
   }
 }

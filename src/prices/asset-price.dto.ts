@@ -30,7 +30,10 @@ export class AssetPriceBaseDto {
   })
   source: AssetPriceSource | null;
 
-  @ApiProperty({ description: 'The stored price is invented by the price simulator (Develop and Staging).' })
+  @ApiProperty({
+    description:
+      'The stored price, or at least one point of the history, is invented by the price simulator (Develop and Staging).',
+  })
   simulated: boolean;
 
   @ApiProperty({ description: 'A test coin: it has no market value and shows the price of the real coin.' })
@@ -110,7 +113,9 @@ export class AssetPriceHistoryDto extends AssetPriceBaseDto {
   @ApiProperty({
     type: AssetPriceChangeDto,
     nullable: true,
-    description: 'From the first to the last stored point of the period; null with fewer than two points.',
+    description:
+      'From the first to the last stored point of the period; null with fewer than two points, and for a history with ' +
+      'both simulated and real points.',
   })
   change: AssetPriceChangeDto | null;
 }

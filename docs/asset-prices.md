@@ -79,7 +79,8 @@ as one franc and one dEURO never as one euro. Without equity or shares the contr
   Each price is stored with its own source time and extends the series of its asset. An asset that is missing from the
   answer, or malformed in it, keeps its row, which grows old, and so does a single currency without a price; it is logged
   and stops no other. The job itself fails only without a price of Bitcoin, of which a `null` in any currency counts as
-  malformed.
+  malformed. The prices of Bitcoin are written first, in a database transaction of their own. Those of the other assets
+  follow together, and one by one when the database refuses them, so a row that cannot be stored stops no other asset.
 - `price-history-<period>`, every 10 min: fills the holes of each series (sync-service.md, "Prices"), Bitcoin first,
   then the assets by key. The state of the job is that of Bitcoin; the failures of other assets are logged. When a
   series is asked for again:
@@ -95,12 +96,14 @@ path segment `/coins/bitcoin/` in the second by the coins they ask for. When one
 Bitcoin alone.
 
 The quote job always asks for the time of each price: it sets `include_last_updated_at=true`, also when
-`WALLET_PRICE_URL` lacks it, and leaves a URL that has it as it is. A price without a time is malformed, that of Bitcoin
-included. The time of the request never stands in for it: it would make an old price look current, and `stale` and
-`outdated` below would never show.
+`WALLET_PRICE_URL` lacks it or sets another value, its name percent-encoded or not. A price without a time is malformed,
+that of Bitcoin included. So is one whose time lies before the first block of Bitcoin (3 January 2009) or more than one
+hour ahead of the clock; a time less far ahead is taken as now. The time of the request never stands in for a missing
+one: it would make an old price look current, and `stale` and `outdated` below would never show.
 
 `price_tick` keeps every price of Bitcoin, which the receipts read, and the first price of each hour of every other
-asset: about 2,600 rows a day for 36 assets.
+asset: about 2,600 rows a day for 36 assets. It has no mark for a simulated price and nothing is ever deleted there, so
+it takes no simulated price of another asset than Bitcoin.
 
 The `portfolio` job reads only the prices its holdings use (`btc`, `eur`, `chf`), so a price of another asset makes no
 account due.
@@ -136,6 +139,16 @@ follow at the ratio of Bitcoin's base prices. It never runs on `prd`.
 The rule for simulated prices is that of Bitcoin (sync-service.md, "Price simulator"). They are for display: a chart
 shows them with `simulated: true`. The current price of a real asset is withheld, because an amount could be computed
 with it. A test coin shows it.
+
+`price_point.simulated` says of every point whether the simulator wrote it. Once an environment changes its source:
+
+- The series of an asset other than Bitcoin is dropped by the next price or the next history job of the new source, and
+  the history job fills it anew. Until then it is empty, or still answered as simulated. An asset with a contract as its
+  source has no real reader yet, so its simulated points stay, marked.
+- The points of Bitcoin stay, as its own routes have always read them. Such a series holds both kinds: it is answered
+  with `simulated: true` and without a change until the simulated points leave its period, in `all` for good.
+
+The migration marked the points of Bitcoin stored before it as simulated where its current price was simulated then.
 
 ## Known, stale and unknown
 
@@ -221,9 +234,11 @@ error with `no-store`.
   again a day later (`UNFILLED_RETRY_MS`). The stored points are answered all the while. Asking every 10 minutes, as for
   Bitcoin, would take 432 of the 1,000 requests a day for one such asset. The longer periods allow a pause of 3 hours
   (`1w`, `1m`) or 3 days (`1y`, `all`).
-- `simulated` follows the stored current price.
+- `simulated` is true as soon as one stored point of the series is simulated, whatever the current price is. `change` is
+  null when the series holds simulated and real points.
 - A known history is sent with `Cache-Control: public, max-age=<seconds>`, what is left of the shorter of the two limits,
-  any other with `no-cache`. `Last-Modified` is the write time of the newest point.
+  any other with `no-cache`. There is no `Last-Modified`: `state` changes with time, without a new point. The `ETag` is
+  that of the whole answer, `state` included, so a 304 never confirms an answer whose state has changed.
 - Errors: 400 `CurrencyInvalid` and 400 `PeriodInvalid`, checked before the asset, and 404 `AssetNotFound`.
 
 ### Bitcoin routes

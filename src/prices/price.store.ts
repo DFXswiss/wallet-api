@@ -24,6 +24,8 @@ export type PriceSeriesRows = {
    * newest point is old, and a filled end is never fresher than its price.
    */
   syncedAt: Date;
+  /** Set when the price simulator invented points of the series: all of them, or some beside real ones. */
+  simulated?: 'all' | 'some';
 };
 
 /** Where the price of an asset comes from, a row of `price_source` (docs/asset-prices.md). */
@@ -98,17 +100,20 @@ export class PriceStore {
     period: PricePeriod,
     priceAsset: string = PRICE_ASSET,
   ): Promise<PriceSeriesRows | null> {
-    const rows: { time: string | number; price: number; synced_at: Date }[] = await this.dataSource.query(
-      `SELECT extract(epoch FROM "time")::bigint AS "time", "price", "synced_at" FROM "price_point"
-       WHERE "asset" = $1 AND "currency" = $2 AND "resolution" = $3 ORDER BY "time"`,
-      [priceAsset, currency, period],
-    );
+    const rows: { time: string | number; price: number; synced_at: Date; simulated: boolean }[] =
+      await this.dataSource.query(
+        `SELECT extract(epoch FROM "time")::bigint AS "time", "price", "synced_at", "simulated" FROM "price_point"
+         WHERE "asset" = $1 AND "currency" = $2 AND "resolution" = $3 ORDER BY "time"`,
+        [priceAsset, currency, period],
+      );
     if (rows.length === 0) {
       return null;
     }
+    const simulated = rows.filter((row) => row.simulated).length;
     return {
       points: rows.map((row) => ({ time: Number(row.time), price: Number(row.price) })),
       syncedAt: new Date(rows[rows.length - 1].synced_at),
+      ...(simulated > 0 ? { simulated: simulated === rows.length ? 'all' : 'some' } : {}),
     };
   }
 }

@@ -1,5 +1,6 @@
 import { DataSource } from 'typeorm';
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
+import { AssetPriceService } from '../../src/prices/asset-price.service';
 import { PriceStore } from '../../src/prices/price.store';
 import { HISTORY_REQUESTS_PER_MINUTE, UNLIMITED, historyBudget } from '../../src/sync/prices/history-budget';
 import { PriceAccess, readPriceSyncConfig } from '../../src/sync/prices/price-config';
@@ -537,6 +538,134 @@ describe('price tables (step 4)', () => {
         `SELECT DISTINCT count(*)::int AS "n" FROM "price_point" WHERE "resolution" = '1w' GROUP BY "asset", "currency"`,
       );
       expect(series.every((row: { n: number }) => row.n >= 168)).toBe(true);
+      expect(await source.query(`SELECT DISTINCT "simulated" FROM "price_point"`)).toEqual([{ simulated: true }]);
+    } finally {
+      await db.close();
+    }
+  });
+
+  describe('beside other assets', () => {
+    const now = () => Math.floor(Date.now() / 1000);
+    const every = (price: number, time: unknown = now()) => ({
+      chf: price,
+      eur: price,
+      usd: price,
+      last_updated_at: time,
+    });
+    /** Runs the quote job of a configured source once with this answer. */
+    async function runQuotes(answer: Record<string, unknown>, log = new MemoryLogger()) {
+      const db = syncDatabase();
+      try {
+        const config = readPriceSyncConfig({
+          WALLET_PRICE_URL: 'https://prices.example/simple?ids=bitcoin',
+          WALLET_PRICE_HISTORY_URL: 'https://prices.example/coins/bitcoin/chart?c={currency}&d={days}',
+          WALLET_PRICE_HOSTS: 'prices.example',
+        })!;
+        const tools = { budget: UNLIMITED, log, retry: () => undefined };
+        const jobs = priceJobs(config, { getJson: async () => answer }, new PriceWriter(db), tools);
+        await jobs.find((job) => job.name === 'price-quotes')!.run();
+      } finally {
+        await db.close();
+      }
+      const troubles = new Map(log.entries.map((entry) => [entry.fields.asset, entry.fields.error]));
+      const rows = await source.query(`SELECT DISTINCT "asset" FROM "price_quote" ORDER BY "asset" COLLATE "C"`);
+      return { troubles, assets: rows.map((row: { asset: string }) => row.asset) };
+    }
+
+    beforeEach(() => source.query(`DELETE FROM "price_quote"; DELETE FROM "price_point"`));
+
+    it('stores Bitcoin and skips every asset with a source time that is none', async () => {
+      const { troubles, assets } = await runQuotes({
+        bitcoin: every(88_000),
+        ethereum: every(1, 1e13),
+        binancecoin: every(1, NaN),
+        chainlink: every(1, -1),
+        uniswap: every(1, String(now())),
+        frankencoin: every(1, now() + 86_400),
+        'wrapped-bitcoin': every(88_000),
+      });
+      expect(assets).toEqual(['WBTC', 'btc']);
+      for (const asset of ['ETH', 'BNB', 'LINK', 'UNI', 'ZCHF']) {
+        expect(troubles.get(asset)).toBe('malformed price answer: no valid source time');
+      }
+      expect(troubles.has('btc') || troubles.has('WBTC')).toBe(false);
+    });
+
+    it('stores Bitcoin and the other assets when the database refuses the row of one', async () => {
+      await source.query(`CREATE FUNCTION "refuse_eth"() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN IF NEW."asset" = 'ETH' THEN RAISE EXCEPTION 'refused'; END IF; RETURN NEW; END $$`);
+      await source.query(`CREATE TRIGGER "refuse_eth" BEFORE INSERT ON "price_quote"
+        FOR EACH ROW EXECUTE FUNCTION "refuse_eth"()`);
+      try {
+        const answer = { bitcoin: every(88_000), ethereum: every(3000), 'wrapped-bitcoin': every(88_000) };
+        const { troubles, assets } = await runQuotes(answer);
+        expect(assets).toEqual(['WBTC', 'btc']);
+        expect(troubles.get('ETH')).toBe('refused');
+      } finally {
+        await source.query(`DROP TRIGGER "refuse_eth" ON "price_quote"`);
+        await source.query(`DROP FUNCTION "refuse_eth"()`);
+      }
+    });
+  });
+
+  it('never mixes simulated and real points of an asset once the source changes, and keeps those of Bitcoin', async () => {
+    const db = syncDatabase();
+    try {
+      await source.query(`DELETE FROM "price_quote"; DELETE FROM "price_point"; DELETE FROM "price_tick"`);
+      const simulator = new PriceWriter(db, true);
+      const real = new PriceWriter(db);
+      const service = new AssetPriceService(new PriceStore(source));
+      // Starts a step of 5 minutes.
+      const t = 1_779_120_000;
+      const save = (writer: PriceWriter, price: number, seconds: number) =>
+        writer.saveQuotes(
+          ['btc', 'ETH'].map((asset) => ({
+            asset,
+            quotes: [{ currency: 'chf' as const, price }],
+            sourceTime: new Date((t + seconds) * 1000),
+          })),
+        );
+      const points = async (asset: string) =>
+        (
+          await source.query(`SELECT "price", "simulated" FROM "price_point" WHERE "asset" = $1 ORDER BY "time"`, [
+            asset,
+          ])
+        ).map((row: { price: number; simulated: boolean }) => [row.price, row.simulated]);
+      const history = async (asset: string) => (await service.history(asset, 'chf', '1d')).history;
+
+      const start = [
+        { time: t, price: 1 },
+        { time: t + 300, price: 2 },
+      ];
+      await simulator.addPoints('btc', 'chf', '1d', start, 300);
+      await simulator.addPoints('ETH', 'chf', '1d', start, 300);
+      // Marked before the first current price is stored.
+      expect(await history('ETH')).toMatchObject({ simulated: true, change: { absolute: 1 } });
+      await save(simulator, 3, 600);
+      const simulated = [
+        [1, true],
+        [2, true],
+        [3, true],
+      ];
+      expect(await points('btc')).toEqual(simulated);
+      expect(await points('ETH')).toEqual(simulated);
+      // The ticks have no mark, so a simulated price of another asset than Bitcoin is not kept there.
+      expect(await source.query(`SELECT DISTINCT "asset" FROM "price_tick"`)).toEqual([{ asset: 'btc' }]);
+
+      await save(real, 4, 900);
+      expect(await points('btc')).toEqual([...simulated, [4, false]]);
+      expect(await points('ETH')).toEqual([]);
+      expect(await history('BTC')).toMatchObject({ simulated: true, change: null });
+      expect(await history('ETH')).toMatchObject({ state: 'unknown', reason: 'not_synced', simulated: false });
+
+      // The history job may come first after the change.
+      await simulator.addPoints('ETH', 'chf', '1d', start, 300);
+      await real.dropOtherSource('btc', 'chf', '1d');
+      await real.dropOtherSource('ETH', 'chf', '1d');
+      expect(await points('btc')).toHaveLength(4);
+      expect(await points('ETH')).toEqual([]);
+      await real.addPoints('ETH', 'chf', '1d', start, 300);
+      expect(await history('ETH')).toMatchObject({ simulated: false, change: { absolute: 1 } });
     } finally {
       await db.close();
     }
@@ -568,6 +697,25 @@ describe('price tables (step 4)', () => {
     expect(await source.query(`SELECT to_regclass('price_source') AS t`)).toEqual([{ t: null }]);
     await source.runMigrations();
     expect(await source.query(`SELECT count(*)::int AS "n" FROM "price_source"`)).toEqual([{ n: 45 }]);
+  });
+
+  it.each([
+    ['simulated', true],
+    ['real', false],
+  ])('takes the points stored before as %s, as the current price of Bitcoin is', async (_case, simulated) => {
+    while ((await source.query(`SELECT 1 FROM "migrations" WHERE "name" LIKE 'AssetPrice%'`)).length > 0) {
+      await source.undoLastMigration();
+    }
+    await source.query(`DELETE FROM "price_quote"; DELETE FROM "price_point"`);
+    await source.query(`INSERT INTO "price_quote" VALUES ('btc', 'chf', 1, now(), now(), $1)`, [simulated]);
+    await source.query(
+      `INSERT INTO "price_point" VALUES ('btc', 'chf', '1d', now(), 1, now()), ('eur', 'chf', '1d', now(), 2, now())`,
+    );
+    await source.runMigrations();
+    expect(await source.query(`SELECT "asset", "simulated" FROM "price_point" ORDER BY "asset"`)).toEqual([
+      { asset: 'btc', simulated },
+      { asset: 'eur', simulated: false },
+    ]);
   });
 
   it('marks the prices stored before as real, and drops the simulated ones with the column', async () => {
