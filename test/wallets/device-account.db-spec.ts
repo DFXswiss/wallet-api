@@ -13,6 +13,7 @@ import { BitcoinSendStore, NewPrepared } from '../../src/bitcoin/bitcoin-send.st
 import { ChainBalanceHistoryService } from '../../src/bitcoin/chain/chain-balance-history.service';
 import { ChainService } from '../../src/bitcoin/chain/chain.service';
 import { ChainStore, PASSKEY_WALLET } from '../../src/bitcoin/chain/chain.store';
+import { RELEASE_BATCH } from '../../src/bitcoin/chain/device-account';
 import * as walletDescriptor from '../../src/bitcoin/chain/wallet-descriptor';
 import { XPUB_GAP_LIMIT, topUpXpubWallet, walletReads } from '../../src/bitcoin/chain/xpub-wallet';
 import { txidFromSerialization } from '../../src/bitcoin/psbt-builder';
@@ -878,6 +879,29 @@ describe('the device account (Postgres, role wallet_api)', () => {
         [true, true],
         [false, false],
       ]);
+    });
+
+    it('is released whichever of the many addresses of the key it spends from', async () => {
+      const { id } = await device();
+      const many = Array.from({ length: 2 * RELEASE_BATCH }, (_v, index) => `many-${index}`);
+      await owner.query(
+        `INSERT INTO "btc_watched_address" ("blockchain", "address", "key_id")
+         SELECT $1, a, (SELECT "key_id" FROM "account_wallet_binding") FROM unnest($2::text[]) a`,
+        [REGTEST, many],
+      );
+      const spent = [many[0], many[RELEASE_BATCH], many[many.length - 1], 'elsewhere'];
+      await owner.query(
+        `INSERT INTO "bitcoin_prepared_payment" ("wallet_account_id", "blockchain", "txid", "psbt", "inputs", "outputs",
+           "amount", "fee", "fee_rate", "expires_at")
+         SELECT $1, $2, md5(a) || md5(a), 'x', jsonb_build_array(jsonb_build_object('address', a)), '[]', 1, 1, 1,
+           now() + interval '5 minutes' FROM unnest($3::text[]) a`,
+        [OTHER, REGTEST, spent],
+      );
+      await service.remove(ACCOUNT, id);
+      const live = await owner.query(
+        `SELECT "inputs"->0->>'address' AS "address" FROM "bitcoin_prepared_payment" WHERE "expires_at" > now()`,
+      );
+      expect(live).toEqual([{ address: 'elsewhere' }]);
     });
 
     it('is a payment of the wallet when the account prepared it itself before the proof', async () => {

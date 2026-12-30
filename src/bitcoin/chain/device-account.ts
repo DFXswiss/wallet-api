@@ -62,26 +62,64 @@ export async function isBound(runner: Queryable, walletId: string): Promise<bool
 }
 
 /**
+ * Addresses one look at the payments names. PostgreSQL compares each payment it finds with every address of the look, so
+ * one look with every address of a key would cost their product. The addresses come from a subquery: for a known array the
+ * planner adds up the frequency of each address, expects most payments, and reads them all.
+ */
+export const RELEASE_BATCH = 250;
+
+/**
  * Ends for good, inside the caller's transaction, every live payment that spends from an address of the bound key and
  * that an account other than the bound one prepared and did not submit, whichever way it named its coins: `expires_at`
  * becomes the start of the transaction, so its coins are free, and neither a removal nor a move of the binding makes it
  * live again. Called when a proof binds or moves the key, when an address gets the key later, and before the binding ends.
- * Nothing for a key that is not bound. The addresses of the key come from `IDX_btc_watched_address_key` and the payments
- * from `IDX_bitcoin_prepared_payment_inputs` (the expression below is the one of that index), so the cost follows the
- * addresses of the key, not the live payments of the service. The rows are locked in one order, so two of these
- * transactions never wait for each other in a circle.
+ * Nothing for a key that is not bound. `addresses` are those that got the key just now; without them it is every address
+ * of the key, from `IDX_btc_watched_address_key`. The payments come from `IDX_bitcoin_prepared_payment_inputs` (the
+ * expression below is the one of that index), so the cost follows the addresses, not the live payments of the service.
+ * One statement locks the rows, in one order, so two of these transactions never wait for each other in a circle.
  */
-export async function releaseForeignPrepares(runner: Queryable, blockchain: string, keyId: string): Promise<void> {
-  await runner.query(
-    `UPDATE "bitcoin_prepared_payment" SET "expires_at" = now() WHERE "id" IN (
-       SELECT p."id" FROM "account_wallet_binding" b
-       JOIN "bitcoin_prepared_payment" p ON p."blockchain" = b."blockchain" AND p."wallet_account_id" <> b."wallet_account_id"
-       WHERE b."blockchain" = $1 AND b."key_id" = $2 AND p."submitted_at" IS NULL AND p."expires_at" > now()
-         AND jsonb_path_query_array(p."inputs", '$[*].address') ?| ARRAY(
-           SELECT w."address" FROM "btc_watched_address" w WHERE w."blockchain" = $1 AND w."key_id" = $2)
-       ORDER BY p."id" FOR UPDATE OF p)`,
+export async function releaseForeignPrepares(
+  runner: Queryable,
+  blockchain: string,
+  keyId: string,
+  addresses?: readonly string[],
+): Promise<void> {
+  const [binding]: { holder: string }[] = await runner.query(
+    `SELECT "wallet_account_id" AS "holder" FROM "account_wallet_binding" WHERE "blockchain" = $1 AND "key_id" = $2`,
     [blockchain, keyId],
   );
+  if (!binding) {
+    return;
+  }
+  const keyed = addresses ?? (await addressesOfKey(runner, blockchain, keyId));
+  const ids: string[] = [];
+  for (let start = 0; start < keyed.length; start += RELEASE_BATCH) {
+    const rows: { id: string }[] = await runner.query(
+      `SELECT p."id" FROM "bitcoin_prepared_payment" p
+       WHERE p."blockchain" = $1 AND p."wallet_account_id" <> $2 AND p."submitted_at" IS NULL AND p."expires_at" > now()
+         AND "bitcoin_payment_addresses"(p."inputs") && ARRAY(SELECT unnest($3::text[]))`,
+      [blockchain, binding.holder, keyed.slice(start, start + RELEASE_BATCH)],
+    );
+    ids.push(...rows.map((row) => row.id));
+  }
+  if (ids.length > 0) {
+    await runner.query(
+      `UPDATE "bitcoin_prepared_payment" SET "expires_at" = now() WHERE "id" IN (
+         SELECT p."id" FROM "bitcoin_prepared_payment" p
+         WHERE p."id" = ANY($1::uuid[]) AND p."submitted_at" IS NULL AND p."expires_at" > now()
+         ORDER BY p."id" FOR UPDATE)`,
+      [ids],
+    );
+  }
+}
+
+/** Every address that carries the key, whichever account asked for it. */
+async function addressesOfKey(runner: Queryable, blockchain: string, keyId: string): Promise<string[]> {
+  const rows: { address: string }[] = await runner.query(
+    `SELECT "address" FROM "btc_watched_address" WHERE "blockchain" = $1 AND "key_id" = $2`,
+    [blockchain, keyId],
+  );
+  return rows.map((row) => row.address);
 }
 
 /**
