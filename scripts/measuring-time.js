@@ -2,7 +2,8 @@
 
 /*
  * Measures one endpoint for the nightly measuring run (.agent/measuring.json) and prints the record its row was renewed
- * from as the only line of the standard output; the rest goes to the standard error. measure.js prints every record of
+ * from as the only line of the standard output, with the maximum of the row behind it (`max_ms=500`), which update.js
+ * passes over; the rest goes to the standard error. measure.js prints every record of
  * the endpoint, also those that are no value of it (a refused request, the end of a stream), so the record is found as
  * update.js finds it. An endpoint that was not measured prints nothing.
  *
@@ -40,8 +41,9 @@ function measure(endpoint, script) {
 
 function main(endpoint, { script = MEASURE, file = FILE } = {}) {
   const output = measure(endpoint, script);
-  const line = lineOf(output, endpoint, readRows(file).get(endpoint)?.measuredAt);
-  if (line) console.log(line);
+  const row = readRows(file).get(endpoint);
+  const line = lineOf(output, endpoint, row?.measuredAt);
+  if (line) console.log(`${line} max_ms=${row.max}`);
 }
 
 module.exports = { lineOf, main };
