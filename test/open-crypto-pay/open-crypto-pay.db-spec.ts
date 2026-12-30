@@ -146,6 +146,7 @@ describe('OpenCryptoPay payments (Postgres)', () => {
       'btc_address_owner',
       'btc_watched_address',
       'btc_chain_tip',
+      'btc_fee_estimate',
       'wallet_account',
     ]) {
       await owner.query(`DELETE FROM "${table}"`);
@@ -157,6 +158,11 @@ describe('OpenCryptoPay payments (Postgres)', () => {
     await owner.query(
       `INSERT INTO btc_chain_tip (blockchain, height, hash, node_height, synced_at) VALUES ($1, 200, $2, 200, now())`,
       [BLOCKCHAIN, '00'.repeat(32)],
+    );
+    await owner.query(
+      `INSERT INTO btc_fee_estimate (blockchain, estimates, synced_at)
+       VALUES ($1, '{"1": 3, "6": 2, "144": 1}', now())`,
+      [BLOCKCHAIN],
     );
     await storeWallet(PRF);
     await storeWallet(PASSWORD);
