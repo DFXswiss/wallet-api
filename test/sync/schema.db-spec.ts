@@ -433,6 +433,24 @@ describe('sync schema and database roles', () => {
     await source.query(`DELETE FROM "wallet_account" WHERE "id" = ANY($1::uuid[])`, [[account, other]]);
   });
 
+  it('looks watched addresses up through a hash index, which its migration drops and creates again', async () => {
+    const index = () =>
+      source.query(`SELECT "indexdef" FROM pg_indexes WHERE "indexname" = 'IDX_btc_watched_address_address'`);
+    const created = [
+      {
+        indexdef: 'CREATE INDEX "IDX_btc_watched_address_address" ON public.btc_watched_address USING hash (address)',
+      },
+    ];
+    expect(await index()).toEqual(created);
+    // It and every later migration are undone.
+    while ((await source.query(`SELECT 1 FROM "migrations" WHERE "name" LIKE 'WatchedAddressLookup%'`)).length > 0) {
+      await source.undoLastMigration();
+    }
+    expect(await index()).toEqual([]);
+    await source.runMigrations();
+    expect(await index()).toEqual(created);
+  });
+
   it('migrates down and up again', async () => {
     while ((await source.query(`SELECT 1 FROM "migrations" WHERE "name" LIKE 'SyncJobState%'`)).length > 0) {
       await source.undoLastMigration();
