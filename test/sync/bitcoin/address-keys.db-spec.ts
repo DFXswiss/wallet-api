@@ -1,5 +1,10 @@
 import { DataSource } from 'typeorm';
 import { BITCOIN_NETWORKS } from '../../../src/bitcoin/bitcoin-network';
+import {
+  accountKeyId,
+  descriptorAccountKey,
+  parseWalletDescriptor,
+} from '../../../src/bitcoin/chain/wallet-descriptor';
 import { SYNC_ROLE } from '../../../src/database/database-roles';
 import { fillAddressKeys } from '../../../src/sync/bitcoin/address-keys';
 import { testAccount } from '../support/chain-fixtures';
@@ -32,7 +37,15 @@ describe('fillAddressKeys (Postgres, role wallet_sync)', () => {
   });
 
   beforeEach(async () => {
-    await owner.query(`DELETE FROM "account_wallet"`);
+    for (const table of [
+      'account_wallet',
+      'btc_utxo',
+      'btc_address_transaction',
+      'btc_address_request',
+      'btc_watched_address',
+    ]) {
+      await owner.query(`DELETE FROM "${table}"`);
+    }
     for (const [id, account] of [
       [FIRST, one],
       [SECOND, two],
@@ -70,7 +83,8 @@ describe('fillAddressKeys (Postgres, role wallet_sync)', () => {
     await add(FIRST, 'given', null, null);
     await add(FIRST, 'elsewhere', one.descriptor, 7, 'Bitcoin');
     const queries = jest.fn((sql: string, params?: readonly unknown[]) => sync.query(sql, [...(params ?? [])]));
-    await fillAddressKeys({ query: queries as never }, regtest, 2);
+    const db = { query: queries as never, transaction: sync.transaction.bind(sync) as never };
+    await fillAddressKeys(db, regtest, 2);
     expect(await keys()).toEqual(
       new Map([
         ...[0, 1, 2].flatMap((index): [string, string | null][] => [
@@ -81,11 +95,55 @@ describe('fillAddressKeys (Postgres, role wallet_sync)', () => {
         ['elsewhere', null],
       ]),
     );
-    // Three batches, each read and written, and the read that finds no more.
-    expect(queries).toHaveBeenCalledTimes(7);
+    // Three batches and the read that finds no more; each address is written in a transaction of its own.
+    expect(queries).toHaveBeenCalledTimes(4);
     queries.mockClear();
-    await fillAddressKeys({ query: queries as never }, regtest);
+    await fillAddressKeys(db, regtest);
     expect(queries).toHaveBeenCalledTimes(1);
+  });
+
+  it('marks the address and its coins with the key first, and stores what the account sees of the address', async () => {
+    const [address, asked] = [one.address(0, 0), one.address(0, 1)];
+    for (const [index, each] of [address, asked].entries()) {
+      await add(FIRST, each, one.descriptor, index);
+      await owner.query(
+        `INSERT INTO "btc_watched_address" ("blockchain", "address", "status", "synced_at")
+         VALUES ($1, $2, 'synced', now())`,
+        [REGTEST, each],
+      );
+      await owner.query(
+        `INSERT INTO "btc_address_request" ("blockchain", "wallet_account_id", "address", "first_requested_at")
+         VALUES ($1, $2, $3, now() + make_interval(hours => $4))`,
+        [REGTEST, ACCOUNT, each, index === 0 ? -1 : 1],
+      );
+      await owner.query(
+        `INSERT INTO "btc_utxo" ("blockchain", "txid", "vout", "address", "value", "script", "block_height", "synced_at")
+         VALUES ($1, $2, 0, $3, 1000, '0014', 100, now())`,
+        [REGTEST, `${index}`.repeat(64), each],
+      );
+      await owner.query(
+        `INSERT INTO "btc_address_transaction" ("blockchain", "address", "txid", "received", "sent", "block_height")
+         VALUES ($1, $2, $3, 1000, 0, 100)`,
+        [REGTEST, each, `${index}`.repeat(64)],
+      );
+    }
+    await fillAddressKeys(sync, regtest);
+    const descriptor = parseWalletDescriptor(one.descriptor, regtest);
+    const keyId = accountKeyId('wpkh', descriptorAccountKey(descriptor));
+    expect(keyId).toMatch(/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/);
+    expect(accountKeyId('tr', descriptorAccountKey(descriptor))).not.toBe(keyId);
+    for (const table of ['btc_watched_address', 'btc_utxo']) {
+      expect(await owner.query(`SELECT DISTINCT "key_id" AS "keyId" FROM "${table}"`)).toEqual([{ keyId }]);
+    }
+    expect(
+      await owner.query(
+        `SELECT "address", "sync_state" AS "state", "used" FROM "account_wallet_address" ORDER BY "derivation_index"`,
+      ),
+    ).toEqual([
+      { address, state: 'synced', used: true },
+      // Not synced since the account asked for it: what another account's watch brought tells it nothing.
+      { address: asked, state: 'pending', used: false },
+    ]);
   });
 
   it('fails for an address its descriptor does not derive, after it filled the others', async () => {

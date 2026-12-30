@@ -26,12 +26,12 @@ import { AMOUNT_PATTERN, BitcoinPrepareRequestDto, BitcoinPrepareResponseDto } f
 import {
   BitcoinSendStore,
   CancelCandidate,
-  DeviceAddress,
   OutgoingRow,
   OutgoingStatus,
   ParentTransaction,
   PreparedRow,
   SpendTransaction,
+  SpendableOutput,
   WatchedStatus,
 } from './bitcoin-send.store';
 import { cancellationState, cancelRefusal, replacementFee, vsizeOf } from './bitcoin-cancel';
@@ -487,11 +487,11 @@ export function outgoingView(row: OutgoingRow, cancelEnabled = false, speedUpEna
   };
 }
 
-/** The bound device account a prepare with `importId` spends from: its wallet id, its descriptor and its addresses. */
-type DeviceAccount = { descriptorId: string; descriptor: string; addresses: DeviceAddress[] };
+/** The bound device account a prepare with `importId` spends from: its wallet id, its descriptor and the id of its key. */
+type DeviceAccount = { descriptorId: string; descriptor: string; keyId: string };
 
-/** Whether a payment may use the address of a device account: the sync service read it, and its public key is stored. */
-const isReady = (row: DeviceAddress): boolean => row.synced && row.publicKey !== null;
+/** The outputs a payment may spend; of a device account also its change address and the keys of all their addresses. */
+type PaymentCoins = { outputs: SpendableOutput[]; change?: string; keys?: StoredDerivation[] };
 
 /** The scripts of own addresses, each decoded once. */
 const walletScripts = (network: BitcoinNetwork, addresses: readonly string[]): Map<string, Uint8Array> =>
@@ -555,20 +555,20 @@ export class BitcoinSendService {
       throw WalletErrors.walletFeatureDisabled();
     }
     const network = chainNetwork(this.environment, blockchain);
-    // A payment of a bound device account names its wallet; this service knows its addresses and chooses the change.
+    // A payment of a bound device account names its wallet; this service selects from its coins and chooses the change.
+    // Nothing below reads its addresses one by one: it may have thousands, and any number of coins.
     const deviceId = parseImportId(dto.importId);
     const account =
       deviceId === null ? undefined : await this.deviceAccount(blockchain, walletAccountId, deviceId, dto);
     const given = account ? [] : decodeWalletAddresses(network, dto.addresses);
     const givenChange = account ? undefined : decodeWalletAddress(network, dto.changeAddress);
-    // The addresses the payment may spend from.
-    const spendable = (account ? account.addresses.filter((row) => !row.refused) : given).map((row) => row.address);
+    // The addresses the payment may spend from; none are named for a device account.
+    const spendable = given.map((row) => row.address);
     const destination = decodeDestination(network, dto.destination);
-    const own = new Set([
-      ...(account?.addresses ?? given).map((entry) => entry.address),
-      ...(givenChange ? [givenChange.address] : []),
-    ]);
-    if (own.has(destination.address) && dto.allowOwnDestination !== true) {
+    const device =
+      account && (await this.store.deviceState(walletAccountId, account.descriptorId, destination.address));
+    const own = device?.own ?? [...spendable, givenChange?.address].includes(destination.address);
+    if (own && dto.allowOwnDestination !== true) {
       throw walletError(422, 'DestinationIsOwnAddress');
     }
     const amount = parseAmount(dto.amount);
@@ -576,7 +576,7 @@ export class BitcoinSendService {
     const sale = parseSale(dto.sale);
     // A cheap, unlocked look first; the locked count below stays the binding check. It leaves out the prepares this
     // one replaces, as the locked count runs after their release; only an account at the limit needs that second count.
-    const replaced = { blockchain, addresses: spendable };
+    const replaced = { blockchain, addresses: spendable, walletId: account?.descriptorId };
     if (
       (await this.store.countLive(walletAccountId)) >= MAX_LIVE_PREPARES &&
       (await this.store.countLive(walletAccountId, replaced)) >= MAX_LIVE_PREPARES
@@ -589,16 +589,13 @@ export class BitcoinSendService {
     await this.assertChainSynced(blockchain);
     if (givenChange) {
       await this.assertAddressesSynced(blockchain, walletAccountId, spendable, givenChange.address);
-    } else if (
-      spendable.length === 0 ||
-      !(account as DeviceAccount).addresses.every((row) => row.refused || isReady(row))
-    ) {
+    } else if (!device?.ready) {
       // As for given addresses: coins the sync service has not read yet would be missing from the payment. The same
       // answer until it added the public key to every address stored without one: deriving them takes too long here.
       throw walletError(409, 'AccountSyncPending');
     }
 
-    // A device account may have thousands of addresses: only those of the selected inputs are decoded.
+    // Of a device account only the addresses of the selected inputs are decoded.
     const scripts = new Map(given.map((decoded) => [decoded.address, decoded.script]));
     const scriptOf = (address: string) => scripts.get(address) ?? decodeWalletAddress(network, address).script;
     const { unsigned, answer } = await this.store.underSpendLock(blockchain, walletAccountId, async (tx) => {
@@ -612,21 +609,18 @@ export class BitcoinSendService {
       // the review, changed the amount or the fee, or left the page): their coins count for this selection instead of
       // staying reserved until they expire, whether or not the client released them. In this transaction, so a refused
       // prepare leaves them as they were.
-      await tx.releaseReplacedPrepares(walletAccountId, spendable);
-      const deviceChange = account && (await this.deviceChange(tx, walletAccountId, account));
-      const change = givenChange ?? decodeWalletAddress(network, (deviceChange as DeviceAddress).address);
-      // Of a device account only its own prepares can reserve a coin: its binding was read again above, under this lock.
-      const ownerId = account ? walletAccountId : null;
-      const utxos = (await tx.spendableOutputs(spendable, includeUnconfirmed, MAX_SPENDABLE_OUTPUTS_READ, ownerId)).map(
-        (output): BudgetedUtxo => ({
-          txid: output.txid,
-          vout: output.vout,
-          value: output.value,
-          address: output.address,
-          confirmed: output.blockHeight !== null,
-          previousBytes: output.previousBytes,
-        }),
-      );
+      const coins = account
+        ? await this.deviceCoins(tx, walletAccountId, account, includeUnconfirmed)
+        : await this.givenCoins(tx, walletAccountId, spendable, includeUnconfirmed);
+      const change = givenChange ?? decodeWalletAddress(network, coins.change as string);
+      const utxos = coins.outputs.map((output): BudgetedUtxo => ({
+        txid: output.txid,
+        vout: output.vout,
+        value: output.value,
+        address: output.address,
+        confirmed: output.blockHeight !== null,
+        previousBytes: output.previousBytes,
+      }));
 
       const ancestorsOf = (txids: string[]) => tx.mempoolAncestors(txids, MAX_ANCESTOR_COUNT);
       const { selection, oversized, packageFee } = await selectWithPackageFee(
@@ -646,14 +640,9 @@ export class BitcoinSendService {
       if (selection.change > 0) {
         keyed.set(change.address, change.script);
       }
-      // Those of a device account were read with its addresses before the lock, the change address under it.
-      const known =
-        account &&
-        [...account.addresses, deviceChange as DeviceAddress]
-          .filter((row) => keyed.has(row.address))
-          .map((row) => ({ ...row, descriptorId: account.descriptorId, descriptor: account.descriptor }));
+      // Those of a device account came with its outputs and its change address.
       const derivations = withDerivation
-        ? knownDerivations(network, known ?? (await this.storedDerivations(tx, walletAccountId, keyed)), keyed)
+        ? knownDerivations(network, coins.keys ?? (await this.storedDerivations(tx, walletAccountId, keyed)), keyed)
         : undefined;
       const spent: SpentInput[] = selection.inputs.map(({ txid, vout, value, address }) => ({
         txid,
@@ -756,7 +745,7 @@ export class BitcoinSendService {
   }
 
   /**
-   * The bound device account `walletId` a prepare with `importId` spends from, with its addresses. 400
+   * The bound device account `walletId` a prepare with `importId` spends from. 400
    * `WalletSelectorInvalid` when the request also names addresses or leaves `bip32Derivation` out (a device signs only
    * with it), 404 `WalletNotFound` for an id that is no `xpub` wallet of the account on this blockchain (also another
    * account's), 409 `ProofRequired` while no proof bound the wallet.
@@ -774,40 +763,65 @@ export class BitcoinSendService {
     if (!wallet) {
       throw walletError(404, 'WalletNotFound');
     }
-    if (!wallet.bound) {
+    if (wallet.keyId === null) {
       throw walletError(409, 'ProofRequired');
     }
-    const addresses = await this.store.deviceAddresses(blockchain, walletAccountId, walletId);
-    return { descriptorId: walletId, descriptor: wallet.descriptor, addresses };
+    return { descriptorId: walletId, descriptor: wallet.descriptor, keyId: wallet.keyId };
   }
 
   /**
-   * The change address of a payment of a bound device account: the first address of chain 1 without a transaction that
-   * no payment of the wallet itself pays which can still be submitted, is queued or is broadcast
-   * (`SpendTransaction.addressesInPayments`). Read under the spend lock, so two payments never take the same one; of the
-   * addresses read before the lock (`account`) only those that can still be the one are read again. 409 `ProofRequired`
-   * when the wallet lost its binding meanwhile, 409 `AccountSyncPending` while there is no such address the sync service
-   * has read, or it has no public key yet.
+   * The outputs a payment from the given addresses may spend, after the release of the account's earlier prepares of
+   * these addresses, whose coins count again.
    */
-  private async deviceChange(
+  private async givenCoins(
+    tx: SpendTransaction,
+    walletAccountId: string,
+    addresses: readonly string[],
+    includeUnconfirmed: boolean,
+  ): Promise<PaymentCoins> {
+    await tx.releaseReplacedPrepares(walletAccountId, addresses);
+    return { outputs: await tx.spendableOutputs(addresses, includeUnconfirmed, MAX_SPENDABLE_OUTPUTS_READ) };
+  }
+
+  /**
+   * As {@link givenCoins} for a bound device account, with the keys of the outputs' addresses and the change address:
+   * the first address of chain 1 without a transaction that no payment of the wallet itself pays which can still be
+   * submitted, is queued or is broadcast (`SpendTransaction.addressesInPayments`). Read under the spend lock, so two
+   * payments never take the same one. 409 `ProofRequired` when the wallet lost its binding meanwhile, 409
+   * `AccountSyncPending` while there is no such address the sync service has read, or it has no public key yet.
+   */
+  private async deviceCoins(
     tx: SpendTransaction,
     walletAccountId: string,
     account: DeviceAccount,
-  ): Promise<DeviceAddress> {
-    const walletId = account.descriptorId;
-    const free = (row: DeviceAddress) => row.chain === 1 && !row.used && !row.refused;
-    // The gap was filled before the lock, so the change chain never ends before its first free address; were every
-    // address refused, index 0 reads the chain again.
-    const rows = await tx.changeAddresses(walletAccountId, walletId, account.addresses.find(free)?.index ?? 0);
-    if (rows.length === 0) {
+    includeUnconfirmed: boolean,
+  ): Promise<PaymentCoins> {
+    const { descriptorId, descriptor, keyId } = account;
+    await tx.releaseWalletPrepares(walletAccountId, descriptorId);
+    const taken = await tx.addressesInPayments(walletAccountId, descriptorId);
+    const change = await tx.changeAddress(walletAccountId, descriptorId, taken);
+    if (change === 'unbound') {
       throw walletError(409, 'ProofRequired');
     }
-    const taken = await tx.addressesInPayments(walletAccountId, walletId);
-    const change = rows.find((row) => free(row) && !taken.has(row.address));
-    if (!change || !isReady(change)) {
+    if (!change) {
       throw walletError(409, 'AccountSyncPending');
     }
-    return change;
+    const outputs = await tx.walletOutputs(
+      walletAccountId,
+      descriptorId,
+      keyId,
+      includeUnconfirmed,
+      MAX_SPENDABLE_OUTPUTS_READ,
+    );
+    const keys = [...outputs, change].map(({ address, chain, index, publicKey }) => ({
+      address,
+      descriptorId,
+      descriptor,
+      chain,
+      index,
+      publicKey,
+    }));
+    return { outputs, change: change.address, keys };
   }
 
   /**

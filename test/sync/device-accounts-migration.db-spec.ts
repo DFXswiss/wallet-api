@@ -11,9 +11,14 @@ const present = async (source: DataSource) => {
     `SELECT to_regclass('account_wallet_binding') IS NOT NULL AS "binding",
             to_regclass('key_proof_challenge') IS NOT NULL AS "challenge",
             (SELECT count(*)::int FROM information_schema.columns
-             WHERE ("table_name", "column_name") IN (('account_wallet', 'scanned_at'),
-               ('btc_address_owner', 'account_wallet_id'), ('account_wallet_address', 'public_key'))) AS "columns",
-            to_regclass('"IDX_account_wallet_address_key_missing"') IS NOT NULL AS "index"`,
+             WHERE ("table_name", "column_name") IN (('account_wallet', 'scanned_at'), ('btc_utxo', 'key_id'),
+               ('btc_watched_address', 'key_id'), ('account_wallet_address', 'public_key'),
+               ('account_wallet_address', 'sync_state'), ('account_wallet_address', 'used'))) AS "columns",
+            (SELECT count(*)::int FROM pg_indexes WHERE "indexname" IN ('IDX_btc_utxo_key',
+               'IDX_account_wallet_address_key_missing', 'IDX_account_wallet_address_waiting',
+               'IDX_account_wallet_address_free')) AS "indexes",
+            (SELECT count(*)::int FROM pg_trigger WHERE "tgname" = 'wallet_address_synced') AS "triggers",
+            (SELECT count(*)::int FROM pg_proc WHERE "proname" = 'wallet_address_synced') AS "functions"`,
   );
   return row;
 };
@@ -35,11 +40,6 @@ const columnUpdate = async (
   const [row] = await source.query(`SELECT has_column_privilege($1, $2, $3, 'UPDATE') AS "may"`, [role, table, column]);
   return row.may;
 };
-
-const owned = (source: DataSource) =>
-  source
-    .query(`SELECT "address" FROM "btc_address_owner" ORDER BY "address"`)
-    .then((rows) => rows.map((row: { address: string }) => row.address));
 
 describe('migration DeviceAccounts1799470000000', () => {
   let source: DataSource;
@@ -66,15 +66,18 @@ describe('migration DeviceAccounts1799470000000', () => {
     }
     expect(await columnUpdate(source, 'account_wallet', 'scanned_at')).toBe(true);
     expect(await columnUpdate(source, 'account_wallet', 'descriptor')).toBe(false);
-    expect(await columnUpdate(source, 'btc_address_owner', 'account_wallet_id')).toBe(true);
-    expect(await columnUpdate(source, 'btc_address_owner', 'wallet_account_id')).toBe(true);
-    expect(await columnUpdate(source, 'btc_address_owner', 'address')).toBe(false);
+    expect(await columnUpdate(source, 'btc_watched_address', 'key_id')).toBe(true);
+    expect(await columnUpdate(source, 'btc_watched_address', 'status')).toBe(false);
+    expect(await columnUpdate(source, 'btc_utxo', 'key_id')).toBe(false);
+    expect(await privileges(source, API_ROLE, 'btc_address_owner')).toEqual(['SELECT']);
   });
 
-  it('lets the sync service alone add the public key of an address, and nothing else of the row', async () => {
-    expect(await columnUpdate(source, 'account_wallet_address', 'public_key', SYNC_ROLE)).toBe(true);
+  it('lets the sync service alone write the public key and the state of an address, and nothing else of the row', async () => {
+    for (const column of ['public_key', 'sync_state', 'used']) {
+      expect(await columnUpdate(source, 'account_wallet_address', column, SYNC_ROLE)).toBe(true);
+      expect(await columnUpdate(source, 'account_wallet_address', column)).toBe(false);
+    }
     expect(await columnUpdate(source, 'account_wallet_address', 'address', SYNC_ROLE)).toBe(false);
-    expect(await columnUpdate(source, 'account_wallet_address', 'public_key')).toBe(false);
     expect(await privileges(source, SYNC_ROLE, 'account_wallet_address')).toEqual(['SELECT']);
   });
 
@@ -92,6 +95,33 @@ describe('migration DeviceAccounts1799470000000', () => {
     }
   });
 
+  it('takes only a known state of an address', async () => {
+    await expect(
+      source.query(
+        `INSERT INTO "account_wallet_address" ("wallet_id", "wallet_account_id", "blockchain", "address", "script_type",
+           "sync_state") VALUES ($1, $2, 'BitcoinRegtest', 'state', 'wpkh', 'error')`,
+        [WALLET, ACCOUNT],
+      ),
+    ).rejects.toThrow('CHK_account_wallet_address_sync_state');
+  });
+
+  it('binds a key to one wallet at a time', async () => {
+    const insert = `INSERT INTO "account_wallet_binding" ("wallet_id", "wallet_account_id", "blockchain", "key_id")
+      SELECT "id", "wallet_account_id", "blockchain", '00000000-0000-4000-8000-0000000000e9' FROM "account_wallet"
+      WHERE "id" = $1`;
+    const other = '00000000-0000-4000-8000-0000000000e3';
+    await source.query(
+      `INSERT INTO "account_wallet" ("id", "wallet_account_id", "kind", "blockchain", "descriptor", "account_key")
+       VALUES ($1, $2, 'xpub', 'BitcoinRegtest', 'wpkh(other)', 'other')`,
+      [other, ACCOUNT],
+    );
+    await source.query(insert, [WALLET]);
+    await expect(source.query(insert, [other])).rejects.toThrow('UQ_account_wallet_binding_key');
+    // The binding goes with its wallet.
+    await source.query(`DELETE FROM "account_wallet" WHERE "id" = $1`, [WALLET]);
+    await source.query(insert, [other]);
+  });
+
   it('takes only a nonce of 32 lower-case hex characters', async () => {
     const insert = (nonce: string) =>
       source.query(
@@ -103,22 +133,28 @@ describe('migration DeviceAccounts1799470000000', () => {
     await expect(insert('0A'.repeat(16))).rejects.toThrow('CHK_key_proof_challenge_nonce');
   });
 
-  it('goes down, without an ownership that came from a binding, and up again', async () => {
-    await source.query(
-      `INSERT INTO "btc_address_owner" ("blockchain", "address", "wallet_account_id", "account_wallet_id")
-       VALUES ('BitcoinRegtest', 'bound', $1, $2), ('BitcoinRegtest', 'spent', $1, NULL)`,
-      [ACCOUNT, WALLET],
-    );
+  it('goes down and up again', async () => {
     const runner = source.createQueryRunner();
     try {
       await new DeviceAccounts1799470000000().down(runner);
-      expect(await present(source)).toEqual({ binding: false, challenge: false, columns: 0, index: false });
-      expect(await owned(source)).toEqual(['spent']);
-      expect(await columnUpdate(source, 'btc_address_owner', 'wallet_account_id')).toBe(false);
+      expect(await present(source)).toEqual({
+        binding: false,
+        challenge: false,
+        columns: 0,
+        indexes: 0,
+        triggers: 0,
+        functions: 0,
+      });
       await new DeviceAccounts1799470000000().up(runner);
-      expect(await present(source)).toEqual({ binding: true, challenge: true, columns: 3, index: true });
+      expect(await present(source)).toEqual({
+        binding: true,
+        challenge: true,
+        columns: 6,
+        indexes: 4,
+        triggers: 1,
+        functions: 1,
+      });
       expect(await columnUpdate(source, 'account_wallet_address', 'public_key', SYNC_ROLE)).toBe(true);
-      expect(await owned(source)).toEqual(['spent']);
     } finally {
       await runner.release();
     }

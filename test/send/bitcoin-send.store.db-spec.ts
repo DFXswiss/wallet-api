@@ -254,14 +254,6 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
       tx.spendableOutputs([ADDRESS, CHANGE], false, 10),
     );
     expect(confirmed.map((output) => output.txid)).toEqual([txid('a'), txid('c')]);
-    // For addresses a binding owns: of the live prepares only those of the owner reserve; every queued or broadcast
-    // transaction still does.
-    const ofOwner = (ownerId: string) =>
-      store
-        .underSpendLock(REGTEST, null, (tx) => tx.spendableOutputs([ADDRESS, CHANGE], false, 10, ownerId))
-        .then((rows) => rows.map((output) => `${output.txid[0]}:${output.vout}`));
-    expect(await ofOwner(ACCOUNT)).toEqual(['a:1', 'c:2']);
-    expect(await ofOwner(OTHER)).toEqual(['a:0', 'a:1', 'c:2']);
   });
 
   it('releases a cancelled prepare at once: its outputs are spendable again and it is no longer live', async () => {

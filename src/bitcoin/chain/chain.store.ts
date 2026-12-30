@@ -123,14 +123,12 @@ export type RequestedAddress = { address: string; status: AddressRow['status']; 
  * than the wallet account `$2`. An owner submitted a transaction validly signed by the address key, a descriptor proves
  * nothing: a descriptor of one account may still be linked to an address another account owns (when the owner's signed
  * submit came after the link), and that address is not the descriptor account's. The subquery's own alias (`own_owner`)
- * is used nowhere else, so it never shadows a table of the caller. An ownership that comes from the binding of a device
- * account (`account_wallet_id`, ./device-account) does not count here: the descriptor's account still sees such an
- * address, it only cannot prepare from it (`foreignAddressesOn`).
+ * is used nowhere else, so it never shadows a table of the caller.
  */
 export const notOwnedByOther = (watched: string) => `NOT EXISTS (
   SELECT 1 FROM "btc_address_owner" own_owner
   WHERE own_owner."blockchain" = ${watched}."blockchain" AND own_owner."address" = ${watched}."address"
-    AND own_owner."wallet_account_id" <> $2 AND own_owner."account_wallet_id" IS NULL)`;
+    AND own_owner."wallet_account_id" <> $2)`;
 
 /**
  * SQL: `address` (a column of the caller) is an address of the account's own registered descriptors, derived by the

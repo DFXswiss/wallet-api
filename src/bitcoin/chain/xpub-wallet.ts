@@ -3,10 +3,18 @@ import { walletError } from '../../common/wallet-error';
 import { Queryable } from '../../database/read-snapshot';
 import { MAX_REQUESTED_ADDRESSES_PER_ACCOUNT } from '../bitcoin-limits';
 import { bitcoinNetwork } from '../bitcoin-network';
-import { spendLockedTransaction } from '../spend-lock';
+import { refusedForHistory } from './address-request';
 import { ChainStore, WalletSelector, requestWatchedAddresses } from './chain.store';
-import { claimBoundAddresses, lockBinding, unclaimedAddresses } from './device-account';
-import { DESCRIPTOR_SCRIPT_TYPES, DerivedAddress, deriveAddress, parseWalletDescriptor } from './wallet-descriptor';
+import { isBound } from './device-account';
+import {
+  AddressChain,
+  DESCRIPTOR_SCRIPT_TYPES,
+  DerivedAddress,
+  accountKeyId,
+  deriveAddress,
+  descriptorAccountKey,
+  parseWalletDescriptor,
+} from './wallet-descriptor';
 
 /**
  * The addresses of an `xpub` wallet (README, "Wallets"): this service derives them from the wallet's account
@@ -67,17 +75,15 @@ export type TopUp = number | 'too-many-addresses';
  * else the number added. An address another wallet of the account holds is left to that wallet
  * and added by the next top-up after that wallet is deleted (every missing index up to the target is derived).
  * A wallet that is not an `xpub` wallet of the account adds nothing. The addresses of a bound device account are not
- * capped, and the account owns each of them, also one another wallet of the account holds (`claimBoundAddresses`). An
- * ownership changes only under the spend lock: when one is missing and the caller's transaction does not hold that lock
- * (`spendLocked`), it adds nothing and answers the blockchain whose lock it needs ({@link fillXpubGap} takes it).
+ * capped. Every derived address gets the id of its key (`btc_watched_address.key_id`), also one another wallet of the
+ * account holds: the account a proof binds the key to owns it (`./device-account`).
  */
 export async function topUpXpubWallet(
   runner: Queryable,
   walletAccountId: string,
   walletId: string,
   cap: number,
-  spendLocked = false,
-): Promise<TopUp | { spendLockOf: string }> {
+): Promise<TopUp> {
   await lockWallets(runner, walletAccountId);
   const [wallet]: { blockchain: string; descriptor: string }[] = await runner.query(
     `SELECT "blockchain", "descriptor" FROM "account_wallet"
@@ -87,55 +93,38 @@ export async function topUpXpubWallet(
   if (!wallet) {
     return 0;
   }
-  const bound = await lockBinding(runner, walletId);
-  // An address counts as used only once it is visible to the account (synced after the account first asked for it,
-  // as `POST account` answers it): rows another account's watch brought earlier tell this account nothing, so the
-  // number of addresses never tells whether someone else watches the key. `LIMIT 1`: one primary-key lookup per address in
-  // each table, never a read of a whole table for a wallet of many addresses.
-  const chains: { chain: number; have: number[]; used: number | null }[] = await runner.query(
-    `SELECT f."chain", array_agg(f."derivation_index") AS "have",
-       max(f."derivation_index") FILTER (WHERE a."used" AND w."synced_at" >= r."first_requested_at") AS "used"
-     FROM "account_wallet_address" f
-     LEFT JOIN LATERAL (
-       SELECT true AS "used" FROM "btc_address_transaction" s
-       WHERE s."blockchain" = f."blockchain" AND s."address" = f."address" LIMIT 1) a ON true
-     LEFT JOIN LATERAL (
-       SELECT s."synced_at" FROM "btc_watched_address" s
-       WHERE s."blockchain" = f."blockchain" AND s."address" = f."address" LIMIT 1) w ON true
-     LEFT JOIN LATERAL (
-       SELECT s."first_requested_at" FROM "btc_address_request" s
-       WHERE s."blockchain" = f."blockchain" AND s."wallet_account_id" = f."wallet_account_id"
-         AND s."address" = f."address" LIMIT 1) r ON true
-     WHERE f."wallet_id" = $1 GROUP BY f."chain"`,
-    [walletId],
-  );
+  const bound = await isBound(runner, walletId);
+  const gaps = await chainGaps(runner, walletId);
+  if (gaps.every((gap) => gap.full)) {
+    return 0;
+  }
   // The descriptor was checked when the wallet was stored, on its blockchain; one of `POST wallets/descriptor` may
   // carry any origin path.
   const network = bitcoinNetwork(wallet.blockchain) as NonNullable<ReturnType<typeof bitcoinNetwork>>;
   const descriptor = parseWalletDescriptor(wallet.descriptor, network, DESCRIPTOR_SCRIPT_TYPES, { anyOrigin: true });
   const derived: DerivedAddress[] = [];
-  for (const chain of [0, 1] as const) {
-    const row = chains.find((entry) => Number(entry.chain) === chain);
-    // Every index up to the target the wallet lacks, also below its highest one: an index left to another wallet of
-    // the account comes to this wallet once that wallet is gone, so no coins of the key are missed.
-    const have = new Set((row?.have ?? []).map(Number));
-    let used = row?.used === null || row?.used === undefined ? -1 : Number(row.used);
+  for (const { chain, used: last } of gaps.filter((gap) => !gap.full)) {
+    let used = last;
     const missing: DerivedAddress[] = [];
     // Each index is derived and checked once: every round widens the window from where the last one ended.
     let next = 0;
     for (;;) {
-      const fresh: DerivedAddress[] = [];
-      for (; next <= used + XPUB_GAP_LIMIT; next++) {
-        if (!have.has(next)) {
-          fresh.push(deriveAddress(descriptor, chain, next));
-        }
-      }
-      missing.push(...fresh);
+      // Every index up to the target the wallet lacks, also below its highest one: an index left to another wallet of
+      // the account comes to this wallet once that wallet is gone, so no coins of the key are missed.
+      const lacking: { index: number }[] = await runner.query(
+        `SELECT i AS "index" FROM generate_series($3::int, $4::int) AS i
+         WHERE NOT EXISTS (SELECT 1 FROM "account_wallet_address" f
+                           WHERE f."wallet_id" = $1 AND f."chain" = $2 AND f."derivation_index" = i) ORDER BY i`,
+        [walletId, chain, next, used + XPUB_GAP_LIMIT],
+      );
+      next = used + XPUB_GAP_LIMIT + 1;
       // More missing addresses than the cap allows can never be added: refused at once, before more work, so the
       // answer is never one that would miss coins.
-      if (!bound && missing.length > cap) {
+      if (!bound && missing.length + lacking.length > cap) {
         return 'too-many-addresses';
       }
+      const fresh = lacking.map(({ index }) => deriveAddress(descriptor, chain, index));
+      missing.push(...fresh);
       if (fresh.length === 0) {
         break;
       }
@@ -150,43 +139,64 @@ export async function topUpXpubWallet(
     }
     derived.push(...missing);
   }
-  if (derived.length === 0) {
-    return 0;
-  }
-  const addresses = derived.map((entry) => entry.address);
-  const unclaimed = bound ? await unclaimedAddresses(runner, wallet.blockchain, walletId, addresses) : [];
-  if (unclaimed.length > 0) {
-    if (!spendLocked) {
-      return { spendLockOf: wallet.blockchain };
-    }
-    await claimBoundAddresses(runner, wallet.blockchain, walletAccountId, walletId, unclaimed);
-  }
-  const free: { address: string }[] = await runner.query(
-    `SELECT a."address" FROM unnest($3::text[]) AS a("address")
-     WHERE NOT EXISTS (SELECT 1 FROM "account_wallet_address" f
-                       WHERE f."wallet_account_id" = $1 AND f."blockchain" = $2 AND f."address" = a."address")`,
-    [walletAccountId, wallet.blockchain, addresses],
+  const keyId = accountKeyId(descriptor.scriptType, descriptorAccountKey(descriptor));
+  const known: { address: string; held: boolean; keyed: boolean }[] = await runner.query(
+    `SELECT a."address",
+       EXISTS (SELECT 1 FROM "account_wallet_address" f
+               WHERE f."wallet_account_id" = $1 AND f."blockchain" = $2 AND f."address" = a."address") AS "held",
+       EXISTS (SELECT 1 FROM "btc_watched_address" w
+               WHERE w."blockchain" = $2 AND w."address" = a."address" AND w."key_id" IS NOT NULL) AS "keyed"
+     FROM unnest($3::text[]) AS a("address")`,
+    [walletAccountId, wallet.blockchain, derived.map((entry) => entry.address)],
   );
-  const adding = derived.filter((entry) => free.some((row) => row.address === entry.address));
-  if (adding.length === 0) {
+  const held = new Set(known.filter((row) => row.held).map((row) => row.address));
+  const adding = derived.filter((entry) => !held.has(entry.address));
+  // An address another wallet of the account holds is only requested again to give it its key, once.
+  const asking = [
+    ...adding.map((entry) => entry.address),
+    ...known.filter((row) => row.held && !row.keyed).map((row) => row.address),
+  ];
+  if (asking.length === 0) {
     return 0;
   }
   const requested = await requestWatchedAddresses(
     runner,
     wallet.blockchain,
     walletAccountId,
-    adding.map((entry) => entry.address),
+    asking,
     bound ? null : cap,
   );
   if (!requested) {
     return 'too-many-addresses';
   }
-  // With its public key, so a payment of the bound wallet names the keys of its inputs without deriving them again.
+  // The request locked these rows, so a sync of one of the addresses either committed before the statements below read
+  // its coins and transactions, or reads the key and the new address in its last statement (`wallet_address_synced`).
+  await runner.query(
+    `UPDATE "btc_watched_address" SET "key_id" = $3
+     WHERE "blockchain" = $1 AND "address" = ANY($2::text[]) AND "key_id" IS NULL`,
+    [wallet.blockchain, asking, keyId],
+  );
+  // With its public key, so a payment of the bound wallet names the keys of its inputs without deriving them again; not
+  // where the address has coins of an earlier sync that do not carry the key yet: the sync service marks them and then
+  // adds the public key (`fillAddressKeys`), until when a payment waits. What the account sees of an address it asked
+  // for before is stored as the trigger would.
   await runner.query(
     `INSERT INTO "account_wallet_address" ("wallet_id", "wallet_account_id", "blockchain", "address", "script_type",
-       "descriptor", "chain", "derivation_index", "public_key")
-     SELECT $1, $2, $3, a."address", $4, $5, a."chain", a."index", a."key"
-     FROM unnest($6::text[], $7::smallint[], $8::int[], $9::text[]) AS a("address", "chain", "index", "key")`,
+       "descriptor", "chain", "derivation_index", "public_key", "sync_state", "used")
+     SELECT $1, $2, $3, a."address", $4, $5, a."chain", a."index",
+       CASE WHEN EXISTS (SELECT 1 FROM "btc_utxo" u WHERE u."blockchain" = $3 AND u."address" = a."address"
+                           AND u."key_id" IS DISTINCT FROM $10::uuid) THEN NULL ELSE a."key" END,
+       CASE WHEN w."refused" THEN 'refused' WHEN w."visible" AND w."status" = 'synced' THEN 'synced'
+         ELSE 'pending' END,
+       w."visible" AND NOT w."refused" AND EXISTS (
+         SELECT 1 FROM "btc_address_transaction" t WHERE t."blockchain" = $3 AND t."address" = a."address")
+     FROM unnest($6::text[], $7::smallint[], $8::int[], $9::text[]) AS a("address", "chain", "index", "key")
+     CROSS JOIN LATERAL (
+       SELECT s."status", COALESCE(${refusedForHistory('s')}, false) AS "refused",
+         COALESCE(s."synced_at" >= (
+           SELECT r."first_requested_at" FROM "btc_address_request" r
+           WHERE r."blockchain" = $3 AND r."wallet_account_id" = $2 AND r."address" = a."address"), false) AS "visible"
+       FROM "btc_watched_address" s WHERE s."blockchain" = $3 AND s."address" = a."address" LIMIT 1) w`,
     [
       walletId,
       walletAccountId,
@@ -197,34 +207,42 @@ export async function topUpXpubWallet(
       adding.map((entry) => entry.chain),
       adding.map((entry) => entry.index),
       adding.map((entry) => Buffer.from(entry.publicKey).toString('hex')),
+      keyId,
     ],
   );
   return adding.length;
 }
 
 /**
- * Whether a top-up ({@link topUpXpubWallet}) of a wallet with these addresses adds none: each chain has every index up to
- * {@link XPUB_GAP_LIMIT} after its last one with a transaction visible to the account (`visiblyUsed`).
+ * Per chain of an `xpub` wallet its last index with a transaction the account sees (-1 without one), and whether the
+ * wallet holds every index up to {@link XPUB_GAP_LIMIT} after it, so a top-up adds nothing. An address counts as used
+ * only once it is visible to the account (synced after the account first asked for it, as `POST account` answers it):
+ * rows another account's watch brought earlier tell this account nothing, so the number of addresses never tells whether
+ * someone else watches the key. It walks the unique index of chain and index: down over the unused end to the last used
+ * one, and once over the entries of the chain to count them; it reads no other table.
  */
-export function hasFullGap(rows: readonly { chain: number; index: number; visiblyUsed: boolean }[]): boolean {
-  return [0, 1].every((chain) => {
-    const own = rows.filter((row) => row.chain === chain);
-    const have = new Set(own.map((row) => row.index));
-    const used = own.reduce((last, row) => (row.visiblyUsed ? Math.max(last, row.index) : last), -1);
-    for (let index = 0; index <= used + XPUB_GAP_LIMIT; index++) {
-      if (!have.has(index)) {
-        return false;
-      }
-    }
-    return true;
-  });
+async function chainGaps(
+  runner: Queryable,
+  walletId: string,
+): Promise<{ chain: AddressChain; used: number; full: boolean }[]> {
+  return runner.query(
+    `SELECT c."chain", u."index" AS "used",
+       (SELECT count(*) FROM "account_wallet_address" f
+        WHERE f."wallet_id" = $1 AND f."chain" = c."chain" AND f."derivation_index" <= u."index" + $2::int)
+         = u."index" + $2::int + 1 AS "full"
+     FROM (VALUES (0), (1)) AS c("chain")
+     CROSS JOIN LATERAL (
+       SELECT COALESCE((SELECT f."derivation_index" FROM "account_wallet_address" f
+                        WHERE f."wallet_id" = $1 AND f."chain" = c."chain" AND f."used"
+                        ORDER BY f."derivation_index" DESC LIMIT 1), -1) AS "index") u
+     ORDER BY c."chain"`,
+    [walletId, XPUB_GAP_LIMIT],
+  );
 }
 
 /**
- * {@link topUpXpubWallet} in a transaction of its own, and in a second one under the spend lock of the blockchain when a
- * bound wallet gains an address it does not own yet: a payment another account prepares from that address at the same
- * time is either stored first and released, or refused. Only such a top-up waits for that lock (503 `SpendLockBusy`), and
- * it takes it before the lock of the account's wallets, as the binding does.
+ * {@link topUpXpubWallet} in a transaction of its own; none, and no lock, for a wallet whose gap is full
+ * ({@link chainGaps}), as almost every request finds it.
  */
 export async function fillXpubGap(
   dataSource: DataSource,
@@ -232,16 +250,10 @@ export async function fillXpubGap(
   walletId: string,
   cap: number,
 ): Promise<TopUp> {
-  const added = await dataSource.transaction((manager) => topUpXpubWallet(manager, walletAccountId, walletId, cap));
-  if (typeof added !== 'object') {
-    return added;
+  if ((await chainGaps(dataSource, walletId)).every((gap) => gap.full)) {
+    return 0;
   }
-  return spendLockedTransaction(
-    dataSource,
-    added.spendLockOf,
-    null,
-    (manager) => topUpXpubWallet(manager, walletAccountId, walletId, cap, true) as Promise<TopUp>,
-  );
+  return dataSource.transaction((manager) => topUpXpubWallet(manager, walletAccountId, walletId, cap));
 }
 
 /**

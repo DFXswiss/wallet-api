@@ -1,5 +1,6 @@
 import { HDKey } from '@scure/bip32';
 import * as btc from '@scure/btc-signer';
+import { hash } from 'node:crypto';
 import type { BitcoinNetwork } from '../bitcoin-network';
 
 const INPUT_CHARSET =
@@ -288,6 +289,15 @@ export function descriptorAccountKey(descriptor: WalletDescriptor): string {
   return Buffer.concat([descriptor.key.chainCode as Uint8Array, descriptor.key.publicKey as Uint8Array]).toString(
     'hex',
   );
+}
+
+/**
+ * The id of an account key ({@link descriptorAccountKey}) with one script type, the two that decide its addresses: the
+ * first 16 bytes of their SHA-256 as a UUID. It marks the addresses and the coins of the key (`key_id`,
+ * `1799470000000-DeviceAccounts`), the same for every account that registers it and in every spelling of the descriptor.
+ */
+export function accountKeyId(scriptType: DescriptorScriptType, accountKey: string): string {
+  return hash('sha256', `${scriptType}:${accountKey}`).replace(/^(.{8})(.{4})(.{4})(.{4})(.{12}).*$/, '$1-$2-$3-$4-$5');
 }
 
 export type DerivedAddress = {

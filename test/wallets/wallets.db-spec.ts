@@ -455,13 +455,13 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
     /** A confirmed transaction of `address` in the database, as the sync service writes it. */
     const used = async (address: string, txid: string) => {
       await owner.query(
-        `UPDATE "btc_watched_address" SET "status" = 'synced', "synced_at" = now() WHERE "address" = $1`,
-        [address],
-      );
-      await owner.query(
         `INSERT INTO "btc_address_transaction" ("blockchain", "address", "txid", "received", "sent", "block_height")
          VALUES ($1, $2, $3, 1000, 0, 100)`,
         [REGTEST, address, txid],
+      );
+      await owner.query(
+        `UPDATE "btc_watched_address" SET "status" = 'synced', "synced_at" = now() WHERE "address" = $1`,
+        [address],
       );
     };
 
@@ -794,12 +794,12 @@ describe('wallets of an account in the database (README, "Wallets")', () => {
       ).toBe(true);
       expect(wallet.addresses[0]).toMatchObject({ address: trOf(0, 0), scriptType: 'tr', chain: 0, index: 0 });
       expect(wallet.addresses.find((row) => row.chain === 1)).toMatchObject({ address: trOf(1, 0), index: 0 });
-      await syncPass();
       await owner.query(
         `INSERT INTO "btc_address_transaction" ("blockchain", "address", "txid", "received", "sent", "block_height")
          VALUES ($1, $2, $3, 1000, 0, 100)`,
         [REGTEST, trOf(0, 7), '7a'.repeat(32)],
       );
+      await syncPass();
       // The list and the account view top it up from the stored descriptor with its origin.
       const listed = (await service.list(ACCOUNT)).items.find((item) => item.id === wallet.id);
       expect(listed?.addresses.filter((row) => row.chain === 0)).toHaveLength(28);

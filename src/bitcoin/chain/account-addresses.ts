@@ -18,8 +18,7 @@ const onBlockchain = (alias: string, blockchain: string | undefined) =>
 /**
  * SQL: the addresses of the account's own registered descriptors (`blockchain`, `address`), derived by the sync service,
  * without those another account owns (`btc_address_owner`): an owner submitted a transaction validly signed by the
- * address key, a descriptor proves nothing. An ownership from the binding of a device account hides nothing: the account
- * still sees the address (`notOwnedByOther`). The rule of `account`, `balance-history`, and the portfolio.
+ * address key, a descriptor proves nothing. The rule of `account`, `balance-history`, and the portfolio.
  */
 export const ownDescriptorAddressesSql = ({ account, blockchain }: AccountAddressParams): string =>
   `SELECT acc_watched."blockchain", acc_watched."address" FROM "btc_watched_address" acc_watched
@@ -28,7 +27,7 @@ export const ownDescriptorAddressesSql = ({ account, blockchain }: AccountAddres
      AND NOT EXISTS (SELECT 1 FROM "btc_address_owner" acc_owner
                      WHERE acc_owner."blockchain" = acc_watched."blockchain"
                        AND acc_owner."address" = acc_watched."address"
-                       AND acc_owner."wallet_account_id" <> ${account} AND acc_owner."account_wallet_id" IS NULL)`;
+                       AND acc_owner."wallet_account_id" <> ${account})`;
 
 /**
  * SQL: the addresses the account asked for whose request has not lapsed (`blockchain`, `address`,
