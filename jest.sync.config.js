@@ -22,27 +22,13 @@
 // Lightning address also needs Breez's LNURL server (SPARK_LNURL_TEST_ADDRESS, `npm run lnurl:up`, docs/sync-service.md,
 // "Tests"). `npm test` runs the `*.spec.ts` tests as well, without the database.
 //
-// The job "Sync tests" of .github/workflows/wallet-api-heavy.yml runs the suite in parts, each on a runner and a
-// Postgres server of its own, named by SYNC_TEST_PART: `shard` (with `--shard=<n>/<total>`) runs every test but the
-// tests at a volume like production's (VOLUME_SPECS, the longest single test file), `volume` runs only those, so the
-// parts fit the job's time limit. A part writes its raw coverage (coverage/coverage-final.json) and checks no threshold; the job
-// merges the parts and checks the 100 % of coverageThreshold below on the whole (scripts/sync-coverage-merge.mjs).
-// Without SYNC_TEST_PART the whole suite runs in one process and checks the threshold itself.
-const VOLUME_SPECS = ['<rootDir>/test/send/bitcoin-speed-up-volume.db-spec.ts'];
-const PART = process.env.SYNC_TEST_PART;
-if (PART !== undefined && PART !== 'shard' && PART !== 'volume') {
-  throw new Error(`SYNC_TEST_PART must be shard or volume, not ${PART}`);
-}
-const COVERAGE_THRESHOLD = { global: { branches: 100, functions: 100, lines: 100, statements: 100 } };
-
+// The heavy runs of test/heavy-runs.json start parts of the suite without coverage (`--coverage=false`). The 100 % of
+// coverageThreshold below is checked by a run of the whole suite, `npm run test:sync`. Neither runs in the CI.
 module.exports = {
   preset: 'ts-jest',
   testEnvironment: 'node',
   roots: ['<rootDir>/test'],
-  testMatch:
-    PART === 'volume'
-      ? VOLUME_SPECS
-      : [
+  testMatch: [
           '<rootDir>/test/sync/**/*.spec.ts',
           '<rootDir>/test/sync/**/*.db-spec.ts',
           '<rootDir>/test/chain/**/*.spec.ts',
@@ -117,7 +103,7 @@ module.exports = {
           // the sync job of its node is under test/sync/waystone/.
           '<rootDir>/test/waystone/**/*.spec.ts',
           '<rootDir>/test/waystone/**/*.db-spec.ts',
-        ],
+  ],
   moduleFileExtensions: ['ts', 'js', 'json'],
   clearMocks: true,
   collectCoverage: true,
@@ -201,6 +187,8 @@ module.exports = {
     'src/migrations/1798741200000-AssetRegistry.ts',
     // Mutinynet, the test network of the hosted environments, in the registry.
     'src/migrations/1799283000000-BitcoinMutinynet.ts',
+    // Which entries of the registry are the same asset.
+    'src/migrations/1799490000000-AssetIdentity.ts',
     // The PDF receipts of chain transactions (from the database).
     'src/receipts/**/*.ts',
     'src/bitcoin/receipt/**/*.ts',
@@ -255,7 +243,7 @@ module.exports = {
     'src/migrations/1799280000000-WaystoneTripleKey.ts',
   ],
   // The regtest integration tests run on their own: `npm run test:sync:regtest`.
-  testPathIgnorePatterns: ['/node_modules/', '<rootDir>/test/sync/regtest/', ...(PART === 'shard' ? VOLUME_SPECS : [])],
-  coverageReporters: PART === undefined ? ['text', 'text-summary'] : ['json', 'text-summary'],
-  coverageThreshold: PART === undefined ? COVERAGE_THRESHOLD : {},
+  testPathIgnorePatterns: ['/node_modules/', '<rootDir>/test/sync/regtest/'],
+  coverageReporters: ['text', 'text-summary'],
+  coverageThreshold: { global: { branches: 100, functions: 100, lines: 100, statements: 100 } },
 };

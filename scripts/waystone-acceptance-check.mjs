@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// The last step of the opt-in Waystone acceptance (.github/workflows/wallet-api-heavy.yml, job "Waystone acceptance"):
+// The last step of the heavy run "waystone acceptance" (test/heavy-runs.json):
 // reads the jest result file of test/sync/regtest/waystone-shared.regtest-spec.ts and fails unless the run succeeded,
 // no test is pending, skipped, todo or failed, and the scenario tests below passed by name. So the job can never pass on
 // skipped tests or with a scenario left out. Prints only counts and the titles of the scenario tests.

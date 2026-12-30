@@ -7,11 +7,8 @@ import { parse } from 'yaml';
 import {
   dispatchContext,
   evaluate,
-  HEAVY_CANCEL_GROUP,
-  HEAVY_GROUP,
   HEAVY_ROWS_CONTEXT,
   HEAVY_ROWS_STEP,
-  HEAVY_RUNNER_GROUP,
   HEAD_CHECK_STEP,
   interpolate,
   LIGHT_CANCEL_GROUP,
@@ -58,8 +55,9 @@ import {
 // 3. the one exception these workflows start are the release pull requests of auto-release-pr.yaml (develop -> staging,
 //    staging -> main, head in this repository, opened by github-actions[bot]), which keep their light checks
 //    automatically;
-// 4. the heavy workflow has only the manual start (workflow_dispatch);
-// 5. a newer commit cancels the light and heavy runs of the older one at once (cancellers, without a runner); deploy
+// 4. no heavy check is in the CI, neither by itself nor by hand (workflow_dispatch, workflow_call): every job of every
+//    workflow is a listed light, control, canceller or deploy job, and none starts a heavy suite or a heavy run;
+// 5. a newer commit cancels the light runs of the older one at once (canceller, without a runner); deploy
 //    workflows keep their serialization.
 // This test reads every workflow and fails when one breaks the rule. It is part of `npm test` (the light check "Test").
 
@@ -78,9 +76,8 @@ export const CONTROL: Record<string, string[]> = {
   'ensure-branches.yml': ['ensure'],
   'auto-release-pr.yaml': ['create-release-pr'],
 };
-// Cancellers: one per light or heavy workflow; a push to a branch joins that workflow's group for the branch. The light
-// one on every branch but develop, staging and main (their push runs cancel each other in their own group), the heavy
-// one on every branch (a heavy run started by hand on a long-lived branch is cancelled by its next commit as well).
+// Cancellers: one per light workflow; a push to a branch joins that workflow's group for the branch, on every branch but
+// develop, staging and main (their push runs cancel each other in their own group).
 export const CANCELLERS: Record<
   string,
   { target: string; job: string; group: string; targetGroup: string; push: Mapping }
@@ -92,13 +89,6 @@ export const CANCELLERS: Record<
     targetGroup: LIGHT_GROUP,
     push: { 'branches-ignore': LONG_LIVED_BRANCHES },
   },
-  'cancel-heavy-wallet-api-heavy.yml': {
-    target: 'wallet-api-heavy.yml',
-    job: 'cancel',
-    group: HEAVY_CANCEL_GROUP,
-    targetGroup: HEAVY_GROUP,
-    push: { branches: ['**'] },
-  },
 };
 // Deploy workflows: they keep their non-cancelling serialization.
 export const DEPLOY: Record<string, string[]> = {
@@ -107,7 +97,6 @@ export const DEPLOY: Record<string, string[]> = {
   'wallet-api-prd.yml': ['build-and-push', 'promote'],
   'breez-lnurl-image.yml': ['check', 'key', 'build', 'publish'],
 };
-export const HEAVY_FILE = 'wallet-api-heavy.yml';
 // The workflows the Hub of agent.dfx.swiss replaced (ADR-871 of DFXswiss/agent, phase 3): none of them comes back, and
 // no workflow follows the runs of their names.
 export const RETIRED_WORKFLOWS = ['a38-guard.yml', 'a38-pr-event.yml', 'ci-after-review-1.yml'];
@@ -132,7 +121,6 @@ export const NON_CANCELLING: Record<string, Record<string, GroupPin>> = {
   'auto-release-pr.yaml': { workflow: 'auto-release-pr' },
 };
 
-export const MANUAL_TRIGGERS = ['workflow_dispatch', 'workflow_call'];
 // The only triggers of a light workflow, and the branches its push names.
 export const LIGHT_TRIGGERS = ['pull_request', 'push', 'workflow_dispatch', 'workflow_call'];
 // The pull_request types of a light workflow, for the release pull requests only. No `labeled`: the label `ci` starts
@@ -159,9 +147,8 @@ export const PR_EVENT_TRIGGERS: Record<string, string[]> = {
   'release-pr-status.yml': ['workflow_run'],
   // the release pull request into main only (its job condition)
   'release-gate-main.yml': ['pull_request'],
-  // a closed pull request, for the runner-free cancellers (their only job is skipped)
+  // a closed pull request, for the runner-free canceller (its only job is skipped)
   'cancel-light-wallet-api-ci.yml': ['pull_request'],
-  'cancel-heavy-wallet-api-heavy.yml': ['pull_request'],
 };
 // The exact condition of every job of a workflow with a pull request event: release pull requests only, the status and
 // release gate conditions, or the light job condition. A job may instead be skipped (`if: false`).
@@ -185,10 +172,11 @@ export const DRAFT_ORDER_RULE =
 
 // The rule sentences of the items of the CI start rule in CONTRIBUTING.md, word for word (whitespace made one space).
 export const CI_RULE_SENTENCES = [
-  'The one exception is the nightly measuring run of agent.dfx.swiss (ADR-2852 of DFXswiss/agent): it renews the rows ' +
-    'of `docs/test-results.csv` for the head of `develop` in test VMs of the platform, never on a runner of GitHub and ' +
+  'No heavy check runs in the CI, neither by itself nor by hand (section "Heavy test runs"). The heavy suites run ' +
+    'outside it. The nightly measuring run of agent.dfx.swiss (ADR-2852 of DFXswiss/agent) renews the rows of ' +
+    '`docs/test-results.csv` for the head of `develop` in test VMs of the platform, never on a runner of GitHub and ' +
     'never for a pull request.',
-  'A newer commit cancels everything of the older one at once (light runs and heavy runs of its branch).',
+  'A newer commit cancels everything of the older one at once (the light runs of its branch).',
   'This does not hold in the cases that section "Limits of the cancellers" lists: the close of a conflicted pull ' +
     'request, a newer commit that leaves a release pull request conflicted, a skip instruction (the `[skip ci]` ' +
     'markers or the trailer `skip-checks: true`) in a push or in the head commit of a pull request, and a branch ' +
@@ -284,12 +272,13 @@ const DOCKER_BUILD_ACTION = /^docker(?:\/(?:build-push-action|bake-action)@|:\/\
 const SERVICE_RUN =
   /\bplaywright\s+(?:install|test)\b|\bpuppeteer\b|\bcypress\b|\bsystemctl\s+start\b|\bservice\s+\S+\s+start\b|\bpg_ctl\b/;
 const SERVICE_ACTION = /^(?:browser-actions\/|cypress-io\/)/;
-// The heavy suites: their npm scripts and their jest configurations, however jest is called.
-const HEAVY_COMMAND =
-  /\bnpm\s+run\s+(?:check:architecture|test:sync|test:spark|regtest:(?:up|down))\b|\bjest\b[^\n]*?(?:-c|--config)(?:\s+|=)\S*jest\.(?:architecture|sync|spark|regtest)\.config/;
+// The heavy suites: their npm scripts, their jest configurations, however jest is called, and the tool that starts a
+// heavy run. The checks of the rows (check.js, app-e2e.js) start none.
+export const HEAVY_COMMAND =
+  /\bscripts\/heavy-runs\/run\.js\b|\bnpm\s+run\s+(?:check:architecture|test:sync|test:spark|regtest:(?:up|down))\b|\bjest\b[^\n]*?(?:-c|--config)(?:\s+|=)\S*jest\.(?:architecture|sync|spark|regtest)\.config/;
 const WORKFLOW_START =
   /\bgh\s+workflow\s+run\b|\bgh\s+run\s+rerun\b|\/actions\/workflows\/[^\s"']*\/dispatches\b|\bgh\s+api\b[^\n]*\/actions\/runs\/[^\s"']*\/rerun/;
-const HEAVY_WORKFLOW_USE = /wallet-api-heavy\.ya?ml/;
+const HEAVY_WORKFLOW_USE = /(?:wallet-api-heavy|full-stack-e2e)\.ya?ml/;
 // The tools of a build or a test, which a control job never calls.
 const BUILD_TOOL = /(?:^|[\s;&|(`])(?:npm|npx|node|yarn|pnpm|make|docker)(?=\s|$)/m;
 const BUILD_ACTION = /^(?:actions\/setup-node|docker\/|docker:\/\/)/;
@@ -312,7 +301,6 @@ export function startRuleProblems(file: string, workflow: Mapping): string[] {
   const problems: string[] = [];
   const triggers = triggersOf(workflow);
   const names = Object.keys(triggers);
-  const automatic = names.filter((name) => !MANUAL_TRIGGERS.includes(name));
   const prTriggered = names.includes('pull_request') || names.includes('pull_request_target');
   const control = file in CONTROL;
   const canceller = CANCELLERS[file];
@@ -324,12 +312,12 @@ export function startRuleProblems(file: string, workflow: Mapping): string[] {
   ];
   const jobs = jobsOf(workflow);
 
-  // a) only allowlisted jobs start automatically; every other workflow is dispatch or call only.
-  if (automatic.length > 0) {
-    for (const [id] of jobs) {
-      if (!allowed.includes(id)) {
-        problems.push(`a) job ${id} starts on ${automatic.join(', ')}; a heavy job starts only on workflow_dispatch`);
-      }
+  // a) only allowlisted jobs, whatever starts them: a heavy check has no place in the CI, also not by hand.
+  for (const [id] of jobs) {
+    if (!allowed.includes(id)) {
+      problems.push(
+        `a) job ${id} is no light, control, canceller or deploy job; a heavy check runs only outside the CI, also not by hand`,
+      );
     }
   }
 
@@ -374,13 +362,13 @@ export function startRuleProblems(file: string, workflow: Mapping): string[] {
   }
 
   // d) a newer commit cancels the run of the older one.
-  if (file in LIGHT || file === HEAVY_FILE) {
+  if (file in LIGHT) {
     const concurrency = workflow.concurrency;
     const group = isMapping(concurrency) ? String(concurrency.group ?? '') : '';
     if (!isMapping(concurrency) || concurrency['cancel-in-progress'] !== true) {
       problems.push('d) concurrency lacks cancel-in-progress: true');
     }
-    const expected = file === HEAVY_FILE ? HEAVY_GROUP : LIGHT_GROUPS[file];
+    const expected = LIGHT_GROUPS[file];
     if (group !== expected) problems.push(`d) concurrency group is not exactly ${expected}`);
   } else if (
     (prTriggered || names.includes('push')) &&
@@ -398,31 +386,28 @@ export function startRuleProblems(file: string, workflow: Mapping): string[] {
     if (group !== expected) problems.push(`d) concurrency group is not exactly ${expected}`);
   }
 
-  // h) rule 4 for every job that starts automatically: no service, container or heavy suite, no start of another
+  // h) rule 4 for every job, whatever starts it: no service, container or heavy suite, no start of another
   // workflow (the Hub of agent.dfx.swiss dispatches the light workflows, no job here), and Docker only in the deploy jobs.
-  if (automatic.length > 0) {
-    for (const [id, job] of jobs) {
-      const light = (LIGHT[file] ?? []).includes(id);
-      if (!light && job.services !== undefined) problems.push(`h) job ${id} has services`);
-      if (!light && job.container !== undefined) problems.push(`h) job ${id} has a container`);
-      if (HEAVY_WORKFLOW_USE.test(String(job.uses ?? ''))) problems.push(`h) job ${id} calls the heavy workflow`);
-      const docker = DOCKER_JOBS[file]?.[id];
-      for (const step of stepsOf(job)) {
-        const run = String(step.run ?? '');
-        const uses = String(step.uses ?? '');
-        if (HEAVY_COMMAND.test(run)) problems.push(`h) job ${id} runs a heavy suite`);
-        if (WORKFLOW_START.test(run) || HEAVY_WORKFLOW_USE.test(uses)) {
-          problems.push(`h) job ${id} starts a workflow`);
-        }
-        if (SERVICE_RUN.test(run) || SERVICE_ACTION.test(uses))
-          problems.push(`h) job ${id} starts a browser or service`);
-        if (light || docker === 'build') continue;
-        const dockerStep = DOCKER_ACTION.test(uses) || DOCKER_RUN.test(run);
-        const dockerBuild = DOCKER_BUILD_ACTION.test(uses) || DOCKER_BUILD.test(run);
-        const retagOnly = docker === 'retag';
-        const forbiddenDocker = (retagOnly && dockerBuild) || (!retagOnly && dockerStep);
-        if (forbiddenDocker) problems.push(`h) job ${id} builds or runs Docker`);
+  for (const [id, job] of jobs) {
+    const light = (LIGHT[file] ?? []).includes(id);
+    if (!light && job.services !== undefined) problems.push(`h) job ${id} has services`);
+    if (!light && job.container !== undefined) problems.push(`h) job ${id} has a container`);
+    if (HEAVY_WORKFLOW_USE.test(String(job.uses ?? ''))) problems.push(`h) job ${id} calls the heavy workflow`);
+    const docker = DOCKER_JOBS[file]?.[id];
+    for (const step of stepsOf(job)) {
+      const run = String(step.run ?? '');
+      const uses = String(step.uses ?? '');
+      if (HEAVY_COMMAND.test(run)) problems.push(`h) job ${id} runs a heavy suite`);
+      if (WORKFLOW_START.test(run) || HEAVY_WORKFLOW_USE.test(uses)) {
+        problems.push(`h) job ${id} starts a workflow`);
       }
+      if (SERVICE_RUN.test(run) || SERVICE_ACTION.test(uses)) problems.push(`h) job ${id} starts a browser or service`);
+      if (light || docker === 'build') continue;
+      const dockerStep = DOCKER_ACTION.test(uses) || DOCKER_RUN.test(run);
+      const dockerBuild = DOCKER_BUILD_ACTION.test(uses) || DOCKER_BUILD.test(run);
+      const retagOnly = docker === 'retag';
+      const forbiddenDocker = (retagOnly && dockerBuild) || (!retagOnly && dockerStep);
+      if (forbiddenDocker) problems.push(`h) job ${id} builds or runs Docker`);
     }
   }
 
@@ -603,27 +588,6 @@ export function startRuleProblems(file: string, workflow: Mapping): string[] {
     if (statuses.includes(name.toLowerCase())) problems.push(`l) job ${id} carries the required status name ${name}`);
   }
 
-  // p) at most one heavy job at a time per branch: every job of a workflow that starts only by hand waits in the shared
-  // group; a job that calls a reusable workflow has none, because its called jobs would wait for it.
-  if (automatic.length === 0) {
-    for (const [id, job] of jobs) {
-      const { concurrency, strategy } = job;
-      if (job.uses !== undefined) {
-        if (concurrency !== undefined) problems.push(`p) calling job ${id} has a concurrency group`);
-      } else if (
-        !isMapping(concurrency) ||
-        concurrency.group !== HEAVY_RUNNER_GROUP ||
-        concurrency.queue !== 'max' ||
-        Object.keys(concurrency).length !== 2
-      ) {
-        problems.push(`p) heavy job ${id} concurrency is not exactly ${HEAVY_RUNNER_GROUP} with queue: max`);
-      }
-      if (isMapping(strategy) && strategy.matrix !== undefined && strategy['max-parallel'] !== 1) {
-        problems.push(`p) heavy job ${id} has a matrix without max-parallel: 1`);
-      }
-    }
-  }
-
   return problems;
 }
 
@@ -775,9 +739,6 @@ export const TRIGGER_PINS: Record<string, Mapping> = {
     },
   },
   'cancel-light-wallet-api-ci.yml': { push: { 'branches-ignore': LONG_LIVED }, pull_request: { types: ['closed'] } },
-  'cancel-heavy-wallet-api-heavy.yml': { push: { branches: ['**'] }, pull_request: { types: ['closed'] } },
-  // by hand only; the input `waystone` adds the opt-in Waystone acceptance (no release item)
-  'wallet-api-heavy.yml': { workflow_dispatch: { inputs: { waystone: { type: 'boolean', default: false } } } },
   'release-source-branch.yml': {
     pull_request: {
       ...PR_BASES,
@@ -828,7 +789,6 @@ export function workflowHash(workflow: unknown): string {
 // condition, a line of a script) fails here and is made on purpose, with a new hash, in the same reviewed change.
 export const STABLE_CONTROL_HASHES: Record<string, string> = {
   'cancel-light-wallet-api-ci.yml': 'd7e2f8b92482c1deb6394fa2975e4908313b87c81473eee40d3ac6945c31e515',
-  'cancel-heavy-wallet-api-heavy.yml': '1bd9a4c99d0e779e6af4a156c1a4fea2ced20a19d63dd5cdd48bd43a4b51a5f0',
   'release-source-branch.yml': '749ea36e675907d88f4f1319656eeb436b4c1464e052dffca0c2780592b3fe8a',
   'release-pr-author.yml': 'bc7fa295979c51e0d1639df634024b7a107989580a0eaddb334efee4cef150b6',
   'release-pr-status.yml': 'eea2922ee61976e103b4292d650134593397228131354b86374552aa943d604b',
@@ -851,13 +811,7 @@ const LIGHT_IDS: Record<string, string[]> = { ...LIGHT };
 
 describe('CI start rule', () => {
   it('knows every workflow', () => {
-    const known = [
-      ...Object.keys(LIGHT),
-      ...Object.keys(CONTROL),
-      ...Object.keys(DEPLOY),
-      ...Object.keys(CANCELLERS),
-      HEAVY_FILE,
-    ];
+    const known = [LIGHT, CONTROL, DEPLOY, CANCELLERS].flatMap((list) => Object.keys(list));
     expect(workflowFiles()).toEqual([...known].sort());
   });
 
@@ -876,12 +830,12 @@ describe('CI start rule', () => {
     }
   });
 
-  it('has a canceller for every light and heavy workflow', () => {
+  it('has a canceller for every light workflow', () => {
     expect(
       Object.values(CANCELLERS)
         .map(({ target }) => target)
         .sort(),
-    ).toEqual([...Object.keys(LIGHT), HEAVY_FILE].sort());
+    ).toEqual(Object.keys(LIGHT).sort());
   });
 
   it.each(workflowFiles())('%s keeps the CI start rule', (file) => {
@@ -1501,7 +1455,6 @@ describe('CI start rule', () => {
     // every change of content is caught: one mutation per pinned file
     const mutations: [string, (workflow: Mapping) => void][] = [
       ['cancel-light-wallet-api-ci.yml', (w) => ((w.jobs as Record<string, Mapping>).cancel.if = true)],
-      ['cancel-heavy-wallet-api-heavy.yml', (w) => (w.permissions = { actions: 'write' })],
       ['release-source-branch.yml', (w) => ((w.on as Mapping).pull_request_target = null)],
       ['release-pr-author.yml', (w) => (w.name = 'Release PR author 2')],
       ['release-pr-status.yml', (w) => ((w.on as Mapping).schedule = [{ cron: '* * * * *' }])],
@@ -1576,7 +1529,7 @@ describe('CI start rule', () => {
       ['release-pr-status.yml', 'check_run', { types: ['completed'] }],
       ['wallet-api-ci.yml', 'merge_group', null],
       ['ensure-branches.yml', 'repository_dispatch', null],
-      ['wallet-api-heavy.yml', 'pull_request_target', null],
+      ['wallet-api-prd.yml', 'pull_request_target', null],
     ] as [string, string, unknown][]) {
       expect(add(file, name, config)).toEqual([`m) ${name} is no pinned trigger of ${file}`]);
     }
@@ -1643,92 +1596,67 @@ describe('CI start rule', () => {
     }
   });
 
-  it('starts the heavy suites only by hand', () => {
-    const heavy = readWorkflow(HEAVY_FILE);
-    expect(Object.keys(triggersOf(heavy))).toEqual(['workflow_dispatch']);
-    expect(jobsOf(heavy).map(([id]) => id)).toEqual([
-      'architecture',
-      'sync-part',
-      'sync',
-      'spark',
-      'waystone-node',
-      'waystone-wallet',
-      'waystone',
+  it('a) and h) refuse a heavy check in the CI, whatever starts it', () => {
+    // the removed suites stay gone
+    expect(workflowFiles().filter((file) => /heavy|e2e/.test(file))).toEqual([]);
+    const steps = [{ run: 'npm run test:sync' }];
+    const heavyJob =
+      'is no light, control, canceller or deploy job; a heavy check runs only outside the CI, also not by hand';
+    // a workflow of its own, by hand, for another workflow or for a branch
+    for (const on of ['workflow_dispatch', 'workflow_call', 'push', 'schedule']) {
+      const suite = { 'runs-on': 'ubuntu-latest', services: { postgres: { image: 'postgres:16' } }, steps };
+      const problems = startRuleProblems('wallet-api-heavy.yml', { on, jobs: { suite } });
+      expect({ on, problems }).toEqual({
+        on,
+        problems: expect.arrayContaining([
+          `a) job suite ${heavyJob}`,
+          'h) job suite has services',
+          'h) job suite runs a heavy suite',
+        ]),
+      });
+      expect(triggerProblems('wallet-api-heavy.yml', { on, jobs: { suite } })).toEqual([
+        'm) wallet-api-heavy.yml has no pinned trigger set',
+      ]);
+    }
+    // the full-stack E2E of the app as a called workflow
+    const uses = 'DFXswiss/app/.github/workflows/full-stack-e2e.yml@develop';
+    expect(startRuleProblems('e2e.yml', { on: 'workflow_dispatch', jobs: { e2e: { uses } } })).toEqual([
+      `a) job e2e ${heavyJob}`,
+      'h) job e2e calls the heavy workflow',
     ]);
-    expect(heavy.concurrency).toEqual({ group: HEAVY_GROUP, 'cancel-in-progress': true });
+    // one more job in a listed workflow, also when only a dispatch starts it
+    const deploy = readWorkflow('wallet-api-dev.yml');
+    (deploy.jobs as Record<string, Mapping>).e2e = { if: "github.event_name == 'workflow_dispatch'", steps: [] };
+    expect(startRuleProblems('wallet-api-dev.yml', deploy)).toEqual([`a) job e2e ${heavyJob}`]);
+    // a step of a listed job: the tool of the heavy runs, or a suite
+    for (const run of [
+      "node scripts/heavy-runs/run.js 'waystone'",
+      'npm run check:architecture',
+      'npx jest -c jest.spark.config.js',
+    ]) {
+      const light = readWorkflow('wallet-api-ci.yml');
+      ((light.jobs as Record<string, Mapping>).test.steps as Mapping[]).push({ run });
+      expect({ run, problems: startRuleProblems('wallet-api-ci.yml', light) }).toEqual({
+        run,
+        problems: ['h) job test runs a heavy suite'],
+      });
+    }
+    // what the light jobs reach through npm starts none either; the checks of the rows are no heavy run
+    const { scripts } = JSON.parse(readFileSync(join(__dirname, '..', 'package.json'), 'utf8'));
+    for (const name of ['format:check', 'lint', 'build', 'test', 'pretest', 'posttest', 'prebuild', 'postinstall']) {
+      expect({ name, heavy: HEAVY_COMMAND.test(String(scripts[name] ?? '')) }).toEqual({ name, heavy: false });
+    }
+    for (const run of ['node scripts/heavy-runs/check.js', 'node scripts/heavy-runs/app-e2e.js --root app']) {
+      expect({ run, heavy: HEAVY_COMMAND.test(run) }).toEqual({ run, heavy: false });
+    }
   });
 
-  it('p) runs at most one heavy job at a time per branch', () => {
-    const shared = { group: HEAVY_RUNNER_GROUP, queue: 'max' };
-    const heavy = readWorkflow(HEAVY_FILE);
-    expect(startRuleProblems(HEAVY_FILE, heavy)).toEqual([]);
-    for (const [, job] of jobsOf(heavy)) expect(job.concurrency).toEqual(shared);
-    // one group per branch, and not the group of the workflow, which the run itself holds
-    const group = interpolate(HEAVY_RUNNER_GROUP, dispatchContext('feature', {}));
-    expect(group).toBe('heavy-runner-feature');
-    expect(group).not.toBe(interpolate(HEAVY_GROUP, dispatchContext('feature', {})));
-    for (const [id] of jobsOf(heavy)) {
-      for (const concurrency of [
-        undefined,
-        HEAVY_RUNNER_GROUP,
-        { group: HEAVY_RUNNER_GROUP },
-        { group: HEAVY_RUNNER_GROUP, queue: 'single' },
-        { ...shared, group: `heavy-runner-${id}` },
-        { ...shared, 'cancel-in-progress': true },
-      ]) {
-        const workflow = readWorkflow(HEAVY_FILE);
-        (workflow.jobs as Record<string, Mapping>)[id].concurrency = concurrency;
-        expect({ concurrency, problems: startRuleProblems(HEAVY_FILE, workflow) }).toEqual({
-          concurrency,
-          problems: [`p) heavy job ${id} concurrency is not exactly ${HEAVY_RUNNER_GROUP} with queue: max`],
-        });
-      }
-    }
-    const parallel = readWorkflow(HEAVY_FILE);
-    delete ((parallel.jobs as Record<string, Mapping>)['sync-part'].strategy as Mapping)['max-parallel'];
-    expect(startRuleProblems(HEAVY_FILE, parallel)).toEqual([
-      'p) heavy job sync-part has a matrix without max-parallel: 1',
-    ]);
-    // any other workflow that starts only by hand; a calling job has no group of its own
-    const manual = (job: Mapping) => startRuleProblems('second.yml', { on: 'workflow_dispatch', jobs: { suite: job } });
-    expect(manual({ 'runs-on': 'ubuntu-latest' })).toHaveLength(1);
-    expect(manual({ uses: './.github/workflows/wallet-api-heavy.yml' })).toEqual([]);
-    expect(manual({ uses: './.github/workflows/wallet-api-heavy.yml', concurrency: shared })).toEqual([
-      'p) calling job suite has a concurrency group',
-    ]);
-  });
-
-  it('runs the Waystone acceptance only on its opt-in input, never on a default start, with no secret and no token', () => {
-    const heavy = readWorkflow(HEAVY_FILE);
-    const jobs = Object.fromEntries(jobsOf(heavy)) as Record<string, Mapping>;
-    // the three suites run on every start, the three Waystone jobs only with `waystone` true (default false)
-    for (const id of ['architecture', 'sync-part', 'spark']) expect(jobs[id].if).toBeUndefined();
-    // "Sync tests" judges its parts on every start, also when one of them failed, and is skipped only on a cancel
-    expect(jobs.sync.needs).toBe('sync-part');
-    expect(jobs.sync.if).toBe('${{ !cancelled() }}');
-    for (const id of ['sync-part', 'sync']) expect(jobs[id]['timeout-minutes']).toBe(8);
-    for (const id of ['waystone-node', 'waystone-wallet', 'waystone']) {
-      expect(jobs[id].if).toBe('inputs.waystone');
-      expect(jobs[id]['timeout-minutes']).toBe(8);
-      expect(jobs[id]['runs-on']).toBe('ubuntu-latest');
-    }
-    expect(jobs.waystone.needs).toEqual(['waystone-node', 'waystone-wallet']);
-    // the pinned source of DFXswiss/packages, a full commit; every checkout keeps no credentials
-    expect((heavy.env as Mapping).WAYSTONE_PACKAGES_REF).toMatch(/^[0-9a-f]{40}$/);
-    const text = readFileSync(join(__dirname, '..', '.github', 'workflows', HEAVY_FILE), 'utf8');
-    expect(text).not.toMatch(/secrets\.|GITHUB_TOKEN|github\.token|token:/);
-    for (const id of ['waystone-node', 'waystone-wallet', 'waystone']) {
-      for (const step of jobs[id].steps as Mapping[]) {
-        if (String(step.uses ?? '').startsWith('actions/checkout@')) {
-          expect((step.with as Mapping)['persist-credentials']).toBe(false);
-        }
-      }
-    }
-    // the acceptance runs in its required mode and checks its result file
-    expect((jobs.waystone.env as Mapping).WAYSTONE_REGTEST_REQUIRED).toBe('1');
-    const runs = (jobs.waystone.steps as Mapping[]).map((step) => String(step.run ?? '')).join('\n');
-    expect(runs).toContain('test/sync/regtest/waystone-shared.regtest-spec.ts');
-    expect(runs).toContain('node scripts/waystone-acceptance-check.mjs');
+  it('states in CONTRIBUTING.md that no heavy check runs in the CI', () => {
+    const prose = readFileSync(join(__dirname, '..', 'CONTRIBUTING.md'), 'utf8').replace(/\s+/g, ' ');
+    expect(prose).toContain(
+      'A heavy check never runs in the CI: not for a pull request, not for a branch, not by itself and not by hand.',
+    );
+    expect(prose).not.toMatch(/gh workflow run (?:wallet-api-heavy|full-stack-e2e)/);
   });
 
   it('states the order for a draft and the fallback for old branches in CONTRIBUTING.md', () => {
@@ -1859,8 +1787,7 @@ describe('CI start rule', () => {
     expect(contributing).not.toMatch(/App has the association `NONE`/);
     for (const retired of RETIRED_APP_LOGINS) expect(contributing).not.toContain(retired);
     // cancellers also on a closed pull request
-    expect(prose).toContain('and both on every closed pull request (`pull_request` with the type `closed`)');
-    expect(prose).toContain('`cancel-heavy-wallet-api-heavy.yml` on every push to any branch');
+    expect(prose).toContain('and on every closed pull request (`pull_request` with the type `closed`)');
     // the whole document: the release signals run only for the release pull requests
     const all = contributing.replace(/\s+/g, ' ');
     expect(all).toContain(
@@ -1917,13 +1844,13 @@ describe('CI start rule', () => {
   it('states what ready for review starts on a release pull request, and that matches the triggers', () => {
     const contributing = readFileSync(join(__dirname, '..', 'CONTRIBUTING.md'), 'utf8').replace(/\s+/g, ' ');
     expect(contributing).toContain(
-      'Marking a release pull request ready for review starts no light check and no heavy suite; it starts only the ' +
+      'Marking a release pull request ready for review starts no light check; it starts only the ' +
         'signal jobs of `release-pr-author.yml` and `release-source-branch.yml` (their `ready_for_review` trigger, each ' +
         'job a few seconds, its exact first step "Check the release pull request" and an echo), whose completion starts ' +
         '`release-pr-status.yml` to read the new state at once.',
     );
     expect(contributing).not.toContain('marks the pull request ready for review, which starts no run');
-    // the sentence holds: exactly these workflows have the trigger, and no light or heavy workflow has it
+    // the sentence holds: exactly these workflows have the trigger, and no light workflow has it
     const withReady = workflowFiles().filter((file) => {
       const config = triggersOf(readWorkflow(file)).pull_request;
       return isMapping(config) && Array.isArray(config.types) && config.types.map(String).includes('ready_for_review');
@@ -2084,12 +2011,6 @@ describe('CI start rule', () => {
         );
         expect(reason).toContain('any other closed pull request is keyed release-pr:<number>');
       }
-      if (String(entry.workflow).endsWith('/cancel-heavy-wallet-api-heavy.yml')) {
-        expect(reason).toContain(
-          'any other closed pull request is keyed release-pr:<number>, which matches no heavy group, so its close ' +
-            'cancels no heavy run',
-        );
-      }
     }
     // every job of every workflow is classified exactly once by the A38 manifest (docs/a38.md)
     const classified = [...(a38.jobs as Mapping[]), ...(a38.exclusions as Mapping[])]
@@ -2108,16 +2029,14 @@ describe('CI start rule', () => {
     expect(startRuleProblems('wallet-api-ci.yml', wrapped)).toEqual([]);
   });
 
-  it('a) refuses an automatic trigger of a job outside the allowlists', () => {
+  it('a) refuses a job outside the allowlists', () => {
     const workflow = lightWorkflow();
     (workflow.jobs as Record<string, Mapping>).e2e = { if: LIGHT_JOB_IF, 'runs-on': 'ubuntu-latest', steps: [] };
     expect(startRuleProblems('wallet-api-ci.yml', workflow)).toEqual([
-      'a) job e2e starts on pull_request, push; a heavy job starts only on workflow_dispatch',
+      'a) job e2e is no light, control, canceller or deploy job; a heavy check runs only outside the CI, also not by hand',
       'j) job e2e can take a runner on pull_request before Review 1',
     ]);
     expect(startRuleProblems('heavy.yml', { on: 'push', jobs: { suite: {} } })[0]).toMatch(/^a\) job suite/);
-    const suite = { concurrency: { group: HEAVY_RUNNER_GROUP, queue: 'max' } };
-    expect(startRuleProblems('heavy.yml', { on: ['workflow_dispatch'], jobs: { suite } })).toEqual([]);
   });
 
   it('b) refuses services, containers and Docker in a light job', () => {
@@ -2160,7 +2079,7 @@ describe('CI start rule', () => {
     expect(startRuleProblems('wallet-api-ci.yml', optional)).toEqual(['c) input head is not a required string']);
   });
 
-  it('d) refuses a light or heavy workflow whose newer commit does not cancel the older run', () => {
+  it('d) refuses a light workflow whose newer commit does not cancel the older run', () => {
     const perSha = lightWorkflow();
     perSha.concurrency = { group: 'ci-${{ github.sha }}', 'cancel-in-progress': "${{ github.event_name == 'push' }}" };
     expect(startRuleProblems('wallet-api-ci.yml', perSha)).toEqual([
@@ -2174,9 +2093,6 @@ describe('CI start rule', () => {
     expect(startRuleProblems('wallet-api-ci.yml', perPr)).toEqual([
       `d) concurrency group is not exactly ${LIGHT_GROUP}`,
     ]);
-    const heavy = readWorkflow(HEAVY_FILE);
-    heavy.concurrency = { group: REF_GROUP, 'cancel-in-progress': true };
-    expect(startRuleProblems(HEAVY_FILE, heavy)).toEqual([`d) concurrency group is not exactly ${HEAVY_GROUP}`]);
     // a control signal or a push-only workflow needs its exact group as well
     const signal = readWorkflow('release-pr-author.yml');
     signal.concurrency = { group: `${PR_GROUP}-\${{ github.run_id }}`, 'cancel-in-progress': true };
@@ -2235,7 +2151,7 @@ describe('CI start rule', () => {
     ]);
   });
 
-  it('h) refuses heavy work in any job that starts automatically', () => {
+  it('h) refuses heavy work in any job', () => {
     const signal = readWorkflow('release-pr-author.yml');
     const event = (signal.jobs as Record<string, Mapping>).signal;
     event.services = { postgres: { image: 'postgres:16' } };
@@ -2405,7 +2321,7 @@ describe('CI start rule', () => {
       jobs: { notice: { 'runs-on': 'ubuntu-latest' } },
     };
     expect(startRuleProblems('notice.yml', bot)).toEqual([
-      'a) job notice starts on pull_request; a heavy job starts only on workflow_dispatch',
+      'a) job notice is no light, control, canceller or deploy job; a heavy check runs only outside the CI, also not by hand',
       'j) pull_request is no allowed trigger here; it would start a run before Review 1',
       'j) pull_request does not name exactly the branches staging, main',
       'j) job notice can take a runner on pull_request before Review 1',
@@ -2454,22 +2370,9 @@ describe('CI start rule', () => {
     expect(startRuleProblems(file, everyBranch)).toEqual([
       'k) canceller push is not exactly {"branches-ignore":["develop","staging","main"]}',
     ]);
-    // the heavy canceller on every branch, the long-lived ones included
-    for (const push of [{ 'branches-ignore': LONG_LIVED_BRANCHES }, { branches: ['feature/**'] }, null]) {
-      const heavyPush = readWorkflow('cancel-heavy-wallet-api-heavy.yml');
-      (heavyPush.on as Mapping).push = push;
-      expect(startRuleProblems('cancel-heavy-wallet-api-heavy.yml', heavyPush)).toEqual([
-        'k) canceller push is not exactly {"branches":["**"]}',
-      ]);
-    }
     const writer = readWorkflow(file);
     writer.permissions = { actions: 'write' };
     expect(startRuleProblems(file, writer)).toEqual(['k) canceller has permissions']);
-    const heavy = readWorkflow('cancel-heavy-wallet-api-heavy.yml');
-    (heavy.concurrency as Mapping)['cancel-in-progress'] = false;
-    expect(startRuleProblems('cancel-heavy-wallet-api-heavy.yml', heavy)).toEqual([
-      `k) canceller concurrency is not exactly ${HEAVY_CANCEL_GROUP} with cancel-in-progress: true`,
-    ]);
   });
 
   it('k) pins every canceller group to the group of its workflow for every branch', () => {
@@ -2494,19 +2397,13 @@ describe('CI start rule', () => {
       expect(interpolate(LIGHT_GROUP, dispatchContext(branch, { pr: '5', head: 'a'.repeat(40) }))).not.toBe(release);
     }
     expect(interpolate(LIGHT_GROUP, pushContext('develop'))).toBe('light-wallet-api-ci-develop');
-    // a push to a long-lived branch cancels a heavy run started by hand there
-    for (const branch of LONG_LIVED_BRANCHES) {
-      expect(interpolate(HEAVY_CANCEL_GROUP, pushContext(branch))).toBe(
-        interpolate(HEAVY_GROUP, dispatchContext(branch, {})),
-      );
-    }
   });
 
-  it('k) cancels the light and heavy runs of a pull request when it closes, and nothing else', () => {
+  it('k) cancels the light runs of a pull request when it closes, and nothing else', () => {
     const dispatched = (group: string, branch: string) =>
       interpolate(group, dispatchContext(branch, { pr: '9', head: 'a'.repeat(40) }));
     for (const [file, { group, targetGroup }] of Object.entries(CANCELLERS)) {
-      // a same-repo branch: the group of its dispatched light or heavy run
+      // a same-repo branch: the group of its dispatched light run
       for (const branch of ['feature', 'fix/a.b']) {
         expect({ file, branch, closed: interpolate(group, closedContext({ number: 9, head: branch })) }).toEqual({
           file,
@@ -2579,8 +2476,6 @@ describe('CI start rule', () => {
         expect(closed).not.toBe(dispatched(LIGHT_GROUP, head));
         for (const branch of LONG_LIVED_BRANCHES)
           expect(closed).not.toBe(interpolate(LIGHT_GROUP, pushContext(branch)));
-        const heavy = interpolate(HEAVY_CANCEL_GROUP, closedContext({ number: 11, head, base, headRepo }));
-        expect(heavy).toBe('heavy-wallet-api-heavy-release-pr:11');
       }
     }
     // a pull request into develop whose head is a long-lived branch: its number, never that branch's push runs
@@ -2618,7 +2513,7 @@ describe('CI start rule', () => {
       jobs: { build: {} },
     };
     expect(startRuleProblems('ensure-branches.yml', unnamed)).toEqual([
-      'a) job build starts on push; a heavy job starts only on workflow_dispatch',
+      'a) job build is no light, control, canceller or deploy job; a heavy check runs only outside the CI, also not by hand',
       'l) job build carries the required check name build',
     ]);
   });

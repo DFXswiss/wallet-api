@@ -114,41 +114,6 @@
       "reason": "Judges the lists of response times and heavy test runs from files: every row on develop, the touched rows on the head of a pull request, where the verdict on the heavy runs is the commit status heavy test rows. It starts no test and is not an author test."
     },
     {
-      "workflow": ".github/workflows/wallet-api-heavy.yml",
-      "job": "architecture",
-      "reason": "Heavy suite of the CI start rule: runs npm run check:architecture against a Postgres service container that the job starts. It starts only by hand (workflow_dispatch) and is no required check."
-    },
-    {
-      "workflow": ".github/workflows/wallet-api-heavy.yml",
-      "job": "sync-part",
-      "reason": "Part of the heavy suite Sync tests of the CI start rule: runs a part of npm run test:sync against a Postgres service container that the job starts. It starts only by hand (workflow_dispatch) and is no required check."
-    },
-    {
-      "workflow": ".github/workflows/wallet-api-heavy.yml",
-      "job": "sync",
-      "reason": "Heavy suite of the CI start rule: judges the parts of npm run test:sync and checks their merged coverage. It starts only by hand (workflow_dispatch) and is no required check."
-    },
-    {
-      "workflow": ".github/workflows/wallet-api-heavy.yml",
-      "job": "spark",
-      "reason": "Heavy suite of the CI start rule: runs npm run test:spark against a Postgres service container that the job starts. It starts only by hand (workflow_dispatch) and is no required check."
-    },
-    {
-      "workflow": ".github/workflows/wallet-api-heavy.yml",
-      "job": "waystone-node",
-      "reason": "Opt-in preparation of the Waystone acceptance: builds the patched regtest node of the pinned DFXswiss/packages commit with its harness, cached by its source. It runs only by hand (workflow_dispatch with the input waystone) and is no required check and no release item."
-    },
-    {
-      "workflow": ".github/workflows/wallet-api-heavy.yml",
-      "job": "waystone-wallet",
-      "reason": "Opt-in preparation of the Waystone acceptance: bundles the wallet and the producer site of the pinned DFXswiss/packages commit, cached by its source. It runs only by hand (workflow_dispatch with the input waystone) and is no required check and no release item."
-    },
-    {
-      "workflow": ".github/workflows/wallet-api-heavy.yml",
-      "job": "waystone",
-      "reason": "Opt-in Waystone acceptance: runs the regtest spec of the welcome grant in its required mode against the patched node, the producer site and a Postgres service container. It runs only by hand (workflow_dispatch with the input waystone) and is no required check and no release item."
-    },
-    {
       "workflow": ".github/workflows/ensure-branches.yml",
       "job": "ensure",
       "reason": "Creates the develop and staging refs when they are absent. It is housekeeping, not an author test."
@@ -171,7 +136,7 @@
     {
       "workflow": ".github/workflows/release-gate-main.yml",
       "job": "verdict",
-      "reason": "Release gate of main (stage 3), an ordinary check of the release pull request into main: judges its head from the runs, the release records and the two lists (heavy test runs, response times) it reads through the API, posts the statuses release gate and release gate / <item>, succeeds only when the release gate holds, fails on a failure and cancels its own run while the gate is pending. It starts nothing, checks out only the default branch and is not an author test."
+      "reason": "Release gate of main (stage 3), an ordinary check of the release pull request into main: judges its head from the light run, the release records and the rows of heavy runs (here and in DFXswiss/app) and response times, posts the statuses release gate and release gate / <item>, succeeds only when the release gate holds, fails on a failure and cancels its own run while the gate is pending. It starts nothing, checks out only the default branch and is not an author test."
     },
     {
       "workflow": ".github/workflows/wallet-api-dev.yml",
@@ -232,11 +197,6 @@
       "workflow": ".github/workflows/cancel-light-wallet-api-ci.yml",
       "job": "cancel",
       "reason": "Canceller of the CI start rule: on a push to a branch other than develop, staging and main, and on a closed pull request the Hub could have dispatched for (head in this repository, base develop, head no long-lived branch), its run joins the light checks' group of that branch and cancels the older run; any other closed pull request is keyed release-pr:<number>, an unused key: its close cancels nothing. Its job is always skipped (no runner). It is not an author test."
-    },
-    {
-      "workflow": ".github/workflows/cancel-heavy-wallet-api-heavy.yml",
-      "job": "cancel",
-      "reason": "Canceller of the CI start rule: on a push to any branch, and on a closed pull request the Hub could have dispatched for (head in this repository, base develop, head no long-lived branch), its run joins the heavy suites' concurrency group of that branch and cancels the older run started by hand; any other closed pull request is keyed release-pr:<number>, which matches no heavy group, so its close cancels no heavy run; its job is always skipped and takes no runner. It is not an author test."
     }
   ]
 }
