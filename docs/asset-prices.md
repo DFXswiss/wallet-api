@@ -101,6 +101,17 @@ that of Bitcoin included. So is one whose time lies before the first block of Bi
 hour ahead of the clock; a time less far ahead is taken as now. The time of the request never stands in for a missing
 one: it would make an old price look current, and `stale` and `outdated` below would never show.
 
+A point of a history is malformed without a positive finite price, or with a time out of the same range, for example one
+in seconds instead of milliseconds. Its place would be 1970, and `all` would keep it for good.
+
+- Another asset: malformed points are left out and logged, as long as they are at most a tenth of the answer and the rest
+  is in order of time. Otherwise the answer is malformed: nothing of it is stored, and it counts as a failed request.
+- Bitcoin: one malformed point makes the whole answer malformed, as for any other malformed entry of it. Only a point
+  ahead of the clock is ignored instead; the history never takes one of the current step or a later one.
+
+The range has one lower bound for all assets. When an asset began to trade is not stored; an earlier point within the
+range is taken as the source gives it.
+
 `price_tick` keeps every price of Bitcoin, which the receipts read, and the first price of each hour of every other
 asset: about 2,600 rows a day for 36 assets. It has no mark for a simulated price and nothing is ever deleted there, so
 it takes no simulated price of another asset than Bitcoin.
@@ -112,18 +123,28 @@ account due.
 
 The number of requests depends on the list of assets, never on customers or on calls of a route.
 
-- Current prices: 2 requests a minute, 2,880 a day, as for Bitcoin alone. The 60 s cache of the pricing proxy passes on
-  at most about half of them.
+- Current prices: 2 requests a minute, 2,880 a day, as for Bitcoin alone. While the provider answers, the 60 s cache of
+  the pricing proxy passes on at most half of them, 1,440.
 - History of the assets other than Bitcoin: together at most 10 requests in any minute and 1,000 a UTC day
   (`history-budget.ts`), failed ones included. `price_request_day` counts both, so a restart starts neither again.
 - History of Bitcoin: outside this budget, so no other asset can keep a hole of it open. Each of its 15 series is asked
   for at most once in 10 minutes and once more after a restart, and only while it has a hole: at most 2,160 requests a
   day, reached only while the source fails or lacks points all day.
-- The bound of the history is therefore 3,160 requests a day. With at most 1,440 requests a day for the current prices
-  behind the cache of the proxy, that is 4,600 a day and 138,000 in 30 days at the provider. While the source answers,
-  the history needs only the holes of a stop or of a new asset.
+- The bound of the history is therefore 3,160 requests a day. While the source answers, the history needs only the holes
+  of a stop or of a new asset.
 - The first fill is 37 market assets × 3 currencies × 5 periods = 555 requests, 540 of them within the budget: about one
   hour.
+
+Behind the pricing proxy one sync service that is not restarted sends the provider at most:
+
+| Case                                         | Current prices | History | A day | In 30 days |
+| -------------------------------------------- | -------------- | ------- | ----- | ---------- |
+| the provider answers, the cache is filled    | 1,440          | 3,160   | 4,600 | 138,000    |
+| the provider fails, the cache stays unfilled | 2,880          | 3,160   | 6,040 | 181,200    |
+
+The proxy fills its fresh cache only with a valid answer. During a failure it answers with an older one or with an error,
+and passes on every request. Without the proxy the second row always holds. Each restart adds at most one request for the
+current prices and 15 for the history of Bitcoin.
 
 A run that the budget stops leaves out the due series that remain. It writes one log entry with the limit and the number
 of assets and series, and its result has the number of series (`leftOut`, the metric
@@ -149,6 +170,8 @@ with it. A test coin shows it.
   with `simulated: true` and without a change until the simulated points leave its period, in `all` for good.
 
 The migration marked the points of Bitcoin stored before it as simulated where its current price was simulated then.
+Until the previous build of the sync service stops, it writes points of Bitcoin without the mark on `dev` and `stg`; such
+a series counts as holding both kinds until they leave its period.
 
 ## Known, stale and unknown
 

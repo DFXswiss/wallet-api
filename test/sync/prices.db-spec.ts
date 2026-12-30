@@ -552,8 +552,9 @@ describe('price tables (step 4)', () => {
       usd: price,
       last_updated_at: time,
     });
-    /** Runs the quote job of a configured source once with this answer. */
-    async function runQuotes(answer: Record<string, unknown>, log = new MemoryLogger()) {
+    /** Runs a job of a configured source once with these answers. */
+    async function run(name: string, answer: (url: URL) => unknown): Promise<MemoryLogger> {
+      const log = new MemoryLogger();
       const db = syncDatabase();
       try {
         const config = readPriceSyncConfig({
@@ -562,13 +563,17 @@ describe('price tables (step 4)', () => {
           WALLET_PRICE_HOSTS: 'prices.example',
         })!;
         const tools = { budget: UNLIMITED, log, retry: () => undefined };
-        const jobs = priceJobs(config, { getJson: async () => answer }, new PriceWriter(db), tools);
-        await jobs.find((job) => job.name === 'price-quotes')!.run();
+        const jobs = priceJobs(config, { getJson: async (url) => answer(url) }, new PriceWriter(db), tools);
+        await jobs.find((job) => job.name === name)!.run();
       } finally {
         await db.close();
       }
+      return log;
+    }
+    async function runQuotes(answer: Record<string, unknown>) {
+      const log = await run('price-quotes', () => answer);
       const troubles = new Map(log.entries.map((entry) => [entry.fields.asset, entry.fields.error]));
-      const rows = await source.query(`SELECT DISTINCT "asset" FROM "price_quote" ORDER BY "asset" COLLATE "C"`);
+      const rows = await source.query(`SELECT DISTINCT "asset" COLLATE "C" AS "asset" FROM "price_quote" ORDER BY 1`);
       return { troubles, assets: rows.map((row: { asset: string }) => row.asset) };
     }
 
@@ -589,6 +594,19 @@ describe('price tables (step 4)', () => {
         expect(troubles.get(asset)).toBe('malformed price answer: no valid source time');
       }
       expect(troubles.has('btc') || troubles.has('WBTC')).toBe(false);
+    });
+
+    it('keeps a point in seconds out of the history of an asset, so it decides no change', async () => {
+      const start = now() - 20 * 86_400;
+      const prices = Array.from({ length: 20 }, (_, index) => [(start + index * 86_400) * 1000, 100 + index]);
+      await run('price-history-all', (url) => {
+        const coin = url.pathname.split('/')[2];
+        const bad = coin === 'ethereum' ? [[1_700_000_000, 1]] : [];
+        return { prices: coin === 'ethereum' || coin === 'bitcoin' ? [...bad, ...prices] : [] };
+      });
+      const { history } = await new AssetPriceService(new PriceStore(source)).history('ETH', 'chf', 'all');
+      expect(history.points).toHaveLength(20);
+      expect(history.change).toMatchObject({ absolute: 19, percent: 19, from: start });
     });
 
     it('stores Bitcoin and the other assets when the database refuses the row of one', async () => {

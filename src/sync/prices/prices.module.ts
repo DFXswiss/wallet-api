@@ -122,6 +122,8 @@ export function priceJobs(config: PriceSyncConfig, client: Client, writer: Write
       }
     }
   };
+  // The error of the last batch the database refused, logged once as well.
+  let batchError: string | null = null;
   /** Stores the prices of the assets but Bitcoin together, and one by one when that fails: one stops no other. */
   const saveOthers = async (prices: readonly AssetQuotes[], troubles: Map<string, string>) => {
     if (prices.length === 0) {
@@ -129,7 +131,12 @@ export function priceJobs(config: PriceSyncConfig, client: Client, writer: Write
     }
     try {
       await writer.saveQuotes(prices);
-    } catch {
+      batchError = null;
+    } catch (failure) {
+      if (batchError !== messageOf(failure)) {
+        batchError = messageOf(failure);
+        tools.log.warn('prices of the assets not stored together, storing them one by one', { error: batchError });
+      }
       for (const price of prices) {
         try {
           await writer.saveQuotes([price]);
@@ -229,7 +236,12 @@ export function priceJobs(config: PriceSyncConfig, client: Client, writer: Write
       try {
         const url = new URL(historyUrl(config.historyTemplate, currency, HISTORY_DAYS[period], source.marketId));
         const answer = await client.getJson(url, config.access, HISTORY_MAX_BYTES);
-        const added = missingPoints(points, parseMarketChart(answer, !isBitcoin(source)), step, nowSeconds);
+        const chart = parseMarketChart(answer, !isBitcoin(source), now());
+        if (chart.leftOut > 0) {
+          const fields = { asset, currency, period, leftOut: chart.leftOut };
+          tools.log.warn('malformed points of a price history left out', fields);
+        }
+        const added = missingPoints(points, chart.points, step, nowSeconds);
         await writer.addPoints(asset, currency, period, added, step);
         if (from !== null && added.length > 0) {
           // A point kept from before a stop is no longer the newest once the period is filled.

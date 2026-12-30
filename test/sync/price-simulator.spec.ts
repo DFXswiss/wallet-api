@@ -69,7 +69,7 @@ describe('the price simulator', () => {
   });
 
   it('answers the series of the coin in the path, and refuses one it does not know', async () => {
-    const points = parseMarketChart(await simulator.getJson(chartUrl('usd', '7', 'FPS')));
+    const { points } = parseMarketChart(await simulator.getJson(chartUrl('usd', '7', 'FPS')), true, NOW);
     expect(points.every((point) => point.price === simulatedPrice('usd', point.time, FPS))).toBe(true);
     await expect(simulator.getJson(chartUrl('usd', '7', 'unknown-coin'))).rejects.toThrow(
       'the price simulator knows no such coin',
@@ -106,7 +106,7 @@ describe('the price simulator', () => {
   it.each(PRICE_PERIODS)('answers a series without a hole for period %s', async (period) => {
     const step = PERIOD_STEP_SECONDS[period];
     const days = HISTORY_DAYS[period] === 'max' ? SIMULATED_MAX_DAYS : Number(HISTORY_DAYS[period]);
-    const points = parseMarketChart(await simulator.getJson(chartUrl('eur', HISTORY_DAYS[period])));
+    const { points } = parseMarketChart(await simulator.getJson(chartUrl('eur', HISTORY_DAYS[period])));
     expect(points).toHaveLength((days * DAY) / step + 1);
     expect(points[points.length - 1].time).toBe(Math.floor(NOW_S / step) * step);
     expect(points.every((point, index) => index === 0 || point.time - points[index - 1].time === step)).toBe(true);

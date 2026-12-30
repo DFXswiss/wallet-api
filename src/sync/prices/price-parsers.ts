@@ -87,30 +87,53 @@ export function parseSimplePrice(
   return { quotes, sourceTime: new Date(updated * 1000), missing };
 }
 
+export type ParsedChart = {
+  points: SeriesPoint[];
+  /** How many malformed entries were left out. */
+  leftOut: number;
+};
+
+/** At most one of this many entries of a chart may be left out; with more the answer is malformed. */
+export const CHART_ENTRIES_PER_BAD_ONE = 10;
+
+/** The point of a `market_chart` entry up to `latestMs`, or null when it is malformed. */
+function chartPoint(entry: unknown, latestMs: number): SeriesPoint | null {
+  const [ms, price] = Array.isArray(entry) ? (entry as unknown[]) : [];
+  if (typeof ms !== 'number' || !(ms >= SOURCE_TIME_MIN * 1000 && ms <= latestMs) || !isPrice(price)) {
+    return null;
+  }
+  return { time: Math.floor(ms / 1000), price };
+}
+
 /**
  * A CoinGecko `market_chart` answer, `{ "prices": [[<unix ms>, <price>], ...] }`, as points in Unix seconds, oldest
- * first, one per second (the later entry wins). Any malformed entry or a price that is not a positive finite number
- * makes the whole answer malformed: no partial series is stored. So does an empty series, unless `mayBeEmpty`: the
- * source has no points of a coin without trades in the period.
+ * first, one per second (the later entry wins). An entry is malformed without a positive finite price or with a time out
+ * of the range of a source time (`isSourceTime`); a time in seconds instead of milliseconds is one.
+ *
+ * Of Bitcoin any malformed entry makes the whole answer malformed: no partial series is stored. A time ahead of the
+ * clock is none there: `missingPoints` never takes a point of the current step or a later one. With `tolerant`, for the
+ * other coins, malformed entries are left out as long as they are at most a tenth of all and the rest is in order of
+ * time; otherwise the answer is malformed. An empty series is malformed too, unless `tolerant`: the source has no points
+ * of a coin without trades in the period.
  */
-export function parseMarketChart(body: unknown, mayBeEmpty = false): SeriesPoint[] {
+export function parseMarketChart(body: unknown, tolerant = false, nowMs: number = Date.now()): ParsedChart {
   if (!isRecord(body)) {
     malformed('price history');
   }
   const prices = body.prices;
-  if (!Array.isArray(prices) || (prices.length === 0 && !mayBeEmpty)) {
+  if (!Array.isArray(prices) || (prices.length === 0 && !tolerant)) {
     malformed('price history');
   }
-  const bySecond = new Map<number, number>();
-  for (const entry of prices) {
-    if (!Array.isArray(entry) || entry.length < 2) {
-      malformed('price history');
-    }
-    const [ms, price] = entry as unknown[];
-    if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0 || !isPrice(price)) {
-      malformed('price history');
-    }
-    bySecond.set(Math.floor(ms / 1000), price);
+  const latestMs = tolerant ? nowMs + SOURCE_TIME_AHEAD * 1000 : Number.MAX_VALUE;
+  const valid = prices
+    .map((entry) => chartPoint(entry, latestMs))
+    .filter((point): point is SeriesPoint => point !== null);
+  const leftOut = prices.length - valid.length;
+  const inOrder = valid.every((point, index) => index === 0 || point.time >= valid[index - 1].time);
+  if (leftOut > 0 && (!tolerant || leftOut * CHART_ENTRIES_PER_BAD_ONE > prices.length || !inOrder)) {
+    malformed('price history');
   }
-  return [...bySecond.entries()].sort((a, b) => a[0] - b[0]).map(([time, price]) => ({ time, price }));
+  const bySecond = new Map(valid.map(({ time, price }) => [time, price]));
+  const points = [...bySecond.entries()].sort((a, b) => a[0] - b[0]).map(([time, price]) => ({ time, price }));
+  return { points, leftOut };
 }

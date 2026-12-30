@@ -275,6 +275,10 @@ describe('price sync configuration', () => {
 });
 
 describe('price parsers', () => {
+  /** `count` hourly entries of a market chart, oldest first. */
+  const entries = (count: number) =>
+    Array.from({ length: count }, (_, index) => [1_710_000_000_000 + index * 3_600_000, index + 1]);
+
   it('reads the wallet currencies of a simple price answer and its time', () => {
     expect(
       parseSimplePrice(
@@ -348,10 +352,13 @@ describe('price parsers', () => {
           [1_700_000_000_999, 2],
         ],
       }),
-    ).toEqual([
-      { time: 1_700_000_000, price: 2 },
-      { time: 1_700_000_600, price: 3 },
-    ]);
+    ).toEqual({
+      points: [
+        { time: 1_700_000_000, price: 2 },
+        { time: 1_700_000_600, price: 3 },
+      ],
+      leftOut: 0,
+    });
   });
 
   it.each<[string, unknown]>([
@@ -367,13 +374,51 @@ describe('price parsers', () => {
     ['a string time', { prices: [['1', 1]] }],
     ['a time that is not finite', { prices: [[Infinity, 1]] }],
     ['a zero time', { prices: [[0, 1]] }],
+    ['a time in seconds', { prices: [[1_700_000_000, 1], ...entries(30)] }],
   ])('refuses a market chart with %s', (_case, body) => {
     expect(() => parseMarketChart(body)).toThrow('malformed price history');
   });
 
   it('takes an empty market chart where a coin may have no trades', () => {
-    expect(parseMarketChart({ prices: [] }, true)).toEqual([]);
+    expect(parseMarketChart({ prices: [] }, true)).toEqual({ points: [], leftOut: 0 });
     expect(() => parseMarketChart({}, true)).toThrow('malformed price history');
+  });
+
+  it.each<[string, unknown]>([
+    ['a time in seconds', [1_700_000_000, 1]],
+    ['a time before the first block', [SOURCE_TIME_MIN * 1000 - 1, 1]],
+    ['a time more than an hour ahead', [NOW + 3_600_001, 1]],
+    ['a time no date can have', [1e16, 1]],
+    ['a time that is no number', ['1', 1]],
+    ['a price that is not positive', [1_700_000_000_000, 0]],
+    ['no price', [1_700_000_000_000]],
+    ['no pair', null],
+  ])('leaves an entry with %s out of the chart of another coin, wherever it stands', (_case, bad) => {
+    const good = entries(9);
+    const { points } = parseMarketChart({ prices: good }, true, NOW);
+    for (const prices of [
+      [bad, ...good],
+      [...good, bad],
+    ]) {
+      expect(parseMarketChart({ prices }, true, NOW)).toEqual({ points, leftOut: 1 });
+    }
+    // More than a tenth of the entries: the whole answer is malformed.
+    expect(() => parseMarketChart({ prices: [bad, ...good.slice(1)] }, true, NOW)).toThrow('malformed price history');
+  });
+
+  it('refuses a chart with a malformed entry whose other entries are out of order', () => {
+    const prices = [[1_700_000_000, 1], ...entries(20).reverse()];
+    expect(() => parseMarketChart({ prices }, true, NOW)).toThrow('malformed price history');
+  });
+
+  it('takes the times of a chart up to the bounds of a source time', () => {
+    const prices = [
+      [SOURCE_TIME_MIN * 1000, 1],
+      [NOW + SOURCE_TIME_AHEAD * 1000, 2],
+    ];
+    const { points, leftOut } = parseMarketChart({ prices }, true, NOW);
+    expect(points.map((point) => point.time)).toEqual([SOURCE_TIME_MIN, NOW / 1000 + SOURCE_TIME_AHEAD]);
+    expect(leftOut).toBe(0);
   });
 });
 
@@ -949,7 +994,63 @@ describe('price jobs', () => {
     await job(QUOTE_JOB).run();
     expect(stored).toEqual(['btc', 'GRT', 'btc', 'GRT']);
     // The same trouble once, not every 30 s.
-    expect(log.entries.map((entry) => entry.fields)).toEqual([{ asset: 'ETH', error: 'check constraint' }]);
+    const troubles = [{ error: 'check constraint' }, { asset: 'ETH', error: 'check constraint' }];
+    expect(log.entries.map((entry) => entry.fields)).toEqual(troubles);
+    // After a batch that was stored, the next one that is refused is a new trouble.
+    writer.saveQuotes.mockResolvedValueOnce(undefined).mockResolvedValueOnce(undefined);
+    await job(QUOTE_JOB).run();
+    await job(QUOTE_JOB).run();
+    expect(log.entries.map((entry) => entry.fields)).toEqual([...troubles, ...troubles]);
+  });
+
+  it('leaves a malformed point out of the history of another asset, and logs it', async () => {
+    const days = Array.from({ length: 20 }, (_, index) => NOW_S - (20 - index) * 86_400);
+    const { prices } = chart(days);
+    const { writer, job, log } = setup(() => ({ prices: [[1_700_000_000, 1], ...prices] }), undefined, {
+      sources: [ETH],
+    });
+    await job('price-history-all').run();
+    const points = days.map((time, index) => ({ time, price: index + 1 }));
+    expect(writer.addPoints).toHaveBeenCalledTimes(3);
+    expect(writer.addPoints).toHaveBeenLastCalledWith('ETH', 'usd', 'all', points, 86_400);
+    expect(log.entries[0]).toMatchObject({
+      message: 'malformed points of a price history left out',
+      fields: { asset: 'ETH', currency: 'chf', period: 'all', leftOut: 1 },
+    });
+  });
+
+  it('stores nothing of a history with too many malformed points, and rests as after a failed request', async () => {
+    let now = NOW;
+    const answer = { prices: [[1_700_000_000, 1], ...chart([NOW_S - 86_400]).prices] };
+    const { client, writer, job, log } = setup(() => answer, undefined, { sources: [ETH], clock: () => now });
+    await job('price-history-all').run();
+    expect(writer.addPoints).not.toHaveBeenCalled();
+    expect(log.entries.map((entry) => entry.fields.error)).toEqual(Array(3).fill('malformed price history'));
+    now += FAILED_RETRY_MS - 1;
+    await job('price-history-all').run();
+    expect(client.getJson).toHaveBeenCalledTimes(3);
+    now += 1;
+    await job('price-history-all').run();
+    expect(client.getJson).toHaveBeenCalledTimes(6);
+  });
+
+  it('stores nothing of a history of Bitcoin with a time in seconds, and never a point ahead of the clock', async () => {
+    let answer = { prices: [[1_700_000_000, 1], ...chart([NOW_S - 86_400]).prices] };
+    let now = NOW;
+    const { writer, job } = setup(() => answer, undefined, { clock: () => now });
+    await expect(job('price-history-all').run()).rejects.toThrow('malformed price history');
+    expect(writer.addPoints).not.toHaveBeenCalled();
+    // As before this range: the point ahead is ignored and the others are stored.
+    answer = chart([NOW_S - 86_400, NOW_S + 10 * 86_400]);
+    now += HISTORY_INTERVAL_MS;
+    await job('price-history-all').run();
+    expect(writer.addPoints).toHaveBeenLastCalledWith(
+      'btc',
+      'usd',
+      'all',
+      [{ time: NOW_S - 86_400, price: 1 }],
+      86_400,
+    );
   });
 
   it('fails when the database refuses the prices of Bitcoin', async () => {
@@ -1045,7 +1146,7 @@ describe('price jobs', () => {
 
   it('asks for Bitcoin alone while the configured URLs name no coin', async () => {
     const using = { ...config, historyTemplate: 'https://prices.example/{currency}/{days}' };
-    const answer = (url: URL) => (url.pathname.endsWith('price') ? { bitcoin: every(1) } : chart([1]));
+    const answer = (url: URL) => (url.pathname.endsWith('price') ? { bitcoin: every(1) } : chart([NOW_S - 600]));
     const { client, job } = setup(answer, undefined, { sources: [BTC, ETH], using });
     await job(QUOTE_JOB).run();
     expect(client.getJson.mock.calls[0][0].searchParams.get('ids')).toBe('bitcoin');
