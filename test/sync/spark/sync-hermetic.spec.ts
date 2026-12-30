@@ -19,6 +19,7 @@ import { buildSparkSdk } from '../../../src/sync/spark/spark-sdk-build';
 import { SPARK_JOBS, sparkModule } from '../../../src/sync/spark/spark-module';
 import { bitcoinModule } from '../../../src/sync/bitcoin/bitcoin-module';
 import { dfxFiatModule } from '../../../src/sync/dfx/dfx-fiat.module';
+import { dfxSwapModule } from '../../../src/sync/dfx/dfx-swap.module';
 import { dfxModule } from '../../../src/sync/dfx/dfx-module';
 import { portfolioModule } from '../../../src/sync/portfolio/portfolio.module';
 import { pricesModule } from '../../../src/sync/prices/prices.module';
@@ -214,7 +215,7 @@ describe('the hermetic sync service (test/support/sync-hermetic.ts)', () => {
       for (const constant of [coreModule, pricesModule, portfolioModule]) {
         expect(hermetic).toContain(constant);
       }
-      for (const built of [bitcoinModule(), dfxModule(), dfxFiatModule(), waystoneModule()]) {
+      for (const built of [bitcoinModule(), dfxModule(), dfxFiatModule(), dfxSwapModule(), waystoneModule()]) {
         expect(hermetic.map(String)).toContain(String(built));
       }
       expect(hermeticDependencies({ connect, log: new MemoryLogger() }).modules).toHaveLength(deployed.length);
@@ -280,6 +281,7 @@ describe('the hermetic sync service (test/support/sync-hermetic.ts)', () => {
         portfolioHistory: true,
         dfxHistory: true,
         fiatBalances: false,
+        dfxSwap: false,
         waystoneRegtest: true,
         waystoneWelcomeGrant: false,
       },

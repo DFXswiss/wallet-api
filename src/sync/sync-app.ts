@@ -3,6 +3,7 @@ import { Env, SyncConfig, readSyncConfig } from './config';
 import { SyncDatabase } from './database';
 import { dfxFiatModule } from './dfx/dfx-fiat.module';
 import { dfxModule } from './dfx/dfx-module';
+import { dfxSwapModule } from './dfx/dfx-swap.module';
 import { HealthCheck, HealthServer } from './health-server';
 import { JobRunner, SyncJob } from './job-runner';
 import { JobStateStore } from './job-state.store';
@@ -71,6 +72,7 @@ export const defaultDependencies = (): SyncDependencies => ({
     portfolioModule,
     dfxModule(),
     dfxFiatModule(),
+    dfxSwapModule(),
     waystoneModule(),
   ],
 });

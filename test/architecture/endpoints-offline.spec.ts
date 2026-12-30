@@ -1500,6 +1500,24 @@ function cases(context: Context): Case[] {
     // The central registry of networks and assets (feature assetList, switched on for this test).
     { route: 'GET /v1/wallet/assets', label: 'asset list', status: 200, method: 'GET', path: '/v1/wallet/assets' },
 
+    // The assets of a swap through DFX (feature dfxSwap): from what the sync service stored of DFX's list.
+    {
+      route: 'GET /v1/wallet/swap/assets',
+      label: 'swap assets',
+      status: 200,
+      method: 'GET',
+      path: '/v1/wallet/swap/assets',
+    },
+    {
+      route: 'GET /v1/wallet/swap/assets',
+      label: 'swap assets while the swap is switched off',
+      status: 403,
+      code: 'WalletFeatureDisabled',
+      method: 'GET',
+      path: '/v1/wallet/swap/assets',
+      featureOff: 'dfxSwap',
+    },
+
     // PDF receipt of a chain transaction (wallet feature `chainReceipts`, switched on for this test): a confirmed transaction of
     // RECEIVE (storeReceiptTransaction), rendered in the process.
     {

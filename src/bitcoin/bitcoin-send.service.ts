@@ -33,6 +33,7 @@ import {
   WatchedStatus,
 } from './bitcoin-send.store';
 import { cancellationState, cancelRefusal, replacementFee, vsizeOf } from './bitcoin-cancel';
+import { PaymentSwap, parsePaymentSwap, storedSwap } from '../swap/payment-swap';
 import { BitcoinSale, parseSale, storedSale } from './bitcoin-sale';
 import type { HistoryView, UtxoView } from './account-view';
 import {
@@ -134,8 +135,8 @@ export const OUTGOING_RECENT_MS = 7 * 24 * 60 * 60 * 1000;
 /** Outgoing transactions in one account view. */
 export const MAX_OUTGOING_IN_VIEW = 50;
 /**
- * Sales an account answer reads for the `sale` of its history rows (README.md "Sales"): at least as many as history rows
- * it answers at most ({@link MAX_HISTORY_LIMIT}), so every row of a sale in the answer finds its sale.
+ * Sales, and swaps, an account answer reads for the `sale` and `swap` of its history rows (README.md "Sales", "Swap"): at
+ * least as many as history rows it answers at most ({@link MAX_HISTORY_LIMIT}), so every such row finds its own.
  */
 export const MAX_SALES_IN_VIEW = 1000;
 
@@ -437,8 +438,14 @@ function speedUpFields(
  * The account view of one outgoing transaction. `cancelEnabled` is the switch `bitcoinCancel`: while it is off no row
  * is `cancellable`; a replacement made while it was on is still shown with its state. `speedUpEnabled` is the switch
  * `bitcoinSpeedUp`: only while it is on the row carries `speedUp`, `replacementKind`, `currentTxid` and `parentTxid`.
+ * `swapEnabled` is the switch `dfxSwap`: only while it is on the row carries `swap`.
  */
-export function outgoingView(row: OutgoingRow, cancelEnabled = false, speedUpEnabled = false): BitcoinOutgoingDto {
+export function outgoingView(
+  row: OutgoingRow,
+  cancelEnabled = false,
+  speedUpEnabled = false,
+  swapEnabled = false,
+): BitcoinOutgoingDto {
   const facts = {
     status: row.status,
     replacesTxid: row.replacesTxid ?? null,
@@ -474,6 +481,7 @@ export function outgoingView(row: OutgoingRow, cancelEnabled = false, speedUpEna
           },
     ...(speedUpEnabled ? speedUpFields(row) : {}),
     sale: storedSale(row.sale),
+    ...(swapEnabled ? { swap: storedSwap(row.swap) } : {}),
   };
 }
 
@@ -511,6 +519,10 @@ export class BitcoinSendService {
     if (withDerivation && this.features?.isEnabled('hardwareWallets') !== true) {
       throw WalletErrors.walletFeatureDisabled();
     }
+    // The swap a payment pays is part of the feature `dfxSwap`, in the same way.
+    if (dto.swap !== undefined && !this.swapEnabled) {
+      throw WalletErrors.walletFeatureDisabled();
+    }
     const network = chainNetwork(this.environment, blockchain);
     const wallet = decodeWalletAddresses(network, dto.addresses);
     const change = decodeWalletAddress(network, dto.changeAddress);
@@ -522,6 +534,14 @@ export class BitcoinSendService {
     const amount = parseAmount(dto.amount);
     // The DFX sale the payment pays (README.md "Sales"), checked before anything is read: 400 `SaleInvalid`.
     const sale = parseSale(dto.sale);
+    // The swap through DFX the payment pays (README.md "Swap"): 400 `SwapInvalid`, also together with a sale.
+    if (dto.swap !== undefined && sale) {
+      throw walletError(400, 'SwapInvalid');
+    }
+    const swap =
+      dto.swap === undefined
+        ? undefined
+        : await parsePaymentSwap(dto.swap, `${blockchain}:BTC`, (assetId) => this.store.isAsset(assetId));
     // A cheap, unlocked look first; the locked count below stays the binding check. It leaves out the prepares this
     // one replaces, as the locked count runs after their release.
     const replaced = { blockchain, addresses: wallet.map((decoded) => decoded.address) };
@@ -651,6 +671,7 @@ export class BitcoinSendService {
         feeRate,
         ttlMs: PREPARE_TTL_MS,
         sale,
+        swap,
       });
 
       return {
@@ -1053,7 +1074,7 @@ export class BitcoinSendService {
   /** The account's unresolved payment of the blockchain (its oldest `queued` outbox row), on `db` when given. */
   async unresolved(walletAccountId: string, blockchain: string, db?: Queryable): Promise<BitcoinOutgoingDto | null> {
     const row = await this.store.unresolvedOfAccount(walletAccountId, blockchain, db);
-    return row ? outgoingView(row, this.cancelEnabled, this.speedUpEnabled) : null;
+    return row ? outgoingView(row, this.cancelEnabled, this.speedUpEnabled, this.swapEnabled) : null;
   }
 
   /**
@@ -1144,7 +1165,7 @@ export class BitcoinSendService {
       // Feature `bitcoinSpeedUp`: `spentOnward` is read only while it is on.
       this.speedUpEnabled,
     );
-    return rows.map((row) => outgoingView(row, this.cancelEnabled, this.speedUpEnabled));
+    return rows.map((row) => outgoingView(row, this.cancelEnabled, this.speedUpEnabled, this.swapEnabled));
   }
 
   /**
@@ -1153,6 +1174,20 @@ export class BitcoinSendService {
    */
   sales(walletAccountId: string, blockchain: string, db?: Queryable): Promise<Map<string, BitcoinSale>> {
     return this.store.salesOfAccount(walletAccountId, blockchain, MAX_SALES_IN_VIEW, db);
+  }
+
+  /**
+   * The swaps of the account's sent transactions of the blockchain by txid (README.md "Swap"), for the `swap` of the
+   * history rows as {@link sales} for the sales. While the feature `dfxSwap` is off nothing is read and there is none.
+   */
+  async swaps(walletAccountId: string, blockchain: string, db?: Queryable): Promise<Map<string, PaymentSwap>> {
+    return this.swapEnabled
+      ? this.store.swapsOfAccount(walletAccountId, blockchain, MAX_SALES_IN_VIEW, db)
+      : new Map<string, PaymentSwap>();
+  }
+
+  private get swapEnabled(): boolean {
+    return this.features?.isEnabled('dfxSwap') === true;
   }
 
   private get cancelEnabled(): boolean {

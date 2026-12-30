@@ -188,6 +188,14 @@ export class CreateSparkSendDto {
   @IsOptional()
   @IsUUID()
   clientRequestId?: string;
+
+  /**
+   * The swap through DFX whose deposit this send pays (README.md, "Swap"): `{ orderUid, targetAssetId, targetAmount }`.
+   * Feature `dfxSwap`; while it is off, a present `swap` answers 403 `WalletFeatureDisabled`. The service checks every
+   * shape and answers 400 `SwapInvalid`. The answers name it `dfxSwap`: their `swap` is the leaf swap of the send.
+   */
+  @Allow()
+  swap?: unknown;
 }
 
 /**

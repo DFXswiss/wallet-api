@@ -8,6 +8,7 @@ import type { SparkConfirmationTarget } from '../passkey/transaction-confirmatio
 import { UsableConfirmation, useTransactionConfirmation } from '../passkey/transaction-confirmation-use';
 import { priceFreshness } from '../prices/price-freshness';
 import { QUOTE_FRESH_MS } from '../prices/price-periods';
+import { PaymentSwap, parsePaymentSwap, sameSwap } from '../swap/payment-swap';
 import { bolt11ExpiresAt } from './bolt11';
 import { BalanceFiat, balanceFiat } from './spark-balance-fiat';
 import { SparkInput, readSparkDestination, readSparkInput, sparkDestinationKind } from './spark-destination';
@@ -38,7 +39,12 @@ export type SparkSendRequest = {
   /** `{ amount, currency }`; checked here, so a malformed one answers 400 `SparkAmountInvalid`. */
   amountFiat?: unknown;
   clientRequestId?: string;
+  /** The swap through DFX the send pays (feature `dfxSwap`); checked here, a malformed one answers 400 `SwapInvalid`. */
+  swap?: unknown;
 };
+
+/** The asset every send pays with, an id of the asset registry. */
+const SPARK_ASSET_ID = 'Spark:BTC';
 
 export const SPARK_LIMITS = {
   /** Open receive requests, and open sends (requested, prepared, signed or publishing), per account. */
@@ -216,12 +222,13 @@ function sha256Hex(text: string): string {
  * A send as the routes answer it: the row, what its destination is (`kind`, and for an invoice when it expires), and
  * for an amount entered in fiat that amount and the price it was converted with (`rate`), so the client can show fiat
  * next to the sats and the fee. `signContext` is handed through as the sync service stored it: the device reads it
- * strictly and trusts none of it.
+ * strictly and trusts none of it. `swapEnabled` is the switch `dfxSwap`: only while it is on the answer carries `dfxSwap`,
+ * the swap through DFX whose deposit the send pays; `swap` is the leaf swap of the send, a different thing.
  */
-function sendView(row: SendRow) {
-  const { fiat, swapSats, confirmedAt, lnurl, ...rest } = row;
+function sendView(row: SendRow, swapEnabled: boolean) {
+  const { fiat, swapSats, confirmedAt, lnurl, dfxSwap, ...rest } = row;
   // The passkey confirmation of the send is wallet-api's own record: it is never answered.
-  const send: Omit<SendRow, 'fiat' | 'swapSats' | 'confirmedAt' | 'lnurl' | 'passkeyConfirmation'> & {
+  const send: Omit<SendRow, 'fiat' | 'swapSats' | 'confirmedAt' | 'lnurl' | 'dfxSwap' | 'passkeyConfirmation'> & {
     passkeyConfirmation?: unknown;
   } = { ...rest };
   delete send.passkeyConfirmation;
@@ -239,6 +246,7 @@ function sendView(row: SendRow) {
     // owner decision D1 of 2026-12-17) it takes host and link id from the scanned text and its own host list, and from
     // the offer only the quote id; merchant, fiat, link, host, link id and callback of the offer are never read.
     lnurl: lnurl ? { lookupId: lnurl.lookupId, offer: lnurl.offer } : null,
+    ...(swapEnabled ? { dfxSwap } : {}),
     ...fiatView(fiat),
     createdAt: iso(row.createdAt),
     preparedAt: iso(row.preparedAt),
@@ -490,10 +498,16 @@ export class SparkService {
    * rounded up; the send keeps the amount and the price.
    *
    * `clientRequestId` makes the request safe to send again: the id of a send the account already has answers that
-   * send, whatever became of it, and stores nothing; with another destination or amount it answers 409
+   * send, whatever became of it, and stores nothing; with another destination, amount or `swap` it answers 409
    * `SparkRequestIdConflict`. A request that is sent again is not checked against the clock or the price a second time.
+   *
+   * `swap` names the swap through DFX whose deposit the send pays (README.md, "Swap"): while the feature `dfxSwap` is
+   * off, a request with it is refused with 403 `WalletFeatureDisabled` before any other check.
    */
   async createSend(accountId: string, request: SparkSendRequest) {
+    if (request.swap !== undefined && !this.features.isEnabled('dfxSwap')) {
+      throw WalletErrors.walletFeatureDisabled();
+    }
     if (request.amountSats !== undefined && request.amountFiat !== undefined) {
       throw WalletErrors.sparkAmountConflict();
     }
@@ -501,6 +515,10 @@ export class SparkService {
     if (amountFiat === undefined) {
       throw WalletErrors.sparkAmountInvalid();
     }
+    const dfxSwap =
+      request.swap === undefined
+        ? null
+        : await parsePaymentSwap(request.swap, SPARK_ASSET_ID, (assetId) => this.store.isAsset(assetId));
     const lnurl = request.lookupId === undefined ? null : await this.lookupSend(accountId, request);
     const destination = lnurl ? lnurl.destination : readSparkDestination(request.destination ?? '');
     if (!destination) {
@@ -514,6 +532,7 @@ export class SparkService {
       destination: destination.destination,
       amountSats: lnurl ? null : (request.amountSats ?? null),
       amountFiat,
+      dfxSwap,
     };
     const clientRequestId = request.clientRequestId?.toLowerCase() ?? null;
     const known = clientRequestId ? await this.store.sendByClientRequest(accountId, clientRequestId) : undefined;
@@ -535,6 +554,7 @@ export class SparkService {
         clientRequestId,
         fiat: fiat ? fiat.stored : null,
         lnurl: lnurl?.send ?? null,
+        dfxSwap,
       },
       SPARK_LIMITS.maxOpenRequests,
     );
@@ -547,7 +567,12 @@ export class SparkService {
       throw WalletErrors.sparkTooManyOpenRequests();
     }
     // A request with the same id that was stored between the lookup above and the insert.
-    return stored.created ? sendView(stored.row) : this.sameSend(stored.row, asked);
+    return stored.created ? this.sendView(stored.row) : this.sameSend(stored.row, asked);
+  }
+
+  /** A send as the routes answer it ({@link sendView}); with `dfxSwap` only while that feature is on. */
+  private sendView(row: SendRow): SparkSendView {
+    return sendView(row, this.features.isEnabled('dfxSwap'));
   }
 
   /**
@@ -597,22 +622,28 @@ export class SparkService {
 
   /**
    * Answers the send a request id already has when the request asks for the same destination and the same amount (in
-   * sats, or the same fiat amount and currency: its sats were fixed by the first request); 409
-   * `SparkRequestIdConflict` otherwise.
+   * sats, or the same fiat amount and currency: its sats were fixed by the first request), for the same swap or none; 409
+   * `SparkRequestIdConflict` otherwise. While the feature `dfxSwap` is off no request names a swap, and none is compared.
    */
   private sameSend(
     row: SendRow,
-    asked: { destination: string; amountSats: number | null; amountFiat: FiatAmount | null },
+    asked: {
+      destination: string;
+      amountSats: number | null;
+      amountFiat: FiatAmount | null;
+      dfxSwap: PaymentSwap | null;
+    },
   ) {
     const sameAmount = asked.amountFiat
       ? row.fiat !== null &&
         row.fiat.currency === asked.amountFiat.currency &&
         sameFiatAmount(row.fiat.amount, asked.amountFiat.amount)
       : row.fiat === null && row.amountSats === asked.amountSats;
-    if (row.destination !== asked.destination || !sameAmount) {
+    const otherSwap = this.features.isEnabled('dfxSwap') && !sameSwap(row.dfxSwap, asked.dfxSwap);
+    if (row.destination !== asked.destination || !sameAmount || otherSwap) {
       throw WalletErrors.sparkRequestIdConflict();
     }
-    return sendView(row);
+    return this.sendView(row);
   }
 
   /**
@@ -652,7 +683,7 @@ export class SparkService {
       final: SPARK_LIMITS.maxListedFinalSends,
       finalSeconds: SPARK_LIMITS.listedFinalSeconds,
     });
-    return { sends: rows.map(sendView) };
+    return { sends: rows.map((row) => this.sendView(row)) };
   }
 
   async send(accountId: string, id: string) {
@@ -660,7 +691,7 @@ export class SparkService {
     if (!row) {
       throw WalletErrors.sparkRequestNotFound();
     }
-    return sendView(row);
+    return this.sendView(row);
   }
 
   /**
@@ -758,7 +789,7 @@ export class SparkService {
         if (!row) {
           throw WalletErrors.sparkRequestNotFound();
         }
-        send = sendView(row);
+        send = this.sendView(row);
       }
       wait.checkSend(send);
       return send;
@@ -874,14 +905,14 @@ export class SparkService {
     if (row.swapSats !== null && row.confirmedAt === null) {
       throw WalletErrors.sparkRequestExpired();
     }
-    return sendView(row);
+    return this.sendView(row);
   }
 
   private async confirmWithPasskey(accountId: string, id: string, sessionKey?: string, confirmation?: unknown) {
     const current = await this.store.send(accountId, id);
     // A repeat of a confirmation that was taken (its answer was lost): answered as the send is, nothing checked again.
     if (current && current.status === 'prepared' && confirmedAsPrepared(current)) {
-      return sendView(current);
+      return this.sendView(current);
     }
     const row = await this.confirmable(accountId, id);
     const target = confirmationTargetOf(row);
@@ -929,7 +960,7 @@ export class SparkService {
       throw WalletErrors.sparkRequestNotFound();
     }
     if (row.status === 'requested') {
-      return sendView(row);
+      return this.sendView(row);
     }
     if ((row.status !== 'prepared' && row.status !== 'expired') || row.signedAt !== null) {
       throw WalletErrors.sparkRequestClosed();

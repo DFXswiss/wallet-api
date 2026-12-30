@@ -304,6 +304,10 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     userMessage: 'The details of this sale are not valid. Please start the sale again.',
     retryable: false,
   },
+  SwapInvalid: {
+    userMessage: 'The details of this swap are not valid. Please start the swap again.',
+    retryable: false,
+  },
   AddressInvalid: {
     userMessage: 'The wallet addresses are not valid for this network.',
     retryable: false,

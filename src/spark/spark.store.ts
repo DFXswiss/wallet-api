@@ -1,10 +1,10 @@
 /**
  * The SQL of the Spark endpoints (docs/spark-spike.md, step S1). Every statement reads or writes only the Spark tables
  * of migrations 1798200000000-SparkWallet, 1798360000000-SparkIdentityProof, 1799380000000-SparkSendRenew,
- * 1799410000000-SparkSendLookup and 1799440000000-SparkSendConfirmation, the account's stored Spark address and its LNURL
- * lookups (`lnurl_lookup`), reads the current price the sync service keeps (`price_quote`), and uses up the passkey
- * challenge of a confirmation (`confirmSendWith`, `useTransactionConfirmation`); nothing here reaches Spark, Breez or
- * the SSP. Writes name only the columns the `wallet_api` role may write.
+ * 1799410000000-SparkSendLookup, 1799440000000-SparkSendConfirmation and 1799512000000-DfxSwap, the account's stored
+ * Spark address and its LNURL lookups (`lnurl_lookup`), reads the current price the sync service keeps (`price_quote`)
+ * and the asset registry (`wallet_asset`), and uses up the passkey challenge of a confirmation (`confirmSendWith`,
+ * `useTransactionConfirmation`); nothing here reaches Spark, Breez or the SSP. Writes name only the columns the `wallet_api` role may write.
  */
 import { walletError } from '../common/wallet-error';
 import { SPARK_OPEN_INVOICE_PREDICATE } from '../migrations/1798200000000-SparkWallet';
@@ -12,6 +12,7 @@ import { SPARK_OPEN_IDENTITY_INDEX } from '../migrations/1798360000000-SparkIden
 import { PRICE_ASSET } from '../prices/price-periods';
 import { LnurlLookupRow, toLookup } from '../lnurl/lnurl-lookup.store';
 import type { ScanToPayOffer } from '../lnurl/lnurl-offer';
+import { ASSET_EXISTS_SQL, PaymentSwap, storedSwap } from '../swap/payment-swap';
 import type { SparkIdentityPurpose } from './spark-identity-proof';
 import type { BalanceQuote } from './spark-balance-fiat';
 
@@ -136,6 +137,8 @@ export type NewSend = {
   fiat: SendFiat | null;
   /** For a send of a lookup (migration 1799410000000-SparkSendLookup); absent or null otherwise. */
   lnurl?: SendLnurl | null;
+  /** For the deposit of a swap through DFX (migration 1799512000000-DfxSwap); absent or null otherwise. */
+  dfxSwap?: PaymentSwap | null;
 };
 
 export type SendRow = {
@@ -148,6 +151,8 @@ export type SendRow = {
   fiat: SendFiat | null;
   /** Set for a send of a lookup: its id and its offer, whose invoice is `destination`. */
   lnurl: SendLnurl | null;
+  /** The swap through DFX whose deposit the send pays (README.md, "Swap"), or null. Not the leaf swap (`swapSats`). */
+  dfxSwap: PaymentSwap | null;
   status: string;
   package: unknown;
   /** With `package`: the sign context of the leaves it gives away, as the sync service stored it; else null. */
@@ -186,7 +191,7 @@ const RECEIVE_COLUMNS = `"id", "method", "amount_sats", "description", "fiat_amo
 const SEND_COLUMNS = `"id", "destination", "amount_sats", "client_request_id", "fiat_amount", "fiat_currency",
   "fiat_price", "fiat_price_time", "status", "package", "sign_context", "swap_sats", "confirmed_at",
   "passkey_confirmed_at", "confirmed_amount_sat", "confirmed_fee_sat", "amount_sat",
-  "fee_sat", "target", "lnurl_lookup_id", "lnurl_offer",
+  "fee_sat", "target", "lnurl_lookup_id", "lnurl_offer", "swap",
   "payment_id", "error_code", "created_at", "prepared_at", "signed_at", "published_at", "expires_at", "updated_at"`;
 /** The sends that count against the open cap of an account. */
 const OPEN_SEND_STATUSES = `('requested', 'prepared', 'signed', 'publishing')`;
@@ -245,6 +250,7 @@ function toSend(row: any): SendRow {
     fiat: toFiat(row),
     // Both lookup columns are set or none (the check of migration 1799410000000-SparkSendLookup).
     lnurl: row.lnurl_lookup_id === null ? null : { lookupId: row.lnurl_lookup_id, offer: row.lnurl_offer },
+    dfxSwap: storedSwap(row.swap),
     status: row.status,
     package: row.package,
     signContext: row.sign_context,
@@ -638,9 +644,10 @@ export class SparkStore {
       const [row] = await tx.query(
         `WITH created AS (
            INSERT INTO "spark_send_request" ("wallet_account_id", "destination", "amount_sats", "client_request_id",
-             "fiat_amount", "fiat_currency", "fiat_price", "fiat_price_time", "lnurl_lookup_id", "lnurl_offer")
+             "fiat_amount", "fiat_currency", "fiat_price", "fiat_price_time", "lnurl_lookup_id", "lnurl_offer",
+             "swap")
            SELECT $1::uuid, $2::text, $3::bigint, $6::uuid, $7::numeric, $8::text, $9::double precision, $10::timestamptz,
-             $11::uuid, $12::jsonb
+             $11::uuid, $12::jsonb, $13::jsonb
            WHERE (SELECT count(*) FROM "spark_send_request"
                   WHERE "wallet_account_id" = $1 AND "status" IN ${OPEN_SEND_STATUSES}) < $4
            ON CONFLICT ("wallet_account_id", "destination") WHERE ${SPARK_OPEN_INVOICE_PREDICATE} DO NOTHING
@@ -660,6 +667,7 @@ export class SparkStore {
           request.fiat?.priceTime ?? null,
           request.lnurl?.lookupId ?? null,
           request.lnurl ? JSON.stringify(request.lnurl.offer) : null,
+          request.dfxSwap ? JSON.stringify(request.dfxSwap) : null,
         ],
       );
       return row ? { row: toSend(row), created: true } : undefined;
@@ -675,6 +683,12 @@ export class SparkStore {
       [id, accountId],
     );
     return row ? toLookup(row) : undefined;
+  }
+
+  /** Whether the asset registry holds the asset (`swap.targetAssetId` of a send). */
+  async isAsset(assetId: string): Promise<boolean> {
+    const [row] = await this.db.query(ASSET_EXISTS_SQL, [assetId]);
+    return row.known;
   }
 
   /** The send of the account with the device's request id, or undefined. */

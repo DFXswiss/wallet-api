@@ -32,6 +32,7 @@ import { PricesModule } from './prices/prices.module';
 import { ProxyModule } from './proxy/proxy.module';
 import { SessionReloadModule } from './session-reload/session-reload.module';
 import { SparkModule } from './spark/spark.module';
+import { SwapModule } from './swap/swap.module';
 import { WalletModule } from './wallet/wallet.module';
 import { WalletSettingsModule } from './wallet-settings/wallet-settings.module';
 import { WalletsModule } from './wallets/wallets.module';
@@ -78,6 +79,7 @@ import { WaystoneRegtestModule } from './waystone/waystone-regtest.module';
     EncryptedSecretModule,
     EmailLoginModule,
     AssetsModule,
+    SwapModule,
     FiatModule,
     DestinationModule,
     DfxHistoryModule,

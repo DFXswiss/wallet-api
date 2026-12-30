@@ -71,6 +71,10 @@ module.exports = {
           '<rootDir>/test/encrypted-secret/**/*.db-spec.ts',
           // The central asset registry and the feature switches.
           '<rootDir>/test/assets/**/*.db-spec.ts',
+          // The swap through DFX (feature dfxSwap): its assets and the swap of a payment; the sync side is in
+          // test/sync/dfx/.
+          '<rootDir>/test/swap/**/*.spec.ts',
+          '<rootDir>/test/swap/**/*.db-spec.ts',
           // The PDF receipts of chain transactions.
           '<rootDir>/test/receipts/**/*.spec.ts',
           '<rootDir>/test/receipts/**/*.db-spec.ts',
@@ -198,6 +202,9 @@ module.exports = {
     'src/migrations/1798741200000-AssetRegistry.ts',
     // Mutinynet, the test network of the hosted environments, in the registry.
     'src/migrations/1799283000000-BitcoinMutinynet.ts',
+    // The swap through DFX: its assets and the swap of a payment.
+    'src/swap/**/*.ts',
+    'src/migrations/1799512000000-DfxSwap.ts',
     // The PDF receipts of chain transactions (from the database).
     'src/receipts/**/*.ts',
     'src/bitcoin/receipt/**/*.ts',
