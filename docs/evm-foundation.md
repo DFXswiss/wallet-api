@@ -85,7 +85,8 @@ The migration also adds the rows of the five networks beside `Ethereum`.
   its own: WBTC, BTCB, kBTC, BBTC, USDC.e, USDbC, and each of FPS, WFPS, DEPS and nDEPS.
 - With #441 each asset also names its price source (`wallet_asset_identity.price_asset`). Whichever of the two pull
   requests is merged later sets it for these assets.
-- `wallet_sync` gets `SELECT` on the registry tables in pull request 3.
+- `wallet_sync` gets `SELECT` on `wallet_network`, `wallet_asset` and `wallet_registry_state` in pull request 3
+  (migration `EvmChain`); `wallet_asset_identity` stays with `wallet_api` ([sync-service.md](sync-service.md)).
 
 **Unknown tokens.** A transfer or balance of a contract that is not in the registry is neither requested, stored nor
 answered. Token columns are foreign keys to `wallet_asset`, so the database refuses anything else.
