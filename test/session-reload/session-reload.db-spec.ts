@@ -505,6 +505,57 @@ describe('reload secrets on Postgres', () => {
       }
     });
 
+    // The session check of the one watch of all waiting `GET /v1/wallet/spark/send/:id` (LIVE_SESSIONS_SQL).
+    it('checks many sessions in one statement as the single check does: the live ones, and an idle secret erased', async () => {
+      const live = await open();
+      const idle = await open();
+      const ended = await open();
+      const foreign = await open(OTHER_ACCOUNT);
+      await reload.secret(live);
+      await reload.secret(idle);
+      await usedAgo(idle, IDLE + 1);
+      await accounts.endSession(ended);
+      const [liveId, idleId, endedId, foreignId] = await Promise.all([live, idle, ended, foreign].map(idOf));
+      const answer = await accounts.liveSessionIds([
+        { sessionId: liveId, accountId: ACCOUNT },
+        { sessionId: idleId, accountId: ACCOUNT },
+        { sessionId: endedId, accountId: ACCOUNT },
+        // A session of another account named with this one, and a session named twice (two waits of one session).
+        { sessionId: foreignId, accountId: ACCOUNT },
+        { sessionId: liveId, accountId: ACCOUNT },
+      ]);
+      // An idle session stays live; the check ends only its reload secret, as `requireAccountId` does.
+      expect(answer).toEqual(new Set([liveId, idleId]));
+      expect(await stored(idle)).toBeNull();
+      expect(await stored(live)).not.toBeNull();
+      // The session of a token and the expiry it was signed with (`exp`), where a wait of the watch ends at the latest.
+      const { exp } = JSON.parse(Buffer.from(live.split('.')[1], 'base64url').toString()) as { exp: number };
+      expect(await accounts.session(live)).toEqual({ id: liveId, expiresAt: exp * 1000 });
+      expect(await accounts.liveSessionIds([])).toEqual(new Set());
+    });
+
+    // The one watch of the process waits for LIVE_SESSIONS_SQL, so the statement waits for no row lock of another write.
+    it('checks many sessions without waiting for a session row another statement holds, and erases its secret later', async () => {
+      const idle = await open();
+      await reload.secret(idle);
+      await usedAgo(idle, IDLE + 1);
+      const idleId = await idOf(idle);
+      const holder = source.createQueryRunner();
+      await holder.connect();
+      try {
+        await holder.startTransaction();
+        await holder.query('SELECT 1 FROM "wallet_session" WHERE "id" = $1 FOR UPDATE', [idleId]);
+        // While the row is held the check answers at once: the session is live, its secret is left for later.
+        expect(await accounts.liveSessionIds([{ sessionId: idleId, accountId: ACCOUNT }])).toEqual(new Set([idleId]));
+        expect(await stored(idle)).not.toBeNull();
+      } finally {
+        await holder.rollbackTransaction();
+        await holder.release();
+      }
+      expect(await accounts.liveSessionIds([{ sessionId: idleId, accountId: ACCOUNT }])).toEqual(new Set([idleId]));
+      expect(await stored(idle)).toBeNull();
+    });
+
     it('creates a secret only within the limit after the sign-in', async () => {
       const late = await open();
       const { jti } = await sessions.verify(late);

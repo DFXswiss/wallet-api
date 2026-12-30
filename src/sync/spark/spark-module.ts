@@ -12,7 +12,9 @@ import { switchesOf } from '../config';
 import { Queryable, SyncDatabase } from '../database';
 import type { SyncLogger } from '../logger';
 import type { SyncModuleFactory } from '../sync-app';
-import { ClaimFetch, OperatorClaimLeaves, claimOperators } from './claim-leaves';
+import { CheckStorage } from './check-storage';
+import { ClaimFetch, OperatorClaimLeaves, SessionStorage, claimOperators } from './claim-leaves';
+import type { WaitingSource } from './incoming-checks';
 import { SparkSdkLoader } from './sdk-port';
 import { SignBridge, SignRequestStore } from './sign-bridge';
 import { LeafStore, PostgresLeafStore } from './sign-context';
@@ -32,6 +34,7 @@ export const SPARK_PURGE_INTERVAL_MS = 3_600_000;
 export const SPARK_JOBS = {
   sessions: 'spark.sessions',
   sync: 'spark.sync',
+  incoming: 'spark.incoming',
   requests: 'spark.requests',
   purge: 'spark.purge',
   address: 'spark.address',
@@ -51,9 +54,12 @@ export type SparkModuleDependencies = {
   /** The `LISTEN` connection that wakes the jobs and the signer bridge; `pg` by default. */
   listenClient?: ListenClientFactory;
   listenOptions?: ListenOptions;
-  /** Opens the connection to the SDK's Postgres storage the leaf data is read from; `SyncDatabase.connect` by default. */
+  /**
+   * Opens the connections to the SDK's Postgres storage: one for the leaf data (`SyncDatabase.connect` by default) and
+   * one for the checks (`CheckStorage` by default).
+   */
   connectStorage?: (url: string, log: SyncLogger) => Queryable & { close(): Promise<void> };
-  /** The HTTP call to the coordinator for the leaves of a pending transfer; `fetch` by default. */
+  /** The HTTP calls to the coordinator (`claim-leaves.ts`); `fetch` by default. */
   claimFetch?: ClaimFetch;
   /**
    * Where the leaves of the wallets are read, in place of the SDK's Postgres leaf store (`PostgresLeafStore`). No
@@ -106,6 +112,24 @@ export function claimLeafSources(
 }
 
 /**
+ * Makes, like `claimLeafSources` and from the same storage and operators, the source that says which transfers wait for
+ * a wallet; undefined for a configuration that names no coordinator it can ask.
+ */
+export function waitingSources(
+  storage: SessionStorage,
+  claimFetch?: ClaimFetch,
+): (sdkConfig: unknown) => WaitingSource | undefined {
+  return (sdkConfig) => {
+    const operators = claimOperators(sdkConfig);
+    if (!operators) {
+      return undefined;
+    }
+    const source = new OperatorClaimLeaves(storage, operators, claimFetch);
+    return (identityPublicKey, signal, admit) => source.waiting(identityPublicKey, signal, admit);
+  };
+}
+
+/**
  * Where the wallets read leaf data: the sources given in `deps`, else the SDK's leaf store in `storage` and, for a
  * claim, the coordinator of the operators the SDK instances are built with, asked with the operator session each
  * instance keeps in the same storage. Without either, no sign context is handed over (`sign-context`).
@@ -151,6 +175,10 @@ export function sparkModule(deps: SparkModuleDependencies = { loader: new SparkS
       spark.storage.kind === 'postgres' && !ownSources
         ? (deps.connectStorage ?? SyncDatabase.connect)(spark.storage.url, log)
         : undefined;
+    const checkStorage =
+      spark.storage.kind === 'postgres' && !ownSources
+        ? (deps.connectStorage?.(spark.storage.url, log) ?? new CheckStorage(spark.storage.url, log))
+        : undefined;
     // The networks Spark and Lightning are switched apart: the session, the sync and the claims of a wallet serve both
     // and run while the spark family is on; what belongs to one network runs only while its switch is on.
     const networks = (deps.networks ?? readSparkNetworks)(config.environment);
@@ -171,6 +199,7 @@ export function sparkModule(deps: SparkModuleDependencies = { loader: new SparkS
       chain: new SparkChainService(db),
       log,
       ...leafSources(deps, storage),
+      waitingTransfers: checkStorage && waitingSources(checkStorage, deps.claimFetch),
       addresses,
       networks,
       leafKeys: new StoredLeafKeys(leafKeyStore, log),
@@ -190,6 +219,10 @@ export function sparkModule(deps: SparkModuleDependencies = { loader: new SparkS
       jobs: [
         { name: SPARK_JOBS.sessions, intervalMs: spark.sessionIntervalMs, run: () => wallets.reconcile() },
         { name: SPARK_JOBS.sync, intervalMs: spark.syncIntervalMs, run: () => wallets.syncAll() },
+        // The operator session of a wallet is read from the SDK's Postgres storage; without it nobody can be asked.
+        ...(checkStorage
+          ? [{ name: SPARK_JOBS.incoming, intervalMs: spark.checkIntervalMs, run: () => wallets.checkIncoming() }]
+          : []),
         {
           name: SPARK_JOBS.requests,
           intervalMs: spark.requestIntervalMs,
@@ -214,11 +247,13 @@ export function sparkModule(deps: SparkModuleDependencies = { loader: new SparkS
       start: async () => {
         listener.start();
       },
+      // An answer that comes in while the service stops starts no sync.
+      stopping: () => wallets.stopChecks(),
       stop: async () => {
         await listener.stop();
         bridge.stop();
         await wallets.closeAll();
-        await storage?.close();
+        await Promise.all([storage?.close(), checkStorage?.close()]);
       },
     };
   };
