@@ -58,7 +58,7 @@ export class PortfolioHoldingDto {
   name: string;
 
   @ApiProperty({
-    description: 'The unit of `balance`: the most decimals the asset has on any of its networks (2 for a fiat balance).',
+    description: 'The unit of `balance`: the most decimals the asset has on any of its networks (2 for fiat).',
   })
   decimals: number;
 

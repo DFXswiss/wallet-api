@@ -32,7 +32,14 @@ describe('holdingsByAsset', () => {
         state: 'synced',
         testValue: false,
         parts: [
-          { assetId: 'Bitcoin:BTC', source: 'chain', balance: '150000', value: 75.1, state: 'synced', testValue: false },
+          {
+            assetId: 'Bitcoin:BTC',
+            source: 'chain',
+            balance: '150000',
+            value: 75.1,
+            state: 'synced',
+            testValue: false,
+          },
           { assetId: 'Spark:BTC', source: 'spark', balance: '21000', value: 10.2, state: 'synced', testValue: false },
         ],
       },
@@ -110,7 +117,10 @@ describe('holdingsByAsset', () => {
   });
 
   it('never scales down: a row with more decimals than the registry states sets the unit', () => {
-    const [holding] = holdingsByAsset([usdc('Ethereum', 20, { balance: '123' }), usdc('Binance', 18, { balance: '1' })]);
+    const [holding] = holdingsByAsset([
+      usdc('Ethereum', 20, { balance: '123' }),
+      usdc('Binance', 18, { balance: '1' }),
+    ]);
     expect(holding).toMatchObject({ decimals: 20, balance: '223' });
   });
 
