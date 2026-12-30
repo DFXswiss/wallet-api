@@ -3,7 +3,12 @@ import { ConfigService } from '@nestjs/config';
 import { Test } from '@nestjs/testing';
 import { WalletConfigController } from '../../src/config/wallet-config.controller';
 import { WalletFamilies } from '../../src/config/wallet-families';
-import { WALLET_FEATURES, WalletFeatures, effectiveWalletFeatures } from '../../src/config/wallet-features';
+import {
+  WALLET_FEATURES,
+  WALLET_FEATURE_SIGNALS,
+  WalletFeatures,
+  effectiveWalletFeatures,
+} from '../../src/config/wallet-features';
 import { WalletNetworks } from '../../src/config/wallet-networks';
 import { allFamiliesOn } from '../wallet-families.fixtures';
 import { allNetworksOn } from '../wallet-networks.fixtures';
@@ -35,9 +40,14 @@ describe('features.emailPasswordLogin of GET /v1/wallet/config', () => {
       const switches = featuresWith({ emailPasswordLogin, passwordWallet }).toResponse();
       const effective = effectiveWalletFeatures(switches, configured);
       expect(effective.emailPasswordLogin).toBe(works);
-      // Every other feature is its switch, and no key is missing or added.
-      expect({ ...effective, emailPasswordLogin: switches.emailPasswordLogin }).toEqual(switches);
-      expect(Object.keys(effective).sort()).toEqual([...WALLET_FEATURES].sort());
+      // Every other feature is its switch, the constant signals stand beside them, and no key is missing or added.
+      expect({ ...effective, emailPasswordLogin: switches.emailPasswordLogin }).toEqual({
+        ...switches,
+        ...WALLET_FEATURE_SIGNALS,
+      });
+      expect(Object.keys(effective).sort()).toEqual(
+        [...WALLET_FEATURES, ...Object.keys(WALLET_FEATURE_SIGNALS)].sort(),
+      );
     },
   );
 

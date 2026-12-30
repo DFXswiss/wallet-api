@@ -1,0 +1,117 @@
+import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import { IsOptional } from 'class-validator';
+import {
+  CONTACT_ADDRESS_KINDS,
+  MAX_ADDRESSES_PER_CONTACT,
+  MAX_CONTACT_NAME_LENGTH,
+} from '../migrations/1799492160000-WalletContacts';
+import type { ContactAddressKind, UnusableReason } from './contact-addresses';
+import { MAX_CONTACTS } from './contacts.store';
+
+export class ContactAddressDto {
+  @ApiProperty({ format: 'uuid', description: 'The id of the address; it stays while the contact keeps the address.' })
+  id: string;
+
+  @ApiProperty({
+    description: 'The address in its canonical form, as the send routes and POST /v1/wallet/destination take it.',
+  })
+  address: string;
+
+  @ApiProperty({ enum: CONTACT_ADDRESS_KINDS })
+  kind: ContactAddressKind;
+
+  @ApiProperty({ enum: ['bitcoin', 'spark'], description: 'The wallet family that pays it.' })
+  family: string;
+
+  @ApiProperty({
+    example: 'Bitcoin',
+    description: 'The network it was saved for, an id of `networks` in GET /v1/wallet/config.',
+  })
+  network: string;
+
+  @ApiProperty({
+    description: 'Whether the account can pay it now: its network is on here and belongs to the network mode.',
+  })
+  usable: boolean;
+
+  @ApiPropertyOptional({
+    enum: ['otherNetwork', 'unsupported'],
+    description:
+      'Exactly while `usable` is false: `unsupported` when this environment does not pay the kind or the network, ' +
+      '`otherNetwork` when the address belongs to the other network mode of the account.',
+  })
+  reason?: UnusableReason;
+}
+
+export class ContactDto {
+  @ApiProperty({ format: 'uuid' })
+  id: string;
+
+  @ApiProperty({ maxLength: MAX_CONTACT_NAME_LENGTH })
+  name: string;
+
+  @ApiProperty({ type: [ContactAddressDto], description: 'At least one, in the order they were given.' })
+  addresses: ContactAddressDto[];
+
+  @ApiProperty({ format: 'date-time' })
+  created: string;
+
+  @ApiProperty({ format: 'date-time' })
+  updated: string;
+}
+
+export class ContactLimitsDto {
+  @ApiProperty({ example: MAX_CONTACTS, description: 'The most contacts of an account.' })
+  contacts: number;
+
+  @ApiProperty({ example: MAX_ADDRESSES_PER_CONTACT, description: 'The most addresses of a contact.' })
+  addressesPerContact: number;
+
+  @ApiProperty({ example: MAX_CONTACT_NAME_LENGTH, description: 'The longest name, in characters.' })
+  nameLength: number;
+}
+
+export class ContactListDto {
+  @ApiProperty({ type: [ContactDto], description: 'Ordered by name without regard to case, then by id.' })
+  contacts: ContactDto[];
+
+  @ApiProperty({ type: ContactLimitsDto })
+  limits: ContactLimitsDto;
+}
+
+export class ContactAddressRequestDto {
+  @ApiProperty({
+    description:
+      'A Bitcoin address (also as a bitcoin: URI without parameters), a Spark address, or a Lightning address.',
+  })
+  address: string;
+}
+
+const NAME = { type: String, maxLength: MAX_CONTACT_NAME_LENGTH, description: '1 to 64 characters after trimming.' };
+
+// The decorators of the two requests only name the fields: the pipe of the routes refuses any other field (400
+// `BadRequest`), and the service checks the values, each with a code of its own.
+export class CreateContactDto {
+  @ApiProperty(NAME)
+  @IsOptional()
+  name?: unknown;
+
+  @ApiProperty({ type: [ContactAddressRequestDto], minItems: 1, maxItems: MAX_ADDRESSES_PER_CONTACT })
+  @IsOptional()
+  addresses?: unknown;
+}
+
+export class ChangeContactDto {
+  @ApiPropertyOptional(NAME)
+  @IsOptional()
+  name?: unknown;
+
+  @ApiPropertyOptional({
+    type: [ContactAddressRequestDto],
+    minItems: 1,
+    maxItems: MAX_ADDRESSES_PER_CONTACT,
+    description: 'The whole new list; an address the contact had already keeps its id.',
+  })
+  @IsOptional()
+  addresses?: unknown;
+}

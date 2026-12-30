@@ -1,0 +1,349 @@
+import { INestApplication } from '@nestjs/common';
+import { DataSource } from 'typeorm';
+import { MAINNET_PARAMS, TESTNET_PARAMS } from '../../src/bitcoin/bitcoin-network';
+import { ContactsLimiter } from '../../src/contacts/contacts.limiter';
+import { MAX_CONTACTS } from '../../src/contacts/contacts.store';
+import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
+import { WalletContacts1799492160000 } from '../../src/migrations/1799492160000-WalletContacts';
+import { WalletSettingsService } from '../../src/wallet-settings/wallet-settings.service';
+import { p2tr, p2wpkh } from '../bitcoin-fixtures';
+import { VALID_SPARK_ADDRESS } from '../spark-address.fixtures';
+import { freshSchema, testDatabaseUrl } from '../sync/support/database';
+import { Answer, contactsApp, request } from './contacts.fixtures';
+
+// CONTRIBUTING.md "Password accounts are equal to PRF accounts": the contact book needs no key, so the session `one` is
+// of a PRF account and `two` of a password account, and the tests run the routes for both.
+const PRF = '00000000-0000-4000-8000-0000000000e6';
+const PASSWORD = '00000000-0000-4000-8000-0000000000e7';
+const SESSIONS = { one: PRF, two: PASSWORD };
+const UNKNOWN = '00000000-0000-4000-8000-0000000000ff';
+
+const address = (seed: number) => p2wpkh(seed, MAINNET_PARAMS);
+const contact = (name: string, ...seeds: number[]) => ({
+  name,
+  addresses: seeds.map((seed) => ({ address: address(seed) })),
+});
+
+function roleUrl(role: string): string {
+  const url = new URL(testDatabaseUrl());
+  url.searchParams.set('options', `-c role=${role}`);
+  return url.toString();
+}
+
+describe('the contact book in the database (README, "Contacts")', () => {
+  let owner: DataSource;
+  let api: DataSource;
+  let app: INestApplication;
+  let baseUrl: string;
+
+  const get = (token = 'one') => request(baseUrl, 'GET', '', undefined, token);
+  const post = (path: string, body?: unknown, token = 'one') => request(baseUrl, 'POST', path, body, token);
+  const outcome = ({ status, body }: Answer) => (status < 400 ? status : `${status} ${body.code}`);
+  const names = async (token = 'one') => (await get(token)).body.contacts.map((entry: { name: string }) => entry.name);
+
+  /** Stores `count` contacts of one address each, past the routes. */
+  const fill = async (account: string, count: number) => {
+    await owner.query(
+      `INSERT INTO "wallet_contact" ("wallet_account_id", "id", "name")
+       SELECT $1, md5('contact' || n)::uuid, 'Contact ' || n FROM generate_series(1, $2::int) n`,
+      [account, count],
+    );
+    await owner.query(
+      `INSERT INTO "wallet_contact_address"
+         ("wallet_account_id", "contact_id", "position", "id", "kind", "network", "address")
+       SELECT $1, md5('contact' || n)::uuid, 0, gen_random_uuid(), 'bitcoinAddress', 'Bitcoin', 'filled-' || n
+       FROM generate_series(1, $2::int) n`,
+      [account, count],
+    );
+  };
+
+  beforeAll(async () => {
+    owner = await freshSchema();
+    api = new DataSource({ type: 'postgres', url: roleUrl(API_ROLE) });
+    await api.initialize();
+    ({ app, baseUrl } = await contactsApp({ sessions: SESSIONS, dataSource: api }));
+  });
+
+  afterAll(async () => {
+    await app?.close();
+    await api?.destroy();
+    await owner?.destroy();
+  });
+
+  beforeEach(async () => {
+    const limiter = app.get(ContactsLimiter);
+    // Every test has the whole budget.
+    jest.spyOn(limiter, 'take').mockReturnValue(undefined);
+    await owner.query(`TRUNCATE "wallet_account" CASCADE`);
+    await owner.query(`INSERT INTO "wallet_account" ("id", "seed_protection") VALUES ($1, 'prf'), ($2, 'password')`, [
+      PRF,
+      PASSWORD,
+    ]);
+  });
+
+  it.each(['one', 'two'])('creates, lists, changes and deletes the contacts of the session %s', async (token) => {
+    expect((await get(token)).body.contacts).toEqual([]);
+    const created = await post(
+      '',
+      {
+        name: ' bob ',
+        addresses: [
+          { address: address(1).toUpperCase() },
+          { address: VALID_SPARK_ADDRESS },
+          { address: 'Bob@Example.com' },
+        ],
+      },
+      token,
+    );
+    expect(created.status).toBe(201);
+    const uuid = expect.stringMatching(/^[0-9a-f-]{36}$/);
+    const usable = { id: uuid, usable: true };
+    expect(created.body).toEqual({
+      id: uuid,
+      name: 'bob',
+      addresses: [
+        { ...usable, address: address(1), kind: 'bitcoinAddress', family: 'bitcoin', network: 'Bitcoin' },
+        { ...usable, address: VALID_SPARK_ADDRESS, kind: 'sparkAddress', family: 'spark', network: 'Spark' },
+        { ...usable, address: 'bob@example.com', kind: 'lightningAddress', family: 'spark', network: 'Lightning' },
+      ],
+      created: expect.any(String),
+      updated: created.body.created,
+    });
+    const alice = (await post('', contact('Alice', 2), token)).body;
+    const list = (await get(token)).body;
+    expect(list).toEqual({
+      contacts: [alice, created.body],
+      limits: { contacts: 500, addressesPerContact: 10, nameLength: 64 },
+    });
+
+    // The name alone: the addresses and their ids stay.
+    const renamed = await post(`/${created.body.id}`, { name: 'Zoe' }, token);
+    expect(renamed.status).toBe(200);
+    expect(renamed.body).toEqual({ ...created.body, name: 'Zoe', updated: expect.any(String) });
+    expect(Date.parse(renamed.body.updated)).toBeGreaterThan(Date.parse(created.body.updated));
+
+    // The addresses alone: a new order, one new, one gone; an address that stays keeps its id.
+    const [bitcoin, , lightning] = created.body.addresses;
+    const changed = await post(
+      `/${created.body.id}`,
+      { addresses: [{ address: 'bob@example.com' }, { address: address(3) }, { address: address(1) }] },
+      token,
+    );
+    expect(changed.body.name).toBe('Zoe');
+    expect(changed.body.addresses).toEqual([lightning, expect.objectContaining({ address: address(3) }), bitcoin]);
+    expect(created.body.addresses.map((entry: { id: string }) => entry.id)).not.toContain(changed.body.addresses[1].id);
+    expect((await get(token)).body.contacts).toEqual([alice, changed.body]);
+
+    // The address that went is free again.
+    expect(outcome(await post('', { name: 'S', addresses: [{ address: VALID_SPARK_ADDRESS }] }, token))).toBe(201);
+
+    expect(outcome(await post(`/${created.body.id}/delete`, undefined, token))).toBe(204);
+    expect(outcome(await post(`/${created.body.id}/delete`, undefined, token))).toBe('404 ContactNotFound');
+    expect(outcome(await post(`/${created.body.id}`, { name: 'Zoe' }, token))).toBe('404 ContactNotFound');
+    expect(await names(token)).toEqual(['Alice', 'S']);
+  });
+
+  it('answers the network mode of the account for each address', async () => {
+    const addresses = [{ address: address(1) }, { address: p2tr(1, TESTNET_PARAMS) }];
+    await post('', { name: 'Alice', addresses });
+    const usable = async () =>
+      (await get()).body.contacts[0].addresses.map((entry: Record<string, unknown>) => entry.reason ?? entry.usable);
+    expect(await usable()).toEqual([true, 'otherNetwork']);
+    await app.get(WalletSettingsService).update(PRF, { expertMode: true, networkMode: 'testnet' });
+    expect(await usable()).toEqual(['otherNetwork', true]);
+  });
+
+  it.each([
+    ['one', 'two'],
+    ['two', 'one'],
+  ])('shows and gives the contacts of session %s to no session of another account (%s)', async (mine, other) => {
+    const { body: own } = await post('', contact('Mine', 1, 2), mine);
+    const before = (await get(mine)).body;
+    // The answers for a contact of another account and for none at all are the same.
+    for (const [path, body] of [
+      ['', { name: 'Taken' }],
+      ['', { addresses: [{ address: address(3) }] }],
+      ['/delete', undefined],
+    ] as const) {
+      const foreign = await post(`/${own.id}${path}`, body, other);
+      const unknown = await post(`/${UNKNOWN}${path}`, body, other);
+      expect(outcome(foreign)).toBe('404 ContactNotFound');
+      expect(foreign).toEqual(unknown);
+    }
+    expect((await get(other)).body.contacts).toEqual([]);
+    expect((await get(mine)).body).toEqual(before);
+    // Another account saves the same address on its own and learns nothing of the first one.
+    const theirs = await post('', contact('Theirs', 1, 2), other);
+    expect(theirs.status).toBe(201);
+    expect(await names(other)).toEqual(['Theirs']);
+    expect(await names(mine)).toEqual(['Mine']);
+    expect(outcome(await post(`/${theirs.body.id}/delete`, undefined, other))).toBe(204);
+    expect((await get(mine)).body).toEqual(before);
+  });
+
+  it('refuses an address another contact of the account holds, names that contact, and changes nothing', async () => {
+    const alice = (await post('', contact('Alice', 1, 2))).body;
+    const bob = (await post('', contact('Bob', 3))).body;
+    const before = (await get()).body;
+    const duplicate = {
+      status: 409,
+      body: { code: 'ContactAddressDuplicate', index: 1, contact: { id: alice.id, name: 'Alice' } },
+    };
+    expect(await post('', contact('Carol', 4, 2, 1))).toMatchObject(duplicate);
+    expect(await post(`/${bob.id}`, { ...contact('Robert', 3, 1), name: 'Robert' })).toMatchObject(duplicate);
+    expect((await get()).body).toEqual(before);
+    // Its own addresses are no duplicate, in any order.
+    expect(outcome(await post(`/${alice.id}`, contact('Alice', 2, 1)))).toBe(200);
+  });
+
+  it('stores one contact of concurrent ones with the same address', async () => {
+    const answers = await Promise.all([1, 2, 3, 4, 5].map((n) => post('', contact(`Contact ${n}`, 9))));
+    const winner = answers.find(({ status }) => status === 201) as Answer;
+    expect(answers.map(outcome).sort()).toEqual([201, ...Array(4).fill('409 ContactAddressDuplicate')]);
+    for (const { body } of answers.filter(({ status }) => status === 409)) {
+      expect(body.contact).toEqual({ id: winner.body.id, name: winner.body.name });
+    }
+    expect(await names()).toEqual([winner.body.name]);
+  });
+
+  it('holds the cap of contacts, also against concurrent requests, each account on its own', async () => {
+    await fill(PRF, MAX_CONTACTS - 1);
+    const answers = await Promise.all([1, 2, 3, 4, 5].map((n) => post('', contact(`New ${n}`, n))));
+    expect(answers.map(outcome).sort()).toEqual([201, ...Array(4).fill('409 ContactLimit')]);
+    expect(await names()).toHaveLength(MAX_CONTACTS);
+    expect(outcome(await post('', contact('Bob', 1), 'two'))).toBe(201);
+    // A full book is still changed, and takes a new contact once one is gone.
+    const created = answers.find(({ status }) => status === 201) as Answer;
+    expect(outcome(await post(`/${created.body.id}`, contact('Changed', 20)))).toBe(200);
+    expect(outcome(await post(`/${created.body.id}/delete`))).toBe(204);
+    expect(outcome(await post('', contact('Next', 21)))).toBe(201);
+  });
+
+  it('keeps ten addresses at most, also when two changes of a contact meet', async () => {
+    const seeds = (from: number) => Array.from({ length: 10 }, (_, n) => from + n);
+    const { body } = await post('', contact('Alice', 1));
+    const [first, second] = [contact('A', ...seeds(10)), contact('B', ...seeds(30))];
+    const answers = await Promise.all([post(`/${body.id}`, first), post(`/${body.id}`, second)]);
+    expect(answers.map(outcome)).toEqual([200, 200]);
+    // The one that came last, whole.
+    const [after] = (await get()).body.contacts;
+    const last = after.name === 'A' ? first : second;
+    expect(after.addresses.map(({ address: value }: { address: string }) => ({ address: value }))).toEqual(
+      last.addresses,
+    );
+    expect(outcome(await post(`/${body.id}`, contact('Alice', ...seeds(50), 60)))).toBe('400 ContactAddressLimit');
+  });
+
+  it('goes with its account', async () => {
+    await post('', contact('Alice', 1, 2));
+    await post('', contact('Bob', 1), 'two');
+    await owner.query(`DELETE FROM "wallet_account" WHERE "id" = $1`, [PRF]);
+    for (const table of ['wallet_contact', 'wallet_contact_address']) {
+      expect(await owner.query(`SELECT "wallet_account_id" AS "account" FROM "${table}"`)).toEqual([
+        { account: PASSWORD },
+      ]);
+    }
+  });
+
+  it('holds its rules in the tables themselves', async () => {
+    const { body } = await post('', contact('Alice', 1));
+    const insertContact = (account: string, id: string, name: string) =>
+      owner.query(`INSERT INTO "wallet_contact" ("wallet_account_id", "id", "name") VALUES ($1, $2, $3)`, [
+        account,
+        id,
+        name,
+      ]);
+    await expect(insertContact(PRF, UNKNOWN, '')).rejects.toThrow('CHK_wallet_contact_name');
+    await expect(insertContact(PRF, UNKNOWN, 'a'.repeat(65))).rejects.toThrow('CHK_wallet_contact_name');
+    await expect(insertContact(PRF, body.id, 'Twice')).rejects.toThrow('PK_wallet_contact');
+    await expect(insertContact(UNKNOWN, UNKNOWN, 'Nobody')).rejects.toThrow('violates foreign key constraint');
+    await insertContact(PRF, UNKNOWN, 'Second');
+
+    const insertAddress = (over: Record<string, unknown>) => {
+      const row = { account: PRF, contact: UNKNOWN, position: 0, kind: 'bitcoinAddress', address: 'free', ...over };
+      return owner.query(
+        `INSERT INTO "wallet_contact_address"
+           ("wallet_account_id", "contact_id", "position", "id", "kind", "network", "address")
+         VALUES ($1, $2, $3, gen_random_uuid(), $4, 'Bitcoin', $5)`,
+        [row.account, row.contact, row.position, row.kind, row.address],
+      );
+    };
+    await expect(insertAddress({ address: address(1) })).rejects.toThrow('UQ_wallet_contact_address_address');
+    await expect(insertAddress({ position: 10 })).rejects.toThrow('CHK_wallet_contact_address_position');
+    await expect(insertAddress({ position: -1 })).rejects.toThrow('CHK_wallet_contact_address_position');
+    await expect(insertAddress({ kind: 'iban' })).rejects.toThrow('CHK_wallet_contact_address_kind');
+    await expect(insertAddress({ address: '' })).rejects.toThrow('CHK_wallet_contact_address_address');
+    await expect(insertAddress({ address: 'a'.repeat(321) })).rejects.toThrow('CHK_wallet_contact_address_address');
+    // An address belongs to a contact of its own account.
+    await expect(insertAddress({ account: PASSWORD })).rejects.toThrow('FK_wallet_contact_address_contact');
+    await insertAddress({});
+    await expect(insertAddress({ address: 'other' })).rejects.toThrow('PK_wallet_contact_address');
+  });
+
+  it('gives the endpoints what the routes do, and the sync service nothing', async () => {
+    const { body } = await post('', contact('Alice', 1));
+    const asRole = async (role: string, sql: string) => {
+      const runner = owner.createQueryRunner();
+      await runner.startTransaction();
+      try {
+        await runner.query(`SET LOCAL ROLE "${role}"`);
+        await runner.query(sql);
+        return 'ok';
+      } catch (error) {
+        return (error as Error).message;
+      } finally {
+        await runner.rollbackTransaction();
+        await runner.release();
+      }
+    };
+    const insert = `INSERT INTO "wallet_contact" ("wallet_account_id", "id", "name") VALUES ('${PRF}', '${UNKNOWN}', 'B')`;
+    const insertAddress = `INSERT INTO "wallet_contact_address"
+      ("wallet_account_id", "contact_id", "position", "id", "kind", "network", "address")
+      VALUES ('${PRF}', '${body.id}', 1, '${UNKNOWN}', 'bitcoinAddress', 'Bitcoin', 'b')`;
+    const allowed = [
+      insert,
+      insertAddress,
+      `SELECT * FROM "wallet_contact"`,
+      `SELECT * FROM "wallet_contact_address"`,
+      `UPDATE "wallet_contact" SET "name" = 'B', "updated_at" = now()`,
+      `DELETE FROM "wallet_contact_address"`,
+      `DELETE FROM "wallet_contact"`,
+    ];
+    for (const sql of allowed) {
+      expect(await asRole(API_ROLE, sql)).toBe('ok');
+      expect(await asRole(SYNC_ROLE, sql)).toContain('permission denied');
+    }
+    for (const sql of [
+      `UPDATE "wallet_contact" SET "wallet_account_id" = '${PASSWORD}'`,
+      `UPDATE "wallet_contact" SET "created_at" = now()`,
+      `UPDATE "wallet_contact_address" SET "address" = 'other'`,
+      `TRUNCATE "wallet_contact" CASCADE`,
+    ]) {
+      expect(await asRole(API_ROLE, sql)).toContain('permission denied');
+    }
+  });
+
+  it('goes down and up again', async () => {
+    await post('', contact('Alice', 1));
+    const migration = new WalletContacts1799492160000();
+    const runner = owner.createQueryRunner();
+    const tables = async () =>
+      (
+        await owner.query(
+          `SELECT to_regclass('wallet_contact') AS "contact", to_regclass('wallet_contact_address') AS "address"`,
+        )
+      )[0];
+    try {
+      await migration.down(runner);
+      expect(await tables()).toEqual({ contact: null, address: null });
+      // A second rollback finds nothing to remove.
+      await migration.down(runner);
+      await migration.up(runner);
+      expect(await tables()).toEqual({ contact: 'wallet_contact', address: 'wallet_contact_address' });
+    } finally {
+      await runner.release();
+    }
+    expect((await get()).body.contacts).toEqual([]);
+    expect(outcome(await post('', contact('Alice', 1)))).toBe(201);
+  });
+});

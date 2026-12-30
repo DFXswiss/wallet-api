@@ -115,10 +115,17 @@
     },
     {
       "name": "wallets and settings",
-      "paths": ["test/wallets", "test/wallet-settings", "test/encrypted-secret", "test/assets"],
+      "paths": ["test/wallets", "test/wallet-settings", "test/contacts", "test/encrypted-secret", "test/assets"],
       "command": "npx jest -c jest.sync.config.js --runInBand --coverage=false",
       "needs": "database",
-      "code": ["src/wallets", "src/wallet", "src/wallet-settings", "src/encrypted-secret", "src/assets"]
+      "code": [
+        "src/wallets",
+        "src/wallet",
+        "src/wallet-settings",
+        "src/contacts",
+        "src/encrypted-secret",
+        "src/assets"
+      ]
     },
     {
       "name": "bitcoin payments",
