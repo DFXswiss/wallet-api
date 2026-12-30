@@ -115,7 +115,7 @@ describe('DFX asset list', () => {
 describe('swap module of the sync service', () => {
   function context(env: Record<string, string>) {
     const log = new MemoryLogger();
-    const base = { ENVIRONMENT: 'loc',SYNC_DATABASE_URL: 'postgres://sync@127.0.0.1/none', ...env };
+    const base = { ENVIRONMENT: 'loc', SYNC_DATABASE_URL: 'postgres://sync@127.0.0.1/none', ...env };
     const db = new RecordingDb();
     const transaction = jest.fn((work: (tx: RecordingDb) => unknown) => work(db));
     const ctx = {

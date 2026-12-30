@@ -127,7 +127,10 @@ describe('GET /v1/wallet/swap/assets', () => {
     await app?.close();
     await start({
       evm: true,
-      rows: [row('Ethereum', 'Ethereum:ETH', 111, { send: false }), row('Ethereum', 'Ethereum:T', 5, { receive: false })],
+      rows: [
+        row('Ethereum', 'Ethereum:ETH', 111, { send: false }),
+        row('Ethereum', 'Ethereum:T', 5, { receive: false }),
+      ],
     });
     const { body } = await get();
     expect(body.sources.map((asset: { assetId: string }) => asset.assetId)).toEqual(['Ethereum:T']);

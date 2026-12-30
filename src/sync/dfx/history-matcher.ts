@@ -812,10 +812,7 @@ export function matchHistory(
       [payIn, payout, chargeback].flatMap((payment) => (payment ? [payment.id] : [])),
     ),
   );
-  const dfxRows = [
-    ...ownRows.filter((row) => !joins.has(row.uid)),
-    ...[...joins.values()].map((join) => join.row),
-  ];
+  const dfxRows = [...ownRows.filter((row) => !joins.has(row.uid)), ...[...joins.values()].map((join) => join.row)];
   const payouts = unnamedPayouts(chain, dfxRows);
   const payIns = unnamedPayIns(chain, dfxRows);
   const merged = new Set(allDfxRows.map((row) => row.uid));
@@ -977,8 +974,8 @@ function ownSwapRows(
  *    for every kind ({@link unnamedPayouts}).
  *
  * The row of a joined swap names the assets of the wallet (a payment over Lightning moves `Spark:BTC` as well) and the
- * transactions found, and the amount the wallet paid while DFX names none. The rows and payments are ordered by their time and then their id, so the result never depends on
- * the order they are stored in.
+ * transactions found, and the amount the wallet paid while DFX names none. The rows and payments are ordered by their
+ * time and then their id, so the result never depends on the order they are stored in.
  */
 function joinSwaps(
   chain: ReadonlyMap<string, ChainTx>,
@@ -986,9 +983,7 @@ function joinSwaps(
   sparkPayments: readonly StoredSparkPayment[],
   swap: SwapMatch,
 ): Map<string, SwapJoin> {
-  const swaps = [...rows].sort(
-    (a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.uid.localeCompare(b.uid),
-  );
+  const swaps = [...rows].sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.uid.localeCompare(b.uid));
   const payments = [...sparkPayments].sort(
     (a, b) => a.paidAt.getTime() - b.paidAt.getTime() || a.id.localeCompare(b.id),
   );
@@ -1019,7 +1014,9 @@ function joinSwaps(
     }
     return found?.[1];
   };
-  const spark = payments.filter((payment) => payment.status !== 'failed').map((payment) => [payment.id, payment] as const);
+  const spark = payments
+    .filter((payment) => payment.status !== 'failed')
+    .map((payment) => [payment.id, payment] as const);
   for (const join of joins.values()) {
     const { row } = join;
     let tx = chain.get(chainKey(row.inputNetwork ?? '', row.inputTxId ?? ''));

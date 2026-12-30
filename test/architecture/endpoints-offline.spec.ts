@@ -2049,6 +2049,7 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
     submitBody = await storeSignedPayment(dataSource);
     await storeSparkRows(dataSource);
     await storeFiatRows(dataSource);
+    await storeSwapAssets(dataSource);
     await storeReceiptTransaction(dataSource);
     await registerPasskey(signer);
     revokerToken = await registerPasskey(revoked);
@@ -2281,6 +2282,19 @@ async function storeSparkRows(dataSource: DataSource): Promise<void> {
      VALUES ($1, $2, $3, 1000, 'prepared', 1000, 0, 1024, now(), now() + interval '1 hour')`,
     [SPARK_SWAP_SEND, ACCOUNT_ID, VALID_SPARK_ADDRESS],
   );
+}
+
+/** A list of DFX's assets read just now: the coins of the networks of a swap, and more tokens than DFX lists there. */
+async function storeSwapAssets(dataSource: DataSource): Promise<void> {
+  await dataSource.query(
+    `INSERT INTO dfx_swap_asset (dfx_asset_id, blockchain, name, contract_address, buyable, sellable)
+     SELECT n, network, symbol, NULL, true, true
+     FROM (VALUES (1, 'Bitcoin', 'BTC'), (2, 'Lightning', 'BTC'), (3, 'Spark', 'BTC'), (4, 'Ethereum', 'ETH'))
+       AS coin (n, network, symbol)
+     UNION ALL
+     SELECT n, 'Ethereum', 'T' || n, '0x' || lpad(to_hex(n), 40, '0'), true, true FROM generate_series(5, 1000) AS n`,
+  );
+  await dataSource.query(`INSERT INTO dfx_swap_asset_state (read_at) VALUES (now())`);
 }
 
 /**

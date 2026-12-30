@@ -34,6 +34,7 @@ function row(change: Partial<SendRow> = {}): SendRow {
     clientRequestId: '0b9d0b1c-6c1f-4d6e-9d1e-0c5c7b6a5f01',
     fiat: null,
     lnurl: null,
+    dfxSwap: null,
     status: 'prepared',
     package: { type: 'transfer' },
     signContext: { purpose: 'send', leaves: [] },

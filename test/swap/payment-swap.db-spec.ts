@@ -102,7 +102,7 @@ describe('the swap of a payment (Postgres, role wallet_api)', () => {
     expect(await store.salesOfAccount(account, REGTEST, 10)).toEqual(new Map());
   });
 
-  it.each(ACCOUNTS)('gives a speed-up of a swap its swap, a cancellation none (%s account)', async (_label, account) => {
+  it.each(ACCOUNTS)('gives a speed-up the swap, a cancellation none (%s account)', async (_label, account) => {
     await pay('a', { swap: SWAP }, account);
     await pay('1', { replacesTxid: txid('a'), replacementKind: 'speedUp' }, account);
     await pay('2', { replacesTxid: txid('a') }, account);
@@ -133,7 +133,7 @@ describe('the swap of a payment (Postgres, role wallet_api)', () => {
     expect([...(await store.swapsOfAccount(ACCOUNT, REGTEST, 10)).keys()]).toEqual([txid('a')]);
   });
 
-  it.each(ACCOUNTS)('keeps the swap with a Spark send and through its renewal (%s account)', async (_label, account) => {
+  it.each(ACCOUNTS)('keeps the swap with a Spark send and its renewal (%s account)', async (_label, account) => {
     const send = { destination: 'spark1x', amountSats: 5, clientRequestId: null, fiat: null };
     const created = await spark.createSend(account, { ...send, dfxSwap: SWAP }, 10);
     expect(created?.row.dfxSwap).toEqual(SWAP);

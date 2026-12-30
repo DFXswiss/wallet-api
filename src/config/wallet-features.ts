@@ -25,8 +25,10 @@ import { ENVIRONMENT_CONFIGS } from './environments';
 // - `dfxHistory`: the DFX account link and the merged history of chain and DFX business transactions
 //   (`/v1/wallet/dfx-link`, `/v1/wallet/history`; README.md, "DFX history"), and its sync jobs.
 // - `dfxSwap`: the swap of one asset of the wallet into another through DFX. It belongs to no wallet family and does not
-//   depend on `evm`. It has no route of its own: the app offers its swap page exactly while `features.dfxSwap` of
-//   `GET /v1/wallet/config` is `true` (README.md, "Features").
+//   depend on `evm`. It is `GET /v1/wallet/swap/assets` with its sync job (`dfx.swap-assets`), the request field `swap`
+//   of `POST /v1/wallet/bitcoin/:blockchain/prepare` and `POST /v1/wallet/spark/send` with its answers, and the `swap`
+//   entries of the merged history (README.md, "Swap"); while off, the route and the field answer 403
+//   `WalletFeatureDisabled` and everything else is as without the feature.
 // - `emailPasswordLogin`: `POST /v1/wallet/email/prelogin`, `register`, `login` and `password`, a wallet account that
 //   signs in with an e-mail address and a login proof the device derives from the password, instead of a passkey
 //   (README.md, "E-mail login"). Its routes also need `passwordWallet`; while either is off they answer 403

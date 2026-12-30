@@ -432,9 +432,15 @@ field or value of a route that stays on refuses it while off as named below, wit
   family pays it (section "Destination"). It has no sync job and stores nothing.
 - `dfxHistory`: the DFX account link and the merged history (`/v1/wallet/dfx-link`, `/v1/wallet/history`) and their
   sync jobs (section "DFX history").
-- `dfxSwap`: the swap of one asset of the wallet into another through DFX. It belongs to no wallet family and does not
-  depend on `evm`. It has no route of its own: the app offers its swap page exactly while `features.dfxSwap` of
-  `GET /v1/wallet/config` is `true`, and every route of this service answers the same in both positions.
+- `dfxSwap`: the swap of one asset of the wallet into another through DFX (section "Swap"). It belongs to no wallet
+  family and does not depend on `evm`. It is the route `GET /v1/wallet/swap/assets` with its sync job
+  `dfx.swap-assets`, the request field `swap` of `POST /v1/wallet/bitcoin/:blockchain/prepare` and
+  `POST /v1/wallet/spark/send`, the swap in the answers of those payments, and the `swap` entries the merged history
+  makes of them. The app offers its swap page exactly while `features.dfxSwap` of `GET /v1/wallet/config` is `true`.
+  While it is off, the route answers 403 `WalletFeatureDisabled` before any other work, the sync service has no such
+  job, a `swap` in a request answers 403 `WalletFeatureDisabled` and nothing is stored, and every other answer and the
+  history are exactly as without the feature. A payment of a swap made while it was on is sent and followed to its end
+  whatever the switch says; while it is off, it shows as an ordinary payment.
 - `emailPasswordLogin`: `POST /v1/wallet/email/prelogin`, `POST /v1/wallet/email/register`,
   `POST /v1/wallet/email/login` and `POST /v1/wallet/email/password`, a password wallet account that signs in with an
   e-mail address and a password instead of a passkey (section "E-mail login"). The routes also need `passwordWallet`:
@@ -607,6 +613,101 @@ without send and receive until the service supports them: ETH on `Ethereum` (fam
 `PUT /v1/wallet/addresses` from `src/wallet/data/chains.json`, a key space of its own; a test keeps every entry of it
 backed by a mainnet network of the registry with the same name and family.
 
+## Swap
+
+A swap through DFX exchanges one asset of the wallet for another: the app places the order at the DFX API with the DFX
+login (docs/architecture-rule.md), the wallet pays its deposit like any payment, and DFX pays the other asset out to the
+address of the wallet that login belongs to. This service says what can be swapped, keeps the swap with the payment,
+and shows both sides as one entry of the history. The switch is the feature `dfxSwap` (section "Features"); it needs no
+wallet family of its own.
+
+### `GET /v1/wallet/swap/assets`
+
+What the wallet can pay a swap with and what it can receive. The route needs no session, takes no parameter and reads
+only the database. Response 200:
+
+```json
+{
+  "updated": "2026-12-30T10:00:00.000Z",
+  "sources": [
+    { "assetId": "Bitcoin:BTC", "networkId": "Bitcoin", "dfxAssetId": 1, "payment": "bitcoin" },
+    { "assetId": "Spark:BTC", "networkId": "Lightning", "dfxAssetId": 2, "payment": "lightning" }
+  ],
+  "targets": [{ "assetId": "Bitcoin:BTC", "networkId": "Bitcoin", "dfxAssetId": 1, "login": "bitcoin" }]
+}
+```
+
+- A swap is every source with every target of another `assetId`.
+- `assetId` is the id of the asset in section "Assets", `networkId` the network the coins move on, `dfxAssetId` the id
+  of the asset at the DFX API. `Lightning` and `Spark` both move the balance of the Spark wallet, `Spark:BTC`.
+- `payment` says how the wallet pays the deposit: `bitcoin`, `lightning`, `spark` or `evm`.
+- `login` says which kind of wallet address the DFX login needs to receive the asset: `bitcoin`, `spark` or `evm`.
+  `Lightning` is only a source: a payout there needs a DFX login the wallet does not have, and the same balance is
+  received over `Spark`.
+- `updated` is when the sync service last read the list of the DFX API, null before the first time. While it was never
+  read, or read more than 60 minutes ago, both lists are empty.
+
+A source is an asset DFX buys from customers (`sellable` of the DFX API), a target one DFX sells to them (`buyable`),
+each only when it is an asset of the registry (a coin by its symbol, a token by its contract address), the registry
+allows the wallet to send or receive it, and its network is `true` in `networks` of `GET /v1/wallet/config`. The
+registry's `send` and `receive` do not count for `Spark:BTC`, which the Spark routes pay and receive although the
+registry stores it without them. The sync service reads the list from the DFX API of its own environment every five
+minutes (docs/sync-service.md, "Swap assets"); a failed read keeps the last list and its time.
+
+The only error is 403 `WalletFeatureDisabled` while the feature is off.
+
+### The swap of a payment
+
+The app names the swap when it prepares the payment of the deposit: `swap` of `POST prepare` (section "`POST prepare`")
+or of `POST /v1/wallet/spark/send` (section "Spark sends"), an object of exactly these three fields:
+
+| Field           | Type   | Meaning                                                                                                                                                                          |
+| --------------- | ------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `orderUid`      | string | the `uid` of the order as the DFX API answered it, 1 to 64 letters, digits, `_` or `-`                                                                                           |
+| `targetAssetId` | string | the asset the customer receives, an id of the registry (section "Assets") other than the asset the payment pays                                                                  |
+| `targetAmount`  | string | the amount DFX estimated, in units of that asset: a decimal string above zero without a sign or a leading zero, at most 30 digits before the point and 18 after it (`"0.00019"`) |
+
+Anything else (also `null`, a further field, an asset the registry does not hold, or a `swap` together with a `sale`)
+answers 400 `SwapInvalid`, and nothing is stored. While the feature is off, a request with `swap` answers 403
+`WalletFeatureDisabled`. The swap changes nothing of the payment itself. It is stored with the prepared payment
+(`bitcoin_prepared_payment.swap`), copied to the outbox row when the payment is submitted
+(`btc_outgoing_transaction.swap`; a speed-up carries the same swap, a cancellation none), or stored with the Spark send
+(`spark_send_request.swap`; migration `1799512000000-DfxSwap`). While the feature is on, it is answered wherever the
+payment appears:
+
+- `POST account`: `swap` of each row of `outgoing` and of `unresolvedPayment` (null for another payment), and of each
+  row of `history` that is a transaction of such a payment (absent on other rows).
+- Every answer of a Spark send: `dfxSwap` (null for another send). It is not called `swap` there because `swap` of a
+  Spark send is its leaf swap (section "Spark sends").
+- The merged history, as one entry of the kind `swap` (next section).
+
+While the feature is off, these fields are absent.
+
+### A swap in the history
+
+While the features `dfxSwap` and `dfxHistory` are both on, the payment of a swap is an entry of the kind `swap` from the
+first second, never a `send`, and stays one entry until its end:
+
+| `state`      | When                                                                              | `legs`                                                                                                   |
+| ------------ | --------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| `pending`    | the Bitcoin payment waits for a block, or the Spark payment is not completed      | the coins paid `out`, and `targetAmount` `in` with `estimated: true`                                     |
+| `processing` | the payment is made and DFX has not finished                                      | the same, with DFX's amount instead of the estimate once DFX names one                                   |
+| `completed`  | DFX paid out                                                                      | the coins paid `out` and the coins received `in`, both as DFX names them                                 |
+| `failed`     | the payment failed, or DFX stopped the swap                                       | what was paid and what came back; a payment that failed before anything moved shows no leg               |
+| `returned`   | DFX sent the deposit back                                                         | the coins paid `out` and what came back `in`                                                             |
+
+DFX's transaction and the payment are joined by the order (`orderUid`), for Lightning also by the payment hash and for
+Spark by the id of the transfer, so the deposit has no entry of its own next to the swap. The payout and the returned
+deposit belong to the entry as well: on a chain by the transaction DFX names, on Spark by the id of the transfer. For
+that, a swap that pays to or from the account's Spark wallet counts as the wallet's (section "DFX history", "Which DFX
+transactions are the wallet's"); the wallet is recognised by the identity key in the Spark address, and only for swaps.
+Until DFX names the swap, the entry has the id of its payment (`c-…` or `s-…`), afterwards `d-<uid>`, unless the ids
+are opaque (section "History ids"). A Spark or Lightning payment is no chain transaction: it is not in `chainTxIds`, the
+detail names it as `spark`.
+
+Without a DFX link (section "DFX history") this service never learns what became of the swap: its entry stays
+`processing`, and the payout is a `receive` of its own.
+
 ## Spark
 
 The Breez SDK runs in the sync service; the device only signs ([docs/spark-spike.md](docs/spark-spike.md)). These
@@ -739,6 +840,12 @@ both are optional. Both at once answer 400 `SparkAmountConflict`. The JSON type 
 holds is checked by the service (400 `SparkAmountInvalid`). The checks run in this order: both amounts, the shape of
 `amountFiat`, the destination, the amount a Spark address needs, the request id, the expiry of the invoice, the price.
 
+**A send that pays a swap.** The optional field `swap` names the swap through DFX whose deposit the send pays (section
+"Swap", "The swap of a payment"). It is checked after the shape of `amountFiat` and before the destination: 400
+`SwapInvalid`. While the feature `dfxSwap` is off, a request with it answers 403 `WalletFeatureDisabled` before the
+checks above. A request with a known `clientRequestId` and another `swap` than that send's (or one of the two without)
+answers 409 `SparkRequestIdConflict`. While the feature is on, every answer of a send carries `dfxSwap`, the swap or null.
+
 **A send of an LNURL lookup** ([docs/spark-scan-to-pay.md](docs/spark-scan-to-pay.md)). With `lookupId`
 the destination is the invoice of the lookup's offer, which must be `status` `invoice`: 404 `LnurlLookupNotFound`, 409
 `LnurlLookupNotReady` while it is pending or waits for an amount, 409 `LnurlLookupFailed` for a failed lookup (an
@@ -822,7 +929,8 @@ as long as no other send holds the invoice.
 }
 ```
 
-Every field is always present; one without a value is `null`.
+Every field is always present; one without a value is `null`. While the feature `dfxSwap` is on, the answer also has
+`dfxSwap` (section "Swap").
 
 | Field              | Type            | Meaning                                                                                                                                                                                                                                                                                                                                     |
 | ------------------ | --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -2318,9 +2426,10 @@ Errors:
 - 400 `BadRequest`: a required field missing or of the wrong JSON type (`addresses` not an array of strings;
   `changeAddress`, `destination`, or `amount` not a string; `feeRate` not a string; `feeRateSatPerVb` not a number;
   `rbf`, `includeUnconfirmed`, `allowOwnDestination`, or `bip32Derivation` not a boolean). An optional field sent as
-  `null` is of the wrong JSON type too. Not `sale`: every shape of it, `null` included, is checked by the service
-  (`SaleInvalid` below).
-- 403 `WalletFeatureDisabled`: `bip32Derivation: true` while the feature `hardwareWallets` is off.
+  `null` is of the wrong JSON type too. Not `sale` and `swap`: every shape of them, `null` included, is checked by the
+  service (`SaleInvalid` and `SwapInvalid` below).
+- 403 `WalletFeatureDisabled`: `bip32Derivation: true` while the feature `hardwareWallets` is off, or `swap` (whatever
+  it holds) while the feature `dfxSwap` is off; nothing is stored.
 - 400 `AddressInvalid`: `addresses` empty, more than 50, or with an entry that is not P2WPKH on the network; a
   `changeAddress` that is not P2WPKH on the network.
 - 400 `DestinationInvalid`: `destination` is no address of a supported type (including a wrong length).
@@ -2334,6 +2443,9 @@ Errors:
   three capital letters, an `amount` above zero with at most 2 decimals as a string, and an optional `payoutAccount`
   that is null or masked as section "Sales" says (no other key). Checked with the other 400 checks, before anything is
   read; nothing is stored.
+- 400 `SwapInvalid`: `swap` is present (also `null`) but not as section "Swap", "The swap of a payment", says, names an
+  asset the registry does not hold or the paid coin itself, or comes together with a `sale`. Checked after `sale`;
+  nothing is stored.
 - 400 `AddressesOfSeveralWallets`: `addresses` belong to more than one wallet of the account (the DFX Web Wallet's own wallet and
   an imported seed, or two imported seeds; an address derived from a descriptor of an imported seed of this account
   belongs to that import, a fixed address of a private-key wallet of the account to that wallet, any other to the
@@ -4340,8 +4452,10 @@ the `network` fee; a failed payment moved nothing and shows no leg and no fee. T
 `spark`: `{ paymentId, method, invoice, address, description }` with the invoice the SDK reports, else the one the
 account's send named, and the Spark address a send went to, as the payment list names them. An account with a Spark
 payment has a history, and a payment the sync service stores or changes after the last match makes the account due.
-While the family is off, `spark_payment` is not read and the history is the same as without it. No DFX business
-transaction names a Spark payment today, so none is merged into a DFX entry.
+While the family is off, `spark_payment` is not read and the history is the same as without it. A payment of a swap
+through DFX, and the payout or the returned deposit of one, is part of the entry of the swap instead while the feature
+`dfxSwap` is on (section "Swap", "A swap in the history"); no other DFX business transaction is merged with a Spark
+payment.
 
 Every wallet has this history, with or without a registered descriptor. The chain transactions are those of the
 account's addresses, the same address set the portfolio values (`accountAddressesSql`,
@@ -4402,7 +4516,8 @@ fiatLegs: [{ currency, amount, direction }], chainTxIds: [{ networkId, txId }], 
   other entry. 404
   `HistoryEntryNotFound`, also for another account's id, and while `opaqueHistoryIds` is on for every id that is not
   an opaque id of the account (the old forms `d-`, `c-`, `f-` included). On the entry of a sale the wallet paid
-  (section "Sales") also `payoutAccount`, and its fiat leg may carry `estimated: true`.
+  (section "Sales") also `payoutAccount`, and its fiat leg may carry `estimated: true`; so may the `in` leg of a swap
+  (section "Swap").
 
 ### Sales
 

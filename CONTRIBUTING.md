@@ -224,7 +224,8 @@ exception); each job starts its own Postgres server:
   its routes, and the migrations `1798800000000-PortfolioHistory` and `1799120000000-PortfolioFiatHolding`), of the
   DFX history (its sync jobs, its routes, and the migrations `1798950000000-DfxHistory`,
   `1799130000000-HistoryPayoutKind` and `1799180000000-DfxTransactionAddress`) with its business receipts and
-  CoinTracking export, of the wallets of an account
+  CoinTracking export, of the swap through DFX (its route and sync job, the swap of a payment, and the migration
+  `1799512000000-DfxSwap`), of the wallets of an account
   (routes, the shared plaintext detector, and the migration `1799010000000-WalletManagement`), and of the fiat balances
   (their sync jobs, the route, and the migration `1799100000000-FiatBalance`), of the reload secret of a session (the
   route, the migration `1799140000000-SessionReloadSecret`, and its idle limit with the migration
@@ -1426,7 +1427,9 @@ and where it stands:
    `test/send/ultra.controller.spec.ts` and `test/business-receipts/business-receipt-http.spec.ts` for
    `opaqueHistoryIds`, `test/send/transaction-confirmation.spec.ts` for `transactionPasskeyConfirmation`,
    `test/email-login/email-login.controller.spec.ts` for `emailPasswordLogin` with `passwordWallet`, which its routes
-   need as well, `test/spark/spark-lightning-address-http.spec.ts` for `lightningAddress`). Deviation: an e-mail account
+   need as well, `test/spark/spark-lightning-address-http.spec.ts` for `lightningAddress`, `test/swap/`,
+   `test/send/bitcoin-swap.service.spec.ts`, `test/spark/spark-service.spec.ts`, `test/sync/dfx/swap-assets.spec.ts`
+   and `test/sync/dfx/swap-history.db-spec.ts` for `dfxSwap`). Deviation: an e-mail account
    (`emailPasswordLogin`) created while the feature was on
    keeps, while `emailPasswordLogin` is off, its sessions, its seed routes (`GET/POST /v1/wallet/seed`), every other
    account route and its payment confirmation (`EmailConfirmations`, which reads neither `emailPasswordLogin` nor
@@ -1476,8 +1479,12 @@ and where it stands:
    (`BitcoinFamilyGuard`), the session check (which reads the session from the database), the JSON type check, and the
    prepare budget (429 `PrepareRateLimited`); it comes before every check of the service and before any database
    access of the route's own logic (README.md, "Features"), because the route itself must keep working without the
-   field. Recommendation: keep it so; a request
-   field cannot be refused before the route that carries it. Deviation: `customFeeRate` refuses no route and no
+   field. The same holds for the field `swap` of `POST prepare` and `POST /v1/wallet/spark/send` (`dfxSwap`): while it
+   is off, a request with it is refused after what the route does before its service runs and before every check of the
+   service, and nothing is stored (README.md, "Swap"). A payment of a swap stored while `dfxSwap` was on is sent and
+   followed to its end while it is off, and then shows as an ordinary payment. Recommendation: keep it so; a request
+   field cannot be refused before the route that carries it, and switching the feature off must not stop a payment
+   already made. Deviation: `customFeeRate` refuses no route and no
    field: it changes the answers of two routes that stay on, `custom` of `GET fees` and the check of
    `feeRateSatPerVb` in `POST prepare` (422 `FeeRateOutOfRange`, `feeRateLimits`), and while it is off both answer
    exactly as before the feature (README.md, "Features"; `test/custom-fee-rate.spec.ts` tests both positions).
@@ -1595,7 +1602,7 @@ Interpretation (the owner may correct it):
   API: the Bitcoin indexes and nodes (Electrum), the price source and the price proxy (DFXswiss/pricing-proxy, a company
   service that fronts the real price source, which is why it counts as an external provider here), the Spark SDK and
   its operators, the lookup servers (LNURL, ENS), and every outbound integration added later.
-- The DFX API of the same environment (the DFX history and the fiat balances, `SYNC_DFX_API_URL`) is an internal service
+- The DFX API of the same environment (the DFX history, the fiat balances and the swap assets, `SYNC_DFX_API_URL`) is an internal service
   of the environment, not an external provider: on Develop and Staging this service talks to that environment's
   instance, never to a mock of it and never to the production instance. The providers behind it are covered by the API
   under the same rule. The test suites of this repository keep stubbing it.
@@ -1644,7 +1651,8 @@ request that added this section changed no behaviour):
 - Deviation: while `dfxHistory` is on, the DFX link job runs only while `SYNC_DFX_API_URL` and `SYNC_DFX_CREDENTIAL_KEY`
   are both set (with neither, the sync service only warns; with one of them, it does not start), and any `https` origin
   is accepted in every environment (`src/sync/dfx/dfx-config.ts`), so nothing refuses the production origin on Develop
-  or Staging. Recommendation: refuse the production origin outside `prd`.
+  or Staging. The job of the swap assets (while `dfxSwap` is on) needs only `SYNC_DFX_API_URL`, with the same rule; the
+  service warns without it. Recommendation: refuse the production origin outside `prd`.
 - Partly met: the Bitcoin tests of `test:sync` run against an Electrum mock (`test/sync/support/electrum-mock.ts`), and
   the tests of the DFX clients stub the DFX API. Whether every outbound client is mocked in every suite has not been
   checked.

@@ -65,7 +65,7 @@ Only wallet-api broadcasts, so a payment wallet-api never received cannot be on 
 is known to the service. While an account has a `queued` payment on a blockchain:
 
 - `POST prepare` answers 409 `PaymentUnresolved` with the queued payment's `prepareId` (and `Retry-After: 5`); the bank
-  sale of the app prepares through the same route.
+  sale and the Bitcoin deposit of a swap (README.md, "Swap") prepare through the same route.
 - `POST submit` of another prepared payment answers the same. A repeat submit of the queued payment itself answers its
   status.
 - `POST account` names it in `unresolvedPayment`, and so does `POST /v1/wallet/ultra/:blockchain/account`.

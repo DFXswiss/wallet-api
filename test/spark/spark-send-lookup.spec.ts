@@ -59,6 +59,7 @@ function sendRow(overrides: Partial<SendRow> = {}): SendRow {
     clientRequestId: null,
     fiat: null,
     lnurl: null,
+    dfxSwap: null,
     status: 'prepared',
     package: { type: 'transfer' },
     signContext: null,

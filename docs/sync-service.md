@@ -44,7 +44,8 @@ The DFX history (below) follows the same split: wallet-api writes `dfx_link` (li
 its sync columns and the credential's deletion, and only the sync service writes `dfx_transaction`,
 `wallet_history_entry`, and `wallet_history_state` (`test/sync/dfx/dfx-history.db-spec.ts` checks the grants). The
 fiat balances (`fiat_sync_state`, `fiat_balance`, `fiat_balance_movement`) are written only by the sync service and
-read by wallet-api (`test/sync/dfx/dfx-fiat.db-spec.ts`).
+read by wallet-api (`test/sync/dfx/dfx-fiat.db-spec.ts`). So are the assets of the swap through DFX (`dfx_swap_asset`,
+`dfx_swap_asset_state`, section "Swap assets"; `test/sync/dfx-swap-migration.db-spec.ts`).
 
 The sync service also deletes expired requested addresses (`btc_watched_address` without descriptor) and their
 expired requests (`btc_address_request`), except those of a wallet's fixed addresses (`account_wallet_address`, which it
@@ -1310,6 +1311,13 @@ again.
   job and the fiat balance store `FOR UPDATE`, so they never wait for each other in the opposite order. A fiat store
   that comes during a match waits for it and then marks the account due. While either feature is off, the match does
   not read the movements and the history is the same as without them.
+- **Swaps.** While the feature `dfxSwap` is on, a match also reads the swap an outgoing Bitcoin payment or a Spark send
+  names (`btc_outgoing_transaction.swap`, `spark_send_request.swap`), the payment hash of the Lightning payments, and
+  the identity key of the account's Spark wallet (`spark_session`), and makes one entry of each swap (README.md, "A swap
+  in the history"). An account is then also due when a Spark send with a swap was written after the last match, so the
+  entry does not wait for the next change of the payment. While it is off, none of this is read and the history is the
+  same as without it; `dfx.links` stores the order of a DFX transaction (`dfx_transaction.order_uid`) whatever the
+  switch says.
 - **Backlog.** A run matches at most 50 accounts (`MATCH_BATCH`). Accounts due for a change come before the periodic
   rematches, so a backlog of those never delays a change; with more accounts due than a run matches, the job runs
   again right after a run that matched at least one account instead of waiting for its interval. A run in which every
@@ -1317,6 +1325,20 @@ again.
 - **What the DFX API receives.** The credential of one account and nothing else of the account; the requests follow no
   redirect and have a time limit (30 s) and a size limit (16 MiB). The fiat balance requests send the same credential
   and, for the history, the currency, the start time, and the page size (15 s, 1 MiB; section "Fiat balances").
+
+## Swap assets
+
+The swap part (`src/sync/dfx/dfx-swap.module.ts`, README.md "Swap") has one job, `dfx.swap-assets` (every 5 minutes). It
+exists only while the feature `dfxSwap` of the environment is on; while it is off the part reads no variable and logs
+nothing. It needs `SYNC_DFX_API_URL` alone (section "DFX history"), so it reads the DFX API of the same environment;
+without the variable the service warns once and has no such job.
+
+- **Source.** `GET /v1/asset?blockchains=…` of the DFX API, its public asset list, for the networks a swap can use
+  (`src/swap/swap-networks.ts`). The request carries no credential and nothing of an account, follows no redirect, and
+  has a time limit (15 s) and a size limit (4 MiB).
+- **Store.** One transaction replaces `dfx_swap_asset` and sets `dfx_swap_asset_state.read_at`. An answer with a
+  malformed asset of these networks, another status than 200, or no answer fails the run and stores nothing: the last
+  list stays with its time, and `GET /v1/wallet/swap/assets` answers empty lists once it is older than 60 minutes.
 
 ## Waystone regtest node
 
@@ -1534,8 +1556,9 @@ a database: they are heavy suites of `.github/workflows/wallet-api-heavy.yml`, s
   portfolio (its sync job in `src/sync/portfolio/`, its routes in `src/portfolio/`, the migration
   `1798800000000-PortfolioHistory`, tests in `test/portfolio/`), the DFX history routes (`src/dfx-history/`, the
   migration `1798950000000-DfxHistory`, tests in `test/dfx-history/`; its sync side is under `src/sync/dfx/`, tests in
-  `test/sync/dfx/`), and the fiat balances (`src/fiat/`, the migration `1799100000000-FiatBalance`, tests in
-  `test/fiat/` and `test/sync/dfx/`). It also runs the passkey database tests (`test/passkey/`), which are not counted
+  `test/sync/dfx/`), the fiat balances (`src/fiat/`, the migration `1799100000000-FiatBalance`, tests in
+  `test/fiat/` and `test/sync/dfx/`), and the swap through DFX (`src/swap/`, the migration `1799512000000-DfxSwap`,
+  tests in `test/swap/` and `test/sync/dfx/`). It also runs the passkey database tests (`test/passkey/`), which are not counted
   in its coverage. It needs a Postgres server of its own: the tests wipe the database of `SYNC_TEST_DATABASE_URL` and
   drop and recreate the roles `wallet_api` and `wallet_sync` (roles belong to the server). Its user must be a
   superuser:
