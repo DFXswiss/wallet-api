@@ -2,7 +2,6 @@ import { bech32m } from '@scure/base';
 import {
   Bytes,
   WAYSCRIPT_LEAF_VERSION,
-  concatBytes,
   leafHash,
   p2mrAddress,
   p2mrOutput,
