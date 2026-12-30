@@ -557,7 +557,8 @@ of it for the chart, so that `GET /v1/wallet/portfolio` and `GET /v1/wallet/port
 job, the tables stay as they are, and the routes answer 403. It reads only the database: the Bitcoin rows the chain
 sync keeps and the prices of the price jobs. `SYNC_PORTFOLIO_INTERVAL_SECONDS` (optional, 5 to 30, default 30) is
 the pause between two runs of the job `portfolio`; at most 30, because the routes answer an account `stale` after 2
-minutes without a look of the job, which allows four missed runs.
+minutes without a look of the job, which allows four missed runs. The job also runs at once when the first balance of an
+account's Spark wallet is stored ("Order of work" below), since the total of a new wallet is unknown until then.
 
 Tables (migration `1798800000000-PortfolioHistory`; only the sync service writes them, wallet-api reads them):
 
@@ -846,9 +847,13 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
   stored as short codes, never as SDK text. The database listener runs `spark.sessions` on `spark_session` and
   `spark.requests` on `spark_receive` and `spark_send`.
 - **Order of work.** Each wallet has one queue and runs one piece of work at a time; a running piece, a claim
-  included, is never interrupted (`nextWork` in `spark-wallets.ts`). Receives, the prepare, swap and publish of sends,
-  and the register of the Lightning address run in the order they were queued, before a sync that waits, whether the
-  open of the wallet or `spark.sync` queued it. A sync also waits while a package of the wallet waits for its signature, or a prepared swap for its
+  included, is never interrupted (`nextWork` in `spark-wallets.ts`). Receives and the prepare, swap and publish of sends
+  run in the order they were queued, before a sync that waits, whether the
+  open of the wallet or `spark.sync` queued it. The register of the Lightning address runs last, only when nothing else
+  waits, and is queued only once a sync of the open wallet stored the balance (or its claim met a named refusal): it
+  waits for a signature for up to `SPARK_SIGN_TIMEOUT_SECONDS` when the device has left, and the first balance, without
+  which the total of a new wallet is `syncing`, never waits behind it. Once the first balance ever of an account is
+  stored, the job `portfolio` runs at once. A sync also waits while a package of the wallet waits for its signature, or a prepared swap for its
   confirmation, at most 30 seconds after its prepare, or after the swap that stored the package of a confirmed swap
   (`SPARK_SYNC_WAIT_MS`); it starts right after the publish of
   that package, or in the first run of `spark.requests` after that wait. A sync waits at most 30 seconds from when

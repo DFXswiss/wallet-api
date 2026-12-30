@@ -10,6 +10,7 @@ import {
   walletsConfig,
 } from '../../../src/sync/spark/spark-module';
 import { lnurlDomainOf } from '../../../src/sync/spark/spark-config';
+import { PORTFOLIO_JOB } from '../../../src/sync/portfolio/portfolio.module';
 import { type SyncContext, runFromProcess } from '../../../src/sync/sync-app';
 import { SyncMetrics } from '../../../src/sync/metrics';
 import { withSwitchesAsync } from '../../environment-switches.fixtures';
@@ -336,6 +337,44 @@ describe('Spark module of the sync service', () => {
       expect(names).toEqual(expect.arrayContaining([SPARK_JOBS.sessions, SPARK_JOBS.sync, SPARK_JOBS.requests]));
       await module.stop?.();
     });
+  });
+
+  it('runs the portfolio job once the first balance of a new wallet is stored', async () => {
+    const identity = `02${'aa'.repeat(32)}`;
+    const db = new RecordingDb((sql) => {
+      if (sql.includes('FROM "spark_session"')) {
+        return [{ wallet_account_id: '00000000-0000-4000-8000-0000000000a1', identity_public_key: identity }];
+      }
+      return sql.includes('INSERT INTO "spark_wallet_state"') ? [{ first_balance: sql.includes('RETURNING') }] : [];
+    });
+    const sdk = {
+      getInfo: async () => ({ identityPubkey: identity, balanceSats: 0n }),
+      updateUserSettings: async () => undefined,
+      syncWallet: async () => ({}),
+      listPayments: async () => ({ payments: [] }),
+      disconnect: async () => undefined,
+    };
+    const builder: Record<string, () => unknown> = { build: async () => sdk, withDefaultStorage: async () => builder };
+    for (const method of ['withChainService', 'withFiatService', 'withLnurlClient']) {
+      builder[method] = () => builder;
+    }
+    const sdkModule = {
+      defaultServerConfig: (network: string) => ({ network }),
+      SdkBuilder: { newWithSigner: () => builder },
+    };
+    const triggered: string[] = [];
+    const module = await sparkModule({
+      loader: { load: async () => sdkModule } as unknown as SparkSdkLoader,
+      sparkEnabled: () => true,
+      lightningAddressEnabled: () => false,
+    })(context(db, triggered));
+    try {
+      await module.jobs.find((job) => job.name === SPARK_JOBS.sessions)?.run();
+      await pollUntil(() => triggered.length > 0);
+      expect(triggered).toEqual([PORTFOLIO_JOB]);
+    } finally {
+      await module.stop?.();
+    }
   });
 
   it('wakes the jobs and the waiting signer calls on the notifications of wallet-api', async () => {

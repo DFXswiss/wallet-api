@@ -23,6 +23,13 @@ describe('SparkSyncStore (statements; the grants are checked in spark.db-spec.ts
     ]);
   });
 
+  it.each([true, false])('answers whether the balance is the first one of the account: %p', async (first) => {
+    const db = new RecordingDb(() => [{ first_balance: first }]);
+    await expect(new SparkSyncStore(db).setWalletState(ACCOUNT, { status: 'ready', balanceSats: 0 })).resolves.toBe(
+      first,
+    );
+  });
+
   it('upserts payments one by one', async () => {
     const db = new RecordingDb();
     const paidAt = new Date(0);
