@@ -277,9 +277,9 @@ describe('DFX history on the database', () => {
         `INSERT INTO "wallet_history_entry" ("wallet_account_id", "id", "kind", "state", "time", "entry", "detail")
          VALUES ($1, 'c-1', 'send', 'pending', '2026-12-02T10:00:00Z', $2, '{}'),
                 ($1, 'c-2', 'send', 'pending', '2026-12-01T10:00:00Z', $3, $4)`,
-        [G, entry('c-1'), entry('c-2'), JSON.stringify({ rates: {}, fees: 'none', chainTransactions: 1, spark: 'x' })],
+        [G, entry('c-1'), entry('c-2'), JSON.stringify({ rates: {}, fees: 'none', chainTransactions: 1 })],
       );
-      const empty = { rates: [], fees: [], chainTransactions: [], spark: null };
+      const empty = { rates: [], fees: [], chainTransactions: [] };
       expect(await store.page(G, null, 10)).toEqual({
         entries: [{ id: 'c-1' }, { id: 'c-2' }],
         networkParts: [empty, empty],
