@@ -1,4 +1,4 @@
-import { HttpException, Inject, Injectable, Optional } from '@nestjs/common';
+import { HttpException, Injectable, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { randomInt } from 'node:crypto';
 import { walletError, WalletErrors } from '../common/wallet-error';
@@ -139,11 +139,6 @@ export const MAX_OUTGOING_IN_VIEW = 50;
  */
 export const MAX_SALES_IN_VIEW = 1000;
 
-/** How long submit waits on the database for the broadcaster's first result, and how often it looks. */
-export type SubmitTiming = { waitMs: number; pollMs: number };
-export const SUBMIT_TIMING = Symbol('SUBMIT_TIMING');
-export const DEFAULT_SUBMIT_TIMING: SubmitTiming = { waitMs: 5_000, pollMs: 100 };
-
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** A txid as the outbox stores it: 64 lowercase hex characters. */
@@ -156,8 +151,6 @@ type SpentInput = { txid: string; vout: number; value: number; script: Uint8Arra
 type PreviousTransactions = Map<string, ParsedTransaction>;
 
 export type SubmitResult = { httpStatus: 200 | 202; body: BitcoinSubmitResponseDto };
-
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** `max`, or an integer number of sats from 1 to 21 million BTC. Throws 400 `AmountInvalid`. */
 export function parseAmount(raw: unknown): number | 'max' {
@@ -492,21 +485,16 @@ export function outgoingView(row: OutgoingRow, cancelEnabled = false, speedUpEna
  */
 @Injectable()
 export class BitcoinSendService {
-  private readonly timing: SubmitTiming;
-
   constructor(
     private readonly config: ConfigService,
     private readonly store: BitcoinSendStore,
-    @Optional() @Inject(SUBMIT_TIMING) timing?: SubmitTiming,
     // Required by the application (WalletConfigModule provides it); a service built without it has every feature off.
     private readonly features?: WalletFeatures,
     // The stored prices for `fiat` of prepare (feature `fiatValues`, PricesModule provides it); without it no `fiat`.
     @Optional() private readonly prices?: PriceValueService,
     // The check of a transaction confirmation (feature `transactionPasskeyConfirmation`, BitcoinModule provides it).
     @Optional() private readonly confirmationCheck?: TransactionConfirmations,
-  ) {
-    this.timing = timing ?? DEFAULT_SUBMIT_TIMING;
-  }
+  ) {}
 
   private get environment(): string | undefined {
     return this.config.get<string>('ENVIRONMENT');
@@ -768,9 +756,10 @@ export class BitcoinSendService {
 
   /**
    * Checks the signed transaction against the prepared payment and queues it for the broadcaster (one database
-   * transaction, under the spend lock). Then waits up to {@link DEFAULT_SUBMIT_TIMING} on the database for the
-   * broadcaster's first result: 200 `broadcast` (or `confirmed`), 202 `queued`, 422 `BroadcastRejected`, 502
-   * `BroadcastFailed`. A repeated submit of the same payment answers the status of the queued row. Without a signed
+   * transaction, under the spend lock). Then answers with the status of the stored row and never waits for the
+   * broadcaster (docs/100-ms-rule.md): 202 `queued` for the payment it queued, whose result the client follows in
+   * `outgoing` of the account; 200 `broadcast` (or `confirmed`), 422 `BroadcastRejected`, 502 `BroadcastFailed` once
+   * the broadcaster stored it. A repeated submit of the same payment answers the status of its row. Without a signed
    * transaction ({@link outcome}) it answers the stored outcome of the prepared payment. Another queued payment of the
    * account answers 409 `PaymentUnresolved`; an input from an out-of-date version of a payment (a replacement of it is
    * out) 410 `PrepareExpired`.
@@ -1750,12 +1739,12 @@ export class BitcoinSendService {
   }
 
   /**
-   * Waits for the broadcaster's first result, then maps the row to the answer of submit; the DFX Ultra submit
+   * Reads the payment's outgoing row once and maps it to the answer of submit; the DFX Ultra submit
    * (`src/bitcoin/ultra/`) answers the same way. Called only for a submitted payment: one without a row was sent before
    * the outbox existed and is answered as broadcast.
    */
   async answer(blockchain: string, record: PreparedRow, alreadySubmitted: boolean): Promise<SubmitResult> {
-    const row = await this.waitForResult(blockchain, record);
+    const row = await this.store.outgoingOfPrepare(blockchain, record.id, record.walletAccountId);
     if (!row) {
       return {
         httpStatus: 200,
@@ -1781,21 +1770,6 @@ export class BitcoinSendService {
       httpStatus: status === 'queued' ? 202 : 200,
       body: { txid: record.txid, prepareId: record.id, status, alreadySubmitted },
     };
-  }
-
-  /**
-   * Reads the prepared payment's outgoing row until the broadcaster has tried it once (or it is final), at most for
-   * the wait time. The row of a transaction that is still queued after that is answered as it is.
-   */
-  private async waitForResult(blockchain: string, record: PreparedRow): Promise<OutgoingRow | undefined> {
-    const deadline = Date.now() + this.timing.waitMs;
-    for (;;) {
-      const row = await this.store.outgoingOfPrepare(blockchain, record.id, record.walletAccountId);
-      if (!row || row.status !== 'queued' || row.attempts > 0 || Date.now() >= deadline) {
-        return row;
-      }
-      await sleep(Math.min(this.timing.pollMs, Math.max(0, deadline - Date.now())));
-    }
   }
 
   /** 503 `ChainSyncStale` while the sync service has no current tip or its index lags behind its node. */
