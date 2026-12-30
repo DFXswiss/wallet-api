@@ -11,6 +11,7 @@ import {
 import { switchesOf } from '../config';
 import { Queryable, SyncDatabase } from '../database';
 import type { SyncLogger } from '../logger';
+import { PORTFOLIO_JOB } from '../portfolio/portfolio.module';
 import type { SyncModuleFactory } from '../sync-app';
 import { CheckStorage } from './check-storage';
 import { ClaimFetch, OperatorClaimLeaves, SessionStorage, claimOperators } from './claim-leaves';
@@ -203,6 +204,8 @@ export function sparkModule(deps: SparkModuleDependencies = { loader: new SparkS
       addresses,
       networks,
       leafKeys: new StoredLeafKeys(leafKeyStore, log),
+      // The Spark part of a new wallet's total is known now: computed at once, not at the next interval of the job.
+      firstBalanceStored: () => trigger(PORTFOLIO_JOB),
     });
     const listener = new DatabaseListener(
       config.databaseUrl,

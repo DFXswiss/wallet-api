@@ -153,6 +153,7 @@ function setup(
     addresses?: SparkAddresses;
     /** The switches of the networks Spark and Lightning; absent: both run. */
     networks?: { spark: boolean; lightning: boolean };
+    firstBalanceStored?: () => void;
     /** True: the wallets are given no clock and use their own, as in production. */
     ownClock?: boolean;
   } = {},
@@ -262,6 +263,7 @@ function setup(
       ...(options.lightningAddress ? { lightningAddress: options.lightningAddress } : {}),
     },
     addresses: options.addresses,
+    firstBalanceStored: options.firstBalanceStored,
     ...(options.networks ? { networks: options.networks } : {}),
     loader: loader as unknown as SparkSdkLoader,
     bridge: bridge as unknown as SignBridge,
@@ -3329,6 +3331,42 @@ describe('SparkWallets jobs', () => {
       expect(store.prepareSend.mock.calls.map((call) => call[0])).toEqual(['s1', 's2']);
     });
 
+    it('registers the Lightning address only when nothing else waits: after the store step and a held sync', async () => {
+      const addresses = { run: jest.fn(async () => undefined) };
+      const { wallets, store, sdk, clock } = await synced({
+        lightningAddress: { domain: 'dfx.swiss', serverAddress: '10.0.3.7' },
+        addresses: addresses as unknown as SparkAddresses,
+      });
+      const claim = deferred();
+      sdk.syncWallet.mockImplementationOnce(async () => {
+        await claim.promise;
+        return {};
+      });
+      await wallets.syncAll();
+      await flush();
+      // Queued during the claim: the register, then a send.
+      await wallets.addresses();
+      store.openSends.mockResolvedValueOnce([requested('s1', 'spark1x', 1000)]);
+      await wallets.requests();
+      claim.resolve();
+      await wallets.idle();
+      order(store.prepareSend, store.settleSends);
+      order(store.settleSends, addresses.run);
+      // The package of s1 waits for its signature and holds the next sync: the register waits behind both.
+      addresses.run.mockClear();
+      sdk.syncWallet.mockClear();
+      await wallets.syncAll();
+      await wallets.addresses();
+      await wallets.idle();
+      expect(sdk.syncWallet).not.toHaveBeenCalled();
+      expect(addresses.run).not.toHaveBeenCalled();
+      clock.now += SPARK_SYNC_WAIT_MS;
+      await wallets.requests();
+      await wallets.idle();
+      order(sdk.syncWallet, addresses.run);
+      expect(addresses.run).toHaveBeenCalledTimes(1);
+    });
+
     it('keeps the refusal of a claim for what the sync stores after a send ran in between', async () => {
       const { wallets, store, sdk } = await synced();
       const claim = deferred();
@@ -3682,6 +3720,88 @@ describe('SparkWallets: the job spark.address (docs/lightning-address.md, sectio
     await wallets.syncAll();
     await wallets.idle();
     expect(labels.map((label) => label.job.job)).toEqual(['claim']);
+  });
+
+  /** Lets queued work run as far as it can without waiting for work that hangs. */
+  const flush = async () => {
+    for (let turn = 0; turn < 10; turn++) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+  };
+
+  // Regression: the register, queued while the first sync claimed, ran before that sync stored the balance. A device that
+  // left meanwhile kept it waiting for SPARK_SIGN_TIMEOUT_SECONDS, and the new wallet's total stayed syncing for as long.
+  it('stores the first balance of a new wallet while the device leaves the register unanswered', async () => {
+    const unanswered = deferred();
+    const addresses = { run: jest.fn(() => unanswered.promise) };
+    const firstBalanceStored = jest.fn();
+    const { wallets, store, sdks } = setup({
+      lightningAddress: LIGHTNING,
+      addresses: addresses as unknown as SparkAddresses,
+      firstBalanceStored,
+    });
+    // The job runs as early as it can: while the open stores `ready`, before the sync of the open is queued.
+    const ready = deferred();
+    store.setWalletState.mockImplementation(async (_account: string, state) => {
+      if (state.status === 'ready' && state.balanceSats === undefined) {
+        await ready.promise;
+      }
+      return state.balanceSats !== undefined;
+    });
+    const sdk = sdks.get(ID_A) as FakeSdk;
+    const claim = deferred();
+    sdk.syncWallet.mockImplementationOnce(async () => {
+      await claim.promise;
+      return {};
+    });
+    await wallets.reconcile();
+    await flush();
+    expect(wallets.openAccounts).toEqual([A]);
+    await wallets.addresses();
+    ready.resolve();
+    await flush();
+    expect(sdk.syncWallet).toHaveBeenCalledTimes(1);
+    expect(addresses.run).not.toHaveBeenCalled();
+    claim.resolve();
+    await flush();
+    expect(store.setWalletState).toHaveBeenLastCalledWith(A, { status: 'ready', balanceSats: 2500 });
+    expect(firstBalanceStored).toHaveBeenCalledTimes(1);
+    // Then the register runs; it holds nothing back that a new wallet shows.
+    expect(addresses.run).toHaveBeenCalledTimes(1);
+    unanswered.resolve();
+    await wallets.idle();
+  });
+
+  it('reports only a first balance, not the later ones', async () => {
+    const firstBalanceStored = jest.fn();
+    const { wallets, store } = setup({ firstBalanceStored });
+    store.setWalletState.mockResolvedValue(false);
+    await wallets.reconcile();
+    await wallets.idle();
+    expect(store.setWalletState).toHaveBeenLastCalledWith(A, { status: 'ready', balanceSats: 2500 });
+    expect(firstBalanceStored).not.toHaveBeenCalled();
+  });
+
+  // Every sync of a wallet may fail in the same way: that must not leave it without its address.
+  it.each([
+    ['the operators are down', new Error('operators down')],
+    ['the device refuses a signer call', new SignRefusedError('policy')],
+    ['the device does not answer', new SignTimeoutError()],
+  ])('registers the address also of a wallet whose every sync fails because %s', async (_case, error) => {
+    const addresses = { run: jest.fn(async () => undefined) };
+    const { wallets, store, sdks } = setup({
+      lightningAddress: LIGHTNING,
+      addresses: addresses as unknown as SparkAddresses,
+    });
+    const sdk = sdks.get(ID_A) as FakeSdk;
+    sdk.syncWallet.mockRejectedValue(error);
+    await wallets.reconcile();
+    await wallets.idle();
+    expect(sdk.syncWallet).toHaveBeenCalledTimes(1);
+    expect(store.setWalletState).not.toHaveBeenCalledWith(A, expect.objectContaining({ balanceSats: 2500 }));
+    await wallets.addresses();
+    await wallets.idle();
+    expect(addresses.run).toHaveBeenCalledTimes(1);
   });
 });
 
