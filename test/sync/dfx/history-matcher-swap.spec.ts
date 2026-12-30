@@ -620,7 +620,14 @@ describe('history matcher: several swaps of DFX share one payment (README.md "Sw
   it('counts a sale beside the swap in the same total, and keeps the fees of DFX', () => {
     const fees = { dfx: '0.000001', network: '0.000002', bank: null, platform: null, total: null };
     const [first, second] = chain(['0.0002', '0.0002']);
-    const sale = { ...second, kind: 'sell' as const, outputAsset: 'CHF', outputNetwork: null, outputAmount: '12', fees };
+    const sale = {
+      ...second,
+      kind: 'sell' as const,
+      outputAsset: 'CHF',
+      outputNetwork: null,
+      outputAmount: '12',
+      fees,
+    };
     const entries = match([bitcoinPayment({ status: 'confirmed', blockTime: T('10:10:00') })], [first, sale]);
     expect(moved(entries)).toEqual({ history: 26_043n, receipts: 26_043n, export: 26_043n });
     expect(entries.find((entry) => entry.id === 'd-S2')?.detail.fees.map((fee) => fee.kind)).toEqual([

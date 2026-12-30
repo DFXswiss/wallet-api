@@ -100,17 +100,20 @@ describe('the swap of a payment', () => {
     expect(store.locks).toEqual([]);
   });
 
-  it.each([true, false])('prepares and submits an ordinary payment on a test network as before (%s)', async (dfxSwap) => {
-    const { service, store } = sendSetup({
-      features: featuresWith({ dfxSwap, transactionPasskeyConfirmation: false }),
-    });
-    store.fund(100_000, 'a');
-    store.synced(CHANGE);
-    const prepared = await service.prepare(ACCOUNT, REGTEST, regtestDto());
-    await service.submit(ACCOUNT, REGTEST, { prepareId: prepared.prepareId, transactionHex: signedWith(prepared) });
-    const [outgoing] = await service.outgoing(ACCOUNT, REGTEST, null);
-    expect(outgoing).toMatchObject({ txid: prepared.txid, status: 'broadcast' });
-  });
+  it.each([true, false])(
+    'prepares and submits an ordinary payment on a test network as before (%s)',
+    async (dfxSwap) => {
+      const { service, store } = sendSetup({
+        features: featuresWith({ dfxSwap, transactionPasskeyConfirmation: false }),
+      });
+      store.fund(100_000, 'a');
+      store.synced(CHANGE);
+      const prepared = await service.prepare(ACCOUNT, REGTEST, regtestDto());
+      await service.submit(ACCOUNT, REGTEST, { prepareId: prepared.prepareId, transactionHex: signedWith(prepared) });
+      const [outgoing] = await service.outgoing(ACCOUNT, REGTEST, null);
+      expect(outgoing).toMatchObject({ txid: prepared.txid, status: 'broadcast' });
+    },
+  );
 
   it.each([
     ['a swap', SWAP],
