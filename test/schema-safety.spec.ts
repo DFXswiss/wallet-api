@@ -37,6 +37,7 @@ const migrations = [
   'src/migrations/1799460000000-PriceQuoteSimulated.ts',
   'src/migrations/1799470000000-DeviceAccounts.ts',
   'src/migrations/1799480000000-WatchedAddressLookup.ts',
+  'src/migrations/1799490000000-AssetIdentity.ts',
 ];
 const files = [
   ...migrations,
@@ -105,6 +106,7 @@ describe('wallet schema safety', () => {
       'wallet_session',
       'wallet_network',
       'wallet_asset',
+      'wallet_asset_identity',
       'wallet_registry_state',
       'portfolio_account',
       'portfolio_holding',
