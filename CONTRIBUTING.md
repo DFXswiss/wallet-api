@@ -8,9 +8,9 @@ Changes to Wallet API follow the A38 method, the working method of DFX. It is de
 ## Architecture rule
 
 Every endpoint reads and writes only the database of this service; only the separate sync service reaches providers
-and other programs; the DFX Web Wallet talks to this service only, except the DFX login for buy, sell, the banking
-orders of the fiat balance, and granting the read-only DFX history credential, which the rule names (wallet data,
-balances and history included, never comes through it), and the device's own requests of scan to pay (approved
+and other programs; the DFX Web Wallet talks to this service only, except the DFX login for buy, sell, swap, the
+banking orders of the fiat balance, and granting the read-only DFX history credential, which the rule names (wallet
+data, balances and history included, never comes through it), and the device's own requests of scan to pay (approved
 decisions D1 and D2: after the user's confirmation the device fetches the invoice from the DFX API itself, takes
 the host from its own fixed list and the host and link id from the scanned text, and signs only on an exact match (D1);
 for a Lightning address or an LNURL-pay of a host outside the fixed DFX list the device fetches the pay request from the scanned host and the
@@ -415,12 +415,13 @@ request is merged:
 Reviews follow [REVIEW.md](REVIEW.md).
 
 Keep changes scoped to this service. Wallet API owns its database and its session tokens; it does not implement customer
-identity verification, purchasing, selling, or banking orders for another service. Its one link to an account of another
-service is the read-only DFX history link (README.md, section "DFX history"; table `dfx_link`): the user grants it, the
-sync service reads the business transactions and the fiat balances of the DFX account with it (README.md, "Fiat
-balances"), and nothing in this service can buy, sell, change, refund, or place an order through it. The banking
+identity verification, purchasing, selling, swaps, or banking orders for another service. Its one link to an account of
+another service is the read-only DFX history link (README.md, section "DFX history"; table `dfx_link`): the user
+grants it, the sync service reads the business transactions and the fiat balances of the DFX account with it (README.md,
+"Fiat balances"), and nothing in this service can buy, sell, change, refund, or place an order through it. The banking
 orders and their deposit instructions (and buy and sell, as before) go from the wallet to the DFX API through the DFX
-login, the exception of the architecture rule. This rule is approved.
+login, and the order of a swap through DFX may go the same way: the first exception of the architecture rule. This rule
+is approved.
 
 ## Every API call within the maximum of its endpoint
 
