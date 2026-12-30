@@ -1,0 +1,10 @@
+562db8a6,2026-12-30T19:01:54.923Z,3.4,,GET /v1/wallet/history
+562db8a6,2026-12-30T19:02:09.333Z,4.7,,GET /v1/wallet/history/export/cointracking
+562db8a6,2026-12-30T19:01:59.416Z,4.4,,GET /v1/wallet/history/{id}
+562db8a6,2026-12-30T19:02:04.262Z,54.9,,GET /v1/wallet/history/{id}/receipt
+562db8a6,2026-12-30T19:01:50.608Z,3.0,,GET /v1/wallet/swap/assets
+562db8a6,2026-12-30T19:01:33.193Z,16.3,,POST /v1/wallet/bitcoin/{blockchain}/prepare
+562db8a6,2026-12-30T19:01:28.536Z,15.3,,POST /v1/wallet/bitcoin/{blockchain}/submit
+562db8a6,2026-12-30T19:01:37.750Z,7.0,,POST /v1/wallet/spark/send
+562db8a6,2026-12-30T19:01:46.159Z,3.8,,POST /v1/wallet/spark/send/{id}/refusal
+562db8a6,2026-12-30T19:01:42.065Z,6.0,,POST /v1/wallet/spark/send/{id}/signature
