@@ -44,9 +44,9 @@ const FUNCTIONS = [
  * coin: the sync marks the coins before it locks the row. And it writes at most {@link WALLETS_AT_ONCE} wallets, and
  * always the one bound with the key; when more wallets hold the address, it leaves a mark on the row
  * (`btc_watched_address.wallets_left`), and the job `.keys` writes the others, as many per transaction
- * (`wallet_address_next`). Where the coins do not all carry the key, because a sync service of an earlier image wrote them or the key came during the sync, the
- * trigger takes the public key of the address away, so no payment misses a coin: it waits until the job `.keys` marked
- * them. The trigger runs with the rights of `wallet_sync`.
+ * (`wallet_address_next`). Where the coins do not all carry the key, because a sync service of an earlier image wrote
+ * them or the key came during the sync, the trigger takes the public key of the address away, so no payment misses a
+ * coin: it waits until the job `.keys` marked them. The trigger runs with the rights of `wallet_sync`.
  *
  * Cascades run with the rights of the table owner, so `wallet_api` gets no DELETE on the bindings.
  */
@@ -138,16 +138,18 @@ export class DeviceAccounts1799470000000 implements MigrationInterface {
       `CREATE INDEX "IDX_account_wallet_address_free" ON "account_wallet_address" ("wallet_id", "chain", "derivation_index")
        WHERE "chain" IS NOT NULL AND NOT "used" AND "sync_state" <> 'refused'`,
     );
+    // In place of the index of the first two columns: with both, the planner reads every wallet of an address to find one.
     await queryRunner.query(
-      `CREATE INDEX "IDX_account_wallet_address_wallets" ON "account_wallet_address" ("blockchain", "address", "wallet_id")
-       WHERE "chain" IS NOT NULL`,
+      `CREATE INDEX "IDX_account_wallet_address_wallets" ON "account_wallet_address" ("blockchain", "address", "wallet_id")`,
     );
+    await queryRunner.query(`DROP INDEX "IDX_account_wallet_address_address"`);
     await queryRunner.query(
       `GRANT UPDATE ("public_key", "sync_state", "used", "confirmed_balance", "unconfirmed_balance", "tx_count")
          ON "account_wallet_address" TO "${SYNC_ROLE}"`,
     );
 
-    // What the accounts of the wallets `wallet_ids` see of the watched address `w`.
+    // What the accounts of the wallets `wallet_ids` see of the watched address `w`. The requests of the address are read
+    // once for all of them: a lookup per wallet would read the requests of every other account each time.
     await queryRunner.query(`CREATE FUNCTION "wallet_address_follow"("w" "btc_watched_address", "wallet_ids" uuid[])
       RETURNS void LANGUAGE plpgsql AS $$
       DECLARE
@@ -159,6 +161,18 @@ export class DeviceAccounts1799470000000 implements MigrationInterface {
           SELECT 1 FROM "btc_address_transaction" t
           WHERE t."blockchain" = "w"."blockchain" AND t."address" = "w"."address");
       BEGIN
+        WITH "held" AS MATERIALIZED (
+          SELECT h."wallet_id", h."wallet_account_id" FROM "account_wallet_address" h
+          WHERE h."blockchain" = "w"."blockchain" AND h."address" = "w"."address" AND h."wallet_id" = ANY("wallet_ids")
+            AND h."chain" IS NOT NULL
+        ), "asked" AS MATERIALIZED (
+          SELECT r."wallet_account_id" FROM "btc_address_request" r
+          WHERE r."blockchain" = "w"."blockchain" AND r."address" = "w"."address"
+            AND r."wallet_account_id" = ANY(ARRAY(SELECT h."wallet_account_id" FROM "held" h))
+            AND r."first_requested_at" <= "w"."synced_at"
+        ), "seeing" AS MATERIALIZED (
+          SELECT h."wallet_id", h."wallet_account_id" IN (SELECT a."wallet_account_id" FROM "asked" a) AS "visible"
+          FROM "held" h)
         UPDATE "account_wallet_address" f SET "sync_state" = s."state", "used" = s."seen",
           "confirmed_balance" = s."confirmed", "unconfirmed_balance" = s."unconfirmed", "tx_count" = s."transactions",
           "public_key" = CASE WHEN "is_marked" THEN f."public_key" END
@@ -171,15 +185,8 @@ export class DeviceAccounts1799470000000 implements MigrationInterface {
             -- Read with the public key alone, so only where the sync that wrote the rows counted them.
             CASE WHEN v."visible" AND "has_transactions" AND "is_written" THEN "w"."rows_tx_count" ELSE 0 END
               AS "transactions"
-          FROM (
-            SELECT h."wallet_id", COALESCE("w"."synced_at" >= (
-                SELECT r."first_requested_at" FROM "btc_address_request" r
-                WHERE r."blockchain" = h."blockchain" AND r."wallet_account_id" = h."wallet_account_id"
-                  AND r."address" = h."address"), false) AS "visible"
-            FROM "account_wallet_address" h
-            WHERE h."wallet_id" = ANY("wallet_ids") AND h."address" = "w"."address"
-              AND h."blockchain" = "w"."blockchain" AND h."chain" IS NOT NULL) v) s
-        WHERE f."wallet_id" = s."wallet_id" AND f."address" = "w"."address"
+          FROM "seeing" v) s
+        WHERE f."wallet_id" = s."wallet_id" AND f."address" = "w"."address" AND f."blockchain" = "w"."blockchain"
           AND ((f."sync_state", f."used", f."confirmed_balance", f."unconfirmed_balance", f."tx_count")
               IS DISTINCT FROM (s."state", s."seen", s."confirmed", s."unconfirmed", s."transactions")
             OR (NOT "is_marked" AND f."public_key" IS NOT NULL));
@@ -227,9 +234,13 @@ export class DeviceAccounts1799470000000 implements MigrationInterface {
     for (const fn of FUNCTIONS.slice(0, 2)) {
       await queryRunner.query(`GRANT EXECUTE ON FUNCTION ${fn} TO "${SYNC_ROLE}"`);
     }
+    // Not where a descriptor only takes the address over (`BitcoinStore.addDerived`, a whole gap in one transaction): the
+    // wallets see no change.
     await queryRunner.query(
       `CREATE TRIGGER "wallet_address_synced" AFTER UPDATE OF "status", "last_error", "synced_at" ON "btc_watched_address"
-       FOR EACH ROW WHEN (NEW."key_id" IS NOT NULL) EXECUTE FUNCTION "wallet_address_synced"()`,
+       FOR EACH ROW WHEN (NEW."key_id" IS NOT NULL
+         AND (NEW."descriptor_id" IS NOT DISTINCT FROM OLD."descriptor_id" OR NEW."status" <> OLD."status"))
+       EXECUTE FUNCTION "wallet_address_synced"()`,
     );
   }
 
@@ -238,6 +249,9 @@ export class DeviceAccounts1799470000000 implements MigrationInterface {
     for (const fn of FUNCTIONS) {
       await queryRunner.query(`DROP FUNCTION ${fn}`);
     }
+    await queryRunner.query(
+      `CREATE INDEX "IDX_account_wallet_address_address" ON "account_wallet_address" ("blockchain", "address")`,
+    );
     await queryRunner.query(`DROP INDEX "IDX_account_wallet_address_wallets"`);
     // The indexes, checks and grants of a column go with it.
     await queryRunner.query(

@@ -52,6 +52,7 @@ describe('the keys of wallet addresses (Postgres, role wallet_sync)', () => {
       'btc_block',
       'btc_address_request',
       'btc_watched_address',
+      'btc_wallet_descriptor',
     ]) {
       await owner.query(`DELETE FROM "${table}"`);
     }
@@ -374,6 +375,38 @@ describe('the keys of wallet addresses (Postgres, role wallet_sync)', () => {
     await saveSync(address, 1);
     expect(await seeing(1)).toBe(WALLETS_AT_ONCE);
     expect(await left()).toBeNull();
+  });
+
+  it('writes no wallet when a descriptor takes an address over, but one whose refused address is read again', async () => {
+    const address = await watchOne();
+    await saveSync(address, 1);
+    const [{ id }] = await owner.query(
+      `INSERT INTO "btc_wallet_descriptor" ("blockchain", "wallet_account_id", "descriptor", "account_key")
+       VALUES ($1, $2, $3, $4) RETURNING "id"`,
+      [REGTEST, ACCOUNT, one.descriptor, 'ab'.repeat(65)],
+    );
+    const link = () =>
+      new BitcoinStore(syncDb, REGTEST).addDerived(
+        id,
+        [{ address, scripthash: 'h', walletAccountId: ACCOUNT, descriptorId: id, chain: 0, index: 0 }],
+        [1, 0],
+      );
+    const state = async () =>
+      (
+        await owner.query(`SELECT "sync_state" AS "state" FROM "account_wallet_address" WHERE "address" = $1`, [
+          address,
+        ])
+      )[0].state;
+    // A value no trigger would write, so a write shows.
+    await owner.query(`UPDATE "account_wallet_address" SET "sync_state" = 'pending'`);
+    await link();
+    expect(await owner.query(`SELECT "descriptor_id" AS "id" FROM "btc_watched_address"`)).toEqual([{ id }]);
+    expect(await state()).toBe('pending');
+    await owner.query(`UPDATE "btc_watched_address" SET "descriptor_id" = NULL`);
+    await new BitcoinStore(syncDb, REGTEST).markHistoryTooLong(address);
+    expect(await state()).toBe('refused');
+    await link();
+    expect(await state()).toBe('pending');
   });
 
   it('marks the addresses of a rollback in batches, before the transaction that rolls back', async () => {
