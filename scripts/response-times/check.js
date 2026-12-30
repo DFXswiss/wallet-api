@@ -13,7 +13,8 @@
  * file do not; the report always names both. A row that is ignored (`ignored_until`, scripts/heavy-runs/run.js) is never
  * due, but the report always names it; a wrong time there is red. So is any row of the list without a maximum, one with
  * a maximum above the default without its reason (maximum.js), and one that has not a cell for each column. A list with
- * another first line or without the line break at its end is red as a whole, also when a change touches no endpoint.
+ * another first line or without the line break at its end is red as a whole, and so is a missing one, whatever its entries
+ * say and also when a change touches no endpoint: the maxima stand in the CSV file alone.
  *
  * With --root and without --base it judges the files of another head. Only there a list with exactly the columns before
  * `max_ms` is read too: every row of it has the default maximum, and the report says so.
@@ -23,6 +24,7 @@
  * release's head; the light check `Result lists` runs it as it is on develop and with --base for a pull request.
  */
 
+const fs = require('node:fs');
 const path = require('node:path');
 const { TIMES, readList } = require('../heavy-runs/entries');
 const { ignoreText, ignoresOf, isHeader } = require('../heavy-runs/run');
@@ -81,19 +83,23 @@ function isMeasured(line) {
 // The cells of a line of the former form in all columns, with the maximum of a new row.
 const withMaximum = (cells) => [...cells, ''].slice(0, FORMER.length).concat(Object.values(TIMES.own));
 
-// What is wrong with the form of the whole list, or undefined; no row of such a list is read.
-function formProblem(header, end) {
-  if (!header) return 'the file or its first line is empty';
-  if (!isHeader(header, HEADER)) return `the first line is not ${HEADER}`;
-  return end === '' ? undefined : 'the last line has no line break';
+const headerOf = (raw) => raw?.split('\n', 1)[0];
+
+// What is wrong with the form of the CSV file, or undefined; no row of such a list is read.
+function formProblem(raw, isFormer) {
+  if (raw === null) return 'the file is missing';
+  if (!headerOf(raw)) return 'the file or its first line is empty';
+  if (!isFormer && !isHeader(headerOf(raw), HEADER)) return `the first line is not ${HEADER}`;
+  return raw.endsWith('\n') ? undefined : 'the last line has no line break';
 }
 
-// `isOtherHead`: the list is that of another head, which may have the former form.
-function judge(text, endpoints, now, before, { isOtherHead = false } = {}) {
-  const [header, ...lines] = text.split('\n');
-  const isFormer = isOtherHead && header === FORMER.join();
-  const form = formProblem(isFormer ? HEADER : header, lines.pop());
+// `text`: the list with its entries. `raw`: the CSV file as it is, null for a missing one; the entries may hide what is
+// wrong with its form. `isOtherHead`: the list is that of another head, which may have the former form.
+function judge(text, endpoints, now, before, { raw = text, isOtherHead = false } = {}) {
+  const isFormer = isOtherHead && headerOf(raw) === FORMER.join();
+  const form = formProblem(raw, isFormer);
   const isWhole = !form;
+  const lines = text.split('\n').slice(1, -1);
   const widths = isFormer ? [FORMER.length - 1, FORMER.length] : [COLUMNS];
   const rows = new Map();
   const broken = new Set();
@@ -213,16 +219,21 @@ function report({ endpoints, due, over, ignored, wrong, maxima, broken, rows, is
   return lines.join('\n');
 }
 
-// Every endpoint of the code below `root`, and what is due of them. A missing file is a file without a row.
-function judgeRoot(root, now = Date.now(), options = {}) {
-  return judge(readCsv(root), listEndpoints(root), now, undefined, options);
+// Every endpoint of the code below `root`, and what is due of them.
+function judgeRoot(root, now = Date.now(), { isOtherHead } = {}) {
+  const { text, raw } = readCsv(root);
+  return judge(text, listEndpoints(root), now, undefined, { raw, isOtherHead });
 }
 
-const readCsv = (root) => readList(TIMES, path.join(root, 'docs', 'response-times.csv'));
+// The list with its entries, and the CSV file as it is.
+function readCsv(root) {
+  const file = path.join(root, 'docs', 'response-times.csv');
+  return { text: readList(TIMES, file), raw: fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : null };
+}
 
 // The endpoints the working tree of `root` touches since it left `base`, and what of them it has not renewed.
 function judgeChange(root, base, now = Date.now()) {
-  const text = readCsv(root);
+  const { text, raw } = readCsv(root);
   const { touched, central, before, own, held } = changeSince(root, base, { text, isRow: isMeasured, now });
   const rowsOf = (list) => new Map(list.split('\n').map((line) => [line.split(',')[0], line]));
   const rowsBefore = rowsOf(before);
@@ -232,7 +243,7 @@ function judgeChange(root, base, now = Date.now()) {
   const isKept = (endpoint) => held.has(endpoint) && timeIn(held.get(endpoint)) <= timeIn(rowsBefore.get(endpoint));
   // NaN: the base has no time.
   const timeBefore = (endpoint) => (timeIn(rowsBefore.get(endpoint)) || 0) - Number(isKept(endpoint));
-  const result = judge(text, touched, now, timeBefore);
+  const result = judge(text, touched, now, timeBefore, { raw });
   // A slow measurement of the branch is named also when a row of the base replaced it.
   for (const endpoint of touched.filter((name) => own.has(name))) {
     const [, duration, measuredAt] = own.get(endpoint).split(',');

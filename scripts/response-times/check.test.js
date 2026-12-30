@@ -272,7 +272,8 @@ test('reads the file and the routes below --root, and says so when it cannot', (
     write('src/a.controller.ts', `@Controller('a') class A { @Get() a() {} }`);
     const missing = run('--root', root);
     assert.equal(missing.code, 1);
-    assert.match(missing.text, /^6 of 6 endpoints due \(6 without a row\); 0 over its maximum; 0 ignored\n/);
+    assert.match(missing.text, /^6 of 6 endpoints due \(6 unreadable\); .*; the list is unreadable\n/);
+    assert.ok(missing.text.includes('\n- the file is missing\n'), missing.text);
     const names = run('--root', root, '--due').text.split('\n');
     assert.equal(names.length, 6);
 
@@ -303,6 +304,28 @@ test('reads the file and the routes below --root, and says so when it cannot', (
     const entry = names.slice(1).map((name) => `0000000a,${ago(0)},18.0,,${name}\n`);
     write('docs/response-times/20260131T120000Z-0000000a.csv', entry.join(''));
     assert.deepEqual(run('--root', root, '--due'), { code: 0, text: names[0] });
+
+    // The form is judged on the CSV file itself, also when entries hold every row.
+    const [file, other] = ['docs/response-times.csv', 'docs/response-times/20260131T120001Z-0000000b.csv'];
+    write(other, `0000000b,${ago(0)},18.0,,${names[0]}\n`);
+    assert.equal(run('--root', root).code, 0);
+    for (const [text, problem] of [
+      [HEADER, 'the last line has no line break'],
+      [csv(`${names[0]},${value}`).slice(0, -1), 'the last line has no line break'],
+      ['', 'the file or its first line is empty'],
+      [null, 'the file is missing'],
+    ]) {
+      if (text === null) fs.rmSync(path.join(root, file));
+      else write(file, text);
+      const lines = [];
+      const code = main([], { log: (line) => lines.push(line), now: NOW, tree: root });
+      for (const result of [run('--root', root), { code, text: lines.join('\n') }]) {
+        assert.equal(result.code, 1, result.text);
+        assert.match(result.text, /^6 of 6 endpoints due \(6 unreadable\); .*; the list is unreadable\n/);
+        assert.ok(result.text.includes(`\n- ${problem}\n`), result.text);
+      }
+    }
+    fs.rmSync(path.join(root, other));
 
     // A row with too few or too many cells is unreadable, without an entry (the first name) and with one (the second).
     for (const name of names.slice(0, 2)) {
