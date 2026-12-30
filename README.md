@@ -1778,7 +1778,8 @@ translation key), and what varies comes as fields of its own (`prepareId` of `Pa
 `userMessage`), and `retryAfter`, the whole seconds to wait, also sent as the `Retry-After` header: `retryAfter`
 comes on the refusals whose throw site sets it, and the sections of the routes name them (those of the password
 confirmation of an e-mail account, on every route that checks one, section "E-mail login", "Transaction
-confirmation"); the fields are those of `WalletErrorResponseDto`, `src/common/wallet-error.dto.ts`). `BadRequest`, `PayloadTooLarge`, the session codes,
+confirmation"); the fields are those of `WalletErrorResponseDto`, `src/common/wallet-error.dto.ts`, which also has
+`sendId` of `SparkInvoiceSendOpen`, a code outside the catalog). `BadRequest`, `PayloadTooLarge`, the session codes,
 `WalletFamilyDisabled` and `WalletFeatureDisabled` are not in the catalog. The life cycle of a payment is
 [docs/payment-lifecycle.md](docs/payment-lifecycle.md). The
 request body is checked in two steps. First, the JSON types: a missing required field, or a field of the wrong JSON
