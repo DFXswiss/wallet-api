@@ -79,7 +79,7 @@ POST /v1/wallet/spark/receive,3.1,2026-12-24T18:00:22.878Z,,500,
 GET /v1/wallet/spark/receive/{id},2.0,2026-12-24T18:00:26.165Z,,500,
 POST /v1/wallet/spark/send,3.6,2026-12-24T18:00:29.715Z,,500,
 GET /v1/wallet/spark/send/{id},1.8,2026-12-24T18:00:33.079Z,,500,long poll: the value leaves out its wait of at most 20 s for a change of the send
-HEAD /v1/wallet/spark/send/{id},0,0,,500,long poll: the value leaves out its wait of at most 20 s for a change of the send
+HEAD /v1/wallet/spark/send/{id},0,0,,500,
 POST /v1/wallet/spark/send/{id}/confirm,2.7,2026-12-24T18:00:36.415Z,,500,
 POST /v1/wallet/spark/send/{id}/confirm/begin,5.4,2026-12-24T17:38:37.423Z,,500,
 POST /v1/wallet/spark/send/{id}/refusal,3.0,2026-12-24T18:00:39.964Z,,500,

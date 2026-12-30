@@ -436,7 +436,7 @@ test('leaves every line no entry names as it is, and at its place', () => {
   assert.equal(mergedText(TESTS, text, files), `${TESTS.header}\n\nx,1\na,${run}\n\nb,${run}\nc,${run}\n`);
 });
 
-test('a renewed row keeps its maximum and reason, a new one gets the default, and no line without them gets it', () => {
+test('a renewed row keeps its maximum and reason, a new one gets the default, and an unreadable line stays', () => {
   const higher = `${DEFAULT_MAX_MS * 3},a whole file`;
   const renewed = [SLOW, iso(1), ''];
   const files = new Map([entry(2, TIMES, { a: renewed, b: renewed, c: renewed, d: renewed })]);
@@ -446,8 +446,7 @@ test('a renewed row keeps its maximum and reason, a new one gets the default, an
     // The same value ends the ignoring of the row whose maximum it holds alone.
     `a,${SLOW},${iso(1)},,${higher}`,
     `b,${SLOW},${iso(1)},${UNTIL},1,`,
-    // A line without all six cells is not readable, so no maximum is taken from it.
-    `c,${SLOW},${iso(1)},,,`,
+    `c,7.0,${iso(0)},,1`,
     `d,${SLOW},${iso(1)},,${DEFAULT_MAX_MS},`,
     '',
   ]);

@@ -205,35 +205,39 @@ function rowsIn(form, text) {
   return new Map([...linesIn(form, text).readable].map(([name, cells]) => [name, cells.slice(0, form.never.length)]));
 }
 
-// The cells of a name that only the CSV file has: those of its line, those of a new row for a name without a line, and
-// empty ones where the line is not readable, so that the check names what is missing there.
+// The cells of a name that only the CSV file has: those of its line, and those of a new row for a name without a readable
+// line.
 function ownIn(form, text) {
   const fresh = freshOf(form, text);
-  const { readable, names } = linesIn(form, text);
-  return (name) => readable.get(name)?.slice(form.never.length) ?? (names.has(name) ? fresh.map(() => '') : fresh);
+  const { readable } = linesIn(form, text);
+  return (name) => readable.get(name)?.slice(form.never.length) ?? fresh;
 }
 
 // The line of the CSV file with the values an entry has too and the cells only the file has.
 const lineWith = (name, values, cells) => [name, ...values, ...cells].join(',');
 
 // The CSV text of a list with its entries, for a reader that judges its form itself: every line stays as it is, and at
-// its place, unless an entry names its row. A new row comes last.
+// its place, unless an entry names its row. A new row comes last. Where the text has the columns of `own`, a line that is
+// not readable stays also when an entry names it: no entry has what its cells of these columns should say.
 function mergedText(form, text, files) {
   if (!files.size) return text;
   const own = ownIn(form, text);
+  const { readable, names } = linesIn(form, text);
+  const hasOwn = freshOf(form, text).length > 0;
+  const isBroken = (name) => hasOwn && names.has(name) && !readable.has(name);
   const { rows, named } = merge(form, rowsIn(form, text), files, own);
   const [header, ...lines] = text.split('\n');
   const end = lines.pop() ?? '';
   const put = new Set();
   const lineFor = (line) => {
     const [name] = line.split(',');
-    if (!line || !named.has(name)) return [line];
+    if (!line || !named.has(name) || isBroken(name)) return [line];
     if (put.has(name) || !rows.has(name)) return [];
     put.add(name);
     return [lineWith(name, rows.get(name), own(name))];
   };
   const kept = lines.flatMap(lineFor);
-  const added = [...named].filter((name) => rows.has(name) && !put.has(name)).sort();
+  const added = [...named].filter((name) => rows.has(name) && !put.has(name) && !isBroken(name)).sort();
   return [header, ...kept, ...added.map((name) => lineWith(name, rows.get(name), own(name))), end].join('\n');
 }
 

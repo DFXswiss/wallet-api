@@ -113,9 +113,9 @@ test('names every row without a maximum and every one above the default without 
 
   const text = list(`GET /a,18.0,${ago(0)},,,`, `GET /b,18.0,${ago(0)},,${above},`,`GET /c,18.0,${ago(0)}`);
   const lines = report(judge(text, ['GET /b'], NOW)).split('\n');
-  assert.equal(lines[0], '0 of 1 endpoints due; 0 over its maximum; 0 ignored; 3 without a maximum or its reason');
+  assert.equal(lines[0], '0 of 1 endpoints due; 0 over its maximum; 0 ignored; 2 without a maximum or its reason; 1 unreadable by the number of cells');
   assert.ok(lines.includes('- GET /a: max_ms is missing'));
-  assert.ok(lines.includes('- GET /c: max_ms is missing'));
+  assert.ok(lines.includes('- GET /c: 3 cells'));
 });
 
 test('judges a change by what it touches: every such value is newer than the one of the base', () => {
@@ -194,7 +194,7 @@ test('keeps the message within 140 characters with every reason of a release', (
   const due = ['row', 'value', 'unreadable', 'future', 'old'].flatMap((reason) =>
     Array(999).fill({ endpoint: 'GET /a', reason }),
   );
-  const all = { endpoints: Array(9999), due, over: due, maxima: [], rows: new Map() };
+  const all = { endpoints: Array(9999), due, over: due, maxima: [], broken: [], rows: new Map() };
   const [message] = report({ ...all, ignored: new Map(), wrong: [] }).split('\n');
   assert.ok(message.length <= 140, message);
 
@@ -222,6 +222,14 @@ test('keeps the message within 140 characters with every reason of a release', (
     '4995 of 9999 touched endpoints due; 4995 over its maximum; 999 ignored; 999 with a wrong ignored_until; 999 without a maximum or its reason',
   );
   assert.ok(shortest.length <= 140, shortest);
+
+  // With rows of another number of cells as well it counts all rows with wrong cells together.
+  const broken = names.map((name) => [name]);
+  const [together] = report({ ...ignoring, wrong: problems, maxima: problems, broken }).split('\n');
+  assert.equal(
+    together,
+    '4995 of 9999 touched endpoints due; 4995 over its maximum; 999 ignored; 999 with a wrong ignored_until; 1998 with wrong cells',
+  );
 });
 
 test('reads the file and the routes below --root, and says so when it cannot', () => {
@@ -273,6 +281,22 @@ test('reads the file and the routes below --root, and says so when it cannot', (
     const entry = names.slice(1).map((name) => `0000000a,${ago(0)},18.0,,${name}\n`);
     write('docs/response-times/20260131T120000Z-0000000a.csv', entry.join(''));
     assert.deepEqual(run('--root', root, '--due'), { code: 0, text: names[0] });
+
+    // A row with too few or too many cells is unreadable, without an entry (the first name) and with one (the second).
+    for (const name of names.slice(0, 2)) {
+      for (const [cells, count] of [
+        [`${DEFAULT_MAX_MS}`, 5],
+        [`${DEFAULT_MAX_MS},one,two`, 7],
+      ]) {
+        const rows = names.map((other) => `${other},${value},,${other === name ? cells : DEFAULT}`);
+        write('docs/response-times.csv', list(...rows));
+        const { code, text } = run('--root', root);
+        assert.equal(code, 1, text);
+        assert.match(text, /^1 of 6 endpoints due \(1 unreadable\);.*; 1 unreadable by the number of cells\n/);
+        assert.ok(text.includes(`\n- ${name}: ${count} cells\n`), text);
+        assert.ok(!text.includes('max_ms is missing'), text);
+      }
+    }
 
     for (const args of [['--root'], ['--base'], ['--base', '', '--root', root], ['--all'], ['--due', 'x']])
       assert.equal(run(...args).code, 2, args.join(' '));

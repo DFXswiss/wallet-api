@@ -38,8 +38,8 @@ const FILES = {
   'docs/response-times.csv': `${HEADER}GET /v1/a/one,0,0,${DEFAULT}\nGET /v1/a/two,5.0,2026-01-01T00:00:00.000Z,${DEFAULT}\n`,
 };
 
-// The endpoints that are due after `edits` (file -> [from, to]) on a branch, and the report.
-function change(edits, isCommitted = true) {
+// The endpoints that are due after `edits` (file -> [from, to]) on a branch, and the report. `added` are new files.
+function change(edits, isCommitted = true, added = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'response-times-'));
   const git = (...args) =>
     execFileSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@example.com', ...args], { cwd: root });
@@ -63,6 +63,8 @@ function change(edits, isCommitted = true) {
       assert.ok(text.includes(from), from);
       write(file, text.replace(from, to));
     }
+    for (const [file, text] of Object.entries(added)) write(file, text);
+    if (Object.keys(added).length) git('add', '.');
     if (isCommitted) git('commit', '-q', '-a', '--allow-empty', '-m', 'change');
     return { ...run(), due: run('--due').text.split('\n').filter(Boolean) };
   } finally {
@@ -341,6 +343,28 @@ test('is red until the change renews the time of what it touches', () => {
 
   const row = ['5.0,2026-01-01T00:00:00.000Z', '6.0,2026-01-01T00:00:00.001Z'];
   assert.equal(change({ 'src/a/a.service.ts': service, 'docs/response-times.csv': row }).code, 0);
+});
+
+test('is red for a row with too few or too many cells that the change does not touch, with and without an entry', () => {
+  const time = '2026-01-01T00:00:00.000Z';
+  const entry = {
+    'docs/response-times/20260102T000001Z-0000000a.csv':
+      '0000000a,2026-01-02T00:00:00.000Z,6.0,,GET /v1/a/two\n',
+  };
+  for (const added of [{}, entry]) {
+    for (const [cells, count] of [
+      [`,${DEFAULT_MAX_MS}`, 5],
+      [`,${DEFAULT_MAX_MS},one,two`, 7],
+    ]) {
+      const row = [`${time},${DEFAULT}`, `${time},${cells}`];
+      const { code, text, due } = change({ 'docs/response-times.csv': row }, true, added);
+      assert.equal(code, 1, text);
+      assert.deepEqual(due, []);
+      assert.match(text, /^0 of 0 touched endpoints due; .*; 1 unreadable by the number of cells\n/);
+      assert.ok(text.includes(`\n- GET /v1/a/two: ${count} cells\n`), text);
+      assert.ok(!text.includes('max_ms is missing'), text);
+    }
+  }
 });
 
 test('a base without the columns of the maximum is read, and to add them renews nothing', () => {

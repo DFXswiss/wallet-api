@@ -272,6 +272,11 @@ describe('renewing the file', () => {
     assert.throws(() => run({ before, args: ['--check'] }), /the first line must be/);
     for (const row of ['GET /v1/b,0,0,', `GET /v1/b,0,0,${DEFAULT}`]) {
       assert.throws(() => parseCsv(listWith(row)), /not a row/, row);
+      // Also with an entry of the row.
+      const entry = `0000000a,${T1},5.0,,GET /v1/b\n`;
+      for (const args of [[], ['--into-file']]) {
+        assert.throws(() => run({ before: listWith(row), entry, args }), /not a row: GET \/v1\/b/, row);
+      }
     }
   });
 

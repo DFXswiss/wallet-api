@@ -9,8 +9,10 @@ review checks it.
 The rule applies to app.dfx.swiss in full, and so to every call of this service that app.dfx.swiss sends. The API is
 built to be fast: the noise of CI runners never excuses a call over its maximum.
 
-DFXswiss/agent and DFXswiss/app hold the same rule for their own endpoints (`docs/response-time-rule.md` and
-`docs/response-time-inventory.md` there), and front-api holds it for the routes it answers itself (its README).
+DFXswiss/agent holds the same rule for its own endpoints
+([its method](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#response-times)), DFXswiss/app for its own
+(`docs/response-time-rule.md` and `docs/response-time-inventory.md` there), and front-api for the routes it answers
+itself (its README).
 
 ## Decision
 

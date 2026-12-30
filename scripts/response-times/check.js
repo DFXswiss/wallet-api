@@ -11,8 +11,8 @@
  * The rule it checks: https://github.com/DFXswiss/agent/blob/develop/images/harness/RULES.md#what-a-pull-request-tests-and-measures
  * Any endpoint that is due makes the check red. A value over the maximum of its endpoint (`max_ms`) and a changed shared
  * file do not; the report always names both. A row that is ignored (`ignored_until`, scripts/heavy-runs/run.js) is never
- * due, but the report always names it; a wrong time there is red. So is any row of the list without a maximum, and one
- * with a maximum above the default without its reason (maximum.js).
+ * due, but the report always names it; a wrong time there is red. So is any row of the list without a maximum, one with
+ * a maximum above the default without its reason (maximum.js), and one that has not a cell for each column.
  *
  * The first line of the report is a message of at most 140 characters that holds only fixed words, counts and a time; the rest
  * is Markdown. scripts/release-gate-main.sh runs this check for a release into main, with --root on the files of the
@@ -80,12 +80,15 @@ function judge(text, endpoints, now, before) {
     rows.set(cells[0], [...(rows.get(cells[0]) ?? []), cells]);
   }
 
-  const lists = [...rows.values()].flat();
+  // Of every row, whatever the check judges: its cells are no matter of the last measurement. What stands where in a row
+  // with another number of cells nobody can tell.
+  const all = [...rows.values()].flat();
+  const broken = all.filter((cells) => cells.length !== COLUMNS);
+  const lists = all.filter((cells) => cells.length === COLUMNS);
   const { ignored, wrong } = ignoresOf(
     lists.map(([name, , , until]) => ({ name, until })),
     now,
   );
-  // Of every row, whatever the check judges: a maximum is no matter of the last measurement.
   const maxima = lists
     .map(([name, , , , max, reason]) => ({ name, problem: maximumProblem(max, reason) }))
     .filter(({ problem }) => problem);
@@ -103,7 +106,7 @@ function judge(text, endpoints, now, before) {
       if (DURATION.test(duration) && Number(duration) > max) over.push({ endpoint, duration, measuredAt, max });
     }
   }
-  return { endpoints, due, over, ignored, wrong, maxima, rows };
+  return { endpoints, due, over, ignored, wrong, maxima, broken, rows };
 }
 
 // The last value of an endpoint in words.
@@ -111,22 +114,28 @@ function valueOf([, duration, measuredAt]) {
   return measuredAt === '0' ? REASONS.value : `${duration} ms, measured at ${measuredAt}`;
 }
 
-function report({ endpoints, due, over, ignored, wrong, maxima, rows, central }) {
+function report({ endpoints, due, over, ignored, wrong, maxima, broken, rows, central }) {
   const counts = Object.entries(REASONS)
     .map(([reason, words]) => [due.filter((entry) => entry.reason === reason).length, words])
     .filter(([count]) => count)
     .map(([count, words]) => `${count} ${words}`);
   const found = counts.length ? ` (${counts.join(', ')})` : '';
   const what = central ? 'touched endpoints' : 'endpoints';
-  const messageWith = (reasons, isShort) =>
+  const cells = [
+    ...(maxima.length ? [`${maxima.length} without a maximum or its reason`] : []),
+    ...(broken.length ? [`${broken.length} unreadable by the number of cells`] : []),
+  ];
+  const messageWith = (reasons, isShort, problems = cells) =>
     [
       `${due.length} of ${endpoints.length} ${what} due${reasons}`,
       `${over.length} over its maximum`,
       ignoreText({ ignored, wrong }, isShort),
-      ...(maxima.length ? [`${maxima.length} without a maximum or its reason`] : []),
+      ...problems,
     ].join('; ');
-  // The lists below name the reasons and the times as well, so a long message leaves out first those, then the time.
-  const messages = [messageWith(found), messageWith(''), messageWith('', true)];
+  // The lists below name the reasons, the times and the rows as well, so a long message leaves out first the reasons,
+  // then the time, and then counts the rows with wrong cells together.
+  const together = [`${maxima.length + broken.length} with wrong cells`];
+  const messages = [messageWith(found), messageWith(''), messageWith('', true), messageWith('', true, together)];
   const lines = [messages.find((message) => message.length <= MESSAGE) ?? messages.at(-1), ''];
 
   const list = (title, entries) => lines.push(`## ${title}`, '', ...(entries.length ? entries : ['- none']), '');
@@ -137,6 +146,12 @@ function report({ endpoints, due, over, ignored, wrong, maxima, rows, central })
         `- ${endpoint}: ${duration} ms, its maximum is ${max} ms, measured at ${measuredAt}`,
     ),
   );
+  if (broken.length) {
+    list(
+      `Unreadable (a row of docs/response-times.csv has ${COLUMNS} cells, and none of them holds a comma)`,
+      broken.map((row) => `- ${row[0]}: ${row.length} cells`),
+    );
+  }
   if (maxima.length) {
     list(
       'Without a maximum or its reason (edit max_ms and max_reason in docs/response-times.csv)',
@@ -216,7 +231,7 @@ function main(args, { log = console.log, now } = {}) {
       return 0;
     }
     log(report(result));
-    return result.due.length || result.wrong.length || result.maxima.length ? 1 : 0;
+    return [result.due, result.wrong, result.maxima, result.broken].some((found) => found.length) ? 1 : 0;
   } catch (error) {
     log(`not judged: the file, the routes of the code or the base cannot be read\n\n${error.message}`);
     return 2;
