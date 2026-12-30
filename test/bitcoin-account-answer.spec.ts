@@ -40,7 +40,6 @@ function setup(receive?: object, wallet: { importId: string | null } = { importI
     unresolved: jest.fn(async () => QUEUED),
     // Feature bitcoinSpeedUp: the history rows as they are (the switch is off here).
     historyWithSpeedUp: jest.fn((view: unknown) => view),
-    speedUpReservations: jest.fn(async (): Promise<ReadonlySet<string> | undefined> => undefined),
     speedUpParents: jest.fn(async (): Promise<object | undefined> => undefined),
     // README.md "Sales": no sale unless a test names one.
     sales: jest.fn(async (): Promise<Map<string, unknown>> => new Map()),
@@ -68,10 +67,8 @@ describe('POST account answer', () => {
     expect(send.unresolved).toHaveBeenCalledWith('acc', 'BitcoinRegtest', db);
   });
 
-  it('reads the reservations of the speed-up on the same snapshot and hands them to the history, not to the answer', async () => {
+  it('reads the parents of the speed-up on the same snapshot and hands them to the history, not to the answer', async () => {
     const { controller, send, db, request } = setup();
-    const reserved = new Set(['ab'.repeat(32) + ':0']);
-    send.speedUpReservations.mockResolvedValueOnce(reserved);
     // What the incoming route reads of the parents of the history, read for the history rows of the view.
     const parents = {
       stale: new Set<string>(),
@@ -80,15 +77,13 @@ describe('POST account answer', () => {
     };
     send.speedUpParents.mockResolvedValueOnce(parents);
     const answer = await controller.account(request, 'BitcoinRegtest', { addresses: ['a'] });
-    expect(answer).not.toHaveProperty('reserved');
     expect(answer).not.toHaveProperty('parents');
-    expect(send.speedUpReservations).toHaveBeenCalledWith('acc', 'BitcoinRegtest', db);
     expect(send.speedUpParents).toHaveBeenCalledWith(
       'BitcoinRegtest',
       expect.objectContaining({ history: [HISTORY_ROW] }),
       db,
     );
-    expect(send.historyWithSpeedUp).toHaveBeenCalledWith(expect.anything(), [QUEUED], reserved, parents);
+    expect(send.historyWithSpeedUp).toHaveBeenCalledWith(expect.anything(), [QUEUED], parents);
   });
 
   it('names the sale on the history row of its payment, read on the same snapshot and not answered itself', async () => {

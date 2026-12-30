@@ -234,7 +234,7 @@ describe('sending through the database against regtest (wallet-api, sync service
     const fundingTxid = await fund(addressOf(0, 0), '0.5');
     // The user reviews a payment of the only output and goes back without sending it; nothing releases it.
     const reviewed = await prepareFrom([addressOf(0, 0), addressOf(1, 0)], '1000000');
-    // The next prepare of the wallet replaces it at once and spends the same output (no InsufficientFunds for 10 min).
+    // The next prepare of the wallet replaces it at once and spends the same output (no InsufficientFunds).
     sent = await prepareFrom([addressOf(0, 0), addressOf(1, 0)], '10000000');
     expect(sent.inputs).toEqual([
       { txid: fundingTxid, vout: expect.any(Number), value: 50_000_000, address: addressOf(0, 0) },
