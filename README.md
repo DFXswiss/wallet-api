@@ -1099,7 +1099,7 @@ Response 200 (the route stores nothing, so it does not answer 201):
 | Field           | Type    | Present                                                                      | Meaning                                                                                                                                                                                                   |
 | --------------- | ------- | ---------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `kind`          | string  | always                                                                       | `bolt11`, `sparkAddress`, `bitcoinAddress`, and while the switch of the target is on (`openCryptoPay` or the lookup `lnurl`) `lnurlPay` or `lightningAddress`                                             |
-| `family`        | string  | always                                                                       | the wallet family that pays it: `spark` for `bolt11`, `sparkAddress`, `lnurlPay` and `lightningAddress`, `bitcoin` for `bitcoinAddress` and for an OpenCryptoPay link that only Bitcoin can pay            |
+| `family`        | string  | always                                                                       | the wallet family that pays it: `spark` for `bolt11`, `sparkAddress`, `lnurlPay` and `lightningAddress`, `bitcoin` for `bitcoinAddress` and for an OpenCryptoPay link that only Bitcoin can pay           |
 | `openCryptoPay` | boolean | `true` on an OpenCryptoPay link, absent otherwise                            | the link is paid through `POST /v1/wallet/open-crypto-pay/payments` (section "OpenCryptoPay")                                                                                                             |
 | `resolver`      | string  | for `lnurlPay` and `lightningAddress`                                        | `service`: a pay request of a listed DFX API host, resolved by the sync service in a lookup; `device`: a third-party server, whose invoice the device fetches itself (only a `lnurlPay` can be `service`) |
 | `normalized`    | string  | always                                                                       | the destination as the send routes take it: the invoice in lower case without a prefix, the Spark address, or the Bitcoin address in its canonical form (bech32 in lower case)                            |
@@ -1285,10 +1285,10 @@ The feature `openCryptoPay` pays an OpenCryptoPay link of the DFX API (section "
 every way of paying the link offers and this wallet serves (`OPEN_CRYPTO_PAY_METHODS`,
 `src/open-crypto-pay/open-crypto-pay.ts`):
 
-| `id`            | Family    | Network     | Asset         | Carried out by                                                                |
-| --------------- | --------- | ----------- | ------------- | ----------------------------------------------------------------------------- |
-| `Lightning:BTC` | `spark`   | `Lightning` | `Spark:BTC`   | an LNURL lookup and a Spark send (sections "Lookups" and "Spark sends")       |
-| `Bitcoin:BTC`   | `bitcoin` | `Bitcoin`   | `Bitcoin:BTC` | a Bitcoin payment the device signs and the **provider** broadcasts (below)     |
+| `id`            | Family    | Network     | Asset         | Carried out by                                                             |
+| --------------- | --------- | ----------- | ------------- | -------------------------------------------------------------------------- |
+| `Lightning:BTC` | `spark`   | `Lightning` | `Spark:BTC`   | an LNURL lookup and a Spark send (sections "Lookups" and "Spark sends")    |
+| `Bitcoin:BTC`   | `bitcoin` | `Bitcoin`   | `Bitcoin:BTC` | a Bitcoin payment the device signs and the **provider** broadcasts (below) |
 
 A further asset or network is one more entry of that list: the routes, the payment and the table name a way of paying
 only by its `id`, family, network, asset and decimals. A way the link offers and the list does not have is left out.
@@ -1302,16 +1302,16 @@ The routes read and write only the database; the sync service asks the provider 
 and minute in each running instance; the Bitcoin steps take the budgets of `POST prepare` and `POST submit`). The Bitcoin
 steps also need the family `bitcoin` and its network. A payment of another account is 404 `OpenCryptoPayNotFound`.
 
-| Route (`/v1/wallet/open-crypto-pay/payments`) | Body                                                                                                 | Answer                                                                                                |
-| --------------------------------------------- | ---------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
-| `POST /`                                      | `input`: the scanned text (1 to 2048 characters)                                                     | 201, the payment, `resolving`                                                                         |
-| `GET /:id?waitSeconds=0..20`                  |                                                                                                      | 200, the payment; waits on the database while it is `resolving`, `selecting` or `submitted`           |
-| `POST /:id/renew`                             |                                                                                                      | 201, a new payment of the same link with a fresh quote; one still `resolving` or `selecting` as it is |
-| `POST /:id/select`                            | `methodId`                                                                                           | 200, the payment                                                                                      |
+| Route (`/v1/wallet/open-crypto-pay/payments`) | Body                                                                                                  | Answer                                                                                                |
+| --------------------------------------------- | ----------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| `POST /`                                      | `input`: the scanned text (1 to 2048 characters)                                                      | 201, the payment, `resolving`                                                                         |
+| `GET /:id?waitSeconds=0..20`                  |                                                                                                       | 200, the payment; waits on the database while it is `resolving`, `selecting` or `submitted`           |
+| `POST /:id/renew`                             |                                                                                                       | 201, a new payment of the same link with a fresh quote; one still `resolving` or `selecting` as it is |
+| `POST /:id/select`                            | `methodId`                                                                                            | 200, the payment                                                                                      |
 | `POST /:id/prepare`                           | `addresses`, `changeAddress`, `feeRate` or `feeRateSatPerVb`, `includeUnconfirmed`, `bip32Derivation` | 201, the answer of the Bitcoin `POST prepare` and `paymentId`                                         |
-| `POST /:id/submit`                            | as the Bitcoin `POST submit`                                                                         | 202, the answer of the Bitcoin `POST submit` and `paymentId`                                          |
-| `POST /:id/recover/prepare`                   | `changeAddress`, `feeRate` or `feeRateSatPerVb`                                                      | 201, as `prepare`                                                                                     |
-| `POST /:id/recover/submit`                    | as the Bitcoin `POST submit`                                                                         | 202, as `submit`                                                                                      |
+| `POST /:id/submit`                            | as the Bitcoin `POST submit`                                                                          | 202, the answer of the Bitcoin `POST submit` and `paymentId`                                          |
+| `POST /:id/recover/prepare`                   | `changeAddress`, `feeRate` or `feeRateSatPerVb`                                                       | 201, as `prepare`                                                                                     |
+| `POST /:id/recover/submit`                    | as the Bitcoin `POST submit`                                                                          | 202, as `submit`                                                                                      |
 
 A prepared payment is confirmed with the passkey and released through the Bitcoin routes
 (`POST /v1/wallet/bitcoin/Bitcoin/prepare/:prepareId/confirm/begin` and `…/cancel`).
@@ -1323,19 +1323,19 @@ A prepared payment is confirmed with the passkey and released through the Bitcoi
 `bitcoin` (`address`, `amountSats`, `minFeeRateSatPerVb`, `txid`, `outcomeUnknown`, `recoverableAt`), `createdAt`,
 `updatedAt`.
 
-| `status`     | Meaning                                                                                                                        |
-| ------------ | ------------------------------------------------------------------------------------------------------------------------------ |
-| `resolving`  | the sync service reads the link                                                                                                |
-| `offered`    | read: the user chooses a way of paying                                                                                         |
-| `selecting`  | chosen: the sync service asks the provider for the address                                                                     |
-| `ready`      | can be paid: through the lookup `lightning.lookupId`, or `prepare`                                                             |
-| `submitted`  | signed and stored; its outcome is not known                                                                                    |
-| `accepted`   | the provider broadcast the Bitcoin transaction                                                                                 |
-| `confirmed`  | the Lightning payment went through, or the transaction is in a block                                                           |
-| `failed`     | `errorCode` `unreachable`, `malformedAnswer`, `nothingToPay`, `alreadyPaid`, `noMethod`, `amountMismatch` or `refused`         |
-| `expired`    | the quote ran out before it was paid                                                                                           |
-| `rejected`   | nothing left the wallet: the provider refused the transaction (`refused`), or never got it before the quote ran out (`expired`) |
-| `recovered`  | the coins were taken back                                                                                                      |
+| `status`    | Meaning                                                                                                                         |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| `resolving` | the sync service reads the link                                                                                                 |
+| `offered`   | read: the user chooses a way of paying                                                                                          |
+| `selecting` | chosen: the sync service asks the provider for the address                                                                      |
+| `ready`     | can be paid: through the lookup `lightning.lookupId`, or `prepare`                                                              |
+| `submitted` | signed and stored; its outcome is not known                                                                                     |
+| `accepted`  | the provider broadcast the Bitcoin transaction                                                                                  |
+| `confirmed` | the Lightning payment went through, or the transaction is in a block                                                            |
+| `failed`    | `errorCode` `unreachable`, `malformedAnswer`, `nothingToPay`, `alreadyPaid`, `noMethod`, `amountMismatch` or `refused`          |
+| `expired`   | the quote ran out before it was paid                                                                                            |
+| `rejected`  | nothing left the wallet: the provider refused the transaction (`refused`), or never got it before the quote ran out (`expired`) |
+| `recovered` | the coins were taken back                                                                                                       |
 
 **Lightning.** `select` writes an LNURL lookup of the link at the offered amount; from `lightning.lookupId` on the
 payment is a Spark send like every other of a lookup, the device's direct check included

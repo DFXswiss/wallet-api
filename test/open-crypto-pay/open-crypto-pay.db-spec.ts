@@ -1,12 +1,7 @@
 import * as btc from '@scure/btc-signer';
 import { Client } from 'pg';
 import { DataSource } from 'typeorm';
-import {
-  MAINNET_PARAMS,
-  REGTEST_PARAMS,
-  bitcoinNetwork,
-  decodeWalletAddress,
-} from '../../src/bitcoin/bitcoin-network';
+import { MAINNET_PARAMS, REGTEST_PARAMS, bitcoinNetwork, decodeWalletAddress } from '../../src/bitcoin/bitcoin-network';
 import { BitcoinSendService } from '../../src/bitcoin/bitcoin-send.service';
 import { BitcoinSendStore } from '../../src/bitcoin/bitcoin-send.store';
 import { LnurlHostList } from '../../src/config/lnurl-hosts';
@@ -308,11 +303,7 @@ describe('OpenCryptoPay payments (Postgres)', () => {
           `INSERT INTO open_crypto_pay_payment (${OPEN_CRYPTO_PAY_API_INSERT.join(', ')}) VALUES ('${PRF}', 'x', '{}')`,
           'ok',
         ],
-        [
-          API_ROLE,
-          `UPDATE open_crypto_pay_payment SET ${own(OPEN_CRYPTO_PAY_API_UPDATE)} WHERE id = '${id}'`,
-          'ok',
-        ],
+        [API_ROLE, `UPDATE open_crypto_pay_payment SET ${own(OPEN_CRYPTO_PAY_API_UPDATE)} WHERE id = '${id}'`, 'ok'],
         ...['link', 'offer', 'offer_status', 'activation', 'activation_method'].map(
           (column): [string, string, string] => [
             API_ROLE,
