@@ -2,12 +2,12 @@ import { functionSelector } from '../ens/ens-codec';
 
 /**
  * The calldata of the contract functions of the feature `dEUROFrankencoin` (README.md, "Features"): encoding and strict
- * decoding of calls whose arguments are all of a fixed size, an address or an unsigned integer. Every such argument is
- * one 32-byte word, so a call has exactly one encoding and decoding refuses every other text.
+ * decoding of calls whose arguments are all of a fixed size: an address, an unsigned integer or a boolean. Every such
+ * argument is one 32-byte word, so a call has exactly one encoding and decoding refuses every other text.
  */
-export type AbiType = 'address' | `uint${number}`;
+export type AbiType = 'address' | 'bool' | `uint${number}`;
 
-export type AbiValue = string | bigint;
+export type AbiValue = string | bigint | boolean;
 
 export interface ContractFunction {
   name: string;
@@ -45,6 +45,12 @@ function encodeWord(type: AbiType, value: AbiValue): string {
     }
     return normalizeAddress(value).slice(2).padStart(WORD_HEX, '0');
   }
+  if (type === 'bool') {
+    if (typeof value !== 'boolean') {
+      throw new Error('A bool must be true or false');
+    }
+    return (value ? '1' : '0').padStart(WORD_HEX, '0');
+  }
   const bits = bitsOf(type);
   if (typeof value !== 'bigint' || value < 0n || value >= 1n << BigInt(bits)) {
     throw new Error(`Out of range for ${type}`);
@@ -54,10 +60,14 @@ function encodeWord(type: AbiType, value: AbiValue): string {
 
 function decodeWord(type: AbiType, word: string): AbiValue {
   const value = BigInt(`0x${word}`);
-  if (value >= 1n << BigInt(type === 'address' ? 160 : bitsOf(type))) {
+  const bits = type === 'address' ? 160 : type === 'bool' ? 1 : bitsOf(type);
+  if (value >= 1n << BigInt(bits)) {
     throw new Error(`Out of range for ${type}`);
   }
-  return type === 'address' ? `0x${word.slice(WORD_HEX - 40)}` : value;
+  if (type === 'address') {
+    return `0x${word.slice(WORD_HEX - 40)}`;
+  }
+  return type === 'bool' ? value === 1n : value;
 }
 
 /** Decodes the words of a call's arguments or of a function's result; refuses a text of any other length. */
@@ -69,9 +79,14 @@ export function decodeValues(types: readonly AbiType[], data: string): AbiValue[
   return types.map((type, index) => decodeWord(type, words.slice(index * WORD_HEX, (index + 1) * WORD_HEX)));
 }
 
+/** The Solidity signature of a function, for example `approve(address,uint256)`. */
+export function signatureOf(fn: ContractFunction): string {
+  return `${fn.name}(${fn.inputs.join(',')})`;
+}
+
 /** The first four bytes of the calldata of a function, with the prefix `0x`. */
 export function selectorOf(fn: ContractFunction): string {
-  return `0x${functionSelector(`${fn.name}(${fn.inputs.join(',')})`)}`;
+  return `0x${functionSelector(signatureOf(fn))}`;
 }
 
 export function encodeCall(fn: ContractFunction, values: readonly AbiValue[]): string {

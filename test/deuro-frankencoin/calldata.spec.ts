@@ -53,6 +53,14 @@ describe('calldata of a contract call', () => {
     expect(() => encodeCall({ name: 'f', inputs: [type as 'uint8'] }, [1n])).toThrow(`Unsupported ABI type ${type}`);
   });
 
+  it('takes true and false as 1 and 0 and nothing else', () => {
+    const fn: ContractFunction = { name: 'save', inputs: ['uint192', 'bool'] };
+    expect(encodeCall(fn, [1n, true])).toBe(`0xa776f78c${word('1')}${word('1')}`);
+    expect(decodeValues(['bool', 'bool'], `0x${word('1')}${word('0')}`)).toEqual([true, false]);
+    expect(() => decodeValues(['bool'], `0x${word('2')}`)).toThrow('Out of range for bool');
+    expect(() => encodeCall(fn, [1n, 1n])).toThrow('A bool must be true or false');
+  });
+
   it('refuses a value of the wrong kind or number', () => {
     expect(() => encodeCall(ERC20_APPROVE, [1n, 1n])).toThrow('An address must be a string');
     expect(() => encodeCall(ERC20_APPROVE, [SPENDER, '1'])).toThrow('Out of range for uint256');
