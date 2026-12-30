@@ -241,6 +241,11 @@ type Context = {
    * last, use it: earlier cases need a database without fee estimates.
    */
   synced: (body?: unknown) => Promise<unknown>;
+  /**
+   * Stores the prices of every asset at the volume of Production, so that its price routes are measured at it: each
+   * series of each asset full, `all` with one point a day since the first day CoinGecko has of Bitcoin. Gives no body.
+   */
+  pricesAtVolume: () => Promise<undefined>;
   /** The body of a Waystone submit: a payment prepared for this case with a witness of the right form. */
   waystoneSubmitBody: () => Promise<unknown>;
 };
@@ -734,13 +739,16 @@ function cases(context: Context): Case[] {
       status: 200,
       method: 'GET',
       path: '/v1/wallet/assets/BTC/price',
+      json: () => context.pricesAtVolume(),
     },
     {
       route: 'GET /v1/wallet/assets/:asset/price/history',
       label: 'price history of an asset',
       status: 200,
       method: 'GET',
-      path: '/v1/wallet/assets/BTC/price/history?currency=chf&period=1w',
+      // The longest series there is.
+      path: '/v1/wallet/assets/BTC/price/history?currency=chf&period=all',
+      json: () => context.pricesAtVolume(),
     },
     // The value of sats (feature fiatValues, switched on for this test), and the route while it is off.
     {
@@ -1960,6 +1968,31 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
          ON CONFLICT (blockchain) DO UPDATE SET synced_at = now()`,
       );
       return body;
+    },
+    pricesAtVolume: async () => {
+      const dataSource = app.get(DataSource);
+      const keys = `(SELECT DISTINCT "price_asset" AS "asset" FROM "price_source" WHERE "price_asset" IS NOT NULL) AS k
+         CROSS JOIN unnest(ARRAY['chf', 'eur', 'usd']) AS c("currency")`;
+      await dataSource.query(
+        `INSERT INTO "price_quote" ("asset", "currency", "price", "source_time", "synced_at")
+         SELECT k."asset", c."currency", 72000, now(), now() FROM ${keys}
+         ON CONFLICT ("asset", "currency") DO UPDATE SET "source_time" = now(), "synced_at" = now()`,
+      );
+      await dataSource.query(
+        `INSERT INTO "price_point" ("asset", "currency", "resolution", "time", "price", "synced_at")
+         SELECT k."asset", c."currency", r."resolution", t."time", 72000, now() FROM ${keys}
+         CROSS JOIN (VALUES
+           ('1d', interval '5 minutes', now() - interval '1 day'),
+           ('1w', interval '1 hour', now() - interval '7 days'),
+           ('1m', interval '1 hour', now() - interval '30 days'),
+           ('1y', interval '1 day', now() - interval '365 days'),
+           ('all', interval '1 day', '2013-04-28T00:00:00Z'::timestamptz)
+         ) AS r("resolution", "step", "from")
+         CROSS JOIN LATERAL generate_series(r."from", now(), r."step") AS t("time")
+         ON CONFLICT DO NOTHING`,
+      );
+      await dataSource.query('ANALYZE "price_quote", "price_point"');
+      return undefined;
     },
     // Whether the signature is valid is judged by the node: any bytes of the right length pass here.
     waystoneSubmitBody: async () => {

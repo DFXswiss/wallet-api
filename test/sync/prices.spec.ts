@@ -44,6 +44,7 @@ import { BitcoinPriceWriter } from './support/bitcoin-price-writer';
 import { MemoryLogger, RecordingDb } from './support/fakes';
 
 const QUOTE_URL = 'https://prices.example/api/v3/simple/price?ids=bitcoin&vs_currencies=chf,eur,usd';
+const ASKED_QUOTE_URL = `${QUOTE_URL}&include_last_updated_at=true`;
 const HISTORY_TEMPLATE = 'https://prices.example/api/v3/coins/bitcoin/market_chart?vs_currency={currency}&days={days}';
 const ENV = {
   WALLET_PRICE_URL: QUOTE_URL,
@@ -235,12 +236,22 @@ describe('price sync configuration', () => {
 
   it('puts the coins into the configured URLs and leaves the rest as it is', () => {
     expect(quoteUrlOf(new URL(QUOTE_URL), ['bitcoin', '1inch', 'the-graph']).toString()).toBe(
-      'https://prices.example/api/v3/simple/price?ids=bitcoin,1inch,the-graph&vs_currencies=chf,eur,usd',
+      'https://prices.example/api/v3/simple/price?ids=bitcoin,1inch,the-graph&vs_currencies=chf,eur,usd' +
+        '&include_last_updated_at=true',
     );
-    expect(quoteUrlOf(new URL('https://p.example/simple?x=1&ids=a'), ['b']).search).toBe('?x=1&ids=b');
     expect(historyUrl(HISTORY_TEMPLATE, 'usd', '7', 'the-graph')).toBe(
       'https://prices.example/api/v3/coins/the-graph/market_chart?vs_currency=usd&days=7',
     );
+  });
+
+  it.each([
+    ['is missing', '?x=1&ids=a', '?x=1&ids=b&include_last_updated_at=true'],
+    ['is missing with every other parameter', '', '?include_last_updated_at=true'],
+    ['is on already', '?ids=a&include_last_updated_at=true&x=1', '?ids=b&include_last_updated_at=true&x=1'],
+    ['is off', '?include_last_updated_at=false&ids=a', '?include_last_updated_at=true&ids=b'],
+    ['has no value', '?ids=a&include_last_updated_at', '?ids=b&include_last_updated_at=true'],
+  ])('asks for the time of the prices when the parameter %s', (_case, configured, asked) => {
+    expect(quoteUrlOf(new URL(`https://p.example/simple${configured}`), ['b']).search).toBe(asked);
   });
 
   it('knows whether both URLs can name another coin than Bitcoin', () => {
@@ -270,10 +281,10 @@ describe('price parsers', () => {
   });
 
   it('takes a null as a missing price only for a coin that may have none', () => {
-    const body = { ethereum: { chf: null, usd: 1.5 } };
+    const body = { ethereum: { chf: null, usd: 1.5, last_updated_at: 1_764_288_000 } };
     expect(parseSimplePrice(body, 'ethereum', true)).toEqual({
       quotes: [{ currency: 'usd', price: 1.5 }],
-      sourceTime: null,
+      sourceTime: new Date(1_764_288_000_000),
       missing: ['chf', 'eur'],
     });
     expect(() => parseSimplePrice(body, 'ethereum')).toThrow('malformed price answer');
@@ -296,6 +307,7 @@ describe('price parsers', () => {
     ['a string price', { bitcoin: { chf: '1' } }],
     ['a zero price', { bitcoin: { chf: 0 } }],
     ['an infinite price', { bitcoin: { chf: Infinity } }],
+    ['no time', { bitcoin: { chf: 1 } }],
     ['a string time', { bitcoin: { chf: 1, last_updated_at: '1' } }],
     ['a negative time', { bitcoin: { chf: 1, last_updated_at: -1 } }],
     ['a time that is not finite', { bitcoin: { chf: 1, last_updated_at: NaN } }],
@@ -759,8 +771,8 @@ describe('price jobs', () => {
   const BTC: PriceSource = { asset: 'btc', marketId: 'bitcoin', simulatedUsd: 88_000 };
   const ETH: PriceSource = { asset: 'ETH', marketId: 'ethereum', simulatedUsd: 3000 };
   const GRT: PriceSource = { asset: 'GRT', marketId: 'the-graph', simulatedUsd: 0.06 };
-  /** One price in every currency of the wallet. */
-  const every = (price: number) => ({ chf: price, eur: price, usd: price });
+  /** One price in every currency of the wallet, of now. */
+  const every = (price: number) => ({ chf: price, eur: price, usd: price, last_updated_at: NOW_S });
 
   function setup(
     answer: (url: URL) => unknown,
@@ -816,22 +828,27 @@ describe('price jobs', () => {
   it('stores the current price with the time of the source and reports its lag', async () => {
     const { client, writer, job } = setup(() => ({ bitcoin: { chf: 72_000, last_updated_at: NOW_S - 30 } }));
     await expect(job(QUOTE_JOB).run()).resolves.toEqual({ lagSeconds: 30 });
-    expect(client.getJson).toHaveBeenCalledWith(config.quoteUrl, config.access, QUOTE_MAX_BYTES);
+    // The configured URL does not ask for the time; the job does.
+    expect(client.getJson).toHaveBeenCalledWith(new URL(ASKED_QUOTE_URL), config.access, QUOTE_MAX_BYTES);
     expect(writer.saveQuotes).toHaveBeenCalledWith([
       { asset: 'btc', quotes: [{ currency: 'chf', price: 72_000 }], sourceTime: new Date(NOW - 30_000) },
     ]);
   });
 
-  it('takes the sync time when the source sends none', async () => {
-    const { writer, job } = setup(() => ({ bitcoin: { usd: 1 } }));
+  it('never takes the time of the request for a price without one: it stores no such price and logs that once', async () => {
+    const answer = { bitcoin: every(88_000), ethereum: { ...every(3000), last_updated_at: undefined } };
+    const { writer, job, log } = setup(() => answer, undefined, { sources: [BTC, ETH] });
+    await job(QUOTE_JOB).run();
     await expect(job(QUOTE_JOB).run()).resolves.toEqual({ lagSeconds: 0 });
-    expect(writer.saveQuotes).toHaveBeenCalledWith([
-      { asset: 'btc', quotes: [{ currency: 'usd', price: 1 }], sourceTime: new Date(NOW) },
+    expect(writer.saveQuotes).toHaveBeenLastCalledWith([expect.objectContaining({ asset: 'btc' })]);
+    expect(log.entries.map((entry) => entry.fields)).toEqual([
+      { asset: 'ETH', error: 'malformed price answer: no source time' },
     ]);
   });
 
   it.each([
     ['a malformed price', { bitcoin: { chf: -1 } }],
+    ['a price without a time', { bitcoin: { chf: 1 } }],
     ['a null price', { bitcoin: { chf: 1, eur: null, usd: 3 } }],
     ['no price', {}],
   ])('stores nothing for %s of bitcoin and fails', async (_case, answer) => {
@@ -906,7 +923,7 @@ describe('price jobs', () => {
 
   it('asks for Bitcoin alone while the configured URLs name no coin', async () => {
     const using = { ...config, historyTemplate: 'https://prices.example/{currency}/{days}' };
-    const answer = (url: URL) => (url.pathname.endsWith('price') ? { bitcoin: { usd: 1 } } : chart([1]));
+    const answer = (url: URL) => (url.pathname.endsWith('price') ? { bitcoin: every(1) } : chart([1]));
     const { client, job } = setup(answer, undefined, { sources: [BTC, ETH], using });
     await job(QUOTE_JOB).run();
     expect(client.getJson.mock.calls[0][0].searchParams.get('ids')).toBe('bitcoin');
@@ -1237,7 +1254,7 @@ describe('price jobs', () => {
   });
 
   it('reads the current time by default', async () => {
-    const client = { getJson: jest.fn(async () => ({ bitcoin: { chf: 1 } })) };
+    const client = { getJson: jest.fn(async () => ({ bitcoin: every(1) })) };
     const writer = {
       sources: jest.fn(async () => [BTC]),
       saveQuotes: jest.fn(async () => undefined),
@@ -1350,7 +1367,8 @@ describe('pricesModule', () => {
     });
 
     it('stores the prices of a configured source as real ones', async () => {
-      jest.spyOn(HttpJsonClient.prototype, 'getJson').mockResolvedValue({ bitcoin: { chf: 1, eur: 2, usd: 3 } });
+      const bitcoin = { chf: 1, eur: 2, usd: 3, last_updated_at: NOW / 1000 };
+      jest.spyOn(HttpJsonClient.prototype, 'getJson').mockResolvedValue({ bitcoin });
       const saveQuotes = jest.spyOn(PriceWriter.prototype, 'saveQuotes').mockResolvedValue(undefined);
       const { jobs } = await pricesModule(context(ENV, environment).value);
       await jobs[0].run();
@@ -1363,7 +1381,7 @@ describe('pricesModule', () => {
       const { value, log } = context(ENV, environment);
       const { jobs } = await pricesModule(value);
       await expect(jobs[0].run()).rejects.toThrow('no network');
-      expect(fetchSpy).toHaveBeenCalledWith(QUOTE_URL, expect.anything());
+      expect(fetchSpy).toHaveBeenCalledWith(ASKED_QUOTE_URL, expect.anything());
       expect(log.messages('warn')).toEqual([]);
     });
 

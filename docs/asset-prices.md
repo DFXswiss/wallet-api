@@ -94,6 +94,11 @@ as one franc and one dEURO never as one euro. Without equity or shares the contr
 path segment `/coins/bitcoin/` in the second by the coins they ask for. When one of the two is missing, they ask for
 Bitcoin alone.
 
+The quote job always asks for the time of each price: it sets `include_last_updated_at=true`, also when
+`WALLET_PRICE_URL` lacks it, and leaves a URL that has it as it is. A price without a time is malformed, that of Bitcoin
+included. The time of the request never stands in for it: it would make an old price look current, and `stale` and
+`outdated` below would never show.
+
 `price_tick` keeps every price of Bitcoin, which the receipts read, and the first price of each hour of every other
 asset: about 2,600 rows a day for 36 assets.
 
@@ -210,6 +215,12 @@ error with `no-store`.
   or `known`. It is `stale` once its newest point was written longer ago than the limit of the period
   (`PERIOD_FRESH_MS`), or once the source time of the current price is more than 1 hour old, the limit of the price
   route: the history of an asset whose price is `stale` by its source time or `outdated` is never `known`.
+- The `1d` chart of an asset with little trade can stay `stale` for up to 24 hours. The current price extends a series
+  only up to three steps after its newest point, which is 15 minutes for `1d` (`headWrite`). After a longer pause without
+  a new source time the history job asks the source; when the source has no newer point either, it asks for that series
+  again a day later (`UNFILLED_RETRY_MS`). The stored points are answered all the while. Asking every 10 minutes, as for
+  Bitcoin, would take 432 of the 1,000 requests a day for one such asset. The longer periods allow a pause of 3 hours
+  (`1w`, `1m`) or 3 days (`1y`, `all`).
 - `simulated` follows the stored current price.
 - A known history is sent with `Cache-Control: public, max-age=<seconds>`, what is left of the shorter of the two limits,
   any other with `no-cache`. `Last-Modified` is the write time of the newest point.

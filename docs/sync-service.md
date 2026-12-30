@@ -218,10 +218,10 @@ unknown price as `null`.
 
 Every current price of Bitcoin is also kept for good in `price_tick`, one row per currency and source time (of another
 asset the first price of each hour): CoinGecko's
-`last_updated_at`, or the time of the fetch without one; a source time ahead of the database's clock is taken as its
-now, so no price is stored for a time it was not yet known at. With `last_updated_at`
-(`include_last_updated_at=true`) and the proxy's 60 s cache that is about one row a minute per currency; without it
-every 30 s fetch adds a row. A source time already stored stays as it is, and the sync service may only add rows there,
+`last_updated_at`, which the job always asks for (`include_last_updated_at=true`, also when `WALLET_PRICE_URL` lacks it);
+a price without it is malformed. A source time ahead of the database's clock is taken as its
+now, so no price is stored for a time it was not yet known at. With the proxy's 60 s cache that is about one row a minute
+per currency. A source time already stored stays as it is, and the sync service may only add rows there,
 never change or delete one. Receipts read a price there first (docs/receipts.md); the series below keep one point per
 step and drop what is older than their period.
 

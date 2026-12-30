@@ -136,15 +136,14 @@ export function priceJobs(config: PriceSyncConfig, client: Client, writer: Write
             continue;
           }
           // The writer takes a source time ahead of the database's clock as its now.
-          const sourceTime = parsed.sourceTime ?? new Date(now());
-          prices.push({ asset: source.asset, quotes: parsed.quotes, sourceTime });
+          prices.push({ asset: source.asset, quotes: parsed.quotes, sourceTime: parsed.sourceTime });
           if (parsed.missing.length > 0) {
             report(source.asset, `the price source has no price in ${parsed.missing.join(', ')}`);
           } else {
             reported.delete(source.asset);
           }
           if (isBitcoin(source)) {
-            bitcoinTime = sourceTime.getTime();
+            bitcoinTime = parsed.sourceTime.getTime();
           }
         } catch (error) {
           report(source.asset, messageOf(error));

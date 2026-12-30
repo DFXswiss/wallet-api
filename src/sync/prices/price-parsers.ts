@@ -4,8 +4,8 @@ export type Quote = { currency: PriceCurrency; price: number };
 
 export type ParsedQuotes = {
   quotes: Quote[];
-  /** `last_updated_at` of the source, when it sent one. */
-  sourceTime: Date | null;
+  /** `last_updated_at` of the source. */
+  sourceTime: Date;
   /** The currencies of the wallet the source has no price in. */
   missing: PriceCurrency[];
 };
@@ -32,7 +32,8 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
  * `{ "bitcoin": { "chf": 72514.31, ..., "last_updated_at": 1764288000 }, "ethereum": { ... } }`. Null when the answer
  * has no price of the coin: no entry, or no currency of the wallet with a price in it. A currency with a value that is
  * not a positive number makes the prices of this coin malformed, so no half-checked price is stored; with `mayBeNull`,
- * for a coin the source may have no price of, a null is a missing price instead.
+ * for a coin the source may have no price of, a null is a missing price instead. A price without the time the jobs ask
+ * for (`quoteUrlOf`) is malformed as well: the time of the request would make an old price look current.
  */
 export function parseSimplePrice(body: unknown, marketId: string, mayBeNull = false): ParsedQuotes | null {
   if (!isRecord(body)) {
@@ -62,14 +63,10 @@ export function parseSimplePrice(body: unknown, marketId: string, mayBeNull = fa
     return null;
   }
   const updated = record.last_updated_at;
-  let sourceTime: Date | null = null;
-  if (updated !== undefined) {
-    if (typeof updated !== 'number' || !Number.isFinite(updated) || updated <= 0) {
-      malformed('price answer');
-    }
-    sourceTime = new Date(updated * 1000);
+  if (typeof updated !== 'number' || !Number.isFinite(updated) || updated <= 0) {
+    malformed('price answer: no source time');
   }
-  return { quotes, sourceTime, missing };
+  return { quotes, sourceTime: new Date(updated * 1000), missing };
 }
 
 /**

@@ -6,7 +6,8 @@ import type { Env } from '../config';
  *
  * - `WALLET_PRICE_URL`: the current price, a CoinGecko `simple/price` URL for `bitcoin`, for example
  *   `https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=chf,eur,usd&include_last_updated_at=true`.
- *   The jobs put the ids of every market asset into `ids` (`quoteUrlOf`).
+ *   The jobs put the ids of every market asset into `ids`, and always ask for the time of each price, also when the
+ *   variable lacks `include_last_updated_at=true` (`quoteUrlOf`).
  * - `WALLET_PRICE_HISTORY_URL`: the series, a CoinGecko `market_chart` URL template with `{currency}` and `{days}`. Its
  *   path segment `/coins/bitcoin/` stands for the coin asked (`historyUrl`).
  * - `WALLET_PRICE_HOSTS`: the HTTPS hosts both may name, comma-separated.
@@ -122,16 +123,25 @@ export function checkPriceUrl(value: string, name: string, access: PriceAccess):
 export const BITCOIN_MARKET_ID = 'bitcoin';
 const HISTORY_COIN = `/coins/${BITCOIN_MARKET_ID}/`;
 const QUOTE_IDS = /([?&]ids=)[^&]*/;
+const QUOTE_TIME = 'include_last_updated_at';
+const QUOTE_TIMES = new RegExp(`([?&]${QUOTE_TIME})(?:=[^&]*)?(?=&|$)`, 'g');
 
 /** Whether both URLs name the coin at the place the jobs put another one; else they serve Bitcoin only. */
 export function servesEveryCoin(config: PriceSyncConfig): boolean {
   return QUOTE_IDS.test(config.quoteUrl.search) && config.historyTemplate.includes(HISTORY_COIN);
 }
 
-/** The quote URL with `ids` naming the coins `marketIds`; the rest of the URL stays as configured. */
+/**
+ * The quote URL with `ids` naming the coins `marketIds`, and asking for the time of each price: without it nobody could
+ * tell an old price from a current one. The rest of the URL stays as configured.
+ */
 export function quoteUrlOf(url: URL, marketIds: readonly string[]): URL {
   const asked = new URL(url);
-  asked.search = asked.search.replace(QUOTE_IDS, (_match, name: string) => name + marketIds.join(','));
+  const search = asked.search
+    .replace(QUOTE_IDS, (_match, name: string) => name + marketIds.join(','))
+    .replace(QUOTE_TIMES, '$1=true');
+  const asksTime = asked.searchParams.has(QUOTE_TIME);
+  asked.search = asksTime ? search : `${search}${search ? '&' : '?'}${QUOTE_TIME}=true`;
   return asked;
 }
 
