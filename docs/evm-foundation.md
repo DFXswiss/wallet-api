@@ -80,8 +80,8 @@ The migration also adds the rows of the five networks beside `Ethereum`.
   relation here. Entries of one DFX symbol are one asset, whatever the network: `ETH` is the coin of four networks and
   the token on BinanceSmartChain, `POL` the coin of Polygon and the token on Ethereum. A symbol of its own is an asset of
   its own: WBTC, BTCB, kBTC, BBTC, USDC.e, USDbC, and each of FPS, WFPS, DEPS and nDEPS.
-- With #422 each asset also names its `price_asset`. Whichever of the two pull requests is merged later adapts to the
-  other.
+- With #441 each asset also names its price source (`wallet_asset_identity.price_asset`). Whichever of the two pull
+  requests is merged later sets it for these assets.
 - `wallet_sync` gets `SELECT` on the registry tables in pull request 3.
 
 **Unknown tokens.** A transfer or balance of a contract that is not in the registry is neither requested, stored nor
