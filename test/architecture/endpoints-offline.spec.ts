@@ -424,7 +424,7 @@ function cases(context: Context): Case[] {
       method: 'POST',
       path: '/v1/wallet/waystone/regtest/live/faucet',
       session: true,
-      json: {},
+      json: () => context.after('POST /v1/wallet/waystone/regtest/live/address', {}),
     },
     {
       route: 'GET /v1/wallet/waystone/regtest/live/account',
