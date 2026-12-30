@@ -1,49 +1,17 @@
-import { allowedCall } from './allow-list';
-import { AbiValue, ContractCall, ContractFunction, encodeCall, exactApproval, normalizeAddress } from './calldata';
-import { CALLS, CONTRACTS } from './contracts';
-import { ExchangeRoute } from './exchange-quote';
+import { AllowedCallName, ConfirmedCall, checkCall, prepareCall } from './allow-list';
+import { ContractCall } from './calldata';
+import { ExchangeQuote, ExchangeRoute } from './exchange-quote';
 import { SAVINGS_ACTIONS, SavingsAction, SavingsVersion } from './savings';
-import { FlowCallKind, FlowStepKind } from './transaction-flow';
-
-export interface StepArguments {
-  /** The signing address. */
-  self: string;
-  /** The amount of the step; not used by the steps `refresh` and `claim`. */
-  amount?: bigint;
-  /** The least result the contract accepts; for the steps `invest` and `redeem`. */
-  minimum?: bigint;
-}
+import { FlowStepKind } from './transaction-flow';
 
 export interface FlowStep {
   kind: FlowStepKind;
-  /** The contract call of the step; throws when it is not on the allow list, for example without a minimum. */
-  prepare(args: StepArguments): ContractCall;
+  /** Its contract call, by its name in the allow list. */
+  call: AllowedCallName;
 }
 
-interface Contract {
-  address: string;
-}
-
-const step = (
-  kind: FlowCallKind,
-  contract: Contract,
-  fn: ContractFunction,
-  values: (args: StepArguments) => AbiValue[],
-): FlowStep => ({
-  kind,
-  prepare: (args) =>
-    allowedCall({ to: normalizeAddress(contract.address), data: encodeCall(fn, values(args)) }, args.self),
-});
-
-const approve = (token: Contract, spender: Contract): FlowStep => ({
-  kind: 'approve',
-  prepare: ({ self, amount }) => allowedCall(exactApproval(token.address, spender.address, amount), self),
-});
-
-const { zchf, fps, wfps, deuro, savingsV2, savingsV3 } = CONTRACTS;
-
-const redeem = step('redeem', fps, CALLS.redeemExpected, ({ self, amount, minimum }) => [self, amount, minimum]);
-const unwrap = step('unwrap', wfps, CALLS.unwrap, ({ amount }) => [amount]);
+const redeem: FlowStep = { kind: 'redeem', call: 'redeem' };
+const unwrap: FlowStep = { kind: 'unwrap', call: 'unwrap' };
 
 /**
  * The steps of each exchange, for the same amount in every step. ZCHF lets Equity take the tokens without an approval;
@@ -52,26 +20,53 @@ const unwrap = step('unwrap', wfps, CALLS.unwrap, ({ amount }) => [amount]);
  * `unwrapAndSell` enforces no minimum.
  */
 export const EXCHANGE_STEPS: Readonly<Record<ExchangeRoute, readonly FlowStep[]>> = {
-  zchfToFps: [approve(zchf, fps), step('invest', fps, CALLS.invest, ({ amount, minimum }) => [amount, minimum])],
+  zchfToFps: [
+    { kind: 'approve', call: 'approveInvest' },
+    { kind: 'invest', call: 'invest' },
+  ],
   fpsToZchf: [redeem],
-  fpsToWfps: [approve(fps, wfps), step('wrap', wfps, CALLS.wrap, ({ amount }) => [amount])],
+  fpsToWfps: [
+    { kind: 'approve', call: 'approveWrap' },
+    { kind: 'wrap', call: 'wrap' },
+  ],
   wfpsToFps: [unwrap],
   wfpsToZchf: [unwrap, redeem],
 };
+
+/** The exchange as the user confirmed it: the quote with its route, amount and minimum, and the signing address. */
+export interface ConfirmedExchange {
+  self: string;
+  quote: ExchangeQuote;
+}
+
+function exchangeCall(kind: FlowStepKind, { self, quote }: ConfirmedExchange): [AllowedCallName, ConfirmedCall] {
+  const step = EXCHANGE_STEPS[quote.route].find((candidate) => candidate.kind === kind);
+  if (!step) {
+    throw new Error(`The exchange ${quote.route} has no step ${kind}`);
+  }
+  return [step.call, { self, amount: quote.amount, minimum: quote.minimum }];
+}
+
+/** The call of a step of the confirmed exchange. */
+export function prepareExchangeStep(kind: FlowStepKind, confirmed: ConfirmedExchange): ContractCall {
+  return prepareCall(...exchangeCall(kind, confirmed));
+}
+
+/** Refuses a call that is not this step of the confirmed exchange, also one with a lower minimum or another amount. */
+export function checkExchangeStep(call: ContractCall, kind: FlowStepKind, confirmed: ConfirmedExchange): void {
+  checkCall(call, ...exchangeCall(kind, confirmed));
+}
 
 /** The amount that withdraws everything: the contract pays what is there, with the interest settled by then. */
 export const WITHDRAW_ALL = (1n << 192n) - 1n;
 
 const deposit: readonly FlowStep[] = [
-  approve(deuro, savingsV3),
-  step('save', savingsV3, CALLS.save, ({ amount }) => [amount]),
+  { kind: 'approve', call: 'approveSave' },
+  { kind: 'save', call: 'save' },
 ];
-const claim = step('claim', savingsV3, CALLS.claimInterest, ({ self }) => [self]);
-const refresh = step('refresh', savingsV3, CALLS.refreshMyBalance, () => []);
-const withdraw: Readonly<Record<SavingsVersion, FlowStep>> = {
-  v2: step('withdraw', savingsV2, CALLS.withdraw, ({ self, amount }) => [self, amount]),
-  v3: step('withdraw', savingsV3, CALLS.withdraw, ({ self, amount }) => [self, amount]),
-};
+const claim: FlowStep = { kind: 'claim', call: 'claim' };
+const refresh: FlowStep = { kind: 'refresh', call: 'refresh' };
+const WITHDRAW_CALLS = { v2: 'withdrawV2', v3: 'withdrawV3' } as const satisfies Record<SavingsVersion, string>;
 
 export interface SavingsPosition {
   version: SavingsVersion;
@@ -79,7 +74,7 @@ export interface SavingsPosition {
   nonCompounding: boolean;
   /** `accruedInterest()`: not settled yet. */
   accrued: bigint;
-  /** `claimableInterest()`: set aside. Zero for the former contract. */
+  /** `claimableInterest()`: set aside, also before the account changed its mode. Zero for the former contract. */
   claimable: bigint;
 }
 
@@ -87,27 +82,46 @@ export interface SavingsPosition {
  * The steps of an action on a savings position; none when there is no interest to collect or reinvest. Throws for an
  * action the contract is not offered for.
  *
- * - collect: interest that is added to the savings is withdrawn with the amount `accrued`; interest set aside is claimed.
- * - reinvest: `refreshMyBalance` adds the interest to the savings; interest that is set aside is claimed into the wallet
- *   and saved from there, the steps `approve` and `save` with the amount the claim paid.
+ * - collect: interest that is added to the savings is withdrawn by the step `collect` with the amount `accrued`;
+ *   interest set aside is claimed.
+ * - reinvest: `refreshMyBalance` adds the interest to the savings. Interest set aside is claimed into the wallet and
+ *   saved from there, the steps `approve` and `save` with the amount the claim paid; the claim settles the rest as well.
  */
 export function savingsSteps(action: SavingsAction, position: SavingsPosition): readonly FlowStep[] {
   const { version, nonCompounding, accrued, claimable } = position;
   if (!SAVINGS_ACTIONS[version].includes(action)) {
     throw new Error(`The savings contract ${version} has no ${action}`);
   }
-  if (action === 'deposit') {
-    return deposit;
+  const claimed = claimable > 0n || (nonCompounding && accrued > 0n);
+  const compounded = !nonCompounding && accrued > 0n;
+  switch (action) {
+    case 'deposit':
+      return deposit;
+    case 'withdraw':
+      return [{ kind: 'withdraw', call: WITHDRAW_CALLS[version] }];
+    case 'collect': {
+      const collect: FlowStep = { kind: 'collect', call: WITHDRAW_CALLS[version] };
+      return [...(compounded ? [collect] : []), ...(claimed ? [claim] : [])];
+    }
+    case 'reinvest':
+      return claimed ? [claim, ...deposit] : compounded ? [refresh] : [];
   }
-  if (action === 'withdraw') {
-    return [withdraw[version]];
+}
+
+/**
+ * The call of a step of a savings action. `accrued` is the interest at the newest stored state, for the step `collect`:
+ * its amount is fixed, so what is missing in the interest when the contract carries it out is taken from the savings. A
+ * step whose confirmed amount is no longer there is therefore refused, and the user confirms the lower one. The
+ * interest can still fall afterwards, which the risk `fixedWithdrawal` says.
+ */
+export function prepareSavingsStep(step: FlowStep, confirmed: ConfirmedCall, accrued?: bigint): ContractCall {
+  if (step.kind === 'collect' && !(accrued >= confirmed.amount)) {
+    throw new Error('The interest is less than the confirmed amount');
   }
-  if (nonCompounding) {
-    const steps = action === 'collect' ? [claim] : [claim, ...deposit];
-    return accrued + claimable > 0n ? steps : [];
-  }
-  if (action === 'collect') {
-    return [...(accrued > 0n ? [withdraw[version]] : []), ...(claimable > 0n ? [claim] : [])];
-  }
-  return accrued > 0n ? [refresh] : [];
+  return prepareCall(step.call, confirmed);
+}
+
+/** Refuses a call that is not this step with the confirmed values. */
+export function checkSavingsStep(call: ContractCall, step: FlowStep, confirmed: ConfirmedCall): void {
+  checkCall(call, step.call, confirmed);
 }

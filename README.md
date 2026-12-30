@@ -389,8 +389,9 @@ switch, another value, or an unknown feature stops boot. While a feature is off,
 `WalletFeatureDisabled` before any other work (no session check, no validation, no database access), and everything
 else behaves as without the feature. `GET /v1/wallet/config` lists every feature under `features` with its switch,
 except `emailPasswordLogin` and `dEUROFrankencoin`, which are reported as their effective state: the first is `true` only
-while its routes work, the second only while the family `evm` is on as well (both below). Other features that need a further switch (`walletNames` needs `walletManagement`, `businessReceipts` needs `dfxHistory`) are
-reported as their own switch. Wallet features have their switches only in this service; the app reads them from there
+while its routes work, the second only while the family `evm` is on as well (both below). Other features that need a
+further switch (`walletNames` needs `walletManagement`, `businessReceipts` needs `dfxHistory`) are reported as their own
+switch. Wallet features have their switches only in this service; the app reads them from there
 (an absent key counts as off).
 Which feature is on in which environment is stated only in `src/config/environments/<env>.ts` (CONTRIBUTING.md, "Feature
 configuration" and "Switch changes"); the tests of a feature set its switch themselves. A feature that is a request
