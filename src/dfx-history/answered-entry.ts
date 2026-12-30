@@ -26,19 +26,20 @@ export function answeredEntry<E extends NetworkEntry>(
   }
   // A payment of the Spark wallet is judged by its rail: without it, nothing of the wallet's Spark coins is named.
   const sparkOff = !networks.answersEntry({ chainTxIds: [], spark: entry.spark });
+  // Each part by the policy of the whole entry, so a part is left out exactly when it alone would withhold the entry.
   const answers = (assetId: string | undefined) =>
-    assetId === undefined || (networks.answersAsset(assetId) && !(sparkOff && assetId.startsWith('Spark:')));
+    assetId === undefined ||
+    (networks.answersEntry({ chainTxIds: [], legs: [{ assetId }] }) && !(sparkOff && assetId.startsWith('Spark:')));
+  const answersTx = (tx: { networkId: string }) => networks.answersChainTxs([tx]);
   const { spark, ...rest } = entry;
   const kept = {
     ...rest,
     ...(sparkOff || spark === undefined ? {} : { spark }),
     legs: entry.legs.filter((leg) => answers(leg.assetId)),
-    chainTxIds: entry.chainTxIds.filter((tx) => networks.answers(tx.networkId)),
+    chainTxIds: entry.chainTxIds.filter(answersTx),
     ...(entry.fees ? { fees: entry.fees.filter((fee) => answers(fee.assetId)) } : {}),
     ...(entry.rates ? { rates: entry.rates.filter((rate) => answers(rate.from) && answers(rate.to)) } : {}),
-    ...(entry.chainTransactions
-      ? { chainTransactions: entry.chainTransactions.filter((tx) => networks.answers(tx.networkId)) }
-      : {}),
+    ...(entry.chainTransactions ? { chainTransactions: entry.chainTransactions.filter(answersTx) } : {}),
   } as E;
   const moved =
     kept.legs.some((leg) => !leg.estimated) &&

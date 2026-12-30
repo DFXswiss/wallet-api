@@ -18,6 +18,11 @@ export const DevEnvironment: EnvironmentConfig = {
     Spark: true, // Spark transfers: sends to and receives at a Spark address
     Lightning: true, // Lightning through Spark: BOLT11 sends and receives, Lightning address, LNURL lookup
     Ethereum: true, // Ethereum: ENS lookup, ethereum addresses
+    BinanceSmartChain: true, // BNB Smart Chain: ethereum addresses
+    Polygon: true, // Polygon: ethereum addresses
+    Arbitrum: true, // Arbitrum One: ethereum addresses
+    Optimism: true, // OP Mainnet: ethereum addresses
+    Base: true, // Base: ethereum addresses
     Waystone: true, // the chain of the Waystone regtest experiment: /v1/wallet/waystone/regtest/*
   },
   // The lookups (README.md, "Lookups"): 403 LookupDisabled while off.

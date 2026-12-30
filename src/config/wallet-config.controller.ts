@@ -238,6 +238,21 @@ class WalletNetworksDto {
   @ApiProperty({ description: `Ethereum (family evm). ${NETWORK_DESCRIPTION}`, example: false })
   Ethereum: boolean;
 
+  @ApiProperty({ description: `BNB Smart Chain (family evm). ${NETWORK_DESCRIPTION}`, example: false })
+  BinanceSmartChain: boolean;
+
+  @ApiProperty({ description: `Polygon (family evm). ${NETWORK_DESCRIPTION}`, example: false })
+  Polygon: boolean;
+
+  @ApiProperty({ description: `Arbitrum One (family evm). ${NETWORK_DESCRIPTION}`, example: false })
+  Arbitrum: boolean;
+
+  @ApiProperty({ description: `OP Mainnet (family evm). ${NETWORK_DESCRIPTION}`, example: false })
+  Optimism: boolean;
+
+  @ApiProperty({ description: `Base (family evm). ${NETWORK_DESCRIPTION}`, example: false })
+  Base: boolean;
+
   @ApiProperty({
     description: `The chain of the Waystone regtest experiment, not BitcoinRegtest (feature waystoneRegtest). ${NETWORK_DESCRIPTION}`,
     example: false,

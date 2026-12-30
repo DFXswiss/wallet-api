@@ -11,6 +11,7 @@ import type { HistoryEntryDetail } from '../../src/dfx-history/history-entry';
 import { HistoryIds } from '../../src/dfx-history/history-ids';
 import { historyEntries } from '../../src/dfx-history/history-source';
 import { walletCodeAsync } from '../bitcoin-fixtures';
+import { launchFamilies } from '../wallet-families.fixtures';
 import { featuresWith } from '../wallet-features.fixtures';
 import { networksWith } from '../wallet-networks.fixtures';
 
@@ -104,6 +105,21 @@ describe('a swap whose target network is off', () => {
   it('is answered whole while every network it names is on, as the same object', () => {
     const entry = swap();
     expect(answeredEntry(networksWith(), entry, true)).toBe(entry);
+  });
+
+  it('leaves out only what the policy of the history withholds: Polygon stays while the family evm is off', () => {
+    const POL = { assetId: 'Polygon:POL', amount: '40', direction: 'in' as const };
+    const POLYGON_TX = { networkId: 'Polygon', txId: '0xpolygon' };
+    const familyOff = networksWith({ Polygon: false }, { families: launchFamilies() });
+    const polygon = swap({ legs: [OUT, POL], chainTxIds: [...swap().chainTxIds, POLYGON_TX], rates: [] });
+    expect(answeredEntry(familyOff, polygon, true)).toBe(polygon);
+    // With a part on Ethereum the entry is trimmed, but only by that part.
+    const mixed = { ...polygon, rates: swap().rates };
+    const shown = answeredEntry(familyOff, mixed, true) as HistoryEntryDetail;
+    expect(shown).toMatchObject({ legs: [OUT, POL], chainTxIds: polygon.chainTxIds, rates: [] });
+    // With the family on the switch of the network decides.
+    const switchedOff = answeredEntry(without('Polygon'), polygon, true) as HistoryEntryDetail;
+    expect(switchedOff).toMatchObject({ legs: [OUT], chainTxIds: swap().chainTxIds });
   });
 
   it('is withheld as before while the feature is off, and so is every other kind', () => {
