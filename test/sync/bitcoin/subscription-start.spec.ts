@@ -1,7 +1,12 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { BITCOIN_NETWORKS } from '../../../src/bitcoin/bitcoin-network';
 import { BitcoinChainSync } from '../../../src/sync/bitcoin/bitcoin-chain-sync';
-import type { AddressSync, BitcoinStore, ProbationAddress, WatchedAddress } from '../../../src/sync/bitcoin/bitcoin-store';
+import type {
+  AddressSync,
+  BitcoinStore,
+  ProbationAddress,
+  WatchedAddress,
+} from '../../../src/sync/bitcoin/bitcoin-store';
 import { socketConnector } from '../../../src/sync/bitcoin/electrum-client';
 import {
   ElectrumConnection,
@@ -77,9 +82,15 @@ class MemoryStore {
   saveBlocks = async () => undefined;
   countAddresses = async () => this.confirmed.size;
   countFailing = async () => this.failed.length;
-  demote = async (hash: string) => void this.failed.push(hash);
-  quarantine = async (hash: string) => void this.failed.push(hash);
+  demote = async (hash: string) => this.fail(hash);
+  quarantine = async (hash: string) => this.fail(hash);
   confirm = async () => undefined;
+
+  /** No confirmed address any more. */
+  private fail(hash: string): void {
+    this.confirmed.delete(hash);
+    this.failed.push(hash);
+  }
 
   saveAddressSync = async ({ address, electrumStatus }: AddressSync) => {
     this.saved.push(address);
@@ -341,6 +352,9 @@ describe('the start of the address subscriptions (Electrum mock, store in memory
   it('subscribes every address after a group timed out, and the failed run says how many it lost', async () => {
     const hashes = store.add(SUBSCRIPTIONS_AT_ONCE + 10);
     const slow = hashes[20];
+    // The only one that is read (when it is decided on), so it needs a real address.
+    const row = store.confirmed.get(slow) as WatchedAddress;
+    row.address = testAccount(Buffer.alloc(32, 3)).address(0, 0);
     const subscribe = mock.handlers[SUBSCRIBE];
     // Not answered in its group, nor alone at the next connect; answered from then on.
     mock.handlers[SUBSCRIBE] = (params, socket) =>
@@ -349,14 +363,17 @@ describe('the start of the address subscriptions (Electrum mock, store in memory
     await until(() => asked(slow) === 1);
     requestTimesOut();
     await until(() => String(health().job.lastError).includes('lost with the connection'));
-    expect(health().job.lastError).toBe('60 of 60 scripthash subscriptions lost with the connection');
+    // The whole group is lost; the second group was not sent after the timeout, and a later run loads its addresses again.
+    expect(health().job.lastError).toBe('50 of 60 scripthash subscriptions lost with the connection');
+    expect(asked(hashes[SUBSCRIPTIONS_AT_ONCE])).toBe(0);
     // Alone it times out again: now it is the suspect, and only it.
     await until(() => asked(slow) === 2);
     requestTimesOut();
     await until(() => health().status === 'ok');
     expect(hashes.every((hash) => addresses.isSubscribed(hash))).toBe(true);
     expect(health().check).toMatchObject({ subscribed: hashes.length, total: hashes.length });
-    // Nothing booked on any address: the slow one answered when it was decided on.
+    // Nothing booked on any address: the slow one answered when it was decided on, and was read.
     expect(store.failed).toEqual([]);
+    expect(store.saved).toEqual([row.address]);
   });
 });
