@@ -36,6 +36,7 @@ const migrations = [
   'src/migrations/1799390000000-SparkSendSignContext.ts',
   'src/migrations/1799460000000-PriceQuoteSimulated.ts',
   'src/migrations/1799480000000-WatchedAddressLookup.ts',
+  'src/migrations/1799531400000-EvmChain.ts',
 ];
 const files = [
   ...migrations,
@@ -117,6 +118,9 @@ describe('wallet schema safety', () => {
       'fiat_balance_movement',
       'wallet_account_setting',
       'wallet_history_id',
+      'evm_chain_head',
+      'evm_block',
+      'evm_fee',
     ]) {
       expect(source).toContain(`CREATE TABLE "${table}"`);
     }
