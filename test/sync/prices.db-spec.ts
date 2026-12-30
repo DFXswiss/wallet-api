@@ -451,11 +451,13 @@ describe('price tables (step 4)', () => {
       await save(10, 1000);
       await save(70, 2000);
       await save(3700, 4000);
+      // The two hours of this test alone: earlier tests leave later prices of Bitcoin.
       const ticks = async (asset: string) =>
         (
           await source.query(
             `SELECT extract(epoch FROM "time")::int - $2::int AS "at", "price" FROM "price_tick"
-             WHERE "asset" = $1 AND "currency" = 'chf' AND "time" >= to_timestamp($2::int) ORDER BY "time"`,
+             WHERE "asset" = $1 AND "currency" = 'chf' AND "time" >= to_timestamp($2::int)
+               AND "time" < to_timestamp($2::int + 7200) ORDER BY "time"`,
             [asset, t],
           )
         ).map((row: { at: number; price: number }) => [row.at, row.price]);
