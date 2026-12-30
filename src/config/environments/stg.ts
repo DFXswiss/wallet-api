@@ -38,7 +38,7 @@ export const StgEnvironment: EnvironmentConfig = {
     destinationCheck: false, // POST /v1/wallet/destination: what a scanned or pasted destination is
     dfxHistory: true, // DFX account link and merged history (/v1/wallet/dfx-link, /v1/wallet/history) and its sync
     dfxSwap: false, // swap of one asset of the wallet into another through DFX: the swap page of the app
-    emailPasswordLogin: false, // POST /v1/wallet/email/*: e-mail and password login of a password wallet account
+    emailPasswordLogin: true, // POST /v1/wallet/email/*: e-mail and password login of a password wallet account
     fiatBalances: false, // EUR and CHF balances of the linked DFX account
     fiatValues: true, // GET /v1/wallet/prices/btc/value and fiat of prepare: values in CHF, EUR, USD
     hardwareWallets: false, // BIP-32 derivation in prepared payments for Ledger, Trezor, and BitBox (403 while off)
