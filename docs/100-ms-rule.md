@@ -178,7 +178,13 @@ staff member opened every page of the app: the app called only `GET /v1/wallet/c
   50 ms (a whole 20 s wait 10.43 ms / 8.72 ms, after a change at most 12.86 ms / 11.88 ms, after `waitSeconds=1` at
   most 21.52 ms / 19.41 ms, 256 KiB / 2 KiB), while the plain `GET` without a query, `develop`'s path, had samples of
   57.29 ms (256 KiB) and 89.13 ms (2 KiB) whose time lay outside the reads (rest 56.59 ms and 88.70 ms). The session
-  statement with all 1,000 sessions idle took at most 12.34 ms.
+  statement with all 1,000 sessions idle took at most 12.34 ms. Run `tr-f27689337801` (same volume, a slow sample split
+  further into session checks, reads, the delay of the deadline timer, the answer after the service returned and the
+  rest) logged a wait at most 15.44 ms / 12.64 ms after `waitSeconds=1`, 20.83 ms / 17.25 ms after a change and
+  7.20 ms / 5.89 ms for a whole 20 s wait (256 KiB / 2 KiB). One answer at once (the status already differed, so no
+  wait) of the 256 KiB send took 192.57 ms: its read of the whole send 120.27 ms (the known violation above), version
+  read 7.09 ms, answer 17.17 ms, rest 47.75 ms; the other samples over 50 ms lay in one session check (53.40 ms,
+  55.99 ms) or in the answer of the 256 KiB package (49.64 ms, 50.21 ms).
 - Known violations: `GET /v1/wallet/spark/send/:id` without a query of a prepared send with a package of 2 KiB took
   101.67 ms once (p50 1.03 ms, p95 4.66 ms, p99 66.36 ms, 200 requests) in the same run `tr-59ee826f7022`, timed in the
   app from `request` to `finish`; the repeat run `tr-f77484ee8c90` measured it at most 6.39 ms. `SparkStore.send` of
