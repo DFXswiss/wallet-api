@@ -110,15 +110,11 @@ export function runsHeavySuite(command: string, suites: Suites): boolean {
  */
 export function suitesOf(scripts: Record<string, string>): Suites {
   const suites: Suites = { scripts, heavy: new Set() };
-  for (let found = -1; found !== suites.heavy.size; ) {
+  for (let found = -1; found !== suites.heavy.size;) {
     found = suites.heavy.size;
     for (const [name, command] of Object.entries(scripts)) {
       const hooks = [`pre${name}`, `post${name}`];
-      if (
-        CONTAINER.test(command) ||
-        hooks.some((hook) => suites.heavy.has(hook)) ||
-        runsHeavySuite(command, suites)
-      ) {
+      if (CONTAINER.test(command) || hooks.some((hook) => suites.heavy.has(hook)) || runsHeavySuite(command, suites)) {
         suites.heavy.add(name);
       }
     }
