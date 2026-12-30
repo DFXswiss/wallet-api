@@ -109,7 +109,8 @@ export class DfxHistoryStore {
       networkParts: rows.map((row) => ({
         rates: Array.isArray(row.rates) ? row.rates : [],
         fees: Array.isArray(row.fees) ? row.fees : [],
-        chainTransactions: Array.isArray(row.chainTransactions) ? row.chainTransactions : [],      })),
+        chainTransactions: Array.isArray(row.chainTransactions) ? row.chainTransactions : [],
+      })),
       matchedAt: state?.matched_at?.toISOString() ?? null,
     };
   }
