@@ -87,8 +87,8 @@ const WITHOUT_SOURCE: readonly string[] = ['dEURO', 'DGC', 'DSC'];
  * `down` also drops the current prices, the ticks and the series of every asset but Bitcoin (and the fiat currencies,
  * which are derived from it): the code before this migration keeps none of them.
  */
-export class AssetPrice1799500000000 implements MigrationInterface {
-  name = 'AssetPrice1799500000000';
+export class AssetPrice1799535000000 implements MigrationInterface {
+  name = 'AssetPrice1799535000000';
 
   async up(queryRunner: QueryRunner): Promise<void> {
     await queryRunner.query(requireRoleSql(API_ROLE));

@@ -25,7 +25,7 @@ two keys.
 ## Price sources
 
 `price_source` has one row per listed asset and says where its price comes from (migration
-`1799500000000-AssetPrice`):
+`1799535000000-AssetPrice`):
 
 | Column                                                      | Meaning                                                  |
 | ----------------------------------------------------------- | -------------------------------------------------------- |
