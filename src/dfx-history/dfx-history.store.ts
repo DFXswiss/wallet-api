@@ -16,11 +16,9 @@ export type HistoryCursor = { time: string; id: string };
 
 /**
  * The parts of an entry's detail that name assets or a network, read with each entry of a page for the network policy:
- * the rates, fees and chain transactions, and the method of a payment of the Spark wallet (`spark`, null for others).
+ * the rates, fees and chain transactions.
  */
-export type HistoryNetworkParts = Pick<HistoryDetail, 'rates' | 'fees' | 'chainTransactions'> & {
-  spark: { method?: unknown } | null;
-};
+export type HistoryNetworkParts = Pick<HistoryDetail, 'rates' | 'fees' | 'chainTransactions'>;
 
 type LinkRow = { state: LinkState; linked_at: Date; last_sync_at: Date | null; last_error: string | null };
 
@@ -94,10 +92,9 @@ export class DfxHistoryStore {
       rates: HistoryNetworkParts['rates'] | null;
       fees: HistoryNetworkParts['fees'] | null;
       chainTransactions: HistoryNetworkParts['chainTransactions'] | null;
-      spark: { method?: unknown } | null;
     }[] = await this.db.query(
       `SELECT "entry", "detail"->'rates' AS "rates", "detail"->'fees' AS "fees",
-              "detail"->'chainTransactions' AS "chainTransactions", "detail"->'spark' AS "spark"
+              "detail"->'chainTransactions' AS "chainTransactions"
        FROM "wallet_history_entry"
        WHERE "wallet_account_id" = $1 AND ($2::timestamptz IS NULL OR ("time", "id") < ($2::timestamptz, $3::text))
        ORDER BY "time" DESC, "id" DESC LIMIT $4`,
@@ -112,9 +109,7 @@ export class DfxHistoryStore {
       networkParts: rows.map((row) => ({
         rates: Array.isArray(row.rates) ? row.rates : [],
         fees: Array.isArray(row.fees) ? row.fees : [],
-        chainTransactions: Array.isArray(row.chainTransactions) ? row.chainTransactions : [],
-        spark: row.spark && typeof row.spark === 'object' ? row.spark : null,
-      })),
+        chainTransactions: Array.isArray(row.chainTransactions) ? row.chainTransactions : [],      })),
       matchedAt: state?.matched_at?.toISOString() ?? null,
     };
   }

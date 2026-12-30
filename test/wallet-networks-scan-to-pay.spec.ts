@@ -168,18 +168,17 @@ describe('the Spark wallet in portfolio and history by network', () => {
     expect(networksWith({ Spark: false, Lightning: false }).answersAsset('fiat:EUR')).toBe(true);
   });
 
-  it('judges a payment of the Spark wallet in the history by its method', () => {
-    const lightning = { chainTxIds: [], legs: [{ assetId: 'Spark:BTC' }], spark: { method: 'lightning' } };
-    const transfer = { chainTxIds: [], legs: [{ assetId: 'Spark:BTC' }], spark: { method: 'spark' } };
-    expect(networksWith({ Lightning: false }).answersEntry(lightning)).toBe(false);
-    expect(networksWith({ Lightning: false }).answersEntry(transfer)).toBe(true);
-    expect(networksWith({ Spark: false }).answersEntry(transfer)).toBe(false);
-    expect(networksWith({ Spark: false }).answersEntry(lightning)).toBe(true);
-    // An unknown method is answered only while both are on.
+  it('keeps every payment of the Spark wallet in the history while Spark, Lightning or both are off', () => {
+    const payment = { chainTxIds: [], legs: [{ assetId: 'Spark:BTC' }], fees: [{ assetId: 'Spark:BTC' }] };
+    for (const off of [{ Lightning: false }, { Spark: false }, { Spark: false, Lightning: false }]) {
+      expect(networksWith(off).answersEntry(payment)).toBe(true);
+    }
+  });
+
+  it('takes a payment of a method it does not know for both networks', () => {
+    expect(sparkMethodNetworks('lightning')).toEqual(['Lightning']);
+    expect(sparkMethodNetworks('spark')).toEqual(['Spark']);
     expect(sparkMethodNetworks('somethingNew')).toEqual(['Spark', 'Lightning']);
-    expect(networksWith({ Spark: false }).answersEntry({ chainTxIds: [], spark: { method: 'somethingNew' } })).toBe(
-      false,
-    );
   });
 
   it('answers the Spark wallet holding of the portfolio while either network is effective', async () => {

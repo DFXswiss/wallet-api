@@ -5,12 +5,15 @@ import { BitcoinReceiptService } from '../../src/bitcoin/receipt/bitcoin-receipt
 import { BitcoinReceiptStore } from '../../src/bitcoin/receipt/bitcoin-receipt.store';
 import { BusinessReceiptService } from '../../src/business-receipts/business-receipt.service';
 import { BusinessReceiptStore } from '../../src/business-receipts/business-receipt.store';
+import type { WalletNetworks } from '../../src/config/wallet-networks';
+import { DfxHistoryService } from '../../src/dfx-history/dfx-history.service';
+import { DfxHistoryStore } from '../../src/dfx-history/dfx-history.store';
 import type { HistoryEntryDetail } from '../../src/dfx-history/history-entry';
 import { freshSchema } from '../sync/support/database';
 import { fixtureAccountKeySql } from '../sync/support/chain-fixtures';
 import { allFamiliesOn } from '../wallet-families.fixtures';
 import { allFeaturesOn } from '../wallet-features.fixtures';
-import { BUY, FIAT_DEPOSIT, FIAT_PAYOUT, PENDING, RECEIVE, SELL, SEND } from './business-receipt.fixtures';
+import { BUY, FIAT_DEPOSIT, FIAT_PAYOUT, PENDING, RECEIVE, SELL, SEND, SWAP } from './business-receipt.fixtures';
 import { allNetworksOn, networksWith } from '../wallet-networks.fixtures';
 
 const ACCOUNT = '00000000-0000-4000-8000-00000000e0d1';
@@ -339,19 +342,90 @@ describe('the business receipts from the database', () => {
     const csv = await service.cointracking(ACCOUNT, undefined, NOW);
     expect(csv.fileName).toBe('cointracking-dfx-wallet-all-2026-12-08.csv');
     expect(csv.csv.split('\r\n')[1]).toContain(',95.34,');
-    // While the network of its payout is switched off, the entry has no receipt (README.md, "Wallet networks").
-    const bitcoinOff = new BusinessReceiptService(
-      store,
-      new BitcoinReceiptService(config, new BitcoinReceiptStore(source)),
-      allFeaturesOn(),
-      allFamiliesOn(),
-      networksWith({ Bitcoin: false }),
-    );
-    await expect(bitcoinOff.receipt(ACCOUNT, BUY.id, { currency: 'eur', language: 'en' }, NOW)).rejects.toMatchObject({
-      status: 403,
-      response: { code: 'WalletNetworkDisabled' },
-    });
   });
+
+  // README.md, "Wallet networks": the switch of a production network takes no entry out of the history or its
+  // documents; an entry of a test network that is off stays withheld. No surface reads how the account keeps its seed.
+  it.each(['prf', 'password'])(
+    'answers the entries of production networks that are off in list, detail, receipt and export (%s account)',
+    async (protection) => {
+      await source.query(`UPDATE "wallet_account" SET "seed_protection" = $2 WHERE "id" = $1`, [ACCOUNT, protection]);
+      const reversed: HistoryEntryDetail = {
+        ...SWAP,
+        id: 'd-W2',
+        time: '2026-11-27T08:00:00.000Z',
+        legs: SWAP.legs.map((leg) => ({ ...leg, direction: leg.direction === 'in' ? 'out' : 'in' })),
+        dfxReference: 'W2',
+        fees: [{ kind: 'dfx', amount: '0.003', assetId: 'Ethereum:ETH' }],
+        rates: [{ from: 'Ethereum:ETH', to: 'Bitcoin:BTC', rate: '0.0331', kind: 'exchange' }],
+        chainTransactions: SWAP.chainTransactions.map((tx) => ({
+          ...tx,
+          direction: tx.direction === 'in' ? 'out' : 'in',
+        })),
+      };
+      const test: HistoryEntryDetail = {
+        ...RECEIVE,
+        id: `c-BitcoinMutinynet-${'e5'.repeat(32)}`,
+        time: '2026-11-27T20:00:00.000Z',
+        legs: [{ assetId: 'BitcoinMutinynet:BTC', amount: '0.7', direction: 'in' }],
+        chainTxIds: [{ networkId: 'BitcoinMutinynet', txId: 'e5'.repeat(32) }],
+        chainTransactions: [],
+      };
+      for (const entry of [SWAP, test, reversed]) {
+        await storeEntry(source, ACCOUNT, entry);
+      }
+      const config = { get: (key: string) => (key === 'ENVIRONMENT' ? 'loc' : undefined) } as unknown as ConfigService;
+      const services = (networks: WalletNetworks) => ({
+        history: new DfxHistoryService(new DfxHistoryStore(source), config, networks),
+        documents: new BusinessReceiptService(
+          store,
+          new BitcoinReceiptService(config, new BitcoinReceiptStore(source)),
+          allFeaturesOn(),
+          allFamiliesOn(),
+          networks,
+        ),
+      });
+      const off = services(
+        networksWith({ Bitcoin: false, Spark: false, Lightning: false, Ethereum: false, BitcoinMutinynet: false }),
+      );
+      const on = services(allNetworksOn());
+
+      expect((await off.history.page(ACCOUNT, undefined, undefined)).entries.map((entry) => entry.id)).toEqual([
+        SWAP.id,
+        reversed.id,
+      ]);
+      expect((await on.history.page(ACCOUNT, undefined, undefined)).entries.map((entry) => entry.id)).toEqual([
+        SWAP.id,
+        test.id,
+        reversed.id,
+      ]);
+      // Page by page: the withheld entry leaves its page empty, and the cursor goes on after it.
+      const pages: string[][] = [];
+      let cursor: string | undefined;
+      do {
+        const page = await off.history.page(ACCOUNT, '1', cursor);
+        pages.push(page.entries.map((entry) => entry.id));
+        cursor = page.nextCursor ?? undefined;
+      } while (cursor);
+      expect(pages).toEqual([[SWAP.id], [], [reversed.id]]);
+
+      const query = { currency: 'eur', language: 'en' };
+      for (const entry of [SWAP, reversed]) {
+        expect(await off.history.entry(ACCOUNT, entry.id)).toEqual(entry);
+        const file = await off.documents.receipt(ACCOUNT, entry.id, query, NOW);
+        expect(Buffer.from(file.pdf.slice(0, 5)).toString()).toBe('%PDF-');
+      }
+      const refused = { status: 403, response: { code: 'WalletNetworkDisabled' } };
+      await expect(off.history.entry(ACCOUNT, test.id)).rejects.toMatchObject(refused);
+      await expect(off.documents.receipt(ACCOUNT, test.id, query, NOW)).rejects.toMatchObject(refused);
+
+      const rows = (await off.documents.cointracking(ACCOUNT, undefined, NOW)).csv.trim().split('\r\n').slice(1);
+      expect(rows).toHaveLength(2);
+      expect(rows[0]).toMatch(/^Trade,0\.30125,ETH,0\.01,BTC,0\.0001,BTC,DFX Wallet,,DFX W1,/);
+      expect(rows[1]).toMatch(/^Trade,0\.01,BTC,0\.30125,ETH,0\.003,ETH,DFX Wallet,,DFX W2,/);
+      expect((await on.documents.cointracking(ACCOUNT, undefined, NOW)).csv.trim().split('\r\n')).toHaveLength(4);
+    },
+  );
 
   it('renders the receipt of a bank payout from the fiat balance and exports it as a withdrawal', async () => {
     await storeEntry(source, ACCOUNT, FIAT_PAYOUT);

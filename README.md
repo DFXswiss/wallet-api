@@ -263,7 +263,8 @@ it as well, which stay in force:
 
 A client offers a network only while it is `true`; anything else (missing, `false`, an unknown key) grants nothing.
 The same effective state decides `GET /v1/wallet/assets`, `GET /v1/wallet/chains`, `GET /v1/wallet/addresses`, the
-assets and points of `GET /v1/wallet/portfolio`, the wallet list and the entries of `GET /v1/wallet/history`.
+assets and points of `GET /v1/wallet/portfolio`, the wallet list and, for test networks only, the entries of
+`GET /v1/wallet/history`.
 
 While the switch of a network is off, its routes answer 403 `WalletNetworkDisabled`, after the family check (403
 `WalletFamilyDisabled`) and before the session check, validation, database access and outbound requests:
@@ -300,9 +301,9 @@ or send of an invoice: no invoice is requested, no send to an invoice is prepare
 is switched off the same holds for receives at and sends to a Spark address. Such a request is treated like any request
 no wallet takes up: it fails with `no-session` after `SPARK_REQUEST_TIMEOUT_SECONDS`, and a prepared or signed send
 expires at its `expires_at`; the device starts a new one once the switch is on again. The Bitcoin sync keeps syncing the
-blockchains of `SYNC_BITCOIN_BLOCKCHAINS` whatever their switches say; that list belongs to the deployment. Nothing of a
-switched-off Bitcoin network reaches a client then, because every route and list of wallet-api withholds it as described
-above.
+blockchains of `SYNC_BITCOIN_BLOCKCHAINS` whatever their switches say; that list belongs to the deployment. Of a
+switched-off Bitcoin network only the history of mainnet reaches a client then (below), because every other route and
+list of wallet-api withholds it as described above.
 
 `PUT /v1/wallet/addresses` answers 403 `WalletNetworkDisabled` after the session and family checks unless one of the
 networks of the address is effective, and `GET /v1/wallet/addresses` lists an address only then: a `bitcoin` address by
@@ -313,14 +314,22 @@ of the Spark wallet), an `ethereum` address while `Ethereum` is. Stored addresse
 again once their network is effective. Sign-in, registration, recovery and the seed routes belong to no network and
 are never refused by these switches.
 
-A history entry that names a network that is not effective is withheld whole: by a chain transaction, or by the asset
+The history is the account's own record, so no switch of a production network (`Bitcoin`, `Spark`, `Lightning`,
+`Ethereum`) takes an entry out of it: `GET /v1/wallet/history`, `GET /v1/wallet/history/:id`, its receipt and the
+CoinTracking export answer an entry with all of its amounts, fees and networks also while a network it names is not
+effective, for example a swap from `Bitcoin` to `Ethereum` while `Ethereum` is off. The entry offers nothing on that
+network: balances, addresses, receiving, sending and trading stay refused as described here, and a client offers no
+action or link into the wallet for it.
+
+Test networks (`BitcoinMutinynet`, `BitcoinTestnet4`, `BitcoinRegtest`, `Waystone`) stay apart from this record. An
+entry that names one that is not effective is withheld whole: by a chain transaction, or by the asset
 (`<network id>:<symbol>`) of a leg, a fee, a rate or a chain transaction of its detail, also when the rest of it is on
-effective networks, and also an open business transaction of DFX that has no chain transaction yet but pays out on such
-a network. It is left out of `GET /v1/wallet/history` (the cursor still goes on after it) and of the CoinTracking
+other networks. It is left out of `GET /v1/wallet/history` (the cursor still goes on after it) and of the CoinTracking
 export, and `GET /v1/wallet/history/:id` and its receipt answer 403 `WalletNetworkDisabled`. An entry that names no
-network of the wallet (a movement of the fiat balance) answers as before. A payment of the Spark wallet is judged by its
-method as well (`lightning`: `Lightning`; `spark`: `Spark`). `GET /v1/wallet/portfolio` leaves out the assets of such a
-network and answers the total of the assets it shows. The Spark wallet (`Spark:BTC`) holds one balance for Spark
+network of the wallet (a movement of the fiat balance, a network this service does not know) is always answered.
+
+`GET /v1/wallet/portfolio` leaves out the assets of a network that is not effective and answers the total of the assets
+it shows. The Spark wallet (`Spark:BTC`) holds one balance for Spark
 transfers and Lightning, so its holding stays while either of them is effective. The points of `GET /v1/wallet/portfolio/history`
 are totals the sync service stores over every held asset, which cannot be split at request time: while the account holds
 an asset of a network that is not effective, every point is answered with its time and `value` null.
