@@ -1346,9 +1346,8 @@ describe('submit into the outbox', () => {
       // Within the uncertainty of the size, and equal.
       { rate: 2.02, ageMs: 1_000 },
       { rate: 2, ageMs: 1_000 },
-      // The bound of a node nobody asked lately, of a server that gives none, and no row at all: no reason.
+      // The bound of a node nobody asked lately, and none stored (its server gives none): no reason.
       { rate: 50, ageMs: MAX_FEE_AGE_MS + 1 },
-      { rate: null, ageMs: 1_000 },
       undefined,
     ]) {
       store.relay = relay;

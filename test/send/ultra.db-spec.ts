@@ -471,7 +471,7 @@ describe('DFX Ultra (Postgres, role wallet_api)', () => {
       expect(await code(submitAll())).toBe('PrepareExpired:inputsSpent');
       await owner.query(`UPDATE "btc_utxo" SET "vout" = 0 WHERE "value" = 30000`);
       // The node's lowest fee rate rose above the 3 sat/vB of the payment.
-      await owner.query(`UPDATE "btc_fee_estimate" SET "relay_fee_rate" = 50, "synced_at" = now()`);
+      await owner.query(`UPDATE "btc_fee_estimate" SET "relay_fee_rate" = 50, "relay_fee_synced_at" = now()`);
       expect(await code(submitAll())).toBe('PrepareExpired:feeTooLow');
       await owner.query(`UPDATE "btc_fee_estimate" SET "relay_fee_rate" = 1`);
 

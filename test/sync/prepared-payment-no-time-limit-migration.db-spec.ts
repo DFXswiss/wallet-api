@@ -35,14 +35,27 @@ describe('migration PreparedPaymentNoTimeLimit1799540000000', () => {
       ),
     );
 
-  it('adds both columns with their checks, for the roles that read and write them', async () => {
+  it('adds the columns with their checks, for the roles that read and write them, and the index', async () => {
     const [grants] = await source.query(
       `SELECT has_column_privilege($1, 'btc_fee_estimate', 'relay_fee_rate', 'SELECT') AS "read",
               has_column_privilege($2, 'btc_fee_estimate', 'relay_fee_rate', 'UPDATE') AS "write",
+              has_column_privilege($1, 'btc_fee_estimate', 'relay_fee_synced_at', 'SELECT') AS "readTime",
+              has_column_privilege($2, 'btc_fee_estimate', 'relay_fee_synced_at', 'UPDATE') AS "writeTime",
               has_column_privilege($1, 'bitcoin_prepared_payment', 'end_reason', 'UPDATE') AS "end"`,
       [API_ROLE, SYNC_ROLE],
     );
-    expect(grants).toEqual({ read: true, write: true, end: true });
+    expect(grants).toEqual({ read: true, write: true, readTime: true, writeTime: true, end: true });
+    expect(
+      await source.query(
+        `SELECT "indexdef" FROM pg_indexes WHERE "indexname" = 'IDX_bitcoin_prepared_payment_unsubmitted_account'`,
+      ),
+    ).toEqual([
+      {
+        indexdef:
+          'CREATE INDEX "IDX_bitcoin_prepared_payment_unsubmitted_account" ON public.bitcoin_prepared_payment ' +
+          'USING btree (wallet_account_id, expires_at) WHERE (submitted_at IS NULL)',
+      },
+    ]);
     await insert('a', 5, false);
     await expect(source.query(`UPDATE "bitcoin_prepared_payment" SET "end_reason" = 'elapsed'`)).rejects.toThrow(
       'CHK_bitcoin_prepared_payment_end_reason',
@@ -50,12 +63,16 @@ describe('migration PreparedPaymentNoTimeLimit1799540000000', () => {
     for (const reason of ['released', 'superseded', null]) {
       await source.query(`UPDATE "bitcoin_prepared_payment" SET "end_reason" = $1`, [reason]);
     }
-    await expect(
+    const fee = (rate: number | null, synced: string) =>
       source.query(
-        `INSERT INTO "btc_fee_estimate" ("blockchain", "estimates", "relay_fee_rate", "synced_at")
-         VALUES ('BitcoinRegtest', '{}', 0, now())`,
-      ),
-    ).rejects.toThrow('CHK_btc_fee_estimate_relay_fee_rate');
+        `INSERT INTO "btc_fee_estimate" ("blockchain", "estimates", "relay_fee_rate", "relay_fee_synced_at", "synced_at")
+         VALUES ('BitcoinRegtest', '{}', $1, ${synced}, now())`,
+        [rate],
+      );
+    await expect(fee(0, 'now()')).rejects.toThrow('CHK_btc_fee_estimate_relay_fee_rate');
+    // The rate and its own sync time are there together or not at all.
+    await expect(fee(1, 'NULL')).rejects.toThrow('CHK_btc_fee_estimate_relay_fee_synced');
+    await expect(fee(null, 'now()')).rejects.toThrow('CHK_btc_fee_estimate_relay_fee_synced');
     await source.query('DELETE FROM "bitcoin_prepared_payment"');
   });
 

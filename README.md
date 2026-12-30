@@ -2505,7 +2505,8 @@ account events announce the change), and a repeated submit, or a submit of the `
 - 422 `BroadcastRejected`: the node refused the transaction (for example, its inputs were spent elsewhere, or the fee
   is too low: then with `reason` `feeTooLow`); the reason of the node is in `outgoing`. Prepare a new payment; its inputs
   are free again. A payment the node had accepted before is not rejected because the node's lowest fee rose meanwhile: it
-  stays `broadcast`, its inputs stay reserved, and the sync service sends it again.
+  stays `broadcast`, its inputs stay reserved, and the sync service sends it again; a speed-up or a cancellation frees
+  them (docs/payment-lifecycle.md, "A broadcast payment below the node's lowest fee").
 - 502 `BroadcastFailed`: the transaction could not be sent within 24 hours.
 
 While the feature `opaqueHistoryIds` is on, the answers 200 and 202 also carry `historyId`, the opaque id of the

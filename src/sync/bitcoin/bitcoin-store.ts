@@ -140,7 +140,7 @@ export class BitcoinStore {
 
   /**
    * The estimates, the top of the mempool fee histogram and the relay minimum of the node in sat/vB (each null: the
-   * server gave none) of one fee run.
+   * server gave none) of one fee run. The relay minimum has a sync time of its own (`relay_fee_synced_at`, null with it).
    */
   async saveFees(
     estimates: Record<string, number>,
@@ -148,9 +148,11 @@ export class BitcoinStore {
     relayFeeRate: number | null,
   ): Promise<void> {
     await this.db.query(
-      `INSERT INTO "btc_fee_estimate" ("blockchain", "estimates", "mempool_histogram", "relay_fee_rate", "synced_at")
-       VALUES ($1, $2, $3, $4, now())
-       ON CONFLICT ("blockchain") DO UPDATE SET "estimates" = $2, "mempool_histogram" = $3, "relay_fee_rate" = $4,
+      `INSERT INTO "btc_fee_estimate" ("blockchain", "estimates", "mempool_histogram", "relay_fee_rate",
+         "relay_fee_synced_at", "synced_at")
+       VALUES ($1, $2, $3, $4::double precision, CASE WHEN $4::double precision IS NOT NULL THEN now() END, now())
+       ON CONFLICT ("blockchain") DO UPDATE SET "estimates" = $2, "mempool_histogram" = $3,
+         "relay_fee_rate" = EXCLUDED."relay_fee_rate", "relay_fee_synced_at" = EXCLUDED."relay_fee_synced_at",
          "synced_at" = now()`,
       [this.blockchain, JSON.stringify(estimates), histogram === null ? null : JSON.stringify(histogram), relayFeeRate],
     );

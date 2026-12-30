@@ -33,6 +33,8 @@ export type PrepareEndReason = 'released' | 'superseded';
 // Partial (`WHERE submitted_at IS NULL`), created by migration `1798750000000-PreparedPaymentUnsubmittedIndex`; named
 // here so a generated migration keeps it.
 @Index('IDX_bitcoin_prepared_payment_unsubmitted_expires', { synchronize: false })
+// Partial likewise, on (wallet_account_id, expires_at), created by migration `1799540000000-PreparedPaymentNoTimeLimit`.
+@Index('IDX_bitcoin_prepared_payment_unsubmitted_account', { synchronize: false })
 export class BitcoinPreparedPayment {
   @PrimaryGeneratedColumn('uuid')
   id: string;

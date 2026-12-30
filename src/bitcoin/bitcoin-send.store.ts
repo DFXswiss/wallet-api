@@ -49,8 +49,8 @@ export type ChainTip = { height: number; nodeHeight: number | null; ageMs: numbe
 /** The fee estimates of the sync service (target blocks to sat/vB), with their age by the database clock. */
 export type StoredFeeEstimates = { estimates: Record<string, number>; ageMs: number };
 
-/** The lowest fee rate the node relays (sat/vB; null: its server gave none), with its age by the database clock. */
-export type StoredRelayFee = { rate: number | null; ageMs: number };
+/** The lowest fee rate the node relays (sat/vB), with its own age by the database clock. */
+export type StoredRelayFee = { rate: number; ageMs: number };
 
 export type WatchedStatus = 'pending' | 'synced' | 'error';
 
@@ -599,18 +599,22 @@ export class SpendTransaction {
            OR (u."txid" IS NULL AND EXISTS (
              SELECT 1 FROM "btc_watched_address" w
              WHERE w."blockchain" = $1 AND w."address" = i."address" AND w."status" = 'synced'))
-       ) OR EXISTS (
-         SELECT 1 FROM "btc_outgoing_transaction" o, jsonb_array_elements(o."inputs") oi, "input" i
+       ) OR (
+         -- Each coin is looked up in the list, not joined with it: the work is the payments out plus the inputs, never
+         -- their product. Counted, not EXISTS: for a first match the planner would rather scan the whole outbox than
+         -- read the payments out on their index.
+         SELECT count(*) FROM "btc_outgoing_transaction" o, jsonb_array_elements(o."inputs") oi
          WHERE o."blockchain" = $1 AND o."status" IN ('queued', 'broadcast')
            AND o."txid" NOT IN (SELECT "txid" FROM "own")
-           AND oi->>'txid' = i."txid" AND (oi->>'vout')::int = i."vout"
-       ) AS "spent"`,
+           AND (oi->>'txid') || ':' || (oi->>'vout') = ANY($6::text[])
+       ) > 0 AS "spent"`,
       [
         this.blockchain,
         JSON.stringify(payment.inputs),
         payment.txid,
         payment.replacesTxid ?? null,
         payment.walletAccountId,
+        payment.inputs.map((input) => `${input.txid}:${input.vout}`),
       ],
     );
     return row.spent;
@@ -634,11 +638,16 @@ export class SpendTransaction {
     return row.out;
   }
 
-  /** The lowest fee rate the node relays, as the sync service stored it with the estimates; undefined without a row. */
+  /**
+   * The lowest fee rate the node relays, as the sync service stored it; undefined when none is stored. Its age is its
+   * own (`relay_fee_synced_at`), not the one of the estimates: a sync service that does not know the rate renews only
+   * theirs.
+   */
   async relayFee(): Promise<StoredRelayFee | undefined> {
     const [row] = await this.runner.query(
-      `SELECT "relay_fee_rate" AS "rate", (extract(epoch FROM now() - "synced_at") * 1000)::double precision AS "ageMs"
-       FROM "btc_fee_estimate" WHERE "blockchain" = $1`,
+      `SELECT "relay_fee_rate" AS "rate",
+         (extract(epoch FROM now() - "relay_fee_synced_at") * 1000)::double precision AS "ageMs"
+       FROM "btc_fee_estimate" WHERE "blockchain" = $1 AND "relay_fee_rate" IS NOT NULL`,
       [this.blockchain],
     );
     return row;
@@ -901,7 +910,9 @@ export class SpendTransaction {
   /**
    * Makes room for one more live prepared payment of the account: ends its oldest live, unsubmitted ones, of every
    * blockchain and kind, until {@link MAX_LIVE_PREPARES} less one are left. So the cap bounds the rows of an account
-   * and never refuses a payment. Called right before the new one is stored, after what it replaces ended.
+   * and never refuses a payment. Called right before the new one is stored, after what it replaces ended. It reads the
+   * live rows alone (`IDX_bitcoin_prepared_payment_unsubmitted_account`), at most {@link MAX_LIVE_PREPARES}: its work
+   * does not grow with what the account submitted or ended before.
    */
   async endOldestPrepares(walletAccountId: string): Promise<void> {
     await this.runner.query(

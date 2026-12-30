@@ -1084,16 +1084,20 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     expect(await out('BitcoinTestnet4')).toBe(false);
   });
 
-  it('reads the lowest fee rate the node relays with its age', async () => {
+  it('reads the lowest fee rate the node relays with its own age, not the age of the estimates', async () => {
     const read = () => store.underReadSnapshot(REGTEST, (tx) => tx.relayFee());
     await expect(read()).resolves.toBeUndefined();
     await owner.query(
       `INSERT INTO "btc_fee_estimate" ("blockchain", "estimates", "synced_at")
-       VALUES ($1, '{"1": 3}', now() - interval '3 minutes')`,
+       VALUES ($1, '{"1": 3}', now())`,
       [REGTEST],
     );
-    await expect(read()).resolves.toMatchObject({ rate: null });
-    await owner.query(`UPDATE "btc_fee_estimate" SET "relay_fee_rate" = 1.5`);
+    await expect(read()).resolves.toBeUndefined();
+    await owner.query(
+      `UPDATE "btc_fee_estimate" SET "relay_fee_rate" = 1.5, "relay_fee_synced_at" = now() - interval '3 minutes'`,
+    );
+    // A sync service that does not know the rate renews the estimates only: the rate stays as old as it is.
+    await owner.query(`UPDATE "btc_fee_estimate" SET "estimates" = '{"1": 4}', "synced_at" = now()`);
     const relay = await read();
     expect(relay?.rate).toBe(1.5);
     expect(relay?.ageMs).toBeGreaterThanOrEqual(180_000);

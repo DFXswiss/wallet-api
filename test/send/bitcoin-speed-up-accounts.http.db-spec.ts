@@ -265,7 +265,7 @@ describe('speeding up a transaction of a prf and of a password account (Postgres
       expect(await check(payment.prepareId)).toMatchObject(refused('inputsSpent'));
       expect(await submit(token, payment)).toMatchObject(refused('inputsSpent'));
       await owner.query(`UPDATE btc_utxo SET spent_by_txid = NULL`);
-      await owner.query(`UPDATE btc_fee_estimate SET relay_fee_rate = 5`);
+      await owner.query(`UPDATE btc_fee_estimate SET relay_fee_rate = 5, relay_fee_synced_at = now()`);
       expect(await check(payment.prepareId)).toMatchObject(refused('feeTooLow'));
       expect(await submit(token, payment)).toMatchObject(refused('feeTooLow'));
       await owner.query(`UPDATE btc_fee_estimate SET relay_fee_rate = 1`);

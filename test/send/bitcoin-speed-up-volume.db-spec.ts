@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { request } from 'node:http';
 import { join } from 'node:path';
 import { DataSource } from 'typeorm';
+import { MAX_LIVE_PREPARES, PREPARE_EXPIRES_AT } from '../../src/bitcoin/bitcoin-limits';
 import { bitcoinNetwork, decodeWalletAddress } from '../../src/bitcoin/bitcoin-network';
 import {
   BitcoinSendStore,
@@ -43,6 +44,11 @@ import {
 // not this feature's. The submits of an ordinary payment and of the DFX Ultra route are timed here too, with 1 input and
 // with the most inputs a payment has: they are no part of the feature, but they queue their payments in the same
 // outbox. A CPU profile of one more of each request says where its time goes.
+//
+// The last requests are those of a prepared payment without a time limit (docs/payment-lifecycle.md), beside 300,000
+// prepared payments of the 1,000 accounts and an account that submitted 20,000 and ended 14,400 within a day (the most
+// its prepare budget of 10 a minute allows): the check of a prepared payment, a prepare at the cap of live ones, and
+// the statements behind them, with their plans and the rows each plan reads per table.
 
 const REGTEST = 'BitcoinRegtest';
 const BITCOIN = `/v1/wallet/bitcoin/${REGTEST}`;
@@ -182,11 +188,14 @@ describe('the reads and requests of the speed-up at a volume like production (Po
     };
   }
 
-  /** The plan of a statement: its execution time, the indexes it scans and whether it read the heap for them. */
+  /**
+   * The plan of a statement: its execution time, the indexes it scans, whether it read the heap for them, and the rows
+   * its scans read per table, those a filter then left out included.
+   */
   async function explain(
     sql: string,
     parameters?: unknown[],
-  ): Promise<{ executionMs: number; indexes: string[]; nodes: string[] }> {
+  ): Promise<{ executionMs: number; indexes: string[]; nodes: string[]; rowsRead: Record<string, number> }> {
     const [
       {
         'QUERY PLAN': [explained],
@@ -194,7 +203,16 @@ describe('the reads and requests of the speed-up at a volume like production (Po
     ] = await api.query(`EXPLAIN (ANALYZE, FORMAT JSON) ${sql}`, parameters);
     const indexes = new Set<string>();
     const nodes = new Set<string>();
+    const rowsRead: Record<string, number> = {};
     const walk = (node: Record<string, unknown>) => {
+      if (typeof node['Relation Name'] === 'string' && String(node['Node Type']).endsWith('Scan')) {
+        const each = ['Actual Rows', 'Rows Removed by Filter', 'Rows Removed by Index Recheck'].reduce(
+          (sum, field) => sum + Number(node[field] ?? 0),
+          0,
+        );
+        const table = node['Relation Name'];
+        rowsRead[table] = (rowsRead[table] ?? 0) + each * Number(node['Actual Loops']);
+      }
       if (typeof node['Index Name'] === 'string') {
         indexes.add(node['Index Name']);
         nodes.add(String(node['Node Type']));
@@ -202,7 +220,12 @@ describe('the reads and requests of the speed-up at a volume like production (Po
       ((node.Plans as Record<string, unknown>[] | undefined) ?? []).forEach(walk);
     };
     walk(explained.Plan);
-    return { executionMs: explained['Execution Time'], indexes: [...indexes].sort(), nodes: [...nodes].sort() };
+    return {
+      executionMs: explained['Execution Time'],
+      indexes: [...indexes].sort(),
+      nodes: [...nodes].sort(),
+      rowsRead,
+    };
   }
 
   /** The plan of the one statement `read` sends. */
@@ -1125,6 +1148,198 @@ describe('the reads and requests of the speed-up at a volume like production (Po
         figures[`${name}, CPU profile of one more`] = await profiled(submit, 202, next);
       }
     }, 600_000);
+
+    describe('a prepared payment without a time limit', () => {
+      /** What the account submitted, and what it ended within the 24 hours an ended one is kept. */
+      const SUBMITTED = 20_000;
+      const ENDED = 14_400;
+      /** The payments of the other accounts that wait for a block, each with a coin of its own. */
+      const IN_FLIGHT = 3_000;
+
+      /**
+       * Stores `count` prepared payments (row `i` from 1) of the account `account`, each spending a coin at `address`:
+       * ended where `ended` holds, submitted where `submitted` holds, live otherwise (SQL expressions over `i`).
+       */
+      const storePrepares = (count: number, account: string, address: string, submitted: string, ended: string) =>
+        owner.query(
+          `INSERT INTO "bitcoin_prepared_payment" ("wallet_account_id", "blockchain", "txid", "psbt", "inputs", "outputs",
+             "amount", "fee", "fee_rate", "expires_at", "end_reason", "submitted_at", "created_at")
+           SELECT ${account}, $1, md5('q' || i) || md5('r' || i), repeat('cHNidP8B', 40),
+             jsonb_build_array(jsonb_build_object('txid', md5('x' || i) || md5('y' || i), 'vout', 0, 'value', 10000,
+               'address', ${address})),
+             '[{"address": "bcrt1qdestination", "value": 9800, "kind": "destination"}]'::jsonb, 9800, 200, 1,
+             CASE WHEN ${ended} THEN now() - make_interval(mins => i % 1200) ELSE $3::timestamptz END,
+             CASE WHEN ${ended} THEN 'superseded' END,
+             CASE WHEN ${submitted} THEN now() - make_interval(mins => i) END, now() - make_interval(mins => i)
+           FROM generate_series(1, $2::int) i`,
+          [REGTEST, count, PREPARE_EXPIRES_AT],
+        );
+
+      /** Leaves the account exactly `count` live prepared payments, none from an address of its prepares below. */
+      const live = async (count: number) => {
+        await owner.query(
+          `DELETE FROM "bitcoin_prepared_payment"
+           WHERE "wallet_account_id" = $1 AND "submitted_at" IS NULL AND "expires_at" > now()`,
+          [accountId],
+        );
+        await storePrepares(count, `'${accountId}'::uuid`, `'bcrt1qotherwallet'`, 'false', 'false');
+      };
+
+      const countLive = async (): Promise<number> => {
+        const [{ count }] = await owner.query(
+          `SELECT count(*)::int AS "count" FROM "bitcoin_prepared_payment"
+           WHERE "wallet_account_id" = $1 AND "submitted_at" IS NULL AND "expires_at" > now()`,
+          [accountId],
+        );
+        return count;
+      };
+
+      const prepare = (amount: string) =>
+        call('POST', `${BITCOIN}/prepare`, {
+          addresses: [RECEIVE, CHANGE],
+          changeAddress: CHANGE,
+          destination: DESTINATION,
+          amount,
+          feeRateSatPerVb: 2,
+        });
+
+      beforeAll(async () => {
+        await clean();
+        await coinsOf(RECEIVE, scriptOf(RECEIVE));
+        // 300 of each of the 1,000 accounts: 3 live, 6 ended, the others submitted.
+        await storePrepares(
+          ROWS,
+          `('00000000-0000-4000-8000-' || lpad(to_hex(1 + i % 1000), 12, '0'))::uuid`,
+          `'bcrt1qvolume' || (1 + i % 1000)`,
+          `(i / 1000) % 100 < 97`,
+          `(i / 1000) % 100 IN (97, 98)`,
+        );
+        await storePrepares(
+          SUBMITTED + ENDED,
+          `'${accountId}'::uuid`,
+          `'${RECEIVE}'`,
+          `i <= ${SUBMITTED}`,
+          `i > ${SUBMITTED}`,
+        );
+        await owner.query(
+          `INSERT INTO "btc_outgoing_transaction" ("blockchain", "txid", "wallet_account_id", "raw_hex", "inputs",
+             "amount", "fee", "destination", "status", "broadcast_at")
+           SELECT $1, md5('f' || i) || md5('g' || i),
+             ('00000000-0000-4000-8000-' || lpad(to_hex(1 + i % 200), 12, '0'))::uuid, '00',
+             jsonb_build_array(jsonb_build_object('txid', md5('h' || i) || md5('j' || i), 'vout', 0, 'value', 10000,
+               'address', 'bcrt1qvolume' || (1 + i % 200))),
+             1000, 200, 'bcrt1qdestination', 'broadcast', now()
+           FROM generate_series(1, $2::int) i`,
+          [REGTEST, IN_FLIGHT],
+        );
+        // The payments below pay 2 sat/vB: the relay minimum is read and refuses none.
+        await owner.query(
+          `UPDATE "btc_fee_estimate" SET "relay_fee_rate" = 1, "relay_fee_synced_at" = ${SYNCED_AHEAD}`,
+        );
+        for (const table of ['bitcoin_prepared_payment', 'btc_outgoing_transaction', 'btc_utxo']) {
+          await owner.query(`VACUUM (ANALYZE) "${table}"`);
+        }
+        await owner.query('CHECKPOINT');
+      }, 600_000);
+
+      it('reads what each new statement needs on an index, however much the account and the others stored', async () => {
+        await live(MAX_LIVE_PREPARES - 1);
+        const all = await prepare('max');
+        expect([all.status, all.body.inputs?.length]).toEqual([201, MAX_INPUTS]);
+        expect(await countLive()).toBe(MAX_LIVE_PREPARES);
+        const [stored] = await owner.query(`SELECT "txid", "inputs" FROM "bitcoin_prepared_payment" WHERE "id" = $1`, [
+          all.body.prepareId,
+        ]);
+        const payment = { walletAccountId: accountId, ...stored, replacesTxid: null };
+        const onApi = (runner: Runner) => new SpendTransaction(runner as never, REGTEST);
+
+        const spent = (runner: Runner) => onApi(runner).inputsSpent(payment);
+        expect(await spent(api)).toBe(false);
+        const inputsSpent = {
+          run: await measure({ read: 'inputsSpent', args: { payment } }),
+          plan: await plan(spent),
+        };
+        figures[`inputsSpent, ${MAX_INPUTS} inputs`] = inputsSpent;
+
+        const out = (runner: Runner) => onApi(runner).isOut(stored.txid);
+        expect(await out(api)).toBe(false);
+        const isOut = { run: await measure({ read: 'isOut', args: { txid: stored.txid } }), plan: await plan(out) };
+        figures['isOut'] = isOut;
+
+        // Every coin of the account is reserved by the payment above.
+        const args = { account: accountId, addresses: [RECEIVE, CHANGE], limit: 1_000 };
+        const spendable = (runner: Runner) =>
+          onApi(runner).spendableOutputs(args.account, args.addresses, true, args.limit);
+        expect(await spendable(api)).toEqual([]);
+        const spendableOutputs = {
+          run: await measure({ read: 'spendableOutputs', args }),
+          plan: await plan(spendable),
+        };
+        figures['spendableOutputs, the reservations by account'] = spendableOutputs;
+
+        // The plan is of a run that ends one; the timed runs come after the warm-up, which ended one: they read 19 live
+        // ones and end none (a prepare at the cap, below, ends one each time).
+        const endOldestPlan = await plan((runner) => onApi(runner).endOldestPrepares(accountId));
+        expect(await countLive()).toBe(MAX_LIVE_PREPARES - 1);
+        await live(MAX_LIVE_PREPARES);
+        const endOldestPrepares = {
+          run: await measure({ read: 'endOldestPrepares', args: { account: accountId } }),
+          plan: endOldestPlan,
+        };
+        expect(await countLive()).toBe(MAX_LIVE_PREPARES - 1);
+        figures['endOldestPrepares at the cap'] = endOldestPrepares;
+
+        // The rows read are bounded by the inputs, the account's live payments and what waits for a block, never by what
+        // was stored before.
+        const inFlight = IN_FLIGHT + 50;
+        const read = ({ plan: each }: { plan: Awaited<ReturnType<typeof plan>> }, table: string) =>
+          each.rowsRead[table] ?? 0;
+        expect(read(inputsSpent, 'btc_utxo')).toBeLessThanOrEqual(MAX_INPUTS);
+        expect(read(inputsSpent, 'btc_outgoing_transaction')).toBeLessThanOrEqual(inFlight);
+        expect(read(isOut, 'btc_transaction')).toBeLessThanOrEqual(1);
+        expect(read(isOut, 'btc_outgoing_transaction')).toBeLessThanOrEqual(1);
+        expect(read(spendableOutputs, 'bitcoin_prepared_payment')).toBeLessThanOrEqual(MAX_LIVE_PREPARES);
+        expect(read(spendableOutputs, 'btc_outgoing_transaction')).toBeLessThanOrEqual(inFlight);
+        // The live ones, and the one it ends again by its id.
+        expect(read(endOldestPrepares, 'bitcoin_prepared_payment')).toBeLessThanOrEqual(MAX_LIVE_PREPARES + 1);
+        for (const each of [spendableOutputs, endOldestPrepares]) {
+          expect(each.plan.indexes).toContain('IDX_bitcoin_prepared_payment_unsubmitted_account');
+        }
+      }, 600_000);
+
+      it('answers the check of a payment of 1 input and of the most inputs, sendable and with a spent coin', async () => {
+        for (const [inputs, amount] of [
+          [1, '40000'],
+          [MAX_INPUTS, 'max'],
+        ] as const) {
+          await live(0);
+          const prepared = await prepare(amount);
+          expect([prepared.status, prepared.body.inputs?.length]).toEqual([201, inputs]);
+          const check = () => call('POST', `${BITCOIN}/prepare/${prepared.body.prepareId}/check`);
+          figures[`POST prepare/:prepareId/check, inputs: ${inputs}`] = only(await timed(check, 204));
+          // A refusal is repeated under the spend lock and reads whether the payment itself is out.
+          const coin = prepared.body.inputs[0];
+          const spentBy = (txid: string | null) =>
+            owner.query(`UPDATE "btc_utxo" SET "spent_by_txid" = $1 WHERE "txid" = $2 AND "vout" = $3`, [
+              txid,
+              coin.txid,
+              coin.vout,
+            ]);
+          await spentBy('ee'.repeat(32));
+          const refused = await timed(check, 410);
+          expect(refused.answer.body).toMatchObject({ code: 'PrepareExpired', reason: 'inputsSpent' });
+          figures[`POST prepare/:prepareId/check, a coin spent, inputs: ${inputs}`] = only(refused);
+          await spentBy(null);
+        }
+      }, 600_000);
+
+      it('prepares at the cap of live payments and ends the oldest one each time', async () => {
+        const fill = () => live(MAX_LIVE_PREPARES);
+        const prepared = await timed(() => prepare('40000'), 201, fill);
+        expect(await countLive()).toBe(MAX_LIVE_PREPARES);
+        figures['POST prepare at the cap of live payments'] = only(prepared);
+      }, 600_000);
+    });
   });
 
   // Last, after every timed read and request (see the reads): the previous implementation of this branch's

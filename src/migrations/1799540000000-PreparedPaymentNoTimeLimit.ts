@@ -9,9 +9,15 @@ const NO_END = '9999-12-31T23:59:59.999Z';
  * `end_reason` names why an unsubmitted payment ended; it is null for a live row, and for one that ended without a
  * recorded cause. The unsubmitted payments that are live when the migration runs lose their end time.
  *
+ * The partial index on (`wallet_account_id`, `expires_at`) finds the live payments of an account without reading its
+ * submitted and ended ones: a live row's `expires_at` lies after every other one, and an account has at most 20 live
+ * ones. Every prepare reads them (what it ends, the cap, the reserved coins).
+ *
  * `btc_fee_estimate.relay_fee_rate` is the lowest fee rate (sat/vB) the node relays at all, read by the sync service
- * with the estimates (Electrum `blockchain.relayfee`), null when the server gave none. The sync service writes the
- * table and wallet-api reads it already (table grants of BitcoinSync1797000100000), so it needs no grant of its own.
+ * with the estimates (Electrum `blockchain.relayfee`), null when the server gave none. `relay_fee_synced_at` is when it
+ * was read, null together with it. It is not `synced_at`: a sync service from before this migration (a rollback of its
+ * image) renews `synced_at` and leaves the rate, which would then count as fresh for good. The sync service writes the
+ * table and wallet-api reads it already (table grants of BitcoinSync1797000100000), so they need no grant of their own.
  */
 export class PreparedPaymentNoTimeLimit1799540000000 implements MigrationInterface {
   name = 'PreparedPaymentNoTimeLimit1799540000000';
@@ -26,13 +32,24 @@ export class PreparedPaymentNoTimeLimit1799540000000 implements MigrationInterfa
         `WHERE "submitted_at" IS NULL AND "expires_at" > now()`,
     );
     await queryRunner.query(
+      'CREATE INDEX "IDX_bitcoin_prepared_payment_unsubmitted_account" ON "bitcoin_prepared_payment" ' +
+        '("wallet_account_id", "expires_at") WHERE "submitted_at" IS NULL',
+    );
+    await queryRunner.query(
       `ALTER TABLE "btc_fee_estimate" ADD COLUMN "relay_fee_rate" double precision NULL ` +
-        `CONSTRAINT "CHK_btc_fee_estimate_relay_fee_rate" CHECK ("relay_fee_rate" > 0)`,
+        `CONSTRAINT "CHK_btc_fee_estimate_relay_fee_rate" CHECK ("relay_fee_rate" > 0), ` +
+        `ADD COLUMN "relay_fee_synced_at" timestamptz NULL, ` +
+        `ADD CONSTRAINT "CHK_btc_fee_estimate_relay_fee_synced" ` +
+        `CHECK (("relay_fee_rate" IS NULL) = ("relay_fee_synced_at" IS NULL))`,
     );
   }
 
   async down(queryRunner: QueryRunner): Promise<void> {
-    await queryRunner.query(`ALTER TABLE "btc_fee_estimate" DROP COLUMN "relay_fee_rate"`);
+    // The check that names both columns goes with them.
+    await queryRunner.query(
+      `ALTER TABLE "btc_fee_estimate" DROP COLUMN "relay_fee_synced_at", DROP COLUMN "relay_fee_rate"`,
+    );
+    await queryRunner.query(`DROP INDEX "IDX_bitcoin_prepared_payment_unsubmitted_account"`);
     // The service before this migration ends a prepared payment by its time only: a live one gets its 10 minutes.
     await queryRunner.query(
       `UPDATE "bitcoin_prepared_payment" SET "expires_at" = now() + interval '10 minutes' ` +

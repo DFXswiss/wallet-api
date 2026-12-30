@@ -902,7 +902,7 @@ export class BitcoinSendService {
     fee: number,
   ): Promise<boolean> {
     const relay = await spend.relayFee();
-    if (!relay || relay.rate === null || relay.ageMs > MAX_FEE_AGE_MS) {
+    if (!relay || relay.ageMs > MAX_FEE_AGE_MS) {
       return false;
     }
     const scripts = record.outputs.map((output) => decodeDestination(network, output.address).script.length);

@@ -741,8 +741,8 @@ It signs no message and no typed data (EIP-191, EIP-712). Before it signs, the d
 A device that is asked to speed up or cancel signs nothing whose `kind` is another one. With check 6 at most one of the
 versions can ever be in a block, whatever the service answers.
 
-**Limits** are those of Bitcoin: 10 prepares and 30 submits a minute, a prepared payment lives 10 minutes. `prepare`
-refuses the zero address and every registry contract as recipient.
+**Limits:** 10 prepares and 30 submits a minute, as for Bitcoin. A prepared payment lives 10 minutes; one of Bitcoin has
+no time limit (docs/payment-lifecycle.md). `prepare` refuses the zero address and every registry contract as recipient.
 
 **`POST /v1/wallet/destination`** (feature `destinationCheck`) also knows, while `evm` is on:
 

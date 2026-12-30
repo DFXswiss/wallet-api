@@ -11,6 +11,7 @@ import { DataSource } from 'typeorm';
 import { BitcoinSendService } from '../../src/bitcoin/bitcoin-send.service';
 import { BitcoinSendStore, SpendTransaction } from '../../src/bitcoin/bitcoin-send.store';
 import { MempoolAncestor } from '../../src/bitcoin/package-fee';
+import { PrepareCheckLimiter } from '../../src/bitcoin/prepare-check-limiter';
 import { PrepareLimiter } from '../../src/bitcoin/prepare-limiter';
 import { SubmitLimiter } from '../../src/bitcoin/submit-limiter';
 import { UltraSignatureLimiter } from '../../src/bitcoin/ultra/ultra-signature-limiter';
@@ -26,7 +27,7 @@ import { featuresWith } from '../wallet-features.fixtures';
 // loop's too). It boots AppModule as bitcoin-speed-up-accounts.http.db-spec.ts does, with `bitcoinSpeedUp` on (off with
 // SPEED_UP_BASELINE=1, the baseline of `POST account`) and `transactionPasskeyConfirmation` off (its switch:
 // `src/config/environments/<env>.ts`; the confirmation check of `POST submit` is therefore not timed), the budgets of
-// prepare and submit replaced (one map lookup each; the runs would use them up) and BitcoinSendService built without the
+// prepare, its check and submit replaced (one map lookup each; the runs would use them up) and BitcoinSendService built without the
 // stored prices, so prepare reads none. It times every request from the HTTP server's `request` event (request line and
 // headers received) to the response's `finish` event (last byte handed to the transport), times the reads of the store
 // the spec names in this process as well, and answers the spec over IPC. Run only by that spec; not a test itself.
@@ -446,6 +447,8 @@ async function main(): Promise<void> {
     .useValue({ take: () => undefined })
     .overrideProvider(SubmitLimiter)
     .useValue({ take: () => undefined })
+    .overrideProvider(PrepareCheckLimiter)
+    .useValue({ take: () => undefined })
     .overrideProvider(UltraSignatureLimiter)
     .useValue({ take: () => undefined })
     .compile();
@@ -491,6 +494,12 @@ async function main(): Promise<void> {
     lockOutgoing: (runner, { txid, account, speedUp }) =>
       new SpendTransaction(runner as never, REGTEST).lockOutgoing(txid, account, null, speedUp),
     staleInputs: (runner, { txids }) => new SpendTransaction(runner as never, REGTEST).staleInputs(txids),
+    inputsSpent: (runner, { payment }) => new SpendTransaction(runner as never, REGTEST).inputsSpent(payment),
+    isOut: (runner, { txid }) => new SpendTransaction(runner as never, REGTEST).isOut(txid),
+    endOldestPrepares: (runner, { account }) =>
+      new SpendTransaction(runner as never, REGTEST).endOldestPrepares(account),
+    spendableOutputs: (runner, { account, addresses, limit }) =>
+      new SpendTransaction(runner as never, REGTEST).spendableOutputs(account, addresses, true, limit),
   };
 
   /**

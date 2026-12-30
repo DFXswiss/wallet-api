@@ -522,8 +522,9 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
 
     it('stores the relay minimum of the node in sat/vB with the estimates, and null for none or an odd one', async () => {
       const relayFee = () =>
-        one<{ relay_fee_rate: number | null; estimates: Record<string, number> }>(
-          `SELECT "relay_fee_rate", "estimates" FROM "btc_fee_estimate"`,
+        one<{ relay_fee_rate: number | null; own_time: boolean; estimates: Record<string, number> }>(
+          `SELECT "relay_fee_rate", COALESCE("relay_fee_synced_at" = "synced_at", false) AS "own_time", "estimates"
+           FROM "btc_fee_estimate"`,
         );
       const warnings = () => log.entries.filter((entry) => entry.message === 'relay fee not read');
       const estimates = { '1': 12.345, '2': 12.345, '3': 12.345, '6': 12.345 };
@@ -535,21 +536,21 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       };
       await sync.syncFees();
       await sync.syncFees();
-      expect(await relayFee()).toEqual({ relay_fee_rate: null, estimates });
+      expect(await relayFee()).toEqual({ relay_fee_rate: null, own_time: false, estimates });
       expect(warnings().map((entry) => entry.fields)).toEqual([
         { blockchain: 'BitcoinRegtest', method: 'blockchain.relayfee', error: 'ElectrumError' },
       ]);
       // BTC/kvB to sat/vB.
       mock.handlers['blockchain.relayfee'] = () => 0.00001;
       await sync.syncFees();
-      expect(await relayFee()).toEqual({ relay_fee_rate: 1, estimates });
+      expect(await relayFee()).toEqual({ relay_fee_rate: 1, own_time: true, estimates });
       mock.handlers['blockchain.relayfee'] = () => 0.000001;
       await sync.syncFees();
-      expect(await relayFee()).toEqual({ relay_fee_rate: 0.1, estimates });
+      expect(await relayFee()).toEqual({ relay_fee_rate: 0.1, own_time: true, estimates });
       for (const odd of ['0.00001', null, 0, -1]) {
         mock.handlers['blockchain.relayfee'] = () => odd;
         await sync.syncFees();
-        expect(await relayFee()).toEqual({ relay_fee_rate: null, estimates });
+        expect(await relayFee()).toEqual({ relay_fee_rate: null, own_time: false, estimates });
       }
       // A failure after a good read is logged again.
       mock.handlers['blockchain.relayfee'] = () => {

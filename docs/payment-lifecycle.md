@@ -34,7 +34,7 @@ broadcast ──its cancelling replacement in a block──> replaced ──reor
   accept it within 24 hours. Both free its inputs; nothing was sent. Should the chain sync still see the transaction,
   the status follows the chain (`broadcast`, `confirmed`). A `broadcast` payment that is sent again becomes `rejected`
   only when it conflicts or is invalid, not when the lowest fee the node takes rose above its fee: other nodes may still
-  hold it, so it stays `broadcast` with its inputs reserved.
+  hold it, so it stays `broadcast` with its inputs reserved ("A broadcast payment below the node's lowest fee").
 - `replaced` (feature `bitcoinCancel`, README.md "Cancel a payment"): a cancelling replacement of the payment (an outbox
   row with `replaces_txid`) is in a block. Final: the payment never reached its destination, the replacement spent its
   inputs and paid them back to the wallet. A reorg that takes the replacement's block away sets it back to
@@ -101,7 +101,8 @@ They refuse with 410 `PrepareExpired` and `reason`:
   version of a payment.
 - `feeTooLow`: the fee is below the lowest one the node relays, `btc_fee_estimate.relay_fee_rate`, which the sync
   service stores with the fee estimates. The refusal needs certainty: the bound is counted for the smallest size the
-  signed transaction can have, and a bound that is missing or older than 2 minutes refuses nothing. That today's
+  signed transaction can have, and a bound that is missing or older than 2 minutes refuses nothing. Its age is its own
+  (`relay_fee_synced_at`): a sync service that does not know the bound renews only the estimates. That today's
   recommendation is higher is no reason. A replacement is refused as well when it pays no more than the version it
   replaces. The minimum of a full mempool is higher than the stored one and no source of the sync service reports it, so
   the node decides it at the broadcast: 422 `BroadcastRejected` with `reason` `feeTooLow`, nothing was sent, and the
@@ -127,6 +128,26 @@ Nobody pays twice for it. A live prepared payment reserves its coins against the
 only, not against another account, which could otherwise block the coins of an address nobody has spent from with a
 payment it cannot sign. When two prepared payments share a coin, only one is queued: every submit of the blockchain
 holds the same spend lock and reads whether its coins are spent, `queued` payments included, before it queues.
+
+## A broadcast payment below the node's lowest fee
+
+A payment the node accepted can drop out of its mempool when that is full, and the node can then refuse to take it back
+only because its lowest fee rose above the payment's (`min relay fee not met`, `mempool min fee not met`). It was sent,
+other nodes and miners may still hold it, and a block may still take it, so it is not `rejected`: a customer who then
+paid again with other coins could pay twice. The sync service keeps it `broadcast`, sends it again every 10 minutes,
+writes the node's answer to `last_error` of the outbox row and logs `transaction not broadcast`. Its inputs stay
+reserved until a block takes it or one of the following ends it. The account view does not name this state: the payment
+looks like any other unconfirmed one.
+
+The customer frees the coins without a risk to pay twice, because each of these spends the same inputs, so at most one of
+the transactions can be in a block:
+
+- a speed-up (feature `bitcoinSpeedUp`) sends the same payment with a higher fee;
+- a cancellation (feature `bitcoinCancel`) pays the inputs back to the wallet with a higher fee.
+
+Known limit: a payment of a DFX Ultra account has neither, and no payment has one while its feature is off. Its inputs
+then stay reserved until a block takes it, the node takes it again, or another transaction of the same keys that spends
+its inputs is in a block.
 
 ## Unresolved payments
 
