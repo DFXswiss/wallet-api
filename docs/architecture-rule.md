@@ -184,11 +184,11 @@ that keeps other Spark steps on the device is superseded by this one.
 - **Security.** An endpoint that cannot reach the outside cannot be used to reach the outside: no server-side request
   forgery through LNURL, Lightning address, or proxy routes, no amplification of client requests into provider
   requests, no provider credentials in the API process.
-- **Privacy.** The client never shows its addresses or its IP address to a third party. Bitcoin chain data on `prd`
-  comes from DFX's own Electrum index and Bitcoin node, so for Bitcoin no customer address goes to a third party. For
-  EVM the external RPC provider gets customer addresses and signed transactions, but only from the sync service and
-  without other customer data (section "EVM: the RPC provider is reached by the sync service only"). What the sync
-  service asks price providers carries no customer data.
+- **Privacy.** Outside the two named exceptions (section "Exceptions") the client shows neither its addresses nor its IP
+  address to a third party. Bitcoin chain data on `prd` comes from DFX's own Electrum index and Bitcoin node, so for
+  Bitcoin no customer address goes to a third party. For EVM the external RPC provider gets customer addresses and
+  signed transactions, but only from the sync service and without other customer data (section "EVM: the RPC provider is
+  reached by the sync service only"). What the sync service asks price providers carries no customer data.
 - **Replaceable sources.** Moving to another node or source touches only the sync service.
 - **Testable.** Endpoints can be tested completely against a database, without network mocks.
 

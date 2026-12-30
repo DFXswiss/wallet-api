@@ -87,7 +87,7 @@ It reaches the violations of 1.2 through these calls: account (`passkey-desk.tsx
 fees (`passkey-desk.tsx:688`, `tx-helper.hook.ts:170`), balance and price history (`passkey-chart.ts:84`, 88), and
 prepare and submit through `BitcoinSend` (`wallet-client.ts:84`, `passkey-payment.ts`). Not violations: the explorer
 links the user opens (`passkey-bitcoin.ts:141-145`, mempool.space), and the DFX login for buy and sell
-(`passkey-dfx-account.ts`), the one named exception of the rule (owner decision of 2026-12-01).
+(`passkey-dfx-account.ts`), one of the two named exceptions of the rule (owner decision of 2026-12-01).
 
 ### 1.4 Per violation: data, table, freshness, and the way out
 
@@ -167,8 +167,8 @@ older data is answered with its `syncedAt` and marked stale, or refused where mo
   requests name only the asset, the fiat currency, and the period; they carry no customer data. On `prd` the price
   source is reached by the sync service only, never by wallet-api, through the price proxy
   (`WALLET_PRICE_PROXY_ORIGIN`, DFXswiss/pricing-proxy), which alone holds the CoinGecko key.
-- **Configuration.** Per blockchain the sync service gets one Electrum endpoint, set in the infrastructure repository;
-  on `prd` only DFX's own index (2.2). No credentials: it has no RPC user.
+- **Configuration.** For Bitcoin the sync service gets one Electrum endpoint per blockchain, set in the infrastructure
+  repository; on `prd` only DFX's own index (2.2). It needs no credentials for Bitcoin: it has no RPC user there.
   `ESPLORA_BASE_URLS` and `ESPLORA_REGTEST_URL` are dropped with the forwarding routes; `EVM_RPC_URLS`,
   `WALLET_PRICE_URL`, `WALLET_PRICE_HOSTS`, and `WALLET_PRICE_HISTORY_URL` move to the sync service, and wallet-api
   stops reading these variables. The blockchains allowed per environment are set in code, for the sync service in
@@ -451,11 +451,11 @@ and accepted (2.2) and the sync service at the tip.
   (`blockchain.estimatefee`) and broadcasts (`blockchain.transaction.broadcast`) through electrs; electrs passes the
   signed customer transaction on to its node on dfxnode, DFX's internal infrastructure (D5). The sync service has no RPC
   access to Bitcoin Core, no `rpcauth` user of its own, and no second forwarded port.
-- **D4 DFX login (decided 2026-12-01, extended 2026-12-08).** The DFX login for buy and sell is the one named exception
-  of the rule, drawn narrowly: only the login, the app's existing buy and sell flows, and, since the owner's instruction
-  of 2026-12-08 that the function is completed in full, the banking orders of the fiat balance and their deposit
-  instructions, placed through that login (deposit instructions, buy from the balance, sell into the balance, payout:
-  exactly `GET /v1/fiat-balance/deposit`, `POST /v1/fiat-balance/buy`, `PUT /v1/fiat-balance/sell`, and
+- **D4 DFX login (decided 2026-12-01, extended 2026-12-08).** The DFX login for buy and sell is one of the two
+  named exceptions of the rule, drawn narrowly: only the login, the app's existing buy and sell flows, and, since the
+  owner's instruction of 2026-12-08 that the function is completed in full, the banking orders of the fiat balance and
+  their deposit instructions, placed through that login (deposit instructions, buy from the balance, sell into the
+  balance, payout: exactly `GET /v1/fiat-balance/deposit`, `POST /v1/fiat-balance/buy`, `PUT /v1/fiat-balance/sell`, and
   `POST /v1/fiat-balance/payout`). Wallet data, the fiat balances, their history, and the state of an order included,
   never reaches the wallet through the DFX API (the app never reads it there); it comes only from wallet-api, so C2 to
   C4 stay violations. With the owner's order of 8 December 2026 the login also creates the read-only DFX history
