@@ -16,7 +16,8 @@
  * runs with the longest code entry that holds it; `central` names the rest of src/, which belongs to no topic.
  *
  * A run with `suite` starts the whole suite of its configuration with the coverage threshold, which no part of the
- * suite can judge. It owns no path and no code, so no change touches it: the nightly measuring run renews its row.
+ * suite can judge. It owns no path and no code, so a change of a test or of src/ does not make it due: the nightly
+ * measuring run renews its row. A pull request that adds it, or changes what it starts, needs its row green (check.js).
  *
  * docs/test-results.csv with the entries beside it (entries.js) holds the last result of every run, one row per run. A
  * row of zeros with an empty result is a run without a result yet. The duration is that of the test, without what the start makes and removes.

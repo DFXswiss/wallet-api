@@ -9,7 +9,9 @@
  *
  * The rule it checks: https://github.com/DFXswiss/agent/blob/develop/images/harness/RULES.md#what-a-pull-request-tests-and-measures
  * test/heavy-runs.json names the test files and the topic code of each run. A changed file of no topic makes nothing
- * red; the report names it. A row that is ignored (`ignored_until`, run.js) is never due, but the report always names it; a
+ * red; the report names it. With --base a run also counts as touched when that file has it new, or starts it in another
+ * way (`command`, `check` or the name in `needs`), than at the commit the branch left its base at: the row of the base
+ * is none for it. When the runs of that commit cannot be read, nothing is judged. A row that is ignored (`ignored_until`, run.js) is never due, but the report always names it; a
  * wrong time there is red. The first line of the report holds only fixed words, counts and the first of those times.
  */
 
@@ -32,6 +34,7 @@ const {
 
 const MAX_AGE_HOURS = 72;
 const FILE = 'docs/test-results.csv';
+const DEFINITION = 'test/heavy-runs.json';
 const isList = isPartOf(FILE);
 const SHARED =
   /^(src|test|docker|patches|config|packages|scripts\/heavy-runs)\/|^(jest\..*|tsconfig.*|package(-lock)?\.json|docker-compose\.yml|Dockerfile)$/;
@@ -92,6 +95,10 @@ function touchedBy(definition, changed) {
   return { touched, shared };
 }
 
+// What each run starts, by its name.
+const startsOf = (runs) =>
+  new Map(runs.map(({ name, command, check, needs }) => [name, JSON.stringify([command, check, needs])]));
+
 // `text` is the list as it is now. What is not committed yet counts as changed, also a new file.
 function judgeTouched(definition, text, base, root, now) {
   const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8', maxBuffer: 1 << 28 });
@@ -114,7 +121,22 @@ function judgeTouched(definition, text, base, root, now) {
   const from = git('merge-base', base, 'HEAD').trim();
   const names = ['--name-only', '--no-renames', '-z'];
   const added = list(git('ls-files', '--others', '--exclude-standard', '-z'));
-  const { touched, shared } = touchedBy(definition, [...list(git('diff', ...names, from)), ...added]);
+  const { touched, shared: others } = touchedBy(definition, [...list(git('diff', ...names, from)), ...added]);
+
+  const startsAt = (commit) => startsOf(JSON.parse(git('show', `${commit}:${DEFINITION}`)).runs);
+  const starts = startsOf(definition.runs);
+  let before;
+  try {
+    before = startsAt(from);
+  } catch (error) {
+    throw new Error(`the runs of the base cannot be read from ${DEFINITION}: ${error.message}`);
+  }
+  const redefined = [...starts.keys()].filter((name) => starts.get(name) !== before.get(name));
+  for (const name of redefined) {
+    const what = `${before.has(name) ? 'another start' : 'new'} in ${DEFINITION}`;
+    touched.set(name, [...(touched.get(name) ?? []), what]);
+  }
+  const shared = others.filter((file) => file !== DEFINITION || !redefined.length);
 
   // The own commits, each with its parents and files. A merge of the base brings changes of others; of a merge only what
   // was resolved by hand is an own change.
@@ -133,6 +155,30 @@ function judgeTouched(definition, text, base, root, now) {
   const isOf = (name) => (file) => runsOf(definition, file).includes(name);
   const open = [...list(git('diff', ...names, 'HEAD')), ...added];
 
+  // What a run starts at a commit of the branch. One whose definition nobody can read starts nothing, so the commit that
+  // repairs it changes every run.
+  const pastStarts = new Map();
+  const startAt = (commit, name) => {
+    if (!pastStarts.has(commit)) {
+      let past = new Map();
+      try {
+        past = startsAt(commit);
+      } catch {
+        // as above
+      }
+      pastStarts.set(commit, past);
+    }
+    return pastStarts.get(commit).get(name);
+  };
+  // Whether the commit changes the run: a file of it, or what it starts. A merge only does so with a start no parent has.
+  const isChangeOf =
+    (name) =>
+    ({ hash, parents, files }) =>
+      files.some(isOf(name)) ||
+      (files.includes(DEFINITION) && parents.every((parent) => startAt(parent, name) !== startAt(hash, name)));
+  const isOpen = (name) =>
+    open.some(isOf(name)) || (open.includes(DEFINITION) && startAt('HEAD', name) !== starts.get(name));
+
   // A result counts when the commit that entered it holds every own change of the run, also one that was taken back. A
   // result entered again later is still that of the first time, so every commit that entered it must hold them.
   const isRenewed = (name, row) => {
@@ -144,11 +190,11 @@ function judgeTouched(definition, text, base, root, now) {
     if (earlier.some((other) => other !== row && timeOf(other) >= timeOf(row) && timeOf(other) <= now)) return false;
     // Not committed yet: it is new unless a commit held it before.
     if (row !== rowAt('HEAD', name)) return !earlier.includes(row);
-    return !open.some(isOf(name)) && isHeld(name, row);
+    return !isOpen(name) && isHeld(name, row);
   };
   // Whether every commit that entered the row holds every own change of the run.
   const isHeld = (name, row) => {
-    const changes = commits.filter(({ files }) => files.some(isOf(name)));
+    const changes = commits.filter(isChangeOf(name));
     const entered = commits.filter(
       ({ hash, parents, files }) =>
         files.some(isList) &&
@@ -165,7 +211,7 @@ function judgeTouched(definition, text, base, root, now) {
   // A merge of the base keeps the newer row of the two. When that is the one of the base, the branch has renewed its row
   // all the same: with a green result of its own that is no newer and holds every own change, and no red one after it.
   const isKept = (name, row) => {
-    if (row !== rowAt(from, name) || row !== rowAt('HEAD', name) || open.some(isOf(name))) return false;
+    if (row !== rowAt(from, name) || row !== rowAt('HEAD', name) || isOpen(name)) return false;
     const mine = own.get(name);
     if (!mine?.renewal || [mine, mine.renewal].some((it) => redOf(partsOf(it.row).row))) return false;
     const renewal = partsOf(mine.renewal.row).row;

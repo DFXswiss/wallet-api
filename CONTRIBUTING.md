@@ -269,6 +269,9 @@ Only here:
 - Check: `node scripts/heavy-runs/check.js` names the runs that are due for a release, with `--base origin/develop`
   those of a change. The job `Result lists` runs the latter on a pull request, with its verdict as the status
   `heavy test rows`, and the former on `develop`, as `release gate / heavy test runs` does for the release into `main`.
+  A change touches a run by its test files and the code of its topic. It also touches one that is new in
+  `test/heavy-runs.json`, or whose `command`, `check` or `needs` differs there from the commit the branch left its base
+  at; when the runs of that commit cannot be read, the check fails.
 - Check of the app's rows: `node scripts/heavy-runs/app-e2e.js --root <checkout of DFXswiss/app>` judges the runs `e2e/…`
   of DFXswiss/app for the release into `main` (section "Test and review protocol"). It judges the runs the app names in
   its `scripts/test-runs/runs.json` and only names a row whose run is gone, as the app's own check does.
@@ -278,8 +281,9 @@ Only here:
   tools of a C++ build.
 - The runs of a suite's parts collect no coverage. The 100 % of `jest.sync.config.js` and `jest.spark.config.js` is
   judged by the runs `sync coverage` and `spark coverage` (`suite` in `test/heavy-runs.json`): each starts the whole
-  suite in one process and is red below the threshold. No change touches them, so no pull request runs a whole suite;
-  the nightly measuring run renews their rows. It gives a run the cores of its last one, and memory comes with them:
+  suite in one process and is red below the threshold. They own no file, so a change of a test or of `src/` does
+  not make them due, and the nightly measuring run renews their rows. Only a pull request that adds such a run, or
+  changes what it starts, has to run it. The measuring run gives a run the cores of its last one, and memory comes with them:
   start `sync coverage` in a VM of 8 cores (16 GiB) and `spark coverage` in one of 4 (8 GiB).
 
 The A38 job inventory (`.github/a38.json`) and the required checks of `.github/pr-guard.json` name only the light

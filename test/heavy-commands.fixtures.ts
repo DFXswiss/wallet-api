@@ -9,11 +9,11 @@ export interface Suites {
 }
 
 // The jest configurations of the heavy suites, by any mention of one (`jest.config.js` is the light one), a jest
-// configuration that only a variable names, and the tool that starts a heavy run, also after a `cd` into its folder. The
+// configuration that only a variable or a command names, and the tool that starts a heavy run, also after a `cd` into its folder. The
 // checks of the rows beside it (check.js, app-e2e.js) start none.
 const HEAVY_NAMES = [
   /jest\.[\w-]+\.config\b/,
-  /\bjest\b[^\n;&|]*?\s(?:-c|--config)(?:\s+|=)[^\s;&|]*\$/,
+  /\bjest\b[^\n;&|]*?\s(?:-\w*c\s*=?|--config(?:\s+|=))[^\s;&|]*[$`]/,
   /\bheavy-runs\/run(?:\.js)?(?![\w.-])/,
   /\bcd\s+\S*heavy-runs\b[\s\S]*?\bnode\s+(?:\.\/)?run(?:\.js)?(?![\w.-])/,
 ];
