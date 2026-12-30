@@ -247,7 +247,9 @@ The routes per family:
 - `evm`: `GET /v1/wallet/ens/address`, `GET /v1/wallet/ens/name`, and `PUT /v1/wallet/addresses` with chain
   `ethereum`. The EVM JSON-RPC passthrough `POST /v1/wallet/evm/:chainId/rpc` is removed (step 8 of the sync
   migration); when EVM is switched on, it gets named endpoints over the database, and `EVM_RPC_URLS` is no longer read.
-  [docs/evm-foundation.md](docs/evm-foundation.md) describes those endpoints, their tables and their sync.
+  [docs/evm-foundation.md](docs/evm-foundation.md) describes those endpoints, their tables and their sync. The family
+  also switches the EVM jobs of the sync service (docs/sync-service.md, "EVM networks"), which keep the chain head and
+  the fees of each network.
 
 ### Wallet networks
 
@@ -332,12 +334,21 @@ effective, for example a swap from `Bitcoin` to `Ethereum` while `Ethereum` is o
 network: balances, addresses, receiving, sending and trading stay refused as described here, and a client offers no
 action or link into the wallet for it.
 
+Two limits remain while a whole family is off, whatever the switches of its networks say:
+
+- `bitcoin`: the receipt of a chain entry (`send`, `receive`, `self`) answers 403 `WalletFamilyDisabled` (section
+  "Business receipts"). The entry stays in the list, the detail and the export, and a business transaction of DFX keeps
+  its receipt.
+- `spark`: the sync service takes no payment of the Spark wallet into the history, and the next match removes those
+  already in it. They are back with the first match after the family is on again.
+
 Test networks (`BitcoinMutinynet`, `BitcoinTestnet4`, `BitcoinRegtest`, `Waystone`) stay apart from this record. An
 entry that names one that is not effective is withheld whole: by a chain transaction, or by the asset
 (`<network id>:<symbol>`) of a leg, a fee, a rate or a chain transaction of its detail, also when the rest of it is on
 other networks. It is left out of `GET /v1/wallet/history` (the cursor still goes on after it) and of the CoinTracking
 export, and `GET /v1/wallet/history/:id` and its receipt answer 403 `WalletNetworkDisabled`. An entry that names no
-network of the wallet (a movement of the fiat balance, a network this service does not know) is always answered.
+network of the wallet (a movement of the fiat balance, a network this service does not know) is never withheld by this
+rule.
 
 `GET /v1/wallet/portfolio` leaves out the assets of a network that is not effective and answers the total of the assets
 it shows. The Spark wallet (`Spark:BTC`) holds one balance for Spark
@@ -5260,7 +5271,9 @@ of the repository in `DISPATCH_REPO`; until then the
 `environment:` lines alone protect nothing. Separate credentials keep the `staging` and `development` jobs from
 writing `latest` only once `stg` and `beta` are published to repositories of their own; until then that residual
 stays. The image is built for
-linux/arm64 only.
+linux/arm64 only. The workflows of `develop` and `staging` also publish the EVM simulator, an image of its own under the
+tags `evm-simulator-beta` and `evm-simulator-stg` ([docs/sync-service.md](docs/sync-service.md), "EVM simulator");
+Production never builds it.
 The container runs the application's own configuration check before the migrations, then listens. A
 failed check or migration does not listen. Started with the command `sync`, the same image runs the sync service
 instead ([docs/sync-service.md](docs/sync-service.md)): no migrations, no API, health and metrics on port 3001.

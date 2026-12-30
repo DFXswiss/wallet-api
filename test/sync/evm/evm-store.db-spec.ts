@@ -1,0 +1,190 @@
+import { DataSource } from 'typeorm';
+import { API_ROLE, SYNC_ROLE } from '../../../src/database/database-roles';
+import type { Hex } from '../../../src/evm/evm-hex';
+import { EVM_NETWORK_IDS } from '../../../src/evm/evm-networks';
+import {
+  EVM_CHAIN_API_READS,
+  EVM_CHAIN_TABLES,
+  EVM_SYNC_REGISTRY_READS,
+  EvmChain1799531400000,
+} from '../../../src/migrations/1799531400000-EvmChain';
+import type { SyncDatabase } from '../../../src/sync/database';
+import { EvmStore } from '../../../src/sync/evm/evm-store';
+import { freshSchema, syncDatabase } from '../support/database';
+
+const hash = (height: number, fork = 0): Hex => `0x${fork}${height.toString(16).padStart(63, '0')}`;
+const block = (height: number, fork = 0) => ({ height, hash: hash(height, fork), time: new Date(height * 1000) });
+
+/** The bound of every statement (docs/response-time-rule.md). */
+const STATEMENT_MS = 500;
+
+describe('the EVM chain tables', () => {
+  let source: DataSource;
+  let db: SyncDatabase;
+  let store: EvmStore;
+
+  beforeAll(async () => {
+    source = await freshSchema();
+    db = syncDatabase();
+    store = new EvmStore(db);
+  });
+
+  beforeEach(() => source.query('TRUNCATE "evm_chain_head", "evm_block", "evm_fee"'));
+
+  afterAll(async () => {
+    await db?.close();
+    await source?.destroy();
+  });
+
+  const heights = async (network: 'Base' | 'Polygon' = 'Base') =>
+    (await store.checkpoints(network)).map((checkpoint) => checkpoint.height);
+
+  async function asRole(role: string, sql: string): Promise<string> {
+    const runner = source.createQueryRunner();
+    await runner.startTransaction();
+    try {
+      await runner.query(`SET LOCAL ROLE "${role}"`);
+      await runner.query(sql);
+      return 'ok';
+    } catch (error) {
+      return (error as Error).message;
+    } finally {
+      await runner.rollbackTransaction();
+      await runner.release();
+    }
+  }
+
+  it('stores a head, the next one, and a reorg, each network for itself', async () => {
+    expect(await store.syncedAt('Base')).toBeNull();
+    await store.saveHead('Polygon', 137n, block(500), { forkHeight: null, anchor: null });
+    await store.saveHead('Base', 8453n, block(100), { forkHeight: null, anchor: block(70) });
+    await store.saveHead('Base', 8453n, block(108), { forkHeight: null, anchor: null });
+    // The same head again only confirms it.
+    await store.saveHead('Base', 8453n, block(108), { forkHeight: null, anchor: null });
+    expect(await heights()).toEqual([108, 100, 70]);
+    expect(await store.newestCheckpoint('Base')).toEqual({ height: 108, hash: hash(108) });
+    expect(Date.now() - (await store.syncedAt('Base')).getTime()).toBeLessThan(60_000);
+
+    await store.saveHead('Base', 8453n, block(107, 1), { forkHeight: 100, anchor: null });
+    expect(await store.checkpoints('Base')).toEqual([
+      { height: 107, hash: hash(107, 1) },
+      { height: 100, hash: hash(100) },
+      { height: 70, hash: hash(70) },
+    ]);
+    const heads = await source.query('SELECT * FROM "evm_chain_head" ORDER BY "network_id"');
+    expect(heads).toMatchObject([
+      { network_id: 'Base', chain_id: '8453', height: '107', hash: hash(107, 1), block_time: new Date(107_000) },
+      { network_id: 'Polygon', chain_id: '137', height: '500' },
+    ]);
+    expect(await heights('Polygon')).toEqual([500]);
+  });
+
+  it('stores nothing of a head that fails half way', async () => {
+    await store.saveHead('Base', 8453n, block(100), { forkHeight: null, anchor: null });
+    await expect(store.saveHead('Base', 0n, block(99, 1), { forkHeight: 90, anchor: null })).rejects.toThrow();
+    expect(await heights()).toEqual([100]);
+  });
+
+  it('keeps the checkpoints of a day and always the newest one of confirmed depth', async () => {
+    const old = (height: number, hours: number) =>
+      source.query(
+        `INSERT INTO "evm_block" ("network_id", "height", "hash", "created_at")
+         VALUES ('Base', $1, $2, now() - make_interval(hours => $3))`,
+        [height, hash(height), hours],
+      );
+    for (const height of [10, 20, 30]) {
+      await old(height, 48);
+    }
+    // After a stop of two days only the new head is young.
+    await old(1000, 0);
+    await store.pruneCheckpoints('Base', 30);
+    expect(await heights()).toEqual([1000, 30]);
+    // Not deep enough yet: 30 has to stay.
+    await old(1029, 0);
+    await store.pruneCheckpoints('Base', 30);
+    expect(await heights()).toEqual([1029, 1000, 30]);
+    await old(1030, 0);
+    await store.pruneCheckpoints('Base', 30);
+    expect(await heights()).toEqual([1030, 1029, 1000]);
+    await store.pruneCheckpoints('Polygon', 30);
+  });
+
+  it('stores fees of any size', async () => {
+    const large = 2n ** 256n - 1n;
+    await store.saveFees('Base', { baseFee: 5n, slow: 1n, normal: 2n, fast: 3n }, 4n);
+    await store.saveFees('Base', { baseFee: large, slow: 0n, normal: 2n, fast: 3n }, 0n);
+    expect(await source.query('SELECT * FROM "evm_fee"')).toMatchObject([
+      { network_id: 'Base', base_fee: large.toString(), priority_slow: '0', priority_fast: '3', transfer_l1_fee: '0' },
+    ]);
+  });
+
+  it('refuses rows that are no block of a chain', async () => {
+    const insert = (values: string) =>
+      source.query(`INSERT INTO "evm_block" ("network_id", "height", "hash") VALUES (${values})`);
+    await expect(insert(`'Base', -1, '${hash(1)}'`)).rejects.toThrow('check constraint');
+    await expect(insert(`'Base', 1, '0xAB'`)).rejects.toThrow('check constraint');
+    await expect(insert(`'', 1, '${hash(1)}'`)).rejects.toThrow('check constraint');
+  });
+
+  it('lets the sync service write, and wallet-api read only the head and the fees', async () => {
+    for (const table of EVM_CHAIN_TABLES) {
+      expect(await asRole(SYNC_ROLE, `SELECT * FROM "${table}"`)).toBe('ok');
+      expect(await asRole(SYNC_ROLE, `DELETE FROM "${table}"`)).toBe('ok');
+      expect(await asRole(API_ROLE, `DELETE FROM "${table}"`)).toContain('permission denied');
+      const readable = (EVM_CHAIN_API_READS as readonly string[]).includes(table);
+      expect(await asRole(API_ROLE, `SELECT * FROM "${table}"`)).toContain(readable ? 'ok' : 'permission denied');
+    }
+    for (const table of EVM_SYNC_REGISTRY_READS) {
+      expect(await asRole(SYNC_ROLE, `SELECT * FROM "${table}"`)).toBe('ok');
+      expect(await asRole(SYNC_ROLE, `DELETE FROM "${table}"`)).toContain('permission denied');
+    }
+  });
+
+  it('keeps every statement within its bound with a day of checkpoints on every network', async () => {
+    for (const network of EVM_NETWORK_IDS) {
+      await source.query(
+        `INSERT INTO "evm_block" ("network_id", "height", "hash", "created_at")
+         SELECT $1, n * 8, '0x' || lpad(to_hex(n), 64, '0'), now() - make_interval(secs => (12000 - n) * 15)
+         FROM generate_series(1, 12000) n`,
+        [network],
+      );
+    }
+    await source.query('ANALYZE "evm_block"');
+    const timed = async (name: string, work: () => Promise<unknown>) => {
+      const start = performance.now();
+      await work();
+      return { name, ms: performance.now() - start };
+    };
+    const times = [
+      await timed('newestCheckpoint', () => store.newestCheckpoint('Base')),
+      await timed('checkpoints', () => store.checkpoints('Base')),
+      await timed('syncedAt', () => store.syncedAt('Base')),
+      await timed('saveHead', () =>
+        store.saveHead('Base', 8453n, block(96_001, 1), { forkHeight: 90_000, anchor: null }),
+      ),
+      await timed('pruneCheckpoints', () => store.pruneCheckpoints('Base', 30)),
+      await timed('saveFees', () => store.saveFees('Base', { baseFee: 1n, slow: 1n, normal: 1n, fast: 1n }, 1n)),
+    ];
+    expect(times.filter((time) => time.ms >= STATEMENT_MS)).toEqual([]);
+    // About a day of runs every 15 s is left.
+    expect((await heights()).length).toBeLessThan(5_800);
+  });
+
+  it('goes back without the tables and the right on the registry, and forward again', async () => {
+    const migration = new EvmChain1799531400000();
+    const runner = source.createQueryRunner();
+    try {
+      await migration.down(runner);
+      for (const table of EVM_CHAIN_TABLES) {
+        expect(await runner.query('SELECT to_regclass($1) AS "table"', [table])).toEqual([{ table: null }]);
+      }
+      for (const table of EVM_SYNC_REGISTRY_READS) {
+        expect(await asRole(SYNC_ROLE, `SELECT * FROM "${table}"`)).toContain('permission denied');
+      }
+      await migration.up(runner);
+      expect(await asRole(SYNC_ROLE, 'SELECT * FROM "wallet_asset"')).toBe('ok');
+    } finally {
+      await runner.release();
+    }
+  });
+});

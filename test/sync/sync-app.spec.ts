@@ -140,8 +140,9 @@ describe('startSync', () => {
     // has no jobs while the spark family is off, the LNURL lookups none unless spark and the lookup lnurl are on, the
     // portfolio none while its feature is off, the DFX history none while the feature dfxHistory is off, the fiat
     // balances none while the feature fiatBalances is off, the Waystone regtest node none while the feature
-    // waystoneRegtest is off or its node is not configured).
-    expect(defaults.modules).toHaveLength(9);
+    // waystoneRegtest is off or its node is not configured), and the EVM module, which has none while the family evm is
+    // off.
+    expect(defaults.modules).toHaveLength(10);
     expect(defaults.modules.slice(0, 2)).toEqual([coreModule, pricesModule]);
     expect(defaults.modules[5]).toBe(portfolioModule);
     const connected = defaults.connect('postgres://nobody@127.0.0.1:1/none', new MemoryLogger());
@@ -162,6 +163,36 @@ describe('runFromProcess', () => {
     } finally {
       await running?.stop();
     }
+  });
+
+  it('stops and sets the exit code when a running job ends the service', async () => {
+    const { db, pool } = fakeDb();
+    const failing: SyncModuleFactory = (context) => ({
+      jobs: [{ name: 'wrong', intervalMs: 60_000, run: async () => context.fatal?.(new Error('another chain')) }],
+    });
+    const dependencies = deps([failing], db);
+    const proc: { env: Record<string, string>; exitCode?: number | string; once: jest.Mock } = { env, once: jest.fn() };
+    const running = await runFromProcess(proc, dependencies);
+    await pollUntil(() => dependencies.log.messages().includes('sync service stopped'));
+    await running?.stop();
+    expect(proc.exitCode).toBe(1);
+    expect(dependencies.log.entries.find((entry) => entry.message === 'sync service ends')).toMatchObject({
+      level: 'error',
+      fields: { error: new Error('another chain') },
+    });
+    expect(pool.end).toHaveBeenCalledTimes(1);
+  });
+
+  it('stops when a running job ends the service, also when nobody listens for it', async () => {
+    const { db, pool } = fakeDb();
+    const failing: SyncModuleFactory = (context) => ({
+      jobs: [{ name: 'wrong', intervalMs: 60_000, run: async () => context.fatal?.(new Error('another chain')) }],
+    });
+    const dependencies = deps([failing], db);
+    const running = await startSync(env, dependencies);
+    await pollUntil(() => dependencies.log.messages().includes('sync service stopped'));
+    await running.stop();
+    expect(pool.end).toHaveBeenCalledTimes(1);
   });
 
   it('sets the exit code when the start fails', async () => {
