@@ -626,29 +626,57 @@ wallet.
   list reads it again at every start instead of relying on `updatedAt` alone.
 
 The answer has exactly the networks of the registry that are `true` in `networks` of `GET /v1/wallet/config` (section
-"Wallet networks") with their assets. `Lightning`, `Waystone`, `BinanceSmartChain`, `Polygon`, `Arbitrum`, `Optimism` and
-`Base` have no entry in the registry. Left out are every network and asset of a family that is off or whose switch is off
-(they stay stored and are returned once it is on), and every test network with its assets that the Bitcoin routes do
-not answer in the environment (section "Bitcoin networks": on `dev`, `stg`, and `prd` alike at most `Bitcoin` and
-`BitcoinMutinynet`, only `loc` adds `BitcoinTestnet4` and `BitcoinRegtest`). There is no route that adds, changes,
-or removes an entry. While the feature `assetList` is off (section "Features"), the route answers 403
-`WalletFeatureDisabled`.
+"Wallet networks") with their assets. `Lightning` and `Waystone` have no entry in the registry. Left out are every network
+and asset of a family that is off or whose switch is off (they stay stored and are returned once it is on), and every
+test network with its assets that the Bitcoin routes do not answer in the environment (section "Bitcoin networks": on
+`dev`, `stg`, and `prd` alike at most `Bitcoin` and `BitcoinMutinynet`, only `loc` adds `BitcoinTestnet4` and
+`BitcoinRegtest`). There is no route that adds, changes, or removes an entry. While the feature `assetList` is off
+(section "Features"), the route answers 403 `WalletFeatureDisabled`.
 
 The list today: BTC on `Bitcoin`, `BitcoinMutinynet` (migration `1799283000000-BitcoinMutinynet`), `BitcoinTestnet4`,
-and `BitcoinRegtest`, with send and receive. Stored
-without send and receive until the service supports them: ETH on `Ethereum` (family `evm`) and BTC on `Spark` (family
-`spark`).
+and `BitcoinRegtest`, with send and receive. Stored without send and receive until the service supports them: BTC on
+`Spark` (family `spark`) and the 93 entries of the family `evm`.
+
+**The assets of the EVM networks** are the coin of each network and every token DFX buys or sells there
+(`GET https://api.dfx.swiss/v1/asset`), with FPS, WFPS and ZCHF also where DFX does not trade them (migration
+`1799520000000-EvmAssets`):
+
+| Network             | Coin | Tokens |
+| ------------------- | ---- | ------ |
+| `Ethereum`          | ETH  | 34     |
+| `BinanceSmartChain` | BNB  | 18     |
+| `Polygon`           | POL  | 13     |
+| `Arbitrum`          | ETH  | 12     |
+| `Optimism`          | ETH  | 5      |
+| `Base`              | ETH  | 5      |
+
+- Symbol, name and contract are those of DFX. The symbol a contract answers itself can differ, for example `USDC` for
+  USDC.e and `USDT0` for USDT on `Polygon`. Take the symbol from the registry.
+- `contractAddress` is in the checksummed form of EIP-55.
+- USDC and USDT have 18 decimals on `BinanceSmartChain` and 6 on every other network. Always take `decimals` from the
+  entry.
 
 **The same asset on several networks.** Which entries are the same asset is stated in the registry by migration
 (`wallet_asset.asset`, a reference to `wallet_asset_identity`; migration `1799490000000-AssetIdentity`) and never derived
 from a symbol: WBTC is not BTC, and USDC.e is not USDC. `wallet_asset_identity` has one row per asset with its key,
 symbol, name, and place in the portfolio (`sort_order`). Today:
 
-| `asset`    | Name         | Entries                                                              |
-| ---------- | ------------ | -------------------------------------------------------------------- |
-| `BTC`      | Bitcoin      | `Bitcoin:BTC`, `Spark:BTC` (also the balance Lightning is paid from) |
-| `test:BTC` | Test Bitcoin | `BitcoinMutinynet:BTC`, `BitcoinTestnet4:BTC`, `BitcoinRegtest:BTC`  |
-| `ETH`      | Ether        | `Ethereum:ETH`                                                       |
+| `asset`    | Name         | Entries                                                                            |
+| ---------- | ------------ | ---------------------------------------------------------------------------------- |
+| `BTC`      | Bitcoin      | `Bitcoin:BTC`, `Spark:BTC` (also the balance Lightning is paid from)               |
+| `test:BTC` | Test Bitcoin | `BitcoinMutinynet:BTC`, `BitcoinTestnet4:BTC`, `BitcoinRegtest:BTC`                |
+| `ETH`      | Ether        | the coin of `Ethereum`, `Arbitrum`, `Optimism` and `Base`; `BinanceSmartChain:ETH` |
+| `POL`      | Polygon      | `Polygon:POL`, the coin of the network, and `Ethereum:POL`                         |
+| `USDC`     | USD Coin     | `<network>:USDC` on all six EVM networks                                           |
+
+The other entries of the EVM networks follow the same pattern: one asset for each symbol DFX lists, with its entries on
+every network that has it (USDT, dEURO, ZCHF, WBTC, …). Assets of their own are therefore:
+
+- bridged USDC, USDC.e and USDbC, which are neither USDC nor each other;
+- the forms of Bitcoin on EVM networks, WBTC, BTCB, kBTC and BBTC, which are neither BTC nor each other;
+- the shares FPS and WFPS, and DEPS and nDEPS.
+
+For every asset:
 
 - Lightning has no entry of its own: it is paid from the one Spark wallet, whose balance is `Spark:BTC`.
 - The coins of test networks are an asset of their own, `test:<key of the real asset>`, so they are never summed with
