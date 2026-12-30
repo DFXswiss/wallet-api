@@ -26,18 +26,18 @@ const ACCOUNTS: Record<string, string> = {
 };
 const NODE_ENV = { WAYSTONE_REGTEST_NODE_RPC_PORT: '18443', WAYSTONE_REGTEST_NODE_COOKIE_PATH: '/node/.cookie' };
 const BASE = '/v1/wallet/waystone/regtest/live';
-// The gate of the welcome grant the controller hands to the service (README.md, "Welcome grant"); the shared mode runs
-// only the triple key (README.md, "Triple key").
-const GRANT_ON = { stable: true, grant: true, tripleOnly: true };
-const GRANT_OFF = { stable: false, grant: false, tripleOnly: false };
+// The gate of the welcome grant the controller hands to the service (README.md, "Welcome grant").
+const GRANT_ON = { stable: true, grant: true };
+const GRANT_OFF = { stable: false, grant: false };
 
 type Route = { name: string; method: 'GET' | 'POST'; path: string; body?: unknown; needsNode: boolean };
+const KEY_TYPE = 'secp256k1+secp521r1+shrincs';
 const ROUTES: Route[] = [
   {
     name: 'address',
     method: 'POST',
     path: `${BASE}/address`,
-    body: { keyType: 'secp521r1', publicKey: 'aa', address: 'bcrt1z' },
+    body: { rulesVersion: 3, keyType: KEY_TYPE, publicKey: 'aa', address: 'bcrt1z' },
     needsNode: true,
   },
   { name: 'faucet', method: 'POST', path: `${BASE}/faucet`, body: {}, needsNode: true },
@@ -46,7 +46,7 @@ const ROUTES: Route[] = [
     name: 'prepare',
     method: 'POST',
     path: `${BASE}/prepare`,
-    body: { destination: 'bcrt1z', amountSats: 1000 },
+    body: { rulesVersion: 3, destination: 'bcrt1z', amountSats: 1000 },
     needsNode: true,
   },
   { name: 'submit', method: 'POST', path: `${BASE}/submit`, body: { prepareId: 'p', signedTx: '02' }, needsNode: true },
@@ -183,8 +183,8 @@ describe('/v1/wallet/waystone/regtest/live (feature waystoneRegtest)', () => {
   });
 
   it.each([
-    ['address', { keyType: 1, publicKey: 'aa', address: 'x' }],
-    ['address', { keyType: 'secp521r1', publicKey: 'aa' }],
+    ['address', { rulesVersion: 3, keyType: 1, publicKey: 'aa', address: 'x' }],
+    ['address', { rulesVersion: 3, keyType: KEY_TYPE, publicKey: 'aa' }],
     ['prepare', { destination: 'x', amountSats: '1000' }],
     ['prepare', { destination: 5, amountSats: 1000 }],
     ['prepare', { destination: 'x', amountSats: 1000.5 }],
@@ -306,6 +306,29 @@ describe('/v1/wallet/waystone/regtest/live (feature waystoneRegtest)', () => {
     }
   });
 
+  // An app of an earlier rules generation sends no version (docs/waystone-rules.md, "Every pairing of app and server").
+  describe.each([
+    ['without a rules version', undefined],
+    ['with the version of the earlier generation', 2],
+    ['with a version that is no number', '3'],
+    ['with a later version', 4],
+  ])('a request %s', (_case, rulesVersion) => {
+    it.each(['address', 'prepare'])('answers 503 WaystoneNodeUnavailable for %s and changes nothing', async (name) => {
+      const { app, baseUrl, service } = await start({});
+      try {
+        const route = ROUTES.find((entry) => entry.name === name) as Route;
+        for (const token of Object.keys(ACCOUNTS)) {
+          const answer = await call(baseUrl, route, token, { ...(route.body as object), rulesVersion });
+          expect([answer.status, answer.body.code, answer.cache]).toEqual([503, 'WaystoneNodeUnavailable', 'no-store']);
+        }
+        expect(service.registerAddress).not.toHaveBeenCalled();
+        expect(service.prepare).not.toHaveBeenCalled();
+      } finally {
+        await app.close();
+      }
+    });
+  });
+
   it.each(Object.keys(ACCOUNTS))('hands every route of a %s account to the service, never cached', async (token) => {
     const { app, baseUrl, service } = await start({
       env: { ...NODE_ENV, WAYSTONE_REGTEST_EXPLORER_URL: 'http://127.0.0.1:3002/' },
@@ -319,7 +342,7 @@ describe('/v1/wallet/waystone/regtest/live (feature waystoneRegtest)', () => {
         answers.push(answer.body);
       }
       expect(answers).toEqual([
-        { address: 'bcrt1z', scriptPubKey: '5220', keyType: 'secp521r1' },
+        { address: 'bcrt1z', scriptPubKey: '5220', keyType: KEY_TYPE },
         { requestId: 'r1', status: 'queued' },
         { address: null, explorerUrl: 'http://127.0.0.1:3002/' },
         { prepareId: 'p1' },
@@ -328,7 +351,7 @@ describe('/v1/wallet/waystone/regtest/live (feature waystoneRegtest)', () => {
       expect(service.registerAddress).toHaveBeenCalledWith(account, ROUTES[0].body, GRANT_OFF);
       expect(service.requestFaucet).toHaveBeenCalledWith(account);
       expect(service.account).toHaveBeenCalledWith(account, 'http://127.0.0.1:3002/', 'isolated', GRANT_OFF);
-      expect(service.prepare).toHaveBeenCalledWith(account, ROUTES[3].body, GRANT_OFF);
+      expect(service.prepare).toHaveBeenCalledWith(account, ROUTES[3].body);
       // The session key (SHA-256 of the token) binds the transaction confirmation of a stable payment to the session.
       expect(service.submit).toHaveBeenCalledWith(
         account,
@@ -388,8 +411,8 @@ describe('/v1/wallet/waystone/regtest/live in the shared mode (WAYSTONE_REGTEST_
         expect(service.requestFaucet).not.toHaveBeenCalled();
         expect(service.account).toHaveBeenCalledWith(account, 'https://waystone.info/', 'shared', GRANT_ON);
         expect(service.registerAddress).toHaveBeenCalledWith(account, ROUTES[0].body, GRANT_ON);
-        // Prepare and submit get the gate of the triple key as well (README.md, "Triple key").
-        expect(service.prepare).toHaveBeenCalledWith(account, ROUTES[3].body, GRANT_ON);
+        expect(service.prepare).toHaveBeenCalledWith(account, ROUTES[3].body);
+        // Submit gets the gate as well: the shared mode takes only prepares of the current key (README.md, "The key").
         expect((service.submit.mock.calls[0] as unknown[])[3]).toEqual(GRANT_ON);
       } finally {
         await app.close();
@@ -404,7 +427,7 @@ describe('/v1/wallet/waystone/regtest/live in the shared mode (WAYSTONE_REGTEST_
       [
         'dev, shared, switch off',
         { grant: false, environment: 'dev', env: SHARED_ENV },
-        { stable: true, grant: false, tripleOnly: true },
+        { stable: true, grant: false },
       ],
       ['loc, isolated, switch on', { environment: 'loc', env: NODE_ENV }, GRANT_OFF],
       ['dev, isolated', { environment: 'dev', env: { ...NODE_ENV, WAYSTONE_REGTEST_MODE: 'isolated' } }, GRANT_OFF],

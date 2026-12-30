@@ -36,9 +36,9 @@ export function satsOf(btc: number): number {
 
 /**
  * The job of the Waystone regtest node (docs/sync-service.md, "Waystone regtest node"). Each run checks the node
- * (`nodeMismatch`: else the node is unavailable and nothing else happens), pays the queued faucet requests, mines each queued payment alone into a block to the burn address with
- * `generateblock` (no mempool: the node's consensus judges it), scans the UTXOs of the live addresses with
- * `scantxoutset`, and records the state of the node. While the node cannot be reached, requests and payments stay
+ * (`nodeMismatch`: else the node is unavailable and nothing else happens), pays the queued faucet requests, mines each
+ * queued payment alone into a block to the burn address with `generateblock` (no mempool: the node's consensus judges
+ * it), scans the UTXOs of the live addresses with `scantxoutset`, and records the state of the node. While the node cannot be reached, requests and payments stay
  * queued and the next run goes on where this one stopped:
  *
  * - A faucet request records the height of the node before its payout is mined, then the block of the payout as soon

@@ -11,14 +11,17 @@ import {
 } from '../../../src/sync/waystone/waystone-job';
 import { WaystoneNodeClient } from '../../../src/sync/waystone/waystone-node-client';
 import { WaystoneSyncStore } from '../../../src/sync/waystone/waystone-store';
+import { WAYSTONE_GENESIS_HASH } from '../../../src/waystone/drafts';
 import { BURN_ADDRESS, liveOutput } from '../../../src/waystone/live/live-keys';
 import { fromHex, toHex } from '../../../src/waystone/p2mr';
+import { TRIPLE_KEY } from '../../waystone/live/live.fixtures';
 import { freshSchema, testDatabaseUrl } from '../support/database';
 import { MemoryLogger } from '../support/fakes';
-import { MOCK_COOKIE, MockRpcError, WaystoneNodeMock } from '../support/waystone-node-mock';
+import { waystoneRows } from '../support/waystone-rows';
+import { MOCK_COOKIE, MockRpcError, REGTEST_GENESIS_HASH, WaystoneNodeMock } from '../support/waystone-node-mock';
 
 const ACCOUNT = '00000000-0000-4000-8000-0000000000c1';
-const LIVE = liveOutput('secp521r1', fromHex(`01${'23'.repeat(65)}`));
+const LIVE = liveOutput(fromHex(TRIPLE_KEY));
 const SCRIPT = toHex(LIVE.scriptPubKey);
 const ADDRESS = LIVE.address;
 
@@ -69,14 +72,16 @@ describe('the Waystone regtest job of the sync service (README, "Live regtest pa
   async function storeAddress(): Promise<void> {
     await owner.query(
       `INSERT INTO "waystone_live_address" ("wallet_account_id", "key_type", "public_key", "address", "script_pubkey",
-         "leaf_script", "control_block", "key_version") VALUES ($1, 'secp521r1', 'aa', $2, $3, 'bb', 'cc', 161)`,
+         "leaf_script", "control_block", "key_version", "rules_version")
+         VALUES ($1, 'secp256k1+secp521r1+shrincs', 'aa', $2, $3, 'bb', 'cc', 67, 3)`,
       [ACCOUNT, ADDRESS, SCRIPT],
     );
   }
 
   async function storeFaucet(id: string, createdAt: string): Promise<void> {
     await owner.query(
-      `INSERT INTO "waystone_faucet_request" ("id", "wallet_account_id", "address", "created_at") VALUES ($1, $2, $3, $4)`,
+      `INSERT INTO "waystone_faucet_request" ("id", "wallet_account_id", "address", "created_at", "rules_version")
+       VALUES ($1, $2, $3, $4, 3)`,
       [id, ACCOUNT, ADDRESS, createdAt],
     );
   }
@@ -89,8 +94,8 @@ describe('the Waystone regtest job of the sync service (README, "Live regtest pa
     );
     // The mock names the transaction of a raw `<raw>` `txid-of-<raw>`.
     await owner.query(
-      `INSERT INTO "waystone_payment" ("id", "prepare_id", "wallet_account_id", "txid", "signed_tx")
-       VALUES ($1, $1, $2, $3, $4)`,
+      `INSERT INTO "waystone_payment" ("id", "prepare_id", "wallet_account_id", "txid", "signed_tx", "rules_version")
+       VALUES ($1, $1, $2, $3, $4, 3)`,
       [id, ACCOUNT, `txid-of-${signedTx}`, signedTx],
     );
   }
@@ -105,23 +110,76 @@ describe('the Waystone regtest job of the sync service (README, "Live regtest pa
     );
   const calls = (method: string) => node.calls.filter((call) => call.method === method).map((call) => call.params);
 
-  it('checks the node: regtest and patched, else unavailable with the reason and nothing else; then recovers', async () => {
+  it('checks the node: regtest, the rules version and the genesis block, else unavailable and nothing else', async () => {
     node.chain = 'main';
     await run();
     expect(await nodeState()).toEqual([
       { status: 'unavailable', height: null, reason: 'node chain is main, not regtest' },
     ]);
     node.chain = 'regtest';
-    node.patched = undefined;
+    for (const rules of [{}, { waystone_rules_version: 2 }, { waystone_rules_version: '3' }]) {
+      node.rules = rules;
+      await run();
+      expect(await nodeState()).toEqual([
+        { status: 'unavailable', height: null, reason: 'node does not enforce Waystone rules version 3' },
+      ]);
+    }
+    expect(node.methods()).toEqual(Array(4).fill('getblockchaininfo'));
+    node.rules = { waystone_rules_version: 3 };
+    node.genesis = REGTEST_GENESIS_HASH;
     await run();
     expect(await nodeState()).toEqual([
-      { status: 'unavailable', height: null, reason: 'node is not the patched Waystone regtest node' },
+      {
+        status: 'unavailable',
+        height: null,
+        reason: `node chain has the genesis block ${REGTEST_GENESIS_HASH}, another network`,
+      },
     ]);
-    expect(node.methods()).toEqual(['getblockchaininfo', 'getblockchaininfo']);
-    node.patched = true;
+    expect(node.methods().slice(4)).toEqual(['getblockchaininfo', 'getblockhash']);
+    node.genesis = WAYSTONE_GENESIS_HASH;
     await run();
     expect(await nodeState()).toEqual([{ status: 'ok', height: 100, reason: null }]);
-    expect(log.messages('warn')).toEqual(['waystone regtest node unavailable', 'waystone regtest node unavailable']);
+    expect(log.messages('warn')).toEqual(Array(5).fill('waystone regtest node unavailable'));
+  });
+
+  it('changes no payment, faucet request or output while the node is the one of the earlier generation', async () => {
+    await storeAddress();
+    await storeFaucet('00000000-0000-4000-8000-00000000f001', '2026-12-18T10:00:00Z');
+    await storePayment('00000000-0000-4000-8000-00000000a001', '02aa');
+    await owner.query(`INSERT INTO "waystone_utxo" VALUES ('u', 0, $1, 5, 1, false, 3), ('u', 0, $1, 6, 1, false, 2)`, [
+      SCRIPT,
+    ]);
+    const before = await waystoneRows(owner);
+    node.asEarlierGeneration();
+    await run();
+    await run();
+    expect(node.methods()).toEqual(['getblockchaininfo', 'getblockchaininfo']);
+    expect(await waystoneRows(owner)).toEqual(before);
+    expect(await nodeState()).toEqual([
+      { status: 'unavailable', height: null, reason: 'node does not enforce Waystone rules version 3' },
+    ]);
+  });
+
+  it('works off only rows of this generation, and keeps the ones of the earlier chain as they are', async () => {
+    await storeAddress();
+    await storeFaucet('00000000-0000-4000-8000-00000000f001', '2026-12-18T10:00:00Z');
+    await storePayment('00000000-0000-4000-8000-00000000a001', '02aa');
+    await owner.query(`UPDATE "waystone_faucet_request" SET "rules_version" = 2`);
+    await owner.query(`UPDATE "waystone_payment" SET "rules_version" = 2`);
+    await owner.query(`INSERT INTO "waystone_utxo" VALUES ('old', 0, $1, 5, 1, false, 2)`, [SCRIPT]);
+    // The state an earlier sync service wrote last: its height is one of the earlier chain.
+    await owner.query(`INSERT INTO "waystone_node_state" ("id", "status", "height") VALUES (1, 'ok', 900)`);
+    const before = await waystoneRows(owner);
+    cookie = async () => {
+      throw new Error('no cookie');
+    };
+    await run();
+    expect(await nodeState()).toEqual([{ status: 'unavailable', height: null, reason: 'node unreachable: no cookie' }]);
+    cookie = async () => MOCK_COOKIE;
+    await run();
+    expect(await nodeState()).toEqual([{ status: 'ok', height: 100, reason: null }]);
+    expect(await waystoneRows(owner)).toEqual(before);
+    expect(node.methods().filter((method) => method.startsWith('generate'))).toEqual([]);
   });
 
   it('keeps the last height while the node is unreachable, and the queued work for the next run', async () => {
@@ -258,8 +316,9 @@ describe('the Waystone regtest job of the sync service (README, "Live regtest pa
     const other = node.handlers.generatetoaddress([1, ADDRESS]) as string[];
     node.handlers.generatetoaddress([1, BURN_ADDRESS]);
     await owner.query(
-      `INSERT INTO "waystone_faucet_request" ("id", "wallet_account_id", "address", "status", "block_hash", "created_at")
-       VALUES ('00000000-0000-4000-8000-00000000f001', $1, $2, 'paid', $3, '2026-01-18T09:00:00Z')`,
+      `INSERT INTO "waystone_faucet_request" ("id", "wallet_account_id", "address", "status", "block_hash", "created_at",
+         "rules_version")
+       VALUES ('00000000-0000-4000-8000-00000000f001', $1, $2, 'paid', $3, '2026-01-18T09:00:00Z', 3)`,
       [ACCOUNT, ADDRESS, other[0]],
     );
     const id = '00000000-0000-4000-8000-00000000f002';
@@ -339,7 +398,8 @@ describe('the Waystone regtest job of the sync service (README, "Live regtest pa
     await run();
     expect((await payments())[0]).toMatchObject({ status: 'confirmed', block_hash: node.blockHash(101), height: 101 });
     expect(calls('generateblock')).toEqual([[BURN_ADDRESS, ['02aa']]]);
-    expect(calls('getblockhash')).toEqual([[101]]);
+    // Every run asks for the genesis block (height 0) first.
+    expect(calls('getblockhash')).toEqual([[0], [0], [101]]);
   });
 
   it('never rejects a payment that may be mined: an error answer after mining or during the lookup keeps it queued', async () => {
@@ -399,7 +459,7 @@ describe('the Waystone regtest job of the sync service (README, "Live regtest pa
   });
 
   it('replaces the UTXOs with the ones the node has for the live addresses, and scans nothing without one', async () => {
-    await owner.query(`INSERT INTO "waystone_utxo" VALUES ('old', 0, $1, 5, 1, false)`, [SCRIPT]);
+    await owner.query(`INSERT INTO "waystone_utxo" VALUES ('old', 0, $1, 5, 1, false, 3)`, [SCRIPT]);
     await run();
     expect(node.methods()).not.toContain('scantxoutset');
     expect(await owner.query(`SELECT * FROM "waystone_utxo"`)).toEqual([]);
@@ -459,12 +519,11 @@ describe('the Waystone regtest job of the sync service (README, "Live regtest pa
     ).rejects.toThrow('faucet write refused');
   });
 
-  it('knows a fitting node and converts amounts of the node to sats', () => {
-    expect(nodeMismatch({ chain: 'regtest', waystone_experimental: true })).toBeNull();
-    expect(nodeMismatch({ chain: 'regtest', waystone_experimental: 'true' })).toBe(
-      'node is not the patched Waystone regtest node',
-    );
-    expect(nodeMismatch({ chain: 'test' })).toBe('node chain is test, not regtest');
+  it('knows a fitting node and converts amounts of the node to sats', async () => {
+    const client = new WaystoneNodeClient(port, '/c', undefined, async () => MOCK_COOKIE);
+    const info = { blocks: 1, waystone_rules_version: 3 };
+    expect(await nodeMismatch(client, { chain: 'regtest', ...info })).toBeNull();
+    expect(await nodeMismatch(client, { chain: 'test', ...info })).toBe('node chain is test, not regtest');
     expect([satsOf(0.1), satsOf(50), satsOf(0.00000001), satsOf(20999999.9769)]).toEqual([
       10_000_000, 5_000_000_000, 1, 2_099_999_997_690_000,
     ]);

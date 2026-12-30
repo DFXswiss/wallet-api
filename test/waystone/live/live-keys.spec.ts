@@ -1,5 +1,5 @@
 import { bech32m } from '@scure/base';
-import { fromHex, leafHash, p2mrAddress, toHex } from '../../../src/waystone/p2mr';
+import { fromHex, leafHash, p2mrAddress } from '../../../src/waystone/p2mr';
 import { parseTransaction } from '../../../src/waystone/p2mr-transaction';
 import {
   SHARED_ENVIRONMENTS,
@@ -7,79 +7,17 @@ import {
   liveAvailable,
   readWaystoneLiveConfig,
 } from '../../../src/waystone/live/live-config';
-import {
-  BURN_ADDRESS,
-  DEMO_LEAF_VERSION,
-  LIVE_KEY_TYPES,
-  isLiveKey,
-  isLiveKeyType,
-  liveOutput,
-  p2mrScriptOfAddress,
-  pushData,
-  txidOf,
-} from '../../../src/waystone/live/live-keys';
+import { BURN_ADDRESS, liveOutput, p2mrScriptOfAddress, txidOf } from '../../../src/waystone/live/live-keys';
 import { WaystoneRegtestService } from '../../../src/waystone/waystone-regtest.service';
-import { K1_KEY, P521_KEY } from './live.fixtures';
+import { TRIPLE_KEY } from './live.fixtures';
 
 describe('the keys and scripts of the live regtest path', () => {
-  it('knows the three key types with their flags and lengths', () => {
-    expect(LIVE_KEY_TYPES).toEqual({
-      secp521r1: { flag: 0xa1, length: 66 },
-      'secp256k1+secp521r1': { flag: 0xa3, length: 98 },
-      'secp256k1+secp521r1+shrincs': { flag: 0xa7, length: 146 },
-    });
-    expect(isLiveKeyType('secp256k1+secp521r1+shrincs')).toBe(true);
-    expect(isLiveKeyType('secp521r1')).toBe(true);
-    expect(isLiveKeyType('secp256k1+secp521r1')).toBe(true);
-    expect(isLiveKeyType('secp256k1')).toBe(false);
-    expect(isLiveKeyType('__proto__')).toBe(false);
-    expect(isLiveKeyType(1)).toBe(false);
-  });
-
-  it.each([
-    ['secp521r1', P521_KEY, true],
-    ['secp521r1', `00${'ff'.repeat(65)}`, true],
-    ['secp521r1', `01${'ff'.repeat(64)}fe`, true],
-    ['secp521r1', `01${'ff'.repeat(65)}`, false],
-    ['secp521r1', `02${'00'.repeat(65)}`, false],
-    ['secp521r1', P521_KEY.slice(2), false],
-    ['secp256k1+secp521r1', `${K1_KEY}${P521_KEY}`, true],
-    ['secp256k1+secp521r1', `${'ff'.repeat(32)}${P521_KEY}`, false],
-    ['secp256k1+secp521r1', `${K1_KEY}${'ff'.repeat(66)}`, false],
-    ['secp256k1+secp521r1', P521_KEY, false],
-  ] as const)('judges a %s key %#', (keyType, key, valid) => {
-    expect(isLiveKey(keyType, fromHex(key))).toBe(valid);
-  });
-
-  it('pushes up to 75 bytes directly and longer data with OP_PUSHDATA1', () => {
-    expect(toHex(pushData(new Uint8Array(75).fill(1)))).toBe(`4b${'01'.repeat(75)}`);
-    expect(toHex(pushData(new Uint8Array(76).fill(1)))).toBe(`4c4c${'01'.repeat(76)}`);
-  });
-
-  it.each([
-    // flag || key: 67 bytes, pushed directly; 99 bytes, pushed with OP_PUSHDATA1.
-    ['secp521r1', P521_KEY, 'a1', '43'],
-    ['secp256k1+secp521r1', `${K1_KEY}${P521_KEY}`, 'a3', '4c63'],
-  ] as const)('builds the two demo leaves and the P2MR output of a %s key', (keyType, key, flag, push) => {
-    const output = liveOutput(keyType, fromHex(key));
-    const leaf0 = `${push}${flag}${key}ac`;
-    expect(output.flag).toBe(parseInt(flag, 16));
-    expect(toHex(output.leafScript)).toBe(leaf0);
-    const hash0 = leafHash(fromHex(leaf0), DEMO_LEAF_VERSION);
-    const hash1 = leafHash(fromHex(`029000b275${leaf0}`), DEMO_LEAF_VERSION);
-    expect(toHex(output.controlBlock)).toBe(`c3${toHex(hash1)}`);
-    expect(toHex(output.scriptPubKey)).toBe(`5220${toHex(output.merkleRoot)}`);
-    expect(output.address).toBe(p2mrAddress(output.merkleRoot, 'bcrt'));
-    expect(output.address.startsWith('bcrt1z')).toBe(true);
-    expect(toHex(hash0)).not.toBe(toHex(hash1));
-  });
-
-  it('has the burn address of one OP_TRUE leaf of version 0xc0', () => {
-    expect(BURN_ADDRESS).toBe(p2mrAddress(leafHash(fromHex('51'), 0xc0), 'bcrt'));
+  it('has the burn address of one OP_TRUE leaf of version 0xc2', () => {
+    expect(BURN_ADDRESS).toBe(p2mrAddress(leafHash(fromHex('51'), 0xc2), 'bcrt'));
   });
 
   it('reads the script of a bcrt1z address with a 32-byte program, and nothing else', () => {
-    const { address, scriptPubKey } = liveOutput('secp521r1', fromHex(P521_KEY));
+    const { address, scriptPubKey } = liveOutput(fromHex(TRIPLE_KEY));
     expect(p2mrScriptOfAddress(address)).toEqual(scriptPubKey);
     expect(p2mrScriptOfAddress(address.toUpperCase())).toEqual(scriptPubKey);
     const program = scriptPubKey.slice(2);
@@ -94,7 +32,7 @@ describe('the keys and scripts of the live regtest path', () => {
 
   it('takes the txid of a transaction without its witnesses', () => {
     // The synthetic spend of the experiment's prepare: its txid by the definition.
-    const answer = new WaystoneRegtestService().prepare(K1_KEY);
+    const answer = new WaystoneRegtestService().prepare(TRIPLE_KEY);
     const tx = parseTransaction(fromHex(answer.spend.unsignedTx));
     const txid = txidOf(tx);
     expect(txid).toMatch(/^[0-9a-f]{64}$/);

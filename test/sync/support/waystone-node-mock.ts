@@ -1,5 +1,6 @@
 import { AddressInfo } from 'node:net';
 import { Server, createServer } from 'node:http';
+import { WAYSTONE_GENESIS_HASH } from '../../../src/waystone/drafts';
 import { p2mrScriptOfAddress } from '../../../src/waystone/live/live-keys';
 
 type Handler = (params: unknown[]) => unknown;
@@ -9,6 +10,11 @@ export const MOCK_COOKIE = '__cookie__:mock-secret';
 
 /** An error a handler throws to make the mock answer a JSON-RPC error, as bitcoind does with HTTP 500. */
 export class MockRpcError extends Error {}
+
+/**
+ * The genesis block of the standard regtest chain, on which the node of the earlier rules generation runs.
+ */
+export const REGTEST_GENESIS_HASH = '0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206';
 
 /**
  * A patched Waystone regtest node for tests: JSON-RPC 1.0 over HTTP on 127.0.0.1, with the cookie of `MOCK_COOKIE`.
@@ -21,7 +27,9 @@ export class WaystoneNodeMock {
   readonly calls: { method: string; params: unknown[] }[] = [];
   height = 100;
   chain = 'regtest';
-  patched: unknown = true;
+  /** What `getblockchaininfo` says about the rules of the node. */
+  rules: Record<string, unknown> = { waystone_rules_version: 3 };
+  genesis = WAYSTONE_GENESIS_HASH;
   unspents: { txid: string; vout: number; scriptPubKey: string; amount: number; height: number; coinbase?: boolean }[] =
     [];
   /** Raw transactions `generateblock` refuses, with the node's reason. */
@@ -35,13 +43,13 @@ export class WaystoneNodeMock {
   /** The address the coinbase of each block `generatetoaddress` mined pays. */
   readonly coinbaseTo = new Map<string, string>();
   handlers: Record<string, Handler> = {
-    getblockchaininfo: () => ({ chain: this.chain, blocks: this.height, waystone_experimental: this.patched }),
+    getblockchaininfo: () => ({ chain: this.chain, blocks: this.height, ...this.rules }),
     getblockcount: () => this.height,
     getblockhash: ([height]) => this.blockHash(height as number),
     getblock: ([hash]) => ({
       hash,
-      height: Number(String(hash).slice(-8)),
-      previousblockhash: this.blockHash(Number(String(hash).slice(-8)) - 1),
+      height: this.heightOf(String(hash)),
+      ...(hash === this.genesis ? {} : { previousblockhash: this.blockHash(this.heightOf(String(hash)) - 1) }),
       tx: [
         // A coinbase pays the subsidy to the address it was mined to, and the witness commitment (0 sats).
         {
@@ -73,6 +81,16 @@ export class WaystoneNodeMock {
     },
     scantxoutset: () => ({ success: true, unspents: this.unspents }),
   };
+
+  /** Answers as the node of the earlier rules generation: its own flag, no rules version, the standard genesis block. */
+  asEarlierGeneration(): void {
+    this.rules = { waystone_experimental: true };
+    this.genesis = REGTEST_GENESIS_HASH;
+  }
+
+  private heightOf(hash: string): number {
+    return hash === this.genesis ? 0 : Number(hash.slice(-8));
+  }
 
   /** The scriptPubKey of a P2MR address as hex; empty for anything else (a block of `generateblock`, for example). */
   scriptOf(address: string | undefined): string {
@@ -146,9 +164,12 @@ export class WaystoneNodeMock {
 
   /**
    * A block hash that ends in its height (8 digits), so `getblock` can answer the height, and starts with the branch of
-   * the block (8 digits, 0 unless a reorg replaced it).
+   * the block (8 digits, 0 unless a reorg replaced it). Height 0 has the genesis block of the chain.
    */
   blockHash(height: number): string {
+    if (height === 0) {
+      return this.genesis;
+    }
     const branch = String(this.branches.get(height) ?? 0).padStart(8, '0');
     return `${branch}${'0'.repeat(48)}${String(height).padStart(8, '0')}`;
   }

@@ -9,10 +9,11 @@ import {
 } from '../../../src/sync/waystone/waystone-grant-reserve';
 import { liveOutput } from '../../../src/waystone/live/live-keys';
 import { fromHex, toHex } from '../../../src/waystone/p2mr';
+import { TRIPLE_KEY } from '../../waystone/live/live.fixtures';
 
 // A test scalar only, never an operator key.
 const KEY = '05'.repeat(32);
-const RECIPIENT = toHex(liveOutput('secp521r1', fromHex(`01${'23'.repeat(65)}`)).scriptPubKey);
+const RECIPIENT = toHex(liveOutput(fromHex(TRIPLE_KEY)).scriptPubKey);
 
 describe('the operator reserve of the welcome grant (WAYSTONE_GRANT_RESERVE_KEY)', () => {
   it('derives the native P2WPKH address of the regtest chain from the compressed public key, no seed', () => {

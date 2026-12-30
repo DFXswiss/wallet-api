@@ -55,7 +55,7 @@ describe('the client of the Waystone regtest node', () => {
       reads.push(path);
       return cookie();
     });
-    expect(await client.getBlockchainInfo()).toEqual({ chain: 'regtest', blocks: 100, waystone_experimental: true });
+    expect(await client.getBlockchainInfo()).toEqual({ chain: 'regtest', blocks: 100, waystone_rules_version: 3 });
     expect(await client.getBlockCount()).toBe(100);
     const [hash] = await client.generateToAddress(1, 'bcrt1zexample');
     expect(await client.getBlockHash(101)).toBe(hash);

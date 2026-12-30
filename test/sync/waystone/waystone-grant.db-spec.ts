@@ -21,6 +21,7 @@ import { waystoneWorkerGrants } from '../support/waystone-worker-grants';
 import { JobStateStore } from '../../../src/sync/job-state.store';
 import { liveOutput } from '../../../src/waystone/live/live-keys';
 import { fromHex, toHex } from '../../../src/waystone/p2mr';
+import { TRIPLE_KEY } from '../../waystone/live/live.fixtures';
 import { freshSchema, testDatabaseUrl } from '../support/database';
 import { MemoryLogger } from '../support/fakes';
 import { MOCK_COOKIE, MockRpcError, WaystoneNodeMock } from '../support/waystone-node-mock';
@@ -34,7 +35,7 @@ import { MOCK_TOKEN, WaystoneQueueMock } from '../support/waystone-queue-mock';
 
 const ACCOUNT = '00000000-0000-4000-8000-0000000000d1';
 const GRANT = '00000000-0000-4000-8000-00000000d001';
-const LIVE = liveOutput('secp521r1', fromHex(`01${'23'.repeat(65)}`));
+const LIVE = liveOutput(fromHex(TRIPLE_KEY));
 const SCRIPT = toHex(LIVE.scriptPubKey);
 // A test scalar only, never an operator key.
 const RESERVE = GrantReserve.fromHex('01'.repeat(32));
@@ -120,7 +121,8 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
       await owner.query(`INSERT INTO "wallet_account" ("id") VALUES ($1) ON CONFLICT DO NOTHING`, [account]);
     }
     await owner.query(
-      `INSERT INTO "waystone_grant" ("id", "wallet_account_id", "address", "script_pubkey") VALUES ($1, $2, $3, $4)`,
+      `INSERT INTO "waystone_grant" ("id", "wallet_account_id", "address", "script_pubkey", "rules_version")
+       VALUES ($1, $2, $3, $4, 3)`,
       [id, account, LIVE.address, scriptOf(id)],
     );
   }
@@ -213,12 +215,35 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
     expect(await grant(second)).toMatchObject({ status: 'pending' });
   });
 
+  it('signs, submits and locks nothing for a grant of the earlier generation', async () => {
+    await addGrant();
+    const queued = '00000000-0000-4000-8000-00000000d002';
+    await addGrant(queued, '00000000-0000-4000-8000-0000000000d2');
+    await owner.query(
+      `UPDATE "waystone_grant" SET "status" = 'queued', "txid" = $2, "signed_tx" = '02', "attempt_height" = 5
+        WHERE "id" = $1`,
+      [queued, 'ab'.repeat(32)],
+    );
+    await owner.query(`INSERT INTO "waystone_grant_input" VALUES ($1, $2, 0, 50000)`, [queued, 'aa'.repeat(32)]);
+    await owner.query(`UPDATE "waystone_grant" SET "rules_version" = 2`);
+    node.unspents = [reserveOutput('aa'.repeat(32), 50, 1)];
+    const before = [await grant(), await grant(queued)];
+    await run();
+    node.mineTxids(['ab'.repeat(32)]);
+    await run();
+    expect([await grant(), await grant(queued)]).toEqual(before);
+    expect(queue.requests).toEqual([]);
+    // The same outpoint on the new chain is another output: free for a grant of this generation.
+    expect(await new WaystoneGrantStore(owner.manager).lockedOutpoints()).toEqual(new Set());
+  });
+
   it('regression: an accepted submission in a rolled-back run, then a block and the next run pay exactly once', async () => {
     await addGrant();
     // The recipient's live address, so the run's UTXO scan can fail after the submission.
     await owner.query(
       `INSERT INTO "waystone_live_address" ("wallet_account_id", "key_type", "public_key", "address", "script_pubkey",
-         "leaf_script", "control_block", "key_version") VALUES ($1, 'secp521r1', 'aa', $2, $3, 'bb', 'cc', 161)`,
+         "leaf_script", "control_block", "key_version", "rules_version")
+         VALUES ($1, 'secp256k1+secp521r1+shrincs', 'aa', $2, $3, 'bb', 'cc', 67, 3)`,
       [ACCOUNT, LIVE.address, SCRIPT],
     );
     node.unspents = [reserveOutput('aa'.repeat(32), 50, 1)];
@@ -256,7 +281,8 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
     await addGrant();
     await owner.query(
       `INSERT INTO "waystone_live_address" ("wallet_account_id", "key_type", "public_key", "address", "script_pubkey",
-         "leaf_script", "control_block", "key_version") VALUES ($1, 'secp521r1', 'aa', $2, $3, 'bb', 'cc', 161)`,
+         "leaf_script", "control_block", "key_version", "rules_version")
+         VALUES ($1, 'secp256k1+secp521r1+shrincs', 'aa', $2, $3, 'bb', 'cc', 67, 3)`,
       [ACCOUNT, LIVE.address, SCRIPT],
     );
     node.unspents = [reserveOutput('aa'.repeat(32), 50, 1)];
@@ -372,6 +398,7 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
     // The hourly budget is used up by grants signed within the hour (here as confirmed ones).
     await owner.query(
       `INSERT INTO "waystone_grant" ("id", "address", "script_pubkey", "status", "txid", "signed_tx", "signed_at")
+       -- Grants of the earlier generation count too: the budget bounds the reserve, whatever happens.
        SELECT gen_random_uuid(), 'a', md5(n::text), 'confirmed', md5(n::text), '02', now() - interval '10 minutes'
          FROM generate_series(1, $1) n`,
       [GRANTS_PER_HOUR],
@@ -405,7 +432,8 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
     await addGrant();
     await owner.query(
       `INSERT INTO "waystone_live_address" ("wallet_account_id", "key_type", "public_key", "address", "script_pubkey",
-         "leaf_script", "control_block", "key_version") VALUES ($1, 'secp521r1', 'aa', $2, $3, 'bb', 'cc', 161)`,
+         "leaf_script", "control_block", "key_version", "rules_version")
+         VALUES ($1, 'secp256k1+secp521r1+shrincs', 'aa', $2, $3, 'bb', 'cc', 67, 3)`,
       [ACCOUNT, LIVE.address, SCRIPT],
     );
     node.unspents = [reserveOutput('aa'.repeat(32), 50, 1)];
@@ -469,12 +497,13 @@ describe('the welcome grant of the shared Waystone job (Postgres)', () => {
       await addGrant();
       await owner.query(
         `INSERT INTO "waystone_live_address" ("wallet_account_id", "key_type", "public_key", "address", "script_pubkey",
-           "leaf_script", "control_block", "key_version") VALUES ($1, 'secp521r1', 'aa', $2, $3, 'bb', 'cc', 161)`,
+           "leaf_script", "control_block", "key_version", "rules_version")
+         VALUES ($1, 'secp256k1+secp521r1+shrincs', 'aa', $2, $3, 'bb', 'cc', 67, 3)`,
         [ACCOUNT, LIVE.address, SCRIPT],
       );
       await owner.query(
-        `INSERT INTO "waystone_faucet_request" ("id", "wallet_account_id", "address")
-         VALUES ('00000000-0000-4000-8000-00000000f001', $1, 'x')`,
+        `INSERT INTO "waystone_faucet_request" ("id", "wallet_account_id", "address", "rules_version")
+         VALUES ('00000000-0000-4000-8000-00000000f001', $1, 'x', 3)`,
         [ACCOUNT],
       );
       node.unspents = [reserveOutput('aa'.repeat(32), 50, 1)];

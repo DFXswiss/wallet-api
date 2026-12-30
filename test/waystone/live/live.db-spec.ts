@@ -1,15 +1,13 @@
 import { DataSource } from 'typeorm';
 import { API_ROLE, SYNC_ROLE } from '../../../src/database/database-roles';
 import { WaystoneRegtest1799240000000 } from '../../../src/migrations/1799240000000-WaystoneRegtest';
-import { compactSize, concatBytes, fromHex, toHex } from '../../../src/waystone/p2mr';
+import { fromHex, p2mrAddress, toHex } from '../../../src/waystone/p2mr';
 import { parseTransaction, serializeTransaction } from '../../../src/waystone/p2mr-transaction';
-import { liveOutput, txidOf } from '../../../src/waystone/live/live-keys';
+import { TRIPLE_KEY_TYPE, liveOutput, tripleVsize, txidOf } from '../../../src/waystone/live/live-keys';
 import {
   FAUCET_PER_ACCOUNT_PER_HOUR,
   FAUCET_TOTAL_PER_HOUR,
-  LIVE_FEE_SATS,
   LIVE_GATE_OFF,
-  MAX_LIVE_SIGNATURE_BYTES,
   WELCOME_GRANT_SATS,
   WaystoneLiveService,
 } from '../../../src/waystone/live/live.service';
@@ -19,13 +17,24 @@ import { WaystoneWelcomeGrant1799270000000 } from '../../../src/migrations/17992
 import { WaystoneConfirmationTargets, waystoneTxid } from '../../../src/waystone/live/live-confirmation';
 import { featuresWith } from '../../wallet-features.fixtures';
 import { freshSchema, testDatabaseUrl } from '../../sync/support/database';
-import { K1_KEY, P521_KEY } from './live.fixtures';
+import * as p2mrVerify from '../../../src/waystone/p2mr-verify';
+import * as wayscript from '../vectors/wayscript.json';
+import { K1_KEY, P521_KEY, TRIPLE_KEY, TRIPLE_KEY_2, TRIPLE_SIG, signedTransaction as signed } from './live.fixtures';
+
+// The storage tests sign with a signature of the right form only: here every witness of that form counts as valid. The
+// tests of "the three signatures" below use the real check with the payment of the independent generator.
+jest.mock('../../../src/waystone/p2mr-verify', () => {
+  const actual = jest.requireActual('../../../src/waystone/p2mr-verify');
+  return { ...actual, verifyP2mrInput: jest.fn() };
+});
+const verifyMock = p2mrVerify.verifyP2mrInput as jest.Mock;
+const { verifyP2mrInput } = jest.requireActual<typeof p2mrVerify>('../../../src/waystone/p2mr-verify');
 
 const ACCOUNT = '00000000-0000-4000-8000-00000000b001';
 const OTHER = '00000000-0000-4000-8000-00000000b002';
-const OWN = liveOutput('secp521r1', fromHex(P521_KEY));
-const HYBRID = liveOutput('secp256k1+secp521r1', fromHex(`${K1_KEY}${P521_KEY}`));
-const DESTINATION = HYBRID.address;
+const OWN = liveOutput(fromHex(TRIPLE_KEY));
+const SECOND = liveOutput(fromHex(TRIPLE_KEY_2));
+const DESTINATION = SECOND.address;
 const SCRIPT = toHex(OWN.scriptPubKey);
 
 function roleUrl(role: string): string {
@@ -43,20 +52,7 @@ async function failure(promise: Promise<unknown>): Promise<string> {
   throw new Error('Expected a refusal');
 }
 
-/** The prepared transaction with a witness per input, serialized with the segwit marker. */
-function signed(unsignedTx: string, witness: (index: number) => string[]): string {
-  const raw = fromHex(unsignedTx);
-  const tx = parseTransaction(raw);
-  const witnesses = tx.inputs.map((_, index) => {
-    const items = witness(index).map(fromHex);
-    return concatBytes(compactSize(items.length), ...items.flatMap((item) => [compactSize(item.length), item]));
-  });
-  return toHex(
-    concatBytes(raw.slice(0, 4), new Uint8Array([0x00, 0x01]), raw.slice(4, -4), ...witnesses, raw.slice(-4)),
-  );
-}
-
-const SIG = 'ab'.repeat(133);
+const SIG = TRIPLE_SIG;
 
 describe('the live regtest path of wallet-api in the database (README, "Live regtest path")', () => {
   let owner: DataSource;
@@ -76,23 +72,31 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
   });
 
   beforeEach(async () => {
+    verifyMock.mockReturnValue({ valid: true });
     await owner.query(`TRUNCATE "wallet_account", "waystone_utxo", "waystone_node_state", "waystone_incoming" CASCADE`);
     await owner.query(`INSERT INTO "wallet_account" ("id") VALUES ($1), ($2)`, [ACCOUNT, OTHER]);
   });
 
   const setNode = (status: string, height: number | null, ageSeconds = 0) =>
     owner.query(
-      `INSERT INTO "waystone_node_state" ("id", "status", "height", "checked_at")
-       VALUES (1, $1, $2, now() - make_interval(secs => $3))
-       ON CONFLICT ("id") DO UPDATE SET "status" = $1, "height" = $2, "checked_at" = now() - make_interval(secs => $3)`,
+      `INSERT INTO "waystone_node_state" ("id", "status", "height", "checked_at", "rules_checked_at", "rules_version")
+       SELECT 1, $1, $2, t."at", t."at", 3 FROM (SELECT now() - make_interval(secs => $3) AS "at") t
+       ON CONFLICT ("id") DO UPDATE SET "status" = excluded."status", "height" = excluded."height",
+         "checked_at" = excluded."checked_at", "rules_checked_at" = excluded."rules_checked_at", "rules_version" = 3`,
       [status, height, ageSeconds],
     );
 
   const addUtxo = (txid: string, amount: number, height = 10, coinbase = false, script = SCRIPT) =>
-    owner.query(`INSERT INTO "waystone_utxo" VALUES ($1, 0, $2, $3, $4, $5)`, [txid, script, amount, height, coinbase]);
+    owner.query(`INSERT INTO "waystone_utxo" VALUES ($1, 0, $2, $3, $4, $5, 3)`, [
+      txid,
+      script,
+      amount,
+      height,
+      coinbase,
+    ]);
 
   const register = (account = ACCOUNT) =>
-    service.registerAddress(account, { keyType: 'secp521r1', publicKey: P521_KEY, address: OWN.address });
+    service.registerAddress(account, { keyType: TRIPLE_KEY_TYPE, publicKey: TRIPLE_KEY, address: OWN.address });
 
   describe('the node', () => {
     it('is unavailable without a check, with a stale check, and when the sync service said so', async () => {
@@ -104,16 +108,36 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
       await setNode('unavailable', 121);
       expect(await service.nodeState()).toEqual({ status: 'unavailable', height: 121 });
     });
+
+    it('is unavailable while the last check was one of an earlier sync service, whose node runs other rules', async () => {
+      // Such a service writes the status, the height and the time, and knows neither column of the generation.
+      const earlier = () =>
+        owner.query(
+          `INSERT INTO "waystone_node_state" ("id", "status", "height", "checked_at") VALUES (1, 'ok', 900, now())
+           ON CONFLICT ("id") DO UPDATE SET "status" = 'ok', "height" = 900, "checked_at" = now()`,
+        );
+      await earlier();
+      expect(await service.nodeState()).toEqual({ status: 'unavailable', height: null });
+      // Also when it runs again after one of this generation.
+      await setNode('ok', 120, 5);
+      expect((await service.nodeState()).status).toBe('ok');
+      await earlier();
+      expect((await service.nodeState()).status).toBe('unavailable');
+    });
   });
 
   describe('POST live/address', () => {
     it.each([
-      ['an unknown key type', { keyType: 'secp256k1', publicKey: P521_KEY }],
-      ['upper-case hex', { keyType: 'secp521r1', publicKey: `01${'ab'.repeat(65)}`.toUpperCase() }],
-      ['an odd length', { keyType: 'secp521r1', publicKey: P521_KEY.slice(1) }],
-      ['an empty key', { keyType: 'secp521r1', publicKey: '' }],
-      ['a hybrid key for secp521r1', { keyType: 'secp521r1', publicKey: `${K1_KEY}${P521_KEY}` }],
-      ['a coordinate not below p', { keyType: 'secp521r1', publicKey: `01${'ff'.repeat(65)}` }],
+      ['an unknown key type', { keyType: 'secp256k1', publicKey: TRIPLE_KEY }],
+      ['upper-case hex', { keyType: TRIPLE_KEY_TYPE, publicKey: TRIPLE_KEY.toUpperCase() }],
+      ['an odd length', { keyType: TRIPLE_KEY_TYPE, publicKey: TRIPLE_KEY.slice(1) }],
+      ['an empty key', { keyType: TRIPLE_KEY_TYPE, publicKey: '' }],
+      ['a key without its key type byte', { keyType: TRIPLE_KEY_TYPE, publicKey: TRIPLE_KEY.slice(2) }],
+      ['a usable key of another type', { keyType: TRIPLE_KEY_TYPE, publicKey: `03${K1_KEY}${P521_KEY}` }],
+      [
+        'a secp521r1 key not below p',
+        { keyType: TRIPLE_KEY_TYPE, publicKey: TRIPLE_KEY.replace(P521_KEY, `09${'ff'.repeat(65)}`) },
+      ],
     ])('refuses %s with 400 WaystonePublicKeyInvalid', async (_case, request) => {
       expect(await failure(service.registerAddress(ACCOUNT, { ...request, address: OWN.address }))).toBe(
         '400 WaystonePublicKeyInvalid',
@@ -124,7 +148,11 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
     it('refuses an address that is not the one of the key with 400 WaystoneAddressMismatch', async () => {
       expect(
         await failure(
-          service.registerAddress(ACCOUNT, { keyType: 'secp521r1', publicKey: P521_KEY, address: HYBRID.address }),
+          service.registerAddress(ACCOUNT, {
+            keyType: TRIPLE_KEY_TYPE,
+            publicKey: TRIPLE_KEY,
+            address: SECOND.address,
+          }),
         ),
       ).toBe('400 WaystoneAddressMismatch');
     });
@@ -132,56 +160,46 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
     it('stores one live address per account and replaces it', async () => {
       expect(
         await service.registerAddress(ACCOUNT, {
-          keyType: 'secp521r1',
-          publicKey: P521_KEY,
+          keyType: TRIPLE_KEY_TYPE,
+          publicKey: TRIPLE_KEY,
           address: OWN.address.toUpperCase(),
         }),
-      ).toEqual({ address: OWN.address, scriptPubKey: SCRIPT, keyType: 'secp521r1', welcomeGrant: null });
-      const stored = () =>
-        owner.query(
-          `SELECT "key_type", "public_key", "address", "script_pubkey", "leaf_script", "control_block", "key_version"
-             FROM "waystone_live_address" WHERE "wallet_account_id" = $1`,
-          [ACCOUNT],
-        );
-      expect(await stored()).toEqual([
-        {
-          key_type: 'secp521r1',
-          public_key: P521_KEY,
-          address: OWN.address,
-          script_pubkey: SCRIPT,
-          leaf_script: toHex(OWN.leafScript),
-          control_block: toHex(OWN.controlBlock),
-          key_version: 0xa1,
-        },
-      ]);
-      expect(
-        await service.registerAddress(ACCOUNT, {
-          keyType: 'secp256k1+secp521r1',
-          publicKey: `${K1_KEY}${P521_KEY}`,
-          address: HYBRID.address,
-        }),
       ).toEqual({
-        address: HYBRID.address,
-        scriptPubKey: toHex(HYBRID.scriptPubKey),
-        keyType: 'secp256k1+secp521r1',
+        rulesVersion: 3,
+        address: OWN.address,
+        scriptPubKey: SCRIPT,
+        keyType: TRIPLE_KEY_TYPE,
         welcomeGrant: null,
       });
-      // A re-read answers the key type of the stored address.
-      expect(await service.account(ACCOUNT, null)).toMatchObject({
-        address: HYBRID.address,
-        keyType: 'secp256k1+secp521r1',
+      const stored = () =>
+        owner.query(
+          `SELECT "key_type", "public_key", "address", "script_pubkey", "leaf_script", "control_block", "key_version",
+             "rules_version" FROM "waystone_live_address" WHERE "wallet_account_id" = $1`,
+          [ACCOUNT],
+        );
+      const row = (publicKey: string, output: typeof OWN) => ({
+        key_type: TRIPLE_KEY_TYPE,
+        public_key: publicKey,
+        address: output.address,
+        script_pubkey: toHex(output.scriptPubKey),
+        leaf_script: `4c93${publicKey}ac`,
+        control_block: 'c2',
+        key_version: 0x43,
+        rules_version: 3,
       });
-      expect(await stored()).toEqual([
-        {
-          key_type: 'secp256k1+secp521r1',
-          public_key: `${K1_KEY}${P521_KEY}`,
-          address: HYBRID.address,
-          script_pubkey: toHex(HYBRID.scriptPubKey),
-          leaf_script: toHex(HYBRID.leafScript),
-          control_block: toHex(HYBRID.controlBlock),
-          key_version: 0xa3,
-        },
-      ]);
+      expect(await stored()).toEqual([row(TRIPLE_KEY, OWN)]);
+      expect(
+        await service.registerAddress(ACCOUNT, {
+          keyType: TRIPLE_KEY_TYPE,
+          publicKey: TRIPLE_KEY_2,
+          address: SECOND.address,
+        }),
+      ).toMatchObject({ address: SECOND.address, scriptPubKey: toHex(SECOND.scriptPubKey) });
+      // A re-read answers the stored address.
+      expect(await service.account(ACCOUNT, null)).toMatchObject({ address: SECOND.address, keyType: TRIPLE_KEY_TYPE });
+      expect(await stored()).toEqual([row(TRIPLE_KEY_2, SECOND)]);
+      // Within the generation nothing is archived.
+      expect(await owner.query(`SELECT * FROM "waystone_retired_address"`)).toEqual([]);
     });
   });
 
@@ -200,7 +218,7 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
         [ACCOUNT],
       );
       const first = await service.requestFaucet(ACCOUNT);
-      expect(first).toEqual({ requestId: expect.stringMatching(/^[0-9a-f-]{36}$/), status: 'queued' });
+      expect(first).toEqual({ rulesVersion: 3, requestId: expect.stringMatching(/^[0-9a-f-]{36}$/), status: 'queued' });
       expect((await service.account(ACCOUNT, null)).faucet).toMatchObject({ remaining: 1, nextAt: null });
       await service.requestFaucet(ACCOUNT);
       let retryAfter = 0;
@@ -281,6 +299,7 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
   describe('GET live/account', () => {
     it('answers an account without an address and an unknown node', async () => {
       expect(await service.account(ACCOUNT, 'http://127.0.0.1:3002/')).toEqual({
+        rulesVersion: 3,
         address: null,
         keyType: null,
         balanceSats: 0,
@@ -320,9 +339,9 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
       await addUtxo('cc'.repeat(32), 9999, 150, false, `5220${'00'.repeat(32)}`);
       await owner.query(
         `INSERT INTO "waystone_faucet_request" ("id", "wallet_account_id", "address", "status", "txid", "block_hash",
-           "height", "created_at")
-         VALUES ('00000000-0000-4000-8000-00000000f001', $1, 'x', 'paid', 't', 'h', 101, '2026-01-18T10:00:00Z'),
-                ('00000000-0000-4000-8000-00000000f002', $1, 'x', 'failed', NULL, NULL, NULL, '2026-01-18T11:00:00Z')`,
+           "height", "created_at", "rules_version")
+         VALUES ('00000000-0000-4000-8000-00000000f001', $1, 'x', 'paid', 't', 'h', 101, '2026-01-18T10:00:00Z', 2),
+                ('00000000-0000-4000-8000-00000000f002', $1, 'x', 'failed', NULL, NULL, NULL, '2026-01-18T11:00:00Z', 3)`,
         [ACCOUNT],
       );
       await owner.query(`UPDATE "waystone_faucet_request" SET "reason" = 'no' WHERE "status" = 'failed'`);
@@ -334,12 +353,14 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
       );
       await owner.query(
         `INSERT INTO "waystone_payment" ("id", "prepare_id", "wallet_account_id", "txid", "signed_tx", "status",
-           "block_hash", "height", "created_at") VALUES ($1, $1, $2, 'tx1', '02', 'confirmed', 'h2', 151, '2026-01-18T12:00:00Z')`,
+           "block_hash", "height", "created_at", "rules_version")
+         VALUES ($1, $1, $2, 'tx1', '02', 'confirmed', 'h2', 151, '2026-01-18T12:00:00Z', 3)`,
         [prepared, ACCOUNT],
       );
       expect(await service.account(ACCOUNT, null)).toEqual({
+        rulesVersion: 3,
         address: OWN.address,
-        keyType: 'secp521r1',
+        keyType: TRIPLE_KEY_TYPE,
         balanceSats: 12_000,
         utxos: [
           { txid: 'bb'.repeat(32), vout: 0, amountSats: 7000, height: 150, confirmations: 1 },
@@ -358,6 +379,7 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
               height: null,
               reason: 'no',
               createdAt: '2026-01-18T11:00:00.000Z',
+              rulesVersion: 3,
             },
             {
               id: '00000000-0000-4000-8000-00000000f001',
@@ -367,6 +389,7 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
               height: 101,
               reason: null,
               createdAt: '2026-01-18T10:00:00.000Z',
+              rulesVersion: 2,
             },
           ],
         },
@@ -382,6 +405,7 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
             confirmations: 0,
             reason: null,
             createdAt: '2026-01-18T12:00:00.000Z',
+            rulesVersion: 3,
           },
         ],
         incoming: [],
@@ -431,34 +455,35 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
       );
       await setNode('ok', 349);
       expect(await service.prepare(ACCOUNT, { destination: DESTINATION, amountSats: 1000 })).toMatchObject({
-        changeSats: 48_000,
+        changeSats: 50_000 - 1000 - tripleVsize(1, 2),
       });
     });
 
     it('spends the largest UTXOs first with the change back to the own address, and locks them', async () => {
       await register();
       await setNode('ok', 500);
-      await addUtxo('11'.repeat(32), 2000);
-      await addUtxo('22'.repeat(32), 5000);
-      await addUtxo('33'.repeat(32), 3000);
+      await addUtxo('11'.repeat(32), 4000);
+      await addUtxo('22'.repeat(32), 9000);
+      await addUtxo('33'.repeat(32), 6000);
       const databaseTime = async (): Promise<number> =>
         (await owner.query(`SELECT clock_timestamp() AS "now"`))[0].now.getTime();
       const before = await databaseTime();
-      const answer = await service.prepare(ACCOUNT, { destination: DESTINATION, amountSats: 6000 });
+      const answer = await service.prepare(ACCOUNT, { destination: DESTINATION, amountSats: 10_000 });
       const after = await databaseTime();
       expect(answer).toMatchObject({
+        rulesVersion: 3,
         prevouts: [
-          { amountSats: 5000, scriptPubKey: SCRIPT },
-          { amountSats: 3000, scriptPubKey: SCRIPT },
+          { amountSats: 9000, scriptPubKey: SCRIPT },
+          { amountSats: 6000, scriptPubKey: SCRIPT },
         ],
         inputs: [
           { index: 0, leafScript: toHex(OWN.leafScript), controlBlock: toHex(OWN.controlBlock) },
           { index: 1, leafScript: toHex(OWN.leafScript), controlBlock: toHex(OWN.controlBlock) },
         ],
         hashType: 1,
-        keyVersion: 0xa1,
-        feeSats: LIVE_FEE_SATS,
-        changeSats: 1000,
+        keyVersion: 0x43,
+        feeSats: tripleVsize(2, 2),
+        changeSats: 5000 - tripleVsize(2, 2),
       });
       // Ten minutes from a moment between the two reads of the database's clock.
       const expiresAt = new Date(answer.expiresAt).getTime();
@@ -472,13 +497,13 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
         ['33'.repeat(32), 0, 0xfffffffd],
       ]);
       expect(tx.outputs.map((output) => [output.amount, toHex(output.script)])).toEqual([
-        [6000n, toHex(HYBRID.scriptPubKey)],
-        [1000n, SCRIPT],
+        [10_000n, toHex(SECOND.scriptPubKey)],
+        [BigInt(5000 - tripleVsize(2, 2)), SCRIPT],
       ]);
       expect([tx.version, tx.lockTime]).toEqual([2, 0]);
 
-      // The locked UTXOs are not offered again: 2000 sats are not enough, 5000 + 3000 would be.
-      expect(await failure(service.prepare(ACCOUNT, { destination: DESTINATION, amountSats: 2000 }))).toBe(
+      // The locked UTXOs are not offered again: 4000 sats are not enough, 9000 would be.
+      expect(await failure(service.prepare(ACCOUNT, { destination: DESTINATION, amountSats: 3000 }))).toBe(
         '409 WaystoneUtxoLocked',
       );
       // Not even all coins would do: no lock to blame.
@@ -486,32 +511,36 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
         '422 WaystoneInsufficientFunds',
       );
       // An exact amount has no change output.
-      const exact = await service.prepare(ACCOUNT, { destination: DESTINATION, amountSats: 1000 });
+      const exact = await service.prepare(ACCOUNT, {
+        destination: DESTINATION,
+        amountSats: 4000 - tripleVsize(1, 2),
+      });
       expect(exact.changeSats).toBe(0);
       expect(parseTransaction(fromHex(exact.unsignedTx)).outputs).toHaveLength(1);
       // After the expiry the UTXOs are free again.
       await owner.query(`UPDATE "waystone_prepare" SET "expires_at" = now() - interval '1 second'`);
       expect(await service.prepare(ACCOUNT, { destination: DESTINATION, amountSats: 2000 })).toMatchObject({
-        changeSats: 2000,
+        changeSats: 9000 - 2000 - tripleVsize(1, 2),
       });
     });
 
     it('spends at most eight UTXOs', async () => {
       await register();
       for (let n = 1; n <= 9; n++) {
-        await addUtxo(String(n).repeat(64), 1000);
+        await addUtxo(String(n).repeat(64), 3000);
       }
-      expect(await failure(service.prepare(ACCOUNT, { destination: DESTINATION, amountSats: 7500 }))).toBe(
-        '422 WaystoneInsufficientFunds',
-      );
-      expect((await service.prepare(ACCOUNT, { destination: DESTINATION, amountSats: 7000 })).prevouts).toHaveLength(8);
+      expect(
+        await failure(service.prepare(ACCOUNT, { destination: DESTINATION, amountSats: 24_001 - tripleVsize(8, 2) })),
+      ).toBe('422 WaystoneInsufficientFunds');
+      const amountSats = 24_000 - tripleVsize(8, 2);
+      expect((await service.prepare(ACCOUNT, { destination: DESTINATION, amountSats })).prevouts).toHaveLength(8);
     });
 
     it('queues the signed payment once, checks its transaction and witnesses, and keeps its UTXOs locked', async () => {
       await register();
-      await addUtxo('22'.repeat(32), 5000);
-      await addUtxo('33'.repeat(32), 3000);
-      const prepared = await service.prepare(ACCOUNT, { destination: DESTINATION, amountSats: 6000 });
+      await addUtxo('22'.repeat(32), 9000);
+      await addUtxo('33'.repeat(32), 6000);
+      const prepared = await service.prepare(ACCOUNT, { destination: DESTINATION, amountSats: 10_000 });
       const leaf = toHex(OWN.leafScript);
       const control = toHex(OWN.controlBlock);
       const good = signed(prepared.unsignedTx, () => [SIG, leaf, control]);
@@ -532,22 +561,33 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
         [SIG, leaf],
         [SIG, leaf, control, '00'],
         ['', leaf, control],
-        ['ab'.repeat(MAX_LIVE_SIGNATURE_BYTES + 1), leaf, control],
-        [SIG, toHex(HYBRID.leafScript), control],
-        [SIG, leaf, toHex(HYBRID.controlBlock)],
+        [`${SIG}01`, leaf, control],
+        [SIG, toHex(SECOND.leafScript), control],
+        [SIG, leaf, 'c3'],
       ]) {
         expect(
           await failure(submit(signed(prepared.unsignedTx, (index) => (index === 1 ? witness : [SIG, leaf, control])))),
         ).toBe('400 WaystoneWitnessInvalid');
       }
+      // The form is judged first: no signature of a witness of another form is checked.
+      expect(verifyMock).not.toHaveBeenCalled();
       expect(await owner.query(`SELECT * FROM "waystone_payment"`)).toEqual([]);
 
       const answer = await submit(good.toUpperCase());
-      expect(answer).toEqual({ paymentId: expect.any(String), txid: txidOf(tx), status: 'queued' });
+      expect(answer).toEqual({ rulesVersion: 3, paymentId: expect.any(String), txid: txidOf(tx), status: 'queued' });
       expect(
-        await owner.query(`SELECT "id", "prepare_id", "txid", "signed_tx", "status" FROM "waystone_payment"`),
+        await owner.query(
+          `SELECT "id", "prepare_id", "txid", "signed_tx", "status", "rules_version" FROM "waystone_payment"`,
+        ),
       ).toEqual([
-        { id: answer.paymentId, prepare_id: prepared.prepareId, txid: answer.txid, signed_tx: good, status: 'queued' },
+        {
+          id: answer.paymentId,
+          prepare_id: prepared.prepareId,
+          txid: answer.txid,
+          signed_tx: good,
+          status: 'queued',
+          rules_version: 3,
+        },
       ]);
       // A replay, also after the expiry, is refused.
       expect(await failure(submit(good))).toBe('409 WaystonePrepareUsed');
@@ -559,6 +599,66 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
       );
       await owner.query(`UPDATE "waystone_payment" SET "status" = 'rejected', "reason" = 'bad signature'`);
       expect((await service.prepare(ACCOUNT, { destination: DESTINATION, amountSats: 1000 })).prevouts).toHaveLength(1);
+    });
+
+    describe('the three signatures (docs/waystone-rules.md, "The contract of the live path")', () => {
+      const { walletPayment } = wayscript;
+      const paying = liveOutput(fromHex(walletPayment.publicKey));
+
+      /** Prepares exactly the payment the independent generator signed. */
+      const prepareIt = async () => {
+        verifyMock.mockImplementation(verifyP2mrInput);
+        await service.registerAddress(ACCOUNT, {
+          keyType: TRIPLE_KEY_TYPE,
+          publicKey: walletPayment.publicKey,
+          address: paying.address,
+        });
+        for (const utxo of walletPayment.utxos) {
+          await addUtxo(utxo.txid, utxo.amountSats, 10, false, toHex(paying.scriptPubKey));
+        }
+        const destination = p2mrAddress(fromHex(walletPayment.destinationScriptPubKey).slice(2), 'bcrt');
+        const prepared = await service.prepare(ACCOUNT, { destination, amountSats: walletPayment.amountSats });
+        expect(prepared).toMatchObject({
+          unsignedTx: walletPayment.unsignedTx,
+          feeSats: walletPayment.feeSats,
+          changeSats: walletPayment.changeSats,
+        });
+        return prepared.prepareId;
+      };
+
+      it('queues a payment whose signatures are all valid', async () => {
+        const prepareId = await prepareIt();
+        expect(await service.submit(ACCOUNT, { prepareId, signedTx: walletPayment.signedTx })).toMatchObject({
+          rulesVersion: 3,
+          txid: walletPayment.txid,
+          status: 'queued',
+        });
+      });
+
+      it('refuses it with 400 WaystoneWitnessInvalid when one signature of one input is not valid', async () => {
+        const prepareId = await prepareIt();
+        const { witnesses } = parseTransaction(fromHex(walletPayment.signedTx));
+        for (const [input, offset] of [
+          [0, 40], // secp256k1
+          [1, 100], // secp521r1
+          [1, 1000], // SHRINCS
+        ]) {
+          const signedTx = signed(walletPayment.unsignedTx, (index) =>
+            (witnesses as Uint8Array[][])[index].map((element, position) => {
+              const copy = Uint8Array.from(element);
+              if (index === input && position === 0) {
+                copy[offset] ^= 1;
+              }
+              return toHex(copy);
+            }),
+          );
+          expect([offset, await failure(service.submit(ACCOUNT, { prepareId, signedTx }))]).toEqual([
+            offset,
+            '400 WaystoneWitnessInvalid',
+          ]);
+        }
+        expect(await owner.query(`SELECT * FROM "waystone_payment"`)).toEqual([]);
+      });
     });
 
     it('queues one of two concurrent submits of a prepare and refuses the other as a replay', async () => {
@@ -663,16 +763,15 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
   });
 
   describe('the stable address and the welcome grant (README, "Welcome grant")', () => {
-    // The stable address and the grant of the older key types, as before the triple key: `tripleOnly` off (the triple
-    // key and the hard cut are tested in live-triple.db-spec.ts).
-    const SHARED = { stable: true, grant: true, tripleOnly: false };
+    // The cut of an address of an earlier generation is tested in live-triple.db-spec.ts.
+    const SHARED = { stable: true, grant: true };
     // `null`: a request without the field (a default parameter would turn an explicit `undefined` into `true`).
     const stableRegister = (account = ACCOUNT, gate = SHARED, stableAddress: boolean | null = true) =>
       service.registerAddress(
         account,
         {
-          keyType: 'secp521r1',
-          publicKey: P521_KEY,
+          keyType: TRIPLE_KEY_TYPE,
+          publicKey: TRIPLE_KEY,
           address: OWN.address,
           ...(stableAddress === null ? {} : { stableAddress }),
         },
@@ -688,9 +787,10 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
       await setNode('ok', 50);
       const answer = await stableRegister();
       expect(answer).toEqual({
+        rulesVersion: 3,
         address: OWN.address,
         scriptPubKey: SCRIPT,
-        keyType: 'secp521r1',
+        keyType: TRIPLE_KEY_TYPE,
         welcomeGrant: {
           status: 'pending',
           amountSats: WELCOME_GRANT_SATS,
@@ -700,6 +800,7 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
           confirmations: 0,
           reason: null,
           retired: false,
+          rulesVersion: 3,
         },
       });
       // Opened again, unlocked again: the same grant, never a second one.
@@ -718,11 +819,14 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
     });
 
     it('makes no grant without the opt-in, without the grant switch, outside the shared mode, or for an old account', async () => {
-      // No opt-in, or a false one: a disposable address.
-      await stableRegister(ACCOUNT, SHARED, null);
-      await stableRegister(ACCOUNT, SHARED, false);
+      // No opt-in, or a false one: no address in the shared mode, a disposable one in the isolated mode.
+      for (const optIn of [null, false]) {
+        expect(await failure(stableRegister(ACCOUNT, SHARED, optIn))).toBe('400 WaystoneStableAddressRequired');
+      }
+      await stableRegister(ACCOUNT, LIVE_GATE_OFF, null);
+      await stableRegister(ACCOUNT, LIVE_GATE_OFF, false);
       // The shared mode without the grant: stable, but no grant (and no welcomeGrant in the answer).
-      expect((await stableRegister(OTHER, { stable: true, grant: false, tripleOnly: false })).welcomeGrant).toBeNull();
+      expect((await stableRegister(OTHER, { stable: true, grant: false })).welcomeGrant).toBeNull();
       expect(await owner.query(`SELECT "stable" FROM "waystone_live_address" ORDER BY "wallet_account_id"`)).toEqual([
         { stable: false },
         { stable: true },
@@ -734,9 +838,9 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
       const thirdAnswer = await service.registerAddress(
         third,
         {
-          keyType: 'secp256k1+secp521r1',
-          publicKey: `${K1_KEY}${P521_KEY}`,
-          address: HYBRID.address,
+          keyType: TRIPLE_KEY_TYPE,
+          publicKey: TRIPLE_KEY_2,
+          address: SECOND.address,
           stableAddress: true,
         },
         LIVE_GATE_OFF,
@@ -772,19 +876,21 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
       expect(await grants()).toHaveLength(1);
     });
 
-    it('locks a stable address: no legacy registration and no other key replaces it, in any mode', async () => {
+    it('locks a stable address: no disposable registration and no other key replaces it, in any mode', async () => {
       await stableRegister();
       for (const gate of [SHARED, LIVE_GATE_OFF]) {
-        expect(await failure(stableRegister(ACCOUNT, gate, null))).toBe('409 WaystoneStableAddressLocked');
-        expect(await failure(stableRegister(ACCOUNT, gate, false))).toBe('409 WaystoneStableAddressLocked');
+        // The shared mode takes no disposable registration at all.
+        const refusal = gate.stable ? '400 WaystoneStableAddressRequired' : '409 WaystoneStableAddressLocked';
+        expect(await failure(stableRegister(ACCOUNT, gate, null))).toBe(refusal);
+        expect(await failure(stableRegister(ACCOUNT, gate, false))).toBe(refusal);
         expect(
           await failure(
             service.registerAddress(
               ACCOUNT,
               {
-                keyType: 'secp256k1+secp521r1',
-                publicKey: `${K1_KEY}${P521_KEY}`,
-                address: HYBRID.address,
+                keyType: TRIPLE_KEY_TYPE,
+                publicKey: TRIPLE_KEY_2,
+                address: SECOND.address,
                 stableAddress: true,
               },
               gate,
@@ -828,13 +934,14 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
       );
       await owner.query(
         `INSERT INTO "waystone_payment" ("id", "prepare_id", "wallet_account_id", "txid", "signed_tx", "status",
-           "block_hash", "height") VALUES ($1, $1, $2, 'p1', '02', 'confirmed', 'h2', 205)`,
+           "block_hash", "height", "rules_version") VALUES ($1, $1, $2, 'p1', '02', 'confirmed', 'h2', 205, 3)`,
         [prepared, ACCOUNT],
       );
       await owner.query(
-        `INSERT INTO "waystone_incoming" ("txid", "vout", "script_pubkey", "amount_sats", "block_hash", "height") VALUES
-           ('g1', 0, $1, 10000, 'h', 201), ('p1', 1, $1, 5000, 'h2', 205), ('r1', 3, $1, 7000, 'h3', 207),
-           ('x1', 0, '5220', 1, 'h3', 207)`,
+        `INSERT INTO "waystone_incoming" ("txid", "vout", "script_pubkey", "amount_sats", "block_hash", "height",
+           "rules_version") VALUES
+           ('g1', 0, $1, 10000, 'h', 201, 3), ('p1', 1, $1, 5000, 'h2', 205, 3), ('r1', 3, $1, 7000, 'h3', 207, 3),
+           ('x1', 0, '5220', 1, 'h3', 207, 3)`,
         [SCRIPT],
       );
       const answer = await service.account(ACCOUNT, 'https://waystone.info/', 'shared', SHARED);
@@ -847,6 +954,7 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
         confirmations: 10,
         reason: null,
         retired: false,
+        rulesVersion: 3,
       });
       expect(answer.incoming).toEqual([
         { txid: 'r1', vout: 3, amountSats: 7000, height: 207, confirmations: 4, kind: 'received' },
@@ -862,10 +970,7 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
         expect.objectContaining({ txid: 'p1', status: 'queued', confirmations: 0 }),
       ]);
       // Without the grant switch the account answers no grant.
-      expect(
-        (await service.account(ACCOUNT, null, 'shared', { stable: true, grant: false, tripleOnly: false }))
-          .welcomeGrant,
-      ).toBeNull();
+      expect((await service.account(ACCOUNT, null, 'shared', { stable: true, grant: false })).welcomeGrant).toBeNull();
     });
 
     describe('the transaction confirmation of a stable payment (service level)', () => {
@@ -887,8 +992,8 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
       it('needs the confirmation for every spend of a stable address, also by another account of the same key', async () => {
         // Account A holds the address as stable; account B (the same key) can no longer register it as disposable.
         await stableRegister(ACCOUNT);
-        expect(await failure(stableRegister(OTHER, SHARED, null))).toBe('409 WaystoneStableAddressLocked');
-        expect(await failure(stableRegister(OTHER, SHARED, false))).toBe('409 WaystoneStableAddressLocked');
+        expect(await failure(stableRegister(OTHER, LIVE_GATE_OFF, null))).toBe('409 WaystoneStableAddressLocked');
+        expect(await failure(stableRegister(OTHER, LIVE_GATE_OFF, false))).toBe('409 WaystoneStableAddressLocked');
         expect(await failure(stableRegister(OTHER, LIVE_GATE_OFF))).toBe('409 WaystoneStableAddressLocked');
         // As stable it may (the same wallet), and its prepares need the confirmation like A's.
         await stableRegister(OTHER);
@@ -907,7 +1012,7 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
 
       it('needs the confirmation for a prepare made while the address was still disposable', async () => {
         // Account B registered the key as disposable first and prepared a payment; then A makes the address stable.
-        await stableRegister(OTHER, SHARED, null);
+        await stableRegister(OTHER, LIVE_GATE_OFF, null);
         await setNode('ok', 200);
         await addUtxo('aa'.repeat(32), 50_000, 100);
         const prepared = await service.prepare(OTHER, { destination: DESTINATION, amountSats: 10_000 });
@@ -921,19 +1026,20 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
         expect(await failure(service.submit(OTHER, { prepareId: prepared.prepareId, signedTx }, 'key'))).toBe(
           '403 TransactionConfirmationRequired',
         );
-        // The begin of the confirmation of the shared mode, which runs only the triple key, takes no prepare of an
-        // older key type (README.md, "Triple key"): no target; the triple key's targets are in live-triple.db-spec.ts.
+        // So the begin of the confirmation knows it as a target.
         const config = {
           get: (key: string) => ({ WAYSTONE_REGTEST_MODE: 'shared', ENVIRONMENT: 'loc' })[key],
         } as never;
         const targets = new WaystoneConfirmationTargets(api, config, featuresWith({}));
-        expect(await targets.find(OTHER, 'BitcoinRegtest', prepared.prepareId)).toBeNull();
+        expect(await targets.find(OTHER, 'BitcoinRegtest', prepared.prepareId)).toMatchObject({
+          txid: waystoneTxid(prepared.unsignedTx),
+        });
         // B's later disposable registration is refused; the address stays stable.
-        expect(await failure(stableRegister(OTHER, SHARED, null))).toBe('409 WaystoneStableAddressLocked');
+        expect(await failure(stableRegister(OTHER, LIVE_GATE_OFF, null))).toBe('409 WaystoneStableAddressLocked');
       });
 
       it('refuses a payment whose address becomes stable between the check of submit and its queueing', async () => {
-        await stableRegister(OTHER, SHARED, null);
+        await stableRegister(OTHER, LIVE_GATE_OFF, null);
         await setNode('ok', 200);
         await addUtxo('aa'.repeat(32), 50_000, 100);
         const prepared = await service.prepare(OTHER, { destination: DESTINATION, amountSats: 10_000 });
@@ -965,7 +1071,7 @@ describe('the live regtest path of wallet-api in the database (README, "Live reg
           required: false,
           check: async () => null,
         } as unknown as TransactionConfirmations);
-        await stableRegister(OTHER, SHARED, null);
+        await stableRegister(OTHER, LIVE_GATE_OFF, null);
         await setNode('ok', 200);
         await addUtxo('aa'.repeat(32), 50_000, 100);
         const prepared = await off.prepare(OTHER, { destination: DESTINATION, amountSats: 10_000 });
