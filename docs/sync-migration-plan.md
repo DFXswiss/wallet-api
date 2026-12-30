@@ -454,9 +454,9 @@ and accepted (2.2) and the sync service at the tip.
   access to Bitcoin Core, no `rpcauth` user of its own, and no second forwarded port.
 - **D4 DFX login (decided 2026-12-01, extended 2026-12-08 and 2026-12-30).** The DFX login for buy, sell, and swap is
   one of the two named exceptions of the rule, drawn narrowly: only the login, the app's existing buy and sell flows,
-  since the owner's instruction of 2026-12-08 that the function is completed in full, the banking orders of the fiat
-  balance and their deposit instructions, placed through that login (deposit instructions, buy from the balance, sell
-  into the balance, payout: exactly `GET /v1/fiat-balance/deposit`, `POST /v1/fiat-balance/buy`,
+  since the owner's decision of 2026-12-08, so that the wallet offers this function completely, the banking
+  orders of the fiat balance and their deposit instructions, placed through that login (deposit instructions, buy from
+  the balance, sell into the balance, payout: exactly `GET /v1/fiat-balance/deposit`, `POST /v1/fiat-balance/buy`,
   `PUT /v1/fiat-balance/sell`, and `POST /v1/fiat-balance/payout`), and, since the owner's decision of 2026-12-30, the
   order of a swap through DFX (exactly `PUT /v1/swap/paymentInfos`, without `includeTx`). Wallet data, the fiat
   balances, their history, and the state of an order included, never reaches the wallet through the DFX API (the app

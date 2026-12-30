@@ -745,8 +745,8 @@ above in three points, on purpose:
   listed host is refused (`hostNotAllowed`, the DFX API has no Lightning-address route), and a Lightning address or an
   LNURL-pay of any other host is fetched by the device itself (owner decision D2) and paid as the BOLT11 invoice it
   got ([spark-scan-to-pay.md](spark-scan-to-pay.md), section 4).
-- **Prices: done.** Owner's decision of 2026-12-11: because wallet-api serves the rates from its own database, "fiat
-  rates for Spark from `price_quote`" is done and is not among the items that block switching Spark on. The state
+- **Prices: done.** Owner's decision of 2026-12-11: because wallet-api serves the rates from its own database, the item
+  of the fiat rates for Spark (from `price_quote`) is done and does not block switching Spark on. The state
   behind it: the SDK's fiat service refuses every call, and no call of the sync service reaches it. In server mode SDK
   `0.28.3` calls the fiat service only from `listFiatRates` and `listFiatCurrencies` and from its cross-chain flows
   (bridging, cross-chain sends and receives; the SDK rejects a server-mode build with `crossChainConfig` set, and
