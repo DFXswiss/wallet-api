@@ -36,7 +36,7 @@ export const StgEnvironment: EnvironmentConfig = {
     customFeeRate: true, // bounds of a custom fee rate in GET .../fees and their check in POST .../prepare
     destinationCheck: false, // POST /v1/wallet/destination: what a scanned or pasted destination is
     dfxHistory: true, // DFX account link and merged history (/v1/wallet/dfx-link, /v1/wallet/history) and its sync
-    dfxSwap: false, // swap of one asset of the wallet into another through DFX: the swap page of the app
+    dfxSwap: true, // swap of one asset of the wallet into another through DFX: the swap page of the app
     emailPasswordLogin: false, // POST /v1/wallet/email/*: e-mail and password login of a password wallet account
     fiatBalances: false, // EUR and CHF balances of the linked DFX account
     fiatValues: true, // GET /v1/wallet/prices/btc/value and fiat of prepare: values in CHF, EUR, USD
