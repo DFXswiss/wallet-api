@@ -252,10 +252,10 @@ describe('lnurl_lookup: table, grants, the store of the endpoints and of the syn
     const [{ id }] = await insert();
     const [{ id: old }] = await insert();
     await owner.query(`UPDATE lnurl_lookup SET requested_at = now() - interval '2 minutes' WHERE id = $1`, [old]);
-    expect((await syncStore.pending(10)).map((row) => row.id)).toEqual([old, id]);
-    expect((await syncStore.pending(1)).map((row) => row.id)).toEqual([old]);
+    expect((await syncStore.pending(10, ON)).map((row) => row.id)).toEqual([old, id]);
+    expect((await syncStore.pending(1, ON)).map((row) => row.id)).toEqual([old]);
     expect(await syncStore.expire(60_000)).toBe(1);
-    expect(await syncStore.pending(10)).toHaveLength(1);
+    expect(await syncStore.pending(10, ON)).toHaveLength(1);
     const offer = { kind: 'lnurlPay', minSendableMsat: 1000 } as never;
     expect(await syncStore.resolve(id, { status: 'amountRequired', offer })).toBe(true);
     // Once: the second answer changes nothing.
@@ -280,6 +280,40 @@ describe('lnurl_lookup: table, grants, the store of the endpoints and of the syn
     await owner.query(`UPDATE lnurl_lookup SET requested_at = now() - interval '25 hours' WHERE id = $1`, [old]);
     expect(await syncStore.purge(24 * 60 * 60 * 1000)).toBe(1);
     expect(await syncStore.purge(24 * 60 * 60 * 1000)).toBe(0);
+  });
+
+  it('gives a batch only lookups whose switch is on, also with a whole batch of the others ahead of them', async () => {
+    const syncStore = new LnurlSyncStore(sync);
+    const links = [LINK, `${LINK}?x=1`, 'https://api.dfx.swiss/v1/plp?r=1&a=2'];
+    const others = [
+      'https://api.dfx.swiss/v1/lnurlp/deposit1',
+      'https://api.dfx.swiss/v1/lnurlp/deposit1?next=/v1/plp',
+      'https://api.dfx.swiss/.well-known/lnurlp/bob',
+    ];
+    const at = (target: string, seconds: number) =>
+      owner.query(
+        `INSERT INTO lnurl_lookup (wallet_account_id, kind, target, requested_at)
+         VALUES ($1, 'lnurlPay', $2, now() - make_interval(secs => $3))`,
+        [ACCOUNT, target, seconds],
+      );
+    const targets = async (limit: number, openCryptoPay: boolean, lnurl: boolean) =>
+      (await syncStore.pending(limit, { openCryptoPay, lnurl })).map((row) => row.target);
+    for (const [off, on, openCryptoPay] of [
+      [others, links, true],
+      [links, others, false],
+    ] as const) {
+      await owner.query('DELETE FROM lnurl_lookup');
+      for (let index = 0; index < 12; index++) {
+        await at(off[index % off.length], 50 - index);
+      }
+      for (const [index, target] of on.entries()) {
+        await at(target, 10 - index);
+      }
+      expect(await targets(10, openCryptoPay, !openCryptoPay)).toEqual(on);
+      expect(await targets(1, openCryptoPay, !openCryptoPay)).toEqual([on[0]]);
+      expect(await targets(100, true, true)).toHaveLength(15);
+      expect(await targets(100, false, false)).toEqual([]);
+    }
   });
 
   it('carries a scan from the endpoint through the sync job back to the endpoint', async () => {

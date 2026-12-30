@@ -3,6 +3,7 @@ import { readWalletFamilies } from '../../../src/config/wallet-families';
 import { readWalletFeatures } from '../../../src/config/wallet-features';
 import { readWalletLookups } from '../../../src/config/wallet-lookups';
 import { LnurlLookupRow } from '../../../src/lnurl/lnurl-lookup.store';
+import { OPEN_CRYPTO_PAY_TARGET_PATTERN } from '../../../src/lnurl/lnurl-target';
 import {
   LNURL_JOBS,
   LNURL_SYNC_LIMITS,
@@ -98,14 +99,26 @@ describe('the LNURL module of the sync service', () => {
     }
   });
 
-  it('requests nothing for a pending lookup whose switch is off, and resolves the other kind', async () => {
+  // On a database: lnurl-lookup.db-spec.ts.
+  it('requests nothing for lookups whose switch is off, also when a whole batch of them is ahead of the other kind', async () => {
     const deposit = 'https://api.dfx.swiss/v1/lnurlp/deposit1';
-    const pending = [row(), row({ id: '00000000-0000-4000-8000-00000000c002', target: deposit })];
-    for (const [switches, resolved] of [
-      [{ lnurl: false, openCryptoPay: true }, pending[0]],
-      [{ lnurl: true, openCryptoPay: false }, pending[1]],
+    const { batch } = LNURL_SYNC_LIMITS;
+    const lookups = (target: string, count: number, from: number) =>
+      Array.from({ length: count }, (_, index) => row({ id: `lookup-${from + index}`, target }));
+    for (const [switches, off, on] of [
+      [{ lnurl: false, openCryptoPay: true }, deposit, LINK],
+      [{ lnurl: true, openCryptoPay: false }, LINK, deposit],
     ] as const) {
-      const db = new RecordingDb((sql) => (sql.includes('ORDER BY') ? pending : [{ id: 'x' }]));
+      const pending = [...lookups(off, batch, 0), ...lookups(on, 1, batch)];
+      const resolved = pending[batch];
+      // What the statement asks for: the switch of each target, then the limit.
+      const db = new RecordingDb((sql, [limit, pattern, openCryptoPay, lnurl]) =>
+        /AND CASE WHEN "target" ~ \$2 THEN \$3::boolean ELSE \$4::boolean END\s+ORDER BY .* LIMIT \$1/.test(sql)
+          ? pending
+              .filter(({ target }) => (new RegExp(pattern as string).test(target as string) ? openCryptoPay : lnurl))
+              .slice(0, limit as number)
+          : [{ id: 'x' }],
+      );
       const urls: string[] = [];
       const fetch = jest.fn(async (url: string) => {
         urls.push(url);
@@ -120,9 +133,7 @@ describe('the LNURL module of the sync service', () => {
 
   it('expires, resolves the pending lookups at the listed host and writes each result; purges old rows', async () => {
     const pending = [row(), row({ id: '00000000-0000-4000-8000-00000000c002', amountSats: SATS })];
-    const db = new RecordingDb((sql) =>
-      sql.includes('WHERE "status" = \'pending\' ORDER BY') ? pending : [{ id: 'x' }],
-    );
+    const db = new RecordingDb((sql) => (sql.includes('ORDER BY') ? pending : [{ id: 'x' }]));
     const urls: string[] = [];
     const fetch = jest.fn(async (url: string) => {
       urls.push(url);
@@ -142,7 +153,7 @@ describe('the LNURL module of the sync service', () => {
       expect.stringContaining('UPDATE "lnurl_lookup" SET "status" = $2'),
     ]);
     expect(db.calls[0].params).toEqual([LNURL_SYNC_LIMITS.timeoutMs]);
-    expect(db.calls[1].params).toEqual([LNURL_SYNC_LIMITS.batch]);
+    expect(db.calls[1].params).toEqual([LNURL_SYNC_LIMITS.batch, OPEN_CRYPTO_PAY_TARGET_PATTERN, true, true]);
     for (const call of db.calls.slice(2)) {
       expect(call.params.slice(1, 3)).toEqual(['invoice', null]);
       expect(JSON.parse(call.params[3] as string)).toMatchObject({

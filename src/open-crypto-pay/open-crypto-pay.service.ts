@@ -142,8 +142,9 @@ export class OpenCryptoPayService {
 
   /**
    * Chooses the way of paying, or another one as long as nothing was submitted; choosing the same one again changes
-   * nothing. A Lightning payment gets an LNURL lookup of the link at the offered amount, a Bitcoin one is activated by
-   * the sync service. 409 `OpenCryptoPayMethodUnavailable` for a way the link does not offer or that cannot be used now.
+   * nothing. A Lightning payment gets an LNURL lookup of the link at the offered amount, and keeps it: only a failed one,
+   * which has no invoice to pay, is replaced when Lightning is chosen again. A Bitcoin payment is activated by the sync
+   * service. 409 `OpenCryptoPayMethodUnavailable` for a way the link does not offer or that cannot be used now.
    */
   async select(accountId: string, id: string, methodId: string): Promise<OpenCryptoPayView> {
     const row = await this.read(accountId, id);
@@ -155,8 +156,9 @@ export class OpenCryptoPayService {
     if (row.selectedMethod === methodId) {
       return view;
     }
-    const lookupId =
-      openCryptoPayMethod(methodId)?.flow === 'lnurlLookup' ? await this.lookUp(accountId, row, methodId) : null;
+    const needsLookup =
+      openCryptoPayMethod(methodId)?.flow === 'lnurlLookup' && (row.lookupId === null || row.lookupError !== null);
+    const lookupId = needsLookup ? await this.lookUp(accountId, row, methodId) : null;
     const chosen = await this.store.select(accountId, id, row.selectedMethod, methodId, lookupId);
     const current = await this.read(accountId, id);
     // Another request changed the payment in between: the same choice is this one's answer, any other is not.

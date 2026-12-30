@@ -1,8 +1,14 @@
 import { DataSource } from 'typeorm';
-import { BITCOIN_METHOD_ID, LIGHTNING_METHOD_ID } from '../../../src/open-crypto-pay/open-crypto-pay';
+import {
+  BITCOIN_METHOD_ID,
+  LIGHTNING_METHOD_ID,
+  OPEN_CRYPTO_PAY_METHODS,
+} from '../../../src/open-crypto-pay/open-crypto-pay';
 import { SYNC_ROLE } from '../../../src/database/database-roles';
 import { OutgoingStore } from '../../../src/sync/bitcoin/outgoing-store';
 import { SyncDatabase } from '../../../src/sync/database';
+import { LnurlRequestError } from '../../../src/sync/lnurl/lnurl-client';
+import { handOver } from '../../../src/sync/open-crypto-pay/open-crypto-pay-resolver';
 import { DueHandover, OpenCryptoPaySyncStore } from '../../../src/sync/open-crypto-pay/open-crypto-pay-store';
 import { txid } from '../../bitcoin-fixtures';
 import { LINK } from '../../lnurl/lnurl.fixtures';
@@ -267,6 +273,27 @@ describe('the OpenCryptoPay store of the sync service (Postgres)', () => {
       await store.handedOver(first, { kind: 'accepted' }, MINUTE);
       expect(await outgoingRow(id)).toMatchObject({ status: 'broadcast' });
     }
+  });
+
+  // The 429 may have met the repeat of a request whose first delivery was broadcast.
+  it('keeps the coins of a transaction reserved after a 429, also when its quote ran out', async () => {
+    const id = await outgoing('a');
+    const row = (await store.takeHandover(MINUTE)) as DueHandover;
+    const outcome = await handOver(
+      () => Promise.reject(new LnurlRequestError('status', 429)),
+      row.offer,
+      OPEN_CRYPTO_PAY_METHODS.find((method) => method.id === BITCOIN_METHOD_ID),
+      row,
+      row.previousSentAt === null,
+    );
+    await store.handedOver(row, outcome, MINUTE);
+    expect(await outgoingRow(id)).toMatchObject({ status: 'queued', sentAt: expect.any(Date) });
+    // Handed over again, and no refusal then proves anything.
+    await due();
+    expect(await store.takeHandover(MINUTE)).toMatchObject({ attempts: 2, previousSentAt: expect.any(Date) });
+    await owner.query(`UPDATE btc_outgoing_transaction SET handover_until = now() - interval '1 second'`);
+    await outbox.followChain(MINUTE);
+    expect(await outgoingRow(id)).toMatchObject({ status: 'queued', sentAt: expect.any(Date) });
   });
 
   it('ends a transaction the provider never had once its quote ran out, and leaves one it may have', async () => {

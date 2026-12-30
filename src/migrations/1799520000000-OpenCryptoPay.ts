@@ -30,7 +30,8 @@ const quoted = (columns: readonly string[]) => columns.map((column) => `"${colum
  * `open_crypto_pay_payment` is one look at a link and the way of paying the user chose:
  *
  * - The endpoints write `link`, `seen` (what the user saw before a renewal), and the choice (`selected_method`,
- *   `selected_at`, and for Lightning `lookup_id`, the LNURL lookup that gets the invoice).
+ *   `selected_at`, and `lookup_id`, the LNURL lookup that gets the invoice of Lightning; it stays when another way is
+ *   chosen, as its Spark send can still be signed).
  * - The sync service writes the offer it read from the link (`offer_status`, `offer_error`, `offer`, `resolved_at`) and,
  *   for a way the provider has to activate, the address and amount (`activation`) or the failure (`activation_error`) of
  *   the way `activation_method`. An activation counts only while it is the one of `selected_method`.
@@ -127,22 +128,23 @@ export class OpenCryptoPay1799520000000 implements MigrationInterface {
   }
 
   /**
-   * Refused while a transaction handed to the provider is not settled (`queued` or `broadcast`): without the columns the
-   * broadcaster would send it, and ending it would free coins the provider may have spent and drop what the user takes
-   * them back with. The chain sync, the end of the quote, or the user's recovery settles each one; then it goes through.
+   * Refused for good once a transaction was handed to the provider, whatever its status: without `handover_until` the
+   * broadcaster would send it. A `confirmed` one goes back to `broadcast` after a reorganization, a `replaced` one when
+   * its recovery leaves the block, a `rejected` one when the mempool has it after all (`OutgoingStore.followChain`).
+   * Only a `rejected` one the provider never had (`handover_sent_at` null) can never come back: nobody has it.
    */
   async down(queryRunner: QueryRunner): Promise<void> {
     // Before the look, so no payment is submitted between it and the end of the transaction.
     await queryRunner.query(
       `LOCK TABLE "btc_outgoing_transaction", "bitcoin_prepared_payment" IN ACCESS EXCLUSIVE MODE`,
     );
-    const [{ unsettled }] = await queryRunner.query(
-      `SELECT count(*)::int AS "unsettled" FROM "btc_outgoing_transaction"
-       WHERE "handover_until" IS NOT NULL AND "status" IN ('queued', 'broadcast')`,
+    const [{ standing }] = await queryRunner.query(
+      `SELECT count(*)::int AS "standing" FROM "btc_outgoing_transaction"
+       WHERE "handover_until" IS NOT NULL AND NOT ("status" = 'rejected' AND "handover_sent_at" IS NULL)`,
     );
-    if (unsettled > 0) {
+    if (standing > 0) {
       throw new Error(
-        `OpenCryptoPay cannot be removed: ${unsettled} payment(s) handed to the provider are not settled`,
+        `OpenCryptoPay cannot be removed: wallet-api could broadcast ${standing} payment(s) of the provider again`,
       );
     }
     // A prepared one that is not submitted moved nothing; it must not become an ordinary payment this service broadcasts.

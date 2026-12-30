@@ -252,6 +252,44 @@ describe('choosing the way of paying', () => {
     expect(lookups.create).not.toHaveBeenCalled();
   });
 
+  // Its Spark send may exist: a second lookup would hide it. A failed lookup has no invoice, so no send.
+  it('keeps the lookup when Lightning is chosen again, and opens another one only after it failed', async () => {
+    const kept = setup([bitcoinRow({ lookupId: LOOKUP }), lightningRow()]);
+    expect(await kept.service.select(ACCOUNT, PAYMENT, LIGHTNING_METHOD_ID)).toMatchObject({
+      status: 'ready',
+      lightning: { lookupId: LOOKUP },
+    });
+    expect(kept.lookups.create).not.toHaveBeenCalled();
+    expect(kept.store.select).toHaveBeenCalledWith(ACCOUNT, PAYMENT, BITCOIN_METHOD_ID, LIGHTNING_METHOD_ID, null);
+
+    const failed = setup([bitcoinRow({ lookupId: 'failed', lookupError: 'unreachable' }), lightningRow()]);
+    await failed.service.select(ACCOUNT, PAYMENT, LIGHTNING_METHOD_ID);
+    expect(failed.lookups.create).toHaveBeenCalledTimes(1);
+    expect(failed.store.select).toHaveBeenCalledWith(
+      ACCOUNT,
+      PAYMENT,
+      BITCOIN_METHOD_ID,
+      LIGHTNING_METHOD_ID,
+      LOOKUP,
+    );
+  });
+
+  it('neither renews, changes nor prepares a Bitcoin payment whose earlier Lightning send is signed', async () => {
+    for (const sendStatus of ['signed', 'unknown', 'completed']) {
+      const { service, store, bitcoin } = setup([bitcoinRow({ lookupId: LOOKUP, sendStatus })]);
+      for (const call of [
+        () => service.renew(ACCOUNT, PAYMENT),
+        () => service.select(ACCOUNT, PAYMENT, LIGHTNING_METHOD_ID),
+        () => service.prepare(ACCOUNT, PAYMENT, { addresses: ['a'], changeAddress: 'c' }),
+      ]) {
+        expect(await walletCodeAsync(call)).toEqual({ status: 409, code: 'OpenCryptoPayUnresolved' });
+      }
+      expect(store.create).not.toHaveBeenCalled();
+      expect(store.select).not.toHaveBeenCalled();
+      expect(bitcoin.prepare).not.toHaveBeenCalled();
+    }
+  });
+
   it('changes nothing when the same way is chosen again, also after it failed', async () => {
     for (const row of [lightningRow(), bitcoinRow(), bitcoinRow({ activation: null, activationError: 'refused' })]) {
       const { service, store, lookups } = setup([row]);

@@ -31,8 +31,11 @@ const LIGHTNING_ADDRESS = /^([a-z0-9._+-]+)@([a-z0-9-]+(?:\.[a-z0-9-]+)+)$/;
 /** The `tag` query values of LNURLs that are no pay request (LUD-04 login, LUD-08 fast withdraw, LUD-07 channel). */
 const NOT_PAY_TAGS = new Set(['withdrawRequest', 'login', 'channelRequest']);
 const DFX_PAY_PATH = /^\/v1\/(?:lnurlp\/[A-Za-z0-9_-]+|plp|paymentLink\/payment)$/;
-/** The pay requests of {@link DFX_PAY_PATH} that are an OpenCryptoPay link. */
-const OPEN_CRYPTO_PAY_PATH = /^\/v1\/(?:lnurlp\/plp?_[A-Za-z0-9_-]+|plp|paymentLink\/payment)$/;
+/** The pay requests of {@link DFX_PAY_PATH} that are an OpenCryptoPay link; the same in JavaScript and in Postgres. */
+const OPEN_CRYPTO_PAY_ROUTES = '/v1/(?:lnurlp/plp?_[A-Za-z0-9_-]+|plp|paymentLink/payment)';
+const OPEN_CRYPTO_PAY_PATH = new RegExp(`^${OPEN_CRYPTO_PAY_ROUTES}$`);
+/** {@link openCryptoPayTarget} for a target as stored (`URL.toString()`), as a pattern for SQL. */
+export const OPEN_CRYPTO_PAY_TARGET_PATTERN = `^https?://[^/?#]+${OPEN_CRYPTO_PAY_ROUTES}(?:[?#]|$)`;
 /** The callback of a DFX pay request, `/v1/lnurlp/cb/<id>` (createPayRequest of the DFX API's payment links). */
 const DFX_CALLBACK_PATH = /^\/v1\/lnurlp\/cb\/[A-Za-z0-9_-]+$/;
 /** Where a DFX payment link takes a signed transaction, `/v1/lnurlp/tx/<id>`, beside its callback. */

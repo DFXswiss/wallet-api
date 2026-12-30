@@ -603,6 +603,58 @@ describe('OpenCryptoPay payments (Postgres)', () => {
       expect(await service.submit(PRF, id, signed(PRF, prepared))).toMatchObject({ status: 'queued' });
     });
 
+    /** A payment whose Lightning send is prepared, and for which Bitcoin was chosen then. */
+    async function switched() {
+      const { id } = await service.create(PRF, LINK);
+      await run(OPEN_CRYPTO_PAY_JOBS.payments);
+      const { lightning } = await service.select(PRF, id, LIGHTNING_METHOD_ID);
+      const send = await sparkSend('prepared');
+      await owner.query('UPDATE spark_send_request SET lnurl_lookup_id = $2 WHERE id = $1', [
+        send.id,
+        lightning.lookupId,
+      ]);
+      expect(await service.select(PRF, id, BITCOIN_METHOD_ID)).toMatchObject({ status: 'selecting', lightning: null });
+      await run(OPEN_CRYPTO_PAY_JOBS.payments);
+      expect(await service.payment(PRF, id)).toMatchObject({ status: 'ready', lightning: null });
+      return { id, send, lookupId: lightning.lookupId };
+    }
+
+    it('follows the earlier Lightning send signed after Bitcoin was chosen, and refuses the Bitcoin payment', async () => {
+      const spark = new SparkStore(api);
+      const { id, send, lookupId } = await switched();
+      const prepared = await service.prepare(PRF, id, prepareBody(PRF));
+      expect(await spark.signSend(PRF, send.id, {}, false, send.offer)).toBe(true);
+      const paid = { selectedMethodId: BITCOIN_METHOD_ID, lightning: { lookupId } };
+      expect(await service.payment(PRF, id)).toMatchObject({ status: 'submitted', ...paid });
+      const refused = { status: 409, code: 'OpenCryptoPayUnresolved' };
+      for (const call of [
+        () => service.submit(PRF, id, signed(PRF, prepared)),
+        () => service.prepare(PRF, id, prepareBody(PRF)),
+        () => service.select(PRF, id, LIGHTNING_METHOD_ID),
+        () => service.renew(PRF, id),
+      ]) {
+        expect(await walletCodeAsync(call)).toEqual(refused);
+      }
+      expect(await outgoingOf(id)).toEqual([]);
+      await owner.query(`UPDATE spark_send_request SET status = 'published' WHERE id = $1`, [send.id]);
+      await sparkPayment(send.id, 'completed');
+      expect(await service.payment(PRF, id)).toMatchObject({ status: 'confirmed', ...paid });
+    });
+
+    it('refuses the earlier Lightning send once the Bitcoin payment is submitted, and keeps its lookup', async () => {
+      const spark = new SparkStore(api);
+      const { id, send, lookupId } = await switched();
+      expect(await service.select(PRF, id, LIGHTNING_METHOD_ID)).toMatchObject({ lightning: { lookupId } });
+      await service.select(PRF, id, BITCOIN_METHOD_ID);
+      const prepared = await service.prepare(PRF, id, prepareBody(PRF));
+      await service.submit(PRF, id, signed(PRF, prepared));
+      expect(await walletCodeAsync(() => spark.signSend(PRF, send.id, {}, false, send.offer))).toEqual({
+        status: 409,
+        code: 'OpenCryptoPayUnresolved',
+      });
+      expect(await service.payment(PRF, id)).toMatchObject({ status: 'submitted', lightning: null });
+    });
+
     it('shows a Lightning payment paid only once its stored payment went through', async () => {
       const { id } = await service.create(PRF, LINK);
       await run(OPEN_CRYPTO_PAY_JOBS.payments);
@@ -824,18 +876,22 @@ describe('OpenCryptoPay payments (Postgres)', () => {
     }
   }
 
-  it('does not migrate down while a payment handed to the provider is not settled, and changes nothing then', async () => {
+  const REFUSED = 'could broadcast 1 payment(s) of the provider again';
+
+  it('does not migrate down once a payment was handed to the provider, whatever its status, and changes nothing then', async () => {
     const { id, prepared } = await submitted(PRF);
-    await owner.query('UPDATE btc_outgoing_transaction SET handover_sent_at = now()');
     const stored = async () => [
       await owner.query('SELECT * FROM btc_outgoing_transaction'),
       await owner.query('SELECT * FROM bitcoin_prepared_payment'),
       await owner.query('SELECT * FROM open_crypto_pay_payment'),
     ];
-    for (const status of ['queued', 'broadcast']) {
+    // Also while it still waits for its first hand-over.
+    await expect(revert()).rejects.toThrow(REFUSED);
+    await owner.query('UPDATE btc_outgoing_transaction SET handover_sent_at = now()');
+    for (const status of ['queued', 'broadcast', 'confirmed', 'replaced', 'rejected']) {
       await owner.query('UPDATE btc_outgoing_transaction SET status = $1', [status]);
       const before = await stored();
-      await expect(revert()).rejects.toThrow('1 payment(s) handed to the provider are not settled');
+      await expect(revert()).rejects.toThrow(REFUSED);
       expect(await stored()).toEqual(before);
     }
     // The coins stay reserved, and the user can still take them back.
@@ -848,14 +904,68 @@ describe('OpenCryptoPay payments (Postgres)', () => {
     expect(back.inputs.map(({ txid }) => txid)).toEqual(prepared.inputs.map(({ txid }) => txid));
   });
 
-  it('migrates down and up again once every payment is settled, and leaves nothing for the broadcaster', async () => {
+  /** One run of the real broadcaster: the outbox follows the chain, then sends what is due. */
+  async function broadcastCycle(): Promise<string | undefined> {
+    await outbox.followChain(600_000);
+    return broadcaster();
+  }
+
+  const inBlock = (txid: string, height: number) =>
+    owner.query(
+      `INSERT INTO btc_transaction (blockchain, txid, raw_hex, block_height, block_time, vsize, status, synced_at)
+       VALUES ($1, $2, '00', $3, now(), 141, 'confirmed', now())`,
+      [BLOCKCHAIN, txid, height],
+    );
+  /** The block of the transaction is no longer part of the chain, and no mempool has the transaction. */
+  const reorganized = (txid: string) => owner.query('DELETE FROM btc_transaction WHERE txid = $1', [txid]);
+
+  it('never broadcasts a confirmed payment after a reorganization, also when a rollback was tried before', async () => {
+    const { id, prepared } = await submitted(PRF);
+    await run(OPEN_CRYPTO_PAY_JOBS.handovers);
+    await inBlock(prepared.txid, 201);
+    expect(await broadcastCycle()).toBeUndefined();
+    expect(await statusOf(PRF, id)).toBe('confirmed');
+    await expect(revert()).rejects.toThrow(REFUSED);
+
+    await reorganized(prepared.txid);
+    expect(await broadcastCycle()).toBeUndefined();
+    // Due for every other transaction: only `handover_until` keeps this one from being sent.
+    expect(await outgoingOf(id)).toMatchObject([{ status: 'broadcast', handover: true }]);
+    expect(await broadcastCycle()).toBeUndefined();
+  });
+
+  it('never broadcasts a recovered payment after a reorganization of its recovery, and refuses the rollback', async () => {
+    provider.take = () => Promise.reject(new TypeError('fetch failed'));
+    const { id, prepared } = await submitted(PRF);
+    await run(OPEN_CRYPTO_PAY_JOBS.handovers);
+    await owner.query(`UPDATE btc_outgoing_transaction SET handover_sent_at = now() - interval '61 minutes'`);
+    const back = await service.prepareRecovery(PRF, id, { changeAddress: changeOf(PRF), feeRateSatPerVb: 2 });
+    await service.submitRecovery(PRF, id, signed(PRF, back));
+    await inBlock(back.txid, 201);
+    expect(await broadcastCycle()).toBeUndefined();
+    expect(await statusOf(PRF, id)).toBe('recovered');
+    await expect(revert()).rejects.toThrow(REFUSED);
+
+    await reorganized(back.txid);
+    // The recovery is sent again, the payment is not.
+    expect(await broadcastCycle()).toBe(back.txid);
+    expect(await broadcastCycle()).toBeUndefined();
+    expect(await outgoingOf(id)).toMatchObject([
+      { txid: prepared.txid, status: 'broadcast', handover: true },
+      { txid: back.txid, status: 'broadcast', handover: false },
+    ]);
+  });
+
+  it('migrates down and up again when the provider never had a transaction, and leaves nothing for the broadcaster', async () => {
     const { prepared } = await submitted(PRF);
-    await owner.query(`UPDATE btc_outgoing_transaction SET status = 'confirmed'`);
+    await owner.query(`UPDATE btc_outgoing_transaction SET handover_until = now() - interval '1 second'`);
+    await outbox.followChain(600_000);
     provider.quote = { ...provider.quote, id: 'plq_2', payment: 'plp_other' };
     const open = await service.prepare(PASSWORD, await activated(PASSWORD), prepareBody(PASSWORD));
     await revert(true);
+    expect(await broadcastCycle()).toBeUndefined();
     expect(await owner.query('SELECT txid, status FROM btc_outgoing_transaction')).toEqual([
-      { txid: prepared.txid, status: 'confirmed' },
+      { txid: prepared.txid, status: 'rejected' },
     ]);
     // A prepared one ended: it can never be submitted as an ordinary payment.
     expect(

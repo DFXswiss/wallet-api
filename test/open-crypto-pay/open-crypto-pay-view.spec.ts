@@ -121,6 +121,34 @@ describe('the state of an OpenCryptoPay payment', () => {
     }
     expect(paymentState(lightningRow({ sendStatus: 'unknown' }), END + 1).status).toBe('submitted');
   });
+
+  it('follows the Spark send of an earlier choice also after Bitcoin was chosen, refused or taken back', () => {
+    const chosen = [
+      bitcoinRow({ lookupId: LOOKUP }),
+      bitcoinRow({ lookupId: LOOKUP, handover: handover({ status: 'rejected' }) }),
+      bitcoinRow({ lookupId: LOOKUP, handover: handover({ status: 'replaced', sent: true }) }),
+      offeredRow({ lookupId: LOOKUP, selectedMethod: BITCOIN_METHOD_ID }),
+    ];
+    for (const row of chosen) {
+      for (const [sendStatus, status] of [
+        ['signed', 'submitted'],
+        ['publishing', 'submitted'],
+        ['unknown', 'submitted'],
+        ['completed', 'confirmed'],
+      ]) {
+        const view = paymentView({ ...row, sendStatus }, END + 1, allOn);
+        expect(view).toMatchObject({ status, lightning: { lookupId: LOOKUP } });
+      }
+    }
+    // A send that is not signed, or came back, leaves the state to the chosen way.
+    for (const sendStatus of [null, 'prepared', 'failed']) {
+      const views = chosen.map((row) => paymentView({ ...row, sendStatus }, NOW, allOn));
+      expect(views.map(({ status }) => status)).toEqual(['ready', 'rejected', 'recovered', 'selecting']);
+      expect(views.map(({ lightning }) => lightning)).toEqual([null, null, null, null]);
+    }
+    // Neither does the failure of the lookup that is not chosen any more.
+    expect(paymentState(bitcoinRow({ lookupId: LOOKUP, lookupError: 'refused' }), NOW).status).toBe('ready');
+  });
 });
 
 describe('the answer of an OpenCryptoPay payment', () => {

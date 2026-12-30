@@ -3,6 +3,7 @@ import type { LnurlFailure } from '../lnurl/lnurl-offer';
 import {
   BITCOIN_METHOD_ID,
   HANDOVER_MARGIN_MS,
+  LIGHTNING_METHOD_ID,
   OpenCryptoPayFailure,
   offerChanged,
   openCryptoPayMethod,
@@ -111,16 +112,20 @@ const LOOKUP_FAILURES: Record<LnurlFailure, OpenCryptoPayFailure> = {
   invoiceMismatch: 'malformedAnswer',
 };
 
-/** The state of a payment, from what was submitted for it first, then from its offer and the chosen way. */
+/**
+ * The state of a payment, from what was submitted for it first, then from its offer and the chosen way. The Spark send
+ * comes first, whichever way is chosen: it stands beside a Bitcoin transaction only when that one was refused or its
+ * coins were taken back (open-crypto-pay-guard.ts).
+ */
 export function paymentState(row: OpenCryptoPayRow, now: number): OpenCryptoPayState {
-  if (row.handover) {
-    return handoverState(row.handover);
-  }
   if (row.sendStatus === 'completed') {
     return state('confirmed');
   }
   if (SEND_UNRESOLVED.has(row.sendStatus as string)) {
     return state('submitted');
+  }
+  if (row.handover) {
+    return handoverState(row.handover);
   }
   if (row.offerStatus === 'pending') {
     return state('resolving');
@@ -134,7 +139,7 @@ export function paymentState(row: OpenCryptoPayRow, now: number): OpenCryptoPayS
   if (row.selectedMethod === null) {
     return state('offered');
   }
-  if (row.lookupId !== null) {
+  if (row.selectedMethod === LIGHTNING_METHOD_ID) {
     // The lookup asks the provider again and may get another quote than the one the user saw.
     return row.lookupError ? failure(LOOKUP_FAILURES[row.lookupError]) : state('ready');
   }
@@ -191,6 +196,9 @@ function iso(date: Date | null): string | null {
 export function paymentView(row: OpenCryptoPayRow, now: number, networkOn: (network: WalletNetwork) => boolean) {
   const { offer, handover, activation } = row;
   const showBitcoin = activation !== null && (row.selectedMethod === BITCOIN_METHOD_ID || handover !== null);
+  // Kept when another way is chosen; shown then only when its send is the one that pays.
+  const sendStands = row.sendStatus === 'completed' || SEND_UNRESOLVED.has(row.sendStatus as string);
+  const showLightning = row.lookupId !== null && (row.selectedMethod === LIGHTNING_METHOD_ID || sendStands);
   return {
     id: row.id,
     ...paymentState(row, now),
@@ -205,7 +213,7 @@ export function paymentView(row: OpenCryptoPayRow, now: number, networkOn: (netw
     methods: methodViews(row, networkOn),
     selectedMethodId: row.selectedMethod,
     amountChanged: offerChanged(row.seen, offer),
-    lightning: row.lookupId ? { lookupId: row.lookupId } : null,
+    lightning: showLightning ? { lookupId: row.lookupId as string } : null,
     bitcoin: showBitcoin
       ? {
           address: activation.address,

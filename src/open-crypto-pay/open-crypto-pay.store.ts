@@ -122,7 +122,8 @@ export class OpenCryptoPayStore {
 
   /**
    * Records the way of paying the user chose and notifies the sync service. False when the payment changed since it was
-   * read: another choice than `previous`, or a transaction submitted for it.
+   * read: another choice than `previous`, or a transaction submitted for it. Without a `lookupId` the one before stays:
+   * its Spark send can still be signed, and only through it the payment sees that outcome.
    */
   async select(
     accountId: string,
@@ -134,7 +135,8 @@ export class OpenCryptoPayStore {
     const rows = await this.db.query(
       `WITH chosen AS (
          UPDATE "open_crypto_pay_payment" p
-         SET "selected_method" = $4::text, "selected_at" = now(), "lookup_id" = $5::uuid, "updated_at" = now()
+         SET "selected_method" = $4::text, "selected_at" = now(), "lookup_id" = COALESCE($5::uuid, p."lookup_id"),
+           "updated_at" = now()
          WHERE p."id" = $1::uuid AND p."wallet_account_id" = $2::uuid AND p."offer_status" = 'offered'
            AND p."selected_method" IS NOT DISTINCT FROM $3::text
            AND NOT EXISTS (SELECT 1 FROM "btc_outgoing_transaction" o

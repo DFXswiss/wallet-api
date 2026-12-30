@@ -1391,6 +1391,11 @@ payment (`spark_payment`) went through (`confirmed`); one that came back leaves 
 the provider again and may get another quote: when it fails, the payment is `failed` (or `expired`) too, with
 `amountChanged` when the merchant changed the amount since the user saw it. `renew` then shows the new amount.
 
+A payment keeps its lookup when another way is chosen, as its Spark send can still be signed: the payment is then
+`submitted` or `confirmed` by that send, whatever `selectedMethodId` says, and `lightning` names the lookup. Before that
+`lightning` is null while another way is chosen. Choosing Lightning again answers the same lookup; only a failed one,
+which has no invoice, is replaced.
+
 **Bitcoin.**
 
 1. `select` has the sync service ask the provider for the address. It is taken only as a mainnet address with exactly the
@@ -1434,8 +1439,9 @@ the address. The endpoints may insert the link and write the choice, the sync se
 neither may write the other's columns. A payment without a transaction is removed after 24 hours. While the feature is
 off nothing is handed over and no link is read; a signed payment the provider never got ends `rejected` when its quote
 runs out, whatever the switch says, and one with an unknown outcome keeps its inputs reserved until the chain settles it
-or the feature is on again and the user takes them back. The migration cannot be reverted while such a payment is `queued`
-or `broadcast`: the revert fails and changes nothing.
+or the feature is on again and the user takes them back. The migration cannot be reverted any more once a Bitcoin payment
+was handed to the provider, whatever became of it: after a reorganization of the chain even a confirmed one would be
+broadcast by this service. The revert then fails and changes nothing; to stop the feature, switch it off.
 
 **What the device cannot check.** The address and amount of a Bitcoin payment reach the device through the sync service.
 The device checks that it signs exactly what the user saw, not that the provider named it; for Lightning the direct check

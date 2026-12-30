@@ -149,14 +149,25 @@ export function openCryptoPayModule(deps: OpenCryptoPayModuleDependencies = {}):
           intervalMs: limits.intervalMs,
           run: async () => {
             const running: Promise<void>[] = [];
+            const failures: unknown[] = [];
+            // Attached at once: a hand-over may fail while the next one is taken, and nobody waits for it yet.
+            const keep = (error: unknown): undefined => {
+              failures.push(error);
+              return undefined;
+            };
             while (running.length < limits.batch) {
-              const row = await store.takeHandover(limits.leaseMs);
+              const row = await store.takeHandover(limits.leaseMs).catch(keep);
               if (!row) {
                 break;
               }
-              running.push(handOverOne(row));
+              running.push(handOverOne(row).catch(keep));
             }
+            // Also after a failure every hand-over that began ends first. The job runner logs the first failure.
             await Promise.all(running);
+            failures.slice(1).forEach((error) => log.error('OpenCryptoPay hand-over failed', { error }));
+            if (failures.length > 0) {
+              throw failures[0];
+            }
           },
         },
         {

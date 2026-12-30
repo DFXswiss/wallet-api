@@ -187,7 +187,12 @@ export class OpenCryptoPayPaymentDto {
   @ApiProperty({ description: 'After a renewal: the link asks for something else than the user saw before.' })
   amountChanged: boolean;
 
-  @ApiProperty({ type: OpenCryptoPayLightningDto, nullable: true })
+  @ApiProperty({
+    type: OpenCryptoPayLightningDto,
+    nullable: true,
+    description:
+      'While Lightning is chosen, and whichever way is chosen once its Spark send is signed and has not come back.',
+  })
   lightning: OpenCryptoPayLightningDto | null;
 
   @ApiProperty({ type: OpenCryptoPayBitcoinDto, nullable: true })

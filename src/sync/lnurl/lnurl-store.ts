@@ -1,5 +1,6 @@
 import type { LnurlResolution } from '../../lnurl/lnurl-offer';
 import { LnurlLookupRow, toLookup } from '../../lnurl/lnurl-lookup.store';
+import { LnurlTargetSwitches, OPEN_CRYPTO_PAY_TARGET_PATTERN } from '../../lnurl/lnurl-target';
 import type { Queryable } from '../database';
 
 /**
@@ -10,13 +11,18 @@ import type { Queryable } from '../database';
 export class LnurlSyncStore {
   constructor(private readonly db: Queryable) {}
 
-  /** The oldest pending lookups. */
-  async pending(limit: number): Promise<LnurlLookupRow[]> {
+  /**
+   * The oldest pending lookups whose switch is on (`dfxTargetEnabled`). The others are left out before the limit, so
+   * they never keep one that is on waiting; they end with {@link expire}.
+   */
+  async pending(limit: number, switches: LnurlTargetSwitches): Promise<LnurlLookupRow[]> {
     const rows = await this.db.query(
       `SELECT "id", "kind", "target", "address", "amount_sats", "seen_amount_sats", "status", "error_code", "offer",
          "requested_at", "resolved_at"
-       FROM "lnurl_lookup" WHERE "status" = 'pending' ORDER BY "requested_at", "id" LIMIT $1`,
-      [limit],
+       FROM "lnurl_lookup"
+       WHERE "status" = 'pending' AND CASE WHEN "target" ~ $2 THEN $3::boolean ELSE $4::boolean END
+       ORDER BY "requested_at", "id" LIMIT $1`,
+      [limit, OPEN_CRYPTO_PAY_TARGET_PATTERN, switches.openCryptoPay, switches.lnurl],
     );
     return rows.map(toLookup);
   }

@@ -239,7 +239,7 @@ export type HandoverOutcome =
   | { kind: 'accepted' }
   /** The provider refused it before it sent anything: nothing left the wallet. */
   | { kind: 'rejected'; error: string }
-  /** The provider certainly never had it: it may be handed over again as if for the first time. */
+  /** No request went out: the host is not listed or no connection was made. The hand-over counts as never begun. */
   | { kind: 'notSent'; error: string }
   /** It may be out or not. */
   | { kind: 'unknown'; error: string };
@@ -269,7 +269,8 @@ export async function handOver(
     if (!(error instanceof LnurlRequestError)) {
       throw error;
     }
-    if (error.reason === 'hostNotAllowed' || error.notSent || error.status === 429) {
+    // Only these prove it. A 429 does not: a proxy may have delivered the request before and got it for the repeat.
+    if (error.reason === 'hostNotAllowed' || error.notSent) {
       return { kind: 'notSent', error: error.message };
     }
     const refused = error.answerMessage ?? '';

@@ -171,6 +171,73 @@ describe('the OpenCryptoPay module of the sync service', () => {
     expect(JSON.stringify(log.entries)).not.toContain(RAW_HEX);
   });
 
+  it('keeps the hand-over of a transaction the provider answered with 429, so its coins stay reserved', async () => {
+    for (const previousSentAt of [null, new Date(NOW)]) {
+      const { db, log, run } = setup(handoverRows({ previousSentAt }), { fetch: async () => json({}, 429) });
+      await run(OPEN_CRYPTO_PAY_JOBS.handovers);
+      const { sql, params } = db.calls[db.calls.length - 1];
+      expect(sql).not.toMatch(/SET "status"/);
+      // False: `handover_sent_at` stays the time of this hand-over.
+      expect([params[0], params[2]]).toEqual([OUTGOING, false]);
+      expect(log.entries).toMatchObject([{ level: 'warn', fields: { outcome: 'unknown' } }]);
+    }
+  });
+
+  it('ends every hand-over that began before it fails, and leaves no failure unhandled', async () => {
+    const unhandled: unknown[] = [];
+    const listen = (reason: unknown) => unhandled.push(reason);
+    process.on('unhandledRejection', listen);
+    try {
+      const row = { id: OUTGOING, txid: TXID, rawHex: RAW_HEX, attempts: 1, offer: offer(), previousSentAt: null };
+      const steps: string[] = [];
+      let answer: (response: Response) => void = () => undefined;
+      const slow = new Promise<Response>((resolve) => (answer = resolve));
+      const { db, log, run } = setup(() => [], {
+        // The first request fails at once, the second one is answered long after everything else failed.
+        fetch: async (url) => (url.includes('hex=01') ? Promise.reject(new TypeError('fetch failed')) : slow),
+      });
+      const due = [
+        { ...row, id: 'first', rawHex: '01' },
+        { ...row, id: 'second', rawHex: '02' },
+      ];
+      jest.spyOn(db, 'query').mockImplementation(async (sql, params = []) => {
+        if (!sql.includes('WITH due')) {
+          steps.push(`write ${params[0]}`);
+          if (params[0] === 'first') {
+            throw new Error('write failed');
+          }
+          return [];
+        }
+        const next = due.shift();
+        if (next) {
+          return [next] as never[];
+        }
+        // The write of the first one failed long before the job waits for it.
+        await pollUntil(() => steps.includes('write first'));
+        await new Promise((resolve) => setImmediate(resolve));
+        steps.push('claim fails');
+        throw new Error('connection lost');
+      });
+      const job = run(OPEN_CRYPTO_PAY_JOBS.handovers).finally(() => steps.push('ended'));
+      const failure = expect(job).rejects.toThrow('write failed');
+      await pollUntil(() => steps.includes('claim fails'));
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(steps).toEqual(['write first', 'claim fails']);
+
+      answer(json({ txId: TXID }));
+      await failure;
+      expect(steps).toEqual(['write first', 'claim fails', 'write second', 'ended']);
+      // The job runner logs the one it gets; the other one is logged here.
+      expect(log.entries.filter(({ level }) => level === 'error')).toMatchObject([
+        { message: 'OpenCryptoPay hand-over failed', fields: { error: new Error('connection lost') } },
+      ]);
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', listen);
+    }
+  });
+
   it('restores the hand-over before when no connection was made', async () => {
     const refused = Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNREFUSED' } });
     for (const previousSentAt of [null, new Date(NOW)]) {

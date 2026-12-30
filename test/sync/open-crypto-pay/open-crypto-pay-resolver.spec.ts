@@ -1,7 +1,8 @@
 import { REGTEST_PARAMS } from '../../../src/bitcoin/bitcoin-network';
 import { MAX_FEE_RATE_SAT_PER_VB } from '../../../src/bitcoin/fee-estimates';
+import { LnurlHostList } from '../../../src/config/lnurl-hosts';
 import { BITCOIN_METHOD_ID, OPEN_CRYPTO_PAY_METHODS } from '../../../src/open-crypto-pay/open-crypto-pay';
-import { LnurlRequestError } from '../../../src/sync/lnurl/lnurl-client';
+import { LnurlClient, LnurlRequestError } from '../../../src/sync/lnurl/lnurl-client';
 import { DFX_NO_LIGHTNING_MESSAGE } from '../../../src/sync/lnurl/lnurl-resolver';
 import {
   DFX_QUOTE_EXPIRED_MESSAGE,
@@ -240,21 +241,58 @@ describe('handing a transaction to the provider', () => {
       refusing(404, `Pending payment not found by id ${LINK_ID}`),
       refusing(404, 'Not found'),
       refusing(409, 'Conflict'),
+      // The limit may have met the repeat of a request that was delivered before.
+      refusing(429),
+      refusing(429, 'Invalid transaction hex'),
     ]) {
       expect((await hand(send)).kind).toBe('unknown');
+      expect((await hand(send, false)).kind).toBe('unknown');
     }
   });
 
-  it('was not sent when no connection was made, the host is not listed or the provider took none now', async () => {
+  it('was not sent only when no connection was made or the host is not listed', async () => {
     for (const send of [
       async () => Promise.reject(new LnurlRequestError('unreachable', undefined, undefined, true)),
       async () => Promise.reject(new LnurlRequestError('hostNotAllowed')),
-      refusing(429),
     ]) {
       expect((await hand(send)).kind).toBe('notSent');
       expect((await hand(send, false)).kind).toBe('notSent');
     }
     await expect(hand(async () => Promise.reject(new Error('bug')))).rejects.toThrow('bug');
+  });
+
+  // Every way a request can end, through the client that sends it.
+  it('takes every end of a request that may have reached the provider as unknown', async () => {
+    const failed = (cause?: unknown) => () =>
+      Promise.reject(Object.assign(new TypeError('fetch failed'), cause === undefined ? {} : { cause }));
+    const answered = (body: string, status: number) => async () => new Response(body, { status });
+    const accepted = JSON.stringify({ txId: TXID });
+    for (const [name, fetch, kind] of [
+      ['accepted', answered(accepted, 200), 'accepted'],
+      ['refused by the network', failed({ code: 'ECONNREFUSED' }), 'notSent'],
+      ['no such host', failed({ code: 'ENOTFOUND' }), 'notSent'],
+      ['reset', failed({ code: 'ECONNRESET' }), 'unknown'],
+      ['broken pipe', failed({ code: 'EPIPE' }), 'unknown'],
+      ['closed by the other side', failed({ code: 'UND_ERR_SOCKET' }), 'unknown'],
+      ['no headers in time', failed({ code: 'UND_ERR_HEADERS_TIMEOUT' }), 'unknown'],
+      ['redirect', failed(new Error('unexpected redirect')), 'unknown'],
+      ['no cause', failed(), 'unknown'],
+      ['our timeout', () => Promise.reject(new DOMException('timed out', 'TimeoutError')), 'unknown'],
+      ['redirect answer', answered('', 302), 'unknown'],
+      ['other 2xx', answered(accepted, 202), 'unknown'],
+      ['408', answered('{}', 408), 'unknown'],
+      ['429', answered('{}', 429), 'unknown'],
+      ['500', answered('{"message":"Invalid transaction hex"}', 500), 'unknown'],
+      ['502', answered('<html>', 502), 'unknown'],
+      ['504', answered('', 504), 'unknown'],
+      ['no JSON', answered('<html>', 200), 'unknown'],
+      ['cut off', answered(accepted.slice(0, -5), 200), 'unknown'],
+      ['empty', answered('', 200), 'unknown'],
+      ['400 without a text', answered('<html>', 400), 'unknown'],
+    ] as const) {
+      const client = new LnurlClient(LnurlHostList.forEnvironment('prd', undefined), fetch);
+      expect([name, (await hand((url) => client.handOver(url))).kind]).toEqual([name, kind]);
+    }
   });
 
   it('never names the transaction in an error', async () => {
