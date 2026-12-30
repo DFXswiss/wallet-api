@@ -1,0 +1,443 @@
+# EVM foundation: networks, assets, sync, sending
+
+The binding description of the wallet family `evm`: tables, sync jobs, provider, simulator and endpoints. It belongs to
+[architecture-rule.md](architecture-rule.md) and follows the Bitcoin path ([sync-service.md](sync-service.md),
+[payment-lifecycle.md](payment-lifecycle.md)) wherever EVM does not force a difference.
+
+A section is in force once the pull request that builds it is merged (section 1). That pull request corrects this
+document where the code differs, and moves what a client needs into the README.
+
+Fixed decisions of the owner (2026-12-30):
+
+- Everything here is behind `walletFamilies.evm`. There is no second switch; the network switches (README.md, "Wallet
+  networks") only narrow it.
+- A client talks to wallet-api only. The sync service alone talks to the RPC provider, which may receive customer
+  addresses and signed transactions.
+- The wallet knows only the assets of the registry. A customer adds neither a token nor an RPC server.
+
+## 1. The pull requests
+
+Each starts from `develop` after the one before it is merged, and is complete by itself.
+
+1. This document, and the networks `BinanceSmartChain`, `Polygon`, `Arbitrum`, `Optimism` and `Base` beside `Ethereum`
+   (section 2).
+2. Migration: registry rows of the five networks and of every asset (section 3).
+3. Chain access: provider interface, Alchemy client, simulator, start check, budget, and the tables and job of the chain
+   head and the fees (sections 4 to 7).
+4. Account sync: balances, nonce, transfers, old history, reorgs (sections 6 to 8).
+5. Read endpoints: account, transactions, fees, destination check with ERC-681; `receive` of the assets on (section 10).
+6. Sending: prepare, submit, state, speed up, cancel, broadcaster, passkey confirmation; `send` of the assets on
+   (sections 9 and 10).
+7. Integration: portfolio, prices, merged history, receipts, export, live events, and the measured response times of the
+   family in its final state (sections 11 and 12).
+
+The sync is two pull requests (3 and 4) because the first can be reviewed without any customer data. Every pull request
+brings the architecture test case and the response time row of each route it adds.
+
+## 2. Networks
+
+One address (chain `ethereum` of `passkey_address`, path `m/44'/60'/0'/0/i`) serves all six networks.
+
+| Network id          | Chain id | Simulated chain id | Native coin | Type | Confirmed after |
+| ------------------- | -------- | ------------------ | ----------- | ---- | --------------- |
+| `Ethereum`          | 1        | 900000001          | ETH         | 2    | 12 blocks       |
+| `BinanceSmartChain` | 56       | 900000056          | BNB         | 0    | 20 blocks       |
+| `Polygon`           | 137      | 900000137          | POL         | 2    | 64 blocks       |
+| `Arbitrum`          | 42161    | 900042161          | ETH         | 2    | 240 blocks      |
+| `Optimism`          | 10       | 900000010          | ETH         | 2    | 30 blocks       |
+| `Base`              | 8453     | 900008453          | ETH         | 2    | 30 blocks       |
+
+- The table is one constant, `src/evm/evm-networks.ts`, used by wallet-api and the sync service.
+- Type 2 is EIP-1559. BNB Smart Chain uses legacy transactions (type 0) with an EIP-155 chain id: its base fee is zero,
+  so one gas price says all there is to say.
+- Optimism and Base charge an L1 data fee on top of the gas. On Arbitrum the L1 part is within the gas.
+- A simulated chain has a chain id of its own, so a transaction signed on `dev` or `stg` is invalid on every real
+  network. `prepare` answers the chain id to sign for.
+
+## 3. Assets
+
+Source: `GET https://api.dfx.swiss/v1/asset`, every entry that is `buyable` or `sellable` on the six networks, plus FPS,
+WFPS and ZCHF wherever the list has them there. Read on 2026-12-30:
+
+- 86 tradable entries: Ethereum 33, BinanceSmartChain 18, Polygon 13, Arbitrum 12, Optimism 5, Base 5;
+- 7 listed without trading: ZCHF on BinanceSmartChain, Arbitrum, Optimism and Base, FPS on Ethereum, WFPS on Ethereum
+  and Polygon.
+
+None lacks a contract or decimals. That is 93 assets; `Ethereum:ETH` is stored already.
+
+- The registry id is `<network id>:<DFX name>`; every name fits the registry's symbol rule, none is there twice.
+- Decimals belong to the entry, never to the symbol: USDT and USDC have 18 on BinanceSmartChain and 6 elsewhere.
+- Pull request 2 checks `decimals()` of each contract, and names DFX's list as the source where a read is not possible.
+  An entry without contract or decimals is left out and reported.
+- Rows come with `send` and `receive` false. Pull request 5 sets `receive`, pull request 6 `send`, so the registry never
+  offers what the service cannot do.
+- Which entries are the same asset is stated only by `wallet_asset.asset` and `wallet_asset_identity` of #417; there is
+  no second relation here. The migration names the identity of every entry and adds the missing ones: ETH on four
+  networks is `ETH`, while WBTC, BTCB, USDC.e and USDbC are assets of their own. With #422 it also names each
+  `price_asset`. Whichever of these three pull requests is merged later adapts to the ones before it.
+- `wallet_sync` gets `SELECT` on the registry tables in pull request 3.
+
+**Unknown tokens.** A transfer or balance of a contract that is not in the registry is neither requested, stored nor
+answered. Token columns are foreign keys to `wallet_asset`, so the database refuses anything else.
+
+## 4. Provider
+
+`src/sync/evm/evm-provider.ts`. Everything else in `src/sync/evm/` uses this interface; no type of a provider leaves its
+implementation. Amounts are `bigint` in the smallest unit; addresses and hashes are lower-case hex.
+
+```ts
+export interface EvmProvider {
+  chainId(): Promise<bigint>;
+  /** The newest block, or the block of a height; null when the chain has none there. */
+  block(height: 'latest' | number): Promise<EvmBlock | null>;
+  fees(): Promise<EvmFeeData>;
+  /** Native and token balances of many addresses at one block. */
+  balances(addresses: readonly Hex[], tokens: readonly Hex[], height: number): Promise<EvmBalances>;
+  /** The number of mined transactions of an address: its next nonce on the chain. */
+  nonce(address: Hex): Promise<number>;
+  /** Transfer events of the named contracts from or to the addresses, in a short range at the head of the chain. */
+  recentTokenTransfers(query: RecentTransferQuery): Promise<EvmTokenTransfer[]>;
+  /** Transfers of one address from the provider's index, for any range, in pages. */
+  indexedTransfers(query: IndexedTransferQuery): Promise<{ transfers: EvmIndexedTransfer[]; next: string | null }>;
+  transaction(hash: Hex): Promise<EvmTransactionState | null>;
+  receipt(hash: Hex): Promise<EvmReceipt | null>;
+  /** Gas of the transaction; a revert is an answer, not an error. */
+  estimateGas(call: EvmCall): Promise<{ gas: bigint } | { reverted: true }>;
+  /** A read of a contract at the newest block, for a contract price (section 11). */
+  read(contract: Hex, data: Hex): Promise<{ result: Hex; block: EvmBlock }>;
+  /** Fee of the L1 data of an unsigned transaction of this size; 0n where the network charges none. */
+  l1DataFee(unsignedBytes: number, gas: bigint): Promise<bigint>;
+  /** `known` when the node has it already; `refused` only for an answer about the transaction itself. */
+  broadcast(raw: Hex): Promise<'accepted' | 'known' | { refused: EvmRefusal }>;
+}
+```
+
+`EvmRefusal` is `nonceTooLow`, `underpriced`, `insufficientFunds` or `invalid`. No answer, a timeout, a 429 and an
+unknown error are thrown as `EvmProviderUnavailable` and never read as a refusal.
+
+**Alchemy** (`src/sync/evm/alchemy-provider.ts`): one instance per network, JSON-RPC over HTTPS, no redirect, 10 s and
+4 MiB per answer. The methods used:
+
+- Chain id, head, reorgs: `eth_chainId`, `eth_getBlockByNumber` without transactions.
+- Fees: `eth_feeHistory` (20 blocks, percentiles 10, 50, 90); `eth_gasPrice` on BinanceSmartChain.
+- Balances: `eth_call` of Multicall3 (`0xcA11bde05977b3631167028862bE2a173976CA11`) with `getEthBalance` and
+  `balanceOf`.
+- Nonce: `eth_getTransactionCount` at `latest`.
+- New token transfers: `eth_getLogs` of `Transfer`, registry contracts only, the addresses as topic 1 or 2, at most 500
+  blocks back.
+- Native transfers and old history: `alchemy_getAssetTransfers` (section 8), for native ones with the categories
+  `external` and, where indexed, `internal`.
+- Outgoing transactions: `eth_estimateGas`, `eth_sendRawTransaction`, `eth_getTransactionReceipt`,
+  `eth_getTransactionByHash`.
+- L1 data fee: `eth_call` of the OP Stack `GasPriceOracle` (`0x420000000000000000000000000000000000000F`) with
+  `getL1FeeUpperBound` and `getOperatorFee`.
+
+Alchemy indexes `internal` transfers on Ethereum, Polygon, Base and BNB Smart Chain, not on Arbitrum and Optimism
+([reference](https://www.alchemy.com/docs/data/transfers-api/transfers-endpoints/alchemy-get-asset-transfers), read
+2026-12-30). Section 8 says how their amounts are still accounted for.
+
+**Variables.** Only the sync container has them, and they are read only while the family `evm` is on. A person sets
+them:
+
+- `SYNC_EVM_ALCHEMY_KEY`, `prd` only: the key of an Alchemy app of its own for this wallet, not that of
+  DFXswiss/backend. The app has `eth-mainnet`, `bnb-mainnet`, `polygon-mainnet`, `arb-mainnet`, `opt-mainnet` and
+  `base-mainnet` enabled, and its plan allows 1,500 compute units a second.
+- `SYNC_EVM_SIMULATOR_ORIGIN`, `loc`, `dev` and `stg` only: the origin of the simulator, `http://` on a private IPv4
+  address or a host name without a dot.
+
+The Alchemy hosts are constants in the code. The key goes in the `Authorization` header, never into a URL, a log, an
+error text or the database.
+
+## 5. Simulator and start check
+
+`dev`, `stg`, `loc` and the tests never reach a real network, not even a public test network. They use a simulator of
+our own, because no local node answers the indexed transfer API and the L1 fee oracle together.
+
+- **Where it lives.** `simulators/evm/`, outside `src/`, with a `tsconfig` of its own. The stage `evm-simulator` of the
+  Dockerfile builds it into an image of its own, published only by the release workflows of `dev` and `stg`. Nothing in
+  `src/` imports it, and the last Dockerfile stage holds nothing of it. A test checks this for the build files, `src/`,
+  the Dockerfile and the Production workflow, as `spark-production-build.spec.ts` does for the Spark simulator.
+- **How it is reached.** It speaks the JSON-RPC methods of section 4, so the deployed code path, the Alchemy client
+  included, is the one of Production. Tests start it in the process on a free port.
+- **Chain.** Six chains with the simulated chain ids. It mines on a timer in hosted environments and on command in
+  tests, executes native and `Transfer` movements of the registry contracts, checks signatures, nonces and balances, and
+  keeps its state in `EVM_SIMULATOR_STORAGE`, so a restart is no reorg.
+- **Money.** An address it sees for the first time receives a start balance of the native coin and of two tokens as
+  ordinary incoming transfers, one of them years back, so the old history has something to read.
+- **Flows.** A payment that stays pending until it is sped up, one that is dropped, one the node refuses, one that
+  reverts, and one that leaves its block in a reorg. Tests drive each by command; in hosted environments the last bytes
+  of the recipient choose it. Fees move with time and include the L1 data fee. An unknown token is sent along with each
+  start balance and must never show.
+
+**Start check**, while the family `evm` is on:
+
+1. By configuration, before any connection: on `prd` the key must be set and the simulator origin unset; elsewhere the
+   origin must be set and the key unset. Anything else stops the start of the sync service.
+2. By the provider: each network's `chainId()` must be the chain id of section 2 for the environment. Another one stops
+   the process. No EVM job of a network runs before its chain id was confirmed. A provider that does not answer stops
+   nothing else: the check is repeated every 15 s and `/health` is `unhealthy`, while the other parts of the service go
+   on.
+
+## 6. Tables
+
+Heights are `bigint`, amounts `numeric(78,0)`, addresses and hashes lower-case hex with a `CHECK`. The sync service
+writes every table unless it says otherwise, and wallet-api reads every table but `evm_block`. Every table with
+`wallet_account_id` cascades with the account.
+
+- **`evm_chain_head`**, key `network_id`: `chain_id`, `height`, `hash`, `block_time`, `synced_at`.
+- **`evm_block`**, key (`network_id`, `height`): `hash`. One checkpoint per head run, kept 24 h.
+- **`evm_fee`**, key `network_id`: `base_fee`, `priority_slow`, `priority_normal`, `priority_fast` (legacy: the gas
+  prices), `transfer_l1_fee`, `synced_at`.
+- **`evm_account_address`**, key `wallet_account_id`, index `address`: `address`, `last_requested_at`. Written by
+  wallet-api, read by the sync service.
+- **`evm_address`**, key (`network_id`, `address`), index (`network_id`, `due_at`): `nonce`, `synced_height`,
+  `synced_at`, `due_at`, `history_height` (read back to), `history_done_at`, `history_registry_at`, `last_error`,
+  `failed_attempts`.
+- **`evm_balance`**, key (`network_id`, `address`, `asset_id`): `amount`, `height`.
+- **`evm_transaction`**, key (`network_id`, `hash`), index (`network_id`, `height`): `height` and `block_time` (null:
+  not in a block), `from`, `to`, `nonce`, `success`, `fee` (with the L1 part), `l1_fee`.
+- **`evm_transfer`**, key (`network_id`, `address`, `id`), indexes (`network_id`, `address`, `block_time` desc, `id`)
+  and (`network_id`, `height`): `hash` (null for an adjustment), `asset_id`, `kind` (`native`, `internal`, `token`,
+  `fee`, `adjustment`), `amount` (signed), `counterparty`, `height`, `block_time`.
+- **`evm_prepared_payment`**, key `id`, indexes (`wallet_account_id`, `network_id`), `expires_at` where not submitted,
+  and `created_at` where `estimating`. wallet-api inserts the row and each side updates only its own columns:
+  - wallet-api: `wallet_account_id`, `network_id`, `asset_id`, `from`, `to`, `requested_amount` (null: `max`), `kind`
+    (`payment`, `speedUp`, `cancel`), `replaces_id`, `nonce`, type and fee fields, `expires_at`, `submitted_at`;
+  - sync service: `state`, `refusal` (jsonb), `amount`, `gas_limit`, `l1_fee`, `signing_hash`.
+- **`evm_outgoing_transaction`**, key `id`, unique `prepare_id`, unique (`network_id`, `hash`), unique (`network_id`,
+  `from`, `nonce`, `version`) where `queued` or `broadcast`, index (`network_id`, `next_attempt_at`) where the same,
+  index (`wallet_account_id`, `network_id`, `created_at`):
+  - wallet-api inserts: `prepare_id`, `wallet_account_id`, `network_id`, `from`, `nonce`, `version`, `hash`, `raw`,
+    `asset_id`, `to`, `amount`, `fee_ceiling`;
+  - the sync service updates: `status`, `attempts`, `next_attempt_at`, `last_error`, `broadcast_at`, `height`,
+    `confirmed_at`, `updated_at`.
+
+`evm_account_address` is written with `PUT /v1/wallet/addresses`, which from pull request 4 on accepts only a valid
+address of the chain `ethereum` (400 `AddressInvalid`; checksum checked when the case is mixed). Before that the route
+stores any text, so the account route skips a stored value that is no address. The address needs no proof of its key:
+what the chain says about it is public, an account watches one address at most, and only its key can send.
+
+**Statement times.** Every request reads by a full key or by an index above, at most 200 balances and 100 transfers at a
+time. The history pages by (`block_time`, `id`), never by offset. Each pull request measures its statements with
+1 million transfers, 100,000 addresses and one address of 100,000 transfers; the maximum is 500 ms
+([response-time-rule.md](response-time-rule.md)).
+
+## 7. Jobs and request budget
+
+One set per effective network; a network that is switched off has none. Costs are Alchemy's compute units (CU,
+[table](https://www.alchemy.com/docs/reference/compute-unit-costs)): `alchemy_getAssetTransfers` 120, `eth_getLogs` 60,
+`eth_sendRawTransaction` 40, `eth_call` 26 (pull request 3 checks this one against the table), the others at most 20.
+
+- **`evm.<network>.head`**, every 15 s: head, comparison with the last checkpoint, fees. About 80 CU a run.
+- **`evm.<network>.changes`**, after each head for the addresses requested in the last 15 min, every 5 min for all:
+  native balances and new token transfers, 500 addresses at a time; marks changed addresses due. About 150 CU per 500
+  addresses.
+- **`evm.<network>.addresses`**, on `NOTIFY` of a new or requested address, poll 5 s: balances and nonce of a due
+  address at one block, its native transfers and receipts, stored in one transaction. About 50 CU, 290 CU after a native
+  change.
+- **`evm.<network>.history`**, poll 30 s for an address without `history_done_at`: old history (section 8). 480 CU per
+  page of 1,000 in every direction.
+- **`evm.<network>.estimates`**, on `NOTIFY evm_prepare`, poll 1 s of the database: completes a prepared payment
+  (section 9). At most 75 CU.
+- **`evm.<network>.broadcast`**, on `NOTIFY evm_outgoing`, poll 5 s of the database: sends queued transactions and
+  follows those that are out. 40 CU per send and per check.
+
+**Budget.** `RequestBudget` (`src/sync/dfx/request-budget.ts`) with a weight per request, a sliding minute in memory:
+
+- **Per network: 12,000 CU a minute.** All six together stay below the 1,500 CU a second of section 4.
+- **Shares, in this order:** broadcasts and estimates may use all of it, the head up to 95 %, changes and addresses up
+  to 85 %, the old history up to 50 %. So a long history never delays a payment.
+- **Per customer and network:** one address, synced at most once per head; 40 indexed requests per run of the old
+  history, then the next customer; the limits of `prepare` and `submit` (section 10) bound estimates and broadcasts.
+- **Used up, or after a 429** (then for a whole minute): the job stops asking, what is left stays due and comes first in
+  the next run. Nothing is lost or marked failed. The age shows in `syncedAt` and `complete`, and `prepare` refuses with
+  503 `ChainSyncStale` once the head is older than 60 s.
+
+At rest the six networks use about 5,000 CU a minute, about 220 million a month.
+
+## 8. Balances, history, reorgs
+
+- **Balances are read, never added up.** An address sync reads the native balance and every registry token at one block.
+  The ledger `evm_transfer` explains them.
+- **New transfers.** Token transfers come from the events of `changes`. A changed native balance asks the indexed
+  transfers of the address since `synced_height`, with an overlap of 50 blocks; the primary key drops what is known
+  already. The amount is the raw hex value of the answer, never its rounded decimal.
+- **Fees.** Every transaction from the address gets a receipt; `gasUsed * effectiveGasPrice`, plus `l1Fee` and the
+  operator fee on Optimism and Base, is a `fee` movement.
+- **Old history.** From the provider's transfer index only; no log scan and no archive state. For each direction, newest
+  first: once `external` and `internal`, once `erc20` limited to the registry contracts. The job goes on from
+  `history_height`, so it needs no page key after a restart. When the registry changes after `history_registry_at`, only
+  the new contracts are read.
+- **Adjustment.** What the ledger does not explain, for example an internal transfer on Arbitrum or Optimism or a
+  withdrawal of staked ETH, becomes one movement of kind `adjustment` without a transaction, as the opening entry of the
+  fiat balances does. It is written only when the history is complete and the same difference is there twice, 10 minutes
+  apart, because the index can lag behind the head. A transfer found later replaces it. Until then `complete` is false.
+- **After a stop.** When `synced_height` is more than 500 blocks behind the head, the indexed transfers fill the gap,
+  not the events.
+- **Reorg.** `head` asks the block of its last checkpoint again. With another hash it walks the checkpoints down to the
+  last one that still holds and, in one transaction, removes the transfers above it, takes their transactions out of
+  their block, sets outgoing payments back to `broadcast` and marks the addresses due. When no checkpoint holds, the job
+  fails and changes nothing.
+- **Confirmed** is the depth of section 2. Balances and history show a transaction from its first block on, with its
+  `confirmations`.
+
+## 9. Sending
+
+States as in [payment-lifecycle.md](payment-lifecycle.md), with one more at the start: `estimating`, `prepared` or
+`refused`, `queued`, `broadcast`, `confirmed`, and `rejected`, `reverted`, `replaced`, `expired` as ends.
+
+1. **Prepare.** Under an advisory lock per network and address, wallet-api refuses while a payment of the account is
+   `queued` (`PaymentUnresolved`), ends the account's earlier unsubmitted one, takes the nonce and stores the row as
+   `estimating`. The answer is 202. Gas depends on the recipient (a contract may need more than 21,000, a blocked one
+   makes a token revert), so only the provider can tell it, and a request never waits for the provider: accept and
+   return, as `POST /v1/wallet/spark/send` does.
+2. **Estimate.** The sync service estimates gas and L1 data fee and completes the row with the pure functions of
+   `src/evm/`, which wallet-api uses as well. A revert, or a fee the native coin does not cover, ends it as `refused`
+   with the reason. An estimate that does not come within 30 s is answered 503 `ChainSyncStale` and the payment expires.
+3. **Sign.** The device checks the fields and signs (section 10).
+4. **Submit.** wallet-api decodes the signed transaction and compares every field with the prepared one: type, chain id,
+   nonce, gas limit, fees, recipient, value, data, empty access list. It recovers the signer (low `s` only), which must
+   be the account's address, checks the confirmation, and queues the row in the same transaction.
+5. **Broadcast.** The sync service sends the row and follows its hash.
+
+**Nonce.** The higher of the chain's nonce and the highest live outgoing nonce of the address plus one, all from the
+database. The unique index on `nonce` and `version` decides between two payments, also of two accounts with the same
+address: the second submit gets 409 `NonceTaken` and the client prepares again. A prepared payment alone reserves
+nothing against other accounts.
+
+**Idempotent.** One outgoing row per prepared payment. A repeated submit answers its state, also with another valid
+signature: the first stored transaction counts. Submitting the `prepareId` alone answers the outcome or 409
+`PaymentNotSubmitted`, as for Bitcoin.
+
+**Fees.** Type 2: `maxFeePerGas` is twice the base fee plus the priority fee of the choice (`slow`, `normal`, `fast`),
+with the 25 gwei floor of Polygon. Legacy: the gas price of the choice. The gas limit is the estimate, plus 20 % unless
+it is exactly 21,000. The fee ceiling is gas limit times maximum fee per gas, plus the L1 data fee with 25 % on top. The
+signature bounds the first part; on Optimism and Base the L1 data fee is an estimate, and the answer says so.
+
+**Missing fee.** `refused` with `InsufficientFundsForFee` and `asset`, `required`, `available` and `missing` of the
+native coin. For the native coin, `required` includes the amount. `max` of it is the balance less the fee ceiling.
+
+**Broadcaster.** `known` counts as sent. A refusal is final only when neither the hash nor another version of the nonce
+is on the chain. No answer keeps the row `queued`, with the backoff of Bitcoin but without its end after 24 h: a signed
+EVM transaction does not expire, so giving it up would leave a payment that may still happen.
+
+- **Dropped:** the node no longer knows the hash and the nonce is unused. The same bytes are sent again every minute;
+  the payment stays `broadcast`, and the customer can speed it up or cancel it.
+- **Replaced:** the nonce is used and no version of ours has a receipt, for example after a payment from another wallet
+  with the same seed. The payment ends as `replaced`.
+- **Speed up and cancel** are prepared payments with the same nonce and the next version: the same recipient, value and
+  data, or zero to the own address. Both fees are at least 12.5 % above those of the version before and not below the
+  current `fast`. Whichever version is mined decides; the others become `replaced`.
+
+**Passkey confirmation.** While `transactionPasskeyConfirmation` is on, submit needs a ceremony over
+`dfx-wallet-evm-confirmation:v1`, the network, the `prepareId` and the signing hash, one per line. The transaction hash
+cannot stand there as for Bitcoin, because it covers the signature.
+
+## 10. Endpoints
+
+All need a session and read or write the database only. Guard order as for Bitcoin: family (403 `WalletFamilyDisabled`),
+network switch (403 `WalletNetworkDisabled`; an unknown `:network` 404 `EvmNetworkUnknown`), session, validation. There
+is no JSON-RPC route. Amounts are decimal strings in the smallest unit. The base path is `/v1/wallet/evm/:network`.
+
+- **`GET account`** answers `address`, `chainId`, `syncedAt`, `complete`, `balances[]` (`assetId`, `amount`),
+  `outgoing[]`, `unresolved`. Error: 409 `AddressNotRegistered`.
+- **`GET transactions`** (`limit` 50, at most 100; `cursor`; `assetId`) answers `entries[]` (`id`, `hash`, `kind`,
+  `assetId`, `amount`, `counterparty`, `fee`, `time`, `confirmations`, `success`), `nextCursor`, `syncedAt`, `complete`.
+  Errors: 409 `AddressNotRegistered`, 400 `BadRequest`.
+- **`GET fees`** answers `type`, `slow`, `normal`, `fast` (each with its fee fields and the cost of a native transfer),
+  `syncedAt`. Error: 503 `FeeEstimatesUnavailable`.
+- **`POST prepare`** (`assetId`, `to`, `amount` or `max`, `fee`, `allowOwnDestination`) answers 202 with the payment,
+  `estimating`. Errors: 400 `AssetUnsupported`, `DestinationInvalid`, `AmountInvalid`; 409 `PaymentUnresolved`,
+  `AccountSyncPending`; 422 `InsufficientFunds`, `DestinationIsOwnAddress`; 429 `PrepareRateLimited`; 503
+  `ChainSyncStale`, `FeeEstimatesStale`, `SpendLockBusy`.
+- **`GET payments/:prepareId`** answers the payment. Error: 404 `PrepareNotFound`.
+- **`POST prepare/:prepareId/cancel`** answers 204 and releases a payment that was not submitted. Errors: 404
+  `PrepareNotFound`, 409 `PrepareAlreadySubmitted`.
+- **`POST prepare/:prepareId/confirm/begin`** answers the options of the ceremony, with the errors of Bitcoin.
+- **`POST submit`** (`prepareId`, `transaction`, `confirmation`) answers 202 `queued`, or 200 with the payment. Errors:
+  403 `TransactionConfirmationRequired`; 409 `NonceTaken`, `PaymentNotSubmitted`; 410 `PrepareExpired`; 422
+  `TransactionMismatch`, `SignatureInvalid`, `BroadcastRejected`; 429 `SubmitRateLimited`.
+- **`POST payments/:prepareId/speed-up`** (`fee`) and **`POST payments/:prepareId/cancel`** answer 202 with a new
+  payment, `estimating`. Errors: 404 `PaymentNotFound`, 409 `PaymentConfirmed`, `PaymentNotBroadcast`.
+
+**The payment** has `prepareId`, `state`, `kind`, `replaces`, `assetId`, `recipient`, `amount`, `expiresAt`, `hash`,
+`confirmations`, `refusal`, and once it is `prepared` everything the device needs to check and sign:
+
+- `transaction`: `type`, `chainId`, `nonce`, `to`, `value`, `data`, `gasLimit`, and `maxFeePerGas` with
+  `maxPriorityFeePerGas`, or `gasPrice`;
+- `fee`: `ceiling`, `l1DataFee` and the `assetId` of the native coin; `signingHash`.
+
+For a token, `to` is the contract, `value` is 0 and `data` is `transfer(address,uint256)`. The device builds it again
+from `recipient` and `amount`, takes contract and decimals from the registry, computes `signingHash` itself and signs
+only when all of it is equal.
+
+**Limits** are those of Bitcoin: 10 prepares and 30 submits a minute, a prepared payment lives 10 minutes. `prepare`
+refuses the zero address and every registry contract as recipient.
+
+**`POST /v1/wallet/destination`** (feature `destinationCheck`) also knows, while `evm` is on:
+
+- an EVM address, with a wrong checksum refused as `DestinationInvalid`: `kind` `evmAddress`, `family` `evm`,
+  `normalized`, and `networks`, the effective networks it can be paid on;
+- ERC-681, `ethereum:[pay-]<address>[@<chain id>]` with `value`, or `/transfer` with `address` and `uint256`: also
+  `network`, `assetId` and `amount`. Without a chain id it is Ethereum. A chain id of another network, a contract that
+  is not in the registry, an ENS name and any other function are 400 `DestinationUnsupported`; on `dev` and `stg` the
+  real chain ids are read as their network.
+
+While `evm` is off it answers such text as today, 400 `DestinationUnrecognized`. `prepare` checks its recipient itself
+and does not need the feature.
+
+**Password accounts.** The routes read the session's account and never `seedProtection`. The device unlocks the same key
+by PRF or by password, and both confirm with their passkey, so a password account has every route above.
+
+## 11. Prices
+
+Prices in CHF, EUR and USD come from the common price model of #422 (`docs/asset-prices.md` there), one per asset and
+not per network. This family adds no price table and no price job.
+
+- The holdings of section 12 carry the `price_asset` of the identity, and the portfolio job values them.
+- An asset without a price has the value null and says so, never zero. A total with such an asset is null, as today.
+- #422 reads the prices of FPS, WFPS, nDEPS and DEPS from their contracts, with `read` of section 4. The provider exists
+  only while `evm` is on. While it is off, these prices are `unknown` with `not_synced`, and the wallet offers none of
+  these assets.
+- Pull request 7 names the assets that have no price source.
+
+## 12. Integration
+
+- **Portfolio.** `evmHoldings` beside `bitcoinHoldings` in the portfolio job: one holding per asset and network with the
+  ledger of section 8, source `evm`. The sum by asset is that of #417; no view groups by network. The first address sync
+  counts as `syncing`.
+- **Merged history.** The matcher gets the outgoing and incoming transactions of the six networks as it gets those of
+  Bitcoin: a token payment and its fee are one entry with two legs. DFX business transactions match by network and hash.
+  An `adjustment` is an entry without a transaction.
+- **History while the family is off.** A business entry of DFX that names one of the five networks stays visible
+  (README.md, "Wallet networks"). That exception is only for business entries: pull request 7 withholds entries from EVM
+  chain data while `evm` is off, and the matcher then reads none.
+- **Receipts and export** follow the merged history; amounts use the decimals of the registry.
+- **Live events.** Triggers on `evm_address`, `evm_prepared_payment` and `evm_outgoing_transaction` send the kind
+  `chain`. A write that changes only `synced_at` sends nothing.
+- **`GET /v1/wallet/config`** needs nothing more: `families.evm` and `networks` say it all.
+
+## 13. Off means off
+
+While `walletFamilies.evm` is off:
+
+- every route of section 10 answers 403 `WalletFamilyDisabled` before the session check, and no other route changes its
+  answer, except that `networks` of `GET /v1/wallet/config` lists the networks as `false`;
+- the module of the sync service returns no jobs before it reads a variable, creates a provider client or logs a line;
+  `/health` and `/metrics` name nothing of it;
+- the portfolio job and the matcher read no `evm_*` table. The tables exist and stay as they are.
+
+Each pull request tests both positions, and tests set the switches themselves (`test/wallet-families.fixtures.ts`,
+`withSwitches`). None compares with a shipped value. For the sync service, the test of the off position fails on any
+access to a variable, the network or the log.
+
+ENS stays as it is (`walletLookups.ens`).
+
+## 14. Not part of this
+
+- Swap, OpenCryptoPay, WalletConnect, bridges, contacts, savings, and the native exchange of FPS and WFPS. Swap and
+  OpenCryptoPay do not depend on `evm`.
+- Tokens or RPC servers of a customer; NFTs; approvals, and any contract call but `transfer`.
+- Sponsored gas and smart accounts.
+- Signing on the device (DFXswiss/packages) and the screens (DFXswiss/app). Signing has to accept the simulated chain
+  ids outside Production.
