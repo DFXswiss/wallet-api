@@ -353,7 +353,7 @@ export class EncryptedSecretStore {
         return 'payment-pending';
       }
       await manager.query(
-        `UPDATE "bitcoin_prepared_payment" SET "expires_at" = now()
+        `UPDATE "bitcoin_prepared_payment" SET "expires_at" = now(), "end_reason" = 'released'
          WHERE "encrypted_secret_id" = $1 AND "wallet_account_id" = $2 AND "submitted_at" IS NULL AND "expires_at" > now()`,
         [id, walletAccountId],
       );

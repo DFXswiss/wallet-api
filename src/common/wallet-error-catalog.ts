@@ -26,8 +26,9 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     userMessage: 'This payment was not sent. Nothing left your wallet.',
     retryable: false,
   },
+  // The prepared payment ended before it was sent, never because time passed; `reason` names the cause when it is known.
   PrepareExpired: {
-    userMessage: 'This payment expired before it was sent. Nothing left your wallet. Please start a new payment.',
+    userMessage: 'This payment can no longer be sent. Nothing left your wallet. Please start a new payment.',
     retryable: false,
   },
   PrepareAlreadySubmitted: {
@@ -93,8 +94,7 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
     retryable: false,
   },
   // Answered when a queued or sent payment of the outbox or a stored mempool transaction spends an output of the live
-  // version, and when a payment of the account prepared on one and not submitted yet would spend it (it may still be
-  // released or expire), so the text says "spends or is about to spend" and does not ask to wait for a confirmation.
+  // version. A queued one is not out yet, so the text says "spends or is about to spend".
   PaymentSpentOnward: {
     userMessage: 'Another payment spends or is about to spend an output of this payment, so it cannot be sped up now.',
     retryable: false,
@@ -501,9 +501,29 @@ export const WALLET_ERROR_CATALOG: Readonly<Record<string, WalletErrorEntry>> = 
  * Reasons a code is answered with (`reason` of the error), each with a sentence of its own that replaces the code's:
  * the code stays what released clients compare, and the user is told why. `hostNotAllowed`: `DestinationUnsupported`
  * for an LNURL-pay or a Lightning address of a host that is not on the environment's list (docs/spark-scan-to-pay.md,
- * section 4), with the sentence the app shows for a lookup refused for the same reason.
+ * section 4), with the sentence the app shows for a lookup refused for the same reason. `released`, `superseded`,
+ * `inputsSpent` and `feeTooLow`: why a prepared Bitcoin payment can no longer be sent (`PrepareExpired`,
+ * docs/payment-lifecycle.md); `feeTooLow` also names why the node refused a payment (`BroadcastRejected`).
  */
 export const WALLET_ERROR_REASONS = {
+  released: {
+    userMessage: 'This payment was discarded before it was sent. Nothing left your wallet. Please start a new payment.',
+    retryable: false,
+  },
+  superseded: {
+    userMessage: 'A newer payment replaced this one. Nothing left your wallet with it. Please start a new payment.',
+    retryable: false,
+  },
+  inputsSpent: {
+    userMessage:
+      'The coins of this payment were spent in the meantime. This payment was not sent. Please check your balance and start a new payment.',
+    retryable: false,
+  },
+  feeTooLow: {
+    userMessage:
+      'The Bitcoin network now asks for a higher fee. Nothing left your wallet. Please start a new payment.',
+    retryable: false,
+  },
   hostNotAllowed: {
     userMessage:
       'This payment request leads to a server the wallet does not pay. Nothing was paid. Please check the code with the receiver.',

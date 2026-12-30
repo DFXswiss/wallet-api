@@ -1,18 +1,17 @@
 import { HttpException, Injectable, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { randomInt } from 'node:crypto';
-import { walletError, WalletErrors } from '../common/wallet-error';
+import { walletError, WalletErrorReason, WalletErrors } from '../common/wallet-error';
 import { WalletFeatures } from '../config/wallet-features';
 import { Queryable } from '../database/read-snapshot';
 import { PaymentFiat, PriceValueService } from '../prices/price-value.service';
 import { BitcoinPreparedInput, BitcoinPreparedOutput } from '../entities/bitcoin-prepared-payment.entity';
 import {
-  MAX_LIVE_PREPARES,
   MAX_PAYMENT_VERSIONS,
   MAX_PREVIOUS_TRANSACTIONS_BYTES,
   MAX_REQUESTED_ADDRESSES_PER_ACCOUNT,
   MAX_SPENDABLE_OUTPUTS_READ,
-  PREPARE_TTL_MS,
+  PREPARE_EXPIRES_AT,
 } from './bitcoin-limits';
 import {
   BitcoinNetwork,
@@ -74,16 +73,19 @@ import {
   SelectableUtxo,
   compareUtxos,
   estimateVsize,
+  leastVsize,
   selectCoins,
 } from './coin-selection';
 import {
   FEE_RATE_CHOICES,
   FeeRateLimits,
   FeeRates,
+  belowRelayFee,
   customFeeRateLimits,
   feeForVsize,
   feeRateOf,
   feeRatesFromEstimates,
+  isFeeRejection,
   isValidFeeRate,
 } from './fee-estimates';
 import { MAX_INDEX_LAG_BLOCKS, MAX_TIP_AGE_MS } from './chain/chain-account';
@@ -103,6 +105,7 @@ import {
   parseTransactionHex,
 } from './raw-transaction';
 import { BitcoinConfirmationTarget, CheckedConfirmation, TransactionConfirmations } from './transaction-confirmations';
+import { P2WSH_MULTISIG_SPEND, REQUIRED_SIGNATURES } from './ultra/ultra-psbt';
 
 // The tip row must be at most MAX_TIP_AGE_MS old and the index at most MAX_INDEX_LAG_BLOCKS behind its node; more,
 // and its outputs may already be spent. The read routes use the same limits for `complete`.
@@ -126,6 +129,15 @@ export const RETRY_LATER_CODES: ReadonlySet<string> = new Set([
 /** 409 `PaymentUnresolved` naming the account's queued payment; the DFX Ultra routes answer it the same way. */
 export function paymentUnresolved(row: OutgoingRow) {
   return walletError(409, 'PaymentUnresolved', { prepareId: row.prepareId ?? undefined });
+}
+
+/**
+ * 410 `PrepareExpired`: the prepared payment can no longer be sent, never because time passed, with its cause as
+ * `reason` when it is known (docs/payment-lifecycle.md, "What ends a prepared payment"). The DFX Ultra routes answer it
+ * the same way.
+ */
+export function prepareEnded(reason: WalletErrorReason | null) {
+  return walletError(410, 'PrepareExpired', reason === null ? {} : { reason });
 }
 
 /** Outgoing transactions that became final within this time stay in the account view. */
@@ -418,9 +430,8 @@ function speedUpFields(
     replacesTxid: row.replacesTxid ?? null,
     cancelStatus: row.cancelStatus ?? null,
     currentStatus: row.currentStatus ?? row.status,
-    // A live prepared payment of the account on an output of it, and a stored mempool spend of an output of its live
-    // version, count as well, as for the route.
-    hasDescendant: row.hasDescendant === true || row.preparedDescendant === true || row.spentOnward === true,
+    // A stored mempool spend of an output of its live version counts as well, as for the route.
+    hasDescendant: row.hasDescendant === true || row.spentOnward === true,
     signals: signalsFromHex(row.signalHex),
   });
   // At the version limit the route refuses the next speed-up (`versionChain`), after the refusals above.
@@ -522,12 +533,6 @@ export class BitcoinSendService {
     const amount = parseAmount(dto.amount);
     // The DFX sale the payment pays (README.md "Sales"), checked before anything is read: 400 `SaleInvalid`.
     const sale = parseSale(dto.sale);
-    // A cheap, unlocked look first; the locked count below stays the binding check. It leaves out the prepares this
-    // one replaces, as the locked count runs after their release.
-    const replaced = { blockchain, addresses: wallet.map((decoded) => decoded.address) };
-    if ((await this.store.countLive(walletAccountId, replaced)) >= MAX_LIVE_PREPARES) {
-      throw walletError(429, 'PrepareRateLimited');
-    }
     const { feeRate, feeRateLimits } = await this.resolveFeeRate(network, dto);
     const rbf = dto.rbf !== false;
     const includeUnconfirmed = dto.includeUnconfirmed === true;
@@ -549,11 +554,11 @@ export class BitcoinSendService {
       }
       // A new prepare replaces the account's earlier unsubmitted prepares of these addresses (the user went back from
       // the review, changed the amount or the fee, or left the page): their coins count for this selection instead of
-      // staying reserved until they expire, whether or not the client released them. In this transaction, so a refused
-      // prepare leaves them as they were.
+      // staying reserved, whether or not the client released them. In this transaction, so a refused prepare leaves
+      // them as they were.
       await tx.releaseReplacedPrepares(walletAccountId, [...scripts.keys()]);
       const utxos = (
-        await tx.spendableOutputs([...scripts.keys()], includeUnconfirmed, MAX_SPENDABLE_OUTPUTS_READ)
+        await tx.spendableOutputs(walletAccountId, [...scripts.keys()], includeUnconfirmed, MAX_SPENDABLE_OUTPUTS_READ)
       ).map((output): BudgetedUtxo => ({
         txid: output.txid,
         vout: output.vout,
@@ -635,10 +640,8 @@ export class BitcoinSendService {
         value,
         kind,
       }));
-      await tx.sweepExpired();
-      if ((await tx.countLive(walletAccountId)) >= MAX_LIVE_PREPARES) {
-        throw walletError(429, 'PrepareRateLimited');
-      }
+      await tx.sweepEnded();
+      await tx.endOldestPrepares(walletAccountId);
       const record = await tx.insertPrepared({
         walletAccountId,
         blockchain,
@@ -649,13 +652,12 @@ export class BitcoinSendService {
         amount: selection.amount,
         fee: selection.fee,
         feeRate,
-        ttlMs: PREPARE_TTL_MS,
         sale,
       });
 
       return {
         prepareId: record.id,
-        expiresAt: record.expiresAt.toISOString(),
+        expiresAt: PREPARE_EXPIRES_AT,
         blockchain,
         psbt: unsigned.psbt,
         txid: unsigned.txid,
@@ -703,10 +705,9 @@ export class BitcoinSendService {
 
   /**
    * Releases a prepared payment the account will not submit (the user cancelled its review): its inputs are free for
-   * the next prepare at once instead of after {@link PREPARE_TTL_MS}, it leaves the cap of live prepares, and a submit
-   * of it answers 410 `PrepareExpired`. The next prepare from one of its input addresses releases a single-key one as
-   * well (`releaseReplacedPrepares`); this route frees it without a new prepare, and only this route frees a DFX Ultra
-   * one before it expires. Repeating it, or releasing an expired one, answers the same. 404 `PrepareNotFound` when the
+   * the next prepare, it leaves the cap of live prepares, and a submit of it answers 410 `PrepareExpired` with the
+   * reason `released`. The next prepare that replaces it ends it as well (docs/payment-lifecycle.md); this route frees
+   * it without one. Repeating it, or releasing an ended one, answers the same. 404 `PrepareNotFound` when the
    * account has no such prepared payment on this blockchain (also another account's), 409 `PrepareAlreadySubmitted`
    * once it was submitted: a submitted payment is never released. Under the locks prepare and submit take (account,
    * then blockchain), so it cannot release a payment while it is being queued.
@@ -728,30 +729,154 @@ export class BitcoinSendService {
   }
 
   /**
-   * The prepared payment a transaction confirmation is begun for (feature `transactionPasskeyConfirmation`): any live,
-   * unsubmitted prepared payment of the account on this blockchain, single-key, a cancelling replacement or DFX Ultra.
-   * 404 `PrepareNotFound`, 409 `PrepareAlreadySubmitted`, 410 `PrepareExpired` (also when it was released).
+   * Whether the prepared payment can be sent now, asked before the device signs (`prepare/:prepareId/check`): the checks
+   * of {@link submit} on one read snapshot, for every kind (a payment, a replacement, a child, DFX Ultra). It changes
+   * nothing and queues nothing; submit checks again under the spend lock. 404 `PrepareNotFound`, 409
+   * `PrepareAlreadySubmitted`, `PaymentUnresolved`, 410 `PrepareExpired` with its reason, and the refusals of
+   * {@link unsendable}.
+   */
+  async check(walletAccountId: string, blockchain: string, prepareId: string): Promise<PreparedRow> {
+    const network = chainNetwork(this.environment, blockchain);
+    if (!UUID_PATTERN.test(prepareId)) {
+      throw walletError(404, 'PrepareNotFound');
+    }
+    return this.store.underReadSnapshot(blockchain, async (read) => {
+      const record = await read.readPrepared(prepareId, walletAccountId);
+      if (!record) {
+        throw walletError(404, 'PrepareNotFound');
+      }
+      if (record.submittedAt) {
+        throw walletError(409, 'PrepareAlreadySubmitted');
+      }
+      if (!record.live) {
+        throw prepareEnded(record.endReason);
+      }
+      const unresolved = await read.unresolved(walletAccountId);
+      if (unresolved) {
+        throw paymentUnresolved(unresolved);
+      }
+      const refusal = await this.unsendable(read, network, record);
+      if (refusal) {
+        throw refusal;
+      }
+      return record;
+    });
+  }
+
+  /**
+   * The prepared payment a transaction confirmation is begun for (feature `transactionPasskeyConfirmation`): any
+   * prepared payment of the account on this blockchain that passes {@link check}, with its refusals.
    */
   async confirmationTarget(
     walletAccountId: string,
     blockchain: string,
     prepareId: string,
   ): Promise<BitcoinConfirmationTarget> {
-    chainNetwork(this.environment, blockchain);
-    if (!UUID_PATTERN.test(prepareId)) {
-      throw walletError(404, 'PrepareNotFound');
-    }
-    const record = await this.store.findConfirmable(prepareId, walletAccountId, blockchain);
-    if (!record) {
-      throw walletError(404, 'PrepareNotFound');
-    }
-    if (record.submittedAt) {
-      throw walletError(409, 'PrepareAlreadySubmitted');
-    }
-    if (!record.live) {
-      throw walletError(410, 'PrepareExpired');
-    }
+    const record = await this.check(walletAccountId, blockchain, prepareId);
     return { blockchain, prepareId: record.id, txid: record.txid };
+  }
+
+  /**
+   * Why a live, unsubmitted prepared payment can no longer be sent, from what this database holds, or null: the checks
+   * of {@link submit} (under the spend lock, with `lock`, which locks the row of the payment a replacement replaces) and
+   * of {@link check} (without). No clock plays a part (docs/payment-lifecycle.md, "What ends a prepared payment").
+   *
+   * - A cancellation (feature `bitcoinCancel`) only while its payment can still be cancelled: not after it confirmed,
+   *   was replaced, got a descendant, or while another replacement of it is prepared or out. A speed-up (feature
+   *   `bitcoinSpeedUp`) likewise. One prepared while its feature was on is refused after it was switched off (403
+   *   `WalletFeatureDisabled`).
+   * - A child that pays for an incoming transaction only while its parent still waits.
+   * - `inputsSpent`: an input comes from an out-of-date version of a payment (a speed-up or cancellation of it is
+   *   queued, out or in a block, or it was replaced), which is gone with that version, also while both features are off
+   *   (`staleInputs`); or a coin is spent or gone (`inputsSpent` of the store).
+   * - `feeTooLow`: a replacement pays no more than the version it replaces, or the fee is below what the node relays at
+   *   all ({@link belowNodeMinimum}).
+   */
+  async unsendable(
+    spend: SpendTransaction,
+    network: BitcoinNetwork,
+    record: PreparedRow,
+    lock = false,
+  ): Promise<HttpException | null> {
+    let replacedFee = 0;
+    if (record.replacesTxid) {
+      const speedUp = record.replacementKind === 'speedUp';
+      if (!(speedUp ? this.speedUpEnabled : this.cancelEnabled)) {
+        return WalletErrors.walletFeatureDisabled();
+      }
+      const payment = await spend.lockOutgoing(record.replacesTxid, record.walletAccountId, record.id, speedUp);
+      if (!payment) {
+        return walletError(404, 'PaymentNotFound');
+      }
+      if (lock) {
+        // So a cancellation and a speed-up of one payment are never both queued.
+        await lockPaymentRow(spend, payment, record.walletAccountId);
+      }
+      const refusal = speedUp
+        ? speedUpRefusal({
+            status: payment.status,
+            replacesTxid: payment.replacesTxid,
+            cancelStatus: payment.cancelStatus,
+            currentStatus: payment.currentStatus as OutgoingStatus,
+            hasDescendant: payment.hasDescendant || payment.spentOnward === true,
+            signals: signalsFromHex(payment.paymentRawHex),
+          })
+        : cancelRefusal({
+            status: payment.status,
+            replacesTxid: payment.replacesTxid,
+            cancelStatus: payment.cancelStatus,
+            hasDescendant: payment.hasDescendant,
+            cancelPrepared: payment.cancelPrepared,
+            currentStatus: payment.currentStatus,
+          });
+      if (refusal) {
+        return refusal;
+      }
+      replacedFee = Number(payment.fee);
+    }
+    if (record.parentTxid) {
+      if (!this.speedUpEnabled) {
+        return WalletErrors.walletFeatureDisabled();
+      }
+      const parentRefusal = parentStateRefusal(await spend.parentTransaction(record.parentTxid));
+      if (parentRefusal) {
+        return parentRefusal;
+      }
+    }
+    if (
+      (await spend.staleInputs(record.inputs.map((input) => input.txid))).length > 0 ||
+      (await spend.inputsSpent(record))
+    ) {
+      return prepareEnded('inputsSpent');
+    }
+    const fee = Number(record.fee);
+    return fee <= replacedFee || (await this.belowNodeMinimum(spend, network, record, fee))
+      ? prepareEnded('feeTooLow')
+      : null;
+  }
+
+  /**
+   * Whether the fee is with certainty below the lowest one the node relays, as the sync service stored it with the
+   * estimates (`blockchain.relayfee`): counted for the smallest size the signed transaction can have. A bound that is
+   * missing or older than {@link MAX_FEE_AGE_MS} (the age at which the estimates count as stale) refuses nothing. The
+   * node's mempool can ask for more while it is full; no source of the sync service reports that, so the node decides it
+   * at the broadcast (`BroadcastRejected` with the reason `feeTooLow`).
+   */
+  private async belowNodeMinimum(
+    spend: SpendTransaction,
+    network: BitcoinNetwork,
+    record: PreparedRow,
+    fee: number,
+  ): Promise<boolean> {
+    const relay = await spend.relayFee();
+    if (!relay || relay.rate === null || relay.ageMs > MAX_FEE_AGE_MS) {
+      return false;
+    }
+    const scripts = record.outputs.map((output) => decodeDestination(network, output.address).script.length);
+    const vsize = record.multisig
+      ? leastVsize(record.inputs.length, scripts, P2WSH_MULTISIG_SPEND, REQUIRED_SIGNATURES)
+      : leastVsize(record.inputs.length, scripts, P2WPKH_SPEND, 1);
+    return belowRelayFee(fee, relay.rate, vsize);
   }
 
   /**
@@ -761,8 +886,9 @@ export class BitcoinSendService {
    * `outgoing` of the account; 200 `broadcast` (or `confirmed`), 422 `BroadcastRejected`, 502 `BroadcastFailed` once
    * the broadcaster stored it. A repeated submit of the same payment answers the status of its row. Without a signed
    * transaction ({@link outcome}) it answers the stored outcome of the prepared payment. Another queued payment of the
-   * account answers 409 `PaymentUnresolved`; an input from an out-of-date version of a payment (a replacement of it is
-   * out) 410 `PrepareExpired`.
+   * account answers 409 `PaymentUnresolved`; a payment that ended or can no longer be sent ({@link unsendable}) 410
+   * `PrepareExpired` with its reason, or the refusal of its replacement or parent. However long ago it was prepared is no
+   * reason.
    */
   async submit(
     walletAccountId: string,
@@ -838,16 +964,15 @@ export class BitcoinSendService {
       return this.answer(blockchain, record, true);
     }
     const confirmed = checked.confirmed;
-    // Expiry is checked under the locks only: a parallel submit of the same payment that is still queuing it must be
-    // answered with its row, never with 410. Under the account's lock too, in the order prepare takes them (account,
-    // then blockchain): deleting an imported seed and `cancel` hold that lock while they release unsubmitted prepares,
-    // so this submit is either queued before them (then the delete is refused and the cancel answers 409), or it runs
-    // after them and judges its prepare by the time it got the lock (`live` reads `clock_timestamp()`): a released
-    // prepare expired at their start and stays expired.
+    // Whether it ended is checked under the locks only: a parallel submit of the same payment that is still queuing it
+    // must be answered with its row, never with 410. Under the account's lock too, in the order prepare takes them
+    // (account, then blockchain): a newer prepare, deleting an imported seed and `cancel` hold that lock while they end
+    // unsubmitted prepares, so this submit is either queued before them (then the delete is refused and the cancel
+    // answers 409), or it runs after them and sees the end (`live` reads `clock_timestamp()`).
     const queued = await this.store.underSpendLock(blockchain, walletAccountId, async (spend) => {
       const locked = await spend.lockPrepared(record.id, walletAccountId);
       if (!locked) {
-        // Swept while this request waited for the lock: it had expired more than a day ago, and nothing was queued.
+        // Swept while this request waited for the lock: it had ended more than a day ago, and nothing was queued.
         throw walletError(404, 'PrepareNotFound');
       }
       if (locked.submittedAt) {
@@ -855,7 +980,7 @@ export class BitcoinSendService {
         return false;
       }
       if (!locked.live) {
-        throw walletError(410, 'PrepareExpired');
+        throw prepareEnded(locked.endReason);
       }
       // A second payment while one is queued: its outcome is not known yet, and paying again could pay twice. Read
       // under the spend lock of the blockchain, which every queue of it holds, so two submits cannot both pass.
@@ -864,60 +989,11 @@ export class BitcoinSendService {
       if (unresolved && unresolved.prepareId !== locked.id) {
         throw paymentUnresolved(unresolved);
       }
-      // An input from an out-of-date version of a payment (a speed-up or cancellation of it is queued, out or in a
-      // block, or it was replaced) is gone with that version: the node would refuse the payment, and the user would see
-      // a signed payment fail. It is never queued; the user starts a new payment, whose prepare no longer offers such an
-      // input (`spendableOutputs`). Also while `bitcoinCancel` and `bitcoinSpeedUp` are off.
-      if ((await spend.staleInputs(locked.inputs.map((input) => input.txid))).length > 0) {
-        throw walletError(410, 'PrepareExpired');
-      }
-      // A cancelling replacement (feature `bitcoinCancel`) is queued only while its payment can still be cancelled:
-      // not after it confirmed, was replaced, got a descendant, or while another replacement of it is prepared or out.
-      // A replacement prepared while the feature was on is not queued after it was switched off (403
-      // `WalletFeatureDisabled`); one that is queued already keeps its outcome, answered above.
-      // A speed-up (feature `bitcoinSpeedUp`) likewise: only while its payment can still be sped up, with the
-      // payment's prepared row locked, so a cancellation and a speed-up of one payment are never both queued.
-      if (locked.replacesTxid) {
-        const speedUp = locked.replacementKind === 'speedUp';
-        if (!(speedUp ? this.speedUpEnabled : this.cancelEnabled)) {
-          throw WalletErrors.walletFeatureDisabled();
-        }
-        const payment = await spend.lockOutgoing(locked.replacesTxid, walletAccountId, locked.id, speedUp);
-        if (payment) {
-          await lockPaymentRow(spend, payment, walletAccountId);
-        }
-        const refusal = !payment
-          ? walletError(404, 'PaymentNotFound')
-          : speedUp
-            ? speedUpRefusal({
-                status: payment.status,
-                replacesTxid: payment.replacesTxid,
-                cancelStatus: payment.cancelStatus,
-                currentStatus: payment.currentStatus as OutgoingStatus,
-                hasDescendant: payment.hasDescendant || payment.preparedDescendant || payment.spentOnward === true,
-                signals: signalsFromHex(payment.paymentRawHex),
-              })
-            : cancelRefusal({
-                status: payment.status,
-                replacesTxid: payment.replacesTxid,
-                cancelStatus: payment.cancelStatus,
-                hasDescendant: payment.hasDescendant,
-                cancelPrepared: payment.cancelPrepared,
-                currentStatus: payment.currentStatus,
-              });
-        if (refusal) {
-          throw refusal;
-        }
-      }
-      // A child that pays for an incoming transaction (feature `bitcoinSpeedUp`) only while the parent still waits.
-      if (locked.parentTxid) {
-        if (!this.speedUpEnabled) {
-          throw WalletErrors.walletFeatureDisabled();
-        }
-        const parentRefusal = parentStateRefusal(await spend.parentTransaction(locked.parentTxid));
-        if (parentRefusal) {
-          throw parentRefusal;
-        }
+      // What the device may have asked before it signed, now binding: every queue of the blockchain holds this lock, so of
+      // two prepared payments with a common coin only one is ever queued.
+      const refusal = await this.unsendable(spend, network, locked, true);
+      if (refusal) {
+        throw refusal;
       }
       // The signatures of the inputs were verified above: the account presented a transaction validly signed by the key
       // of each input address, so the addresses without owner become its own. Nothing else claims an address. This is
@@ -1004,8 +1080,8 @@ export class BitcoinSendService {
    * The outcome of a prepared payment by its id alone (submit without a signed transaction), for a client that lost the
    * answer of its submit or the signed transaction (a reload, another login, another passkey): the status of its outbox
    * row, as a repeat submit answers it; 409 `PaymentNotSubmitted` when this service never received its signed
-   * transaction (then nothing was sent: only this service broadcasts), 410 `PrepareExpired` when it expired so, 404
-   * `PrepareNotFound` when there is no such payment.
+   * transaction (then nothing was sent: only this service broadcasts, and the payment is `released` with this answer),
+   * 410 `PrepareExpired` with its reason when it had ended before, 404 `PrepareNotFound` when there is no such payment.
    */
   private async outcome(walletAccountId: string, blockchain: string, prepareId: string): Promise<SubmitResult> {
     const record = await this.store.findPrepared(prepareId, walletAccountId, blockchain);
@@ -1030,22 +1106,19 @@ export class BitcoinSendService {
     const state = await this.store.underSpendLock(blockchain, walletAccountId, async (spend) => {
       const locked = await spend.lockPrepared(record.id, walletAccountId);
       if (!locked) {
-        // Swept in between: it had expired more than a day ago.
-        return 'gone';
+        // Swept in between: it had ended more than a day ago.
+        throw walletError(404, 'PrepareNotFound');
       }
       if (locked.submittedAt) {
         return 'submitted';
       }
-      return (await spend.endPrepared(locked.id)) ? 'ended' : 'expired';
+      if (!(await spend.endPrepared(locked.id))) {
+        throw prepareEnded(locked.endReason);
+      }
+      return 'released';
     });
     if (state === 'submitted') {
       return this.answer(blockchain, record, true);
-    }
-    if (state === 'gone') {
-      throw walletError(404, 'PrepareNotFound');
-    }
-    if (state === 'expired') {
-      throw walletError(410, 'PrepareExpired');
     }
     throw walletError(409, 'PaymentNotSubmitted');
   }
@@ -1054,22 +1127,6 @@ export class BitcoinSendService {
   async unresolved(walletAccountId: string, blockchain: string, db?: Queryable): Promise<BitcoinOutgoingDto | null> {
     const row = await this.store.unresolvedOfAccount(walletAccountId, blockchain, db);
     return row ? outgoingView(row, this.cancelEnabled, this.speedUpEnabled) : null;
-  }
-
-  /**
-   * Feature `bitcoinSpeedUp`: the unconfirmed outputs of the blockchain that live prepared payments reserve
-   * (`txid:vout`), read on `db` when given (the read snapshot of `account`), for {@link historyWithSpeedUp}; a prepared
-   * child of the account does not reserve the outputs of its parent, since a new child of that parent ends it. Undefined,
-   * and nothing read, while it is off.
-   */
-  async speedUpReservations(
-    walletAccountId: string,
-    blockchain: string,
-    db?: Queryable,
-  ): Promise<ReadonlySet<string> | undefined> {
-    return this.speedUpEnabled
-      ? new Set(await this.store.reservedUnconfirmedOutpoints(blockchain, walletAccountId, db))
-      : undefined;
   }
 
   /**
@@ -1109,17 +1166,16 @@ export class BitcoinSendService {
 
   /**
    * Feature `bitcoinSpeedUp`: the history rows of an account answer with `speedUp` and `replacementKind`
-   * ({@link historyWithSpeedUp}) while it is on, an output in `reserved` ({@link speedUpReservations}) counting as taken
-   * and `parents` ({@link speedUpParents}) read as for the route; while it is off they are answered as they are.
+   * ({@link historyWithSpeedUp}) while it is on, `parents` ({@link speedUpParents}) read as for the route; while it is
+   * off they are answered as they are.
    */
   historyWithSpeedUp<T extends { history: HistoryView[]; utxos: UtxoView[] }>(
     view: T,
     outgoing: readonly BitcoinOutgoingDto[],
-    reserved: ReadonlySet<string> = new Set(),
     parents?: SpeedUpParents,
   ): T {
     return this.speedUpEnabled
-      ? { ...view, history: historyWithSpeedUp(view.history, outgoing, view.utxos, reserved, parents) }
+      ? { ...view, history: historyWithSpeedUp(view.history, outgoing, view.utxos, parents) }
       : view;
   }
 
@@ -1188,12 +1244,6 @@ export class BitcoinSendService {
     const network = chainNetwork(this.environment, blockchain);
     if (typeof txid !== 'string' || !TXID_PATTERN.test(txid)) {
       throw walletError(404, 'PaymentNotFound');
-    }
-    // Without the replacements of the payment this cancellation ends under the lock, as the count there reads it (the
-    // payment of a speed-up's txid: its replacements are the payment's).
-    const replaces = await this.store.paymentOfVersion(blockchain, txid, walletAccountId);
-    if ((await this.store.countLive(walletAccountId, { blockchain, replacesTxid: replaces })) >= MAX_LIVE_PREPARES) {
-      throw walletError(429, 'PrepareRateLimited');
     }
     const marketRate = (await this.feeRates(network)).fast;
     await this.assertChainSynced(blockchain);
@@ -1279,10 +1329,8 @@ export class BitcoinSendService {
       }));
       // The refund is the replacement's destination: `submit` queues it with it, and the account shows it so.
       const outputs: BitcoinPreparedOutput[] = [{ address: refund.address, value: fee.refund, kind: 'destination' }];
-      await tx.sweepExpired();
-      if ((await tx.countLive(walletAccountId)) >= MAX_LIVE_PREPARES) {
-        throw walletError(429, 'PrepareRateLimited');
-      }
+      await tx.sweepEnded();
+      await tx.endOldestPrepares(walletAccountId);
       const record = await tx.insertPrepared({
         walletAccountId,
         blockchain,
@@ -1293,12 +1341,11 @@ export class BitcoinSendService {
         amount: fee.refund,
         fee: fee.fee,
         feeRate: fee.feeRate,
-        ttlMs: PREPARE_TTL_MS,
         replacesTxid: payment.txid,
       });
       return {
         prepareId: record.id,
-        expiresAt: record.expiresAt.toISOString(),
+        expiresAt: PREPARE_EXPIRES_AT,
         blockchain,
         // The live version it replaces, the requested txid (the payment itself without a speed-up). The prepared row
         // and the outbox record the cancellation against the payment, as every version of it.
@@ -1375,10 +1422,6 @@ export class BitcoinSendService {
       dto.addresses === undefined || dto.addresses === null
         ? []
         : decodeWalletAddresses(network, dto.addresses).map((decoded) => decoded.address);
-    // Without the replacements of the payment this speed-up ends under the lock, as the count there reads it.
-    if ((await this.store.countLive(walletAccountId, { blockchain, replacesTxid: txid })) >= MAX_LIVE_PREPARES) {
-      throw walletError(429, 'PrepareRateLimited');
-    }
     const { feeRate, feeRateLimits } = await this.speedUpRate(network, dto.feeRateSatPerVb);
     await this.assertChainSynced(blockchain);
     if (addresses.length > 0) {
@@ -1391,15 +1434,16 @@ export class BitcoinSendService {
         throw walletError(404, 'PaymentNotFound');
       }
       await lockPaymentRow(tx, payment, walletAccountId);
-      // A payment of the account prepared on an output of the payment (its change, `includeUnconfirmed`) and not
-      // submitted yet counts as a descendant: the speed-up would leave it without its input. So does a stored mempool
-      // transaction that spends an output of the live version (also one sent outside this service). Checked again at submit.
+      // A stored mempool transaction that spends an output of the live version (also one sent outside this service)
+      // counts as a descendant. A payment only prepared on such an output does not: a review the user left has no time
+      // limit and would refuse the speed-up for good. Once the speed-up is queued, that payment's own submit answers 410
+      // `inputsSpent`. Checked again at submit.
       const refusal = speedUpRefusal({
         status: payment.status,
         replacesTxid: payment.replacesTxid,
         cancelStatus: payment.cancelStatus,
         currentStatus: payment.currentStatus as OutgoingStatus,
-        hasDescendant: payment.hasDescendant || payment.preparedDescendant || payment.spentOnward === true,
+        hasDescendant: payment.hasDescendant || payment.spentOnward === true,
         signals: signalsFromHex(payment.paymentRawHex),
       });
       if (refusal) {
@@ -1419,8 +1463,13 @@ export class BitcoinSendService {
       if (versionTransactionsHex === null) {
         throw walletError(409, 'SpeedUpNotPossible');
       }
-      // One replacement at a time: a cancellation or speed-up prepared before and not submitted is superseded.
+      // One replacement at a time: a cancellation or speed-up prepared before and not submitted is superseded. So is
+      // every unsubmitted payment from the addresses it may take coins of, as for prepare: a review the user left keeps
+      // no coin from the speed-up.
       await tx.endPreparedReplacements(payment.txid, walletAccountId);
+      if (addresses.length > 0) {
+        await tx.releaseReplacedPrepares(walletAccountId, addresses);
+      }
       const current = parseRawTransaction(Buffer.from(payment.rawHex, 'hex'));
       const currentFee = Number(payment.fee);
       const currentVsize = vsizeOf(payment.rawHex.length / 2, current.withoutWitness.length);
@@ -1430,7 +1479,9 @@ export class BitcoinSendService {
       const change = decodeWalletAddress(network, payment.changeAddress ?? payment.inputs[0].address);
       // Only confirmed coins: a replacement may not add an unconfirmed input (BIP 125 rule 2).
       const candidates =
-        addresses.length === 0 ? [] : await tx.spendableOutputs(addresses, false, MAX_SPENDABLE_OUTPUTS_READ);
+        addresses.length === 0
+          ? []
+          : await tx.spendableOutputs(walletAccountId, addresses, false, MAX_SPENDABLE_OUTPUTS_READ);
       const ancestors = await tx.mempoolAncestors(
         [...new Set(payment.inputs.map((input) => input.txid))],
         MAX_ANCESTOR_COUNT,
@@ -1511,10 +1562,8 @@ export class BitcoinSendService {
         value,
         kind,
       }));
-      await tx.sweepExpired();
-      if ((await tx.countLive(walletAccountId)) >= MAX_LIVE_PREPARES) {
-        throw walletError(429, 'PrepareRateLimited');
-      }
+      await tx.sweepEnded();
+      await tx.endOldestPrepares(walletAccountId);
       const replacementRate = feeRateOf(plan.fee, plan.vsize);
       const record = await tx.insertPrepared({
         walletAccountId,
@@ -1526,13 +1575,12 @@ export class BitcoinSendService {
         amount,
         fee: plan.fee,
         feeRate: replacementRate,
-        ttlMs: PREPARE_TTL_MS,
         replacesTxid: payment.txid,
         replacementKind: 'speedUp',
       });
       return {
         prepareId: record.id,
-        expiresAt: record.expiresAt.toISOString(),
+        expiresAt: PREPARE_EXPIRES_AT,
         blockchain,
         kind: 'speedUp' as const,
         replacesTxid: payment.txid,
@@ -1596,10 +1644,6 @@ export class BitcoinSendService {
     }
     const decoded = decodeWalletAddresses(network, dto.addresses);
     const addresses = decoded.map((entry) => entry.address);
-    // Without the account's children of this parent the prepare ends under the lock, as the count there reads it.
-    if ((await this.store.countLive(walletAccountId, { blockchain, parentTxid: txid })) >= MAX_LIVE_PREPARES) {
-      throw walletError(429, 'PrepareRateLimited');
-    }
     const { feeRate, feeRateLimits } = await this.speedUpRate(network, dto.feeRateSatPerVb);
     await this.assertChainSynced(blockchain);
     await this.assertAddressesSynced(blockchain, walletAccountId, addresses, addresses[0]);
@@ -1634,9 +1678,11 @@ export class BitcoinSendService {
         throw paymentUnresolved(unresolved);
       }
       // One child of a parent at a time: a child of the account prepared before and not submitted (another fee rate, a
-      // reload) is superseded, its outputs of the parent are free again below, and its submit answers 410.
+      // reload) is superseded, its outputs of the parent are free again below, and its submit answers 410. So is every
+      // unsubmitted payment from `addresses`, as for prepare: a review the user left keeps no output from the child.
       await tx.endPreparedChildren(txid, walletAccountId);
-      const parentOutputs = await tx.parentOutputs(txid, addresses);
+      await tx.releaseReplacedPrepares(walletAccountId, addresses);
+      const parentOutputs = await tx.parentOutputs(walletAccountId, txid, addresses);
       if (parentOutputs.length === 0) {
         throw walletError(409, 'OutputNotSpendable');
       }
@@ -1693,10 +1739,8 @@ export class BitcoinSendService {
       const outputs: BitcoinPreparedOutput[] = [
         { address: destination.address, value: plan.value, kind: 'destination' },
       ];
-      await tx.sweepExpired();
-      if ((await tx.countLive(walletAccountId)) >= MAX_LIVE_PREPARES) {
-        throw walletError(429, 'PrepareRateLimited');
-      }
+      await tx.sweepEnded();
+      await tx.endOldestPrepares(walletAccountId);
       const record = await tx.insertPrepared({
         walletAccountId,
         blockchain,
@@ -1707,12 +1751,11 @@ export class BitcoinSendService {
         amount: plan.value,
         fee: plan.fee,
         feeRate,
-        ttlMs: PREPARE_TTL_MS,
         parentTxid: txid,
       });
       return {
         prepareId: record.id,
-        expiresAt: record.expiresAt.toISOString(),
+        expiresAt: PREPARE_EXPIRES_AT,
         blockchain,
         kind: 'childPaysForParent' as const,
         parentTxid: txid,
@@ -1753,7 +1796,8 @@ export class BitcoinSendService {
     }
     const status = row.status;
     if (status === 'rejected') {
-      throw walletError(422, 'BroadcastRejected');
+      // The node refused its fee (its mempool can ask for more than the relay minimum): the cause, for a new prepare.
+      throw walletError(422, 'BroadcastRejected', isFeeRejection(row.lastError) ? { reason: 'feeTooLow' } : {});
     }
     if (status === 'failed') {
       throw walletError(502, 'BroadcastFailed');

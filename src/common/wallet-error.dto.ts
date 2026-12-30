@@ -73,8 +73,10 @@ export class WalletErrorResponseDto {
   @ApiPropertyOptional({
     enum: Object.keys(WALLET_ERROR_REASONS),
     description:
-      'For `DestinationUnsupported` of a scan-to-pay target: why it is refused; `userMessage` is then the sentence of ' +
-      'that reason.',
+      'For `DestinationUnsupported` of a scan-to-pay target: why it is refused. For `PrepareExpired`: why the prepared ' +
+      'payment can no longer be sent (`released`, `superseded`, `inputsSpent`, `feeTooLow`); absent when no cause was ' +
+      'recorded. For `BroadcastRejected`: `feeTooLow` when the node refused the fee. `userMessage` is then the ' +
+      'sentence of that reason.',
   })
   reason?: string;
 

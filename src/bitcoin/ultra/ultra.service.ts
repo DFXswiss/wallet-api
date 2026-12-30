@@ -6,7 +6,7 @@ import { DataSource } from 'typeorm';
 import { readSnapshot } from '../../database/read-snapshot';
 import type { BitcoinPreparedInput, BitcoinPreparedOutput } from '../../entities/bitcoin-prepared-payment.entity';
 import { DEFAULT_HISTORY_LIMIT, MAX_HISTORY_LIMIT } from '../account-view';
-import { MAX_LIVE_PREPARES, MAX_SPENDABLE_OUTPUTS_READ, PREPARE_TTL_MS } from '../bitcoin-limits';
+import { MAX_SPENDABLE_OUTPUTS_READ, PREPARE_EXPIRES_AT } from '../bitcoin-limits';
 import { BitcoinNetwork, DUST_THRESHOLD, decodeDestination } from '../bitcoin-network';
 import {
   BudgetedUtxo,
@@ -20,6 +20,7 @@ import {
   outgoingView,
   parseAmount,
   paymentUnresolved,
+  prepareEnded,
   selectWithinPreviousBytes,
   storedEstimates,
 } from '../bitcoin-send.service';
@@ -222,9 +223,6 @@ export class UltraService {
     }
     const destination = decodeDestination(network, dto.destination);
     const amount = this.amountOf(dto);
-    if ((await this.send.countLive(walletAccountId)) >= MAX_LIVE_PREPARES) {
-      throw walletError(429, 'PrepareRateLimited');
-    }
     const feeRate = await this.resolveFeeRate(network, dto.feeRate);
     await this.assertChainSynced(blockchain);
     const [descriptorRow] = await this.store.descriptors(this.dataSource, blockchain, walletAccountId, id);
@@ -249,16 +247,20 @@ export class UltraService {
       if (unresolved) {
         throw paymentUnresolved(unresolved);
       }
-      const utxos = (await tx.spendableOutputs([...byAddress.keys()], false, MAX_SPENDABLE_OUTPUTS_READ)).map(
-        (output): BudgetedUtxo => ({
-          txid: output.txid,
-          vout: output.vout,
-          value: output.value,
-          address: output.address,
-          confirmed: output.blockHeight !== null,
-          previousBytes: output.previousBytes,
-        }),
-      );
+      // A new payment supersedes the unsubmitted ones of this Ultra account (a review that was left, another device), as
+      // on the Bitcoin routes: their coins count for this selection. In this transaction, so a refused prepare leaves
+      // them as they were.
+      await tx.endMultisigPrepares(walletAccountId, id);
+      const utxos = (
+        await tx.spendableOutputs(walletAccountId, [...byAddress.keys()], false, MAX_SPENDABLE_OUTPUTS_READ)
+      ).map((output): BudgetedUtxo => ({
+        txid: output.txid,
+        vout: output.vout,
+        value: output.value,
+        address: output.address,
+        confirmed: output.blockHeight !== null,
+        previousBytes: output.previousBytes,
+      }));
       const { selection } = selectWithinPreviousBytes(
         utxos,
         {
@@ -323,10 +325,8 @@ export class UltraService {
         value,
         kind,
       }));
-      await tx.sweepExpired();
-      if ((await tx.countLive(walletAccountId)) >= MAX_LIVE_PREPARES) {
-        throw walletError(429, 'PrepareRateLimited');
-      }
+      await tx.sweepEnded();
+      await tx.endOldestPrepares(walletAccountId);
       const record = await tx.insertMultisigPrepared(
         {
           walletAccountId,
@@ -338,7 +338,6 @@ export class UltraService {
           amount: selection.amount,
           fee: selection.fee,
           feeRate,
-          ttlMs: PREPARE_TTL_MS,
         },
         id,
       );
@@ -346,7 +345,7 @@ export class UltraService {
         preparedId: record.id,
         psbt: unsigned.psbt,
         txid: unsigned.txid,
-        expiresAt: record.expiresAt.toISOString(),
+        expiresAt: PREPARE_EXPIRES_AT,
         destination: destination.address,
         amount: selection.amount,
         fee: selection.fee,
@@ -362,7 +361,7 @@ export class UltraService {
 
   /**
    * Combines partially signed PSBTs of the prepared payment `preparedId` and verifies every signature. 404
-   * `PrepareNotFound`, 400 `PsbtCountInvalid`, 410 `PrepareExpired` (expired or cancelled, not submitted), 400
+   * `PrepareNotFound`, 400 `PsbtCountInvalid`, 410 `PrepareExpired` with its reason (ended, not submitted), 400
    * `TransactionInvalid`, 422 `TransactionMismatch` (a PSBT of another transaction), 422 `SignatureInvalid`.
    */
   async combine(
@@ -375,10 +374,10 @@ export class UltraService {
     if (!Array.isArray(dto.psbts) || dto.psbts.length === 0 || dto.psbts.length > MAX_COMBINE_PSBTS) {
       throw walletError(400, 'PsbtCountInvalid');
     }
-    // Expired, or released by `POST /v1/wallet/bitcoin/:blockchain/prepare/:prepareId/cancel`: its inputs are free
-    // again, so its signatures are of no use (submit answers the same).
+    // Superseded by a newer payment, or released by `POST /v1/wallet/bitcoin/:blockchain/prepare/:prepareId/cancel`: its
+    // inputs are free again, so its signatures are of no use (submit answers the same).
     if (!record.live && !record.submittedAt) {
-      throw walletError(410, 'PrepareExpired');
+      throw prepareEnded(record.endReason);
     }
     const { psbt, signatures, complete } = combineMultisigPsbts(record.psbt, record.txid, dto.psbts);
     return { psbt, signatures, complete };
@@ -395,14 +394,14 @@ export class UltraService {
     dto: UltraSubmitRequestDto,
     sessionKey?: string,
   ): Promise<SubmitResult> {
-    chainNetwork(this.environment, blockchain);
+    const network = chainNetwork(this.environment, blockchain);
     const record = await this.findPrepared(walletAccountId, blockchain, dto.preparedId);
     const combined = combineMultisigPsbts(record.psbt, record.txid, [dto.psbt]);
     if (!combined.complete) {
       throw walletError(400, 'TransactionNotSigned');
     }
     const raw = finalizeMultisigPayment(record.psbt, combined);
-    const prepared = { ...record, blockchain, amount: '0', fee: '0', expiresAt: new Date(0) };
+    const prepared = { ...record, blockchain, amount: '0', fee: '0', multisig: true };
     if (await this.send.outgoingOfPrepare(blockchain, record.id, walletAccountId)) {
       return this.sendService.answer(blockchain, prepared, true);
     }
@@ -420,12 +419,12 @@ export class UltraService {
       return this.sendService.answer(blockchain, prepared, true);
     }
     const confirmed = checked.confirmed;
-    // Expiry is checked under the locks only, as on the submit of the Bitcoin routes: a parallel submit of the same
-    // payment that is still queuing it must be answered with its row, never with 410.
+    // Whether it ended is checked under the locks only, as on the submit of the Bitcoin routes: a parallel submit of the
+    // same payment that is still queuing it must be answered with its row, never with 410.
     const queued = await this.send.underSpendLock(blockchain, walletAccountId, async (spend) => {
       const locked = await spend.lockPrepared(record.id, walletAccountId);
       if (!locked) {
-        // Swept while this request waited for the lock: it had expired more than a day ago, and nothing was queued.
+        // Swept while this request waited for the lock: it had ended more than a day ago, and nothing was queued.
         throw walletError(404, 'PrepareNotFound');
       }
       if (locked.submittedAt) {
@@ -433,13 +432,18 @@ export class UltraService {
         return false;
       }
       if (!locked.live) {
-        throw walletError(410, 'PrepareExpired');
+        throw prepareEnded(locked.endReason);
       }
       // Another queued payment of the account (of any of its wallets): its outcome is not known yet, as on the
       // submit of the Bitcoin routes (docs/payment-lifecycle.md, "Unresolved payments").
       const unresolved = await spend.unresolved(walletAccountId);
       if (unresolved && unresolved.prepareId !== locked.id) {
         throw paymentUnresolved(unresolved);
+      }
+      // The checks of the Bitcoin routes (coins still unspent, fee still relayed), binding under this lock.
+      const refusal = await this.sendService.unsendable(spend, network, locked, true);
+      if (refusal) {
+        throw refusal;
       }
       // Two keys of the account signed every input: the addresses without owner become the account's.
       await spend.claimOwnership(

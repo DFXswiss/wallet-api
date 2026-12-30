@@ -13,14 +13,19 @@ export const RECEIVE_ADDRESS_GAP = 5;
 export const MIN_ADDRESS_LENGTH = 14;
 export const MAX_ADDRESS_LENGTH = 90;
 
-/** A prepared payment can be submitted for this long. */
-export const PREPARE_TTL_MS = 10 * 60 * 1000;
+/**
+ * The `expires_at` of a live prepared payment and the `expiresAt` of every prepare answer: a fixed instant in the far
+ * future, because a prepared payment has no time limit (docs/payment-lifecycle.md). In the database it means "not
+ * ended"; ending a payment writes the time of its end. In the answers it carries no meaning: released apps compare it
+ * with the device clock and refuse to sign without a readable instant that lies ahead.
+ */
+export const PREPARE_EXPIRES_AT = '9999-12-31T23:59:59.999Z';
 
 /**
- * Unsubmitted prepared payments are deleted once they expired this long ago; until then a submit of one answers 410
- * `PrepareExpired`, afterwards 404 `PrepareNotFound`. A submitted one is kept, so its outcome is answered at any time.
- * The delete runs in every prepare and every {@link PREPARE_SWEEP_INTERVAL_MS} in each running instance
- * (BitcoinSendStore).
+ * Unsubmitted prepared payments are deleted once they ended this long ago; until then a submit of one answers 410
+ * `PrepareExpired`, afterwards 404 `PrepareNotFound`. A live one is never deleted, and a submitted one is kept, so its
+ * outcome is answered at any time. The delete runs in every prepare and every {@link PREPARE_SWEEP_INTERVAL_MS} in each
+ * running instance (BitcoinSendStore).
  */
 export const PREPARE_RETENTION_MS = 24 * 60 * 60 * 1000;
 
@@ -28,8 +33,8 @@ export const PREPARE_RETENTION_MS = 24 * 60 * 60 * 1000;
 export const PREPARE_SWEEP_INTERVAL_MS = 60 * 60 * 1000;
 
 /**
- * Unexpired, unsubmitted prepared payments per wallet account, not counting those a new single-key prepare replaces
- * (`releaseReplacedPrepares`). The next prepare answers 429.
+ * Live, unsubmitted prepared payments per wallet account, of every blockchain and kind. A prepare that would exceed it
+ * ends the account's oldest ones (`endOldestPrepares`), so the cap never refuses a payment.
  */
 export const MAX_LIVE_PREPARES = 20;
 
@@ -170,6 +175,15 @@ export const CONFIRM_BEGIN_REQUESTS_PER_WINDOW = 10;
 export const CONFIRM_BEGIN_WINDOW_MS = 60 * 1000;
 /** Accounts tracked by the confirmation begin limiter of one instance; the least recently used one is dropped beyond. */
 export const CONFIRM_BEGIN_LIMITER_MAX_ACCOUNTS = 100_000;
+
+/**
+ * `prepare/:prepareId/check` requests per wallet account and minute, in each running instance: a budget of its own, so
+ * checking a payment never takes the budget of `submit`. A client asks once before the device signs.
+ */
+export const PREPARE_CHECK_REQUESTS_PER_WINDOW = 30;
+export const PREPARE_CHECK_WINDOW_MS = 60 * 1000;
+/** Accounts tracked by the check limiter of one instance; the least recently used one is dropped beyond. */
+export const PREPARE_CHECK_LIMITER_MAX_ACCOUNTS = 100_000;
 
 /**
  * `submit` requests per wallet account and minute, in each running instance. A submit of a payment that is not queued

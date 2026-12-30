@@ -116,6 +116,7 @@ export const ELECTRUM_METHODS = [
   'blockchain.block.header',
   'blockchain.block.headers',
   'blockchain.estimatefee',
+  'blockchain.relayfee',
   'mempool.get_fee_histogram',
   'blockchain.scripthash.subscribe',
   'blockchain.scripthash.unsubscribe',
@@ -602,7 +603,8 @@ export class BitcoinChainSync {
    * node cannot estimate yet (answer -1) are left out. With them the mempool fee histogram of
    * `mempool.get_fee_histogram` (the next-block rate of feature `nextBlockFee`, `nextBlockFeeRate`), stored whatever
    * that switch says: its top {@link STORED_HISTOGRAM_VB}, or null when the server refuses it or answers something
-   * else, so a server without it never stops the estimates.
+   * else, so a server without it never stops the estimates. And the lowest rate the node relays at all
+   * ({@link relayFeeRate}), by which wallet-api refuses a prepared payment whose fee is too low for certain.
    */
   async syncFees(): Promise<void> {
     if (!this.electrum.connected) {
@@ -616,7 +618,35 @@ export class BitcoinChainSync {
         estimates[String(target)] = Math.round(answer * 1e8) / 1000;
       }
     }
-    await this.store.saveFees(estimates, await this.feeHistogram());
+    await this.store.saveFees(estimates, await this.feeHistogram(), await this.relayFeeRate());
+  }
+
+  /** Whether the last read of the relay minimum failed: a failure is logged when it starts, not every minute. */
+  private relayFeeFailed = false;
+
+  /**
+   * The relay minimum of the node in sat/vB (`blockchain.relayfee`, which electrs reads with its node's
+   * `getnetworkinfo`), or null when the server refuses it or answers something else: the estimates are stored without
+   * it, and wallet-api then refuses no payment for its fee. It is the fixed minimum (`-minrelaytxfee`); the higher one of
+   * a full mempool is in no method of Electrum protocol 1.4.
+   */
+  private async relayFeeRate(): Promise<number | null> {
+    const method = 'blockchain.relayfee';
+    let answer: unknown;
+    try {
+      answer = await this.electrum.request<unknown>(method, []);
+    } catch (error) {
+      if (!this.relayFeeFailed) {
+        this.relayFeeFailed = true;
+        // The Electrum client rejects with errors only.
+        this.log.warn('relay fee not read', { blockchain: this.blockchain, method, error: (error as Error).name });
+      }
+      return null;
+    }
+    this.relayFeeFailed = false;
+    // BTC/kvB to sat/vB, as the estimates.
+    const rate = typeof answer === 'number' && Number.isFinite(answer) ? Math.round(answer * 1e8) / 1000 : 0;
+    return rate > 0 ? rate : null;
   }
 
   /**

@@ -109,9 +109,10 @@ export class TransactionConfirmationController {
       'if any, passed through as its provider answered them (README.md, "Transaction confirmation"). Both carry ' +
       '`challenge`, `challengeId`, `prepareId` and `txid`; the challenge is bound to this prepared payment and this ' +
       'session, short-lived, single use. 404 `PrepareNotFound`, `PasskeyCredentialNotFound`; 409 ' +
-      '`PrepareAlreadySubmitted`, `ConfirmationKeyMissing` (an e-mail account without a stored confirmation key signs ' +
-      'in again); 410 `PrepareExpired`; 429 `PrepareRateLimited` (10 begins per minute, a budget of ' +
-      'its own), `ChallengeRateLimited`; 503 `ChallengeLockBusy`.',
+      '`PrepareAlreadySubmitted`, `PaymentUnresolved`, `ConfirmationKeyMissing` (an e-mail account without a stored ' +
+      'confirmation key signs in again); 410 `PrepareExpired` with `reason`, and every other refusal of ' +
+      '`prepare/:prepareId/check`: the payment is checked before a challenge is made; 429 `PrepareRateLimited` (10 ' +
+      'begins per minute, a budget of its own), `ChallengeRateLimited`; 503 `ChallengeLockBusy`.',
   })
   async begin(
     @Req() request: AuthenticatedRequest,

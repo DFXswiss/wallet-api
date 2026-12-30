@@ -79,6 +79,22 @@ export function feeForVsize(vsize: number, rate: number): number {
   return Math.ceil((vsize * steps) / STEPS_PER_SAT_PER_VB);
 }
 
+/**
+ * Whether `fee` is below what a node with the relay minimum `relayFeeRate` (sat/vB, stored in steps of 0.001) asks for
+ * `vsize`. The bound is rounded down to whole sats, in integer arithmetic: a fee at the edge is never called too low.
+ */
+export function belowRelayFee(fee: number, relayFeeRate: number, vsize: number): boolean {
+  return fee < Math.floor((Math.round(relayFeeRate * 1000) * vsize) / 1000);
+}
+
+/**
+ * Whether the node's reason of a refused broadcast (`last_error` of the outbox) is the fee: below its relay or mempool
+ * minimum, or, for a replacement, not enough above the version it replaces.
+ */
+export function isFeeRejection(reason: string | null): boolean {
+  return /insufficient fee|min relay fee not met|mempool min fee not met/i.test(reason ?? '');
+}
+
 /** The rate `fee` pays for `vsize`, rounded up to the next {@link FEE_RATE_STEP_SAT_PER_VB}. */
 export function feeRateOf(fee: number, vsize: number): number {
   return rateOfSteps(Math.ceil((fee * STEPS_PER_SAT_PER_VB) / vsize));

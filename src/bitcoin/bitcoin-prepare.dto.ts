@@ -212,7 +212,12 @@ export class BitcoinPrepareResponseDto {
   @ApiProperty({ description: 'Pass to submit.' })
   prepareId: string;
 
-  @ApiProperty()
+  @ApiProperty({
+    deprecated: true,
+    description:
+      'Always `9999-12-31T23:59:59.999Z`: a prepared payment has no time limit. Kept for released clients, which ' +
+      'compare it with the clock of the device; without another meaning.',
+  })
   expiresAt: string;
 
   @ApiProperty()

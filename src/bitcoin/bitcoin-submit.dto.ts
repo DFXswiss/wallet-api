@@ -357,7 +357,10 @@ export class BitcoinCancelPrepareResponseDto {
   @ApiProperty({ description: 'Pass to submit with the signed replacement.' })
   prepareId: string;
 
-  @ApiProperty()
+  @ApiProperty({
+    deprecated: true,
+    description: 'Always `9999-12-31T23:59:59.999Z`, as on `prepare`: a prepared payment has no time limit.',
+  })
   expiresAt: string;
 
   @ApiProperty()

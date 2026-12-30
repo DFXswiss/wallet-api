@@ -1,7 +1,11 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { Queryable } from '../../database/read-snapshot';
-import type { BitcoinPreparedInput, BitcoinPreparedOutput } from '../../entities/bitcoin-prepared-payment.entity';
+import type {
+  BitcoinPreparedInput,
+  BitcoinPreparedOutput,
+  PrepareEndReason,
+} from '../../entities/bitcoin-prepared-payment.entity';
 import type { OutgoingRow } from '../bitcoin-send.store';
 import {
   CHAIN_DESCRIPTOR_ADVISORY_LOCK,
@@ -38,6 +42,8 @@ export type UltraPreparedRow = {
   outputs: BitcoinPreparedOutput[];
   submittedAt: Date | null;
   live: boolean;
+  /** Why it ended; null while it is live or when no cause was recorded. */
+  endReason: PrepareEndReason | null;
 };
 
 const DESCRIPTOR_COLUMNS = `"id", "wallet_account_id" AS "walletAccountId", "descriptor", "scanned_at" AS "scannedAt"`;
@@ -168,7 +174,8 @@ export class UltraStore {
   async findPrepared(id: string, walletAccountId: string, blockchain: string): Promise<UltraPreparedRow | undefined> {
     const [row] = await this.dataSource.query(
       `SELECT "id", "wallet_account_id" AS "walletAccountId", "multisig_descriptor_id" AS "multisigDescriptorId",
-         "txid", "psbt", "inputs", "outputs", "submitted_at" AS "submittedAt", "expires_at" > clock_timestamp() AS "live"
+         "txid", "psbt", "inputs", "outputs", "submitted_at" AS "submittedAt", "expires_at" > clock_timestamp() AS "live",
+         "end_reason" AS "endReason"
        FROM "bitcoin_prepared_payment"
        WHERE "id" = $1 AND "wallet_account_id" = $2 AND "blockchain" = $3 AND "multisig_descriptor_id" IS NOT NULL`,
       [id, walletAccountId, blockchain],

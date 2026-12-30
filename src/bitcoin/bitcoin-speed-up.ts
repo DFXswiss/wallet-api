@@ -55,9 +55,9 @@ export type SpeedUpFacts = {
    */
   currentStatus: CancelOutgoingStatus;
   /**
-   * Another queued or broadcast payment spends an output of the payment or of its live version, a live prepared payment
-   * of the account, not submitted yet, spends an output of a version of it, or a mempool transaction the sync service
-   * stored spends an output of its live version (`spentOnward`, as far as the caller read it).
+   * Another queued or broadcast payment spends an output of the payment or of its live version, or a mempool transaction
+   * the sync service stored spends an output of its live version (`spentOnward`, as far as the caller read it). A payment
+   * that is only prepared is none: its own submit is refused once a newer version made its input out of date.
    */
   hasDescendant: boolean;
   /** The signed payment signals BIP 125 ({@link signalsReplaceability}). */
@@ -942,9 +942,9 @@ export type SpeedUpParents = {
  * answers 404 `PaymentNotFound`: the answer cannot tell an outgoing row older than the recent ones from a payment not
  * sent through this service); another unconfirmed outgoing one was not sent through this service (404
  * `PaymentNotFound` on the route); an incoming one (or a transfer between own addresses not sent through this service) can be sped up by its
- * child while the wallet has an unspent output of it that no payment spends or reserves: `utxos` leave out what a
- * mempool transaction or a queued or broadcast payment spends, `reserved` names the outputs (`txid:vout`) live prepared
- * payments reserve, which the route counts as taken as well (`parentOutputs`). In the order of the route, such a row
+ * child while the wallet has an unspent output of it that no payment spends: `utxos` leave out what a mempool
+ * transaction or a queued or broadcast payment spends. A payment that is only prepared takes none: the route ends the
+ * account's own before it reads the outputs (`releaseReplacedPrepares`). In the order of the route, such a row
  * answers `ParentReplaced` (`parents.stale`), then `OutputAlreadySpent`, then `TooManyUnconfirmedAncestors`
  * (`parents.tooManyAncestors`), then `AncestryUnknown` (`parents.ancestryUnknown`). What needs the fee rate, and the
  * limits for a child of more than one input, are decided by the route.
@@ -953,13 +953,10 @@ export function historyWithSpeedUp(
   history: readonly HistoryView[],
   outgoing: readonly SpeedUpOutgoing[],
   utxos: readonly UtxoView[],
-  reserved: ReadonlySet<string> = new Set(),
   parents: SpeedUpParents = { stale: new Set(), tooManyAncestors: new Set(), ancestryUnknown: new Set() },
 ): HistorySpeedUpView[] {
   const byTxid = new Map(outgoing.map((row) => [row.txid, row]));
-  const unspent = new Set(
-    utxos.filter((utxo) => !utxo.confirmed && !reserved.has(`${utxo.txid}:${utxo.vout}`)).map((utxo) => utxo.txid),
-  );
+  const unspent = new Set(utxos.filter((utxo) => !utxo.confirmed).map((utxo) => utxo.txid));
   return history.map((entry) => {
     const row = byTxid.get(entry.txid);
     const replacementKind = row?.replacementKind ?? null;

@@ -17,6 +17,12 @@ export type BitcoinPreparedOutput = {
 };
 
 /**
+ * What ended an unsubmitted prepared payment: `released` (its account gave it up: `prepare/:prepareId/cancel`, a submit
+ * without a signed transaction, the delete of its imported wallet) or `superseded` (a newer prepare of the account).
+ */
+export type PrepareEndReason = 'released' | 'superseded';
+
+/**
  * An unsigned Bitcoin payment returned by `prepare`. `submit` accepts only a signed transaction whose txid equals
  * `txid`. For the P2WPKH inputs this service builds, the txid does not cover the witness, so the signed transaction
  * has the same txid as the unsigned one if and only if it spends the same inputs to the same outputs.
@@ -65,8 +71,13 @@ export class BitcoinPreparedPayment {
   @Column({ name: 'fee_rate', type: 'double precision' })
   feeRate: number;
 
+  /** The end marker: `PREPARE_EXPIRES_AT` while the payment is live, else the time it ended. No time limit. */
   @Column({ name: 'expires_at', type: 'timestamptz' })
   expiresAt: Date;
+
+  /** Why an unsubmitted payment ended; null while it is live, or when no cause was recorded. */
+  @Column({ name: 'end_reason', type: 'text', nullable: true })
+  endReason: PrepareEndReason | null;
 
   @Column({ name: 'submitted_at', type: 'timestamptz', nullable: true })
   submittedAt: Date | null;

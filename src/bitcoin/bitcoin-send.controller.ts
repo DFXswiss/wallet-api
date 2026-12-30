@@ -18,6 +18,7 @@ import { BITCOIN_NETWORKS } from './bitcoin-network';
 import { BitcoinPrepareRequestDto, BitcoinPrepareResponseDto } from './bitcoin-prepare.dto';
 import { BitcoinSendService, RETRY_LATER_CODES, SYNC_RETRY_AFTER_SECONDS, SubmitResult } from './bitcoin-send.service';
 import { BitcoinSubmitRequestDto, BitcoinSubmitResponseDto } from './bitcoin-submit.dto';
+import { PrepareCheckLimiter } from './prepare-check-limiter';
 import { PrepareLimiter } from './prepare-limiter';
 import { SubmitLimiter } from './submit-limiter';
 
@@ -55,6 +56,7 @@ export class BitcoinSendController {
     private readonly send: BitcoinSendService,
     private readonly prepares: PrepareLimiter,
     private readonly submits: SubmitLimiter,
+    private readonly checks: PrepareCheckLimiter,
     // Provided by HistoryIdModule; without it (a test module) the answers carry no `historyId`.
     @Optional() private readonly historyIds?: HistoryIds,
   ) {}
@@ -84,7 +86,7 @@ export class BitcoinSendController {
   @ApiParam({ name: 'prepareId', description: 'The `prepareId` of a prepared payment of this account.' })
   @ApiNoContentResponse({
     description:
-      'Released (also when it had expired): its coins are free for the next prepare. 404 `PrepareNotFound`, 409 `PrepareAlreadySubmitted`.',
+      'Released (also when it had ended before): its coins are free for the next prepare. 404 `PrepareNotFound`, 409 `PrepareAlreadySubmitted`.',
   })
   async cancel(
     @Req() request: AuthenticatedRequest,
@@ -94,6 +96,36 @@ export class BitcoinSendController {
   ): Promise<void> {
     try {
       await this.send.cancel(request.walletAccountId, blockchain, prepareId);
+    } catch (error) {
+      retryLater(response, error);
+    }
+  }
+
+  @Post('prepare/:prepareId/check')
+  @HttpCode(204)
+  @BlockchainParam()
+  @ApiParam({
+    name: 'prepareId',
+    description:
+      'A prepared payment of this account: a payment, a cancellation, a speed-up, a child or a DFX Ultra one.',
+  })
+  @ApiNoContentResponse({
+    description:
+      'The payment can be sent now; asked before the device signs. Nothing is changed or queued, and `submit` checks ' +
+      'again. 404 `PrepareNotFound`; 409 `PrepareAlreadySubmitted`, `PaymentUnresolved` (with `prepareId`); 410 ' +
+      '`PrepareExpired` with `reason` (`released`, `superseded`, `inputsSpent`, `feeTooLow`; absent when no cause was ' +
+      'recorded), never because time passed; for a cancellation, a speed-up or a child also the refusals of `submit`; ' +
+      '429 `SubmitRateLimited` (30 checks per minute, a budget of its own).',
+  })
+  async check(
+    @Req() request: AuthenticatedRequest,
+    @Param('blockchain') blockchain: string,
+    @Param('prepareId') prepareId: string,
+    @Res({ passthrough: true }) response: Response,
+  ): Promise<void> {
+    this.checks.take(request.walletAccountId as string);
+    try {
+      await this.send.check(request.walletAccountId, blockchain, prepareId);
     } catch (error) {
       retryLater(response, error);
     }

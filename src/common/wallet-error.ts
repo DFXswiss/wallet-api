@@ -42,7 +42,11 @@ export type WalletErrorBody = {
   retryAfter?: number;
   /** For `SparkInvoiceSendOpen`: the send of the account that holds the invoice. */
   sendId?: string;
-  /** For `DestinationUnsupported` of a scan-to-pay target: why it is refused (`hostNotAllowed`). */
+  /**
+   * For `DestinationUnsupported` of a scan-to-pay target: why it is refused (`hostNotAllowed`). For `PrepareExpired`:
+   * why the prepared payment can no longer be sent (`released`, `superseded`, `inputsSpent`, `feeTooLow`; absent when no
+   * cause was recorded). For `BroadcastRejected`: `feeTooLow` when the node refused the fee.
+   */
   reason?: WalletErrorReason;
 };
 

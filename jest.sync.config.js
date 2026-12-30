@@ -150,6 +150,9 @@ module.exports = {
     'src/bitcoin/bitcoin-send.controller.ts',
     'src/bitcoin/bitcoin-send.service.ts',
     'src/bitcoin/bitcoin-send.store.ts',
+    // A prepared payment without a time limit: the check before signing, its budget, and the cause of an end.
+    'src/bitcoin/prepare-check-limiter.ts',
+    'src/migrations/1799540000000-PreparedPaymentNoTimeLimit.ts',
     // The confirmation of each signed payment (feature transactionPasskeyConfirmation).
     'src/bitcoin/transaction-confirmations.ts',
     'src/bitcoin/transaction-confirmation.controller.ts',

@@ -138,13 +138,21 @@ export class BitcoinStore {
     );
   }
 
-  /** The estimates and the top of the mempool fee histogram (null: the server gave none) of one fee run. */
-  async saveFees(estimates: Record<string, number>, histogram: FeeHistogram | null): Promise<void> {
+  /**
+   * The estimates, the top of the mempool fee histogram and the relay minimum of the node in sat/vB (each null: the
+   * server gave none) of one fee run.
+   */
+  async saveFees(
+    estimates: Record<string, number>,
+    histogram: FeeHistogram | null,
+    relayFeeRate: number | null,
+  ): Promise<void> {
     await this.db.query(
-      `INSERT INTO "btc_fee_estimate" ("blockchain", "estimates", "mempool_histogram", "synced_at")
-       VALUES ($1, $2, $3, now())
-       ON CONFLICT ("blockchain") DO UPDATE SET "estimates" = $2, "mempool_histogram" = $3, "synced_at" = now()`,
-      [this.blockchain, JSON.stringify(estimates), histogram === null ? null : JSON.stringify(histogram)],
+      `INSERT INTO "btc_fee_estimate" ("blockchain", "estimates", "mempool_histogram", "relay_fee_rate", "synced_at")
+       VALUES ($1, $2, $3, $4, now())
+       ON CONFLICT ("blockchain") DO UPDATE SET "estimates" = $2, "mempool_histogram" = $3, "relay_fee_rate" = $4,
+         "synced_at" = now()`,
+      [this.blockchain, JSON.stringify(estimates), histogram === null ? null : JSON.stringify(histogram), relayFeeRate],
     );
   }
 
