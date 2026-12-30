@@ -1,0 +1,160 @@
+import { readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { IncomingMessage, Server, ServerResponse, createServer } from 'node:http';
+import { EVM_NETWORKS, EVM_NETWORK_IDS, EvmNetworkId } from '../../src/evm/evm-networks';
+import { ChainState, LostAnswer, NodeError, SimulatedChain, emptyState } from './chain';
+import { answer } from './rpc';
+
+const MAX_BODY_BYTES = 1024 * 1024;
+
+type States = Record<EvmNetworkId, ChainState>;
+
+export type SimulatorOptions = {
+  /** The file that keeps the chains over a restart; without it they live in memory. */
+  storage?: string;
+  /** For tests: the clock stands still and blocks are mined by `chain(...).mine()`. */
+  manual?: boolean;
+  now?: () => number;
+};
+
+/** What a test lets the next request of a network get instead of its answer. */
+export type Failure = 'noAnswer' | { status: number; body?: string };
+
+const BIG = /^bigint:(\d+)$/;
+
+const encode = (states: States): string =>
+  JSON.stringify(states, (_key, value) => (typeof value === 'bigint' ? `bigint:${value}` : value));
+
+const decode = (text: string): States =>
+  JSON.parse(text, (_key, value) => {
+    const match = typeof value === 'string' ? BIG.exec(value) : null;
+    return match ? BigInt(match[1]) : value;
+  });
+
+/**
+ * The EVM simulator (docs/evm-foundation.md, section 5): JSON-RPC over HTTP, one path per network
+ * (`POST /<network id>`), without a key, and `GET /health`. It connects to nothing.
+ */
+export class EvmSimulator {
+  /** Every request that reached a chain, for the tests. */
+  readonly requests: { network: EvmNetworkId; method: string; params: any[]; headers: IncomingMessage['headers'] }[] =
+    [];
+  private readonly states: States;
+  private readonly chains: Readonly<Record<EvmNetworkId, SimulatedChain>>;
+  private readonly failures: { network: EvmNetworkId; failure: Failure }[] = [];
+  private readonly server: Server;
+  private saved = '';
+
+  constructor(private readonly options: SimulatorOptions = {}) {
+    this.states = this.load();
+    this.chains = Object.fromEntries(
+      EVM_NETWORK_IDS.map((id) => [id, new SimulatedChain(EVM_NETWORKS[id], this.states[id], options)]),
+    ) as Record<EvmNetworkId, SimulatedChain>;
+    this.server = createServer((request, response) => {
+      this.handle(request, response).catch(() => request.destroy());
+    });
+  }
+
+  chain(network: EvmNetworkId): SimulatedChain {
+    return this.chains[network];
+  }
+
+  failNext(network: EvmNetworkId, failure: Failure): void {
+    this.failures.push({ network, failure });
+  }
+
+  /** Listens and returns the port; 0 takes a free one. */
+  listen(port: number, host: string): Promise<number> {
+    return new Promise((resolve, reject) => {
+      this.server.once('error', reject);
+      this.server.listen(port, host, () => resolve((this.server.address() as { port: number }).port));
+    });
+  }
+
+  close(): Promise<void> {
+    return new Promise((resolve) => {
+      this.server.close(() => resolve());
+      this.server.closeAllConnections();
+    });
+  }
+
+  private async handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
+    const path = (request.url ?? '/').slice(1);
+    if (request.method === 'GET' && path === 'health') {
+      this.send(response, 200, { status: 'ok' });
+      return;
+    }
+    const network = EVM_NETWORK_IDS.find((id) => id === path);
+    if (request.method !== 'POST' || !network) {
+      this.send(response, 404, { error: 'not found' });
+      return;
+    }
+    const chunks: Buffer[] = [];
+    let size = 0;
+    for await (const chunk of request) {
+      size += chunk.length;
+      if (size > MAX_BODY_BYTES) {
+        this.send(response, 413, { error: 'too large' });
+        return;
+      }
+      chunks.push(chunk);
+    }
+    const { id, method, params } = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    this.requests.push({ network, method, params, headers: request.headers });
+    const at = this.failures.findIndex((entry) => entry.network === network);
+    if (at >= 0) {
+      const [{ failure }] = this.failures.splice(at, 1);
+      if (failure === 'noAnswer') {
+        request.destroy();
+      } else {
+        response.writeHead(failure.status, { 'content-type': 'application/json' }).end(failure.body ?? '');
+      }
+      return;
+    }
+    try {
+      const result = answer(this.chains[network], method, params);
+      this.save();
+      this.send(response, 200, { jsonrpc: '2.0', id, result });
+    } catch (error) {
+      this.save();
+      if (error instanceof LostAnswer) {
+        request.destroy();
+        return;
+      }
+      const { code, message } = error instanceof NodeError ? error : { code: -32602, message: 'invalid params' };
+      this.send(response, 200, { jsonrpc: '2.0', id, error: { code, message } });
+    }
+  }
+
+  private send(response: ServerResponse, status: number, body: unknown): void {
+    response.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(body));
+  }
+
+  private load(): States {
+    const empty = Object.fromEntries(EVM_NETWORK_IDS.map((id) => [id, emptyState()])) as States;
+    if (!this.options.storage) {
+      return empty;
+    }
+    try {
+      return { ...empty, ...decode(readFileSync(this.options.storage, 'utf8')) };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        return empty;
+      }
+      throw error;
+    }
+  }
+
+  /** Writes the file beside and renames it, so a stop in between never leaves half of it. */
+  private save(): void {
+    const { storage } = this.options;
+    if (!storage) {
+      return;
+    }
+    const text = encode(this.states);
+    if (text !== this.saved) {
+      writeFileSync(`${storage}.tmp`, text);
+      renameSync(`${storage}.tmp`, storage);
+      this.saved = text;
+    }
+  }
+}
