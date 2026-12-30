@@ -613,7 +613,25 @@ function cases(context: Context): Case[] {
         destination: DESTINATION,
         amount: '40000',
         feeRateSatPerVb: 2,
-        // With a swap through DFX, so the check that its target is offered runs (storeSwapAssets).
+      },
+    },
+    {
+      route: `POST ${bitcoinRoute}/prepare`,
+      label: 'prepare a payment of a swap',
+      // A swap is paid on a production network only: the check that its target is offered runs (storeSwapAssets) and
+      // passes, then the prepare finds no synced tip of Bitcoin here.
+      status: 503,
+      code: 'ChainSyncStale',
+      featureOff: 'customFeeRate',
+      method: 'POST',
+      path: '/v1/wallet/bitcoin/Bitcoin/prepare',
+      session: true,
+      json: {
+        addresses: [p2wpkh(1, MAINNET_PARAMS)],
+        changeAddress: p2wpkh(2, MAINNET_PARAMS),
+        destination: p2wpkh(3, MAINNET_PARAMS),
+        amount: '40000',
+        feeRateSatPerVb: 2,
         swap: { orderUid: 'Q0000000000000201', targetAssetId: 'Spark:BTC', targetAmount: '0.00039' },
       },
     },

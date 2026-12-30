@@ -1315,14 +1315,18 @@ again.
   that comes during a match waits for it and then marks the account due. While either feature is off, the match does
   not read the movements and the history is the same as without them.
 - **Swaps.** While the feature `dfxSwap` is on, a match also reads the swap an outgoing Bitcoin payment or a Spark send
-  names (`btc_outgoing_transaction.swap`, `spark_send_request.swap`), the payment hash of the Lightning payments, and
+  names (`btc_outgoing_transaction.swap`, `spark_send_request.swap`), the other versions of such a Bitcoin payment (its
+  speed-ups in the outbox), the payment hash of the Lightning payments, and
   the identity key of the account's Spark wallet (`spark_session`), and makes one entry of each swap and the payments DFX
-  names for it (README.md, "A swap in the history"); the order a payment names joins nothing. `wallet_history_entry`
+  names for it (README.md, "A swap in the history"); a Lightning or Spark payment is joined only once it is completed, and
+  the order a payment names joins nothing. `wallet_history_entry`
   always holds the history without the feature. Where the history with the swaps differs, the match stores it whole in
   `wallet_history_swap_entry`, in the same transaction, and wallet-api reads the one its own switch says. An account is then also due when a Spark send with a swap was written after the last match, so the
   entry does not wait for the next change of the payment. While it is off, none of this is read and the history is the
   same as without it; `dfx.links` stores the order of a DFX transaction (`dfx_transaction.order_uid`) whatever the
-  switch says.
+  switch says. The checks of the new columns of migration `1799512000000-DfxSwap` are `NOT VALID`: they hold for every
+  new row. A later migration can validate them (`VALIDATE CONSTRAINT`) when it is deployed alone; together with others it
+  would read the live tables under their locks, because all pending migrations run in one transaction.
 - **Backlog.** A run matches at most 50 accounts (`MATCH_BATCH`). Accounts due for a change come before the periodic
   rematches, so a backlog of those never delays a change; with more accounts due than a run matches, the job runs
   again right after a run that matched at least one account instead of waiting for its interval. A run in which every

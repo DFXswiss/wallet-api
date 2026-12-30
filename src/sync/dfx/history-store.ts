@@ -35,6 +35,7 @@ type ChainRow = {
   synced_at: Date;
   sale: unknown;
   swap?: unknown;
+  versions?: string[] | null;
 };
 
 type DfxTransactionRow = {
@@ -359,7 +360,8 @@ export class HistoryStore {
   /**
    * The account's chain transactions, each with the sale the account named for it (README.md "Sales": the `sale` of its
    * outbox row, a payment of a DFX sale or a speed-up of one), or none, and while `dfxSwap` is on with the swap it named
-   * (README.md "Swap") the same way.
+   * (README.md "Swap") the same way and the other versions of that payment: every outbox row of the same payment (the
+   * payment or a row that replaces it) with a swap, so its speed-ups and never its cancellation, which carries none.
    */
   private async chainTransactions(tx: Queryable, walletAccountId: string): Promise<ChainTx[]> {
     const swapColumn = this.swap
@@ -367,7 +369,14 @@ export class HistoryStore {
          (SELECT o."swap" FROM "btc_outgoing_transaction" o
           WHERE o."blockchain" = x."blockchain" AND o."txid" = x."txid" AND o."wallet_account_id" = $1
             AND o."swap" IS NOT NULL
-          ORDER BY o."created_at" LIMIT 1) AS "swap"`
+          ORDER BY o."created_at" LIMIT 1) AS "swap",
+         (SELECT array_agg(DISTINCT v."txid"::text) FROM "btc_outgoing_transaction" o
+          JOIN "btc_outgoing_transaction" v ON v."blockchain" = o."blockchain"
+            AND v."wallet_account_id" = o."wallet_account_id" AND v."txid" <> o."txid"
+            AND (v."txid" = COALESCE(o."replaces_txid", o."txid")
+              OR v."replaces_txid" = COALESCE(o."replaces_txid", o."txid"))
+          WHERE o."blockchain" = x."blockchain" AND o."txid" = x."txid" AND o."wallet_account_id" = $1
+            AND o."swap" IS NOT NULL AND v."swap" IS NOT NULL) AS "versions"`
       : '';
     const rows = await tx.query<ChainRow>(
       `SELECT x."blockchain", x."txid", sum(x."received")::text AS "received", sum(x."sent")::text AS "sent",
@@ -393,7 +402,7 @@ export class HistoryStore {
       blockTime: row.block_time,
       seenAt: row.synced_at,
       sale: storedSale(row.sale),
-      ...(this.swap ? { swap: storedSwap(row.swap) } : {}),
+      ...(this.swap ? { swap: storedSwap(row.swap), versions: row.versions ?? [] } : {}),
     }));
   }
 
@@ -461,12 +470,15 @@ export class HistoryStore {
         ['wallet_history_swap_entry', swapEntries],
         ['wallet_history_entry', entries],
       ] as const) {
+        // Only the history with the swaps has entries with joined payments.
+        const [joined, value] =
+          table === 'wallet_history_swap_entry' ? [', "joined"', `, COALESCE(e."joined", '{}')`] : ['', ''];
         await tx.query(`DELETE FROM "${table}" WHERE "wallet_account_id" = $1`, [walletAccountId]);
         await tx.query(
-          `INSERT INTO "${table}" ("wallet_account_id", "id", "kind", "state", "time", "entry", "detail", "dfx_uid")
-           SELECT $1, e."id", e."kind", e."state", e."time", e."entry", e."detail", e."dfxUid"
+          `INSERT INTO "${table}" ("wallet_account_id", "id", "kind", "state", "time", "entry", "detail", "dfx_uid"${joined})
+           SELECT $1, e."id", e."kind", e."state", e."time", e."entry", e."detail", e."dfxUid"${value}
            FROM jsonb_to_recordset($2::jsonb) AS e("id" text, "kind" text, "state" text, "time" timestamptz,
-             "entry" jsonb, "detail" jsonb, "dfxUid" text)`,
+             "entry" jsonb, "detail" jsonb, "dfxUid" text, "joined" text[])`,
           [walletAccountId, JSON.stringify(rows)],
         );
       }

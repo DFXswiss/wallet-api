@@ -90,7 +90,11 @@ describe('migration DfxSwap1799512000000', () => {
          WHERE "table_schema" = current_schema() AND "table_name" = $1 ORDER BY "ordinal_position"`,
         [table],
       );
-    expect(await shape('wallet_history_swap_entry')).toEqual(await shape('wallet_history_entry'));
+    // And the ids of the payments of the Spark wallet each entry holds.
+    expect(await shape('wallet_history_swap_entry')).toEqual([
+      ...(await shape('wallet_history_entry')),
+      { column_name: 'joined', data_type: 'ARRAY', is_nullable: 'NO', column_default: `'{}'::text[]` },
+    ]);
     const insert = (id: string, kind: string) =>
       source.query(
         `INSERT INTO "wallet_history_swap_entry" ("wallet_account_id", "id", "kind", "state", "time", "entry", "detail")

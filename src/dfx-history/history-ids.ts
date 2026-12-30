@@ -87,11 +87,20 @@ export class HistoryIds {
   /**
    * The id among the stored entries ({@link historyEntries}) of the entry an opaque id of the account names, or
    * undefined for an unknown id. A chain transaction that is part of a DFX entry (or of an entry of the fiat balance)
-   * has no entry of its own: its id names the entry that holds it. A known id without an entry (a transaction the sync
-   * service has not matched yet) answers its key, which no entry has.
+   * has no entry of its own: its id names the entry that holds it. So does the id of a payment of the Spark wallet that
+   * became part of a swap (`joined`, only while the feature `dfxSwap` is on: without it every payment has its own entry).
+   * A known id without an entry (a transaction the sync service has not matched yet) answers its key, which no entry has.
    */
   async entryId(walletAccountId: string, id: string): Promise<string | undefined> {
     const key = await this.key(walletAccountId, id);
+    if (key?.startsWith('s-') && this.features.isEnabled('dfxSwap')) {
+      const [swap]: { id: string }[] = await this.db.query(
+        `SELECT "id" FROM "wallet_history_swap_entry" WHERE "wallet_account_id" = $1 AND $2 = ANY("joined")
+         ORDER BY "time" DESC, "id" DESC LIMIT 1`,
+        [walletAccountId, key],
+      );
+      return swap?.id ?? key;
+    }
     const chain = key === undefined ? null : /^c-([A-Za-z0-9_]+)-([A-Za-z0-9_-]+)$/.exec(key);
     if (!chain) {
       return key;

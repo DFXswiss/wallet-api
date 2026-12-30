@@ -2,6 +2,7 @@ import { DataSource } from 'typeorm';
 import { decodeSparkAddress } from '../../../src/addresses/spark-address';
 import { SYNC_ROLE } from '../../../src/database/database-roles';
 import { DfxHistoryStore } from '../../../src/dfx-history/dfx-history.store';
+import { HistoryIds } from '../../../src/dfx-history/history-ids';
 import { historyEntries } from '../../../src/dfx-history/history-source';
 import { SyncDatabase } from '../../../src/sync/database';
 import { matchJob } from '../../../src/sync/dfx/dfx-module';
@@ -230,9 +231,43 @@ describe.each(ACCOUNTS)('swaps in the merged history on the database (%s account
       ],
     ]);
     expect(joined[1].detail).toMatchObject({ spark: { paymentId: TRANSFER } });
+    // The opaque id the app holds of a payment keeps answering the swap it became part of (README.md "History ids").
+    expect(
+      await source.query(
+        `SELECT "id", "joined" FROM "wallet_history_swap_entry" WHERE "wallet_account_id" = $1 ORDER BY "id"`,
+        [account],
+      ),
+    ).toEqual([
+      { id: 'd-S1', joined: [sparkEntryId('ln-1')] },
+      { id: 'd-S2', joined: [sparkEntryId(TRANSFER)] },
+    ]);
+    const ids = new HistoryIds(source, featuresWith({ opaqueHistoryIds: true, dfxSwap: true }));
+    const key = sparkEntryId('ln-1');
+    expect(await ids.entryId(account, (await ids.ids(account, [key])).get(key) as string)).toBe('d-S1');
     // Off: a swap is matched by its chain transaction only, and every payment of the Spark wallet is its own entry.
     expect((await read(false)).map(({ entry }) => entry.kind).sort()).toEqual(['receive', 'send', 'swap']);
     expect((await kinds(off())).map(([, kind]) => kind).sort()).toEqual(['receive', 'send', 'swap']);
+  });
+
+  it('reads the other versions of a payment of a swap: the payment and its speed-ups, never its cancellation', async () => {
+    const insert = (txid: string, kind: string, swap: object | null) =>
+      source.query(
+        `INSERT INTO "btc_outgoing_transaction" ("blockchain", "txid", "wallet_account_id", "raw_hex", "inputs", "amount",
+           "fee", "destination", "swap", "replaces_txid", "replacement_kind")
+         VALUES ('BitcoinRegtest', $1, $2, '00', '[]', 26000, 43, 'bcrt1qdfxdeposit', $3, $4, $5)`,
+        [txid, account, swap && JSON.stringify(swap), TXID(0x51), kind],
+      );
+    await insert(TXID(0x61), 'speedUp', TO_SPARK);
+    await insert(TXID(0x62), 'cancel', null);
+    const seen: unknown[] = [];
+    for (const store of [on(), off()]) {
+      await store.rematch(account, (chain) => {
+        seen.push(chain.map((tx) => [tx.txId, tx.versions]));
+        return { entries: [], fingerprint: `versions-${seen.length}` };
+      });
+    }
+    expect(seen).toEqual([[[TXID(0x51), [TXID(0x61)]]], [[TXID(0x51), undefined]]]);
+    await source.query(`DELETE FROM "btc_outgoing_transaction" WHERE "replaces_txid" IS NOT NULL`);
   });
 
   it('is due again once the send of a swap names its payment, only while the feature is on', async () => {

@@ -1,3 +1,6 @@
+/** The columns both stored histories have; the one with the swaps has `joined` besides (src/dfx-history/history-ids.ts). */
+const COLUMNS = '"wallet_account_id", "id", "kind", "state", "time", "entry", "detail", "dfx_uid"';
+
 /**
  * SQL: the stored entries of the account `$1` that every reader of the merged history answers (README.md, "Swap").
  *
@@ -12,9 +15,9 @@
  */
 export function historyEntries(swaps: boolean, page = 'true'): string {
   return swaps
-    ? `((SELECT * FROM "wallet_history_swap_entry" WHERE "wallet_account_id" = $1 AND ${page})
+    ? `((SELECT ${COLUMNS} FROM "wallet_history_swap_entry" WHERE "wallet_account_id" = $1 AND ${page})
         UNION ALL
-        (SELECT * FROM "wallet_history_entry" WHERE "wallet_account_id" = $1 AND NOT EXISTS (
+        (SELECT ${COLUMNS} FROM "wallet_history_entry" WHERE "wallet_account_id" = $1 AND NOT EXISTS (
           SELECT 1 FROM "wallet_history_swap_entry" WHERE "wallet_account_id" = $1) AND ${page}))`
     : '"wallet_history_entry"';
 }

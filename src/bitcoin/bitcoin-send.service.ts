@@ -35,6 +35,7 @@ import {
 import { cancellationState, cancelRefusal, replacementFee, vsizeOf } from './bitcoin-cancel';
 import type { SwapTargets } from '../swap/payment-swap';
 import { PaymentSwap, assertSwapOffered, parsePaymentSwap, storedSwap } from '../swap/payment-swap';
+import { SWAP_NETWORKS } from '../swap/swap-networks';
 import { SwapService } from '../swap/swap.service';
 import { BitcoinSale, parseSale, storedSale } from './bitcoin-sale';
 import type { HistoryView, UtxoView } from './account-view';
@@ -539,8 +540,9 @@ export class BitcoinSendService {
     const amount = parseAmount(dto.amount);
     // The DFX sale the payment pays (README.md "Sales"), checked before anything is read: 400 `SaleInvalid`.
     const sale = parseSale(dto.sale);
-    // The swap through DFX the payment pays (README.md "Swap"): 400 `SwapInvalid`, also together with a sale.
-    if (dto.swap !== undefined && sale) {
+    // The swap through DFX the payment pays (README.md "Swap"): 400 `SwapInvalid`, also together with a sale and on a
+    // network no swap goes through, so never on a test network.
+    if (dto.swap !== undefined && (sale || !SWAP_NETWORKS.has(blockchain))) {
       throw walletError(400, 'SwapInvalid');
     }
     const swap = dto.swap === undefined ? undefined : parsePaymentSwap(dto.swap, `${blockchain}:BTC`);
