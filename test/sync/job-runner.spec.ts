@@ -53,6 +53,19 @@ describe('JobRunner', () => {
     expect(timers.size).toBe(0);
   });
 
+  it('shows how many series a run left out, and that a later one left none', async () => {
+    let leftOut = 5;
+    const run = async () => ({ leftOut });
+    const { runner, metrics, timers } = setup([{ name: 'history', intervalMs: 100, run }]);
+    runner.start();
+    await timers.fire();
+    expect(metrics.get('wallet_sync_job_left_out_series', { job: 'history' })).toBe(5);
+    leftOut = 0;
+    await timers.fire();
+    expect(metrics.get('wallet_sync_job_left_out_series', { job: 'history' })).toBe(0);
+    await runner.stop();
+  });
+
   it('records a failure and keeps running', async () => {
     let calls = 0;
     const { runner, db, metrics, log, timers } = setup([

@@ -44,12 +44,13 @@ A check requires exactly the columns of the row's `source`. Rows with the same `
 
 ### Market
 
-One id per asset, that of the main listing at CoinGecko, also when the provider lists a bridged form separately:
+One id per asset, that of the main listing at CoinGecko, also when the provider lists a bridged form separately. A coin
+that exists only as a bridged form takes the price of one named listing on every network: `USDC.e` that of the bridged
+USDC of the Polygon PoS bridge, `USDbC` that of the bridged USD Coin on Base. The ids:
 
 - Coins: `BTC` bitcoin, `ETH` ethereum, `BNB` binancecoin, `POL` polygon-ecosystem-token.
 - Stablecoins and gold: `USDC` usd-coin, `USDC.e` bridged-usdc-polygon-pos-bridge, `USDbC` bridged-usd-coin-base,
-  `USDT` tether, `EURC` euro-coin, `EURS` stasis-eurs, `ZCHF` frankencoin, `dEURO` decentralized-euro, `XAUt`
-  tether-gold.
+  `USDT` tether, `EURC` euro-coin, `EURS` stasis-eurs, `ZCHF` frankencoin, `XAUt` tether-gold.
 - Wrapped Bitcoin, each an asset of its own: `WBTC` wrapped-bitcoin, `BTCB` binance-bitcoin, `BBTC`
   binance-wrapped-btc, `kBTC` kraken-wrapped-btc.
 - Tokens: `1INCH` 1inch, `AAVE` aave, `APE` apecoin, `ARB` arbitrum, `AXS` axie-infinity, `BAT` basic-attention-token,
@@ -57,7 +58,8 @@ One id per asset, that of the main listing at CoinGecko, also when the provider 
   `MANA` decentraland, `MKR` maker, `ONDO` ondo-finance, `QNT` quant-network, `RPL` rocket-pool, `SAND` the-sandbox,
   `SNX` havven, `SUSHI` sushi, `UNI` uniswap.
 
-`DGC` and `DSC` have no source: the provider lists other coins under these symbols, and none for the contracts DFX lists.
+Three assets have no source. `dEURO`: the provider has no history of it, and its last price is months old. `DGC` and
+`DSC`: the provider lists other coins under these symbols, and none for the contracts DFX lists.
 
 ### Contract
 
@@ -75,18 +77,25 @@ as one franc and one dEURO never as one euro. Without equity or shares the contr
 
 - `price-quotes`, every 30 s: one `simple/price` request with the ids of every market source and the three currencies.
   Each price is stored with its own source time and extends the series of its asset. An asset that is missing from the
-  answer, or malformed in it, keeps its row, which grows old; it is logged and stops no other. The job itself fails only
-  without a price of Bitcoin.
+  answer, or malformed in it, keeps its row, which grows old, and so does a single currency without a price; it is logged
+  and stops no other. The job itself fails only without a price of Bitcoin, of which a `null` in any currency counts as
+  malformed.
 - `price-history-<period>`, every 10 min: fills the holes of each series (sync-service.md, "Prices"), Bitcoin first,
-  then the assets by key. The series of Bitcoin are asked for as before. For another asset, an empty series or a stale
-  end that the source had no points for is asked for again after a day, and a failed request after an hour.
+  then the assets by key. The state of the job is that of Bitcoin; the failures of other assets are logged. When a
+  series is asked for again:
+
+| Answer of the source                                  | Bitcoin      | Another asset                                     |
+| ----------------------------------------------------- | ------------ | ------------------------------------------------- |
+| no points for an empty series or a stale end          | after 10 min | after a day                                       |
+| a failed request                                      | after 10 min | after 1 h, then 2 h, 4 h, and every 6 h           |
+| no such coin (404, also through the proxy as its 502) | after 10 min | no series of the coin before a restart, one entry |
 
 `WALLET_PRICE_URL` and `WALLET_PRICE_HISTORY_URL` name Bitcoin. The jobs replace the value of `ids` in the first and the
 path segment `/coins/bitcoin/` in the second by the coins they ask for. When one of the two is missing, they ask for
 Bitcoin alone.
 
 `price_tick` keeps every price of Bitcoin, which the receipts read, and the first price of each hour of every other
-asset: about 2,700 rows a day for 37 assets.
+asset: about 2,600 rows a day for 36 assets.
 
 The `portfolio` job reads only the prices its holdings use (`btc`, `eur`, `chf`), so a price of another asset makes no
 account due.
@@ -97,11 +106,21 @@ The number of requests depends on the list of assets, never on customers or on c
 
 - Current prices: 2 requests a minute, 2,880 a day, as for Bitcoin alone. The 60 s cache of the pricing proxy passes on
   at most about half of them.
-- History: at most 10 requests a minute and 1,000 a UTC day over all periods and assets (`HistoryBudget`). 100 of the
-  day are kept for Bitcoin. `price_request_day` counts the day, so a restart does not start it again. A job that the
-  minute stopped runs again after a minute; one that the day stopped waits for the next day.
-- The first fill of 38 market assets is 38 × 3 currencies × 5 periods = 570 requests, about one hour. After that only
-  holes are asked for.
+- History of the assets other than Bitcoin: together at most 10 requests in any minute and 1,000 a UTC day
+  (`history-budget.ts`), failed ones included. `price_request_day` counts both, so a restart starts neither again.
+- History of Bitcoin: outside this budget, so no other asset can keep a hole of it open. Each of its 15 series is asked
+  for at most once in 10 minutes and once more after a restart, and only while it has a hole: at most 2,160 requests a
+  day, reached only while the source fails or lacks points all day.
+- The bound of the history is therefore 3,160 requests a day. With at most 1,440 requests a day for the current prices
+  behind the cache of the proxy, that is 4,600 a day and 138,000 in 30 days at the provider. While the source answers,
+  the history needs only the holes of a stop or of a new asset.
+- The first fill is 37 market assets × 3 currencies × 5 periods = 555 requests, 540 of them within the budget: about one
+  hour.
+
+A run that the budget stops leaves out the due series that remain. It writes one log entry with the limit and the number
+of assets and series, and its result has the number of series (`leftOut`, the metric
+`wallet_sync_job_left_out_series`). After the limit of the minute the job runs again a minute later; after that of the
+day the series wait for the next UTC day.
 
 ## Simulator
 
@@ -187,15 +206,19 @@ error with `no-store`.
 - `change` runs from the first to the last stored point of the period; `percent` has 2 decimals. `wholePeriod` is false
   when the history starts later than the period, by more than a fiftieth of it. `change` is null with fewer than two
   points. It is the change of the price, not a profit or loss of the customer.
-- `state` and `reason` are those of the history: `stale` by the limits of the periods (`PERIOD_FRESH_MS`), `unknown`
-  with `no_source` or `not_synced` without points. `simulated` follows the stored current price.
-- Caching and `Last-Modified` are those of `GET /v1/wallet/prices/btc/history`.
+- `state` and `reason` are those of the history: `unknown` with `no_source` or `not_synced` without points, else `stale`
+  or `known`. It is `stale` once its newest point was written longer ago than the limit of the period
+  (`PERIOD_FRESH_MS`), or once the source time of the current price is more than 1 hour old, the limit of the price
+  route: the history of an asset whose price is `stale` by its source time or `outdated` is never `known`.
+- `simulated` follows the stored current price.
+- A known history is sent with `Cache-Control: public, max-age=<seconds>`, what is left of the shorter of the two limits,
+  any other with `no-cache`. `Last-Modified` is the write time of the newest point.
 - Errors: 400 `CurrencyInvalid` and 400 `PeriodInvalid`, checked before the asset, and 404 `AssetNotFound`.
 
 ### Bitcoin routes
 
 `GET /v1/wallet/prices`, `GET /v1/wallet/prices/btc/history` and `GET /v1/wallet/prices/btc/value` read the same rows as
-the routes above; README.md describes them.
+the routes above, with limits of their own that do not look at the source time; README.md describes them.
 
 ### Response times
 

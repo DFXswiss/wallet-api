@@ -2,8 +2,11 @@ import { JobStateStore } from './job-state.store';
 import { SyncLogger } from './logger';
 import { SyncMetrics } from './metrics';
 
-/** What a run reports: the lag of the data it keeps, in seconds, when the job knows it. */
-export type JobResult = { lagSeconds?: number } | void;
+/**
+ * What a run reports: the lag of the data it keeps, in seconds, when the job knows it, and how many series it left out
+ * although they were due, for a job that has a budget.
+ */
+export type JobResult = { lagSeconds?: number; leftOut?: number } | void;
 
 export type SyncJob = {
   /** Unique name, the key of `sync_job_state`. */
@@ -147,6 +150,10 @@ export class JobRunner {
       );
       if (lagSeconds !== null) {
         this.metrics.set('wallet_sync_job_lag_seconds', 'Lag of the data a sync job keeps.', { job: name }, lagSeconds);
+      }
+      if (result && typeof result.leftOut === 'number') {
+        const help = 'Due series that the last successful run of a sync job left out.';
+        this.metrics.set('wallet_sync_job_left_out_series', help, { job: name }, result.leftOut);
       }
       await this.state
         .recordSuccess(name, lagSeconds)

@@ -1,6 +1,6 @@
 import { SyncDatabase } from '../../src/sync/database';
-import { HttpJsonClient, SYNC_USER_AGENT, discard } from '../../src/sync/prices/http-json';
-import { BudgetAnswer, HistoryBudget, RequestBudget, UNLIMITED } from '../../src/sync/prices/history-budget';
+import { CoinNotFoundError, HttpJsonClient, SYNC_USER_AGENT, discard } from '../../src/sync/prices/http-json';
+import { BudgetAnswer, RequestBudget, UNLIMITED, historyBudget } from '../../src/sync/prices/history-budget';
 import {
   PriceAccess,
   checkPriceUrl,
@@ -24,9 +24,10 @@ import {
   seriesHoles,
   stepOf,
 } from '../../src/sync/prices/price-series';
-import { PriceSource, PriceWriter } from '../../src/sync/prices/price-writer';
+import { PRICE_REQUEST_ADVISORY_LOCK, PriceSource, PriceWriter } from '../../src/sync/prices/price-writer';
 import {
   BUDGET_RETRY_MS,
+  FAILED_RETRY_MAX_MS,
   FAILED_RETRY_MS,
   HISTORY_DAYS,
   HISTORY_INTERVAL_MS,
@@ -264,18 +265,25 @@ describe('price parsers', () => {
         { currency: 'usd', price: 90_000 },
       ],
       sourceTime: new Date(1_764_288_000_000),
+      missing: [],
     });
-    expect(parseSimplePrice({ bitcoin: { chf: 9 }, ethereum: { chf: null, usd: 1.5 } }, 'ethereum')).toEqual({
+  });
+
+  it('takes a null as a missing price only for a coin that may have none', () => {
+    const body = { ethereum: { chf: null, usd: 1.5 } };
+    expect(parseSimplePrice(body, 'ethereum', true)).toEqual({
       quotes: [{ currency: 'usd', price: 1.5 }],
       sourceTime: null,
+      missing: ['chf', 'eur'],
     });
+    expect(() => parseSimplePrice(body, 'ethereum')).toThrow('malformed price answer');
+    expect(parseSimplePrice({ ethereum: { chf: null, last_updated_at: null } }, 'ethereum', true)).toBeNull();
   });
 
   it.each<[string, unknown]>([
     ['no entry of the coin', { ethereum: { chf: 1 } }],
     ['an empty entry', { bitcoin: {} }],
     ['no wallet currency', { bitcoin: { gbp: 1 } }],
-    ['only null prices', { bitcoin: { chf: null, last_updated_at: null } }],
   ])('answers null for an answer with %s', (_case, body) => {
     expect(parseSimplePrice(body, 'bitcoin')).toBeNull();
   });
@@ -385,6 +393,21 @@ describe('HttpJsonClient', () => {
     ['an answer above the limit', json(`"${'x'.repeat(200)}"`), 'answered more than 100 bytes'],
   ])('fails for %s', async (_case, response, message) => {
     await expect(new HttpJsonClient(async () => response).getJson(url, hosts, 100)).rejects.toThrow(message);
+  });
+
+  it.each<[string, number, string, boolean]>([
+    ['CoinGecko', 404, '{"error":"coin not found"}', true],
+    ['the price proxy', 502, '{"proxy_error":"upstream invalid","upstream_status":404}', true],
+    ['a wrong path', 404, '{"error":"not here"}', false],
+    ['the price proxy for a failing source', 502, '{"proxy_error":"upstream invalid","upstream_status":503}', false],
+    ['a gateway', 502, '<html>', false],
+    ['a gateway with no object', 502, 'null', false],
+    ['an error too large to read', 404, `{"error":"${'x'.repeat(5000)}"}`, false],
+  ])('tells whether the source has no such coin by the error of %s', async (_case, status, body, notFound) => {
+    const error = await new HttpJsonClient(async () => json(body, status)).getJson(url, hosts, 100).catch((e) => e);
+    expect(error).toBeInstanceOf(Error);
+    expect(error.message).toContain(`answered ${status}`);
+    expect(error instanceof CoinNotFoundError).toBe(notFound);
   });
 
   it('reads an empty JSON body as malformed, and fails when the request fails', async () => {
@@ -527,11 +550,18 @@ describe('PriceWriter', () => {
     expect(simulator.db.calls[0].params).toEqual(['btc', true]);
   });
 
-  it('counts a request only below the limit of the day', async () => {
-    const counted = writerWith(() => [{ count: 5 }]);
-    await expect(counted.writer.prices.countRequest(900)).resolves.toBe(true);
-    expect(counted.db.calls[0].params).toEqual([900]);
-    await expect(writerWith().writer.prices.countRequest(900)).resolves.toBe(false);
+  it.each([
+    ['granted', { day: 999, minute: 9 }],
+    ['day', { day: 1000, minute: 10 }],
+    ['minute', { day: 999, minute: 10 }],
+  ])('answers %s for a request after %j, and counts only a granted one', async (answer, used) => {
+    const { writer, tx, transaction } = writerWith((sql) => (sql.includes('AS "minute"') ? [used] : []));
+    await expect(writer.prices.takeRequest(1000, 10)).resolves.toBe(answer);
+    expect(transaction).toHaveBeenCalledTimes(1);
+    // The lock first: the jobs of the periods ask at the same time.
+    expect(tx.calls[0].params).toEqual([PRICE_REQUEST_ADVISORY_LOCK]);
+    const counted = tx.calls.filter((call) => call.sql.includes('INSERT INTO "price_request_day"'));
+    expect(counted).toHaveLength(answer === 'granted' ? 1 : 0);
   });
 
   it("takes a source time ahead of the database's clock as its now, for the price, the tick and the series", async () => {
@@ -727,7 +757,9 @@ describe('price jobs', () => {
 
   const BTC: PriceSource = { asset: 'btc', marketId: 'bitcoin', simulatedUsd: 88_000 };
   const ETH: PriceSource = { asset: 'ETH', marketId: 'ethereum', simulatedUsd: 3000 };
-  const DEURO: PriceSource = { asset: 'dEURO', marketId: 'decentralized-euro', simulatedUsd: 1.17 };
+  const GRT: PriceSource = { asset: 'GRT', marketId: 'the-graph', simulatedUsd: 0.06 };
+  /** One price in every currency of the wallet. */
+  const every = (price: number) => ({ chf: price, eur: price, usd: price });
 
   function setup(
     answer: (url: URL) => unknown,
@@ -799,6 +831,7 @@ describe('price jobs', () => {
 
   it.each([
     ['a malformed price', { bitcoin: { chf: -1 } }],
+    ['a null price', { bitcoin: { chf: 1, eur: null, usd: 3 } }],
     ['no price', {}],
   ])('stores nothing for %s of bitcoin and fails', async (_case, answer) => {
     const { writer, job } = setup(() => answer);
@@ -809,8 +842,8 @@ describe('price jobs', () => {
   it('asks for the prices of every asset in one request and stores each at its own time', async () => {
     const { client, writer, job, log } = setup(
       () => ({
-        ethereum: { usd: 3000, last_updated_at: NOW_S - 90 },
-        bitcoin: { usd: 88_000, last_updated_at: NOW_S - 10 },
+        ethereum: { ...every(3000), last_updated_at: NOW_S - 90 },
+        bitcoin: { ...every(88_000), last_updated_at: NOW_S - 10 },
       }),
       undefined,
       { sources: [BTC, ETH] },
@@ -820,31 +853,52 @@ describe('price jobs', () => {
     expect(client.getJson).toHaveBeenCalledTimes(1);
     expect(client.getJson.mock.calls[0][0].searchParams.get('ids')).toBe('bitcoin,ethereum');
     expect(writer.saveQuotes).toHaveBeenCalledTimes(1);
+    const quotes = (price: number) => ['chf', 'eur', 'usd'].map((currency) => ({ currency, price }));
     expect(writer.saveQuotes).toHaveBeenCalledWith([
-      { asset: 'btc', quotes: [{ currency: 'usd', price: 88_000 }], sourceTime: new Date(NOW - 10_000) },
-      { asset: 'ETH', quotes: [{ currency: 'usd', price: 3000 }], sourceTime: new Date(NOW - 90_000) },
+      { asset: 'btc', quotes: quotes(88_000), sourceTime: new Date(NOW - 10_000) },
+      { asset: 'ETH', quotes: quotes(3000), sourceTime: new Date(NOW - 90_000) },
     ]);
     expect(log.entries).toEqual([]);
   });
 
+  it('stores the prices of an asset that has none in one currency, and logs that once', async () => {
+    const answer = { bitcoin: every(88_000), ethereum: { ...every(3000), eur: null } };
+    const { writer, job, log } = setup(() => answer, undefined, { sources: [BTC, ETH] });
+    await job(QUOTE_JOB).run();
+    await job(QUOTE_JOB).run();
+    expect(writer.saveQuotes).toHaveBeenLastCalledWith([
+      expect.objectContaining({ asset: 'btc' }),
+      expect.objectContaining({
+        asset: 'ETH',
+        quotes: [
+          { currency: 'chf', price: 3000 },
+          { currency: 'usd', price: 3000 },
+        ],
+      }),
+    ]);
+    expect(log.entries.map((entry) => entry.fields)).toEqual([
+      { asset: 'ETH', error: 'the price source has no price in eur' },
+    ]);
+  });
+
   it('keeps the other prices when an asset has none or a malformed one, and logs each trouble once', async () => {
-    let answer: Record<string, unknown> = { bitcoin: { usd: 88_000 }, 'decentralized-euro': { usd: -1 } };
-    const { writer, job, log } = setup(() => answer, undefined, { sources: [BTC, ETH, DEURO] });
+    let answer: Record<string, unknown> = { bitcoin: every(88_000), 'the-graph': { usd: -1 } };
+    const { writer, job, log } = setup(() => answer, undefined, { sources: [BTC, ETH, GRT] });
     await job(QUOTE_JOB).run();
     await job(QUOTE_JOB).run();
     expect(writer.saveQuotes).toHaveBeenLastCalledWith([expect.objectContaining({ asset: 'btc' })]);
     expect(log.entries.map((entry) => entry.fields)).toEqual([
       { asset: 'ETH', error: 'the price source has no price' },
-      { asset: 'dEURO', error: 'malformed price answer' },
+      { asset: 'GRT', error: 'malformed price answer' },
     ]);
     // Once it has a price again, the next trouble is a new one.
-    answer = { bitcoin: { usd: 88_000 }, ethereum: { usd: 1 } };
+    answer = { bitcoin: every(88_000), ethereum: every(1) };
     await job(QUOTE_JOB).run();
-    answer = { bitcoin: { usd: 88_000 } };
+    answer = { bitcoin: every(88_000) };
     await job(QUOTE_JOB).run();
-    expect(log.entries.map((entry) => entry.fields.asset)).toEqual(['ETH', 'dEURO', 'dEURO', 'ETH']);
+    expect(log.entries.map((entry) => entry.fields.asset)).toEqual(['ETH', 'GRT', 'GRT', 'ETH']);
     // Bitcoin without a price fails the job, and the others are stored all the same.
-    answer = { ethereum: { usd: 2 } };
+    answer = { ethereum: every(2) };
     await expect(job(QUOTE_JOB).run()).rejects.toThrow('malformed price answer');
     expect(writer.saveQuotes).toHaveBeenLastCalledWith([expect.objectContaining({ asset: 'ETH' })]);
   });
@@ -864,7 +918,7 @@ describe('price jobs', () => {
       () => ({}),
       () => covered('1d', 289),
     );
-    await expect(job('price-history-1d').run()).resolves.toEqual({ lagSeconds: 0 });
+    await expect(job('price-history-1d').run()).resolves.toEqual({ lagSeconds: 0, leftOut: 0 });
     expect(client.getJson).not.toHaveBeenCalled();
     expect(writer.addPoints).not.toHaveBeenCalled();
     expect(writer.prune.mock.invocationCallOrder[0]).toBeLessThan(writer.series.mock.invocationCallOrder[0]);
@@ -882,12 +936,12 @@ describe('price jobs', () => {
       (currency) =>
         covered('1d', 289).map((point) => ({ ...point, time: point.time - (currency === 'eur' ? 1200 : 0) })),
     );
-    await expect(job('price-history-1d').run()).resolves.toEqual({ lagSeconds: 1200 });
+    await expect(job('price-history-1d').run()).resolves.toEqual({ lagSeconds: 1200, leftOut: 0 });
   });
 
   it('fills an empty series of every currency from the source and reports the lag of its newest point', async () => {
     const { client, writer, job } = setup(() => chart([NOW_S - 86_400 * 2, NOW_S - 86_400]));
-    await expect(job('price-history-all').run()).resolves.toEqual({ lagSeconds: 86_400 });
+    await expect(job('price-history-all').run()).resolves.toEqual({ lagSeconds: 86_400, leftOut: 0 });
     expect(client.getJson.mock.calls.map(([url]) => (url as URL).toString())).toEqual([
       'https://prices.example/api/v3/coins/bitcoin/market_chart?vs_currency=chf&days=max',
       'https://prices.example/api/v3/coins/bitcoin/market_chart?vs_currency=eur&days=max',
@@ -921,12 +975,15 @@ describe('price jobs', () => {
 
   it('asks again for a hole the source could not fill only once the hole changes', async () => {
     let stored = covered('1w', 100);
+    let now = NOW;
     const { client, job } = setup(
       () => chart([NOW_S - 3600]),
       () => stored,
+      { clock: () => now },
     );
     // The series starts 100 hours back; the week before stays open, the source has nothing older.
     await job('price-history-1w').run();
+    now += HISTORY_INTERVAL_MS;
     await job('price-history-1w').run();
     expect(client.getJson).toHaveBeenCalledTimes(3);
     stored = covered('1w', 101);
@@ -936,11 +993,14 @@ describe('price jobs', () => {
 
   it('asks for a stale end on every run, and prunes and reads the series again after a fill', async () => {
     const stale = covered('1d', 289).map((point) => ({ ...point, time: point.time - 1200 }));
+    let now = NOW;
     const { client, writer, job } = setup(
       () => chart([NOW_S - 600]),
       () => stale,
+      { clock: () => now },
     );
     await job('price-history-1d').run();
+    now += HISTORY_INTERVAL_MS;
     await job('price-history-1d').run();
     expect(client.getJson).toHaveBeenCalledTimes(6);
     expect(writer.addPoints).toHaveBeenLastCalledWith('btc', 'usd', '1d', [{ time: NOW_S - 600, price: 1 }], 300);
@@ -949,9 +1009,11 @@ describe('price jobs', () => {
   });
 
   it('reports no lag while no series holds a point, and asks again for it on the next run', async () => {
-    const { client, writer, job } = setup(() => chart([NOW_S]));
-    await expect(job('price-history-all').run()).resolves.toEqual({});
+    let now = NOW;
+    const { client, writer, job } = setup(() => chart([NOW_S]), undefined, { clock: () => now });
+    await expect(job('price-history-all').run()).resolves.toEqual({ leftOut: 0 });
     expect(writer.addPoints).toHaveBeenCalledWith('btc', 'chf', 'all', [], 86_400);
+    now += HISTORY_INTERVAL_MS;
     await job('price-history-all').run();
     expect(client.getJson).toHaveBeenCalledTimes(6);
     expect(['empty', 'after 1', 'before 1', '1-2'].map(isAskedEveryRun)).toEqual([true, true, false, false]);
@@ -990,15 +1052,15 @@ describe('price jobs', () => {
     const { client, job, log } = setup(
       (url) => (url.pathname.includes('bitcoin') ? chart([NOW_S - 600]) : { prices: [] }),
       (_currency, _period, asset) => (asset === 'btc' ? covered('1d', 289) : []),
-      { sources: [BTC, DEURO], clock: () => now },
+      { sources: [BTC, GRT], clock: () => now },
     );
-    await expect(job('price-history-1d').run()).resolves.toEqual({ lagSeconds: 0 });
+    await expect(job('price-history-1d').run()).resolves.toEqual({ lagSeconds: 0, leftOut: 0 });
     await job('price-history-1d').run();
     expect(client.getJson).toHaveBeenCalledTimes(3);
     now += UNFILLED_RETRY_MS;
     client.getJson.mockClear();
     await job('price-history-1d').run();
-    const coins = client.getJson.mock.calls.filter(([url]) => url.pathname.includes('decentralized-euro'));
+    const coins = client.getJson.mock.calls.filter(([url]) => url.pathname.includes('the-graph'));
     expect(coins).toHaveLength(3);
     expect(log.entries).toEqual([]);
   });
@@ -1007,16 +1069,16 @@ describe('price jobs', () => {
     let now = NOW;
     const { client, job, log } = setup(
       () => {
-        throw new Error('prices.example answered 404');
+        throw new Error('prices.example answered 500');
       },
       // A gap in the middle: such a hole is asked for again after a failure as well.
       (currency, _period, asset) =>
         covered('1w', 200).filter((_, index) => asset === 'btc' || currency !== 'usd' || index < 9 || index > 19),
       { sources: [BTC, ETH], clock: () => now },
     );
-    await expect(job('price-history-1w').run()).resolves.toEqual({ lagSeconds: 0 });
+    await expect(job('price-history-1w').run()).resolves.toEqual({ lagSeconds: 0, leftOut: 0 });
     expect(log.entries.map((entry) => entry.fields)).toEqual([
-      { asset: 'ETH', currency: 'usd', period: '1w', error: 'prices.example answered 404' },
+      { asset: 'ETH', currency: 'usd', period: '1w', error: 'prices.example answered 500' },
     ]);
     await job('price-history-1w').run();
     expect(client.getJson).toHaveBeenCalledTimes(1);
@@ -1025,27 +1087,152 @@ describe('price jobs', () => {
     expect(client.getJson).toHaveBeenCalledTimes(2);
   });
 
+  it('doubles the rest of a failing series up to six hours, and starts again after an answer', async () => {
+    let now = NOW;
+    let fails = true;
+    const { client, job } = setup(
+      () => {
+        if (fails) {
+          throw new Error('prices.example answered 503');
+        }
+        return { prices: [] };
+      },
+      undefined,
+      { sources: [ETH], clock: () => now },
+    );
+    /** Runs the job every ten minutes until it asks again; answers the hours since the last request. */
+    const restHours = async () => {
+      const [start, calls] = [now, client.getJson.mock.calls.length];
+      while (client.getJson.mock.calls.length === calls) {
+        now += HISTORY_INTERVAL_MS;
+        await job('price-history-1d').run();
+      }
+      return (now - start) / 3_600_000;
+    };
+    await job('price-history-1d').run();
+    const rests: number[] = [];
+    for (let index = 0; index < 5; index++) {
+      rests.push(await restHours());
+    }
+    expect(rests).toEqual([1, 2, 4, 6, 6]);
+    expect(FAILED_RETRY_MAX_MS).toBe(6 * FAILED_RETRY_MS);
+    fails = false;
+    expect(await restHours()).toBe(6);
+    fails = true;
+    // The answer had no points, which counts as no failure: a day, and then an hour again.
+    expect(await restHours()).toBe(24);
+    expect(await restHours()).toBe(1);
+  });
+
+  it('asks no more for a coin the source does not have, in no period, and logs it once', async () => {
+    let now = NOW;
+    let requests = 0;
+    let answerBoth: (value: void) => void = () => undefined;
+    const bothAsked = new Promise<void>((resolve) => (answerBoth = resolve));
+    const { client, job, log } = setup(
+      async () => {
+        requests += 1;
+        if (requests === 2) {
+          answerBoth();
+        }
+        await bothAsked;
+        throw new CoinNotFoundError('prices.example answered 404: coin not found');
+      },
+      undefined,
+      { sources: [GRT], clock: () => now },
+    );
+    // The jobs run at the same time, as in the sync service: both ask before either has its answer.
+    await Promise.all([job('price-history-1y').run(), job('price-history-all').run()]);
+    expect(client.getJson).toHaveBeenCalledTimes(2);
+    now += 30 * 86_400_000;
+    await job('price-history-1y').run();
+    await job('price-history-1d').run();
+    expect(client.getJson).toHaveBeenCalledTimes(2);
+    expect(log.entries.map((entry) => [entry.message, entry.fields])).toEqual([
+      [
+        'the price source has no history of an asset',
+        { asset: 'GRT', error: 'prices.example answered 404: coin not found' },
+      ],
+    ]);
+  });
+
+  it('fails for a Bitcoin the source does not have, and asks for it again', async () => {
+    let now = NOW;
+    const { client, job } = setup(
+      () => {
+        throw new CoinNotFoundError('prices.example answered 404: coin not found');
+      },
+      undefined,
+      { clock: () => now },
+    );
+    await expect(job('price-history-1d').run()).rejects.toThrow('coin not found');
+    now += HISTORY_INTERVAL_MS;
+    await expect(job('price-history-1d').run()).rejects.toThrow('coin not found');
+    expect(client.getJson).toHaveBeenCalledTimes(6);
+  });
+
   it.each<[BudgetAnswer, number]>([
     ['minute', 1],
     ['day', 0],
-  ])('sends no request the budget of the %s refuses, and comes back for the minute only', async (answer, retries) => {
-    const asked: boolean[] = [];
-    const budget: RequestBudget = {
-      take: async (bitcoin) => {
-        asked.push(bitcoin);
-        return asked.length > 4 ? answer : 'granted';
-      },
-    };
-    const { client, job, retry, writer } = setup(() => chart([NOW_S - 600]), undefined, {
-      sources: [BTC, ETH, DEURO],
-      budget,
+  ])('sends no request the budget of the %s refuses, and comes back for the minute only', async (by, retries) => {
+    const take = jest.fn(async (): Promise<BudgetAnswer> => (take.mock.calls.length > 1 ? by : 'granted'));
+    const { client, job, log, retry, writer } = setup(() => chart([NOW_S - 600]), undefined, {
+      sources: [BTC, ETH, GRT],
+      budget: { take },
     });
-    await job('price-history-1d').run();
-    // Bitcoin's three series and one of ETH; after the refusal no further one is asked for, and all are still pruned.
-    expect(asked).toEqual([true, true, true, false, false]);
+    // Five series of two assets are left out: the result says it, and one log entry.
+    await expect(job('price-history-1d').run()).resolves.toEqual({ leftOut: 5 });
+    expect(log.entries.map((entry) => entry.fields)).toEqual([{ period: '1d', budget: by, assets: 2, series: 5 }]);
+    // Bitcoin's three series need no grant; one of ETH has it; after the refusal none is asked for, all are pruned.
+    expect(take).toHaveBeenCalledTimes(2);
     expect(client.getJson).toHaveBeenCalledTimes(4);
-    expect(writer.prune).toHaveBeenCalledWith('dEURO', 'usd', '1d', NOW_S - 86_400, 900);
+    expect(writer.prune).toHaveBeenCalledWith('GRT', 'usd', '1d', NOW_S - 86_400, 900);
     expect(retry.mock.calls).toEqual(Array(retries).fill(['price-history-1d']));
+  });
+
+  it('fills the series of Bitcoin after an outage that used up the budget of the other assets', async () => {
+    let now = NOW;
+    let down = true;
+    const take = jest.fn(async (): Promise<BudgetAnswer> => (take.mock.calls.length > 5 ? 'day' : 'granted'));
+    const { client, job, paths } = setup(
+      () => {
+        if (down) {
+          throw new Error('prices.example answered 502');
+        }
+        return chart([NOW_S - 600]);
+      },
+      undefined,
+      { sources: [BTC, ETH, GRT], budget: { take }, clock: () => now },
+    );
+    // Eight hours without the source: Bitcoin is asked for on every run and the others until their day is used up.
+    for (let run = 0; run < 48; run++) {
+      await expect(job('price-history-1d').run()).rejects.toThrow('price history 1d not synced');
+      now += HISTORY_INTERVAL_MS;
+    }
+    expect(paths().filter((path) => path.startsWith('bitcoin'))).toHaveLength(48 * 3);
+    expect(paths()).toHaveLength(48 * 3 + 5);
+    down = false;
+    client.getJson.mockClear();
+    await expect(job('price-history-1d').run()).resolves.toMatchObject({ leftOut: 6 });
+    expect(paths()).toEqual(['chf', 'eur', 'usd'].map((currency) => `bitcoin?vs_currency=${currency}&days=1`));
+  });
+
+  it('asks for Bitcoin no more often when the budget of the minute makes a job run every minute', async () => {
+    let now = NOW;
+    const { client, job } = setup(
+      () => {
+        throw new Error('prices.example answered 502');
+      },
+      undefined,
+      { sources: [BTC, ETH], budget: { take: async () => 'minute' }, clock: () => now },
+    );
+    for (let minute = 0; minute < 60; minute++) {
+      await job('price-history-1d')
+        .run()
+        .catch(() => undefined);
+      now += BUDGET_RETRY_MS;
+    }
+    expect(client.getJson).toHaveBeenCalledTimes(6 * 3);
   });
 
   it('reads the current time by default', async () => {
@@ -1064,38 +1251,21 @@ describe('price jobs', () => {
 });
 
 describe('the budget of the history requests', () => {
-  it('grants 10 requests in any minute and keeps 100 of the 1,000 of a day for Bitcoin', async () => {
-    let now = NOW;
-    const countRequest = jest.fn(async (_limit: number) => true);
-    const budget = new HistoryBudget({ countRequest }, () => now);
-    for (let index = 0; index < 10; index++) {
-      await expect(budget.take(index === 0)).resolves.toBe('granted');
-      now += 1000;
-    }
-    await expect(budget.take(true)).resolves.toBe('minute');
-    expect(countRequest).toHaveBeenCalledTimes(10);
-    expect(countRequest.mock.calls[0]).toEqual([1000]);
-    expect(countRequest.mock.calls[1]).toEqual([900]);
-    // A minute after the first request one more is free, not ten.
-    now = NOW + 60_000;
-    await expect(budget.take(false)).resolves.toBe('granted');
-    await expect(budget.take(false)).resolves.toBe('minute');
-  });
-
-  it('answers the limit of the day, which the database counts', async () => {
-    const budget = new HistoryBudget({ countRequest: async () => false });
-    await expect(budget.take(true)).resolves.toBe('day');
+  it('is 1,000 a day and 10 a minute, counted by the database', async () => {
+    const takeRequest = jest.fn(async (): Promise<BudgetAnswer> => 'day');
+    await expect(historyBudget({ takeRequest }).take()).resolves.toBe('day');
+    expect(takeRequest.mock.calls).toEqual([[1000, 10]]);
   });
 
   it('has no limit for the simulator', async () => {
-    await expect(UNLIMITED.take(false)).resolves.toBe('granted');
+    await expect(UNLIMITED.take()).resolves.toBe('granted');
   });
 });
 
 describe('pricesModule', () => {
-  function context(env: Record<string, string | undefined>, environment = 'loc') {
+  const BTC_ROW = { asset: 'btc', market_id: 'bitcoin', simulated_usd: 88_000 };
+  function context(env: Record<string, string | undefined>, environment = 'loc', listed = [BTC_ROW]) {
     const log = new MemoryLogger();
-    const listed = [{ asset: 'btc', market_id: 'bitcoin', simulated_usd: 88_000 }];
     const query = jest.fn(async (sql: string) => ({ rows: sql.includes('"price_source"') ? listed : [] }));
     const db = new SyncDatabase({ query, connect: jest.fn(), end: jest.fn() });
     const trigger = jest.fn();
@@ -1109,8 +1279,8 @@ describe('pricesModule', () => {
   it('runs a history job again a minute after the budget of the minute stopped it', async () => {
     jest.useFakeTimers();
     try {
-      jest.spyOn(HistoryBudget.prototype, 'take').mockResolvedValue('minute');
-      const { value, trigger } = context(ENV, 'prd');
+      jest.spyOn(PriceWriter.prototype, 'takeRequest').mockResolvedValue('minute');
+      const { value, trigger } = context(ENV, 'prd', [{ asset: 'ETH', market_id: 'ethereum', simulated_usd: 3000 }]);
       const { jobs } = await pricesModule(value);
       await jobs.find((job) => job.name === 'price-history-1y')!.run();
       jest.advanceTimersByTime(BUDGET_RETRY_MS - 1);

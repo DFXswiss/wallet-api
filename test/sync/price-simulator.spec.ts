@@ -40,6 +40,7 @@ describe('the price simulator', () => {
     expect(parsed).toEqual({
       quotes: PRICE_CURRENCIES.map((currency) => ({ currency, price: simulatedPrice(currency, NOW_S - 25) })),
       sourceTime: new Date(NOW - 25_000),
+      missing: [],
     });
   });
 

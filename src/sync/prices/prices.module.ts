@@ -2,8 +2,8 @@ import { PRICE_CURRENCIES, PRICE_PERIODS, PriceCurrency, PricePeriod } from '../
 import type { SyncJob } from '../job-runner';
 import type { SyncLogger } from '../logger';
 import type { SyncModuleFactory } from '../sync-app';
-import { HistoryBudget, RequestBudget, UNLIMITED } from './history-budget';
-import { HttpJsonClient } from './http-json';
+import { BudgetAnswer, RequestBudget, UNLIMITED, historyBudget } from './history-budget';
+import { CoinNotFoundError, HttpJsonClient } from './http-json';
 import {
   BITCOIN_MARKET_ID,
   PriceSyncConfig,
@@ -38,13 +38,17 @@ export const HISTORY_INTERVAL_MS = 10 * 60 * 1000;
 export const BUDGET_RETRY_MS = 60 * 1000;
 
 /**
- * An empty series or a stale end the source had no points for is asked for again after this time. Bitcoin is asked on
- * every run: it always trades, so the source has the points sooner.
+ * An empty series or a stale end the source had no points for is asked for again after this time. Bitcoin is asked
+ * every `HISTORY_INTERVAL_MS`: it always trades, so the source has the points sooner.
  */
 export const UNFILLED_RETRY_MS = 24 * 60 * 60 * 1000;
 
-/** The holes of a series whose request failed are asked for again after this time; those of Bitcoin on the next run. */
+/**
+ * A series whose request failed is asked for again after this time, which doubles with every further failure up to
+ * `FAILED_RETRY_MAX_MS`; one of Bitcoin after `HISTORY_INTERVAL_MS`.
+ */
 export const FAILED_RETRY_MS = 60 * 60 * 1000;
+export const FAILED_RETRY_MAX_MS = 6 * 60 * 60 * 1000;
 
 /** The value of `{days}` per period, asked when a series has a hole. */
 export const HISTORY_DAYS: Readonly<Record<PricePeriod, string>> = Object.freeze({
@@ -67,7 +71,7 @@ type Writer = Pick<PriceWriter, 'sources' | 'saveQuotes' | 'series' | 'addPoints
 
 /** What the price jobs use besides the source and the database. */
 export type PriceJobTools = {
-  /** Grants every history request. */
+  /** Grants every history request but those of Bitcoin, which need no grant. */
   budget: RequestBudget;
   log: Pick<SyncLogger, 'warn'>;
   /** Runs a history job again once the budget of the minute is free. */
@@ -75,8 +79,17 @@ export type PriceJobTools = {
   now?: () => number;
 };
 
-/** The holes a series had when the source was asked last, and from when on they are asked for again. */
-type Asked = { holes: ReadonlySet<string>; again: number; failed: boolean };
+/** What the last request for a series left. */
+type Asked = {
+  /** The holes the source could not fill; none after a failure. */
+  holes: ReadonlySet<string>;
+  /** From when on an empty series and a stale end are asked for again. */
+  again: number;
+  /** Whether nothing is asked for before `again`, not even a new hole. */
+  strict: boolean;
+  /** Failed requests in a row. */
+  failures: number;
+};
 
 const lag = (now: number, sourceSeconds: number) => Math.max(0, now / 1000 - sourceSeconds);
 const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
@@ -117,7 +130,7 @@ export function priceJobs(config: PriceSyncConfig, client: Client, writer: Write
       let bitcoinTime: number | null = null;
       for (const source of sources) {
         try {
-          const parsed = parseSimplePrice(body, source.marketId);
+          const parsed = parseSimplePrice(body, source.marketId, !isBitcoin(source));
           if (!parsed) {
             report(source.asset, 'the price source has no price');
             continue;
@@ -125,7 +138,11 @@ export function priceJobs(config: PriceSyncConfig, client: Client, writer: Write
           // The writer takes a source time ahead of the database's clock as its now.
           const sourceTime = parsed.sourceTime ?? new Date(now());
           prices.push({ asset: source.asset, quotes: parsed.quotes, sourceTime });
-          reported.delete(source.asset);
+          if (parsed.missing.length > 0) {
+            report(source.asset, `the price source has no price in ${parsed.missing.join(', ')}`);
+          } else {
+            reported.delete(source.asset);
+          }
           if (isBitcoin(source)) {
             bitcoinTime = sourceTime.getTime();
           }
@@ -144,12 +161,25 @@ export function priceJobs(config: PriceSyncConfig, client: Client, writer: Write
   };
 
   const asked = new Map<string, Asked>();
+  /** The coins the source said it does not have: they are not asked for again before a restart. */
+  const notFound = new Set<string>();
   /** Whether the source is asked for a series with `holes`. */
   const isDue = (key: string, holes: readonly string[]): boolean => {
     const last = asked.get(key);
-    return holes.some(
-      (hole) => !last?.holes.has(hole) || ((last.failed || isAskedEveryRun(hole)) && now() >= last.again),
-    );
+    if (last?.strict && now() < last.again) {
+      return false;
+    }
+    return holes.some((hole) => !last?.holes.has(hole) || (isAskedEveryRun(hole) && now() >= last.again));
+  };
+  /**
+   * How long a series rests after a request, after `failures` failed ones in a row. Each series of Bitcoin is asked for
+   * at most once per interval, also when the budget of the others makes a job run more often: this bounds its requests.
+   */
+  const restMs = (source: PriceSource, failures: number): number => {
+    if (isBitcoin(source)) {
+      return HISTORY_INTERVAL_MS;
+    }
+    return failures === 0 ? UNFILLED_RETRY_MS : Math.min(FAILED_RETRY_MS * 2 ** (failures - 1), FAILED_RETRY_MAX_MS);
   };
 
   /**
@@ -172,7 +202,7 @@ export function priceJobs(config: PriceSyncConfig, client: Client, writer: Write
     }
     let points = await writer.series(asset, currency, period);
     const holes = seriesHoles(points, period, nowSeconds);
-    if (isDue(key, holes) && (await request())) {
+    if (!notFound.has(source.marketId) && isDue(key, holes) && (await request())) {
       try {
         const url = new URL(historyUrl(config.historyTemplate, currency, HISTORY_DAYS[period], source.marketId));
         const answer = await client.getJson(url, config.access, HISTORY_MAX_BYTES);
@@ -189,14 +219,22 @@ export function priceJobs(config: PriceSyncConfig, client: Client, writer: Write
         // empty series and a stale end from `again` on.
         asked.set(key, {
           holes: new Set(seriesHoles(points, period, nowSeconds)),
-          again: isBitcoin(source) ? 0 : now() + UNFILLED_RETRY_MS,
-          failed: false,
+          again: now() + restMs(source, 0),
+          strict: isBitcoin(source),
+          failures: 0,
         });
       } catch (error) {
-        if (!isBitcoin(source)) {
-          asked.set(key, { holes: new Set(holes), again: now() + FAILED_RETRY_MS, failed: true });
+        if (error instanceof CoinNotFoundError && !isBitcoin(source)) {
+          // The jobs of the periods may learn it at the same time.
+          if (!notFound.has(source.marketId)) {
+            notFound.add(source.marketId);
+            tools.log.warn('the price source has no history of an asset', { asset, error: error.message });
+          }
+        } else {
+          const failures = (asked.get(key)?.failures ?? 0) + 1;
+          asked.set(key, { holes: new Set(), again: now() + restMs(source, failures), strict: true, failures });
+          throw error;
         }
-        throw error;
       }
     }
     return points.length > 0 ? points[points.length - 1].time : null;
@@ -210,15 +248,21 @@ export function priceJobs(config: PriceSyncConfig, client: Client, writer: Write
       const failures: string[] = [];
       // The lag is that of the stalest currency: a series the source cannot fill shows in it.
       let stalest = Infinity;
-      // Once refused, no further request of this run is asked for: the limits hold for all assets.
-      let refused = false;
+      // Once refused, no further request of this run is asked for: the limits hold for all assets but Bitcoin.
+      const left = { by: 'granted' as BudgetAnswer, assets: new Set<string>(), series: 0 };
       const request = (source: PriceSource) => async () => {
-        const answer = refused ? 'day' : await tools.budget.take(isBitcoin(source));
-        if (answer === 'minute') {
-          tools.retry(historyJobName(period));
+        if (isBitcoin(source)) {
+          return true;
         }
-        refused = answer !== 'granted';
-        return !refused;
+        if (left.by === 'granted') {
+          left.by = await tools.budget.take();
+          if (left.by === 'granted') {
+            return true;
+          }
+        }
+        left.assets.add(source.asset);
+        left.series += 1;
+        return false;
       };
       for (const source of await sourcesAsked()) {
         for (const currency of PRICE_CURRENCIES) {
@@ -241,10 +285,21 @@ export function priceJobs(config: PriceSyncConfig, client: Client, writer: Write
           }
         }
       }
+      if (left.series > 0) {
+        tools.log.warn('price history left out by the request budget', {
+          period,
+          budget: left.by,
+          assets: left.assets.size,
+          series: left.series,
+        });
+      }
+      if (left.by === 'minute') {
+        tools.retry(historyJobName(period));
+      }
       if (failures.length > 0) {
         throw new Error(`price history ${period} not synced (${failures.join('; ')})`);
       }
-      return stalest < Infinity ? { lagSeconds: lag(now(), stalest) } : {};
+      return { ...(stalest < Infinity ? { lagSeconds: lag(now(), stalest) } : {}), leftOut: left.series };
     },
   }));
   return [quotes, ...history];
@@ -260,7 +315,7 @@ export const pricesModule: SyncModuleFactory = ({ env, config, db, log, trigger 
   const retry = (job: string) => void setTimeout(() => trigger(job), BUDGET_RETRY_MS).unref();
   if (prices) {
     const writer = new PriceWriter(db);
-    return { jobs: priceJobs(prices, new HttpJsonClient(), writer, { budget: new HistoryBudget(writer), log, retry }) };
+    return { jobs: priceJobs(prices, new HttpJsonClient(), writer, { budget: historyBudget(writer), log, retry }) };
   }
   if (SIMULATED_PRICE_ENVIRONMENTS.includes(config.environment)) {
     log.warn('prices are simulated: WALLET_PRICE_URL and WALLET_PRICE_HISTORY_URL are unset');

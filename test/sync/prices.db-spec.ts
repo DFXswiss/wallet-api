@@ -1,7 +1,7 @@
 import { DataSource } from 'typeorm';
 import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
 import { PriceStore } from '../../src/prices/price.store';
-import { HISTORY_REQUESTS_PER_MINUTE, HistoryBudget, UNLIMITED } from '../../src/sync/prices/history-budget';
+import { HISTORY_REQUESTS_PER_MINUTE, UNLIMITED, historyBudget } from '../../src/sync/prices/history-budget';
 import { PriceAccess, readPriceSyncConfig } from '../../src/sync/prices/price-config';
 import { PriceSimulator, SIMULATED_PRICE_CONFIG } from '../../src/sync/prices/price-simulator';
 import { priceJobs } from '../../src/sync/prices/prices.module';
@@ -366,13 +366,15 @@ describe('price tables (step 4)', () => {
   it('seeds one consistent source per price', async () => {
     const rows: Record<string, unknown>[] = await source.query(`SELECT * FROM "price_source" ORDER BY "asset"`);
     const of = (asset: string) => rows.find((row) => row.asset === asset);
-    expect(rows).toHaveLength(1 + 38 + 4 + 2);
+    expect(rows).toHaveLength(1 + 37 + 4 + 3);
     expect(of('BTC')).toMatchObject({ price_asset: 'btc', source: 'market', market_id: 'bitcoin', test_value: false });
     expect(of('test:BTC')).toMatchObject({ price_asset: 'btc', market_id: 'bitcoin', test_value: true });
     expect(of('ETH')).toMatchObject({ price_asset: 'ETH', source: 'market', market_id: 'ethereum' });
     expect(of('WFPS')).toMatchObject({ price_asset: 'FPS', source: 'contract', quote_asset: 'ZCHF' });
     expect(of('DEPS')).toMatchObject({ price_asset: 'nDEPS', source: 'contract', quote_asset: 'dEURO' });
-    expect(of('DGC')).toMatchObject({ price_asset: null, source: null });
+    const without = rows.filter((row) => row.source === null).map((row) => String(row.asset));
+    expect(without.sort()).toEqual(['DGC', 'DSC', 'dEURO']);
+    expect(of('dEURO')).toMatchObject({ price_asset: null, market_id: null });
     expect(rows.filter((row) => row.test_value !== String(row.asset).startsWith('test:'))).toEqual([]);
     // Assets that share a price share its whole source, and no two prices share a coin of the provider.
     for (const row of rows.filter((entry) => entry.price_asset !== null)) {
@@ -385,10 +387,6 @@ describe('price tables (step 4)', () => {
     }
     const market = rows.filter((row) => row.source === 'market' && row.test_value === false);
     expect(new Set(market.map((row) => row.market_id)).size).toBe(market.length);
-    // A contract counts in an asset that has a market price.
-    for (const row of rows.filter((entry) => entry.source === 'contract')) {
-      expect(of(row.quote_asset as string)).toMatchObject({ source: 'market' });
-    }
   });
 
   it.each([
@@ -415,11 +413,13 @@ describe('price tables (step 4)', () => {
     try {
       const real = await new PriceWriter(db).sources();
       expect(real[0]).toEqual({ asset: 'btc', marketId: 'bitcoin', simulatedUsd: 88_000 });
-      expect(real).toHaveLength(38);
-      expect(new Set(real.map((entry) => entry.asset)).size).toBe(38);
-      expect(real.map((entry) => entry.asset)).not.toContain('FPS');
+      expect(real).toHaveLength(37);
+      expect(new Set(real.map((entry) => entry.asset)).size).toBe(37);
+      for (const asset of ['FPS', 'dEURO']) {
+        expect(real.map((entry) => entry.asset)).not.toContain(asset);
+      }
       const simulated = await new PriceWriter(db, true).sources();
-      expect(simulated).toHaveLength(40);
+      expect(simulated).toHaveLength(39);
       expect(simulated[0].asset).toBe('btc');
       expect(simulated).toContainEqual({ asset: 'FPS', marketId: 'FPS', simulatedUsd: 1600 });
     } finally {
@@ -480,25 +480,33 @@ describe('price tables (step 4)', () => {
     }
   });
 
-  it('counts the history requests of a UTC day up to the limit, across a restart', async () => {
+  it('counts the history requests of a minute and of a UTC day up to their limits, across a restart', async () => {
     const db = syncDatabase();
+    const counted = async () =>
+      (
+        await source.query(
+          `SELECT sum("count")::int AS "day", sum(cardinality("recent"))::int AS "recent" FROM "price_request_day"`,
+        )
+      )[0];
+    // A writer of its own for each request, as after a restart.
+    const take = () => historyBudget(new PriceWriter(db)).take();
     try {
-      const writer = new PriceWriter(db);
-      expect(await writer.countRequest(2)).toBe(true);
-      expect(await writer.countRequest(2)).toBe(true);
-      expect(await writer.countRequest(2)).toBe(false);
-      expect(await source.query(`SELECT sum("count")::int AS "n" FROM "price_request_day"`)).toEqual([{ n: 2 }]);
-      const budget = new HistoryBudget(new PriceWriter(db));
-      const answers: string[] = [];
-      for (let index = 0; index <= HISTORY_REQUESTS_PER_MINUTE; index++) {
-        answers.push(await budget.take(true));
-      }
-      expect(answers).toEqual([...Array(HISTORY_REQUESTS_PER_MINUTE).fill('granted'), 'minute']);
-      await source.query(`UPDATE "price_request_day" SET "count" = 900`);
-      expect(await new HistoryBudget(writer).take(false)).toBe('day');
-      expect(await new HistoryBudget(writer).take(true)).toBe('granted');
+      // At the same time, as the jobs of the periods ask.
+      const answers = await Promise.all(Array.from({ length: HISTORY_REQUESTS_PER_MINUTE + 3 }, take));
+      expect(answers.filter((answer) => answer === 'granted')).toHaveLength(HISTORY_REQUESTS_PER_MINUTE);
+      expect(answers.filter((answer) => answer === 'minute')).toHaveLength(3);
+      expect(await counted()).toEqual({ day: 10, recent: 10 });
+      // Those of the day before count for the minute, not for the day.
+      await source.query(`UPDATE "price_request_day" SET "day" = "day" - 1`);
+      expect(await take()).toBe('minute');
+      // A minute later the times are dropped with the next request, and the count of the day stays.
+      await source.query(
+        `UPDATE "price_request_day" SET "day" = "day" + 1, "recent" = ARRAY[now() - interval '1 minute']`,
+      );
+      expect(await take()).toBe('granted');
+      expect(await counted()).toEqual({ day: 11, recent: 1 });
       await source.query(`UPDATE "price_request_day" SET "count" = 1000`);
-      expect(await new HistoryBudget(writer).take(true)).toBe('day');
+      expect(await take()).toBe('day');
     } finally {
       await source.query(`DELETE FROM "price_request_day"`);
       await db.close();
@@ -522,7 +530,7 @@ describe('price tables (step 4)', () => {
         `SELECT count(*)::int AS "n", count(DISTINCT "asset")::int AS "assets", bool_and("simulated") AS "simulated"
          FROM "price_quote"`,
       );
-      expect(quotes).toEqual({ n: 120, assets: 40, simulated: true });
+      expect(quotes).toEqual({ n: 117, assets: 39, simulated: true });
       const series = await source.query(
         `SELECT DISTINCT count(*)::int AS "n" FROM "price_point" WHERE "resolution" = '1w' GROUP BY "asset", "currency"`,
       );
@@ -533,19 +541,28 @@ describe('price tables (step 4)', () => {
   });
 
   it('drops the prices of the other assets with the list, and keeps those of Bitcoin', async () => {
-    const assets = async () =>
-      (await source.query(`SELECT DISTINCT "asset" FROM "price_quote" ORDER BY "asset"`)).map(
+    const assets = async (table: string) =>
+      (await source.query(`SELECT DISTINCT "asset" FROM "${table}" ORDER BY "asset"`)).map(
         (row: { asset: string }) => row.asset,
       );
-    await source.query(`DELETE FROM "price_quote"; DELETE FROM "price_point"`);
+    await source.query(`DELETE FROM "price_quote"; DELETE FROM "price_point"; DELETE FROM "price_tick"`);
     await source.query(
       `INSERT INTO "price_quote" VALUES ('btc', 'chf', 1, now(), now()), ('ETH', 'chf', 2, now(), now()),
          ('eur', 'chf', 3, now(), now())`,
     );
+    await source.query(
+      `INSERT INTO "price_tick" VALUES ('btc', 'chf', now(), 1, now()), ('ETH', 'chf', now(), 2, now())`,
+    );
+    await source.query(
+      `INSERT INTO "price_point" VALUES ('btc', 'chf', '1d', now(), 1, now()), ('ETH', 'chf', '1d', now(), 2, now()),
+         ('eur', 'chf', '1d', now(), 3, now())`,
+    );
     while ((await source.query(`SELECT 1 FROM "migrations" WHERE "name" LIKE 'AssetPrice%'`)).length > 0) {
       await source.undoLastMigration();
     }
-    expect(await assets()).toEqual(['btc', 'eur']);
+    expect(await assets('price_quote')).toEqual(['btc', 'eur']);
+    expect(await assets('price_point')).toEqual(['btc', 'eur']);
+    expect(await assets('price_tick')).toEqual(['btc']);
     expect(await source.query(`SELECT to_regclass('price_source') AS t`)).toEqual([{ t: null }]);
     await source.runMigrations();
     expect(await source.query(`SELECT count(*)::int AS "n" FROM "price_source"`)).toEqual([{ n: 45 }]);

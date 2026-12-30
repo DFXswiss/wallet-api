@@ -6,6 +6,8 @@ export type ParsedQuotes = {
   quotes: Quote[];
   /** `last_updated_at` of the source, when it sent one. */
   sourceTime: Date | null;
+  /** The currencies of the wallet the source has no price in. */
+  missing: PriceCurrency[];
 };
 
 export type SeriesPoint = {
@@ -29,9 +31,10 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
  * The prices of the coin `marketId` in a CoinGecko `simple/price` answer, which has one entry per coin asked:
  * `{ "bitcoin": { "chf": 72514.31, ..., "last_updated_at": 1764288000 }, "ethereum": { ... } }`. Null when the answer
  * has no price of the coin: no entry, or no currency of the wallet with a price in it. A currency with a value that is
- * neither null nor a positive number makes the prices of this coin malformed, so no half-checked price is stored.
+ * not a positive number makes the prices of this coin malformed, so no half-checked price is stored; with `mayBeNull`,
+ * for a coin the source may have no price of, a null is a missing price instead.
  */
-export function parseSimplePrice(body: unknown, marketId: string): ParsedQuotes | null {
+export function parseSimplePrice(body: unknown, marketId: string, mayBeNull = false): ParsedQuotes | null {
   if (!isRecord(body)) {
     malformed('price answer');
   }
@@ -43,8 +46,10 @@ export function parseSimplePrice(body: unknown, marketId: string): ParsedQuotes 
     malformed('price answer');
   }
   const quotes: Quote[] = [];
+  const missing: PriceCurrency[] = [];
   for (const currency of PRICE_CURRENCIES) {
-    if (!Object.hasOwn(record, currency) || record[currency] === null) {
+    if (!Object.hasOwn(record, currency) || (mayBeNull && record[currency] === null)) {
+      missing.push(currency);
       continue;
     }
     const price = record[currency];
@@ -64,7 +69,7 @@ export function parseSimplePrice(body: unknown, marketId: string): ParsedQuotes 
     }
     sourceTime = new Date(updated * 1000);
   }
-  return { quotes, sourceTime };
+  return { quotes, sourceTime, missing };
 }
 
 /**

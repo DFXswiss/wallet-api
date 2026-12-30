@@ -18,7 +18,6 @@ const MARKET: readonly [asset: string, marketId: string, simulatedUsd: number][]
   ['EURC', 'euro-coin', 1.17],
   ['EURS', 'stasis-eurs', 1.17],
   ['ZCHF', 'frankencoin', 1.25],
-  ['dEURO', 'decentralized-euro', 1.17],
   ['XAUt', 'tether-gold', 4000],
   // Wrapped Bitcoin, each an asset of its own.
   ['WBTC', 'wrapped-bitcoin', 88_000],
@@ -68,16 +67,20 @@ const CONTRACT: readonly [
   ['DEPS', 'nDEPS', '0xc71104001A3CCDA1BEf1177d765831Bd1bfE8eE6', '100000000000000', 'dEURO', 0.002],
 ];
 
-/** Assets the provider does not list: it has other coins under these symbols, and none for the contracts DFX lists. */
-const WITHOUT_SOURCE: readonly string[] = ['DGC', 'DSC'];
+/**
+ * Assets without a price source. `dEURO`: the provider has no history of it, and its last price is months old. `DGC` and
+ * `DSC`: the provider has other coins under these symbols, and none for the contracts DFX lists.
+ */
+const WITHOUT_SOURCE: readonly string[] = ['dEURO', 'DGC', 'DSC'];
 
 /**
  * Where the price of each asset comes from (docs/asset-prices.md). `price_source` has one row per asset that is listed
  * for prices and is written by migrations only. `price_contract_quote` holds the newest answer of each price contract,
- * `price_request_day` counts the history requests of each UTC day for the budget of the sync service.
+ * `price_request_day` counts the history requests of each UTC day, and holds the times of those of the last minute, for
+ * the budget of the sync service.
  *
- * `down` also drops the current prices and series of every asset but Bitcoin (and the fiat currencies, which are
- * derived from it): the code before this migration keeps none of them current.
+ * `down` also drops the current prices, the ticks and the series of every asset but Bitcoin (and the fiat currencies,
+ * which are derived from it): the code before this migration keeps none of them.
  */
 export class AssetPrice1799500000000 implements MigrationInterface {
   name = 'AssetPrice1799500000000';
@@ -116,7 +119,8 @@ export class AssetPrice1799500000000 implements MigrationInterface {
     )`);
     await queryRunner.query(`CREATE TABLE "price_request_day" (
       "day" date PRIMARY KEY,
-      "count" integer NOT NULL CHECK ("count" > 0)
+      "count" integer NOT NULL CHECK ("count" > 0),
+      "recent" timestamptz[] NOT NULL DEFAULT '{}'
     )`);
     await queryRunner.query(`GRANT SELECT ON "price_source" TO "${API_ROLE}", "${SYNC_ROLE}"`);
     await queryRunner.query(`GRANT SELECT ON "price_contract_quote" TO "${API_ROLE}"`);
@@ -133,6 +137,10 @@ export class AssetPrice1799500000000 implements MigrationInterface {
         [...row],
       );
     }
+    // Before the contracts, which name `dEURO` as a quote asset.
+    for (const asset of WITHOUT_SOURCE) {
+      await queryRunner.query(`INSERT INTO "price_source" ("asset") VALUES ($1)`, [asset]);
+    }
     for (const row of CONTRACT) {
       await queryRunner.query(
         `INSERT INTO "price_source" ("asset", "price_asset", "source", "contract_network", "contract_address",
@@ -141,13 +149,10 @@ export class AssetPrice1799500000000 implements MigrationInterface {
         [...row],
       );
     }
-    for (const asset of WITHOUT_SOURCE) {
-      await queryRunner.query(`INSERT INTO "price_source" ("asset") VALUES ($1)`, [asset]);
-    }
   }
 
   async down(queryRunner: QueryRunner): Promise<void> {
-    for (const table of ['price_quote', 'price_point']) {
+    for (const table of ['price_quote', 'price_tick', 'price_point']) {
       await queryRunner.query(`DELETE FROM "${table}" WHERE "asset" IN (
         SELECT "price_asset" FROM "price_source" WHERE "price_asset" <> 'btc')`);
     }

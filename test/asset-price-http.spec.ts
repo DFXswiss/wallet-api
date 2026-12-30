@@ -79,7 +79,8 @@ describe('asset price routes over HTTP', () => {
 
   it('answers a history with its write time and lets the CDN cache it while it is fresh', async () => {
     const syncedAt = new Date(stopClock() - 60_000);
-    await start(assetStore({}, { series: { points: pricePoints(500), syncedAt } }));
+    const chf = { currency: 'chf', price: 1, sourceTime: syncedAt, syncedAt, simulated: false };
+    await start(assetStore({}, { series: { points: pricePoints(500), syncedAt }, quotes: [chf] }));
     const response = await get('ETH/price/history?currency=chf&period=1d');
     expect(response).toMatchObject({
       status: 200,
@@ -99,6 +100,13 @@ describe('asset price routes over HTTP', () => {
       lastModified: syncedAt.toUTCString(),
       body: { state: 'stale' },
     });
+    // Written a moment ago, but the source has no newer price for two hours.
+    const now = new Date();
+    const chf = { currency: 'chf', price: 1, sourceTime: syncedAt, syncedAt: now, simulated: false };
+    await start(assetStore({}, { series: { points: pricePoints(2), syncedAt: now }, quotes: [chf] }));
+    for (const path of ['ETH/price', 'ETH/price/history?currency=chf&period=1d']) {
+      await expect(get(path)).resolves.toMatchObject({ cacheControl: 'no-cache', body: { state: 'stale' } });
+    }
     await start(assetStore({}));
     await expect(get('ETH/price/history?currency=chf&period=1d')).resolves.toMatchObject({
       status: 200,

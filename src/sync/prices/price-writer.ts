@@ -1,7 +1,11 @@
 import { PRICE_ASSET, PRICE_PERIODS, PriceCurrency, PricePeriod } from '../../prices/price-periods';
 import type { Queryable } from '../database';
+import type { BudgetAnswer } from './history-budget';
 import type { Quote, SeriesPoint } from './price-parsers';
 import { PERIOD_STEP_SECONDS, headWrite } from './price-series';
+
+/** Transaction-scoped lock under which the history requests are counted. */
+export const PRICE_REQUEST_ADVISORY_LOCK = 481201040;
 
 /** Anything that runs SQL and can open a transaction: the sync service's database. */
 export type TransactionalDb = Queryable & { transaction<T>(work: (tx: Queryable) => Promise<T>): Promise<T> };
@@ -48,15 +52,35 @@ export class PriceWriter {
     }));
   }
 
-  /** Counts one history request of the current UTC day; false, and not counted, once the day has `limit` of them. */
-  async countRequest(limit: number): Promise<boolean> {
-    const rows = await this.db.query(
-      `INSERT INTO "price_request_day" AS d ("day", "count") VALUES ((now() AT TIME ZONE 'UTC')::date, 1)
-       ON CONFLICT ("day") DO UPDATE SET "count" = d."count" + 1 WHERE d."count" < $1
-       RETURNING "count"`,
-      [limit],
-    );
-    return rows.length > 0;
+  /**
+   * Counts one history request, or answers the limit it would break and counts nothing: `perDay` requests of the UTC
+   * day, `perMinute` in any minute. Both are counted in the database, so a restart starts neither again, and one
+   * request at a time, because the jobs of the periods ask at the same time.
+   */
+  async takeRequest(perDay: number, perMinute: number): Promise<BudgetAnswer> {
+    return this.db.transaction(async (tx) => {
+      await tx.query('SELECT pg_advisory_xact_lock($1::bigint)', [PRICE_REQUEST_ADVISORY_LOCK]);
+      const [used]: { day: number; minute: number }[] = await tx.query(
+        `SELECT
+           coalesce((SELECT "count" FROM "price_request_day" WHERE "day" = (now() AT TIME ZONE 'UTC')::date), 0) AS "day",
+           (SELECT count(*)::int FROM "price_request_day" AS d CROSS JOIN unnest(d."recent") AS r("time")
+            WHERE d."day" >= (now() AT TIME ZONE 'UTC')::date - 1 AND r."time" > now() - interval '1 minute') AS "minute"`,
+      );
+      if (used.day >= perDay) {
+        return 'day';
+      }
+      if (used.minute >= perMinute) {
+        return 'minute';
+      }
+      await tx.query(
+        `INSERT INTO "price_request_day" AS d ("day", "count", "recent")
+         VALUES ((now() AT TIME ZONE 'UTC')::date, 1, ARRAY[now()])
+         ON CONFLICT ("day") DO UPDATE SET "count" = d."count" + 1, "recent" = ARRAY(
+           SELECT r."time" FROM unnest(d."recent") AS r("time") WHERE r."time" > now() - interval '1 minute'
+         ) || now()`,
+      );
+      return 'granted';
+    });
   }
 
   /**

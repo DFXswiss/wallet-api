@@ -205,8 +205,8 @@ stored, and prices stored before go stale. One URL without the other stops the s
 never customer data; they follow no redirect and have a time and size limit.
 
 The jobs keep the prices of every asset with a market source in `price_source` ([asset-prices.md](asset-prices.md)):
-`price-quotes` asks for all of them in one request, and the history jobs go through them one by one, Bitcoin first, within
-a budget of 10 requests a minute and 1,000 a UTC day. The URLs name `bitcoin`; the jobs put the other coins in its place.
+`price-quotes` asks for all of them in one request, and the history jobs go through them one by one, Bitcoin first, the
+others within a budget of 10 requests a minute and 1,000 a UTC day. The URLs name `bitcoin`; the jobs put the other coins in its place.
 What this section says of a series holds for the series of every asset; where another asset differs from Bitcoin,
 asset-prices.md says so. The 503 answers below are those of the Bitcoin routes; the routes of the assets answer an
 unknown price as `null`.
@@ -242,7 +242,7 @@ The source's series (`market_chart`, `days` 1, 7, 30, 365, or `max`) is asked on
 (`src/sync/prices/price-series.ts`): it is empty, it starts more than three steps after the start of its period, two
 points are more than two steps apart (so every time stays within a step of a point, as receipts need), or its newest
 point is more than three steps old. Only steps without a point are filled, never the current step; a stored point
-stays. An empty series and a stale end are asked for on every run; another hole the source cannot fill either is asked
+stays. An empty series and a stale end are asked for every 10 minutes; another hole the source cannot fill either is asked
 for again only after a restart of the sync service or once the holes change. Each history job also drops the points
 before the start of its period, except the newest of them when it is at most three steps older (a start lost in a stop
 is a hole), before the check and after a fill; the newest point of a series always stays, and `all` keeps everything.
@@ -1501,7 +1501,8 @@ The once-only grant of 10000 sats to the stable live address of a new account (R
   and `complete: false` while the index is behind.
 
 - `GET /metrics`: Prometheus text. `wallet_sync_job_runs_total{job,result}`, `wallet_sync_job_duration_seconds`,
-  `wallet_sync_job_last_success_timestamp_seconds`, `wallet_sync_job_lag_seconds`; for Bitcoin
+  `wallet_sync_job_last_success_timestamp_seconds`, `wallet_sync_job_lag_seconds`, and for the price history
+  `wallet_sync_job_left_out_series`, the due series its request budget left out; for Bitcoin
   `wallet_sync_bitcoin_tip_height{blockchain,source}` (`node`, `electrum`), `wallet_sync_bitcoin_index_lag_blocks`,
   `wallet_sync_bitcoin_reorgs_total`, `wallet_sync_bitcoin_watched_addresses`, `wallet_sync_bitcoin_failing_addresses`,
   `wallet_sync_bitcoin_address_syncs_total`, `wallet_sync_bitcoin_derived_addresses_total`; per connection

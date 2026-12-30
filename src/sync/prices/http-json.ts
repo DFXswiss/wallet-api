@@ -27,8 +27,8 @@ export class HttpJsonClient {
       signal: AbortSignal.timeout(this.timeoutMs),
     });
     if (response.status !== 200) {
-      await discard(response.body);
-      throw new Error(`${url.hostname} answered ${response.status}`);
+      const message = `${url.hostname} answered ${response.status}`;
+      throw (await saysNotFound(response)) ? new CoinNotFoundError(`${message}: coin not found`) : new Error(message);
     }
     const contentType = (response.headers.get('content-type') ?? '').toLowerCase();
     if (!/^application\/json(\s*;|$)/.test(contentType)) {
@@ -41,6 +41,30 @@ export class HttpJsonClient {
     } catch {
       throw new Error(`${url.hostname} answered malformed JSON`);
     }
+  }
+}
+
+/** The price source has no such coin: asking again does not help. */
+export class CoinNotFoundError extends Error {}
+
+/** Largest error answer read. */
+const ERROR_MAX_BYTES = 4096;
+
+/**
+ * Whether an error answer says that the source has no such coin: CoinGecko answers 404 with `{"error":"coin not
+ * found"}`, which the price proxy answers as 502 with `{"upstream_status":404}`. Any other error may pass.
+ */
+async function saysNotFound(response: Response): Promise<boolean> {
+  if (response.status !== 404 && response.status !== 502) {
+    await discard(response.body);
+    return false;
+  }
+  try {
+    const text = await readLimited(response, ERROR_MAX_BYTES, '');
+    const body = Object(JSON.parse(text)) as { error?: unknown; upstream_status?: unknown };
+    return response.status === 404 ? body.error === 'coin not found' : body.upstream_status === 404;
+  } catch {
+    return false;
   }
 }
 

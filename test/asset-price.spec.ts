@@ -195,6 +195,36 @@ describe('the price history of an asset', () => {
   });
 
   it.each([
+    ['an hour', 'stale', HOUR + 1],
+    ['a day', 'unknown', 24 * HOUR + 1],
+  ])('is stale and uncached once the source has no newer price for %s, as the price is', async (_case, state, age) => {
+    // The sync service has just written the same price again.
+    const rows = { series: { ...series, syncedAt: ago(1000) }, quotes: [quote('chf', 1, { source: age })] };
+    const { price } = await service(assetStore({}, rows)).current('ETH', NOW);
+    expect(price.state).toBe(state);
+    const { history, freshness } = await service(assetStore({}, rows)).history('ETH', 'chf', '1w', NOW);
+    expect(history).toMatchObject({ state: 'stale', reason: null });
+    expect(freshness).toMatchObject({ stale: true, maxAgeSeconds: 0 });
+  });
+
+  it('is cached no longer than its source time is fresh', async () => {
+    const rows = { series, quotes: [quote('chf', 1, { source: HOUR - 5000 })] };
+    const { history, freshness } = await service(assetStore({}, rows)).history('ETH', 'chf', '1w', NOW);
+    expect(history.state).toBe('known');
+    expect(freshness).toMatchObject({ stale: false, maxAgeSeconds: 5 });
+  });
+
+  it('takes the time of its newest point while the currency has no current price', async () => {
+    const old = { points: pricePoints(2, NOW / 1000 - 2 * 3600 - 300), syncedAt: ago(1000) };
+    const rows = { series: old, quotes: [quote('usd', 1)] };
+    expect((await service(assetStore({}, rows)).history('ETH', 'chf', '1d', NOW)).history.state).toBe('stale');
+    const recent = { ...old, points: pricePoints(2, NOW / 1000 - 600) };
+    expect(
+      (await service(assetStore({}, { ...rows, series: recent })).history('ETH', 'chf', '1d', NOW)).history.state,
+    ).toBe('known');
+  });
+
+  it.each([
     ['no_source', { priceAsset: null, source: null }],
     ['not_synced', { source: 'contract' as const }],
   ])('answers no points with the reason %s', async (reason, source) => {
