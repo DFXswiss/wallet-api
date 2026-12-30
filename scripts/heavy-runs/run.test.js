@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
-const { TESTS, readList } = require('./entries');
+const { TESTS, brokenIn, readList } = require('./entries');
 const {
   HEADER,
   REPORT,
@@ -55,26 +55,47 @@ test('the command of every run takes all of its files', () => {
   }
 });
 
+// The configuration of a run of a whole suite, whose command starts exactly that and nothing else.
+function suiteConfig({ name, command }) {
+  const [, config] = /^npx jest -c (jest\.[\w-]+\.config\.js) --runInBand$/.exec(command) ?? [];
+  assert.ok(config, `${name} does not start one whole suite: ${command}`);
+  return config;
+}
+
+// The files jest takes for a whole suite. It starts jest itself, without a shell and without the check of the run: an
+// option after the whole command would belong to the check, and the suite would run.
+function listedBy(suite) {
+  const args = [require.resolve('jest/bin/jest'), '-c', suiteConfig(suite), '--listTests'];
+  const { status, stdout, stderr } = spawnSync(process.execPath, args, { cwd: ROOT, encoding: 'utf8' });
+  assert.equal(status, 0, stderr);
+  return stdout.split('\n').map((file) => path.relative(ROOT, file));
+}
+
+test('to list the files of a suite starts neither its tests nor its check', () => {
+  const marker = path.join(os.tmpdir(), `heavy-runs-check-${process.pid}`);
+  const suite = runs.find((entry) => entry.suite);
+  const listed = listedBy({ ...suite, check: `touch '${marker}'` });
+  assert.ok(files.some((file) => listed.includes(file)));
+  assert.equal(fs.existsSync(marker), false);
+  for (const command of ['true', `${suite.command} && true`, `${suite.command} test/a`, 'npx jest -c $X --runInBand']) {
+    assert.throws(() => listedBy({ ...suite, command }), /does not start one whole suite/);
+  }
+});
+
 // The parts of a suite run without coverage, so its threshold needs a row of its own.
 test('the coverage of each suite whose parts run without it is judged by a run of the whole suite', () => {
   const { assigned } = assign(runs, files);
   const configOf = (command) => / -c (\S+)/.exec(command)[1];
   const parts = runs.filter((entry) => entry.command.includes('--coverage=false'));
   const suites = runs.filter((entry) => entry.suite);
-  assert.deepEqual(
-    [...new Set(parts.map((entry) => configOf(entry.command)))].sort(),
-    suites.map((entry) => configOf(entry.command)).sort(),
-  );
+  assert.deepEqual([...new Set(parts.map((entry) => configOf(entry.command)))].sort(), suites.map(suiteConfig).sort());
   for (const suite of suites) {
-    const config = configOf(suite.command);
+    const config = suiteConfig(suite);
     const { collectCoverage, coverageThreshold } = require(path.join(ROOT, config));
     assert.equal(collectCoverage, true, config);
     assert.deepEqual(coverageThreshold, { global: { branches: 100, functions: 100, lines: 100, statements: 100 } });
-    assert.doesNotMatch(suite.command, /coverage|--shard|--testPathPattern/);
 
-    const listed = spawnSync(`${commandOf(suite, [])} --listTests`, { cwd: ROOT, encoding: 'utf8', shell: true });
-    assert.equal(listed.status, 0, listed.stderr);
-    const taken = listed.stdout.split('\n').map((file) => path.relative(ROOT, file));
+    const taken = listedBy(suite);
     const wanted = parts
       .filter((entry) => configOf(entry.command) === config)
       .flatMap((entry) => assigned.get(entry.name));
@@ -87,8 +108,9 @@ test('the coverage of each suite whose parts run without it is judged by a run o
 });
 
 test('docs/test-results.csv has exactly one readable row per run, in any order', () => {
-  const text = readList(TESTS, path.join(ROOT, 'docs', 'test-results.csv'));
-  assert.deepEqual(rowProblems(text, names), []);
+  const file = path.join(ROOT, 'docs', 'test-results.csv');
+  assert.deepEqual(rowProblems(readList(TESTS, file), names), []);
+  assert.deepEqual(brokenIn(TESTS, file), []);
 });
 
 test('the longest path decides, and a test without a run or a path without a test is a problem', () => {

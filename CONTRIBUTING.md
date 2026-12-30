@@ -657,8 +657,8 @@ failure. The judgement is `scripts/release-gate-main.sh`:
   workflow file of its merge commit (the base's) and never counts, also when it is newer and green.
 - 3: `scripts/heavy-runs/app-e2e.js` of the default branch reads the list, its entries and the names of the runs from
   `develop` of the public repository DFXswiss/app as files (no token, no code of the app runs, no workflow run of it is
-  read). A red, missing or too old row that is not ignored there is a `failure`, and so are rows the gate cannot read;
-  a row whose run the app has removed holds nothing back and is only named in the log. The item is never `pending`. What a green row says: the nightly measuring run passed on `develop` of the app with
+  read). A red, missing or too old row that is not ignored there is a `failure`, and so are rows the gate cannot read,
+  a row that stands twice in the list and a run without a name; a row whose run the app has removed holds nothing back and is only named in the log. The item is never `pending`. What a green row says: the nightly measuring run passed on `develop` of the app with
   `develop` of the other repositories within 72 hours. It does not say that exactly this release head was in that stack.
 - 4 and 5: a release record in a comment on the pull request. One line per record:
 
