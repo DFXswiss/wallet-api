@@ -1047,6 +1047,43 @@ describe('BitcoinSendStore (Postgres, role wallet_api)', () => {
     expect(await spent()).toBe(true);
   });
 
+  it('reads whether a transaction is out: in the mempool, in a block, or in the outbox', async () => {
+    const out = (blockchain = REGTEST) => store.underReadSnapshot(blockchain, (tx) => tx.isOut(txid('9')));
+    expect(await out()).toBe(false);
+    await owner.query(
+      `INSERT INTO "btc_transaction" ("blockchain", "txid", "raw_hex", "fee", "vsize", "status", "synced_at")
+       VALUES ($1, $2, '00', 1, 100, 'mempool', now())`,
+      [REGTEST, txid('9')],
+    );
+    for (const [status, expected] of [
+      ['mempool', true],
+      ['confirmed', true],
+      ['dropped', false],
+    ]) {
+      await owner.query(`UPDATE "btc_transaction" SET "status" = $1 WHERE "txid" = $2`, [status, txid('9')]);
+      expect([status, await out()]).toEqual([status, expected]);
+    }
+    // Submitted through a prepared payment of another account.
+    await owner.query(
+      `INSERT INTO "btc_outgoing_transaction" ("blockchain", "txid", "wallet_account_id", "raw_hex", "inputs", "amount",
+         "fee", "destination") VALUES ($1, $2, $3, '00', '[]', 1, 1, 'x')`,
+      [REGTEST, txid('9'), OTHER],
+    );
+    for (const [status, expected] of [
+      ['queued', true],
+      ['broadcast', true],
+      ['confirmed', true],
+      ['rejected', false],
+      ['failed', false],
+      ['replaced', false],
+    ]) {
+      await owner.query(`UPDATE "btc_outgoing_transaction" SET "status" = $1`, [status]);
+      expect([status, await out()]).toEqual([status, expected]);
+    }
+    await owner.query(`UPDATE "btc_outgoing_transaction" SET "status" = 'queued'`);
+    expect(await out('BitcoinTestnet4')).toBe(false);
+  });
+
   it('reads the lowest fee rate the node relays with its age', async () => {
     const read = () => store.underReadSnapshot(REGTEST, (tx) => tx.relayFee());
     await expect(read()).resolves.toBeUndefined();

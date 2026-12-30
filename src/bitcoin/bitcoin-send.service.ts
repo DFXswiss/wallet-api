@@ -732,35 +732,68 @@ export class BitcoinSendService {
    * Whether the prepared payment can be sent now, asked before the device signs (`prepare/:prepareId/check`): the checks
    * of {@link submit} on one read snapshot, for every kind (a payment, a replacement, a child, DFX Ultra). It changes
    * nothing and queues nothing; submit checks again under the spend lock. 404 `PrepareNotFound`, 409
-   * `PrepareAlreadySubmitted`, `PaymentUnresolved`, 410 `PrepareExpired` with its reason, and the refusals of
-   * {@link unsendable}.
+   * `PrepareAlreadySubmitted` (submitted, or its transaction is out: {@link refuseUnlessOut}), `PaymentUnresolved`, 410
+   * `PrepareExpired` with its reason, and the refusals of {@link unsendable}.
+   *
+   * A client prepares again on a 410, so that answer is given only under the locks of submit: a submit of the same
+   * payment that was still queuing it while the snapshot was read is answered with 409, never with 410.
    */
   async check(walletAccountId: string, blockchain: string, prepareId: string): Promise<PreparedRow> {
     const network = chainNetwork(this.environment, blockchain);
     if (!UUID_PATTERN.test(prepareId)) {
       throw walletError(404, 'PrepareNotFound');
     }
-    return this.store.underReadSnapshot(blockchain, async (read) => {
-      const record = await read.readPrepared(prepareId, walletAccountId);
-      if (!record) {
-        throw walletError(404, 'PrepareNotFound');
+    const checked = (spend: SpendTransaction) => this.checkOn(spend, network, walletAccountId, prepareId);
+    try {
+      return await this.store.underReadSnapshot(blockchain, checked);
+    } catch (error) {
+      if (!(error instanceof HttpException) || error.getStatus() !== 410) {
+        throw error;
       }
-      if (record.submittedAt) {
-        throw walletError(409, 'PrepareAlreadySubmitted');
-      }
-      if (!record.live) {
-        throw prepareEnded(record.endReason);
-      }
-      const unresolved = await read.unresolved(walletAccountId);
-      if (unresolved) {
-        throw paymentUnresolved(unresolved);
-      }
-      const refusal = await this.unsendable(read, network, record);
-      if (refusal) {
-        throw refusal;
-      }
-      return record;
-    });
+    }
+    return this.store.underSpendLock(blockchain, walletAccountId, checked);
+  }
+
+  /** {@link check} on `spend`: a read snapshot or a transaction under the spend lock. */
+  private async checkOn(
+    spend: SpendTransaction,
+    network: BitcoinNetwork,
+    walletAccountId: string,
+    prepareId: string,
+  ): Promise<PreparedRow> {
+    const record = await spend.readPrepared(prepareId, walletAccountId);
+    if (!record) {
+      throw walletError(404, 'PrepareNotFound');
+    }
+    if (record.submittedAt) {
+      throw walletError(409, 'PrepareAlreadySubmitted');
+    }
+    if (!record.live) {
+      await this.refuseUnlessOut(spend, record.txid, prepareEnded(record.endReason));
+      throw walletError(409, 'PrepareAlreadySubmitted');
+    }
+    const unresolved = await spend.unresolved(walletAccountId);
+    if (unresolved) {
+      throw paymentUnresolved(unresolved);
+    }
+    const refusal = await this.unsendable(spend, network, record);
+    if (refusal) {
+      await this.refuseUnlessOut(spend, record.txid, refusal);
+      throw walletError(409, 'PrepareAlreadySubmitted');
+    }
+    return record;
+  }
+
+  /**
+   * Throws `refusal` of an unsubmitted prepared payment, unless it is a 410 `PrepareExpired` and the payment's own
+   * transaction `txid` is out all the same (`SpendTransaction.isOut`): signed on the device and sent outside of this
+   * service, or submitted through another prepared payment. Its coins are then spent by itself, and a client that
+   * prepares again on the 410 would pay twice. It returns then, and the caller answers the payment as submitted.
+   */
+  async refuseUnlessOut(spend: SpendTransaction, txid: string, refusal: HttpException): Promise<void> {
+    if (refusal.getStatus() !== 410 || !(await spend.isOut(txid))) {
+      throw refusal;
+    }
   }
 
   /**
@@ -888,7 +921,7 @@ export class BitcoinSendService {
    * transaction ({@link outcome}) it answers the stored outcome of the prepared payment. Another queued payment of the
    * account answers 409 `PaymentUnresolved`; a payment that ended or can no longer be sent ({@link unsendable}) 410
    * `PrepareExpired` with its reason, or the refusal of its replacement or parent. However long ago it was prepared is no
-   * reason.
+   * reason. When the payment's transaction is out already ({@link refuseUnlessOut}), 200 `broadcast` instead of the 410.
    */
   async submit(
     walletAccountId: string,
@@ -980,7 +1013,9 @@ export class BitcoinSendService {
         return false;
       }
       if (!locked.live) {
-        throw prepareEnded(locked.endReason);
+        // Its transaction is out although this service never queued it for this payment: answered as broadcast below.
+        await this.refuseUnlessOut(spend, locked.txid, prepareEnded(locked.endReason));
+        return false;
       }
       // A second payment while one is queued: its outcome is not known yet, and paying again could pay twice. Read
       // under the spend lock of the blockchain, which every queue of it holds, so two submits cannot both pass.
@@ -993,7 +1028,8 @@ export class BitcoinSendService {
       // two prepared payments with a common coin only one is ever queued.
       const refusal = await this.unsendable(spend, network, locked, true);
       if (refusal) {
-        throw refusal;
+        await this.refuseUnlessOut(spend, locked.txid, refusal);
+        return false;
       }
       // The signatures of the inputs were verified above: the account presented a transaction validly signed by the key
       // of each input address, so the addresses without owner become its own. Nothing else claims an address. This is
@@ -1080,8 +1116,9 @@ export class BitcoinSendService {
    * The outcome of a prepared payment by its id alone (submit without a signed transaction), for a client that lost the
    * answer of its submit or the signed transaction (a reload, another login, another passkey): the status of its outbox
    * row, as a repeat submit answers it; 409 `PaymentNotSubmitted` when this service never received its signed
-   * transaction (then nothing was sent: only this service broadcasts, and the payment is `released` with this answer),
-   * 410 `PrepareExpired` with its reason when it had ended before, 404 `PrepareNotFound` when there is no such payment.
+   * transaction (then this service sent nothing, and the payment is `released` with this answer), 410 `PrepareExpired`
+   * with its reason when it had ended before, 404 `PrepareNotFound` when there is no such payment. A payment whose
+   * transaction is out although it was never submitted here (`SpendTransaction.isOut`) is answered as broadcast.
    */
   private async outcome(walletAccountId: string, blockchain: string, prepareId: string): Promise<SubmitResult> {
     const record = await this.store.findPrepared(prepareId, walletAccountId, blockchain);
@@ -1109,7 +1146,7 @@ export class BitcoinSendService {
         // Swept in between: it had ended more than a day ago.
         throw walletError(404, 'PrepareNotFound');
       }
-      if (locked.submittedAt) {
+      if (locked.submittedAt || (await spend.isOut(locked.txid))) {
         return 'submitted';
       }
       if (!(await spend.endPrepared(locked.id))) {
@@ -1783,8 +1820,8 @@ export class BitcoinSendService {
 
   /**
    * Reads the payment's outgoing row once and maps it to the answer of submit; the DFX Ultra submit
-   * (`src/bitcoin/ultra/`) answers the same way. Called only for a submitted payment: one without a row was sent before
-   * the outbox existed and is answered as broadcast.
+   * (`src/bitcoin/ultra/`) answers the same way. Called only for a submitted payment or one whose transaction is out: one
+   * without a row was sent before the outbox existed, or outside of it, and is answered as broadcast.
    */
   async answer(blockchain: string, record: PreparedRow, alreadySubmitted: boolean): Promise<SubmitResult> {
     const row = await this.store.outgoingOfPrepare(blockchain, record.id, record.walletAccountId);
@@ -1796,8 +1833,10 @@ export class BitcoinSendService {
     }
     const status = row.status;
     if (status === 'rejected') {
-      // The node refused its fee (its mempool can ask for more than the relay minimum): the cause, for a new prepare.
-      throw walletError(422, 'BroadcastRejected', isFeeRejection(row.lastError) ? { reason: 'feeTooLow' } : {});
+      // The node refused its fee (its mempool can ask for more than the relay minimum): the cause, for a new prepare. Not
+      // named for a payment the node had accepted before: other nodes may still hold it, so it invites no new one.
+      const reason = isFeeRejection(row.lastError) && !row.broadcastAt;
+      throw walletError(422, 'BroadcastRejected', reason ? { reason: 'feeTooLow' } : {});
     }
     if (status === 'failed') {
       throw walletError(502, 'BroadcastFailed');

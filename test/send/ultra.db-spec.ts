@@ -480,6 +480,20 @@ describe('DFX Ultra (Postgres, role wallet_api)', () => {
         [all.preparedId],
       );
       expect(await code(submitAll())).toBe('PrepareExpired');
+      // Signed by both keys and sent outside of this service: answered as broadcast, never as a payment to prepare again.
+      const combineAll = () => ultra.combine(ACCOUNT, REGTEST, { preparedId: all.preparedId, psbts: [signed] });
+      expect(await code(combineAll())).toBe('PrepareExpired');
+      await owner.query(
+        `INSERT INTO "btc_transaction" ("blockchain", "txid", "raw_hex", "fee", "vsize", "status", "synced_at")
+         VALUES ($1, $2, '00', 1, 100, 'mempool', now())`,
+        [REGTEST, all.txid],
+      );
+      await expect(combineAll()).resolves.toMatchObject({ complete: true });
+      await expect(submitAll()).resolves.toEqual({
+        httpStatus: 200,
+        body: { txid: all.txid, prepareId: all.preparedId, status: 'broadcast', alreadySubmitted: true },
+      });
+      await owner.query(`DELETE FROM "btc_transaction" WHERE "txid" = $1`, [all.txid]);
       // Ended by the time of this read, but a parallel submit queued it under the lock first: its answer, never 410.
       const lock = jest.spyOn(SpendTransaction.prototype, 'lockPrepared');
       lock.mockImplementationOnce(async () => ({ live: false, submittedAt: new Date() }) as never);

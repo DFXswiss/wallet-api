@@ -1383,7 +1383,64 @@ describe('submit into the outbox', () => {
         reason,
       });
     }
+    // The node had accepted it before: other nodes may still hold it, so the answer names no reason to prepare again.
+    row.lastError = 'mempool min fee not met, 282 < 1410';
+    row.broadcastAt = new Date();
+    expect(await refusalOf(() => service.submit(ACCOUNT, REGTEST, dto))).toMatchObject({
+      code: 'BroadcastRejected',
+      reason: undefined,
+    });
     await expect(service.prepare(ACCOUNT, REGTEST, prepareDto())).resolves.toMatchObject({ inputs: payment.inputs });
+  });
+
+  it.each<[string, (store: ReturnType<typeof funded>['store'], prepareId: string) => void, string | null]>([
+    // In a block: its coin is gone from the synced address.
+    ['whose coin its own transaction spent', (store) => void store.outputs.splice(0), 'inputsSpent'],
+    ['whose fee the node no longer relays', (store) => void (store.relay = { rate: 50, ageMs: 0 }), 'feeTooLow'],
+    ['that was released', (store, id) => endPrepare(store, id, 'released'), 'released'],
+    ['that was superseded', (store, id) => endPrepare(store, id, 'superseded'), 'superseded'],
+  ])('answers a payment %s as submitted once its transaction is out, never with 410', async (_name, end, reason) => {
+    const { service, store, payment, transactionHex } = await prepared();
+    end(store, payment.prepareId);
+    const signed = { prepareId: payment.prepareId, transactionHex };
+    const expired = { status: 410, code: 'PrepareExpired', reason };
+    expect(await refusalOf(() => service.check(ACCOUNT, REGTEST, payment.prepareId))).toEqual(expired);
+    expect(await refusalOf(() => service.submit(ACCOUNT, REGTEST, signed))).toEqual(expired);
+
+    // The signed transaction was sent outside of this service, and the chain sync sees it.
+    store.seen.add(payment.txid);
+    for (const ask of [
+      () => service.check(ACCOUNT, REGTEST, payment.prepareId),
+      () => service.confirmationTarget(ACCOUNT, REGTEST, payment.prepareId),
+    ]) {
+      expect(await walletCodeAsync(ask)).toEqual({ status: 409, code: 'PrepareAlreadySubmitted' });
+    }
+    for (const dto of [signed, { prepareId: payment.prepareId }]) {
+      await expect(service.submit(ACCOUNT, REGTEST, dto)).resolves.toEqual({
+        httpStatus: 200,
+        body: { txid: payment.txid, prepareId: payment.prepareId, status: 'broadcast', alreadySubmitted: true },
+      });
+    }
+    expect(store.outbox.size).toBe(0);
+  });
+
+  it('answers the check with 409, not 410, when a submit of the payment queues it meanwhile', async () => {
+    const { service, store, payment, transactionHex } = await prepared();
+    store.relay = { rate: 50, ageMs: 0 };
+    const snapshot = store.underReadSnapshot.bind(store);
+    // The submit passed its checks before the fee rose, and commits after the check read its snapshot.
+    jest.spyOn(store, 'underReadSnapshot').mockImplementationOnce(async (blockchain, read) => {
+      const answer = snapshot(blockchain, read);
+      await answer.catch(() => undefined);
+      store.relay = undefined;
+      await service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, transactionHex });
+      return answer;
+    });
+    expect(await walletCodeAsync(() => service.check(ACCOUNT, REGTEST, payment.prepareId))).toEqual({
+      status: 409,
+      code: 'PrepareAlreadySubmitted',
+    });
+    expect(store.outbox.size).toBe(1);
   });
 
   it('checks only a payment of the account, and refuses while another payment is unresolved', async () => {

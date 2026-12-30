@@ -616,6 +616,24 @@ export class SpendTransaction {
     return row.spent;
   }
 
+  /**
+   * Whether the transaction `txid` is out as far as this database knows: the chain sync has it in the mempool or in a
+   * block (also when it was signed and sent outside of this service), or an outbox row of any prepared payment of it is
+   * queued, broadcast or confirmed. Read before a prepared payment is refused with 410 `PrepareExpired`, never when it
+   * can be sent.
+   */
+  async isOut(txid: string): Promise<boolean> {
+    const [row] = await this.runner.query(
+      `SELECT EXISTS (SELECT 1 FROM "btc_transaction"
+                      WHERE "blockchain" = $1 AND "txid" = $2 AND "status" IN ('mempool', 'confirmed'))
+         OR EXISTS (SELECT 1 FROM "btc_outgoing_transaction"
+                    WHERE "blockchain" = $1 AND "txid" = $2 AND "status" IN ('queued', 'broadcast', 'confirmed')
+         ) AS "out"`,
+      [this.blockchain, txid],
+    );
+    return row.out;
+  }
+
   /** The lowest fee rate the node relays, as the sync service stored it with the estimates; undefined without a row. */
   async relayFee(): Promise<StoredRelayFee | undefined> {
     const [row] = await this.runner.query(

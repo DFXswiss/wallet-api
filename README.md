@@ -2474,7 +2474,8 @@ signed transaction (a reload, a new login): the answers of a repeated submit bel
 this service never received its signed transaction, 410 `PrepareExpired` when it ended so, 404 `PrepareNotFound`
 when there is no such payment. `PaymentNotSubmitted` is answered under the spend lock and ends the prepared payment
 (`released`), so it stays true: a signed submit of it that arrives later answers 410 and sends nothing, and its
-inputs are free again.
+inputs are free again. When the chain sync sees its transaction although it was never submitted here, the answer is 200
+`broadcast`.
 
 The signed transaction must have the prepared `txid`. P2WPKH signatures sit in the witness, which the txid does not
 cover, so the txid is equal exactly when the transaction spends the prepared inputs to the prepared outputs with the
@@ -2496,10 +2497,13 @@ account events announce the change), and a repeated submit, or a submit of the `
   sends it at once; when it is busy, cannot reach electrs, or the node does not answer, it keeps trying, with growing
   pauses up to 5 minutes, for 24 hours. Nothing has to be sent again.
 - 200 `{ txid, prepareId, status: "broadcast", alreadySubmitted }`: the node took the transaction (or already had it);
-  `status` is `confirmed` once it is in a block.
+  `status` is `confirmed` once it is in a block. Also, with `alreadySubmitted: true` and nothing queued, for a payment
+  that could not be sent any more because its own transaction is out already (in the mempool or in a block, sent outside
+  of this service or through another prepared payment).
 - 422 `BroadcastRejected`: the node refused the transaction (for example, its inputs were spent elsewhere, or the fee
   is too low: then with `reason` `feeTooLow`); the reason of the node is in `outgoing`. Prepare a new payment; its inputs
-  are free again.
+  are free again. A payment the node had accepted before is not rejected because the node's lowest fee rose meanwhile: it
+  stays `broadcast`, its inputs stay reserved, and the sync service sends it again.
 - 502 `BroadcastFailed`: the transaction could not be sent within 24 hours.
 
 While the feature `opaqueHistoryIds` is on, the answers 200 and 202 also carry `historyId`, the opaque id of the
@@ -2563,7 +2567,7 @@ Errors:
   (an input is spent or gone, also an unconfirmed output of a payment that a newer version of it, a speed-up or
   cancellation, replaces or is replacing) or `feeTooLow` (the node does not relay its fee any more;
   [docs/payment-lifecycle.md](docs/payment-lifecycle.md), "What ends a prepared payment"). Nothing is queued: prepare
-  again.
+  again. Never answered for a payment whose transaction is out as far as this service knows: that one is answered 200.
 - 413 `PayloadTooLarge`: JSON request body larger than 1 MB.
 - 422 `TransactionMismatch`: the transaction's txid differs from the prepared one.
 - 422 `SignatureInvalid`: a signature is not a valid BIP-143 signature of the input's public key over the prepared
@@ -2606,7 +2610,9 @@ These codes are in the catalog: the answers add `userMessage` and `retryable`, a
 signs, however long the review was open. It takes every kind of prepared payment of the account: a payment, a
 cancellation, a speed-up, a child that pays for an incoming transaction, and a DFX Ultra payment. It runs the checks of
 submit on one read-only snapshot of the database, without the spend lock, and changes nothing: it queues, reserves and
-ends nothing. Submit checks again under the lock, so a 204 is no promise.
+ends nothing. Submit checks again under the lock, so a 204 is no promise. Only a 410 is checked again under the locks of
+submit before it is answered: a client prepares again on it, so a submit of the same payment that is still running is
+answered with 409 `PrepareAlreadySubmitted` instead.
 
 `confirm/begin` (section "Transaction confirmation") runs the same checks, so a client that begins a confirmation needs no
 check of its own. A client that gets 404 without a `code` talks to a service that does not have this route yet: it goes
@@ -2617,9 +2623,12 @@ Errors:
 - 404 `EsploraNotConfigured`: unknown `:blockchain`, or one the environment does not answer (section "Bitcoin networks").
 - 404 `PrepareNotFound`: `prepareId` is not a UUID, unknown, deleted, or another wallet's or another blockchain's id.
   Prepare again.
-- 409 `PrepareAlreadySubmitted`: the payment was submitted; submit of its `prepareId` answers its status.
+- 409 `PrepareAlreadySubmitted`: the payment was submitted, or it could no longer be sent because its own transaction is
+  out already (sent outside of this service, or through another prepared payment). Submit of its `prepareId` answers its
+  status; it is not prepared again.
 - 409 `PaymentUnresolved` (with `Retry-After` and `prepareId`): another payment of the account is `queued`.
 - 410 `PrepareExpired` with `reason`, as submit answers it.
+- 503 `SpendLockBusy` (with `Retry-After: 5`): a 410 could not be checked under the locks within 5 seconds.
 - For a cancellation, a speed-up and a child the codes submit answers for them (403 `WalletFeatureDisabled`, 404
   `PaymentNotFound`, 409 and 422 of "Cancel a payment" and "Speed up a transaction").
 - 429 `SubmitRateLimited`: the account sent 30 checks in the last minute to this instance. The budget is one of its own,

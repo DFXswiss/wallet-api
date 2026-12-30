@@ -359,7 +359,8 @@ the payment is in a block`, change `superseded`), instead of when the node refus
      connection, timeout, a passing state of the node) stays `queued` with `attempts` and `next_attempt_at` (backoff 5 s
      doubling up to 5 min); a row never accepted within 24 h is `failed` (`last_error`
      `not accepted by the node within 24 hours`). A broadcast row that the chain sync does not
-     see is sent again every 10 min, except while a cancelling replacement of it is `broadcast` or `confirmed`: then it
+     see is sent again every 10 min; a refusal that only names the node's lowest fee (`min relay fee not met`,
+     `mempool min fee not met`) keeps it `broadcast`, because other nodes may still hold it. It is sent again except while a cancelling replacement of it is `broadcast` or `confirmed`: then it
      is not sent again at all.
      The sync service writes only the status columns of the outbox; wallet-api only inserts (`test/send/` checks the
      grants).

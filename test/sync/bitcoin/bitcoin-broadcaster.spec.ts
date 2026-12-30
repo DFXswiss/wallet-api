@@ -189,7 +189,33 @@ describe('BitcoinBroadcaster', () => {
     );
   });
 
-  it('retries an answer that is not the txid, with a backoff up to the cap', async () => {
+  it('keeps a broadcast payment whose rebroadcast is below the minimum of the node, and rejects a queued one', async () => {
+    const reasons = [
+      'min relay fee not met, 100 < 141',
+      'mempool min fee not met, 282 < 1410',
+      // A conflict, and a payment the node never had: rejected as before.
+      'insufficient fee, rejecting replacement',
+      'mempool min fee not met, 282 < 1410',
+    ];
+    const answers = reasons.map((reason) => new ElectrumError(reason, 2));
+    const { store, broadcaster } = setup(async () => {
+      throw answers.shift();
+    });
+    const sent = { status: 'broadcast', attempts: 1 } as const;
+    store.rows = [due(sent), due({ ...sent, attempts: 9 }), due(sent)];
+    await broadcaster.run();
+    store.rows = [due()];
+    await broadcaster.run();
+    const { rebroadcastMs } = DEFAULT_BROADCAST_SETTINGS;
+    expect(store.outcomes).toEqual([
+      { kind: 'retry', error: reasons[0], nextAttemptMs: rebroadcastMs },
+      { kind: 'retry', error: reasons[1], nextAttemptMs: rebroadcastMs },
+      { kind: 'rejected', error: reasons[2] },
+      { kind: 'rejected', error: reasons[3] },
+    ]);
+  });
+
+  it('retries an answer that is not the txid,with a backoff up to the cap', async () => {
     const { store, broadcaster } = setup(async () => 'cd'.repeat(32));
     store.rows = [due({ attempts: 0 }), due({ attempts: 5 }), due({ attempts: 1_000 })];
     await broadcaster.run();

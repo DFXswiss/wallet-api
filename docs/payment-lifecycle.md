@@ -32,7 +32,9 @@ broadcast ──its cancelling replacement in a block──> replaced ──reor
 - `broadcast`: the node accepted it. `confirmed`: it is in a block (back to `broadcast` after a reorg).
 - `rejected`: the node refused it (for example because its inputs were spent elsewhere). `failed`: the node did not
   accept it within 24 hours. Both free its inputs; nothing was sent. Should the chain sync still see the transaction,
-  the status follows the chain (`broadcast`, `confirmed`).
+  the status follows the chain (`broadcast`, `confirmed`). A `broadcast` payment that is sent again becomes `rejected`
+  only when it conflicts or is invalid, not when the lowest fee the node takes rose above its fee: other nodes may still
+  hold it, so it stays `broadcast` with its inputs reserved.
 - `replaced` (feature `bitcoinCancel`, README.md "Cancel a payment"): a cancelling replacement of the payment (an outbox
   row with `replaces_txid`) is in a block. Final: the payment never reached its destination, the replacement spent its
   inputs and paid them back to the wallet. A reorg that takes the replacement's block away sets it back to
@@ -110,6 +112,17 @@ that is back after a reorg). A cancellation, a speed-up and a child are also ref
 (README.md, "Cancel a payment", "Speed up a transaction"), and an account with a `queued` payment with 409
 `PaymentUnresolved` (below).
 
+A client prepares again on a 410, so none is answered for a payment that may be out:
+
+- A submitted payment is answered with its own row before any of these checks: by `submit` with its status, by `check` and
+  `confirm/begin` with 409 `PrepareAlreadySubmitted`. A 410 is only answered under the spend lock (`check` and
+  `confirm/begin` repeat a refusal of their snapshot there), so a parallel submit that queues it is always seen.
+- The signed transaction of an unsubmitted payment can be sent outside of this service, or through another prepared
+  payment with the same txid. Before a 410 of any reason, the service therefore reads whether the chain sync has the
+  transaction in the mempool or in a block, or the outbox has it `queued`, `broadcast` or `confirmed`
+  (`SpendTransaction.isOut`). Then `submit` queues nothing and answers 200 `broadcast`, also by the prepare id alone, and
+  `check` and `confirm/begin` answer 409 `PrepareAlreadySubmitted`.
+
 Nobody pays twice for it. A live prepared payment reserves its coins against the other prepares of the same account
 only, not against another account, which could otherwise block the coins of an address nobody has spent from with a
 payment it cannot sign. When two prepared payments share a coin, only one is queued: every submit of the blockchain
@@ -117,8 +130,9 @@ holds the same spend lock and reads whether its coins are spent, `queued` paymen
 
 ## Unresolved payments
 
-Only wallet-api broadcasts, so a payment wallet-api never received cannot be on chain, and every status but `queued`
-is known to the service. While an account has a `queued` payment on a blockchain:
+Of the DFX clients only wallet-api broadcasts, so a payment wallet-api never received is not on chain unless its signed
+transaction was sent by other means ("What ends a prepared payment"), and every status but `queued` is known to the
+service. While an account has a `queued` payment on a blockchain:
 
 - `POST prepare` answers 409 `PaymentUnresolved` with the queued payment's `prepareId` (and `Retry-After: 5`); the bank
   sale of the app prepares through the same route.

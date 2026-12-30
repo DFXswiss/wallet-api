@@ -87,6 +87,8 @@ export class MemorySendStore {
   readonly watched = new Map<string, WatchedStatus>();
   readonly outputs: Array<StoredOutput & { spentBy?: string }> = [];
   readonly transactions = new Map<string, string>();
+  /** The txids the chain sync has in the mempool or in a block, for `isOut`. */
+  readonly seen = new Set<string>();
   /** Unconfirmed transactions as `btc_transaction` rows without a block: fee, vsize and unconfirmed parents. */
   readonly mempool = new Map<string, MempoolAncestor>();
   /** The txids of every `mempoolAncestors` read. */
@@ -607,6 +609,19 @@ class MemorySpendTransaction {
 
   private isSynced(address: string): boolean {
     return this.store.watched.get(address) === 'synced';
+  }
+
+  /** Like the SQL: the chain sync has the transaction, or an outbox row of it is queued, broadcast or confirmed. */
+  async isOut(txid: string): Promise<boolean> {
+    return (
+      this.store.seen.has(txid) ||
+      [...this.store.outbox.values()].some(
+        (row) =>
+          row.blockchain === this.blockchain &&
+          row.txid === txid &&
+          ['queued', 'broadcast', 'confirmed'].includes(row.status),
+      )
+    );
   }
 
   async relayFee(): Promise<StoredRelayFee | undefined> {

@@ -112,7 +112,8 @@ export class BitcoinSendController {
   @ApiNoContentResponse({
     description:
       'The payment can be sent now; asked before the device signs. Nothing is changed or queued, and `submit` checks ' +
-      'again. 404 `PrepareNotFound`; 409 `PrepareAlreadySubmitted`, `PaymentUnresolved` (with `prepareId`); 410 ' +
+      'again. 404 `PrepareNotFound`; 409 `PrepareAlreadySubmitted` (submitted, or its transaction is out already: ' +
+      '`submit` of its id answers it), `PaymentUnresolved` (with `prepareId`); 410 ' +
       '`PrepareExpired` with `reason` (`released`, `superseded`, `inputsSpent`, `feeTooLow`; absent when no cause was ' +
       'recorded), never because time passed; for a cancellation, a speed-up or a child also the refusals of `submit`; ' +
       '429 `SubmitRateLimited` (30 checks per minute, a budget of its own).',

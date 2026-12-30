@@ -376,8 +376,11 @@ export class UltraService {
     }
     // Superseded by a newer payment, or released by `POST /v1/wallet/bitcoin/:blockchain/prepare/:prepareId/cancel`: its
     // inputs are free again, so its signatures are of no use (submit answers the same).
+    // Unless its transaction is out all the same: submit answers it as broadcast then, so combining is not refused.
     if (!record.live && !record.submittedAt) {
-      throw prepareEnded(record.endReason);
+      await this.send.underReadSnapshot(blockchain, (read) =>
+        this.sendService.refuseUnlessOut(read, record.txid, prepareEnded(record.endReason)),
+      );
     }
     const { psbt, signatures, complete } = combineMultisigPsbts(record.psbt, record.txid, dto.psbts);
     return { psbt, signatures, complete };
@@ -432,7 +435,9 @@ export class UltraService {
         return false;
       }
       if (!locked.live) {
-        throw prepareEnded(locked.endReason);
+        // Its transaction is out although it was never queued for this payment: answered as broadcast below.
+        await this.sendService.refuseUnlessOut(spend, record.txid, prepareEnded(locked.endReason));
+        return false;
       }
       // Another queued payment of the account (of any of its wallets): its outcome is not known yet, as on the
       // submit of the Bitcoin routes (docs/payment-lifecycle.md, "Unresolved payments").
@@ -443,7 +448,8 @@ export class UltraService {
       // The checks of the Bitcoin routes (coins still unspent, fee still relayed), binding under this lock.
       const refusal = await this.sendService.unsendable(spend, network, locked, true);
       if (refusal) {
-        throw refusal;
+        await this.sendService.refuseUnlessOut(spend, record.txid, refusal);
+        return false;
       }
       // Two keys of the account signed every input: the addresses without owner become the account's.
       await spend.claimOwnership(
