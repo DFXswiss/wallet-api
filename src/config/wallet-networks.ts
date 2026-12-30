@@ -321,7 +321,7 @@ export class WalletNetworks {
   }
 
   // Whether the history may name the network: false only for a test network that is not effective. A production network
-  // and an id that is no network of the wallet are always answered, whatever the switches say: the history and its
+  // and an id that is no network of the wallet never withhold an entry, whatever the switches say: the history and its
   // export are the account's own record, and naming a network there offers nothing on it.
   private answersInHistory(networkId: string): boolean {
     return !isWalletNetwork(networkId) || !isTestNetwork(networkId) || this.isEffective(networkId);
@@ -334,10 +334,12 @@ export class WalletNetworks {
     return chainTxIds.every((tx) => this.answersInHistory(tx.networkId));
   }
 
-  // Whether a history entry may be answered, in the list, the detail, the receipt and the export alike: only when
-  // nothing of it names a test network that is not effective, neither a chain transaction nor the asset
+  // Whether the networks a history entry names let it be answered, in the list, the detail, the receipt and the export
+  // alike: only when nothing of it names a test network that is not effective, neither a chain transaction nor the asset
   // (`<network id>:<symbol>`) of a leg, a fee, a rate or a chain transaction of its detail. An entry that names
-  // production networks only is always answered, also while one of them is switched off or its family is off.
+  // production networks only passes, also while one of them is switched off or its family is off. This rule is about
+  // networks only: the receipt of a chain entry needs the family `bitcoin` as well (`BusinessReceiptService.receipt`),
+  // and a match takes the payments of the Spark wallet in only while the family `spark` is on (`HistoryStore`).
   answersEntry(entry: {
     chainTxIds: readonly { networkId: string }[];
     legs?: readonly { assetId: string }[];
