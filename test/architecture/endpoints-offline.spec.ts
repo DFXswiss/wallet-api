@@ -863,6 +863,14 @@ function cases(context: Context): Case[] {
       session: true,
     },
     {
+      route: 'POST /v1/wallet/spark/refresh',
+      label: 'Spark refresh request',
+      status: 202,
+      method: 'POST',
+      path: '/v1/wallet/spark/refresh',
+      session: true,
+    },
+    {
       route: 'GET /v1/wallet/spark/sign-requests',
       label: 'Spark sign requests',
       status: 200,

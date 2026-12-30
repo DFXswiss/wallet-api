@@ -229,7 +229,7 @@ describe('wallet feature configuration', () => {
 // README.md, "Features": `contacts` tells a client that this service has the contact book. It is no switch.
 describe('the constant signals of GET /v1/wallet/config', () => {
   it('answers contacts true whatever every switch says, and nothing can change it', () => {
-    expect(WALLET_FEATURE_SIGNALS).toEqual({ contacts: true });
+    expect(WALLET_FEATURE_SIGNALS).toEqual({ contacts: true, sparkRefresh: true });
     expect(Object.isFrozen(WALLET_FEATURE_SIGNALS)).toBe(true);
     for (const flag of [true, false]) {
       for (const configured of [true, false]) {

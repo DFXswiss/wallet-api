@@ -148,6 +148,7 @@ export function eventSources(
     return {
       follow: followEvents(operators, (identity) => source.sessionToken(identity, WAITING_SESSION_MS), claimFetch),
       balance: (identity, signal) => source.balance(identity, signal),
+      waiting: (identity, signal) => source.waiting(identity, signal, () => true),
     };
   };
 }

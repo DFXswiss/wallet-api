@@ -175,6 +175,7 @@ Wallet API decides which chain families the DFX Web Wallet offers. The app shows
     "passwordWallet": false,
     "portfolioHistory": true,
     "sessionReloadSecret": false,
+    "sparkRefresh": true,
     "transactionPasskeyConfirmation": false,
     "ultra": false,
     "walletManagement": false,
@@ -202,8 +203,8 @@ Wallet API decides which chain families the DFX Web Wallet offers. The app shows
 ```
 
 Every family is always present, as `true` (offered) or `false` (not offered), and so is every feature switch of
-`walletFeatures` (section "Features") and every network of section "Wallet networks". `contacts` is no switch but a
-constant signal, always `true` (section "Features"). There is no other field.
+`walletFeatures` (section "Features") and every network of section "Wallet networks". `contacts` and `sparkRefresh` are
+no switches but constant signals, always `true` (section "Features"). There is no other field.
 
 The switches are not environment variables. Each environment has its own file in this repository,
 `src/config/environments/<env>.ts`, selected by `ENVIRONMENT`. The process reads the file at boot. Every file must
@@ -421,7 +422,9 @@ field or value of a route that stays on refuses it while off as named below, wit
 A feature without a switch is on in every environment that runs its version. When the app needs to know whether the
 service it talks to has the routes, `features` also carries a constant signal for it (`WALLET_FEATURE_SIGNALS` in
 src/config/wallet-features.ts): always `true`, named by no environment file and changed by no variable. An older version
-answers without the key, which counts as off. The only signal is `contacts` (section "Contacts").
+answers without the key, which counts as off. The signals are `contacts` (section "Contacts") and `sparkRefresh`
+(`POST /v1/wallet/spark/refresh`, `refresh` and `wallet.incoming` of the Spark state, and the live kind `spark`; section
+"Spark", "Refresh"). `sparkRefresh` says that the routes exist, not that the family `spark` is on.
 
 The switches:
 
@@ -667,8 +670,8 @@ backed by a mainnet network of the registry with the same name and family.
 The Breez SDK runs in the sync service; the device only signs ([docs/spark-spike.md](docs/spark-spike.md)). These
 routes connect the two through the database of wallet-api only: they read and write the Spark tables of migrations
 `1798200000000-SparkWallet`, `1798360000000-SparkIdentityProof`, `1799380000000-SparkSendRenew`,
-`1799390000000-SparkSendSignContext`, `1799410000000-SparkSendLookup`, `1799420000000-SparkReceiveFiat` and
-`1799440000000-SparkSendConfirmation`, read the Lightning-address table of `1799240000000-SparkLightningAddress`, the
+`1799390000000-SparkSendSignContext`, `1799410000000-SparkSendLookup`, `1799420000000-SparkReceiveFiat`,
+`1799440000000-SparkSendConfirmation` and `1799512000000-SparkLiveEvents`, read the Lightning-address table of `1799240000000-SparkLightningAddress`, the
 lookups of `1799400000000-LnurlLookup` (for a send with `lookupId`) and the current price the sync service
 keeps (`price_quote`, for a send amount in fiat), use the challenges of the transaction confirmations for the
 confirmation of a send (section "Transaction confirmation"), and reach nothing else. The wallet's own Lightning address
@@ -702,7 +705,8 @@ lookup), then the session (401 without a valid session), then body and parameter
 | `POST /v1/wallet/spark/identity-challenge`        | a challenge for `identityPublicKey` and `purpose` (`address` or `session`), valid 120 s, single use                                                |
 | `PUT /v1/wallet/spark/session`                    | starts the device session for the identity of the account's Spark address, with `challenge`, `signature`                                           |
 | `DELETE /v1/wallet/spark/session`                 | ends the session (204)                                                                                                                             |
-| `GET /v1/wallet/spark/state`                      | session (live or not), wallet status, balance, sync time                                                                                           |
+| `GET /v1/wallet/spark/state`                      | session (live or not), wallet status, balance, what waits to be claimed, sync time, the last refresh                                               |
+| `POST /v1/wallet/spark/refresh`                   | starts a full comparison of the wallet with the Spark network, or joins the running one (202; "Refresh" below)                                     |
 | `GET /v1/wallet/spark/sign-requests`              | the pending sign requests; `waitSeconds` 0–25 waits on the database; every call marks the session seen                                             |
 | `POST /v1/wallet/spark/sign-requests/:id/answer`  | stores the device's answer (204)                                                                                                                   |
 | `POST /v1/wallet/spark/sign-requests/:id/refusal` | stores the device's refusal, a short code only (204)                                                                                               |
@@ -737,7 +741,8 @@ Error codes of these routes, besides `WalletFamilyDisabled`, `SessionRequired`, 
 | `SparkIdentityProofRequired`  | 400    | a Spark address or session without `challenge` or without `signature`                        |
 | `SparkIdentityProofInvalid`   | 403    | the challenge is unknown, used, expired or for another purpose, or the signature fails       |
 | `SparkIdentityInUse`          | 409    | another account holds a live session on this identity                                        |
-| `SparkSessionRequired`        | 409    | sign requests are polled without a live device session                                       |
+| `SparkSessionRequired`        | 409    | sign requests are polled, or a refresh is started, without a live device session             |
+| `SparkRefreshRateLimited`     | 429    | the account started 10 refreshes in the last 60 seconds (`retryAfter`, `Retry-After`)        |
 | `SparkRequestNotFound`        | 404    | no sign, receive, or send request of this id for the account                                 |
 | `SparkRequestClosed`          | 409    | the request was already answered, refused, signed, or is not in the state for this step      |
 | `SparkRequestExpired`         | 410    | the sign request or the prepared package has expired                                         |
@@ -767,6 +772,41 @@ without a sign request ([docs/sync-service.md](docs/sync-service.md), Spark, "Le
 refuses the sign request with the code `answer-too-large`; it does not send the answer again. For the signature of
 a send it closes the send with `POST send/:id/refusal` and the same code. Both end the send the same way: `failed`
 with the error code `answer-too-large`. Every other code of `POST send/:id/refusal` ends the send `refused`.
+
+### Refresh
+
+`POST /v1/wallet/spark/refresh` (no body; one that is sent is ignored) starts one full comparison of the account's
+wallet with the Spark network: the sync service reads the balance, the payments and the transfers that wait from the
+operators, claims what waits, settles sends whose outcome was not known, and stores the result. The route itself only
+writes a row of `spark_refresh` and answers at once; the client follows the refresh in `refresh` of
+`GET /v1/wallet/spark/state`, and the live kind `spark` (section "Live events") tells it when to read. A running sync
+that began before the request does not count: a comparison that begins afterwards ends the refresh.
+
+Response 202:
+
+```json
+{
+  "refresh": {
+    "id": "8f0e6f0a-0f1b-4a53-9b0e-2f0a4f0f7c11",
+    "status": "running",
+    "requestedAt": "2026-12-30T12:00:00.000Z",
+    "finishedAt": null,
+    "errorCode": null
+  },
+  "joined": false
+}
+```
+
+- At most one refresh of an account runs. A second request, also of another device, joins it: `joined` is `true` and
+  the refresh is the running one.
+- `status` is `running`, `done` (the balance, the payments and the sends of the comparison are stored), or `failed`.
+  `finishedAt` is `null` exactly while it runs, and `errorCode` is `null` unless it failed.
+- `errorCode` is `timeout` (not ended within 90 seconds, for example while the sync service is down or a device does not
+  sign), `no-session` (the device session ended first), or a code of `wallet.errorCode`.
+- The state keeps the last refresh until the next one starts; older ones are removed after a day.
+- 409 `SparkSessionRequired` without a live device session: without one no wallet is open, and nothing can be compared.
+- 429 `SparkRefreshRateLimited`: 10 refreshes of the account started in the last 60 seconds, counted in the database, so
+  over all instances. Joining a running one does not count and is never refused.
 
 ### Spark sends
 
@@ -1279,9 +1319,11 @@ Response 200, `payments` always present (empty when there is none):
 | `address`     | string or null | the Spark address a sent payment went to, from the account's send that made it; `null` for a received payment and for a payment no send of this service made |
 | `description` | string or null | the description of the invoice of a Lightning payment, as the wallet reports it; `null` when it has none                                                     |
 
-Every field is always present. A `pending` payment may still change with a later sync; a final one does not. The
-list answers what the sync service stored last: `GET /v1/wallet/spark/state` says when
-(`wallet.syncedAt`).
+Every field is always present. A `pending` payment may still change; a final one does not. The list answers what the
+sync service stored last. A payment that leaves the wallet, also one another wallet with the same seed made, is stored
+the moment the operators report it. They name only the whole amount that left: unless a send of this account names
+amount, fee and invoice, `amountSats` is that whole amount, `feeSats` is `0` and `invoice` and `description` are `null`
+until the next sync stores them. `GET /v1/wallet/spark/state` says when the last sync was (`wallet.syncedAt`).
 
 While the feature `transactionPasskeyConfirmation` is on (section "Transaction confirmation"), every prepared send is
 confirmed before the device signs anything, with the passkey or, for an e-mail account, with its wallet password:
@@ -3505,10 +3547,18 @@ client converts nothing and decodes nothing (section "Where the logic lives").
       "priceTime": "2026-12-11T11:59:50.000Z",
       "stale": false
     },
+    "incoming": { "count": 1, "amountSats": 700 },
     "syncedAt": "2026-12-11T11:59:58.000Z"
-  }
+  },
+  "refresh": null
 }
 ```
+
+`wallet.incoming` is what has arrived for the wallet at the operators and is not claimed yet: the number of transfers
+and their sum in sats, or `null` when nothing waits. It is not part of `balanceSats`: the wallet can spend it only once
+the device has signed the claim, which the sync service asks for by itself; then the balance rises and the payment
+appears in the list. `refresh` is the last refresh of the account (section "Spark", "Refresh"), or `null` when it has
+none.
 
 `wallet.balanceFiat` is the value of `balanceSats` at the current prices the sync service keeps (`price_quote`, the
 prices of `GET /v1/wallet/prices`):
@@ -5132,18 +5182,22 @@ data: {"kinds":["chain","portfolio"]}
   confirmed, replaced or dropped, a balance, the end of an address sync, an outgoing payment queued or moved to another
   status), `history` (the merged history and the DFX link), `fiat` (the fiat balances and their movements), and
   `portfolio` (the pre-computed portfolio). It carries no amount, address, txid, or other id; the client reads the
-  data from the usual routes. The changes of one account within 100 ms come as one `changed`.
-- Spark (feature `spark`) sends no notification yet: a change of `spark_wallet_state`, `spark_payment`,
-  `spark_send_request`, or `spark_receive_request` (written by the Spark sync, `src/sync/spark/spark-store.ts`) reaches
-  no stream, so a client that shows Spark data still reloads it by itself.
+  data from the usual routes. The first change of an account is sent at once; what follows it within 100 ms is
+  joined and sent as one `changed` at the end of these 100 ms.
+- The kind `spark` is a further one: the Spark wallet changed, that is its status, error code, balance or what waits to
+  be claimed, a payment, a send, a receive request (also that it was paid), or the status of a refresh. A sync that
+  only confirms what is stored sends nothing. The client reads `GET /v1/wallet/spark/state` and what else it shows.
+  How a change of the network gets here within a second is described in [docs/sync-service.md](docs/sync-service.md),
+  "Events of the operators".
 - `: hb` is a comment every 15 seconds, so proxies keep the connection; each heartbeat also checks the session.
 - The server ends a stream after 30 minutes, as soon as a heartbeat finds its session ended (sign-out, passkey
   revocation) or expired, when its reader stops reading, and when one account opens a sixth stream (the oldest of its
   five ends). The client then opens a new one, which starts with `ready`.
 
-How it works: the triggers of the migration `1799210000000-LiveAccountEvents` send
-`NOTIFY wallet_account_changed, '<account id>:<kinds>'` in the same database transaction that changes a row the wallet
-shows (except the Spark tables, above), so a notification arrives exactly when the change is committed. The chain triggers sit on the row of a watched
+How it works: the triggers of the migrations `1799210000000-LiveAccountEvents` and `1799512000000-SparkLiveEvents` (the
+Spark tables) send `NOTIFY wallet_account_changed, '<account id>:<kinds>'` in the same database transaction that changes
+a row the wallet shows, so a notification arrives exactly when the change is committed. `spark` always has a
+notification of its own. The chain triggers sit on the row of a watched
 address, which the sync service updates in the transaction of every address sync, also of a mempool transaction that
 its Electrum subscription reported; a filter in the database lets only a change of its status, balances, Electrum
 status or sync time through. The other triggers sit on `btc_outgoing_transaction`, `wallet_history_entry`, `dfx_link`,

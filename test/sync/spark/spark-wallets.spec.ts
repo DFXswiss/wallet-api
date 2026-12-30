@@ -3843,6 +3843,9 @@ describe('SparkWallets: the events of the operators and the refresh (docs/sync-s
     ...overrides,
   });
 
+  /** The account has a running refresh. */
+  const running = (store: FakeStore, id = 'f1') => store.runningRefreshes.mockResolvedValue([{ id, accountId: A }]);
+
   /** One open wallet whose event stream the test speaks through; the first sync and that of the connect are done. */
   async function followed(options: Parameters<typeof setup>[0] = {}) {
     const streams: { say: (event: OperatorEvent) => void; end: (error?: unknown) => void; signal: AbortSignal }[] = [];
@@ -3852,7 +3855,10 @@ describe('SparkWallets: the events of the operators and the refresh (docs/sync-s
         signal.addEventListener('abort', () => reject(new Error('aborted')));
       });
     const balance = jest.fn(async (_identity: string, _signal: AbortSignal) => 2500);
-    const context = setup({ ...options, events: { follow, balance } });
+    const waits = jest.fn(
+      async (_identity: string, _signal: AbortSignal): Promise<WaitingTransfers> => ({ ids: [], more: false }),
+    );
+    const context = setup({ ...options, events: { follow, balance, waiting: waits } });
     const sdk = context.sdks.get(ID_A) as FakeSdk;
     await context.wallets.reconcile();
     await context.wallets.idle();
@@ -3865,7 +3871,9 @@ describe('SparkWallets: the events of the operators and the refresh (docs/sync-s
       mock.mockClear();
     }
     context.log.entries.length = 0;
-    return { ...context, sdk, streams, balance };
+    balance.mockClear();
+    waits.mockClear();
+    return { ...context, sdk, streams, balance, waits };
   }
 
   it('shows an incoming transfer at once, claims it, and shows it as a payment and no longer as waiting', async () => {
@@ -3968,7 +3976,7 @@ describe('SparkWallets: the events of the operators and the refresh (docs/sync-s
       streams[0].say(transfer({ kind: 'outgoing', id: code, sats: 1, status: PENDING }));
       await wallets.idle();
       expect(log.entries.at(-1)).toMatchObject({
-        message: 'spark balance not read after an event',
+        message: 'spark operators did not answer',
         fields: { account: A, code },
       });
     }
@@ -4063,6 +4071,84 @@ describe('SparkWallets: the events of the operators and the refresh (docs/sync-s
         ['spark events connected again', { account: A }],
       ]),
     );
+  });
+
+  describe('the quick comparison', () => {
+    /** Reconnects a stream that lasted while the sync of the connect takes its time (`claim`). */
+    async function reconnected(answer: { waiting: WaitingTransfers; sats: number }) {
+      const context = await followed();
+      const claim = deferred();
+      context.sdk.syncWallet.mockImplementationOnce(async () => {
+        await claim.promise;
+        return {};
+      });
+      context.clock.now += 60_000;
+      context.streams[0].end();
+      await flush();
+      context.waits.mockResolvedValueOnce(answer.waiting);
+      context.balance.mockResolvedValueOnce(answer.sats);
+      context.streams[1].say({ kind: 'connected' });
+      return { ...context, claim };
+    }
+
+    it('shows what happened while the stream was away before the sync of the connect ends', async () => {
+      const { wallets, store, claim } = await reconnected({
+        waiting: { ids: ['t1'], sats: new Map([['t1', 333]]), more: false },
+        sats: 2100,
+      });
+      await flush();
+      expect(store.setIncoming.mock.calls).toEqual([[A, { count: 1, sats: 333 }]]);
+      expect(store.setBalance.mock.calls).toEqual([[A, 2100]]);
+      expect(store.setWalletState).not.toHaveBeenCalled();
+      claim.resolve();
+      await wallets.idle();
+      expect(store.setWalletState).toHaveBeenCalledTimes(1);
+    });
+
+    it('stores no balance when a payment left meanwhile, and nothing when a sync ended meanwhile or nobody answers', async () => {
+      const { wallets, store, streams, balance, waits, clock, sdk } = await followed();
+      running(store);
+      const answer = deferred<number>();
+      balance.mockImplementationOnce(() => answer.promise);
+      const claim = deferred();
+      sdk.syncWallet.mockImplementationOnce(async () => {
+        await claim.promise;
+        return {};
+      });
+      await wallets.requests();
+      await flush();
+      clock.now += 10;
+      balance.mockResolvedValueOnce(2400);
+      streams[0].say(transfer({ kind: 'outgoing', sats: 100, status: PENDING }));
+      await flush();
+      // The event of the payment does not wait for the open question.
+      expect(store.setBalance.mock.calls).toEqual([[A, 2400]]);
+      answer.resolve(2500);
+      await flush();
+      expect(store.setIncoming.mock.calls).toEqual([[A, null]]);
+      expect(store.setBalance).toHaveBeenCalledTimes(1);
+      claim.resolve();
+      await wallets.idle();
+
+      store.setIncoming.mockClear();
+      store.setBalance.mockClear();
+      running(store, 'f2');
+      const late = deferred<number>();
+      balance.mockImplementationOnce(() => late.promise);
+      clock.now += 10;
+      await wallets.requests();
+      await flush();
+      expect(store.endRefresh).toHaveBeenLastCalledWith('f2', null);
+      late.resolve(1);
+      await wallets.idle();
+      running(store, 'f3');
+      waits.mockRejectedValueOnce(new ClaimLeavesError('grpc-14'));
+      await wallets.requests();
+      await wallets.idle();
+      expect(store.setIncoming).not.toHaveBeenCalled();
+      expect(store.setBalance).not.toHaveBeenCalled();
+      expect(store.endRefresh).toHaveBeenLastCalledWith('f3', null);
+    });
   });
 
   it.each(['no-session', 'grpc-16'])('has the SDK log in again when the stream ends with %s', async (code) => {
@@ -4201,8 +4287,6 @@ describe('SparkWallets: the events of the operators and the refresh (docs/sync-s
   });
 
   describe('the refresh', () => {
-    const running = (store: FakeStore, id = 'f1') => store.runningRefreshes.mockResolvedValue([{ id, accountId: A }]);
-
     it('ends done only after balance, payments and sends of its own comparison are stored', async () => {
       const { wallets, store, sdk } = await followed();
       running(store);

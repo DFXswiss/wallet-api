@@ -168,7 +168,11 @@ describe('followEvents', () => {
   it('asks nobody without a session', async () => {
     const fetchImpl = jest.fn();
     await expect(
-      followEvents(OPERATORS, async () => undefined, fetchImpl)(IDENTITY, new AbortController().signal, () => undefined),
+      followEvents(OPERATORS, async () => undefined, fetchImpl)(
+        IDENTITY,
+        new AbortController().signal,
+        () => undefined,
+      ),
     ).rejects.toMatchObject({ code: 'no-session' });
     expect(fetchImpl).not.toHaveBeenCalled();
   });

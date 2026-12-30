@@ -413,11 +413,7 @@ export class OperatorClaimLeaves {
    * device signed the coordinator's login challenge. Undefined when there is none or it runs out within `validForMs`;
    * the SDK logs in again with its next call, and the claim is tried again with the next sync.
    */
-  async sessionToken(
-    identityPublicKey: string,
-    validForMs: number,
-    signal?: AbortSignal,
-  ): Promise<string | undefined> {
+  async sessionToken(identityPublicKey: string, validForMs: number, signal?: AbortSignal): Promise<string | undefined> {
     const [row] = await this.storage.query<{ token: string; expiration: string | number }>(
       `SELECT "token", "expiration" FROM "brz_sessions" WHERE "user_id" = $1 AND "service_identity_key" = $2`,
       [Buffer.from(identityPublicKey, 'hex'), Buffer.from(this.operators.coordinator.identityPublicKey, 'hex')],
