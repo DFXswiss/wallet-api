@@ -21,6 +21,7 @@ import { readDfxSyncConfig } from '../src/sync/dfx/dfx-config';
 import { readDfxFiatSyncConfig } from '../src/sync/dfx/dfx-fiat-config';
 import { dfxFiatModule } from '../src/sync/dfx/dfx-fiat.module';
 import { dfxModule } from '../src/sync/dfx/dfx-module';
+import { evmModule } from '../src/sync/evm/evm-module';
 import { lnurlModule } from '../src/sync/lnurl/lnurl-module';
 import { portfolioModule, readPortfolioSyncConfig } from '../src/sync/portfolio/portfolio.module';
 import type { SparkSdkLoader } from '../src/sync/spark/sdk-port';
@@ -235,6 +236,23 @@ describe(`the test profile of a local run (${LOC_PROFILE_VARIABLE})`, () => {
           expect((await lnurlModule()(ctx)).jobs).toEqual([]);
         }),
       );
+    });
+
+    it('starts the EVM sync with the family switch of the profile and the networks of loc', async () => {
+      const ctx = syncContext({
+        ENVIRONMENT: 'loc',
+        WALLET_LOC_PROFILE: 'dev',
+        SYNC_EVM_SIMULATOR_ORIGIN: 'http://sim',
+      });
+      const networks = { Ethereum: true, BinanceSmartChain: false, Polygon: false, Arbitrum: false, Optimism: false };
+      const jobs = (loc: boolean, dev: boolean) =>
+        withSwitchesAsync('loc', { walletFamilies: { evm: loc }, walletNetworks: { ...networks, Base: false } }, () =>
+          withSwitchesAsync('dev', { walletFamilies: { evm: dev }, walletNetworks: { Ethereum: false } }, async () =>
+            (await evmModule()(ctx)).jobs.map((job) => job.name),
+          ),
+        );
+      expect(await jobs(true, false)).toEqual([]);
+      expect(await jobs(false, true)).toEqual(['evm.Ethereum.head']);
     });
 
     it('runs the matching job with the spark switch of the profile', async () => {

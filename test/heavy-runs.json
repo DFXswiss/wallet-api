@@ -195,6 +195,13 @@
       "code": ["src/sync/bitcoin"]
     },
     {
+      "name": "evm sync",
+      "paths": ["test/sync/evm"],
+      "command": "npx jest -c jest.sync.config.js --runInBand --coverage=false",
+      "needs": "database",
+      "code": ["src/evm", "src/sync/evm", "simulators/evm"]
+    },
+    {
       "name": "database schema and roles",
       "paths": [
         "test/sync/schema.db-spec.ts",

@@ -40,6 +40,7 @@ const migrations = [
   'src/migrations/1799492160000-WalletContacts.ts',
   'src/migrations/1799512000000-DfxSwap.ts',
   'src/migrations/1799520000000-EvmAssets.ts',
+  'src/migrations/1799531400000-EvmChain.ts',
 ];
 const files = [
   ...migrations,
@@ -127,6 +128,9 @@ describe('wallet schema safety', () => {
       'dfx_swap_asset',
       'dfx_swap_asset_state',
       'wallet_history_swap_entry',
+      'evm_chain_head',
+      'evm_block',
+      'evm_fee',
     ]) {
       expect(source).toContain(`CREATE TABLE "${table}"`);
     }
