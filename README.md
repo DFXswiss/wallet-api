@@ -8,10 +8,10 @@ exception for Spark.
 
 **Every endpoint of wallet-api reads and writes only the database of wallet-api. No endpoint reaches an external
 service or another program while it answers a request. Only a separate sync service talks to providers and other
-programs, and the DFX Web Wallet talks to wallet-api only (the two exceptions, the DFX login for buy, sell, the banking
-orders of the fiat balance, and granting the read-only history credential, and the device's own requests of scan to
-pay of the owner decisions D1 and D2 of 2026-12-17, are named in the rule; wallet data, balances and history included,
-never comes through them).**
+programs, and the DFX Web Wallet talks to wallet-api only (the two exceptions, the DFX login for buy, sell, swap, the
+banking orders of the fiat balance, and granting the read-only history credential, and the device's own requests of scan
+to pay of the owner decisions D1 and D2 of 2026-12-17, are named in the rule; wallet data, balances and history
+included, never comes through them).**
 
 The rule, its reasons, and its checks are in [docs/architecture-rule.md](docs/architecture-rule.md). It takes
 precedence over every other section of this README. With steps 1 to 8 of [docs/sync-migration-plan.md](docs/sync-migration-plan.md) no endpoint reaches outside the
@@ -70,8 +70,8 @@ password, and contains no code that could decrypt them or derive a key from a pa
 "Password wallet").
 
 Buy, sell, KYC, swaps, banking orders, and related customer account flows run in the DFX API, outside this repository.
-Of these, only the app's existing buy and sell flows and the banking orders of the fiat balance (exactly the four routes
-the architecture rule names) use the DFX API directly, through the DFX login, the exception of the architecture rule.
+Of these, only the app's existing buy and sell flows, the swap through DFX, and the banking orders of the fiat balance
+may use the DFX API directly (exact routes in the architecture rule), through the DFX login, the rule's first exception.
 This service only shows their business transactions in the merged history (section "DFX history") and the EUR and CHF
 balances of the DFX account (section "Fiat balances"), which the sync service reads with a read-only credential the
 user grants; through it nothing can be bought, sold, changed, refunded, or ordered. Apart from that DFX link there are
@@ -3193,9 +3193,11 @@ account owns, as in `account`) and the addresses it asked for whose request has 
 and no wallet of section "Wallets" of the account holds the address; a fixed wallet address counts for as long as a
 wallet holds it), each address once. A transaction
 between two of these addresses counts once, with its fee. The descriptors of the account's DFX Ultra accounts (section
-"DFX Ultra") count like every other descriptor, although the Bitcoin routes leave them out. Each asset of each source
-is one holding (`assetId`, the key of the asset registry, and `source`, `chain`, or `fiat` for the EUR and CHF balances
-of the linked DFX account, below); a further asset or source adds holdings, never a second count of the same wallet.
+"DFX Ultra") count like every other descriptor, although the Bitcoin routes leave them out. The stored balances are one
+per `assetId` and `source` (`assets` of the answer). A coin's balance carries the id `<network>:<symbol>` of its registry
+entry; the EUR and CHF balances of the linked DFX account (below) are `fiat:EUR` and `fiat:CHF` of the source `fiat`,
+which are no registry entries. `holdings` of the answer sums them by asset (the rule in "Balances by asset, never by
+blockchain" below); no wallet is counted twice.
 Only the blockchains the sync service of the environment syncs are valued (`SYNC_BITCOIN_BLOCKCHAINS`,
 docs/sync-service.md; on `prd` only `Bitcoin`): the balance of a wallet on another blockchain is never known there, so
 it is not part of the portfolio and the answer has no asset for it.
@@ -3230,6 +3232,34 @@ completed payment at its time (a receive with its amount, a send with its amount
 the payments do not explain opens at the oldest payment, or without payments at the last sync. A sync that changes
 neither the balance nor a payment makes no account due. While the family is off, `spark_wallet_state` and
 `spark_payment` are not read and the portfolio is the same as without them.
+
+### Balances by asset, never by blockchain
+
+The rule (owner's decision):
+
+- In the portfolio overview of the DFX Web Wallet each asset has exactly one row, with its balance and its value summed
+  over all networks. There is never a row, group, section or subtotal per blockchain there.
+- It holds always, for every asset and every family, and does not depend on a feature switch.
+
+How the rule is applied (derived from it, not the owner's words):
+
+- This service does the summing and answers the portfolio by asset; the app only shows it (section
+  ["Where the logic lives"](#where-the-logic-lives)).
+- Which registry entries are the same asset is stated explicitly in the asset registry (section "Assets"), never guessed
+  from the symbol while answering. The fiat balances `fiat:EUR` and `fiat:CHF` are no registry entries; each is an asset
+  of its own. Assets that DFX lists as different assets stay different, for example WBTC and BTC,
+  or USDC.e and USDC. Amounts with different decimals per network are normalised before they are summed.
+- The network appears where the user needs it to act or to check: Send, Receive, the details of an asset, a transaction.
+- Test coins never add to real money (`countedHoldings`), and an unknown part never yields a partial sum shown as
+  complete. Because test coins never add to real money, a test network's coin is never the same asset as the real coin
+  and never adds to its row; whether the coins of several test networks are one asset is stated in the registry, as for
+  every other asset.
+
+**Known deviation.** This service answers the portfolio by asset (`holdings` of `GET portfolio`), but the app does not
+show it yet: at app `develop` 6c7cf58 `assetRows` (`src/components/home/wallet/passkey-portfolio.ts`) makes one row per
+entry of `assets`, so `Bitcoin:BTC` and `Spark:BTC` are separate rows. Beside them the app's wallet home also shows a
+separate row "Lightning (Spark)" with its own balance (`passkey-spark.tsx`). The app follows once this service answers
+`holdings` in production.
 
 ### `GET portfolio`
 
