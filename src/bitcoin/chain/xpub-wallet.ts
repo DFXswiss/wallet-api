@@ -103,21 +103,23 @@ export async function topUpXpubWallet(
   const network = bitcoinNetwork(wallet.blockchain) as NonNullable<ReturnType<typeof bitcoinNetwork>>;
   const descriptor = parseWalletDescriptor(wallet.descriptor, network, DESCRIPTOR_SCRIPT_TYPES, { anyOrigin: true });
   const derived: DerivedAddress[] = [];
-  for (const { chain, used: last } of gaps.filter((gap) => !gap.full)) {
-    let used = last;
+  for (const { chain, used: highestUsed, last } of gaps.filter((gap) => !gap.full)) {
+    let used = highestUsed;
     const missing: DerivedAddress[] = [];
     // Each index is derived and checked once: every round widens the window from where the last one ended.
     let next = 0;
     for (;;) {
+      // The end of the gap, or the wallet's last address where a replaced payment took the gap back behind it.
+      const end = Math.max(used + XPUB_GAP_LIMIT, last);
       // Every index up to the target the wallet lacks, also below its highest one: an index left to another wallet of
       // the account comes to this wallet once that wallet is gone, so no coins of the key are missed.
       const lacking: { index: number }[] = await runner.query(
         `SELECT i AS "index" FROM generate_series($3::int, $4::int) AS i
          WHERE NOT EXISTS (SELECT 1 FROM "account_wallet_address" f
                            WHERE f."wallet_id" = $1 AND f."chain" = $2 AND f."derivation_index" = i) ORDER BY i`,
-        [walletId, chain, next, used + XPUB_GAP_LIMIT],
+        [walletId, chain, next, end],
       );
-      next = used + XPUB_GAP_LIMIT + 1;
+      next = end + 1;
       // More missing addresses than the cap allows can never be added: refused at once, before more work, so the
       // answer is never one that would miss coins.
       if (!bound && missing.length + lacking.length > cap) {
@@ -221,8 +223,10 @@ export async function topUpXpubWallet(
 }
 
 /**
- * Per chain of an `xpub` wallet its last index with a transaction the account sees (-1 without one), and whether the
- * wallet holds every index up to {@link XPUB_GAP_LIMIT} after it, so a top-up adds nothing. An address counts as used
+ * Per chain of an `xpub` wallet its last index with a transaction the account sees (`used`) and its last index (`last`),
+ * each -1 without one, and whether the wallet holds every index up to {@link XPUB_GAP_LIMIT} after the used one and up to
+ * its last one, so a top-up adds nothing. The gap goes back with a replaced payment and the addresses stay, so an index
+ * missing among them (left to another wallet of the account) counts wherever it is. An address counts as used
  * only once it is visible to the account (synced after the account first asked for it, as `POST account` answers it):
  * rows another account's watch brought earlier tell this account nothing, so the number of addresses never tells whether
  * someone else watches the key. It walks the unique index of chain and index: down over the unused end to the last used
@@ -231,13 +235,13 @@ export async function topUpXpubWallet(
 async function chainGaps(
   runner: Queryable,
   walletId: string,
-): Promise<{ chain: AddressChain; used: number; full: boolean }[]> {
+): Promise<{ chain: AddressChain; used: number; last: number; full: boolean }[]> {
   return runner.query(
-    `SELECT c."chain", u."index" AS "used",
-       (SELECT count(*) FROM "account_wallet_address" f
-        WHERE f."wallet_id" = $1 AND f."chain" = c."chain" AND f."derivation_index" <= u."index" + $2::int)
-         = u."index" + $2::int + 1 AS "full"
+    `SELECT c."chain", u."index" AS "used", h."last", h."count" = GREATEST(u."index" + $2::int, h."last") + 1 AS "full"
      FROM (VALUES (0), (1)) AS c("chain")
+     CROSS JOIN LATERAL (
+       SELECT count(*) AS "count", COALESCE(max(f."derivation_index"), -1) AS "last" FROM "account_wallet_address" f
+       WHERE f."wallet_id" = $1 AND f."chain" = c."chain") h
      CROSS JOIN LATERAL (
        SELECT COALESCE((SELECT f."derivation_index" FROM "account_wallet_address" f
                         WHERE f."wallet_id" = $1 AND f."chain" = c."chain" AND f."used"

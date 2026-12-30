@@ -29,6 +29,7 @@ const wallet = (overrides: Partial<Parameters<typeof receiveAddress>[0]> = {}) =
   receiveAddress({
     descriptor,
     own: own(XPUB_GAP_LIMIT),
+    change: [],
     elsewhere: () => undefined,
     stopped: false,
     scanned: true,
@@ -89,7 +90,35 @@ describe('the receive address of an xpub wallet', () => {
     expect(wallet({ own: failed({ visible: false, refused: true }) })).toEqual(missing('sync-error'));
     expect(wallet({ scanned: false, own: failed({ visible: false }) })).toEqual(missing('scanning'));
     expect(wallet({ scanned: false, bound: true, own: failed({ visible: false }) })).toEqual(missing('sync-error'));
-    // One before the highest used index has no part in the answer.
-    expect(wallet({ own: own(27, { 5: { status: 'error' }, 6: { used: true } }) })).toEqual(named(7));
+    // Also at an index before the highest used one, behind the gap, on the change chain, and in another wallet.
+    const used = { 6: { used: true } };
+    const error = { status: 'error' as const };
+    expect(wallet({ own: own(27, used) })).toEqual(named(7));
+    expect(wallet({ own: own(27, { ...used, 5: error }) })).toEqual(missing('sync-error'));
+    expect(wallet({ own: own(40, { ...used, 39: error }) })).toEqual(missing('sync-error'));
+    expect(wallet({ change: [state(0), state(1, error)] })).toEqual(missing('sync-error'));
+    expect(wallet({ change: [state(1, { ...error, visible: false })] })).toEqual(named(0));
+    expect(wallet({ own: own(20, { 4: null }), elsewhere: () => state(4, error) })).toEqual(missing('sync-error'));
+  });
+
+  it('gives a failed read before the cap, and the cap before the scan', () => {
+    const rows = (overrides: Parameters<typeof own>[1] = {}) =>
+      own(20, { 9: null, 3: { visible: false }, ...overrides });
+    expect(wallet({ scanned: false, own: rows() })).toEqual(missing('scanning'));
+    expect(wallet({ scanned: false, stopped: true, own: rows() })).toEqual(missing('address-cap'));
+    expect(wallet({ scanned: false, stopped: true, own: rows({ 4: { status: 'error' } }) })).toEqual(
+      missing('sync-error'),
+    );
+  });
+
+  it('counts an index another wallet holds up to its own last address, also after the gap went back', () => {
+    const elsewhere = (index: number) => (address: string) =>
+      address === deviceAddress(0, index) ? state(index, { used: true }) : undefined;
+    expect(wallet({ own: own(40, { 20: null }), elsewhere: elsewhere(20) })).toEqual(named(21));
+    expect(wallet({ own: own(40, { 19: { used: true }, 20: null }), elsewhere: elsewhere(20) })).toEqual(named(21));
+    // Neither within the gap nor before its own last address.
+    expect(wallet({ elsewhere: elsewhere(20) })).toEqual(named(0));
+    // The first scan waits for the gap alone.
+    expect(wallet({ scanned: false, own: own(40, { 30: { status: 'pending' } }) })).toEqual(named(0, true));
   });
 });

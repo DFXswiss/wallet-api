@@ -9,6 +9,7 @@ import {
   NewOutgoing,
   NewPrepared,
   OutgoingRow,
+  PreparedOutgoingRow,
   ParentOutput,
   ParentTransaction,
   PaymentDerivationRow,
@@ -308,6 +309,11 @@ export class MemorySendStore {
       .filter((row) => row.walletAccountId === walletAccountId && row.blockchain === blockchain)
       .reverse()
       .map((row) => this.withCancel(row, speedUp));
+  }
+
+  /** No wallet of the memory store is a bound device account. */
+  async preparedOfDevice(): Promise<PreparedOutgoingRow[]> {
+    return [];
   }
 
   /**

@@ -120,11 +120,16 @@ export const ROLLBACK_BATCH = 20;
 /**
  * SQL: the addresses `$2` are read again. One in quarantine or back on probation (`error`) keeps that state: its pause,
  * its failures, and its probe read stay as they were; the probe reads it again in full anyway. One that waits for its
- * read already is not written, so its row is not locked.
+ * read already is not written, so its row is not locked. The rows are locked in address order, the order of the requests
+ * (`requestWatchedAddresses`), so the two never wait for each other in a circle.
  */
-const READ_AGAIN = `UPDATE "btc_watched_address"
-  SET "status" = CASE WHEN "status" = 'error' THEN 'error' ELSE 'pending' END, "electrum_status" = NULL
-  WHERE "blockchain" = $1 AND "address" = ANY($2::text[]) AND ("status" = 'synced' OR "electrum_status" IS NOT NULL)`;
+const READ_AGAIN = `UPDATE "btc_watched_address" w
+  SET "status" = CASE WHEN w."status" = 'error' THEN 'error' ELSE 'pending' END, "electrum_status" = NULL
+  FROM (SELECT s."address" FROM "btc_watched_address" s
+        WHERE s."blockchain" = $1 AND s."address" = ANY($2::text[])
+          AND (s."status" = 'synced' OR s."electrum_status" IS NOT NULL)
+        ORDER BY s."address" FOR NO KEY UPDATE) l
+  WHERE w."blockchain" = $1 AND w."address" = l."address"`;
 
 const big = (value: bigint | null) => (value === null ? null : value.toString());
 

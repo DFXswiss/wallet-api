@@ -206,9 +206,16 @@ staff member opened every page of the app: the app called only `GET /v1/wallet/c
   `spendableOutputs`; and 1,252.5 ms, of it 535.8 ms its COMMIT, while the sync stored its coins and the disk was busy
   for 555 ms with 206 MiB (the WAL flush of issue #250; the request holds the row of the address as long). On
   `develop` such a COMMIT took up to 388.9 ms. A sync writes 13 to 18 % more WAL with the device accounts, because each
-  coin carries its key: 96.6 instead of 85.6 MiB for 20,000 new coins, 51 instead of 43 MiB for known ones. With the
-  `importId` of a device account `prepare` reads at most 1,000 coins. No pull request repairs it yet.
+  coin carries its key: 96.6 instead of 85.6 MiB for 20,000 new coins, 51 instead of 43 MiB for known ones. The sync of
+  an address of a wallet takes longer for it, about 33 % at 2,500 coins and 17 % at 5,000; no request waits for its end,
+  only for its last statements, as above. With the `importId` of a device account `prepare` reads at most 1,000 coins.
+  No pull request repairs it yet.
 
+- Known violations: `POST /v1/wallet/bitcoin/:blockchain/prepare` and `.../account` with an address that a registered
+  descriptor takes over at that moment. The sync service stores the derived addresses of a pass in one transaction
+  (`addDerived` in `src/sync/bitcoin/bitcoin-store.ts`) and holds their rows until it ends. Measured on 2026-12-30 in the
+  same way with 200 addresses: one request took 124.6 ms with the device accounts, 106.1 ms of it the wait for the row. The transaction is
+  as long on `develop`, up to 106.5 ms, so a request can wait as long there. No pull request repairs it yet.
 - Known violations: `POST /v1/wallet/wallets/descriptor` of a key whose addresses the service knows from earlier, when
   many of them are used: an account that registers it again after it removed the wallet. One request derives and stores
   every address up to the end of the gap (`topUpXpubWallet` in `src/bitcoin/chain/xpub-wallet.ts`). Measured on 2026-12-30

@@ -1,4 +1,5 @@
 import type { BitcoinNetwork } from '../../bitcoin/bitcoin-network';
+import { rowsMarked } from '../../bitcoin/chain/address-request';
 import {
   AddressChain,
   DESCRIPTOR_SCRIPT_TYPES,
@@ -115,10 +116,14 @@ export async function fillAddressKeys(
 
 /**
  * Gives one address its key: the id of the key to its row, so every sync that starts from now on marks what it writes;
- * then the id to the coins and transactions stored before, in batches; last, in one short transaction, the note on the
- * row that they all carry it, on which the trigger `wallet_address_synced` stores what the wallet's account sees, and the
- * public key. That transaction writes nothing when a sync wrote the address after the marks were checked, or while one is
- * writing it: the next run looks again. So an address with its public key always has marked coins.
+ * then the id to the coins and transactions stored before, in batches; then the note on the row that they all carry it, on
+ * which the trigger `wallet_address_synced` stores what the wallet's account sees; last the public key, while the row is
+ * held and says so. The note is not written when a sync wrote the address after the marks were checked: the next run looks
+ * again. So an address with its public key always has marked coins.
+ *
+ * The note and the key are transactions of their own, so each writes the wallet's row once: a second write in one
+ * transaction checks the wallet (`account_wallet`) as well, and a removal of the wallet, which holds that row and waits
+ * for the first write, would wait in a circle with it.
  */
 async function giveKey(db: Database, blockchain: string, row: KeyedAddress): Promise<void> {
   const { address, keyId } = row;
@@ -150,22 +155,21 @@ async function giveKey(db: Database, blockchain: string, row: KeyedAddress): Pro
   if (state?.left) {
     return;
   }
+  await db.query(
+    `UPDATE "btc_watched_address" SET "rows_synced_at" = "synced_at", "rows_key_id" = "key_id", "rows_tx_count" = $4,
+       "status" = "status"
+     WHERE "blockchain" = $1 AND "address" = $2 AND "key_id" = $3 AND "synced_at" IS NOT DISTINCT FROM $5::timestamptz`,
+    [blockchain, address, keyId, state?.transactions ?? 0, state?.syncedAt ?? null],
+  );
   await db.transaction(async (tx) => {
     // The row of the address first, as a sync writes it before its trigger writes the wallet's row.
-    if (state) {
-      const [{ written }] = await tx.query<{ written: number }>(
-        `WITH "done" AS (
-           UPDATE "btc_watched_address" SET "rows_synced_at" = "synced_at", "rows_key_id" = "key_id",
-             "rows_tx_count" = $4, "status" = "status"
-           WHERE "blockchain" = $1 AND "address" = $2 AND "key_id" = $3
-             AND "synced_at" IS NOT DISTINCT FROM $5::timestamptz
-           RETURNING 1)
-         SELECT count(*)::int AS "written" FROM "done"`,
-        [blockchain, address, keyId, state.transactions, state.syncedAt],
-      );
-      if (written === 0) {
-        return;
-      }
+    const [held] = await tx.query<{ marked: boolean }>(
+      `SELECT w."key_id" = $3::uuid AND ${rowsMarked('w')} AS "marked" FROM "btc_watched_address" w
+       WHERE w."blockchain" = $1 AND w."address" = $2 FOR NO KEY UPDATE`,
+      [blockchain, address, keyId],
+    );
+    if (held && !held.marked) {
+      return;
     }
     await tx.query(`UPDATE "account_wallet_address" SET "public_key" = $3 WHERE "wallet_id" = $1 AND "address" = $2`, [
       row.walletId,

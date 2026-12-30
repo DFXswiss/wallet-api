@@ -29,6 +29,7 @@ import {
   OutgoingRow,
   OutgoingStatus,
   ParentTransaction,
+  PreparedOutgoingRow,
   PreparedRow,
   SpendTransaction,
   SpendableOutput,
@@ -483,6 +484,41 @@ export function outgoingView(row: OutgoingRow, cancelEnabled = false, speedUpEna
             reason: state === 'failed' ? (row.cancelError ?? null) : null,
           },
     ...(speedUpEnabled ? speedUpFields(row) : {}),
+    sale: storedSale(row.sale),
+  };
+}
+
+/**
+ * The account view of a live prepared payment of a bound device account that was not submitted yet: in the shape of
+ * {@link outgoingView}, with `expiresAt`. The node does not have it, so it can be neither cancelled nor sped up.
+ */
+export function preparedView(row: PreparedOutgoingRow, speedUpEnabled = false): BitcoinOutgoingDto {
+  const destination = row.outputs.find((output) => output.kind === 'destination') as BitcoinPreparedOutput;
+  return {
+    txid: row.txid,
+    prepareId: row.prepareId,
+    status: 'prepared',
+    amount: Number(row.amount),
+    fee: Number(row.fee),
+    destination: destination.address,
+    createdAt: row.createdAt.toISOString(),
+    expiresAt: row.expiresAt.toISOString(),
+    broadcastAt: null,
+    confirmedAt: null,
+    blockHeight: null,
+    attempts: 0,
+    reason: null,
+    replacesTxid: row.replacesTxid,
+    cancellable: false,
+    cancellation: null,
+    ...(speedUpEnabled
+      ? {
+          speedUp: speedUpView(walletError(409, 'PaymentNotBroadcast')),
+          replacementKind: row.replacementKind,
+          currentTxid: row.txid,
+          parentTxid: row.parentTxid,
+        }
+      : {}),
     sale: storedSale(row.sale),
   };
 }
@@ -1266,8 +1302,8 @@ export class BitcoinSendService {
 
   /**
    * The outgoing transactions of one wallet of the account (`importId` null: the passkey wallet) that are not final yet
-   * or became final recently, newest first. `account` reads them on its read snapshot (`db`), so they agree with its
-   * outputs.
+   * or became final recently, newest first, those of a bound device account with its live prepared payments. `account`
+   * reads them on its read snapshot (`db`), so they agree with its outputs.
    */
   async outgoing(
     walletAccountId: string,
@@ -1285,7 +1321,14 @@ export class BitcoinSendService {
       // Feature `bitcoinSpeedUp`: `spentOnward` is read only while it is on.
       this.speedUpEnabled,
     );
-    return rows.map((row) => outgoingView(row, this.cancelEnabled, this.speedUpEnabled));
+    const sent = rows.map((row) => outgoingView(row, this.cancelEnabled, this.speedUpEnabled));
+    if (importId === null) {
+      return sent;
+    }
+    const prepared = await this.store.preparedOfDevice(walletAccountId, blockchain, importId, MAX_OUTGOING_IN_VIEW, db);
+    return [...prepared.map((row) => preparedView(row, this.speedUpEnabled)), ...sent]
+      .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
+      .slice(0, MAX_OUTGOING_IN_VIEW);
   }
 
   /**

@@ -10,6 +10,7 @@ import { MARK_BATCH, fillAddressKeys, followAddresses, syncAddressKeys } from '.
 import { WALLETS_AT_ONCE } from '../../../src/migrations/1799470000000-DeviceAccounts';
 import { BitcoinStore, ROLLBACK_BATCH } from '../../../src/sync/bitcoin/bitcoin-store';
 import { SyncDatabase } from '../../../src/sync/database';
+import { WalletsStore } from '../../../src/wallets/wallets.store';
 import { testAccount } from '../support/chain-fixtures';
 import { freshSchema, testDatabaseUrl } from '../support/database';
 import { MemoryLogger } from '../support/fakes';
@@ -285,18 +286,113 @@ describe('the keys of wallet addresses (Postgres, role wallet_sync)', () => {
       await writing.rollbackTransaction();
       await writing.release();
     }
-    const between: Parameters<typeof fillAddressKeys>[0] = {
+    // A sync service of an earlier image writes the coins again, without the key, before the note or before the public key.
+    const earlier = async () => {
+      await saveSync(address, 3);
+      await owner.query(`UPDATE "btc_utxo" SET "key_id" = NULL`);
+      await owner.query(`UPDATE "btc_watched_address" SET "synced_at" = clock_timestamp()`);
+    };
+    const beforeNote: Parameters<typeof fillAddressKeys>[0] = {
+      query: (async (sql: string, params?: readonly unknown[]) => {
+        if (sql.includes('SET "rows_synced_at"')) {
+          await earlier();
+        }
+        return syncDb.query(sql, params);
+      }) as never,
+      transaction: syncDb.transaction.bind(syncDb) as never,
+    };
+    const beforeKey: Parameters<typeof fillAddressKeys>[0] = {
       query: syncDb.query.bind(syncDb) as never,
       transaction: async (work) => {
-        await saveSync(address, 3);
+        await earlier();
         return syncDb.transaction(work);
       },
     };
-    await fillAddressKeys(between, regtest);
-    expect((await seen()).key).toBeNull();
-    await fillAddressKeys(syncDb, regtest);
-    expect(await marked()).toEqual([3, 3]);
-    expect(await seen()).toMatchObject({ state: 'synced', transactions: 3, key: hex(one, 0) });
+    for (const between of [beforeNote, beforeKey]) {
+      await fillAddressKeys(between, regtest);
+      expect((await seen()).key).toBeNull();
+      expect(await marked()).toEqual([0, 3]);
+      await fillAddressKeys(syncDb, regtest);
+      expect(await marked()).toEqual([3, 3]);
+      expect(await seen()).toMatchObject({ state: 'synced', transactions: 3, key: hex(one, 0) });
+      await owner.query(`UPDATE "account_wallet_address" SET "public_key" = NULL`);
+    }
+  });
+
+  /** Waits until a statement of another session waits for a lock. */
+  const blocked = async (): Promise<boolean> => {
+    for (let attempt = 0; attempt < 200; attempt++) {
+      const [{ n }] = await owner.query(
+        `SELECT count(*)::int AS "n" FROM pg_locks l JOIN pg_stat_activity a ON a."pid" = l."pid"
+         WHERE NOT l."granted" AND a."datname" = current_database()`,
+      );
+      if (n > 0) {
+        return true;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    return false;
+  };
+
+  it('lets a wallet go that is removed while its address gets the public key', async () => {
+    const address = await watchOne(false);
+    await saveSync(address, 1);
+    let removal: Promise<unknown> = Promise.resolve();
+    const db: Parameters<typeof fillAddressKeys>[0] = {
+      query: syncDb.query.bind(syncDb) as never,
+      transaction: (work) =>
+        syncDb.transaction((tx) =>
+          work({
+            query: async (sql, params) => {
+              if (sql.startsWith('UPDATE "account_wallet_address"')) {
+                // Held here, before the last statement: the removal ends, or waits for what this transaction wrote.
+                let ended = false;
+                removal = new WalletsStore(owner).removeWatchWallet(ACCOUNT, FIRST).finally(() => (ended = true));
+                removal.catch(() => undefined);
+                while (!ended && !(await blocked())) {
+                  await new Promise((resolve) => setTimeout(resolve, 10));
+                }
+              }
+              return tx.query(sql, params) as never;
+            },
+          }),
+        ),
+    };
+    await expect(fillAddressKeys(db, regtest)).resolves.toBeUndefined();
+    await expect(removal).resolves.toBe(true);
+    expect(await owner.query(`SELECT "id" FROM "account_wallet"`)).toEqual([{ id: SECOND }]);
+    expect(await keys()).toEqual(new Map());
+  });
+
+  it('locks the addresses of a rollback in address order, whatever their order in the table', async () => {
+    await owner.query(
+      `INSERT INTO "btc_watched_address" ("blockchain", "address", "status", "electrum_status", "synced_at")
+       SELECT $1, a, 'synced', 's', now() FROM unnest(ARRAY['c', 'b', 'a']) a`,
+      [REGTEST],
+    );
+    await owner.query(
+      `INSERT INTO "btc_address_transaction" ("blockchain", "address", "txid", "received", "sent", "block_height")
+       SELECT $1, a, repeat('0', 64), 1, 0, 151 FROM unnest(ARRAY['a', 'b', 'c']) a`,
+      [REGTEST],
+    );
+    const request = owner.createQueryRunner();
+    await request.startTransaction();
+    try {
+      const lock = (address: string) =>
+        request.query(`SELECT 1 FROM "btc_watched_address" WHERE "address" = $1 FOR UPDATE NOWAIT`, [address]);
+      await lock('b');
+      const rolling = new BitcoinStore(syncDb, REGTEST).rollback(150);
+      expect(await blocked()).toBe(true);
+      // A request that holds `b` goes on to `c`, which the rollback does not hold yet.
+      await lock('c');
+      await request.commitTransaction();
+      expect(await rolling).toBe(3);
+    } finally {
+      if (request.isTransactionActive) {
+        await request.rollbackTransaction();
+      }
+      await request.release();
+    }
   });
 
   /** `count` more wallets of accounts of their own that hold the address since before its next sync. */

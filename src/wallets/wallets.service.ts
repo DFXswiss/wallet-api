@@ -238,6 +238,7 @@ function receiveOf(
   return receiveAddress({
     descriptor: parseWalletDescriptor(row.descriptor as string, network, DESCRIPTOR_SCRIPT_TYPES, { anyOrigin: true }),
     own: new Map(addresses.filter((entry) => entry.chain === 0).map((entry) => [entry.index as number, entry])),
+    change: addresses.filter((entry) => entry.chain === 1),
     elsewhere,
     stopped,
     scanned: row.scannedAt !== null,

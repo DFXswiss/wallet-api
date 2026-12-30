@@ -173,6 +173,13 @@ describe('opaque history ids', () => {
     const without = await ids.withAccountIds(ACCOUNT, 'Bitcoin', { ...answer, unresolvedPayment: null });
     expect(without.unresolvedPayment).toBeNull();
     expect(without.outgoing[0]).toEqual(labelled.outgoing[0]);
+    // A payment that is only prepared may never be a transaction: no id, in the same place of the list.
+    const prepared = { txid: 'ef'.repeat(32), status: 'prepared' };
+    const mixed = await ids.withAccountIds(ACCOUNT, 'Bitcoin', {
+      ...answer,
+      outgoing: [prepared, ...answer.outgoing],
+    });
+    expect(mixed.outgoing).toEqual([prepared, labelled.outgoing[0]]);
   });
 
   it('exports the ids from its module', () => {

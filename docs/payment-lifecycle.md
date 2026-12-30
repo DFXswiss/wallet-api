@@ -73,7 +73,8 @@ The queued payment may belong to any wallet of the account: the DFX Web Wallet's
 whose `prepare` and `submit` (`/v1/wallet/ultra/:blockchain/`) refuse the same way. The refusal is
 account-wide on purpose: it is decided before the selected inputs say which wallet a payment spends from, and it can
 only refuse too much, never too little. So `unresolvedPayment` is the same in the view of every wallet of the account,
-while `outgoing` lists the payments of the wallet the view answers.
+while `outgoing` lists the payments of the wallet the view answers (for a bound device account also the live prepared
+ones, `status` `prepared`; they block nothing).
 
 Both checks run under the spend lock of the blockchain, which every submit holds while it queues, so two requests can
 never both pass. Once the node accepted the payment, a further payment is a legitimate second payment and is not

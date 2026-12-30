@@ -533,7 +533,7 @@ the payment is in a block`, change `superseded`), instead of when the node refus
 - **Blocks and reorgs.** `btc_block` keeps hash and time per height: the newest `SYNC_BITCOIN_REORG_DEPTH` blocks
   (from `blockchain.block.headers`) and the heights of the transactions (from `blockchain.block.header`). On every tip
   run the stored hashes are compared with the server's headers from the top down; on a mismatch the affected addresses are
-  marked to be read again, 20 per transaction because requests write the same rows, and then everything above the
+  marked to be read again, 20 per transaction and in address order because requests write the same rows, and then everything above the
   fork point is rolled back in one transaction (blocks deleted; transactions, address rows, and outputs back to
   unconfirmed).
 - **Gap limit.** `btc_wallet_descriptor` holds public account descriptors, checksum checked when present, a private
@@ -566,7 +566,8 @@ the payment is in a block`, change `superseded`), instead of when the node refus
   key: those, the ones older than the column or derived by an instance of an earlier image, and those with coins from
   before a wallet derived them. It derives the keys from the descriptor stored with the address, reads 100 rows per
   statement, marks at most 500 coins or transactions per transaction, leaves out the ones a sync is writing, and then
-  writes the note and the public key in one short transaction, only when no sync wrote the address meanwhile. Until then wallet-api answers
+  writes the note, only when no sync wrote the address meanwhile, and after it the public key, in two short transactions:
+  each writes the row of the wallet once, so neither waits in a circle with the removal of the wallet. Until then wallet-api answers
   a payment of such a bound wallet 409 `AccountSyncPending` (README, "Hardware wallets"), reads such an address on its own
   for the account view, and derives nothing in the request. An address its descriptor does not derive keeps no key, and the run fails after it filled the others.
 - The tip and an address write of a blockchain never run at the same time, so a rollback never interleaves with an

@@ -1812,8 +1812,8 @@ read-only snapshot of the database, so balances, outputs, history, and tip are o
   the newest `historyLimit` transactions of the addresses are read. `historyComplete` is `false` when older
   transactions exist.
 - `outgoing[]`: the submitted transactions of this blockchain (from the database) of the wallet the view answers
-  (with `importId` those of that imported seed or private-key wallet, none for a watch-only wallet, otherwise those of
-  the DFX Web Wallet's own wallet; the wallet is recorded when the transaction is queued and stays when the import or the
+  (with `importId` those of that imported seed, private-key wallet or bound device account, none for a watch-only
+  wallet, otherwise those of the DFX Web Wallet's own wallet; the wallet is recorded when the transaction is queued and stays when the import or the
   private-key wallet is deleted once its payments are final),
   those not final yet and those that became final in the last 7 days, newest first, at most 50: `{ txid, prepareId, status, amount,
 fee, destination, createdAt, broadcastAt, confirmedAt, blockHeight, attempts, reason, replacesTxid, cancellable,
@@ -1828,6 +1828,11 @@ cancellation }`. `status` is `queued` (the
   node's reason, or, for a replacement the sync service ended,
   `superseded: an older version of the payment is in a block`; for `failed`
   `not accepted by the node within 24 hours`.
+  With the `importId` of a bound device account the list also holds its live prepared payments that were not submitted
+  yet, in the same shape with `status` `prepared` and `expiresAt` (until when `submit` takes it; only on these rows):
+  `attempts` is 0, `broadcastAt`, `confirmedAt`, `blockHeight`, and `reason` are null, and it can be neither cancelled
+  nor sped up. A submit turns the row into the `queued` one of the same `prepareId`; it goes when the payment expires or is
+  released. No other wallet's view lists prepared payments.
   `replacesTxid` (on a replacement the payment it replaces, a cancellation or a speed-up, else null), `cancellable`
   (always `false` on a replacement and while `bitcoinCancel` is off) and
   `cancellation` (`{ txid, state, fee, refund, reason }` of the payment's newest cancellation, else null) are explained
@@ -1840,7 +1845,7 @@ cancellation }`. `status` is `queued` (the
   account-wide, so the
   view of every wallet names it, while `outgoing` lists the payments of the wallet the view answers.
 - `historyId` (feature `opaqueHistoryIds`, section "History ids"): while the feature is on, every row of `history[]`
-  and `outgoing[]` and the `unresolvedPayment` carry the opaque id of their transaction's entry of
+  and `outgoing[]` (but a `prepared` one) and the `unresolvedPayment` carry the opaque id of their transaction's entry of
   `GET /v1/wallet/history`, the id to name the transaction by in a URL; while it is off the field is absent.
 
 Errors:
@@ -3033,6 +3038,7 @@ the session check and the body. Each one answers from the database only.
 - `prepare` `{ id, destination, amount | sendAll: true, feeRate? }`: `amount` is integer sats as a string; `feeRate` is
   `fast`, `normal` (the default), `slow`, or sat/vB in steps of 0.1 from 0.1 to 1000. It spends confirmed outputs only. Answer 201 with these
   fields:
+
   - `preparedId`, `txid`, `expiresAt`;
   - `psbt`: every input with `witnessUtxo`, `nonWitnessUtxo`, `witnessScript`, and the BIP-32 derivations of all three
     keys, and the change output (change chain 1) with its witness script and derivations;
@@ -3737,13 +3743,16 @@ address, scriptType, descriptor, chain, index, syncing }], secret }`; an `xpub` 
   `receiveMissing`, and `used` in each address as well, and `device` where it can be a device account.
   - `receive` of an `xpub` wallet is its next receive address, `{ index, address }`: chain 0 at the first index after the
     highest one with a transaction, 0 without one. A transaction counts once the sync service has seen it for the account,
-    in the mempool or in a block, also at an index whose address another wallet of the account holds; after a payment
-    that was replaced or dropped the index goes back. It is null where none can be named, and `receiveMissing` says why
+    in the mempool or in a block, also at an index whose address another wallet of the account holds (up to 20 indexes
+    after the highest used one, and up to the wallet's last address); a transaction only another account sees does not
+    count. After a payment that was replaced or dropped, or a transaction a reorg removed, the index goes back to the one
+    after the highest index still used, whichever wallet of the account holds that. It is null where none can be named, and `receiveMissing` says why
     (null otherwise): `scanning` until the first scan ended, that is until the 20 addresses after the last used one of
     chain 0 were synced for the first time (stored in `account_wallet.scanned_at`; a gap that grows later does not bring
     it back); `address-cap` for a watch-only wallet whose next address the account's cap of requested addresses stops;
-    `sync-error` when the sync service could not read one of the addresses from that index on, or reads one no more for
-    its long history, and while the wallet's network is switched off. For a watch-only wallet a failed read of an address
+    `sync-error` when the sync service could not read an address of the wallet, whatever its index and chain, until it
+    has read it again, or reads one no more for its long history, and while the wallet's network is switched off. Where
+    more than one holds, `sync-error` goes before `address-cap`, and that before `scanning`. For a watch-only wallet a failed read of an address
     the account does not see yet counts as unread, as in `syncState`.
   - `used` in each address of an `xpub` wallet: whether the account sees a transaction of it. Other wallets carry none of
     these fields.
@@ -3869,7 +3878,8 @@ coins.
 Spending: `prepare` spends the P2WPKH coins of a `private-key` wallet as that wallet (the payment and its outgoing
 transaction carry the wallet's id, and `outgoing` of `POST account` with its `importId` lists them). An address the
 account's own descriptor derives spends for that descriptor's wallet. A bound device account spends as its own wallet
-(`importId` of `prepare`, section "Hardware wallets"). The addresses of watch-only wallets have no key
+(`importId` of `prepare`, section "Hardware wallets"), and `outgoing` of `POST account` with its `importId` lists its
+prepared payments as well. The addresses of watch-only wallets have no key
 in any wallet of this service and spend for the DFX Web Wallet's own wallet, as every other requested address, so a watch-only
 wallet never blocks a payment of the wallet that holds the key (the client offers no payment from a watch-only
 wallet). An address is in at most one `private-key`, `address`, or `xpub` wallet of an account, and a `private-key`
@@ -3979,6 +3989,7 @@ vectors, pinned unchanged in `test/waystone/vectors/` with their source and hash
 - `POST /v1/wallet/waystone/regtest/prepare`: `{ publicKey }`, a BIP-340 x-only key as 64 lower-case hex digits that
   lifts to a point of secp256k1, else 400 `WaystonePublicKeyInvalid`. Answers 200 with a two-leaf P2MR output of the
   key and a synthetic spend of it:
+
   - the leaves, both leaf version 0xc0 (192), in this order: leaf 0 `20 <key> ac` (`<key> OP_CHECKSIG`), leaf 1
     `02 9000 b2 75 20 <key> ac` (`144 OP_CHECKSEQUENCEVERIFY OP_DROP <key> OP_CHECKSIG`), each with its leaf hash
     (`tagged_hash('TapLeaf', leafVersion || compact_size(len) || script)`) and control block (`0xc1` and the other

@@ -25,9 +25,13 @@ export type ReceiveAddressState = {
 /**
  * The receive address of an `xpub` wallet (README, "Wallets"): chain 0 at the first index after the highest one with a
  * transaction the account sees, in the mempool or in a block, also where another wallet of the account holds the address
- * (`elsewhere`). `own` holds the wallet's addresses of chain 0 by index. Until the first scan ended (`scanned`), the
- * address is named only once the whole gap after that index is synced; `scanEnded` tells the caller to store that. Later
- * it stays named while a grown gap syncs.
+ * (`elsewhere`). `own` holds the wallet's addresses of chain 0 by index, `change` those of chain 1. Until the first scan
+ * ended (`scanned`), the address is named only once the whole gap after that index is synced; `scanEnded` tells the
+ * caller to store that. Later it stays named while a grown gap syncs.
+ *
+ * Of the reasons not to name one, `sync-error` goes before `address-cap`, and that before `scanning`. A failed read of
+ * any address of the wallet is a `sync-error`, whatever its index or chain, until the address is read again: what the
+ * highest used index is, is not known then.
  *
  * An address the account does not see yet and whose read failed counts as unread for a watch-only wallet, as in the
  * wallet's `syncState`: the answer must not tell what another account's watch brought. The account of a bound wallet owns
@@ -36,29 +40,39 @@ export type ReceiveAddressState = {
 export function receiveAddress(wallet: {
   descriptor: WalletDescriptor;
   own: ReadonlyMap<number, ReceiveAddressState>;
+  change: readonly ReceiveAddressState[];
   elsewhere: (address: string) => ReceiveAddressState | undefined;
   stopped: boolean;
   scanned: boolean;
   bound: boolean;
 }): ReceiveView & { scanEnded: boolean } {
-  const { descriptor, own, elsewhere, stopped, scanned, bound } = wallet;
-  let highest = Math.max(-1, ...[...own].filter(([, row]) => row.used).map(([index]) => index));
-  const gap = new Map<number, ReceiveAddressState | undefined>();
-  // Every index the wallet lacks is looked up at the account's other wallets, from 0 to the end of the gap.
-  for (let index = 0; index <= highest + XPUB_GAP_LIMIT; index++) {
+  const { descriptor, own, change, elsewhere, stopped, scanned, bound } = wallet;
+  let highest = -1;
+  let last = -1;
+  for (const [index, row] of own) {
+    last = Math.max(last, index);
+    highest = row.used ? Math.max(highest, index) : highest;
+  }
+  const known = new Map<number, ReceiveAddressState | undefined>();
+  // Every index the wallet lacks is looked up at the account's other wallets, from 0 to the end of the gap, and to the
+  // wallet's last address: its addresses follow the gap of a payment that was replaced later, and an address another
+  // wallet holds among them still counts.
+  for (let index = 0; index <= Math.max(highest + XPUB_GAP_LIMIT, last); index++) {
     const row = own.get(index) ?? elsewhere(deriveAddress(descriptor, 0, index).address);
-    gap.set(index, row);
+    known.set(index, row);
     if (row?.used && index > highest) {
       highest = index;
     }
   }
-  const after = [...gap].filter(([index]) => index > highest).map(([, row]) => row);
   const missing = (receiveMissing: ReceiveMissing) => ({ receive: null, receiveMissing, scanEnded: false });
-  if (after.some((row) => row?.status === 'error' && (row.visible || row.refused || bound))) {
+  const failed = (row: ReceiveAddressState | undefined) =>
+    row?.status === 'error' && (row.visible || row.refused || bound);
+  if ([...known.values()].some(failed) || change.some(failed)) {
     return missing('sync-error');
   }
   const index = highest + 1;
-  const next = gap.get(index);
+  const next = known.get(index);
+  const after = Array.from({ length: XPUB_GAP_LIMIT }, (_v, offset) => known.get(index + offset));
   if (stopped && (scanned ? !next : after.some((row) => !row))) {
     return missing('address-cap');
   }

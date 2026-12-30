@@ -2,6 +2,9 @@ import { ConfigService } from '@nestjs/config';
 import * as btc from '@scure/btc-signer';
 import { randomUUID } from 'node:crypto';
 import { DataSource } from 'typeorm';
+import { AuthenticatedRequest } from '../../src/auth/session.guard';
+import { AccountLimiter } from '../../src/bitcoin/account-limiter';
+import { BitcoinController } from '../../src/bitcoin/bitcoin.controller';
 import { BITCOIN_NETWORKS, REGTEST_PARAMS, decodeWalletAddress } from '../../src/bitcoin/bitcoin-network';
 import { MAX_LIVE_PREPARES, MAX_REQUESTED_ADDRESSES_PER_ACCOUNT } from '../../src/bitcoin/bitcoin-limits';
 import { BitcoinPrepareRequestDto } from '../../src/bitcoin/bitcoin-prepare.dto';
@@ -15,6 +18,7 @@ import { XPUB_GAP_LIMIT, topUpXpubWallet, walletReads } from '../../src/bitcoin/
 import { txidFromSerialization } from '../../src/bitcoin/psbt-builder';
 import { WALLET_FEATURES, WalletFeature, WalletFeatures } from '../../src/config/wallet-features';
 import { API_ROLE } from '../../src/database/database-roles';
+import { HistoryIds } from '../../src/dfx-history/history-ids';
 import { parsePayload, parseSlots } from '../../src/encrypted-secret/encrypted-secret.format';
 import { EncryptedSecretStore } from '../../src/encrypted-secret/encrypted-secret.store';
 import { fillAddressKeys } from '../../src/sync/bitcoin/address-keys';
@@ -900,6 +904,86 @@ describe('the device account (Postgres, role wallet_api)', () => {
       expect((await send.prepare(ACCOUNT, REGTEST, pay(id, { amount: '80000' }))).inputs).toHaveLength(3);
     });
 
+    it('is listed as outgoing with the wallet from its prepare on, once', async () => {
+      const { id } = await device();
+      await fund(deviceAddress(0, 0), 100_000, '1');
+      await fund(deviceAddress(0, 1), 100_000, '2');
+      const sending = (speedUp: boolean) =>
+        new BitcoinSendService(
+          config,
+          new BitcoinSendStore(api),
+          { waitMs: 0, pollMs: 1 },
+          featuresWith({ bitcoinSpeedUp: speedUp, transactionPasskeyConfirmation: false }),
+        );
+      const routes = (speedUp = false) =>
+        new BitcoinController(
+          new ChainService(config, new ChainStore(api), allFamiliesOn()),
+          sending(speedUp),
+          { take: () => undefined } as unknown as AccountLimiter,
+          new HistoryIds(api, featuresWith({})),
+        );
+      const request = (account: string) => ({ walletAccountId: account }) as AuthenticatedRequest;
+      const outgoing = async (importId: string | undefined = id, account = ACCOUNT, speedUp = false) =>
+        (await routes(speedUp).account(request(account), REGTEST, { importId })).outgoing;
+
+      const prepared = await send.prepare(ACCOUNT, REGTEST, pay(id));
+      const row = {
+        txid: prepared.txid,
+        prepareId: prepared.prepareId,
+        status: 'prepared',
+        amount: 40_000,
+        fee: prepared.fee,
+        destination: DESTINATION,
+        createdAt: expect.any(String),
+        expiresAt: prepared.expiresAt,
+        broadcastAt: null,
+        confirmedAt: null,
+        blockHeight: null,
+        attempts: 0,
+        reason: null,
+        replacesTxid: null,
+        cancellable: false,
+        cancellation: null,
+        sale: null,
+      };
+      expect(await outgoing()).toEqual([row]);
+      expect(await outgoing(id, ACCOUNT, true)).toEqual([
+        {
+          ...row,
+          speedUp: { possible: false, reason: 'PaymentNotBroadcast' },
+          replacementKind: null,
+          currentTxid: prepared.txid,
+          parentTxid: null,
+        },
+      ]);
+      // Neither the other wallets of the account nor another account's wallet of the key list it.
+      const other = await service.createAddressWallet(ACCOUNT, {
+        blockchain: REGTEST,
+        addresses: [p2wpkh(31, REGTEST_PARAMS)],
+      });
+      expect(await outgoing(other.id)).toEqual([]);
+      expect(await send.outgoing(ACCOUNT, REGTEST, null)).toEqual([]);
+      expect(await outgoing((await watch(OTHER)).id, OTHER)).toEqual([]);
+
+      await send.submit(ACCOUNT, REGTEST, { prepareId: prepared.prepareId, transactionHex: signed(prepared) });
+      const queued = { txid: prepared.txid, prepareId: prepared.prepareId, status: 'queued' };
+      const [submitted, ...rest] = await outgoing();
+      expect(rest).toEqual([]);
+      expect(submitted).toMatchObject({ ...queued, historyId: expect.any(String) });
+      expect(submitted).not.toHaveProperty('expiresAt');
+
+      await owner.query(`UPDATE "btc_outgoing_transaction" SET "status" = 'broadcast'`);
+      const second = await send.prepare(ACCOUNT, REGTEST, pay(id));
+      expect((await outgoing()).map((each) => [each.prepareId, each.status])).toEqual([
+        [second.prepareId, 'prepared'],
+        [prepared.prepareId, 'broadcast'],
+      ]);
+      await owner.query(`UPDATE "bitcoin_prepared_payment" SET "expires_at" = now() WHERE "id" = $1`, [
+        second.prepareId,
+      ]);
+      expect((await outgoing()).map((each) => each.prepareId)).toEqual([prepared.prepareId]);
+    });
+
     it('derives no key in the request, neither for the payment nor for its cancellation', async () => {
       const { id } = await device();
       await fund(deviceAddress(0, 0), 30_000, '1');
@@ -1391,6 +1475,125 @@ describe('the device account (Postgres, role wallet_api)', () => {
         deviceAddress(0, 7),
       ]);
       expect(await receive(id)).toBe('sync-error');
+    });
+
+    /** The payment to `address` was replaced or dropped: the sync service deletes its row. */
+    const gone = async (address: string) => {
+      await owner.query(`DELETE FROM "btc_address_transaction" WHERE "address" = $1`, [address]);
+      await written(address);
+    };
+
+    const failed = (address: string, reason = 'timeout') =>
+      owner.query(`UPDATE "btc_watched_address" SET "status" = 'error', "last_error" = $2 WHERE "address" = $1`, [
+        address,
+        reason,
+      ]);
+
+    const holding = (account: string, ...addresses: string[]) =>
+      service.createAddressWallet(account, { blockchain: REGTEST, addresses });
+
+    it('goes on counting an address of another wallet behind the gap a replaced payment leaves', async () => {
+      const [replaced, elsewhere] = [deviceAddress(0, XPUB_GAP_LIMIT - 1), deviceAddress(0, XPUB_GAP_LIMIT)];
+      const other = await holding(ACCOUNT, elsewhere);
+      const { id } = await device();
+      await transaction(elsewhere, 'b0'.repeat(32));
+      // Beyond the 20 addresses after the last used one no address is looked for.
+      expect(await receive(id)).toBe(0);
+      await transaction(replaced, 'b9'.repeat(32), null);
+      expect(await receive(id)).toBe(21);
+      await syncPass();
+      await gone(replaced);
+      expect(await receive(id)).toBe(21);
+      await syncPass();
+      expect(await receive(id)).toBe(21);
+      // Once the other wallet is gone, the address comes to this one, though it lies behind the gap.
+      await service.remove(ACCOUNT, other.id);
+      const alone = await listed(id);
+      expect(alone.receive).toEqual({ index: 21, address: deviceAddress(0, 21) });
+      expect(alone.addresses.find((row) => row.address === elsewhere)).toMatchObject({ index: 20, used: true });
+      const indexes = alone.addresses.filter((row) => row.chain === 0).map((row) => row.index);
+      expect(indexes).toEqual(Array.from({ length: 2 * XPUB_GAP_LIMIT + 1 }, (_v, index) => index));
+    });
+
+    it('counts an address of another wallet at the last index of the gap', async () => {
+      const last = deviceAddress(0, XPUB_GAP_LIMIT - 1);
+      await holding(ACCOUNT, last);
+      const { id } = await device();
+      await transaction(last, 'b9'.repeat(32));
+      expect(await receive(id)).toBe(20);
+      await gone(last);
+      expect(await receive(id)).toBe(0);
+    });
+
+    it('goes back with a replacement at the highest index alone, and with a transaction a reorg removes', async () => {
+      const { id } = await device();
+      await transaction(deviceAddress(0, 2), 'a2'.repeat(32), null);
+      await transaction(deviceAddress(0, 4), 'a4'.repeat(32));
+      await transaction(deviceAddress(0, 7), 'a7'.repeat(32));
+      await syncPass();
+      expect(await receive(id)).toBe(8);
+      await gone(deviceAddress(0, 2));
+      expect(await receive(id)).toBe(8);
+      // Back in the mempool after the reorg it still counts, until it is dropped.
+      await owner.query(`UPDATE "btc_address_transaction" SET "block_height" = NULL WHERE "address" = $1`, [
+        deviceAddress(0, 7),
+      ]);
+      await written(deviceAddress(0, 7));
+      expect(await receive(id)).toBe(8);
+      await gone(deviceAddress(0, 7));
+      expect(await receive(id)).toBe(5);
+    });
+
+    it('does not count an address another account uses until this one sees the transaction', async () => {
+      const far = deviceAddress(0, XPUB_GAP_LIMIT + 4);
+      await holding(OTHER, far, deviceAddress(0, 3));
+      await syncPass();
+      await transaction(far, 'b4'.repeat(32));
+      await transaction(deviceAddress(0, 3), 'a3'.repeat(32));
+      const { id } = await watch();
+      expect(await receive(id)).toBe('scanning');
+      await syncPass();
+      // It asked for the address 3 itself and sees it now; the far one stays the other account's alone.
+      expect(await receive(id)).toBe('scanning');
+      await syncPass();
+      expect(await receive(id)).toBe(4);
+      await gone(deviceAddress(0, 3));
+      expect(await receive(id)).toBe(0);
+    });
+
+    it('answers sync-error for a failed read at any index and of the change chain, until it is read again', async () => {
+      const { id } = await device();
+      await transaction(deviceAddress(0, 6), 'a6'.repeat(32));
+      await syncPass();
+      expect(await receive(id)).toBe(7);
+      for (const address of [deviceAddress(0, 5), deviceAddress(0, 6), deviceAddress(1, 3)]) {
+        await failed(address);
+        expect(await listed(id)).toMatchObject({ receive: null, receiveMissing: 'sync-error', syncState: 'error' });
+        await syncPass();
+        expect(await receive(id)).toBe(7);
+      }
+      // One refused for its long history is read no more.
+      await failed(deviceAddress(0, 1), 'history too long');
+      expect(await receive(id)).toBe('sync-error');
+    });
+
+    it('answers sync-error also where the cap stops the wallet, and the cap once the address is read', async () => {
+      const { id } = await watch();
+      await syncPass();
+      await listed(id);
+      await owner.query(
+        `INSERT INTO "btc_address_request" ("blockchain", "wallet_account_id", "address")
+         SELECT $1, $2, 'filler-' || n FROM generate_series(1, $3::int) AS n`,
+        [REGTEST, ACCOUNT, MAX_REQUESTED_ADDRESSES_PER_ACCOUNT - 2 * XPUB_GAP_LIMIT],
+      );
+      await transaction(deviceAddress(0, 19), 'b9'.repeat(32));
+      expect(await receive(id)).toBe('address-cap');
+      await failed(deviceAddress(0, 5));
+      expect(await receive(id)).toBe('sync-error');
+      await syncPass();
+      expect(await receive(id)).toBe('address-cap');
+      await owner.query(`DELETE FROM "btc_address_request" WHERE "address" LIKE 'filler-%'`);
+      expect(await receive(id)).toBe(20);
     });
 
     it('is a part of an xpub wallet alone', async () => {

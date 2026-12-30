@@ -127,21 +127,28 @@ export class HistoryIds {
 
   /**
    * The answer of an account route (`POST /v1/wallet/bitcoin/:blockchain/account`, and each wallet of the Ultra
-   * account route) with `historyId` on every history row, every outgoing payment, and the unresolved payment, while the
-   * feature is on; unchanged while it is off.
+   * account route) with `historyId` on every history row, every submitted outgoing payment, and the unresolved payment,
+   * while the feature is on; unchanged while it is off. A payment that is only prepared may never be a transaction, so it
+   * gets no id.
    */
   async withAccountIds<
-    A extends { history: { txid: string }[]; outgoing: { txid: string }[]; unresolvedPayment: { txid: string } | null },
+    A extends {
+      history: { txid: string }[];
+      outgoing: { txid: string; status?: string }[];
+      unresolvedPayment: { txid: string } | null;
+    },
   >(walletAccountId: string, networkId: string, answer: A): Promise<A> {
     if (!this.enabled) {
       return answer;
     }
+    const submitted = answer.outgoing.filter((row) => row.status !== 'prepared');
     const unresolved = answer.unresolvedPayment ? [answer.unresolvedPayment] : [];
-    const [history, outgoing, [unresolvedPayment = null]] = await this.withChainIds(walletAccountId, networkId, [
+    const [history, named, [unresolvedPayment = null]] = await this.withChainIds(walletAccountId, networkId, [
       answer.history,
-      answer.outgoing,
+      submitted,
       unresolved,
     ]);
+    const outgoing = answer.outgoing.map((row) => named[submitted.indexOf(row)] ?? row);
     return { ...answer, history, outgoing, unresolvedPayment };
   }
 

@@ -181,6 +181,22 @@ export type OutgoingRow = {
   sale?: unknown;
 };
 
+/** A live prepared payment of a bound device account, not submitted yet (`BitcoinSendStore.preparedOfDevice`). */
+export type PreparedOutgoingRow = {
+  prepareId: string;
+  txid: string;
+  amount: string;
+  fee: string;
+  outputs: BitcoinPreparedOutput[];
+  createdAt: Date;
+  expiresAt: Date;
+  replacesTxid: string | null;
+  replacementKind: ReplacementKind | null;
+  parentTxid: string | null;
+  /** The stored `sale`, read with {@link storedSale}. */
+  sale: unknown;
+};
+
 /**
  * A payment of the account read for its cancellation or speed-up, with its live version ({@link LIVE_SPEED_UP_JOIN}:
  * its speed-up in a block, else its newest speed-up that is queued or broadcast, else the payment): `rawHex`, `inputs`,
@@ -1767,6 +1783,33 @@ export class BitcoinSendStore implements OnModuleInit, OnModuleDestroy {
          AND o."encrypted_secret_id" IS NOT DISTINCT FROM $5::uuid AND o."multisig_descriptor_id" IS NULL
        ORDER BY o."created_at" DESC, o."txid" LIMIT $4`,
       [walletAccountId, blockchain, recentMs, limit, importId],
+    );
+  }
+
+  /**
+   * The live prepared payments of a bound device account of the account that were not submitted yet, newest first; none
+   * for a wallet of another kind. A submit marks the prepared payment in the transaction that adds the outbox row, so on
+   * one snapshot (`runner`) a payment is in this list or in the one of {@link outgoingOfAccount}, never in both. Read by
+   * `clock_timestamp()`, as `lockPrepared` reads `live`.
+   */
+  async preparedOfDevice(
+    walletAccountId: string,
+    blockchain: string,
+    walletId: string,
+    limit: number,
+    runner: Runner = this.dataSource,
+  ): Promise<PreparedOutgoingRow[]> {
+    return runner.query(
+      `SELECT p."id" AS "prepareId", p."txid", p."amount", p."fee", p."outputs", p."created_at" AS "createdAt",
+         p."expires_at" AS "expiresAt", p."replaces_txid" AS "replacesTxid", p."replacement_kind" AS "replacementKind",
+         p."parent_txid" AS "parentTxid", p."sale"
+       FROM "bitcoin_prepared_payment" p
+       JOIN "account_wallet_binding" b ON b."wallet_id" = p."encrypted_secret_id"
+         AND b."wallet_account_id" = p."wallet_account_id" AND b."blockchain" = p."blockchain"
+       WHERE p."wallet_account_id" = $1 AND p."blockchain" = $2 AND p."encrypted_secret_id" = $3
+         AND p."submitted_at" IS NULL AND p."expires_at" > clock_timestamp()
+       ORDER BY p."created_at" DESC, p."txid" LIMIT $4`,
+      [walletAccountId, blockchain, walletId, limit],
     );
   }
 
