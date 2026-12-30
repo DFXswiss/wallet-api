@@ -47,6 +47,23 @@ describe('SessionAccountService.requireAccountId', () => {
     });
   });
 
+  it('runs no session statement for a client that went during the account read', async () => {
+    const { dataSource, accounts } = service([{ '?column?': 1 }]);
+    const client = new AbortController();
+    const repository = (accounts as unknown as { accounts: { findOneBy: jest.Mock } }).accounts;
+    repository.findOneBy.mockImplementation(async () => {
+      client.abort();
+      return { id: ACCOUNT };
+    });
+    await expect(accounts.requireAccountId(token, client.signal)).rejects.toMatchObject({
+      response: { code: 'SessionInvalid' },
+    });
+    expect(dataSource.query).not.toHaveBeenCalled();
+    // A live signal changes nothing.
+    repository.findOneBy.mockResolvedValue({ id: ACCOUNT });
+    await expect(accounts.requireAccountId(token, new AbortController().signal)).resolves.toBe(ACCOUNT);
+  });
+
   it('answers 401 SessionInvalid when no live row comes back', async () => {
     const { accounts } = service([]);
     await expect(accounts.requireAccountId(token)).rejects.toMatchObject({ response: { code: 'SessionInvalid' } });

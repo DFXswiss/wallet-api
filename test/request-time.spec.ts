@@ -4,10 +4,17 @@ import type { Response } from 'express';
 import { request as httpRequest } from 'node:http';
 import { AddressInfo } from 'node:net';
 import { configureWalletApp } from '../src/app-setup';
-import { STREAM_OPENED } from '../src/common/request-time';
+import { REQUEST_WAITED, REQUEST_WAITING, STREAM_OPENED } from '../src/common/request-time';
 import { pollUntil } from './support/poll';
 
 const SLOW_MS = 60;
+const WORK_MS = 7;
+
+// The clock of the request-time record while a test controls it (`process.hrtime.bigint`), in nanoseconds.
+const clock = { ns: 0n };
+const advance = (ms: number) => {
+  clock.ns += BigInt(ms * 1e6);
+};
 const SECRET = 'secret-4711';
 
 // Sends the head at once and the last byte later: the time of a request ends with the second. `opened` runs before the
@@ -40,6 +47,29 @@ class ProbeController {
   @Get('opened-events')
   openedEvents(@Res() res: Response): void {
     answerSlowly(res, 'text/event-stream', () => res.emit(STREAM_OPENED));
+  }
+
+  // A long poll on the controlled clock: two pauses on purpose, and WORK_MS of its own work before it answers.
+  @Get('waited')
+  waited(@Res() res: Response): void {
+    for (let pause = 0; pause < 2; pause++) {
+      advance(SLOW_MS);
+      res.emit(REQUEST_WAITED, SLOW_MS);
+    }
+    advance(WORK_MS);
+    res.end('a');
+  }
+
+  // A long poll on the controlled clock whose client leaves during its pause: WORK_MS of its own work, then a pause of
+  // SLOW_MS that it reports only after the connection has closed. `max` is the longest the pause could last.
+  @Get('waiting/:max')
+  waiting(@Param('max') max: string, @Res() res: Response): void {
+    advance(WORK_MS);
+    res.emit(REQUEST_WAITING, Number(max));
+    advance(SLOW_MS);
+    res.on('close', () => res.emit(REQUEST_WAITED, 10 * SLOW_MS));
+    res.writeHead(200);
+    res.write('a');
   }
 
   @Get('hold')
@@ -132,6 +162,36 @@ describe('the record of the request time', () => {
       '200 GET /v1/wallet/probe/opened-events stream',
     ]);
     expect(closed.ms - opened.ms).toBeGreaterThanOrEqual(SLOW_MS - 5);
+  });
+
+  it('leaves the time a long poll waited on purpose out of its time and names it at the end', async () => {
+    jest.spyOn(process.hrtime, 'bigint').mockImplementation(() => clock.ns);
+    await send('GET', '/v1/wallet/probe/waited');
+
+    const { ms, rest } = await record();
+    expect(rest).toBe(`200 GET /v1/wallet/probe/waited waited ${(2 * SLOW_MS).toFixed(3)}ms`);
+    // 2 × SLOW_MS + WORK_MS passed on the clock; the line logs only the work.
+    expect(ms).toBe(WORK_MS);
+  });
+
+  it('leaves a pause that still runs when the client leaves out of its time, up to the close', async () => {
+    jest.spyOn(process.hrtime, 'bigint').mockImplementation(() => clock.ns);
+    await send('GET', `/v1/wallet/probe/waiting/${10 * SLOW_MS}`, { leave: true });
+
+    const { ms, rest } = await record();
+    // The pause reported after the close is not counted again.
+    expect(rest).toBe(`200 GET /v1/wallet/probe/waiting/{max} aborted waited ${SLOW_MS.toFixed(3)}ms`);
+    expect(ms).toBe(WORK_MS);
+  });
+
+  it('leaves out of an aborted line no more than the longest the running pause could last', async () => {
+    jest.spyOn(process.hrtime, 'bigint').mockImplementation(() => clock.ns);
+    // The pause could last 20 ms (its deadline); the client leaves SLOW_MS after it began.
+    await send('GET', '/v1/wallet/probe/waiting/20', { leave: true });
+
+    const { ms, rest } = await record();
+    expect(rest).toBe('200 GET /v1/wallet/probe/waiting/{max} aborted waited 20.000ms');
+    expect(ms).toBe(WORK_MS + SLOW_MS - 20);
   });
 
   it('marks a connection that closed before the last byte', async () => {
