@@ -141,9 +141,10 @@ staff member opened every page of the app: the app called only `GET /v1/wallet/c
 - Known violations: `POST /v1/wallet/ultra/:blockchain/submit` of a payment with 200 inputs, the most a payment has, took
   627.3 to 922.7 ms in 5 of 5 runs; with 1 input it took 8.2 to 10.3 ms (`test/send/bitcoin-speed-up-volume.db-spec.ts`,
   test run tr-f33ca8484cfd, 300,000 rows per table, a test VM of 1 core). In the slowest run the app's process used
-  624.2 ms of CPU, and the slowest statement of all runs took 7.7 ms: the request verifies two signatures per input
-  itself (`src/bitcoin/ultra/ultra-psbt.ts`). `combine` verifies signatures in the same way and is not measured. No pull
-  request repairs it yet.
+  624.2 ms of CPU; the other about 298 ms of that run are not explained. The slowest statement of all runs took 7.7 ms.
+  The cause is not established: from reading the code, the likely one is the check of two signatures per input inside
+  the request (`src/bitcoin/ultra/ultra-psbt.ts`). Missing: a CPU profile, and a measurement of `combine`, which checks
+  signatures in the same way. No pull request repairs it yet.
 - Known violations: `GET /v1/wallet/spark/send/:id` of a prepared send with a package of 256 KiB (half the largest a
   signature may cover) took up to 268.1 ms without a query (p95 63.0 ms, p99 160.7 ms, 200 requests) and up to 289.5 ms
   when it answers at once with `waitSeconds` and `knownStatus` (p99 261.4 ms), timed in the app from `request` to
