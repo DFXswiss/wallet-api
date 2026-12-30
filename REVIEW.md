@@ -26,9 +26,8 @@ Check every pull request for each of these points; each one that is not met is a
    [Start and budget of the checks](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#start-and-budget-of-the-checks)
    and [Ready and who merges](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#ready-and-who-merges).
    `npm run check:architecture` and
-   `npm run test:sync` ("Architecture" and "Sync tests" of `.github/workflows/wallet-api-heavy.yml`) are heavy suites
-   that start only by hand, apart from the nightly measuring run (CONTRIBUTING.md, "CI start rule"), and are no
-   required check; when one was started for the head, a failure is a defect.
+   `npm run test:sync` are heavy and never run in the CI (CONTRIBUTING.md, "Heavy test runs"). A change that starts a
+   heavy check in a workflow, also only by hand, is a defect; so is a failure of a heavy run of the head.
 6. `test/architecture/known-violations.ts` only shrinks. An added entry is a defect; an entry whose violation the pull
    request removes is removed in the same pull request (the check fails otherwise).
 7. Every route has a case in `test/architecture/endpoints-offline.spec.ts`, with the status and error code its endpoint

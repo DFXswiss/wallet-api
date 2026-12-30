@@ -15,26 +15,17 @@
 #    same head SHA runs the workflow file of its merge commit (the base's) and never counts, also when it is newer;
 # 2. "heavy test runs": scripts/heavy-runs/check.js judges docs/test-results.csv at the head: a run that is red, never run
 #    or too old, unless its row is ignored, or a wrong time there -> failure, else success; its report is in the log of
-#    this run. No run of a suite is asked for;
-# 3. "Full-stack E2E": the hand-started (`workflow_dispatch`) runs of .github/workflows/full-stack-e2e.yml in
-#    DFXswiss/app on a branch of that repository (develop, staging or main; its commit must be on that branch, compare
-#    API status identical or ahead, since a run started on a tag reports the tag name), created after the head commit
-#    was made, newest first. A run is of this release when its job "Resolve heads" logged
-#    "Branch staging: app <sha>, API <sha>, wallet-api <head>, front-api <sha>" and the step's inputs in that log are
-#    BRANCH staging, no override of app, API (BACKEND) and front-api (so each ran the head of its staging), and
-#    WALLET_API empty or exactly this head. The newest run of this release decides: success when it, its job
-#    "Resolve heads" and its summary job, named exactly "Full-stack E2E (branch staging, app <sha>, api <sha>,
-#    wallet-api <head>, front-api <sha>)" with the commits of that log line, succeeded; pending while it runs; failure
-#    otherwise (also when that summary job is missing or has another name). A run that still runs and has not logged its
-#    stack yet keeps the item pending (it may be this release's); a completed run whose jobs or log cannot be read, or
-#    of another stack, does not count. None -> pending "not started: gh workflow run full-stack-e2e.yml -R <app repo>
-#    -f branch=staging -f wallet_api=<head>" (the app's input branch defaults to develop);
+#    this run. No heavy run is started or read: no heavy check runs in the CI (CONTRIBUTING.md, "Heavy test runs");
+# 3. "Full-stack E2E": scripts/heavy-runs/app-e2e.js judges the rows of the runs "e2e/..." in the list of DFXswiss/app on
+#    its develop, read as files: one that is red, never run or too old, unless it is ignored there ->
+#    failure, else success; its report is in the log of this run. A green row says that the nightly measuring run passed
+#    on develop of the app with develop of the other repositories within 72 hours, not that this head was in that stack;
 # 4. "release review" and 5. "Cloudflare security review": the release records (below). The kind passes -> success; a
 #    fail or a blocked entry -> failure with its fixed reason; no record -> pending;
 # 6. "response times": scripts/response-times/check.js judges docs/response-times.csv and the routes of src/ at the head:
 #    red -> failure, also for a row without a maximum or with one above the default without a reason, else success; its
 #    report is in the log of this run and names every value over the maximum of its endpoint, which is no failure.
-#    The text of 2 and 6 names how many rows are ignored and the first time at which one no longer is. Both limits (72
+#    The text of 2, 3 and 6 names how many rows are ignored and the first time at which one no longer is. Both limits (72
 #    hours, `ignored_until`) are judged at the moment of the run.
 #
 # The overall status "release gate" is success only when every item is success, failure when any item is failure, and
@@ -79,20 +70,18 @@
 # of the default branch names, taken only with the sha512 it states.
 #
 # Environment: REPO (owner/name), GH_TOKEN (for gh), RUN_URL (the target URL of the statuses), RUN_ID (this run),
-# RELEASE_RECORDERS, APP_REPO (default DFXswiss/app), CANCEL_WAIT (seconds the run waits for its cancel,
+# RELEASE_RECORDERS, CANCEL_WAIT (seconds the run waits for its cancel,
 # default 120, at most 120), LIST_CHECK_SECONDS (the limit of the check of one list, default 30). Tested by
 # test/release-gate-main.spec.ts with a stand-in gh.
 
 set -euo pipefail
 
 CONTEXT='release gate'
-APP_REPO="${APP_REPO:-DFXswiss/app}"
+APP_REPO='DFXswiss/app'
 LIGHT_WORKFLOW='wallet-api-ci.yml'
 LIGHT_JOBS=('Format' 'Lint' 'Build' 'Test')
 LIGHT_ITEM='light checks'
 RUNS_ITEM='heavy test runs'
-E2E_WORKFLOW='full-stack-e2e.yml'
-E2E_PATH=".github/workflows/${E2E_WORKFLOW}"
 E2E_ITEM='Full-stack E2E'
 KINDS=('release-review' 'cloudflare-security-review')
 KIND_ITEMS=('release review' 'Cloudflare security review')
@@ -233,110 +222,6 @@ writer() {
     "lookup failed") return 2 ;;
     *) return 1 ;;
   esac
-}
-
-# release_inputs <log> <sha>: the inputs of the release stack in the log of "Resolve heads".
-release_inputs() {
-  local log="$1" sha="$2" inputs
-  # GitHub writes a step's env into the job log ("  BRANCH: staging", one per line after the timestamp); the inputs of
-  # "Resolve the four commits" are BRANCH, APP, WALLET_API, FRONT_API and BACKEND. Each must appear exactly once.
-  inputs=$(sed -E 's/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z //' <<< "${log}" |
-    grep -E '^[[:space:]]+(BRANCH|APP|WALLET_API|FRONT_API|BACKEND):' |
-    sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' | sort) || return 1
-  # no override but wallet_api, which is empty (the head of staging) or exactly this head
-  [ "${inputs}" = "$(printf '%s\n' 'APP:' 'BACKEND:' 'BRANCH: staging' 'FRONT_API:' 'WALLET_API:' | sort)" ] ||
-    [ "${inputs}" = "$(printf '%s\n' 'APP:' 'BACKEND:' 'BRANCH: staging' 'FRONT_API:' "WALLET_API: ${sha}" | sort)" ]
-}
-
-# e2e_item <sha>: the full-stack E2E item. The candidates are the hand-started runs of the app's workflow from a
-# long-lived branch of the app repository, created after the head commit was made, newest first; the newest that
-# logged this release stack decides.
-e2e_item() {
-  local sha="$1" made runs run run_sha run_branch rstatus rconclusion rattempt on_branch jobs job jstatus jconclusion log url
-  local stack summary sconclusion
-  if ! made=$(gh api "repos/${REPO}/commits/${sha}" | jq -er '.commit.committer.date | select(test("^[0-9T:Z-]+$"))'); then
-    item "${E2E_ITEM}" failure "the date of the head commit could not be read"
-    return 0
-  fi
-  if ! runs=$(gh api "repos/${APP_REPO}/actions/workflows/${E2E_WORKFLOW}/runs?event=workflow_dispatch&created=%3E%3D${made}&per_page=30" |
-    jq -r --arg repo "${APP_REPO}" --arg path "${E2E_PATH}" --arg made "${made}" --arg sep "${sep}" '[.workflow_runs[]?
-      | select(.event == "workflow_dispatch")
-      | select(((.path // "") | split("@")[0]) == $path)
-      | select(.repository.full_name == $repo and .head_repository.full_name == $repo)
-      | select(.head_branch == "develop" or .head_branch == "staging" or .head_branch == "main")
-      | select((.created_at | fromdateiso8601) >= ($made | fromdateiso8601))]
-      | sort_by(.created_at, .id) | reverse | .[]
-      | [(.id | tostring), (.head_sha // ""), .head_branch, (.status // "" | tostring), (.conclusion // "" | tostring),
-         (.run_attempt // 1 | tostring)] | join($sep)'); then
-    item "${E2E_ITEM}" failure "the runs of ${APP_REPO} could not be read"
-    return 0
-  fi
-  while IFS="${sep}" read -r run run_sha run_branch rstatus rconclusion rattempt; do
-    [[ "${run}" =~ ^[0-9]+$ ]] || continue
-    [[ "${run_sha}" =~ ^[0-9a-f]{40}$ ]] || continue
-    [[ "${rstatus}" =~ ^[a-z_]{1,20}$ ]] || rstatus="unknown"
-    [[ "${rconclusion}" =~ ^[a-z_]{0,20}$ ]] || rconclusion="unknown"
-    [[ "${rattempt}" =~ ^[0-9]{1,6}$ ]] || rattempt="?"
-    url="https://github.com/${APP_REPO}/actions/runs/${run}"
-    # The run's commit must be on the branch it names: a run started on a tag (--ref refs/tags/staging) reports the
-    # tag's name as head_branch, and a tag can point at a commit whose full-stack-e2e.yml is trivial. The compare API
-    # proves it: base the run's commit, head the branch, status identical or ahead. Any error or other status: no.
-    on_branch=$(gh api "repos/${APP_REPO}/compare/${run_sha}...refs/heads/${run_branch}" < /dev/null 2> /dev/null |
-      jq -r '.status // ""' 2> /dev/null) || continue
-    case "${on_branch}" in identical | ahead) ;; *) continue ;; esac
-    # the jobs of the run (latest attempt); the job "Resolve heads": id, status and conclusion
-    jobs=$(gh api --paginate "repos/${APP_REPO}/actions/runs/${run}/jobs?filter=latest&per_page=100" < /dev/null |
-      jq -cs '[.[].jobs[]? | {name: (.name // "" | tostring), id, status, conclusion}]') || jobs="[]"
-    job=$(jq -r --arg sep "${sep}" '[.[] | select(.name == "Resolve heads")] | first
-        | if . == null then "" else [(.id | tostring), (.status // "" | tostring), (.conclusion // "" | tostring)]
-          | join($sep) end' <<< "${jobs}") || job=""
-    IFS="${sep}" read -r job jstatus jconclusion <<< "${job}"
-    log=""
-    # its log once it completed (a job has a conclusion only then)
-    if [[ "${job:-}" =~ ^[0-9]+$ ]] && { [ "${jstatus:-}" = "completed" ] || [ -n "${jconclusion:-}" ]; }; then
-      log=$(gh api "repos/${APP_REPO}/actions/jobs/${job}/logs" < /dev/null | tr -d '\r') || log=""
-    fi
-    # the release stack: branch staging, wallet-api at exactly this head, the other three at the head of their staging
-    stack=""
-    if [ -n "${log}" ]; then
-      stack=$(grep -Eo "Branch staging: app [0-9a-f]{40}, API [0-9a-f]{40}, wallet-api ${sha}, front-api [0-9a-f]{40}\$" <<< "${log}" |
-        tail -n 1) || stack=""
-    fi
-    if [ -n "${stack}" ] && release_inputs "${log}" "${sha}"; then
-      # The app's summary job carries the branch and every commit that ran in its name:
-      # "Full-stack E2E (branch staging, app <sha>, api <sha>, wallet-api <head>, front-api <sha>)", the commits of
-      # the stack line above. Only that job, by exactly that name, proves the suite passed for this stack.
-      # (the grep above holds the branch and the head; here only the three commits are read)
-      if ! [[ "${stack}" =~ ^Branch\ [a-z]+:\ app\ ([0-9a-f]{40}),\ API\ ([0-9a-f]{40}),\ wallet-api\ [0-9a-f]{40},\ front-api\ ([0-9a-f]{40})$ ]]; then
-        continue
-      fi
-      summary=$(printf '%s (branch staging, app %s, api %s, wallet-api %s, front-api %s)' \
-        "${E2E_ITEM}" "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${sha}" "${BASH_REMATCH[3]}")
-      sconclusion=$(jq -r --arg name "${summary}" '[.[] | select(.name == $name)] | first
-          | if . == null then "missing" else (.conclusion // "none" | tostring) end' <<< "${jobs}") || sconclusion="unreadable"
-      [[ "${sconclusion}" =~ ^[a-z_]{1,20}$ ]] || sconclusion="unknown"
-      if [ "${rstatus}" != "completed" ]; then
-        item "${E2E_ITEM}" pending "running (attempt ${rattempt})" "${url}"
-      elif [ "${rconclusion}" = "success" ] && [ "${jconclusion:-}" = "success" ] && [ "${sconclusion}" = "success" ]; then
-        item "${E2E_ITEM}" success "run ${run} of ${APP_REPO} ran wallet-api at ${sha:0:12}" "${url}"
-      elif [ "${jconclusion:-}" = "success" ] && [ "${rconclusion}" = "success" ]; then
-        # (the order of this test keeps the mutation texts of the success test above unique)
-        item "${E2E_ITEM}" failure "its summary job for this stack is ${sconclusion}; start a new run by hand" "${url}"
-      else
-        item "${E2E_ITEM}" failure "failed: ${rconclusion:-none}; start a new run by hand" "${url}"
-      fi
-      return 0
-    fi
-    # a run that still runs and has not logged its stack yet may be this release's: wait for it
-    if [ "${rstatus}" != "completed" ]; then
-      item "${E2E_ITEM}" pending "running (attempt ${rattempt}); its stack is not known yet" "${url}"
-      return 0
-    fi
-  done <<< "${runs}"
-  # The app's input `branch` defaults to develop, and a run counts only with branch staging, no override of app, API and
-  # front-api, and wallet-api empty or exactly this head: the hint names branch staging and pins wallet-api to the head.
-  # It fits the 140 characters of a description, so the SHA is never cut.
-  item "${E2E_ITEM}" pending "not started: gh workflow run ${E2E_WORKFLOW} -R ${APP_REPO} -f branch=staging -f wallet_api=${sha}"
 }
 
 # records <number> <sha>: the two record items.
@@ -523,6 +408,23 @@ lists() {
   rm -rf "${dir}"
 }
 
+# app_rows: the item of the full-stack E2E, from the rows of the public app repository on its develop. Three paths are
+# fetched without a token and read as data; no code of the app runs, and no workflow run of it is read.
+app_rows() {
+  local dir
+  dir=$(mktemp -d)
+  mkdir "${dir}/app"
+  if ! git clone --quiet --depth 1 --filter=blob:none --no-checkout --branch develop \
+    "https://github.com/${APP_REPO}.git" "${dir}/app" ||
+    ! git -C "${dir}/app" checkout --quiet HEAD -- docs/test-results.csv docs/test-results scripts/test-runs/runs.json ||
+    [ -n "$(find "${dir}/app/docs" "${dir}/app/scripts" -type l 2>&1)" ]; then
+    item "${E2E_ITEM}" failure "the rows of ${APP_REPO} could not be read"
+  else
+    list_item "${E2E_ITEM}" 'runs of the full-stack E2E of DFXswiss/app' scripts/heavy-runs/app-e2e.js "${dir}/app"
+  fi
+  rm -rf "${dir}"
+}
+
 # judge <number> <sha>: fills the items of one pull request.
 judge() {
   item_state=()
@@ -533,7 +435,7 @@ judge() {
   for name in "${ITEMS[@]}"; do item "${name}" failure "not judged"; done
   # the light checks run on the push to staging (the head of the release pull request) and by dispatch
   workflow_items "${LIGHT_WORKFLOW}" "$2" "push workflow_dispatch" "${LIGHT_ITEM}" "${LIGHT_JOBS[@]}"
-  e2e_item "$2"
+  app_rows
   records "$1" "$2"
   lists "$2"
 }

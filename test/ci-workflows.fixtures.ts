@@ -86,7 +86,6 @@ export const MEASUREMENTS: Record<string, readonly Sample[]> = {
     [49537843628, 'push', 8],
     [49537327631, 'push', 7],
   ],
-  'cancel-heavy-wallet-api-heavy.yml': [],
   'cancel-light-wallet-api-ci.yml': [],
   'ensure-branches.yml': [
     [49560706434, 'push', 4],
@@ -208,14 +207,6 @@ export const MEASUREMENTS: Record<string, readonly Sample[]> = {
     [49523231177, 'push', 60],
     [49523060350, 'push', 84],
   ],
-  'wallet-api-heavy.yml': [
-    [49662605819, 'workflow_dispatch', 250],
-    [49460460147, 'workflow_dispatch', 238],
-    [49404137498, 'workflow_dispatch', 246],
-    [48987309456, 'workflow_dispatch', 297],
-    [48938951751, 'workflow_dispatch', 245],
-    [48896288727, 'workflow_dispatch', 203],
-  ],
   'wallet-api-prd.yml': [
     [49560706461, 'push', 44],
     [49456133738, 'push', 37],
@@ -250,7 +241,6 @@ export const DYNAMIC: Record<string, DynamicEntry> = {};
 // The canonical branch cells and the digest (digestOf) of every workflow file.
 export const WORKFLOWS: Record<string, WorkflowEntry> = {
   'auto-release-pr.yaml': { ...cells(NONE, 'push', 'push'), digest: '1752b9f8c6e0f52b' },
-  'cancel-heavy-wallet-api-heavy.yml': { ...OFF, digest: 'ce59d08f786724d5' },
   'cancel-light-wallet-api-ci.yml': { ...OFF, digest: '752eae41d2d750b1' },
   'ensure-branches.yml': { ...cells('push', NONE, NONE), digest: '3373b42b2170f75e' },
   'release-gate-main.yml': { ...cells('release PR', NONE, NONE), digest: 'dd7c0427c607a0ad' },
@@ -260,7 +250,6 @@ export const WORKFLOWS: Record<string, WorkflowEntry> = {
   // No release PR label: a release pull request takes the push run of its head commit (default CI budget).
   'wallet-api-ci.yml': { ...cells('push', 'push', 'push + PR after Review 1'), digest: 'a2bf0ce9dcbfc3d1' },
   'wallet-api-dev.yml': { ...cells(NONE, NONE, 'push'), digest: '4938d21d3f35bde5' },
-  'wallet-api-heavy.yml': { ...OFF, digest: '7346121198702db1' },
   'wallet-api-prd.yml': { ...cells('push', NONE, NONE), digest: 'be428219addebee5' },
   'wallet-api-stg.yml': { ...cells(NONE, 'push', NONE), digest: 'f829d7b9bb94f0f8' },
 };

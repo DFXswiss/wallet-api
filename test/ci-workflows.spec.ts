@@ -61,7 +61,6 @@ describe('docs/ci-workflows.md', () => {
     const sizes = Object.fromEntries(Object.entries(MEASUREMENTS).map(([file, samples]) => [file, samples.length]));
     expect(sizes).toEqual({
       'auto-release-pr.yaml': 20,
-      'cancel-heavy-wallet-api-heavy.yml': 0,
       'cancel-light-wallet-api-ci.yml': 0,
       'ensure-branches.yml': 6,
       'release-gate-main.yml': 0,
@@ -70,7 +69,6 @@ describe('docs/ci-workflows.md', () => {
       'release-source-branch.yml': 20,
       'wallet-api-ci.yml': 20,
       'wallet-api-dev.yml': 20,
-      'wallet-api-heavy.yml': 6,
       'wallet-api-prd.yml': 4,
       'wallet-api-stg.yml': 10,
     });
