@@ -947,6 +947,8 @@ describe('the device account (Postgres, role wallet_api)', () => {
         sale: null,
       };
       expect(await outgoing()).toEqual([row]);
+      // The same without the read snapshot of `account`.
+      expect(await sending(false).outgoing(ACCOUNT, REGTEST, id)).toEqual([row]);
       expect(await outgoing(id, ACCOUNT, true)).toEqual([
         {
           ...row,

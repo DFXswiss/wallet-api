@@ -492,7 +492,7 @@ export function outgoingView(row: OutgoingRow, cancelEnabled = false, speedUpEna
  * The account view of a live prepared payment of a bound device account that was not submitted yet: in the shape of
  * {@link outgoingView}, with `expiresAt`. The node does not have it, so it can be neither cancelled nor sped up.
  */
-export function preparedView(row: PreparedOutgoingRow, speedUpEnabled = false): BitcoinOutgoingDto {
+export function preparedView(row: PreparedOutgoingRow, speedUpEnabled: boolean): BitcoinOutgoingDto {
   const destination = row.outputs.find((output) => output.kind === 'destination') as BitcoinPreparedOutput;
   return {
     txid: row.txid,
