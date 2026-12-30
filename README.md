@@ -222,8 +222,8 @@ The routes per family:
 
 - `bitcoin`: `GET /v1/wallet/esplora/:blockchain/*`,
   `PUT /v1/wallet/addresses` with chain `bitcoin`, and every `/v1/wallet/bitcoin/:blockchain/*` route (`account`,
-  `balance-history`, `descriptor`, `fees`, `prepare`, `prepare/:prepareId/cancel`, `prepare/:prepareId/confirm/begin`,
-  `submit`, `outgoing/:txid/cancel`, `transactions/:txid/receipt`), and every `/v1/wallet/ultra/:blockchain/*` route (`descriptor`, `account`, `prepare`,
+  `balance-history`, `descriptor`, `fees`, `prepare`, `prepare/:prepareId/cancel`, `prepare/:prepareId/check`,
+  `prepare/:prepareId/confirm/begin`, `submit`, `outgoing/:txid/cancel`, `transactions/:txid/receipt`), and every `/v1/wallet/ultra/:blockchain/*` route (`descriptor`, `account`, `prepare`,
   `combine`, `submit`). The Esplora, Bitcoin and Ultra routes belong to this family for every blockchain id
   (`Bitcoin`, `BitcoinMutinynet`, `BitcoinTestnet4`, `BitcoinRegtest`, and any other id); the family check comes before
   the blockchain lookup, so an unknown id answers 403 rather than 404 while the family is off.
@@ -410,7 +410,7 @@ field or value of a route that stays on refuses it while off as named below, wit
   cancel, prepare, submit and the history answer as before the feature, with three exceptions that hold whatever the
   switch says: `POST prepare` does not offer an unconfirmed output of an out-of-date version of a payment and
   `POST submit` refuses a payment that spends one (410 `PrepareExpired`); a cancellation prepared again ends the
-  one prepared before and not submitted, which no longer counts toward the cap of live prepares (section "Speed up a
+  one prepared before and not submitted (section "Speed up a
   transaction", [docs/payment-lifecycle.md](docs/payment-lifecycle.md)); and a payment with a speed-up queued while it
   was on answers 409 `PaymentSpedUp` with `replacedBy`, on `outgoing/:txid/cancel` for a version that is out of date,
   and on `POST submit` once its speed-up is in a block. The sync service follows a speed-up queued while it was on
@@ -1741,13 +1741,14 @@ rates (fast 3, normal 2, slow 1 sat/vB) in every environment alike; mainnet neve
 value (`testValue: true`).
 
 Errors have the shape `{ statusCode, code, message }`. For the codes listed below, `message` repeats `code`. The codes that `account`,
-`prepare`, `prepare/:prepareId/cancel`, `submit` and `outgoing/:txid/cancel` raise themselves are in the catalog `src/common/wallet-error-catalog.ts`; on every route that
+`prepare`, `prepare/:prepareId/cancel`, `prepare/:prepareId/check`, `submit` and `outgoing/:txid/cancel` raise themselves are in the catalog `src/common/wallet-error-catalog.ts`; on every route that
 raises one of them the answer adds `userMessage` (a sentence meant for the user) and `retryable` (whether the same
 request can succeed when it is sent again); `userMessage` is always a fixed sentence (the DFX Web Wallet uses it as its
 translation key), and what varies comes as fields of its own (`prepareId` of `PaymentUnresolved`, `min` and `max` of
 `FeeRateOutOfRange`, `min` of `FeeRateTooLow`, `replacedBy` of `PaymentSpedUp`, a txid, `packageFee` of
-`FeeExceedsAmount`, `reason` of `DestinationUnsupported` (`hostNotAllowed`, whose sentence replaces the code's
-`userMessage`), and `retryAfter`, the whole seconds to wait, also sent as the `Retry-After` header: `retryAfter`
+`FeeExceedsAmount`, `reason` of `DestinationUnsupported` (`hostNotAllowed`), of `PrepareExpired` (`released`,
+`superseded`, `inputsSpent`, `feeTooLow`; absent when no cause was recorded) and of `BroadcastRejected` (`feeTooLow`, else
+absent), whose sentence replaces the code's `userMessage`, and `retryAfter`, the whole seconds to wait, also sent as the `Retry-After` header: `retryAfter`
 comes on the refusals whose throw site sets it, and the sections of the routes name them (those of the password
 confirmation of an e-mail account, on every route that checks one, section "E-mail login", "Transaction
 confirmation"); the fields are those of `WalletErrorResponseDto`, `src/common/wallet-error.dto.ts`). `BadRequest`, `PayloadTooLarge`, the session codes,
@@ -1764,7 +1765,7 @@ A body of another content type (form bodies included), or without a content type
 body and answers 400 `BadRequest` for the missing required fields.
 
 `account`, `fees`, and `descriptor` (step 3 of [docs/sync-migration-plan.md](docs/sync-migration-plan.md)),
-`balance-history` (step 5), `prepare`, `prepare/:prepareId/cancel` and `submit` (step 6), and `outgoing/:txid/cancel`
+`balance-history` (step 5), `prepare`, `prepare/:prepareId/cancel`, `prepare/:prepareId/check` and `submit` (step 6), and `outgoing/:txid/cancel`
 answer from the database
 of this service; the sync
 service fills it and sends the transactions. They depend on no Esplora upstream. So does `transactions/:txid/receipt`.
@@ -2232,8 +2233,8 @@ after one sync pass it does, and for an address of the caller's own descriptor i
 below).
 
 What remains: a descriptor proves nothing yet, and an address is claimed only once its key holder has submitted a
-payment from it. Until then any account that asked for an unclaimed address may prepare from it and so reserve its
-outputs for the life of the prepared payment (10 minutes, again and again; it cannot sign them), a descriptor
+payment from it. Until then any account that asked for an unclaimed address may prepare from it (it cannot sign the
+payment, and a prepared payment reserves nothing against another account), a descriptor
 registered by another account takes it (its key holder's next prepare is then refused; a payment the key holder
 prepared before still claims it on submit; from then on the address is the key holder's for prepare and for the read
 routes, although its row stays linked to that descriptor), and once the sync service has
@@ -2259,10 +2260,11 @@ them; its first payment from an address claims it. It answers 409
 `AccountSyncPending` while one of `addresses` is not synced yet (new, not synced since the wallet account first
 asked for it, being synced again after a reorg, or failed last time), and 503 `ChainSyncStale` while the sync service has no chain tip of the last 60 seconds or its Electrum
 index is more than 2 blocks behind its node; both carry `Retry-After: 5`. Outputs that an unconfirmed transaction
-spends are not used, and neither are the inputs of an unexpired, unsubmitted prepared payment or of a submitted
-transaction that is `queued` or `broadcast`: reading the free outputs and storing the prepared payment happen in one
-database transaction under a lock per blockchain, so two live prepared payments never spend the same output (a new
-prepare first ends the account's earlier ones it replaces, below). Since every prepare and
+spends are not used, and neither are the inputs of a live prepared payment of the account or of a submitted
+transaction of any account that is `queued` or `broadcast`: reading the free outputs and storing the prepared payment
+happen in one database transaction under a lock per blockchain, so two live prepared payments of one account never spend
+the same output (a new prepare first ends the account's earlier ones it replaces, below). Of two prepared payments of
+two accounts that share a coin only one is queued, because every submit checks the coins again under that lock. Since every prepare and
 submit of the blockchain waits for that lock, the work under it is bounded: prepare reads at most the 1,000 free
 outputs of largest value (of the requested confirmation state), selects at most twice over them, and reads only the
 previous transactions of the selected inputs. A wallet with more outputs prepares from its 1,000 largest, `"max"`
@@ -2270,18 +2272,19 @@ included, and `uneconomicalUtxos` counts among them. A prepare or submit that do
 answers 503 `SpendLockBusy` with `Retry-After: 5` and stores nothing.
 
 A new prepare replaces the account's earlier prepared payments of the same addresses: in its database transaction,
-before it reads the free outputs, it releases every unsubmitted, unexpired prepared payment of the wallet account on
-this blockchain that spends an output of one of `addresses`, as `POST prepare/:prepareId/cancel` would. It does so
+before it reads the free outputs, it ends every live prepared payment of the wallet account on
+this blockchain that spends an output of one of `addresses`. It does so
 whichever coins it then selects, also when the earlier payment holds other coins of those addresses. A client that
 names all addresses of a wallet in every prepare, as the DFX Web Wallet does, therefore has at most one live single-key
 prepared payment of that wallet per blockchain, and of two payments it prepares one after the other only the newer
 can be submitted. So going back from the review, changing the amount or the fee, or leaving the page never keeps the
 coins reserved for the next payment, whether or not the client released the earlier payment, and the selection is
 never refused with `InsufficientFunds` for coins only that account's own earlier prepare holds. A replaced payment is
-never sent: its submit answers 410 `PrepareExpired`. When the new prepare is refused, its transaction rolls back and
-the earlier payments stay as they were. A DFX Ultra prepared payment, a submitted one, the prepared payments of other
-accounts and of other blockchains, and those whose inputs are at none of `addresses` (a payment of another wallet of
-the account, or of other addresses of the same wallet) are left as they are.
+never sent: its submit answers 410 `PrepareExpired` with `reason` `superseded`. When the new prepare is refused, its
+transaction rolls back and the earlier payments stay as they were. A DFX Ultra prepared payment (the next prepare of its
+Ultra account ends it), a submitted one, the prepared payments of other accounts and of other blockchains, and those whose
+inputs are at none of `addresses` (a payment of another wallet of the account, or of other addresses of the same wallet)
+are left as they are.
 
 Each previous transaction must be stored, have the requested txid, and for every input spending it, output `vout` must
 pay exactly the output's value to the wallet address's script; else 409 `AccountSyncPending` (the sync service is in
@@ -2303,17 +2306,19 @@ transactions.
 
 Each wallet account may send 10 prepares per minute (a sliding window, in each running instance, like
 `balance-history`); the next one answers 429 `PrepareRateLimited` before any database read. Every request that passes
-the session check and the JSON type check uses this budget, also one that then fails. An account that already has 20
-unexpired, unsubmitted prepared payments, not counting those this prepare replaces (above), is refused with 429
-`PrepareRateLimited` after the request checks, and again under the lock, after the release, when the payment is stored.
+the session check and the JSON type check uses this budget, also one that then fails. An account has at most 20 live
+prepared payments: the prepare that would store the 21st ends the account's oldest ones instead of being refused.
 The confirmation of a prepared payment (`POST prepare/:prepareId/confirm/begin`, section "Transaction
 confirmation") does not use this budget: it has one of its own, 10 per minute.
 
 `inputs[]` are `{ txid, vout, value, address }` in transaction order; the device signs input `i` with the key of
 `inputs[i].address`. `outputs[]` are `{ address, value, kind }` in transaction order, `kind` being `destination` or
-`change`. The prepared payment can be submitted for 10 minutes, unless it is released earlier
-(`POST prepare/:prepareId/cancel`, or a later prepare of its addresses replaces it, above); then its submit answers 410
-`PrepareExpired`.
+`change`. The prepared payment has no time limit: it can be submitted until a real cause ends it (it was released or
+replaced, a coin was spent, or its fee is below what the node relays;
+[docs/payment-lifecycle.md](docs/payment-lifecycle.md), "What ends a prepared payment"); then its submit answers 410
+`PrepareExpired` with the `reason`. `expiresAt` is deprecated: it is always `9999-12-31T23:59:59.999Z`, carries no meaning
+and is kept because released clients refuse to sign without an instant in the future. `POST prepare/:prepareId/check`
+says before the device signs whether the payment can still be sent.
 
 Feature `fiatValues`: while it is on, the answer also carries `fiat`, the values of `amount` and `fee` at the stored
 prices, as the DFX Web Wallet shows them on its review and confirmation of the payment:
@@ -2384,13 +2389,12 @@ Errors:
 - 422 `FeeRateOutOfRange` (feature `customFeeRate` on): `feeRateSatPerVb` is a multiple of 0.1 from 0.1 to 1000 but outside
   the bounds of section "`GET fees`" that the stored estimates give now. The answer carries `min` and `max`, the
   bounds in sat/vB, besides `userMessage` and `retryable: false` (the same rate fails again; another rate may pass).
-  Checked after the 400 checks of the request and the cap of live prepares, before the chain tip and the addresses;
+  Checked after the 400 checks of the request, before the chain tip and the addresses;
   nothing is stored. While the feature is off this code is never answered.
 - 422 `DerivationUnknown`: with `bip32Derivation: true`, a selected input's address or the change address (when the
   payment has change) is no address the sync service derived from a registered descriptor of the wallet account, or
   they come from more than one descriptor (section "Hardware wallets"). Nothing is stored.
-- 429 `PrepareRateLimited`: 20 unexpired, unsubmitted prepared payments per wallet account (not counting those this
-  prepare replaces), or 10 prepares in the last minute from the wallet account to this instance.
+- 429 `PrepareRateLimited`: 10 prepares in the last minute from the wallet account to this instance.
 - 503 `ChainSyncStale` (with `Retry-After`): no chain tip of the sync service in the last 60 seconds, or its index more
   than 2 blocks behind its node.
 - 503 `FeeEstimatesStale` (with `Retry-After`): `feeRate` was chosen, or `feeRateSatPerVb` while the feature
@@ -2410,9 +2414,9 @@ confirmation"; ignored while the feature is off).
 
 Without either, submit answers the stored outcome of the prepared payment, for a client that lost the answer or the
 signed transaction (a reload, a new login): the answers of a repeated submit below, or 409 `PaymentNotSubmitted` when
-this service never received its signed transaction, 410 `PrepareExpired` when it expired so, 404 `PrepareNotFound`
+this service never received its signed transaction, 410 `PrepareExpired` when it ended so, 404 `PrepareNotFound`
 when there is no such payment. `PaymentNotSubmitted` is answered under the spend lock and ends the prepared payment
-(`expires_at` = now), so it stays true: a signed submit of it that arrives later answers 410 and sends nothing, and its
+(`released`), so it stays true: a signed submit of it that arrives later answers 410 and sends nothing, and its
 inputs are free again.
 
 The signed transaction must have the prepared `txid`. P2WPKH signatures sit in the witness, which the txid does not
@@ -2420,7 +2424,8 @@ cover, so the txid is equal exactly when the transaction spends the prepared inp
 prepared sequence, version, and lock time. Because the txid says nothing about signatures, every input must also be a
 complete P2WPKH spend of the prepared input: an empty script signature and a witness of exactly two items, a non-empty
 signature of at most 73 bytes and a compressed public key whose P2WPKH script is the script of the prepared input's
-`address`. This is checked right after the txid, before the repeat and expiry checks.
+`address`. This is checked right after the txid, before the answer of a repeat and the checks whether the payment can
+still be sent.
 
 The service does not send the transaction itself (docs/architecture-rule.md). In one database transaction it makes the
 wallet account the owner of every input address that has no owner yet (the account presented a transaction validly
@@ -2436,7 +2441,8 @@ account events announce the change), and a repeated submit, or a submit of the `
 - 200 `{ txid, prepareId, status: "broadcast", alreadySubmitted }`: the node took the transaction (or already had it);
   `status` is `confirmed` once it is in a block.
 - 422 `BroadcastRejected`: the node refused the transaction (for example, its inputs were spent elsewhere, or the fee
-  is too low); the reason is in `outgoing`. Prepare a new payment; its inputs are free again.
+  is too low: then with `reason` `feeTooLow`); the reason of the node is in `outgoing`. Prepare a new payment; its inputs
+  are free again.
 - 502 `BroadcastFailed`: the transaction could not be sent within 24 hours.
 
 While the feature `opaqueHistoryIds` is on, the answers 200 and 202 also carry `historyId`, the opaque id of the
@@ -2444,7 +2450,7 @@ payment's entry of `GET /v1/wallet/history` (section "History ids"), the same id
 `outgoing` of `POST account`; while it is off the field is absent.
 
 A repeated submit of the same payment queues nothing again: it answers the status of the queued transaction with
-`alreadySubmitted: true`, also after the prepared payment expired. The outbox holds one row per prepared payment, and
+`alreadySubmitted: true`, however long ago that was. The outbox holds one row per prepared payment, and
 submit reads only the row of its own payment: a row of another payment with the same txid (of another wallet account,
 or a rejected or failed earlier one) neither answers it nor keeps it from being queued. A repeat with the unsigned transaction or an
 incomplete witness answers 400 `TransactionNotSigned`, and one with an invalid signature 422 `SignatureInvalid`, never
@@ -2453,9 +2459,9 @@ incomplete witness answers 400 `TransactionNotSigned`, and one with an invalid s
 While the account has a `queued` payment of this blockchain other than this one, submit answers 409
 `PaymentUnresolved` (with `prepareId` of the queued one) and queues nothing; the check runs under the spend lock.
 
-Unsubmitted prepared payments are deleted once they expired more than 24 hours ago. The delete runs in every prepare
-and once an hour in each running instance, so such a payment is gone at the latest about 25 hours after it expired even
-without further requests; after that, its `prepareId` answers 404 `PrepareNotFound`. A submitted prepared payment is
+Unsubmitted prepared payments are deleted once they ended more than 24 hours ago; a live one is never deleted. The delete
+runs in every prepare and once an hour in each running instance, so such a payment is gone at the latest about 25 hours
+after its end even without further requests; after that, its `prepareId` answers 404 `PrepareNotFound`. A submitted prepared payment is
 kept, so its outcome is answered by its `prepareId` at any time. This holds for the DFX Web Wallet's own wallet, the imported
 seeds, and the private-key wallets of section "Wallets": a DFX Ultra prepared payment is not found here (404 `PrepareNotFound`, also when it was sent); its status is in
 `outgoing` and `unresolvedPayment` of `POST /v1/wallet/ultra/:blockchain/account`, or in the answer of a repeated
@@ -2495,9 +2501,12 @@ Errors:
   403 `WalletFeatureDisabled` (the feature `bitcoinCancel` was switched off after it was prepared), 404
   `PaymentNotFound`, 409 `PaymentConfirmed`, `PaymentNotBroadcast`, `PaymentNotCancellable`, `CancelPending`,
   `PaymentHasDescendants`. Nothing is queued.
-- 410 `PrepareExpired`: the prepared payment expired before it was submitted, was cancelled, or a later prepare of its
-  addresses replaced it (section `POST prepare`), or an input of it is an unconfirmed output of a payment that a newer
-  version of it (a speed-up or cancellation) replaces or is replacing ("Speed up a transaction"). Nothing is queued.
+- 410 `PrepareExpired`: the prepared payment can no longer be sent, never because time passed. `reason` names the cause:
+  `released` (it was cancelled, or answered as not submitted), `superseded` (a later prepare replaced it), `inputsSpent`
+  (an input is spent or gone, also an unconfirmed output of a payment that a newer version of it, a speed-up or
+  cancellation, replaces or is replacing) or `feeTooLow` (the node does not relay its fee any more;
+  [docs/payment-lifecycle.md](docs/payment-lifecycle.md), "What ends a prepared payment"). Nothing is queued: prepare
+  again.
 - 413 `PayloadTooLarge`: JSON request body larger than 1 MB.
 - 422 `TransactionMismatch`: the transaction's txid differs from the prepared one.
 - 422 `SignatureInvalid`: a signature is not a valid BIP-143 signature of the input's public key over the prepared
@@ -2516,14 +2525,13 @@ Errors:
 ### `POST prepare/:prepareId/cancel`
 
 `POST /v1/wallet/bitcoin/:blockchain/prepare/:prepareId/cancel` (no body) releases a prepared payment the user will
-not send (the review was cancelled) and answers 204 without a body. The prepared payment expires at once: its inputs
-are free for the next prepare instead of staying reserved for the 10 minutes of its life, it no longer counts towards
-the 20 live prepares, and its submit answers 410 `PrepareExpired`. A repeat, or the release of an expired one, answers
-204 as well and does not move its expiry. It takes the locks of prepare and submit (the account's, then the
+not send (the review was cancelled) and answers 204 without a body. The prepared payment ends at once: its inputs
+are free, it no longer counts towards the 20 live prepares, and its submit answers 410 `PrepareExpired` with `reason`
+`released`. A repeat, or the release of an ended one, answers 204 as well and changes nothing. It takes the locks of prepare and submit (the account's, then the
 blockchain's), so it never releases a payment while that payment is being queued, and it uses no prepare budget. Like
-prepare and submit it reads and writes only the database of this service. The next `POST prepare` from one of its input
-addresses releases a single-key prepared payment as well (section `POST prepare`); this route frees it without a new
-prepare, and it is the only way to free a DFX Ultra prepared payment before it expires.
+prepare and submit it reads and writes only the database of this service. The next prepare that replaces it ends it as
+well (section `POST prepare`; for a DFX Ultra payment the next prepare of its Ultra account); this route frees it without
+a new prepare.
 
 Errors:
 
@@ -2533,6 +2541,32 @@ Errors:
 - 503 `SpendLockBusy` (with `Retry-After: 5`): the locks were not free within 5 seconds; nothing was released.
 
 These codes are in the catalog: the answers add `userMessage` and `retryable`, as on prepare and submit.
+
+### `POST prepare/:prepareId/check`
+
+`POST /v1/wallet/bitcoin/:blockchain/prepare/:prepareId/check` (no body) says whether a prepared payment can be sent now:
+204 without a body, or the refusal its submit would give. A client asks it when the user confirms, before the device
+signs, however long the review was open. It takes every kind of prepared payment of the account: a payment, a
+cancellation, a speed-up, a child that pays for an incoming transaction, and a DFX Ultra payment. It runs the checks of
+submit on one read-only snapshot of the database, without the spend lock, and changes nothing: it queues, reserves and
+ends nothing. Submit checks again under the lock, so a 204 is no promise.
+
+`confirm/begin` (section "Transaction confirmation") runs the same checks, so a client that begins a confirmation needs no
+check of its own. A client that gets 404 without a `code` talks to a service that does not have this route yet: it goes
+on, and submit decides.
+
+Errors:
+
+- 404 `EsploraNotConfigured`: unknown `:blockchain`, or one the environment does not answer (section "Bitcoin networks").
+- 404 `PrepareNotFound`: `prepareId` is not a UUID, unknown, deleted, or another wallet's or another blockchain's id.
+  Prepare again.
+- 409 `PrepareAlreadySubmitted`: the payment was submitted; submit of its `prepareId` answers its status.
+- 409 `PaymentUnresolved` (with `Retry-After` and `prepareId`): another payment of the account is `queued`.
+- 410 `PrepareExpired` with `reason`, as submit answers it.
+- For a cancellation, a speed-up and a child the codes submit answers for them (403 `WalletFeatureDisabled`, 404
+  `PaymentNotFound`, 409 and 422 of "Cancel a payment" and "Speed up a transaction").
+- 429 `SubmitRateLimited`: the account sent 30 checks in the last minute to this instance. The budget is one of its own,
+  apart from that of submit, and applies after the guards and before any database read.
 
 ### Transaction confirmation
 
@@ -2562,7 +2596,9 @@ prepared by their own routes and queued by `POST submit`, each with a confirmati
    feature is off (before the session check and any database access), 401 without a valid session, 404
    `EsploraNotConfigured`, 404 `PrepareNotFound`, 404 `PasskeyCredentialNotFound` (no active passkey), 409
    `PrepareAlreadySubmitted`, 409 `ConfirmationKeyMissing` (an e-mail account without a stored confirmation key: it
-   signs in again with its password, section "E-mail login"), 410 `PrepareExpired` (also when it was released), 429 `PrepareRateLimited` (10 begins
+   signs in again with its password, section "E-mail login"), the refusals of `POST prepare/:prepareId/check` (409
+   `PaymentUnresolved`, 410 `PrepareExpired` with its `reason`, and those of a cancellation, a speed-up and a child:
+   nothing is confirmed that can no longer be sent), 429 `PrepareRateLimited` (10 begins
    per account and minute in each running instance, a budget of its own apart from that of `POST prepare`, taken after
    the session check and before any database read, also by a begin that then fails), 429 `ChallengeRateLimited`, 503
    `ChallengeLockBusy` (with `Retry-After`).
@@ -2750,7 +2786,7 @@ that the replacement pays only back to the wallet, shows the fee and the refund,
   cancels nothing itself, whose outputs no queued or broadcast payment spends, and without a replacement that is
   pending or in a block: one replacement at a time, because a second one would be priced against the payment only and
   the node would refuse it. A new cancellation ends a replacement of the payment that was prepared and not submitted
-  (a lost answer, a reload, another device): its submit then answers 410 `PrepareExpired`. So does a later `POST
+  (a lost answer, a reload, another device): its submit then answers 410 `PrepareExpired` (`superseded`). So does a later `POST
 prepare` of the wallet's addresses, which replaces an unsubmitted replacement like any earlier prepared payment of
   those addresses (`POST prepare`). A replacement the node
   refused (or that could not be sent for 24 hours) can be followed by another one. While another payment of the
@@ -2774,8 +2810,8 @@ prepare` of the wallet's addresses, which replaces an unsubmitted replacement li
   `PaymentNotBroadcast`) and `true` again once it is broadcast; the cancellation is then requested with the live
   version's txid (`currentTxid`; "Cancel after a speed-up").
 
-The route uses the prepare budget (429 `PrepareRateLimited`) and the cap of live prepares, and runs under the locks of
-prepare and submit. Errors (in the catalog): 400 `AddressesOfSeveralWallets` (a wallet of the account was added
+The route uses the prepare budget (429 `PrepareRateLimited`) and runs under the locks of
+prepare and submit. At the cap of live prepares it ends the oldest ones, as `POST prepare` does. Errors (in the catalog): 400 `AddressesOfSeveralWallets` (a wallet of the account was added
 for one of the payment's input addresses after the payment), 404 `EsploraNotConfigured`, 404 `PaymentNotFound` (no payment of the
 account with this txid on this blockchain), 409 `PaymentSpedUp` (with `replacedBy`: after a speed-up, the txid of the
 live version to cancel instead; "Speed up a transaction", "Cancel after a speed-up"), `PaymentConfirmed`,
@@ -2792,8 +2828,8 @@ the replacement is refused and the account shows `confirmedFirst`.
 Feature `bitcoinSpeedUp` (section "Features"). Two routes prepare a transaction that gets an unconfirmed transaction
 of the account into a block sooner; both are prepares like `POST prepare`: the device checks and signs the answer and
 passes it to `POST submit` with its `prepareId`, the broadcaster of the sync service sends it. Both run under the locks
-of prepare and submit, use the prepare budget (429 `PrepareRateLimited`) and the cap of live prepares, and read only
-the database. The mechanism is the one of "Cancel a payment": the replacement is a prepared payment and an outbox row
+of prepare and submit, use the prepare budget (429 `PrepareRateLimited`), end the oldest live prepares at the cap as
+`POST prepare` does, and read only the database. The mechanism is the one of "Cancel a payment": the replacement is a prepared payment and an outbox row
 with `replacesTxid` (the payment), here with `replacementKind: speedUp`. While the feature
 `transactionPasskeyConfirmation` is on, the submit of a speed-up or of a child needs a confirmation of its own, begun
 for its `prepareId` (section "Transaction confirmation"); the confirmation of the payment it speeds up does not count.
@@ -2888,10 +2924,10 @@ account (its outbox row with `replacesTxid: null`), body `{ feeRateSatPerVb, add
   payment spends (409 `PaymentSpentOnward`): no queued or broadcast payment of the outbox, and no mempool transaction
   the sync service stored as spending any stored output of the live version (`spent_by_txid` of `btc_utxo`: its
   change, or its destination when that is an address the sync service watches, for example of another account or of
-  another app of the same seed), which the speed-up would evict. A payment of the account that is prepared and not submitted yet and
-  spends an output of any version of the payment (its change, prepared with `includeUnconfirmed`) counts as such a
-  payment: the speed-up would take its input away, so it is refused until that payment is submitted, released or
-  expired; `POST submit` of the speed-up checks it again. A replacement itself, or a rejected or failed payment,
+  another app of the same seed), which the speed-up would evict. A payment that is prepared and not submitted yet and
+  spends an output of a version of the payment (its change, prepared with `includeUnconfirmed`) does not refuse it: a
+  review that was left must not keep a payment from being sped up. Once the speed-up is queued, the submit of that payment
+  answers 410 `PrepareExpired` with `reason` `inputsSpent`; when it is queued first, the submit of the speed-up answers 409. A replacement itself, or a rejected or failed payment,
   answers 409 `SpeedUpNotPossible`.
 - **Payments on the outputs of a replaced version.** A transaction is out of date once a newer version of its payment
   (a speed-up or cancellation, or a newer speed-up) is queued, broadcast or confirmed, once any other version of its
@@ -2900,9 +2936,9 @@ account (its outbox row with `replacesTxid: null`), body `{ feeRateSatPerVb, add
   the live version and every output in a block stay spendable. This holds whether `bitcoinSpeedUp` and `bitcoinCancel`
   are on or off.
 - **One step at a time.** A new speed-up or cancellation ends every replacement of the payment that was prepared and
-  not submitted (its submit answers 410 `PrepareExpired`). What the ended one held is free for the new one at once:
-  a coin it added can be added again, and it no longer counts toward the cap of live prepares, so the speed-up can be
-  prepared again at another rate. A queued payment of the account refuses the next one
+  not submitted (its submit answers 410 `PrepareExpired`), and a new speed-up also the account's other unsubmitted
+  single-key payments from its `addresses`. What an ended one held is free for the new one at once:
+  a coin it added can be added again, so the speed-up can be prepared again at another rate. A queued payment of the account refuses the next one
   (409 `PaymentUnresolved`); `POST submit` checks the same again under the locks, with the payment's prepared row
   locked. After a speed-up the payment can be cancelled and sped up again; after a cancellation a speed-up is refused.
 - **Cancel after a speed-up.** `POST outgoing/:txid/cancel` is called with the txid of the live version (`currentTxid`
@@ -2940,8 +2976,8 @@ transaction that pays the wallet, body `{ addresses, feeRateSatPerVb, bip32Deriv
 addresses (history `direction: self`) that was not sent through this service (for example by another app of the same
 seed) counts as such a transaction, as long as its output is an unspent unconfirmed output of this wallet; one this
 service sent is sped up on the outgoing route (409 `ParentIsOutgoingPayment` here). The child spends every
-unspent output of the parent at `addresses` (checked like the addresses of `POST prepare`) that no payment spends or
-reserves, to the address of the first of them. The PSBT carries the parent once per input, so the child spends at most
+unspent output of the parent at `addresses` (checked like the addresses of `POST prepare`) that no payment spends,
+to the address of the first of them. The PSBT carries the parent once per input, so the child spends at most
 as many of them as copies of the parent fit 600,000 bytes (`MAX_PREVIOUS_TRANSACTIONS_BYTES`, the bound of
 `POST prepare`) and at most 200, the largest first; a parent larger than the bound answers 422 `PsbtTooLarge`. Its fee is EXACT in the model of the
 outgoing route (Bitcoin Core v29.0, ties among the ancestors ordered by their txids as Core orders them): the least
@@ -2953,9 +2989,9 @@ it), it still carries 1 sat in `packageFee`, because a child that pays nothing f
 its `ancestorVsize` then names the ancestors a miner takes with it at the fee it pays, that 1 sat included (with it a
 miner may take the child at an earlier point, with more ancestors). `ancestorCount` counts all its unconfirmed
 ancestors.
-A new child of the same parent ends the account's child that was prepared before and not submitted (its submit
-answers 410 `PrepareExpired`), so a child can be prepared again at another rate; for the history such a child reserves
-nothing of its parent. 404 `ParentNotFound` when no stored transaction with this txid pays one of `addresses` (or is a
+A new child ends the account's child of the same parent and its other single-key payments from `addresses` that were
+prepared before and not submitted (their submit answers 410 `PrepareExpired`), so a child can be prepared again at another
+rate; for the history an unsubmitted payment spends nothing of the parent. 404 `ParentNotFound` when no stored transaction with this txid pays one of `addresses` (or is a
 payment of the account): a transaction of another account answers exactly as an unknown txid, whatever its state;
 409 `ParentConfirmed`, `ParentReplaced` (it left the mempool, or it is an out-of-date version of a payment that its
 sender in this service sped up or cancelled: its outputs leave with it, `POST prepare` does not offer them and `POST
@@ -3017,11 +3053,11 @@ queued or broadcast speed-up; else the payment; on a replacement row its own txi
 `parentTxid` (the parent a child pays for, else null), and every history row adds `speedUp` and `replacementKind`.
 `possible` covers what is known without a fee rate; the route may still refuse for the rate or the funds. Both read
 what the route reads: a payment with more than 25 versions (`MAX_PAYMENT_VERSIONS`, counted as for
-`versionTransactionsHex`) makes the outgoing row `SpeedUpNotPossible`, a prepared payment on an output of the payment
-or a stored mempool spend of an output of its live version makes it `PaymentSpentOnward`; the outgoing row does not
+`versionTransactionsHex`) makes the outgoing row `SpeedUpNotPossible`, a `queued` or `broadcast` payment on an output of
+the payment or a stored mempool spend of an output of its live version makes it `PaymentSpentOnward`; the outgoing row does not
 read the unconfirmed ancestors of the inputs (the route answers `AncestryUnknown`). An unconfirmed incoming or `self`
 row says, in the order of the route, `ParentReplaced` when it is an out-of-date version of a payment, then
-`OutputAlreadySpent` when its unconfirmed outputs are all spent or reserved by a live prepared payment, then
+`OutputAlreadySpent` when its unconfirmed outputs are all spent, then
 `TooManyUnconfirmedAncestors` when it and its unconfirmed ancestors exceed the ancestor limits even with the smallest
 child (one input, one output, 110 vB; the route answers that at every rate; a child of more inputs is larger, and the
 route checks its size), then `AncestryUnknown` while its fee or that of an unconfirmed ancestor is not stored, an
@@ -3086,14 +3122,17 @@ the session check and the body. Each one answers from the database only.
 
   409 `AccountSyncPending` (with `Retry-After`) until the sync service scanned the account and synced its addresses.
   409 `PaymentUnresolved` (with `Retry-After` and `prepareId`) while a payment of the wallet account (of any of its
-  wallets, an Ultra account too) is `queued` on this blockchain, as on the Bitcoin routes. The other answers are those
-  of `POST prepare` of the Bitcoin routes.
+  wallets, an Ultra account too) is `queued` on this blockchain, as on the Bitcoin routes. A new prepare ends the
+  unsubmitted prepared payment of the same Ultra account (`superseded`), so an Ultra account has at most one live one and
+  a review that was left never blocks its coins; signatures collected for the older one are of no use then. `expiresAt` is
+  the constant of the Bitcoin routes: the payment has no time limit, however long the devices take to sign. The other
+  answers are those of `POST prepare` of the Bitcoin routes.
 
 - `combine` `{ preparedId, psbts }`: 1 to 3 partially signed PSBTs of that prepared payment. Answer 200
   `{ psbt, signatures, complete }`: `signatures` counts the valid signatures per input, and `complete` is true when every
   input has two. 404 `PrepareNotFound`, 400 `PsbtCountInvalid`, 400 `TransactionInvalid`, 422 `TransactionMismatch` (a
   PSBT of another transaction), 422 `SignatureInvalid` (a key outside the witness script, or a signature that does not
-  verify), 410 `PrepareExpired` (expired or cancelled before it was submitted). An input offers at most 3 distinct
+  verify), 410 `PrepareExpired` with its `reason` (`released` or `superseded` before it was submitted). An input offers at most 3 distinct
   signatures; a finalized input is taken only as `[empty, 1 or 2 signatures, the stored witness script]`; anything
   else answers 400 `TransactionInvalid`. The whole body must fit the 1 MB body limit (413 `PayloadTooLarge` otherwise).
   A device PSBT carries the previous transactions of `prepare` and can come close to that limit alone, so a client
@@ -3110,7 +3149,8 @@ the session check and the body. Each one answers from the database only.
   `SignatureRateLimited`), taken before the PSBTs are decoded.
 - An Ultra prepared payment is released like a single-key one with
   `POST /v1/wallet/bitcoin/:blockchain/prepare/:prepareId/cancel` (same rules: 204, 409 `PrepareAlreadySubmitted` once
-  submitted); afterwards `combine` and `submit` answer 410 `PrepareExpired`. `POST /v1/wallet/bitcoin/:blockchain/submit`
+  submitted); afterwards `combine` and `submit` answer 410 `PrepareExpired`. `POST prepare/:prepareId/check` of the Bitcoin
+  routes checks it as well. `POST /v1/wallet/bitcoin/:blockchain/submit`
   does not find an Ultra prepared payment (404 `PrepareNotFound`, by its id alone or with a signed transaction) and
   changes nothing: only the Ultra `submit` sends it.
 - The Ultra accounts are wallets of the wallet account in the portfolio (section "Portfolio"): their addresses count in

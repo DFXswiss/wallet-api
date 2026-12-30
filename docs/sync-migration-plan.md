@@ -115,13 +115,13 @@ older data is answered with its `syncedAt` and marked stale, or refused where mo
 ### 1.5 How sending works through the database
 
 1. **Prepare** (E7). The device sends its addresses, the destination, the amount, and the fee choice. wallet-api
-   reads the UTXOs of these addresses from `btc_utxo`, leaves out every output that a live prepare or a queued or
-   broadcast transaction already spends, reads the previous transactions from `btc_transaction`, and the fee rate
+   reads the UTXOs of these addresses from `btc_utxo`, leaves out every output that a live prepare of the account or a
+   queued or broadcast transaction already spends, reads the previous transactions from `btc_transaction`, and the fee rate
    from `btc_fee_estimate`. It builds the PSBT (with `nonWitnessUtxo`, as #28 introduced) and stores the prepared
    payment (`bitcoin_prepared_payment`, as today). Reading the free outputs and storing the prepared payment happen in
    one database transaction under an advisory lock per blockchain (`submit` queues under the same lock), so two
-   live prepared payments never select the same output (a new prepare first ends the account's earlier single-key
-   prepares of its addresses, README `POST prepare`). If a spending address is not synced, it answers 409
+   live prepared payments of an account never select the same output (a new prepare first ends the account's earlier
+   ones it replaces, README `POST prepare`). If a spending address is not synced, it answers 409
    `AccountSyncPending` with `Retry-After` and adds the address to `btc_watched_address`; without a tip of the last
    60 s, or while the index is more than 2 blocks behind its node, 503 `ChainSyncStale`. An address counts as synced
    once the sync service subscribed it and stored the history of its current status hash: an address without new
@@ -238,8 +238,8 @@ given in its config file (electrs accepts a password only there, see its
 it calls. A regtest trial of the same version recorded them: `getblockchaininfo`, `getmempoolinfo`, `getrawmempool`,
 `getmempoolentry`, `getrawtransaction`; over REST it read `block`, `blockpart`, `spenttxouts`, `headers`,
 `blockhashbyheight`, and `chaininfo`. Since the sync service has no RPC access of its own, electrs also passes on its
-calls: `estimatesmartfee` (for `blockchain.estimatefee`) and `sendrawtransaction` (for
-`blockchain.transaction.broadcast`) belong into its `rpcwhitelist` as well; `getrawtransaction` (verbose transactions,
+calls: `estimatesmartfee` (for `blockchain.estimatefee`), `getnetworkinfo` (for `blockchain.relayfee`) and
+`sendrawtransaction` (for `blockchain.transaction.broadcast`) belong into its `rpcwhitelist` as well; `getrawtransaction` (verbose transactions,
 the lag measurement) is already in it. The measurement before production fixes the list (acceptance below). The REST
 interface has no
 authentication of its own and serves only public chain data. Version: romanz/electrs v0.12.1, as on dfxnode; the
@@ -328,7 +328,7 @@ and `blockchain.transaction.get` for an address with a long history, memory, OOM
 methods electrs calls on its node. Acceptance: 7 days
 without OOM and without restart, tip lag at most 1 block, p95 of each of the three queries under 1 s, the memory limit
 set from the measured peak, and the `rpcwhitelist` of electrs equal to the measured method list plus the methods it
-passes on for the sync service (`estimatesmartfee`, `sendrawtransaction`; step 6 does not broadcast on `prd` before
+passes on for the sync service (`estimatesmartfee`, `getnetworkinfo`, `sendrawtransaction`; step 6 does not broadcast on `prd` before
 the acceptance, so `sendrawtransaction` is not in the measured list).
 
 **STG and other environments: recommendation.** STG also gets an Electrum index: a small romanz/electrs for regtest

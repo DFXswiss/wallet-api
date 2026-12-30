@@ -330,7 +330,13 @@ and broadcasts it passes on to its node with its own credentials (docs/sync-migr
   blocks) is stored in `btc_fee_estimate.mempool_histogram`, the source of the next-block rate (feature `nextBlockFee`).
   It is stored whatever that switch says, and null when the server refuses the method or answers something malformed,
   so the estimates are never held up. A server that does not know the method logs nothing; any other failure of the
-  request logs the warning `mempool fee histogram not read` with the method and the error's name.
+  request logs the warning `mempool fee histogram not read` with the method and the error's name. With them also the
+  lowest fee rate the node relays, `blockchain.relayfee` (BTC/kvB), in sat/vB in `btc_fee_estimate.relay_fee_rate`:
+  wallet-api refuses a prepared payment whose fee is below it for certain (docs/payment-lifecycle.md, "What ends a
+  prepared payment"). electrs reads it with its node's `getnetworkinfo`, so its node login must be allowed that method.
+  When the server refuses the request or answers no positive number, the column is null, wallet-api refuses no payment
+  for its fee, and the warning `relay fee not read` is logged when the failure starts. It is the fixed minimum of the node
+  (`-minrelaytxfee`); the higher one of a full mempool is in no method of Electrum protocol 1.4.
 - **Broadcast** (step 6, `src/sync/bitcoin/bitcoin-broadcaster.ts`). `submit` of wallet-api writes the signed
   transaction to `btc_outgoing_transaction` (status `queued`) and sends `NOTIFY btc_outgoing, '<blockchain>'`. One
   `LISTEN` connection of the sync service (`src/sync/database-listener.ts`, reconnects with backoff) wakes the job

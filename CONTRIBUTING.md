@@ -1402,7 +1402,7 @@ and where it stands:
    `test/bitcoin-family-guard.spec.ts`, `test/addresses-family-guard.spec.ts`, `test/spark/spark-http.spec.ts`).
    Deviation: the Bitcoin sync jobs start from `SYNC_BITCOIN_BLOCKCHAINS` (`src/sync/bitcoin/bitcoin-config.ts`) and
    do not read the `bitcoin` switch, so they would keep running with `bitcoin` off; so would the timer of wallet-api
-   that removes expired prepared Bitcoin payments from its database (`src/bitcoin/bitcoin-send.store.ts`).
+   that removes ended prepared Bitcoin payments from its database (`src/bitcoin/bitcoin-send.store.ts`).
    Recommendation: a follow-up that starts both only while `bitcoin` is on, with tests of both positions. The lookup
    `lnurl` is tested in both positions (`test/wallet-lookups.spec.ts`, `test/lnurl/lnurl-lookup-http.spec.ts`,
    `test/sync/lnurl/lnurl-module.spec.ts`); `ens` has only the off position until its sync exists, so only that
@@ -1457,8 +1457,7 @@ and where it stands:
    Recommendation: keep it so, for the same reason. Deviation: three changes of `bitcoinSpeedUp` hold whatever the
    switch says, so prepare, submit and cancel do not answer exactly as before it while it is off: `POST prepare` does
    not offer an unconfirmed output of an out-of-date version of a payment and `POST submit` refuses a payment that
-   spends one (410 `PrepareExpired`); a cancellation prepared again ends the one prepared before and not submitted,
-   which no longer counts toward the cap of live prepares; and a payment with a speed-up queued while the feature was
+   spends one (410 `PrepareExpired`); a cancellation prepared again ends the one prepared before and not submitted; and a payment with a speed-up queued while the feature was
    on answers 409 `PaymentSpedUp` with `replacedBy` (cancel of a version that is out of date, submit once its speed-up
    is in a block) (README.md, "Features" and "Speed up a transaction"; docs/payment-lifecycle.md). Recommendation: keep
    it so; the outputs of an out-of-date version are gone whatever the switch says, a payment cancelled while the
