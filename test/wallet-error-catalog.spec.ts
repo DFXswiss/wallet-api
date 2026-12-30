@@ -37,6 +37,7 @@ describe('the codes of the payment routes', () => {
       'raw-transaction.ts',
       'bitcoin-network.ts',
       'account-limiter.ts',
+      'prepare-check-limiter.ts',
       'prepare-limiter.ts',
       'submit-limiter.ts',
       'chain/chain-networks.ts',

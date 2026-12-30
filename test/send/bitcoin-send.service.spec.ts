@@ -2,7 +2,7 @@ import { HttpException } from '@nestjs/common';
 import * as btc from '@scure/btc-signer';
 import { WALLET_ERROR_CATALOG } from '../../src/common/wallet-error-catalog';
 import { randomUUID } from 'node:crypto';
-import { MAX_LIVE_PREPARES, PREPARE_RETENTION_MS, PREPARE_TTL_MS } from '../../src/bitcoin/bitcoin-limits';
+import { MAX_LIVE_PREPARES, PREPARE_RETENTION_MS } from '../../src/bitcoin/bitcoin-limits';
 import {
   MAINNET_PARAMS,
   REGTEST_PARAMS,
@@ -55,6 +55,23 @@ function funded(options: Parameters<typeof sendSetup>[0] = {}) {
   return { ...context, funding };
 }
 
+/** Status, code and reason of a refusal; `reason` undefined when the answer has none. */
+async function refusalOf(run: () => Promise<unknown>): Promise<{ status: number; code: string; reason?: string }> {
+  const error = (await run().then(
+    () => new Error('was not refused'),
+    (thrown) => thrown,
+  )) as HttpException;
+  const { code, reason } = error.getResponse() as { code: string; reason?: string };
+  return { status: error.getStatus(), code, reason };
+}
+
+/** Ends a stored prepare as the store does, `reason` being the cause it records. */
+function endPrepare(store: ReturnType<typeof sendSetup>['store'], id: string, reason: PreparedRow['endReason'] = null) {
+  store.end(store.prepared.get(id) as never, reason);
+}
+
+const DAY_MS = 24 * 60 * 60_000;
+
 // Sending resolves the network and decodes the spending addresses with the functions of the read routes (step 3).
 describe('the network of a sending route', () => {
   it.each(['Litecoin', 'toString', '__proto__', 'bitcoin'])('answers 404 for %s', (blockchain) => {
@@ -93,7 +110,6 @@ describe('the network of a sending route', () => {
 describe('prepare from the database', () => {
   it('builds an unsigned PSBT with change, reserves its input, and stores the prepared payment', async () => {
     const { service, store, funding } = funded();
-    const before = Date.now();
     const prepared = await service.prepare(ACCOUNT, REGTEST, prepareDto());
     expect(prepared).toMatchObject({
       blockchain: REGTEST,
@@ -116,7 +132,9 @@ describe('prepare from the database', () => {
         { address: CHANGE, value: 59_718, kind: 'change' },
       ]),
     );
-    expect(new Date(prepared.expiresAt).getTime() - before).toBeGreaterThanOrEqual(PREPARE_TTL_MS - 1_000);
+    // Released clients compare it with the clock of the device: a finite instant no clock reaches.
+    expect(prepared.expiresAt).toBe('9999-12-31T23:59:59.999Z');
+    expect(Number.isFinite(Date.parse(prepared.expiresAt))).toBe(true);
     const psbt = btc.Transaction.fromPSBT(new Uint8Array(Buffer.from(prepared.psbt, 'base64')));
     expect(psbt.getInput(0).sequence).toBe(RBF_SEQUENCE);
     expect(psbt.getInput(0).witnessUtxo?.amount).toBe(100_000n);
@@ -139,15 +157,14 @@ describe('prepare from the database', () => {
     expect(store.sweeps).toBe(1);
     expect(store.replacedReleases).toEqual([[ACCOUNT, REGTEST, [RECEIVE, CHANGE]]]);
 
-    // Its input is reserved: a prepare of another account that may spend the address finds nothing to spend.
-    expect(await walletCodeAsync(() => service.prepare(OTHER_ACCOUNT, REGTEST, prepareDto()))).toEqual({
-      status: 422,
-      code: 'InsufficientFunds',
+    // Another account that may spend the address is not kept from it by an unsigned payment, which has no time limit.
+    await expect(service.prepare(OTHER_ACCOUNT, REGTEST, prepareDto())).resolves.toMatchObject({
+      inputs: [{ txid: funding.txid }],
     });
     expect(store.live(store.prepared.get(prepared.prepareId) as never)).toBe(true);
   });
 
-  it('replaces the account’s earlier unsubmitted prepare: Back, a new amount or fee never waits for its expiry', async () => {
+  it('replaces the account’s earlier unsubmitted prepare: Back, a new amount or fee never waits for its end', async () => {
     const { service, store, funding } = funded();
     // The user reviews a payment of the only coin, goes back, and prepares again, several times, with another amount
     // and another fee. No release reached wallet-api in between.
@@ -162,10 +179,10 @@ describe('prepare from the database', () => {
     expect(await store.countLive(ACCOUNT)).toBe(1);
     for (const replaced of [first, second]) {
       expect(
-        await walletCodeAsync(() =>
+        await refusalOf(() =>
           service.submit(ACCOUNT, REGTEST, { prepareId: replaced.prepareId, transactionHex: signedHex(replaced) }),
         ),
-      ).toEqual({ status: 410, code: 'PrepareExpired' });
+      ).toEqual({ status: 410, code: 'PrepareExpired', reason: 'superseded' });
     }
     await expect(
       service.submit(ACCOUNT, REGTEST, { prepareId: third.prepareId, transactionHex: signedHex(third) }),
@@ -587,13 +604,13 @@ describe('prepare from the database', () => {
     }
   });
 
-  it('refuses at the live limit, first unlocked and again under the lock', async () => {
+  it('ends the oldest live prepares of the account at the cap and never refuses the payment', async () => {
     const { service, store } = funded();
     // The store's clock stands still: the rows stay live however slowly the test runs (A38).
     const now = Date.now();
     store.now = () => now;
-    for (let index = 0; index < MAX_LIVE_PREPARES; index++) {
-      // Live prepares of another blockchain count as well.
+    // Two more than the cap (rows of an earlier version), of another blockchain: they count as well.
+    for (let index = 0; index < MAX_LIVE_PREPARES + 2; index++) {
       store.prepared.set(`row-${index}`, {
         id: `row-${index}`,
         walletAccountId: ACCOUNT,
@@ -601,25 +618,30 @@ describe('prepare from the database', () => {
         inputs: [],
         submittedAt: null,
         expiresAt: new Date(now + 60_000),
+        endReason: null,
       } as any);
     }
-    await expect(service.prepare(OTHER_ACCOUNT, REGTEST, prepareDto())).resolves.toMatchObject({ amount: 40_000 });
-    store.locks.length = 0;
-    expect(await walletCodeAsync(() => service.prepare(ACCOUNT, REGTEST, prepareDto()))).toEqual({
-      status: 429,
-      code: 'PrepareRateLimited',
+    const live = () => [...store.prepared.values()].filter((row) => store.live(row)).map((row) => row.id);
+    const all = live();
+    // Another account ends none of them, and a refused prepare neither.
+    const theirs = await service.prepare(OTHER_ACCOUNT, REGTEST, prepareDto());
+    expect(await walletCodeAsync(() => service.prepare(ACCOUNT, REGTEST, prepareDto({ amount: '100000' })))).toEqual({
+      status: 422,
+      code: 'InsufficientFunds',
     });
-    expect(store.locks).toEqual([]);
-    store.fund(100_000, 'b');
-    jest.spyOn(store, 'countLive').mockResolvedValueOnce(0);
-    expect(await walletCodeAsync(() => service.prepare(ACCOUNT, REGTEST, prepareDto()))).toEqual({
-      status: 429,
-      code: 'PrepareRateLimited',
-    });
-    expect(store.locks).toEqual([[REGTEST, ACCOUNT]]);
+    expect(live()).toEqual([...all, theirs.prepareId]);
+
+    const next = await service.prepare(ACCOUNT, REGTEST, prepareDto());
+    expect(live()).toEqual([...all.slice(3), theirs.prepareId, next.prepareId]);
+    expect(await store.countLive(ACCOUNT)).toBe(MAX_LIVE_PREPARES);
+    expect(all.slice(0, 3).map((id) => store.prepared.get(id)?.endReason)).toEqual([
+      'superseded',
+      'superseded',
+      'superseded',
+    ]);
   });
 
-  it('does not count the prepare it replaces against the live limit, unlocked or under the lock', async () => {
+  it('does not count the prepare it replaces against the cap', async () => {
     const { service, store, funding } = funded();
     // The store's clock stands still: the rows stay live however slowly the test runs (A38).
     const now = Date.now();
@@ -640,21 +662,22 @@ describe('prepare from the database', () => {
     const next = await service.prepare(ACCOUNT, REGTEST, prepareDto({ amount: '50000' }));
     expect(next.inputs[0].txid).toBe(funding.txid);
     expect(store.live(store.prepared.get(reviewed.prepareId) as never)).toBe(false);
-    // From other addresses nothing is replaced: the limit holds.
+    const oldest = store.prepared.get('row-0') as never;
+    expect(store.live(oldest)).toBe(true);
+    // From other addresses nothing is replaced: the oldest one makes room.
     const elsewhere = p2wpkh(7, REGTEST_PARAMS);
     store.fund(100_000, 'b', elsewhere);
-    store.locks.length = 0;
-    expect(
-      await walletCodeAsync(() => service.prepare(ACCOUNT, REGTEST, prepareDto({ addresses: [elsewhere] }))),
-    ).toEqual({ status: 429, code: 'PrepareRateLimited' });
-    expect(store.locks).toEqual([]);
+    await service.prepare(ACCOUNT, REGTEST, prepareDto({ addresses: [elsewhere] }));
+    expect(store.live(oldest)).toBe(false);
+    expect(store.live(store.prepared.get(next.prepareId) as never)).toBe(true);
+    expect(await store.countLive(ACCOUNT)).toBe(MAX_LIVE_PREPARES);
   });
 
-  it('frees the inputs of an expired prepare and keeps those of a queued or broadcast transaction', async () => {
+  it('frees the inputs of an ended prepare and keeps those of a queued or broadcast transaction', async () => {
     const { service, store, funding } = funded();
     store.onQueue = () => undefined;
     const first = await service.prepare(ACCOUNT, REGTEST, prepareDto());
-    (store.prepared.get(first.prepareId) as { expiresAt: Date }).expiresAt = new Date(Date.now() - 1);
+    endPrepare(store, first.prepareId);
     const second = await service.prepare(ACCOUNT, REGTEST, prepareDto());
     expect(second.inputs[0].txid).toBe(funding.txid);
     const result = await service.submit(ACCOUNT, REGTEST, {
@@ -682,12 +705,7 @@ describe('prepare from the database', () => {
   it('frees the coins of a cancelled prepare for the next prepare at once (M-03 part B)', async () => {
     const { service, store, funding } = funded();
     const first = await service.prepare(ACCOUNT, REGTEST, prepareDto());
-    // The only coin is reserved by the review the user is looking at (for every prepare but a new one of the account).
-    expect(await walletCodeAsync(() => service.prepare(OTHER_ACCOUNT, REGTEST, prepareDto()))).toEqual({
-      status: 422,
-      code: 'InsufficientFunds',
-    });
-    // The user cancels the review: the coin is free at once, not after PREPARE_TTL_MS.
+    // The user cancels the review: the coin is free at once.
     await expect(service.cancel(ACCOUNT, REGTEST, first.prepareId)).resolves.toBeUndefined();
     expect(store.locks.at(-1)).toEqual([REGTEST, ACCOUNT]);
     expect(await store.countLive(ACCOUNT)).toBe(0);
@@ -695,10 +713,10 @@ describe('prepare from the database', () => {
     expect(second.inputs[0].txid).toBe(funding.txid);
     // The cancelled one is never sent: its submit answers 410, and cancelling it again answers the same.
     expect(
-      await walletCodeAsync(() =>
+      await refusalOf(() =>
         service.submit(ACCOUNT, REGTEST, { prepareId: first.prepareId, transactionHex: signedHex(first) }),
       ),
-    ).toEqual({ status: 410, code: 'PrepareExpired' });
+    ).toEqual({ status: 410, code: 'PrepareExpired', reason: 'released' });
     await expect(service.cancel(ACCOUNT, REGTEST, first.prepareId)).resolves.toBeUndefined();
     // The second one is sent; it cannot be cancelled any more.
     await service.submit(ACCOUNT, REGTEST, { prepareId: second.prepareId, transactionHex: signedHex(second) });
@@ -981,23 +999,22 @@ describe('submit into the outbox', () => {
     expect(store.outbox.size).toBe(0);
   });
 
-  it('refuses an expired prepared payment, also when it expires just before the lock', async () => {
+  it('refuses an ended prepared payment with its cause, also when it ends just before the lock', async () => {
     const { service, store, payment, transactionHex } = await prepared();
-    // The store's clock stands still: the row read live stays live however slowly the test runs (A38).
-    const now = Date.now();
-    store.now = () => now;
-    const row = store.prepared.get(payment.prepareId) as { expiresAt: Date };
-    row.expiresAt = new Date(now - 1);
-    expect(
-      await walletCodeAsync(() => service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, transactionHex })),
-    ).toEqual({ status: 410, code: 'PrepareExpired' });
-    row.expiresAt = new Date(now + 60_000);
     const live = await store.findPrepared(payment.prepareId, ACCOUNT, REGTEST);
-    jest.spyOn(store, 'findPrepared').mockResolvedValueOnce(live);
-    row.expiresAt = new Date(now - 1);
-    expect(
-      await walletCodeAsync(() => service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, transactionHex })),
-    ).toEqual({ status: 410, code: 'PrepareExpired' });
+    // A row that ended before the causes were recorded has none.
+    for (const reason of [null, 'released', 'superseded'] as const) {
+      endPrepare(store, payment.prepareId, reason);
+      // Read ended, then read live and ended by the time the lock is held.
+      for (const read of [undefined, live]) {
+        if (read) {
+          jest.spyOn(store, 'findPrepared').mockResolvedValueOnce(read);
+        }
+        expect(
+          await refusalOf(() => service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, transactionHex })),
+        ).toEqual({ status: 410, code: 'PrepareExpired', reason: reason ?? undefined });
+      }
+    }
     expect(store.outbox.size).toBe(0);
   });
 
@@ -1045,14 +1062,12 @@ describe('submit into the outbox', () => {
       code: 'PaymentNotSubmitted',
     });
     // That answer ended the payment: its signed transaction, arriving late, can no longer send it.
+    const released = { status: 410, code: 'PrepareExpired', reason: 'released' };
     expect(
-      await walletCodeAsync(() => service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, transactionHex })),
-    ).toEqual({ status: 410, code: 'PrepareExpired' });
+      await refusalOf(() => service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, transactionHex })),
+    ).toEqual(released);
     expect(store.outbox.size).toBe(0);
-    expect(await walletCodeAsync(() => service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId }))).toEqual({
-      status: 410,
-      code: 'PrepareExpired',
-    });
+    expect(await refusalOf(() => service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId }))).toEqual(released);
     // Its inputs are free again: the next payment spends them.
     const next = await service.prepare(ACCOUNT, REGTEST, prepareDto());
     expect(next.inputs).toEqual(payment.inputs);
@@ -1071,10 +1086,9 @@ describe('submit into the outbox', () => {
       status: 404,
       code: 'PrepareNotFound',
     });
-    // Expired after it was submitted: still answered.
-    (store.prepared.get(next.prepareId) as { expiresAt: Date }).expiresAt = new Date(
-      Date.now() - PREPARE_RETENTION_MS * 2,
-    );
+    // Long after it was submitted: still answered.
+    const now = Date.now();
+    store.now = () => now + 30 * DAY_MS;
     (store.rowOf(next.prepareId) as OutgoingRow).status = 'confirmed';
     await expect(service.submit(ACCOUNT, REGTEST, { prepareId: next.prepareId })).resolves.toMatchObject({
       httpStatus: 200,
@@ -1097,32 +1111,36 @@ describe('submit into the outbox', () => {
       httpStatus: 202,
       body: { status: 'queued', alreadySubmitted: true },
     });
-    // The lookup did not end the payment: its expiry is the one the prepare answered.
-    expect(store.prepared.get(payment.prepareId)?.expiresAt).toEqual(new Date(payment.expiresAt));
+    // The lookup did not end the payment.
+    expect(store.prepared.get(payment.prepareId)).toMatchObject({
+      expiresAt: new Date(payment.expiresAt),
+      endReason: null,
+    });
   });
 
   it('answers a signed submit 404 when its prepare was swept while it waited for the lock, and queues nothing', async () => {
     const { service, store, payment, transactionHex } = await prepared();
-    const live = await store.findPrepared(payment.prepareId, ACCOUNT, REGTEST);
-    jest.spyOn(store, 'findPrepared').mockResolvedValueOnce(live).mockResolvedValueOnce(undefined);
+    const live = store.readPrepared(payment.prepareId, ACCOUNT, REGTEST);
+    jest.spyOn(store, 'readPrepared').mockReturnValueOnce(live).mockReturnValueOnce(undefined);
     expect(
       await walletCodeAsync(() => service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, transactionHex })),
     ).toEqual({ status: 404, code: 'PrepareNotFound' });
     expect(store.outbox.size).toBe(0);
   });
 
-  it('answers by the prepare id alone 410 or 404 when the payment expired or was swept before the lock', async () => {
+  it('answers by the prepare id alone 410 or 404 when the payment ended or was swept before the lock', async () => {
     const { service, store, payment } = await prepared();
-    const live = await store.findPrepared(payment.prepareId, ACCOUNT, REGTEST);
-    // Read as live, expired by the time the lock is held.
-    (store.prepared.get(payment.prepareId) as { expiresAt: Date }).expiresAt = new Date(Date.now() - 1);
-    jest.spyOn(store, 'findPrepared').mockResolvedValueOnce(live);
-    expect(await walletCodeAsync(() => service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId }))).toEqual({
+    const live = store.readPrepared(payment.prepareId, ACCOUNT, REGTEST);
+    // Read as live, superseded by the time the lock is held.
+    endPrepare(store, payment.prepareId, 'superseded');
+    jest.spyOn(store, 'readPrepared').mockReturnValueOnce(live);
+    expect(await refusalOf(() => service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId }))).toEqual({
       status: 410,
       code: 'PrepareExpired',
+      reason: 'superseded',
     });
     // Read, then swept before the lock.
-    jest.spyOn(store, 'findPrepared').mockResolvedValueOnce(live).mockResolvedValueOnce(undefined);
+    jest.spyOn(store, 'readPrepared').mockReturnValueOnce(live).mockReturnValueOnce(undefined);
     expect(await walletCodeAsync(() => service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId }))).toEqual({
       status: 404,
       code: 'PrepareNotFound',
@@ -1199,13 +1217,203 @@ describe('submit into the outbox', () => {
     expect(store.outbox.size).toBe(1);
   });
 
-  it('deletes prepared payments past retention in the next prepare', async () => {
+  it('deletes ended prepared payments past retention in the next prepare, a live one never', async () => {
     const { service, store, payment } = await prepared();
-    (store.prepared.get(payment.prepareId) as { expiresAt: Date }).expiresAt = new Date(
-      Date.now() - PREPARE_RETENTION_MS - 1,
-    );
-    await service.prepare(ACCOUNT, REGTEST, prepareDto());
+    store.fund(100_000, 'b', CHANGE);
+    const start = Date.now();
+    store.now = () => start;
+    const left = await service.prepare(ACCOUNT, REGTEST, prepareDto({ addresses: [CHANGE] }));
+    endPrepare(store, payment.prepareId, 'released');
+    store.now = () => start + PREPARE_RETENTION_MS;
+    await service.prepare(OTHER_ACCOUNT, REGTEST, prepareDto({ addresses: [RECEIVE] }));
     expect(store.prepared.has(payment.prepareId)).toBe(false);
+    expect(store.prepared.has(left.prepareId)).toBe(true);
+    // Its id is unknown then: the client prepares again.
+    expect(await walletCodeAsync(() => service.check(ACCOUNT, REGTEST, payment.prepareId))).toEqual({
+      status: 404,
+      code: 'PrepareNotFound',
+    });
+  });
+
+  it('sends a payment however long its review was open, exactly as prepared, and answers a repeat much later', async () => {
+    const { service, store, payment, transactionHex } = await prepared();
+    const start = Date.now();
+    // Hours, days and years pass; the estimates rise meanwhile, which is no reason to refuse the fee.
+    for (const waited of [60 * 60_000, 3 * DAY_MS, 400 * DAY_MS]) {
+      store.now = () => start + waited;
+      await store.underSpendLock(REGTEST, null, (spend) => spend.sweepEnded());
+      await expect(service.check(ACCOUNT, REGTEST, payment.prepareId)).resolves.toMatchObject({ txid: payment.txid });
+    }
+    store.fees = { estimates: { '1': 90, '6': 80, '144': 70 }, ageMs: 1_000 };
+    const dto = { prepareId: payment.prepareId, transactionHex };
+    await expect(service.submit(ACCOUNT, REGTEST, dto)).resolves.toMatchObject({ body: { alreadySubmitted: false } });
+    expect(store.rowOf(payment.prepareId)).toMatchObject({
+      txid: payment.txid,
+      rawHex: transactionHex,
+      amount: '40000',
+      fee: '282',
+      destination: DESTINATION,
+    });
+    // The answer was lost: the same submit, days later, is answered with the same row, also by its id alone.
+    store.now = () => start + 500 * DAY_MS;
+    for (const repeat of [dto, { prepareId: payment.prepareId }]) {
+      await expect(service.submit(ACCOUNT, REGTEST, repeat)).resolves.toMatchObject({
+        body: { txid: payment.txid, status: 'broadcast', alreadySubmitted: true },
+      });
+    }
+    expect(store.outbox.size).toBe(1);
+    expect(await walletCodeAsync(() => service.check(ACCOUNT, REGTEST, payment.prepareId))).toEqual({
+      status: 409,
+      code: 'PrepareAlreadySubmitted',
+    });
+  });
+
+  it('queues only one of two prepared payments with a common coin, whichever account or device holds them', async () => {
+    const { service, store, payment, transactionHex } = await prepared();
+    const theirs = await service.prepare(OTHER_ACCOUNT, REGTEST, prepareDto({ amount: '30000' }));
+    expect(theirs.inputs).toEqual(payment.inputs);
+    for (const [account, own] of [
+      [ACCOUNT, payment],
+      [OTHER_ACCOUNT, theirs],
+    ] as const) {
+      await expect(service.check(account, REGTEST, own.prepareId)).resolves.toMatchObject({ id: own.prepareId });
+    }
+    // Queued: spent for the other one, before the node or the sync service knows the transaction.
+    store.onQueue = () => undefined;
+    await service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, transactionHex });
+    const spent = { status: 410, code: 'PrepareExpired', reason: 'inputsSpent' };
+    expect(await refusalOf(() => service.check(OTHER_ACCOUNT, REGTEST, theirs.prepareId))).toEqual(spent);
+    expect(
+      await refusalOf(() =>
+        service.submit(OTHER_ACCOUNT, REGTEST, { prepareId: theirs.prepareId, transactionHex: signedHex(theirs) }),
+      ),
+    ).toEqual(spent);
+    expect(store.outbox.size).toBe(1);
+  });
+
+  it('two devices: the newer review supersedes the older one, whose confirmation is refused before it signs', async () => {
+    const { service, store, payment, transactionHex } = await prepared();
+    const second = await service.prepare(ACCOUNT, REGTEST, prepareDto({ amount: '30000' }));
+    const superseded = { status: 410, code: 'PrepareExpired', reason: 'superseded' };
+    expect(await refusalOf(() => service.check(ACCOUNT, REGTEST, payment.prepareId))).toEqual(superseded);
+    expect(
+      await refusalOf(() => service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, transactionHex })),
+    ).toEqual(superseded);
+    await service.submit(ACCOUNT, REGTEST, { prepareId: second.prepareId, transactionHex: signedHex(second) });
+    expect(store.outbox.size).toBe(1);
+  });
+
+  it('refuses a payment whose coin was spent elsewhere, at the check and at the submit', async () => {
+    const spent = { status: 410, code: 'PrepareExpired', reason: 'inputsSpent' };
+    const cases: Array<(store: ReturnType<typeof funded>['store']) => void> = [
+      // The same seed in another wallet: in the mempool, then in a block (the sync service removed the output).
+      (store) => (store.outputs[0].spentBy = 'f'.repeat(64)),
+      (store) => store.outputs.splice(0),
+    ];
+    for (const spend of cases) {
+      const { service, store, payment, transactionHex } = await prepared();
+      spend(store);
+      expect(await refusalOf(() => service.check(ACCOUNT, REGTEST, payment.prepareId))).toEqual(spent);
+      expect(
+        await refusalOf(() => service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, transactionHex })),
+      ).toEqual(spent);
+      expect(store.outbox.size).toBe(0);
+      expect(store.prepared.get(payment.prepareId)?.submittedAt).toBeNull();
+    }
+    // An address that is not in step proves nothing: the node decides.
+    const { service, store, payment } = await prepared();
+    store.outputs.splice(0);
+    store.watched.set(RECEIVE, 'pending');
+    await expect(service.check(ACCOUNT, REGTEST, payment.prepareId)).resolves.toMatchObject({ id: payment.prepareId });
+    // The payment's own transaction, seen in the mempool before its row was stored, is no other spend.
+    store.fund(100_000, 'a');
+    store.outputs[0].spentBy = payment.txid;
+    await expect(service.check(ACCOUNT, REGTEST, payment.prepareId)).resolves.toMatchObject({ id: payment.prepareId });
+  });
+
+  it('refuses a fee only when it is certainly below what the node relays', async () => {
+    const { service, store, payment, transactionHex } = await prepared();
+    const tooLow = { status: 410, code: 'PrepareExpired', reason: 'feeTooLow' };
+    // 282 sat; the smallest signed size is 139 vB: 141 vB less the 8 bytes a signature can be shorter by.
+    const check = () => service.check(ACCOUNT, REGTEST, payment.prepareId);
+    store.relay = { rate: 2.05, ageMs: 1_000 };
+    expect(await refusalOf(check)).toEqual(tooLow);
+    expect(
+      await refusalOf(() => service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, transactionHex })),
+    ).toEqual(tooLow);
+    expect(store.outbox.size).toBe(0);
+    for (const relay of [
+      // Within the uncertainty of the size, and equal.
+      { rate: 2.02, ageMs: 1_000 },
+      { rate: 2, ageMs: 1_000 },
+      // The bound of a node nobody asked lately, of a server that gives none, and no row at all: no reason.
+      { rate: 50, ageMs: MAX_FEE_AGE_MS + 1 },
+      { rate: null, ageMs: 1_000 },
+      undefined,
+    ]) {
+      store.relay = relay;
+      await expect(check()).resolves.toMatchObject({ id: payment.prepareId });
+    }
+    store.relay = { rate: 50, ageMs: MAX_FEE_AGE_MS };
+    expect(await refusalOf(check)).toEqual(tooLow);
+    // A refusal ended nothing: once the node relays the fee again, the same payment is sent.
+    store.relay = { rate: 1, ageMs: 1_000 };
+    await expect(
+      service.submit(ACCOUNT, REGTEST, { prepareId: payment.prepareId, transactionHex }),
+    ).resolves.toMatchObject({ body: { alreadySubmitted: false } });
+  });
+
+  it('names the fee when the node refused the transaction for it, and frees the coins', async () => {
+    const { service, store, payment, transactionHex } = await prepared();
+    const dto = { prepareId: payment.prepareId, transactionHex };
+    await service.submit(ACCOUNT, REGTEST, dto);
+    const row = store.rowOf(payment.prepareId) as OutgoingRow;
+    row.status = 'rejected';
+    for (const [lastError, reason] of [
+      ['mempool min fee not met, 282 < 1410', 'feeTooLow'],
+      ['min relay fee not met, 14 < 141', 'feeTooLow'],
+      ['insufficient fee, rejecting replacement', 'feeTooLow'],
+      ['bad-txns-inputs-missingorspent', undefined],
+      [null, undefined],
+    ] as const) {
+      row.lastError = lastError;
+      expect(await refusalOf(() => service.submit(ACCOUNT, REGTEST, dto))).toEqual({
+        status: 422,
+        code: 'BroadcastRejected',
+        reason,
+      });
+    }
+    await expect(service.prepare(ACCOUNT, REGTEST, prepareDto())).resolves.toMatchObject({ inputs: payment.inputs });
+  });
+
+  it('checks only a payment of the account, and refuses while another payment is unresolved', async () => {
+    const { service, store, payment } = await prepared();
+    for (const [account, blockchain, id] of [
+      [OTHER_ACCOUNT, REGTEST, payment.prepareId],
+      [ACCOUNT, 'BitcoinTestnet4', payment.prepareId],
+      [ACCOUNT, REGTEST, randomUUID()],
+      [ACCOUNT, REGTEST, 'not-a-uuid'],
+    ]) {
+      expect(await walletCodeAsync(() => service.check(account, blockchain, id))).toEqual({
+        status: 404,
+        code: 'PrepareNotFound',
+      });
+    }
+    expect(await walletCodeAsync(() => service.check(ACCOUNT, 'Litecoin', payment.prepareId))).toEqual({
+      status: 404,
+      code: 'EsploraNotConfigured',
+    });
+    store.fund(100_000, 'b', CHANGE);
+    const other = await service.prepare(ACCOUNT, REGTEST, prepareDto({ addresses: [CHANGE] }));
+    store.onQueue = () => undefined;
+    await service.submit(ACCOUNT, REGTEST, { prepareId: other.prepareId, transactionHex: signedHex(other) });
+    expect(await walletCodeAsync(() => service.check(ACCOUNT, REGTEST, payment.prepareId))).toEqual({
+      status: 409,
+      code: 'PaymentUnresolved',
+    });
+    // The check changed nothing and took no lock on the row.
+    expect(store.live(store.prepared.get(payment.prepareId) as never)).toBe(true);
+    expect(store.preparedLocks).toEqual([other.prepareId]);
   });
 });
 

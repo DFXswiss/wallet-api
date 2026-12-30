@@ -597,6 +597,16 @@ function cases(context: Context): Case[] {
       session: true,
     },
     {
+      route: `POST ${bitcoinRoute}/prepare/:prepareId/check`,
+      label: 'check a prepared payment before it is signed',
+      // A prepared payment this account never made: the logic ran and found none.
+      status: 404,
+      code: 'PrepareNotFound',
+      method: 'POST',
+      path: `${bitcoin}/prepare/00000000-0000-4000-8000-00000000c0de/check`,
+      session: true,
+    },
+    {
       route: `POST ${bitcoinRoute}/prepare/:prepareId/cancel`,
       label: 'cancel a prepared payment',
       // A prepared payment this account never made: the logic ran and found none.
@@ -1617,6 +1627,14 @@ function successCases(context: Context): Case[] {
       session: 'keeper',
     },
     {
+      route: `POST ${bitcoinRoute}/prepare/:prepareId/check`,
+      label: 'check a stored prepared payment',
+      status: 204,
+      method: 'POST',
+      path: `${bitcoin}/prepare/${KEEPER_CONFIRMED_PREPARE}/check`,
+      session: 'keeper',
+    },
+    {
       route: `POST ${bitcoinRoute}/prepare/:prepareId/cancel`,
       label: 'cancel a stored prepared payment',
       status: 204,
@@ -2445,12 +2463,39 @@ async function storePrepared(
 }
 
 /**
+ * Stores the coin a payment spends, unspent and confirmed, with its previous transaction: a payment whose coin is
+ * missing at a synced address can no longer be sent (410 `PrepareExpired`).
+ */
+async function storeCoin(dataSource: DataSource, payment: SignedPayment): Promise<void> {
+  const network = bitcoinNetwork('BitcoinRegtest') as NonNullable<ReturnType<typeof bitcoinNetwork>>;
+  const [coin] = payment.inputs;
+  const raw = PREVIOUS_TRANSACTIONS.get(coin.txid) as string;
+  await dataSource.query(
+    `INSERT INTO btc_transaction (blockchain, txid, raw_hex, block_height, vsize, status, synced_at)
+     VALUES ('BitcoinRegtest', $1, $2, 100, $3, 'confirmed', now())`,
+    [coin.txid, raw, raw.length / 2],
+  );
+  await dataSource.query(
+    `INSERT INTO btc_utxo (blockchain, txid, vout, address, value, script, block_height, synced_at)
+     VALUES ('BitcoinRegtest', $1, $2, $3, $4, $5, 100, now())`,
+    [
+      coin.txid,
+      coin.vout,
+      coin.address,
+      coin.value,
+      Buffer.from(decodeWalletAddress(network, coin.address).script).toString('hex'),
+    ],
+  );
+}
+
+/**
  * Stores a prepared payment directly in the database and returns the submit body of its signed transaction, so the
  * submit case reaches the point where the payment is sent. It is at CHANGE, an address the prepare case does not name,
  * so that prepare does not replace this payment.
  */
 async function storeSignedPayment(dataSource: DataSource): Promise<unknown> {
   const payment = signedPayment('e', FINAL_SEQUENCE);
+  await storeCoin(dataSource, payment);
   const prepareId = await storePrepared(dataSource, ACCOUNT_ID, payment);
   return { prepareId, transactionHex: payment.transactionHex };
 }
@@ -2462,8 +2507,14 @@ async function storeKeeperRows(dataSource: DataSource, credentialId: string): Pr
     [credentialId],
   );
   // Two payments that wait for their signature, and two that the broadcaster sent.
-  await storePrepared(dataSource, account, signedPayment('1', FINAL_SEQUENCE), KEEPER_CONFIRMED_PREPARE);
-  await storePrepared(dataSource, account, signedPayment('2', FINAL_SEQUENCE), KEEPER_CANCELLED_PREPARE);
+  for (const [byte, prepareId] of [
+    ['1', KEEPER_CONFIRMED_PREPARE],
+    ['2', KEEPER_CANCELLED_PREPARE],
+  ]) {
+    const payment = signedPayment(byte, FINAL_SEQUENCE);
+    await storeCoin(dataSource, payment);
+    await storePrepared(dataSource, account, payment, prepareId);
+  }
   for (const payment of [KEEPER_SENT_CANCELLED, KEEPER_SENT_SPED_UP]) {
     const prepareId = await storePrepared(dataSource, account, payment);
     await dataSource.query(`UPDATE bitcoin_prepared_payment SET submitted_at = now() WHERE id = $1`, [prepareId]);

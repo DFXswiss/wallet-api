@@ -675,8 +675,8 @@ describe('the passkey confirmation of a payment (feature transactionPasskeyConfi
     const passkey = await setup.passkeyOf(ACCOUNT);
     const { payment, target, transactionHex } = await preparedPayment(setup);
     const confirmation = await setup.confirm(passkey, target);
-    const row = setup.store.prepared.get(payment.prepareId) as { expiresAt: Date };
-    row.expiresAt = new Date(Date.now() - 1);
+    // Another device releases the payment after it was confirmed.
+    await setup.service.cancel(ACCOUNT, REGTEST, payment.prepareId);
     expect(
       await walletCodeAsync(() =>
         setup.service.submit(
@@ -718,6 +718,33 @@ describe('the passkey confirmation of a payment (feature transactionPasskeyConfi
     expect(
       await walletCodeAsync(() => setup.service.confirmationTarget(ACCOUNT, REGTEST, released.payment.prepareId)),
     ).toEqual({ status: 410, code: 'PrepareExpired' });
+  });
+
+  it('begins and queues after any wait, and begins nothing once a coin of the payment is spent', async () => {
+    const setup = await confirmationSetup();
+    const passkey = await setup.passkeyOf(ACCOUNT);
+    // Prepared three days ago.
+    setup.store.now = () => Date.now() - 3 * 24 * 60 * 60 * 1000;
+    const { payment, transactionHex } = await preparedPayment(setup);
+    setup.store.now = () => Date.now();
+    const target = await setup.service.confirmationTarget(ACCOUNT, REGTEST, payment.prepareId);
+    const confirmation = await setup.confirm(passkey, target);
+    // The same seed in another wallet spends the coin before the payment is confirmed.
+    const coin = setup.store.outputs[0];
+    coin.spentBy = 'e'.repeat(64);
+    const refusal = await setup.service
+      .confirmationTarget(ACCOUNT, REGTEST, payment.prepareId)
+      .catch((error: { getResponse(): unknown }) => error.getResponse());
+    expect(refusal).toMatchObject({ statusCode: 410, code: 'PrepareExpired', reason: 'inputsSpent' });
+    // The spend left the mempool again: the payment is still the one that was confirmed.
+    delete coin.spentBy;
+    const result = await setup.service.submit(
+      ACCOUNT,
+      REGTEST,
+      { prepareId: payment.prepareId, transactionHex, confirmation } as never,
+      SESSION,
+    );
+    expect(result.body).toMatchObject({ txid: payment.txid, alreadySubmitted: false });
   });
 });
 

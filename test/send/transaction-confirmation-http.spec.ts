@@ -8,6 +8,7 @@ import { AccountLimiter } from '../../src/bitcoin/account-limiter';
 import { BitcoinFamilyGuard } from '../../src/bitcoin/bitcoin-family.guard';
 import { BitcoinSendController } from '../../src/bitcoin/bitcoin-send.controller';
 import { BitcoinSendService } from '../../src/bitcoin/bitcoin-send.service';
+import { PrepareCheckLimiter } from '../../src/bitcoin/prepare-check-limiter';
 import { PrepareLimiter } from '../../src/bitcoin/prepare-limiter';
 import { SubmitLimiter } from '../../src/bitcoin/submit-limiter';
 import { UltraController } from '../../src/bitcoin/ultra/ultra.controller';
@@ -102,6 +103,7 @@ describe('the field confirmation of POST submit over HTTP', () => {
         { provide: BitcoinSendService, useValue: send },
         { provide: UltraService, useValue: ultra },
         AccountLimiter,
+        PrepareCheckLimiter,
         PrepareLimiter,
         SubmitLimiter,
         UltraSignatureLimiter,

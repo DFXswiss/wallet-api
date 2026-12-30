@@ -11,6 +11,7 @@ import { BitcoinController } from '../src/bitcoin/bitcoin.controller';
 import { ChainService } from '../src/bitcoin/chain/chain.service';
 import { ChainStore } from '../src/bitcoin/chain/chain.store';
 import { customFeeRateLimits } from '../src/bitcoin/fee-estimates';
+import { PrepareCheckLimiter } from '../src/bitcoin/prepare-check-limiter';
 import { PrepareLimiter } from '../src/bitcoin/prepare-limiter';
 import { SubmitLimiter } from '../src/bitcoin/submit-limiter';
 import { walletError } from '../src/common/wallet-error';
@@ -282,6 +283,7 @@ describe('the custom fee rate over HTTP', () => {
         { provide: ChainService, useValue: chain },
         { provide: AccountLimiter, useValue: { take: () => undefined } },
         { provide: BitcoinSendService, useValue: send.service },
+        PrepareCheckLimiter,
         { provide: PrepareLimiter, useValue: { take: () => undefined } },
         { provide: SubmitLimiter, useValue: { take: () => undefined } },
         SessionGuard,

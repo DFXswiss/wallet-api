@@ -4,9 +4,14 @@ import { json } from 'express';
 import { SessionAccountService } from '../src/auth/session-account.service';
 import { SessionGuard } from '../src/auth/session.guard';
 import { BitcoinFamilyGuard } from '../src/bitcoin/bitcoin-family.guard';
-import { PREPARE_REQUESTS_PER_WINDOW, SUBMIT_REQUESTS_PER_WINDOW } from '../src/bitcoin/bitcoin-limits';
+import {
+  PREPARE_CHECK_REQUESTS_PER_WINDOW,
+  PREPARE_REQUESTS_PER_WINDOW,
+  SUBMIT_REQUESTS_PER_WINDOW,
+} from '../src/bitcoin/bitcoin-limits';
 import { BitcoinSendController } from '../src/bitcoin/bitcoin-send.controller';
 import { BitcoinSendService } from '../src/bitcoin/bitcoin-send.service';
+import { PrepareCheckLimiter } from '../src/bitcoin/prepare-check-limiter';
 import { PrepareLimiter } from '../src/bitcoin/prepare-limiter';
 import { SubmitLimiter } from '../src/bitcoin/submit-limiter';
 import { WalletExceptionFilter, walletParserErrorMiddleware } from '../src/common/wallet-exception.filter';
@@ -25,6 +30,7 @@ describe('POST /v1/wallet/bitcoin/:blockchain/prepare per-account limit', () => 
   const service = {
     prepare: jest.fn(async () => ({ prepareId: 'p' })),
     submit: jest.fn(async () => ({ httpStatus: 202, body: { prepareId: 'p', status: 'queued' } })),
+    check: jest.fn(async () => undefined),
   };
 
   beforeAll(async () => {
@@ -35,6 +41,7 @@ describe('POST /v1/wallet/bitcoin/:blockchain/prepare per-account limit', () => 
         { provide: WalletNetworks, useValue: allNetworksOn(allFamiliesOn()) },
         { provide: SessionAccountService, useValue: { requireAccountId: async (token: string) => token } },
         { provide: BitcoinSendService, useValue: service },
+        PrepareCheckLimiter,
         PrepareLimiter,
         SubmitLimiter,
         SessionGuard,
@@ -122,6 +129,26 @@ describe('POST /v1/wallet/bitcoin/:blockchain/prepare per-account limit', () => 
       await expect(submit('account-f', { prepareId: 1 })).resolves.toMatchObject({ status: 400 });
     }
     await expect(submit('account-f')).resolves.toMatchObject({ status: 202 });
+  });
+
+  // POST prepare/:prepareId/check: asked before each signature, so it uses up neither the prepares nor the submits.
+  it('answers 429 SubmitRateLimited to an account over its check budget, and it still submits', async () => {
+    const check = async (account: string) => {
+      const baseUrl = (await app.getUrl()).replace('[::1]', '127.0.0.1');
+      const response = await fetch(`${baseUrl}/v1/wallet/bitcoin/BitcoinRegtest/prepare/p/check`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${account}` },
+      });
+      const text = await response.text();
+      return { status: response.status, body: text ? JSON.parse(text) : null };
+    };
+    for (let index = 0; index < PREPARE_CHECK_REQUESTS_PER_WINDOW; index += 1) {
+      await expect(check('account-g')).resolves.toEqual({ status: 204, body: null });
+    }
+    await expect(check('account-g')).resolves.toEqual({ status: 429, body: errorBody(429, 'SubmitRateLimited') });
+    expect(service.check).toHaveBeenCalledTimes(PREPARE_CHECK_REQUESTS_PER_WINDOW);
+    await expect(submit('account-g')).resolves.toMatchObject({ status: 202 });
+    await expect(check('account-h')).resolves.toMatchObject({ status: 204 });
   });
 });
 

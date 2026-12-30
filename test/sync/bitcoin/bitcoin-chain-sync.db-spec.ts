@@ -520,6 +520,46 @@ describe('BitcoinChainSync (Electrum mock, Postgres)', () => {
       delete mock.handlers['mempool.get_fee_histogram'];
     });
 
+    it('stores the relay minimum of the node in sat/vB with the estimates, and null for none or an odd one', async () => {
+      const relayFee = () =>
+        one<{ relay_fee_rate: number | null; estimates: Record<string, number> }>(
+          `SELECT "relay_fee_rate", "estimates" FROM "btc_fee_estimate"`,
+        );
+      const warnings = () => log.entries.filter((entry) => entry.message === 'relay fee not read');
+      const estimates = { '1': 12.345, '2': 12.345, '3': 12.345, '6': 12.345 };
+      await connect();
+      // The server refuses the method (electrs whose node user may not call `getnetworkinfo`): the estimates are stored
+      // without it, and the failure is logged once, not every minute.
+      mock.handlers['blockchain.relayfee'] = () => {
+        throw new Error('daemon error');
+      };
+      await sync.syncFees();
+      await sync.syncFees();
+      expect(await relayFee()).toEqual({ relay_fee_rate: null, estimates });
+      expect(warnings().map((entry) => entry.fields)).toEqual([
+        { blockchain: 'BitcoinRegtest', method: 'blockchain.relayfee', error: 'ElectrumError' },
+      ]);
+      // BTC/kvB to sat/vB.
+      mock.handlers['blockchain.relayfee'] = () => 0.00001;
+      await sync.syncFees();
+      expect(await relayFee()).toEqual({ relay_fee_rate: 1, estimates });
+      mock.handlers['blockchain.relayfee'] = () => 0.000001;
+      await sync.syncFees();
+      expect(await relayFee()).toEqual({ relay_fee_rate: 0.1, estimates });
+      for (const odd of ['0.00001', null, 0, -1]) {
+        mock.handlers['blockchain.relayfee'] = () => odd;
+        await sync.syncFees();
+        expect(await relayFee()).toEqual({ relay_fee_rate: null, estimates });
+      }
+      // A failure after a good read is logged again.
+      mock.handlers['blockchain.relayfee'] = () => {
+        throw new Error('daemon error');
+      };
+      await sync.syncFees();
+      expect(warnings()).toHaveLength(2);
+      delete mock.handlers['blockchain.relayfee'];
+    });
+
     it('stores payments in the mempool although the histogram call fails or times out on the shared connection', async () => {
       // One connection for the tip, the fees and the addresses: the case where the fee job shares the most with the
       // address sync.

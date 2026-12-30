@@ -3,6 +3,7 @@ import { Response } from 'express';
 import { AuthenticatedRequest } from '../../src/auth/session.guard';
 import { BitcoinSendController } from '../../src/bitcoin/bitcoin-send.controller';
 import { BitcoinSendService, RETRY_LATER_CODES } from '../../src/bitcoin/bitcoin-send.service';
+import { PrepareCheckLimiter } from '../../src/bitcoin/prepare-check-limiter';
 import { PrepareLimiter } from '../../src/bitcoin/prepare-limiter';
 import { SubmitLimiter } from '../../src/bitcoin/submit-limiter';
 import { walletError } from '../../src/common/wallet-error';
@@ -22,13 +23,18 @@ function historyIdsFake(enabled: boolean): HistoryIds {
   return ids;
 }
 
-function setup(service: Partial<Record<'prepare' | 'submit' | 'cancel', jest.Mock>>, historyIds?: HistoryIds) {
+function setup(
+  service: Partial<Record<'prepare' | 'submit' | 'cancel' | 'check', jest.Mock>>,
+  historyIds?: HistoryIds,
+) {
   const limiter = { take: jest.fn() };
   const submits = { take: jest.fn() };
+  const checks = { take: jest.fn() };
   const controller = new BitcoinSendController(
     service as unknown as BitcoinSendService,
     limiter as unknown as PrepareLimiter,
     submits as unknown as SubmitLimiter,
+    checks as unknown as PrepareCheckLimiter,
     historyIds,
   );
   const headers: Record<string, string> = {};
@@ -41,7 +47,7 @@ function setup(service: Partial<Record<'prepare' | 'submit' | 'cancel', jest.Moc
     },
   };
   const request = { walletAccountId: 'acc' } as AuthenticatedRequest;
-  return { controller, limiter, submits, headers, response, request };
+  return { controller, limiter, submits, checks, headers, response, request };
 }
 
 describe('BitcoinSendController', () => {
@@ -154,6 +160,36 @@ describe('BitcoinSendController', () => {
       error,
     );
     expect(headers).toEqual(expected);
+  });
+
+  it('checks a prepared payment with the budget of its own', async () => {
+    const check = jest.fn(async () => undefined);
+    const { controller, limiter, submits, checks, request, response } = setup({ check });
+    await expect(
+      controller.check(request, 'BitcoinRegtest', 'p', response as unknown as Response),
+    ).resolves.toBeUndefined();
+    expect(checks.take).toHaveBeenCalledWith('acc');
+    expect(check).toHaveBeenCalledWith('acc', 'BitcoinRegtest', 'p');
+    expect(limiter.take).not.toHaveBeenCalled();
+    expect(submits.take).not.toHaveBeenCalled();
+    // Beyond the budget, the service is not asked.
+    const refused = walletError(429, 'SubmitRateLimited');
+    checks.take.mockImplementation(() => {
+      throw refused;
+    });
+    await expect(controller.check(request, 'BitcoinRegtest', 'p', response as unknown as Response)).rejects.toBe(
+      refused,
+    );
+    expect(check).toHaveBeenCalledTimes(1);
+  });
+
+  it('passes a refusal of the check on', async () => {
+    const refused = walletError(410, 'PrepareExpired', { reason: 'inputsSpent' });
+    const { controller, request, response, headers } = setup({ check: jest.fn(async () => Promise.reject(refused)) });
+    await expect(controller.check(request, 'BitcoinRegtest', 'p', response as unknown as Response)).rejects.toBe(
+      refused,
+    );
+    expect(headers).toEqual({});
   });
 
   it.each<[unknown, Record<string, string>]>([

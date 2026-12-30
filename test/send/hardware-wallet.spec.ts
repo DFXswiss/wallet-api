@@ -269,13 +269,13 @@ describe('prepare and submit for a hardware wallet', () => {
     'refuses bip32Derivation with 403 WalletFeatureDisabled while the feature is %s, before any read',
     async (_case, features) => {
       const { service, store } = hardwareSetup(features);
-      // Every method of the store, so a read moved before the switch check (live count, fees, chain tip) fails here.
+      // Every method of the store, so a read moved before the switch check (fees, chain tip) fails here.
       const methods = Object.getOwnPropertyNames(MemorySendStore.prototype).filter(
         (name) =>
           name !== 'constructor' &&
           typeof Object.getOwnPropertyDescriptor(MemorySendStore.prototype, name)?.value === 'function',
       ) as (keyof MemorySendStore)[];
-      expect(methods).toEqual(expect.arrayContaining(['countLive', 'feeEstimates', 'chainTip', 'watch']));
+      expect(methods).toEqual(expect.arrayContaining(['feeEstimates', 'chainTip', 'watch']));
       const spies = methods.map((name) => jest.spyOn(store as MemorySendStore, name as never));
       expect(await refusal(service.prepare(ACCOUNT, REGTEST, hardwareDto()))).toEqual([403, 'WalletFeatureDisabled']);
       for (const spy of spies) {

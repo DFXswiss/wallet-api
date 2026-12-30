@@ -50,12 +50,14 @@ function roleUrl(role: string): string {
   return url.toString();
 }
 
+/** The code of a refusal, with its `reason` after a colon when it has one. */
 async function code(promise: Promise<unknown>): Promise<string> {
   try {
     await promise;
   } catch (error) {
     if (error instanceof HttpException) {
-      return (error.getResponse() as { code: string }).code;
+      const body = error.getResponse() as { code: string; reason?: string };
+      return body.reason === undefined ? body.code : `${body.code}:${body.reason}`;
     }
     throw error;
   }
@@ -263,8 +265,6 @@ describe('DFX Ultra (Postgres, role wallet_api)', () => {
       expect(await code(ultra.prepare(ACCOUNT, REGTEST, prepareDto({ destination: ultraAddress(0, 1).address })))).toBe(
         'DestinationIsOwnAddress',
       );
-      jest.spyOn(send, 'countLive').mockResolvedValueOnce(20);
-      expect(await code(ultra.prepare(ACCOUNT, REGTEST, prepareDto()))).toBe('PrepareRateLimited');
     });
 
     it('waits for the sync service: tip, fees, scan, addresses, previous transactions', async () => {
@@ -332,6 +332,29 @@ describe('DFX Ultra (Postgres, role wallet_api)', () => {
       await syncAccount(id);
     });
 
+    it('frees the coins of an abandoned review with the next payment, which ends it as superseded', async () => {
+      const abandoned = await ultra.prepare(ACCOUNT, REGTEST, prepareDto());
+      expect(abandoned.expiresAt).toBe('9999-12-31T23:59:59.999Z');
+      // A refused prepare leaves the review as it was.
+      expect(await code(ultra.prepare(ACCOUNT, REGTEST, prepareDto({ amount: '99999' })))).toBe('InsufficientFunds');
+      const psbts = [cosign(cosign(abandoned.psbt, a), b)];
+      await expect(ultra.combine(ACCOUNT, REGTEST, { preparedId: abandoned.preparedId, psbts })).resolves.toMatchObject(
+        { complete: true },
+      );
+      // The review was left (a closed tab, another device): the next payment spends the same coins.
+      const next = await ultra.prepare(ACCOUNT, REGTEST, prepareDto({ amount: '30000' }));
+      expect(next.inputs).toEqual(abandoned.inputs);
+      expect(await code(ultra.combine(ACCOUNT, REGTEST, { preparedId: abandoned.preparedId, psbts }))).toBe(
+        'PrepareExpired:superseded',
+      );
+      expect(await code(ultra.submit(ACCOUNT, REGTEST, { preparedId: abandoned.preparedId, psbt: psbts[0] }))).toBe(
+        'PrepareExpired:superseded',
+      );
+      await expect(owner.query(`SELECT count(*)::int AS "n" FROM "btc_outgoing_transaction"`)).resolves.toEqual([
+        { n: 0 },
+      ]);
+    });
+
     it('prepares, combines two devices and queues the payment in the outbox of the sync service', async () => {
       (crypto.randomInt as unknown as jest.Mock).mockReturnValueOnce(0);
       const prepared = await ultra.prepare(ACCOUNT, REGTEST, prepareDto({ feeRate: undefined }));
@@ -349,8 +372,6 @@ describe('DFX Ultra (Postgres, role wallet_api)', () => {
       expect(psbt.getInput(0).bip32Derivation).toHaveLength(3);
       expect(psbt.getInput(0).nonWitnessUtxo).toBeDefined();
       expect(psbt.getOutput(0).bip32Derivation).toHaveLength(3);
-      // Its input is reserved: a second prepare has nothing left.
-      expect(await code(ultra.prepare(ACCOUNT, REGTEST, prepareDto()))).toBe('InsufficientFunds');
 
       // Combine: refusals first.
       expect(await code(ultra.combine(ACCOUNT, REGTEST, { preparedId: 'nope', psbts: [] }))).toBe('PrepareNotFound');
@@ -418,13 +439,12 @@ describe('DFX Ultra (Postgres, role wallet_api)', () => {
       expect(await code(ultra.submit(ACCOUNT, REGTEST, { preparedId: passkey.id, psbt: byA }))).toBe('PrepareNotFound');
     });
 
-    it('sends everything without change, and refuses an expired or parallel submit', async () => {
+    it('sends everything without change, and refuses an ended or parallel submit', async () => {
       await owner.query(`UPDATE "btc_outgoing_transaction" SET "status" = 'rejected'`);
       await fund(1, 30_000, 2);
       (crypto.randomInt as unknown as jest.Mock).mockReturnValueOnce(1);
       const fixed = await ultra.prepare(ACCOUNT, REGTEST, prepareDto({ amount: '1000' }));
       expect(fixed.outputs.map((output) => output.kind)).toEqual(['destination', 'change']);
-      await owner.query(`DELETE FROM "bitcoin_prepared_payment" WHERE "id" = $1`, [fixed.preparedId]);
       const all = await ultra.prepare(
         ACCOUNT,
         REGTEST,
@@ -442,14 +462,25 @@ describe('DFX Ultra (Postgres, role wallet_api)', () => {
       });
       await owner.query(`UPDATE "btc_outgoing_transaction" SET "status" = 'rejected'`);
 
+      // A coin spent outside of this service (another wallet with the same keys), or gone from the synced address:
+      // nothing is queued, and the payment stays as it was once the coin is back.
+      const submitAll = () => ultra.submit(ACCOUNT, REGTEST, { preparedId: all.preparedId, psbt: signed });
+      await owner.query(`UPDATE "btc_utxo" SET "spent_by_txid" = $1 WHERE "value" = 30000`, ['ee'.repeat(32)]);
+      expect(await code(submitAll())).toBe('PrepareExpired:inputsSpent');
+      await owner.query(`UPDATE "btc_utxo" SET "spent_by_txid" = NULL, "vout" = 7 WHERE "value" = 30000`);
+      expect(await code(submitAll())).toBe('PrepareExpired:inputsSpent');
+      await owner.query(`UPDATE "btc_utxo" SET "vout" = 0 WHERE "value" = 30000`);
+      // The node's lowest fee rate rose above the 3 sat/vB of the payment.
+      await owner.query(`UPDATE "btc_fee_estimate" SET "relay_fee_rate" = 50, "synced_at" = now()`);
+      expect(await code(submitAll())).toBe('PrepareExpired:feeTooLow');
+      await owner.query(`UPDATE "btc_fee_estimate" SET "relay_fee_rate" = 1`);
+
       await owner.query(
         `UPDATE "bitcoin_prepared_payment" SET "expires_at" = now() - interval '1 minute' WHERE "id" = $1`,
         [all.preparedId],
       );
-      expect(await code(ultra.submit(ACCOUNT, REGTEST, { preparedId: all.preparedId, psbt: signed }))).toBe(
-        'PrepareExpired',
-      );
-      // Expired by the time of this read, but a parallel submit queued it under the lock first: its answer, never 410.
+      expect(await code(submitAll())).toBe('PrepareExpired');
+      // Ended by the time of this read, but a parallel submit queued it under the lock first: its answer, never 410.
       const lock = jest.spyOn(SpendTransaction.prototype, 'lockPrepared');
       lock.mockImplementationOnce(async () => ({ live: false, submittedAt: new Date() }) as never);
       await expect(ultra.submit(ACCOUNT, REGTEST, { preparedId: all.preparedId, psbt: signed })).resolves.toMatchObject(
@@ -459,16 +490,12 @@ describe('DFX Ultra (Postgres, role wallet_api)', () => {
         `UPDATE "bitcoin_prepared_payment" SET "expires_at" = now() + interval '1 hour' WHERE "id" = $1`,
         [all.preparedId],
       );
-      // It expired while the submit waited for its locks.
-      lock.mockImplementationOnce(async () => ({ live: false, submittedAt: null }) as never);
-      expect(await code(ultra.submit(ACCOUNT, REGTEST, { preparedId: all.preparedId, psbt: signed }))).toBe(
-        'PrepareExpired',
-      );
+      // It ended while the submit waited for its locks.
+      lock.mockImplementationOnce(async () => ({ live: false, submittedAt: null, endReason: 'released' }) as never);
+      expect(await code(submitAll())).toBe('PrepareExpired:released');
       // It was swept while the submit waited for its locks: nothing is queued.
       lock.mockImplementationOnce(async () => undefined);
-      expect(await code(ultra.submit(ACCOUNT, REGTEST, { preparedId: all.preparedId, psbt: signed }))).toBe(
-        'PrepareNotFound',
-      );
+      expect(await code(submitAll())).toBe('PrepareNotFound');
       // A parallel submit was first: this one answers its row, without queueing it again (no row here, which the
       // submit of the Bitcoin routes answers as `broadcast`).
       lock.mockImplementationOnce(async () => ({ live: true, submittedAt: new Date() }) as never);
@@ -477,18 +504,28 @@ describe('DFX Ultra (Postgres, role wallet_api)', () => {
         body: { txid: all.txid, prepareId: all.preparedId, status: 'broadcast', alreadySubmitted: true },
       });
       await expect(send.outgoingOfPrepare(REGTEST, all.preparedId, ACCOUNT)).resolves.toBeUndefined();
-      // The cheap count passed, the locked one is binding.
-      await owner.query(`UPDATE "btc_outgoing_transaction" SET "status" = 'rejected'`);
+    });
+
+    it('ends the oldest unsubmitted prepared payments at the cap instead of refusing the next one', async () => {
+      await owner.query(`DELETE FROM "bitcoin_prepared_payment" WHERE "submitted_at" IS NULL`);
       await owner.query(
         `INSERT INTO "bitcoin_prepared_payment" ("wallet_account_id", "blockchain", "txid", "psbt", "inputs", "outputs",
-           "amount", "fee", "fee_rate", "expires_at")
-         SELECT $1, $2, lpad(to_hex(n), 64, '0'), 'x', '[]', '[]', 1, 1, 1, now() + interval '1 hour'
+           "amount", "fee", "fee_rate", "expires_at", "created_at")
+         SELECT $1, $2, lpad(to_hex(n), 64, '0'), 'x', '[]', '[]', 1, 1, 1, now() + interval '1 hour',
+           now() - make_interval(days => n)
          FROM generate_series(1, 20) AS n`,
         [ACCOUNT, REGTEST],
       );
-      await owner.query(`DELETE FROM "bitcoin_prepared_payment" WHERE "id" = $1`, [all.preparedId]);
-      jest.spyOn(send, 'countLive').mockResolvedValueOnce(0);
-      expect(await code(ultra.prepare(ACCOUNT, REGTEST, prepareDto({ amount: '1000' })))).toBe('PrepareRateLimited');
+      const prepared = await ultra.prepare(ACCOUNT, REGTEST, prepareDto({ amount: '1000' }));
+      const rows = await owner.query(
+        `SELECT "id", "txid", "expires_at" > now() AS "live", "end_reason" FROM "bitcoin_prepared_payment"
+         WHERE "submitted_at" IS NULL`,
+      );
+      expect(rows.filter((row: { live: boolean }) => row.live)).toHaveLength(20);
+      expect(rows.find((row: { id: string }) => row.id === prepared.preparedId)).toMatchObject({ live: true });
+      expect(rows.filter((row: { live: boolean }) => !row.live)).toEqual([
+        expect.objectContaining({ txid: (20).toString(16).padStart(64, '0'), end_reason: 'superseded' }),
+      ]);
     });
 
     it('releases an Ultra prepared payment with the cancel of the Bitcoin routes, like a single-key one', async () => {
@@ -512,17 +549,23 @@ describe('DFX Ultra (Postgres, role wallet_api)', () => {
       );
       expect(row).toEqual({ released: true, multisig_descriptor_id: id });
       expect(await code(ultra.combine(ACCOUNT, REGTEST, { preparedId: prepared.preparedId, psbts: [signed] }))).toBe(
-        'PrepareExpired',
+        'PrepareExpired:released',
       );
       expect(await code(ultra.submit(ACCOUNT, REGTEST, { preparedId: prepared.preparedId, psbt: signed }))).toBe(
-        'PrepareExpired',
+        'PrepareExpired:released',
       );
       const again = await ultra.prepare(ACCOUNT, REGTEST, prepareDto({ amount: '1000' }));
       expect(again.inputs).toEqual(prepared.inputs);
       // A repeat answers the same; another account's cancel does not find it.
       await expect(cancel.cancel(ACCOUNT, REGTEST, prepared.preparedId)).resolves.toBeUndefined();
       expect(await code(cancel.cancel(OTHER, REGTEST, again.preparedId))).toBe('PrepareNotFound');
-      // A submitted Ultra payment is never released.
+      // Its review stayed open for three months, and the cleanup ran meanwhile: it is still queued as confirmed. A
+      // submitted Ultra payment is never released.
+      await owner.query(
+        `UPDATE "bitcoin_prepared_payment" SET "created_at" = now() - interval '90 days' WHERE "id" = $1`,
+        [again.preparedId],
+      );
+      await send.sweepEnded();
       await ultra.submit(ACCOUNT, REGTEST, { preparedId: again.preparedId, psbt: cosign(cosign(again.psbt, b), c) });
       expect(await code(cancel.cancel(ACCOUNT, REGTEST, again.preparedId))).toBe('PrepareAlreadySubmitted');
       // Nor does it answer a submitted one, by its id or with its signed transaction.
@@ -535,7 +578,7 @@ describe('DFX Ultra (Postgres, role wallet_api)', () => {
       ]) {
         expect(await code(cancel.submit(ACCOUNT, REGTEST, dto))).toBe('PrepareNotFound');
       }
-      // A submitted one still combines after its expiry (for example to look at its signatures again).
+      // A submitted one still combines with an end marker in the past (for example to look at its signatures again).
       await owner.query(
         `UPDATE "bitcoin_prepared_payment" SET "expires_at" = now() - interval '1 minute' WHERE "id" = $1`,
         [again.preparedId],
@@ -635,7 +678,7 @@ describe('DFX Ultra (Postgres, role wallet_api)', () => {
     });
 
     // Feature transactionPasskeyConfirmation with the real begin and check: `confirm/begin` finds the Ultra prepared
-    // payment (`findConfirmable`), the passkey ceremony is bound to it, and the Ultra submit queues it with the
+    // payment and checks that it can still be sent, the passkey ceremony is bound to it, and the Ultra submit queues it with the
     // assertion of a software passkey, verified by the real verifier, and uses its challenge up.
     it('confirms an Ultra payment with a real begin and a real passkey assertion', async () => {
       await owner.query(`UPDATE "btc_outgoing_transaction" SET "status" = 'rejected'`);

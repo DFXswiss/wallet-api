@@ -8,6 +8,7 @@ import { BitcoinSendController } from '../src/bitcoin/bitcoin-send.controller';
 import { BitcoinSendService } from '../src/bitcoin/bitcoin-send.service';
 import { BitcoinController } from '../src/bitcoin/bitcoin.controller';
 import { ChainService } from '../src/bitcoin/chain/chain.service';
+import { PrepareCheckLimiter } from '../src/bitcoin/prepare-check-limiter';
 import { PrepareLimiter } from '../src/bitcoin/prepare-limiter';
 import { SubmitLimiter } from '../src/bitcoin/submit-limiter';
 import { walletError } from '../src/common/wallet-error';
@@ -147,6 +148,7 @@ describe.each([
         { provide: ChainService, useValue: chain },
         AccountLimiter,
         { provide: BitcoinSendService, useValue: service },
+        PrepareCheckLimiter,
         PrepareLimiter,
         SubmitLimiter,
         SessionGuard,

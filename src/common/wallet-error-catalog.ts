@@ -520,8 +520,7 @@ export const WALLET_ERROR_REASONS = {
     retryable: false,
   },
   feeTooLow: {
-    userMessage:
-      'The Bitcoin network now asks for a higher fee. Nothing left your wallet. Please start a new payment.',
+    userMessage: 'The Bitcoin network now asks for a higher fee. Nothing left your wallet. Please start a new payment.',
     retryable: false,
   },
   hostNotAllowed: {

@@ -365,7 +365,7 @@ describe('prepareCancel', () => {
     // A second live one can only come from outside this route's rule (for example a row from before it): submit
     // refuses either of them while the other one is live.
     const second = await service.prepareCancel(ACCOUNT, REGTEST, payment.txid);
-    store.prepared.get(first.prepareId)!.expiresAt = new Date(Date.now() + 60_000);
+    store.prepared.get(first.prepareId)!.expiresAt = new Date(first.expiresAt);
     expect(
       await walletCodeAsync(() =>
         service.submit(ACCOUNT, REGTEST, { prepareId: second.prepareId, transactionHex: signedHex(second) }),
@@ -501,19 +501,41 @@ describe('prepareCancel', () => {
     });
   });
 
-  it('keeps to the cap of live prepares before and under the lock', async () => {
+  it('ends the oldest live prepare of the account at the cap instead of refusing', async () => {
     const { service, store, payment } = await sent();
-    const count = jest.spyOn(store, 'countLive');
-    count.mockResolvedValueOnce(MAX_LIVE_PREPARES);
-    expect(await walletCodeAsync(() => service.prepareCancel(ACCOUNT, REGTEST, payment.txid))).toEqual({
-      status: 429,
-      code: 'PrepareRateLimited',
-    });
-    count.mockResolvedValueOnce(0).mockResolvedValueOnce(MAX_LIVE_PREPARES);
-    expect(await walletCodeAsync(() => service.prepareCancel(ACCOUNT, REGTEST, payment.txid))).toEqual({
-      status: 429,
-      code: 'PrepareRateLimited',
-    });
+    const [oldest, next] = store.fillLive(ACCOUNT);
+    const cancel = await service.prepareCancel(ACCOUNT, REGTEST, payment.txid);
+    expect(cancel.replacesTxid).toBe(payment.txid);
+    expect(await store.countLive(ACCOUNT)).toBe(MAX_LIVE_PREPARES);
+    expect([store.live(oldest), oldest.endReason, store.live(next)]).toEqual([false, 'superseded', true]);
+  });
+
+  it('sends a cancellation however long ago it was prepared, while its payment still waits', async () => {
+    const { service, store, payment } = await sent();
+    const cancel = await service.prepareCancel(ACCOUNT, REGTEST, payment.txid);
+    expect(cancel.expiresAt).toBe('9999-12-31T23:59:59.999Z');
+    const later = Date.now() + 30 * 24 * 60 * 60_000;
+    store.now = () => later;
+    // The coin is spent by the payment it cancels, also as the sync service saw it in the mempool: no other spend.
+    store.outputs[0].spentBy = payment.txid;
+    await expect(service.check(ACCOUNT, REGTEST, cancel.prepareId)).resolves.toMatchObject({ txid: cancel.txid });
+    await expect(
+      service.submit(ACCOUNT, REGTEST, { prepareId: cancel.prepareId, transactionHex: signedHex(cancel) }),
+    ).resolves.toMatchObject({ body: { txid: cancel.txid, alreadySubmitted: false } });
+  });
+
+  it('refuses a cancellation at its check for the reasons its submit has', async () => {
+    const { service, store, payment } = await sent();
+    const cancel = await service.prepareCancel(ACCOUNT, REGTEST, payment.txid);
+    const row = store.rowOf(payment.prepareId)!;
+    const check = () => service.check(ACCOUNT, REGTEST, cancel.prepareId);
+    row.status = 'confirmed';
+    expect(await walletCodeAsync(check)).toEqual({ status: 409, code: 'PaymentConfirmed' });
+    row.status = 'broadcast';
+    // A replacement that pays no more than the payment is refused by every node.
+    row.fee = String(cancel.fee);
+    const refusal = await check().catch((error) => error.getResponse());
+    expect(refusal).toMatchObject({ code: 'PrepareExpired', reason: 'feeTooLow' });
   });
 
   it('waits for the sync service like prepare', async () => {

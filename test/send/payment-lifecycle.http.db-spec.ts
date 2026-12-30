@@ -297,11 +297,11 @@ describe('payment life cycle over HTTP (Postgres)', () => {
       body: { status: 'broadcast', alreadySubmitted: true },
     });
 
-    // Long after its expiry and the retention of unsubmitted prepares, the submitted payment is still answered.
+    // Whatever its end marker says, and long after the retention of ended unsubmitted prepares, the submitted payment is still answered.
     await owner.query(`UPDATE bitcoin_prepared_payment SET expires_at = now() - make_interval(secs => $1)`, [
       (PREPARE_RETENTION_MS + 60_000) / 1000,
     ]);
-    await app.get(BitcoinSendStore).sweepExpired();
+    await app.get(BitcoinSendStore).sweepEnded();
     await expect(call('POST', `${BITCOIN}/submit`, { prepareId: payment.prepareId }, relogin)).resolves.toMatchObject({
       status: 200,
       body: { status: 'broadcast', alreadySubmitted: true },
@@ -343,7 +343,7 @@ describe('payment life cycle over HTTP (Postgres)', () => {
     // The signed submit arrives late: refused, nothing queued.
     expect(
       await call('POST', `${BITCOIN}/submit`, { prepareId: payment.prepareId, transactionHex: signedHex(payment) }),
-    ).toMatchObject({ status: 410, body: { code: 'PrepareExpired', retryable: false } });
+    ).toMatchObject({ status: 410, body: { code: 'PrepareExpired', reason: 'released', retryable: false } });
     const [{ count }] = await owner.query(`SELECT count(*)::int AS "count" FROM btc_outgoing_transaction`);
     expect(count).toBe(0);
     // The payment's inputs are free again for the next payment.
@@ -351,7 +351,38 @@ describe('payment life cycle over HTTP (Postgres)', () => {
     expect(next.inputs[0].txid).toBe(payment.inputs[0].txid);
   });
 
-  it('ends an unsubmitted prepare as expired, then unknown, and says that nothing was sent', async () => {
+  it('queues only one of two prepared payments of two accounts that share a coin', async () => {
+    // An address nobody has spent from yet, asked for by both accounts (one seed, two accounts): neither prepared
+    // payment reserves the coin against the other account, and the submit decides under the spend lock.
+    const second = await register(new TestAuthenticator('localhost', ORIGIN));
+    await owner.query(`DELETE FROM btc_address_owner`);
+    await owner.query(
+      `INSERT INTO btc_address_request (blockchain, wallet_account_id, address, first_requested_at)
+       SELECT $1, $2, address, now() - interval '1 hour' FROM unnest($3::text[]) AS address`,
+      [REGTEST, second.accountId, [RECEIVE, CHANGE]],
+    );
+    const mine = await prepare(token, '150000');
+    const theirs = await prepare(second.token, '140000');
+    const coins = (payment: { inputs: { txid: string }[] }) => payment.inputs.map((input) => input.txid).sort();
+    expect(coins(theirs)).toEqual(coins(mine));
+    const submits = await Promise.all([
+      call('POST', `${BITCOIN}/submit`, { prepareId: mine.prepareId, transactionHex: signedHex(mine) }),
+      call(
+        'POST',
+        `${BITCOIN}/submit`,
+        { prepareId: theirs.prepareId, transactionHex: signedHex(theirs) },
+        second.token,
+      ),
+    ]);
+    expect(submits.map((answer) => answer.status).sort()).toEqual([202, 410]);
+    expect(submits.find((answer) => answer.status === 410)?.body).toMatchObject({
+      code: 'PrepareExpired',
+      reason: 'inputsSpent',
+    });
+    await expect(owner.query(`SELECT count(*)::int AS "n" FROM btc_outgoing_transaction`)).resolves.toEqual([{ n: 1 }]);
+  });
+
+  it('answers an ended unsubmitted prepare as ended, then unknown, and says that nothing was sent', async () => {
     const payment = await prepare();
     expect(await call('POST', `${BITCOIN}/submit`, { prepareId: payment.prepareId })).toMatchObject({
       status: 409,
@@ -375,7 +406,7 @@ describe('payment life cycle over HTTP (Postgres)', () => {
     await owner.query(`UPDATE bitcoin_prepared_payment SET expires_at = now() - make_interval(secs => $1)`, [
       (PREPARE_RETENTION_MS + 1_000) / 1000,
     ]);
-    await app.get(BitcoinSendStore).sweepExpired();
+    await app.get(BitcoinSendStore).sweepEnded();
     expect(await call('POST', `${BITCOIN}/submit`, { prepareId: payment.prepareId })).toMatchObject({
       status: 404,
       body: { code: 'PrepareNotFound', retryable: false },
