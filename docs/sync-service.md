@@ -1539,11 +1539,10 @@ curl -s 127.0.0.1:3001/health
 
 ## Tests
 
-Checks run as npm scripts in GitHub Actions on GitHub-hosted runners. `npm test` is the light check "Test" of
-`.github/workflows/wallet-api-ci.yml`. `npm run test:sync` ("Sync tests") and `npm run test:spark` ("Spark tests") need
-a database: they are heavy suites of `.github/workflows/wallet-api-heavy.yml`, start only by hand
-(`gh workflow run wallet-api-heavy.yml --ref <branch>`), apart from the nightly measuring run, and are no required check
-(CONTRIBUTING.md, "CI start rule").
+`npm test` is the light check "Test" of `.github/workflows/wallet-api-ci.yml`. `npm run test:sync` and
+`npm run test:spark` need a database: they are heavy and never run in the CI, neither by themselves nor by hand
+(CONTRIBUTING.md, "Heavy test runs"). `node scripts/heavy-runs/run.js` and the nightly measuring run start their tests
+in parts, without coverage; the 100 % below is checked by a local run of the whole suite.
 
 - `npm test` runs the unit tests of `test/sync/` with the others, without a database.
 - `npm run test:sync` runs them together with the database tests (`*.db-spec.ts`, the proof of the grants) and
@@ -1574,8 +1573,8 @@ The register test of the Lightning address (`test/sync/spark/lightning-address-r
 Postgres of its own, on regtest (`npm run lnurl:up`: docker-compose.yml, profile `lnurl`, built from the tag by
 `docker/lnurl/Dockerfile`), and reaches it as the sync service does, as `http://dfx.swiss` through a host entry: the
 server listens on port 80 of 127.0.0.1, the variable `SPARK_LNURL_TEST_ADDRESS=127.0.0.1` names that address, and
-`127.0.0.1 dfx.swiss` must be an entry of the hosts file of the machine or container that runs the tests (the job "Sync
-tests" adds it to the runner's). The test checks both first. With scripted device answers it registers the derived name
+`127.0.0.1 dfx.swiss` must be an entry of the hosts file of the machine or container that runs the tests
+(`scripts/heavy-runs/run.js` adds it). The test checks both first. With scripted device answers it registers the derived name
 of a wallet, and shows `sign-refused`, `sign-timeout`, `name-taken` for a second identity with a forced colliding name
 (the server's 409), and `rate-limited` (its 429, `--max-registrations-per-day 1`). `npm run lnurl:down` removes the
 server.
@@ -1613,9 +1612,9 @@ answers each connection in order; with `serial` it serves all connections in one
   its block,
   and replays of a registration, of a submit with its confirmation (409) and of a transaction to the producer's queue
   that change nothing. It prints only public test values: heights, txids, fees and balances.
-- The opt-in Waystone acceptance of `.github/workflows/wallet-api-heavy.yml` (input `waystone`, by hand only, no
-  release item) runs this file on a GitHub-hosted runner with `WAYSTONE_REGTEST_REQUIRED=1`: a missing input fails the
-  suite instead of skipping it, and `scripts/waystone-acceptance-check.mjs` fails the job unless nothing was pending,
+- The heavy run `waystone acceptance` (`node scripts/heavy-runs/run.js 'waystone acceptance'`) runs the shared Waystone
+  file with `WAYSTONE_REGTEST_REQUIRED=1`: a missing input fails the
+  suite instead of skipping it, and `scripts/waystone-acceptance-check.mjs` fails the run unless nothing was pending,
   skipped or failed and both scenario tests passed. The patched node (the harness build of DFXswiss/packages, without
-  optimisation), the wallet bundle and the producer site come from the pinned commit `WAYSTONE_PACKAGES_REF`, each
-  cached by its source; no secret, no token beyond read access, no live network.
+  optimisation), the wallet bundle and the producer site come from the commit pinned in
+  `scripts/heavy-runs/waystone-inputs.sh`; no secret, no token beyond read access, no live network.

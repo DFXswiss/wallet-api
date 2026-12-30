@@ -62,7 +62,6 @@ describe('docs/ci-workflows.md', () => {
     expect(sizes).toEqual({
       'auto-release-pr.yaml': 20,
       'breez-lnurl-image.yml': 0,
-      'cancel-heavy-wallet-api-heavy.yml': 0,
       'cancel-light-wallet-api-ci.yml': 0,
       'ensure-branches.yml': 6,
       'release-gate-main.yml': 0,
@@ -71,7 +70,6 @@ describe('docs/ci-workflows.md', () => {
       'release-source-branch.yml': 20,
       'wallet-api-ci.yml': 20,
       'wallet-api-dev.yml': 20,
-      'wallet-api-heavy.yml': 6,
       'wallet-api-prd.yml': 4,
       'wallet-api-stg.yml': 10,
     });
