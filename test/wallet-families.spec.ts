@@ -318,7 +318,11 @@ describe('GET /v1/wallet/config', () => {
     expect(body).toEqual({
       families: { ...ENVIRONMENT_CONFIGS.loc.walletFamilies },
       // The effective state of each feature; this module has no secrets of the e-mail login.
-      features: effectiveWalletFeatures({ ...ENVIRONMENT_CONFIGS.loc.walletFeatures }, false),
+      features: effectiveWalletFeatures(
+        { ...ENVIRONMENT_CONFIGS.loc.walletFeatures },
+        false,
+        ENVIRONMENT_CONFIGS.loc.walletFamilies,
+      ),
       // The effective state of each network, from the switches of the file and the constraints of loc.
       networks: effectiveWalletNetworks({
         switches: ENVIRONMENT_CONFIGS.loc.walletNetworks,

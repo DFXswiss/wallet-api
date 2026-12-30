@@ -273,7 +273,8 @@ checks Format, Lint, Build and Test; `Result lists` counts through the required 
 succeed. It and the three heavy suites are listed as exclusions in the inventory. The rule that decides which checks start when is the
 section "CI start rule" below.
 
-The time limits keep every run of a pull request or a push, waiting included, under ten minutes:
+The time limits keep every run of a pull request or a push, waiting included, under ten minutes, except
+`breez-lnurl-image.yml`:
 
 - `wallet-api-ci.yml`: the jobs run in parallel with 8 minutes each. Its concurrency group is the branch, never the
   commit: a newer push to the branch cancels the run of the older commit through
@@ -301,6 +302,11 @@ The time limits keep every run of a pull request or a push, waiting included, un
 - `auto-release-pr.yaml` waits for its own run in progress (a newer run replaces a waiting one): 4 minutes, so wait and
   run end within 8 minutes.
 - `ensure-branches.yml`: 5 minutes; a newer push to `main` cancels the older run, the newer one does the same work.
+- `breez-lnurl-image.yml`: check 5 minutes, key 5 minutes, build 30 minutes, publish 10 minutes. It compiles the Breez LNURL server with
+  its release profile, only when the revision tag is not published yet, after a push to `develop` that changes
+  `docker/breez-lnurl/` or the workflow, or a start by hand on `develop`
+  ([docs/release-image.md](docs/release-image.md), "Image of the Breez LNURL server").
+  A run also waits for the one in progress, so even one that ends after its check can take longer than ten minutes.
 
 The workflows use GitHub-hosted runners only, never self-hosted ones: `test/workflow-runners.spec.ts` (part of
 `npm test`) fails on a `runs-on` that is not one of its GitHub-hosted labels, because a job whose label no runner serves
@@ -853,6 +859,9 @@ the nightly measuring run, which belongs to no change, runs the heavy suites on 
 
 - Push to `develop`: the light checks, the DEV deploy, `auto-release-pr.yaml`; on the release pull request into
   `staging` its two signals (`Release PR author`, `Release source branch`), and as follow-up `release-pr-status.yml`.
+  A push that changes `docker/breez-lnurl/` or `breez-lnurl-image.yml` also starts that workflow. Once its job
+  `build` has started, failures included, that run is the one exception to the 600 runner-seconds; a run that ends in
+  `check` or `key` counts.
 - Push to `staging`: the light checks, the STG deploy, `auto-release-pr.yaml`; on the release pull request into
   `main` its two signals and the run of `release-gate-main.yml`, and as follow-up `release-pr-status.yml`.
 - Push to `main`: the light checks, the PRD deploy, `ensure-branches.yml`.
@@ -1037,8 +1046,9 @@ the job condition as a guard, and no trigger of the light workflow uses it.
 Before Review 1 no CI runs on a pull request (but for the light checks of the two kinds that section "The Hub starts the
 light checks" names), and no run on an A38 comment either. What still
 runs then is no pull request run: the pushes to `develop`,
-`staging` and `main` (light checks, deploys, release automation; light checks 2 to 7 minutes of wall time in the recent push runs, a deploy within 9
-minutes, the release automation within 8), the status
+`staging` and `main` (light checks, deploys, release automation; light checks 2 to 7 minutes of wall time in the recent push runs, a deploy of the API within 9
+minutes, the release automation within 8; `breez-lnurl-image.yml` takes longer when it builds, see its limits in
+"Heavy test runs"), the status
 sweep every 10 minutes (up to 3 minutes). A push to a branch, and the close of a pull request, starts the cancellers,
 whose jobs are skipped and take no runner; so does a `pull_request` event of the release gate for any pull request but the
 release pull request into `main`.
@@ -1153,6 +1163,7 @@ run"), for a fork's pull request only after its review records exist.
 | `release-gate-main.yml`                                                   | job skipped but for the release pull request | release pull request into `main` (a person re-runs it)                                                       |
 | `auto-release-pr.yaml`, `ensure-branches.yml`                             | nothing                                      | push to `develop`/`staging`, `main`                                                                          |
 | `wallet-api-dev.yml`, `wallet-api-stg.yml`, `wallet-api-prd.yml` (deploy) | nothing                                      | push to their branch, by hand                                                                                |
+| `breez-lnurl-image.yml` (deploy)                                          | nothing                                      | push to `develop` that changes `docker/breez-lnurl/` or the workflow, by hand                                |
 
 Control workflows build and test nothing: `release-pr-author.yml`, `release-source-branch.yml` (one concurrency
 group per pull request, a newer event cancels the older signal), `ensure-branches.yml` (a newer push to `main` cancels
@@ -1163,7 +1174,9 @@ waiting run: with `cancel-in-progress: false` a run in progress is never cancell
 one of the same group, which ends cancelled; the newest run decides. Deploy workflows (`wallet-api-dev.yml`,
 `wallet-api-stg.yml`, `wallet-api-prd.yml`) have no workflow concurrency, so each pushed head is built; their promote
 job is serialized per tag with `cancel-in-progress: false`, so a promote in progress is never cancelled, a newer
-promote replaces a waiting one of the same tag, and the newest head is published.
+promote replaces a waiting one of the same tag, and the newest head is published. The deploy workflow
+`breez-lnurl-image.yml` is serialized as a whole per ref with `cancel-in-progress: false`; only `develop` publishes, so no
+two runs of it push at the same time, and a start on another branch replaces no waiting `develop` run.
 
 ### The test of the rule
 
@@ -1427,9 +1440,11 @@ and where it stands:
    `test/send/ultra.controller.spec.ts` and `test/business-receipts/business-receipt-http.spec.ts` for
    `opaqueHistoryIds`, `test/send/transaction-confirmation.spec.ts` for `transactionPasskeyConfirmation`,
    `test/email-login/email-login.controller.spec.ts` for `emailPasswordLogin` with `passwordWallet`, which its routes
-   need as well, `test/spark/spark-lightning-address-http.spec.ts` for `lightningAddress`, `test/swap/`,
-   `test/send/bitcoin-swap.service.spec.ts`, `test/spark/spark-service.spec.ts`, `test/sync/dfx/swap-assets.spec.ts`
-   and `test/sync/dfx/swap-history.db-spec.ts` for `dfxSwap`). Deviation: an e-mail account
+   need as well, `test/spark/spark-lightning-address-http.spec.ts` for `lightningAddress`,
+   `test/deuro-frankencoin/config-feature.spec.ts` for `dEUROFrankencoin` with the family `evm`, without which it has no
+   effect, `test/swap/`, `test/send/bitcoin-swap.service.spec.ts`, `test/spark/spark-service.spec.ts`,
+   `test/sync/dfx/swap-assets.spec.ts` and `test/sync/dfx/swap-history.db-spec.ts` for `dfxSwap`). Deviation: an e-mail
+   account
    (`emailPasswordLogin`) created while the feature was on
    keeps, while `emailPasswordLogin` is off, its sessions, its seed routes (`GET/POST /v1/wallet/seed`), every other
    account route and its payment confirmation (`EmailConfirmations`, which reads neither `emailPasswordLogin` nor
