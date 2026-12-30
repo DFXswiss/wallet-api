@@ -178,10 +178,9 @@ with different seeds have two identities and two names that the derivation does 
 only once the server has registered it.**
 
 - **When.** The job `spark.address` runs at the interval of the session job and queues one piece of work on every
-  wallet whose SDK instance is open for a live device session and whose balance a sync of that open has stored, or
-  whose claim failed after a reported refusal (`SparkWallets.addresses`). It runs only when nothing else of the
-  wallet waits ([sync-service.md](sync-service.md), "Order of work").
-  The device signature it needs exists only during such a session. For a wallet whose row is `registered`, or whose next attempt is not due,
+  wallet whose SDK instance is open for a live device session (`SparkWallets.addresses`). The device signature it
+  needs exists only during such a session. It runs only when nothing else of the wallet waits
+  ([sync-service.md](sync-service.md), "Order of work"). For a wallet whose row is `registered`, or whose next attempt is not due,
   the work registers nothing; it still moves a row of another account to the session's account (section 7, step 1).
 - **Before a name is registered.** `GET /v1/wallet/spark/lightning-address` answers `pending`. The device shows that
   the address is being set up and never a name it computed itself before the row is `registered`. Once it is

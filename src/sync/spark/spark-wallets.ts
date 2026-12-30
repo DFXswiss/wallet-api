@@ -291,11 +291,6 @@ type Wallet = {
    * signer's error on as text of its own, so the work reads the code here. Cleared when a piece of work starts.
    */
   refusal: string | null;
-  /**
-   * True when the proxy signers reported a refused call of the work that runs now (`onRefused`), whatever its code. Not
-   * every refusal is reported there. Cleared like `refusal`.
-   */
-  refused: boolean;
   tail: Promise<void>;
   /** The work that waits, in the order it was queued. */
   waiting: QueuedWork[];
@@ -333,11 +328,6 @@ type Wallet = {
   preparing: number;
   /** The balance the last sync of this open stored, so a sync that changed nothing logs nothing. */
   balanceSats?: number;
-  /**
-   * True once a sync of this open stored the balance, or its claim failed with a reported refusal (`refused`), which
-   * every later sync may meet again: from then on the Lightning address may be registered (`addresses`).
-   */
-  synced: boolean;
   /** The signer calls of the step of a send that runs now; undefined while no such step runs. */
   timing?: SignTiming;
   /** What the checks for incoming transfers know of the wallet (`incoming-checks.ts`). */
@@ -426,7 +416,7 @@ type SwapPlan = { unsigned: SdkUnsignedPackage; amountSat: number; feeSat: numbe
  *
  * The order of a wallet's queue (`nextWork`): one piece at a time, never interrupted. The user's work (receives, the
  * prepare, swap and publish of sends) runs in the order it was queued, before a due sync; the address register runs
- * last, only when nothing else waits, and only once the balance is stored or a claim was refused (`addresses`);
+ * last, only when nothing else waits, so after the sync the open queues;
  * a sync also waits while a package of the wallet waits for its signature or a swap for its confirmation. A sync waits
  * at most `SPARK_SYNC_WAIT_MS` from when it was queued (`queueSync`), then it runs
  * next, so sends in a row or a send left open hold back the claims of incoming payments by at most that long, plus the
@@ -635,7 +625,6 @@ export class SparkWallets {
       state: 'opening',
       job: SESSION_JOB,
       refusal: null,
-      refused: false,
       tail: Promise.resolve(),
       waiting: [],
       draining: false,
@@ -648,7 +637,6 @@ export class SparkWallets {
       settle: true,
       settleMark: 0,
       preparing: 0,
-      synced: false,
       checks: newWalletChecks(),
     };
     this.wallets.set(wallet.accountId, wallet);
@@ -688,7 +676,6 @@ export class SparkWallets {
         identityPublicKey,
         () => wallet.job,
         ({ code }) => {
-          wallet.refused = true;
           if (NAMED_REFUSALS.has(code)) {
             wallet.refusal = code;
           }
@@ -941,7 +928,6 @@ export class SparkWallets {
       if (wallet.state === 'open' || work.kind === 'store') {
         wallet.job = work.job;
         wallet.refusal = null;
-        wallet.refused = false;
         await work.run(wallet.sdk as SdkInstance, this.now() - work.queuedAt);
       }
     } catch (error) {
@@ -1012,20 +998,20 @@ export class SparkWallets {
   }
 
   /**
-   * Queues the job `spark.address` (`SparkAddresses.run`) on every open wallet that has been synced (`synced`): it
-   * registers the wallet's Lightning address once, soon after the wallet opened for a live session, and does nothing for
-   * a wallet whose address is registered or whose next attempt is not due. The register labels the wallet's sign
-   * requests `address`, bound to the row, until the work ends. It waits for a signature of the device, up to
-   * `SPARK_SIGN_TIMEOUT_SECONDS` when the device leaves (a reload, a sign-out), so it starts only once the balance is
-   * stored, or the claim was refused, and runs last (`nextWork`). So the first balance never waits for it, except after
-   * a refused claim; a later sync that becomes due while the register runs waits until it ends.
+   * Queues the job `spark.address` (`SparkAddresses.run`) on every open wallet: it registers the wallet's Lightning
+   * address once, soon after the wallet opened for a live session, and does nothing for a wallet whose address is
+   * registered or whose next attempt is not due. The register labels the wallet's sign requests `address`, bound to
+   * the row, until the work ends. It waits for a signature of the device, up to `SPARK_SIGN_TIMEOUT_SECONDS` when the
+   * device leaves (a reload, a sign-out), so it runs last (`nextWork`): the open queues its sync before the register can
+   * run, so the balance of that sync never waits for it. It does not depend on how that sync ends: a wallet whose syncs
+   * fail gets its address all the same. A sync that becomes due while the register runs waits until it ends.
    */
   async addresses(): Promise<void> {
     const addresses = this.deps.addresses;
     if (!addresses) {
       return;
     }
-    for (const wallet of this.openWallets().filter(({ synced }) => synced)) {
+    for (const wallet of this.openWallets()) {
       this.enqueue(
         wallet,
         'address',
@@ -1059,10 +1045,6 @@ export class SparkWallets {
     } catch (error) {
       // A claim that a size refusal stopped (`SIZE_REFUSALS`) leaves the wallet usable: it stays `ready` with the
       // balance it had and says why the transfer is not claimed. The transfer stays pending at the operators.
-      if (wallet.refused) {
-        // The device answered, and every later sync may end the same way: the address waits for none of them.
-        wallet.synced = true;
-      }
       if (wallet.refusal) {
         await this.deps.store.setWalletState(wallet.accountId, {
           status: 'ready',
@@ -1114,7 +1096,6 @@ export class SparkWallets {
       balanceSats,
       ...(refusal ? { errorCode: claimRefusalCode(refusal) } : {}),
     });
-    wallet.synced = true;
     if (firstBalance) {
       this.deps.firstBalanceStored?.();
     }
