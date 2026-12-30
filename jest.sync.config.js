@@ -188,6 +188,8 @@ module.exports = {
     'src/migrations/1798741200000-AssetRegistry.ts',
     // Mutinynet, the test network of the hosted environments, in the registry.
     'src/migrations/1799283000000-BitcoinMutinynet.ts',
+    // Which entries of the registry are the same asset.
+    'src/migrations/1799490000000-AssetIdentity.ts',
     // The swap through DFX: its assets and the swap of a payment.
     'src/swap/**/*.ts',
     'src/migrations/1799512000000-DfxSwap.ts',

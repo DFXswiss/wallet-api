@@ -33,8 +33,9 @@ describe('stored swap assets', () => {
     store = new SwapAssetStore(source);
     await source.query(
       `INSERT INTO "wallet_asset"
-        ("id", "network_id", "symbol", "name", "decimals", "type", "contract_address", "send", "receive", "sort_order")
-        VALUES ('Ethereum:TST', 'Ethereum', 'TST', 'Test token', 6, 'token', '0xaBcD', false, true, 45)`,
+        ("id", "network_id", "symbol", "name", "decimals", "type", "contract_address", "send", "receive", "sort_order",
+         "asset")
+        VALUES ('Ethereum:TST', 'Ethereum', 'TST', 'Test token', 6, 'token', '0xaBcD', false, true, 45, 'ETH')`,
     );
   });
 

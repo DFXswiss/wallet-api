@@ -215,6 +215,19 @@ describe('portfolio routes over HTTP', () => {
           testValue: true,
         },
       ],
+      holdings: [
+        {
+          asset: 'test:BTC',
+          symbol: 'BTC',
+          name: 'Test Bitcoin',
+          decimals: 8,
+          balance: '150000000',
+          value: 75_000,
+          state: 'synced',
+          testValue: true,
+          parts: current.body.assets,
+        },
+      ],
     });
 
     const history = await get('/history?currency=chf&period=1w', A);
@@ -265,6 +278,12 @@ describe('portfolio routes over HTTP', () => {
         { assetId: 'fiat:CHF', source: 'fiat', balance: '0', value: 0, state: 'synced', testValue: false },
         { assetId: 'fiat:EUR', source: 'fiat', balance: '10000', value: 100, state: 'synced', testValue: false },
       ],
+      // The assets of the registry first, then each fiat balance as an asset of its own.
+      holdings: [
+        { asset: 'test:BTC', balance: '150000000', testValue: true },
+        { asset: 'fiat:CHF', symbol: 'CHF', name: 'Swiss Franc', decimals: 2, balance: '0', value: 0 },
+        { asset: 'fiat:EUR', symbol: 'EUR', name: 'Euro', decimals: 2, balance: '10000', value: 100 },
+      ],
     });
     const points = (await get('/history?currency=eur&period=1w', A)).body.points as { value: number }[];
     expect(points.at(-1)?.value).toBe(100);
@@ -290,6 +309,7 @@ describe('portfolio routes over HTTP', () => {
       syncedAt: null,
       total: 0,
       assets: [],
+      holdings: [],
     });
     expect((await get('/history?currency=chf&period=1d', C)).body).toMatchObject({ state: 'synced', points: [] });
   });
@@ -315,6 +335,7 @@ describe('portfolio routes over HTTP', () => {
       state: 'syncing',
       total: null,
       assets: [expect.objectContaining({ assetId: `${CHAIN}:BTC`, state: 'syncing', balance: null, value: null })],
+      holdings: [expect.objectContaining({ asset: 'test:BTC', state: 'syncing', balance: null, value: null })],
     });
     const history = (await get('/history?currency=chf&period=1w', A)).body;
     expect(history.state).toBe('syncing');
@@ -412,6 +433,7 @@ describe('portfolio routes over HTTP', () => {
       state: 'stale',
       total: 50_000,
       assets: [expect.objectContaining({ state: 'stale', balance: '100000000', value: 50_000 })],
+      holdings: [expect.objectContaining({ state: 'stale', balance: '100000000', value: 50_000 })],
     });
     expect((await get('/history?currency=chf&period=1d', A)).body.state).toBe('stale');
 

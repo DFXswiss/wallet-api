@@ -37,8 +37,8 @@ CREATE ROLE <sync login> LOGIN PASSWORD '...' IN ROLE wallet_sync;
 | `wallet_api`  | everything except the sync service's own `btc_probe_turn`                               | its own tables (`wallet_account`, `passkey_*`, `bitcoin_prepared_payment`), request rows, the DFX link (`dfx_link`)                                                                                                                                                                                                                  |
 | `wallet_sync` | the tables it syncs, and `account_wallet_address` (the fixed wallet addresses it keeps) | `sync_job_state`, the synced rows (Bitcoin, `price_quote`, `price_tick` (insert only), `price_point`, `fiat_*`), the pre-computed portfolio (`portfolio_*`), the DFX history (`dfx_transaction`, `wallet_history_entry`, `wallet_history_state`, the sync columns of `dfx_link`) and its own `btc_probe_turn`; nothing of the others |
 
-The central asset registry (`wallet_network`, `wallet_asset`, `wallet_registry_state`, README.md "Assets") is written
-by migrations only: `wallet_api` may only read it, and `wallet_sync` has no right on it.
+The central asset registry (`wallet_network`, `wallet_asset`, `wallet_asset_identity`, `wallet_registry_state`,
+README.md "Assets") is written by migrations only: `wallet_api` may only read it, and `wallet_sync` has no right on it.
 
 The DFX history (below) follows the same split: wallet-api writes `dfx_link` (link, relink, unlink), the sync service
 its sync columns and the credential's deletion, and only the sync service writes `dfx_transaction`,
@@ -584,7 +584,9 @@ Tables (migration `1798800000000-PortfolioHistory`; only the sync service writes
 and `fiat:CHF` of the source `fiat` (migration `1799120000000-PortfolioFiatHolding`), without a foreign key;
 `source` is a short name (`chain`, `fiat`). A further asset or source adds rows, no columns, and each holding is one
 asset of one source, so nothing is counted twice. Each value is a column per currency (`value_chf`, `value_eur`,
-`value_usd`). A value that is not known is null, never 0.
+`value_usd`). A value that is not known is null, never 0. The rows stay per network: `GET /v1/wallet/portfolio` sums
+them by asset (`holdings`) with the asset the registry states for each `asset_id` (README.md, "The same asset on several
+networks"), so a new entry of the registry needs its asset there and nothing here.
 
 **Sources.** `chain` (`bitcoin-portfolio-source.ts`): per Bitcoin blockchain on which the account registered a
 descriptor or asked for an address, one holding of BTC (`<blockchain>:BTC`) over the addresses of its descriptors
