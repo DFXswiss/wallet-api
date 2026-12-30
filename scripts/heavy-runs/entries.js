@@ -40,7 +40,7 @@ const MARK = /^[0-9a-f]{8}$/;
 const milliseconds = (value) => (value !== '' && Number.isFinite(Number(value)) ? Number(value) : Infinity);
 
 // `time` is the place of the time among the values, the columns after the name that an entry has too. `own` are the
-// columns only the CSV file has, before the last one, each with the cell of a new row. `never` are the values of a row
+// columns only the CSV file has, after all others, each with the cell of a new row. `never` are the values of a row
 // that never ran, `bad` says how bad a run is, and `good` whether it takes the `ignored_until` of its row back.
 const TESTS = {
   header: 'test,last_run,duration_seconds,cpu_cores,result,ignored_until',
@@ -51,7 +51,7 @@ const TESTS = {
   good: (values) => values[3] === 'pass',
 };
 const TIMES = {
-  header: 'endpoint,duration_ms,measured_at,max_ms,max_reason,ignored_until',
+  header: 'endpoint,duration_ms,measured_at,ignored_until,max_ms,max_reason',
   own: { max_ms: String(DEFAULT_MAX_MS), max_reason: '' },
   time: 1,
   never: ['0', NEVER, ''],
@@ -179,10 +179,12 @@ function freshOf(form, text) {
   return Object.keys(form.own).every((name) => columns.includes(name)) ? Object.values(form.own) : [];
 }
 
-// The readable lines of a CSV text by their names, each in its cells and with the last one also where the line lacks
-// it, and the names of all lines. One with another number of columns and a name that stands twice are not readable.
+// The readable lines of a CSV text by their names, each in its cells, and the names of all lines. One with another number
+// of columns and a name that stands twice are not readable. Only in a text without the columns of `own` a line may lack
+// `ignored_until`, its last cell there, and is given it.
 function linesIn(form, text) {
-  const width = widthOf(form) + freshOf(form, text).length;
+  const own = freshOf(form, text).length;
+  const width = widthOf(form) + own;
   const lines = text
     .split('\n')
     .slice(1)
@@ -192,7 +194,7 @@ function linesIn(form, text) {
   for (const [name] of lines) count.set(name, (count.get(name) ?? 0) + 1);
   const readable = new Map(
     lines
-      .filter((cells) => [width, width - 1].includes(cells.length) && count.get(cells[0]) === 1)
+      .filter((cells) => (own ? [width] : [width, width - 1]).includes(cells.length) && count.get(cells[0]) === 1)
       .map(([name, ...cells]) => [name, cells.length === width - 1 ? cells : [...cells, '']]),
   );
   return { readable, names: new Set(count.keys()) };
@@ -200,10 +202,7 @@ function linesIn(form, text) {
 
 // The rows of a CSV text, each with the values an entry has too.
 function rowsIn(form, text) {
-  const last = form.never.length - 1;
-  return new Map(
-    [...linesIn(form, text).readable].map(([name, cells]) => [name, [...cells.slice(0, last), cells.at(-1)]]),
-  );
+  return new Map([...linesIn(form, text).readable].map(([name, cells]) => [name, cells.slice(0, form.never.length)]));
 }
 
 // The cells of a name that only the CSV file has: those of its line, those of a new row for a name without a line, and
@@ -211,12 +210,11 @@ function rowsIn(form, text) {
 function ownIn(form, text) {
   const fresh = freshOf(form, text);
   const { readable, names } = linesIn(form, text);
-  return (name) =>
-    readable.get(name)?.slice(form.never.length - 1, -1) ?? (names.has(name) ? fresh.map(() => '') : fresh);
+  return (name) => readable.get(name)?.slice(form.never.length) ?? (names.has(name) ? fresh.map(() => '') : fresh);
 }
 
 // The line of the CSV file with the values an entry has too and the cells only the file has.
-const lineWith = (name, values, cells) => [name, ...values.slice(0, -1), ...cells, values.at(-1)].join(',');
+const lineWith = (name, values, cells) => [name, ...values, ...cells].join(',');
 
 // The CSV text of a list with its entries, for a reader that judges its form itself: every line stays as it is, and at
 // its place, unless an entry names its row. A new row comes last.

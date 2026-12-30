@@ -327,7 +327,7 @@ const HEAD_ROUTES = ['', '-json', '-yaml', '/docs/swagger-ui-init.js', '/swagger
 const HEAD_FILES = {
   'src/app-setup.ts': `app.setGlobalPrefix('v1'); SwaggerModule.setup('v1/docs', app, document);`,
   'src/a.controller.ts': `@Controller('a') class A { @Get() a() {} }`,
-  'docs/response-times.csv': 'endpoint,duration_ms,measured_at,max_ms,max_reason,ignored_until\n',
+  'docs/response-times.csv': 'endpoint,duration_ms,measured_at,ignored_until,max_ms,max_reason\n',
   'test/a.db-spec.ts': '',
   'test/heavy-runs.json': JSON.stringify({
     heavy: '-spec\\.ts$',
@@ -347,7 +347,7 @@ const runsList = (hours: number, result = 'pass', until = '') => ({
  */
 function headWith(row: string, files: Record<string, string> = runsList(1), max = `${DEFAULT_MAX_MS},`): Buffer {
   const now = new Date().toISOString();
-  const rows = [...HEAD_ROUTES.map((route) => `${route},1.0,${now},${DEFAULT_MAX_MS},,`), `GET /v1/a,${row},${max},`];
+  const rows = [...HEAD_ROUTES.map((route) => `${route},1.0,${now},,${DEFAULT_MAX_MS},`), `GET /v1/a,${row},,${max}`];
   const csv = `${HEAD_FILES['docs/response-times.csv']}${rows.join('\n')}\n`;
   return archive({ ...HEAD_FILES, 'docs/response-times.csv': csv, ...files });
 }

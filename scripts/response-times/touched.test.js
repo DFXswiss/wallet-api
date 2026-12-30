@@ -12,8 +12,8 @@ const { DEFAULT_MAX_MS } = require('./maximum');
 const { codeByEndpoint, mergedTree } = require('./touched');
 const { ROOT } = require('./update');
 
-const HEADER = 'endpoint,duration_ms,measured_at,max_ms,max_reason,ignored_until\n';
-const DEFAULT = `${DEFAULT_MAX_MS},,`;
+const HEADER = 'endpoint,duration_ms,measured_at,ignored_until,max_ms,max_reason\n';
+const DEFAULT = `,${DEFAULT_MAX_MS},`;
 const SLOW = (DEFAULT_MAX_MS * 2).toFixed(1);
 const FILES = {
   'src/app-setup.ts': `app.setGlobalPrefix('v1'); SwaggerModule.setup('v1/docs', app, document);`,
@@ -346,7 +346,7 @@ test('is red until the change renews the time of what it touches', () => {
 test('a base without the columns of the maximum is read, and to add them renews nothing', () => {
   const service = ['return deep();', 'return deep() + 1;'];
   const current = FILES['docs/response-times.csv'];
-  const old = current.replace('max_ms,max_reason,', '').replaceAll(`,${DEFAULT}`, ',');
+  const old = current.replace(',max_ms,max_reason', '').replaceAll(`,${DEFAULT}`, ',');
   const judge = (row) => {
     try {
       FILES['docs/response-times.csv'] = old;

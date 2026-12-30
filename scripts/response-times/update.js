@@ -34,7 +34,8 @@
  *
  * The columns `max_ms` and `max_reason` hold the maximum of the endpoint (maximum.js) and the reason of one above the
  * default. A renewed row keeps both, and a new row gets the default. No option changes them: a pull request edits the
- * row in the CSV file, and its reviews judge the reason (docs/response-times/README.md).
+ * row in the CSV file, and its reviews judge the reason (docs/response-times/README.md). Only a row with both cells
+ * empty, as the platform writes one that only an entry had, gets the default from --new and --into-file.
  *
  * The value of an endpoint that refuses every request on purpose is the time of its 403. refused.js names these
  * endpoints; a record in which one of them answered a request stops the run.
@@ -42,14 +43,15 @@
  * With --keep-production, as the nightly measuring run enters its records (.agent/measuring.json), a value over the
  * maximum of its endpoint that Production gave stays: the database of a test VM is smaller, so a faster value there says
  * nothing against it. docs/production-values.csv holds these values in the form of the first three columns, entered by
- * hand from the log of Production; the maximum comes from the row of the list. Such a row stays as it is, also its `ignored_until`, unless the record was slower than Production, and the
- * output names it with both values. A record entered without this option replaces it as before.
+ * hand from the log of Production; the maximum comes from the row of the list. Such a row stays as it is, also its
+ * `ignored_until`, unless the record was slower than Production, and the output names it with both values. A record
+ * entered without this option replaces it as before.
  */
 
 const fs = require('node:fs');
 const path = require('node:path');
 const { TIMES, readList, write } = require('../heavy-runs/entries');
-const { fold, giveLines } = require('../heavy-runs/fold');
+const { complete, fold, giveLines } = require('../heavy-runs/fold');
 const { ignoreOf, isHeader } = require('../heavy-runs/run');
 const { DEFAULT_MAX_MS, maximumProblem } = require('./maximum');
 const { REFUSAL, REFUSED } = require('./refused');
@@ -76,7 +78,7 @@ const RECORD = new RegExp(
 // eslint-disable-next-line no-control-regex -- the colour codes of a terminal
 const COLOUR = /\x1b\[[0-9;]*m/g;
 const VALUE = `(?<endpoint>${ENDPOINT}),(?:(?<duration>\\d+\\.\\d),(?<measuredAt>${TIME})|0,0)`;
-const ROW = new RegExp(`^${VALUE},(?<max>[^,]*),(?<reason>[^,]*)(?:,(?<until>[^,]*))?$`);
+const ROW = new RegExp(`^${VALUE},(?<until>[^,]*),(?<max>[^,]*),(?<reason>[^,]*)$`);
 const PRODUCTION_ROW = new RegExp(`^${VALUE}(?:,(?<until>[^,]*))?$`);
 
 const pathOf = (endpoint) => endpoint.slice(endpoint.indexOf('/'));
@@ -124,7 +126,7 @@ const parseProduction = (text) => parseLines(text, PRODUCTION_HEADER, PRODUCTION
 
 function formatCsv(rows) {
   const lines = [...rows].map(([endpoint, row]) =>
-    [endpoint, row.duration || 0, row.measuredAt || 0, row.max, row.reason, row.until].join(','),
+    [endpoint, row.duration || 0, row.measuredAt || 0, row.until, row.max, row.reason].join(','),
   );
   return `${[HEADER, ...lines].join('\n')}\n`;
 }
@@ -215,7 +217,8 @@ function renew(rows, endpoints, records, now = Date.now()) {
     skipped[!isPast ? 'time' : isComplete ? 'unknown' : 'incomplete'] += 1;
     if (record.end !== 'stream' && record.ms > (row?.max ?? DEFAULT_MAX_MS)) skipped.slow += 1;
   }
-  // A new value within the maximum of its endpoint ends the ignoring of its row: the last one, whatever the order of the lines.
+  // A new value within the maximum of its endpoint ends the ignoring of its row: the last one, whatever the order of the
+  // lines.
   for (const endpoint of renewed) {
     const row = next.get(endpoint);
     if (Number(row.duration) <= row.max) next.set(endpoint, { ...row, until: '' });
@@ -253,7 +256,7 @@ function locked(file, work) {
 // The rows of the list `file` with its entries.
 const readRows = (file) => new Map([...parseCsv(readList(TIMES, file))].sort(([a], [b]) => byPath(a, b)));
 
-// Sets or empties the last column of one row and nothing else.
+// Sets or empties `ignored_until` of one row and nothing else.
 function ignore(file, { name, until }, { log, now }) {
   const rows = readRows(file);
   if (!rows.has(name)) throw new Error(`no row for ${name}`);
@@ -287,6 +290,7 @@ function main(args, { file = FILE, endpoints = listEndpoints(ROOT), log = consol
 
   const records = sources.flatMap((source) => parseRecords(fs.readFileSync(source === '-' ? 0 : source, 'utf8')));
   const run = () => {
+    if (isIntoFile) complete(TIMES, file);
     const old = readRows(file);
     // A missing list is an error here, never no value.
     const list = path.join(path.dirname(file), PRODUCTION);
@@ -299,7 +303,6 @@ function main(args, { file = FILE, endpoints = listEndpoints(ROOT), log = consol
     log(summarize(rows));
 
     if (isCheck) {
-      // Compared by its rows, so that one without the last column passes.
       if (after === formatCsv(old)) return 0;
       log('docs/response-times.csv is not current: run node scripts/response-times/update.js');
       return 1;

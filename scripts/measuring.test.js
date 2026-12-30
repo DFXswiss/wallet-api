@@ -86,8 +86,8 @@ describe('measuring-time.js', () => {
     try {
       const file = path.join(directory, 'response-times.csv');
       const script = path.join(directory, 'measure.js');
-      const row = `${HEADER}\nGET /v1/a,2.0,${renewedAt},${DEFAULT_MAX_MS},,\n`;
-      fs.writeFileSync(file, `${HEADER}\nGET /v1/a,1.0,${EARLIER},${DEFAULT_MAX_MS},,\n`);
+      const row = `${HEADER}\nGET /v1/a,2.0,${renewedAt},,${DEFAULT_MAX_MS},\n`;
+      fs.writeFileSync(file, `${HEADER}\nGET /v1/a,1.0,${EARLIER},,${DEFAULT_MAX_MS},\n`);
       fs.writeFileSync(
         script,
         `console.log(${JSON.stringify(lines.join('\n'))});

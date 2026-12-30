@@ -440,14 +440,15 @@ test('a renewed row keeps its maximum and reason, a new one gets the default, an
   const higher = `${DEFAULT_MAX_MS * 3},a whole file`;
   const renewed = [SLOW, iso(1), ''];
   const files = new Map([entry(2, TIMES, { a: renewed, b: renewed, c: renewed, d: renewed })]);
-  const text = [TIMES.header, `a,7.0,${iso(0)},${higher},${UNTIL}`, `b,7.0,${iso(0)},1,,${UNTIL}`, `c,7.0,${iso(0)},`];
+  const text = [TIMES.header, `a,7.0,${iso(0)},${UNTIL},${higher}`, `b,7.0,${iso(0)},${UNTIL},1,`, `c,7.0,${iso(0)},,1`];
   assert.deepEqual(mergedText(TIMES, `${text.join('\n')}\n`, files).split('\n'), [
     TIMES.header,
     // The same value ends the ignoring of the row whose maximum it holds alone.
-    `a,${SLOW},${iso(1)},${higher},`,
-    `b,${SLOW},${iso(1)},1,,${UNTIL}`,
+    `a,${SLOW},${iso(1)},,${higher}`,
+    `b,${SLOW},${iso(1)},${UNTIL},1,`,
+    // A line without all six cells is not readable, so no maximum is taken from it.
     `c,${SLOW},${iso(1)},,,`,
-    `d,${SLOW},${iso(1)},${DEFAULT_MAX_MS},,`,
+    `d,${SLOW},${iso(1)},,${DEFAULT_MAX_MS},`,
     '',
   ]);
 });

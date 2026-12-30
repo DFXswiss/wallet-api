@@ -44,7 +44,7 @@ Here it means:
   its value comes from the log of staging or Production, `node scripts/response-times/update.js <log>`.
 - `scripts/response-times/refused.js` names the endpoints that refuse every request on purpose, each with its reason;
   only their 403 is measured. Only the owner adds an entry, and an entry goes as soon as its endpoint answers.
-- The rule also says when a row may be ignored until a time (its last column `ignored_until`). Set and end it with
+- The rule also says when a row may be ignored until a time (its column `ignored_until`). Set and end it with
   `node scripts/response-times/update.js --ignore '<endpoint>' 2027-01-10T00:00:00Z` and `--unignore '<endpoint>'`.
 - `.agent/measuring.json` tells the nightly measuring run of agent.dfx.swiss how to renew both lists with the
   commands of this repository. A change of their output or of what they need changes it, `scripts/measuring-setup.sh` and

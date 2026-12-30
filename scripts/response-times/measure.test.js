@@ -9,8 +9,8 @@ const { main, namePattern } = require('./measure');
 const { DEFAULT_MAX_MS } = require('./maximum');
 const { HEADER, formatCsv, readRows } = require('./update');
 
-// The last three columns of a row at the default maximum.
-const DEFAULT = `${DEFAULT_MAX_MS},,`;
+// The last three cells of a row at the default maximum.
+const DEFAULT = `,${DEFAULT_MAX_MS},`;
 const ENDPOINTS = ['GET /a', 'GET /a/{id}', 'POST /a'];
 const TIME = '2026-01-31T08:58:08.537Z';
 const OLD = '2026-01-30T08:58:08.537Z';

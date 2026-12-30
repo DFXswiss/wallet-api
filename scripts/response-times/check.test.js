@@ -9,13 +9,13 @@ const { MAX_AGE_HOURS, judge, main, report } = require('./check');
 const { DEFAULT_MAX_MS } = require('./maximum');
 
 const NOW = Date.parse('2026-01-31T12:00:00.000Z');
-const HEADER = 'endpoint,duration_ms,measured_at,max_ms,max_reason,ignored_until';
+const HEADER = 'endpoint,duration_ms,measured_at,ignored_until,max_ms,max_reason';
 // The maximum of a row at the default, which needs no reason, and values at it and over it.
 const DEFAULT = `${DEFAULT_MAX_MS},`;
 const [AT, OVER] = [DEFAULT_MAX_MS, DEFAULT_MAX_MS + 0.1].map((ms) => ms.toFixed(1));
 const ago = (ms) => new Date(NOW - ms).toISOString();
 const LIMIT = MAX_AGE_HOURS * 3_600_000;
-const csv = (...rows) => `${[HEADER, ...rows.map((row) => `${row},${DEFAULT},`)].join('\n')}\n`;
+const csv = (...rows) => `${[HEADER, ...rows.map((row) => `${row},,${DEFAULT}`)].join('\n')}\n`;
 const dueOf = (text, endpoints = ['GET /a']) =>
   judge(text, endpoints, NOW).due.map((entry) => `${entry.endpoint} ${entry.reason}`);
 
@@ -80,10 +80,10 @@ test('names every value over the maximum of its endpoint, also an old one, and i
 test('judges the same value against the maximum of its own row', () => {
   const higher = DEFAULT_MAX_MS * 10;
   const text = list(
-    `GET /a,${OVER},${ago(0)},${DEFAULT},`,
-    `GET /b,${OVER},${ago(0)},${higher},long poll: waits on purpose,`,
-    `GET /c,20.0,${ago(0)},10,,`,
-    `GET /d,20.0,${ago(0)},20,,`,
+    `GET /a,${OVER},${ago(0)},,${DEFAULT}`,
+    `GET /b,${OVER},${ago(0)},,${higher},long poll: waits on purpose`,
+    `GET /c,20.0,${ago(0)},,10,`,
+    `GET /d,20.0,${ago(0)},,20,`,
   );
   const result = judge(text, ['GET /a', 'GET /b', 'GET /c', 'GET /d'], NOW);
   assert.deepEqual(
@@ -98,7 +98,7 @@ test('judges the same value against the maximum of its own row', () => {
 
 test('names every row without a maximum and every one above the default without a reason, also untouched ones', () => {
   const above = DEFAULT_MAX_MS + 1;
-  const problemOf = (cells) => judge(list(`GET /a,18.0,${ago(0)},${cells},`), [], NOW).maxima[0]?.problem;
+  const problemOf = (cells) => judge(list(`GET /a,18.0,${ago(0)},,${cells}`), [], NOW).maxima[0]?.problem;
   for (const cells of [DEFAULT, '1,', `${DEFAULT_MAX_MS},a file`, `${above},a file`]) {
     assert.equal(problemOf(cells), undefined, cells);
   }
@@ -111,7 +111,7 @@ test('names every row without a maximum and every one above the default without 
   }
   assert.equal(problemOf(`${above},"a file"`), 'max_reason holds a quote');
 
-  const text = list(`GET /a,18.0,${ago(0)},,,`, `GET /b,18.0,${ago(0)},${above},,`, `GET /c,18.0,${ago(0)}`);
+  const text = list(`GET /a,18.0,${ago(0)},,,`, `GET /b,18.0,${ago(0)},,${above},`,`GET /c,18.0,${ago(0)}`);
   const lines = report(judge(text, ['GET /b'], NOW)).split('\n');
   assert.equal(lines[0], '0 of 1 endpoints due; 0 over its maximum; 0 ignored; 3 without a maximum or its reason');
   assert.ok(lines.includes('- GET /a: max_ms is missing'));
@@ -141,9 +141,9 @@ const list = (...rows) => `${[HEADER, ...rows].join('\n')}\n`;
 test('an ignored row holds nothing back, whatever its value, and the report names it with its value and time', () => {
   const [soon, late] = [ahead(1000), ahead(30 * DAY)];
   const text = list(
-    `GET /a,5000.0,${ago(LIMIT + 1)},${DEFAULT},${late}`,
-    `GET /b,0,0,${DEFAULT},${soon}`,
-    `GET /c,5.0,${ago(0)},${DEFAULT},`,
+    `GET /a,5000.0,${ago(LIMIT + 1)},${late},${DEFAULT}`,
+    `GET /b,0,0,${soon},${DEFAULT}`,
+    `GET /c,5.0,${ago(0)},,${DEFAULT}`,
   );
   const endpoints = ['GET /a', 'GET /b', 'GET /c'];
   for (const before of [undefined, () => NOW - 1]) {
@@ -156,9 +156,9 @@ test('an ignored row holds nothing back, whatever its value, and the report name
   }
 
   // From its time on the row counts like every other one; a row nobody can read is never ignored.
-  assert.deepEqual(dueOf(list(`GET /a,0,0,${DEFAULT},${ago(0).replace('.000', '')}`)), ['GET /a value']);
-  const never = `GET /a,0,0,${DEFAULT},${soon}`;
-  for (const rows of [[`GET /a,x,0,${DEFAULT},${soon}`], [never, never]]) {
+  assert.deepEqual(dueOf(list(`GET /a,0,0,${ago(0).replace('.000', '')},${DEFAULT}`)), ['GET /a value']);
+  const never = `GET /a,0,0,${soon},${DEFAULT}`;
+  for (const rows of [[`GET /a,x,0,${soon},${DEFAULT}`], [never, never]]) {
     const [message] = report(judge(list(...rows), ['GET /a'], NOW)).split('\n');
     assert.equal(message, '1 of 1 endpoints due (1 unreadable); 0 over its maximum; 0 ignored');
   }
@@ -169,7 +169,7 @@ test('names a wrong time, also in a current row the change does not touch, and i
     [ahead(30 * DAY + 1000), 'is more than 30 days ahead'],
     ['soon', 'is no time like 2027-01-10T00:00:00Z'],
   ]) {
-    const text = list(`GET /a,18.0,${ago(0)},${DEFAULT},${until}`, `GET /b,0,0,${DEFAULT},${until}`);
+    const text = list(`GET /a,18.0,${ago(0)},${until},${DEFAULT}`, `GET /b,0,0,${until},${DEFAULT}`);
     const lines = report(judge(text, ['GET /b'], NOW)).split('\n');
     assert.equal(
       lines[0],
@@ -179,17 +179,15 @@ test('names a wrong time, also in a current row the change does not touch, and i
   }
 });
 
-test('reads a list and a row without the last column', () => {
-  const row = `GET /a,18.0,${ago(0)},${DEFAULT}`;
-  assert.deepEqual(dueOf(list(row)), []);
-  assert.deepEqual(dueOf(`${HEADER.replace(',ignored_until', '')}\n${row}\n`), []);
-  assert.deepEqual(dueOf(list(`GET /a,0,0,${DEFAULT}`)), ['GET /a value']);
-});
-
-test('is red for a list and a row without the columns of the maximum', () => {
-  const row = `GET /a,18.0,${ago(0)},`;
-  assert.deepEqual(dueOf(`endpoint,duration_ms,measured_at,ignored_until\n${row}\n`), ['GET /a unreadable']);
-  assert.deepEqual(dueOf(list(row)), ['GET /a unreadable']);
+test('is red for a list and a row that lack a column', () => {
+  const start = `GET /a,18.0,${ago(0)}`;
+  for (const [header, row] of [
+    ['endpoint,duration_ms,measured_at,ignored_until', `${start},`],
+    ['endpoint,duration_ms,measured_at,max_ms,max_reason', `${start},${DEFAULT}`],
+  ]) {
+    assert.deepEqual(dueOf(`${header}\n${row}\n`), ['GET /a unreadable'], header);
+    assert.deepEqual(dueOf(list(row)), ['GET /a unreadable'], row);
+  }
 });
 
 test('keeps the message within 140 characters with every reason of a release', () => {
@@ -206,7 +204,7 @@ test('keeps the message within 140 characters with every reason of a release', (
   const ignoring = {
     ...all,
     central: [],
-    rows: new Map(names.map((name) => [name, [[name, '0', '0', `${DEFAULT_MAX_MS}`, '', until]]])),
+    rows: new Map(names.map((name) => [name, [[name, '0', '0', until, `${DEFAULT_MAX_MS}`, '']]])),
     ignored: new Map(names.map((name) => [name, until])),
     wrong: [],
   };
@@ -252,21 +250,21 @@ test('reads the file and the routes below --root, and says so when it cannot', (
     write('docs/response-times.csv', csv(...names.map((name) => `${name},${value}`)));
     assert.equal(run('--root', root).code, 0);
     assert.deepEqual(run('--root', root, '--due'), { code: 0, text: '' });
-    write('docs/response-times.csv', list(...names.map((name) => `${name},${value},${DEFAULT},soon`)));
+    write('docs/response-times.csv', list(...names.map((name) => `${name},${value},soon,${DEFAULT}`)));
     assert.equal(run('--root', root).code, 1);
 
     // A maximum: missing, malformed, above the default without and with its reason, and a value over its maximum.
     const above = DEFAULT_MAX_MS + 1;
     for (const [cells, code] of [
-      [`${value},,`, 1],
-      [`${value},x,`, 1],
-      [`${value},${above},`, 1],
-      [`${value},${above},a whole file`, 0],
-      [`${above}.0,${ago(0)},${DEFAULT}`, 0],
+      [`${value},,,`, 1],
+      [`${value},,x,`, 1],
+      [`${value},,${above},`, 1],
+      [`${value},,${above},a whole file`, 0],
+      [`${above}.0,${ago(0)},,${DEFAULT}`, 0],
     ]) {
       const [first, ...others] = names;
-      const rest = others.map((name) => `${name},${value},${DEFAULT},`);
-      write('docs/response-times.csv', list(`${first},${cells},`, ...rest));
+      const rest = others.map((name) => `${name},${value},,${DEFAULT}`);
+      write('docs/response-times.csv', list(`${first},${cells}`, ...rest));
       assert.equal(run('--root', root).code, code, cells);
     }
 

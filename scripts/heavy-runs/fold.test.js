@@ -37,15 +37,31 @@ test('a row it writes keeps its maximum and reason, and a new one gets the defau
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'fold-'));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   const file = path.join(directory, 'list.csv');
-  const higher = `${DEFAULT_MAX_MS * 2},a whole file,`;
+  const higher = `,${DEFAULT_MAX_MS * 2},a whole file`;
   const list = (...rows) => `${[TIMES.header, ...rows].join('\n')}\n`;
   const time = '2026-01-24T01:00:00.000Z';
   fs.writeFileSync(file, list(`a,0,0,${higher}`));
-  write(TIMES, file, list(`a,0,0,${higher}`, `b,0,0,${DEFAULT_MAX_MS},,`), Date.parse(at(1)));
+  write(TIMES, file, list(`a,0,0,${higher}`, `b,0,0,,${DEFAULT_MAX_MS},`), Date.parse(at(1)));
 
   giveLines(TIMES, file);
-  assert.equal(fs.readFileSync(file, 'utf8'), list(`a,0,0,${higher}`, `b,0,0,${DEFAULT_MAX_MS},,`));
-  const renewed = list(`a,7.0,${time},${higher}`, `b,8.0,${time},${DEFAULT_MAX_MS},,`);
+  assert.equal(fs.readFileSync(file, 'utf8'), list(`a,0,0,${higher}`, `b,0,0,,${DEFAULT_MAX_MS},`));
+  const renewed = list(`a,7.0,${time},${higher}`, `b,8.0,${time},,${DEFAULT_MAX_MS},`);
   fold(TIMES, file, renewed);
   assert.equal(fs.readFileSync(file, 'utf8'), renewed);
+});
+
+test('only a row with both cells of the maximum empty gets the default, and keeps its value and ignored_until', (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'fold-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const file = path.join(directory, 'list.csv');
+  const until = '2026-02-10T00:00:00Z';
+  const rest = ['b,0,0,,1,', 'c,0,0,,,a whole file', 'd,0,0,,x,', 'e,0,0,'];
+  fs.writeFileSync(file, `${[TIMES.header, `a,7.0,${at(1)},${until},,`, ...rest].join('\n')}\n`);
+
+  giveLines(TIMES, file);
+  assert.deepEqual(fs.readFileSync(file, 'utf8').trimEnd().split('\n'), [
+    TIMES.header,
+    `a,7.0,${at(1)},${until},${DEFAULT_MAX_MS},`,
+    ...rest,
+  ]);
 });

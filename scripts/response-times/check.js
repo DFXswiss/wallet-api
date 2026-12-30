@@ -51,7 +51,7 @@ function timeOf(text) {
 // `before`: the time the base has for the endpoint, only where a change is judged.
 function reasonOf(lines, now, before) {
   if (!lines) return 'row';
-  if (lines.length > 1 || ![COLUMNS - 1, COLUMNS].includes(lines[0].length)) return 'unreadable';
+  if (lines.length > 1 || lines[0].length !== COLUMNS) return 'unreadable';
   return valueReason(lines[0], now, before);
 }
 
@@ -82,12 +82,12 @@ function judge(text, endpoints, now, before) {
 
   const lists = [...rows.values()].flat();
   const { ignored, wrong } = ignoresOf(
-    lists.map(([name, , , , , until]) => ({ name, until })),
+    lists.map(([name, , , until]) => ({ name, until })),
     now,
   );
   // Of every row, whatever the check judges: a maximum is no matter of the last measurement.
   const maxima = lists
-    .map(([name, , , max, reason]) => ({ name, problem: maximumProblem(max, reason) }))
+    .map(([name, , , , max, reason]) => ({ name, problem: maximumProblem(max, reason) }))
     .filter(({ problem }) => problem);
   // To ignore a row takes a row that can be read.
   for (const name of [...ignored.keys()]) if (reasonOf(rows.get(name), now) === 'unreadable') ignored.delete(name);
@@ -98,7 +98,7 @@ function judge(text, endpoints, now, before) {
     const found = rows.get(endpoint);
     const reason = isWhole ? reasonOf(found, now, before?.(endpoint)) : 'unreadable';
     if (reason && !ignored.has(endpoint)) due.push({ endpoint, reason });
-    for (const [, duration, measuredAt, cell] of found ?? []) {
+    for (const [, duration, measuredAt, , cell] of found ?? []) {
       const max = maximumOf(cell);
       if (DURATION.test(duration) && Number(duration) > max) over.push({ endpoint, duration, measuredAt, max });
     }
@@ -189,7 +189,7 @@ function judgeChange(root, base, now = Date.now()) {
   // A slow measurement of the branch is named also when a row of the base replaced it.
   for (const endpoint of touched.filter((name) => own.has(name))) {
     const [, duration, measuredAt] = own.get(endpoint).split(',');
-    const max = maximumOf(result.rows.get(endpoint)?.[0][3]);
+    const max = maximumOf(result.rows.get(endpoint)?.[0][4]);
     const isSame = (it) => it.endpoint === endpoint && it.measuredAt === measuredAt && it.duration === duration;
     if (Number(duration) > max && !result.over.some(isSame)) result.over.push({ endpoint, duration, measuredAt, max });
   }
