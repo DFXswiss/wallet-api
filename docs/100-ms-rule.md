@@ -199,8 +199,9 @@ staff member opened every page of the app: the app called only `GET /v1/wallet/c
   | `prepare`, 20,000             | 173.7 / 303.1 / 457.2 (90 of 90) | 221.3 / 317.8 / 2,193.8 (69 of 69) |
   | `account`, 20,000             | 204.7 / 475.5 / 696.6 (58 of 58) | 272.1 / 479.6 / 699.8 (67 of 67)   |
 
-  The requests waited for the row of the address the sync writes for at most 32.9 ms, so its locks are not the cause. In
-  another measurement of that day `prepare` with 20,000 coins took up to 2,020.9 ms on `develop`. A later one recorded
+  The requests waited for the row of the address, which the sync and other requests write, for at most 32.9 ms, and in
+  80 further syncs of 20,000 coins for at most 48.0 ms (22.1 ms on `develop`), so the locks are not the cause. In
+  these 80 syncs `prepare` took up to 2,986.4 ms on `develop` and 2,668.3 ms with the device accounts. Another run recorded
   what the slowest requests with the device accounts spent their time on: 1,865.1 ms, of it 1,841.2 ms
   `spendableOutputs`; and 1,252.5 ms, of it 535.8 ms its COMMIT, while the sync stored its coins and the disk was busy
   for 555 ms with 206 MiB (the WAL flush of issue #250; the request holds the row of the address as long). On
@@ -213,7 +214,7 @@ staff member opened every page of the app: the app called only `GET /v1/wallet/c
   every address up to the end of the gap (`topUpXpubWallet` in `src/bitcoin/chain/xpub-wallet.ts`). Measured on 2026-12-30
   in the same way with 940 addresses: every request over 100 ms, the slowest 687.4 ms on `develop` (12 requests) and
   412.4 ms with the device accounts (18). In one of 400.1 ms the main thread, which derives the addresses, took 262.1 ms,
-  and 127 statements 150.9 ms, the slowest 50.1 ms. The request holds the rows of these addresses for up to 79.0 ms on
+  and 127 statements 150.9 ms, the slowest 50.1 ms. The request holds the rows of these addresses for up to 96.2 ms on
   `develop` and 74.5 ms with the device accounts. A new key took at most 86.1 ms in 200 requests. No pull request repairs
   it yet.
 - Known violations: `GET /v1/wallet/wallets` of an account with 20 `xpub` wallets that reached the cap of 1,000
