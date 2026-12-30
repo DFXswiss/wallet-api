@@ -28,9 +28,9 @@ export type PortfolioHolding = {
   name: string;
   /** The unit of `balance`: the most decimals the asset has on any of its networks. */
   decimals: number;
-  /** The sum of the parts in the unit of `decimals`, a decimal string; null while the balance of a part is not known. */
+  /** The sum of the parts in the unit of `decimals`, a decimal string; null while a part syncs. */
   balance: string | null;
-  /** The sum of the values of the parts, rounded to 2 decimals; null while the value of a part is not known. */
+  /** The sum of the values of the parts, rounded to 2 decimals; null while a part syncs or its value is not known. */
   value: number | null;
   state: PortfolioState;
   testValue: boolean;
@@ -67,12 +67,13 @@ export function portfolioAsset(row: PortfolioHoldingRow): PortfolioAsset {
 /**
  * The asset of a holding the registry states none for: itself, after every asset of the registry. That is each fiat
  * balance, which is no entry of the registry. A coin without an asset would be shown on its own as well, never added to
- * another one because of its symbol.
+ * another one because of its symbol. Its key names a test value as the registry does (`test:`), so the same id is never
+ * one holding of test coins and real money.
  */
 function ownAsset(row: PortfolioHoldingRow): HoldingAsset {
   const symbol = row.assetId.slice(row.assetId.indexOf(':') + 1);
   return {
-    id: row.assetId,
+    id: row.testValue ? `test:${row.assetId}` : row.assetId,
     symbol,
     name: FIAT_NAMES[row.assetId] ?? symbol,
     decimals: row.decimals,
@@ -104,8 +105,9 @@ function sumState(rows: readonly PortfolioHoldingRow[]): PortfolioState {
 /**
  * The stored holdings summed by asset, in display order: the order of the registry, then the fiat balances. Every row
  * is a part of exactly one holding. A holding with a part that is not known has no balance or value, never a partial
- * sum. The rows carry their asset (`PortfolioStore.holdings`), so nothing here compares symbols; the store never gives
- * a test value and real money the same asset.
+ * sum; while a part syncs it has neither, whatever the parts carry. The rows carry their asset
+ * (`PortfolioStore.holdings`), so nothing here compares symbols; neither the store nor `ownAsset` gives a test value and
+ * real money the same asset.
  */
 export function holdingsByAsset(rows: readonly PortfolioHoldingRow[]): PortfolioHolding[] {
   const groups = new Map<string, { asset: HoldingAsset; rows: { row: PortfolioHoldingRow; order: number }[] }>();
@@ -120,14 +122,16 @@ export function holdingsByAsset(rows: readonly PortfolioHoldingRow[]): Portfolio
     .map(({ asset, rows: members }) => {
       const parts = members.sort((a, b) => a.order - b.order).map(({ row }) => row);
       const decimals = Math.max(asset.decimals, ...parts.map((part) => part.decimals));
+      const state = sumState(parts);
+      const known = state !== 'syncing';
       return {
         asset: asset.id,
         symbol: asset.symbol,
         name: asset.name,
         decimals,
-        balance: sumBalances(parts, decimals),
-        value: sumValues(parts.map((part) => part.value)),
-        state: sumState(parts),
+        balance: known ? sumBalances(parts, decimals) : null,
+        value: known ? sumValues(parts.map((part) => part.value)) : null,
+        state,
         testValue: parts[0].testValue,
         parts: parts.map(portfolioAsset),
       };

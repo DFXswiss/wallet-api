@@ -50,8 +50,9 @@ const nullableNumber = (value: unknown): number | null => (value === null ? null
 /**
  * The reads of the portfolio routes. They read the `portfolio_*` tables that the sync service fills, the asset registry
  * for the asset of each holding, the price tables for the time of the prices, and the account's wallets
- * (`walletsKeySql`); every read of account data names the account of the session. Nothing here reaches anything but the database of wallet-api, and nothing here computes a series: the points
- * are answered as stored. Built on the DataSource, or on the query runner of a read snapshot (`snapshot`).
+ * (`walletsKeySql`); every read of account data names the account of the session. Nothing here reaches anything but the
+ * database of wallet-api, and nothing here computes a series: the points are answered as stored. Built on the
+ * DataSource, or on the query runner of a read snapshot (`snapshot`).
  */
 @Injectable()
 export class PortfolioStore {

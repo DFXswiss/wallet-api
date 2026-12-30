@@ -66,8 +66,8 @@ export class PortfolioHoldingDto {
     type: String,
     nullable: true,
     description:
-      'Sum of the balances of `parts` in the unit of `decimals`, as a decimal string; null while the balance of any ' +
-      'part is not known, never a partial sum.',
+      'Sum of the balances of `parts` in the unit of `decimals`, as a decimal string; null while any part syncs, never ' +
+      'a partial sum.',
   })
   balance: string | null;
 
@@ -75,7 +75,8 @@ export class PortfolioHoldingDto {
     type: Number,
     nullable: true,
     description:
-      'Sum of the values of `parts` in `currency`, rounded to 2 decimals; null while the value of any part is not known.',
+      'Sum of the values of `parts` in `currency`, rounded to 2 decimals; null while any part syncs or its value ' +
+      'is not known.',
   })
   value: number | null;
 

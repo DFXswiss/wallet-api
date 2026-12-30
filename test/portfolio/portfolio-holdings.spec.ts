@@ -58,6 +58,19 @@ describe('holdingsByAsset', () => {
     ]);
   });
 
+  it('answers neither balance nor value while a part syncs, also when that part carries a stored one', () => {
+    const [holding] = holdingsByAsset([
+      holdingRow('Bitcoin:BTC', { balance: '150000', value: 75 }),
+      holdingRow('Spark:BTC', { source: 'spark', state: 'syncing', balance: '21000', value: 10.5 }),
+    ]);
+    expect(holding).toMatchObject({ state: 'syncing', balance: null, value: null });
+    // Only a value stored: the database refuses a balance of a holding that syncs, not a value.
+    const [valueOnly] = holdingsByAsset([
+      holdingRow('Spark:BTC', { source: 'spark', state: 'syncing', balance: null, value: 10.5 }),
+    ]);
+    expect(valueOnly).toMatchObject({ state: 'syncing', balance: null, value: null });
+  });
+
   it('keeps one holding with both parts while one side is zero', () => {
     const [holding, ...others] = holdingsByAsset([
       holdingRow('Bitcoin:BTC', { balance: '0', value: 0 }),
@@ -155,6 +168,18 @@ describe('holdingsByAsset', () => {
     expect(holdings.map((holding) => [holding.asset, holding.symbol, holding.name, holding.balance])).toEqual([
       ['BTC', 'BTC', 'Bitcoin', '2'],
       ['Unlisted:BTC', 'BTC', 'BTC', '1'],
+    ]);
+  });
+
+  it('never adds test coins to real money of the same id without a stated asset', () => {
+    const holdings = holdingsByAsset([
+      holdingRow('Unlisted:BTC', { source: 'chain', balance: '1', value: 1 }),
+      holdingRow('Unlisted:BTC', { source: 'spark', balance: '2', value: 2, testValue: true }),
+      holdingRow('Unlisted:BTC', { source: 'other', balance: '4', value: 4 }),
+    ]);
+    expect(holdings.map((holding) => [holding.asset, holding.symbol, holding.testValue, holding.balance])).toEqual([
+      ['Unlisted:BTC', 'BTC', false, '5'],
+      ['test:Unlisted:BTC', 'BTC', true, '2'],
     ]);
   });
 

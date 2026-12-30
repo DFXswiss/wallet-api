@@ -3307,7 +3307,8 @@ neither the balance nor a payment makes no account due. While the family is off,
     the value of a part is not known (an asset without price).
   - A fiat balance is a holding with one part: `asset` `fiat:EUR` or `fiat:CHF`, `decimals` 2.
   - Test coins and real money are never one holding (`testValue`), also when the Spark wallet runs on a test network:
-    `Spark:BTC` is then a part of `test:BTC`.
+    `Spark:BTC` is then a part of `test:BTC`. A balance the registry states no asset for is a holding of its own, with
+    its `assetId` as `asset` (`test:<assetId>` for a test value).
 - `assets` has one entry per asset and network, as before `holdings` existed; released apps read it.
 - `balance` is in the smallest unit of the asset (sats for BTC) as a decimal string: confirmed plus unconfirmed, like
   `balance.total` of `account`. `value` is that balance at the current price of `currency`, rounded to 2 decimals.
