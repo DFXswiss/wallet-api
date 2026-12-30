@@ -2,6 +2,7 @@ endpoint,duration_ms,measured_at,ignored_until,max_ms,max_reason
 GET /v1/wallet/addresses,2.2,2026-12-30T10:10:28.041Z,,500,
 PUT /v1/wallet/addresses,7.1,2026-12-30T10:22:07.253Z,,500,
 GET /v1/wallet/assets,4.0,2026-12-30T10:10:32.839Z,,500,
+GET /v1/wallet/assets/{asset}/position,0,0,,500,
 GET /v1/wallet/assets/{asset}/price,0,0,,500,
 GET /v1/wallet/assets/{asset}/price/history,0,0,,500,
 POST /v1/wallet/authenticate/begin,3.3,2026-12-30T10:13:57.727Z,,500,

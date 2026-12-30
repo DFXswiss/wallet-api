@@ -18,6 +18,7 @@ import { API_ROLE, SYNC_ROLE } from '../../src/database/database-roles';
 import { AssetRegistry1798741200000 } from '../../src/migrations/1798741200000-AssetRegistry';
 import { BitcoinMutinynet1799283000000 } from '../../src/migrations/1799283000000-BitcoinMutinynet';
 import { AssetIdentity1799490000000 } from '../../src/migrations/1799490000000-AssetIdentity';
+import { AssetPriceLink1799510000000 } from '../../src/migrations/1799510000000-AssetPriceLink';
 import { chainVariable, readBitcoinSyncConfig } from '../../src/sync/bitcoin/bitcoin-config';
 import { freshSchema } from '../sync/support/database';
 import { featuresWith } from '../wallet-features.fixtures';
@@ -533,12 +534,14 @@ describe('the central asset registry', () => {
         const migration = new BitcoinMutinynet1799283000000();
         const identity = new AssetIdentity1799490000000();
         expect(await ids()).toEqual([['BitcoinMutinynet', 'BitcoinMutinynet:BTC']]);
-        // Migrations go down in reverse order: the later one, which requires an asset of every entry, first.
+        // Migrations go down in reverse order: the later ones, the first of which requires an asset of every entry.
+        await new AssetPriceLink1799510000000().down(runner);
         await identity.down(runner);
         await migration.down(runner);
         expect(await ids()).toEqual([]);
         await migration.up(runner);
         await identity.up(runner);
+        await new AssetPriceLink1799510000000().up(runner);
         expect(await ids()).toEqual([['BitcoinMutinynet', 'BitcoinMutinynet:BTC']]);
       } finally {
         await runner.release();
@@ -551,6 +554,7 @@ describe('the central asset registry', () => {
       try {
         const migration = new AssetIdentity1799490000000();
         const before = await assets();
+        await new AssetPriceLink1799510000000().down(runner);
         await migration.down(runner);
         expect(await runner.query(`SELECT to_regclass('wallet_asset_identity') AS i`)).toEqual([{ i: null }]);
         await runner.query(`INSERT INTO "wallet_asset"
@@ -562,6 +566,7 @@ describe('the central asset registry', () => {
         await runner.rollbackTransaction();
         await runner.query(`DELETE FROM "wallet_asset" WHERE "id" = 'Ethereum:WBTC'`);
         await migration.up(runner);
+        await new AssetPriceLink1799510000000().up(runner);
         expect(await assets()).toEqual(before);
       } finally {
         await runner.release();
@@ -572,6 +577,7 @@ describe('the central asset registry', () => {
       const runner = source.createQueryRunner();
       try {
         const migration = new AssetRegistry1798741200000();
+        await new AssetPriceLink1799510000000().down(runner);
         await new AssetIdentity1799490000000().down(runner);
         await new BitcoinMutinynet1799283000000().down(runner);
         await migration.down(runner);
@@ -587,6 +593,7 @@ describe('the central asset registry', () => {
         expect(count.n).toBe(5);
         await new BitcoinMutinynet1799283000000().up(runner);
         await new AssetIdentity1799490000000().up(runner);
+        await new AssetPriceLink1799510000000().up(runner);
       } finally {
         await runner.release();
       }

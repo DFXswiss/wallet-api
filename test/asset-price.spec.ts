@@ -50,6 +50,20 @@ describe('the current price of an asset', () => {
     expect(maxAgeSeconds).toBe(5);
   });
 
+  it('answers one currency alone with its own state, reason and times', async () => {
+    const quotes = [quote('chf', 1, { source: 25 * HOUR }), quote('eur', 2, { synced: 2 * MINUTE }), quote('usd', 3)];
+    const of = async (currency?: 'chf' | 'eur' | 'usd') =>
+      (await service(assetStore({}, { quotes })).current('ETH', NOW, currency)).price;
+    expect(await of('chf')).toMatchObject({ ...NO_PRICE, state: 'unknown', reason: 'outdated' });
+    expect((await of('chf')).sourceTime).toBe(ago(25 * HOUR).toISOString());
+    expect(await of('eur')).toMatchObject({ ...NO_PRICE, eur: 2, state: 'stale', reason: null });
+    expect(await of('usd')).toMatchObject({ ...NO_PRICE, usd: 3, state: 'known', reason: null });
+    // All of them together are as old as the oldest one answered.
+    expect(await of()).toMatchObject({ chf: null, eur: 2, usd: 3, state: 'stale' });
+    const { price } = await service(assetStore({}, { quotes: [quote('usd', 3)] })).current('ETH', NOW, 'chf');
+    expect(price).toMatchObject({ ...NO_PRICE, state: 'unknown', reason: 'not_synced', sourceTime: null });
+  });
+
   it.each([
     ['the last sync is older than a minute', { synced: MINUTE + 1 }],
     ['its source time is older than an hour', { source: HOUR + 1 }],
@@ -293,7 +307,8 @@ describe('PriceStore, per asset', () => {
       quoteAsset: 'ZCHF',
       testValue: false,
     });
-    expect(query).toHaveBeenCalledWith(expect.stringContaining('FROM "price_source"'), ['WFPS']);
+    // The registry's own source first (test/sync/prices.db-spec.ts runs the statement).
+    expect(query).toHaveBeenCalledWith(expect.stringMatching(/"wallet_asset_identity"[^]*"price_source"/), ['WFPS']);
     await expect(store([]).store.source('XYZ')).resolves.toBeNull();
   });
 

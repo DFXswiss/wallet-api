@@ -19,6 +19,8 @@ import { WALLET_FEATURES, WalletFeatures } from '../src/config/wallet-features';
 import { ContactsController } from '../src/contacts/contacts.controller';
 import { ContactsLimiter } from '../src/contacts/contacts.limiter';
 import { ContactsService } from '../src/contacts/contacts.service';
+import { AssetPositionController } from '../src/portfolio/asset-position.controller';
+import { AssetPositionService } from '../src/portfolio/asset-position.service';
 import { PortfolioLimiter } from '../src/portfolio/portfolio-limiter';
 import { PortfolioController } from '../src/portfolio/portfolio.controller';
 import { PortfolioService } from '../src/portfolio/portfolio.service';
@@ -80,8 +82,9 @@ const ROUTES: { name: string; method: 'GET' | 'POST'; path: string; off: string 
 ];
 // The activity signal belongs to no switch (SEC-260): its refusals are the session's only.
 const ACTIVITY = { method: 'POST', path: '/v1/wallet/session/activity' };
-// Nor does the contact book.
-const CONTACTS = [
+// Nor do the contact book and the position of an asset.
+const WITHOUT_SWITCH = [
+  { method: 'GET', path: '/v1/wallet/assets/BTC/position?currency=chf&period=1w' },
   { method: 'GET', path: '/v1/wallet/contacts' },
   { method: 'POST', path: '/v1/wallet/contacts' },
   { method: 'POST', path: '/v1/wallet/contacts/00000000-0000-4000-8000-0000000000c1' },
@@ -105,6 +108,7 @@ async function start(setup: Setup): Promise<{ app: INestApplication; baseUrl: st
       SessionReloadController,
       WalletSettingsController,
       ContactsController,
+      AssetPositionController,
     ],
     providers: [
       { provide: WalletNetworks, useValue: allNetworksOn() },
@@ -123,6 +127,7 @@ async function start(setup: Setup): Promise<{ app: INestApplication; baseUrl: st
       { provide: WalletSettingsLimiter, useValue: {} },
       { provide: ContactsService, useValue: {} },
       { provide: ContactsLimiter, useValue: {} },
+      { provide: AssetPositionService, useValue: {} },
       WalletFeatureGuard,
       SessionGuard,
       BitcoinFamilyGuard,
@@ -203,7 +208,7 @@ describe('refusals of the no-store routes carry Cache-Control: no-store', () => 
     });
   });
 
-  it.each(CONTACTS)('$method $path: no switch, 401 only, also with all off', async (route) => {
+  it.each(WITHOUT_SWITCH)('$method $path: no switch, 401 only, also with all off', async (route) => {
     const accounts = {
       requireAccountId: jest.fn(async () => {
         throw walletError(401, 'SessionInvalid');

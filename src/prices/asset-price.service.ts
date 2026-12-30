@@ -20,7 +20,7 @@ import {
 } from './price-periods';
 import { ContractQuoteRow, PriceQuoteRow, PriceSourceRow, PriceStore } from './price.store';
 
-/** The keys `price_source` can hold; anything else is no asset and is not looked up. */
+/** The keys the registry and `price_source` can hold; anything else is no asset and is not looked up. */
 const ASSET_KEY = /^(test:)?[A-Za-z0-9][A-Za-z0-9.]{0,15}$/;
 
 /** A history that starts at most this share of its period late covers the whole period: points are some steps apart. */
@@ -39,8 +39,8 @@ export type AssetPriceHistory = {
 };
 
 /**
- * The price and the price history of every asset listed in `price_source` (docs/asset-prices.md), from the database
- * only. A price that is not known is null with its reason, never 0.
+ * The price and the price history of every asset of the registry or listed in `price_source` (docs/asset-prices.md),
+ * from the database only. A price that is not known is null with its reason, never 0.
  */
 @Injectable()
 export class AssetPriceService {
@@ -49,12 +49,14 @@ export class AssetPriceService {
   /**
    * The current price of one unit of `asset` in every currency. Every code that needs a current price of an asset reads
    * it here. The current price of a real asset is `unknown` while only a simulated one is stored: an amount could be
-   * computed with it. Answers 404 `AssetNotFound` for an asset that is not listed.
+   * computed with it. With `only`, the answer is that of this one currency: its state, reason and times, the other two
+   * null. Answers 404 `AssetNotFound` for an asset that is not listed.
    */
-  async current(asset: string, now: number = Date.now()): Promise<CurrentAssetPrice> {
+  async current(asset: string, now: number = Date.now(), only?: PriceCurrency): Promise<CurrentAssetPrice> {
     const listed = await this.listed(asset);
     const { priceAsset, source, testValue } = listed;
-    const rows = priceAsset === null ? [] : await this.store.quotes(priceAsset);
+    const stored = priceAsset === null ? [] : await this.store.quotes(priceAsset);
+    const rows = stored.filter((row) => only === undefined || row.currency === only);
     const contract = priceAsset !== null && source === 'contract' ? await this.store.contractQuote(priceAsset) : null;
     const contractPrice = this.contractPrice(listed, contract, now);
 

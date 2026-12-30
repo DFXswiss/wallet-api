@@ -42,7 +42,8 @@ export type ContractQuoteRow = { price: string; sourceTime: Date; simulated: boo
 
 /**
  * Reads the prices that the sync service keeps in `price_quote` and `price_point` (docs/sync-migration-plan.md, step
- * 4) and `price_contract_quote`, and the list of the priced assets, `price_source`. The endpoints only read these
+ * 4) and `price_contract_quote`, the list of the priced assets, `price_source`, and the source each asset of the
+ * registry names there (`wallet_asset_identity.price_asset`). The endpoints only read these
  * tables; the database role `wallet_api` may not write them. Built on the DataSource, or on the query runner of a read
  * snapshot (`readSnapshot`, used by `balance-history`). `priceAsset` is the key of the price tables, Bitcoin's without
  * one.
@@ -51,7 +52,11 @@ export type ContractQuoteRow = { price: string; sourceTime: Date; simulated: boo
 export class PriceStore {
   constructor(@Inject(DataSource) private readonly dataSource: Queryable) {}
 
-  /** The price source of an asset, or null when the asset is not listed for prices. */
+  /**
+   * The price source of an asset, or null when the asset is neither in the registry nor listed for prices. An asset of
+   * the registry (`wallet_asset_identity`) has the source its `price_asset` names, none when that is null; any other
+   * asset has the row of `price_source` under its own key.
+   */
   async source(asset: string): Promise<PriceSourceRow | null> {
     const [row]: {
       price_asset: string | null;
@@ -59,7 +64,11 @@ export class PriceStore {
       quote_asset: string | null;
       test_value: boolean;
     }[] = await this.dataSource.query(
-      `SELECT "price_asset", "source", "quote_asset", "test_value" FROM "price_source" WHERE "asset" = $1`,
+      `SELECT s."price_asset", s."source", s."quote_asset", coalesce(i."testnet", s."test_value") AS "test_value"
+       FROM (SELECT $1::text AS "asset") k
+       LEFT JOIN "wallet_asset_identity" i ON i."id" = k."asset"
+       LEFT JOIN "price_source" s ON s."asset" = CASE WHEN i."id" IS NULL THEN k."asset" ELSE i."price_asset" END
+       WHERE i."id" IS NOT NULL OR s."asset" IS NOT NULL`,
       [asset],
     );
     return row

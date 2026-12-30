@@ -792,6 +792,16 @@ function cases(context: Context): Case[] {
       path: '/v1/wallet/assets/BTC/price/history?currency=chf&period=all',
       json: () => context.pricesAtVolume(),
     },
+    // The position of the account in an asset, for a passkey account and for one that signs in with a password.
+    ...(['keeper', 'email'] as const).map((session): Case => ({
+      route: 'GET /v1/wallet/assets/:asset/position',
+      label: `position in an asset, session ${session}`,
+      status: 200,
+      method: 'GET',
+      path: '/v1/wallet/assets/BTC/position?currency=chf&period=all',
+      session,
+      json: () => context.pricesAtVolume(),
+    })),
     // The value of sats (feature fiatValues, switched on for this test), and the route while it is off.
     {
       route: 'GET /v1/wallet/prices/btc/value',
