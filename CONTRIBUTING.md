@@ -189,8 +189,8 @@ No A38 guard workflow runs in this repository (ADR-871 of DFXswiss/agent, phase 
 
 This is a public repository. The trusted `.github/pr-guard.json` sets `"public_ci_on_github": true`, so a pull request
 needs no `local_ci` record: the Hub records the reason `public repository`, and the required light checks of
-`lifecycle.required_checks` are required before it leaves draft. The reviews, the required light checks and
-a pull request without conflict stay required.
+`lifecycle.required_checks` are required before it leaves draft. The required light checks and a pull request without
+conflict stay required, and so do the reviews that section "Which reviews a pull request needs" names.
 
 Required before every merge: these npm scripts, the light checks, pass on the head of the pull request. They run in
 GitHub Actions on GitHub-hosted runners, one job each of `.github/workflows/wallet-api-ci.yml` (the check name in
@@ -1087,8 +1087,8 @@ minutes of waiting and running) posts the failing status, the required status is
 There is no window in which such a pull request passes.
 
 On a pull request into `develop` the order is: Review 1 (draft or not, without the label `ci`), the Hub's
-dispatch, the light checks, then the Hub's judgement (`agent/approval`); then the pull request leaves draft,
-which starts no run.
+dispatch, the light checks. Which reviews it needs before it leaves draft is in section "Which reviews a pull request
+needs"; leaving draft starts no run.
 
 A pull request held Ready without a real light run of its head (no Review 1 for that head yet) is not merged. Check
 runs belong to the commit, not to the pull request: for an ordinary pull request only a run dispatched by the Hub or
@@ -1236,9 +1236,22 @@ hold the facts of this repository. Beside the method:
 - Production is rolled out only after two valid approvals
   from whitelisted keys (section "Production rollout").
 
+### Which reviews a pull request needs
+
+A pull request into `develop` gets Review 1 and then Review 2. Which of them Ready and a merge need, and who decides that,
+is defined in the A38 method, chapter
+[Which reviews Ready and a merge need](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#which-reviews-ready-and-a-merge-need).
+The value of the organization's merge setting for this repository and base is on the page
+`/o/<org>/settings/merge-rules` of agent.dfx.swiss and in `agent-platform repo merge-rule list --org <org>`.
+
+The list `one_review_authors` of `.github/pr-guard.json` waives no review on the platform: the Hub's decision on Ready
+and the merge does not ask it. For this repository only the local `agent` CLI acts on it: there a task whose pull request
+was opened by a listed login can be finished and marked ready without the second review. No A38 guard
+workflow runs here, and the approval gate drops the effect of the list where reviews are records, as they are here.
+
 ### Merging
 
-Who merges and under which conditions is defined in the A38 method, chapter
+Which reviews a merge needs is in the section above. Who merges and under which conditions is defined in the A38 method, chapter
 [Ready and who merges](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#ready-and-who-merges). Facts of
 this repository:
 
