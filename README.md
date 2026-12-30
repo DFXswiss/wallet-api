@@ -521,8 +521,8 @@ The switches:
   budget (429 `WalletsRateLimited`). On the imported-seed slot route the JSON type check no longer asks such a slot for
   a `credentialId`; before the feature, one without it answered 400 `BadRequest` there, before the budget.
 - `portfolioHistory`: `GET /v1/wallet/portfolio` and `GET /v1/wallet/portfolio/history` (section "Portfolio"), and
-  the portfolio job of the sync service, which does not run while the switch is off. `GET
-  /v1/wallet/assets/:asset/position` stays on and then answers no amount (section "Prices of the assets").
+  the portfolio job of the sync service, which does not run while the switch is off.
+  `GET /v1/wallet/assets/:asset/position` stays on and then answers no amount (section "Prices of the assets").
 - `sessionReloadSecret`: `POST /v1/wallet/session/reload-secret`, the per-session secret of a page reload of the
   DFX Web Wallet (section "Reload secret"). While it is off, sign-out and a passkey revocation still erase a secret
   stored while it was on. The activity signal `POST /v1/wallet/session/activity` belongs to no switch: the idle limit
@@ -1426,8 +1426,8 @@ Both need no session and have no feature switch. Their `state` is `known`, `stal
 400 `CurrencyInvalid` and 400 `PeriodInvalid`.
 
 `GET /v1/wallet/assets/:asset/position?currency=chf|eur|usd&period=1d|1w|1m|1y|all` answers what the account of the
-session holds of one asset of the registry: amount and value summed over all networks as in `holdings` of `GET
-portfolio`, the share of each network in percent, the price, and the change of the price over the period. It needs a
+session holds of one asset of the registry: amount and value summed over all networks as in `holdings` of
+`GET /v1/wallet/portfolio`, the share of each network in percent, the price, and the change of the price over the period. It needs a
 session and has no switch of its own; while the feature `portfolioHistory` is off, or no balance of the asset is kept
 here, it answers the price with the `state` `unavailable`. What is not known is `null`, never 0 and never a partial sum.
 Errors: 401 without a session, 400 `CurrencyInvalid`, 400 `PeriodInvalid`, 404 `AssetNotFound`.
