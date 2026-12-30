@@ -581,7 +581,9 @@ the payment is in a block`, change `superseded`), instead of when the node refus
   `.keys` (`src/sync/bitcoin/key-sets.ts`) gives the keys and the id to the addresses without them: those stored before
   the columns existed or by a sync service of an earlier image. It also deletes the key sets their accounts removed
   (`removed_at`): 100 addresses per transaction leave the key set, then each address no account asked for and no wallet
-  holds goes with its coins, one per transaction, and at last the row. An address its key set does not derive gets
+  holds goes with its coins, one per transaction, and at last the row. A run that read the key set before it was removed or
+  registered again writes nothing of its gap (`BitcoinStore.addDerived`), so a new registration is scanned from its first
+  address. An address its key set does not derive gets
   nothing, and the run fails after the others; the job then still does its part for the wallet addresses.
 - The tip and an address write of a blockchain never run at the same time, so a rollback never interleaves with an
   address write.
@@ -897,7 +899,7 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
     every sync. A transfer that still waits after a sync began for it (its claim failed) queues none; `spark.sync` tries
     it again at every run. The last 1000 such transfers are remembered of a wallet.
   - **No.** `spark.sync` leaves the wallet alone while the last answer is no and younger than
-    `SPARK_SYNC_INTERVAL_SECONDS`, up to `SPARK_FULL_SYNC_INTERVAL_SECONDS` (300) after the wallet's last sync plus one
+    `SPARK_SYNC_INTERVAL_SECONDS`, up to `SPARK_FULL_SYNC_INTERVAL_SECONDS` (60) after the wallet's last sync plus one
     run. It syncs the wallet at every run all the same while something needs a sync: a refused claim, older history left
     to read, a publish or swap that ended after the last claim, a payment stored as pending, or a send whose outcome
     is not known.
@@ -1087,7 +1089,7 @@ environment is on (`walletFamilies.spark` in `src/config/environments/<env>.ts`)
 | `SPARK_SESSION_INTERVAL_SECONDS`   | no                                       | interval of `spark.sessions`, 5                                                                                                                                    |
 | `SPARK_SYNC_INTERVAL_SECONDS`      | no                                       | interval of `spark.sync`, 30; a wallet is also synced right after it opened and when a transfer waits                                                              |
 | `SPARK_CHECK_INTERVAL_SECONDS`     | no                                       | interval of `spark.incoming`, 3 (3 to 10)                                                                                                                          |
-| `SPARK_FULL_SYNC_INTERVAL_SECONDS` | no                                       | how long after its last sync a wallet for which nothing waits is synced again, 300 (30 to 3600)                                                                    |
+| `SPARK_FULL_SYNC_INTERVAL_SECONDS` | no                                       | how long after its last sync a wallet for which nothing waits is synced again, 60 (30 to 3600)                                                                     |
 | `SPARK_REQUEST_INTERVAL_SECONDS`   | no                                       | interval of `spark.requests`, 2                                                                                                                                    |
 | `SPARK_SIGN_TIMEOUT_SECONDS`       | no                                       | wait for the device's answer to a sign request, 60                                                                                                                 |
 | `SPARK_LOGIN_SIGN_TIMEOUT_SECONDS` | no                                       | the same for the operator login, 30 (at most 50)                                                                                                                   |

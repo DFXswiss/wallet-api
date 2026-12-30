@@ -1448,7 +1448,8 @@ export class BitcoinChainSync {
   private async extendGap(row: DescriptorRow, descriptor: RegisteredDescriptor): Promise<void> {
     const gap = row.gapLimit ?? this.settings.gapLimit;
     const used = await this.store.lastUsedIndexes(row.id);
-    const next: [number, number] = [row.nextReceiveIndex, row.nextChangeIndex];
+    const from: readonly [number, number] = [row.nextReceiveIndex, row.nextChangeIndex];
+    const next: [number, number] = [...from];
     const derived = [];
     for (const chain of [0, 1] as AddressChain[]) {
       const target = (used.get(chain) ?? -1) + 1 + gap;
@@ -1467,7 +1468,7 @@ export class BitcoinChainSync {
       next[chain] = Math.max(next[chain], target);
     }
     if (derived.length > 0) {
-      await this.store.addDerived(row.id, derived, next);
+      await this.store.addDerived(row.id, derived, from, next);
       this.metrics.inc(
         'wallet_sync_bitcoin_derived_addresses_total',
         'Addresses derived from descriptors.',
@@ -1477,7 +1478,7 @@ export class BitcoinChainSync {
       return;
     }
     if (row.scannedAt === null && (await this.store.pendingOfDescriptor(row.id)) === 0) {
-      await this.store.markDescriptorScanned(row.id);
+      await this.store.markDescriptorScanned(row.id, from);
     }
   }
 }

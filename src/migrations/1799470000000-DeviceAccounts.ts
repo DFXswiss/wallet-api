@@ -101,15 +101,20 @@ export class DeviceAccounts1799470000000 implements MigrationInterface {
        WHERE "wallets_left" IS NOT NULL`,
     );
     await queryRunner.query(`GRANT UPDATE ("key_id") ON "btc_watched_address" TO "${API_ROLE}"`);
-    // Which payments others prepared from the addresses of a key (`releaseForeignPrepares`). Without the pending list of a
-    // GIN index, which every look at the index would read as a whole.
+    // Which payments others prepared from the addresses of a key (`releaseForeignPrepares`). The addresses are an array of
+    // text and no JSON: PostgreSQL checks each payment a JSON index finds again against every address it looked for.
+    // Without the pending list of a GIN index, which every look at the index would read as a whole. Every role may run
+    // the function, because whoever writes a payment writes the index. It is not parallel safe on purpose: a look is
+    // shorter than the start of a parallel worker.
     await queryRunner.query(
       `CREATE INDEX "IDX_btc_watched_address_key" ON "btc_watched_address" ("blockchain", "key_id", "address")
        WHERE "key_id" IS NOT NULL`,
     );
+    await queryRunner.query(`CREATE FUNCTION "bitcoin_payment_addresses"("inputs" jsonb) RETURNS text[]
+      LANGUAGE sql IMMUTABLE AS $$ SELECT ARRAY(SELECT i->>'address' FROM jsonb_array_elements($1) i) $$`);
     await queryRunner.query(
       `CREATE INDEX "IDX_bitcoin_prepared_payment_inputs" ON "bitcoin_prepared_payment"
-         USING gin (jsonb_path_query_array("inputs", '$[*].address')) WITH (fastupdate = off)
+         USING gin ("bitcoin_payment_addresses"("inputs")) WITH (fastupdate = off)
        WHERE "submitted_at" IS NULL`,
     );
 
@@ -267,6 +272,7 @@ export class DeviceAccounts1799470000000 implements MigrationInterface {
     );
     await queryRunner.query(`DROP INDEX "IDX_account_wallet_address_wallets"`);
     await queryRunner.query(`DROP INDEX "IDX_bitcoin_prepared_payment_inputs"`);
+    await queryRunner.query(`DROP FUNCTION "bitcoin_payment_addresses"(jsonb)`);
     // The indexes, checks and grants of a column go with it.
     await queryRunner.query(
       `ALTER TABLE "account_wallet_address" DROP COLUMN "public_key", DROP COLUMN "sync_state", DROP COLUMN "used",

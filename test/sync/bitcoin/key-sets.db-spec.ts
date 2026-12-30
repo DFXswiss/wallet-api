@@ -3,6 +3,7 @@ import { BITCOIN_NETWORKS } from '../../../src/bitcoin/bitcoin-network';
 import { multisigKeyId, parseMultisigDescriptor } from '../../../src/bitcoin/chain/multisig-descriptor';
 import { SYNC_ROLE } from '../../../src/database/database-roles';
 import { MARK_BATCH } from '../../../src/sync/bitcoin/address-keys';
+import { BitcoinStore } from '../../../src/sync/bitcoin/bitcoin-store';
 import { clearRemovedKeySets, fillKeySetAddresses, syncKeySets } from '../../../src/sync/bitcoin/key-sets';
 import { Queryable, SyncDatabase } from '../../../src/sync/database';
 import { cosigners, ultraAccountKey, ultraAddress, ultraDescriptor } from '../../ultra.fixtures';
@@ -239,6 +240,52 @@ describe('the key sets in the job of the keys (Postgres, role wallet_sync)', () 
       expect(await count('btc_wallet_descriptor', `"id" = '${id}'`)).toBe(1);
       expect(await count('btc_watched_address', `"descriptor_id" = '${id}'`)).toBe(2);
       expect(await count('btc_watched_address')).toBe(2);
+    });
+
+    // A run of the sync read it with the next indexes [2, 0]; it is removed, then registered again, before that run writes.
+    it('gets nothing of a run that read it before, and is scanned from its first address again', async () => {
+      const store = new BitcoinStore(sync, REGTEST);
+      const id = await register();
+      const { publicKeys } = ultraAddress(0, 0);
+      const derived = (index: number) => ({
+        address: ultraAddress(0, index).address,
+        scripthash: 'ab'.repeat(32),
+        walletAccountId: null,
+        descriptorId: id,
+        chain: 0 as const,
+        index,
+        keySet: { keyId: KEY_ID, publicKeys },
+      });
+      const state = async () =>
+        (
+          await owner.query(
+            `SELECT "next_receive_index" AS "next", "scanned_at" IS NOT NULL AS "scanned",
+               "first_scanned_at" IS NOT NULL AS "first" FROM "btc_wallet_descriptor" WHERE "id" = $1`,
+            [id],
+          )
+        )[0];
+      await store.addDerived(id, [derived(0), derived(1)], [0, 0], [2, 0]);
+      expect(await state()).toEqual({ next: 2, scanned: false, first: false });
+
+      await remove(id);
+      await store.addDerived(id, [derived(2)], [2, 0], [3, 0]);
+      await store.markDescriptorScanned(id, [2, 0]);
+      expect(await state()).toEqual({ next: 2, scanned: false, first: false });
+
+      await owner.query(
+        `UPDATE "btc_wallet_descriptor" SET "wallet_account_id" = $2, "removed_at" = NULL, "next_receive_index" = 0
+         WHERE "id" = $1`,
+        [id, ACCOUNT],
+      );
+      await store.addDerived(id, [derived(2)], [2, 0], [3, 0]);
+      await store.markDescriptorScanned(id, [2, 0]);
+      expect(await state()).toEqual({ next: 0, scanned: false, first: false });
+      expect(await count('btc_watched_address')).toBe(2);
+
+      await store.addDerived(id, [derived(0), derived(1), derived(2)], [0, 0], [3, 0]);
+      await store.markDescriptorScanned(id, [3, 0]);
+      expect(await state()).toEqual({ next: 3, scanned: true, first: true });
+      expect(await count('btc_watched_address', `"descriptor_id" = '${id}'`)).toBe(3);
     });
   });
 });

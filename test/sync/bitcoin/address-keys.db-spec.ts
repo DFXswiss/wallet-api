@@ -526,6 +526,7 @@ describe('the keys of wallet addresses (Postgres, role wallet_sync)', () => {
       new BitcoinStore(syncDb, REGTEST).addDerived(
         id,
         [{ address, scripthash: 'h', walletAccountId: ACCOUNT, descriptorId: id, chain: 0, index: 0 }],
+        [0, 0],
         [1, 0],
       );
     const state = async () =>
@@ -540,6 +541,7 @@ describe('the keys of wallet addresses (Postgres, role wallet_sync)', () => {
     expect(await owner.query(`SELECT "descriptor_id" AS "id" FROM "btc_watched_address"`)).toEqual([{ id }]);
     expect(await state()).toBe('pending');
     await owner.query(`UPDATE "btc_watched_address" SET "descriptor_id" = NULL`);
+    await owner.query(`UPDATE "btc_wallet_descriptor" SET "next_receive_index" = 0`);
     await new BitcoinStore(syncDb, REGTEST).markHistoryTooLong(address);
     expect(await state()).toBe('refused');
     await link();

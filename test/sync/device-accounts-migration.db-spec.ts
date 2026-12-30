@@ -26,7 +26,8 @@ const present = async (source: DataSource) => {
                'IDX_bitcoin_prepared_payment_inputs')) AS "indexes",
             to_regclass('"IDX_account_wallet_address_address"') IS NOT NULL AS "earlierIndex",
             (SELECT count(*)::int FROM pg_trigger WHERE "tgname" = 'wallet_address_synced') AS "triggers",
-            (SELECT count(*)::int FROM pg_proc WHERE "proname" LIKE 'wallet_address_%') AS "functions"`,
+            (SELECT count(*)::int FROM pg_proc
+             WHERE "proname" LIKE 'wallet_address_%' OR "proname" = 'bitcoin_payment_addresses') AS "functions"`,
   );
   return row;
 };
@@ -176,7 +177,7 @@ describe('migration DeviceAccounts1799470000000', () => {
         indexes: 9,
         earlierIndex: false,
         triggers: 1,
-        functions: 3,
+        functions: 4,
       });
       expect(await columnUpdate(source, 'account_wallet_address', 'public_key', SYNC_ROLE)).toBe(true);
     } finally {

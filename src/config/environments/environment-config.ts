@@ -26,8 +26,9 @@ import type { WalletNetwork } from '../wallet-networks';
 // on and its family, the environment and, for Waystone, the feature `waystoneRegtest` allow it as well. Like the
 // families, every network must be set.
 //
-// `walletLifetimes`: the lifetimes of short-lived challenges and of a prepared payment of a key set in whole seconds (src/config/wallet-lifetimes.ts), the one
-// section of settings, not of switches. On `loc` alone an environment variable may change one for a test.
+// `walletLifetimes`: the lifetimes of short-lived challenges and of a prepared payment of a key set in whole seconds
+// (src/config/wallet-lifetimes.ts), the one section of settings, not of switches. On `loc` alone an environment
+// variable may change one for a test.
 export interface EnvironmentConfig {
   walletFamilies: Record<WalletFamily, boolean>;
   walletNetworks: Record<WalletNetwork, boolean>;

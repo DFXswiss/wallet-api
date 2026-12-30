@@ -313,7 +313,7 @@ export class UltraService {
           historyLimit,
           now,
         });
-        const prepared = descriptor.bound ? await this.store.prepared(db, walletAccountId, descriptor.id) : [];
+        const prepared = await this.store.prepared(db, walletAccountId, descriptor.id);
         const outgoing = await this.store.outgoing(
           db,
           walletAccountId,

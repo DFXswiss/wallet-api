@@ -229,7 +229,8 @@ locally:
   route, the migration `1799140000000-SessionReloadSecret`, and its idle limit with the migration
   `1799226000000-SessionLastUse`), of the fee rates (the migrations `1799170000000-FractionalFeeRate` and
   `1799200000000-FeeHistogram`), of the settings of an account and the names of its watch-only wallets (the routes and
-  the migration `1799170000000-WalletSettingsNames`), of the opaque ids of the history (the migration
+  the migration `1799170000000-WalletSettingsNames`), of the contact book (its routes and the migration
+  `1799492160000-WalletContacts`), of the opaque ids of the history (the migration
   `1799172400000-OpaqueHistoryId`), of the live account events (the stream, its listener, and the triggers of the
   migration `1799210000000-LiveAccountEvents`), of the e-mail login (its routes, keys, throttle and secrets, and the
   migration `1799231000000-EmailLogin`), of the Waystone regtest experiment (its routes, the live path, the sync job of
@@ -294,7 +295,7 @@ The time limits keep every run of a pull request or a push, waiting included, un
 - `release-pr-status.yml`: 3 minutes. Its runs share one concurrency group, so a run waits at most 3 minutes for the one
   before it and ends within 6 minutes; signal and status end within 7 minutes after GitHub starts the signal run. Its
   sweep every 10 minutes is no pull request or push run and has the same 3-minute limit.
-- `release-gate-main.yml`: 4 minutes (seconds of judging and up to 120 s for its own cancel), for the release pull
+- `release-gate-main.yml`: 4 minutes (it judges in seconds and waits for nothing), for the release pull
   request into `main` only. Its runs share one concurrency group, so a run waits at most 4 minutes for the one before it
   and ends within 8 minutes.
 - `wallet-api-dev.yml`, `wallet-api-stg.yml`, `wallet-api-prd.yml`: build 5 minutes, then promote 2 minutes. A promote
@@ -330,7 +331,7 @@ signal run. The Hub of agent.dfx.swiss reads the review records, the `local_ci` 
 request itself; no workflow of this repository follows them.
 
 The first exception is the release gate: the job of `release-gate-main.yml` runs on `pull_request` with
-`statuses: write`, to post its statuses, and `actions: write`, to cancel its own run. It runs only for `staging` ->
+`statuses: write`, to post its statuses; every other permission it has is read. It runs only for `staging` ->
 `main` from this repository, checks out the default branch, never the pull request, and runs the script from there. Its
 workflow file comes from the merge commit of the pull request, whose head `staging` holds only reviewed changes.
 
@@ -418,7 +419,8 @@ request is merged:
 4. Close the old release pull request `develop` -> `main`; it fails "Release source branch" and is replaced by
    `develop` -> `staging`.
 5. Branch rule of `main`: also require the status "release gate" (section "Test and review protocol"); the item
-   statuses `release gate / <item>` are information and need not be required.
+   statuses `release gate / <item>` are information and need not be required. Never require the job of
+   `release-gate-main.yml` or that workflow: it ends green while the gate is pending.
 
 Reviews follow [REVIEW.md](REVIEW.md).
 
@@ -718,68 +720,65 @@ security review end or are recorded after the push, so the run of the push is no
 whoever merges re-runs the newest run of the gate (Re-run jobs on the pull request). The same holds when a run fell away, or
 when a row was renewed or a record changed after a run.
 
-A run judges the head of its pull request from the current state, posts the statuses there and then ends by that state:
-it succeeds only when `release gate` holds, fails on a `failure`, and while the gate is `pending` cancels its own
-run (the only Actions write of the gate), so the required check shows `cancelled`, never success; if the cancel fails or
-has not landed within 120 s, the job fails. The runs of every release pull request share one concurrency group, so they
+A run judges the head of its pull request from the current state, posts the statuses there and then ends: it fails on a
+`failure` and succeeds when `release gate` holds. While the gate is `pending` it ends normally as well, at once and
+without a wait, and its log names the open items: no check failed, so the pull request shows no red one. A green job is
+therefore no verdict. The verdict is the commit status `release gate`, which stays `pending` until every item holds, and
+of the gate only that status may be required on `main`: never the job `verdict`, and never a ruleset "Require workflows
+to pass" with this file, which would let a pending head through. The runs of every release pull request share one concurrency group, so they
 post in order: a run in progress is never cancelled, and the newest waiting run decides. A run whose pull request is
 closed or has another head by now fails before it posts anything, so its re-run never replaces a newer status. A status description is at most 140 printable ASCII characters. The open pull requests into
 `main` at that head come from the API (a status belongs to the commit, so the worst state of them counts), so a re-run judges the state of its own moment.
 
 A pull request cannot change what judges it: the job checks out only the default branch and runs its script, reads the
 head through the API as data and runs no pull request code. The workflow file itself is the one of the pull request's
-merge commit, whose head can only be `staging`, where every change was reviewed; as a required workflow (below) GitHub
-takes it from the default branch as well.
+merge commit, whose head can only be `staging`, where every change was reviewed.
 
 Limits:
 
 - The app's rows: the gate follows the list of DFXswiss/app and the names in its `scripts/test-runs/runs.json`. When the
   app renames either, the item is a `failure` until `scripts/heavy-runs/app-e2e.js` follows it.
-- Forged statuses and the run of the gate: any account that can push a branch of this repository can add a workflow that
+- Forged statuses: any account that can push a branch of this repository can add a workflow that
   posts a status `release gate` with the source GitHub Actions, the same source as the gate's; requiring the
-  status with the expected source "GitHub Actions" does not tell them apart. So the verdict lives in a job, not only in
-  the status: on the release pull request's own `pull_request` events into `main` (opened, synchronize, reopened; head
-  `staging` of this repository, any author) the job `verdict` succeeds only when `release gate` holds for the head and
-  the head it judged for that pull request is the event's head (`github.event.pull_request.head.sha`); it fails on a
-  `failure` or a mismatch and cancels its run while the gate is `pending`. Release pull
-  requests are exempt from the Review 1 hold (section "CI start rule", point 5), so this run is allowed before any
-  review; no other pull request gets it. The ruleset "Require workflows to pass" of `main`, pinned to
-  `.github/workflows/release-gate-main.yml` of the default branch, is a required admin setting: GitHub then runs that
-  file, from the default branch, as a required workflow of the release pull request, and a workflow added on a branch
-  cannot stand in for it. What remains:
-  - The run of the push is normally `pending` and cancels itself (check `cancelled`, which blocks the merge like a
-    failure), until the person who merges re-runs it (above). A re-run judges the same head anew.
+  status with the expected source "GitHub Actions" does not tell them apart, and as long as the gate posts from
+  that source, no setting of `main` does:
+  - What is given up: a job that never ended green while the gate was `pending` could be required through the ruleset
+    "Require workflows to pass", pinned to this file, and a workflow of a branch could not stand in for that run. Now
+    the job ends green while the gate is `pending`, so such a rule would let a pending head merge and must not be used.
+    An admin removes it where it is set. The gain is that a red run of the gate always has a cause to look at: a real
+    failure, a closed pull request, a moved head or a run that could not judge or post.
+  - What stays: the required status keeps every head out of `main` on which the gate is `pending`, failed or never ran,
+    as long as nobody forges it. A real failure also turns the job red.
+  - What stands against a forged status is the person who merges. Right before the merge they re-run the newest run of
+    `release-gate-main.yml` on the release pull request, which posts the real state over a forged one, and read in its
+    log that the release gate holds on exactly this head. The green mark of that run proves nothing, and neither does
+    the link of a status, which is free text of whoever posts it.
+- The run of the gate:
+  - Release pull requests are exempt from the Review 1 hold (section "CI start rule", point 5), so this run is allowed
+    before any review; no other pull request gets it.
   - There may be no run at all. The release pull request is opened by `auto-release-pr.yaml` with
     `GITHUB_TOKEN`, and GitHub starts no workflow for an event that `GITHUB_TOKEN` caused, also not for a push made with
     it: the first head of a release pull request, and every head the bot pushed, has no `pull_request` run of the
-    required gate workflow and nothing to re-run. A person then first creates an event on the current head: close the
-    pull request and reopen it (event `reopened`), or bring a new head to `staging` themselves (event `synchronize`).
-    Only `opened`, `synchronize` and `reopened` start the gate and a ruleset-required workflow. Once the
+    gate, so no status `release gate`, and nothing to re-run. A person then first creates an event on the current head:
+    close the pull request and reopen it (event `reopened`), or bring a new head to `staging` themselves (event `synchronize`).
+    Only `opened`, `synchronize` and `reopened` start the gate. Once the
     records are in, the person re-runs that run, or closes and reopens the pull request once more.
-  - Inside a run, the job never ends green without a verdict: the release pull request `staging` -> `main` that was
-    closed after the event, or whose head moved after the event, fails the job. But for every other pull request into
-    `main` (another head branch, a fork) the job of the gate is skipped by its condition, and a skipped required workflow
-    counts as passed. The existing source-branch workflow does not close this: `release-source-branch.yml` also runs
-    its job only for the release pull requests (job-level `if`) and fails only for a case variant of a release branch,
-    so it is skipped there as well and cannot be pinned as a second required workflow. Such a pull request is held only
-    by the commit statuses `Release source branch` and `Release PR from the bot` (posted failing by
-    `release-pr-status.yml`) and by the person who merges, and those statuses can be forged like every status. Closing
-    the gap needs an owner decision under the CI start rule: a fail-closed run of a few seconds on every pull request
-    into `main` (a required workflow whose job has no job condition and fails for any head but this repository's
-    `staging`). Unverified and dangerous: a branch at the release head's SHA, opened as a pull request into `main`,
-    gets a skipped (and so green) run of the required workflow on that SHA; if GitHub matches required runs by SHA and
-    workflow path, that run satisfies the release pull request's requirement and bypasses the verdict job. The same
-    owner decision would close this as well.
+  - A release pull request `staging` -> `main` that was closed after the event, or whose head moved after the event,
+    fails the job and gets no status from it.
+  - For every other pull request into `main` (another head branch, a fork) the job is skipped by its condition, which
+    GitHub counts as passed. That is one more reason never to require the job or its workflow. The gate posts no status
+    on such a head, so the required status is missing and blocks the merge, and `release-pr-status.yml` posts
+    `Release source branch` and `Release PR from the bot` as failing there. A pull request whose head is the very
+    commit of the release head shares the statuses of that commit. All of these statuses can be forged like every
+    status.
   - The run is a snapshot, and so is the status it posted. A later `fail` or blocked record, a deleted record, or a row
     that grew too old changes neither. The person who merges re-runs the gate after any later record or run, and when
     the last run is no longer recent.
-  - The required workflow is the default branch's file: a change of it on `develop` changes the verdict, so a change of
-    this workflow or of `scripts/release-gate-main.sh` needs a person's review, as every workflow change does.
-  - Where the ruleset is unavailable, the gate does not hold against a forged status: only the status and the person
-    who merges stand between a forged success and the merge.
+  - The script is the default branch's: a change of it on `develop` changes the verdict at once, so a change of
+    `release-gate-main.yml` or of `scripts/release-gate-main.sh` needs a person's review, as every workflow change does.
   - Before the gate's first status on a new head the required status is missing, which blocks the merge as well.
-  - A release pull request that was open before `staging` got this version of the workflow file runs the older file, which
-    may not post statuses, with the newer script: its run fails. Bring `develop` to `staging` first.
+  - The workflow file is the one of `staging`, so a change of it acts on the release pull request only once `develop` is
+    brought to `staging`. Until then the older file runs with the newer script.
 - Until an admin requires `release gate` on `main`, the status is information only. The former status
   `Release gate (main)` is no longer posted; an admin replaces it by `release gate` in the branch rule of `main` in the
   same step, so the rule never requires a status nobody posts (that would block every merge into `main`, never open
@@ -1361,9 +1360,10 @@ list `WALLET_FEATURES` of `src/config/wallet-features.ts`, each `true` or `false
 [docs/sync-migration-plan.md](docs/sync-migration-plan.md)). Feature switches live only in these files; no environment
 variable sets one (README.md, "Wallet families"; the Bitcoin sync is the exception named in point 5 below). Secrets
 and connection settings stay in environment variables. A new switch is a key of `EnvironmentConfig` or of one of its
-sections, and all four files set it. The section `walletLifetimes` holds no switch but two settings in whole seconds, the
-lifetimes of short-lived challenges (`src/config/wallet-lifetimes.ts`; README.md, "Configuration"); Staging and
-Production set them alike too, and only on `loc` an environment variable may set one, so a test sees one expire.
+sections, and all four files set it. The section `walletLifetimes` holds no switch but three settings in whole seconds, the
+lifetimes of two short-lived challenges and of a prepared payment of a key set (`src/config/wallet-lifetimes.ts`;
+README.md, "Configuration"); Staging and Production set them alike too, and only on `loc` an environment variable may set
+one, so a test sees one expire.
 
 Equal feature configuration does not make Staging equal to Production in every respect: networks and connections
 differ outside these files, for example the Electrum servers. The Bitcoin networks themselves are the same on every
@@ -1377,7 +1377,7 @@ How this repository implements the chapter
 and where it stands:
 
 1. One versioned file per environment (`dev`, `stg`, `prd`, and `loc` for local runs and tests) holds only non-secret
-   boolean switches and the two lifetimes above; secrets and connection settings stay in environment variables. Met.
+   boolean switches and the three lifetimes above; secrets and connection settings stay in environment variables. Met.
 2. The key set is a type over one list of features, so a missing or extra key fails the build; a test checks that every
    file has exactly the keys and only booleans (seconds for the lifetimes), and that an unknown environment name is refused. Met:
    `Record<WalletFamily, boolean>` over `WALLET_FAMILIES`, `Record<WalletFeature, boolean>` over `WALLET_FEATURES`, and

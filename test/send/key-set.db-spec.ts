@@ -522,6 +522,10 @@ describe.each(['prf', 'password'])('a key set of an account with seed protection
       await funded(OTHER);
       const open = await prepare((await view(OTHER)).id, {}, OTHER);
       await owner.query(`DELETE FROM "account_wallet_binding"`);
+      // Its view lists what stands in the way of its removal.
+      const unproven = await view(OTHER);
+      expect(unproven).toMatchObject({ bound: false, spendable: 0, prepared: [{ preparedId: open.preparedId }] });
+      expect(await code(ultra.removeDescriptor(OTHER, REGTEST, unproven.id))).toBe('WalletPaymentPending');
       const { id } = await bind(ACCOUNT);
       expect(await code(submit(open, OTHER))).toBe('PrepareExpired');
       await ultra.removeDescriptor(ACCOUNT, REGTEST, id);

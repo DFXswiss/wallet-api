@@ -62,6 +62,7 @@ import { PriceQuoteSimulated1799460000000 } from '../migrations/1799460000000-Pr
 import { DeviceAccounts1799470000000 } from '../migrations/1799470000000-DeviceAccounts';
 import { WatchedAddressLookup1799480000000 } from '../migrations/1799480000000-WatchedAddressLookup';
 import { AssetIdentity1799490000000 } from '../migrations/1799490000000-AssetIdentity';
+import { WalletContacts1799492160000 } from '../migrations/1799492160000-WalletContacts';
 import { KeySets1799500000000 } from '../migrations/1799500000000-KeySets';
 
 /** Every migration, in order. The data source of the migration CLI and the tests use this list. */
@@ -130,5 +131,6 @@ export const WALLET_MIGRATIONS = [
   DeviceAccounts1799470000000,
   WatchedAddressLookup1799480000000,
   AssetIdentity1799490000000,
+  WalletContacts1799492160000,
   KeySets1799500000000,
 ];

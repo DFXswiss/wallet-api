@@ -74,6 +74,9 @@ export type NewWatchedAddress = {
   keySet?: { keyId: string; publicKeys: readonly string[] };
 };
 
+/** The descriptor `$1` as a run read it: not removed since, with the next indexes `$2` and `$3`. */
+const AS_READ = `d."id" = $1 AND d."removed_at" IS NULL AND d."next_receive_index" = $2 AND d."next_change_index" = $3`;
+
 export type StoredTransaction = { rawHex: string; vsize: number };
 
 export type TransactionRow = {
@@ -274,10 +277,25 @@ export class BitcoinStore {
    * An address of a key set gets the id of the key set and its public keys, and belongs to no account of its own (the key
    * set can move). It is linked whoever owns it: only a payment of the key set makes an owner of such an address, and a
    * proof of the key set takes the place of all of them.
+   *
+   * `from` are the next indexes the caller read. Nothing is written once they are others or the descriptor was removed: a
+   * key set removed and registered again meanwhile is scanned from its first address, which the next run does.
    */
-  async addDerived(descriptorId: string, rows: readonly NewWatchedAddress[], next: [number, number]): Promise<void> {
+  async addDerived(
+    descriptorId: string,
+    rows: readonly NewWatchedAddress[],
+    from: readonly [number, number],
+    next: readonly [number, number],
+  ): Promise<void> {
     await this.db.transaction(async (tx) => {
       await tx.query(LOCK_DESCRIPTOR_LINKS_SHARED, [descriptorId]);
+      const current = await tx.query(`SELECT 1 FROM "btc_wallet_descriptor" d WHERE ${AS_READ} FOR NO KEY UPDATE`, [
+        descriptorId,
+        ...from,
+      ]);
+      if (current.length === 0) {
+        return;
+      }
       for (const row of rows) {
         await tx.query(
           `INSERT INTO "btc_watched_address" ("blockchain", "address", "wallet_account_id", "descriptor_id", "chain",
@@ -319,12 +337,13 @@ export class BitcoinStore {
     });
   }
 
-  async markDescriptorScanned(descriptorId: string): Promise<void> {
+  /** Ends the scan of a descriptor that still has the next indexes `from` and was not removed ({@link addDerived}). */
+  async markDescriptorScanned(descriptorId: string, from: readonly [number, number]): Promise<void> {
     await this.db.query(
-      `UPDATE "btc_wallet_descriptor" SET "scanned_at" = now(), "last_error" = NULL,
+      `UPDATE "btc_wallet_descriptor" d SET "scanned_at" = now(), "last_error" = NULL,
          "first_scanned_at" = COALESCE("first_scanned_at", now())
-       WHERE "id" = $1`,
-      [descriptorId],
+       WHERE ${AS_READ}`,
+      [descriptorId, ...from],
     );
   }
 
