@@ -449,6 +449,21 @@ export class SparkSyncStore {
   }
 
   /**
+   * Whether something of the account is open that only a sync finishes: a payment stored as pending, or a send whose
+   * publish has no certain outcome (`settleSends`).
+   */
+  async unsettled(accountId: string): Promise<boolean> {
+    const rows = await this.db.query(
+      `SELECT 1 AS "open" WHERE EXISTS (
+         SELECT 1 FROM "spark_payment" WHERE "wallet_account_id" = $1 AND "status" = 'pending')
+       OR EXISTS (
+         SELECT 1 FROM "spark_send_request" WHERE "wallet_account_id" = $1 AND "status" IN ('publishing', 'unknown'))`,
+      [accountId],
+    );
+    return rows.length > 0;
+  }
+
+  /**
    * Closes what can no longer go on: prepared or signed packages past their lifetime (`expired`; a signed one was not
    * claimed for its publish in time), and receive and send requests that no open wallet took up within
    * `requestTimeoutMs` (`failed`, `no-session`), also while their session is live and the wallet waits for an instance
