@@ -95,6 +95,7 @@ export const DEPLOY: Record<string, string[]> = {
   'wallet-api-dev.yml': ['build-and-push', 'promote'],
   'wallet-api-stg.yml': ['build-and-push', 'promote'],
   'wallet-api-prd.yml': ['build-and-push', 'promote'],
+  'breez-lnurl-image.yml': ['check', 'key', 'build', 'publish'],
 };
 // The workflows the Hub of agent.dfx.swiss replaced (ADR-871 of DFXswiss/agent, phase 3): none of them comes back, and
 // no workflow follows the runs of their names.
@@ -112,6 +113,7 @@ export const NON_CANCELLING: Record<string, Record<string, GroupPin>> = {
   'wallet-api-dev.yml': { promote: 'wallet-api-image-beta' },
   'wallet-api-stg.yml': { promote: 'wallet-api-image-stg' },
   'wallet-api-prd.yml': { promote: 'wallet-api-image-latest' },
+  'breez-lnurl-image.yml': { workflow: 'breez-lnurl-image-${{ github.ref }}' },
   // one sweep group; a signal completion that did not run its job gets a group of its own
   'release-pr-status.yml': { workflow: STATUS_GROUP },
   // one group of the release pull request; a start with nothing to do gets a group of its own
@@ -280,11 +282,13 @@ const HEAVY_WORKFLOW_USE = /(?:wallet-api-heavy|full-stack-e2e)\.ya?ml/;
 // The tools of a build or a test, which a control job never calls.
 const BUILD_TOOL = /(?:^|[\s;&|(`])(?:npm|npx|node|yarn|pnpm|make|docker)(?=\s|$)/m;
 const BUILD_ACTION = /^(?:actions\/setup-node|docker\/|docker:\/\/)/;
-// Docker in deploy jobs: build-and-push builds and pushes the image; promote only retags it.
+// Docker in deploy jobs: build-and-push builds and pushes the image; promote only retags it. The breez-lnurl image is
+// built in `build` and pushed and signed, never built, in `publish`.
 export const DOCKER_JOBS: Record<string, Record<string, 'build' | 'retag'>> = {
   'wallet-api-dev.yml': { 'build-and-push': 'build', promote: 'retag' },
   'wallet-api-stg.yml': { 'build-and-push': 'build', promote: 'retag' },
   'wallet-api-prd.yml': { 'build-and-push': 'build', promote: 'retag' },
+  'breez-lnurl-image.yml': { build: 'build', publish: 'retag' },
 };
 
 /** Whether a job is skipped by its condition and so takes no runner. */
@@ -757,6 +761,10 @@ export const TRIGGER_PINS: Record<string, Mapping> = {
   'wallet-api-dev.yml': { push: { branches: ['develop'] }, workflow_dispatch: null },
   'wallet-api-stg.yml': { push: { branches: ['staging'] }, workflow_dispatch: null },
   'wallet-api-prd.yml': { push: { branches: ['main'] }, workflow_dispatch: null },
+  'breez-lnurl-image.yml': {
+    push: { branches: ['develop'], paths: ['docker/breez-lnurl/**', '.github/workflows/breez-lnurl-image.yml'] },
+    workflow_dispatch: null,
+  },
 };
 
 /** A value with the keys of every mapping sorted, so the hash depends on the content, not on comments or key order. */

@@ -10,4 +10,5 @@
 | [DEV deploy](../.github/workflows/wallet-api-dev.yml)                   | —          | —          | push                     | 01:11   |
 | [STG deploy](../.github/workflows/wallet-api-stg.yml)                   | —          | push       | —                        | 00:46   |
 | [PRD deploy](../.github/workflows/wallet-api-prd.yml)                   | push       | —          | —                        | 00:40   |
+| [Breez LNURL image](../.github/workflows/breez-lnurl-image.yml)         | —          | —          | push                     | —       |
 | [Cancel light](../.github/workflows/cancel-light-wallet-api-ci.yml)     | —          | —          | —                        | —       |
