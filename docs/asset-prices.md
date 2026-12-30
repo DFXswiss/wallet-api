@@ -2,7 +2,8 @@
 
 Every asset listed for prices has one price model: the current price and a price history in CHF, EUR and USD, per asset
 and never per network. The same routes answer the price and the chart with its change for every asset, Bitcoin included.
-A third route answers what the signed-in account holds of an asset, summed over all networks. This is a base feature: it has no feature switch and does not depend on `walletFamilies.evm`.
+A third route answers what the signed-in account holds of an asset, summed over all networks. This is a base feature: it
+has no feature switch and does not depend on `walletFamilies.evm`.
 
 The rule of [architecture-rule.md](architecture-rule.md) holds: the routes read the database only, and only the sync
 service asks a price source.
