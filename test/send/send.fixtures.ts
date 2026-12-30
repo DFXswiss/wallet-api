@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { MAX_PAYMENT_VERSIONS, PREPARE_RETENTION_MS } from '../../src/bitcoin/bitcoin-limits';
 import type { BitcoinSale } from '../../src/bitcoin/bitcoin-sale';
-import { BitcoinSendService, SubmitTiming } from '../../src/bitcoin/bitcoin-send.service';
+import { BitcoinSendService } from '../../src/bitcoin/bitcoin-send.service';
 import {
   BitcoinSendStore,
   CancelCandidate,
@@ -959,7 +959,6 @@ class MemorySpendTransaction {
 
 export type SendSetup = {
   environment?: string;
-  timing?: SubmitTiming;
   features?: WalletFeatures;
   prices?: PriceValueService;
   confirmations?: TransactionConfirmations;
@@ -975,7 +974,6 @@ export function sendSetup(options: SendSetup = {}) {
   const service = new BitcoinSendService(
     config,
     store as unknown as BitcoinSendStore,
-    options.timing ?? { waitMs: 200, pollMs: 10 },
     options.features,
     options.prices,
     options.confirmations,

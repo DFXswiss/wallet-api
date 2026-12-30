@@ -2425,13 +2425,15 @@ The service does not send the transaction itself (docs/architecture-rule.md). In
 wallet account the owner of every input address that has no owner yet (the account presented a transaction validly
 signed by their keys; that this is not always a proof of holding them is in `POST prepare`, "What remains"), writes the signed transaction to the outbox `btc_outgoing_transaction` (status
 `queued`), marks the prepared payment submitted, and notifies the sync service, which sends it with Electrum `blockchain.transaction.broadcast` through DFX's own
-electrs to its node. The request then waits up to 5 seconds on the database for the first result:
+electrs to its node. The request does not wait for that: it answers with the status the payment has once it is stored,
+so a submit that queues the payment answers 202 `queued`. Its result shows in `outgoing` of `POST account` (the live
+account events announce the change), and a repeated submit, or a submit of the `prepareId` alone, answers it:
 
+- 202 `{ txid, prepareId, status: "queued", alreadySubmitted }`: stored, the node has not taken it yet. The sync service
+  sends it at once; when it is busy, cannot reach electrs, or the node does not answer, it keeps trying, with growing
+  pauses up to 5 minutes, for 24 hours. Nothing has to be sent again.
 - 200 `{ txid, prepareId, status: "broadcast", alreadySubmitted }`: the node took the transaction (or already had it);
   `status` is `confirmed` once it is in a block.
-- 202 `{ txid, prepareId, status: "queued", alreadySubmitted }`: not sent yet (the sync service is busy, cannot reach
-  electrs, or the node did not answer). The sync service keeps trying, with growing pauses up to 5 minutes, for 24
-  hours; follow the status in `outgoing` of `POST account`.
 - 422 `BroadcastRejected`: the node refused the transaction (for example, its inputs were spent elsewhere, or the fee
   is too low); the reason is in `outgoing`. Prepare a new payment; its inputs are free again.
 - 502 `BroadcastFailed`: the transaction could not be sent within 24 hours.

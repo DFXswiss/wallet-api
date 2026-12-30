@@ -77,7 +77,7 @@ describe('DFX Ultra (Postgres, role wallet_api)', () => {
       api,
       new UltraStore(api),
       send,
-      new BitcoinSendService(config(environment), send, { waitMs: 50, pollMs: 10 }),
+      new BitcoinSendService(config(environment), send),
     );
 
   beforeAll(async () => {
@@ -493,7 +493,7 @@ describe('DFX Ultra (Postgres, role wallet_api)', () => {
 
     it('releases an Ultra prepared payment with the cancel of the Bitcoin routes, like a single-key one', async () => {
       await owner.query(`DELETE FROM "bitcoin_prepared_payment" WHERE "psbt" = 'x'`);
-      const cancel = new BitcoinSendService(config('loc'), send, { waitMs: 50, pollMs: 10 });
+      const cancel = new BitcoinSendService(config('loc'), send);
       const prepared = await ultra.prepare(ACCOUNT, REGTEST, prepareDto({ amount: '1000' }));
       const signed = cosign(cosign(prepared.psbt, a), c);
       // The submit of the Bitcoin routes does not find an Ultra payment: by its id alone it neither answers nor ends it.
@@ -565,14 +565,13 @@ describe('DFX Ultra (Postgres, role wallet_api)', () => {
         [ACCOUNT, confirmed.credentialId],
       );
       const check = jest.fn(async () => confirmed);
-      const timing = { waitMs: 50, pollMs: 10 };
       const withFeature = (confirmations?: TransactionConfirmations) =>
         new UltraService(
           config('loc'),
           api,
           new UltraStore(api),
           send,
-          new BitcoinSendService(config('loc'), send, timing, features, undefined, confirmations),
+          new BitcoinSendService(config('loc'), send, features, undefined, confirmations),
         );
       const prepared = await ultra.prepare(ACCOUNT, REGTEST, prepareDto({ amount: '1000' }));
       const dto = { preparedId: prepared.preparedId, psbt: cosign(cosign(prepared.psbt, a), b) };
@@ -682,14 +681,7 @@ describe('DFX Ultra (Postgres, role wallet_api)', () => {
           [ACCOUNT, registered.credentialId, registered.publicKey],
         );
         const confirmations = new TransactionConfirmations(features, passkeys);
-        const sendService = new BitcoinSendService(
-          config('loc'),
-          send,
-          { waitMs: 50, pollMs: 10 },
-          features,
-          undefined,
-          confirmations,
-        );
+        const sendService = new BitcoinSendService(config('loc'), send, features, undefined, confirmations);
         const service = new UltraService(config('loc'), api, new UltraStore(api), send, sendService);
         const prepared = await service.prepare(ACCOUNT, REGTEST, prepareDto({ amount: '1000' }));
 

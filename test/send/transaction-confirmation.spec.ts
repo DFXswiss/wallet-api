@@ -753,7 +753,6 @@ describe('a send service without the check', () => {
     const service = new BitcoinSendService(
       isolatedConfig({ ENVIRONMENT: 'loc' }),
       store as unknown as BitcoinSendStore,
-      { waitMs: 50, pollMs: 5 },
       featuresWith({ transactionPasskeyConfirmation: true }),
     );
     store.fund(100_000, 'a');
@@ -1072,7 +1071,6 @@ describe('the check of a confirmation after a refusal', () => {
     const service = new BitcoinSendService(
       isolatedConfig({ ENVIRONMENT: 'loc' }),
       store as unknown as BitcoinSendStore,
-      { waitMs: 50, pollMs: 5 },
       featuresWith({ transactionPasskeyConfirmation: true }),
       undefined,
       check as unknown as TransactionConfirmations,

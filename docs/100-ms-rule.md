@@ -116,16 +116,6 @@ Measured 2026-12-17 on `develop` (b1b46a3) in the full-stack harness of DFXswiss
 staff member opened every page of the app: the app called only `GET /v1/wallet/config`, which answered in 6.1 to
 6.7 ms in the browser through front-api.
 
-- Known violations: `POST /v1/wallet/bitcoin/:blockchain/submit` waits inside the request for the broadcaster, up to
-  `DEFAULT_SUBMIT_TIMING.waitMs` (5,000 ms), for every payment; with the wait set to 300 ms and no broadcaster it took
-  307.0 to 313.8 ms for an ordinary payment, and 5.0 to 6.7 ms with the wait set to 0
-  (`test/send/bitcoin-speed-up-volume.db-spec.ts` on `e32b3b5`, 300,000 rows per table). No pull request repairs it
-  yet: issue #248.
-- Known violations: `POST /v1/wallet/ultra/:blockchain/submit` waits inside the request for the broadcaster of the sync
-  service in the same way (`BitcoinSendService.waitForResult`), for every payment. It took 5,014.3 ms on 2026-12-24
-  (`scripts/response-times/measure.js`, a new database, a work VM of 1 core, no sync service running). This figure
-  shows an outage of the sync service, when the request waits its full 5,000 ms and answers 202 `queued`; the time with
-  the service running is not measured. No pull request repairs it yet.
 - Known violations: `POST /v1/wallet/bitcoin/:blockchain/account` writes on every request (`requestWatchedAddresses`
   in `src/bitcoin/chain/chain.store.ts` sets `last_requested_at`), so its COMMIT waits for the WAL flush; with
   `bitcoinSpeedUp` off one request took 137.1 ms, its COMMIT 123.1 ms with 12 ticks of iowait, once in 70 baseline
@@ -281,6 +271,23 @@ staff member opened every page of the app: the app called only `GET /v1/wallet/c
   addresses with 5 outputs each 131.9 to 184.9 ms and 80.7 to 106.9 ms. The rest is the size of the answer, up to 75 ms
   of it the main thread. An answer in pages, or without the outputs, is a change of the contract with the app. No pull
   request repairs it yet.
+- Known violations: `POST /v1/wallet/ultra/:blockchain/submit` of a payment with 200 inputs, the most a payment has, took
+  627.3 to 1,316.4 ms in 15 of 15 runs; with 1 input it took 8.2 to 19.1 ms
+  (`test/send/bitcoin-speed-up-volume.db-spec.ts`, test runs tr-f33ca8484cfd, tr-8435ae41cb3a and tr-020892f3d6ef,
+  300,000 rows per table, a test VM of 1 core shared by the app, the test and Postgres). The cause is the PSBT library
+  validating public keys: in a CPU profile of one more request (tr-020892f3d6ef) the main thread was busy for 941.5 ms,
+  664.4 ms of it (71 %) in `validatePubkey` of `@scure/btc-signer`, which it calls for the keys of every input each time
+  it decodes, updates or encodes the PSBT; the check of the two signatures per input took 66.8 ms (7 %).
+  `combineMultisigPsbts` took 711.3 ms, `finalizeMultisigPayment` 182.6 ms (`src/bitcoin/ultra/ultra-psbt.ts`). In the
+  slowest run of tr-020892f3d6ef (1,277.2 ms) the main thread ran for 795.7 ms and waited 478.1 ms for the one core,
+  on which the test's process ran for 420.6 ms. The slowest statement of all runs took 14.4 ms. The repair has to
+  validate each key of a payment once, or to combine and finalize without decoding and encoding the PSBT again for each
+  step; faster signature checks alone would not do. Missing: a measurement of `combine`, which goes through the same
+  `combineMultisigPsbts`. No pull request repairs it yet.
+- Measured: `POST /v1/wallet/bitcoin/:blockchain/submit` of a payment with 200 inputs, the most a payment has, took 69.9
+  to 84.5 ms in 10 runs, and 8.2 to 17.0 ms with 1 input (same test, runs tr-8435ae41cb3a and tr-020892f3d6ef, the
+  switch `transactionPasskeyConfirmation` off, so without the check of a confirmation). In a CPU profile of one more
+  request with 200 inputs the check of the signatures took 45.9 ms of 65.1 ms.
 - Known violations: `GET /v1/wallet/spark/send/:id` of a prepared send with a package of 256 KiB (half the largest a
   signature may cover) took up to 268.1 ms without a query (p95 63.0 ms, p99 160.7 ms, 200 requests) and up to 289.5 ms
   when it answers at once with `waitSeconds` and `knownStatus` (p99 261.4 ms), timed in the app from `request` to
