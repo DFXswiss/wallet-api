@@ -2,6 +2,7 @@ import { DataSource } from 'typeorm';
 import { API_ROLE } from '../../src/database/database-roles';
 import { WalletFamilies } from '../../src/config/wallet-families';
 import { WalletFeatures } from '../../src/config/wallet-features';
+import { holdingsByAsset } from '../../src/portfolio/portfolio-holdings';
 import { PortfolioService } from '../../src/portfolio/portfolio.service';
 import { PortfolioStore as ApiPortfolioStore } from '../../src/portfolio/portfolio.store';
 import { SyncDatabase } from '../../src/sync/database';
@@ -9,6 +10,7 @@ import { bitcoinHoldings } from '../../src/sync/portfolio/bitcoin-portfolio-sour
 import { PORTFOLIO_BATCH, portfolioJob, readPortfolioSyncConfig } from '../../src/sync/portfolio/portfolio.module';
 import { sparkHoldings } from '../../src/sync/spark/spark-portfolio-source';
 import { withSwitches } from '../environment-switches.fixtures';
+import { fixtureAccountKeySql } from '../sync/support/chain-fixtures';
 import { freshSchema, syncDatabase, testDatabaseUrl } from '../sync/support/database';
 import { MemoryLogger } from '../sync/support/fakes';
 import { featuresWith } from '../wallet-features.fixtures';
@@ -91,8 +93,8 @@ describe('the Spark wallet in the portfolio', () => {
       [account, id, direction, method, status, amount, fee, at(time)],
     );
 
-  async function run(spark: boolean, now = NOW) {
-    const config = { intervalMs: 30_000, batch: PORTFOLIO_BATCH, blockchains: [], spark };
+  async function run(spark: boolean, now = NOW, blockchains: string[] = []) {
+    const config = { intervalMs: 30_000, batch: PORTFOLIO_BATCH, blockchains, spark };
     await portfolioJob(
       db,
       config,
@@ -234,6 +236,149 @@ describe('the Spark wallet in the portfolio', () => {
     });
     // Without the family the stored wallets are not the account's wallets as the route counts them.
     await expect(service(false).portfolio(A, 'chf', NOW * 1000)).resolves.toMatchObject({ state: 'syncing' });
+  });
+
+  // One asset held on several networks (README.md, "GET portfolio", `holdings`): the registry states which entries are
+  // the same asset, and the route sums them.
+  describe('summed by asset over the networks', () => {
+    const families = new WalletFamilies({ bitcoin: true, spark: true, evm: false });
+    const portfolio = () =>
+      new PortfolioService(
+        new ApiPortfolioStore(api),
+        featuresWith({ portfolioHistory: true }) as WalletFeatures,
+        families,
+        allNetworksOn(families),
+      ).portfolio(A, 'chf', NOW * 1000);
+
+    /** A Bitcoin wallet of A with one address; not known to the portfolio while its descriptor is not `scanned`. */
+    async function bitcoin(sats: number, scanned = true) {
+      await source.query(
+        `INSERT INTO "btc_chain_tip" ("blockchain", "height", "hash", "node_height", "synced_at")
+         VALUES ('Bitcoin', 200, $1, 200, $2)`,
+        ['ab'.repeat(32), at(NOW)],
+      );
+      const [descriptor] = await source.query(
+        `INSERT INTO "btc_wallet_descriptor" ("blockchain", "wallet_account_id", "descriptor", "account_key", "scanned_at")
+         VALUES ('Bitcoin', $1, $2, ${fixtureAccountKeySql('$2')}, $3) RETURNING "id"`,
+        [A, 'wpkh(by-asset)', scanned ? at(NOW) : null],
+      );
+      await source.query(
+        `INSERT INTO "btc_watched_address" ("blockchain", "address", "descriptor_id", "chain", "derivation_index",
+           "status", "synced_at", "confirmed_balance")
+         VALUES ('Bitcoin', 'bc1qbyasset', $1, 0, 0, 'synced', $2, $3)`,
+        [descriptor.id, at(NOW), sats],
+      );
+    }
+
+    const part = (assetId: string, sourceName: string, balance: string | null, value: number | null) => ({
+      assetId,
+      source: sourceName,
+      balance,
+      value,
+      state: balance === null ? 'syncing' : 'synced',
+      testValue: false,
+    });
+    const btc = { asset: 'BTC', symbol: 'BTC', name: 'Bitcoin', decimals: 8, testValue: false };
+
+    beforeEach(() =>
+      source.query(
+        'TRUNCATE "btc_address_transaction", "btc_watched_address", "btc_wallet_descriptor", "btc_chain_tip" CASCADE',
+      ),
+    );
+
+    it('answers BTC on Bitcoin and on Spark as one holding, beside the unchanged entries and total', async () => {
+      await bitcoin(150000);
+      await state(A, 21000);
+      await run(true, NOW, ['Bitcoin']);
+      const parts = [part('Bitcoin:BTC', 'chain', '150000', 75), part('Spark:BTC', 'spark', '21000', 10.5)];
+      expect(await portfolio()).toMatchObject({
+        state: 'synced',
+        total: 85.5,
+        assets: parts,
+        holdings: [{ ...btc, balance: '171000', value: 85.5, state: 'synced', parts }],
+      });
+    });
+
+    it('answers no sum while one side is not known, and keeps the known side in its parts', async () => {
+      await bitcoin(150000, false);
+      await state(A, 21000);
+      await run(true, NOW, ['Bitcoin']);
+      const parts = [part('Bitcoin:BTC', 'chain', null, null), part('Spark:BTC', 'spark', '21000', 10.5)];
+      expect(await portfolio()).toMatchObject({
+        state: 'syncing',
+        total: null,
+        assets: parts,
+        holdings: [{ ...btc, balance: null, value: null, state: 'syncing', parts }],
+      });
+    });
+
+    it('counts a side that is empty as zero', async () => {
+      await bitcoin(150000);
+      await state(A, 0);
+      await run(true, NOW, ['Bitcoin']);
+      const { holdings: summed } = await portfolio();
+      expect(summed).toEqual([
+        {
+          ...btc,
+          balance: '150000',
+          value: 75,
+          state: 'synced',
+          parts: [part('Bitcoin:BTC', 'chain', '150000', 75), part('Spark:BTC', 'spark', '0', 0)],
+        },
+      ]);
+    });
+
+    it('never adds the sats of a Spark test network to real BTC', async () => {
+      await bitcoin(150000);
+      await state(A, 21000);
+      await run(true, NOW, ['Bitcoin']);
+      // As the sync service stores it while SPARK_NETWORK is not mainnet (spark-portfolio-source.ts).
+      await source.query(`UPDATE "portfolio_holding" SET "test_value" = true WHERE "asset_id" = 'Spark:BTC'`);
+      const { holdings: summed } = await portfolio();
+      expect(summed.map(({ asset, balance, testValue }) => [asset, balance, testValue])).toEqual([
+        ['BTC', '150000', false],
+        ['test:BTC', '21000', true],
+      ]);
+    });
+
+    it('sums an asset with other decimals per network without loss, and not one of a similar name', async () => {
+      await source.query(`INSERT INTO "wallet_network" ("id", "name", "family", "testnet", "sort_order")
+        VALUES ('Testchain', 'Testchain', 'evm', false, 99)`);
+      await source.query(`INSERT INTO "wallet_asset_identity" ("id", "symbol", "name", "testnet", "sort_order")
+        VALUES ('TUSD', 'TUSD', 'Test Dollar', false, 90), ('TUSD.e', 'TUSD.e', 'Bridged Test Dollar', false, 91)`);
+      try {
+        await source.query(`INSERT INTO "wallet_asset"
+          ("id", "network_id", "symbol", "name", "decimals", "type", "contract_address", "send", "receive", "sort_order",
+           "asset")
+          VALUES ('Ethereum:TUSD', 'Ethereum', 'TUSD', 'Test Dollar', 6, 'token', '0xa1', false, false, 90, 'TUSD'),
+            ('Testchain:TUSD', 'Testchain', 'TUSD', 'Test Dollar', 18, 'token', '0xa2', false, false, 91, 'TUSD'),
+            ('Testchain:TUSD.e', 'Testchain', 'TUSD.e', 'Bridged', 6, 'token', '0xa3', false, false, 92, 'TUSD.e')`);
+        await source.query(`INSERT INTO "portfolio_account" VALUES ($1, 'w', 'i', now(), now(), now(), 4, 4, 4)`, [A]);
+        await source.query(
+          `INSERT INTO "portfolio_holding" VALUES
+             ($1, 'Ethereum:TUSD', 'chain', 'synced', 1500000, false, 1.5, 1.5, 1.5, 6, NULL),
+             ($1, 'Testchain:TUSD', 'chain', 'synced', 500000000000000001, false, 0.5, 0.5, 0.5, 18, NULL),
+             ($1, 'Testchain:TUSD.e', 'chain', 'synced', 2000000, false, 2, 2, 2, 6, NULL)`,
+          [A],
+        );
+        const rows = await new ApiPortfolioStore(api).holdings(A, 'chf');
+        const summed = holdingsByAsset(rows).map(({ asset, decimals, balance, value, parts }) => [
+          asset,
+          decimals,
+          balance,
+          value,
+          parts.map(({ assetId }) => assetId),
+        ]);
+        expect(summed).toEqual([
+          ['TUSD', 18, '2000000000000000001', 2, ['Ethereum:TUSD', 'Testchain:TUSD']],
+          ['TUSD.e', 6, '2000000', 2, ['Testchain:TUSD.e']],
+        ]);
+      } finally {
+        await source.query(`DELETE FROM "wallet_asset" WHERE "asset" IN ('TUSD', 'TUSD.e')`);
+        await source.query(`DELETE FROM "wallet_asset_identity" WHERE "id" IN ('TUSD', 'TUSD.e')`);
+        await source.query(`DELETE FROM "wallet_network" WHERE "id" = 'Testchain'`);
+      }
+    });
   });
 
   // The test sets the switch of the environment file itself (CONTRIBUTING.md, "Switch changes").

@@ -1,4 +1,5 @@
 import { ExchangeRoute } from './exchange-quote';
+import { FlowStep } from './flow-steps';
 import { SavingsAction } from './savings';
 
 /**
@@ -20,6 +21,8 @@ export const RISKS = [
   'rateChanges',
   /** Interest is paid only while the equity of dEURO covers it; what it does not cover is lost. */
   'interestNotCovered',
+  /** Interest is withdrawn as a fixed amount; if less interest is left by then, the rest is taken from the savings. */
+  'fixedWithdrawal',
   /** Smart contracts, without a deposit guarantee. */
   'smartContract',
 ] as const;
@@ -34,9 +37,15 @@ export const EXCHANGE_RISKS: Readonly<Record<ExchangeRoute, readonly Risk[]>> = 
   wfpsToZchf: ['exchangeFee', 'priceMoves', 'holdingTime', 'holdingTimeReset', 'systemLosses', 'smartContract'],
 };
 
-export const SAVINGS_RISKS: Readonly<Record<SavingsAction, readonly Risk[]>> = {
+const SAVINGS_RISKS: Readonly<Record<SavingsAction, readonly Risk[]>> = {
   deposit: ['rateChanges', 'interestNotCovered', 'smartContract'],
   withdraw: ['interestNotCovered'],
   collect: ['interestNotCovered'],
   reinvest: ['rateChanges', 'interestNotCovered', 'smartContract'],
 };
+
+/** The risks of a savings action with these steps (`savingsSteps`). */
+export function savingsRisks(action: SavingsAction, steps: readonly FlowStep[]): readonly Risk[] {
+  const risks = SAVINGS_RISKS[action];
+  return steps.some((step) => step.kind === 'collect') ? [...risks, 'fixedWithdrawal'] : risks;
+}

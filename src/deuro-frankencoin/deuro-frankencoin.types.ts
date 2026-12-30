@@ -4,9 +4,9 @@ import { PendingRateChange, SavingsAction, SavingsVersion } from './savings';
 import { FlowView } from './transaction-flow';
 
 /**
- * The answers of the routes of the feature. Every amount is a decimal string in the smallest unit of its token (18
- * decimals), every time is ISO 8601 in UTC, and every value is from the database as of `readAt`, the block time the
- * sync service read it at.
+ * The shapes of the requests and answers of the feature. An amount is a decimal string in the smallest unit of its token
+ * (18 decimals), and a time is ISO 8601 in UTC. `readAt` is the block time of the contract state an answer is computed
+ * from.
  */
 export type TokenAmount = string;
 
