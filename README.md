@@ -3786,7 +3786,8 @@ addresses, and extended public keys; several wallets per account). The kinds:
   first sync for the account); the wallet list, `POST account`, and `POST balance-history` add the missing
   ones, for a watch-only one as far as the account's 1000 requested addresses allow. It registers no descriptor
   (`POST descriptor`): a watch-only key reserves nothing, so any number of accounts may watch the same key, nobody learns that another account
-  holds it, and its holder registers and spends it as before.
+  holds it, and its holder registers and spends it as before. An address of the key another wallet of the account holds
+  stays with that wallet; the service stores it for this one, so no later request derives it again.
 - `address`: 1 to 50 addresses of any standard type, watch-only.
 
 The rule of the imported seeds applies to private keys as well (CONTRIBUTING.md, section "Seeds: device-encrypted

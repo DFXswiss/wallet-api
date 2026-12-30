@@ -39,6 +39,9 @@ request of its own, on the order of a person, that changes only the switch line 
   lookup by `btc_watched_address.key_id`. The id of a key set is a hash of its `account_key` (`multisigKeyId`). The
   account of the binding owns every address of the key set, now and later, ahead of whoever asked for one, registered the
   key set without a proof or submitted a payment from one before; a removal ends the ownership with the binding.
+  A move ends the open payments of the previous account for good: their expiry is stored, so no later removal, move, or
+  registration makes one valid again. Where that account also watches an address of the key set in a wallet of its own,
+  it goes on watching that address (`keepSingleAddresses`).
 - **Locks.** A registration with proofs and a removal take the account's prepare lock and the spend lock of the
   blockchain first, then the lock of the key set and the one of the account's descriptors, so no payment is prepared or
   queued while the key set changes hands.

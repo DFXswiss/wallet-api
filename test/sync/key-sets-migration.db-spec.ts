@@ -26,6 +26,7 @@ const present = async (source: DataSource) =>
             'IDX_btc_watched_address_multisig_free', 'IDX_btc_utxo_key_spent')) AS "indexes",
          (SELECT count(*)::int FROM pg_trigger WHERE "tgname" LIKE 'multisig_address_%') AS "triggers",
          (SELECT count(*)::int FROM pg_proc WHERE "proname" = 'multisig_address_waiting') AS "functions",
+         (SELECT count(*)::int FROM pg_tables WHERE "tablename" = 'account_wallet_held_address') AS "tables",
          (SELECT array_agg("conname"::text ORDER BY "conname") FROM pg_constraint
           WHERE "conrelid" = 'account_wallet_binding'::regclass) AS "constraints"`,
     )
@@ -111,6 +112,25 @@ describe('migration KeySets1799490000000', () => {
     expect(await mayDelete(source, SYNC_ROLE, 'btc_wallet_descriptor')).toBe(true);
   });
 
+  it('lets wallet_api alone keep the addresses another wallet holds, and drops them with their wallet', async () => {
+    const may = async (role: string) =>
+      (
+        await source.query(
+          `SELECT has_table_privilege($1, 'account_wallet_held_address', 'SELECT') AS "read",
+             has_table_privilege($1, 'account_wallet_held_address', 'INSERT') AS "add"`,
+          [role],
+        )
+      )[0];
+    expect(await may(API_ROLE)).toEqual({ read: true, add: true });
+    expect(await may(SYNC_ROLE)).toEqual({ read: false, add: false });
+    const hold = (publicKey: string) =>
+      source.query(`INSERT INTO "account_wallet_held_address" VALUES ($1, 0, 3, 'held', $2)`, [WALLET, publicKey]);
+    await expect(hold('ab')).rejects.toThrow('CHK_account_wallet_held_address_public_key');
+    await hold(`02${'ab'.repeat(32)}`);
+    await source.query(`DELETE FROM "account_wallet" WHERE "id" = $1`, [WALLET]);
+    expect(await source.query(`SELECT 1 FROM "account_wallet_held_address"`)).toEqual([]);
+  });
+
   it('binds a key to one wallet or one key set, and ends the binding with it', async () => {
     const [first, second] = [await keySet(), await keySet([4, 5, 6])];
     await expect(bind(null, null)).rejects.toThrow('CHK_account_wallet_binding_one');
@@ -187,6 +207,7 @@ describe('migration KeySets1799490000000', () => {
         indexes: 0,
         triggers: 0,
         functions: 0,
+        tables: 0,
         constraints: ['FK_account_wallet_binding_wallet', 'PK_account_wallet_binding', 'UQ_account_wallet_binding_key'],
       });
       expect(await source.query(`SELECT "wallet_id", "key_id" FROM "account_wallet_binding"`)).toEqual([
@@ -202,7 +223,7 @@ describe('migration KeySets1799490000000', () => {
       await runner.release();
     }
     expect(await present(source)).toEqual(before);
-    expect(before).toMatchObject({ columns: 5, indexes: 3, triggers: 2, functions: 1 });
+    expect(before).toMatchObject({ columns: 5, indexes: 3, triggers: 2, functions: 1, tables: 1 });
     // The first scan of a key set stored before ended when it was scanned; its addresses wait for their keys and belong
     // to no account that asked for them.
     expect(

@@ -10,7 +10,6 @@ import {
   CHAIN_DESCRIPTOR_KEY_ADVISORY_LOCK,
   MULTISIG_DESCRIPTOR_PREFIX,
 } from '../chain/chain.store';
-import { boundElsewhere } from '../chain/device-account';
 import { ProofChallenge, createProofChallenge, proofNonce, useProofChallenge } from '../chain/key-proof';
 import { spendLockedTransaction } from '../spend-lock';
 
@@ -70,12 +69,6 @@ const DESCRIPTOR_COLUMNS = `d."id", d."wallet_account_id" AS "walletAccountId", 
 const OUTGOING_COLUMNS = `"txid", "prepare_id" AS "prepareId", "status", "attempts", "last_error" AS "lastError",
   "amount", "fee", "destination", "created_at" AS "createdAt", "broadcast_at" AS "broadcastAt",
   "confirmed_at" AS "confirmedAt", "block_height" AS "blockHeight"`;
-
-const LIVE = `("expires_at" > clock_timestamp() AND NOT ${boundElsewhere(
-  '"bitcoin_prepared_payment"."blockchain"',
-  '"bitcoin_prepared_payment"."wallet_account_id"',
-  '"bitcoin_prepared_payment"."inputs"',
-)})`;
 
 /**
  * The database side of the DFX Ultra routes (README, "DFX Ultra"): the registration of a key set in
@@ -173,7 +166,7 @@ export class UltraStore {
       const taken = stored?.walletAccountId ? stored : undefined;
       const { id } = taken ?? (await this.insertDescriptor(manager, blockchain, walletAccountId, keySet));
       if (taken) {
-        await this.takeOver(manager, taken, walletAccountId, keySet);
+        await this.takeOver(manager, blockchain, taken, walletAccountId, keySet);
       }
       await manager.query(
         `INSERT INTO "account_wallet_binding" ("descriptor_id", "wallet_account_id", "blockchain", "key_id")
@@ -186,9 +179,13 @@ export class UltraStore {
     });
   }
 
-  /** The stored key set becomes the account's, with the text of its request; what the earlier account prepared ends. */
+  /**
+   * The stored key set becomes the account's, with the text of its request. What the earlier account prepared ends for
+   * good, and a single address it watches as a wallet of its own stays watched.
+   */
   private async takeOver(
     manager: EntityManager,
+    blockchain: string,
     taken: UltraDescriptorRow,
     walletAccountId: string,
     keySet: KeySet,
@@ -207,6 +204,7 @@ export class UltraStore {
            AND "expires_at" > now()`,
         [taken.walletAccountId, taken.id],
       );
+      await this.keepSingleAddresses(manager, blockchain, taken.walletAccountId, taken.id);
     }
     if (!taken.bound) {
       await this.dropOwners(manager, taken.id);
@@ -241,21 +239,7 @@ export class UltraStore {
       if (pending) {
         return 'payment-pending';
       }
-      // A single address of the key set the account watches as a wallet of its own had no request while the account's own
-      // descriptor derived it: it gets one as of its last sync, so it stays watched and visible.
-      await manager.query(LOCK_ACCOUNT_REQUESTS, [blockchain, walletAccountId]);
-      await manager.query(
-        `INSERT INTO "btc_address_request" ("blockchain", "wallet_account_id", "address", "first_requested_at",
-           "last_requested_at")
-         SELECT w."blockchain", $2::uuid, w."address", COALESCE(w."synced_at", now()), now()
-         FROM "account_wallet_address" f
-         JOIN "btc_watched_address" w ON w."blockchain" = f."blockchain" AND w."address" = f."address"
-         WHERE f."wallet_account_id" = $2::uuid AND f."blockchain" = $3 AND f."chain" IS NULL
-           AND w."descriptor_id" = $1
-         ORDER BY w."address"
-         ON CONFLICT ("blockchain", "wallet_account_id", "address") DO NOTHING`,
-        [id, walletAccountId, blockchain],
-      );
+      await this.keepSingleAddresses(manager, blockchain, walletAccountId, id);
       // TypeORM answers a DELETE on Postgres as [rows, count]. A bound key set has no other owners.
       const [, unbound]: [unknown[], number] = await manager.query(
         `DELETE FROM "account_wallet_binding" WHERE "descriptor_id" = $1`,
@@ -270,6 +254,32 @@ export class UltraStore {
       );
       return true;
     });
+  }
+
+  /**
+   * A single address of the key set the account watches as a wallet of its own had no request while the account's own
+   * descriptor derived it: it gets one as of its last sync, so it stays watched and visible once the key set leaves the
+   * account.
+   */
+  private async keepSingleAddresses(
+    manager: EntityManager,
+    blockchain: string,
+    walletAccountId: string,
+    id: string,
+  ): Promise<void> {
+    await manager.query(LOCK_ACCOUNT_REQUESTS, [blockchain, walletAccountId]);
+    await manager.query(
+      `INSERT INTO "btc_address_request" ("blockchain", "wallet_account_id", "address", "first_requested_at",
+         "last_requested_at")
+       SELECT w."blockchain", $2::uuid, w."address", COALESCE(w."synced_at", now()), now()
+       FROM "account_wallet_address" f
+       JOIN "btc_watched_address" w ON w."blockchain" = f."blockchain" AND w."address" = f."address"
+       WHERE f."wallet_account_id" = $2::uuid AND f."blockchain" = $3 AND f."chain" IS NULL
+         AND w."descriptor_id" = $1
+       ORDER BY w."address"
+       ON CONFLICT ("blockchain", "wallet_account_id", "address") DO NOTHING`,
+      [id, walletAccountId, blockchain],
+    );
   }
 
   /** Takes the locks of a registration and answers the stored key set, whoever holds it; a removed one has no account. */
@@ -431,11 +441,14 @@ export class UltraStore {
     );
   }
 
-  /** The account's prepared payment of a key set, with its stored PSBT. */
+  /**
+   * The account's prepared payment of a key set, with its stored PSBT. `live` is what is stored and nothing else: a move
+   * writes the end of the payments it releases ({@link takeOver}), so no later change of the binding brings one back.
+   */
   async findPrepared(id: string, walletAccountId: string, blockchain: string): Promise<UltraPreparedRow | undefined> {
     const [row] = await this.dataSource.query(
       `SELECT "id", "wallet_account_id" AS "walletAccountId", "multisig_descriptor_id" AS "multisigDescriptorId",
-         "txid", "psbt", "inputs", "outputs", "submitted_at" AS "submittedAt", ${LIVE} AS "live"
+         "txid", "psbt", "inputs", "outputs", "submitted_at" AS "submittedAt", "expires_at" > clock_timestamp() AS "live"
        FROM "bitcoin_prepared_payment"
        WHERE "id" = $1 AND "wallet_account_id" = $2 AND "blockchain" = $3 AND "multisig_descriptor_id" IS NOT NULL`,
       [id, walletAccountId, blockchain],

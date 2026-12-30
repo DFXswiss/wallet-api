@@ -1609,7 +1609,7 @@ describe('the device account (Postgres, role wallet_api)', () => {
       expect(await receive(id)).toBe(0);
     });
 
-    it('derives each address once per request, also where other wallets of the account hold them', async () => {
+    it('derives each address once, also where other wallets of the account hold them', async () => {
       const held = Array.from({ length: 60 }, (_v, index) => deviceAddress(0, index));
       await holding(ACCOUNT, ...held.slice(0, 50));
       await holding(ACCOUNT, ...held.slice(50), deviceAddress(1, 3));
@@ -1645,10 +1645,15 @@ describe('the device account (Postgres, role wallet_api)', () => {
         ['POST balance-history', () => balances.balanceHistory(ACCOUNT, REGTEST, history)],
         ['the top-up of POST prepare', () => new BitcoinSendStore(api).deviceState(ACCOUNT, id, DESTINATION)],
       ];
-      const lacking = [...indexes(0, 60), '1/3'].sort();
+      // What the other wallets hold is stored with the wallet. A proof derives the key it checks.
       for (const [name, request] of requests) {
-        expect([name, await derived(request)]).toEqual([name, lacking]);
+        expect([name, await derived(request)]).toEqual([name, name === 'POST device' ? ['0/0'] : []]);
       }
+      const [{ count }] = await owner.query(
+        `SELECT count(*)::int AS "count" FROM "account_wallet_held_address" WHERE "wallet_id" = $1`,
+        [id],
+      );
+      expect(count).toBe(61);
       await syncPass();
       expect((await listed(id)).receive).toEqual({ index: 60, address: deviceAddress(0, 60) });
     });

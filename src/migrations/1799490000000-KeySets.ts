@@ -38,6 +38,8 @@ const API_DESCRIPTOR_COLUMNS = [
  *   it. A partial index on a column that changes this rarely keeps the update of a synced address as cheap as it is,
  *   and with it a payment finds an address that waits, and its first free change address, at the same cost whatever the
  *   number of addresses.
+ * - `account_wallet_held_address`: the derived addresses of an `xpub` wallet whose index another wallet of the account
+ *   holds. Such an address never fills the gap of the wallet, so without the row every request derives it again.
  *
  * `btc_watched_address.wallet_account_id` (the account that asked for the address first; the address goes with that
  * account) is null for the addresses of a key set, as the key set can move to another account.
@@ -114,9 +116,21 @@ export class KeySets1799490000000 implements MigrationInterface {
     await queryRunner.query(`CREATE TRIGGER "multisig_address_changed" BEFORE UPDATE ON "btc_watched_address"
       FOR EACH ROW WHEN (NEW."descriptor_id" IS DISTINCT FROM OLD."descriptor_id" OR OLD."multisig_waiting" IS NOT NULL)
       EXECUTE FUNCTION "multisig_address_waiting"()`);
+
+    await queryRunner.query(`CREATE TABLE "account_wallet_held_address" (
+      "wallet_id" uuid NOT NULL REFERENCES "account_wallet" ("id") ON DELETE CASCADE,
+      "chain" smallint NOT NULL,
+      "derivation_index" integer NOT NULL,
+      "address" text NOT NULL,
+      "public_key" text NOT NULL,
+      CONSTRAINT "PK_account_wallet_held_address" PRIMARY KEY ("wallet_id", "chain", "derivation_index"),
+      CONSTRAINT "CHK_account_wallet_held_address_public_key" CHECK ("public_key" ~ '^0[23][0-9a-f]{64}$')
+    )`);
+    await queryRunner.query(`GRANT SELECT, INSERT ON "account_wallet_held_address" TO "${API_ROLE}"`);
   }
 
   async down(queryRunner: QueryRunner): Promise<void> {
+    await queryRunner.query(`DROP TABLE "account_wallet_held_address"`);
     await queryRunner.query(`DROP TRIGGER "multisig_address_changed" ON "btc_watched_address"`);
     await queryRunner.query(`DROP TRIGGER "multisig_address_added" ON "btc_watched_address"`);
     await queryRunner.query(`DROP FUNCTION "multisig_address_waiting"()`);

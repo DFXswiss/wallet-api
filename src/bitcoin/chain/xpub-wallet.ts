@@ -64,12 +64,18 @@ async function visiblyUsed(
   return new Set(rows.map((row) => row.address));
 }
 
+/** What a request needs of an address of an `xpub` wallet. */
+type KnownAddress = Omit<DerivedAddress, 'script'>;
+
 /**
- * The addresses of one `xpub` wallet a request derived so far, by chain and index. An address another wallet of the
- * account holds never fills the gap, so every request derives it, and every step of a request that needs it takes it from
- * here. It lives as long as the request.
+ * The addresses of one `xpub` wallet a request derived or read so far, by chain and index. An address another wallet of
+ * the account holds never fills the gap, so every request needs it: the top-up that derived it stores it
+ * (`account_wallet_held_address`), later requests read it, and every step of a request takes it from here. It lives as
+ * long as the request.
  */
-export type DerivedAddresses = Map<string, DerivedAddress>;
+export type DerivedAddresses = Map<string, KnownAddress>;
+
+const derivedKey = (chain: number, index: number) => `${chain}/${index}`;
 
 /** `deriveAddress`, once per address of `derived`. */
 export function deriveOnce(
@@ -77,8 +83,8 @@ export function deriveOnce(
   descriptor: WalletDescriptor,
   chain: AddressChain,
   index: number,
-): DerivedAddress {
-  const key = `${chain}/${index}`;
+): KnownAddress {
+  const key = derivedKey(chain, index);
   const entry = derived.get(key) ?? deriveAddress(descriptor, chain, index);
   derived.set(key, entry);
   return entry;
@@ -89,10 +95,47 @@ export class RequestAddresses {
   private readonly wallets = new Map<string, DerivedAddresses>();
 
   of(walletId: string): DerivedAddresses {
-    const derived = this.wallets.get(walletId) ?? new Map<string, DerivedAddress>();
+    const derived = this.wallets.get(walletId) ?? new Map<string, KnownAddress>();
     this.wallets.set(walletId, derived);
     return derived;
   }
+}
+
+/** Adds the addresses of the wallet a top-up stored because another wallet of the account held them; answers their keys. */
+async function readHeldAddresses(runner: Queryable, walletId: string, derived: DerivedAddresses): Promise<Set<string>> {
+  const rows: { chain: AddressChain; index: number; address: string; publicKey: string }[] = await runner.query(
+    `SELECT "chain", "derivation_index" AS "index", "address", "public_key" AS "publicKey"
+     FROM "account_wallet_held_address" WHERE "wallet_id" = $1`,
+    [walletId],
+  );
+  for (const { chain, index, address, publicKey } of rows) {
+    derived.set(derivedKey(chain, index), { chain, index, address, publicKey: Buffer.from(publicKey, 'hex') });
+  }
+  return new Set(rows.map((row) => derivedKey(row.chain, row.index)));
+}
+
+/** Stores the addresses of the wallet another wallet of the account holds. */
+async function storeHeldAddresses(
+  runner: Queryable,
+  walletId: string,
+  addresses: readonly KnownAddress[],
+): Promise<void> {
+  if (addresses.length === 0) {
+    return;
+  }
+  await runner.query(
+    `INSERT INTO "account_wallet_held_address" ("wallet_id", "chain", "derivation_index", "address", "public_key")
+     SELECT $1, a."chain", a."index", a."address", a."key"
+     FROM unnest($2::smallint[], $3::int[], $4::text[], $5::text[]) AS a("chain", "index", "address", "key")
+     ON CONFLICT ("wallet_id", "chain", "derivation_index") DO NOTHING`,
+    [
+      walletId,
+      addresses.map((entry) => entry.chain),
+      addresses.map((entry) => entry.index),
+      addresses.map((entry) => entry.address),
+      addresses.map((entry) => Buffer.from(entry.publicKey).toString('hex')),
+    ],
+  );
 }
 
 /** The number of addresses a top-up added, or that a cap stopped it. */
@@ -105,7 +148,8 @@ export type TopUp = number | 'too-many-addresses';
  * New addresses are requested for the account (`requestWatchedAddresses`); answers `too-many-addresses` and adds
  * nothing when that would pass `cap` or the waiting-request cap (also as soon as more indexes are missing than `cap`),
  * else the number added. An address another wallet of the account holds is left to that wallet
- * and added by the next top-up after that wallet is deleted (every missing index up to the target is derived).
+ * and added by the next top-up after that wallet is deleted; until then it is stored for the later requests
+ * (`account_wallet_held_address`), so each missing index up to the target is derived once.
  * A wallet that is not an `xpub` wallet of the account adds nothing. The addresses of a bound device account are not
  * capped. Every derived address gets the id of its key (`btc_watched_address.key_id`), also one another wallet of the
  * account holds: the account a proof binds the key to owns it (`./device-account`). What it derives stays in
@@ -136,10 +180,11 @@ export async function topUpXpubWallet(
   // carry any origin path.
   const network = bitcoinNetwork(wallet.blockchain) as NonNullable<ReturnType<typeof bitcoinNetwork>>;
   const descriptor = parseWalletDescriptor(wallet.descriptor, network, DESCRIPTOR_SCRIPT_TYPES, { anyOrigin: true });
-  const derived: DerivedAddress[] = [];
+  const stored = await readHeldAddresses(runner, walletId, requestAddresses);
+  const derived: KnownAddress[] = [];
   for (const { chain, used: highestUsed, last } of gaps.filter((gap) => !gap.full)) {
     let used = highestUsed;
-    const missing: DerivedAddress[] = [];
+    const missing: KnownAddress[] = [];
     // Each index is derived and checked once: every round widens the window from where the last one ended.
     let next = 0;
     for (;;) {
@@ -187,6 +232,11 @@ export async function topUpXpubWallet(
   );
   const held = new Set(known.filter((row) => row.held).map((row) => row.address));
   const adding = derived.filter((entry) => !held.has(entry.address));
+  await storeHeldAddresses(
+    runner,
+    walletId,
+    derived.filter((entry) => held.has(entry.address) && !stored.has(derivedKey(entry.chain, entry.index))),
+  );
   // An address another wallet of the account holds is only requested again to give it its key, once.
   const asking = [
     ...adding.map((entry) => entry.address),
