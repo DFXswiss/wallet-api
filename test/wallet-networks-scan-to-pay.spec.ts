@@ -15,6 +15,7 @@ import { sparkSendRequestNetwork, storedSendNetwork } from '../src/spark/spark-n
 import { SparkService } from '../src/spark/spark.service';
 import type { AuthenticatedRequest } from '../src/auth/session.guard';
 import { p2wpkh, walletCode } from './bitcoin-fixtures';
+import { holdingRow } from './portfolio-rows.fixtures';
 import { VALID_SPARK_ADDRESS } from './spark-address.fixtures';
 import { BOLT11_TIMESTAMP, bolt11Invoice } from './spark/bolt11.fixtures';
 import { allFamiliesOn, launchFamilies } from './wallet-families.fixtures';
@@ -188,8 +189,8 @@ describe('the Spark wallet in portfolio and history by network', () => {
   it('answers the Spark wallet holding of the portfolio while either network is effective', async () => {
     const T = Date.parse('2026-12-21T12:00:00Z');
     const holdings = [
-      { assetId: 'Bitcoin:BTC', source: 'chain', state: 'synced', balance: '1', testValue: false, value: 10 },
-      { assetId: 'Spark:BTC', source: 'spark', state: 'synced', balance: '1', testValue: false, value: 2.5 },
+      holdingRow('Bitcoin:BTC', { balance: '1', value: 10 }),
+      holdingRow('Spark:BTC', { source: 'spark', balance: '1', value: 2.5 }),
     ];
     const store = {
       quoteSyncedAt: async () => new Date(T),
@@ -203,8 +204,12 @@ describe('the Spark wallet in portfolio and history by network', () => {
     const sparkOff = await portfolio(networksWith({ Spark: false })).portfolio('a', 'chf', T);
     expect(sparkOff.assets.map((asset) => asset.assetId)).toEqual(['Bitcoin:BTC', 'Spark:BTC']);
     expect(sparkOff.total).toBe(12.5);
+    expect(sparkOff.holdings).toEqual([expect.objectContaining({ asset: 'BTC', balance: '2', value: 12.5 })]);
     const bothOff = await portfolio(networksWith({ Spark: false, Lightning: false })).portfolio('a', 'chf', T);
     expect(bothOff.assets.map((asset) => asset.assetId)).toEqual(['Bitcoin:BTC']);
     expect(bothOff.total).toBe(10);
+    // A network that is not effective is left out of the sum as well, so it equals the total.
+    expect(bothOff.holdings).toEqual([expect.objectContaining({ asset: 'BTC', balance: '1', value: 10 })]);
+    expect(bothOff.holdings[0].parts).toEqual(bothOff.assets);
   });
 });
