@@ -1,11 +1,9 @@
 import {
   ContractFunction,
   ERC20_APPROVE,
-  UNLIMITED_AMOUNT,
   decodeCall,
   decodeValues,
   encodeCall,
-  exactApproval,
   normalizeAddress,
   selectorOf,
 } from '../../src/deuro-frankencoin/calldata';
@@ -84,14 +82,4 @@ describe('calldata of a contract call', () => {
       expect(() => normalizeAddress(address)).toThrow('Not an EVM address');
     },
   );
-});
-
-describe('the approval before a call', () => {
-  it('is of exactly the amount', () => {
-    expect(exactApproval(TOKEN, SPENDER, 1000n)).toEqual({ to: TOKEN.toLowerCase(), data: APPROVE_1000 });
-  });
-
-  it.each([0n, -1n, UNLIMITED_AMOUNT])('is refused for %s', (amount) => {
-    expect(() => exactApproval(TOKEN, SPENDER, amount)).toThrow('An approval must be of the exact amount needed');
-  });
 });

@@ -14,7 +14,7 @@
 // `1799231000000-EmailLogin`), of the Waystone regtest experiment (routes, live path, sync job of its node, migrations
 // `1799240000000-WaystoneRegtest` and `1799250000000-WaystoneSharedMode`), of the destination check (test/destination/),
 // of the LNURL lookups of scan to pay (routes in test/lnurl/, resolver in test/sync/lnurl/, migration
-// `1799400000000-LnurlLookup`), and of the
+// `1799400000000-LnurlLookup`), of the contact book (test/contacts/, migration `1799492160000-WalletContacts`), and of the
 // feature switches and
 // their guard (`test/wallet-features.spec.ts`), with 100 % coverage of these modules: `npm run test:sync`. It also runs
 // the passkey database tests (`test/passkey/`), which are not counted in its coverage. The `*.db-spec.ts` tests need a
@@ -90,6 +90,9 @@ module.exports = {
           // The settings of a wallet account (README, "Wallet settings").
           '<rootDir>/test/wallet-settings/**/*.spec.ts',
           '<rootDir>/test/wallet-settings/**/*.db-spec.ts',
+          // The contact book of a wallet account (README, "Contacts").
+          '<rootDir>/test/contacts/**/*.spec.ts',
+          '<rootDir>/test/contacts/**/*.db-spec.ts',
           // The live account events (README, "Live events"): the stream, its listener, and the triggers.
           '<rootDir>/test/live-events/**/*.spec.ts',
           '<rootDir>/test/live-events/**/*.db-spec.ts',
@@ -216,6 +219,9 @@ module.exports = {
     'src/migrations/1799170000000-WalletSettingsNames.ts',
     // The expert mode and the network mode of a wallet account.
     'src/migrations/1799284000000-WalletExpertNetworkMode.ts',
+    // The contact book of a wallet account.
+    'src/contacts/**/*.ts',
+    'src/migrations/1799492160000-WalletContacts.ts',
     // The opaque ids of the merged history (feature opaqueHistoryIds; the module is under src/dfx-history/).
     'src/migrations/1799172400000-OpaqueHistoryId.ts',
     // The live account events: the stream, its listener, and the triggers that notify.
