@@ -1,3 +1,4 @@
+import { WAYSTONE_RULES_VERSION } from '../../waystone/drafts';
 import type { Queryable } from '../database';
 import type { WaystoneUtxo } from './waystone-store';
 
@@ -21,7 +22,9 @@ export type StoredBlock = { height: number; hash: string };
 
 /**
  * The rows of the shared mode (migration `1799250000000-WaystoneSharedMode`), read and written by the sync service in
- * the one transaction of a run, which holds the advisory lock `WAYSTONE_SHARED_LOCK`.
+ * the one transaction of a run, which holds the advisory lock `WAYSTONE_SHARED_LOCK`. Every statement names the rules
+ * generation (docs/waystone-rules.md, "Generations"): the payments, blocks and outputs of an earlier chain are never
+ * queued, rolled back, submitted or removed by the chain of this one, whatever its heights.
  */
 export class WaystoneSharedStore {
   constructor(private readonly tx: Queryable) {}
@@ -37,23 +40,34 @@ export class WaystoneSharedStore {
   /** The highest scanned block, or undefined before the first scan. */
   async tip(): Promise<StoredBlock | undefined> {
     const [row] = await this.tx.query<StoredBlock>(
-      `SELECT "height", "hash" FROM "waystone_chain_block" ORDER BY "height" DESC LIMIT 1`,
+      `SELECT "height", "hash" FROM "waystone_chain_block" WHERE "rules_version" = $1 ORDER BY "height" DESC LIMIT 1`,
+      [WAYSTONE_RULES_VERSION],
     );
     return row;
   }
 
   /** The scanned blocks, highest first. */
   blocks(): Promise<StoredBlock[]> {
-    return this.tx.query<StoredBlock>(`SELECT "height", "hash" FROM "waystone_chain_block" ORDER BY "height" DESC`);
+    return this.tx.query<StoredBlock>(
+      `SELECT "height", "hash" FROM "waystone_chain_block" WHERE "rules_version" = $1 ORDER BY "height" DESC`,
+      [WAYSTONE_RULES_VERSION],
+    );
   }
 
   async addBlock(height: number, hash: string): Promise<void> {
-    await this.tx.query(`INSERT INTO "waystone_chain_block" ("height", "hash") VALUES ($1, $2)`, [height, hash]);
+    await this.tx.query(`INSERT INTO "waystone_chain_block" ("height", "hash", "rules_version") VALUES ($1, $2, $3)`, [
+      height,
+      hash,
+      WAYSTONE_RULES_VERSION,
+    ]);
   }
 
   /** Forgets the scanned blocks below `height`; their payments stay confirmed. */
   async pruneBelow(height: number): Promise<void> {
-    await this.tx.query(`DELETE FROM "waystone_chain_block" WHERE "height" < $1`, [height]);
+    await this.tx.query(`DELETE FROM "waystone_chain_block" WHERE "height" < $1 AND "rules_version" = $2`, [
+      height,
+      WAYSTONE_RULES_VERSION,
+    ]);
   }
 
   /**
@@ -61,12 +75,13 @@ export class WaystoneSharedStore {
    * ids of those payments.
    */
   async rollbackAbove(height: number): Promise<string[]> {
-    await this.tx.query(`DELETE FROM "waystone_chain_block" WHERE "height" > $1`, [height]);
-    await this.tx.query(`DELETE FROM "waystone_incoming" WHERE "height" > $1`, [height]);
+    const above = [height, WAYSTONE_RULES_VERSION];
+    await this.tx.query(`DELETE FROM "waystone_chain_block" WHERE "height" > $1 AND "rules_version" = $2`, above);
+    await this.tx.query(`DELETE FROM "waystone_incoming" WHERE "height" > $1 AND "rules_version" = $2`, above);
     const rows = await this.tx.query<{ id: string }>(
       `UPDATE "waystone_payment" SET "status" = 'queued', "block_hash" = NULL, "height" = NULL, "updated_at" = now()
-        WHERE "status" = 'confirmed' AND "height" > $1 RETURNING "id"`,
-      [height],
+        WHERE "status" = 'confirmed' AND "height" > $1 AND "rules_version" = $2 RETURNING "id"`,
+      above,
     );
     return rows.map((row) => row.id).sort();
   }
@@ -74,7 +89,8 @@ export class WaystoneSharedStore {
   /** The txids of every queued payment, with their ids. */
   async queuedTxids(): Promise<Map<string, string>> {
     const rows = await this.tx.query<{ id: string; txid: string }>(
-      `SELECT "id", "txid" FROM "waystone_payment" WHERE "status" = 'queued'`,
+      `SELECT "id", "txid" FROM "waystone_payment" WHERE "status" = 'queued' AND "rules_version" = $1`,
+      [WAYSTONE_RULES_VERSION],
     );
     return new Map(rows.map((row) => [row.txid, row.id]));
   }
@@ -82,7 +98,9 @@ export class WaystoneSharedStore {
   /** The lowest node height before a first submission of a queued payment, or null. */
   async earliestAttempt(): Promise<number | null> {
     const [row] = await this.tx.query<{ earliest: number | null }>(
-      `SELECT min("attempt_height") AS "earliest" FROM "waystone_payment" WHERE "status" = 'queued'`,
+      `SELECT min("attempt_height") AS "earliest" FROM "waystone_payment"
+        WHERE "status" = 'queued' AND "rules_version" = $1`,
+      [WAYSTONE_RULES_VERSION],
     );
     return row.earliest;
   }
@@ -95,8 +113,9 @@ export class WaystoneSharedStore {
   queuedPayments(): Promise<SharedPayment[]> {
     return this.tx.query<SharedPayment>(
       `SELECT "id", "txid", "signed_tx", "attempt_height", "submitted_at", "submit_count" FROM "waystone_payment"
-        WHERE "status" = 'queued' ORDER BY "queue_checked_at" NULLS FIRST, "created_at", "id" LIMIT $1`,
-      [SHARED_SUBMIT_BATCH],
+        WHERE "status" = 'queued' AND "rules_version" = $2
+        ORDER BY "queue_checked_at" NULLS FIRST, "created_at", "id" LIMIT $1`,
+      [SHARED_SUBMIT_BATCH, WAYSTONE_RULES_VERSION],
     );
   }
 
@@ -136,8 +155,8 @@ export class WaystoneSharedStore {
   async failQueuedFaucetRequests(reason: string): Promise<void> {
     await this.tx.query(
       `UPDATE "waystone_faucet_request" SET "status" = 'failed', "reason" = $1, "updated_at" = now()
-        WHERE "status" = 'queued'`,
-      [reason],
+        WHERE "status" = 'queued' AND "rules_version" = $2`,
+      [reason, WAYSTONE_RULES_VERSION],
     );
   }
 
@@ -151,27 +170,37 @@ export class WaystoneSharedStore {
     height: number;
   }): Promise<void> {
     await this.tx.query(
-      `INSERT INTO "waystone_incoming" ("txid", "vout", "script_pubkey", "amount_sats", "block_hash", "height")
-       VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT ("txid", "vout") DO NOTHING`,
-      [output.txid, output.vout, output.scriptPubKey, output.amountSats, output.blockHash, output.height],
+      `INSERT INTO "waystone_incoming" ("txid", "vout", "script_pubkey", "amount_sats", "block_hash", "height",
+         "rules_version")
+       VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT ("rules_version", "txid", "vout") DO NOTHING`,
+      [
+        output.txid,
+        output.vout,
+        output.scriptPubKey,
+        output.amountSats,
+        output.blockHash,
+        output.height,
+        WAYSTONE_RULES_VERSION,
+      ],
     );
   }
 
   async liveScripts(): Promise<string[]> {
     const rows = await this.tx.query<{ script_pubkey: string }>(
-      `SELECT DISTINCT "script_pubkey" FROM "waystone_live_address" ORDER BY "script_pubkey"`,
+      `SELECT DISTINCT "script_pubkey" FROM "waystone_live_address" WHERE "rules_version" = $1 ORDER BY "script_pubkey"`,
+      [WAYSTONE_RULES_VERSION],
     );
     return rows.map((row) => row.script_pubkey);
   }
 
   /** Replaces the stored UTXOs with the ones of the last scan (the node's best chain), in the run's transaction. */
   async replaceUtxos(utxos: readonly WaystoneUtxo[]): Promise<void> {
-    await this.tx.query(`DELETE FROM "waystone_utxo"`);
+    await this.tx.query(`DELETE FROM "waystone_utxo" WHERE "rules_version" = $1`, [WAYSTONE_RULES_VERSION]);
     for (const utxo of utxos) {
       await this.tx.query(
-        `INSERT INTO "waystone_utxo" ("txid", "vout", "script_pubkey", "amount_sats", "height", "coinbase")
-         VALUES ($1, $2, $3, $4, $5, $6)`,
-        [utxo.txid, utxo.vout, utxo.scriptPubKey, utxo.amountSats, utxo.height, utxo.coinbase],
+        `INSERT INTO "waystone_utxo" ("txid", "vout", "script_pubkey", "amount_sats", "height", "coinbase",
+           "rules_version") VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+        [utxo.txid, utxo.vout, utxo.scriptPubKey, utxo.amountSats, utxo.height, utxo.coinbase, WAYSTONE_RULES_VERSION],
       );
     }
   }

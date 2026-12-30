@@ -40,6 +40,9 @@ export class NodeRpcError extends Error {}
 /** The node could not be asked: no cookie, no connection, a timeout, or an answer that is no JSON-RPC answer. */
 export class NodeUnreachableError extends Error {}
 
+/** `getblockchaininfo`; only a node patched for the drafts names a rules version. */
+export type NodeInfo = { chain: string; blocks: number; waystone_rules_version?: unknown };
+
 export type NodeBlock = {
   hash: string;
   height: number;
@@ -103,7 +106,7 @@ export class WaystoneNodeClient {
     private readonly methods: readonly WaystoneNodeMethod[] = WAYSTONE_NODE_METHODS,
   ) {}
 
-  getBlockchainInfo(): Promise<{ chain: string; blocks: number; waystone_experimental?: unknown }> {
+  getBlockchainInfo(): Promise<NodeInfo> {
     return this.call('getblockchaininfo', []);
   }
 

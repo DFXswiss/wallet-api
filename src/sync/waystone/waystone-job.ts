@@ -1,8 +1,9 @@
 import { BURN_ADDRESS, p2mrScriptOfAddress } from '../../waystone/live/live-keys';
+import { WAYSTONE_GENESIS_HASH, WAYSTONE_RULES_VERSION } from '../../waystone/drafts';
 import { toHex } from '../../waystone/p2mr';
 import type { SyncJob } from '../job-runner';
 import type { SyncLogger } from '../logger';
-import { NodeRpcError, NodeUnreachableError, WaystoneNodeClient } from './waystone-node-client';
+import { NodeInfo, NodeRpcError, NodeUnreachableError, WaystoneNodeClient } from './waystone-node-client';
 import { QueuedFaucetRequest, QueuedPayment, WaystoneSyncStore } from './waystone-store';
 
 export const WAYSTONE_JOB = 'waystone.regtest';
@@ -12,12 +13,20 @@ export const FAUCET_MATURING_BLOCKS = 100;
 /** The reason of a faucet request whose coinbase pays nothing: regtest halves the subsidy every 150 blocks. */
 export const SUBSIDY_EXHAUSTED = 'subsidy exhausted, reset the regtest chain';
 
-/** The node fits only when it is a regtest node and the patched Waystone node of the experiment says so. */
-export function nodeMismatch(info: { chain: string; waystone_experimental?: unknown }): string | null {
+/**
+ * Why the node does not fit, or null: it must be a regtest node that enforces the rules of this service
+ * (`waystone_rules_version`), on the chain of this rules generation (its genesis block). The node of an earlier
+ * generation names no rules version. Asks for the genesis block only when the rest fits.
+ */
+export async function nodeMismatch(node: WaystoneNodeClient, info: NodeInfo): Promise<string | null> {
   if (info.chain !== 'regtest') {
     return `node chain is ${info.chain}, not regtest`;
   }
-  return info.waystone_experimental === true ? null : 'node is not the patched Waystone regtest node';
+  if (info.waystone_rules_version !== WAYSTONE_RULES_VERSION) {
+    return `node does not enforce Waystone rules version ${WAYSTONE_RULES_VERSION}`;
+  }
+  const genesis = await node.getBlockHash(0);
+  return genesis === WAYSTONE_GENESIS_HASH ? null : `node chain has the genesis block ${genesis}, another network`;
 }
 
 /** Sats of an amount in BTC as the node answers it (8 decimals). */
@@ -27,8 +36,7 @@ export function satsOf(btc: number): number {
 
 /**
  * The job of the Waystone regtest node (docs/sync-service.md, "Waystone regtest node"). Each run checks the node
- * (`getblockchaininfo`: chain `regtest` and `waystone_experimental` true, else the node is unavailable and nothing else
- * happens), pays the queued faucet requests, mines each queued payment alone into a block to the burn address with
+ * (`nodeMismatch`: else the node is unavailable and nothing else happens), pays the queued faucet requests, mines each queued payment alone into a block to the burn address with
  * `generateblock` (no mempool: the node's consensus judges it), scans the UTXOs of the live addresses with
  * `scantxoutset`, and records the state of the node. While the node cannot be reached, requests and payments stay
  * queued and the next run goes on where this one stopped:
@@ -180,7 +188,7 @@ export function waystoneJob(store: WaystoneSyncStore, node: WaystoneNodeClient, 
     run: async () => {
       try {
         const info = await node.getBlockchainInfo();
-        const mismatch = nodeMismatch(info);
+        const mismatch = await nodeMismatch(node, info);
         if (mismatch) {
           await unavailable(mismatch);
           return;

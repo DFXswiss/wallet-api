@@ -9,20 +9,20 @@ send bitcoin to an address of this experiment.
 These four commits are the only place of this repository that pins the drafts; `src/waystone/drafts.ts` holds the same
 commits for the code, and `test/waystone/drafts.spec.ts` compares the two.
 
-| Draft                                  | Repository           | Commit                                     | File                       |
-| -------------------------------------- | -------------------- | ------------------------------------------ | -------------------------- |
-| Waystone (P2MR)                        | BitcoinWaystone/bips | `e656aaba7c9838165a531de302e754f3c4307cac` | `bip-waystone.md`          |
-| Wayscript                              | BitcoinWaystone/bips | `411ae09456b249a0410ce0a06d2600cd4137f228` | `bip-wayscript.md`         |
-| Schnorr signatures for secp521r1       | BitcoinWaystone/bips | `32ad551193791e36c4aad572d3f42951129798d9` | `bip-schnorr-secp521r1.md` |
-| SHRINCS (BIP 363)                      | bitcoin/bips         | `19e39029f73ff8a1b096ec67798d8d9675955406` | `bip-0363.md`              |
+| Draft                            | Repository           | Commit                                     | File                       |
+| -------------------------------- | -------------------- | ------------------------------------------ | -------------------------- |
+| Waystone (P2MR)                  | BitcoinWaystone/bips | `e656aaba7c9838165a531de302e754f3c4307cac` | `bip-waystone.md`          |
+| Wayscript                        | BitcoinWaystone/bips | `411ae09456b249a0410ce0a06d2600cd4137f228` | `bip-wayscript.md`         |
+| Schnorr signatures for secp521r1 | BitcoinWaystone/bips | `32ad551193791e36c4aad572d3f42951129798d9` | `bip-schnorr-secp521r1.md` |
+| SHRINCS (BIP 363)                | bitcoin/bips         | `19e39029f73ff8a1b096ec67798d8d9675955406` | `bip-0363.md`              |
 
 ## Generations
 
-| Generation | Rules                                                                          | Chain                                                                                         |
-| ---------- | ------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------- |
-| 1          | demo keys with the flags 0xa1 and 0xa3                                         | regtest, genesis `0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206`           |
-| 2          | triple key with the flag 0xa7                                                  | the same chain                                                                                |
-| 3          | the drafts above; the network is called "DFX test network v3"                  | regtest, genesis `4afd0e6341011a3e8157a2d3f29bda85344e8e16a7037236317e07e515b6f87a`, HRP `bcrt` |
+| Generation | Rules                                                         | Chain                                                                                           |
+| ---------- | ------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| 1          | demo keys with the flags 0xa1 and 0xa3                        | regtest, genesis `0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206`             |
+| 2          | triple key with the flag 0xa7                                 | the same chain                                                                                  |
+| 3          | the drafts above; the network is called "DFX test network v3" | regtest, genesis `4afd0e6341011a3e8157a2d3f29bda85344e8e16a7037236317e07e515b6f87a`, HRP `bcrt` |
 
 The generation is `rulesVersion` in the answers and `rules_version` in the database. The rows of the first chain carry 2,
 also those of generation 1: the two shared one chain, and the key type tells them apart.
@@ -71,13 +71,13 @@ The budget of Wayscript is the serialized witness, 6130 bytes; the check costs 5
 `rulesVersion` 3 is from a service of an earlier generation, and a client of generation 3 treats Waystone as not
 available then. Errors carry their `code` as before and no `rulesVersion`.
 
-| Route          | Request (beside the session)                                                              | Answer 200 (beside `rulesVersion`)                                                                                         |
-| -------------- | ----------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| `POST address` | `rulesVersion: 3`, `keyType`, `publicKey`, `address`, `stableAddress`                     | `address`, `scriptPubKey`, `keyType`, `welcomeGrant`                                                                       |
-| `POST faucet`  | none                                                                                      | `requestId`, `status` (isolated mode only)                                                                                 |
-| `GET account`  | none                                                                                      | as before; every entry of `payments` and `faucet.requests`, and `welcomeGrant`, also carry `rulesVersion` (2 or 3)          |
-| `POST prepare` | `rulesVersion: 3`, `destination`, `amountSats`                                            | `prepareId`, `unsignedTx`, `prevouts`, `inputs`, `hashType` 1, `keyVersion` 67, `feeSats`, `changeSats`, `expiresAt`       |
-| `POST submit`  | `prepareId`, `signedTx`, `confirmation`                                                   | `paymentId`, `txid`, `status`                                                                                              |
+| Route          | Request (beside the session)                                          | Answer 200 (beside `rulesVersion`)                                                                                   |
+| -------------- | --------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `POST address` | `rulesVersion: 3`, `keyType`, `publicKey`, `address`, `stableAddress` | `address`, `scriptPubKey`, `keyType`, `welcomeGrant`                                                                 |
+| `POST faucet`  | none                                                                  | `requestId`, `status` (isolated mode only)                                                                           |
+| `GET account`  | none                                                                  | as before; every entry of `payments` and `faucet.requests`, and `welcomeGrant`, also carry `rulesVersion` (2 or 3)   |
+| `POST prepare` | `rulesVersion: 3`, `destination`, `amountSats`                        | `prepareId`, `unsignedTx`, `prevouts`, `inputs`, `hashType` 1, `keyVersion` 67, `feeSats`, `changeSats`, `expiresAt` |
+| `POST submit`  | `prepareId`, `signedTx`, `confirmation`                               | `paymentId`, `txid`, `status`                                                                                        |
 
 - `rulesVersion` of `address` and `prepare` is the JSON number 3. Without it, or with any other value of any type, the
   answer is 503 `WaystoneNodeUnavailable` and nothing changes. It is judged with the state of the node, so after the
@@ -105,8 +105,8 @@ available then. Errors carry their `code` as before and no `rulesVersion`.
 - The fee is unchanged: the virtual size at 1 sat/vB with a change output counted, at least 1000 sats (1670 sats for one
   input, 12685 sats for eight); the sizes of the witness are those of generation 2.
 
-| App          | Service      | What happens                                                                                               |
-| ------------ | ------------ | ---------------------------------------------------------------------------------------------------------- |
-| generation 3 | generation 3 | the live path, once the node of generation 3 runs; until then 503 `WaystoneNodeUnavailable`                |
-| generation 2 | generation 3 | `address` and `prepare` answer 503 `WaystoneNodeUnavailable`, which the app shows as "not available"       |
-| generation 3 | generation 2 | the answers carry no `rulesVersion`: "not available"; the older service ignores the field of the request   |
+| App          | Service      | What happens                                                                                             |
+| ------------ | ------------ | -------------------------------------------------------------------------------------------------------- |
+| generation 3 | generation 3 | the live path, once the node of generation 3 runs; until then 503 `WaystoneNodeUnavailable`              |
+| generation 2 | generation 3 | `address` and `prepare` answer 503 `WaystoneNodeUnavailable`, which the app shows as "not available"     |
+| generation 3 | generation 2 | the answers carry no `rulesVersion`: "not available"; the older service ignores the field of the request |

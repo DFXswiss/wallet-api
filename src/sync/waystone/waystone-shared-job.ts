@@ -54,7 +54,8 @@ class NodeGone extends Error {}
  * `getblockcount`, `getblockhash`, `getblock`, `scantxoutset`), and signed payments and welcome grants go to the
  * private submission queue of the network's block producer. Each run:
  *
- * 1. checks the node (`chain` `regtest` and `waystone_experimental` true, else unavailable and nothing else);
+ * 1. checks the node (`nodeMismatch`: `chain` `regtest`, the rules version and the genesis block of this rules
+ *    generation, else unavailable and nothing else);
  * 2. takes the advisory lock of the shared mode in its one database transaction (a second process skips the run);
  * 3. fails queued faucet requests (there is no faucet);
  * 4. follows the best chain: when the highest scanned block is no longer the node's block of its height, it walks
@@ -397,9 +398,9 @@ export function waystoneSharedJob(
     name: WAYSTONE_SHARED_JOB,
     intervalMs: WAYSTONE_INTERVAL_MS,
     run: async () => {
-      let info: { chain: string; blocks: number; waystone_experimental?: unknown };
+      let mismatch: string | null;
       try {
-        info = await node.getBlockchainInfo();
+        mismatch = await nodeMismatch(node, await node.getBlockchainInfo());
       } catch (error) {
         if (error instanceof NodeUnreachableError || error instanceof NodeRpcError) {
           await unavailable(error.message);
@@ -407,7 +408,6 @@ export function waystoneSharedJob(
         }
         throw error;
       }
-      const mismatch = nodeMismatch(info);
       if (mismatch) {
         await unavailable(mismatch);
         return;

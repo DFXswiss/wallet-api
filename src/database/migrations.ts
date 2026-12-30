@@ -63,6 +63,7 @@ import { WatchedAddressLookup1799480000000 } from '../migrations/1799480000000-W
 import { AssetIdentity1799490000000 } from '../migrations/1799490000000-AssetIdentity';
 import { WalletContacts1799492160000 } from '../migrations/1799492160000-WalletContacts';
 import { EvmAssets1799520000000 } from '../migrations/1799520000000-EvmAssets';
+import { WaystoneRulesVersion1799534000000 } from '../migrations/1799534000000-WaystoneRulesVersion';
 
 /** Every migration, in order. The data source of the migration CLI and the tests use this list. */
 export const WALLET_MIGRATIONS = [
@@ -131,4 +132,5 @@ export const WALLET_MIGRATIONS = [
   AssetIdentity1799490000000,
   WalletContacts1799492160000,
   EvmAssets1799520000000,
+  WaystoneRulesVersion1799534000000,
 ];

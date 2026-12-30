@@ -1,12 +1,9 @@
+import { WAYSTONE_RULES_VERSION } from '../../waystone/drafts';
 import type { Queryable } from '../database';
 import type { ReserveOutput, SignedGrant } from './waystone-grant-reserve';
 import { SHARED_SUBMIT_BATCH, SharedPayment } from './waystone-shared-store';
 
-/**
- * A pending grant: the stable live address of its registration, not signed yet. Since the migration
- * `1799280000000-WaystoneTripleKey` a pending grant goes only to a triple stable address, which is never replaced; the
- * grants pending before it were superseded (failed, never signed).
- */
+/** A pending grant: the stable live address of its registration, which is never replaced, not signed yet. */
 export type PendingGrant = { id: string; script_pubkey: string };
 
 /** The reason of a pending grant whose account was deleted before it was signed. */
@@ -15,7 +12,9 @@ export const GRANT_ACCOUNT_DELETED = 'the account was deleted before the grant w
 /**
  * The welcome grants of the shared mode (migration `1799270000000-WaystoneWelcomeGrant`), read and written by the sync
  * service in the one transaction of a run, which holds the advisory lock of the shared mode. Every write names the
- * status it leaves, so a row never moves twice or backwards by accident.
+ * status it leaves, so a row never moves twice or backwards by accident, and every read that chooses rows names the
+ * rules generation (docs/waystone-rules.md, "Generations"): a grant of an earlier chain is never signed, submitted or
+ * queued again. Only the hourly budget counts the grants of every generation.
  */
 export class WaystoneGrantStore {
   constructor(private readonly tx: Queryable) {}
@@ -24,8 +23,8 @@ export class WaystoneGrantStore {
   async failOrphans(): Promise<void> {
     await this.tx.query(
       `UPDATE "waystone_grant" SET "status" = 'failed', "reason" = $1, "updated_at" = now()
-        WHERE "status" = 'pending' AND "wallet_account_id" IS NULL`,
-      [GRANT_ACCOUNT_DELETED],
+        WHERE "status" = 'pending' AND "wallet_account_id" IS NULL AND "rules_version" = $2`,
+      [GRANT_ACCOUNT_DELETED, WAYSTONE_RULES_VERSION],
     );
   }
 
@@ -36,9 +35,10 @@ export class WaystoneGrantStore {
    */
   pending(limit: number): Promise<PendingGrant[]> {
     return this.tx.query<PendingGrant>(
-      `SELECT "id", "script_pubkey" FROM "waystone_grant" WHERE "status" = 'pending' AND "wallet_account_id" IS NOT NULL
+      `SELECT "id", "script_pubkey" FROM "waystone_grant"
+        WHERE "status" = 'pending' AND "wallet_account_id" IS NOT NULL AND "rules_version" = $2
         ORDER BY "created_at", "id" LIMIT $1 FOR UPDATE`,
-      [limit],
+      [limit, WAYSTONE_RULES_VERSION],
     );
   }
 
@@ -55,7 +55,8 @@ export class WaystoneGrantStore {
   async lockedOutpoints(): Promise<Set<string>> {
     const rows = await this.tx.query<{ txid: string; vout: number }>(
       `SELECT i."txid", i."vout" FROM "waystone_grant_input" i JOIN "waystone_grant" g ON g."id" = i."grant_id"
-        WHERE g."status" IN ('queued', 'confirmed')`,
+        WHERE g."status" IN ('queued', 'confirmed') AND g."rules_version" = $1`,
+      [WAYSTONE_RULES_VERSION],
     );
     return new Set(rows.map((row) => `${row.txid}:${row.vout}`));
   }
@@ -94,7 +95,8 @@ export class WaystoneGrantStore {
   /** The txids of every queued grant, with their ids. */
   async queuedTxids(): Promise<Map<string, string>> {
     const rows = await this.tx.query<{ id: string; txid: string }>(
-      `SELECT "id", "txid" FROM "waystone_grant" WHERE "status" = 'queued'`,
+      `SELECT "id", "txid" FROM "waystone_grant" WHERE "status" = 'queued' AND "rules_version" = $1`,
+      [WAYSTONE_RULES_VERSION],
     );
     return new Map(rows.map((row) => [row.txid, row.id]));
   }
@@ -102,7 +104,8 @@ export class WaystoneGrantStore {
   /** The lowest node height before a first submission of a queued grant, or null. */
   async earliestAttempt(): Promise<number | null> {
     const [row] = await this.tx.query<{ earliest: number | null }>(
-      `SELECT min("attempt_height") AS "earliest" FROM "waystone_grant" WHERE "status" = 'queued'`,
+      `SELECT min("attempt_height") AS "earliest" FROM "waystone_grant" WHERE "status" = 'queued' AND "rules_version" = $1`,
+      [WAYSTONE_RULES_VERSION],
     );
     return row.earliest;
   }
@@ -117,9 +120,9 @@ export class WaystoneGrantStore {
   queued(): Promise<SharedPayment[]> {
     return this.tx.query<SharedPayment>(
       `SELECT "id", "txid", "signed_tx", "attempt_height", "submitted_at", "submit_count" FROM "waystone_grant"
-        WHERE "status" = 'queued' AND "signed_at" < now()
+        WHERE "status" = 'queued' AND "signed_at" < now() AND "rules_version" = $2
         ORDER BY "queue_checked_at" NULLS FIRST, "created_at", "id" LIMIT $1`,
-      [SHARED_SUBMIT_BATCH],
+      [SHARED_SUBMIT_BATCH, WAYSTONE_RULES_VERSION],
     );
   }
 
@@ -160,8 +163,8 @@ export class WaystoneGrantStore {
   async rollbackAbove(height: number): Promise<string[]> {
     const rows = await this.tx.query<{ id: string }>(
       `UPDATE "waystone_grant" SET "status" = 'queued', "block_hash" = NULL, "height" = NULL, "updated_at" = now()
-        WHERE "status" = 'confirmed' AND "height" > $1 RETURNING "id"`,
-      [height],
+        WHERE "status" = 'confirmed' AND "height" > $1 AND "rules_version" = $2 RETURNING "id"`,
+      [height, WAYSTONE_RULES_VERSION],
     );
     return rows.map((row) => row.id).sort();
   }

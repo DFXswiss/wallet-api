@@ -1,3 +1,4 @@
+import { WAYSTONE_RULES_VERSION } from '../../waystone/drafts';
 import type { Queryable, SyncDatabase } from '../database';
 
 /** The rows of the Waystone regtest path the sync service reads and writes, through its own role. */
@@ -27,23 +28,31 @@ export type QueuedPayment = { id: string; txid: string; signed_tx: string; attem
 /** Requests and payments one run works off at most. */
 export const WAYSTONE_BATCH = 10;
 
+/** Reads and writes only rows of the current rules generation (docs/waystone-rules.md, "Generations"). */
 export class WaystoneSyncStore {
   constructor(private readonly db: SyncDatabase) {}
 
+  /**
+   * The state of the node; `rules_checked_at` marks it as a check of this rules generation. A height of an earlier
+   * generation is one of another chain and is not kept.
+   */
   async writeNodeState(status: 'ok' | 'unavailable', height: number | null, reason: string | null): Promise<void> {
     await this.db.query(
-      `INSERT INTO "waystone_node_state" ("id", "status", "height", "reason", "checked_at") VALUES (1, $1, $2, $3, now())
-       ON CONFLICT ("id") DO UPDATE SET "status" = $1, "height" = COALESCE($2, "waystone_node_state"."height"),
-         "reason" = $3, "checked_at" = now()`,
-      [status, height, reason],
+      `INSERT INTO "waystone_node_state" AS s ("id", "status", "height", "reason", "checked_at", "rules_checked_at",
+         "rules_version") VALUES (1, $1, $2, $3, now(), now(), $4)
+       ON CONFLICT ("id") DO UPDATE SET "status" = $1, "height" = CASE
+           WHEN s."rules_version" = $4 AND s."rules_checked_at" = s."checked_at" THEN COALESCE($2, s."height")
+           ELSE $2 END,
+         "reason" = $3, "checked_at" = now(), "rules_checked_at" = now(), "rules_version" = $4`,
+      [status, height, reason, WAYSTONE_RULES_VERSION],
     );
   }
 
   queuedFaucetRequests(): Promise<QueuedFaucetRequest[]> {
     return this.db.query(
-      `SELECT "id", "address", "block_hash", "attempt_height" FROM "waystone_faucet_request" WHERE "status" = 'queued'
-        ORDER BY "created_at", "id" LIMIT $1`,
-      [WAYSTONE_BATCH],
+      `SELECT "id", "address", "block_hash", "attempt_height" FROM "waystone_faucet_request"
+        WHERE "status" = 'queued' AND "rules_version" = $2 ORDER BY "created_at", "id" LIMIT $1`,
+      [WAYSTONE_BATCH, WAYSTONE_RULES_VERSION],
     );
   }
 
@@ -59,7 +68,8 @@ export class WaystoneSyncStore {
   /** The payout blocks recorded for any request: a retry never takes a block of another request. */
   async faucetBlocks(): Promise<Set<string>> {
     const rows = await this.db.query<{ block_hash: string }>(
-      `SELECT "block_hash" FROM "waystone_faucet_request" WHERE "block_hash" IS NOT NULL`,
+      `SELECT "block_hash" FROM "waystone_faucet_request" WHERE "block_hash" IS NOT NULL AND "rules_version" = $1`,
+      [WAYSTONE_RULES_VERSION],
     );
     return new Set(rows.map((row) => row.block_hash));
   }
@@ -90,9 +100,9 @@ export class WaystoneSyncStore {
 
   queuedPayments(): Promise<QueuedPayment[]> {
     return this.db.query(
-      `SELECT "id", "txid", "signed_tx", "attempt_height" FROM "waystone_payment" WHERE "status" = 'queued'
-        ORDER BY "created_at", "id" LIMIT $1`,
-      [WAYSTONE_BATCH],
+      `SELECT "id", "txid", "signed_tx", "attempt_height" FROM "waystone_payment"
+        WHERE "status" = 'queued' AND "rules_version" = $2 ORDER BY "created_at", "id" LIMIT $1`,
+      [WAYSTONE_BATCH, WAYSTONE_RULES_VERSION],
     );
   }
 
@@ -123,7 +133,8 @@ export class WaystoneSyncStore {
 
   async liveScripts(): Promise<string[]> {
     const rows = await this.db.query<{ script_pubkey: string }>(
-      `SELECT DISTINCT "script_pubkey" FROM "waystone_live_address" ORDER BY "script_pubkey"`,
+      `SELECT DISTINCT "script_pubkey" FROM "waystone_live_address" WHERE "rules_version" = $1 ORDER BY "script_pubkey"`,
+      [WAYSTONE_RULES_VERSION],
     );
     return rows.map((row) => row.script_pubkey);
   }
@@ -131,12 +142,20 @@ export class WaystoneSyncStore {
   /** Replaces the stored UTXOs with the ones of the last scan, in one transaction. */
   async replaceUtxos(utxos: readonly WaystoneUtxo[]): Promise<void> {
     await this.db.transaction(async (tx: Queryable) => {
-      await tx.query(`DELETE FROM "waystone_utxo"`);
+      await tx.query(`DELETE FROM "waystone_utxo" WHERE "rules_version" = $1`, [WAYSTONE_RULES_VERSION]);
       for (const utxo of utxos) {
         await tx.query(
-          `INSERT INTO "waystone_utxo" ("txid", "vout", "script_pubkey", "amount_sats", "height", "coinbase")
-           VALUES ($1, $2, $3, $4, $5, $6)`,
-          [utxo.txid, utxo.vout, utxo.scriptPubKey, utxo.amountSats, utxo.height, utxo.coinbase],
+          `INSERT INTO "waystone_utxo" ("txid", "vout", "script_pubkey", "amount_sats", "height", "coinbase",
+             "rules_version") VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+          [
+            utxo.txid,
+            utxo.vout,
+            utxo.scriptPubKey,
+            utxo.amountSats,
+            utxo.height,
+            utxo.coinbase,
+            WAYSTONE_RULES_VERSION,
+          ],
         );
       }
     });

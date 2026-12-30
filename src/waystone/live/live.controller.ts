@@ -8,6 +8,7 @@ import { walletError } from '../../common/wallet-error';
 import { RequireWalletFeature, WalletFeatureGuard } from '../../config/wallet-feature.guard';
 import { RequireWalletNetwork, WalletNetworkGuard } from '../../config/wallet-network.guard';
 import { WalletFeatures } from '../../config/wallet-features';
+import { WAYSTONE_RULES_VERSION } from '../drafts';
 import { admitWaystone } from '../waystone-regtest.controller';
 import { WaystoneRegtestLimiter } from '../waystone-regtest.limiter';
 import {
@@ -17,19 +18,40 @@ import {
   liveAvailable,
   readWaystoneLiveConfig,
 } from './live-config';
-import { LIVE_KEY_TYPES } from './live-keys';
-import { LiveAccountAnswer, LiveAddressAnswer, LivePrepareAnswer, LiveGate, WaystoneLiveService } from './live.service';
+import { TRIPLE_KEY_TYPE } from './live-keys';
+import {
+  LiveAccountAnswer,
+  LiveAddressAnswer,
+  LiveFaucetAnswer,
+  LiveGate,
+  LivePrepareAnswer,
+  LiveSubmitAnswer,
+  WaystoneLiveService,
+} from './live.service';
+
+const RULES_VERSION_PROPERTY = {
+  type: Number,
+  enum: [WAYSTONE_RULES_VERSION],
+  description:
+    'The rules generation the client signs for (docs/waystone-rules.md). Without it, or with any other value, the ' +
+    'answer is 503 WaystoneNodeUnavailable and nothing changes.',
+};
 
 // The decorators check only the JSON types (400 `BadRequest`); the values are checked by the service.
 export class LiveAddressRequestDto {
-  @ApiProperty({ enum: Object.keys(LIVE_KEY_TYPES) })
+  @ApiProperty(RULES_VERSION_PROPERTY)
+  // Kept by the whitelist but not validated here: a client of an earlier generation sends none and gets 503, no 400.
+  @Allow()
+  rulesVersion?: unknown;
+
+  @ApiProperty({ enum: [TRIPLE_KEY_TYPE] })
   @IsString()
   keyType: string;
 
   @ApiProperty({
     description:
-      'The key of the demo leaf, lower-case hex: 66 bytes (secp521r1), 98 bytes (hybrid) or 146 bytes (triple key ' +
-      'secp256k1 || secp521r1 || SHRINCS, the only type of the shared mode).',
+      'The whole Wayscript public key, 294 lower-case hex digits: 0x43 || secp256k1 (32) || secp521r1 (66) || ' +
+      'SHRINCS (48).',
   })
   @IsString()
   publicKey: string;
@@ -51,6 +73,10 @@ export class LiveAddressRequestDto {
 }
 
 export class LivePrepareRequestDto {
+  @ApiProperty(RULES_VERSION_PROPERTY)
+  @Allow()
+  rulesVersion?: unknown;
+
   @ApiProperty({ description: 'A `bcrt1z` P2MR address with a 32-byte program.' })
   @IsString()
   destination: string;
@@ -95,7 +121,8 @@ export class LiveSubmitRequestDto {
  * (400 `BadRequest`), the budget (429 `WaystoneRateLimited`), the regtest check (403 `WaystoneRegtestUnavailable`),
  * the node (503 `WaystoneNodeUnavailable` while the path is off - the isolated mode without its node variables, the
  * shared mode outside `dev` and `loc`, an unknown `WAYSTONE_REGTEST_MODE` - and on every route but `account` while the
- * sync service has not seen the node usable within the last minute), then the service. In the shared mode the faucet
+ * sync service has not seen the node usable within the last minute; the same answer for an `address` or `prepare`
+ * request that does not name the rules generation of this service, docs/waystone-rules.md), then the service. In the shared mode the faucet
  * answers 403 `WaystoneFaucetUnavailable` after the regtest check, without looking at the node (live-config.ts). The
  * answers are never cached.
  */
@@ -124,8 +151,7 @@ export class WaystoneLiveController {
     this.live = readWaystoneLiveConfig((name) => config.get<string>(name));
     this.available = liveAvailable(this.live, config.get<string>('ENVIRONMENT'));
     const stable = this.live.mode === 'shared' && this.available;
-    // The shared mode runs only the triple key of the DFX test network v2 (README.md, "Triple key").
-    this.gate = { stable, grant: stable && features.isEnabled('waystoneWelcomeGrant'), tripleOnly: stable };
+    this.gate = { stable, grant: stable && features.isEnabled('waystoneWelcomeGrant') };
     const logger = new Logger(WaystoneLiveController.name);
     if (this.live.mode === null) {
       logger.warn(
@@ -159,6 +185,22 @@ export class WaystoneLiveController {
     return walletAccountId;
   }
 
+  /**
+   * The checks of a request that leads to a signature (`address`, `prepare`): also the rules generation it names. A
+   * client of an earlier generation is told what it already shows as not available, and nothing changes.
+   */
+  private async admitSigner(
+    dto: { rulesVersion?: unknown },
+    request: AuthenticatedRequest,
+    response: Response,
+  ): Promise<string> {
+    const walletAccountId = await this.admit('liveWrite', request, response, true);
+    if (dto.rulesVersion !== WAYSTONE_RULES_VERSION) {
+      throw walletError(503, 'WaystoneNodeUnavailable');
+    }
+    return walletAccountId;
+  }
+
   @Post('address')
   @HttpCode(200)
   @Header('Cache-Control', 'no-store')
@@ -168,7 +210,7 @@ export class WaystoneLiveController {
     @Body() dto: LiveAddressRequestDto,
     @Res({ passthrough: true }) response: Response,
   ): Promise<LiveAddressAnswer> {
-    return this.service.registerAddress(await this.admit('liveWrite', request, response, true), dto, this.gate);
+    return this.service.registerAddress(await this.admitSigner(dto, request, response), dto, this.gate);
   }
 
   @Post('faucet')
@@ -178,7 +220,7 @@ export class WaystoneLiveController {
   async faucet(
     @Req() request: AuthenticatedRequest,
     @Res({ passthrough: true }) response: Response,
-  ): Promise<{ requestId: string; status: 'queued' }> {
+  ): Promise<LiveFaucetAnswer> {
     if (this.live.mode === 'shared') {
       // The shared network has no faucet: the operator funds test addresses privately.
       admitWaystone(this.limiter, this.config, 'liveWrite', request, response);
@@ -214,7 +256,7 @@ export class WaystoneLiveController {
     @Body() dto: LivePrepareRequestDto,
     @Res({ passthrough: true }) response: Response,
   ): Promise<LivePrepareAnswer> {
-    return this.service.prepare(await this.admit('liveWrite', request, response, true), dto, this.gate);
+    return this.service.prepare(await this.admitSigner(dto, request, response), dto);
   }
 
   @Post('submit')
@@ -225,7 +267,7 @@ export class WaystoneLiveController {
     @Req() request: AuthenticatedRequest,
     @Body() dto: LiveSubmitRequestDto,
     @Res({ passthrough: true }) response: Response,
-  ): Promise<{ paymentId: string; txid: string; status: 'queued' }> {
+  ): Promise<LiveSubmitAnswer> {
     // The session key binds the transaction confirmation of a stable address's payment to this session.
     return this.service.submit(
       await this.admit('liveWrite', request, response, true),
