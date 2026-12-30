@@ -126,18 +126,18 @@ export class DfxStore {
            "input_asset", "input_network", "input_payment_method", "input_tx_id", "output_amount", "output_asset",
            "output_network", "output_payment_method", "output_tx_id", "output_date", "exchange_rate", "rate", "fees",
            "chargeback_amount", "chargeback_asset", "chargeback_tx_id", "chargeback_date", "created_at", "synced_at",
-           "input_address", "output_address")
+           "input_address", "output_address", "order_uid")
          SELECT $1, r."uid", r."kind", r."state", r."reason", r."inputAmount", r."inputAsset", r."inputNetwork",
            r."inputPaymentMethod", r."inputTxId", r."outputAmount", r."outputAsset", r."outputNetwork",
            r."outputPaymentMethod", r."outputTxId", r."outputDate", r."exchangeRate", r."rate", r."fees",
            r."chargebackAmount", r."chargebackAsset", r."chargebackTxId", r."chargebackDate", r."createdAt", now(),
-           r."inputAddress", r."outputAddress"
+           r."inputAddress", r."outputAddress", r."orderUid"
          FROM jsonb_to_recordset($2::jsonb) AS r("uid" text, "kind" text, "state" text, "reason" text,
            "inputAmount" numeric, "inputAsset" text, "inputNetwork" text, "inputPaymentMethod" text, "inputTxId" text,
            "outputAmount" numeric, "outputAsset" text, "outputNetwork" text, "outputPaymentMethod" text,
            "outputTxId" text, "outputDate" timestamptz, "exchangeRate" numeric, "rate" numeric, "fees" jsonb,
            "chargebackAmount" numeric, "chargebackAsset" text, "chargebackTxId" text, "chargebackDate" timestamptz,
-           "createdAt" timestamptz, "inputAddress" text, "outputAddress" text)
+           "createdAt" timestamptz, "inputAddress" text, "outputAddress" text, "orderUid" text)
          ON CONFLICT ("wallet_account_id", "uid") DO UPDATE SET "kind" = EXCLUDED."kind", "state" = EXCLUDED."state",
            "reason" = EXCLUDED."reason", "input_amount" = EXCLUDED."input_amount",
            "input_asset" = EXCLUDED."input_asset", "input_network" = EXCLUDED."input_network",
@@ -149,7 +149,8 @@ export class DfxStore {
            "chargeback_amount" = EXCLUDED."chargeback_amount", "chargeback_asset" = EXCLUDED."chargeback_asset",
            "chargeback_tx_id" = EXCLUDED."chargeback_tx_id", "chargeback_date" = EXCLUDED."chargeback_date",
            "created_at" = EXCLUDED."created_at", "synced_at" = EXCLUDED."synced_at",
-           "input_address" = EXCLUDED."input_address", "output_address" = EXCLUDED."output_address"`,
+           "input_address" = EXCLUDED."input_address", "output_address" = EXCLUDED."output_address",
+           "order_uid" = EXCLUDED."order_uid"`,
         [link.walletAccountId, JSON.stringify(rows)],
       );
       await tx.query(

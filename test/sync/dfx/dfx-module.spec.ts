@@ -492,6 +492,33 @@ describe('DFX history module', () => {
   });
 
   // The test sets the switch of the environment file itself (CONTRIBUTING.md, "Switch changes").
+  it.each([
+    ['on', true],
+    ['off', false],
+  ])('reads the swaps the payments named in a match only while the feature dfxSwap is %s', async (_position, on) => {
+    const sql: string[] = [];
+    const db = {
+      query: async (text: string) => {
+        sql.push(text);
+        return text.includes('WITH "accounts"') ? [{ id: 'a' }] : [];
+      },
+      transaction: async <T>(work: (tx: unknown) => Promise<T>) => work(db),
+    };
+    const { context: ctx } = context({});
+    const module = await withSwitchesAsync('dev', { walletFeatures: { dfxSwap: on } }, () =>
+      dfxModule(
+        () => true,
+        () => false,
+        () => true,
+      )({ ...ctx, db: db as never }),
+    );
+    await module.jobs[0].run();
+    expect(sql.some((text) => text.includes('"swap"'))).toBe(on);
+    expect(sql.some((text) => text.includes('"spark_session"'))).toBe(on);
+    expect(sql.some((text) => text.includes('INSERT INTO "wallet_history_state"'))).toBe(true);
+  });
+
+  // The test sets the switch of the environment file itself (CONTRIBUTING.md, "Switch changes").
   it('takes the spark family of the environment file by default', async () => {
     const run = async (spark: boolean) => {
       const sql: string[] = [];

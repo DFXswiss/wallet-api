@@ -4,10 +4,11 @@ import { storedSale } from '../../bitcoin/bitcoin-sale';
 import { requestLapsed } from '../../bitcoin/chain/address-request';
 import type { StoredFiatMovement } from '../../fiat/fiat-history';
 import { FiatCurrency, FiatMovementType, toCents } from '../../fiat/fiat-model';
+import { storedSwap } from '../../swap/payment-swap';
 import type { Queryable } from '../database';
 import type { TransactionalDb } from '../prices/price-writer';
 import type { DfxRow } from './dfx-parser';
-import type { ChainTx, MatchedEntry, StoredSparkPayment } from './history-matcher';
+import type { ChainTx, MatchedEntry, StoredSparkPayment, SwapMatch } from './history-matcher';
 
 /** An account is matched again at least this often, also without a change the due query sees (a reorg, for one). */
 export const REMATCH_AFTER_MINUTES = 10;
@@ -33,6 +34,7 @@ type ChainRow = {
   block_time: Date | null;
   synced_at: Date;
   sale: unknown;
+  swap?: unknown;
 };
 
 type DfxTransactionRow = {
@@ -61,6 +63,7 @@ type DfxTransactionRow = {
   created_at: Date;
   input_address: string | null;
   output_address: string | null;
+  order_uid: string | null;
 };
 
 type FiatMovementRow = {
@@ -113,6 +116,8 @@ type SparkPaymentRow = {
   invoice: string | null;
   description: string | null;
   send_destination: string | null;
+  payment_hash?: string | null;
+  swap?: unknown;
 };
 
 /**
@@ -133,8 +138,16 @@ export class HistoryStore {
    */
   constructor(
     private readonly db: TransactionalDb,
-    private readonly options: { fiatBalances: boolean; spark?: boolean } = { fiatBalances: false },
+    private readonly options: { fiatBalances: boolean; spark?: boolean; swap?: boolean } = { fiatBalances: false },
   ) {}
+
+  /**
+   * `swap`: the feature `dfxSwap` is on, so a match reads the swaps the account's payments named (README.md "Swap") and
+   * the identity of its Spark wallet. While it is false none of it is read and the history is as without the feature.
+   */
+  private get swap(): boolean {
+    return this.options.swap === true;
+  }
 
   /**
    * `spark`: the spark family is on (`walletFamilies.spark`), so a match takes the payments of the account's Spark
@@ -166,6 +179,13 @@ export class HistoryStore {
       ? `OR EXISTS (
               SELECT 1 FROM "spark_payment" p WHERE p."wallet_account_id" = a."id" AND ${written('p."updated_at"')})`
       : '';
+    // The send of a swap names its payment only when it is published, which can be after the payment was stored.
+    const swapWritten =
+      this.spark && this.swap
+        ? `OR EXISTS (
+              SELECT 1 FROM "spark_send_request" q WHERE q."wallet_account_id" = a."id" AND q."swap" IS NOT NULL
+                AND q."payment_id" IS NOT NULL AND ${written('q."updated_at"')})`
+        : '';
     const rows = await this.db.query<{ id: string }>(
       `WITH "accounts" AS (${ACCOUNTS} ${this.spark ? SPARK_ACCOUNTS : ''}),
        "candidates" AS (
@@ -181,6 +201,7 @@ export class HistoryStore {
             OR EXISTS (
               SELECT 1 FROM "dfx_link" l WHERE l."wallet_account_id" = a."id" AND ${written('l."updated_at"')})
             ${sparkWritten}
+            ${swapWritten}
            ) AS "changed"
          FROM "accounts" a
          LEFT JOIN "wallet_history_state" s ON s."wallet_account_id" = a."id"
@@ -222,6 +243,7 @@ export class HistoryStore {
       fiat: StoredFiatMovement[],
       addresses: string[],
       spark: StoredSparkPayment[],
+      swap?: SwapMatch,
     ) => { entries: MatchedEntry[]; fingerprint: string },
   ): Promise<boolean> {
     return this.db.transaction(async (tx) => {
@@ -232,9 +254,25 @@ export class HistoryStore {
       const fiat = this.options.fiatBalances ? await this.fiatMovements(tx, walletAccountId) : [];
       const addresses = await this.addresses(tx, walletAccountId);
       const spark = this.spark ? await this.sparkPayments(tx, walletAccountId) : [];
-      const result = match(chain, dfx, fiat, addresses, spark);
+      const swap = this.swap ? { sparkIdentity: await this.sparkIdentity(tx, walletAccountId) } : undefined;
+      const result = match(chain, dfx, fiat, addresses, spark, swap);
       return this.replace(tx, walletAccountId, result.entries, result.fingerprint);
     });
+  }
+
+  /**
+   * The identity key of the account's Spark wallet (its session, open or ended: the key the account proved for its
+   * stored Spark address), or null without one or while the spark family is off.
+   */
+  private async sparkIdentity(tx: Queryable, walletAccountId: string): Promise<string | null> {
+    if (!this.spark) {
+      return null;
+    }
+    const [session] = await tx.query<{ identity_public_key: string }>(
+      `SELECT "identity_public_key" FROM "spark_session" WHERE "wallet_account_id" = $1`,
+      [walletAccountId],
+    );
+    return session?.identity_public_key ?? null;
   }
 
   /** The account's addresses ({@link accountAddressesSql}), each once. */
@@ -251,16 +289,23 @@ export class HistoryStore {
   /**
    * The payments of the account's Spark wallet of the methods `GET /v1/wallet/spark/payments` lists, with the invoice
    * the SDK reports, else the one the account's send named, and the Spark address a send went to (the rule of that
-   * route, README.md "Spark payments").
+   * route, README.md "Spark payments"). While `dfxSwap` is on, each also with its payment hash and the swap its send
+   * named.
    */
   private async sparkPayments(tx: Queryable, walletAccountId: string): Promise<StoredSparkPayment[]> {
+    const swapColumns = this.swap
+      ? `, lower(p."details" ->> 'paymentHash') AS "payment_hash",
+         (SELECT s."swap" FROM "spark_send_request" AS s
+          WHERE s."wallet_account_id" = p."wallet_account_id" AND s."payment_id" = p."id" AND s."swap" IS NOT NULL
+          ORDER BY s."created_at" DESC, s."id" LIMIT 1) AS "swap"`
+      : '';
     const rows = await tx.query<SparkPaymentRow>(
       `SELECT p."id", p."direction", p."method", p."status", p."amount_sats"::text AS "amount_sats",
          p."fee_sats"::text AS "fee_sats", p."paid_at", p."updated_at",
          p."details" ->> 'invoice' AS "invoice", p."details" ->> 'description' AS "description",
          (SELECT s."destination" FROM "spark_send_request" AS s
           WHERE s."wallet_account_id" = p."wallet_account_id" AND s."payment_id" = p."id"
-          ORDER BY s."created_at" DESC, s."id" LIMIT 1) AS "send_destination"
+          ORDER BY s."created_at" DESC, s."id" LIMIT 1) AS "send_destination"${swapColumns}
        FROM "spark_payment" AS p
        WHERE p."wallet_account_id" = $1 AND p."method" = ANY($2::text[])
        ORDER BY p."paid_at", p."id"`,
@@ -282,6 +327,7 @@ export class HistoryStore {
         invoice: row.invoice ?? (sentToInvoice ? destination : null),
         address: destination !== null && !sentToInvoice ? destination : null,
         description: row.description ?? null,
+        ...(this.swap ? { paymentHash: row.payment_hash, swap: storedSwap(row.swap) } : {}),
       };
     });
   }
@@ -310,16 +356,24 @@ export class HistoryStore {
 
   /**
    * The account's chain transactions, each with the sale the account named for it (README.md "Sales": the `sale` of its
-   * outbox row, a payment of a DFX sale or a speed-up of one), or none.
+   * outbox row, a payment of a DFX sale or a speed-up of one), or none, and while `dfxSwap` is on with the swap it named
+   * (README.md "Swap") the same way.
    */
   private async chainTransactions(tx: Queryable, walletAccountId: string): Promise<ChainTx[]> {
+    const swapColumn = this.swap
+      ? `,
+         (SELECT o."swap" FROM "btc_outgoing_transaction" o
+          WHERE o."blockchain" = x."blockchain" AND o."txid" = x."txid" AND o."wallet_account_id" = $1
+            AND o."swap" IS NOT NULL
+          ORDER BY o."created_at" LIMIT 1) AS "swap"`
+      : '';
     const rows = await tx.query<ChainRow>(
       `SELECT x."blockchain", x."txid", sum(x."received")::text AS "received", sum(x."sent")::text AS "sent",
          t."fee"::text AS "fee", t."status", t."block_time", t."synced_at",
          (SELECT o."sale" FROM "btc_outgoing_transaction" o
           WHERE o."blockchain" = x."blockchain" AND o."txid" = x."txid" AND o."wallet_account_id" = $1
             AND o."sale" IS NOT NULL
-          ORDER BY o."created_at" LIMIT 1) AS "sale"
+          ORDER BY o."created_at" LIMIT 1) AS "sale"${swapColumn}
        FROM (${accountAddressesSql({ account: '$1', windowDays: '$2', activeWindowDays: '$3' })}) w
        JOIN "btc_address_transaction" x ON x."blockchain" = w."blockchain" AND x."address" = w."address"
        JOIN "btc_transaction" t ON t."blockchain" = x."blockchain" AND t."txid" = x."txid"
@@ -337,6 +391,7 @@ export class HistoryStore {
       blockTime: row.block_time,
       seenAt: row.synced_at,
       sale: storedSale(row.sale),
+      ...(this.swap ? { swap: storedSwap(row.swap) } : {}),
     }));
   }
 
@@ -373,6 +428,7 @@ export class HistoryStore {
       chargebackAsset: row.chargeback_asset,
       chargebackTxId: row.chargeback_tx_id,
       chargebackDate: row.chargeback_date,
+      orderUid: row.order_uid,
       createdAt: row.created_at,
     }));
   }

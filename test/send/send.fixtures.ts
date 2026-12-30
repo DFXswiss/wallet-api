@@ -26,6 +26,7 @@ import type { StoredDerivation } from '../../src/bitcoin/hardware-wallet';
 import type { MempoolAncestor } from '../../src/bitcoin/package-fee';
 import { WalletFeatures } from '../../src/config/wallet-features';
 import { PriceValueService } from '../../src/prices/price-value.service';
+import type { PaymentSwap } from '../../src/swap/payment-swap';
 import { isolatedConfig } from '../bitcoin-fixtures';
 import { PREVIOUS_TRANSACTIONS, RECEIVE, spendableUtxo } from '../bitcoin-service.fixtures';
 
@@ -50,6 +51,8 @@ type MemoryPrepared = PreparedRow & {
   multisigDescriptorId?: string;
   /** The DFX sale it pays (README.md "Sales"), or null. */
   sale?: BitcoinSale | null;
+  /** The swap whose deposit it pays (README.md "Swap"), or null. */
+  swap?: PaymentSwap | null;
 };
 /** The live speed-up (`s` of the SQL) of an outbox row, or undefined. */
 type LiveSpeedUp = MemoryOutgoing | undefined;
@@ -61,6 +64,7 @@ type MemoryOutgoing = OutgoingRow & {
   rawHex: string;
   inputs: NewOutgoing['inputs'];
   sale?: BitcoinSale | null;
+  swap?: PaymentSwap | null;
 };
 
 /**
@@ -292,6 +296,22 @@ export class MemorySendStore {
       .reverse()
       .slice(0, limit);
     return new Map(rows.map((row) => [row.txid, row.sale as BitcoinSale]));
+  }
+
+  /** Like the SQL: the swaps of the account's outbox rows of the blockchain by txid, newest first, at most `limit`. */
+  async swapsOfAccount(walletAccountId: string, blockchain: string, limit: number): Promise<Map<string, PaymentSwap>> {
+    const rows = [...this.outbox.values()]
+      .filter((row) => row.walletAccountId === walletAccountId && row.blockchain === blockchain && row.swap)
+      .reverse()
+      .slice(0, limit);
+    return new Map(rows.map((row) => [row.txid, row.swap as PaymentSwap]));
+  }
+
+  /** The assets of the registry (`wallet_asset`) a swap can name as its target. */
+  readonly assets = new Set(['Spark:BTC', 'Ethereum:ETH']);
+
+  async isAsset(assetId: string): Promise<boolean> {
+    return this.assets.has(assetId);
   }
 
   async outgoingOfAccount(
@@ -664,6 +684,7 @@ class MemorySpendTransaction {
       replacementKind: payment.replacesTxid ? (payment.replacementKind ?? 'cancel') : null,
       parentTxid: payment.parentTxid ?? null,
       sale: payment.sale ?? null,
+      swap: payment.swap ?? null,
     });
     return { id, expiresAt };
   }
@@ -940,6 +961,16 @@ class MemorySpendTransaction {
                 entry.blockchain === prepared.blockchain &&
                 entry.walletAccountId === prepared.walletAccountId,
             )?.sale ?? null)
+          : null),
+      swap:
+        prepared.swap ??
+        (prepared.replacementKind === 'speedUp'
+          ? ([...this.store.outbox.values()].find(
+              (entry) =>
+                entry.txid === prepared.replacesTxid &&
+                entry.blockchain === prepared.blockchain &&
+                entry.walletAccountId === prepared.walletAccountId,
+            )?.swap ?? null)
           : null),
     };
     this.store.outbox.set(randomUUID(), row);

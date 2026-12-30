@@ -554,7 +554,7 @@ export class SparkService {
         clientRequestId,
         fiat: fiat ? fiat.stored : null,
         lnurl: lnurl?.send ?? null,
-        dfxSwap,
+        ...(dfxSwap ? { dfxSwap } : {}),
       },
       SPARK_LIMITS.maxOpenRequests,
     );

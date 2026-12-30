@@ -1,5 +1,6 @@
 import type { WalletEnvironment } from '../../config/environment';
 import { readWalletFamilies } from '../../config/wallet-families';
+import { readWalletFeatures } from '../../config/wallet-features';
 import { switchesOf } from '../config';
 import type { SyncJob } from '../job-runner';
 import type { SyncLogger } from '../logger';
@@ -192,8 +193,8 @@ export function matchJob(
       const due = await matches.dueAccounts(batch + 1);
       for (const account of due.slice(0, batch)) {
         try {
-          await matches.rematch(account, (chain, dfx, fiat, addresses, spark) => {
-            const entries = matchHistory(chain, dfx, fiat, addresses, spark);
+          await matches.rematch(account, (chain, dfx, fiat, addresses, spark, swap) => {
+            const entries = matchHistory(chain, dfx, fiat, addresses, spark, swap);
             return { entries, fingerprint: fingerprint(entries) };
           });
           matched += 1;
@@ -223,13 +224,15 @@ export function matchJob(
  * matching job runs, and the link job too when the DFX API and the credential key are configured. The matching takes
  * the movements of the fiat balances in only while `fiatBalances` is on as well (`fiatOn`, the switch of the fiat
  * balance part, src/sync/dfx/dfx-fiat-config.ts); otherwise the history is the same as without the fiat balances. It
- * takes the payments of the Spark wallet in only while the spark family is on (`sparkOn`, `walletFamilies.spark`).
+ * takes the payments of the Spark wallet in only while the spark family is on (`sparkOn`, `walletFamilies.spark`), and
+ * joins the swaps through DFX with the payments that named them only while the feature `dfxSwap` is on (`swapOn`).
  */
 export const dfxModule =
   (
     featureOn?: (environment: WalletEnvironment) => boolean,
     fiatOn: (environment: WalletEnvironment) => boolean = fiatBalancesEnabled,
     sparkOn: (environment: WalletEnvironment) => boolean = (name) => readWalletFamilies(name).spark,
+    swapOn: (environment: WalletEnvironment) => boolean = (name) => readWalletFeatures(name).dfxSwap,
   ): SyncModuleFactory =>
   ({ env, config, db, log, trigger }) => {
     const switches = switchesOf(config);
@@ -240,6 +243,7 @@ export const dfxModule =
     const store = new HistoryStore(db, {
       fiatBalances: fiatOn(switches),
       spark: sparkOn(switches),
+      swap: swapOn(switches),
     });
     const jobs = [matchJob(store, log, trigger)];
     if (dfx.link === null) {
