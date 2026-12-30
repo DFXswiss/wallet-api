@@ -25,6 +25,22 @@ USER node
 EXPOSE 3000 3001
 ENTRYPOINT ["/e2e-entrypoint.sh"]
 
+# The EVM simulator of `dev` and `stg` (docs/sync-service.md, "EVM simulator"), an image of its own that only their
+# release workflows build, with `--target evm-simulator`. The last stage below holds nothing of it.
+FROM build AS evm-simulator-build
+RUN npx tsc -p simulators/evm/tsconfig.json
+
+FROM arm64v8/node:24.24.0-alpine AS evm-simulator
+ENV NODE_ENV=production
+ENV EVM_SIMULATOR_STORAGE=/data/chains.json
+WORKDIR /app
+COPY --from=build /app/node_modules/@noble ./node_modules/@noble
+COPY --from=evm-simulator-build /app/dist-evm-simulator ./dist
+RUN mkdir /data && chown node:node /data
+USER node
+EXPOSE 8545
+ENTRYPOINT ["node", "dist/simulators/evm/main.js"]
+
 FROM arm64v8/node:24.24.0-alpine
 ENV NODE_ENV=production
 WORKDIR /app

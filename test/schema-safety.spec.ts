@@ -40,6 +40,7 @@ const migrations = [
   'src/migrations/1799492160000-WalletContacts.ts',
   'src/migrations/1799512000000-SparkLiveEvents.ts',
   'src/migrations/1799520000000-EvmAssets.ts',
+  'src/migrations/1799531400000-EvmChain.ts',
 ];
 const files = [
   ...migrations,
@@ -125,6 +126,9 @@ describe('wallet schema safety', () => {
       'wallet_contact',
       'wallet_contact_address',
       'spark_refresh',
+      'evm_chain_head',
+      'evm_block',
+      'evm_fee',
     ]) {
       expect(source).toContain(`CREATE TABLE "${table}"`);
     }

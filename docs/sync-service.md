@@ -38,7 +38,11 @@ CREATE ROLE <sync login> LOGIN PASSWORD '...' IN ROLE wallet_sync;
 | `wallet_sync` | the tables it syncs, and `account_wallet_address` (the fixed wallet addresses it keeps) | `sync_job_state`, the synced rows (Bitcoin, `price_quote`, `price_tick` (insert only), `price_point`, `fiat_*`), the pre-computed portfolio (`portfolio_*`), the DFX history (`dfx_transaction`, `wallet_history_entry`, `wallet_history_state`, the sync columns of `dfx_link`) and its own `btc_probe_turn`; nothing of the others |
 
 The central asset registry (`wallet_network`, `wallet_asset`, `wallet_asset_identity`, `wallet_registry_state`,
-README.md "Assets") is written by migrations only: `wallet_api` may only read it, and `wallet_sync` has no right on it.
+README.md "Assets") is written by migrations only: `wallet_api` may only read it, and so may `wallet_sync` for the token
+contracts of the EVM networks, without `wallet_asset_identity` (migration `1799531400000-EvmChain`).
+
+The chain head and the fees of the EVM networks (`evm_chain_head`, `evm_fee`) are written only by the sync service and
+read by wallet-api; its checkpoints (`evm_block`) are the sync service's alone (`test/sync/evm/evm-store.db-spec.ts`).
 
 The DFX history (below) follows the same split: wallet-api writes `dfx_link` (link, relink, unlink), the sync service
 its sync columns and the credential's deletion, and only the sync service writes `dfx_transaction`,
@@ -1535,11 +1539,59 @@ The once-only grant of 10000 sats to the stable live address of a new account (R
   everything else is refused. Only one process of an environment runs the shared mode; its advisory lock keeps two
   from working at the same time in any case.
 
+## EVM networks
+
+[evm-foundation.md](evm-foundation.md) describes the family `evm` as a whole; this section is how to run its sync. It
+exists only while the switch `walletFamilies.evm` is on. While it is off there is no EVM job, no client and no request,
+no EVM variable is read, nothing is logged, and `/health` and `/metrics` say nothing about it, whatever the variables
+hold (`test/evm/evm-off.spec.ts`).
+
+Per switched-on network the job `evm.<network>.head` runs every 15 s: it compares the last checkpoint with the chain,
+stores the newest block (`evm_chain_head`, `evm_block`) and the fees (`evm_fee`). After a reorg the newest checkpoint
+that is still on the chain is the end of it, and those above it go. A node that answers an older block than the stored
+one changes nothing; the run fails once the stored head is more than 60 s old.
+
+| Variable                    | Required                 | Meaning                                                                                                         |
+| --------------------------- | ------------------------ | --------------------------------------------------------------------------------------------------------------- |
+| `SYNC_EVM_ALCHEMY_KEY`      | on `prd`, with `evm` on  | key of the provider, sent in the `Authorization` header; refused in every other environment                     |
+| `SYNC_EVM_SIMULATOR_ORIGIN` | elsewhere, with `evm` on | `http://` origin of the EVM simulator, on a private IPv4 address or a host name without a dot; refused on `prd` |
+
+With `evm` on, the service refuses to start on `prd` without the key or with a simulator, and elsewhere with a key. A
+missing simulator stops nothing: no EVM job runs, one warning is logged and `/health` is `unhealthy` with the check
+`evm` that names the variable. Then each network must answer its chain id: the real one on `prd`, the simulated one
+elsewhere. Another one stops the start or, when the provider answers only later, ends the process with exit code 1;
+until it answers, no other request of that network goes out and the check `evm.<network>` is `unhealthy`
+(`test/evm/evm-start-check.spec.ts`).
+
+All requests share one budget of compute units, 12,000 a minute per network and 1,200 a second for all of them; a use
+that has taken its share fails until the window moves on, and an answer 429 stops the network's requests for a minute
+([evm-foundation.md](evm-foundation.md), section 7).
+
+### EVM simulator
+
+`simulators/evm/` stands in for the provider on `dev`, `stg`, `loc` and in the tests: six chains with chain ids no real
+network has, in one process, with no connection to anywhere. It is part of no Production build
+([evm-foundation.md](evm-foundation.md), section 5, also for the recipients that choose a flow) and has an image of its
+own, published by the workflows of `develop` and `staging` as `dfxswiss/wallet-api:evm-simulator-beta` and
+`:evm-simulator-stg`.
+
+| Variable                | Required | Meaning                                                                                 |
+| ----------------------- | -------- | --------------------------------------------------------------------------------------- |
+| `ENVIRONMENT`           | no       | `prd` stops the start                                                                   |
+| `EVM_SIMULATOR_STORAGE` | yes      | file that keeps the chains; the image sets `/data/chains.json`: put a volume at `/data` |
+| `EVM_SIMULATOR_PORT`    | no       | port of JSON-RPC (`POST /<network>`) and `GET /health`, default 8545                    |
+
+```sh
+docker build --target evm-simulator -t evm-simulator .
+docker run --rm -p 127.0.0.1:8545:8545 -v evm-simulator:/data evm-simulator
+```
+
 ## Health and metrics
 
 - `GET /health`, body `{"status":...,"jobs":[...],"checks":[...]}`:
 
-  - `unhealthy` (503) while a job has not succeeded within its limit, for example while Electrum is unreachable;
+  - `unhealthy` (503) while a job has not succeeded within its limit, for example while Electrum is unreachable, and
+    while a check is `unhealthy` (section "EVM networks");
   - `degraded` (200) while a check is not ok: per blockchain `bitcoin.<blockchain>.index` with `indexHeight`,
     `nodeHeight`, and `lagBlocks`, degraded while the index is more than `SYNC_BITCOIN_MAX_INDEX_LAG_BLOCKS` (2) behind
     its node, while the lag cannot be measured, while its `chain` Electrum connection is down (at once), and before the first
@@ -1596,7 +1648,8 @@ in parts, without coverage; the 100 % below is checked by a local run of the who
   `1798800000000-PortfolioHistory`, tests in `test/portfolio/`), the DFX history routes (`src/dfx-history/`, the
   migration `1798950000000-DfxHistory`, tests in `test/dfx-history/`; its sync side is under `src/sync/dfx/`, tests in
   `test/sync/dfx/`), and the fiat balances (`src/fiat/`, the migration `1799100000000-FiatBalance`, tests in
-  `test/fiat/` and `test/sync/dfx/`). It also runs the passkey database tests (`test/passkey/`), which are not counted
+  `test/fiat/` and `test/sync/dfx/`), and the EVM networks (`src/evm/`, the migration `1799531400000-EvmChain`, tests
+  in `test/evm/` and `test/sync/evm/`; the EVM simulator itself is not counted). It also runs the passkey database tests (`test/passkey/`), which are not counted
   in its coverage. It needs a Postgres server of its own: the tests wipe the database of `SYNC_TEST_DATABASE_URL` and
   drop and recreate the roles `wallet_api` and `wallet_sync` (roles belong to the server). Its user must be a
   superuser:

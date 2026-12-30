@@ -1,0 +1,138 @@
+import type { TransferEvent } from '../../evm/evm-abi';
+import type { Hex } from '../../evm/evm-hex';
+
+/**
+ * What the sync service asks of an RPC provider (docs/evm-foundation.md, section 4). Everything else in `src/sync/evm/`
+ * uses this interface; no type of a provider leaves its implementation. Amounts are in the smallest unit; addresses and
+ * hashes are lower-case hex.
+ *
+ * Whatever is no definite answer (no connection, a timeout, a limit, an error the code does not know, a malformed
+ * answer) is thrown as `EvmProviderUnavailable` and never read as a result.
+ */
+export interface EvmProvider {
+  chainId(): Promise<bigint>;
+  /** The newest block, or the block of a height; null when the chain has none there. */
+  block(height: 'latest' | number): Promise<EvmBlock | null>;
+  fees(): Promise<EvmFeeData>;
+  /** Native and token balances of many addresses at the block of this height. */
+  balances(addresses: readonly Hex[], tokens: readonly Hex[], height: number): Promise<EvmBalances>;
+  /** The number of transactions of an address mined up to the block of this height: its next nonce on the chain. */
+  nonce(address: Hex, height: number): Promise<number>;
+  /** Transfer events of the named contracts from or to the addresses, in a short range at the head of the chain. */
+  recentTokenTransfers(query: RecentTransferQuery): Promise<EvmTokenTransfer[]>;
+  /** Transfers of one address from the provider's index, for any range, newest first, in pages. */
+  indexedTransfers(query: IndexedTransferQuery): Promise<{ transfers: EvmIndexedTransfer[]; next: string | null }>;
+  /** A transaction the node knows, in a block or waiting for one; null when it knows none. */
+  transaction(hash: Hex): Promise<EvmTransactionState | null>;
+  /** Null while the transaction is in no block. */
+  receipt(hash: Hex): Promise<EvmReceipt | null>;
+  /** Gas of the transaction; a revert and missing funds are answers, not errors. */
+  estimateGas(call: EvmCall): Promise<{ gas: bigint } | { refused: 'reverted' | 'insufficientFunds' }>;
+  /** A read of a contract at the newest block. */
+  read(contract: Hex, data: Hex): Promise<{ result: Hex; block: EvmBlock }>;
+  /** Fee of the L1 data of an unsigned transaction of this size; 0n where the network charges none. */
+  l1DataFee(unsignedBytes: number, gas: bigint): Promise<bigint>;
+  /** `known` when the node has it already; `refused` only for an answer about the transaction itself. */
+  broadcast(raw: Hex): Promise<'accepted' | 'known' | { refused: EvmRefusal }>;
+}
+
+/** No definite answer of the provider. The text names the network and the request, never a key or an address. */
+export class EvmProviderUnavailable extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'EvmProviderUnavailable';
+  }
+}
+
+export type EvmBlock = { height: number; hash: Hex; time: Date };
+
+/**
+ * Base fee and the priority fees of the three choices, in wei per gas. On a network with legacy transactions the base
+ * fee is 0n and the three are the whole gas price.
+ */
+export type EvmFeeData = { baseFee: bigint; slow: bigint; normal: bigint; fast: bigint };
+
+/** By address; a token that cannot be read (its contract reverts or answers nothing) is null. */
+export type EvmBalances = ReadonlyMap<Hex, { native: bigint; tokens: ReadonlyMap<Hex, bigint | null> }>;
+
+export type RecentTransferQuery = {
+  contracts: readonly Hex[];
+  addresses: readonly Hex[];
+  fromHeight: number;
+  toHeight: number;
+};
+
+export type EvmTransferEvent = TransferEvent & { logIndex: number };
+
+export type EvmTokenTransfer = EvmTransferEvent & { hash: Hex; height: number; blockHash: Hex };
+
+export type IndexedTransferQuery = {
+  address: Hex;
+  direction: 'in' | 'out';
+  fromHeight: number;
+  toHeight: number;
+  /** `next` of the page before; null or absent for the first one. */
+  page?: string | null;
+} & ({ kind: 'native' } | { kind: 'token'; contracts: readonly Hex[] });
+
+export type EvmIndexedTransfer = {
+  /** The provider's id of the transfer, the same in every answer. */
+  id: string;
+  hash: Hex;
+  kind: 'native' | 'internal' | 'token';
+  from: Hex;
+  /** Null for the creation of a contract. */
+  to: Hex | null;
+  /** The token contract; null for the native coin. */
+  contract: Hex | null;
+  value: bigint;
+  /** The log of a token transfer; null for the native coin. */
+  logIndex: number | null;
+  height: number;
+  time: Date;
+};
+
+export type EvmTransactionState = {
+  hash: Hex;
+  from: Hex;
+  to: Hex | null;
+  nonce: number;
+  value: bigint;
+  /** Null while it waits for a block. */
+  height: number | null;
+};
+
+export type EvmReceipt = {
+  hash: Hex;
+  height: number;
+  blockHash: Hex;
+  from: Hex;
+  success: boolean;
+  /** Everything the sender paid beside the value, with the L1 part. */
+  fee: bigint;
+  /** The part of `fee` for the L1 data and the operator of an OP Stack chain; 0n elsewhere. */
+  l1Fee: bigint;
+  /** The ERC-20 `Transfer` events of the transaction; none when it reverted. */
+  transfers: EvmTransferEvent[];
+};
+
+export type EvmCall = { from: Hex; to: Hex; value: bigint; data: Hex };
+
+export type EvmRefusal = 'nonceTooLow' | 'underpriced' | 'insufficientFunds' | 'invalid';
+
+/**
+ * The proof that a token payment moved what it says: its receipt succeeded and holds the matching `Transfer` of the
+ * registry contract. A successful receipt alone proves nothing, because a contract may return without a transfer.
+ */
+export function hasTransfer(receipt: EvmReceipt, expected: TransferEvent): boolean {
+  return (
+    receipt.success &&
+    receipt.transfers.some(
+      (event) =>
+        event.contract === expected.contract &&
+        event.from === expected.from &&
+        event.to === expected.to &&
+        event.value === expected.value,
+    )
+  );
+}
