@@ -452,11 +452,14 @@ describe('/v1/wallet/contacts', () => {
       for (const answer of [answers[2], ...failed]) {
         expect(JSON.stringify(answer.body)).not.toMatch(/Private|bc1/);
       }
-      // The line of the last request follows its answer.
-      await new Promise((resolve) => setTimeout(resolve, 50));
-      const text = lines.map((line) => (line instanceof Error ? `${line.stack}` : JSON.stringify(line))).join('\n');
-      expect(text).toContain('POST /v1/wallet/contacts/{id}');
-      expect(text).not.toMatch(/Private|bc1/);
+      const text = () =>
+        lines.map((line) => (line instanceof Error ? `${line.stack}` : JSON.stringify(line))).join('\n');
+      // The line of a request follows its answer: wait for the five of this test, however long they take.
+      while ((text().match(/response-time /g) ?? []).length < 5) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      expect(text()).toContain('POST /v1/wallet/contacts/{id}');
+      expect(text()).not.toMatch(/Private|bc1/);
     } finally {
       spies.forEach((spy) => spy.mockRestore());
     }

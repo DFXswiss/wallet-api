@@ -120,7 +120,8 @@ describe('the contact book in the database (README, "Contacts")', () => {
     const renamed = await post(`/${created.body.id}`, { name: 'Zoe' }, token);
     expect(renamed.status).toBe(200);
     expect(renamed.body).toEqual({ ...created.body, name: 'Zoe', updated: expect.any(String) });
-    expect(Date.parse(renamed.body.updated)).toBeGreaterThan(Date.parse(created.body.updated));
+    // At the earliest in the same millisecond.
+    expect(Date.parse(renamed.body.updated)).toBeGreaterThanOrEqual(Date.parse(created.body.updated));
 
     // The addresses alone: a new order, one new, one gone; an address that stays keeps its id.
     const [bitcoin, , lightning] = created.body.addresses;
