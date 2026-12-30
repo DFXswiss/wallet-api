@@ -190,6 +190,30 @@ staff member opened every page of the app: the app called only `GET /v1/wallet/c
   app from `request` to `finish`; the repeat run `tr-f77484ee8c90` measured it at most 6.39 ms. `SparkStore.send` of
   that send took at most 2.74 ms in the same run, so the package is not the cause; the cause is not established and no
   split was recorded. Missing: repeated runs with the split of each slow request. No pull request repairs it yet.
+- Known violations: the count of the waiting requests in `requestWatchedAddresses` (`src/bitcoin/chain/chain.store.ts`),
+  a statement behind every route that asks for new Bitcoin addresses, grows with the requests of the last 24 hours
+  while one of the account's own requests waits and fewer than 1,000 wait in all. The count alone took 60.0 to 67.0 ms
+  at 25,000 requests in 24 hours, 92.3 to 105.2 ms at 50,000 and 145.9 to 157.2 ms at 100,000; its first run on a new
+  connection took 120.5 ms, 150.2 ms and 204.2 ms (`EXPLAIN ANALYZE`, six runs each, none of the requests waiting,
+  test run tr-c930f65d722f, 300,000 rows per table, Postgres 16, a test VM of 1 core). With 1,000 or more waiting it
+  stops at the 1,000th (3.8 to 7.2 ms with all 100,000 waiting), and with nothing of the account waiting it does not
+  run. The number of requests a day in production is not known. No pull request repairs it yet; one of its own is
+  planned after #405.
+- Known violations: the first `POST /v1/wallet/wallets/xpub/candidates` request of a process took 101.7, 104.0 and
+  120.7 ms in three of four processes (98.9 ms in the fourth; test run tr-f7603f5c58a4, a new key and a new account per
+  request, 300,000 rows per table, a test VM of 1 core shared by the service and Postgres). It needed 66 to 70 ms of CPU
+  on the main thread, later requests mostly 23 to 31 ms; the count above took 0.3, 0.3 and 14.8 ms of the three. Pull
+  request #407 repairs it: the one-time work of the key derivation moves to the start of the service.
+- Known violations: one later `POST /v1/wallet/wallets/xpub/candidates` request, the fifth of its process, took 121.5 ms,
+  once in the 80 requests of the same run tr-f7603f5c58a4. All its statements were slow together (80.4 ms, of which the
+  count above 34.4 ms), garbage collection took 20.3 ms and the threads beside the main thread 37.0 ms of CPU. The
+  cause is not established. Missing: repeated runs with a trace of what those threads do. No pull request repairs it
+  yet.
+- Known violations: the first answered `POST /v1/wallet/wallets/descriptor` request of a process took 112.8 ms, the next
+  one 14.1 ms (`scripts/response-times/measure.js`, test run tr-c930f65d722f, a new and nearly empty database, a test VM
+  of 1 core). The row of the endpoint holds the newest record, 14.1 ms, and does not show it. The cause is not
+  established; no split was recorded. In the same run the first `POST /v1/wallet/wallets/xpub` took 91.0 ms, the next
+  one 13.2 ms, which is no violation. No pull request repairs it yet.
 - Open calls: the live account events, `GET /v1/wallet/spark/sign-requests` with `waitSeconds`,
   `GET /v1/wallet/history/export/cointracking`, `GET /v1/wallet/history/:id/receipt` and
   `GET /v1/wallet/bitcoin/:blockchain/transactions/:txid/receipt` (section 3).
