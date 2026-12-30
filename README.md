@@ -247,7 +247,9 @@ The routes per family:
 - `evm`: `GET /v1/wallet/ens/address`, `GET /v1/wallet/ens/name`, and `PUT /v1/wallet/addresses` with chain
   `ethereum`. The EVM JSON-RPC passthrough `POST /v1/wallet/evm/:chainId/rpc` is removed (step 8 of the sync
   migration); when EVM is switched on, it gets named endpoints over the database, and `EVM_RPC_URLS` is no longer read.
-  [docs/evm-foundation.md](docs/evm-foundation.md) describes those endpoints, their tables and their sync.
+  [docs/evm-foundation.md](docs/evm-foundation.md) describes those endpoints, their tables and their sync. The family
+  also switches the EVM jobs of the sync service (docs/sync-service.md, "EVM networks"), which keep the chain head and
+  the fees of each network.
 
 ### Wallet networks
 
@@ -5255,7 +5257,9 @@ of the repository in `DISPATCH_REPO`; until then the
 `environment:` lines alone protect nothing. Separate credentials keep the `staging` and `development` jobs from
 writing `latest` only once `stg` and `beta` are published to repositories of their own; until then that residual
 stays. The image is built for
-linux/arm64 only.
+linux/arm64 only. The workflows of `develop` and `staging` also publish the EVM simulator, an image of its own under the
+tags `evm-simulator-beta` and `evm-simulator-stg` ([docs/sync-service.md](docs/sync-service.md), "EVM simulator");
+Production never builds it.
 The container runs the application's own configuration check before the migrations, then listens. A
 failed check or migration does not listen. Started with the command `sync`, the same image runs the sync service
 instead ([docs/sync-service.md](docs/sync-service.md)): no migrations, no API, health and metrics on port 3001.

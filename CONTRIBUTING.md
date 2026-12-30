@@ -234,7 +234,8 @@ locally:
   migration `1799231000000-EmailLogin`), of the Waystone regtest experiment (its routes, the live path, the sync job of
   its node, and the migrations `1799240000000-WaystoneRegtest` and `1799534000000-WaystoneRulesVersion`), of the destination check
   (`POST /v1/wallet/destination`, `src/destination/`), of the LNURL lookups of scan to pay (the routes, the resolver
-  of the sync service, and the migration `1799400000000-LnurlLookup`), of the registration of the wallets' Lightning addresses
+  of the sync service, and the migration `1799400000000-LnurlLookup`), of the EVM networks (the client, the budget, the
+  start check, the head job, the simulator, and the migration `1799531400000-EvmChain`), of the registration of the wallets' Lightning addresses
   against Breez's LNURL server on regtest (docker-compose.yml, profile `lnurl`; docs/sync-service.md, "Tests"), among them the grants of the two database roles, and 100 % coverage
   of their
   modules; it also runs the passkey database tests (`test/passkey/`), which are not counted in its coverage.
@@ -1389,7 +1390,8 @@ and where it stands:
    outbound
    requests (`PUT /v1/wallet/addresses` after its session check, README.md "Wallet families"), its sync jobs do not
    run, and nothing calls its client. Met for `spark` (the Spark sync runs only while it is
-   on, `src/sync/spark/spark-config.ts`), for `evm` (there is no EVM sync), and for `fiatBalances`
+   on, `src/sync/spark/spark-config.ts`), for `evm` (its sync module reads no variable and makes no
+   job while it is off, `test/evm/evm-off.spec.ts`), and for `fiatBalances`
    (`GET /v1/wallet/fiat` answers 403 `WalletFeatureDisabled` before the session check; the fiat balance job
    (`dfx.fiat-balances`) exists only while it and `dfxHistory` are on, `src/sync/dfx/dfx-fiat-config.ts`, and logs
    nothing while it is off, and the matching of the merged history reads the movements only then;
