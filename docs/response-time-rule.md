@@ -186,13 +186,13 @@ measures the whole request of every call on a new, small database and names each
   with it in turns against one Postgres 16 (450,000 coins, `fsync` and `synchronous_commit` on) on a machine of one core;
   fastest, median and slowest in ms:
 
-  | Request, 950 held elsewhere            | Requests each | Derived by every request | Stored                |
-  | -------------------------------------- | ------------- | ------------------------ | --------------------- |
-  | `POST wallets/descriptor`              | 20            | 367.3 / 385.5 / 585.1    | 355.7 / 423.3 / 559.5 |
-  | `GET wallets`                          | 40            | 292.3 / 313.4 / 471.9    | 17.8 / 23.7 / 35.0    |
-  | `account`                              | 40            | 322.7 / 351.1 / 455.0    | 53.4 / 61.4 / 93.8    |
-  | `balance-history`                      | 40            | 276.7 / 298.0 / 476.2    | 11.5 / 13.6 / 19.3    |
-  | `POST wallets/{id}/device`             | 20            | 296.7 / 308.1 / 391.4    | 21.7 / 25.1 / 60.5    |
+  | Request, 950 held elsewhere | Requests each | Derived by every request | Stored                |
+  | --------------------------- | ------------- | ------------------------ | --------------------- |
+  | `POST wallets/descriptor`   | 20            | 367.3 / 385.5 / 585.1    | 355.7 / 423.3 / 559.5 |
+  | `GET wallets`               | 40            | 292.3 / 313.4 / 471.9    | 17.8 / 23.7 / 35.0    |
+  | `account`                   | 40            | 322.7 / 351.1 / 455.0    | 53.4 / 61.4 / 93.8    |
+  | `balance-history`           | 40            | 276.7 / 298.0 / 476.2    | 11.5 / 13.6 / 19.3    |
+  | `POST wallets/{id}/device`  | 20            | 296.7 / 308.1 / 391.4    | 21.7 / 25.1 / 60.5    |
 
   The slowest request of `POST wallets/descriptor` is the first of a new process on both sides. No pull request repairs it
   yet. An `xpub` wallet stored before that table derives them once more, in its first request.
