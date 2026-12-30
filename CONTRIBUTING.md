@@ -1425,7 +1425,9 @@ and where it stands:
    `test/send/ultra.controller.spec.ts` and `test/business-receipts/business-receipt-http.spec.ts` for
    `opaqueHistoryIds`, `test/send/transaction-confirmation.spec.ts` for `transactionPasskeyConfirmation`,
    `test/email-login/email-login.controller.spec.ts` for `emailPasswordLogin` with `passwordWallet`, which its routes
-   need as well, `test/spark/spark-lightning-address-http.spec.ts` for `lightningAddress`). Deviation: an e-mail account
+   need as well, `test/spark/spark-lightning-address-http.spec.ts` for `lightningAddress`,
+   `test/deuro-frankencoin/config-feature.spec.ts` for `dEUROFrankencoin` with the family `evm`, without which it has no
+   effect). Deviation: an e-mail account
    (`emailPasswordLogin`) created while the feature was on
    keeps, while `emailPasswordLogin` is off, its sessions, its seed routes (`GET/POST /v1/wallet/seed`), every other
    account route and its payment confirmation (`EmailConfirmations`, which reads neither `emailPasswordLogin` nor
