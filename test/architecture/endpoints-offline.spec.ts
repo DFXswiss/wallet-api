@@ -1980,12 +1980,7 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
       await post(`/v1/wallet/wallets/${KEEPER_DEVICE_WALLET}/device`, proof, keeperToken);
       const dataSource = app.get(DataSource);
       const network = bitcoinNetwork('BitcoinRegtest') as NonNullable<ReturnType<typeof bitcoinNetwork>>;
-      // What the sync service writes: every address of the wallet read, and a confirmed coin at a change address.
-      await dataSource.query(
-        `UPDATE btc_watched_address SET status = 'synced', synced_at = now(), synced_tip_height = 200
-         WHERE address IN (SELECT address FROM account_wallet_address WHERE wallet_id = $1)`,
-        [KEEPER_DEVICE_WALLET],
-      );
+      // What the sync service writes: a confirmed coin at a change address, then the rows of every address of the wallet.
       const address = deviceAddress(1, 0);
       const { txid } = spendableUtxo(100_000, '7', address);
       const raw = PREVIOUS_TRANSACTIONS.get(txid) as string;
@@ -1998,6 +1993,11 @@ describe('architecture rule: every wallet-api endpoint answers from its own data
         `INSERT INTO btc_utxo (blockchain, txid, vout, address, value, script, block_height, synced_at)
          VALUES ('BitcoinRegtest', $1, 0, $2, 100000, $3, 100, now()) ON CONFLICT DO NOTHING`,
         [txid, address, Buffer.from(decodeWalletAddress(network, address).script).toString('hex')],
+      );
+      await dataSource.query(
+        `UPDATE btc_watched_address SET status = 'synced', synced_at = now(), synced_tip_height = 200
+         WHERE address IN (SELECT address FROM account_wallet_address WHERE wallet_id = $1)`,
+        [KEEPER_DEVICE_WALLET],
       );
       return context().synced({
         importId: KEEPER_DEVICE_WALLET,
