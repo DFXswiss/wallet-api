@@ -86,8 +86,9 @@ call to another service today: it uses `WalletApi` (`wallet-client.ts:49-52`) an
 It reaches the violations of 1.2 through these calls: account (`passkey-desk.tsx:342`, `passkey-tx-detail.tsx:62`),
 fees (`passkey-desk.tsx:688`, `tx-helper.hook.ts:170`), balance and price history (`passkey-chart.ts:84`, 88), and
 prepare and submit through `BitcoinSend` (`wallet-client.ts:84`, `passkey-payment.ts`). Not violations: the explorer
-links the user opens (`passkey-bitcoin.ts:141-145`, mempool.space), and the DFX login for buy and sell
-(`passkey-dfx-account.ts`), one of the two named exceptions of the rule (owner decision of 2026-12-01).
+links the user opens (`passkey-bitcoin.ts:141-145`, mempool.space), and the DFX login, there for buy and sell
+(`passkey-dfx-account.ts`), one of the two named exceptions of the rule (owner decision of 2026-12-01; its full extent
+is D4 in 2.5).
 
 ### 1.4 Per violation: data, table, freshness, and the way out
 
@@ -451,16 +452,18 @@ and accepted (2.2) and the sync service at the tip.
   (`blockchain.estimatefee`) and broadcasts (`blockchain.transaction.broadcast`) through electrs; electrs passes the
   signed customer transaction on to its node on dfxnode, DFX's internal infrastructure (D5). The sync service has no RPC
   access to Bitcoin Core, no `rpcauth` user of its own, and no second forwarded port.
-- **D4 DFX login (decided 2026-12-01, extended 2026-12-08).** The DFX login for buy and sell is one of the two
-  named exceptions of the rule, drawn narrowly: only the login, the app's existing buy and sell flows, and, since the
-  owner's instruction of 2026-12-08 that the function is completed in full, the banking orders of the fiat balance and
-  their deposit instructions, placed through that login (deposit instructions, buy from the balance, sell into the
-  balance, payout: exactly `GET /v1/fiat-balance/deposit`, `POST /v1/fiat-balance/buy`, `PUT /v1/fiat-balance/sell`, and
-  `POST /v1/fiat-balance/payout`). Wallet data, the fiat balances, their history, and the state of an order included,
-  never reaches the wallet through the DFX API (the app never reads it there); it comes only from wallet-api, so C2 to
-  C4 stay violations. With the owner's order of 8 December 2026 the login also creates the read-only DFX history
-  credential, which the app hands to wallet-api; the sync service reads the DFX business transactions and the fiat
-  balances with it (README.md, "DFX history" and "Fiat balances").
+- **D4 DFX login (decided 2026-12-01, extended 2026-12-08 and 2026-12-30).** The DFX login for buy, sell, and swap is
+  one of the two named exceptions of the rule, drawn narrowly: only the login, the app's existing buy and sell flows,
+  since the owner's instruction of 2026-12-08 that the function is completed in full, the banking orders of the fiat
+  balance and their deposit instructions, placed through that login (deposit instructions, buy from the balance, sell
+  into the balance, payout: exactly `GET /v1/fiat-balance/deposit`, `POST /v1/fiat-balance/buy`,
+  `PUT /v1/fiat-balance/sell`, and `POST /v1/fiat-balance/payout`), and, since the owner's decision of 2026-12-30, the
+  order of a swap through DFX (exactly `PUT /v1/swap/paymentInfos`, without `includeTx`). Wallet data, the fiat
+  balances, their history, and the state of an order included, never reaches the wallet through the DFX API (the app
+  never reads it there); it comes only from wallet-api, so C2 to C4 stay violations. With the owner's order of
+  8 December 2026 the login also creates the read-only DFX history credential, which the app hands to wallet-api; the
+  sync service reads the DFX business transactions and the fiat balances with it (README.md, "DFX history" and "Fiat
+  balances").
 - **D2 EVM (data source decided 2026-12-30).** The data source is an external RPC provider behind the sync service:
   only the sync service talks to it, and customer addresses and signed transactions may go to it for this purpose
   (architecture-rule.md, "EVM: the RPC provider is reached by the sync service only"). Which provider that is, is

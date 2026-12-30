@@ -18,15 +18,17 @@ The rule, as it applies here (German wording binding, English translation below)
 
 1. Die DFX Web Wallet (App und packages/wallet) spricht ausschliesslich mit wallet-api. Es gibt keinen direkten Aufruf
    eines anderen Dienstes aus dem Client: kein Esplora, kein mempool.space, kein CoinGecko, kein RPC. Es gibt genau
-   zwei Ausnahmen. Erste Ausnahme (Owner-Entscheide vom 2026-12-01 und vom 2026-12-08): der DFX-Login (`passkey-dfx-account.ts` der App), die
-   bestehenden Kauf- und Verkaufsflüsse der App und das Erteilen von Bankaufträgen aus der Wallet (Einzahlungsanweisung,
-   Kauf aus dem Guthaben, Verkauf ins Guthaben, Auszahlung, genau über `GET /v1/fiat-balance/deposit`,
-   `POST /v1/fiat-balance/buy`, `PUT /v1/fiat-balance/sell` und `POST /v1/fiat-balance/payout`) dürfen die DFX API
-   direkt über die bestehende DFX-Anmeldung nutzen; mit diesem Login darf die App zudem den lesenden DFX-Verlaufszugang
-   anlegen und an wallet-api übergeben (Owner-Auftrag vom 2026-12-08); Wallet-Daten (auch Guthaben, Verlauf und der
-   Stand eines Auftrags) gelangen nie über die DFX API in die Wallet, sie kommen nur von wallet-api (siehe
-   „Exceptions“). Zweite Ausnahme (Owner-Entscheide D1 und D2 vom 2026-12-17): die eigenen Anfragen des Geräts beim
-   Scannen und Bezahlen, beide nur für eine gescannte Lightning-Zahlung und ohne Login, Wallet-Daten oder Zahlerdaten.
+   zwei Ausnahmen. Erste Ausnahme (Owner-Entscheide vom 2026-12-01, vom 2026-12-08 und vom 2026-12-30): der DFX-Login
+   (`passkey-dfx-account.ts` der App), die bestehenden Kauf- und Verkaufsflüsse der App, das Erteilen eines Auftrags für
+   den Swap über DFX aus der Wallet (genau über `PUT /v1/swap/paymentInfos`, ohne `includeTx`) und das Erteilen von
+   Bankaufträgen aus der Wallet (Einzahlungsanweisung, Kauf aus dem Guthaben, Verkauf ins Guthaben, Auszahlung, genau
+   über `GET /v1/fiat-balance/deposit`, `POST /v1/fiat-balance/buy`, `PUT /v1/fiat-balance/sell` und
+   `POST /v1/fiat-balance/payout`) dürfen die DFX API direkt über die bestehende DFX-Anmeldung nutzen; mit diesem Login
+   darf die App zudem den lesenden DFX-Verlaufszugang anlegen und an wallet-api übergeben (Owner-Auftrag vom
+   2026-12-08); Wallet-Daten (auch Guthaben, Verlauf und der Stand eines Auftrags) gelangen nie über die DFX API in die
+   Wallet, sie kommen nur von wallet-api (siehe „Exceptions“). Zweite Ausnahme (Owner-Entscheide D1 und D2 vom
+   2026-12-17): die eigenen Anfragen des Geräts beim Scannen und Bezahlen, beide nur für eine gescannte
+   Lightning-Zahlung und ohne Login, Wallet-Daten oder Zahlerdaten.
    D1: after the user's confirmation the device fetches the invoice from the DFX API itself, takes the host from its
    own fixed list and the host and link id from the scanned text, and signs only on an exact match. D2: for a Lightning
    address or an LNURL-pay of a host outside the fixed DFX list the device fetches the pay request from the scanned host and the invoice from
@@ -43,13 +45,15 @@ In English:
 
 1. The DFX Web Wallet (the app and packages/wallet) talks to wallet-api only. The client calls no other service
    directly: no Esplora, no mempool.space, no CoinGecko, no RPC. There are exactly two exceptions. The first exception
-   (owner decisions of 2026-12-01 and 2026-12-08): the DFX login (`passkey-dfx-account.ts` of the app), the app's existing buy and sell flows, and placing
-   banking orders from the wallet (deposit instructions, buy from the balance, sell into the balance, payout, through
-   exactly `GET /v1/fiat-balance/deposit`, `POST /v1/fiat-balance/buy`, `PUT /v1/fiat-balance/sell`, and
-   `POST /v1/fiat-balance/payout`) may use the DFX API directly through the existing DFX login; with that login the app
-   may also create the read-only DFX history credential and hand it to wallet-api (owner's order of 2026-12-08); wallet
-   data (balances, history, and the state of an order included) never reaches the wallet through the DFX API, it comes
-   only from wallet-api (see "Exceptions"). The second exception (owner decisions D1 and D2 of 2026-12-17): the
+   (owner decisions of 2026-12-01, 2026-12-08, and 2026-12-30): the DFX login (`passkey-dfx-account.ts` of the app), the
+   app's existing buy and sell flows, placing an order for the swap through DFX from the wallet (through exactly
+   `PUT /v1/swap/paymentInfos`, without `includeTx`), and placing banking orders from the wallet (deposit instructions,
+   buy from the balance, sell into the balance, payout, through exactly `GET /v1/fiat-balance/deposit`,
+   `POST /v1/fiat-balance/buy`, `PUT /v1/fiat-balance/sell`, and `POST /v1/fiat-balance/payout`) may use the
+   DFX API directly through the existing DFX login; with that login the app may also create the read-only DFX history
+   credential and hand it to wallet-api (owner's order of 2026-12-08); wallet data (balances, history, and the state of
+   an order included) never reaches the wallet through the DFX API, it comes only from wallet-api (see "Exceptions").
+   The second exception (owner decisions D1 and D2 of 2026-12-17): the
    device's own requests of scan to pay, both only for a Lightning payment the user scanned and without a login, wallet
    data or payer data. D1: after the user's confirmation the device fetches the invoice from the DFX API itself, takes
    the host from its own fixed list and the host and link id from the scanned text, and signs only on an exact match.
@@ -122,22 +126,34 @@ the backend, rules 2 and 3 say which part does: the sync service, never an endpo
 ## Exceptions
 
 There are exactly two exceptions: the DFX login, decided by the owner on 2026-12-01 and narrowly drawn, with its
-extensions of 2026-12-08, and the device's own requests of scan to pay, decided by the owner on 2026-12-17 (the last
-item of this list):
+extensions of 2026-12-08 and 2026-12-30, and the device's own requests of scan to pay, decided by the owner on
+2026-12-17 (the last item of this list):
 
-- **DFX login for buy, sell, and banking orders (app).** The DFX API is DFX's own core service, not a wallet data
+- **DFX login for buy, sell, swap, and banking orders (app).** The DFX API is DFX's own core service, not a wallet data
   source. The app may sign in to it with the wallet key (`src/components/home/wallet/passkey-dfx-account.ts` in
-  DFXswiss/app) and, through that login, run its existing buy and sell flows and place the banking orders of the fiat
-  balance against it: deposit instructions, a buy from the balance, a sale into the balance, and a payout
-  (exactly `GET /v1/fiat-balance/deposit`, `POST /v1/fiat-balance/buy`, `PUT /v1/fiat-balance/sell`, and
-  `POST /v1/fiat-balance/payout` of the DFX API; reading a balance, a history, or an order there is not covered). The
-  extension to banking orders is the owner's instruction of 2026-12-08 that
-  the function is completed in full. Nothing else: wallet data (balances,
-  the fiat balances and their history included, history, prices, fees, the blocklist, addresses, transactions) never
-  reaches the wallet through the DFX API, only from wallet-api, which the sync service fills (the fiat balances with the
-  read-only credential of the account's DFX link, `dfx_link`, below). An order placed this way shows in the wallet only
+  DFXswiss/app) and, through that login, run its existing buy and sell flows, order a swap through DFX (next item), and
+  place the banking orders of the fiat balance against it: deposit instructions, a buy from the balance, a sale
+  into the balance, and a payout (exactly `GET /v1/fiat-balance/deposit`, `POST /v1/fiat-balance/buy`,
+  `PUT /v1/fiat-balance/sell`, and `POST /v1/fiat-balance/payout` of the DFX API; reading a balance, a history,
+  or an order there is not covered). The extension to banking orders is the owner's instruction of 2026-12-08 that the
+  function is completed in full. Nothing else: wallet data (balances, the fiat balances and their history included,
+  history, prices, fees, the blocklist, addresses, transactions) never reaches the wallet through the DFX API, only from
+  wallet-api, which the sync service fills (the fiat balances with the read-only credential of the account's DFX link, `dfx_link`, below). An order placed this way shows in the wallet only
   once the sync service has read its movements into wallet-api's database. Code of `@dfx.swiss/wallet` that reads
   wallet data through a DFX API client (`WalletDataApi`, `ChainApi`, `DfxApiClient`) stays a violation.
+- **Swap through DFX (app, owner's decision of 2026-12-30).** Asked whether the swap through DFX should come into the
+  wallet, which extends this exception, the owner answered, verbatim:
+
+  > ja, swap über DFX soll in die wallet kommen
+
+  With the same DFX login the app may order a swap at the DFX API, through exactly `PUT /v1/swap/paymentInfos`, without
+  `includeTx`. The answer gives the deposit address, the amount, and the terms of that one order. Its rate, fees, and
+  limits serve only to show and place this order; wallet prices and fees still come only from wallet-api. The deposit
+  is paid like any payment: wallet-api prepares and submits it, and the device signs. Managing swap routes
+  at the DFX API and reading a route, a swap, a history, or the state of an order there are not covered; the state of a
+  swap shows in the wallet only once the sync service has read it into wallet-api's database. The exception covers DFX
+  only: the client calls no DEX, no aggregator, and no RPC provider.
+
 - **DFX history credential (app, owner's order of 2026-12-08).** With the same DFX login the app may create a
   read-only, revocable history credential of the user's DFX account at the DFX API and hand it to wallet-api
   (`PUT /v1/wallet/dfx-link`). That is all it does with it: the business transactions of the DFX account (buys, sells,
