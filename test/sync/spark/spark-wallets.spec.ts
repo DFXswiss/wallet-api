@@ -1520,9 +1520,9 @@ describe('SparkWallets jobs', () => {
 
   describe('the call once a sync changed the balance or a payment (`balanceOrPaymentsChanged`)', () => {
     /** A wallet whose sync right after the open ran and was reported; `sync` runs the next one. */
-    async function reported() {
+    async function reported(options: Parameters<typeof setup>[0] = {}) {
       const changed = jest.fn();
-      const context = await opened({ balanceOrPaymentsChanged: changed });
+      const context = await opened({ ...options, balanceOrPaymentsChanged: changed });
       expect(changed).toHaveBeenCalledTimes(1);
       changed.mockClear();
       const sync = async () => {
@@ -1619,6 +1619,18 @@ describe('SparkWallets jobs', () => {
         expect(changed).toHaveBeenCalledTimes(1);
       },
     );
+
+    it('comes for each change of the balance, also back to an earlier one after a sync that failed once it was stored', async () => {
+      const { changed, sync, store, balance } = await reported({ waiting: async () => ({ ids: [], more: false }) });
+      balance(2000n);
+      store.unsettled.mockRejectedValueOnce(new Error('db down'));
+      await sync();
+      expect(store.unsettled).toHaveBeenCalledTimes(1);
+      expect(changed).toHaveBeenCalledTimes(1);
+      balance(2500n);
+      await sync();
+      expect(changed).toHaveBeenCalledTimes(2);
+    });
 
     it('comes after the sync that follows a publish, which stored the payment itself', async () => {
       const { changed, sync, store, wallets } = await reported();

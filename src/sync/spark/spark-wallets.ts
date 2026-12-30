@@ -1113,6 +1113,8 @@ export class SparkWallets {
       ...(refusal ? { errorCode: claimRefusalCode(refusal) } : {}),
     });
     const balanceChanged = wallet.balanceSats !== balanceSats;
+    // Kept as soon as it is stored: a failure below must not leave an older balance to compare the next one with.
+    wallet.balanceSats = balanceSats;
     wallet.unreported = false;
     if (unreported || paymentsChanged || balanceChanged) {
       this.deps.balanceOrPaymentsChanged?.();
@@ -1123,7 +1125,6 @@ export class SparkWallets {
       wallet.checks.settled = !(await this.deps.store.unsettled(wallet.accountId));
     }
     const storeMs = this.now() - started;
-    wallet.balanceSats = balanceSats;
     const slowest = Math.max(claim.waitedMs, storeWaitMs, claim.claimMs + storeMs);
     if (balanceChanged || slowest >= SPARK_SYNC_LOG_MS) {
       this.deps.log.info('spark sync', {
