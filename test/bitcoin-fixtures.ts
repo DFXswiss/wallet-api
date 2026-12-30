@@ -29,9 +29,12 @@ export function emptyChainService(environment = 'loc', families: WalletFamilies 
     snapshot: (read: (store: unknown, db: unknown) => Promise<unknown>) => read(store, { query: async () => [] }),
     descriptorAddresses: async () => [],
     countDescriptors: async () => 0,
-    addresses: async () => [],
-    utxos: async () => [],
-    history: async () => [],
+    addressReads: async (_blockchain: string, addresses: readonly string[]) => ({
+      addresses,
+      rows: [],
+      utxos: async () => [],
+      history: async () => [],
+    }),
     findDescriptor: async () => undefined,
     registerDescriptor: async (_blockchain: string, walletAccountId: string, descriptor: string) => ({
       id: '00000000-0000-4000-8000-0000000000d1',
