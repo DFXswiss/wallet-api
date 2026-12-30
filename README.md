@@ -1886,7 +1886,8 @@ read-only snapshot of the database, so balances, outputs, history, and tip are o
   private-key wallet is deleted once its payments are final),
   those not final yet and those that became final in the last 7 days, newest first, at most 50: `{ txid, prepareId, status, amount,
 fee, destination, createdAt, broadcastAt, confirmedAt, blockHeight, attempts, reason, replacesTxid, cancellable,
-cancellation }`. `status` is `queued` (the
+cancellation }`, and `expiresAt` on a `prepared` row alone. `status` is `prepared` (not submitted; only in the view of a
+  bound device account, below), `queued` (the
   sync service has not sent it yet), `broadcast` (the node took it), `confirmed` (in a block; back to `broadcast` if a
   reorg removes the block), `rejected` (the node refused it, for example because its inputs were spent elsewhere; or,
   for a replacement, the sync service ended it because an older version of its payment is in a block), `failed` (not
@@ -1898,8 +1899,9 @@ cancellation }`. `status` is `queued` (the
   `superseded: an older version of the payment is in a block`; for `failed`
   `not accepted by the node within 24 hours`.
   With the `importId` of a bound device account the list also holds its live prepared payments that were not submitted
-  yet, in the same shape with `status` `prepared` and `expiresAt` (until when `submit` takes it; only on these rows):
-  `attempts` is 0, `broadcastAt`, `confirmedAt`, `blockHeight`, and `reason` are null, and it can be neither cancelled
+  yet, in the same shape with `status` `prepared` and `expiresAt` (an ISO 8601 time until when `submit` takes it; only on
+  these rows). A client must not show such a row as a payment on its way: nothing was signed or sent.
+  Its `attempts` is 0, `broadcastAt`, `confirmedAt`, `blockHeight`, and `reason` are null, and it can be neither cancelled
   nor sped up. A submit turns the row into the `queued` one of the same `prepareId`; it goes when the payment expires or is
   released. No other wallet's view lists prepared payments.
   `replacesTxid` (on a replacement the payment it replaces, a cancellation or a speed-up, else null), `cancellable`
@@ -3222,15 +3224,18 @@ no device account (another kind, another script type or path, a key without its 
 What the proof changes, in one database transaction: the wallet is bound to the account (`account_wallet_binding`; a key
 is bound to one wallet account at a time). That one row makes the account the owner of every address of the key, now and
 later, ahead of any other owner and of every other account that asked for one or registered a descriptor (section "`POST
-prepare`"); no address is written, so a proof costs the same for a wallet of any size. The payments another account had
-prepared from them end (`submit` answers 410 `PrepareExpired`). In
+prepare`"); no address is written. The payments another account had prepared from them and not submitted are released,
+whichever way they named their coins: `submit` and the confirmation answer 410 `PrepareExpired`, and the coins are free. A
+payment another account had submitted is not: it is signed by the key, so it goes its way, and its coins stay reserved. In
 the wallet list the wallet is no longer watch-only: `watchOnly` false, `spendableScriptTypes` `["wpkh"]`,
 `readOnlyReason` null. Its addresses no longer count toward the account's cap of requested addresses, so the cap never
 hides a coin of it. A later top-up takes no lock of the blockchain: the address is the account's from the moment the
 wallet derives it. When the key was bound to another wallet account, the binding and with it the ownership move, the
 earlier account's prepared payments are released, and its wallet stays, watch-only. A later proof of the earlier account
-moves it back; a payment released once stays released. A wallet that is bound already stays as it is after another
-proof.
+moves it back. A payment released once stays released, whatever becomes of the binding later (a move back, a move to a third
+account, the removal): the release ends its lifetime in the transaction that binds the key, and for an address the wallet
+derives later in the one that adds it. A refused proof releases nothing. A wallet that is bound already stays as it is
+after another proof.
 
 **A payment of a device account** names the wallet: `POST prepare` with `importId`, `bip32Derivation: true`, and neither
 `addresses` nor `changeAddress` (any other combination answers 400 `WalletSelectorInvalid`). It spends the coins of all
@@ -3249,7 +3254,7 @@ hold on this blockchain, 409 `ProofRequired` for
 one that is not bound (any more). `walletManagement` does not decide here, so switching it off strands no coins.
 
 **Removal.** `POST /v1/wallet/wallets/:id/delete` answers 409 `WalletPaymentPending` while a payment of a bound wallet is
-prepared and can still be submitted, or is queued. Else it ends the binding and with it the ownership and deletes the
+prepared and can still be submitted, or is queued, also one the account prepared by `addresses` before the proof. Else it ends the binding and with it the ownership and deletes the
 wallet with its addresses. The coins stay on the chain: whoever registers the key next starts without a proof, and an
 owner by a submitted payment from before the proof counts again.
 
@@ -3917,7 +3922,8 @@ address, scriptType, descriptor, chain, index, syncing }], secret }`; an `xpub` 
   - `device` is `{ bound }` for an `xpub` wallet that can be a device account (section "Hardware wallets"); absent for
     every other one, and while its network is switched off.
   - `spendableScriptTypes` is `["wpkh"]` where `POST prepare` can spend the wallet's coins (the device signs P2WPKH
-    inputs only), a bound device account included, else empty. `readOnlyReason` is null when every address and
+    inputs only), else empty. For an `xpub` wallet it follows from its key and its proof alone: a bound device account
+    answers `["wpkh"]` also while other wallets of the account hold its addresses. `readOnlyReason` is null when every address and
     descriptor of the wallet is P2WPKH, `WatchOnly` for `address` and an `xpub` wallet that is not bound, and `ScriptTypeNotSpendable` when the wallet has addresses or descriptors of
     other script types, whatever their coins: those coins are shown and not spent (the device moves them with another
     wallet until spending of those types is built).
@@ -3926,7 +3932,8 @@ address, scriptType, descriptor, chain, index, syncing }], secret }`; an `xpub` 
     after the account first asked for it, as in `POST account`), `error` (an address of a descriptor, or a visible
     fixed address, that the sync service could not read; a fixed address it refused for its long history, which it
     reads no more, visible or not; or an `xpub` wallet whose missing addresses the account's cap of requested addresses
-    stops), or `synced`.
+    stops), or `synced`. For an `xpub` wallet the addresses of its key that another wallet of the account holds count as
+    well, as for `receive`.
   - `descriptor` is the account descriptor of an `xpub` wallet, else null. `descriptors` are the registered descriptors
     of the DFX Web Wallet's own wallet and of a `seed`, whose addresses `POST account` reads; a DFX Ultra descriptor (section "DFX
     Ultra") is none of them and is not listed.

@@ -5,7 +5,7 @@ import { MAX_REQUESTED_ADDRESSES_PER_ACCOUNT } from '../bitcoin-limits';
 import { bitcoinNetwork } from '../bitcoin-network';
 import { refusedForHistory, rowsMarked } from './address-request';
 import { ChainStore, WalletReads, WalletSelector, XpubWallet, requestWatchedAddresses } from './chain.store';
-import { isBound } from './device-account';
+import { isBound, releaseForeignPrepares } from './device-account';
 import {
   AddressChain,
   DESCRIPTOR_SCRIPT_TYPES,
@@ -213,6 +213,8 @@ export async function topUpXpubWallet(
      WHERE "blockchain" = $1 AND "address" = ANY($2::text[]) AND "key_id" IS NULL`,
     [wallet.blockchain, asking, keyId],
   );
+  // What others had prepared from an address that belongs to the holder of the key from now on.
+  await releaseForeignPrepares(runner, wallet.blockchain, keyId);
   // With its public key, so a payment of the bound wallet names the keys of its inputs without deriving them again; not
   // where the address has coins or transactions of an earlier sync that do not carry the key yet: the sync service marks
   // them and then adds the public key (`fillAddressKeys`), until when a payment waits. What the account sees of an
@@ -361,8 +363,8 @@ export async function walletReads(
 ): Promise<WalletReads> {
   if (from.stored && 'xpub' in from.stored) {
     const reads = await chain.xpubReads(walletAccountId, from.stored.xpub);
-    if (reads.addresses.length === 0) {
-      // The wallet was deleted meanwhile.
+    // Without an address of its own the wallet was deleted meanwhile, or other wallets of the account hold all of them.
+    if (reads.addresses.length === 0 && !(await chain.xpubWallet(walletAccountId, wallet.importId as string))) {
       throw walletError(404, 'DescriptorNotRegistered');
     }
     return reads;

@@ -395,6 +395,8 @@ export class WalletsService {
     const keySecrets = new Map(keys.map((secret) => [secret.id, secret]));
     const names = this.features.isEnabled('walletNames');
     const receives = new Map<string, ReceiveView>();
+    // The addresses of an `xpub` wallet's key that another wallet of the account holds: not of its list, but of its state.
+    const heldElsewhere = new Map<string, WalletAddressRow[]>();
     const scanned: string[] = [];
     for (const row of rows.filter((entry) => entry.kind === 'xpub')) {
       if (!shown(row.blockchain)) {
@@ -402,14 +404,19 @@ export class WalletsService {
         receives.set(row.id, { receive: null, receiveMissing: 'sync-error' });
         continue;
       }
+      const known = (address: string) => byAddress.get(`${row.blockchain}/${address}`);
       const { receive, receiveMissing, scanEnded } = receiveOf(
         row,
         ofWallet(row.id),
-        (address) => byAddress.get(`${row.blockchain}/${address}`),
+        known,
         stopped.has(row.id),
         derived.of(row.id),
       );
       receives.set(row.id, { receive, receiveMissing });
+      heldElsewhere.set(
+        row.id,
+        [...derived.of(row.id).values()].flatMap(({ address }) => known(address) ?? []),
+      );
       if (scanEnded) {
         scanned.push(row.id);
       }
@@ -427,11 +434,14 @@ export class WalletsService {
       const rowShown = row !== undefined && shown(row.blockchain);
       const ownDescriptors = descriptors.filter((row) => row.wallet === id);
       const ownAddresses = ofWallet(id);
-      const scriptTypes = [
-        ...ownDescriptors.map((row) => descriptorScriptType(row.descriptor) as string),
-        ...ownAddresses.map((row) => row.scriptType as string),
-      ];
       const xpub = kind === 'xpub' ? (row as WalletRow) : undefined;
+      // What an `xpub` wallet can do follows from its key, whichever wallet of the account holds its addresses.
+      const scriptTypes = xpub
+        ? [descriptorScriptType(xpub.descriptor as string) as string].filter(() => rowShown)
+        : [
+            ...ownDescriptors.map((row) => descriptorScriptType(row.descriptor) as string),
+            ...ownAddresses.map((row) => row.scriptType as string),
+          ];
       const watchOnly = kind === 'address' || (xpub !== undefined && !xpub.bound);
       const device =
         xpub && rowShown && deviceAccountDescriptor(xpub.blockchain, xpub.descriptor as string)
@@ -460,7 +470,7 @@ export class WalletsService {
         syncState:
           id !== null && stopped.has(id) && (row === undefined || rowShown)
             ? 'error'
-            : syncStateOf(ownDescriptors, ownAddresses),
+            : syncStateOf(ownDescriptors, [...ownAddresses, ...((xpub && heldElsewhere.get(xpub.id)) ?? [])]),
         descriptor: rowShown ? (row.descriptor ?? null) : null,
         descriptors: ownDescriptors.map((row) => ({
           descriptorId: row.id,

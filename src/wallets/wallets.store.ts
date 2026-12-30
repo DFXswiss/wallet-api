@@ -8,7 +8,8 @@ import {
   newAddressRequests,
   requestWatchedAddresses,
 } from '../bitcoin/chain/chain.store';
-import { bindDeviceAccount } from '../bitcoin/chain/device-account';
+import { spendWallet } from '../bitcoin/bitcoin-send.store';
+import { bindDeviceAccount, releaseForeignPrepares } from '../bitcoin/chain/device-account';
 import { RequestAddresses, fillXpubGap, lockWallets, topUpXpubWallet } from '../bitcoin/chain/xpub-wallet';
 import { BITCOIN_PREPARE_ADVISORY_LOCK, spendLockedTransaction } from '../bitcoin/spend-lock';
 import { readSnapshot } from '../database/read-snapshot';
@@ -599,7 +600,10 @@ export class WalletsStore {
    * Deletes a watch-only wallet of the account (`xpub` or `address`) with its addresses, under the prepare lock of the
    * account, like the delete of an imported seed. The account's requests of the fixed addresses stay and expire as usual.
    * A bound device account goes with its binding and the ownership of its addresses, and is refused (`payment-pending`)
-   * while a payment of it is prepared and can still be submitted, or is queued.
+   * while a payment of it is prepared and can still be submitted, or is queued: one stored for it, or one the account
+   * prepared from its addresses before the proof (`spendWallet`). What others had prepared from its addresses is ended
+   * before the binding goes (`releaseForeignPrepares`), so it stays ended without it. The row of the binding is locked, so
+   * no other account moves the key away in between.
    */
   async removeWatchWallet(walletAccountId: string, id: string): Promise<boolean | 'payment-pending'> {
     return this.dataSource.transaction(async (manager) => {
@@ -610,18 +614,29 @@ export class WalletsStore {
       // The wallet lock as well, which a top-up of an xpub wallet holds while it adds addresses (no path takes the two
       // in the other order).
       await lockWallets(manager, walletAccountId);
-      const pending: unknown[] = await manager.query(
-        `SELECT 1 FROM "account_wallet_binding" b
-         WHERE b."wallet_id" = $1 AND b."wallet_account_id" = $2
-           AND (EXISTS (SELECT 1 FROM "bitcoin_prepared_payment" p
-                        WHERE p."wallet_account_id" = $2 AND p."encrypted_secret_id" = $1
-                          AND p."submitted_at" IS NULL AND p."expires_at" > clock_timestamp())
-                OR EXISTS (SELECT 1 FROM "btc_outgoing_transaction" o
-                           WHERE o."wallet_account_id" = $2 AND o."encrypted_secret_id" = $1 AND o."status" = 'queued'))`,
+      const [binding]: { blockchain: string; keyId: string }[] = await manager.query(
+        `SELECT "blockchain", "key_id" AS "keyId" FROM "account_wallet_binding"
+         WHERE "wallet_id" = $1 AND "wallet_account_id" = $2 FOR UPDATE`,
         [id, walletAccountId],
       );
-      if (pending.length > 0) {
-        return 'payment-pending';
+      if (binding) {
+        const ofWallet = (payment: string) => `(${payment}."encrypted_secret_id" = $1::uuid OR EXISTS (
+          SELECT 1 FROM jsonb_array_elements(${payment}."inputs") i
+          WHERE ${spendWallet('$3', '$2', `i->>'address'`)} = $1::text))`;
+        const pending: unknown[] = await manager.query(
+          `SELECT 1 FROM "bitcoin_prepared_payment" p
+           WHERE p."wallet_account_id" = $2 AND p."blockchain" = $3 AND p."submitted_at" IS NULL
+             AND p."expires_at" > clock_timestamp() AND ${ofWallet('p')}
+           UNION ALL
+           SELECT 1 FROM "btc_outgoing_transaction" o
+           WHERE o."wallet_account_id" = $2 AND o."blockchain" = $3 AND o."status" = 'queued' AND ${ofWallet('o')}
+           LIMIT 1`,
+          [id, walletAccountId, binding.blockchain],
+        );
+        if (pending.length > 0) {
+          return 'payment-pending';
+        }
+        await releaseForeignPrepares(manager, binding.blockchain, binding.keyId);
       }
       // TypeORM answers a DELETE on Postgres as [rows, count].
       const [, count]: [unknown[], number] = await manager.query(
